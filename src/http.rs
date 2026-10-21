@@ -35,6 +35,13 @@ fn principal(ctx: &RequestContext<RoleServer>) -> Result<Principal, ErrorData> {
         .cloned()
         .ok_or_else(|| ErrorData::internal_error("Missing authenticated request identity", None))
 }
+/// RFC 7235 authentication schemes are case-insensitive.
+fn bearer_token(value: &str) -> Option<&str> {
+    let (scheme, token) = value.split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then_some(token.trim_start())
+}
 impl ServerHandler for Hand {
     fn get_info(&self) -> ServerConfig {
         let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
@@ -173,7 +180,7 @@ async fn authenticate(State(guard): State<Guard>, mut request: Request, next: Ne
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
+        .and_then(bearer_token);
     let p = match token.and_then(|t| store.authenticate(t)) {
         Some(p) => p,
         None => return reject(StatusCode::UNAUTHORIZED, "Unauthorized"),

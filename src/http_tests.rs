@@ -267,6 +267,28 @@ async fn origin_host_rate_and_native_image_contract() {
     assert_eq!(rpc(&f, Some(&f.a), "tools/list", json!({})).await.0, 429);
 }
 
+#[tokio::test]
+async fn bearer_auth_scheme_is_case_insensitive() {
+    let f = fixture(240);
+    let request = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("host", "127.0.0.1")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2025-11-25")
+        .header("authorization", format!("bearer {}", f.a))
+        .body(Body::from(
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}).to_string(),
+        ))
+        .unwrap();
+    let response = f.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 2);
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn terminal_ownership_is_enforced_over_both_mcp_profiles() {
