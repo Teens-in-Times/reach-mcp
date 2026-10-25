@@ -3,6 +3,9 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 fn setup() -> (tempfile::TempDir, engine::Hand) {
+    setup_with(crate::ShellKind::default())
+}
+fn setup_with(shell: crate::ShellKind) -> (tempfile::TempDir, engine::Hand) {
     let root = tempfile::tempdir().unwrap();
     let config = Config {
         listen: "127.0.0.1:0".parse().unwrap(),
@@ -10,6 +13,7 @@ fn setup() -> (tempfile::TempDir, engine::Hand) {
         requests_per_minute: 240,
         admin: None,
         protected_paths: vec![],
+        shell,
         default_cwd: root.path().to_owned(),
         state_dir: root.path().join("state"),
         ssh: None,
@@ -136,6 +140,52 @@ async fn cancellation_owns_and_terminates_descendants() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert!(!alive, "Descendant process survived cancellation");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn cmd_shell_runs_gated_utf8_commands_with_exit_codes() {
+    let (_root, hand) = setup_with(crate::ShellKind::Cmd);
+    let ok = hand
+        .execute("Shell", json!({"command":"echo reach-cmd-ok & echo 东京"}))
+        .await
+        .unwrap();
+    assert_eq!(ok["status"], "completed");
+    let stdout = ok["result"]["stdout"].as_str().unwrap();
+    assert!(stdout.contains("reach-cmd-ok"), "{stdout}");
+    // chcp cannot redirect cmd builtin output on pipes: non-ASCII echoes stay in the
+    // OEM codepage and surface through the honest encoding_errors/base64 contract.
+    assert!(
+        ok["result"]["stdout_encoding_errors"].as_bool().unwrap(),
+        "{ok}"
+    );
+    let failed = hand
+        .execute("Shell", json!({"command":"exit 3"}))
+        .await
+        .unwrap();
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["result"]["exit_code"], 3);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn pwsh_shell_runs_when_installed() {
+    let probe = std::process::Command::new("pwsh.exe")
+        .args(["-NoLogo", "-NoProfile", "-Command", "exit 0"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if !matches!(probe, Ok(status) if status.success()) {
+        eprintln!("pwsh.exe is not installed; skipping");
+        return;
+    }
+    let (_root, hand) = setup_with(crate::ShellKind::Pwsh);
+    let ok = hand
+        .execute("Shell", json!({"command":"Write-Output 'pwsh-ok'"}))
+        .await
+        .unwrap();
+    assert_eq!(ok["status"], "completed");
+    assert!(ok["result"]["stdout"].as_str().unwrap().contains("pwsh-ok"));
 }
 
 #[test]

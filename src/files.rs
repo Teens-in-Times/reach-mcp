@@ -5,13 +5,17 @@ use crate::{
     policy::Policy,
 };
 use globset::Glob;
-use ignore::WalkBuilder;
+use ignore::{DirEntry, ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState};
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -300,6 +304,21 @@ pub enum Search<'a> {
     Glob(&'a GlobArgs),
     Grep(&'a GrepArgs),
 }
+/// Vendored/build trees that are never descended, in both sequential and parallel walks.
+const PRUNED_DIRECTORIES: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".venv",
+    "__pycache__",
+    ".next",
+];
+const MAX_VISITED: usize = 200_000;
+const WALK_BUDGET: usize = 24000;
+const WALK_DEADLINE: Duration = Duration::from_secs(5);
+
 pub fn search(cwd: &Path, query: Search<'_>, policy: &Policy) -> Result<SearchResult> {
     let (pattern, path, filter, max, grep, files_only) = match query {
         Search::Glob(a) => (
@@ -329,22 +348,32 @@ pub fn search(cwd: &Path, query: Search<'_>, policy: &Policy) -> Result<SearchRe
         .map(|s| Glob::new(s).map(|g| g.compile_matcher()))
         .transpose()
         .map_err(|e| Failure::invalid(e.to_string()))?;
-    let regex = grep
-        .map(|a| {
+    match grep {
+        None => search_glob(&root, glob.as_ref(), max, policy),
+        Some(a) => {
             let pattern = if a.fixed_strings {
                 regex::escape(pattern)
             } else {
                 pattern.clone()
             };
-            RegexBuilder::new(&pattern)
+            let regex = RegexBuilder::new(&pattern)
                 .case_insensitive(a.case_insensitive)
                 .size_limit(2 * 1024 * 1024)
                 .build()
-                .map_err(|e| Failure::invalid(e.to_string()))
-        })
-        .transpose()?;
+                .map_err(|e| Failure::invalid(e.to_string()))?;
+            search_grep(&root, glob, regex, max, files_only, policy)
+        }
+    }
+}
+
+fn search_glob(
+    root: &Path,
+    glob: Option<&globset::GlobMatcher>,
+    max: usize,
+    policy: &Policy,
+) -> Result<SearchResult> {
     let walk_policy = policy.clone();
-    let walker = WalkBuilder::new(&root)
+    let walker = WalkBuilder::new(root)
         .hidden(false)
         .follow_links(false)
         .require_git(false)
@@ -353,28 +382,16 @@ pub fn search(cwd: &Path, query: Search<'_>, policy: &Policy) -> Result<SearchRe
             walk_policy.allows_walk(e.path())
                 && (e.depth() == 0
                     || !e.file_type().is_some_and(|t| t.is_dir())
-                    || !matches!(
-                        e.file_name().to_str(),
-                        Some(
-                            ".git"
-                                | "node_modules"
-                                | "target"
-                                | "dist"
-                                | "build"
-                                | ".venv"
-                                | "__pycache__"
-                                | ".next"
-                        )
-                    ))
+                    || !PRUNED_DIRECTORIES.contains(&e.file_name().to_str().unwrap_or("")))
         })
         .build();
     let mut matches = Vec::new();
     let mut skipped = 0;
-    let mut budget = 24000usize;
+    let mut budget = WALK_BUDGET;
     let mut truncated = false;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    'walk: for (visited, entry) in walker.enumerate() {
-        if visited >= 200000 || Instant::now() > deadline {
+    let deadline = Instant::now() + WALK_DEADLINE;
+    for (visited, entry) in walker.enumerate() {
+        if visited >= MAX_VISITED || Instant::now() > deadline {
             truncated = true;
             break;
         }
@@ -388,46 +405,126 @@ pub fn search(cwd: &Path, query: Search<'_>, policy: &Policy) -> Result<SearchRe
         if !e.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
-        let relative = e.path().strip_prefix(&root).unwrap_or(e.path());
+        let relative = e.path().strip_prefix(root).unwrap_or(e.path());
         let relative = if relative.as_os_str().is_empty() {
             e.path().file_name().map(Path::new).unwrap_or(relative)
         } else {
             relative
         };
-        if glob.as_ref().is_some_and(|g| !g.is_match(relative)) {
+        if glob.is_some_and(|g| !g.is_match(relative)) {
             continue;
         }
-        if grep.is_none() {
-            let size = relative.as_os_str().len() + 64;
-            if matches.len() >= max || size > budget {
-                truncated = true;
-                break;
+        let size = relative.as_os_str().len() + 64;
+        if matches.len() >= max || size > budget {
+            truncated = true;
+            break;
+        }
+        budget -= size;
+        matches.push(SearchMatch {
+            path: relative.to_owned(),
+            line: None,
+            text: None,
+            line_truncated: None,
+        });
+    }
+    Ok(SearchResult {
+        root: root.to_owned(),
+        matches,
+        truncated,
+        skipped,
+    })
+}
+
+/// Shared, immutable inputs plus the atomic tallies every walk thread updates.
+struct GrepJob {
+    root: PathBuf,
+    policy: Policy,
+    glob: Option<globset::GlobMatcher>,
+    regex: regex::Regex,
+    files_only: bool,
+    max: usize,
+    deadline: Instant,
+    visited: AtomicUsize,
+    skipped: AtomicUsize,
+    overflow: AtomicBool,
+    matches: Mutex<Vec<SearchMatch>>,
+}
+impl GrepJob {
+    fn stop(&self) -> WalkState {
+        self.overflow.store(true, Ordering::Relaxed);
+        WalkState::Quit
+    }
+}
+/// Each walk thread collects locally and merges on drop, so the lock is never
+/// held while scanning files.
+struct GrepThread<'job> {
+    job: &'job GrepJob,
+    local: Vec<SearchMatch>,
+}
+impl Drop for GrepThread<'_> {
+    fn drop(&mut self) {
+        if !self.local.is_empty() {
+            self.job
+                .matches
+                .lock()
+                .expect("grep merge")
+                .append(&mut self.local);
+        }
+    }
+}
+impl ParallelVisitor for GrepThread<'_> {
+    fn visit(&mut self, entry: std::result::Result<DirEntry, ignore::Error>) -> WalkState {
+        let job = self.job;
+        let e = match entry {
+            Ok(e) => e,
+            Err(_) => {
+                job.skipped.fetch_add(1, Ordering::Relaxed);
+                return WalkState::Continue;
             }
-            budget -= size;
-            matches.push(SearchMatch {
-                path: relative.to_owned(),
-                line: None,
-                text: None,
-                line_truncated: None,
-            });
-            continue;
+        };
+        // Mirror the sequential filter: prune denied paths and vendored trees.
+        if !job.policy.allows_walk(e.path()) {
+            return WalkState::Skip;
+        }
+        if e.depth() > 0
+            && e.file_type().is_some_and(|t| t.is_dir())
+            && PRUNED_DIRECTORIES.contains(&e.file_name().to_str().unwrap_or(""))
+        {
+            return WalkState::Skip;
+        }
+        if job.visited.fetch_add(1, Ordering::Relaxed) >= MAX_VISITED
+            || Instant::now() > job.deadline
+        {
+            return job.stop();
+        }
+        if !e.file_type().is_some_and(|t| t.is_file()) {
+            return WalkState::Continue;
+        }
+        let relative = e.path().strip_prefix(&job.root).unwrap_or(e.path());
+        let relative = if relative.as_os_str().is_empty() {
+            e.path().file_name().map(Path::new).unwrap_or(relative)
+        } else {
+            relative
+        };
+        if job.glob.as_ref().is_some_and(|g| !g.is_match(relative)) {
+            return WalkState::Continue;
         }
         if e.metadata().map_or(true, |m| m.len() > 4 * 1024 * 1024) {
-            skipped += 1;
-            continue;
+            job.skipped.fetch_add(1, Ordering::Relaxed);
+            return WalkState::Continue;
         }
         let bytes = match changes::bytes(e.path()) {
             Ok(Some(b)) => b,
             _ => {
-                skipped += 1;
-                continue;
+                job.skipped.fetch_add(1, Ordering::Relaxed);
+                return WalkState::Continue;
             }
         };
         let text = match changes::text(&bytes) {
             Ok(t) => t,
             Err(_) => {
-                skipped += 1;
-                continue;
+                job.skipped.fetch_add(1, Ordering::Relaxed);
+                return WalkState::Continue;
             }
         };
         for (i, line) in text
@@ -436,42 +533,129 @@ pub fn search(cwd: &Path, query: Search<'_>, policy: &Policy) -> Result<SearchRe
             .lines()
             .enumerate()
         {
-            if i % 1024 == 0 && Instant::now() > deadline {
-                truncated = true;
-                break 'walk;
+            if i % 1024 == 0 && Instant::now() > job.deadline {
+                return job.stop();
             }
-            if !regex.as_ref().expect("Grep pattern").is_match(line) {
+            if !job.regex.is_match(line) {
                 continue;
             }
-            let shown = (!files_only).then(|| line.chars().take(1500).collect::<String>());
-            let size = relative.as_os_str().len() + shown.as_ref().map_or(0, String::len) + 128;
-            if matches.len() >= max || size > budget {
-                truncated = true;
-                break 'walk;
+            if self.local.len() >= job.max {
+                return job.stop();
             }
-            budget -= size;
-            matches.push(SearchMatch {
+            let shown = (!job.files_only).then(|| line.chars().take(1500).collect::<String>());
+            self.local.push(SearchMatch {
                 path: relative.to_owned(),
-                line: (!files_only).then_some(i + 1),
+                line: (!job.files_only).then_some(i + 1),
                 text: shown,
-                line_truncated: (!files_only).then(|| line.chars().count() > 1500),
+                line_truncated: (!job.files_only).then(|| line.chars().count() > 1500),
             });
-            if files_only {
+            if job.files_only {
                 break;
             }
         }
+        WalkState::Continue
+    }
+}
+struct GrepBuilder<'job>(&'job GrepJob);
+impl<'s> ParallelVisitorBuilder<'s> for GrepBuilder<'s> {
+    fn build(&mut self) -> Box<dyn ParallelVisitor + 's> {
+        Box::new(GrepThread {
+            job: self.0,
+            local: Vec::new(),
+        })
+    }
+}
+fn search_grep(
+    root: &Path,
+    glob: Option<globset::GlobMatcher>,
+    regex: regex::Regex,
+    max: usize,
+    files_only: bool,
+    policy: &Policy,
+) -> Result<SearchResult> {
+    let job = GrepJob {
+        root: root.to_owned(),
+        policy: policy.clone(),
+        glob,
+        regex,
+        files_only,
+        max,
+        deadline: Instant::now() + WALK_DEADLINE,
+        visited: AtomicUsize::new(0),
+        skipped: AtomicUsize::new(0),
+        overflow: AtomicBool::new(false),
+        matches: Mutex::new(Vec::new()),
+    };
+    WalkBuilder::new(root)
+        .hidden(false)
+        .follow_links(false)
+        .require_git(false)
+        .git_global(false)
+        .build_parallel()
+        .visit(&mut GrepBuilder(&job));
+    let mut matches = job.matches.into_inner().expect("grep merge");
+    // Parallel collection replaces sequential walk order with a deterministic one:
+    // sort, then apply the global cap and byte budget exactly once.
+    matches.sort_by(|a, b| a.path.cmp(&b.path).then(a.line.cmp(&b.line)));
+    let mut truncated = job.overflow.load(Ordering::Relaxed);
+    let mut budget = WALK_BUDGET;
+    let mut kept = Vec::with_capacity(matches.len().min(max));
+    for m in matches {
+        let size = m.path.as_os_str().len() + m.text.as_ref().map_or(0, String::len) + 128;
+        if kept.len() >= max || size > budget {
+            truncated = true;
+            break;
+        }
+        budget -= size;
+        kept.push(m);
     }
     Ok(SearchResult {
-        root,
-        matches,
+        root: root.to_owned(),
+        matches: kept,
         truncated,
-        skipped,
+        skipped: job.skipped.load(Ordering::Relaxed),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn parallel_grep_returns_deterministic_sorted_and_bounded_results() {
+        let d = tempfile::tempdir().unwrap();
+        for (dir, name) in [("a", "one"), ("b", "two"), ("a", "three")] {
+            let dir = d.path().join(dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(name), format!("{name} needle\nplain\n")).unwrap();
+        }
+        let policy = Policy::unrestricted_for_test(d.path());
+        let args: GrepArgs =
+            serde_json::from_value(serde_json::json!({"pattern":"needle"})).unwrap();
+        let found = search(d.path(), Search::Grep(&args), &policy).unwrap();
+        let paths: Vec<String> = found
+            .matches
+            .iter()
+            .map(|m| m.path.to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert_eq!(paths, ["a/one", "a/three", "b/two"]);
+        assert!(!found.truncated);
+        let limited: GrepArgs =
+            serde_json::from_value(serde_json::json!({"pattern":"needle","limit":2})).unwrap();
+        let capped = search(d.path(), Search::Grep(&limited), &policy).unwrap();
+        assert_eq!(capped.matches.len(), 2);
+        assert!(capped.truncated);
+        let files: GrepArgs =
+            serde_json::from_value(serde_json::json!({"pattern":"needle","files_only":true}))
+                .unwrap();
+        let names = search(d.path(), Search::Grep(&files), &policy).unwrap();
+        assert_eq!(names.matches.len(), 3);
+        assert!(
+            names
+                .matches
+                .iter()
+                .all(|m| m.line.is_none() && m.text.is_none())
+        );
+    }
     #[test]
     fn read_reports_encoding_partial_failures_and_search_respects_ignores() {
         let d = tempfile::tempdir().unwrap();

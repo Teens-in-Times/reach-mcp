@@ -56,6 +56,7 @@ fn fixture() -> Fixture {
         requests_per_minute: 240,
         admin: Some(admin.clone()),
         protected_paths: vec![private],
+        shell: Default::default(),
     };
     let hand = Hand {
         config: Arc::new(config.clone()),

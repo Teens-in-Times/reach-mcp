@@ -20,7 +20,7 @@ pub mod terminal;
 pub mod terminal_output;
 #[cfg(windows)]
 mod windows_pty;
-pub use config::{Config, SshConfig};
+pub use config::{Config, ShellKind, SshConfig};
 #[cfg(test)]
 mod admin_tests;
 #[cfg(test)]

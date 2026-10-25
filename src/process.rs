@@ -123,10 +123,47 @@ async fn capture(
     Ok(result)
 }
 
+/// Windows shells share one contract: the first stdin line gates the user command
+/// behind job ownership, output is UTF-8, and a failed gate exits 125 without
+/// running the command.
+#[cfg(windows)]
+fn windows_shell(command: &str, keep_stdin: bool, kind: crate::config::ShellKind) -> Command {
+    use crate::config::ShellKind;
+    let mut shell = Command::new(match kind {
+        ShellKind::Powershell => "powershell.exe",
+        ShellKind::Pwsh => "pwsh.exe",
+        ShellKind::Cmd => "cmd.exe",
+    });
+    match kind {
+        ShellKind::Cmd => {
+            shell.arg("/d").arg("/v:on").arg("/c");
+            // raw_arg: cmd.exe must see the metacharacters and quotes verbatim, and
+            // the set /p prompt stays empty so nothing leaks into stdout. The user
+            // command runs in the positive branch: `&` after `if ... exit` binds to
+            // the condition body, so a rejected gate skips the command entirely.
+            // Unbalanced `)` in the command or `!` expansion follow cmd's own rules.
+            shell.raw_arg(format!(
+                "chcp 65001>nul & set /p reach_gate=& if \"!reach_gate!\"==\"reach-start\" ({command}) else exit 125"
+            ));
+        }
+        ShellKind::Powershell | ShellKind::Pwsh => {
+            shell.args(["-NoLogo", "-NoProfile"]);
+            if !keep_stdin {
+                shell.arg("-NonInteractive");
+            }
+            shell.arg("-Command").arg(format!(
+                "if ([Console]::ReadLine() -ne 'reach-start') {{ exit 125 }}; $OutputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = $OutputEncoding; & {{ {command}\n }}"
+            ));
+        }
+    }
+    shell
+}
+
 pub async fn shell(
     jobs: Arc<Jobs>,
     task: Arc<Task>,
     args: crate::operation::ShellArgs,
+    kind: crate::config::ShellKind,
 ) -> Result<Completion> {
     let (id, cwd) = {
         let record = task.record.lock().expect("task");
@@ -134,22 +171,14 @@ pub async fn shell(
     };
     let command = &args.command;
     let timeout = args.timeout_seconds.map(|n| n.get()).unwrap_or(600);
-    let mut shell = Command::new(if cfg!(windows) {
-        "powershell.exe"
-    } else {
-        "bash"
-    });
     let keep_stdin = args.keep_stdin;
-    if cfg!(windows) {
-        shell.args(["-NoProfile", "-NoLogo"]);
-        if !keep_stdin {
-            shell.arg("-NonInteractive");
-        }
-        shell.arg("-Command")
-            .arg(format!("if ([Console]::ReadLine() -ne 'reach-start') {{ exit 125 }}; $OutputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = $OutputEncoding; & {{ {command}\n }}"));
+    let mut shell = if cfg!(windows) {
+        windows_shell(command, keep_stdin, kind)
     } else {
-        shell.arg("-c").arg(command);
-    }
+        let mut c = Command::new("bash");
+        c.arg("-c").arg(command);
+        c
+    };
     hide(&mut shell);
     let mut child = shell
         .current_dir(cwd)

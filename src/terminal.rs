@@ -501,8 +501,8 @@ impl Terminals {
             fingerprint,
             close_reason: None,
         };
-        // The durable reservation precedes process creation, so a crash never replays an open.
-        save(&self.root, &record)?;
+        // Register under the lock so duplicate operation_id and quota checks see this
+        // terminal, but persist and spawn without holding the shared sessions lock.
         let s = Arc::new(Session {
             record: Mutex::new(record),
             output: Mutex::new(Some(Output::new(rows, cols, self.limits.output_bytes))),
@@ -514,6 +514,22 @@ impl Terminals {
         });
         sessions.insert(id, s.clone());
         drop(sessions);
+        // The durable reservation precedes process creation, so a crash never replays an open.
+        if let Err(e) = save(&self.root, &s.record.lock().expect("terminal")) {
+            s.update(|r| {
+                r.state = State::Interrupted;
+                r.ended_ms = Some(now());
+                r.error = Some(e);
+                r.output_closed = true;
+            });
+            return Err(s
+                .record
+                .lock()
+                .expect("terminal")
+                .error
+                .clone()
+                .expect("save error"));
+        }
         if let Err(e) = spawn(s.clone(), command, rows, cols) {
             s.close(State::Interrupted);
             s.update(|r| {
@@ -549,8 +565,8 @@ impl Terminals {
             notified.as_mut().enable();
             let r = s.record.lock().expect("terminal").clone();
             let (screen, stream, changed) = {
-                let o = s.output.lock().expect("output");
-                let o=o.as_ref().ok_or_else(||Failure::new(Code::OutputExpired,"Terminal output expired or executor restarted","Use Terminals for lifecycle metadata. A previous PTY is never silently recreated."))?;
+                let mut o = s.output.lock().expect("output");
+                let o=o.as_mut().ok_or_else(||Failure::new(Code::OutputExpired,"Terminal output expired or executor restarted","Use Terminals for lifecycle metadata. A previous PTY is never silently recreated."))?;
                 let view = a.view.as_ref().unwrap_or(&View::Screen);
                 if a.expected_screen
                     .as_deref()

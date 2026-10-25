@@ -1,6 +1,17 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::PathBuf};
+/// Which Windows shell implements the Shell tool's launch gate and command wrapper.
+/// Non-Windows executors always use bash; this setting is Windows-only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellKind {
+    #[default]
+    Powershell,
+    Pwsh,
+    Cmd,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -15,6 +26,8 @@ pub struct Config {
     pub admin: Option<AdminConfig>,
     #[serde(default)]
     pub protected_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub shell: ShellKind,
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

@@ -17,7 +17,10 @@ cargo build --release --locked
 ./target/release/reach.exe init --directory D:\Reach\private --cwd G:\Project
 ./target/release/reach.exe --config D:\Reach\private\config.json serve --background
 ./target/release/reach.exe --config D:\Reach\private\config.json ui
+./target/release/reach.exe --config D:\Reach\private\config.json stop
 ```
+
+`stop` 按 daemon.pid 校验进程镜像后强制终止整个进程树,语义与崩溃一致:未完成任务在下次启动时标记 interrupted,绝不重放。
 
 实际 cargo target_directory 如被覆盖，以 cargo metadata 为准。打包脚本 scripts/build-windows-release.ps1 接受一个新的 Destination，构建便携 ZIP 和校验文件。ConPTY 来源、版本和许可证见 THIRD_PARTY_NOTICES.md。
 
@@ -75,7 +78,7 @@ Write 的 update 是带标签的结构，不存在隐式覆盖：
 {"path":"existing.txt","update":{"mode":"append","content":"more\n","expected_sha256":"HASH_FROM_READ"}}
 ```
 
-Edit 与补丁修改已有文件也必须带当前 SHA-256。Write、Edit、ApplyPatch 支持 preview:true，返回摘要和有界 diff，不写文件。支持 UTF-8/BOM、CRLF、混合换行及没有最终换行符的文本；UTF-16/二进制修改明确拒绝。
+Edit 与补丁修改已有文件也必须带当前 SHA-256。Write、Edit、ApplyPatch 支持 preview:true，返回摘要和有界 diff，不写文件；有界 diff 仅在 preview 中返回，实际提交的回执只记录逐文件结果。支持 UTF-8/BOM、CRLF、混合换行及没有最终换行符的文本；UTF-16/二进制修改明确拒绝。提交期间其他调用读取同一路径会得到明确的冲突错误，而不是含糊的 I/O 失败。
 
 Windows 提交持有排他句柄，在同一句柄上核验版本、写入和回滚，普通外部写入及重命名会被拒绝。**不承诺单文件或多文件崩溃原子性**。提交前原始内容会刷盘到私有状态目录。失败逐文件报告 applied、rolled_back、rollback_failed 或未尝试状态；父目录创建不回滚。
 
@@ -84,6 +87,8 @@ Recover(source_task_id) 检查已结束任务的原始、计划与当前版本�
 ## 命令与终端
 
 Shell 每次启动新进程，cwd 不跨调用保留；wait_seconds 控制响应等待，timeout_seconds 控制进程期限。keep_stdin:true 提供管道输入，和终端模型分开。Windows 用户命令在进程树归属建立后才获准开始。
+
+Shell 的解释器由配置字段 `shell` 选择：`powershell`（默认）、`pwsh` 或 `cmd`，仅 Windows 生效，其他平台始终 bash。三者共享同一启动门与退出码约定；cmd 冷启动最快（几十毫秒），但内置命令写管道时不遵守 chcp，非 ASCII 输出保持 OEM 代码页，由 encoding_errors/base64 如实暴露；命令中的未配对括号与 `!` 遵循 cmd 自身的分组与延迟展开语法。
 
 Poll 在有新字节或任务结束时返回；Tasks 等待最终任务状态。stdout_next_offset/stderr_next_offset 可接在初始预览之后，随后按每页 next_offset 续读；encoding:base64 无损读取原始字节，文本模式报告无效 UTF-8。
 
@@ -97,7 +102,7 @@ HTTP 断开不取消已接受的任务或终端。新调用可省略 operation_i
 
 终端最多八个活跃会话、每个 principal 四个，闲置三十分钟关闭；每会话原始输出环 1 MiB，结束后缓存最多六十四个、最长一小时。输入队列三十二项，每次最多 8 KiB；队列满明确拒绝，部分投递不确定时不会建议盲重发。
 
-文件工具执行工作目录和私有路径检查。exec 是当前 OS 用户的完整执行能力，cwd、任务归属和凭据身份不是系统沙箱。对不可信代码/用户使用 OS 用户、容器或 VM 隔离。审计只记录身份、操作和结果元数据；输出及恢复内容仍可能含用户数据。
+文件工具执行工作目录和私有路径检查。exec 是当前 OS 用户的完整执行能力，cwd、任务归属和凭据身份不是系统沙箱。对不可信代码/用户使用 OS 用户、容器或 VM 隔离。审计只记录身份、操作和结果元数据；输出及恢复内容仍可能含用户数据。审计日志按 5 MiB 轮转，只保留上一代。
 
 ## 开发和验收
 

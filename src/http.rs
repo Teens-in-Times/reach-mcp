@@ -95,7 +95,7 @@ impl ServerHandler for Hand {
         let started = Instant::now();
         let name = request.name.to_string();
         let arguments = Value::Object(request.arguments.unwrap_or_default());
-        if !catalog::exposed(&p).iter().any(|t| t.name == name) {
+        if !catalog::exposes(&p, &name) {
             return Err(ErrorData::invalid_params(
                 "Tool is not exposed for this credential",
                 None,

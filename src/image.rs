@@ -22,9 +22,14 @@ pub fn load(cwd: &Path, args: &ImageArgs, policy: &Policy) -> Result<Image> {
     let path = crate::files::resolve(cwd, &args.path);
     policy.check(&path)?;
     let mut bytes = Vec::new();
-    std::fs::File::open(&path)?
-        .take(8 * 1024 * 1024 + 1)
-        .read_to_end(&mut bytes)?;
+    let file = std::fs::File::open(&path).map_err(|e| {
+        if crate::changes::exclusive(&e) {
+            crate::changes::exclusively_held()
+        } else {
+            e.into()
+        }
+    })?;
+    file.take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > 8 * 1024 * 1024 {
         return Err(Failure::invalid("Image exceeds 8 MiB"));
     }

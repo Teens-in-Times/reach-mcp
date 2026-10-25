@@ -115,8 +115,26 @@ pub fn bytes(path: &Path) -> Result<Option<Vec<u8>>> {
             Ok(Some(b))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if exclusive(&e) => Err(exclusively_held()),
         Err(e) => Err(e.into()),
     }
+}
+/// Windows sharing/lock violations mean another handle (typically a Reach commit's
+/// exclusive handle) currently owns the file. Unix errno 32/33 are unrelated errors.
+#[cfg(windows)]
+pub(crate) fn exclusive(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(32 | 33))
+}
+#[cfg(not(windows))]
+pub(crate) fn exclusive(_: &std::io::Error) -> bool {
+    false
+}
+pub(crate) fn exclusively_held() -> Failure {
+    Failure::new(
+        Code::Conflict,
+        "File is held by an exclusive handle, likely a concurrent commit",
+        "Retry after the commit finishes; inspect Tasks for the owning task.",
+    )
 }
 pub fn verify(expected: &str, bytes: &[u8]) -> Result<()> {
     if expected != hash(bytes) {
@@ -126,55 +144,61 @@ pub fn verify(expected: &str, bytes: &[u8]) -> Result<()> {
 }
 
 impl Change {
-    fn receipt(&self) -> Result<FileReceipt> {
+    fn receipt(&self, preview: bool) -> Result<FileReceipt> {
         let before = text(self.before.as_deref().unwrap_or_default())?;
         let after = text(self.after.as_deref().unwrap_or_default())?;
-        let diff = similar::TextDiff::configure()
-            .timeout(Duration::from_millis(100))
-            .diff_lines(before, after);
-        let added_lines = diff
-            .iter_all_changes()
-            .filter(|c| c.tag() == similar::ChangeTag::Insert)
-            .count();
-        let removed_lines = diff
-            .iter_all_changes()
-            .filter(|c| c.tag() == similar::ChangeTag::Delete)
-            .count();
-        // Budget the formatter itself, rather than allocating an arbitrarily large diff.
-        struct Bounded {
-            value: String,
-            truncated: bool,
-        }
-        impl std::fmt::Write for Bounded {
-            fn write_str(&mut self, s: &str) -> std::fmt::Result {
-                let mut end = s.len().min(12000usize.saturating_sub(self.value.len()));
-                while !s.is_char_boundary(end) {
-                    end -= 1;
-                }
-                self.value.push_str(&s[..end]);
-                if end < s.len() {
-                    self.truncated = true;
-                    return Err(std::fmt::Error);
-                }
-                Ok(())
+        let (diff, diff_truncated, added_lines, removed_lines) = if preview {
+            let diff = similar::TextDiff::configure()
+                .timeout(Duration::from_millis(100))
+                .diff_lines(before, after);
+            let added_lines = diff
+                .iter_all_changes()
+                .filter(|c| c.tag() == similar::ChangeTag::Insert)
+                .count();
+            let removed_lines = diff
+                .iter_all_changes()
+                .filter(|c| c.tag() == similar::ChangeTag::Delete)
+                .count();
+            // Budget the formatter itself, rather than allocating an arbitrarily large diff.
+            struct Bounded {
+                value: String,
+                truncated: bool,
             }
-        }
-        let mut shown = Bounded {
-            value: String::new(),
-            truncated: false,
+            impl std::fmt::Write for Bounded {
+                fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                    let mut end = s.len().min(12000usize.saturating_sub(self.value.len()));
+                    while !s.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    self.value.push_str(&s[..end]);
+                    if end < s.len() {
+                        self.truncated = true;
+                        return Err(std::fmt::Error);
+                    }
+                    Ok(())
+                }
+            }
+            let mut shown = Bounded {
+                value: String::new(),
+                truncated: false,
+            };
+            let _ = std::fmt::write(
+                &mut shown,
+                format_args!("{}", diff.unified_diff().context_radius(2)),
+            );
+            (shown.value, shown.truncated, added_lines, removed_lines)
+        } else {
+            // Real commits record outcomes; the bounded diff belongs to previews only.
+            (String::new(), false, 0, 0)
         };
-        let _ = std::fmt::write(
-            &mut shown,
-            format_args!("{}", diff.unified_diff().context_radius(2)),
-        );
         Ok(FileReceipt {
             path: self.path.clone(),
             before_sha256: self.before.as_deref().map(hash),
             proposed_sha256: self.after.as_deref().map(hash),
             outcome: Outcome::Planned,
             error: None,
-            diff: shown.value,
-            diff_truncated: shown.truncated,
+            diff,
+            diff_truncated,
             added_lines,
             removed_lines,
         })
@@ -209,9 +233,7 @@ impl Locked {
                 .access_mode(0x80000000 | 0x40000000 | 0x00010000);
         }
         let mut file = opts.open(&change.path).map_err(|e| {
-            if matches!(e.raw_os_error(), Some(32 | 33))
-                || e.kind() == std::io::ErrorKind::AlreadyExists
-            {
+            if exclusive(&e) || e.kind() == std::io::ErrorKind::AlreadyExists {
                 Failure::conflict(format!(
                     "File is locked or appeared during validation: {}",
                     change.path.display()
@@ -327,7 +349,10 @@ pub(crate) fn execute_with(
         preview,
         success: true,
         crash_atomic: false,
-        files: changes.iter().map(Change::receipt).collect::<Result<_>>()?,
+        files: changes
+            .iter()
+            .map(|c| c.receipt(preview))
+            .collect::<Result<_>>()?,
         error: None,
     };
     let mut diff_budget = 32000usize;

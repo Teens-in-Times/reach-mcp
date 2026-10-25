@@ -23,6 +23,7 @@ enum Command {
         #[arg(long)]
         background: bool,
     },
+    Stop,
     Init {
         #[arg(long)]
         directory: PathBuf,
@@ -178,6 +179,7 @@ async fn main() -> Result<()> {
                 })
             },
             protected_paths: vec![directory],
+            shell: Default::default(),
         };
         if let Some(admin) = &c.admin {
             reach_mcp::admin::prepare(&admin.tickets_file)?;
@@ -309,12 +311,58 @@ async fn main() -> Result<()> {
             }
             return Ok(());
         }
+        Command::Stop => {
+            let pid_file = config.state_dir.join("daemon.pid");
+            let pid: u32 = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .context("No background daemon recorded for this state directory")?;
+            // Forceful stop matches crash semantics: durable records survive, unfinished
+            // tasks are interrupted on the next start and are never replayed.
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let listing = std::process::Command::new("tasklist.exe")
+                    .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+                    .creation_flags(0x08000000)
+                    .output()?;
+                // Locale-independent: a found process is a CSV row beginning with the image name.
+                let row = String::from_utf8_lossy(&listing.stdout)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .trim_start()
+                    .to_owned();
+                if row.starts_with("\"reach.exe\"") {
+                    let status = std::process::Command::new("taskkill.exe")
+                        .args(["/PID", &pid.to_string(), "/T", "/F"])
+                        .creation_flags(0x08000000)
+                        .status()?;
+                    anyhow::ensure!(status.success(), "Could not stop daemon PID {pid}");
+                    println!("Stopped Reach daemon PID {pid}");
+                } else if row.starts_with('"') {
+                    anyhow::bail!("PID {pid} now belongs to another program; inspect daemon.pid");
+                } else {
+                    println!("Daemon PID {pid} is not running");
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let status = std::process::Command::new("kill")
+                    .arg(pid.to_string())
+                    .status()?;
+                anyhow::ensure!(status.success(), "Could not stop daemon PID {pid}");
+                println!("Stopped Reach daemon PID {pid}");
+            }
+            let _ = std::fs::remove_file(&pid_file);
+            return Ok(());
+        }
         Command::Serve { background: true } => {
             std::fs::create_dir_all(&config.state_dir)?;
             let mut child = std::process::Command::new(std::env::current_exe()?);
             child
                 .arg("--config")
-                .arg(config_path)
+                .arg(config_path.clone())
                 .arg("serve")
                 .stdin(std::process::Stdio::null())
                 .stdout(std::fs::File::create(
@@ -330,7 +378,10 @@ async fn main() -> Result<()> {
             }
             let pid = child.spawn()?.id();
             std::fs::write(config.state_dir.join("daemon.pid"), pid.to_string())?;
-            println!("Reach started in background, PID {pid}");
+            println!(
+                "Reach started in background, PID {pid}. Stop it with: reach --config {} stop",
+                config_path.display()
+            );
             return Ok(());
         }
         _ => {}

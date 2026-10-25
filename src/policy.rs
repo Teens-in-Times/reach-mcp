@@ -135,6 +135,7 @@ mod tests {
             requests_per_minute: 240,
             admin: None,
             protected_paths: vec![],
+            shell: Default::default(),
         };
         let p = Policy::new(&c, &crate::auth::Principal::full("a")).unwrap();
         assert!(p.check(&project.join("new/file")).is_ok());

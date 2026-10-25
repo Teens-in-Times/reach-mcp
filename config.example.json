@@ -10,6 +10,7 @@
     "remote_port": 17898
   },
   "requests_per_minute": 240,
+  "shell": "powershell",
   "admin": {
     "listen": "127.0.0.1:42374",
     "tickets_file": "D:\\Reach\\private\\login-tickets.json"

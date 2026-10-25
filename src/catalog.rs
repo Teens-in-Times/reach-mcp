@@ -20,10 +20,7 @@ pub fn typed_tool<T: JsonSchema>(
         "annotations":{"readOnlyHint":read_only,"destructiveHint":!read_only,"openWorldHint":open_world}})).expect("generated tool")
 }
 static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(Operation::definitions);
-pub fn tools() -> Vec<Tool> {
-    TOOLS.clone()
-}
-pub fn compact() -> Vec<Tool> {
+static COMPACT: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     vec![
         typed_tool::<RunArgs>(
             "Run",
@@ -38,12 +35,26 @@ pub fn compact() -> Vec<Tool> {
             false,
         ),
     ]
+});
+pub fn tools() -> Vec<Tool> {
+    TOOLS.clone()
+}
+pub fn compact() -> Vec<Tool> {
+    COMPACT.clone()
 }
 pub fn exposed(p: &Principal) -> Vec<Tool> {
     if p.profile == Profile::Compact {
         compact()
     } else {
         tools().into_iter().filter(|t| p.allows(&t.name)).collect()
+    }
+}
+/// Hot-path membership test that mirrors exposed() without materializing the catalog.
+pub fn exposes(p: &Principal, name: &str) -> bool {
+    if p.profile == Profile::Compact {
+        matches!(name, "Run" | "Discover")
+    } else {
+        p.allows(name)
     }
 }
 pub fn guide(p: &Principal, cwd: &std::path::Path) -> String {
@@ -159,6 +170,34 @@ fn syntax(s: &Value, root: &Value, depth: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exposes_matches_the_materialized_catalog_without_cloning_it() {
+        for profile in [Profile::Compact, Profile::Native] {
+            for scopes in [
+                vec!["*".to_string()],
+                vec!["read".to_string(), "tasks".to_string()],
+            ] {
+                let p = Principal {
+                    credential_id: "t".into(),
+                    id: "t".into(),
+                    scopes: scopes.clone(),
+                    roots: vec![],
+                    profile,
+                };
+                let materialized = exposed(&p);
+                let names: Vec<&str> = materialized.iter().map(|t| &*t.name).collect();
+                for tool in tools() {
+                    assert_eq!(
+                        exposes(&p, &tool.name),
+                        names.contains(&&*tool.name),
+                        "{} with {scopes:?} ({profile:?})",
+                        tool.name
+                    );
+                }
+                assert!(!exposes(&p, "NoSuchTool"));
+            }
+        }
+    }
     #[test]
     fn generated_guide_resolves_nested_sum_types_from_the_actual_schema() {
         let p = Principal::full("test");

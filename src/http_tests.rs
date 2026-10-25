@@ -53,6 +53,7 @@ fn fixture(rate: u32) -> Fixture {
         requests_per_minute: rate,
         admin: None,
         protected_paths: vec![],
+        shell: Default::default(),
     };
     let hand = Hand {
         audit: Arc::new(Audit::open(&config.state_dir).unwrap()),

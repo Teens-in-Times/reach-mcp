@@ -58,6 +58,9 @@ pub struct Output {
     end: u64,
     capacity: usize,
     parser: vt100::Parser<Responses>,
+    /// Lazily computed and invalidated on every parser mutation, so polling loops
+    /// never re-hash an unchanged screen.
+    version_cache: Option<String>,
 }
 #[derive(Debug, Serialize)]
 pub struct Gap {
@@ -98,10 +101,12 @@ impl Output {
                 100,
                 Responses::default(),
             ),
+            version_cache: None,
         }
     }
     pub fn push(&mut self, b: &[u8]) -> Vec<Vec<u8>> {
         self.parser.process(b);
+        self.version_cache = None;
         self.end += b.len() as u64;
         if b.len() >= self.capacity {
             self.bytes.clear();
@@ -117,6 +122,7 @@ impl Output {
     pub fn resize(&mut self, rows: u16, cols: u16) {
         self.parser
             .set_size(rows.try_into().unwrap(), cols.try_into().unwrap());
+        self.version_cache = None;
     }
     pub fn end(&self) -> u64 {
         self.end
@@ -127,10 +133,13 @@ impl Output {
     pub fn application_cursor(&self) -> bool {
         self.parser.screen().application_cursor()
     }
-    pub fn screen_version(&self) -> String {
+    pub fn screen_version(&mut self) -> String {
+        if let Some(version) = &self.version_cache {
+            return version.clone();
+        }
         let s = self.parser.screen();
         let (rows, cols) = s.size();
-        hash(
+        let version = hash(
             format!(
                 "{}:{}:{:?}:{}:{}:{}",
                 rows,
@@ -141,7 +150,9 @@ impl Output {
                 s.contents()
             )
             .as_bytes(),
-        )
+        );
+        self.version_cache = Some(version.clone());
+        version
     }
     pub fn stream(&self, cursor: u64, limit: usize) -> Result<Stream> {
         if cursor > self.end {
@@ -173,19 +184,19 @@ impl Output {
         })
     }
     pub fn screen(
-        &self,
+        &mut self,
         since: Option<&str>,
         start_row: u16,
         max_rows: u16,
     ) -> Result<Option<Screen>> {
+        let version = self.screen_version();
         let s = self.parser.screen();
         let (rows, cols) = s.size();
         if start_row >= rows.get() {
             return Err(Failure::invalid("start_row exceeds terminal height"));
         }
         let cursor = s.cursor_position();
-        let version = self.screen_version();
-        if since == Some(&version) {
+        if since == Some(version.as_str()) {
             return Ok(None);
         }
         let all = s.rows(0, cols.get()).collect::<Vec<_>>();

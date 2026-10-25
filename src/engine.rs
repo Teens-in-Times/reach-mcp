@@ -163,6 +163,7 @@ impl Hand {
         }
         let jobs = self.jobs.clone();
         let owner = p.id.clone();
+        let shell_kind = self.config.shell;
         if preview {
             return blocking(move || {
                 changes::execute(&work.plan(&cwd, &policy, &jobs, &owner)?, true)
@@ -182,6 +183,7 @@ impl Hand {
                     work,
                     cwd,
                     policy,
+                    shell_kind,
                 ));
             }
             Ok(task)
@@ -367,6 +369,7 @@ async fn run_work(
     work: Work,
     cwd: PathBuf,
     policy: Policy,
+    shell_kind: crate::ShellKind,
 ) {
     let _permit = tokio::select! {
         permit=jobs.slots.clone().acquire_owned()=>match permit{Ok(p)=>p,Err(_)=>{jobs.finish(&task,Completion::Interrupted{error:Failure::new(Code::Interrupted,"Executor is shutting down","Inspect Tasks after reconnecting.")});return;}},
@@ -403,15 +406,20 @@ async fn run_work(
         }
     }
     let completion = if let Work::Shell(a) = work {
-        crate::process::shell(jobs.clone(), task.clone(), a)
+        crate::process::shell(jobs.clone(), task.clone(), a, shell_kind)
             .await
             .map_err(Failure::from)
     } else {
         let id = task.record.lock().expect("task").task_id;
         let j = jobs.clone();
+        let tracked = task.clone();
         blocking(move || {
             let changes = work.plan(&cwd, &policy, &j, &owner)?;
             let committed = crate::journal::commit(&j.recovery_root(), id, &owner, &changes)?;
+            // A successful commit persisted its manifest, so recovery is inspectable now.
+            tracked
+                .recovery
+                .store(true, std::sync::atomic::Ordering::Release);
             let output = TaskOutput::Files(committed.receipt.clone());
             if let Some(error) = committed.recording_error {
                 Ok(Completion::Unknown {

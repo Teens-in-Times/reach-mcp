@@ -10,7 +10,10 @@ use std::{
     fs,
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::Notify;
@@ -113,6 +116,9 @@ pub struct Task {
     pub stdin: tokio::sync::Mutex<Option<tokio::process::ChildStdin>>,
     pub changed: Notify,
     pub streams: Mutex<[Option<StreamStats>; 2]>,
+    /// Seeded once at startup and set after a successful journal prepare, so reports
+    /// never stat the recovery directory on the hot path.
+    pub recovery: AtomicBool,
 }
 #[derive(Clone)]
 pub struct Limits {
@@ -143,6 +149,7 @@ pub struct Jobs {
     root: PathBuf,
     tasks: Mutex<HashMap<Uuid, Arc<Task>>>,
     cleanup_pending: Mutex<HashSet<Uuid>>,
+    cleanup_running: AtomicBool,
     limits: Limits,
     pub mutation_gate: tokio::sync::Mutex<()>,
     pub slots: Arc<tokio::sync::Semaphore>,
@@ -183,6 +190,7 @@ fn task(record: Record) -> Arc<Task> {
         stdin: tokio::sync::Mutex::new(None),
         changed: Notify::new(),
         streams: Mutex::new(streams),
+        recovery: AtomicBool::new(false),
     })
 }
 impl Jobs {
@@ -231,7 +239,16 @@ impl Jobs {
                 record.finished_ms = Some(now());
                 Self::persist_at(&root, &record)?;
             }
-            tasks.insert(record.task_id, task(record));
+            let id = record.task_id;
+            let t = task(record);
+            t.recovery.store(
+                root.join("recovery")
+                    .join(id.to_string())
+                    .join("manifest.json")
+                    .is_file(),
+                Ordering::Release,
+            );
+            tasks.insert(id, t);
         }
         let cleanup_pending = tasks
             .values()
@@ -244,6 +261,7 @@ impl Jobs {
             root,
             tasks: Mutex::new(tasks),
             cleanup_pending: Mutex::new(cleanup_pending),
+            cleanup_running: AtomicBool::new(false),
             slots: Arc::new(tokio::sync::Semaphore::new(limits.workers)),
             mutation_gate: tokio::sync::Mutex::new(()),
             limits,
@@ -401,11 +419,7 @@ impl Jobs {
             phase: r.phase.clone(),
             submitted_ms: r.submitted_ms,
             finished_ms: r.finished_ms,
-            recovery_available: self
-                .recovery_root()
-                .join(r.task_id.to_string())
-                .join("manifest.json")
-                .is_file(),
+            recovery_available: t.recovery.load(Ordering::Acquire),
         }
     }
     pub async fn report(&self, t: &Task, wait: u64) -> Report {
@@ -564,12 +578,24 @@ impl Jobs {
             _ => {}
         }
         let streams = *t.streams.lock().expect("streams");
-        Ok(PollReport {
-            task: report,
-            output: OutputPages {
+        // Page reads touch the log files; keep blocking I/O off the async runtime.
+        let pages = tokio::task::spawn_blocking(move || {
+            Ok::<_, Failure>(OutputPages {
                 stdout: page(&paths.0, out, limit, streams[0], encoding)?,
                 stderr: page(&paths.1, err, limit, streams[1], encoding)?,
-            },
+            })
+        })
+        .await
+        .map_err(|e| {
+            Failure::new(
+                Code::Internal,
+                e.to_string(),
+                "Inspect task state before repeating mutating work.",
+            )
+        })??;
+        Ok(PollReport {
+            task: report,
+            output: pages,
         })
     }
     pub fn cancel(&self, t: &Task) -> Result<()> {
@@ -598,24 +624,47 @@ impl Jobs {
             .count()
     }
     /// Expire payloads before deleting data. Retry fingerprints remain durable tombstones.
+    /// Overlapping runs are skipped, not queued: expiry is idempotent and the next
+    /// finish/submit/maintenance pass completes whatever this run leaves behind.
     pub fn cleanup(&self) -> Result<()> {
-        let tasks = self.tasks.lock().expect("task registry");
-        let mut ended = tasks
-            .values()
-            .filter_map(|t| {
-                let r = t.record.lock().expect("task");
-                (r.phase.is_terminal() && !matches!(r.phase, Phase::Expired { .. })).then_some((
-                    r.finished_ms.unwrap_or(r.submitted_ms),
-                    r.task_id,
-                    t.clone(),
-                ))
-            })
-            .collect::<Vec<_>>();
-        ended.sort_by_key(|(when, id, _)| (std::cmp::Reverse(*when), *id));
+        if self
+            .cleanup_running
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return Ok(());
+        }
+        let result = self.cleanup_pass();
+        self.cleanup_running.store(false, Ordering::Release);
+        result
+    }
+    /// Registry access happens in one short snapshot; size accounting, tombstone
+    /// writes and deletions run on that snapshot so task lookups never wait on
+    /// filesystem I/O. Only cleanup itself sets Expired and runs are exclusive,
+    /// so a snapshotted terminal record cannot change underneath this pass.
+    fn cleanup_pass(&self) -> Result<()> {
+        let ended = {
+            let tasks = self.tasks.lock().expect("task registry");
+            let mut ended: Vec<_> = tasks
+                .values()
+                .filter_map(|t| {
+                    let r = t.record.lock().expect("task");
+                    (r.phase.is_terminal() && !matches!(r.phase, Phase::Expired { .. })).then_some(
+                        (
+                            r.finished_ms.unwrap_or(r.submitted_ms),
+                            r.task_id,
+                            t.clone(),
+                        ),
+                    )
+                })
+                .collect();
+            ended.sort_by_key(|(when, id, _)| (std::cmp::Reverse(*when), *id));
+            ended
+        };
         let mut logs = 0;
         let mut recovery = 0;
         let mut retained = 0;
-        let mut pending = self.cleanup_pending.lock().expect("cleanup queue");
+        let mut expired = Vec::new();
         for (when, id, t) in ended {
             let paths = self.logs(id);
             let log_size = fs::metadata(&paths.0).map_or(0, |m| m.len())
@@ -628,11 +677,11 @@ impl Jobs {
                 || now().saturating_sub(when) > self.limits.retention.as_millis() as u64
             {
                 let mut r = t.record.lock().expect("task");
-                let mut expired = r.clone();
-                expired.phase = Phase::Expired {};
-                Self::persist_at(&self.root, &expired)?;
-                *r = expired;
-                pending.insert(id);
+                let mut expired_record = r.clone();
+                expired_record.phase = Phase::Expired {};
+                Self::persist_at(&self.root, &expired_record)?;
+                *r = expired_record;
+                expired.push(id);
                 t.changed.notify_waiters();
             } else {
                 logs += log_size;
@@ -641,6 +690,8 @@ impl Jobs {
             }
         }
         // Finish deletions interrupted after writing the expiration tombstone.
+        let mut pending = self.cleanup_pending.lock().expect("cleanup queue");
+        pending.extend(expired);
         for id in pending.iter().copied().collect::<Vec<_>>() {
             let paths = self.logs(id);
             for p in [paths.0, paths.1] {
