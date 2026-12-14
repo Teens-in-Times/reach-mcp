@@ -11,11 +11,15 @@ if (-not (Test-Path -LiteralPath $archive)) {
 }
 if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $archiveHash) {throw 'ConPTY package hash mismatch'}
 $package=Join-Path $cache 'package'
-if (-not (Test-Path -LiteralPath $package)) {Expand-Archive -LiteralPath $archive -DestinationPath $package}
 $files=@(
     @{Source='runtimes\win-x64\native\conpty.dll';Target='conpty.dll';Hash='FEEEF341D891643C62D30B6B07800BC70F0BC148F44CB8C3BEE84AA557AE805A'},
     @{Source='build\native\runtimes\x64\OpenConsole.exe';Target='x64\OpenConsole.exe';Hash='3D66B23D0A71BB8EED2B77EDC8B9DF9BF54CE6C8FB74C863A30E760997F80586'}
 )
+$missing=$files | Where-Object { -not (Test-Path -LiteralPath (Join-Path $package $_.Source)) }
+if ($missing) {
+    if (Test-Path -LiteralPath $package) { Remove-Item -LiteralPath $package -Recurse -Force }
+    Expand-Archive -LiteralPath $archive -DestinationPath $package -Force
+}
 $destinationPath=[IO.Path]::GetFullPath($Destination)
 foreach($entry in $files) {
     $source=Join-Path $package $entry.Source

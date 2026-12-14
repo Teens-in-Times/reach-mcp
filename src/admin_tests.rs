@@ -361,3 +361,186 @@ async fn file_capabilities_cannot_read_credentials_or_escape_workspace() {
     );
     assert!(!f.config.auth_file.parent().unwrap().join("new").exists());
 }
+
+#[tokio::test]
+async fn admin_updates_credential_roots_live_without_restarting() {
+    let f = fixture();
+    let extra = f._root.path().join("extra-workspace");
+    std::fs::create_dir_all(&extra).unwrap();
+    let extra_file = extra.join("note.txt");
+    std::fs::write(&extra_file, "extra-ok").unwrap();
+
+    let (cookie, csrf) = login(&f).await;
+    let (s, created, _) = request(
+        &f,
+        "/api/credentials",
+        Some(json!({
+            "label": "Scoped agent",
+            "scopes": ["read"],
+            "profile": "compact",
+            "roots": [f.config.default_cwd],
+            "ttl_hours": 24,
+            "remote": false
+        })),
+        Some(&cookie),
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+    let id = created["id"].as_str().unwrap();
+    let token = created["token"].as_str().unwrap();
+
+    // Before root expansion: extra_file is denied.
+    let p_before = Store::load(&f.config.auth_file)
+        .unwrap()
+        .authenticate(token)
+        .unwrap();
+    let denied = f
+        .hand
+        .execute_for(&p_before, "Read", json!({"paths": [&extra_file]}))
+        .await
+        .unwrap();
+    let crate::operation::Reply::Read(denied) = denied else {
+        panic!("wrong reply")
+    };
+    assert!(
+        matches!(&denied.files[0], crate::files::ReadEntry::Error(e) if e.error.code == crate::error::Code::PermissionDenied)
+    );
+
+    // CSRF and validation checks.
+    assert_eq!(
+        request(
+            &f,
+            &format!("/api/credentials/{id}/roots"),
+            Some(json!({"roots": [&f.config.default_cwd, &extra]})),
+            Some(&cookie),
+            None,
+            None,
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(
+        request(
+            &f,
+            &format!("/api/credentials/{id}/roots"),
+            Some(json!({"roots": []})),
+            Some(&cookie),
+            Some(&csrf),
+            None,
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        request(
+            &f,
+            &format!("/api/credentials/{id}/roots"),
+            Some(json!({"roots": ["relative/path"]})),
+            Some(&cookie),
+            Some(&csrf),
+            None,
+        )
+        .await
+        .0,
+        400
+    );
+
+    // Live root expansion succeeds and immediately grants Read + shows up in Info.
+    let (s, updated, _) = request(
+        &f,
+        &format!("/api/credentials/{id}/roots"),
+        Some(json!({"roots": [&f.config.default_cwd, &extra, &extra]})),
+        Some(&cookie),
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert_eq!(updated["roots"].as_array().unwrap().len(), 2);
+
+    let p_after = Store::load(&f.config.auth_file)
+        .unwrap()
+        .authenticate(token)
+        .unwrap();
+    let allowed = f
+        .hand
+        .execute_for(&p_after, "Read", json!({"paths": [&extra_file]}))
+        .await
+        .unwrap();
+    let crate::operation::Reply::Read(allowed) = allowed else {
+        panic!("wrong reply")
+    };
+    assert!(
+        matches!(&allowed.files[0], crate::files::ReadEntry::Text(t) if t.text.contains("extra-ok"))
+    );
+
+    let info = f
+        .hand
+        .execute_for(&p_after, "Info", json!({}))
+        .await
+        .unwrap();
+    let crate::operation::Reply::Info(info) = info else {
+        panic!("wrong reply")
+    };
+    assert_eq!(info.roots.len(), 2);
+    assert!(!info.shell.is_empty());
+
+    // Shrink back to default_cwd and confirm access is immediately removed.
+    let (s, _, _) = request(
+        &f,
+        &format!("/api/credentials/{id}/roots"),
+        Some(json!({"roots": [&f.config.default_cwd]})),
+        Some(&cookie),
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+    let p_shrunk = Store::load(&f.config.auth_file)
+        .unwrap()
+        .authenticate(token)
+        .unwrap();
+    let denied_again = f
+        .hand
+        .execute_for(&p_shrunk, "Read", json!({"paths": [&extra_file]}))
+        .await
+        .unwrap();
+    let crate::operation::Reply::Read(denied_again) = denied_again else {
+        panic!("wrong reply")
+    };
+    assert!(
+        matches!(&denied_again.files[0], crate::files::ReadEntry::Error(e) if e.error.code == crate::error::Code::PermissionDenied)
+    );
+
+    // Revoked credentials cannot have their roots modified.
+    assert_eq!(
+        request(
+            &f,
+            &format!("/api/credentials/{id}/revoke"),
+            Some(json!({})),
+            Some(&cookie),
+            Some(&csrf),
+            None,
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        request(
+            &f,
+            &format!("/api/credentials/{id}/roots"),
+            Some(json!({"roots": [&f.config.default_cwd]})),
+            Some(&cookie),
+            Some(&csrf),
+            None,
+        )
+        .await
+        .0,
+        404
+    );
+}

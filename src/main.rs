@@ -85,6 +85,42 @@ enum TokenCommand {
     Revoke {
         id: String,
     },
+    Roots {
+        id: String,
+        #[arg(long = "root", conflicts_with_all = ["add", "remove"])]
+        roots: Vec<PathBuf>,
+        #[arg(long = "add")]
+        add: Vec<PathBuf>,
+        #[arg(long = "remove")]
+        remove: Vec<PathBuf>,
+    },
+}
+fn root_key(path: &std::path::Path) -> String {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = canonical.to_string_lossy().replace('/', "\\");
+    let trimmed = if text.len() > 3 {
+        text.trim_end_matches('\\')
+    } else {
+        text.as_str()
+    };
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        canonical
+            .to_string_lossy()
+            .trim_end_matches('/')
+            .to_string()
+    }
+}
+fn dedupe_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(roots.len());
+    for root in roots {
+        if seen.insert(root_key(&root)) {
+            out.push(root);
+        }
+    }
+    out
 }
 fn secure_directory(path: &std::path::Path) -> Result<()> {
     std::fs::create_dir_all(path)?;
@@ -276,7 +312,7 @@ async fn main() -> Result<()> {
                     }
                 }
                 TokenCommand::List => {
-                    let rows:Vec<_>=store.credentials.iter().map(|(id,c)|serde_json::json!({"id":id,"principal":c.principal,"label":c.label,"scopes":c.scopes,"profile":c.profile,"created_at":c.created_at,"expires_at":c.expires_at,"revoked":c.revoked})).collect();
+                    let rows:Vec<_>=store.credentials.iter().map(|(id,c)|serde_json::json!({"id":id,"principal":c.principal,"label":c.label,"scopes":c.scopes,"roots":c.roots,"profile":c.profile,"created_at":c.created_at,"expires_at":c.expires_at,"revoked":c.revoked})).collect();
                     println!("{}", serde_json::to_string_pretty(&rows)?);
                 }
                 TokenCommand::Revoke { id } => {
@@ -287,6 +323,62 @@ async fn main() -> Result<()> {
                         .revoked = true;
                     store.save(&config.auth_file)?;
                     println!("Revoked {id}; takes effect on the next request.");
+                }
+                TokenCommand::Roots {
+                    id,
+                    roots,
+                    add,
+                    remove,
+                } => {
+                    let cred = store
+                        .credentials
+                        .get_mut(&id)
+                        .filter(|c| !c.revoked)
+                        .context("Credential not found or already revoked")?;
+                    if roots.is_empty() && add.is_empty() && remove.is_empty() {
+                        let effective = if cred.roots.is_empty() {
+                            vec![config.default_cwd.clone()]
+                        } else {
+                            cred.roots.clone()
+                        };
+                        println!("{}", serde_json::to_string_pretty(&effective)?);
+                    } else {
+                        let updated = if !roots.is_empty() {
+                            anyhow::ensure!(
+                                roots.iter().all(|p| p.is_absolute() && p.is_dir()),
+                                "Roots must be existing absolute directories"
+                            );
+                            dedupe_roots(roots)
+                        } else {
+                            anyhow::ensure!(
+                                add.iter().all(|p| p.is_absolute() && p.is_dir()),
+                                "Added roots must be existing absolute directories"
+                            );
+                            let mut current = if cred.roots.is_empty() {
+                                vec![config.default_cwd.clone()]
+                            } else {
+                                cred.roots.clone()
+                            };
+                            current.extend(add);
+                            let remove_keys: std::collections::HashSet<String> =
+                                remove.iter().map(|p| root_key(p)).collect();
+                            let filtered: Vec<PathBuf> = dedupe_roots(current)
+                                .into_iter()
+                                .filter(|p| !remove_keys.contains(&root_key(p)))
+                                .collect();
+                            anyhow::ensure!(
+                                !filtered.is_empty(),
+                                "At least one workspace root must remain"
+                            );
+                            filtered
+                        };
+                        cred.roots = updated.clone();
+                        store.save(&config.auth_file)?;
+                        println!(
+                            "Updated roots for {id}; takes effect on the next request:\n{}",
+                            serde_json::to_string_pretty(&updated)?
+                        );
+                    }
                 }
             }
             return Ok(());
@@ -333,12 +425,12 @@ async fn main() -> Result<()> {
                     .unwrap_or_default()
                     .trim_start()
                     .to_owned();
-                if row.starts_with("\"reach.exe\"") {
-                    let status = std::process::Command::new("taskkill.exe")
+                if row.to_ascii_lowercase().starts_with("\"reach.exe\"") {
+                    let out = std::process::Command::new("taskkill.exe")
                         .args(["/PID", &pid.to_string(), "/T", "/F"])
                         .creation_flags(0x08000000)
-                        .status()?;
-                    anyhow::ensure!(status.success(), "Could not stop daemon PID {pid}");
+                        .output()?;
+                    anyhow::ensure!(out.status.success(), "Could not stop daemon PID {pid}");
                     println!("Stopped Reach daemon PID {pid}");
                 } else if row.starts_with('"') {
                     anyhow::bail!("PID {pid} now belongs to another program; inspect daemon.pid");
@@ -359,6 +451,16 @@ async fn main() -> Result<()> {
         }
         Command::Serve { background: true } => {
             std::fs::create_dir_all(&config.state_dir)?;
+            let probe = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(config.state_dir.join("instance.lock"))?;
+            fs2::FileExt::try_lock_exclusive(&probe).context(
+                "Another reach owns this state directory; stop it first or inspect daemon.pid",
+            )?;
+            drop(probe);
             let mut child = std::process::Command::new(std::env::current_exe()?);
             child
                 .arg("--config")
@@ -374,7 +476,8 @@ async fn main() -> Result<()> {
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
-                child.creation_flags(0x08000000);
+                // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+                child.creation_flags(0x08000000 | 0x00000200);
             }
             let pid = child.spawn()?.id();
             std::fs::write(config.state_dir.join("daemon.pid"), pid.to_string())?;

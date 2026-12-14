@@ -59,10 +59,31 @@ pub fn capabilities() -> crate::terminal::Backend {
 }
 fn load_api() -> Result<Api> {
     use windows_sys::Win32::System::LibraryLoader::*;
-    let path = std::env::current_exe()?
+    let exe_dir = std::env::current_exe()?
         .parent()
         .context("Missing executable directory")?
-        .join("conpty.dll");
+        .to_path_buf();
+    let path = {
+        let primary = exe_dir.join("conpty.dll");
+        #[cfg(test)]
+        {
+            if primary.exists() {
+                primary
+            } else {
+                // Cargo 1.100+ places unit-test binaries under target/<profile>/build/<pkg>/<hash>/out/
+                // while prepare-windows-runtime.ps1 stages ConPTY in target/<profile>/deps/.
+                exe_dir
+                    .ancestors()
+                    .map(|a| a.join("deps").join("conpty.dll"))
+                    .find(|c| c.exists())
+                    .unwrap_or(primary)
+            }
+        }
+        #[cfg(not(test))]
+        {
+            primary
+        }
+    };
     if !path.exists() {
         return Ok(Api {
             create: CreatePseudoConsole,

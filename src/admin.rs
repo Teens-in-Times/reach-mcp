@@ -377,6 +377,61 @@ async fn rotate(
     audit(&admin, "credential.rotate", &id);
     Ok(issued(new, token, endpoint(&admin, input.remote)))
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateRoots {
+    roots: Vec<PathBuf>,
+}
+async fn update_roots(
+    State(admin): State<Admin>,
+    Path(id): Path<String>,
+    Json(input): Json<UpdateRoots>,
+) -> ApiResult {
+    if input.roots.is_empty() {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "Provide at least one existing absolute workspace directory",
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut roots = Vec::with_capacity(input.roots.len());
+    for root in input.roots {
+        if !root.is_absolute() || !root.is_dir() {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                "Workspace roots must be existing absolute directories",
+            ));
+        }
+        let key = std::fs::canonicalize(&root)
+            .unwrap_or_else(|_| root.clone())
+            .to_string_lossy()
+            .replace('/', "\\");
+        let norm = if cfg!(windows) {
+            key.to_ascii_lowercase()
+        } else {
+            key
+        };
+        if seen.insert(norm) {
+            roots.push(root);
+        }
+    }
+    let _lock = ticket_lock(&admin.hand.config.auth_file).map_err(internal)?;
+    let mut store = Store::load(&admin.hand.config.auth_file).map_err(internal)?;
+    let cred = store
+        .credentials
+        .get_mut(&id)
+        .filter(|c| !c.revoked)
+        .ok_or_else(|| {
+            fail(
+                StatusCode::NOT_FOUND,
+                "Credential not found or already revoked",
+            )
+        })?;
+    cred.roots = roots.clone();
+    store.save(&admin.hand.config.auth_file).map_err(internal)?;
+    audit(&admin, "credential.roots", &id);
+    Ok(Json(json!({"ok": true, "id": id, "roots": roots})))
+}
 async fn revoke(State(admin): State<Admin>, Path(id): Path<String>) -> ApiResult {
     let _lock = ticket_lock(&admin.hand.config.auth_file).map_err(internal)?;
     let mut store = Store::load(&admin.hand.config.auth_file).map_err(internal)?;
@@ -454,6 +509,7 @@ pub fn router(hand: Hand, config: AdminConfig) -> Router {
         .route("/api/state", get(state))
         .route("/api/credentials", post(issue))
         .route("/api/credentials/{id}/rotate", post(rotate))
+        .route("/api/credentials/{id}/roots", post(update_roots))
         .route("/api/credentials/{id}/revoke", post(revoke))
         .route("/api/tasks/{id}/cancel", post(cancel))
         .route("/api/logout", post(logout))

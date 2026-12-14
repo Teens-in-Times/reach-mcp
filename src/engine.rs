@@ -197,16 +197,27 @@ impl Context<'_> {
         self.hand.cwd(cwd, self.principal)
     }
     pub(crate) async fn info(self, _: Empty) -> Result<results::Info> {
+        let roots = if self.principal.roots.is_empty() {
+            vec![self.hand.config.default_cwd.clone()]
+        } else {
+            self.principal.roots.clone()
+        };
+        let default_cwd = roots
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.hand.config.default_cwd.clone());
+        let shell = if cfg!(windows) {
+            self.hand.config.shell.as_str()
+        } else {
+            "bash"
+        };
         Ok(results::Info {
             server: "reach",
             version: env!("CARGO_PKG_VERSION"),
             os: std::env::consts::OS,
-            default_cwd: self
-                .principal
-                .roots
-                .first()
-                .unwrap_or(&self.hand.config.default_cwd)
-                .clone(),
+            shell,
+            default_cwd,
+            roots,
             principal: self.principal.id.clone(),
             scopes: self.principal.scopes.clone(),
             profile: self.principal.profile,

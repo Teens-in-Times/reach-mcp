@@ -31,10 +31,11 @@ cargo build --release --locked
 ```powershell
 reach --config D:\Reach\private\config.json token issue --principal coding-agent --label "代码助手" --profile compact --scopes read,write,exec,tasks --root G:\Project --ttl-hours 2160 --token-file D:\Reach\private\coding-agent.token
 reach --config D:\Reach\private\config.json token list
+reach --config D:\Reach\private\config.json token roots <credential-id> --add D:\OtherProject
 reach --config D:\Reach\private\config.json token revoke <credential-id>
 ```
 
-密钥形如 reach_<id>.<secret>，秘密部分来自 OS 的 32 字节随机数；服务端仅保存 SHA-256。支持权限、工作目录、过期、撤销和轮换，每次请求重新检查。相同 principal 共享任务与终端归属；不同 principal 相互不可见。真实密钥放在客户端的私有配置中，不传入模型参数。
+密钥形如 reach_<id>.<secret>，秘密部分来自 OS 的 32 字节随机数；服务端仅保存 SHA-256。支持权限、工作目录热更新（CLI `token roots` 与管理接口 `POST /api/credentials/{id}/roots`）、过期、撤销和轮换，每次请求重新检查。相同 principal 共享任务与终端归属；不同 principal 相互不可见。真实密钥放在客户端的私有配置中，不传入模型参数。
 
 ```json
 {"mcpServers":{"reach":{"type":"http","url":"http://127.0.0.1:42373/mcp","headers":{"Authorization":"Bearer reach_REPLACE_WITH_YOUR_KEY"}}}}

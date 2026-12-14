@@ -11,6 +11,15 @@ pub enum ShellKind {
     Pwsh,
     Cmd,
 }
+impl ShellKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Powershell => "powershell",
+            Self::Pwsh => "pwsh",
+            Self::Cmd => "cmd",
+        }
+    }
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
