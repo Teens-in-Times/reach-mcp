@@ -1,22 +1,200 @@
 use anyhow::{Result, ensure};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::{net::SocketAddr, path::PathBuf};
-/// Which Windows shell implements the Shell tool's launch gate and command wrapper.
-/// Non-Windows executors always use bash; this setting is Windows-only.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
+
+/// Which shell implements the Shell tool and default TerminalOpen.
+/// `Auto` prefers `pwsh` (PowerShell 7+) on Windows, falling back to `powershell` (5.1)
+/// and then `cmd`; on non-Windows it selects `bash`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ShellKind {
     #[default]
-    Powershell,
+    Auto,
     Pwsh,
+    Powershell,
     Cmd,
+    Bash,
 }
 impl ShellKind {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Powershell => "powershell",
+            Self::Auto => "auto",
             Self::Pwsh => "pwsh",
+            Self::Powershell => "powershell",
             Self::Cmd => "cmd",
+            Self::Bash => "bash",
+        }
+    }
+    /// Resolve `Auto` to a concrete shell installed on this host.
+    pub fn resolve(self) -> Self {
+        if self != Self::Auto {
+            return self;
+        }
+        #[cfg(windows)]
+        {
+            let detected = detected_shells();
+            if detected.pwsh {
+                Self::Pwsh
+            } else if detected.powershell {
+                Self::Powershell
+            } else {
+                Self::Cmd
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self::Bash
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DetectedShells {
+    pub pwsh: bool,
+    pub powershell: bool,
+    pub cmd: bool,
+    pub bash_path: Option<PathBuf>,
+}
+impl DetectedShells {
+    pub fn names(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.pwsh {
+            out.push("pwsh");
+        }
+        if self.powershell {
+            out.push("powershell");
+        }
+        if self.cmd {
+            out.push("cmd");
+        }
+        if self.bash_path.is_some() {
+            out.push("bash");
+        }
+        out
+    }
+}
+
+#[cfg(windows)]
+fn is_wsl_bash_stub(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    lower.contains("\\windows\\system32\\bash.exe")
+        || lower.contains("\\windows\\sysnative\\bash.exe")
+        || lower.contains("\\windowsapps\\bash.exe")
+}
+
+#[cfg(windows)]
+fn detect_windows_bash() -> Option<PathBuf> {
+    let search = std::env::var_os("PATH").unwrap_or_default();
+    // 1. Prefer an explicit non-WSL bash.exe on PATH (e.g. Git Bash / MSYS2).
+    for dir in std::env::split_paths(&search) {
+        let candidate = dir.join("bash.exe");
+        if candidate.is_file() && !is_wsl_bash_stub(&candidate) {
+            return Some(candidate);
+        }
+    }
+    // 2. Derive Git Bash from git.exe on PATH (e.g. Git/cmd/git.exe -> Git/bin/bash.exe).
+    for dir in std::env::split_paths(&search) {
+        let git = dir.join("git.exe");
+        if git.is_file()
+            && let Some(parent) = dir.parent()
+        {
+            for rel in ["bin\\bash.exe", "usr\\bin\\bash.exe"] {
+                let candidate = parent.join(rel);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    // 3. Common standard Git for Windows installation paths.
+    for base in [
+        std::env::var_os("ProgramFiles").map(PathBuf::from),
+        std::env::var_os("ProgramFiles(x86)").map(PathBuf::from),
+        std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Programs")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for rel in ["Git\\bin\\bash.exe", "Git\\usr\\bin\\bash.exe"] {
+            let candidate = base.join(rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+static DETECTED_SHELLS: LazyLock<DetectedShells> = LazyLock::new(|| {
+    #[cfg(windows)]
+    {
+        let dummy = Path::new(".");
+        DetectedShells {
+            pwsh: crate::windows_pty::resolve_executable(Path::new("pwsh.exe"), dummy, None)
+                .is_ok(),
+            powershell: crate::windows_pty::resolve_executable(
+                Path::new("powershell.exe"),
+                dummy,
+                None,
+            )
+            .is_ok(),
+            cmd: crate::windows_pty::resolve_executable(Path::new("cmd.exe"), dummy, None).is_ok(),
+            bash_path: detect_windows_bash(),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let bash_path = std::env::var_os("PATH")
+            .and_then(|p| {
+                std::env::split_paths(&p)
+                    .map(|d| d.join("bash"))
+                    .find(|c| c.is_file())
+            })
+            .or_else(|| {
+                let p = PathBuf::from("/bin/bash");
+                p.is_file().then_some(p)
+            });
+        DetectedShells {
+            pwsh: false,
+            powershell: false,
+            cmd: false,
+            bash_path,
+        }
+    }
+});
+
+pub fn detected_shells() -> &'static DetectedShells {
+    &DETECTED_SHELLS
+}
+
+fn default_max_processes() -> u32 {
+    256
+}
+/// Resource and privilege guardrails enforced via native Windows Job Objects / restricted tokens.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecLimits {
+    /// Max concurrent processes inside one Shell/Terminal job (fork-bomb guard; 0 disables).
+    #[serde(default = "default_max_processes")]
+    pub max_processes: u32,
+    /// Optional total memory cap in MiB for one Shell/Terminal job.
+    #[serde(default)]
+    pub max_memory_mb: Option<u64>,
+    /// Windows: drop privileges via `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)` when spawning commands.
+    #[serde(default)]
+    pub restricted_token: bool,
+}
+impl Default for ExecLimits {
+    fn default() -> Self {
+        Self {
+            max_processes: default_max_processes(),
+            max_memory_mb: None,
+            restricted_token: false,
         }
     }
 }
@@ -37,6 +215,8 @@ pub struct Config {
     pub protected_paths: Vec<PathBuf>,
     #[serde(default)]
     pub shell: ShellKind,
+    #[serde(default)]
+    pub exec_limits: ExecLimits,
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

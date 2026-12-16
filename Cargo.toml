@@ -1,19 +1,31 @@
 [package]
 name = "reach-mcp"
-version = "0.3.2"
+version = "0.5.0"
 edition = "2024"
 license = "MIT"
 description = "Independent native remote hand for an MCP client"
+
+[features]
+default = ["ast"]
+ast = [
+    "dep:tree-sitter",
+    "dep:tree-sitter-rust",
+    "dep:tree-sitter-python",
+    "dep:tree-sitter-typescript",
+    "dep:tree-sitter-javascript",
+]
 
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 fs2 = "0.4"
 globset = "0.4"
 getrandom = "0.4"
 ignore = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 regex = "1"
 rmcp = { version = "=3.5.0", default-features = false, features = ["server", "transport-streamable-http-server"] }
 serde = { version = "1", features = ["derive"] }
@@ -23,6 +35,11 @@ subtle = "2"
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
+tree-sitter = { version = "0.25", optional = true }
+tree-sitter-rust = { version = "0.24", optional = true }
+tree-sitter-python = { version = "0.23", optional = true }
+tree-sitter-typescript = { version = "0.23", optional = true }
+tree-sitter-javascript = { version = "0.23", optional = true }
 uuid = { version = "1", features = ["v4", "serde"] }
 schemars = { version = "1.2.3", features = ["derive", "uuid1"] }
 portable-pty = "0.9.0"

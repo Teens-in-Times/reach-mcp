@@ -2,12 +2,10 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use reach_mcp::{
     Config,
-    audit::Audit,
     auth::{Profile, Store},
     engine::Hand,
-    jobs::Jobs,
 };
-use std::{io::Write, path::PathBuf, sync::Arc};
+use std::{io::Write, path::PathBuf};
 use tokio_util::sync::CancellationToken;
 #[derive(Parser)]
 #[command(version, about = "A standalone Rust remote hand for MCP clients")]
@@ -41,23 +39,27 @@ enum Command {
         command: TokenCommand,
     },
     Check,
+    #[command(visible_alias = "doctor")]
+    Status,
     Ui {
         #[arg(long)]
         no_open: bool,
     },
     Catalog {
-        #[arg(long, value_enum, default_value = "compact")]
+        #[arg(long, value_enum, default_value = "balanced")]
         profile: ProfileArg,
     },
 }
 #[derive(Clone, Copy, ValueEnum)]
 enum ProfileArg {
+    Balanced,
     Compact,
     Native,
 }
 impl From<ProfileArg> for Profile {
     fn from(p: ProfileArg) -> Self {
         match p {
+            ProfileArg::Balanced => Profile::Balanced,
             ProfileArg::Compact => Profile::Compact,
             ProfileArg::Native => Profile::Native,
         }
@@ -72,7 +74,7 @@ enum TokenCommand {
         label: String,
         #[arg(long, value_delimiter = ',', default_value = "read,write,exec,tasks")]
         scopes: Vec<String>,
-        #[arg(long, value_enum, default_value = "compact")]
+        #[arg(long, value_enum, default_value = "balanced")]
         profile: ProfileArg,
         #[arg(long, default_value_t = 720)]
         ttl_hours: u64,
@@ -95,33 +97,7 @@ enum TokenCommand {
         remove: Vec<PathBuf>,
     },
 }
-fn root_key(path: &std::path::Path) -> String {
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let text = canonical.to_string_lossy().replace('/', "\\");
-    let trimmed = if text.len() > 3 {
-        text.trim_end_matches('\\')
-    } else {
-        text.as_str()
-    };
-    if cfg!(windows) {
-        trimmed.to_ascii_lowercase()
-    } else {
-        canonical
-            .to_string_lossy()
-            .trim_end_matches('/')
-            .to_string()
-    }
-}
-fn dedupe_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::with_capacity(roots.len());
-    for root in roots {
-        if seen.insert(root_key(&root)) {
-            out.push(root);
-        }
-    }
-    out
-}
+use reach_mcp::policy::{dedupe_roots, root_key};
 fn secure_directory(path: &std::path::Path) -> Result<()> {
     std::fs::create_dir_all(path)?;
     #[cfg(windows)]
@@ -216,6 +192,7 @@ async fn main() -> Result<()> {
             },
             protected_paths: vec![directory],
             shell: Default::default(),
+            exec_limits: Default::default(),
         };
         if let Some(admin) = &c.admin {
             reach_mcp::admin::prepare(&admin.tickets_file)?;
@@ -387,6 +364,10 @@ async fn main() -> Result<()> {
             println!("Configuration and credential store are valid");
             return Ok(());
         }
+        Command::Status => {
+            print_status(&config)?;
+            return Ok(());
+        }
         Command::Ui { no_open } => {
             let admin = config
                 .admin
@@ -425,7 +406,17 @@ async fn main() -> Result<()> {
                     .unwrap_or_default()
                     .trim_start()
                     .to_owned();
-                if row.to_ascii_lowercase().starts_with("\"reach.exe\"") {
+                let expected_image = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| {
+                        p.file_name()
+                            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                    })
+                    .unwrap_or_else(|| "reach.exe".to_owned());
+                let expected_csv = format!("\"{expected_image}\"");
+                if row.to_ascii_lowercase().starts_with(&expected_csv)
+                    || row.to_ascii_lowercase().starts_with("\"reach.exe\"")
+                {
                     let out = std::process::Command::new("taskkill.exe")
                         .args(["/PID", &pid.to_string(), "/T", "/F"])
                         .creation_flags(0x08000000)
@@ -479,10 +470,43 @@ async fn main() -> Result<()> {
                 // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
                 child.creation_flags(0x08000000 | 0x00000200);
             }
-            let pid = child.spawn()?.id();
-            std::fs::write(config.state_dir.join("daemon.pid"), pid.to_string())?;
+            let mut child = child.spawn()?;
+            let pid = child.id();
+            let pid_file = config.state_dir.join("daemon.pid");
+            std::fs::write(&pid_file, pid.to_string())?;
+            // Probe briefly so immediate startup failures (port in use, bad state) surface now.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let mut ready = false;
+            while std::time::Instant::now() < deadline {
+                if let Some(status) = child.try_wait()? {
+                    let _ = std::fs::remove_file(&pid_file);
+                    let err_tail =
+                        std::fs::read_to_string(config.state_dir.join("server.stderr.log"))
+                            .unwrap_or_default();
+                    let detail = err_tail.trim();
+                    anyhow::bail!(
+                        "Reach exited immediately ({status}){}",
+                        if detail.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {detail}")
+                        }
+                    );
+                }
+                if std::net::TcpStream::connect_timeout(
+                    &config.listen,
+                    std::time::Duration::from_millis(80),
+                )
+                .is_ok()
+                {
+                    ready = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
             println!(
-                "Reach started in background, PID {pid}. Stop it with: reach --config {} stop",
+                "Reach started in background, PID {pid}{}. Stop it with: reach --config {} stop",
+                if ready { " (listening)" } else { "" },
                 config_path.display()
             );
             return Ok(());
@@ -498,15 +522,10 @@ async fn main() -> Result<()> {
         .open(config.state_dir.join("instance.lock"))?;
     fs2::FileExt::try_lock_exclusive(&lock).context("Another reach owns this state directory")?;
     let stop = CancellationToken::new();
-    let jobs = Arc::new(Jobs::open(&config.state_dir)?);
-    let audit = Arc::new(Audit::open(&config.state_dir)?);
-    let terminals = reach_mcp::terminal::Terminals::open(&config.state_dir)?;
-    let hand = Hand {
-        config: Arc::new(config.clone()),
-        jobs: jobs.clone(),
-        audit,
-        terminals: terminals.clone(),
-    };
+    let hand = Hand::open(config.clone())?;
+    let jobs = hand.jobs.clone();
+    let terminals = hand.terminals.clone();
+    let tunnel_status = hand.tunnel_status();
     let cleanup_jobs = jobs.clone();
     let cleanup_stop = stop.clone();
     let maintenance = tokio::spawn(async move {
@@ -536,6 +555,7 @@ async fn main() -> Result<()> {
             ssh,
             config.listen.port(),
             stop.clone(),
+            tunnel_status,
         ))
     });
     let server_stop = stop.clone();
@@ -562,6 +582,105 @@ async fn main() -> Result<()> {
         admin.await??;
     }
     result?;
+    Ok(())
+}
+
+fn dir_size(path: &std::path::Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(m) = entry.metadata() {
+            if m.is_file() {
+                total += m.len();
+            } else if m.is_dir() {
+                total += dir_size(&p);
+            }
+        }
+    }
+    total
+}
+
+fn count_json(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .ok()
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn print_status(config: &Config) -> Result<()> {
+    let store = Store::load(&config.auth_file)?;
+    let now = reach_mcp::auth::now();
+    let active_keys = store
+        .credentials
+        .values()
+        .filter(|c| !c.revoked && c.expires_at.is_none_or(|t| t > now))
+        .count();
+    let pid = std::fs::read_to_string(config.state_dir.join("daemon.pid"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    let lock_held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(config.state_dir.join("instance.lock"))
+        .ok()
+        .is_some_and(|f| fs2::FileExt::try_lock_exclusive(&f).is_err());
+    let mcp_listening =
+        std::net::TcpStream::connect_timeout(&config.listen, std::time::Duration::from_millis(150))
+            .is_ok();
+    let admin_listening = config.admin.as_ref().map(|a| {
+        std::net::TcpStream::connect_timeout(&a.listen, std::time::Duration::from_millis(150))
+            .is_ok()
+    });
+    let backend = reach_mcp::terminal::backend();
+    let detected = reach_mcp::config::detected_shells();
+    let task_count = count_json(&config.state_dir.join("tasks"));
+    let term_count = count_json(&config.state_dir.join("terminals"));
+    let state_bytes = dir_size(&config.state_dir);
+    let report = serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "daemon": {
+            "pid": pid,
+            "instance_lock_held": lock_held,
+            "mcp_listen": config.listen.to_string(),
+            "mcp_reachable": mcp_listening,
+            "admin_listen": config.admin.as_ref().map(|a| a.listen.to_string()),
+            "admin_reachable": admin_listening,
+        },
+        "shell": {
+            "configured": config.shell.as_str(),
+            "effective": config.shell.resolve().as_str(),
+            "available": detected.names(),
+        },
+        "terminal_backend": backend,
+        "exec_limits": {
+            "max_processes": config.exec_limits.max_processes,
+            "max_memory_mb": config.exec_limits.max_memory_mb,
+            "restricted_token": config.exec_limits.restricted_token,
+        },
+        "credentials": {
+            "total": store.credentials.len(),
+            "active": active_keys,
+        },
+        "ledger": {
+            "tasks": task_count,
+            "tasks_limit": 10000,
+            "tasks_warning": task_count >= 8000,
+            "terminals": term_count,
+            "terminals_limit": 10000,
+            "terminals_warning": term_count >= 8000,
+        },
+        "state_dir_bytes": state_bytes,
+        "ssh_configured": config.ssh.is_some(),
+    });
+    println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
 

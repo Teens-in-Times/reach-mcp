@@ -1,6 +1,6 @@
 use crate::auth::Principal;
 use anyhow::Result;
-use serde_json::json;
+use serde::Serialize;
 use std::{
     fs::{File, OpenOptions},
     io::Write,
@@ -12,6 +12,23 @@ use std::{
 /// No commands, paths, arguments, file contents or secrets are recorded.
 /// The log is rotated by size, keeping exactly one previous generation.
 const ROTATE_BYTES: u64 = 5 * 1024 * 1024;
+
+#[derive(Serialize)]
+struct EventRow<'a> {
+    at: u64,
+    principal: &'static str,
+    action: &'a str,
+    target: &'a str,
+}
+#[derive(Serialize)]
+struct CallRow<'a> {
+    at: u64,
+    principal: &'a str,
+    credential_id: &'a str,
+    tool: &'a str,
+    ok: bool,
+    duration_ms: u128,
+}
 
 struct Writer {
     file: Option<File>,
@@ -43,12 +60,24 @@ impl Audit {
         })
     }
     pub fn event(&self, action: &str, target: &str) -> Result<()> {
-        let row = json!({"at":crate::auth::now(),"principal":"local-admin","action":action,"target":target});
-        self.write(&row.to_string())
+        let row = serde_json::to_string(&EventRow {
+            at: crate::auth::now(),
+            principal: "local-admin",
+            action,
+            target,
+        })?;
+        self.write(&row)
     }
     pub fn record(&self, p: &Principal, tool: &str, started: Instant, ok: bool) -> Result<()> {
-        let row = json!({"at":crate::auth::now(),"principal":p.id,"credential_id":p.credential_id,"tool":tool,"ok":ok,"duration_ms":started.elapsed().as_millis()});
-        self.write(&row.to_string())
+        let row = serde_json::to_string(&CallRow {
+            at: crate::auth::now(),
+            principal: &p.id,
+            credential_id: &p.credential_id,
+            tool,
+            ok,
+            duration_ms: started.elapsed().as_millis(),
+        })?;
+        self.write(&row)
     }
     fn write(&self, row: &str) -> Result<()> {
         let mut w = self.writer.lock().expect("audit lock");

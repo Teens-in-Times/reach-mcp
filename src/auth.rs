@@ -5,7 +5,8 @@ use std::{
     collections::BTreeMap,
     fs,
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{Arc, RwLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
@@ -28,6 +29,7 @@ pub fn secret() -> Result<String> {
 pub enum Profile {
     #[default]
     Compact,
+    Balanced,
     Native,
 }
 
@@ -120,7 +122,8 @@ impl Store {
             !scopes.is_empty()
                 && scopes
                     .iter()
-                    .all(|s| ["*", "read", "write", "exec", "tasks"].contains(&s.as_str())),
+                    .all(|s| ["*", "read", "write", "exec", "terminal", "tasks"]
+                        .contains(&s.as_str())),
             "Unknown or empty scopes"
         );
         ensure!(ttl != Some(0), "TTL must be positive");
@@ -177,6 +180,52 @@ impl Store {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+struct Snapshot {
+    stamp: FileStamp,
+    store: Arc<Store>,
+}
+
+/// Metadata-validated in-memory credential cache. Hot-reloads immediately whenever
+/// `credentials.json` is replaced or modified, while avoiding blocking file reads and
+/// JSON parsing on the Tokio hot path.
+pub struct CachedStore {
+    path: PathBuf,
+    cache: RwLock<Option<Snapshot>>,
+}
+impl CachedStore {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            cache: RwLock::new(None),
+        }
+    }
+    pub async fn load(&self) -> Result<Arc<Store>> {
+        let meta = tokio::fs::metadata(&self.path).await?;
+        let stamp = FileStamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        };
+        if stamp.modified.is_some()
+            && let Some(cached) = self.cache.read().expect("auth cache").as_ref()
+            && cached.stamp == stamp
+        {
+            return Ok(cached.store.clone());
+        }
+        let bytes = tokio::fs::read(&self.path).await?;
+        let store = Arc::new(serde_json::from_slice::<Store>(&bytes)?);
+        *self.cache.write().expect("auth cache") = Some(Snapshot {
+            stamp,
+            store: store.clone(),
+        });
+        Ok(store)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,5 +253,25 @@ mod tests {
         s.credentials.get_mut(&id).unwrap().expires_at = None;
         s.credentials.get_mut(&id).unwrap().revoked = true;
         assert!(s.authenticate(&token).is_none());
+    }
+    #[tokio::test]
+    async fn cached_store_serves_hot_and_reloads_on_save() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("credentials.json");
+        let mut s = Store::default();
+        let (id, token) = s
+            .issue("a", "A", vec!["read".into()], Profile::Compact, Some(60))
+            .unwrap();
+        s.save(&path).unwrap();
+        let cache = CachedStore::new(path.clone());
+        let first = cache.load().await.unwrap();
+        let second = cache.load().await.unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(first.authenticate(&token).is_some());
+        s.credentials.get_mut(&id).unwrap().revoked = true;
+        s.save(&path).unwrap();
+        let reloaded = cache.load().await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &reloaded));
+        assert!(reloaded.authenticate(&token).is_none());
     }
 }

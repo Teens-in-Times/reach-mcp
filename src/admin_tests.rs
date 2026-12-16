@@ -1,10 +1,8 @@
 use crate::{
     Config,
-    audit::Audit,
     auth::{Profile, Store},
     config::AdminConfig,
     engine::Hand,
-    jobs::Jobs,
 };
 use axum::{
     Router,
@@ -13,7 +11,6 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use std::sync::Arc;
 use tower::ServiceExt;
 
 struct Fixture {
@@ -57,13 +54,9 @@ fn fixture() -> Fixture {
         admin: Some(admin.clone()),
         protected_paths: vec![private],
         shell: Default::default(),
+        exec_limits: Default::default(),
     };
-    let hand = Hand {
-        config: Arc::new(config.clone()),
-        jobs: Arc::new(Jobs::open(&config.state_dir).unwrap()),
-        audit: Arc::new(Audit::open(&config.state_dir).unwrap()),
-        terminals: crate::terminal::Terminals::open(&config.state_dir).unwrap(),
-    };
+    let hand = Hand::open(config.clone()).unwrap();
     let app = crate::admin::router(hand.clone(), admin.clone());
     Fixture {
         _root: root,
@@ -543,4 +536,63 @@ async fn admin_updates_credential_roots_live_without_restarting() {
         .0,
         404
     );
+}
+
+#[tokio::test]
+async fn admin_state_exposes_diagnostics_custom_principal_and_terminal_close() {
+    let f = fixture();
+    let (cookie, csrf) = login(&f).await;
+    let (s, created, _) = request(
+        &f,
+        "/api/credentials",
+        Some(json!({
+            "label": "Shared team agent",
+            "principal": "shared-team",
+            "scopes": ["read", "exec", "terminal", "tasks"],
+            "profile": "compact",
+            "roots": [&f.config.default_cwd],
+            "ttl_hours": 24,
+            "remote": false
+        })),
+        Some(&cookie),
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+    let token = created["token"].as_str().unwrap();
+    let p = Store::load(&f.config.auth_file)
+        .unwrap()
+        .authenticate(token)
+        .unwrap();
+    assert_eq!(p.id, "shared-team");
+    let opened = f
+        .hand
+        .execute_for(&p, "TerminalOpen", json!({}))
+        .await
+        .unwrap();
+    let crate::operation::Reply::TerminalOpen(term) = opened else {
+        panic!("expected TerminalOpen")
+    };
+    let (s, state, _) = request(&f, "/api/state", None, Some(&cookie), None, None).await;
+    assert_eq!(s, 200);
+    assert!(state["shell"].is_string());
+    assert!(state["available_shells"].is_array());
+    assert_eq!(state["active_terminals"], 1);
+    assert!(state["ledger"]["tasks_limit"].as_u64().unwrap() == 10000);
+    assert_eq!(state["tunnel"]["state"], "disabled");
+    let (s, closed, _) = request(
+        &f,
+        &format!("/api/terminals/{}/close", term.terminal_id),
+        Some(json!({})),
+        Some(&cookie),
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200, "{closed}");
+    assert!(matches!(
+        closed["state"].as_str(),
+        Some("closing" | "closed" | "exited")
+    ));
 }

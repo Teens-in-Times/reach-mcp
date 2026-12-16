@@ -70,24 +70,39 @@ pub enum Outcome {
     RolledBack,
     RollbackFailed,
 }
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileReceipt {
     pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposed_sha256: Option<String>,
     pub outcome: Outcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<Failure>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub diff: String,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub diff_truncated: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub added_lines: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub removed_lines: usize,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Receipt {
     pub preview: bool,
     pub success: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub crash_atomic: bool,
     pub files: Vec<FileReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<Failure>,
 }
 
@@ -136,9 +151,22 @@ pub(crate) fn exclusively_held() -> Failure {
         "Retry after the commit finishes; inspect Tasks for the owning task.",
     )
 }
+pub fn short_hash(full: &str) -> &str {
+    &full[..full.len().min(12)]
+}
+/// Verify optimistic-concurrency version guard. Accepts either a full 64-char SHA-256
+/// or a short 12+ hex character prefix (48+ bits of entropy).
 pub fn verify(expected: &str, bytes: &[u8]) -> Result<()> {
-    if expected != hash(bytes) {
-        return Err(Failure::conflict("File version changed since it was read"));
+    let actual = hash(bytes);
+    let expected = expected.trim();
+    let matches = (12..=64).contains(&expected.len())
+        && expected.bytes().all(|b| b.is_ascii_hexdigit())
+        && actual.starts_with(&expected.to_ascii_lowercase());
+    if !matches {
+        return Err(Failure::conflict(format!(
+            "File version changed since it was read (current v={})",
+            short_hash(&actual)
+        )));
     }
     Ok(())
 }
@@ -192,7 +220,7 @@ impl Change {
             (String::new(), false, 0, 0)
         };
         Ok(FileReceipt {
-            path: self.path.clone(),
+            path: crate::policy::clean_path(&self.path),
             before_sha256: self.before.as_deref().map(hash),
             proposed_sha256: self.after.as_deref().map(hash),
             outcome: Outcome::Planned,
@@ -330,6 +358,75 @@ impl Drop for Locked {
     }
 }
 
+/// Replace an existing target file crash-atomically from a fully synced sibling temp file.
+/// On Windows, `ReplaceFileW` atomically swaps NTFS entries while preserving ACLs/metadata.
+#[cfg(windows)]
+fn atomic_replace_existing(target: &Path, replacement: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW};
+    let mut dst: Vec<u16> = target.as_os_str().encode_wide().collect();
+    dst.push(0);
+    let mut src: Vec<u16> = replacement.as_os_str().encode_wide().collect();
+    src.push(0);
+    let ok = unsafe {
+        ReplaceFileW(
+            dst.as_ptr(),
+            src.as_ptr(),
+            std::ptr::null(),
+            REPLACEFILE_IGNORE_MERGE_ERRORS,
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn try_atomic_single_update(
+    change: &Change,
+    after: &[u8],
+    locked: &mut Option<Locked>,
+) -> Result<bool> {
+    let parent = change
+        .path
+        .parent()
+        .ok_or_else(|| Failure::invalid("Missing parent"))?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(after)?;
+    temp.as_file().sync_all()?;
+    #[cfg(windows)]
+    {
+        // Close temp handle and release exclusive target handle so NTFS ReplaceFileW can swap.
+        let temp_path = temp.into_temp_path();
+        drop(locked.take());
+        match atomic_replace_existing(&change.path, &temp_path) {
+            Ok(()) => {
+                // Target replaced; disarm TempPath without deleting the now-moved path.
+                let _ = temp_path.keep();
+                Ok(true)
+            }
+            Err(_) => {
+                // Clean up sibling temp and fall back to verified in-place exclusive store.
+                drop(temp_path);
+                let mut reopened = Locked::open(change)?;
+                reopened.store(after)?;
+                *locked = Some(reopened);
+                Ok(false)
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        drop(locked.take());
+        temp.persist(&change.path)
+            .map_err(|e| Failure::from(e.error))?;
+        Ok(true)
+    }
+}
+
 pub fn execute(changes: &[Change], preview: bool) -> Result<Receipt> {
     execute_with(changes, preview, |_| Ok(()))
 }
@@ -372,6 +469,40 @@ pub(crate) fn execute_with(
     }
     for r in &mut receipt.files {
         r.outcome = Outcome::NotAttempted;
+    }
+    // Fast crash-atomic path for single-file updates (Write replace/append, Edit).
+    if changes.len() == 1
+        && let (Some(_before), Some(after)) = (&changes[0].before, &changes[0].after)
+    {
+        let mut handle = match Locked::open(&changes[0]) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                receipt.success = false;
+                receipt.error = Some(e.clone());
+                receipt.files[0].error = Some(e);
+                receipt.files[0].outcome = Outcome::Failed;
+                return Ok(receipt);
+            }
+        };
+        let step = before_write(Point::Apply(0))
+            .and_then(|()| try_atomic_single_update(&changes[0], after, &mut handle))
+            .and_then(|atomic| {
+                receipt.crash_atomic = atomic;
+                before_write(Point::AfterApply(0))
+            });
+        match step {
+            Ok(()) => {
+                receipt.files[0].outcome = Outcome::Applied;
+                return Ok(receipt);
+            }
+            Err(e) => {
+                receipt.success = false;
+                receipt.error = Some(e.clone());
+                receipt.files[0].error = Some(e);
+                receipt.files[0].outcome = Outcome::Failed;
+                return Ok(receipt);
+            }
+        }
     }
     let mut locked: Vec<Locked> = Vec::new();
     for (i, c) in changes.iter().enumerate() {

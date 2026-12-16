@@ -10,7 +10,12 @@
     "remote_port": 17898
   },
   "requests_per_minute": 240,
-  "shell": "powershell",
+  "shell": "auto",
+  "exec_limits": {
+    "max_processes": 256,
+    "max_memory_mb": null,
+    "restricted_token": false
+  },
   "admin": {
     "listen": "127.0.0.1:42374",
     "tickets_file": "D:\\Reach\\private\\login-tickets.json"

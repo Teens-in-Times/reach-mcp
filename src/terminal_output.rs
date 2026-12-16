@@ -62,6 +62,9 @@ pub struct Output {
     /// never re-hash an unchanged screen.
     version_cache: Option<String>,
 }
+fn is_false(b: &bool) -> bool {
+    !*b
+}
 #[derive(Debug, Serialize)]
 pub struct Gap {
     pub from: u64,
@@ -73,7 +76,9 @@ pub struct Stream {
     pub next_cursor: u64,
     pub oldest_cursor: u64,
     pub end_cursor: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub gap: Option<Gap>,
+    #[serde(skip_serializing_if = "is_false")]
     pub has_more: bool,
 }
 #[derive(Debug, Serialize)]
@@ -83,10 +88,14 @@ pub struct Screen {
     pub cols: u16,
     pub cursor: (u16, u16),
     pub cursor_visible: bool,
+    #[serde(skip_serializing_if = "is_false")]
     pub alternate_screen: bool,
     pub start_row: u16,
     pub lines: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub next_row: Option<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scrollback: Vec<String>,
 }
 impl Output {
     pub fn new(rows: u16, cols: u16, capacity: usize) -> Self {
@@ -98,7 +107,7 @@ impl Output {
             parser: vt100::Parser::new_with_callbacks(
                 rows.try_into().unwrap(),
                 cols.try_into().unwrap(),
-                100,
+                500,
                 Responses::default(),
             ),
             version_cache: None,
@@ -188,18 +197,27 @@ impl Output {
         since: Option<&str>,
         start_row: u16,
         max_rows: u16,
+        scrollback_lines: u16,
     ) -> Result<Option<Screen>> {
         let version = self.screen_version();
-        let s = self.parser.screen();
-        let (rows, cols) = s.size();
-        if start_row >= rows.get() {
-            return Err(Failure::invalid("start_row exceeds terminal height"));
-        }
-        let cursor = s.cursor_position();
-        if since == Some(version.as_str()) {
-            return Ok(None);
-        }
-        let all = s.rows(0, cols.get()).collect::<Vec<_>>();
+        let (rows, cols, cursor, cursor_visible, alternate_screen, all) = {
+            let s = self.parser.screen();
+            let (rows, cols) = s.size();
+            if start_row >= rows.get() {
+                return Err(Failure::invalid("start_row exceeds terminal height"));
+            }
+            if since == Some(version.as_str()) {
+                return Ok(None);
+            }
+            (
+                rows.get(),
+                cols.get(),
+                s.cursor_position(),
+                !s.hide_cursor(),
+                s.alternate_screen(),
+                s.rows(0, cols.get()).collect::<Vec<_>>(),
+            )
+        };
         let mut lines = Vec::new();
         let mut budget = 32000usize;
         let mut next = start_row;
@@ -215,16 +233,40 @@ impl Output {
             lines.push(line);
             next += 1;
         }
+        let mut scrollback = Vec::new();
+        if scrollback_lines > 0 && !alternate_screen {
+            let mut sb_budget = 24000usize;
+            self.parser
+                .screen_mut()
+                .set_scrollback(scrollback_lines as usize);
+            let mut remaining = self.parser.screen().scrollback();
+            let height = rows as usize;
+            while remaining > 0 {
+                self.parser.screen_mut().set_scrollback(remaining);
+                let step = remaining.min(height);
+                for line in self.parser.screen().rows(0, cols).take(step) {
+                    if line.len() > sb_budget {
+                        remaining = 0;
+                        break;
+                    }
+                    sb_budget -= line.len();
+                    scrollback.push(line);
+                }
+                remaining = remaining.saturating_sub(step);
+            }
+            self.parser.screen_mut().set_scrollback(0);
+        }
         Ok(Some(Screen {
             version,
-            rows: rows.get(),
-            cols: cols.get(),
+            rows,
+            cols,
             cursor,
-            cursor_visible: !s.hide_cursor(),
-            alternate_screen: s.alternate_screen(),
+            cursor_visible,
+            alternate_screen,
             start_row,
             lines,
-            next_row: (next < rows.get()).then_some(next),
+            next_row: (next < rows).then_some(next),
+            scrollback,
         }))
     }
 }
@@ -237,17 +279,35 @@ mod tests {
         for b in "東京🙂".as_bytes().chunks(1) {
             o.push(b);
         }
-        let s = o.screen(None, 0, 10).unwrap().unwrap();
+        let s = o.screen(None, 0, 10, 0).unwrap().unwrap();
         assert!(s.lines[0].contains("東京🙂"));
-        assert!(o.screen(Some(&s.version), 0, 10).unwrap().is_none());
+        assert!(o.screen(Some(&s.version), 0, 10, 0).unwrap().is_none());
         o.push(b"\x1b[2J\x1b[H\x1b[?1049hTUI");
-        assert!(o.screen(None, 0, 10).unwrap().unwrap().alternate_screen);
+        assert!(o.screen(None, 0, 10, 0).unwrap().unwrap().alternate_screen);
         o.push(b"\x1b[?1049l");
-        assert!(!o.screen(None, 0, 10).unwrap().unwrap().alternate_screen);
+        assert!(!o.screen(None, 0, 10, 0).unwrap().unwrap().alternate_screen);
         o.push(&[b'x'; 100]);
         let r = o.stream(0, 12).unwrap();
         assert!(r.gap.is_some());
         assert!(r.has_more);
         assert!(o.stream(9999, 12).is_err());
+    }
+    #[test]
+    fn scrollback_returns_lines_scrolled_off_top_without_corrupting_screen() {
+        let mut o = Output::new(4, 40, 4096);
+        for i in 1..=10 {
+            o.push(format!("row-{i}\r\n").as_bytes());
+        }
+        let s = o.screen(None, 0, 4, 20).unwrap().unwrap();
+        assert!(
+            s.scrollback.iter().any(|l| l.contains("row-1")),
+            "expected scrollback to contain row-1: {:?}",
+            s.scrollback
+        );
+        assert!(
+            s.lines.iter().any(|l| l.contains("row-10")),
+            "live screen must remain at bottom: {:?}",
+            s.lines
+        );
     }
 }

@@ -35,8 +35,8 @@ macro_rules! lifecycle {
 lifecycle! {
     Completed{result:TaskOutput},
     Failed{error:Failure,result:Option<TaskOutput>},
-    Cancelled{result:Option<CommandOutput>,not_started:bool},
-    TimedOut{result:CommandOutput},
+    Cancelled{result:Option<Box<CommandOutput>>,not_started:bool},
+    TimedOut{result:Box<CommandOutput>},
     Interrupted{error:Failure},
     Unknown{error:Failure,result:Option<TaskOutput>},
     Expired{},
@@ -60,10 +60,13 @@ impl Phase {
             | Self::Cancelled {
                 result: Some(c), ..
             }
-            | Self::TimedOut { result: c } => Some(c),
+            | Self::TimedOut { result: c } => Some(c.as_ref()),
             _ => None,
         }
     }
+}
+fn default_true() -> bool {
+    true
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Record {
@@ -77,6 +80,26 @@ pub struct Record {
     pub submitted_ms: u64,
     pub finished_ms: Option<u64>,
     pub fingerprint: String,
+    /// True when the caller explicitly provided `operation_id` (retains an immortal retry
+    /// tombstone after expiration). False for server-generated ephemeral task IDs, which are
+    /// cleanly reclaimed from disk and memory once expired so the ledger never bricks at 10,000.
+    #[serde(default = "default_true")]
+    pub caller_id: bool,
+}
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+/// Live non-persisted progress tail attached when returning a `running` Shell report,
+/// eliminating blind `Tasks` -> `Poll` round-trips for long-running commands.
+#[derive(Debug, Clone, Serialize)]
+pub struct LivePreview {
+    pub elapsed_ms: u64,
+    pub stdout_bytes: u64,
+    pub stderr_bytes: u64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub stdout_tail: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub stderr_tail: String,
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
@@ -86,8 +109,12 @@ pub struct Report {
     #[serde(flatten)]
     pub phase: Phase,
     pub submitted_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_ms: Option<u64>,
+    #[serde(skip_serializing_if = "is_false")]
     pub recovery_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live: Option<Box<LivePreview>>,
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct Summary {
@@ -110,10 +137,15 @@ pub struct StreamStats {
     pub total: u64,
     pub stored: u64,
 }
+#[cfg(windows)]
+pub type Stdin = tokio::fs::File;
+#[cfg(not(windows))]
+pub type Stdin = tokio::process::ChildStdin;
+
 pub struct Task {
     pub record: Mutex<Record>,
     pub cancel: CancellationToken,
-    pub stdin: tokio::sync::Mutex<Option<tokio::process::ChildStdin>>,
+    pub stdin: tokio::sync::Mutex<Option<Stdin>>,
     pub changed: Notify,
     pub streams: Mutex<[Option<StreamStats>; 2]>,
     /// Seeded once at startup and set after a successful journal prepare, so reports
@@ -151,7 +183,7 @@ pub struct Jobs {
     cleanup_pending: Mutex<HashSet<Uuid>>,
     cleanup_running: AtomicBool,
     limits: Limits,
-    pub mutation_gate: tokio::sync::Mutex<()>,
+    pub mutation_gate: Arc<tokio::sync::Mutex<()>>,
     pub slots: Arc<tokio::sync::Semaphore>,
 }
 pub fn now() -> u64 {
@@ -263,7 +295,7 @@ impl Jobs {
             cleanup_pending: Mutex::new(cleanup_pending),
             cleanup_running: AtomicBool::new(false),
             slots: Arc::new(tokio::sync::Semaphore::new(limits.workers)),
-            mutation_gate: tokio::sync::Mutex::new(()),
+            mutation_gate: Arc::new(tokio::sync::Mutex::new(())),
             limits,
         };
         jobs.cleanup()?;
@@ -287,11 +319,33 @@ impl Jobs {
         args: &impl Serialize,
         id: Option<Uuid>,
     ) -> Result<(Arc<Task>, bool)> {
-        self.cleanup()?;
+        self.start_owned_with_phase(owner, tool, cwd, args, id, false)
+    }
+    /// Reserve a new task or deduplicate an existing `operation_id`.
+    /// When `start_running` is true (worker slot + mutation gate already acquired), reserves
+    /// directly in `Phase::Running` to avoid a redundant `Queued -> Running` fsync pair.
+    pub fn start_owned_with_phase(
+        &self,
+        owner: &str,
+        tool: Kind,
+        cwd: &Path,
+        args: &impl Serialize,
+        id: Option<Uuid>,
+        start_running: bool,
+    ) -> Result<(Arc<Task>, bool)> {
+        if !self
+            .cleanup_pending
+            .lock()
+            .expect("cleanup queue")
+            .is_empty()
+        {
+            self.cleanup()?;
+        }
         let fingerprint = crate::files::hash(
             &serde_json::to_vec(&(owner, tool, cwd, args))
                 .map_err(|e| Failure::invalid(e.to_string()))?,
         );
+        let caller_id = id.is_some();
         let id = id.unwrap_or_else(Uuid::new_v4);
         let mut tasks = self.tasks.lock().expect("task registry");
         if let Some(t) = tasks.get(&id) {
@@ -306,17 +360,17 @@ impl Jobs {
             }
             return Ok((t.clone(), false));
         }
-        let active = tasks
-            .values()
-            .filter(|t| !t.record.lock().expect("task").phase.is_terminal())
-            .count();
-        let owned = tasks
-            .values()
-            .filter(|t| {
-                let r = t.record.lock().expect("task");
-                r.owner == owner && !r.phase.is_terminal()
-            })
-            .count();
+        let mut active = 0usize;
+        let mut owned = 0usize;
+        for t in tasks.values() {
+            let r = t.record.lock().expect("task");
+            if !r.phase.is_terminal() {
+                active += 1;
+                if r.owner == owner {
+                    owned += 1;
+                }
+            }
+        }
         if tasks.len() >= self.limits.ledger
             || active >= self.limits.active
             || owned >= self.limits.per_owner
@@ -333,10 +387,15 @@ impl Jobs {
             task_id: id,
             tool,
             cwd: cwd.to_owned(),
-            phase: Phase::Queued,
+            phase: if start_running {
+                Phase::Running
+            } else {
+                Phase::Queued
+            },
             submitted_ms: now(),
             finished_ms: None,
             fingerprint,
+            caller_id,
         };
         Self::persist_at(&self.root, &r)?;
         let t = task(r);
@@ -415,32 +474,46 @@ impl Jobs {
         Report {
             task_id: r.task_id,
             tool: r.tool,
-            cwd: r.cwd.clone(),
+            cwd: crate::policy::clean_path(&r.cwd),
             phase: r.phase.clone(),
             submitted_ms: r.submitted_ms,
             finished_ms: r.finished_ms,
             recovery_available: t.recovery.load(Ordering::Acquire),
+            live: None,
         }
     }
     pub async fn report(&self, t: &Task, wait: u64) -> Report {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(wait);
-        loop {
+        let mut r = loop {
             let notified = t.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             let r = self.snapshot(t);
             if r.phase.is_terminal() || tokio::time::Instant::now() >= deadline {
-                return r;
+                break r;
             }
             let _ = tokio::time::timeout_at(deadline, notified).await;
+        };
+        if r.tool == Kind::Shell && matches!(r.phase, Phase::Running) {
+            let paths = self.logs(r.task_id);
+            let streams = *t.streams.lock().expect("streams");
+            let submitted_ms = r.submitted_ms;
+            if let Ok(live) = tokio::task::spawn_blocking(move || {
+                read_live_preview(&paths.0, &paths.1, streams, submitted_ms)
+            })
+            .await
+            {
+                r.live = Some(Box::new(live));
+            }
         }
+        r
     }
     fn summary(r: &Record) -> Summary {
         Summary {
             task_id: r.task_id,
             owner: r.owner.clone(),
             tool: r.tool,
-            cwd: r.cwd.clone(),
+            cwd: crate::policy::clean_path(&r.cwd),
             status: r.phase.status(),
             submitted_ms: r.submitted_ms,
             finished_ms: r.finished_ms,
@@ -461,7 +534,7 @@ impl Jobs {
         let total = records.len();
         records.truncate(limit);
         List {
-            cwd: cwd.map(Path::to_owned),
+            cwd: cwd.map(crate::policy::clean_path),
             tasks: records,
             total,
         }
@@ -518,13 +591,15 @@ impl Jobs {
         }
         Ok(())
     }
+    #[allow(clippy::too_many_arguments)]
     pub async fn poll(
         &self,
         t: &Task,
         wait: u64,
-        out: u64,
-        err: u64,
+        out: Option<u64>,
+        err: Option<u64>,
         limit: usize,
+        tail: bool,
         encoding: OutputEncoding,
     ) -> Result<PollReport> {
         let (id, tool) = {
@@ -537,15 +612,19 @@ impl Jobs {
             ));
         }
         let paths = self.logs(id);
+        let wait_out = out.unwrap_or(0);
+        let wait_err = err.unwrap_or(0);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(wait);
         loop {
             let notified = t.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             let done = t.record.lock().expect("task").phase.is_terminal();
-            let ready = [(&paths.0, out), (&paths.1, err)]
-                .iter()
-                .any(|(p, o)| fs::metadata(p).is_ok_and(|m| m.len() > *o));
+            let ready = {
+                let s = t.streams.lock().expect("streams");
+                s[0].is_some_and(|st| st.stored > wait_out)
+                    || s[1].is_some_and(|st| st.stored > wait_err)
+            };
             if done || ready || tokio::time::Instant::now() >= deadline {
                 break;
             }
@@ -574,15 +653,18 @@ impl Jobs {
             | Phase::TimedOut { result: c } => {
                 c.stdout.clear();
                 c.stderr.clear();
+                c.stdout_tail = None;
+                c.stderr_tail = None;
             }
             _ => {}
         }
+        let running = !report.phase.is_terminal();
         let streams = *t.streams.lock().expect("streams");
         // Page reads touch the log files; keep blocking I/O off the async runtime.
         let pages = tokio::task::spawn_blocking(move || {
             Ok::<_, Failure>(OutputPages {
-                stdout: page(&paths.0, out, limit, streams[0], encoding)?,
-                stderr: page(&paths.1, err, limit, streams[1], encoding)?,
+                stdout: page(&paths.0, out, limit, tail, streams[0], encoding, running)?,
+                stderr: page(&paths.1, err, limit, tail, streams[1], encoding, running)?,
             })
         })
         .await
@@ -622,6 +704,12 @@ impl Jobs {
             .values()
             .filter(|t| !t.record.lock().expect("task").phase.is_terminal())
             .count()
+    }
+    pub fn ledger_stats(&self) -> (usize, usize) {
+        (
+            self.tasks.lock().expect("task registry").len(),
+            self.limits.ledger,
+        )
     }
     /// Expire payloads before deleting data. Retry fingerprints remain durable tombstones.
     /// Overlapping runs are skipped, not queued: expiry is idempotent and the next
@@ -690,8 +778,11 @@ impl Jobs {
             }
         }
         // Finish deletions interrupted after writing the expiration tombstone.
+        // Ephemeral tasks (server-generated IDs without a caller `operation_id`) are fully
+        // reclaimed once their payloads are removed so the ledger never fills up permanently.
         let mut pending = self.cleanup_pending.lock().expect("cleanup queue");
         pending.extend(expired);
+        let mut reclaim_ephemeral = Vec::new();
         for id in pending.iter().copied().collect::<Vec<_>>() {
             let paths = self.logs(id);
             for p in [paths.0, paths.1] {
@@ -703,6 +794,28 @@ impl Jobs {
             }
             crate::journal::remove(&self.recovery_root(), id)?;
             pending.remove(&id);
+            reclaim_ephemeral.push(id);
+        }
+        drop(pending);
+        for id in reclaim_ephemeral {
+            let is_ephemeral = self
+                .tasks
+                .lock()
+                .expect("task registry")
+                .get(&id)
+                .is_some_and(|t| {
+                    let r = t.record.lock().expect("task");
+                    !r.caller_id && matches!(r.phase, Phase::Expired {})
+                });
+            if is_ephemeral {
+                let record_path = self.root.join(format!("{id}.json"));
+                if let Err(e) = fs::remove_file(&record_path)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(e.into());
+                }
+                self.tasks.lock().expect("task registry").remove(&id);
+            }
         }
         Ok(())
     }
@@ -717,8 +830,14 @@ pub enum OutputEncoding {
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum Data {
-    Text { text: String, encoding_errors: bool },
-    Base64 { data_base64: String },
+    Text {
+        text: String,
+        #[serde(skip_serializing_if = "is_false")]
+        encoding_errors: bool,
+    },
+    Base64 {
+        data_base64: String,
+    },
 }
 #[derive(Debug, Serialize)]
 pub struct Page {
@@ -726,8 +845,11 @@ pub struct Page {
     pub data: Data,
     pub next_offset: u64,
     pub available_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub total_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "is_false")]
     pub has_more: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub truncated: Option<bool>,
 }
 #[derive(Debug, Serialize)]
@@ -741,12 +863,48 @@ pub struct PollReport {
     pub task: Report,
     pub output: OutputPages,
 }
+/// Trim up to 3 trailing bytes if they form an incomplete UTF-8 sequence split
+/// across a chunk boundary, even when earlier bytes contain invalid UTF-8 (e.g. OEM output).
+pub(crate) fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
+    let len = bytes.len();
+    if len == 0 {
+        return bytes;
+    }
+    let start = len.saturating_sub(3);
+    for i in (start..len).rev() {
+        let b = bytes[i];
+        if b < 0x80 {
+            return bytes;
+        }
+        if (b & 0xC0) != 0x80 {
+            let expected = if (b & 0xE0) == 0xC0 {
+                2
+            } else if (b & 0xF0) == 0xE0 {
+                3
+            } else if (b & 0xF8) == 0xF0 {
+                4
+            } else {
+                return bytes;
+            };
+            if len - i < expected
+                && std::str::from_utf8(&bytes[i..]).is_err_and(|e| e.error_len().is_none())
+            {
+                return &bytes[..i];
+            }
+            return bytes;
+        }
+    }
+    bytes
+}
+
 fn page(
     path: &Path,
-    offset: u64,
+    requested_offset: Option<u64>,
     limit: usize,
+    tail: bool,
     stats: Option<StreamStats>,
     encoding: OutputEncoding,
+    running: bool,
 ) -> Result<Page> {
     let mut file = match fs::File::open(path) {
         Ok(f) => Some(f),
@@ -758,6 +916,11 @@ fn page(
         .map(|f| f.metadata())
         .transpose()?
         .map_or(0, |m| m.len());
+    let (mut offset, from_tail) = match requested_offset {
+        Some(o) => (o, false),
+        None if tail => (len.saturating_sub(limit as u64), true),
+        None => (0, false),
+    };
     if offset > len {
         return Err(Failure::new(
             Code::CursorInvalid,
@@ -773,19 +936,31 @@ fn page(
         0
     };
     data.truncate(n);
-    if matches!(encoding, OutputEncoding::Text)
-        && let Err(e) = std::str::from_utf8(&data)
-        && e.error_len().is_none()
-        && e.valid_up_to() > 0
-    {
-        data.truncate(e.valid_up_to());
+    if from_tail && offset > 0 && matches!(encoding, OutputEncoding::Text) {
+        let mut lead = 0usize;
+        while lead < data.len().min(3) && (data[lead] & 0xC0) == 0x80 {
+            lead += 1;
+        }
+        if lead > 0 {
+            data.drain(..lead);
+            offset += lead as u64;
+        }
+    }
+    if matches!(encoding, OutputEncoding::Text) && (offset + (data.len() as u64) < len || running) {
+        let trimmed = trim_incomplete_utf8_tail(&data).len();
+        if trimmed > 0 {
+            data.truncate(trimmed);
+        }
     }
     let next_offset = offset + data.len() as u64;
     let data = match encoding {
-        OutputEncoding::Text => Data::Text {
-            encoding_errors: std::str::from_utf8(&data).is_err(),
-            text: String::from_utf8_lossy(&data).into_owned(),
-        },
+        OutputEncoding::Text => {
+            let (raw_text, encoding_errors) = decode_text_bytes(&data);
+            Data::Text {
+                encoding_errors,
+                text: clean_terminal_noise(&raw_text),
+            }
+        }
         OutputEncoding::Base64 => Data::Base64 {
             data_base64: base64::engine::general_purpose::STANDARD.encode(data),
         },
@@ -798,6 +973,219 @@ fn page(
         has_more: next_offset < len,
         truncated: stats.map(|s| s.total > s.stored),
     })
+}
+
+/// Decode command output bytes as UTF-8, falling back on Windows to the active ANSI/OEM codepage
+/// (e.g. CP936 GBK on Chinese Windows) so localized error messages remain human-readable while
+/// still flagging `encoding_errors = true` to indicate non-UTF-8 raw bytes.
+pub fn decode_text_bytes(bytes: &[u8]) -> (String, bool) {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return (s.to_owned(), false);
+    }
+    #[cfg(windows)]
+    if let Some(decoded) = decode_windows_codepage(bytes) {
+        return (decoded, true);
+    }
+    (String::from_utf8_lossy(bytes).into_owned(), true)
+}
+
+#[cfg(windows)]
+fn decode_windows_codepage(bytes: &[u8]) -> Option<String> {
+    const CP_ACP: u32 = 0;
+    const CP_OEMCP: u32 = 1;
+    const MB_ERR_INVALID_CHARS: u32 = 0x0000_0008;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            flags: u32,
+            multi_byte_str: *const u8,
+            multi_byte_len: i32,
+            wide_char_str: *mut u16,
+            wide_char_len: i32,
+        ) -> i32;
+    }
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    let len = i32::try_from(bytes.len()).ok()?;
+    for cp in [CP_ACP, CP_OEMCP] {
+        unsafe {
+            let needed = MultiByteToWideChar(
+                cp,
+                MB_ERR_INVALID_CHARS,
+                bytes.as_ptr(),
+                len,
+                std::ptr::null_mut(),
+                0,
+            );
+            if needed > 0 {
+                let mut wide = vec![0u16; needed as usize];
+                let written = MultiByteToWideChar(
+                    cp,
+                    MB_ERR_INVALID_CHARS,
+                    bytes.as_ptr(),
+                    len,
+                    wide.as_mut_ptr(),
+                    needed,
+                );
+                if written > 0 {
+                    wide.truncate(written as usize);
+                    return Some(String::from_utf16_lossy(&wide));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Strip ANSI CSI/OSC escape sequences and collapse bare `\r` carriage-return progress-bar
+/// overwrites (preserving normal `\r\n` newlines) for clean LLM text output; raw log bytes
+/// remain untouched for `Poll(encoding="base64")`.
+pub fn clean_terminal_noise(input: &str) -> String {
+    if !input.contains('\x1b') && !input.contains('\r') {
+        return input.to_owned();
+    }
+    // Pass 1: strip ANSI CSI / OSC / short ESC sequences.
+    let mut stripped = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1B {
+            if i + 1 < bytes.len() {
+                match bytes[i + 1] {
+                    b'[' => {
+                        // CSI: ESC [ <params 0x30..=0x3F>* <interm 0x20..=0x2F>* <final 0x40..=0x7E>
+                        i += 2;
+                        while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
+                            i += 1;
+                        }
+                        if i < bytes.len() {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    b']' => {
+                        // OSC: ESC ] ... (BEL | ESC \)
+                        i += 2;
+                        while i < bytes.len() {
+                            if bytes[i] == 0x07 {
+                                i += 1;
+                                break;
+                            }
+                            if bytes[i] == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                                i += 2;
+                                break;
+                            }
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    0x40..=0x5F => {
+                        i += 2;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+            continue;
+        }
+        let ch = input[i..].chars().next().expect("utf8 char");
+        stripped.push(ch);
+        i += ch.len_utf8();
+    }
+    if !stripped.contains('\r') {
+        return stripped;
+    }
+    // Pass 2: collapse bare `\r` progress overwrites while preserving ordinary `\r\n`.
+    let mut out = String::with_capacity(stripped.len());
+    for segment in stripped.split_inclusive('\n') {
+        let (body, ending) = if let Some(b) = segment.strip_suffix("\r\n") {
+            (b, "\r\n")
+        } else if let Some(b) = segment.strip_suffix('\n') {
+            (b, "\n")
+        } else {
+            (segment, "")
+        };
+        if body.contains('\r') {
+            let kept = body
+                .split('\r')
+                .rfind(|part| !part.is_empty())
+                .unwrap_or("");
+            out.push_str(kept);
+            out.push_str(ending);
+        } else {
+            out.push_str(segment);
+        }
+    }
+    out
+}
+
+fn read_tail_snippet(path: &Path, max_bytes: usize) -> String {
+    let Ok(mut f) = fs::File::open(path) else {
+        return String::new();
+    };
+    let Ok(meta) = f.metadata() else {
+        return String::new();
+    };
+    let len = meta.len();
+    if len == 0 {
+        return String::new();
+    }
+    let start = len.saturating_sub(max_bytes as u64);
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = vec![0u8; (len - start) as usize];
+    let Ok(n) = f.read(&mut buf) else {
+        return String::new();
+    };
+    buf.truncate(n);
+    if start > 0 {
+        let mut lead = 0usize;
+        while lead < buf.len().min(3) && (buf[lead] & 0xC0) == 0x80 {
+            lead += 1;
+        }
+        if lead > 0 {
+            buf.drain(..lead);
+        }
+    }
+    let trimmed = trim_incomplete_utf8_tail(&buf);
+    let slice = if trimmed.is_empty() { &buf } else { trimmed };
+    clean_terminal_noise(&decode_text_bytes(slice).0)
+}
+
+fn read_live_preview(
+    stdout_path: &Path,
+    stderr_path: &Path,
+    streams: [Option<StreamStats>; 2],
+    submitted_ms: u64,
+) -> LivePreview {
+    const LIVE_TAIL_BYTES: usize = 2048;
+    let stdout_bytes = streams[0].map_or_else(
+        || fs::metadata(stdout_path).map_or(0, |m| m.len()),
+        |s| s.total,
+    );
+    let stderr_bytes = streams[1].map_or_else(
+        || fs::metadata(stderr_path).map_or(0, |m| m.len()),
+        |s| s.total,
+    );
+    LivePreview {
+        elapsed_ms: now().saturating_sub(submitted_ms),
+        stdout_bytes,
+        stderr_bytes,
+        stdout_tail: if stdout_bytes > 0 {
+            read_tail_snippet(stdout_path, LIVE_TAIL_BYTES)
+        } else {
+            String::new()
+        },
+        stderr_tail: if stderr_bytes > 0 {
+            read_tail_snippet(stderr_path, LIVE_TAIL_BYTES)
+        } else {
+            String::new()
+        },
+    }
 }
 
 #[cfg(test)]
@@ -886,8 +1274,9 @@ mod tests {
             ..Default::default()
         };
         let jobs = Jobs::with_limits(d.path(), limits.clone()).unwrap();
+        let first_id = Uuid::new_v4();
         let (first, _) = jobs
-            .start_owned("a", Kind::Shell, d.path(), &1, None)
+            .start_owned("a", Kind::Shell, d.path(), &1, Some(first_id))
             .unwrap();
         let id = first.record.lock().unwrap().task_id;
         let path = jobs.logs(id).0;
@@ -918,17 +1307,39 @@ mod tests {
         );
         for n in 2..=3 {
             let (t, _) = recovered
-                .start_owned("a", Kind::Write, d.path(), &n, None)
+                .start_owned("a", Kind::Write, d.path(), &n, Some(Uuid::new_v4()))
                 .unwrap();
             recovered.finish(&t, success());
         }
         assert_eq!(
             recovered
-                .start_owned("a", Kind::Write, d.path(), &4, None)
+                .start_owned("a", Kind::Write, d.path(), &4, Some(Uuid::new_v4()))
                 .err()
                 .unwrap()
                 .code,
             Code::CapacityExceeded
+        );
+    }
+    #[tokio::test]
+    async fn ephemeral_expired_tasks_are_reclaimed_without_bricking_ledger() {
+        let d = tempfile::tempdir().unwrap();
+        let limits = Limits {
+            retained: 1,
+            ledger: 3,
+            ..Default::default()
+        };
+        let jobs = Jobs::with_limits(d.path(), limits).unwrap();
+        for n in 0..8 {
+            let (t, _) = jobs
+                .start_owned("a", Kind::Write, d.path(), &n, None)
+                .unwrap();
+            jobs.finish(&t, success());
+        }
+        let (used, cap) = jobs.ledger_stats();
+        assert_eq!(cap, 3);
+        assert!(
+            used <= 1,
+            "expired ephemeral records should be reclaimed: {used}"
         );
     }
     #[tokio::test]
@@ -941,8 +1352,10 @@ mod tests {
         jobs.running(&task).unwrap();
         let j = jobs.clone();
         let t = task.clone();
-        let waiting =
-            tokio::spawn(async move { j.poll(&t, 5, 0, 0, 4, OutputEncoding::Text).await });
+        let waiting = tokio::spawn(async move {
+            j.poll(&t, 5, Some(0), Some(0), 4, false, OutputEncoding::Text)
+                .await
+        });
         tokio::task::yield_now().await;
         let id = task.record.lock().unwrap().task_id;
         fs::write(jobs.logs(id).0, "ab中").unwrap();
@@ -960,11 +1373,20 @@ mod tests {
         assert!(matches!(first.output.stdout.data,Data::Text{text,..}if text=="ab"));
         assert!(matches!(first.task.phase, Phase::Running));
         let second = jobs
-            .poll(&task, 0, 2, 0, 4, OutputEncoding::Text)
+            .poll(&task, 0, Some(2), Some(0), 4, false, OutputEncoding::Text)
             .await
             .unwrap();
         assert!(matches!(second.output.stdout.data,Data::Text{text,..}if text=="中"));
         assert_eq!(second.output.stdout.next_offset, 5);
+    }
+    #[test]
+    fn utf8_tail_trim_preserves_multibyte_char_after_invalid_prefix() {
+        // 0xff invalid prefix + "a" + first 2 bytes of '中' (0xe4, 0xb8, 0xad)
+        let mixed = [0xff, b'a', 0xe4, 0xb8];
+        assert_eq!(trim_incomplete_utf8_tail(&mixed), &[0xff, b'a']);
+        // Complete '中' stays untouched
+        let complete = [0xff, b'a', 0xe4, 0xb8, 0xad];
+        assert_eq!(trim_incomplete_utf8_tail(&complete), &complete);
     }
     #[cfg(windows)]
     #[tokio::test]
@@ -1005,5 +1427,15 @@ mod tests {
                 .unwrap()
                 .1
         );
+    }
+
+    #[test]
+    fn clean_terminal_noise_strips_ansi_and_collapses_cr_progress_bars() {
+        let noisy =
+            "\x1b[32mBuilding\x1b[0m\r\nframe=10\rframe=50\rframe=100\r\n\x1b]0;title\x07done\n";
+        let cleaned = clean_terminal_noise(noisy);
+        assert_eq!(cleaned, "Building\r\nframe=100\r\ndone\n");
+        // Plain CRLF text without ANSI or interior CR stays identical
+        assert_eq!(clean_terminal_noise("a\r\nb\r\n"), "a\r\nb\r\n");
     }
 }

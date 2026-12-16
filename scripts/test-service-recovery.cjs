@@ -19,7 +19,7 @@ async function screen(terminal_id,needle){return until(async()=>{const r=await r
 async function main(){
  const port=await unusedPort();base='http://127.0.0.1:'+port;
  cli(['init','--directory',privateDir,'--cwd',workspace,'--listen','127.0.0.1:'+port,'--no-admin']);config=path.join(privateDir,'config.json');
- const tokenFile=path.join(privateDir,'test.token');cli(['--config',config,'token','issue','--principal','recovery-test','--profile','native','--ttl-hours','1','--token-file',tokenFile]);token=fs.readFileSync(tokenFile,'utf8').trim();
+ const tokenFile=path.join(privateDir,'test.token');cli(['--config',config,'token','issue','--principal','recovery-test','--profile','native','--scopes','read,write,exec,terminal,tasks','--ttl-hours','1','--token-file',tokenFile]);token=fs.readFileSync(tokenFile,'utf8').trim();
  launch();await ready();const info=await run('Info',{});assert.equal(info.terminal_backend.implementation,'microsoft_redistributable_conpty');assert(info.terminal_backend.alternate_screen);
  const terminalRequest=randomUUID();const terminalArgs={operation_id:terminalRequest,env:{REACH_TEST_ID:'persistent'}};
  const terminal=await run('TerminalOpen',terminalArgs);assert.equal(terminal.state,'running');

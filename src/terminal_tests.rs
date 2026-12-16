@@ -390,3 +390,43 @@ async fn windows_pty_screen_pagination_validates_version_even_when_unchanged() {
     m.close("a", id).unwrap();
     closed(&m, id).await;
 }
+
+#[tokio::test]
+async fn windows_pty_honors_configured_default_shell() {
+    let root = tempfile::tempdir().unwrap();
+    let m = Terminals::open_with_shell(root.path(), crate::ShellKind::Cmd).unwrap();
+    let r = m.create("a", root.path(), args(json!({}))).unwrap();
+    assert_eq!(r.program, "cmd.exe");
+    let id = r.terminal_id;
+    send(&m, "a", id, "echo CMD_PTY_OK\r").await;
+    screen(&m, "a", id, "CMD_PTY_OK").await;
+    m.close("a", id).unwrap();
+    closed(&m, id).await;
+}
+
+#[tokio::test]
+async fn windows_pty_ctrl_combo_and_extended_keys_work() {
+    let root = tempfile::tempdir().unwrap();
+    let m = Terminals::open(root.path()).unwrap();
+    let script = "[Console]::TreatControlCAsInput=$true; [Console]::WriteLine(('C'+'READY')); $key=[Console]::ReadKey($true); [Console]::WriteLine(('CTRL_'+[int]$key.KeyChar)); Start-Sleep -Seconds 30";
+    let r = m
+        .create(
+            "a",
+            root.path(),
+            args(json!({"program":"powershell.exe","args":["-NoLogo","-NoProfile","-Command",script]})),
+        )
+        .unwrap();
+    let id = r.terminal_id;
+    screen(&m, "a", id, "CREADY").await;
+    let sent = m
+        .input(
+            "a",
+            args(json!({"terminal_id":id,"input":{"kind":"ctrl","key":"a"}})),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(sent.delivery, terminal::Delivery::Written));
+    screen(&m, "a", id, "CTRL_1").await;
+    m.close("a", id).unwrap();
+    closed(&m, id).await;
+}

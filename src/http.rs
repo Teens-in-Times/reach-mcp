@@ -1,5 +1,5 @@
 use crate::{
-    auth::{Principal, Profile, Store},
+    auth::{CachedStore, Principal, Profile},
     catalog,
     engine::Hand,
 };
@@ -22,9 +22,9 @@ use rmcp::{
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -67,6 +67,7 @@ impl ServerHandler for Hand {
         info.instructions = Some(catalog::guide(
             &p,
             p.roots.first().unwrap_or(&self.config.default_cwd),
+            self.config.shell,
         ));
         Ok(info)
     }
@@ -83,6 +84,7 @@ impl ServerHandler for Hand {
     fn get_tool(&self, name: &str) -> Option<Tool> {
         catalog::tools()
             .into_iter()
+            .chain(catalog::balanced())
             .chain(catalog::compact())
             .find(|t| t.name == name)
     }
@@ -102,31 +104,143 @@ impl ServerHandler for Hand {
             ));
         }
         let mut audit_operation = name.clone();
-        let outcome:crate::error::Result<(Value,bool,Option<ContentBlock>)>=async {
-            if p.profile==Profile::Compact&&name=="Discover" {
-                let args:crate::operation::DiscoverArgs=serde_json::from_value(arguments.clone()).map_err(|e|crate::error::Failure::invalid(e.to_string()))?;
-                let allowed:Vec<Tool>=catalog::tools().into_iter().filter(|t|p.allows(&t.name)).collect();
-                let value=if let Some(name)=args.tool {allowed.into_iter().find(|t|t.name==name).map(|t|serde_json::to_value(t).expect("tool")).ok_or_else(||crate::error::Failure::invalid("Unknown or unavailable operation"))?}
-                    else{json!({"operations":allowed.iter().map(|t|json!({"name":t.name,"description":t.description})).collect::<Vec<_>>()})};
-                return Ok((value,false,None));
+        let progress_token = ctx.meta.get_progress_token();
+        let peer = ctx.peer.clone();
+        let outcome: crate::error::Result<(String, Value, bool, Vec<ContentBlock>)> = async {
+            if p.profile == Profile::Compact && name == "Discover" {
+                let args: crate::operation::DiscoverArgs = serde_json::from_value(arguments.clone())
+                    .map_err(|e| crate::error::Failure::invalid(e.to_string()))?;
+                let allowed: Vec<Tool> = catalog::tools()
+                    .into_iter()
+                    .filter(|t| p.allows(&t.name))
+                    .collect();
+                let (text, value) = if let Some(name) = args.tool {
+                    let tool = allowed
+                        .into_iter()
+                        .find(|t| t.name == name)
+                        .ok_or_else(|| {
+                            crate::error::Failure::invalid("Unknown or unavailable operation")
+                        })?;
+                    let val = serde_json::to_value(&tool).expect("tool");
+                    let sig = catalog::signature(&tool.name).unwrap_or_default();
+                    let text = format!("{sig}\n{val}");
+                    (text, val)
+                } else {
+                    let lines: Vec<String> = allowed
+                        .iter()
+                        .filter_map(|t| catalog::signature(&t.name))
+                        .collect();
+                    let val = json!({"operations": allowed.iter().map(|t| json!({"name": t.name, "description": t.description})).collect::<Vec<_>>()});
+                    (lines.join("\n"), val)
+                };
+                return Ok((text, value, false, Vec::new()));
             }
-            let (operation,args)=if p.profile==Profile::Compact {
-                let args:crate::operation::RunArgs=serde_json::from_value(arguments).map_err(|e|crate::error::Failure::invalid(e.to_string()))?;(args.tool,Value::Object(args.arguments))
-            }else{(name.clone(),arguments)};
-            audit_operation=operation.clone();let reply=self.execute_for(&p,&operation,args).await?;
-            let image=reply.image().map(|i|serde_json::from_value(json!({"type":"image","data":i.data,"mimeType":i.mime_type})).expect("native image block"));
-            Ok((serde_json::to_value(&reply).expect("typed reply"),reply.execution_failed(),image))
-        }.await;
-        let (value, error, image) = match outcome {
-            Ok(r) => r,
-            Err(error) => (json!({"kind":"rejected","error":error}), true, None),
-        };
-        let operation = audit_operation;
-        if let Err(e) = self.audit.record(&p, &operation, started, !error) {
-            eprintln!("Audit write failed: {e}");
+            let decoded = match p.profile {
+                Profile::Compact => {
+                    let args: crate::operation::RunArgs = serde_json::from_value(arguments)
+                        .map_err(|e| crate::error::Failure::invalid(e.to_string()))?;
+                    audit_operation = args.tool.clone();
+                    crate::operation::Operation::decode(&args.tool, Value::Object(args.arguments))
+                }
+                Profile::Balanced => {
+                    let op = crate::operation::Operation::decode_balanced(&name, arguments);
+                    if let Ok(ref decoded) = op {
+                        audit_operation = decoded.name().to_owned();
+                    }
+                    op
+                }
+                Profile::Native => crate::operation::Operation::decode(&name, arguments),
+            };
+            let op = decoded.map_err(|mut err| {
+                if err.code == crate::error::Code::InvalidArguments {
+                    if p.profile == Profile::Balanced {
+                        if let Some(sig) = catalog::balanced_signature(&name) {
+                            err.recovery = format!("Signature: {sig}");
+                        }
+                    } else if let Some(sig) =
+                        catalog::signature(&audit_operation).filter(|_| p.allows(&audit_operation))
+                    {
+                        err.recovery = format!("Signature: {sig}");
+                    } else if let Some(suggested) = catalog::suggest_operation(&audit_operation, &p)
+                        && let Some(sig) = catalog::signature(suggested)
+                    {
+                        err.recovery = format!("Did you mean `{suggested}`? Signature: {sig}");
+                    }
+                }
+                err
+            })?;
+            // Emit SSE progress keepalives ONLY when the client supplied a progressToken AND
+            // the operation runs > 2s, preserving fast application/json for quick calls.
+            let progress_stop = CancellationToken::new();
+            let progress_task = progress_token.map(|token| {
+                let stop = progress_stop.clone();
+                let op_label = audit_operation.clone();
+                tokio::spawn(async move {
+                    let started_at = Instant::now();
+                    tokio::select! {
+                        _ = stop.cancelled() => return,
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    }
+                    let mut interval = tokio::time::interval(Duration::from_secs(3));
+                    loop {
+                        tokio::select! {
+                            _ = stop.cancelled() => break,
+                            _ = interval.tick() => {
+                                let elapsed = started_at.elapsed().as_secs();
+                                let param =
+                                    ProgressNotificationParam::new(token.clone(), elapsed as f64)
+                                        .with_message(format!("{op_label} running ({elapsed}s)"));
+                                if peer.notify_progress(param).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                })
+            });
+            let exec_result = self.execute_operation(&p, op).await;
+            progress_stop.cancel();
+            if let Some(handle) = progress_task {
+                let _ = handle.await;
+            }
+            let reply = exec_result?;
+            let images: Vec<ContentBlock> = reply
+                .images()
+                .into_iter()
+                .map(|i| {
+                    serde_json::from_value(
+                        json!({"type":"image","data":i.data,"mimeType":i.mime_type}),
+                    )
+                    .expect("native image block")
+                })
+                .collect();
+            let text = crate::format::reply(&reply);
+            let value = serde_json::to_value(&reply).expect("typed reply");
+            Ok((text, value, reply.execution_failed(), images))
         }
-        let mut blocks: Vec<ContentBlock> = image.into_iter().collect();
-        blocks.insert(0, ContentBlock::text(value.to_string()));
+        .await;
+        let (text, value, error, images) = match outcome {
+            Ok(r) => r,
+            Err(error) => (
+                crate::format::failure(&error),
+                json!({"kind":"rejected","error":error}),
+                true,
+                Vec::new(),
+            ),
+        };
+        let audit = self.audit.clone();
+        let audit_principal = p.clone();
+        let audit_op = audit_operation;
+        let audit_ok = !error;
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(e) = audit.record(&audit_principal, &audit_op, started, audit_ok) {
+                eprintln!("Audit write failed: {e}");
+            }
+        })
+        .await;
+        let mut blocks: Vec<ContentBlock> = Vec::with_capacity(1 + images.len());
+        blocks.push(ContentBlock::text(text));
+        blocks.extend(images);
         let mut result = CallToolResult::success(blocks);
         result.structured_content = Some(value);
         result.is_error = Some(error);
@@ -136,9 +250,10 @@ impl ServerHandler for Hand {
 #[derive(Clone)]
 struct Guard {
     config: Arc<crate::Config>,
-    limits: Arc<Mutex<HashMap<String, (Instant, u32)>>>,
+    auth: Arc<CachedStore>,
+    limits: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
 }
-fn reject(status: StatusCode, message: &str) -> Response {
+fn reject(status: StatusCode, message: &str, retry_after: Option<u64>) -> Response {
     let mut response = (status, axum::Json(json!({"error":message}))).into_response();
     if status == StatusCode::UNAUTHORIZED {
         response.headers_mut().insert(
@@ -146,16 +261,20 @@ fn reject(status: StatusCode, message: &str) -> Response {
             header::HeaderValue::from_static("Bearer realm=\"reach\""),
         );
     }
-    if status == StatusCode::TOO_MANY_REQUESTS {
-        response
-            .headers_mut()
-            .insert(header::RETRY_AFTER, header::HeaderValue::from_static("60"));
+    if let Some(secs) = retry_after
+        && let Ok(val) = header::HeaderValue::from_str(&secs.max(1).to_string())
+    {
+        response.headers_mut().insert(header::RETRY_AFTER, val);
     }
     response
 }
 async fn authenticate(State(guard): State<Guard>, mut request: Request, next: Next) -> Response {
     if request.headers().contains_key(header::ORIGIN) {
-        return reject(StatusCode::FORBIDDEN, "Browser origins are not allowed");
+        return reject(
+            StatusCode::FORBIDDEN,
+            "Browser origins are not allowed",
+            None,
+        );
     }
     let host = request
         .headers()
@@ -165,14 +284,15 @@ async fn authenticate(State(guard): State<Guard>, mut request: Request, next: Ne
     if !host.as_ref().is_some_and(|h| {
         ["localhost", "127.0.0.1", "::1"].contains(&h.host().trim_matches(['[', ']']))
     }) {
-        return reject(StatusCode::FORBIDDEN, "Invalid local host");
+        return reject(StatusCode::FORBIDDEN, "Invalid local host", None);
     }
-    let store = match Store::load(&guard.config.auth_file) {
+    let store = match guard.auth.load().await {
         Ok(s) => s,
         Err(_) => {
             return reject(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Credential store unavailable",
+                None,
             );
         }
     };
@@ -183,24 +303,119 @@ async fn authenticate(State(guard): State<Guard>, mut request: Request, next: Ne
         .and_then(bearer_token);
     let p = match token.and_then(|t| store.authenticate(t)) {
         Some(p) => p,
-        None => return reject(StatusCode::UNAUTHORIZED, "Unauthorized"),
+        None => return reject(StatusCode::UNAUTHORIZED, "Unauthorized", None),
     };
     {
+        let now = Instant::now();
+        let window = Duration::from_secs(60);
         let mut limits = guard.limits.lock().expect("rate lock");
-        limits.retain(|_, (t, _)| t.elapsed().as_secs() < 60);
-        let entry = limits
-            .entry(p.credential_id.clone())
-            .or_insert((Instant::now(), 0));
-        if entry.1 >= guard.config.requests_per_minute {
-            return reject(StatusCode::TOO_MANY_REQUESTS, "Request rate exceeded");
+        limits.retain(|_, q| {
+            while q
+                .front()
+                .is_some_and(|t| now.saturating_duration_since(*t) >= window)
+            {
+                q.pop_front();
+            }
+            !q.is_empty()
+        });
+        let bucket = limits.entry(p.credential_id.clone()).or_default();
+        if bucket.len() >= guard.config.requests_per_minute as usize {
+            let retry_after = bucket
+                .front()
+                .map(|oldest| {
+                    60u64.saturating_sub(now.saturating_duration_since(*oldest).as_secs())
+                })
+                .unwrap_or(1)
+                .max(1);
+            return reject(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Request rate exceeded",
+                Some(retry_after),
+            );
         }
-        entry.1 += 1;
+        bucket.push_back(now);
     }
     request.extensions_mut().insert(p);
     next.run(request).await
 }
+fn accepts_gzip(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .any(|part| {
+            let mut segs = part.split(';');
+            let enc = segs.next().unwrap_or("").trim();
+            if !enc.eq_ignore_ascii_case("gzip") {
+                return false;
+            }
+            !segs.any(|p| {
+                let p = p.trim();
+                p.starts_with("q=0") && !p.starts_with("q=0.")
+                    || p == "q=0.0"
+                    || p == "q=0.00"
+                    || p == "q=0.000"
+            })
+        })
+}
+
+/// Transparently gzip-compress JSON responses > 1 KiB when the client sends `Accept-Encoding: gzip`.
+/// Never buffers or touches `text/event-stream` SSE responses so progress notifications flush live.
+async fn compress_json_response(request: Request, next: Next) -> Response {
+    let want_gzip = accepts_gzip(request.headers());
+    let response = next.run(request).await;
+    if !want_gzip || response.headers().contains_key(header::CONTENT_ENCODING) {
+        return response;
+    }
+    let is_json = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
+    if !is_json {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 32 * 1024 * 1024).await else {
+        return reject(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Response body error",
+            None,
+        );
+    };
+    if bytes.len() <= 1024 {
+        return Response::from_parts(parts, axum::body::Body::from(bytes));
+    }
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    if std::io::Write::write_all(&mut encoder, &bytes).is_err() {
+        return Response::from_parts(parts, axum::body::Body::from(bytes));
+    }
+    let Ok(compressed) = encoder.finish() else {
+        return Response::from_parts(parts, axum::body::Body::from(bytes));
+    };
+    if compressed.len() >= bytes.len() {
+        return Response::from_parts(parts, axum::body::Body::from(bytes));
+    }
+    parts.headers.insert(
+        header::CONTENT_ENCODING,
+        header::HeaderValue::from_static("gzip"),
+    );
+    parts.headers.append(
+        header::VARY,
+        header::HeaderValue::from_static("accept-encoding"),
+    );
+    if let Ok(len) = header::HeaderValue::from_str(&compressed.len().to_string()) {
+        parts.headers.insert(header::CONTENT_LENGTH, len);
+    } else {
+        parts.headers.remove(header::CONTENT_LENGTH);
+    }
+    Response::from_parts(parts, axum::body::Body::from(compressed))
+}
+
 pub fn router(hand: Hand, stop: CancellationToken) -> Router {
     let guard = Guard {
+        auth: hand.auth_cache.clone(),
         config: hand.config.clone(),
         limits: Arc::new(Mutex::new(HashMap::new())),
     };
@@ -210,10 +425,19 @@ pub fn router(hand: Hand, stop: CancellationToken) -> Router {
         StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)
             .with_json_response(true)
-            .with_sse_keep_alive(None)
+            .with_sse_keep_alive(Some(Duration::from_secs(15)))
             .with_max_request_body_bytes(16 * 1024 * 1024)
             .with_cancellation_token(stop)
             .with_allowed_hosts(["localhost", "127.0.0.1", "::1"]),
     );
-    Router::new().nest_service("/mcp",service).route("/health",get(||async {axum::Json(json!({"status":"ok","server":"reach","version":env!("CARGO_PKG_VERSION"),"stateless":true}))})).layer(middleware::from_fn_with_state(guard,authenticate))
+    Router::new()
+        .nest_service("/mcp", service)
+        .route(
+            "/health",
+            get(|| async {
+                axum::Json(json!({"status":"ok","server":"reach","version":env!("CARGO_PKG_VERSION"),"stateless":true}))
+            }),
+        )
+        .layer(middleware::from_fn_with_state(guard, authenticate))
+        .layer(middleware::from_fn(compress_json_response))
 }

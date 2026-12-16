@@ -43,7 +43,7 @@ enum Kind {
     Update,
     Delete,
 }
-fn target(cwd: &Path, name: &str, policy: &Policy) -> Result<PathBuf> {
+fn target(cwd: &Path, canonical_cwd: &Path, name: &str, policy: &Policy) -> Result<PathBuf> {
     let relative = Path::new(name);
     if name.is_empty()
         || relative.is_absolute()
@@ -63,7 +63,7 @@ fn target(cwd: &Path, name: &str, policy: &Policy) -> Result<PathBuf> {
             .parent()
             .ok_or_else(|| Failure::invalid("Missing path parent"))?;
     }
-    if !fs::canonicalize(ancestor)?.starts_with(fs::canonicalize(cwd)?) {
+    if !fs::canonicalize(ancestor)?.starts_with(canonical_cwd) {
         return Err(Failure::new(
             Code::PermissionDenied,
             "Patch target leaves cwd through a link",
@@ -83,14 +83,198 @@ fn key(p: &Path) -> String {
         p.into_owned()
     }
 }
+fn normalize_hash_key(name: &str) -> String {
+    let trimmed = name.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    let mut s = trimmed.replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("//?/")
+        && !rest.starts_with("UNC/")
+    {
+        s = rest.to_owned();
+    }
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_owned();
+    }
+    if cfg!(windows) { s.to_lowercase() } else { s }
+}
+
+fn parse_unified_path<'a>(line: &'a str, prefix: &str, git_strip: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(prefix)?;
+    // Strip optional timestamp after a tab (e.g. `--- a/foo.py\t2026-12-14 ...`)
+    let raw = rest.split('\t').next().unwrap_or(rest).trim();
+    let unquoted = raw.trim_matches('"');
+    if unquoted == "/dev/null" {
+        return Some("/dev/null");
+    }
+    Some(unquoted.strip_prefix(git_strip).unwrap_or(unquoted))
+}
+
+/// Translate standard Unified Diff (`--- a/path` / `+++ b/path` / `@@ ... @@`) into
+/// Reach's strict `*** Begin Patch` format so both patch dialects pass through the
+/// exact same path safety, version guard, and contextual matching pipeline.
+fn convert_unified_diff(raw: &str) -> Option<String> {
+    let lines: Vec<&str> = raw.trim().lines().collect();
+    let mut out = String::from("*** Begin Patch\n");
+    let mut blocks = 0usize;
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.starts_with("diff --git ")
+            || line.starts_with("index ")
+            || line.starts_with("old mode ")
+            || line.starts_with("new mode ")
+            || line.starts_with("new file mode ")
+            || line.starts_with("deleted file mode ")
+            || line.starts_with("similarity index ")
+            || line.starts_with("rename from ")
+            || line.starts_with("rename to ")
+            || line.is_empty()
+        {
+            i += 1;
+            continue;
+        }
+        let old_path = parse_unified_path(line, "--- ", "a/")?;
+        if i + 1 >= lines.len() {
+            return None;
+        }
+        let new_path = parse_unified_path(lines[i + 1], "+++ ", "b/")?;
+        i += 2;
+        blocks += 1;
+        if old_path == "/dev/null" && new_path != "/dev/null" {
+            out.push_str(&format!("*** Add File: {new_path}\n"));
+            while i < lines.len()
+                && !lines[i].starts_with("diff --git ")
+                && !lines[i].starts_with("--- ")
+            {
+                let l = lines[i];
+                if l.starts_with("@@") || l.starts_with("\\ No newline") {
+                    i += 1;
+                    continue;
+                }
+                if l.starts_with('+') {
+                    out.push_str(l);
+                    out.push('\n');
+                }
+                i += 1;
+            }
+        } else if new_path == "/dev/null" && old_path != "/dev/null" {
+            out.push_str(&format!("*** Delete File: {old_path}\n"));
+            while i < lines.len()
+                && !lines[i].starts_with("diff --git ")
+                && !lines[i].starts_with("--- ")
+            {
+                i += 1;
+            }
+        } else {
+            out.push_str(&format!("*** Update File: {old_path}\n"));
+            if old_path != new_path {
+                out.push_str(&format!("*** Move to: {new_path}\n"));
+            }
+            let mut saw_hunk = false;
+            while i < lines.len()
+                && !lines[i].starts_with("diff --git ")
+                && !lines[i].starts_with("--- ")
+            {
+                let l = lines[i];
+                if l.starts_with("@@") {
+                    saw_hunk = true;
+                    out.push_str(l);
+                    out.push('\n');
+                } else if l.starts_with("\\ No newline") {
+                    // Preserve EOF semantics cleanly without confusing hunk lines.
+                } else if l.starts_with(' ') || l.starts_with('+') || l.starts_with('-') {
+                    out.push_str(l);
+                    out.push('\n');
+                } else if l.is_empty() && saw_hunk {
+                    // Some LLMs emit blank context lines without a leading space.
+                    out.push_str(" \n");
+                } else {
+                    break;
+                }
+                i += 1;
+            }
+        }
+    }
+    if blocks == 0 {
+        return None;
+    }
+    out.push_str("*** End Patch");
+    Some(out)
+}
+fn extract_anchor(header: &str) -> &str {
+    let rest = header.strip_prefix("@@").unwrap_or("").trim();
+    if rest.is_empty() {
+        return "";
+    }
+    // Tolerate standard unified-diff hunk headers like `@@ -10,5 +10,6 @@ fn foo()`
+    if rest.starts_with('-')
+        && let Some((_, tail)) = rest.split_once("@@")
+    {
+        return tail.trim();
+    }
+    rest
+}
+fn lookup_expected<'a>(
+    normalized: &'a std::collections::HashMap<String, &'a str>,
+    cwd: &Path,
+    name: &str,
+    path: &Path,
+) -> Option<&'a str> {
+    normalized
+        .get(&normalize_hash_key(name))
+        .copied()
+        .or_else(|| {
+            normalized
+                .get(&normalize_hash_key(&path.to_string_lossy()))
+                .copied()
+        })
+        .or_else(|| {
+            path.strip_prefix(cwd).ok().and_then(|rel| {
+                normalized
+                    .get(&normalize_hash_key(&rel.to_string_lossy()))
+                    .copied()
+            })
+        })
+}
+fn split_inline_hash(raw: &str) -> (&str, Option<&str>) {
+    if let Some((path, hash)) = raw.rsplit_once(" @")
+        && (12..=64).contains(&hash.len())
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return (path.trim_end(), Some(hash));
+    }
+    (raw, None)
+}
 pub fn plan(cwd: &Path, args: &PatchArgs, policy: &Policy) -> Result<Vec<Change>> {
     if args.patch.len() > 1024 * 1024 {
         return Err(Failure::invalid("Patch exceeds 1 MiB"));
     }
-    let patch: Vec<_> = args.patch.lines().collect();
+    let canonical_cwd = fs::canonicalize(cwd)?;
+    let mut expected_map: std::collections::HashMap<String, &str> =
+        std::collections::HashMap::with_capacity(args.expected_sha256.len());
+    for (k, v) in &args.expected_sha256 {
+        let nk = normalize_hash_key(k);
+        if let Some(prev) = expected_map.insert(nk, v.as_str())
+            && prev != v.as_str()
+        {
+            return Err(Failure::invalid(format!(
+                "Conflicting expected_sha256 entries for {k}"
+            )));
+        }
+    }
+    let trimmed_patch = args.patch.trim();
+    let owned_patch;
+    let effective_patch = if trimmed_patch.starts_with("*** Begin Patch") {
+        trimmed_patch
+    } else if let Some(converted) = convert_unified_diff(trimmed_patch) {
+        owned_patch = converted;
+        owned_patch.as_str()
+    } else {
+        trimmed_patch
+    };
+    let patch: Vec<_> = effective_patch.lines().collect();
     if patch.first() != Some(&"*** Begin Patch") || patch.last() != Some(&"*** End Patch") {
         return Err(Failure::invalid(
-            "Expected *** Begin Patch and *** End Patch",
+            "Expected *** Begin Patch ... *** End Patch or standard unified diff (--- a/file / +++ b/file)",
         ));
     }
     let mut changes = Vec::new();
@@ -99,7 +283,7 @@ pub fn plan(cwd: &Path, args: &PatchArgs, policy: &Policy) -> Result<Vec<Change>
     while i + 1 < patch.len() {
         let header = patch[i];
         i += 1;
-        let (kind, name) = if let Some(p) = header.strip_prefix("*** Add File: ") {
+        let (kind, raw_name) = if let Some(p) = header.strip_prefix("*** Add File: ") {
             (Kind::Add, p)
         } else if let Some(p) = header.strip_prefix("*** Update File: ") {
             (Kind::Update, p)
@@ -110,18 +294,33 @@ pub fn plan(cwd: &Path, args: &PatchArgs, policy: &Policy) -> Result<Vec<Change>
                 "Unknown patch file header: {header}"
             )));
         };
-        let path = target(cwd, name, policy)?;
+        let (name, inline_hash) = if kind == Kind::Add {
+            (raw_name, None)
+        } else {
+            split_inline_hash(raw_name)
+        };
+        let path = target(cwd, &canonical_cwd, name, policy)?;
         if !seen.insert(key(&path)) {
             return Err(Failure::invalid("Duplicate patch target"));
         }
         let before = changes::bytes(&path)?;
+        let map_hash = lookup_expected(&expected_map, cwd, name, &path);
+        let expected_hash = match (inline_hash, map_hash) {
+            (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b) => {
+                return Err(Failure::invalid(format!(
+                    "Conflicting inline @{a} and expected_sha256 for {name}"
+                )));
+            }
+            (Some(h), _) | (None, Some(h)) => Some(h),
+            (None, None) => None,
+        };
         if kind == Kind::Add {
             if before.is_some() {
                 return Err(Failure::conflict(format!(
                     "Add target already exists: {name}"
                 )));
             }
-            if args.expected_sha256.contains_key(name) {
+            if expected_hash.is_some() {
                 return Err(Failure::invalid("New file must not have expected_sha256"));
             }
         } else {
@@ -133,8 +332,17 @@ pub fn plan(cwd: &Path, args: &PatchArgs, policy: &Policy) -> Result<Vec<Change>
                 )
             })?;
             changes::verify(
-                args.expected_sha256.get(name).ok_or_else(|| {
-                    Failure::invalid(format!("Missing expected_sha256 for {name}"))
+                expected_hash.ok_or_else(|| {
+                    let hint = if args.expected_sha256.is_empty() {
+                        String::new()
+                    } else {
+                        let keys: Vec<&str> =
+                            args.expected_sha256.keys().map(String::as_str).collect();
+                        format!(" (provided keys: {keys:?})")
+                    };
+                    Failure::invalid(format!(
+                        "Missing expected_sha256 for {name}{hint}; pass it in expected_sha256 or inline as `*** Update File: {name} @<12+hex>`"
+                    ))
                 })?,
                 b,
             )?;
@@ -180,7 +388,7 @@ pub fn plan(cwd: &Path, args: &PatchArgs, policy: &Policy) -> Result<Vec<Change>
                     patch.get(i).and_then(|l| l.strip_prefix("*** Move to: "))
                 {
                     i += 1;
-                    let p = target(cwd, name, policy)?;
+                    let p = target(cwd, &canonical_cwd, name, policy)?;
                     if !seen.insert(key(&p)) || changes::bytes(&p)?.is_some() {
                         return Err(Failure::conflict("Move target exists or is duplicated"));
                     }
@@ -191,6 +399,7 @@ pub fn plan(cwd: &Path, args: &PatchArgs, policy: &Policy) -> Result<Vec<Change>
                 let mut cursor = 0;
                 let mut hunks = 0;
                 while i + 1 < patch.len() && patch[i].starts_with("@@") {
+                    let anchor = extract_anchor(patch[i]);
                     hunks += 1;
                     i += 1;
                     let mut old: Vec<&str> = Vec::new();
@@ -231,11 +440,30 @@ pub fn plan(cwd: &Path, args: &PatchArgs, policy: &Policy) -> Result<Vec<Change>
                             "Update requires nonempty context; use Write to replace an empty file",
                         ));
                     }
+                    let search_start = if !anchor.is_empty() {
+                        let exact: Vec<usize> = (cursor..content.len())
+                            .filter(|&pos| content[pos].body.trim() == anchor)
+                            .collect();
+                        let anchors = if !exact.is_empty() {
+                            exact
+                        } else {
+                            (cursor..content.len())
+                                .filter(|&pos| content[pos].body.contains(anchor))
+                                .collect()
+                        };
+                        if anchors.len() == 1 {
+                            anchors[0]
+                        } else {
+                            cursor
+                        }
+                    } else {
+                        cursor
+                    };
                     let found = content
                         .windows(old.len())
                         .enumerate()
                         .filter(|(pos, w)| {
-                            *pos >= cursor
+                            *pos >= search_start
                                 && w.iter().map(|l| l.body.as_str()).eq(old.iter().copied())
                                 && (!eof || pos + old.len() == content.len())
                         })
@@ -419,5 +647,96 @@ mod tests {
             fs::read_to_string(d.path().join("a")).unwrap(),
             "\u{feff}one\r\nTWO\nthree\r\nlast"
         );
+    }
+    #[test]
+    fn anchor_disambiguates_hunks_and_windows_hash_keys_normalize() {
+        let d = tempfile::tempdir().unwrap();
+        let sub = d.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let original = "impl A {\n    fn run() {\n        work();\n    }\n}\nimpl B {\n    fn run() {\n        work();\n    }\n}\n";
+        fs::write(sub.join("code.rs"), original).unwrap();
+        let sha = crate::files::hash(original.as_bytes());
+        // Leading/trailing blank lines, backslash key vs forward-slash header, and @@ anchor.
+        let patch = "\n*** Begin Patch\n*** Update File: sub/code.rs\n@@ impl B\n-        work();\n+        work_b();\n*** End Patch\n\n";
+        let args: PatchArgs = serde_json::from_value(json!({
+            "patch": patch,
+            "expected_sha256": { "sub\\code.rs": sha }
+        }))
+        .unwrap();
+        let policy = crate::policy::Policy::unrestricted_for_test(d.path());
+        changes::execute(&super::plan(d.path(), &args, &policy).unwrap(), false).unwrap();
+        let updated = fs::read_to_string(sub.join("code.rs")).unwrap();
+        assert!(updated.contains("impl A {\n    fn run() {\n        work();"));
+        assert!(updated.contains("impl B {\n    fn run() {\n        work_b();"));
+        // Inline short @hash on header works without expected_sha256 map
+        let short = &crate::files::hash(updated.as_bytes())[..12];
+        let inline_patch = format!(
+            "*** Begin Patch\n*** Update File: sub/code.rs @{short}\n@@ impl A\n-        work();\n+        work_a();\n*** End Patch"
+        );
+        let inline_args: PatchArgs =
+            serde_json::from_value(json!({"patch": inline_patch})).unwrap();
+        changes::execute(
+            &super::plan(d.path(), &inline_args, &policy).unwrap(),
+            false,
+        )
+        .unwrap();
+        assert!(
+            fs::read_to_string(sub.join("code.rs"))
+                .unwrap()
+                .contains("work_a();")
+        );
+    }
+    #[test]
+    fn unified_diff_format_and_quoted_expected_sha256_keys_work() {
+        let d = tempfile::tempdir().unwrap();
+        let policy = crate::policy::Policy::unrestricted_for_test(d.path());
+        fs::create_dir_all(d.path().join("chapters")).unwrap();
+        let orig = "line1\nline2\nline3\n";
+        fs::write(d.path().join("chapters/a.py"), orig).unwrap();
+        fs::write(d.path().join("chapters/old.py"), "bye\n").unwrap();
+        let sha_a = &crate::files::hash(orig.as_bytes())[..12];
+        let sha_old = &crate::files::hash(b"bye\n")[..12];
+
+        // Standard git/unified diff + accidental quoted JSON keys (observed in real agent logs)
+        let udiff = "\
+diff --git a/chapters/a.py b/chapters/a.py
+index 1111111..2222222 100644
+--- a/chapters/a.py
++++ b/chapters/a.py
+@@ -1,3 +1,3 @@
+ line1
+-line2
++line2_updated
+ line3
+--- /dev/null
++++ b/chapters/added.py
+@@ -0,0 +1,2 @@
++hello
++world
+--- a/chapters/old.py
++++ /dev/null
+@@ -1 +0,0 @@
+-bye
+";
+        let args: PatchArgs = serde_json::from_value(json!({
+            "patch": udiff,
+            "expected_sha256": {
+                "\"chapters/a.py\"": sha_a,
+                "'chapters/old.py'": sha_old
+            }
+        }))
+        .unwrap();
+        let planned = super::plan(d.path(), &args, &policy).unwrap();
+        let receipt = changes::execute(&planned, false).unwrap();
+        assert!(receipt.success, "{receipt:?}");
+        assert_eq!(
+            fs::read_to_string(d.path().join("chapters/a.py")).unwrap(),
+            "line1\nline2_updated\nline3\n"
+        );
+        assert_eq!(
+            fs::read_to_string(d.path().join("chapters/added.py")).unwrap(),
+            "hello\nworld\n"
+        );
+        assert!(!d.path().join("chapters/old.py").exists());
     }
 }

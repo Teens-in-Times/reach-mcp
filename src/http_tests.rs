@@ -1,9 +1,7 @@
 use crate::{
     Config,
-    audit::Audit,
     auth::{Profile, Store},
     engine::Hand,
-    jobs::Jobs,
 };
 use axum::{
     Router,
@@ -12,7 +10,6 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
@@ -54,13 +51,9 @@ fn fixture(rate: u32) -> Fixture {
         admin: None,
         protected_paths: vec![],
         shell: Default::default(),
+        exec_limits: Default::default(),
     };
-    let hand = Hand {
-        audit: Arc::new(Audit::open(&config.state_dir).unwrap()),
-        jobs: Arc::new(Jobs::open(&config.state_dir).unwrap()),
-        config: Arc::new(config),
-        terminals: crate::terminal::Terminals::open(&root.path().join("state")).unwrap(),
-    };
+    let hand = Hand::open(config).unwrap();
     Fixture {
         app: crate::http::router(hand, CancellationToken::new()),
         root,
@@ -399,4 +392,491 @@ async fn recovery_inspection_restore_guards_and_retry_ownership_work_over_http()
         retry["result"]["structuredContent"],
         restored["result"]["structuredContent"]
     );
+}
+
+#[tokio::test]
+async fn dual_track_compact_text_saves_tokens_and_self_heals_invalid_calls() {
+    let f = fixture(240);
+    let sample = "fn main() {\n    println!(\"hello \\\"world\\\"\");\n}\n".repeat(40);
+    std::fs::write(f.root.path().join("demo.rs"), &sample).unwrap();
+    let read = tool(
+        &f,
+        &f.a,
+        "Run",
+        json!({"tool":"Read","arguments":{"paths":["demo.rs"]}}),
+    )
+    .await;
+    let text = read["result"]["content"][0]["text"].as_str().unwrap();
+    let json_len = serde_json::to_string(&read["result"]["structuredContent"])
+        .unwrap()
+        .len();
+    assert!(text.contains("demo.rs"), "{text}");
+    assert!(text.contains("println!(\"hello \\\"world\\\"\")"), "{text}");
+    assert!(
+        !text.starts_with('{'),
+        "content[0].text should be plain text"
+    );
+    assert!(
+        text.len() < json_len,
+        "compact text ({}) should be smaller than JSON ({json_len})",
+        text.len()
+    );
+    // Self-healing alias suggestion: "bash" -> Shell with signature
+    let alias = tool(
+        &f,
+        &f.a,
+        "Run",
+        json!({"tool":"bash","arguments":{"command":"echo hi"}}),
+    )
+    .await;
+    assert_eq!(alias["result"]["isError"], true);
+    let alias_text = alias["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(alias_text.contains("Shell("), "{alias_text}");
+    // Self-healing invalid argument hint includes exact signature directly
+    let bad_write = tool(
+        &f,
+        &f.a,
+        "Run",
+        json!({"tool":"Write","arguments":{"path":"x.txt"}}),
+    )
+    .await;
+    assert_eq!(bad_write["result"]["isError"], true);
+    let err_text = bad_write["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(err_text.contains("Signature: Write("), "{err_text}");
+}
+
+#[tokio::test]
+async fn balanced_profile_exposes_six_typed_tools_enforces_scopes_and_reads_images() {
+    let f = fixture(240);
+    let mut store = Store::load(&f.auth).unwrap();
+    let (_, full_bal) = store
+        .issue(
+            "bal-full",
+            "Balanced Full",
+            vec!["*".into()],
+            Profile::Balanced,
+            Some(600),
+        )
+        .unwrap();
+    let (_, read_bal) = store
+        .issue(
+            "bal-read",
+            "Balanced Read",
+            vec!["read".into()],
+            Profile::Balanced,
+            Some(600),
+        )
+        .unwrap();
+    let (_, tasks_bal) = store
+        .issue(
+            "bal-tasks",
+            "Balanced Tasks",
+            vec!["tasks".into()],
+            Profile::Balanced,
+            Some(600),
+        )
+        .unwrap();
+    store.save(&f.auth).unwrap();
+
+    // Full balanced exposes exactly 6 tools with a tight JSON schema footprint
+    let (status, listed, _) = rpc(&f, Some(&full_bal), "tools/list", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["Read", "Search", "Edit", "Shell", "Terminal", "Info"]
+    );
+    let schema_bytes = serde_json::to_string(tools).unwrap().len();
+    assert!(
+        schema_bytes < 16_000,
+        "Balanced 6-tool schema should stay lean (<16KB), got {schema_bytes}"
+    );
+
+    // Read-only balanced only sees Read, Search, Info and rejects Edit at tool-exposure layer
+    let (_, ro_listed, _) = rpc(&f, Some(&read_bal), "tools/list", json!({})).await;
+    let ro_names: Vec<&str> = ro_listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(ro_names, vec!["Read", "Search", "Info"]);
+    let unexposed = tool(
+        &f,
+        &read_bal,
+        "Edit",
+        json!({"action":"write","path":"no.txt","update":{"mode":"create","content":"x"}}),
+    )
+    .await;
+    assert_eq!(unexposed["error"]["code"], -32602, "{unexposed}");
+
+    // Tasks-only balanced sees Shell (for poll/tasks) but rejects Shell(action="run") with permission_denied
+    let denied = tool(
+        &f,
+        &tasks_bal,
+        "Shell",
+        json!({"action":"run","command":"echo no"}),
+    )
+    .await;
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    assert_eq!(
+        denied["result"]["structuredContent"]["error"]["code"],
+        "permission_denied"
+    );
+
+    // Edit(write) -> Read (shows 12-char v= prefix) -> Edit(edit with 12-char short hash) -> Search(grep)
+    let created = tool(
+        &f,
+        &full_bal,
+        "Edit",
+        json!({"action":"write","path":"note.txt","update":{"mode":"create","content":"alpha\nbeta\n"}}),
+    )
+    .await;
+    assert_eq!(created["result"]["isError"], false, "{created}");
+    let read_res = tool(&f, &full_bal, "Read", json!({"paths":["note.txt"]})).await;
+    let full_sha = read_res["result"]["structuredContent"]["files"][0]["sha256"]
+        .as_str()
+        .unwrap();
+    let short_sha = &full_sha[..12];
+    assert!(
+        read_res["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("v={short_sha}"))
+    );
+    let edited = tool(
+        &f,
+        &full_bal,
+        "Edit",
+        json!({
+            "action":"edit",
+            "path":"note.txt",
+            "old_string":"beta",
+            "new_string":"gamma",
+            "expected_sha256": short_sha
+        }),
+    )
+    .await;
+    assert_eq!(edited["result"]["isError"], false, "{edited}");
+    assert_eq!(
+        edited["result"]["structuredContent"]["result"]["crash_atomic"], true,
+        "{edited}"
+    );
+    let searched = tool(
+        &f,
+        &full_bal,
+        "Search",
+        json!({"mode":"grep","pattern":"gamma"}),
+    )
+    .await;
+    assert_eq!(searched["result"]["isError"], false, "{searched}");
+    assert_eq!(
+        searched["result"]["structuredContent"]["matches"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Seamless native image block returned directly from Read
+    std::fs::write(f.root.path().join("dot.png"), b"\x89PNG\r\n\x1a\n12345678").unwrap();
+    let img = tool(&f, &full_bal, "Read", json!({"paths":["dot.png"]})).await;
+    assert_eq!(img["result"]["isError"], false, "{img}");
+    let content = img["result"]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2, "{img}");
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[1]["mimeType"], "image/png");
+
+    // Self-healing hint for Balanced tools includes per-action signature
+    let bad_shell = tool(&f, &full_bal, "Shell", json!({"action":"bogus"})).await;
+    assert_eq!(bad_shell["result"]["isError"], true);
+    let hint = bad_shell["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        hint.contains("Signature: Shell(") && hint.contains("action:\"run\""),
+        "{hint}"
+    );
+}
+
+#[tokio::test]
+async fn sse_progress_notification_streams_for_long_running_call() {
+    let f = fixture(240);
+    #[cfg(windows)]
+    let cmd = "Start-Sleep -Seconds 3; Write-Output DONE_SSE";
+    #[cfg(not(windows))]
+    let cmd = "sleep 3; echo DONE_SSE";
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {
+            "name": "Shell",
+            "arguments": {"command": cmd, "wait_seconds": 15},
+            "_meta": {"progressToken": "tok-sse-1"}
+        }
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("host", "127.0.0.1")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2025-11-25")
+        .header("authorization", format!("Bearer {}", f.b))
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = f.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        content_type.contains("text/event-stream"),
+        "long call with progressToken should upgrade to SSE, got {content_type}"
+    );
+    let raw = String::from_utf8(
+        response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        raw.contains("notifications/progress") && raw.contains("tok-sse-1"),
+        "expected progress notification in SSE stream: {raw}"
+    );
+    assert!(
+        raw.contains("DONE_SSE"),
+        "expected final tool result in SSE stream: {raw}"
+    );
+}
+
+#[tokio::test]
+async fn v041_shell_exit_not_mcp_error_terminal_scope_relative_cwd_and_roots_hint() {
+    let f = fixture(240);
+    std::fs::create_dir_all(f.root.path().join("sub")).unwrap();
+    std::fs::write(f.root.path().join("sub/hello.txt"), "hi-sub\n").unwrap();
+
+    // Default coding-agent scopes (without `terminal`) expose 5 lean Balanced tools
+    let mut store = Store::load(&f.auth).unwrap();
+    let (_, coder_bal) = store
+        .issue(
+            "coder",
+            "Coder",
+            vec!["read".into(), "write".into(), "exec".into(), "tasks".into()],
+            Profile::Balanced,
+            Some(600),
+        )
+        .unwrap();
+    store.save(&f.auth).unwrap();
+
+    let (status, listed, _) = rpc(&f, Some(&coder_bal), "tools/list", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(names, vec!["Read", "Search", "Edit", "Shell", "Info"]);
+    let unexposed_term = tool(&f, &coder_bal, "Terminal", json!({"action":"list"})).await;
+    assert_eq!(unexposed_term["error"]["code"], -32602, "{unexposed_term}");
+
+    // Relative cwd resolves cleanly against default_cwd + singular `path` works
+    let read_rel = tool(
+        &f,
+        &coder_bal,
+        "Read",
+        json!({"cwd": "sub", "path": "hello.txt"}),
+    )
+    .await;
+    assert_eq!(read_rel["result"]["isError"], false, "{read_rel}");
+    assert!(
+        read_rel["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("hi-sub")
+    );
+
+    // Non-zero Shell exit is a normal observation (`isError: false`), clean cwd (no \\?\), no noisy boilerplate
+    let nonzero = tool(
+        &f,
+        &coder_bal,
+        "Shell",
+        json!({"action": "run", "cwd": "sub", "command": "exit 7", "wait_seconds": 10}),
+    )
+    .await;
+    assert_eq!(nonzero["result"]["isError"], false, "{nonzero}");
+    assert_eq!(
+        nonzero["result"]["structuredContent"]["result"]["exit_code"],
+        7
+    );
+    assert!(
+        !nonzero["result"]["structuredContent"]["cwd"]
+            .as_str()
+            .unwrap()
+            .starts_with(r"\\?\")
+    );
+    let nz_text = nonzero["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(nz_text.contains("exit=7"), "{nz_text}");
+    assert!(!nz_text.contains("[Error: execution_failed]"), "{nz_text}");
+
+    // Poll accepts `cursor` alias for `stdout_offset`
+    let tid = nonzero["result"]["structuredContent"]["task_id"]
+        .as_str()
+        .unwrap();
+    let polled = tool(
+        &f,
+        &coder_bal,
+        "Shell",
+        json!({"action": "poll", "task_id": tid, "cursor": 0}),
+    )
+    .await;
+    assert_eq!(polled["result"]["isError"], false, "{polled}");
+
+    // One-shot Shell `stdin` passes multiline text cleanly and closes EOF without keep_stdin
+    #[cfg(windows)]
+    let stdin_cmd = "$in = [Console]::In.ReadToEnd(); Write-Output ('GOT:' + $in.Trim())";
+    #[cfg(not(windows))]
+    let stdin_cmd = "printf 'GOT:%s\n' \"$(cat)\"";
+    let piped = tool(
+        &f,
+        &coder_bal,
+        "Shell",
+        json!({
+            "action": "run",
+            "command": stdin_cmd,
+            "stdin": "alpha\nbeta\n",
+            "wait_seconds": 10
+        }),
+    )
+    .await;
+    assert_eq!(piped["result"]["isError"], false, "{piped}");
+    let piped_out = piped["result"]["structuredContent"]["result"]["stdout"]
+        .as_str()
+        .unwrap();
+    assert!(
+        piped_out.contains("GOT:alpha") && piped_out.contains("beta"),
+        "{piped}"
+    );
+
+    // Out-of-root Read returns actionable `Granted roots:` hint (while protected auth_file does not leak internals)
+    let outside = tempfile::tempdir().unwrap();
+    let outside_file = outside.path().join("x.txt");
+    std::fs::write(&outside_file, "x").unwrap();
+    let denied = tool(&f, &coder_bal, "Read", json!({"path": outside_file})).await;
+    let recovery = denied["result"]["structuredContent"]["files"][0]["error"]["recovery"]
+        .as_str()
+        .unwrap();
+    assert!(recovery.contains("Granted roots:"), "{denied}");
+}
+
+#[tokio::test]
+async fn v050_http_gzip_compression_shell_argv_direct_exec_and_outline() {
+    let f = fixture(240);
+    let mut store = Store::load(&f.auth).unwrap();
+    let (_, bal) = store
+        .issue(
+            "v05-coder",
+            "v0.5 Coder",
+            vec!["read".into(), "write".into(), "exec".into(), "tasks".into()],
+            Profile::Balanced,
+            Some(600),
+        )
+        .unwrap();
+    store.save(&f.auth).unwrap();
+
+    // Large file triggers HTTP gzip compression when client sends Accept-Encoding: gzip
+    let mut big_rs = String::from(
+        "pub struct Worker;\nimpl Worker {\n    pub fn ping(&self) -> &'static str {\n        \"pong\"\n    }\n}\n",
+    );
+    for i in 0..80 {
+        big_rs.push_str(&format!("pub fn pad_{i}() -> usize {{ {i} }}\n"));
+    }
+    std::fs::write(f.root.path().join("demo.rs"), &big_rs).unwrap();
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("host", "127.0.0.1")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("accept-encoding", "gzip")
+        .header("MCP-Protocol-Version", "2025-11-25")
+        .header("authorization", format!("Bearer {bal}"))
+        .body(Body::from(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "Read", "arguments": {"path": "demo.rs", "limit": 100}}
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp = f.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    let gz_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let mut decoder = flate2::read::GzDecoder::new(gz_bytes.as_ref());
+    let mut plain = String::new();
+    std::io::Read::read_to_string(&mut decoder, &mut plain).unwrap();
+    assert!(
+        gz_bytes.len() < plain.len(),
+        "gzip {} should shrink {}",
+        gz_bytes.len(),
+        plain.len()
+    );
+    let parsed: Value = serde_json::from_str(&plain).unwrap();
+    assert_eq!(parsed["result"]["isError"], false);
+
+    // Direct shell-less `argv` execution (zero shell wrapper) + mutual exclusion check
+    #[cfg(windows)]
+    let argv_args = json!({"action": "run", "argv": ["cmd", "/c", "echo", "ARGV_DIRECT_OK"]});
+    #[cfg(not(windows))]
+    let argv_args = json!({"action": "run", "argv": ["sh", "-c", "echo ARGV_DIRECT_OK"]});
+    let direct = tool(&f, &bal, "Shell", argv_args).await;
+    assert_eq!(direct["result"]["isError"], false, "{direct}");
+    assert!(
+        direct["result"]["structuredContent"]["result"]["stdout"]
+            .as_str()
+            .unwrap_or("")
+            .contains("ARGV_DIRECT_OK"),
+        "{direct}"
+    );
+    let both_bad = tool(
+        &f,
+        &bal,
+        "Shell",
+        json!({"action": "run", "command": "echo a", "argv": ["cmd", "/c", "echo", "a"]}),
+    )
+    .await;
+    assert_eq!(both_bad["result"]["isError"], true);
+
+    // Outline + inline `#Symbol` over HTTP Balanced profile
+    #[cfg(feature = "ast")]
+    {
+        let outline = tool(
+            &f,
+            &bal,
+            "Read",
+            json!({"path": "demo.rs", "outline": true}),
+        )
+        .await;
+        assert_eq!(outline["result"]["isError"], false, "{outline}");
+        let outline_text = outline["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(outline_text.contains("outline rust"), "{outline_text}");
+        assert!(outline_text.contains("pub fn ping"), "{outline_text}");
+
+        let sym = tool(&f, &bal, "Read", json!({"path": "demo.rs#Worker::ping"})).await;
+        assert_eq!(sym["result"]["isError"], false, "{sym}");
+        let sym_text = sym["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(sym_text.contains("\"pong\""), "{sym_text}");
+    }
 }

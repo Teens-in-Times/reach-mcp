@@ -61,6 +61,7 @@ pub struct InspectedFile {
 pub struct Inspection {
     pub source_task_id: Uuid,
     pub files: Vec<InspectedFile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub recorded_receipt: Option<Receipt>,
 }
 pub struct Commit {
@@ -179,7 +180,7 @@ pub fn inspect(root: &Path, id: Uuid, owner: &str, policy: &Policy) -> Result<In
         policy.check(&f.path)?;
         let current = Version::of(changes::bytes(&f.path)?.as_deref());
         files.push(InspectedFile {
-            path: f.path,
+            path: crate::policy::clean_path(&f.path),
             matches_before: f.before == current,
             matches_proposed: f.proposed == current,
             before: f.before,
@@ -196,6 +197,19 @@ pub fn inspect(root: &Path, id: Uuid, owner: &str, policy: &Policy) -> Result<In
         },
     })
 }
+fn normalize_version_key(path: &Path) -> String {
+    let mut s = path.to_string_lossy().replace('/', "\\");
+    if let Some(rest) = s.strip_prefix(r"\\?\")
+        && !rest.starts_with("UNC\\")
+    {
+        s = rest.to_owned();
+    }
+    if cfg!(windows) {
+        s.to_lowercase()
+    } else {
+        path.to_string_lossy().into_owned()
+    }
+}
 pub fn restore_plan(
     root: &Path,
     id: Uuid,
@@ -209,11 +223,20 @@ pub fn restore_plan(
             "Restore requires an explicit expected version for every journal path",
         ));
     }
+    let normalized_versions: std::collections::HashMap<String, &Version> = versions
+        .iter()
+        .map(|(p, v)| (normalize_version_key(p), v))
+        .collect();
     let mut changes = Vec::new();
     for (i, f) in m.files.into_iter().enumerate() {
         policy.check(&f.path)?;
         let before = changes::bytes(&f.path)?;
-        if versions.get(&f.path) != Some(&Version::of(before.as_deref())) {
+        let expected = versions.get(&f.path).or_else(|| {
+            normalized_versions
+                .get(&normalize_version_key(&f.path))
+                .copied()
+        });
+        if expected != Some(&Version::of(before.as_deref())) {
             return Err(Failure::conflict(format!(
                 "Recovery target changed: {}",
                 f.path.display()

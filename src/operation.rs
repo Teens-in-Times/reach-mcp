@@ -39,7 +39,7 @@ impl<const MIN: u64, const MAX: u64> JsonSchema for Number<MIN, MAX> {
             .unwrap()
     }
 }
-pub type Wait = Number<0, 30>;
+pub type Wait = Number<0, 300>;
 pub type Limit = Number<4, 12000>;
 #[derive(Debug, Clone, Serialize)]
 #[serde(transparent)]
@@ -84,8 +84,26 @@ macro_rules! args {
     };
 }
 args!(ReadArgs {
-    pub paths: Sequence<String,1,20>, pub cwd: Option<PathBuf>,
+    /// Paths to read (files, directories, or PNG/JPEG/GIF/WebP images). Files may append `:LINE`, `:START-END`, or `#SymbolName`.
+    #[serde(default)] pub paths: Option<Sequence<String,1,20>>,
+    /// Optional singular path shorthand (alternative to `paths`).
+    #[serde(default)] pub path: Option<String>,
+    pub cwd: Option<PathBuf>,
     pub offset: Option<Number<1, 4294967295>>, pub limit: Option<Number<1, 2000>>,
+    /// When true and no offset/range is given, read the last `limit` lines of each text file.
+    #[serde(default)] pub tail: bool,
+    /// Directory listing depth (1 = immediate children; 2..=4 = compact recursive tree skipping .git/node_modules/target).
+    #[serde(default)] pub depth: Option<Number<1, 4>>,
+    /// Conditional diff-read: pass a previously seen 12+ hex SHA-256 prefix; returns 1-line `unchanged` if identical, or a compact unified diff if changed and cached.
+    #[serde(default)] pub since_sha256: Option<String>,
+    /// Return a compact AST/structural symbol outline with line ranges (Rust/Python/TS/JS/Markdown/TOML) instead of full file contents.
+    #[serde(default)] pub outline: bool,
+    /// Extract a specific named symbol (e.g. `Hand::open` or `shell`) with its exact line range.
+    #[serde(default)] pub symbol: Option<String>,
+    /// Maximum pixel dimension for auto-resized images (default 1568). Ignored when `original_image: true`.
+    #[serde(default)] pub max_image_dim: Option<Number<256, 4096>>,
+    /// When true, return original unmodified image bytes (up to 8 MiB) without resizing/transcoding.
+    #[serde(default)] pub original_image: bool,
 });
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
@@ -109,24 +127,68 @@ args!(WriteArgs {
     #[serde(default)]pub preview:bool,
     pub cwd: Option<PathBuf>, pub operation_id: Option<Uuid>,
 });
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EditOp {
+    /// Exact text to replace (omit when using `start_line`/`end_line`).
+    #[serde(default)]
+    pub old_string: Option<String>,
+    /// 1-based inclusive start line to replace (guarded by `expected_sha256`; omit `old_string`).
+    #[serde(default)]
+    pub start_line: Option<Number<1, 4294967295>>,
+    /// 1-based inclusive end line to replace (defaults to `start_line`).
+    #[serde(default)]
+    pub end_line: Option<Number<1, 4294967295>>,
+    pub new_string: String,
+    #[serde(default)]
+    pub replace_all: bool,
+}
 args!(EditArgs {
-    pub path: String, pub old_string: String, pub new_string: String, pub expected_sha256: String,
+    pub path: String,
+    /// Single replacement source text (omit when using `edits` or `start_line`).
+    #[serde(default)] pub old_string: Option<String>,
+    /// 1-based inclusive start line for range replacement (guarded by `expected_sha256`; omit `old_string`).
+    #[serde(default)] pub start_line: Option<Number<1, 4294967295>>,
+    /// 1-based inclusive end line for range replacement (defaults to `start_line`).
+    #[serde(default)] pub end_line: Option<Number<1, 4294967295>>,
+    /// Single replacement text (omit when using `edits`).
+    #[serde(default)] pub new_string: Option<String>,
+    /// Multiple ordered replacements applied to the same file in one version-guarded step (non-overlapping line-range edits apply cleanly bottom-to-top using original line numbers).
+    #[serde(default)] pub edits: Option<Sequence<EditOp, 1, 50>>,
+    pub expected_sha256: String,
     #[serde(default)] pub replace_all: bool,
-    #[serde(default)]pub preview:bool,
+    #[serde(default)] pub preview: bool,
     pub cwd: Option<PathBuf>, pub operation_id: Option<Uuid>,
 });
 args!(GlobArgs {
-    pub pattern: String, pub path: Option<String>, pub cwd: Option<PathBuf>, pub limit: Option<Number<1, 2000>>,
+    pub pattern: String, pub path: Option<String>, pub cwd: Option<PathBuf>,
+    #[serde(default)] pub include_ignored: bool,
+    pub limit: Option<Number<1, 2000>>,
 });
 args!(GrepArgs {
     pub pattern: String, pub path: Option<String>, pub glob: Option<String>, pub cwd: Option<PathBuf>,
     #[serde(default)] pub fixed_strings: bool,
     #[serde(default)] pub case_insensitive: bool,
     #[serde(default)] pub files_only: bool,
+    #[serde(default)] pub include_ignored: bool,
+    /// Number of context lines before and after each match (like `rg -C`).
+    pub context: Option<Number<0, 10>>,
+    /// Maximum matches returned from any single file.
+    pub max_per_file: Option<Number<1, 500>>,
     pub limit: Option<Number<1, 1000>>,
 });
 args!(ShellArgs {
-    pub command: String, pub cwd: Option<PathBuf>, pub operation_id: Option<Uuid>,
+    /// Shell command string (interpreted by pwsh/powershell/cmd/bash). Provide either `command` or `argv`.
+    #[serde(default)] pub command: Option<String>,
+    /// Direct executable argv (e.g. `["git","status"]` or `["python","-"]`). Skips shell startup (~20ms) and avoids all shell quoting; mutually exclusive with `command`.
+    #[serde(default)] pub argv: Option<Sequence<String, 1, 128>>,
+    pub cwd: Option<PathBuf>, pub operation_id: Option<Uuid>,
+    /// Optional per-call shell override (pwsh, powershell, cmd, bash) when using `command`.
+    #[serde(default)] pub shell: Option<crate::ShellKind>,
+    /// Optional environment variables added/overridden for this command.
+    #[serde(default)] pub env: BTreeMap<String, String>,
+    /// Optional one-shot stdin text written immediately to the child process and closed (unless keep_stdin is true); ideal for multiline `python -` or `node -` scripts without shell quoting.
+    #[serde(default)] pub stdin: Option<String>,
     #[serde(default)] pub keep_stdin: bool,
     pub wait_seconds: Option<Wait>, pub timeout_seconds: Option<Number<1, 86400>>,
 });
@@ -135,21 +197,69 @@ args!(TasksArgs {
 });
 args!(TaskId { pub task_id: Uuid });
 args!(PatchArgs {
+    /// Multi-file patch: either `*** Begin Patch` ... `*** End Patch` (supporting `*** Add/Update/Delete File: <rel> [@<hash>]`, `@@ [anchor]`) OR standard Unified Diff (`--- a/<rel>`, `+++ b/<rel>`, `@@ ... @@`).
     pub patch: String,
-    /// Required for every existing source file. New paths must not exist.
+    /// Required SHA-256 (12+ hex prefix or full 64-char) for every existing source file unless given inline via `@<hash>`. New paths must not exist.
     #[serde(default)] pub expected_sha256: BTreeMap<String, String>,
     #[serde(default)] pub preview: bool,
     pub cwd: Option<PathBuf>, pub operation_id: Option<Uuid>,
 });
 args!(PollArgs {
-    pub task_id: Uuid, pub wait_seconds: Option<Wait>, pub stdout_offset: Option<u64>, pub stderr_offset: Option<u64>, pub limit: Option<Limit>,
+    pub task_id: Uuid, pub wait_seconds: Option<Wait>,
+    #[serde(alias = "cursor")] pub stdout_offset: Option<u64>,
+    pub stderr_offset: Option<u64>, pub limit: Option<Limit>,
+    /// When true and an offset is omitted, read the trailing `limit` bytes of that stream.
+    #[serde(default)] pub tail: bool,
     #[serde(default)] pub encoding:crate::jobs::OutputEncoding,
 });
 args!(InputArgs { pub task_id: Uuid, pub text: String, #[serde(default)] pub eof: bool });
-args!(ImageArgs { pub path: String, pub cwd: Option<PathBuf> });
+args!(ImageArgs {
+    pub path: String,
+    pub cwd: Option<PathBuf>,
+    /// Maximum pixel dimension for auto-resized images (default 1568).
+    #[serde(default)] pub max_image_dim: Option<Number<256, 4096>>,
+    /// Return original unmodified bytes (up to 8 MiB) without resizing.
+    #[serde(default)] pub original_image: bool,
+});
 args!(Empty {});
 args!(RunArgs { pub tool: String, pub arguments: serde_json::Map<String, Value> });
 args!(DiscoverArgs { pub tool: Option<String> });
+
+/// Balanced 6-tool profile composites: 100% typed JSON Schema with ~80% less schema weight
+/// than 20 native tools, aligned cleanly to read / write / exec approval tiers.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BalancedSearchArgs {
+    Glob(GlobArgs),
+    Grep(GrepArgs),
+}
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BalancedEditArgs {
+    Edit(EditArgs),
+    Write(WriteArgs),
+    Patch(PatchArgs),
+    Recover(RecoverArgs),
+}
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BalancedShellArgs {
+    Run(ShellArgs),
+    Poll(PollArgs),
+    Input(InputArgs),
+    Cancel(TaskId),
+    Tasks(TasksArgs),
+}
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BalancedTerminalArgs {
+    Open(crate::terminal::OpenArgs),
+    Read(crate::terminal::ReadArgs),
+    Input(crate::terminal::InputArgs),
+    Resize(crate::terminal::ResizeArgs),
+    Close(crate::terminal::Id),
+    List(Empty),
+}
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RecoveryAction {
@@ -190,6 +300,50 @@ macro_rules! operations {
             pub fn plan(&self,cwd:&std::path::Path,policy:&crate::policy::Policy)->Result<Vec<crate::changes::Change>> {match self {$(Self::$mutation(a)=>$planner(cwd,a,policy)),+}}
         }
         impl Operation {
+            pub fn decode_balanced(name: &str, args: Value) -> Result<Self> {
+                match name {
+                    "Read" => serde_json::from_value(args)
+                        .map(Self::Read)
+                        .map_err(|e| Failure::invalid(e.to_string())),
+                    "Info" => serde_json::from_value(args)
+                        .map(Self::Info)
+                        .map_err(|e| Failure::invalid(e.to_string())),
+                    "Search" => match serde_json::from_value::<BalancedSearchArgs>(args)
+                        .map_err(|e| Failure::invalid(e.to_string()))?
+                    {
+                        BalancedSearchArgs::Glob(a) => Ok(Self::Glob(a)),
+                        BalancedSearchArgs::Grep(a) => Ok(Self::Grep(a)),
+                    },
+                    "Edit" => match serde_json::from_value::<BalancedEditArgs>(args)
+                        .map_err(|e| Failure::invalid(e.to_string()))?
+                    {
+                        BalancedEditArgs::Edit(a) => Ok(Self::Edit(a)),
+                        BalancedEditArgs::Write(a) => Ok(Self::Write(a)),
+                        BalancedEditArgs::Patch(a) => Ok(Self::ApplyPatch(a)),
+                        BalancedEditArgs::Recover(a) => Ok(Self::Recover(a)),
+                    },
+                    "Shell" => match serde_json::from_value::<BalancedShellArgs>(args)
+                        .map_err(|e| Failure::invalid(e.to_string()))?
+                    {
+                        BalancedShellArgs::Run(a) => Ok(Self::Shell(a)),
+                        BalancedShellArgs::Poll(a) => Ok(Self::Poll(a)),
+                        BalancedShellArgs::Input(a) => Ok(Self::Input(a)),
+                        BalancedShellArgs::Cancel(a) => Ok(Self::Cancel(a)),
+                        BalancedShellArgs::Tasks(a) => Ok(Self::Tasks(a)),
+                    },
+                    "Terminal" => match serde_json::from_value::<BalancedTerminalArgs>(args)
+                        .map_err(|e| Failure::invalid(e.to_string()))?
+                    {
+                        BalancedTerminalArgs::Open(a) => Ok(Self::TerminalOpen(a)),
+                        BalancedTerminalArgs::Read(a) => Ok(Self::TerminalRead(a)),
+                        BalancedTerminalArgs::Input(a) => Ok(Self::TerminalInput(a)),
+                        BalancedTerminalArgs::Resize(a) => Ok(Self::TerminalResize(a)),
+                        BalancedTerminalArgs::Close(a) => Ok(Self::TerminalClose(a)),
+                        BalancedTerminalArgs::List(a) => Ok(Self::Terminals(a)),
+                    },
+                    _ => Err(Failure::invalid("Unknown balanced tool")),
+                }
+            }
             pub fn decode(name:&str,args:Value)->Result<Self> {match name {
                 $(stringify!($name)=>serde_json::from_value(args).map(Self::$name).map_err(|e|Failure::invalid(e.to_string())),)+
                 $(stringify!($mutation)=>serde_json::from_value(args).map(Self::$mutation).map_err(|e|Failure::invalid(e.to_string())),)+
@@ -199,7 +353,7 @@ macro_rules! operations {
             pub fn name(&self)->&'static str {self.kind().name()}
             pub fn scope(name:&str)->Option<&'static str> {match name {$(stringify!($name)=>Some($scope),)+$(stringify!($mutation)=>Some("write"),)+_=>None}}
             pub fn definitions()->Vec<rmcp::model::Tool> {vec![
-                $(crate::catalog::typed_tool::<$args>(stringify!($name),$description,$read_only,$scope=="exec"),)+
+                $(crate::catalog::typed_tool::<$args>(stringify!($name),$description,$read_only,matches!($scope,"exec"|"terminal")),)+
                 $(crate::catalog::typed_tool::<$margs>(stringify!($mutation),$mdescription,false,false)),+
             ]}
             pub(crate) async fn dispatch(self,ctx:crate::engine::Context<'_>)->Result<Reply> {match self {
@@ -212,33 +366,46 @@ macro_rules! operations {
                 $(Self::$name(r)=>{let _=r;false $(||$failure(r))?},)+
                 $(Self::$mutation(r)=>r.failed()),+
             }}
-            pub fn image(&self)->Option<&crate::image::Image> {if let Self::Image(i)=self{Some(i)}else{None}}
+            pub fn images(&self) -> Vec<&crate::image::Image> {
+                match self {
+                    Self::Image(i) => vec![i],
+                    Self::Read(batch) => batch
+                        .files
+                        .iter()
+                        .filter_map(|e| match e {
+                            crate::files::ReadEntry::Image(i) => Some(i),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                }
+            }
         }
     }
 }
 operations! {
     direct {
-        Read(ReadArgs)->crate::files::ReadBatch => read, "read", true, "Read bounded numbered UTF-8 text and SHA-256 versions, or list directories.";
-        Glob(GlobArgs)->crate::files::SearchResult => glob, "read", true, "Find bounded relative paths, respecting ignore files and workspace policy.";
-        Grep(GrepArgs)->crate::files::SearchResult => grep, "read", true, "Search UTF-8 files by regex or literal, respecting ignore files and workspace policy.";
-        Shell(ShellArgs)->crate::jobs::Report => shell, "exec", false, "Run one fresh shell with separate stdout/stderr. Waiting never repeats execution.",error=crate::results::task_failed;
+        Read(ReadArgs)->crate::files::ReadBatch => read, "read", true, "Read bounded numbered UTF-8 text (supports path:start-end) and SHA-256, or list directories.";
+        Glob(GlobArgs)->crate::files::SearchResult => glob, "read", true, "Find sorted relative paths, respecting ignore files and workspace policy.";
+        Grep(GrepArgs)->crate::files::SearchResult => grep, "read", true, "Search UTF-8 files by regex or literal with optional context lines, respecting policy.";
+        Shell(ShellArgs)->crate::jobs::Report => shell, "exec", false, "Run one fresh shell (supports optional shell/env) with separate stdout/stderr and head+tail preview.",error=crate::results::task_failed;
         Tasks(TasksArgs)->crate::results::TasksReply => tasks, "tasks", true, "Get or wait for an owned durable task, or list recent tasks. Interrupted work is never replayed.";
         Cancel(TaskId)->crate::jobs::Report => cancel, "tasks", false, "Cancel an owned command process tree or queued task; wait for its confirmed state.";
-        Poll(PollArgs)->crate::jobs::PollReport => poll, "tasks", true, "Read bounded stdout/stderr by byte cursor without repeating execution.";
+        Poll(PollArgs)->crate::jobs::PollReport => poll, "tasks", true, "Read bounded stdout/stderr by byte cursor or tail without repeating execution.";
         Input(InputArgs)->crate::results::InputReceipt => input, "exec", false, "Write bounded pipe stdin to a command created with keep_stdin. Distinct from a terminal.";
         Image(ImageArgs)->crate::image::Image => image, "read", true, "Read a local PNG, JPEG, GIF or WebP as native MCP image content, up to 8 MiB.";
-        Info(Empty)->crate::results::Info => info, "", true, "Report runtime and effective permissions.";
-        TerminalOpen(crate::terminal::OpenArgs)->crate::terminal::Record => terminal_open, "exec", false, "Open an owned persistent PTY with real terminal semantics. Returns terminal_id. cwd and environment persist inside this shell; optional operation_id deduplicates lost submissions.",error=crate::results::terminal_failed;
-        TerminalRead(crate::terminal::ReadArgs)->crate::terminal::ReadReceipt => terminal_read, "exec", true, "Reconnect/read an owned PTY. Default is a VT screen snapshot; since_screen suppresses unchanged screens. Stream/both returns raw base64 with byte cursors and explicit gaps.";
-        TerminalInput(crate::terminal::InputArgs)->crate::terminal::InputReceipt => terminal_input, "exec", false, "Send text or control keys to a PTY. Optional input_id prevents duplicate input. Queued or unknown delivery must be inspected, not blindly repeated.";
-        TerminalResize(crate::terminal::ResizeArgs)->crate::terminal::Record => terminal_resize, "exec", false, "Resize the actual PTY and its screen model; applications receive the OS terminal resize event.";
-        TerminalClose(crate::terminal::Id)->crate::terminal::Record => terminal_close, "exec", false, "Close an owned PTY and its process tree. Closing is distinct from confirmed process exit; read until closed.";
-        Terminals(Empty)->crate::results::TerminalList => terminals, "exec", true, "Recover owned terminal IDs and lifecycle metadata. Never reruns commands or recreates a terminal.";
+        Info(Empty)->crate::results::Info => info, "", true, "Report runtime, detected shells and effective permissions.";
+        TerminalOpen(crate::terminal::OpenArgs)->crate::terminal::Record => terminal_open, "terminal", false, "Open an owned persistent PTY with real terminal semantics. Returns terminal_id. cwd and environment persist inside this shell; optional operation_id deduplicates lost submissions.",error=crate::results::terminal_failed;
+        TerminalRead(crate::terminal::ReadArgs)->crate::terminal::ReadReceipt => terminal_read, "terminal", true, "Read an owned PTY screen/scrollback/raw stream. wait_seconds waits only when since_screen matches current screen or cursor is at end.";
+        TerminalInput(crate::terminal::InputArgs)->crate::terminal::InputReceipt => terminal_input, "terminal", false, "Send text, named keys, or ctrl/alt combos to a PTY. Optional input_id prevents duplicate input.";
+        TerminalResize(crate::terminal::ResizeArgs)->crate::terminal::Record => terminal_resize, "terminal", false, "Resize the actual PTY and its screen model; applications receive the OS terminal resize event.";
+        TerminalClose(crate::terminal::Id)->crate::terminal::Record => terminal_close, "terminal", false, "Close an owned PTY and its process tree. Closing is distinct from confirmed process exit; read until closed.";
+        Terminals(Empty)->crate::results::TerminalList => terminals, "terminal", true, "Recover owned terminal IDs and lifecycle metadata. Never reruns commands or recreates a terminal.";
         Recover(RecoverArgs)->crate::results::RecoveryReply => recover, "write", false, "Inspect an owned ended file task's durable before-images, or explicitly restore them with current per-path versions. Restoration is a new guarded task; interrupted work is never replayed.",error=crate::results::recovery_failed;
     }
     mutations {
         Write(WriteArgs) => crate::files::plan_write, "Create, replace or append UTF-8 content. Existing files require a current version; returns a durable task.",path=path;
-        Edit(EditArgs) => crate::files::plan_edit, "Replace exact text with a mandatory version guard. Ambiguous matches require more context or replace_all.",path=path;
-        ApplyPatch(PatchArgs) => crate::patch::plan, "Preview or apply a contextual patch. Per-file version guards, summaries and rollback outcomes; no multi-file atomicity.";
+        Edit(EditArgs) => crate::files::plan_edit, "Replace exact text (single or batch `edits`) with mandatory SHA-256 guard and CRLF adaptation.",path=path;
+        ApplyPatch(PatchArgs) => crate::patch::plan, "Preview or apply a contextual multi-file patch (supports @@ anchors). Per-file version guards and rollback outcomes.";
     }
 }

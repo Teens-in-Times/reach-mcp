@@ -7,27 +7,45 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandOutput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    #[serde(default)]
     pub stdout: String,
+    #[serde(default)]
     pub stderr: String,
+    /// Rolling tail snippet captured when stdout exceeded the head preview cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout_tail: Option<String>,
+    /// Rolling tail snippet captured when stderr exceeded the head preview cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr_tail: Option<String>,
     pub stdout_bytes: u64,
     pub stderr_bytes: u64,
     pub stdout_stored: u64,
     pub stderr_stored: u64,
     pub stdout_next_offset: u64,
     pub stderr_next_offset: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub stdout_encoding_errors: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub stderr_encoding_errors: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub output_truncated: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub logs_truncated: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum TaskOutput {
-    Command(CommandOutput),
+    Command(Box<CommandOutput>),
     Files(Receipt),
 }
 #[derive(Debug, Serialize)]
@@ -54,6 +72,7 @@ pub struct Info {
     pub version: &'static str,
     pub os: &'static str,
     pub shell: &'static str,
+    pub available_shells: Vec<&'static str>,
     pub default_cwd: PathBuf,
     pub roots: Vec<PathBuf>,
     pub principal: String,
@@ -82,7 +101,16 @@ impl MutationReply {
     }
 }
 pub fn task_failed(r: &Report) -> bool {
-    r.phase.is_failure()
+    match &r.phase {
+        // A shell command that ran cleanly to exit (even exit != 0, e.g. pytest/rg/cargo check)
+        // is a valid observation, not a tool crash. Avoid marking MCP isError=true so agent
+        // hosts don't treat routine exit-1 commands as failed tool executions.
+        crate::jobs::Phase::Failed {
+            error,
+            result: Some(TaskOutput::Command(_)),
+        } if error.code == crate::error::Code::ExecutionFailed => false,
+        other => other.is_failure(),
+    }
 }
 pub fn terminal_failed(r: &terminal::Record) -> bool {
     r.state == terminal::State::Interrupted
