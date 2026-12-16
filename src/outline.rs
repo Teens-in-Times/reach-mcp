@@ -188,15 +188,8 @@ fn clean_sig(raw: &str) -> String {
         .unwrap_or(&first_line)
         .trim_end_matches(':')
         .trim();
-    let mut out = String::new();
-    let mut chars = cut.chars();
-    for _ in 0..140 {
-        match chars.next() {
-            Some(c) => out.push(c),
-            None => return out,
-        }
-    }
-    if chars.next().is_some() {
+    let (mut out, truncated) = crate::util::truncate_chars(cut, 140);
+    if truncated {
         out.push_str("...");
     }
     out

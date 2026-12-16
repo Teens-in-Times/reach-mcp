@@ -1,0 +1,270 @@
+use super::{
+    Attributes, Job, create_restricted_primary_token, pipe, process_cwd, quote, resolve_executable,
+    wide,
+};
+use anyhow::{Result, ensure};
+use std::{
+    ffi::{OsStr, OsString},
+    fs::File,
+    io, mem,
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
+    path::Path,
+    ptr,
+    sync::Arc,
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    },
+    System::Threading::*,
+};
+pub(crate) enum CommandLine<'a> {
+    Args(&'a [&'a str]),
+    Raw(&'a str),
+}
+pub(crate) struct PipedProcess {
+    pub(crate) process: OwnedHandle,
+    pub(crate) job: Arc<Job>,
+    pub(crate) pid: u32,
+    pub(crate) stdin: Option<File>,
+    pub(crate) stdout: File,
+    pub(crate) stderr: File,
+}
+pub(crate) fn wait_process(process: &OwnedHandle) -> io::Result<Option<i32>> {
+    if unsafe { WaitForSingleObject(process.as_raw_handle() as _, INFINITE) } != WAIT_OBJECT_0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut code = 0u32;
+    if unsafe { GetExitCodeProcess(process.as_raw_handle() as _, &mut code) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Some(code as i32))
+}
+fn open_nul_read() -> io::Result<File> {
+    let nul: Vec<u16> = "\\\\.\\NUL\0".encode_utf16().collect();
+    let handle = unsafe {
+        CreateFileW(
+            nul.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_handle(handle as _) })
+}
+fn set_inheritable(file: &File) -> io::Result<()> {
+    if unsafe {
+        SetHandleInformation(
+            file.as_raw_handle() as _,
+            HANDLE_FLAG_INHERIT,
+            HANDLE_FLAG_INHERIT,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+/// Spawn a hidden child process attached to a kill-on-close Job Object BEFORE its main
+/// thread resumes, inheriting strictly the three stdio handles. No stdin handshake needed.
+pub(crate) fn spawn_piped_in_job(
+    program: &str,
+    args: CommandLine<'_>,
+    cwd: &Path,
+    extra_env: &std::collections::BTreeMap<String, String>,
+    keep_stdin: bool,
+    limits: &crate::config::ExecLimits,
+) -> Result<PipedProcess> {
+    let custom_path = extra_env
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| OsStr::new(v.as_str()));
+    let resolved = resolve_executable(Path::new(program), cwd, custom_path)?;
+    let is_batch = resolved
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    let (exe_path, mut command_line) = if is_batch {
+        let cmd_exe = resolve_executable(Path::new("cmd.exe"), cwd, custom_path)?;
+        let mut cl = Vec::new();
+        quote(cmd_exe.as_os_str(), &mut cl)?;
+        for tok in ["/d", "/c"] {
+            cl.push(32);
+            cl.extend(tok.encode_utf16());
+        }
+        cl.push(32);
+        quote(resolved.as_os_str(), &mut cl)?;
+        match args {
+            CommandLine::Args(items) => {
+                for a in items {
+                    cl.push(32);
+                    quote(OsStr::new(a), &mut cl)?;
+                }
+            }
+            CommandLine::Raw(raw) => {
+                let w: Vec<u16> = OsStr::new(raw).encode_wide().collect();
+                ensure!(!w.contains(&0), "NUL in process arguments");
+                cl.push(32);
+                cl.extend(w);
+            }
+        }
+        (cmd_exe, cl)
+    } else {
+        let mut cl = Vec::new();
+        quote(resolved.as_os_str(), &mut cl)?;
+        match args {
+            CommandLine::Args(items) => {
+                for a in items {
+                    cl.push(32);
+                    quote(OsStr::new(a), &mut cl)?;
+                }
+            }
+            CommandLine::Raw(raw) => {
+                let w: Vec<u16> = OsStr::new(raw).encode_wide().collect();
+                ensure!(!w.contains(&0), "NUL in process arguments");
+                cl.push(32);
+                cl.extend(w);
+            }
+        }
+        (resolved, cl)
+    };
+    command_line.push(0);
+    ensure!(
+        command_line.len() <= 32767,
+        "Command line exceeds Windows 32767-character limit"
+    );
+    let exe_wide = wide(exe_path.as_os_str())?;
+    let clean_cwd = process_cwd(cwd);
+    let cwd_wide = wide(clean_cwd.as_os_str())?;
+    let env_block = if extra_env.is_empty() {
+        None
+    } else {
+        let mut merged: std::collections::BTreeMap<String, (OsString, OsString)> =
+            std::collections::BTreeMap::new();
+        for (k, v) in std::env::vars_os() {
+            merged.insert(k.to_string_lossy().to_uppercase(), (k, v));
+        }
+        for (k, v) in extra_env {
+            ensure!(
+                !k.is_empty() && !k.contains(['=', '\0']) && !v.contains('\0'),
+                "Invalid environment variable"
+            );
+            merged.insert(k.to_uppercase(), (OsString::from(k), OsString::from(v)));
+        }
+        let mut block = Vec::new();
+        for (_, (k, v)) in merged {
+            block.extend(k.encode_wide());
+            block.push(b'=' as u16);
+            block.extend(v.encode_wide());
+            block.push(0);
+        }
+        block.push(0);
+        Some(block)
+    };
+    let (stdin_child, stdin_parent) = if keep_stdin {
+        let (r, w) = pipe()?;
+        (r, Some(w))
+    } else {
+        (open_nul_read()?, None)
+    };
+    let (stdout_read, stdout_write) = pipe()?;
+    let (stderr_read, stderr_write) = pipe()?;
+    set_inheritable(&stdin_child)?;
+    set_inheritable(&stdout_write)?;
+    set_inheritable(&stderr_write)?;
+    let job = Job::with_limits(limits)?;
+    let jobs = [job.handle()];
+    let inherited = [
+        stdin_child.as_raw_handle() as HANDLE,
+        stdout_write.as_raw_handle() as HANDLE,
+        stderr_write.as_raw_handle() as HANDLE,
+    ];
+    let mut attrs = Attributes::new(2)?;
+    attrs.set(
+        PROC_THREAD_ATTRIBUTE_JOB_LIST,
+        jobs.as_ptr() as _,
+        mem::size_of_val(&jobs),
+    )?;
+    attrs.set(
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+        inherited.as_ptr() as _,
+        mem::size_of_val(&inherited),
+    )?;
+    let mut startup: STARTUPINFOEXW = unsafe { mem::zeroed() };
+    startup.StartupInfo.cb = mem::size_of_val(&startup) as _;
+    startup.lpAttributeList = attrs.list;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = inherited[0];
+    startup.StartupInfo.hStdOutput = inherited[1];
+    startup.StartupInfo.hStdError = inherited[2];
+    let mut info: PROCESS_INFORMATION = unsafe { mem::zeroed() };
+    let mut flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_SUSPENDED;
+    if env_block.is_some() {
+        flags |= CREATE_UNICODE_ENVIRONMENT;
+    }
+    let spawned = if limits.restricted_token {
+        let token = create_restricted_primary_token()?;
+        unsafe {
+            CreateProcessAsUserW(
+                token.as_raw_handle() as _,
+                exe_wide.as_ptr(),
+                command_line.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                1,
+                flags,
+                env_block.as_ref().map_or(ptr::null(), |b| b.as_ptr() as _),
+                cwd_wide.as_ptr(),
+                &startup.StartupInfo,
+                &mut info,
+            )
+        }
+    } else {
+        unsafe {
+            CreateProcessW(
+                exe_wide.as_ptr(),
+                command_line.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                1,
+                flags,
+                env_block.as_ref().map_or(ptr::null(), |b| b.as_ptr() as _),
+                cwd_wide.as_ptr(),
+                &startup.StartupInfo,
+                &mut info,
+            )
+        }
+    };
+    ensure!(
+        spawned != 0,
+        "CreateProcess: {}",
+        io::Error::last_os_error()
+    );
+    drop(stdin_child);
+    drop(stdout_write);
+    drop(stderr_write);
+    let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess as _) };
+    let thread = unsafe { OwnedHandle::from_raw_handle(info.hThread as _) };
+    if unsafe { ResumeThread(thread.as_raw_handle() as _) } == u32::MAX {
+        let _ = job.terminate();
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(PipedProcess {
+        process,
+        job,
+        pid: info.dwProcessId,
+        stdin: stdin_parent,
+        stdout: stdout_read,
+        stderr: stderr_read,
+    })
+}

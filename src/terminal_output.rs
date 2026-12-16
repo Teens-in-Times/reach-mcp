@@ -62,9 +62,7 @@ pub struct Output {
     /// never re-hash an unchanged screen.
     version_cache: Option<String>,
 }
-fn is_false(b: &bool) -> bool {
-    !*b
-}
+use crate::util::is_false;
 #[derive(Debug, Serialize)]
 pub struct Gap {
     pub from: u64,

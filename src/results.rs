@@ -1,4 +1,5 @@
 //! Typed wire results. JSON conversion happens at the transport boundary.
+use crate::util::is_false;
 use crate::{
     auth::Profile,
     changes::Receipt,
@@ -7,9 +8,6 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-fn is_false(b: &bool) -> bool {
-    !*b
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandOutput {

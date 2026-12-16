@@ -16,9 +16,7 @@ const MAX_WIRE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SOURCE_BYTES: usize = 32 * 1024 * 1024;
 const TRANSCODE_THRESHOLD_BYTES: usize = 512 * 1024;
 
-fn is_false(b: &bool) -> bool {
-    !*b
-}
+use crate::util::is_false;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Image {

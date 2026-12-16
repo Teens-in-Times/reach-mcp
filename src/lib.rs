@@ -20,6 +20,7 @@ pub mod process;
 pub mod results;
 pub mod terminal;
 pub mod terminal_output;
+pub(crate) mod util;
 #[cfg(windows)]
 mod windows_pty;
 pub use config::{Config, ShellKind, SshConfig};

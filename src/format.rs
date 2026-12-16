@@ -427,21 +427,7 @@ fn render_report(r: &Report) -> String {
     let mut out = String::new();
     let status = job_state_name(r.phase.status());
     let _ = write!(out, "[{} {status}", r.tool.name());
-    let exit_code = match &r.phase {
-        Phase::Completed {
-            result: TaskOutput::Command(c),
-        }
-        | Phase::Failed {
-            result: Some(TaskOutput::Command(c)),
-            ..
-        }
-        | Phase::Cancelled {
-            result: Some(c), ..
-        }
-        | Phase::TimedOut { result: c } => c.exit_code,
-        _ => None,
-    };
-    if let Some(code) = exit_code {
+    if let Some(code) = r.phase.command().and_then(|c| c.exit_code) {
         let _ = write!(out, " exit={code}");
     }
     let _ = write!(out, " task={}", r.task_id);
@@ -592,21 +578,7 @@ fn render_poll(p: &PollReport) -> String {
     let mut out = String::new();
     let status = job_state_name(p.task.phase.status());
     let _ = write!(out, "[Poll {status}");
-    let exit_code = match &p.task.phase {
-        Phase::Completed {
-            result: TaskOutput::Command(c),
-        }
-        | Phase::Failed {
-            result: Some(TaskOutput::Command(c)),
-            ..
-        }
-        | Phase::Cancelled {
-            result: Some(c), ..
-        }
-        | Phase::TimedOut { result: c } => c.exit_code,
-        _ => None,
-    };
-    if let Some(code) = exit_code {
+    if let Some(code) = p.task.phase.command().and_then(|c| c.exit_code) {
         let _ = write!(out, " exit={code}");
     }
     let _ = writeln!(out, " task={}]", p.task.task_id);

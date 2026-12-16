@@ -7,16 +7,13 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
-    time::{SystemTime, UNIX_EPOCH},
+    time::SystemTime,
 };
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 pub fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    crate::util::now_secs()
 }
 pub fn secret() -> Result<String> {
     let mut bytes = [0u8; 32];

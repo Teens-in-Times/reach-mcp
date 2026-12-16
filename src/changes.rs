@@ -70,12 +70,7 @@ pub enum Outcome {
     RolledBack,
     RollbackFailed,
 }
-fn is_false(b: &bool) -> bool {
-    !*b
-}
-fn is_zero(n: &usize) -> bool {
-    *n == 0
-}
+use crate::util::{is_false, is_zero};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileReceipt {
     pub path: PathBuf,

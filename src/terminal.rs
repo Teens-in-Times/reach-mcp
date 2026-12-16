@@ -18,7 +18,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -150,9 +150,7 @@ impl State {
         matches!(self, Self::Starting | Self::Running | Self::Closing)
     }
 }
-fn is_false(b: &bool) -> bool {
-    !*b
-}
+use crate::util::is_false;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Record {
     pub terminal_id: Uuid,
@@ -258,10 +256,7 @@ pub struct Terminals {
     stopped: AtomicBool,
 }
 fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+    crate::util::now_ms()
 }
 fn unavailable() -> Failure {
     Failure::new(
