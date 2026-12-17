@@ -1,0 +1,1379 @@
+//! OpenAI Codex-style V8 Code Mode runtime for Reach.
+//!
+//! Each `Explore` / `Exec` call runs raw ES module JavaScript in a fresh V8 isolate with:
+//! - top-level `await` and concurrent `Promise.all` nested tool calls routed through `Hand`
+//! - `// @exec: {"yield_time_ms": ..., "max_output_tokens": ...}` pragma support
+//! - `store(key, value)` / `load(key)` deterministic-LRU persistence scoped by `(principal, rw_tier)`
+//! - `yield_control()` and `yield_time_ms` yielding random `cell_id`s resumed via `Wait`
+//! - `exit()` early successful termination, `setTimeout`/`clearTimeout`, `text`/`image`/`content`
+//! - `as_settled`/`stream_settled` promise combinators and `ALL_TOOLS` metadata
+pub(crate) mod runtime;
+pub mod schema;
+mod v8_init;
+pub mod worker;
+
+use crate::{
+    audit::Audit,
+    auth::Principal,
+    catalog,
+    engine::Hand,
+    error::{Code, Failure, Result},
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
+use std::{
+    collections::{HashMap, VecDeque},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::{Semaphore, mpsc as tokio_mpsc, oneshot};
+use uuid::Uuid;
+
+pub use runtime::OutputItem;
+pub use schema::{
+    DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_YIELD_TIME_MS, ToolSpecEntry, parse_exec_source,
+    render_tool_description, render_wait_description,
+};
+pub use worker::{WORKER_ARG, run_worker};
+
+const MAX_ACTIVE_CELLS_GLOBAL: usize = 16;
+const MAX_ACTIVE_CELLS_PER_PRINCIPAL: usize = 8;
+const MAX_CELL_LIFETIME: Duration = Duration::from_secs(600);
+const TERMINAL_GRACE_TTL: Duration = Duration::from_secs(60);
+const MAX_INFLIGHT_TOOLS_GLOBAL: usize = 32;
+const MAX_INFLIGHT_TOOLS_PER_CELL: usize = 8;
+const MAX_STORE_BUCKETS_GLOBAL: usize = 64;
+const MAX_IMAGES_PER_RESPONSE: usize = 8;
+const BYTES_PER_TOKEN: usize = 4;
+const REPLY_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CELL_OUTPUT_ITEMS: usize = 10_000;
+const MAX_CELL_OUTPUT_TEXT_BYTES: usize = 1024 * 1024;
+const CELL_MISSING_RECOVERY: &str =
+    "Only active yielded cells owned by your principal can be accessed.";
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExecArgs {
+    /// Raw ES module JavaScript source (supports top-level `await`, `tools.*`, `text()`, `image()`, `store()`, `load()`, `yield_control()`, `exit()`). Optional first-line pragma: `// @exec: {"yield_time_ms": 10000, "max_output_tokens": 10000}`.
+    pub code: String,
+    /// Optional wait budget in ms before yielding a running `cell_id` (default 10000, max 300000). Overrides pragma if provided.
+    #[serde(default)]
+    pub yield_time_ms: Option<u64>,
+    /// Optional output token budget for this response (default 10000, approx 4 bytes/token). Overrides pragma if provided.
+    #[serde(default)]
+    pub max_output_tokens: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WaitArgs {
+    /// Identifier of a running `Explore`/`Exec` cell returned in `Script running with cell ID ...`.
+    pub cell_id: String,
+    /// How long to wait for more output before yielding again in ms (default 10000, max 300000).
+    #[serde(default)]
+    pub yield_time_ms: Option<u64>,
+    /// Output token budget for this wait response (default 10000).
+    #[serde(default)]
+    pub max_tokens: Option<usize>,
+    /// When true, stops the running V8 isolate and cancels in-flight nested Shell tasks.
+    #[serde(default)]
+    pub terminate: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CellStatus {
+    Yielded,
+    Completed,
+    Failed,
+    Terminated,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CellOutput {
+    pub cell_id: String,
+    pub status: CellStatus,
+    pub wall_time_ms: u64,
+    pub items: Vec<OutputItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "crate::util::is_false")]
+    pub truncated: bool,
+}
+
+impl CellOutput {
+    /// Render the Codex-style concise text header + collected text output, plus separate native image items.
+    pub fn render(&self) -> (String, Vec<(String, String)>) {
+        let secs = (self.wall_time_ms as f64) / 1000.0;
+        let header = match self.status {
+            CellStatus::Yielded => format!("Script running with cell ID {}", self.cell_id),
+            CellStatus::Completed => "Script succeeded".to_string(),
+            CellStatus::Failed => "Script failed".to_string(),
+            CellStatus::Terminated => "Script terminated".to_string(),
+        };
+        let mut text = format!("{header}\nWall time {secs:.1} seconds\nOutput:\n");
+        let mut images = Vec::new();
+        for item in &self.items {
+            match item {
+                OutputItem::Text { text: t } => {
+                    text.push_str(t);
+                    if !t.ends_with('\n') {
+                        text.push('\n');
+                    }
+                }
+                OutputItem::Image {
+                    data, mime_type, ..
+                } => {
+                    images.push((data.clone(), mime_type.clone()));
+                }
+            }
+        }
+        if let Some(err) = &self.error {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str("Error: ");
+            text.push_str(err);
+            text.push('\n');
+        }
+        if self.truncated {
+            text.push_str("[output truncated to token budget]\n");
+        }
+        (text.trim_end_matches('\n').to_string(), images)
+    }
+
+    pub fn is_error(&self) -> bool {
+        matches!(self.status, CellStatus::Failed) || self.error.is_some()
+    }
+}
+
+enum ActorRequest {
+    Observe {
+        yield_time: Duration,
+        max_tokens: usize,
+        reply: oneshot::Sender<CellOutput>,
+    },
+    Terminate {
+        max_tokens: usize,
+        reply: Option<oneshot::Sender<CellOutput>>,
+    },
+}
+
+struct CellHandle {
+    owner: String,
+    req_tx: tokio_mpsc::UnboundedSender<ActorRequest>,
+}
+
+/// Deterministic LRU bucket for `store()` / `load()`.
+#[derive(Default)]
+struct StoreBucket {
+    entries: HashMap<String, StoredEntry>,
+    total_bytes: usize,
+    seq: u64,
+    last_touched: u64,
+}
+
+struct StoredEntry {
+    value: Arc<JsonValue>,
+    bytes: usize,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct StoreRegistry {
+    /// Keyed by `(principal.id, has_mutating_scope)` so a read-only token cannot overwrite state
+    /// consumed by a read-write token sharing the same principal, while a single read-write token
+    /// shares `store()`/`load()` seamlessly between its `Explore` and `Exec` calls.
+    buckets: HashMap<(String, bool), StoreBucket>,
+    global_seq: u64,
+}
+
+/// Owned by `Hand`; manages active V8 cells and per-principal `store()`/`load()` state.
+pub struct CodeMode {
+    cells: Arc<Mutex<HashMap<String, CellHandle>>>,
+    stores: Arc<Mutex<StoreRegistry>>,
+    global_tool_slots: Arc<Semaphore>,
+    all_specs: Vec<ToolSpecEntry>,
+    backend: worker::RuntimeBackend,
+    #[cfg(test)]
+    cell_lifetime_override: Mutex<Option<Duration>>,
+}
+
+impl Default for CodeMode {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CodeMode {
+    pub fn new() -> Self {
+        #[cfg(test)]
+        let backend = worker::RuntimeBackend::InProcess;
+        #[cfg(not(test))]
+        let backend = worker::RuntimeBackend::Worker(None);
+        Self::with_backend(backend)
+    }
+
+    /// Construct a `CodeMode` service backed by an explicit `reach` worker executable path
+    /// (useful for integration tests invoking `CARGO_BIN_EXE_reach`).
+    pub fn with_worker_exe(exe: PathBuf) -> Self {
+        Self::with_backend(worker::RuntimeBackend::Worker(Some(exe)))
+    }
+
+    fn with_backend(backend: worker::RuntimeBackend) -> Self {
+        let all_specs = schema::build_specs(&catalog::tools());
+        Self {
+            cells: Arc::new(Mutex::new(HashMap::new())),
+            stores: Arc::new(Mutex::new(StoreRegistry::default())),
+            global_tool_slots: Arc::new(Semaphore::new(MAX_INFLIGHT_TOOLS_GLOBAL)),
+            all_specs,
+            backend,
+            #[cfg(test)]
+            cell_lifetime_override: Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_cell_lifetime_for_test(&self, lifetime: Duration) {
+        *self.cell_lifetime_override.lock().expect("lifetime") = Some(lifetime);
+    }
+
+    fn cell_lifetime(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(d) = *self.cell_lifetime_override.lock().expect("lifetime") {
+            return d;
+        }
+        MAX_CELL_LIFETIME
+    }
+
+    pub fn active_count(&self) -> usize {
+        let mut map = self.cells.lock().expect("code_mode cells");
+        map.retain(|_, h| !h.req_tx.is_closed());
+        map.len()
+    }
+
+    /// Terminate all currently active V8 cells (called on graceful server shutdown).
+    pub fn shutdown(&self) {
+        let handles: Vec<tokio_mpsc::UnboundedSender<ActorRequest>> = {
+            let mut map = self.cells.lock().expect("code_mode cells");
+            map.drain().map(|(_, h)| h.req_tx).collect()
+        };
+        for tx in handles {
+            let _ = tx.send(ActorRequest::Terminate {
+                max_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
+                reply: None,
+            });
+        }
+    }
+
+    /// Filter cached tool specs to those permitted by `principal` (and optionally read-only).
+    pub fn enabled_specs(&self, principal: &Principal, read_only: bool) -> Vec<ToolSpecEntry> {
+        self.all_specs
+            .iter()
+            .filter(|s| principal.allows(&s.op_name) && (!read_only || s.read_only))
+            .cloned()
+            .collect()
+    }
+
+    fn has_mutating_scope(&self, principal: &Principal) -> bool {
+        self.all_specs
+            .iter()
+            .any(|s| !s.read_only && principal.allows(&s.op_name))
+    }
+
+    /// Start a fresh V8 isolate cell and wait up to `yield_time_ms` for output or completion.
+    pub async fn execute(
+        &self,
+        hand: Hand,
+        principal: Principal,
+        read_only: bool,
+        args: ExecArgs,
+    ) -> Result<CellOutput> {
+        let parsed =
+            schema::parse_exec_source(&args.code, args.yield_time_ms, args.max_output_tokens)
+                .map_err(Failure::invalid)?;
+
+        let specs = Arc::new(self.enabled_specs(&principal, read_only));
+        let allowed_ops: std::collections::HashSet<String> =
+            specs.iter().map(|s| s.op_name.clone()).collect();
+        let store_key = (principal.id.clone(), self.has_mutating_scope(&principal));
+
+        // Non-sequential random cell_id prevents cross-principal cell count/ID enumeration.
+        let cell_id = format!("cell-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let (req_tx, req_rx) = tokio_mpsc::unbounded_channel();
+        {
+            let mut cells = self.cells.lock().expect("code_mode cells");
+            cells.retain(|_, h| !h.req_tx.is_closed());
+            if cells.len() >= MAX_ACTIVE_CELLS_GLOBAL {
+                return Err(Failure::new(
+                    Code::CapacityExceeded,
+                    format!("Too many active code-mode cells (limit {MAX_ACTIVE_CELLS_GLOBAL})"),
+                    "Wait for or terminate an existing cell before starting a new one.",
+                ));
+            }
+            let owned = cells.values().filter(|h| h.owner == principal.id).count();
+            if owned >= MAX_ACTIVE_CELLS_PER_PRINCIPAL {
+                return Err(Failure::new(
+                    Code::CapacityExceeded,
+                    format!(
+                        "Too many active code-mode cells for this principal (limit {MAX_ACTIVE_CELLS_PER_PRINCIPAL})"
+                    ),
+                    "Call Wait(cell_id, terminate=true) on finished or unneeded cells.",
+                ));
+            }
+            cells.insert(
+                cell_id.clone(),
+                CellHandle {
+                    owner: principal.id.clone(),
+                    req_tx,
+                },
+            );
+        }
+
+        let initial_store = {
+            let mut reg = self.stores.lock().expect("code_mode stores");
+            reg.global_seq += 1;
+            let gseq = reg.global_seq;
+            if let Some(bucket) = reg.buckets.get_mut(&store_key) {
+                bucket.last_touched = gseq;
+                bucket
+                    .entries
+                    .iter()
+                    .map(|(k, e)| (k.clone(), (Arc::clone(&e.value), e.bytes)))
+                    .collect()
+            } else {
+                HashMap::new()
+            }
+        };
+
+        let terminated_flag = Arc::new(AtomicBool::new(false));
+        let (event_tx, event_rx) = tokio_mpsc::unbounded_channel();
+        let cmd_tx = match worker::spawn_backend(
+            &self.backend,
+            parsed.code,
+            specs,
+            initial_store,
+            Arc::clone(&terminated_flag),
+            event_tx,
+        )
+        .await
+        {
+            Ok(sender) => sender,
+            Err(err) => {
+                self.cells.lock().expect("code_mode cells").remove(&cell_id);
+                return Err(Failure::new(
+                    Code::Internal,
+                    err,
+                    "Retry or inspect executor logs.",
+                ));
+            }
+        };
+
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let now = Instant::now();
+        let initial_observer = PendingObserver {
+            deadline: now + Duration::from_millis(parsed.yield_time_ms),
+            started: now,
+            max_tokens: parsed.max_output_tokens,
+            reply: reply_tx,
+        };
+        let cell_lifetime = self.cell_lifetime();
+        tokio::spawn(run_cell_actor(
+            cell_id.clone(),
+            hand,
+            principal,
+            read_only,
+            store_key,
+            allowed_ops,
+            cmd_tx,
+            terminated_flag,
+            event_rx,
+            req_rx,
+            initial_observer,
+            cell_lifetime,
+            Arc::clone(&self.cells),
+            Arc::clone(&self.stores),
+            Arc::clone(&self.global_tool_slots),
+        ));
+
+        reply_rx.await.map_err(|_| {
+            Failure::new(
+                Code::Internal,
+                format!("Cell `{cell_id}` exited unexpectedly"),
+                "Retry the call.",
+            )
+        })
+    }
+
+    /// Resume a yielded cell (or terminate it), strictly verifying principal ownership with a
+    /// uniform error hint so callers cannot distinguish missing vs other-principal cell IDs.
+    pub async fn wait(&self, principal: &Principal, args: WaitArgs) -> Result<CellOutput> {
+        let missing = || {
+            Failure::new(
+                Code::NotFound,
+                format!("Unknown or already closed cell `{}`", args.cell_id),
+                CELL_MISSING_RECOVERY,
+            )
+        };
+        let req_tx = {
+            let mut cells = self.cells.lock().expect("code_mode cells");
+            cells.retain(|_, h| !h.req_tx.is_closed());
+            let Some(handle) = cells.get(&args.cell_id) else {
+                return Err(missing());
+            };
+            if handle.owner != principal.id {
+                return Err(missing());
+            }
+            handle.req_tx.clone()
+        };
+
+        let max_tokens = args
+            .max_tokens
+            .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
+            .clamp(schema::MIN_MAX_OUTPUT_TOKENS, schema::MAX_MAX_OUTPUT_TOKENS);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let req = if args.terminate {
+            ActorRequest::Terminate {
+                max_tokens,
+                reply: Some(reply_tx),
+            }
+        } else {
+            let yield_ms = args
+                .yield_time_ms
+                .unwrap_or(DEFAULT_YIELD_TIME_MS)
+                .clamp(1, schema::MAX_YIELD_TIME_MS);
+            ActorRequest::Observe {
+                yield_time: Duration::from_millis(yield_ms),
+                max_tokens,
+                reply: reply_tx,
+            }
+        };
+
+        req_tx.send(req).map_err(|_| missing())?;
+        reply_rx.await.map_err(|_| missing())
+    }
+}
+
+struct PendingObserver {
+    deadline: Instant,
+    started: Instant,
+    max_tokens: usize,
+    reply: oneshot::Sender<CellOutput>,
+}
+
+struct TerminalState {
+    status: CellStatus,
+    error: Option<String>,
+    at: Instant,
+}
+
+#[derive(Default)]
+struct TaskTracker {
+    terminated: bool,
+    ids: Vec<Uuid>,
+}
+
+struct ByteReservation {
+    counter: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for ByteReservation {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.counter.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+}
+
+fn try_reserve_bytes(
+    counter: &Arc<AtomicUsize>,
+    bytes: usize,
+    limit: usize,
+) -> Option<ByteReservation> {
+    counter
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            cur.checked_add(bytes).filter(|&next| next <= limit)
+        })
+        .ok()
+        .map(|_| ByteReservation {
+            counter: Arc::clone(counter),
+            bytes,
+        })
+}
+
+fn spawn_audit_detached(
+    audit: Arc<Audit>,
+    principal: Principal,
+    op: String,
+    started: Instant,
+    ok: bool,
+) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || {
+            let _ = audit.record(&principal, &op, started, ok);
+        });
+    }
+}
+
+struct AuditGuard {
+    audit: Arc<Audit>,
+    principal: Option<Principal>,
+    op: String,
+    started: Instant,
+}
+
+impl AuditGuard {
+    fn new(audit: Arc<Audit>, principal: Principal, op: String, started: Instant) -> Self {
+        Self {
+            audit,
+            principal: Some(principal),
+            op,
+            started,
+        }
+    }
+
+    async fn finish(mut self, ok: bool) {
+        if let Some(p) = self.principal.take() {
+            let audit = self.audit.clone();
+            let op = std::mem::take(&mut self.op);
+            let started = self.started;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = audit.record(&p, &op, started, ok);
+            })
+            .await;
+        }
+    }
+}
+
+impl Drop for AuditGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.principal.take() {
+            spawn_audit_detached(
+                self.audit.clone(),
+                p,
+                std::mem::take(&mut self.op),
+                self.started,
+                false,
+            );
+        }
+    }
+}
+
+/// Ensures the V8 worker and any tracked in-flight/queued tasks are always terminated/cancelled
+/// even if `run_cell_actor` is cancelled or panics.
+struct ActorDropGuard {
+    cell_id: String,
+    owner: String,
+    hand: Hand,
+    terminated_flag: Arc<AtomicBool>,
+    cmd_tx: worker::RuntimeSender,
+    active_tasks: Arc<Mutex<TaskTracker>>,
+    cells: Arc<Mutex<HashMap<String, CellHandle>>>,
+}
+
+impl ActorDropGuard {
+    fn stop_runtime_and_tasks(&self) {
+        self.terminated_flag.store(true, Ordering::SeqCst);
+        self.cmd_tx.terminate();
+        let task_ids = {
+            let mut st = self.active_tasks.lock().expect("active tasks");
+            st.terminated = true;
+            std::mem::take(&mut st.ids)
+        };
+        for tid in task_ids {
+            if let Ok(task) = self.hand.jobs.get_owned(&self.owner, tid) {
+                // `jobs.cancel` stops running/queued Shell tasks and queued file mutations, while
+                // refusing to interrupt an already-running file commit (preserving atomicity).
+                let _ = self.hand.jobs.cancel(&task);
+            }
+        }
+    }
+}
+
+impl Drop for ActorDropGuard {
+    fn drop(&mut self) {
+        self.stop_runtime_and_tasks();
+        self.cells
+            .lock()
+            .expect("code_mode cells")
+            .remove(&self.cell_id);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_cell_actor(
+    cell_id: String,
+    hand: Hand,
+    initial_principal: Principal,
+    read_only: bool,
+    store_key: (String, bool),
+    allowed_ops: std::collections::HashSet<String>,
+    cmd_tx: worker::RuntimeSender,
+    terminated_flag: Arc<AtomicBool>,
+    mut event_rx: tokio_mpsc::UnboundedReceiver<runtime::RuntimeEvent>,
+    mut req_rx: tokio_mpsc::UnboundedReceiver<ActorRequest>,
+    initial_observer: PendingObserver,
+    cell_lifetime: Duration,
+    cells: Arc<Mutex<HashMap<String, CellHandle>>>,
+    stores: Arc<Mutex<StoreRegistry>>,
+    global_tool_slots: Arc<Semaphore>,
+) {
+    let active_tasks: Arc<Mutex<TaskTracker>> = Arc::new(Mutex::new(TaskTracker::default()));
+    let guard = ActorDropGuard {
+        cell_id: cell_id.clone(),
+        owner: initial_principal.id.clone(),
+        hand: hand.clone(),
+        terminated_flag: Arc::clone(&terminated_flag),
+        cmd_tx: cmd_tx.clone(),
+        active_tasks: Arc::clone(&active_tasks),
+        cells: Arc::clone(&cells),
+    };
+
+    let cell_tool_slots = Arc::new(Semaphore::new(MAX_INFLIGHT_TOOLS_PER_CELL));
+    let pending_input_bytes = Arc::new(AtomicUsize::new(0));
+    let reply_budget_kib = runtime::MAX_PENDING_HOST_BYTES_PER_CELL.div_ceil(1024);
+    let reply_sem = Arc::new(Semaphore::new(reply_budget_kib));
+    let inflight_reply_kib: Arc<Mutex<HashMap<String, usize>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+
+    let mut buffer: VecDeque<OutputItem> = VecDeque::new();
+    let mut emitted_items_total = 0usize;
+    let mut emitted_text_total = 0usize;
+    let mut emitted_images_total = 0usize;
+    let mut emitted_image_bytes_total = 0usize;
+    let mut runtime_truncated = false;
+    let mut observer: Option<PendingObserver> = Some(initial_observer);
+    let mut terminal: Option<TerminalState> = None;
+    let mut yield_pending = false;
+    let mut cell_id_delivered = false;
+    let mut tool_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let hard_deadline = Instant::now() + cell_lifetime;
+
+    let abort_tools = |tasks: &mut Vec<tokio::task::JoinHandle<()>>| {
+        for t in tasks.drain(..) {
+            t.abort();
+        }
+    };
+
+    loop {
+        // 1. Always deliver an already-reached terminal state to an attached observer first.
+        if let Some(ref term) = terminal
+            && let Some(obs) = observer.take()
+        {
+            let (items, truncated) = drain_budgeted(&mut buffer, obs.max_tokens, runtime_truncated);
+            let _ = obs.reply.send(CellOutput {
+                cell_id: cell_id.clone(),
+                status: term.status,
+                wall_time_ms: obs.started.elapsed().as_millis() as u64,
+                items,
+                error: term.error.clone(),
+                truncated,
+            });
+            break;
+        }
+
+        // 2. Check hard lifetime / terminal grace TTL BEFORE flushing `yield_pending` so a cell
+        //    at its deadline returns `Terminated` (+ error) instead of `Yielded` + `NotFound`.
+        let now = Instant::now();
+        let effective_deadline = terminal
+            .as_ref()
+            .map(|t| (t.at + TERMINAL_GRACE_TTL).min(hard_deadline))
+            .unwrap_or(hard_deadline);
+        if now >= effective_deadline {
+            abort_tools(&mut tool_tasks);
+            guard.stop_runtime_and_tasks();
+            if let Some(obs) = observer.take() {
+                let (items, truncated) =
+                    drain_budgeted(&mut buffer, obs.max_tokens, runtime_truncated);
+                let _ = obs.reply.send(CellOutput {
+                    cell_id: cell_id.clone(),
+                    status: CellStatus::Terminated,
+                    wall_time_ms: obs.started.elapsed().as_millis() as u64,
+                    items,
+                    error: Some("Cell exceeded maximum 10-minute lifetime".to_string()),
+                    truncated,
+                });
+            }
+            break;
+        }
+
+        // 3. Flush observer if `yield_control()` was requested while observing.
+        if yield_pending && let Some(obs) = observer.take() {
+            yield_pending = false;
+            let (items, truncated) = drain_budgeted(&mut buffer, obs.max_tokens, runtime_truncated);
+            runtime_truncated = false;
+            let delivered = obs
+                .reply
+                .send(CellOutput {
+                    cell_id: cell_id.clone(),
+                    status: CellStatus::Yielded,
+                    wall_time_ms: obs.started.elapsed().as_millis() as u64,
+                    items,
+                    error: None,
+                    truncated,
+                })
+                .is_ok();
+            if delivered {
+                cell_id_delivered = true;
+            } else if !cell_id_delivered {
+                // Caller disconnected before ever receiving `cell_id`; do not leak quota.
+                abort_tools(&mut tool_tasks);
+                break;
+            }
+        }
+
+        let next_wake = observer
+            .as_ref()
+            .map(|o| o.deadline.min(effective_deadline))
+            .unwrap_or(effective_deadline);
+        let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(next_wake));
+        tokio::pin!(sleep);
+
+        tokio::select! {
+            biased;
+            event = event_rx.recv(), if terminal.is_none() => {
+                match event {
+                    Some(runtime::RuntimeEvent::Output(item)) => {
+                        if emitted_items_total >= MAX_CELL_OUTPUT_ITEMS {
+                            runtime_truncated = true;
+                            continue;
+                        }
+                        match &item {
+                            OutputItem::Text { text } => {
+                                if emitted_text_total.saturating_add(text.len())
+                                    > MAX_CELL_OUTPUT_TEXT_BYTES
+                                {
+                                    runtime_truncated = true;
+                                    continue;
+                                }
+                                emitted_text_total += text.len();
+                            }
+                            OutputItem::Image { data, .. } => {
+                                if emitted_images_total >= runtime::MAX_CELL_IMAGES
+                                    || emitted_image_bytes_total.saturating_add(data.len())
+                                        > runtime::MAX_CELL_IMAGE_B64_BYTES
+                                {
+                                    runtime_truncated = true;
+                                    continue;
+                                }
+                                emitted_images_total += 1;
+                                emitted_image_bytes_total += data.len();
+                            }
+                        }
+                        emitted_items_total += 1;
+                        buffer.push_back(item);
+                    }
+                    Some(runtime::RuntimeEvent::OutputTruncated) => {
+                        runtime_truncated = true;
+                    }
+                    Some(runtime::RuntimeEvent::YieldRequested) => {
+                        // Ignore stale yield requests when nobody is currently observing.
+                        if observer.is_some() {
+                            yield_pending = true;
+                        }
+                    }
+                    Some(runtime::RuntimeEvent::ToolAck { id }) => {
+                        if let Some(kib) = inflight_reply_kib
+                            .lock()
+                            .expect("inflight replies")
+                            .remove(&id)
+                        {
+                            reply_sem.add_permits(kib);
+                        }
+                    }
+                    Some(runtime::RuntimeEvent::ToolCall {
+                        id,
+                        op_name,
+                        input,
+                        input_bytes,
+                    }) => {
+                        let started = Instant::now();
+                        let audit_op = format!("code:{op_name}");
+                        if !allowed_ops.contains(&op_name) {
+                            spawn_audit_detached(
+                                hand.audit.clone(),
+                                initial_principal.clone(),
+                                audit_op,
+                                started,
+                                false,
+                            );
+                            cmd_tx.send_error_nonblocking(
+                                id,
+                                format!("Operation `{op_name}` is not permitted in this cell"),
+                            );
+                            continue;
+                        }
+                        let Some(input_reservation) = try_reserve_bytes(
+                            &pending_input_bytes,
+                            input_bytes.max(1),
+                            runtime::MAX_PENDING_HOST_BYTES_PER_CELL,
+                        ) else {
+                            drop(input);
+                            spawn_audit_detached(
+                                hand.audit.clone(),
+                                initial_principal.clone(),
+                                audit_op,
+                                started,
+                                false,
+                            );
+                            cmd_tx.send_error_nonblocking(
+                                id,
+                                format!(
+                                    "Pending nested tool input buffer exceeded ({} bytes); await existing calls first",
+                                    runtime::MAX_PENDING_HOST_BYTES_PER_CELL
+                                ),
+                            );
+                            continue;
+                        };
+                        let h = hand.clone();
+                        let fallback_principal = initial_principal.clone();
+                        let cred_id = initial_principal.credential_id.clone();
+                        let tx = cmd_tx.clone();
+                        let cell_sem = Arc::clone(&cell_tool_slots);
+                        let global_sem = Arc::clone(&global_tool_slots);
+                        let reply_slots = Arc::clone(&reply_sem);
+                        let inflight_replies = Arc::clone(&inflight_reply_kib);
+                        let tasks = Arc::clone(&active_tasks);
+                        let terminated = Arc::clone(&terminated_flag);
+                        let is_durable_task = matches!(
+                            op_name.as_str(),
+                            "Shell" | "Edit" | "Write" | "ApplyPatch" | "Recover"
+                        );
+                        tool_tasks.retain(|t| !t.is_finished());
+                        tool_tasks.push(tokio::spawn(async move {
+                            let _input_res = input_reservation;
+                            // Re-validate credential on every nested call so revocation & live root updates apply immediately.
+                            let refreshed = match h.auth_cache.load().await {
+                                Ok(store) => store.refresh_principal(&cred_id),
+                                Err(_) => None,
+                            };
+                            let Some(p) = refreshed else {
+                                AuditGuard::new(h.audit.clone(), fallback_principal, audit_op, started)
+                                    .finish(false)
+                                    .await;
+                                let _ = tx
+                                    .send_error(id, "Credential revoked or expired".to_string())
+                                    .await;
+                                return;
+                            };
+                            if !p.allows(&op_name)
+                                || (read_only && !h.code_mode.is_read_only_op(&op_name))
+                            {
+                                AuditGuard::new(h.audit.clone(), p, audit_op, started)
+                                    .finish(false)
+                                    .await;
+                                let _ = tx
+                                    .send_error(id, format!("Operation `{op_name}` is not permitted"))
+                                    .await;
+                                return;
+                            }
+                            let audit_guard =
+                                AuditGuard::new(h.audit.clone(), p.clone(), audit_op, started);
+                            // Acquire per-cell permit BEFORE global permit so one cell can hold at
+                            // most `MAX_INFLIGHT_TOOLS_PER_CELL` (8) of the 32 global slots.
+                            let Ok(_c_permit) = cell_sem.acquire_owned().await else { return; };
+                            let Ok(_g_permit) = global_sem.acquire_owned().await else { return; };
+                            if terminated.load(Ordering::Acquire) {
+                                return;
+                            }
+
+                            // Track in-flight/queued durable tasks without mutating `input["operation_id"]`,
+                            // so calls lacking an explicit `operation_id` stay ephemeral (`caller_id = false`)
+                            // and are reclaimed after expiry instead of consuming permanent ledger tombstones.
+                            let (tracked_task_id, internal_task_id) = if is_durable_task {
+                                let explicit = input
+                                    .as_object()
+                                    .and_then(|obj| obj.get("operation_id"))
+                                    .and_then(JsonValue::as_str)
+                                    .and_then(|s| Uuid::parse_str(s).ok());
+                                let (tid, synth) = match explicit {
+                                    Some(id) => (id, None),
+                                    None => {
+                                        let id = Uuid::new_v4();
+                                        (id, Some(id))
+                                    }
+                                };
+                                {
+                                    let mut st = tasks.lock().expect("active tasks");
+                                    if st.terminated {
+                                        return;
+                                    }
+                                    st.ids.push(tid);
+                                }
+                                (Some(tid), synth)
+                            } else {
+                                (None, None)
+                            };
+
+                            let res = h
+                                .execute_for_cancellable(
+                                    &p,
+                                    &op_name,
+                                    input,
+                                    terminated,
+                                    internal_task_id,
+                                )
+                                .await;
+                            drop(_input_res);
+                            if let Some(tid) = tracked_task_id {
+                                tasks
+                                    .lock()
+                                    .expect("active tasks")
+                                    .ids
+                                    .retain(|x| *x != tid);
+                            }
+
+                            let audit_ok = match &res {
+                                Ok(reply) => !reply.execution_failed(),
+                                Err(_) => false,
+                            };
+                            audit_guard.finish(audit_ok).await;
+
+                            match res {
+                                Ok(reply) if reply.execution_failed() => {
+                                    let _ = tx.send_error(id, crate::format::reply(&reply)).await;
+                                }
+                                Ok(reply) => match serde_json::to_value(&reply) {
+                                    Ok(mut value) => {
+                                        inject_reply_images(&reply, &mut value);
+                                        let reply_bytes = match serde_json::to_vec(&value) {
+                                            Ok(buf) => buf.len(),
+                                            Err(err) => {
+                                                let _ = tx
+                                                    .send_error(
+                                                        id,
+                                                        format!(
+                                                            "Failed to serialize tool reply: {err}"
+                                                        ),
+                                                    )
+                                                    .await;
+                                                return;
+                                            }
+                                        };
+                                        if reply_bytes > runtime::MAX_TOOL_REPLY_BYTES {
+                                            let _ = tx
+                                                .send_error(
+                                                    id,
+                                                    format!(
+                                                        "Tool reply exceeds {}-byte Code Mode budget; narrow the request or read fewer/smaller images.",
+                                                        runtime::MAX_TOOL_REPLY_BYTES
+                                                    ),
+                                                )
+                                                .await;
+                                            return;
+                                        }
+                                        let kib =
+                                            reply_bytes.div_ceil(1024).clamp(1, reply_budget_kib);
+                                        match tokio::time::timeout(
+                                            REPLY_BACKPRESSURE_TIMEOUT,
+                                            reply_slots.acquire_many(kib as u32),
+                                        )
+                                        .await
+                                        {
+                                            Ok(Ok(permit)) => {
+                                                inflight_replies
+                                                    .lock()
+                                                    .expect("inflight replies")
+                                                    .insert(id.clone(), kib);
+                                                permit.forget();
+                                                if !tx.send_response(id.clone(), value).await
+                                                    && let Some(n) = inflight_replies
+                                                        .lock()
+                                                        .expect("inflight replies")
+                                                        .remove(&id)
+                                                {
+                                                    reply_slots.add_permits(n);
+                                                }
+                                            }
+                                            Ok(Err(_)) => {}
+                                            Err(_) => {
+                                                drop(value);
+                                                let _ = tx
+                                                    .send_error(
+                                                        id,
+                                                        "Pending tool reply buffer is full; await previous calls without blocking the event loop.".to_string(),
+                                                    )
+                                                    .await;
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let _ = tx
+                                            .send_error(
+                                                id,
+                                                format!("Failed to serialize tool reply: {err}"),
+                                            )
+                                            .await;
+                                    }
+                                },
+                                Err(err) => {
+                                    let _ = tx.send_error(id, crate::format::failure(&err)).await;
+                                }
+                            }
+                        }));
+                    }
+                    Some(runtime::RuntimeEvent::Result { stored_writes, error_text }) => {
+                        if !stored_writes.is_empty() {
+                            merge_store(&stores, &store_key, stored_writes);
+                        }
+                        abort_tools(&mut tool_tasks);
+                        guard.stop_runtime_and_tasks();
+                        terminal = Some(TerminalState {
+                            status: if error_text.is_some() { CellStatus::Failed } else { CellStatus::Completed },
+                            error: error_text,
+                            at: Instant::now(),
+                        });
+                    }
+                    Some(runtime::RuntimeEvent::ThreadPanicked) => {
+                        abort_tools(&mut tool_tasks);
+                        guard.stop_runtime_and_tasks();
+                        terminal = Some(TerminalState {
+                            status: CellStatus::Failed,
+                            error: Some("V8 runtime worker thread panicked".to_string()),
+                            at: Instant::now(),
+                        });
+                    }
+                    Some(runtime::RuntimeEvent::WorkerFailed(msg)) => {
+                        abort_tools(&mut tool_tasks);
+                        guard.stop_runtime_and_tasks();
+                        terminal = Some(TerminalState {
+                            status: CellStatus::Failed,
+                            error: Some(msg),
+                            at: Instant::now(),
+                        });
+                    }
+                    None => {
+                        abort_tools(&mut tool_tasks);
+                        guard.stop_runtime_and_tasks();
+                        terminal = Some(TerminalState {
+                            status: CellStatus::Failed,
+                            error: Some("V8 runtime ended without returning a result".to_string()),
+                            at: Instant::now(),
+                        });
+                    }
+                }
+            }
+            req = req_rx.recv() => {
+                match req {
+                    Some(ActorRequest::Observe { yield_time, max_tokens, reply }) => {
+                        let started = Instant::now();
+                        if let Some(ref term) = terminal {
+                            let (items, truncated) =
+                                drain_budgeted(&mut buffer, max_tokens, runtime_truncated);
+                            let _ = reply.send(CellOutput {
+                                cell_id: cell_id.clone(),
+                                status: term.status,
+                                wall_time_ms: 0,
+                                items,
+                                error: term.error.clone(),
+                                truncated,
+                            });
+                            break;
+                        }
+                        if let Some(prev) = observer.take() {
+                            let (items, truncated) =
+                                drain_budgeted(&mut buffer, prev.max_tokens, runtime_truncated);
+                            runtime_truncated = false;
+                            let _ = prev.reply.send(CellOutput {
+                                cell_id: cell_id.clone(),
+                                status: CellStatus::Yielded,
+                                wall_time_ms: prev.started.elapsed().as_millis() as u64,
+                                items,
+                                error: None,
+                                truncated,
+                            });
+                        }
+                        yield_pending = false;
+                        observer = Some(PendingObserver {
+                            deadline: started + yield_time,
+                            started,
+                            max_tokens,
+                            reply,
+                        });
+                    }
+                    Some(ActorRequest::Terminate { max_tokens, reply }) => {
+                        abort_tools(&mut tool_tasks);
+                        guard.stop_runtime_and_tasks();
+                        let (status, error) = match &terminal {
+                            Some(term) => (term.status, term.error.clone()),
+                            None => (CellStatus::Terminated, None),
+                        };
+                        if let Some(prev) = observer.take() {
+                            let _ = prev.reply.send(CellOutput {
+                                cell_id: cell_id.clone(),
+                                status,
+                                wall_time_ms: prev.started.elapsed().as_millis() as u64,
+                                items: Vec::new(),
+                                error: error.clone(),
+                                truncated: false,
+                            });
+                        }
+                        if let Some(reply) = reply {
+                            let (items, truncated) =
+                                drain_budgeted(&mut buffer, max_tokens, runtime_truncated);
+                            let _ = reply.send(CellOutput {
+                                cell_id: cell_id.clone(),
+                                status,
+                                wall_time_ms: 0,
+                                items,
+                                error,
+                                truncated,
+                            });
+                        }
+                        break;
+                    }
+                    None => {
+                        abort_tools(&mut tool_tasks);
+                        break;
+                    }
+                }
+            }
+            () = async {
+                if let Some(obs) = observer.as_mut() {
+                    obs.reply.closed().await;
+                }
+            }, if !cell_id_delivered && observer.is_some() => {
+                // Initial caller disconnected before ever receiving `cell_id`; do not leak quota.
+                abort_tools(&mut tool_tasks);
+                break;
+            }
+            () = &mut sleep => {
+                // If the hard lifetime or grace TTL fired, let the top of the loop emit
+                // `Terminated` (+ error) rather than falsely returning `Yielded`.
+                if Instant::now() >= effective_deadline {
+                    continue;
+                }
+                if let Some(obs) = observer.take() {
+                    yield_pending = false;
+                    let (items, truncated) =
+                        drain_budgeted(&mut buffer, obs.max_tokens, runtime_truncated);
+                    runtime_truncated = false;
+                    let delivered = obs
+                        .reply
+                        .send(CellOutput {
+                            cell_id: cell_id.clone(),
+                            status: CellStatus::Yielded,
+                            wall_time_ms: obs.started.elapsed().as_millis() as u64,
+                            items,
+                            error: None,
+                            truncated,
+                        })
+                        .is_ok();
+                    if delivered {
+                        cell_id_delivered = true;
+                    } else if !cell_id_delivered {
+                        abort_tools(&mut tool_tasks);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    req_rx.close();
+    drop(guard);
+}
+
+impl CodeMode {
+    fn is_read_only_op(&self, op_name: &str) -> bool {
+        self.all_specs
+            .iter()
+            .find(|s| s.op_name == op_name)
+            .is_some_and(|s| s.read_only)
+    }
+}
+
+fn inject_image_fields(
+    obj: &mut serde_json::Map<String, JsonValue>,
+    img: &crate::image::Image,
+    count: &mut usize,
+    total_b64_bytes: &mut usize,
+) {
+    obj.insert("type".into(), JsonValue::String("image".into()));
+    obj.insert("mimeType".into(), JsonValue::String(img.mime_type.clone()));
+    if *count >= runtime::MAX_CELL_IMAGES
+        || total_b64_bytes.saturating_add(img.data.len()) > runtime::MAX_CELL_IMAGE_B64_BYTES
+    {
+        obj.insert("data_omitted".into(), JsonValue::Bool(true));
+        obj.insert(
+            "data_omitted_reason".into(),
+            JsonValue::String("Nested reply image budget (16 images / 16 MiB) exceeded".into()),
+        );
+        return;
+    }
+    *count += 1;
+    *total_b64_bytes += img.data.len();
+    obj.insert("data".into(), JsonValue::String(img.data.clone()));
+}
+
+fn inject_reply_images(reply: &crate::operation::Reply, value: &mut JsonValue) {
+    let mut count = 0usize;
+    let mut total_b64_bytes = 0usize;
+    match reply {
+        crate::operation::Reply::Image(img) => {
+            if let Some(obj) = value.as_object_mut() {
+                inject_image_fields(obj, img, &mut count, &mut total_b64_bytes);
+            }
+        }
+        crate::operation::Reply::Read(batch) => {
+            if let Some(arr) = value.get_mut("files").and_then(JsonValue::as_array_mut) {
+                for (entry, slot) in batch.files.iter().zip(arr.iter_mut()) {
+                    if let crate::files::ReadEntry::Image(img) = entry
+                        && let Some(obj) = slot.as_object_mut()
+                    {
+                        inject_image_fields(obj, img, &mut count, &mut total_b64_bytes);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Drain the current observation's buffer within `max_tokens` (text) and `MAX_IMAGES_PER_RESPONSE`
+/// (images) independently so overflowing images never discard text. Excess items for this
+/// observation are discarded cleanly and `truncated` is set to true.
+fn drain_budgeted(
+    buffer: &mut VecDeque<OutputItem>,
+    max_tokens: usize,
+    runtime_truncated: bool,
+) -> (Vec<OutputItem>, bool) {
+    let max_bytes = max_tokens.saturating_mul(BYTES_PER_TOKEN);
+    let mut used_bytes = 0usize;
+    let mut images = 0usize;
+    let mut items = Vec::new();
+    let mut text_truncated = false;
+    let mut images_truncated = false;
+
+    while let Some(item) = buffer.pop_front() {
+        match item {
+            OutputItem::Text { text } => {
+                if text_truncated {
+                    continue;
+                }
+                if used_bytes + text.len() <= max_bytes {
+                    used_bytes += text.len();
+                    items.push(OutputItem::Text { text });
+                } else {
+                    let remain = max_bytes.saturating_sub(used_bytes);
+                    if remain > 0 {
+                        let mut end = remain.min(text.len());
+                        while end > 0 && !text.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        if end > 0 {
+                            items.push(OutputItem::Text {
+                                text: text[..end].to_string(),
+                            });
+                        }
+                    }
+                    text_truncated = true;
+                }
+            }
+            OutputItem::Image {
+                data,
+                mime_type,
+                bytes,
+            } => {
+                if images < MAX_IMAGES_PER_RESPONSE {
+                    images += 1;
+                    items.push(OutputItem::Image {
+                        data,
+                        mime_type,
+                        bytes,
+                    });
+                } else {
+                    images_truncated = true;
+                }
+            }
+        }
+    }
+    (
+        items,
+        runtime_truncated || text_truncated || images_truncated,
+    )
+}
+
+fn merge_store(
+    stores: &Arc<Mutex<StoreRegistry>>,
+    key: &(String, bool),
+    writes: Vec<(String, Arc<JsonValue>, usize)>,
+) {
+    let mut reg = stores.lock().expect("code_mode stores");
+    reg.global_seq += 1;
+    let gseq = reg.global_seq;
+
+    if !reg.buckets.contains_key(key)
+        && reg.buckets.len() >= MAX_STORE_BUCKETS_GLOBAL
+        && let Some(oldest_bucket) = reg
+            .buckets
+            .iter()
+            .min_by_key(|(_, b)| b.last_touched)
+            .map(|(k, _)| k.clone())
+    {
+        reg.buckets.remove(&oldest_bucket);
+    }
+
+    let bucket = reg.buckets.entry(key.clone()).or_default();
+    bucket.last_touched = gseq;
+    for (k, v, _reported_bytes) in writes
+        .into_iter()
+        .take(runtime::MAX_STORE_KEYS_PER_PRINCIPAL)
+    {
+        if k.len() > runtime::MAX_STORE_KEY_BYTES {
+            continue;
+        }
+        // Recompute serialized size on the parent side so a compromised worker cannot bypass caps.
+        let Ok(v_bytes) = serde_json::to_vec(v.as_ref()).map(|b| b.len()) else {
+            continue;
+        };
+        let entry_bytes = k.len().saturating_add(v_bytes);
+        if v_bytes > runtime::MAX_STORED_VALUE_BYTES
+            || entry_bytes > runtime::MAX_STORE_BYTES_PER_PRINCIPAL
+        {
+            continue;
+        }
+        bucket.seq += 1;
+        let eseq = bucket.seq;
+        if let Some(prev) = bucket.entries.remove(&k) {
+            bucket.total_bytes = bucket.total_bytes.saturating_sub(k.len() + prev.bytes);
+        }
+        while bucket.entries.len() >= runtime::MAX_STORE_KEYS_PER_PRINCIPAL
+            || (bucket.total_bytes.saturating_add(entry_bytes)
+                > runtime::MAX_STORE_BYTES_PER_PRINCIPAL
+                && !bucket.entries.is_empty())
+        {
+            if let Some(oldest_k) = bucket
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.seq)
+                .map(|(ek, _)| ek.clone())
+                && let Some(removed) = bucket.entries.remove(&oldest_k)
+            {
+                bucket.total_bytes = bucket
+                    .total_bytes
+                    .saturating_sub(oldest_k.len() + removed.bytes);
+            } else {
+                break;
+            }
+        }
+        bucket.total_bytes += k.len() + v_bytes;
+        bucket.entries.insert(
+            k,
+            StoredEntry {
+                value: v,
+                bytes: v_bytes,
+                seq: eseq,
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests;

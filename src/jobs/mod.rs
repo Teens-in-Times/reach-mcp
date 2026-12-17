@@ -50,6 +50,24 @@ lifecycle! {
     Unknown{error:Failure,result:Option<TaskOutput>},
     Expired{},
 }
+impl Completion {
+    pub(crate) fn command_mut(&mut self) -> Option<&mut CommandOutput> {
+        match self {
+            Self::Completed {
+                result: TaskOutput::Command(c),
+            }
+            | Self::Failed {
+                result: Some(TaskOutput::Command(c)),
+                ..
+            }
+            | Self::Cancelled {
+                result: Some(c), ..
+            }
+            | Self::TimedOut { result: c } => Some(c.as_mut()),
+            _ => None,
+        }
+    }
+}
 impl Phase {
     pub fn is_terminal(&self) -> bool {
         !matches!(self, Self::Queued | Self::Running)
@@ -353,6 +371,22 @@ impl Jobs {
         id: Option<Uuid>,
         start_running: bool,
     ) -> Result<(Arc<Task>, bool)> {
+        self.start_owned_with_phase_internal(owner, tool, cwd, args, id, None, start_running)
+    }
+    /// Like `start_owned_with_phase`, allowing an internal tracking `internal_id` when the caller
+    /// did not supply an explicit `operation_id` so the task remains ephemeral (`caller_id = false`)
+    /// and can be reclaimed after expiry instead of consuming permanent retry-ledger quota.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_owned_with_phase_internal(
+        &self,
+        owner: &str,
+        tool: Kind,
+        cwd: &Path,
+        args: &impl Serialize,
+        id: Option<Uuid>,
+        internal_id: Option<Uuid>,
+        start_running: bool,
+    ) -> Result<(Arc<Task>, bool)> {
         if !self
             .cleanup_pending
             .lock()
@@ -366,7 +400,7 @@ impl Jobs {
                 .map_err(|e| Failure::invalid(e.to_string()))?,
         );
         let caller_id = id.is_some();
-        let id = id.unwrap_or_else(Uuid::new_v4);
+        let id = id.or(internal_id).unwrap_or_else(Uuid::new_v4);
         let mut tasks = self.tasks.lock().expect("task registry");
         if let Some(t) = tasks.get(&id) {
             let r = t.record.lock().expect("task");

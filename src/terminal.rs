@@ -462,7 +462,27 @@ impl Terminals {
         }
         Ok(s)
     }
-    pub fn create(&self, owner: &str, cwd: &Path, mut a: OpenArgs) -> Result<Record> {
+    pub fn create(&self, owner: &str, cwd: &Path, a: OpenArgs) -> Result<Record> {
+        self.create_cancellable(owner, cwd, a, None)
+    }
+    pub(crate) fn create_cancellable(
+        &self,
+        owner: &str,
+        cwd: &Path,
+        mut a: OpenArgs,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Record> {
+        let cancelled = || cancel.is_some_and(|c| c.load(Ordering::SeqCst));
+        let cancel_err = || {
+            Failure::new(
+                Code::Interrupted,
+                "Operation was cancelled before it started",
+                "Start a new call if the terminal is still needed.",
+            )
+        };
+        if cancelled() {
+            return Err(cancel_err());
+        }
         self.sweep();
         if self.stopped.load(Ordering::SeqCst) {
             return Err(Failure::new(
@@ -493,6 +513,9 @@ impl Terminals {
                 ));
             }
             return Ok(r.clone());
+        }
+        if cancelled() {
+            return Err(cancel_err());
         }
         let mut active_total = 0usize;
         let mut active_owner = 0usize;
@@ -631,6 +654,10 @@ impl Terminals {
                 .clone()
                 .expect("save error"));
         }
+        if cancelled() {
+            s.close(State::Closed);
+            return Err(cancel_err());
+        }
         if let Err(e) = spawn(s.clone(), command, rows, cols, &self.limits.exec_limits) {
             s.close(State::Interrupted);
             s.update(|r| {
@@ -639,6 +666,10 @@ impl Terminals {
                 r.error = Some(e);
                 r.output_closed = true;
             });
+        }
+        if cancelled() {
+            s.close(State::Closed);
+            return Err(cancel_err());
         }
         let record = s.record.lock().expect("terminal").clone();
         Ok(record)

@@ -33,7 +33,7 @@ fn fixture() -> Fixture {
             "agent",
             "Agent",
             vec!["read".into()],
-            Profile::Compact,
+            Profile::Code,
             Some(600),
         )
         .unwrap();
@@ -221,7 +221,7 @@ async fn local_ticket_is_one_use_and_agent_key_is_not_admin() {
 async fn management_issues_rotates_and_revokes_without_restarting() {
     let f = fixture();
     let (cookie, csrf) = login(&f).await;
-    let(s,created,_)=request(&f,"/api/credentials",Some(json!({"label":"New client","scopes":["read","tasks"],"profile":"compact","roots":[f.config.default_cwd],"ttl_hours":24,"remote":false})),Some(&cookie),Some(&csrf),None).await;
+    let(s,created,_)=request(&f,"/api/credentials",Some(json!({"label":"New client","scopes":["read","tasks"],"profile":"code","roots":[f.config.default_cwd],"ttl_hours":24,"remote":false})),Some(&cookie),Some(&csrf),None).await;
     assert_eq!(s, 200);
     let token = created["token"].as_str().unwrap();
     let id = created["id"].as_str().unwrap();
@@ -370,7 +370,7 @@ async fn admin_updates_credential_roots_live_without_restarting() {
         Some(json!({
             "label": "Scoped agent",
             "scopes": ["read"],
-            "profile": "compact",
+            "profile": "code",
             "roots": [f.config.default_cwd],
             "ttl_hours": 24,
             "remote": false
@@ -549,7 +549,7 @@ async fn admin_state_exposes_diagnostics_custom_principal_and_terminal_close() {
             "label": "Shared team agent",
             "principal": "shared-team",
             "scopes": ["read", "exec", "terminal", "tasks"],
-            "profile": "compact",
+            "profile": "code",
             "roots": [&f.config.default_cwd],
             "ttl_hours": 24,
             "remote": false

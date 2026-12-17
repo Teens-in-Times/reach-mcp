@@ -26,7 +26,7 @@ fn fixture(rate: u32) -> Fixture {
     let auth = root.path().join("credentials.json");
     let mut store = Store::default();
     let (_, a) = store
-        .issue("a", "A", vec!["*".into()], Profile::Compact, Some(600))
+        .issue("a", "A", vec!["*".into()], Profile::Native, Some(600))
         .unwrap();
     let (_, b) = store
         .issue("b", "B", vec!["*".into()], Profile::Native, Some(600))
@@ -36,7 +36,7 @@ fn fixture(rate: u32) -> Fixture {
             "reader",
             "read",
             vec!["read".into()],
-            Profile::Compact,
+            Profile::Code,
             Some(600),
         )
         .unwrap();
@@ -109,50 +109,86 @@ async fn tool(f: &Fixture, token: &str, name: &str, args: Value) -> Value {
 }
 
 #[tokio::test]
-async fn stateless_discovery_compact_dispatch_and_scope_enforcement() {
+async fn stateless_discovery_code_mode_dispatch_and_scope_enforcement() {
     let f = fixture(240);
+    let mut store = Store::load(&f.auth).unwrap();
+    let (_, code_full) = store
+        .issue("cm", "CM", vec!["*".into()], Profile::Code, Some(600))
+        .unwrap();
+    let (_, code_only) = store
+        .issue("co", "CO", vec!["*".into()], Profile::CodeOnly, Some(600))
+        .unwrap();
+    store.save(&f.auth).unwrap();
+
     let (status, _, headers) = rpc(&f, None, "tools/list", json!({})).await;
     assert_eq!(status, 401);
     assert!(headers.contains_key("www-authenticate"));
-    let(status,body,headers)=rpc(&f,Some(&f.a),"initialize",json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}})).await;
+    let (status, body, headers) = rpc(
+        &f,
+        Some(&code_full),
+        "initialize",
+        json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}),
+    )
+    .await;
     assert_eq!(status, 200);
     assert!(!headers.contains_key("Mcp-Session-Id"));
-    assert!(
-        body["result"]["instructions"]
-            .as_str()
-            .unwrap()
-            .contains("ApplyPatch")
-    );
-    let (_, compact, _) = rpc(&f, Some(&f.a), "tools/list", json!({})).await;
-    assert_eq!(compact["result"]["tools"].as_array().unwrap().len(), 2);
-    let compact_bytes = serde_json::to_vec(&compact["result"]["tools"])
+    let instr = body["result"]["instructions"].as_str().unwrap();
+    assert!(instr.contains("Code Mode") && instr.contains("ApplyPatch"));
+
+    // Profile::Code exposes Explore, Exec, Wait
+    let (_, listed, _) = rpc(&f, Some(&code_full), "tools/list", json!({})).await;
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
         .unwrap()
-        .len();
-    assert!(compact_bytes < 1400);
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(names, vec!["Explore", "Exec", "Wait"]);
+
+    // Profile::CodeOnly exposes Exec, Wait
+    let (_, co_listed, _) = rpc(&f, Some(&code_only), "tools/list", json!({})).await;
+    let co_names: Vec<&str> = co_listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(co_names, vec!["Exec", "Wait"]);
+
+    // Profile::Native exposes 20 direct tools
     let (_, native, _) = rpc(&f, Some(&f.b), "tools/list", json!({})).await;
     assert_eq!(native["result"]["tools"].as_array().unwrap().len(), 20);
-    let info = tool(&f, &f.a, "Run", json!({"tool":"Info","arguments":{}})).await;
-    assert_eq!(info["result"]["structuredContent"]["principal"], "a");
-    let denied = tool(
+
+    // Code Mode Explore can run tools.info
+    let info = tool(
+        &f,
+        &code_full,
+        "Explore",
+        json!({"code":"const i = await tools.info(); text(i.principal);"}),
+    )
+    .await;
+    assert_eq!(info["result"]["isError"], false, "{info}");
+    assert!(
+        info["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("cm")
+    );
+
+    // Read-only Code profile cannot call Exec or Shell
+    let bypass_exec = tool(&f, &f.read, "Exec", json!({"code":"text(1)"})).await;
+    assert!(bypass_exec["error"].is_object());
+    let bypass_shell = tool(&f, &f.read, "Shell", json!({"command":"throw 'bypass'"})).await;
+    assert!(bypass_shell["error"].is_object());
+    // Inside Explore, tools.shell is undefined
+    let no_shell = tool(
         &f,
         &f.read,
-        "Run",
-        json!({"tool":"Shell","arguments":{"command":"throw 'must never run'"}}),
+        "Explore",
+        json!({"code":"await tools.shell({command:'must never run'});"}),
     )
     .await;
-    assert_eq!(denied["result"]["isError"], true);
-    let hidden = tool(&f, &f.read, "Discover", json!({"tool":"Shell"})).await;
-    assert_eq!(hidden["result"]["isError"], true);
-    let strict = tool(
-        &f,
-        &f.a,
-        "Run",
-        json!({"tool":"Read","arguments":{"paths":[],"unexpected":true}}),
-    )
-    .await;
-    assert_eq!(strict["result"]["isError"], true);
-    let bypass = tool(&f, &f.read, "Shell", json!({"command":"throw 'bypass'"})).await;
-    assert!(bypass["error"].is_object());
+    assert_eq!(no_shell["result"]["isError"], true);
     assert!(
         !std::fs::read_to_string(f.root.path().join("state/audit.jsonl"))
             .unwrap()
@@ -166,8 +202,8 @@ async fn ownership_retry_rotation_and_revocation_use_authenticated_identity() {
     let created = tool(
         &f,
         &f.a,
-        "Run",
-        json!({"tool":"Write","arguments":{"path":"sample","update":{"content":"hello","mode":"create"}}}),
+        "Write",
+        json!({"path":"sample","update":{"content":"hello","mode":"create"}}),
     )
     .await;
     let id = created["result"]["structuredContent"]["task_id"].clone();
@@ -199,7 +235,7 @@ async fn ownership_retry_rotation_and_revocation_use_authenticated_identity() {
     let old = store
         .credentials
         .iter()
-        .find(|(_, c)| c.principal == "a" && c.profile == Profile::Compact)
+        .find(|(_, c)| c.principal == "a" && c.label == "A")
         .unwrap()
         .0
         .clone();
@@ -242,13 +278,7 @@ async fn origin_host_rate_and_native_image_contract() {
     }
     let png=base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jK0YAAAAASUVORK5CYII=").unwrap();
     std::fs::write(f.root.path().join("pixel.png"), png).unwrap();
-    let image = tool(
-        &f,
-        &f.a,
-        "Run",
-        json!({"tool":"Image","arguments":{"path":"pixel.png"}}),
-    )
-    .await;
+    let image = tool(&f, &f.a, "Image", json!({"path":"pixel.png"})).await;
     assert_eq!(image["result"]["content"][1]["type"], "image");
     assert_eq!(image["result"]["content"][1]["mimeType"], "image/png");
     assert!(
@@ -280,20 +310,14 @@ async fn bearer_auth_scheme_is_case_insensitive() {
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let body: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 20);
 }
 
 #[cfg(windows)]
 #[tokio::test]
 async fn terminal_ownership_is_enforced_over_both_mcp_profiles() {
     let f = fixture(240);
-    let opened = tool(
-        &f,
-        &f.a,
-        "Run",
-        json!({"tool":"TerminalOpen","arguments":{}}),
-    )
-    .await;
+    let opened = tool(&f, &f.a, "TerminalOpen", json!({})).await;
     let id = opened["result"]["structuredContent"]["terminal_id"].clone();
     assert!(id.is_string(), "{opened}");
     for (name, args) in [
@@ -315,17 +339,8 @@ async fn terminal_ownership_is_enforced_over_both_mcp_profiles() {
             "not_found"
         );
     }
-    let forbidden = tool(
-        &f,
-        &f.read,
-        "Run",
-        json!({"tool":"TerminalOpen","arguments":{}}),
-    )
-    .await;
-    assert_eq!(
-        forbidden["result"]["structuredContent"]["error"]["code"],
-        "permission_denied"
-    );
+    let forbidden = tool(&f, &f.read, "TerminalOpen", json!({})).await;
+    assert!(forbidden["error"].is_object(), "{forbidden}");
     let list = tool(&f, &f.b, "Terminals", json!({})).await;
     assert!(
         list["result"]["structuredContent"]["terminals"]
@@ -333,20 +348,20 @@ async fn terminal_ownership_is_enforced_over_both_mcp_profiles() {
             .unwrap()
             .is_empty()
     );
-    let closed = tool(
-        &f,
-        &f.a,
-        "Run",
-        json!({"tool":"TerminalClose","arguments":{"terminal_id":id}}),
-    )
-    .await;
+    let closed = tool(&f, &f.a, "TerminalClose", json!({"terminal_id":id})).await;
     assert_eq!(closed["result"]["isError"], false);
 }
 
 #[tokio::test]
 async fn recovery_inspection_restore_guards_and_retry_ownership_work_over_http() {
     let f = fixture(240);
-    let created=tool(&f,&f.a,"Run",json!({"tool":"Write","arguments":{"path":"recover.txt","update":{"mode":"create","content":"original\r\n"}}})).await;
+    let created = tool(
+        &f,
+        &f.a,
+        "Write",
+        json!({"path":"recover.txt","update":{"mode":"create","content":"original\r\n"}}),
+    )
+    .await;
     let id = created["result"]["structuredContent"]["task_id"].clone();
     assert!(id.is_string(), "{created}");
     let hidden = tool(&f, &f.b, "Recover", json!({"source_task_id":id})).await;
@@ -354,20 +369,20 @@ async fn recovery_inspection_restore_guards_and_retry_ownership_work_over_http()
         hidden["result"]["structuredContent"]["error"]["code"],
         "not_found"
     );
-    let inspected = tool(
-        &f,
-        &f.a,
-        "Run",
-        json!({"tool":"Recover","arguments":{"source_task_id":id}}),
-    )
-    .await;
+    let inspected = tool(&f, &f.a, "Recover", json!({"source_task_id":id})).await;
     let file = &inspected["result"]["structuredContent"]["files"][0];
     let path = file["path"].as_str().unwrap().to_owned();
     assert_eq!(file["before"]["state"], "absent");
     assert_eq!(file["matches_proposed"], true);
     let mut wrong = serde_json::Map::new();
     wrong.insert(path.clone(), json!({"state":"absent"}));
-    let stale=tool(&f,&f.a,"Run",json!({"tool":"Recover","arguments":{"source_task_id":id,"recovery":{"action":"restore","versions":wrong}}})).await;
+    let stale = tool(
+        &f,
+        &f.a,
+        "Recover",
+        json!({"source_task_id":id,"recovery":{"action":"restore","versions":wrong}}),
+    )
+    .await;
     assert_eq!(stale["result"]["isError"], true);
     assert_eq!(
         stale["result"]["structuredContent"]["error"]["code"],
@@ -376,10 +391,22 @@ async fn recovery_inspection_restore_guards_and_retry_ownership_work_over_http()
     assert!(f.root.path().join("recover.txt").exists());
     let mut versions = serde_json::Map::new();
     versions.insert(path, file["current"].clone());
-    let preview=tool(&f,&f.a,"Run",json!({"tool":"Recover","arguments":{"source_task_id":id,"preview":true,"recovery":{"action":"restore","versions":versions}}})).await;
+    let preview = tool(
+        &f,
+        &f.a,
+        "Recover",
+        json!({"source_task_id":id,"preview":true,"recovery":{"action":"restore","versions":versions}}),
+    )
+    .await;
     assert_eq!(preview["result"]["structuredContent"]["preview"], true);
     assert!(f.root.path().join("recover.txt").exists());
-    let restored=tool(&f,&f.a,"Run",json!({"tool":"Recover","arguments":{"source_task_id":id,"recovery":{"action":"restore","versions":versions}}})).await;
+    let restored = tool(
+        &f,
+        &f.a,
+        "Recover",
+        json!({"source_task_id":id,"recovery":{"action":"restore","versions":versions}}),
+    )
+    .await;
     let restore_id = restored["result"]["structuredContent"]["task_id"].clone();
     assert_eq!(
         restored["result"]["structuredContent"]["status"],
@@ -387,7 +414,13 @@ async fn recovery_inspection_restore_guards_and_retry_ownership_work_over_http()
     );
     assert_ne!(restore_id, id);
     assert!(!f.root.path().join("recover.txt").exists());
-    let retry=tool(&f,&f.a,"Run",json!({"tool":"Recover","arguments":{"source_task_id":id,"operation_id":restore_id,"recovery":{"action":"restore","versions":versions}}})).await;
+    let retry = tool(
+        &f,
+        &f.a,
+        "Recover",
+        json!({"source_task_id":id,"operation_id":restore_id,"recovery":{"action":"restore","versions":versions}}),
+    )
+    .await;
     assert_eq!(
         retry["result"]["structuredContent"],
         restored["result"]["structuredContent"]
@@ -399,13 +432,7 @@ async fn dual_track_compact_text_saves_tokens_and_self_heals_invalid_calls() {
     let f = fixture(240);
     let sample = "fn main() {\n    println!(\"hello \\\"world\\\"\");\n}\n".repeat(40);
     std::fs::write(f.root.path().join("demo.rs"), &sample).unwrap();
-    let read = tool(
-        &f,
-        &f.a,
-        "Run",
-        json!({"tool":"Read","arguments":{"paths":["demo.rs"]}}),
-    )
-    .await;
+    let read = tool(&f, &f.a, "Read", json!({"paths":["demo.rs"]})).await;
     let text = read["result"]["content"][0]["text"].as_str().unwrap();
     let json_len = serde_json::to_string(&read["result"]["structuredContent"])
         .unwrap()
@@ -421,181 +448,158 @@ async fn dual_track_compact_text_saves_tokens_and_self_heals_invalid_calls() {
         "compact text ({}) should be smaller than JSON ({json_len})",
         text.len()
     );
-    // Self-healing alias suggestion: "bash" -> Shell with signature
-    let alias = tool(
-        &f,
-        &f.a,
-        "Run",
-        json!({"tool":"bash","arguments":{"command":"echo hi"}}),
-    )
-    .await;
-    assert_eq!(alias["result"]["isError"], true);
-    let alias_text = alias["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(alias_text.contains("Shell("), "{alias_text}");
     // Self-healing invalid argument hint includes exact signature directly
-    let bad_write = tool(
-        &f,
-        &f.a,
-        "Run",
-        json!({"tool":"Write","arguments":{"path":"x.txt"}}),
-    )
-    .await;
+    let bad_write = tool(&f, &f.a, "Write", json!({"path":"x.txt"})).await;
     assert_eq!(bad_write["result"]["isError"], true);
     let err_text = bad_write["result"]["content"][0]["text"].as_str().unwrap();
     assert!(err_text.contains("Signature: Write("), "{err_text}");
 }
 
 #[tokio::test]
-async fn balanced_profile_exposes_six_typed_tools_enforces_scopes_and_reads_images() {
+async fn v060_code_mode_orchestration_and_piggyback_context_over_http() {
     let f = fixture(240);
     let mut store = Store::load(&f.auth).unwrap();
-    let (_, full_bal) = store
+    let (_, code_tok) = store
         .issue(
-            "bal-full",
-            "Balanced Full",
-            vec!["*".into()],
-            Profile::Balanced,
-            Some(600),
-        )
-        .unwrap();
-    let (_, read_bal) = store
-        .issue(
-            "bal-read",
-            "Balanced Read",
-            vec!["read".into()],
-            Profile::Balanced,
-            Some(600),
-        )
-        .unwrap();
-    let (_, tasks_bal) = store
-        .issue(
-            "bal-tasks",
-            "Balanced Tasks",
-            vec!["tasks".into()],
-            Profile::Balanced,
+            "cm-coder",
+            "Code Mode Coder",
+            vec!["read".into(), "write".into(), "exec".into(), "tasks".into()],
+            Profile::Code,
             Some(600),
         )
         .unwrap();
     store.save(&f.auth).unwrap();
 
-    // Full balanced exposes exactly 6 tools with a tight JSON schema footprint
-    let (status, listed, _) = rpc(&f, Some(&full_bal), "tools/list", json!({})).await;
-    assert_eq!(status, StatusCode::OK);
-    let tools = listed["result"]["tools"].as_array().unwrap();
-    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    assert_eq!(
-        names,
-        vec!["Read", "Search", "Edit", "Shell", "Terminal", "Info"]
-    );
-    let schema_bytes = serde_json::to_string(tools).unwrap().len();
-    assert!(
-        schema_bytes < 16_000,
-        "Balanced 6-tool schema should stay lean (<16KB), got {schema_bytes}"
-    );
-
-    // Read-only balanced only sees Read, Search, Info and rejects Edit at tool-exposure layer
-    let (_, ro_listed, _) = rpc(&f, Some(&read_bal), "tools/list", json!({})).await;
-    let ro_names: Vec<&str> = ro_listed["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|t| t["name"].as_str())
-        .collect();
-    assert_eq!(ro_names, vec!["Read", "Search", "Info"]);
-    let unexposed = tool(
+    // 1. Single Exec round-trip: Write -> Read -> Edit -> Grep (verifying file_hashes piggyback)
+    let pipeline = tool(
         &f,
-        &read_bal,
-        "Edit",
-        json!({"action":"write","path":"no.txt","update":{"mode":"create","content":"x"}}),
-    )
-    .await;
-    assert_eq!(unexposed["error"]["code"], -32602, "{unexposed}");
-
-    // Tasks-only balanced sees Shell (for poll/tasks) but rejects Shell(action="run") with permission_denied
-    let denied = tool(
-        &f,
-        &tasks_bal,
-        "Shell",
-        json!({"action":"run","command":"echo no"}),
-    )
-    .await;
-    assert_eq!(denied["result"]["isError"], true, "{denied}");
-    assert_eq!(
-        denied["result"]["structuredContent"]["error"]["code"],
-        "permission_denied"
-    );
-
-    // Edit(write) -> Read (shows 12-char v= prefix) -> Edit(edit with 12-char short hash) -> Search(grep)
-    let created = tool(
-        &f,
-        &full_bal,
-        "Edit",
-        json!({"action":"write","path":"note.txt","update":{"mode":"create","content":"alpha\nbeta\n"}}),
-    )
-    .await;
-    assert_eq!(created["result"]["isError"], false, "{created}");
-    let read_res = tool(&f, &full_bal, "Read", json!({"paths":["note.txt"]})).await;
-    let full_sha = read_res["result"]["structuredContent"]["files"][0]["sha256"]
-        .as_str()
-        .unwrap();
-    let short_sha = &full_sha[..12];
-    assert!(
-        read_res["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("v={short_sha}"))
-    );
-    let edited = tool(
-        &f,
-        &full_bal,
-        "Edit",
+        &code_tok,
+        "Exec",
         json!({
-            "action":"edit",
-            "path":"note.txt",
-            "old_string":"beta",
-            "new_string":"gamma",
-            "expected_sha256": short_sha
+            "code": r#"
+                await tools.write({ path: "note.txt", update: { mode: "create", content: "alpha\nbeta\n" } });
+                const r = await tools.read({ path: "note.txt" });
+                const sha = r.files[0].sha256.slice(0, 12);
+                const ed = await tools.edit({ path: "note.txt", old_string: "beta", new_string: "gamma", expected_sha256: sha });
+                const g = await tools.grep({ pattern: "gamma" });
+                text(JSON.stringify({
+                    atomic: ed.result.crash_atomic,
+                    matches: g.matches.length,
+                    hash_len: (g.file_hashes["note.txt"] || "").length
+                }));
+            "#
         }),
     )
     .await;
-    assert_eq!(edited["result"]["isError"], false, "{edited}");
-    assert_eq!(
-        edited["result"]["structuredContent"]["result"]["crash_atomic"], true,
-        "{edited}"
+    assert_eq!(pipeline["result"]["isError"], false, "{pipeline}");
+    let out_txt = pipeline["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        out_txt.contains("\"atomic\":true")
+            && out_txt.contains("\"matches\":1")
+            && out_txt.contains("\"hash_len\":12"),
+        "{out_txt}"
     );
-    let searched = tool(
+
+    // 2. Shell non-zero exit piggybacks error_context snippet with short hash
+    std::fs::write(
+        f.root.path().join("broken.rs"),
+        "fn main() {\n    let x = bad;\n}\n",
+    )
+    .unwrap();
+    #[cfg(windows)]
+    let fail_cmd = "Write-Error '--> broken.rs:2:13: not found'; exit 1";
+    #[cfg(not(windows))]
+    let fail_cmd = "echo '--> broken.rs:2:13: not found' >&2; exit 1";
+    let failed = tool(
         &f,
-        &full_bal,
-        "Search",
-        json!({"mode":"grep","pattern":"gamma"}),
+        &f.b,
+        "Shell",
+        json!({"command": fail_cmd, "wait_seconds": 10}),
     )
     .await;
-    assert_eq!(searched["result"]["isError"], false, "{searched}");
+    let failed_text = failed["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        failed_text.contains("Error Context (auto-attached)")
+            && failed_text.contains("let x = bad;"),
+        "{failed_text}"
+    );
     assert_eq!(
-        searched["result"]["structuredContent"]["matches"]
+        failed["result"]["structuredContent"]["result"]["error_context"]
             .as_array()
             .unwrap()
             .len(),
         1
     );
 
-    // Seamless native image block returned directly from Read
-    std::fs::write(f.root.path().join("dot.png"), b"\x89PNG\r\n\x1a\n12345678").unwrap();
-    let img = tool(&f, &full_bal, "Read", json!({"paths":["dot.png"]})).await;
+    // 3. Edit conflict attaches unified diff when prior snapshot is cached
+    std::fs::write(f.root.path().join("race.txt"), "one\ntwo\nthree\n").unwrap();
+    let r1 = tool(&f, &f.b, "Read", json!({"path": "race.txt"})).await;
+    let old_sha = r1["result"]["structuredContent"]["files"][0]["sha256"]
+        .as_str()
+        .unwrap()[..12]
+        .to_string();
+    std::fs::write(f.root.path().join("race.txt"), "one\nTWO_EXT\nthree\n").unwrap();
+    let conflict = tool(
+        &f,
+        &f.b,
+        "Edit",
+        json!({
+            "path": "race.txt",
+            "old_string": "two",
+            "new_string": "two_mine",
+            "expected_sha256": old_sha
+        }),
+    )
+    .await;
+    let conflict_text = conflict["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        conflict_text.contains("-two") && conflict_text.contains("+TWO_EXT"),
+        "{conflict_text}"
+    );
+
+    // 3b. Cross-principal / empty-prefix SnapshotCache exfiltration MUST be blocked
+    std::fs::write(f.root.path().join("bob_dummy.txt"), "hello\n").unwrap();
+    let exfil = tool(
+        &f,
+        &f.a,
+        "Edit",
+        json!({
+            "path": "bob_dummy.txt",
+            "old_string": "hello",
+            "new_string": "x",
+            "expected_sha256": "",
+            "preview": true
+        }),
+    )
+    .await;
+    let exfil_text = exfil["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !exfil_text.contains("TWO_EXT") && !exfil_text.contains("three"),
+        "{exfil_text}"
+    );
+
+    // 4. Native image block forwarded through Code Mode `image()`
+    use base64::Engine;
+    let b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jK0YAAAAASUVORK5CYII=";
+    std::fs::write(
+        f.root.path().join("dot.png"),
+        base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap(),
+    )
+    .unwrap();
+    let img = tool(
+        &f,
+        &code_tok,
+        "Explore",
+        json!({"code": r#"const im = await tools.read({ path: "dot.png" }); image(im.files[0]);"#}),
+    )
+    .await;
     assert_eq!(img["result"]["isError"], false, "{img}");
     let content = img["result"]["content"].as_array().unwrap();
     assert_eq!(content.len(), 2, "{img}");
     assert_eq!(content[1]["type"], "image");
     assert_eq!(content[1]["mimeType"], "image/png");
-
-    // Self-healing hint for Balanced tools includes per-action signature
-    let bad_shell = tool(&f, &full_bal, "Shell", json!({"action":"bogus"})).await;
-    assert_eq!(bad_shell["result"]["isError"], true);
-    let hint = bad_shell["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(
-        hint.contains("Signature: Shell(") && hint.contains("action:\"run\""),
-        "{hint}"
-    );
 }
 
 #[tokio::test]
@@ -662,14 +666,14 @@ async fn v041_shell_exit_not_mcp_error_terminal_scope_relative_cwd_and_roots_hin
     std::fs::create_dir_all(f.root.path().join("sub")).unwrap();
     std::fs::write(f.root.path().join("sub/hello.txt"), "hi-sub\n").unwrap();
 
-    // Default coding-agent scopes (without `terminal`) expose 5 lean Balanced tools
+    // Default coding-agent scopes (without `terminal`) omit TerminalOpen in Native profile
     let mut store = Store::load(&f.auth).unwrap();
     let (_, coder_bal) = store
         .issue(
             "coder",
             "Coder",
             vec!["read".into(), "write".into(), "exec".into(), "tasks".into()],
-            Profile::Balanced,
+            Profile::Native,
             Some(600),
         )
         .unwrap();
@@ -679,8 +683,8 @@ async fn v041_shell_exit_not_mcp_error_terminal_scope_relative_cwd_and_roots_hin
     assert_eq!(status, StatusCode::OK);
     let tools = listed["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    assert_eq!(names, vec!["Read", "Search", "Edit", "Shell", "Info"]);
-    let unexposed_term = tool(&f, &coder_bal, "Terminal", json!({"action":"list"})).await;
+    assert!(!names.contains(&"TerminalOpen"));
+    let unexposed_term = tool(&f, &coder_bal, "TerminalOpen", json!({})).await;
     assert_eq!(unexposed_term["error"]["code"], -32602, "{unexposed_term}");
 
     // Relative cwd resolves cleanly against default_cwd + singular `path` works
@@ -704,7 +708,7 @@ async fn v041_shell_exit_not_mcp_error_terminal_scope_relative_cwd_and_roots_hin
         &f,
         &coder_bal,
         "Shell",
-        json!({"action": "run", "cwd": "sub", "command": "exit 7", "wait_seconds": 10}),
+        json!({"cwd": "sub", "command": "exit 7", "wait_seconds": 10}),
     )
     .await;
     assert_eq!(nonzero["result"]["isError"], false, "{nonzero}");
@@ -726,13 +730,7 @@ async fn v041_shell_exit_not_mcp_error_terminal_scope_relative_cwd_and_roots_hin
     let tid = nonzero["result"]["structuredContent"]["task_id"]
         .as_str()
         .unwrap();
-    let polled = tool(
-        &f,
-        &coder_bal,
-        "Shell",
-        json!({"action": "poll", "task_id": tid, "cursor": 0}),
-    )
-    .await;
+    let polled = tool(&f, &coder_bal, "Poll", json!({"task_id": tid, "cursor": 0})).await;
     assert_eq!(polled["result"]["isError"], false, "{polled}");
 
     // One-shot Shell `stdin` passes multiline text cleanly and closes EOF without keep_stdin
@@ -745,7 +743,6 @@ async fn v041_shell_exit_not_mcp_error_terminal_scope_relative_cwd_and_roots_hin
         &coder_bal,
         "Shell",
         json!({
-            "action": "run",
             "command": stdin_cmd,
             "stdin": "alpha\nbeta\n",
             "wait_seconds": 10
@@ -781,7 +778,7 @@ async fn v050_http_gzip_compression_shell_argv_direct_exec_and_outline() {
             "v05-coder",
             "v0.5 Coder",
             vec!["read".into(), "write".into(), "exec".into(), "tasks".into()],
-            Profile::Balanced,
+            Profile::Native,
             Some(600),
         )
         .unwrap();
@@ -838,9 +835,9 @@ async fn v050_http_gzip_compression_shell_argv_direct_exec_and_outline() {
 
     // Direct shell-less `argv` execution (zero shell wrapper) + mutual exclusion check
     #[cfg(windows)]
-    let argv_args = json!({"action": "run", "argv": ["cmd", "/c", "echo", "ARGV_DIRECT_OK"]});
+    let argv_args = json!({"argv": ["cmd", "/c", "echo", "ARGV_DIRECT_OK"]});
     #[cfg(not(windows))]
-    let argv_args = json!({"action": "run", "argv": ["sh", "-c", "echo ARGV_DIRECT_OK"]});
+    let argv_args = json!({"argv": ["sh", "-c", "echo ARGV_DIRECT_OK"]});
     let direct = tool(&f, &bal, "Shell", argv_args).await;
     assert_eq!(direct["result"]["isError"], false, "{direct}");
     assert!(
@@ -854,7 +851,7 @@ async fn v050_http_gzip_compression_shell_argv_direct_exec_and_outline() {
         &f,
         &bal,
         "Shell",
-        json!({"action": "run", "command": "echo a", "argv": ["cmd", "/c", "echo", "a"]}),
+        json!({"command": "echo a", "argv": ["cmd", "/c", "echo", "a"]}),
     )
     .await;
     assert_eq!(both_bad["result"]["isError"], true);

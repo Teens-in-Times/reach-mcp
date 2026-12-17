@@ -324,7 +324,7 @@ fn v050_line_range_edits_batch_bottom_to_top_diff_read_and_outline() {
 
     // First read populates snapshot cache
     let r1: ReadArgs = serde_json::from_value(serde_json::json!({"path": "mod.rs"})).unwrap();
-    let b1 = read_with_cache(d.path(), &r1, &policy, Some(&cache)).unwrap();
+    let b1 = read_with_cache(d.path(), &r1, &policy, "test", Some(&cache)).unwrap();
     let ReadEntry::Text(tf1) = &b1.files[0] else {
         panic!("expected text");
     };
@@ -334,7 +334,7 @@ fn v050_line_range_edits_batch_bottom_to_top_diff_read_and_outline() {
     let r_same: ReadArgs =
         serde_json::from_value(serde_json::json!({"path": "mod.rs", "since_sha256": sha1}))
             .unwrap();
-    let b_same = read_with_cache(d.path(), &r_same, &policy, Some(&cache)).unwrap();
+    let b_same = read_with_cache(d.path(), &r_same, &policy, "test", Some(&cache)).unwrap();
     assert!(
         matches!(&b_same.files[0], ReadEntry::Unchanged(u) if u.unchanged && u.total_lines == 40)
     );
@@ -356,7 +356,7 @@ fn v050_line_range_edits_batch_bottom_to_top_diff_read_and_outline() {
     assert!(!after.contains("func_3()"));
 
     // Conditional diff-read after small edit -> compact unified ReadEntry::Diff
-    let b_diff = read_with_cache(d.path(), &r_same, &policy, Some(&cache)).unwrap();
+    let b_diff = read_with_cache(d.path(), &r_same, &policy, "test", Some(&cache)).unwrap();
     let ReadEntry::Diff(df) = &b_diff.files[0] else {
         panic!("expected diff entry, got {:?}", b_diff.files[0]);
     };
@@ -382,7 +382,7 @@ fn v050_line_range_edits_batch_bottom_to_top_diff_read_and_outline() {
     {
         let ro: ReadArgs =
             serde_json::from_value(serde_json::json!({"path": "mod.rs", "outline": true})).unwrap();
-        let bo = read_with_cache(d.path(), &ro, &policy, Some(&cache)).unwrap();
+        let bo = read_with_cache(d.path(), &ro, &policy, "test", Some(&cache)).unwrap();
         let ReadEntry::Outline(ol) = &bo.files[0] else {
             panic!("expected outline");
         };
@@ -391,7 +391,7 @@ fn v050_line_range_edits_batch_bottom_to_top_diff_read_and_outline() {
 
         let rsym: ReadArgs =
             serde_json::from_value(serde_json::json!({"path": "mod.rs#func_38"})).unwrap();
-        let bsym = read_with_cache(d.path(), &rsym, &policy, Some(&cache)).unwrap();
+        let bsym = read_with_cache(d.path(), &rsym, &policy, "test", Some(&cache)).unwrap();
         let ReadEntry::Text(sym_tf) = &bsym.files[0] else {
             panic!("expected text for symbol");
         };

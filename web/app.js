@@ -161,6 +161,9 @@ function renderDiagnostics(s) {
     const mode = s.terminal_backend.alternate_screen ? '全屏 TUI' : '基础';
     pills.push(`PTY: ${s.terminal_backend.implementation} (${mode})`);
   }
+  if (typeof s.active_cells === 'number') {
+    pills.push(`V8 单元: ${s.active_cells}`);
+  }
   if (s.ledger) {
     pills.push(
       `账本: 任务 ${s.ledger.tasks}/${s.ledger.tasks_limit} · 终端 ${s.ledger.terminals}/${s.ledger.terminals_limit}`
@@ -223,10 +226,14 @@ function renderClients(s, now) {
               ? '项目读写'
               : '项目只读';
     const profileLabel =
-      c.profile === 'balanced' ? '均衡' : c.profile === 'compact' ? '精简' : '原生';
+      c.profile === 'code'
+        ? 'Code Mode'
+        : c.profile === 'code_only'
+          ? '纯 Code Mode'
+          : '原生';
     tags.append(
       node('span', `tag${hasExec || hasTerm ? ' exec' : ''}`, accessLabel),
-      node('span', `tag${c.profile === 'balanced' ? ' balanced' : ''}`, profileLabel)
+      node('span', `tag${c.profile !== 'native' ? ' balanced' : ''}`, profileLabel)
     );
     if (c.revoked) {
       tags.append(node('span', 'tag revoked', '已撤销'));
@@ -401,7 +408,7 @@ function bindEvents() {
           ? ['read', 'write', 'exec', 'tasks']
           : access === 'write'
             ? ['read', 'write', 'tasks']
-            : ['read', 'tasks'];
+            : ['read'];
     const button = $('issue-button');
     button.disabled = true;
     try {

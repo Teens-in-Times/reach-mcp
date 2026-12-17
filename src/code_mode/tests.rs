@@ -1,0 +1,1459 @@
+use super::*;
+use crate::{
+    Config, ShellKind,
+    auth::{Profile, Store},
+};
+use base64::Engine;
+
+struct TestEnv {
+    dir: tempfile::TempDir,
+    hand: Hand,
+    auth_file: std::path::PathBuf,
+}
+
+impl TestEnv {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let auth_file = dir.path().join("auth.json");
+        Store::default().save(&auth_file).unwrap();
+        let cfg = Config {
+            listen: "127.0.0.1:42373".parse().unwrap(),
+            auth_file: auth_file.clone(),
+            default_cwd: dir.path().to_path_buf(),
+            state_dir: dir.path().join("state"),
+            ssh: None,
+            requests_per_minute: 240,
+            admin: None,
+            protected_paths: vec![],
+            shell: ShellKind::Auto,
+            exec_limits: Default::default(),
+        };
+        let hand = Hand::open(cfg).unwrap();
+        Self {
+            dir,
+            hand,
+            auth_file,
+        }
+    }
+
+    fn issue(&self, id: &str, scopes: &[&str], profile: Profile) -> Principal {
+        let mut store = Store::load(&self.auth_file).unwrap();
+        let (cred_id, _) = store
+            .issue(
+                id,
+                id,
+                scopes.iter().map(|s| (*s).into()).collect(),
+                profile,
+                Some(3600),
+            )
+            .unwrap();
+        store.save(&self.auth_file).unwrap();
+        Principal {
+            credential_id: cred_id,
+            id: id.into(),
+            scopes: scopes.iter().map(|s| (*s).into()).collect(),
+            roots: vec![],
+            profile,
+        }
+    }
+}
+
+#[test]
+fn pragma_parsing_bom_and_profile_aliases() {
+    let p = parse_exec_source(
+        "\u{feff}// @exec: {\"yield_time_ms\": 2500, \"max_output_tokens\": 512}\r\ntext('hi');",
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(p.yield_time_ms, 2500);
+    assert_eq!(p.max_output_tokens, 512);
+    assert_eq!(p.code, "text('hi');");
+
+    let p2 = parse_exec_source(
+        "// @exec: {\"yield_time_ms\": 2500}\ntext('hi');",
+        Some(9000),
+        Some(1024),
+    )
+    .unwrap();
+    assert_eq!(p2.yield_time_ms, 9000);
+    assert_eq!(p2.max_output_tokens, 1024);
+
+    assert!(parse_exec_source("   ", None, None).is_err());
+    assert!(parse_exec_source("// @exec: {\"unknown\": 1}\ntext(1);", None, None).is_err());
+    assert!(parse_exec_source("// @exec: {\"yield_time_ms\": 100}\n", None, None).is_err());
+
+    // Legacy v0.5.0 profile names deserialize cleanly to Profile::Code.
+    assert_eq!(
+        serde_json::from_str::<Profile>("\"balanced\"").unwrap(),
+        Profile::Code
+    );
+    assert_eq!(
+        serde_json::from_str::<Profile>("\"compact\"").unwrap(),
+        Profile::Code
+    );
+    assert_eq!(
+        serde_json::from_str::<Profile>("\"code_only\"").unwrap(),
+        Profile::CodeOnly
+    );
+
+    // Optional args rendered with `args?:` and nested Recover versions not collapsed to `any`.
+    let specs = schema::build_specs(&catalog::tools());
+    let tasks = specs.iter().find(|s| s.js_name == "tasks").unwrap();
+    assert!(
+        tasks.ts_signature.starts_with("tasks(args?: "),
+        "{}",
+        tasks.ts_signature
+    );
+    let recover = specs.iter().find(|s| s.js_name == "recover").unwrap();
+    assert!(
+        recover.ts_signature.contains("\"present\""),
+        "{}",
+        recover.ts_signature
+    );
+}
+
+#[tokio::test]
+async fn text_console_store_load_and_principal_isolation() {
+    let env = TestEnv::new();
+    let alice = env.issue("alice", &["*"], Profile::Code);
+    let alice_ro = env.issue("alice", &["read"], Profile::Code);
+    let bob = env.issue("bob", &["*"], Profile::Code);
+
+    let out = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            alice.clone(),
+            true,
+            ExecArgs {
+                code: r#"
+                    text("hello");
+                    console.log("count", 3, { ok: true });
+                    store("answer", { v: 42 });
+                    text(load("answer").v);
+                "#
+                .into(),
+                yield_time_ms: None,
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.status, CellStatus::Completed, "{out:?}");
+    let (rendered, _) = out.render();
+    assert!(rendered.contains("hello"), "{rendered}");
+    assert!(rendered.contains("count 3 {\"ok\":true}"), "{rendered}");
+    assert!(rendered.contains("42"), "{rendered}");
+
+    // Same read-write credential shares store between Explore and Exec.
+    let out2 = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            alice.clone(),
+            false,
+            ExecArgs {
+                code: r#"text(JSON.stringify(load("answer")));"#.into(),
+                yield_time_ms: None,
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(out2.render().0.contains("{\"v\":42}"));
+
+    // Separate read-only token sharing principal `alice` is isolated from read-write store.
+    let out_ro = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            alice_ro,
+            true,
+            ExecArgs {
+                code: r#"store("answer", "poison"); text("ro=" + String(load("missing")));"#.into(),
+                yield_time_ms: None,
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out_ro.status, CellStatus::Completed);
+    let check_rw = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            alice,
+            true,
+            ExecArgs {
+                code: r#"text(JSON.stringify(load("answer")));"#.into(),
+                yield_time_ms: None,
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(check_rw.render().0.contains("{\"v\":42}"));
+
+    // Bob cannot see Alice's stored key.
+    let out3 = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            bob,
+            true,
+            ExecArgs {
+                code: r#"text(String(load("answer")));"#.into(),
+                yield_time_ms: None,
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(out3.render().0.contains("undefined"));
+}
+
+#[tokio::test]
+async fn concurrent_tools_as_settled_readonly_and_failed_mutation_rejects() {
+    let env = TestEnv::new();
+    std::fs::write(env.dir.path().join("a.txt"), "alpha\n").unwrap();
+    std::fs::write(env.dir.path().join("b.txt"), "beta\n").unwrap();
+    let p = env.issue("dev", &["read", "write", "exec", "tasks"], Profile::Code);
+
+    let out = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: r#"
+                    text("has_edit=" + ("edit" in tools));
+                    text("has_shell=" + ("shell" in tools));
+                    text("has_read=" + (typeof tools.read === "function"));
+                    const [ra, rb] = await Promise.all([
+                        tools.read({ path: "a.txt" }),
+                        tools.read({ path: "b.txt" }),
+                    ]);
+                    text(ra.files[0].text.trim() + "+" + rb.files[0].text.trim());
+                    const settled = [];
+                    for await (const r of as_settled([
+                        tools.glob({ pattern: "*.txt" }),
+                        tools.read({ path: "missing.txt" }),
+                    ])) {
+                        settled.push(r.status);
+                    }
+                    text("settled=" + settled.sort().join(","));
+                "#
+                .into(),
+                yield_time_ms: None,
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.status, CellStatus::Completed, "{out:?}");
+    let (txt, _) = out.render();
+    assert!(
+        txt.contains("has_edit=false") && txt.contains("has_shell=false"),
+        "{txt}"
+    );
+    assert!(txt.contains("1: alpha+1: beta"), "{txt}");
+    assert!(txt.contains("settled=fulfilled,fulfilled"), "{txt}");
+
+    // Failed edit (wrong sha256) MUST reject the Promise instead of silently resolving.
+    let bad_edit = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            false,
+            ExecArgs {
+                code: r#"
+                    try {
+                        await tools.edit({ path: "a.txt", old_string: "alpha", new_string: "x", expected_sha256: "000000000000" });
+                        text("SILENT_SUCCESS");
+                    } catch (e) {
+                        text("REJECTED:" + e.message.slice(0, 60));
+                    }
+                "#
+                .into(),
+                yield_time_ms: None,
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_edit.status, CellStatus::Completed, "{bad_edit:?}");
+    assert!(
+        bad_edit.render().0.contains("REJECTED:"),
+        "{}",
+        bad_edit.render().0
+    );
+
+    // Valid read -> edit -> read succeeds in one round-trip.
+    let out_rw = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p,
+            false,
+            ExecArgs {
+                code: r#"
+                    const r = await tools.read({ path: "a.txt" });
+                    const sha = r.files[0].sha256;
+                    await tools.edit({ path: "a.txt", old_string: "alpha", new_string: "omega", expected_sha256: sha.slice(0, 12) });
+                "#
+                .into(),
+                yield_time_ms: None,
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out_rw.status, CellStatus::Completed, "{out_rw:?}");
+    assert_eq!(
+        std::fs::read_to_string(env.dir.path().join("a.txt")).unwrap(),
+        "omega\n"
+    );
+}
+
+#[tokio::test]
+async fn yield_wait_uniform_error_and_exit_preserve_store() {
+    let env = TestEnv::new();
+    let p = env.issue("dev", &["read"], Profile::Code);
+    let other = env.issue("other", &["read"], Profile::Code);
+
+    let first = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: r#"
+                    text("step1");
+                    yield_control();
+                    await new Promise(r => setTimeout(r, 150));
+                    text("step2");
+                "#
+                .into(),
+                yield_time_ms: Some(5000),
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.status, CellStatus::Yielded, "{first:?}");
+
+    // Other principal sees identical recovery hint as a truly missing cell_id.
+    let err_other = env
+        .hand
+        .code_mode
+        .wait(
+            &other,
+            WaitArgs {
+                cell_id: first.cell_id.clone(),
+                yield_time_ms: Some(100),
+                max_tokens: None,
+                terminate: true,
+            },
+        )
+        .await
+        .unwrap_err();
+    let err_missing = env
+        .hand
+        .code_mode
+        .wait(
+            &other,
+            WaitArgs {
+                cell_id: "cell-doesnotexist".into(),
+                yield_time_ms: Some(100),
+                max_tokens: None,
+                terminate: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_other.code, Code::NotFound);
+    assert_eq!(err_other.recovery, err_missing.recovery);
+
+    let second = env
+        .hand
+        .code_mode
+        .wait(
+            &p,
+            WaitArgs {
+                cell_id: first.cell_id,
+                yield_time_ms: Some(5000),
+                max_tokens: None,
+                terminate: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.status, CellStatus::Completed, "{second:?}");
+    let (t2, _) = second.render();
+    assert!(!t2.contains("step1") && t2.contains("step2"), "{t2}");
+
+    // exit() inside try/catch toJSON cannot be swallowed and preserves prior store writes.
+    let exited = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: r#"
+                    store("early", 7);
+                    text("before");
+                    try { text({ toJSON() { exit(); return "x"; } }); } catch {}
+                    text("after");
+                "#
+                .into(),
+                yield_time_ms: None,
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(exited.status, CellStatus::Completed, "{exited:?}");
+    let (te, _) = exited.render();
+    assert!(te.contains("before") && !te.contains("after"), "{te}");
+
+    let check = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p,
+            true,
+            ExecArgs {
+                code: r#"text(load("early"));"#.into(),
+                yield_time_ms: None,
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(check.render().0.contains("7"));
+}
+
+#[tokio::test]
+async fn limits_termination_shell_cancel_revocation_and_image_validation() {
+    let env = TestEnv::new();
+    let p = env.issue("dev", &["read", "exec", "tasks"], Profile::Code);
+
+    // Infinite loop yields and terminates cleanly.
+    let yielded = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: "while (true) {}".into(),
+                yield_time_ms: Some(60),
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(yielded.status, CellStatus::Yielded);
+    let stopped = env
+        .hand
+        .code_mode
+        .wait(
+            &p,
+            WaitArgs {
+                cell_id: yielded.cell_id,
+                yield_time_ms: None,
+                max_tokens: None,
+                terminate: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(stopped.status, CellStatus::Terminated);
+
+    // ArrayBuffer 64 MiB cap rejects oversized allocation cleanly with RangeError.
+    let ab = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: r#"
+                    try { new Uint8Array(100 * 1024 * 1024); text("AB_OK"); }
+                    catch (e) { text("AB_ERR:" + e.name); }
+                "#
+                .into(),
+                yield_time_ms: None,
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(ab.render().0.contains("AB_ERR:RangeError"), "{ab:?}");
+
+    // setTimeout pending cap at 256.
+    let timers = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: r#"
+                    let n = 0;
+                    try { for (let i = 0; i < 300; i++) { setTimeout(() => {}, 60000); n++; } }
+                    catch (e) { text("timers=" + n); }
+                "#
+                .into(),
+                yield_time_ms: None,
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(timers.render().0.contains("timers=256"), "{timers:?}");
+
+    // store() enforces 64-key cap and 256-byte key cap in-cell.
+    let st = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: r#"
+                    try { store("k".repeat(300), 1); text("LONG_OK"); } catch (e) { text("long_key_err"); }
+                    let n = 0;
+                    try { for (let i = 0; i < 70; i++) { store("k" + i, i); n++; } } catch (e) { text("keys=" + n); }
+                "#
+                .into(),
+                yield_time_ms: None,
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    let st_txt = st.render().0;
+    assert!(
+        st_txt.contains("long_key_err") && st_txt.contains("keys=64"),
+        "{st_txt}"
+    );
+
+    // image() validates MIME allowlist & base64, and does NOT serialize `data` into structuredContent.
+    let b64 = base64::engine::general_purpose::STANDARD.encode(b"pngbytes");
+    let img_ok = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: format!(r#"image("data:image/png;base64,{b64}"); text("ok");"#),
+                yield_time_ms: None,
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(img_ok.status, CellStatus::Completed, "{img_ok:?}");
+    assert_eq!(img_ok.render().1.len(), 1);
+    let serialized = serde_json::to_string(&img_ok).unwrap();
+    assert!(
+        !serialized.contains(&b64),
+        "image data must not be duplicated in JSON"
+    );
+
+    for bad in [
+        r#"image("https://example.com/a.png");"#,
+        r#"image("data:image/svg+xml;base64,PHN2Zz4=");"#,
+        r#"image("data:image/png;base64,!!!not-base64!!!");"#,
+    ] {
+        let r = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                p.clone(),
+                true,
+                ExecArgs {
+                    code: bad.into(),
+                    yield_time_ms: None,
+                    max_output_tokens: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status, CellStatus::Failed, "{bad}");
+    }
+
+    // Live revocation stops subsequent nested tools.* inside an already-running cell.
+    let rev_p = env.issue("rev", &["read"], Profile::Code);
+    let running = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            rev_p.clone(),
+            true,
+            ExecArgs {
+                code: r#"
+                    await new Promise(r => setTimeout(r, 150));
+                    try { await tools.info(); text("STILL_ALLOWED"); }
+                    catch (e) { text("REVOKED_OK:" + e.message); }
+                "#
+                .into(),
+                yield_time_ms: Some(30),
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(running.status, CellStatus::Yielded);
+    let mut store = Store::load(&env.auth_file).unwrap();
+    store
+        .credentials
+        .get_mut(&rev_p.credential_id)
+        .unwrap()
+        .revoked = true;
+    store.save(&env.auth_file).unwrap();
+    let after_rev = env
+        .hand
+        .code_mode
+        .wait(
+            &rev_p,
+            WaitArgs {
+                cell_id: running.cell_id,
+                yield_time_ms: Some(3000),
+                max_tokens: None,
+                terminate: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        after_rev.render().0.contains("REVOKED_OK:"),
+        "{after_rev:?}"
+    );
+
+    // Terminating a cell with an active Shell task cancels the child Shell task too.
+    #[cfg(windows)]
+    let sleep_cmd = "Start-Sleep -Seconds 30";
+    #[cfg(not(windows))]
+    let sleep_cmd = "sleep 30";
+    let sh_cell = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            false,
+            ExecArgs {
+                code: format!(
+                    r#"await tools.shell({{ command: {sleep_cmd:?}, wait_seconds: 30 }});"#
+                ),
+                yield_time_ms: Some(300),
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(sh_cell.status, CellStatus::Yielded);
+    let _ = env
+        .hand
+        .code_mode
+        .wait(
+            &p,
+            WaitArgs {
+                cell_id: sh_cell.cell_id,
+                yield_time_ms: None,
+                max_tokens: None,
+                terminate: true,
+            },
+        )
+        .await
+        .unwrap();
+    for _ in 0..30 {
+        if env.hand.jobs.active_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let active = env.hand.jobs.active_count();
+    assert_eq!(
+        active, 0,
+        "terminating cell must cancel its in-flight Shell task"
+    );
+}
+
+#[tokio::test]
+async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
+    let env = TestEnv::new();
+    let p = env.issue("dev", &["read", "exec", "tasks"], Profile::Code);
+
+    #[cfg(windows)]
+    let sleep_cmd = "Start-Sleep -Seconds 30";
+    #[cfg(not(windows))]
+    let sleep_cmd = "sleep 30";
+
+    // 1. Explicit `operation_id: null` must not bypass active_shells tracking on terminate.
+    let null_op_cell = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            false,
+            ExecArgs {
+                code: format!(
+                    r#"await tools.shell({{ command: {sleep_cmd:?}, operation_id: null, wait_seconds: 30 }});"#
+                ),
+                yield_time_ms: Some(300),
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(null_op_cell.status, CellStatus::Yielded);
+    let _ = env
+        .hand
+        .code_mode
+        .wait(
+            &p,
+            WaitArgs {
+                cell_id: null_op_cell.cell_id,
+                yield_time_ms: None,
+                max_tokens: None,
+                terminate: true,
+            },
+        )
+        .await
+        .unwrap();
+    for _ in 0..30 {
+        if env.hand.jobs.active_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        env.hand.jobs.active_count(),
+        0,
+        "operation_id: null must still be cancelled when cell terminates"
+    );
+
+    // 2. Dropping the initial execute() future before cell_id is returned aborts immediately.
+    let started = Instant::now();
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(80),
+        env.hand.code_mode.execute(
+            env.hand.clone(),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: "while (true) {}".into(),
+                yield_time_ms: Some(300_000),
+                max_output_tokens: None,
+            },
+        ),
+    )
+    .await;
+    assert!(
+        dropped.is_err(),
+        "expected initial call to time out locally"
+    );
+    for _ in 0..40 {
+        if env.hand.code_mode.active_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        env.hand.code_mode.active_count(),
+        0,
+        "dropped initial execute() must not linger until yield_time_ms"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    // 3. Yielded cell exiting with an un-awaited Shell cancels it immediately (not after 60s TTL)
+    //    while keeping the final Completed output readable via Wait.
+    let faf = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            false,
+            ExecArgs {
+                code: format!(
+                    r#"
+                        yield_control();
+                        tools.shell({{ command: {sleep_cmd:?}, wait_seconds: 30 }});
+                        await new Promise(r => setTimeout(r, 300));
+                        text("done_without_await");
+                    "#
+                ),
+                yield_time_ms: Some(5000),
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(faf.status, CellStatus::Yielded);
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    for _ in 0..40 {
+        if env.hand.jobs.active_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        env.hand.jobs.active_count(),
+        0,
+        "un-awaited Shell in exited yielded cell must be cancelled immediately"
+    );
+    let faf_done = env
+        .hand
+        .code_mode
+        .wait(
+            &p,
+            WaitArgs {
+                cell_id: faf.cell_id,
+                yield_time_ms: Some(1000),
+                max_tokens: None,
+                terminate: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(faf_done.status, CellStatus::Completed);
+    assert!(faf_done.render().0.contains("done_without_await"));
+
+    // 4. Calling exit() inside toJSON() passed to text() must not falsely mark truncated.
+    let exit_out = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: r#"text({ toJSON() { exit(); return "late"; } });"#.into(),
+                yield_time_ms: None,
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(exit_out.status, CellStatus::Completed);
+    assert!(!exit_out.truncated, "exit() must not flag output truncated");
+
+    // 5. Pre-cancelled Shell submission fails immediately without creating a job record.
+    let cancel_flag = Arc::new(AtomicBool::new(true));
+    let before_ledger = env.hand.jobs.ledger_stats().0;
+    let Err(err) = env
+        .hand
+        .execute_for_cancellable(
+            &p,
+            "Shell",
+            serde_json::json!({ "command": sleep_cmd, "wait_seconds": 30 }),
+            cancel_flag,
+            None,
+        )
+        .await
+    else {
+        panic!("expected pre-cancelled Shell submission to fail");
+    };
+    assert_eq!(err.code, Code::Interrupted);
+    assert_eq!(env.hand.jobs.ledger_stats().0, before_ledger);
+    assert_eq!(env.hand.jobs.active_count(), 0);
+
+    // 6. merge_store preserves JS store() write order deterministically during LRU eviction.
+    let stores = Arc::new(Mutex::new(StoreRegistry::default()));
+    let key = ("lru".to_string(), false);
+    let batch1: Vec<_> = (0..runtime::MAX_STORE_KEYS_PER_PRINCIPAL)
+        .map(|i| (format!("k{i:02}"), Arc::new(JsonValue::from(i)), 2))
+        .collect();
+    merge_store(&stores, &key, batch1);
+    merge_store(
+        &stores,
+        &key,
+        vec![
+            ("z_first".into(), Arc::new(JsonValue::from(1)), 1),
+            ("a_second".into(), Arc::new(JsonValue::from(2)), 1),
+        ],
+    );
+    let reg = stores.lock().unwrap();
+    let bucket = &reg.buckets[&key];
+    assert_eq!(bucket.entries.len(), runtime::MAX_STORE_KEYS_PER_PRINCIPAL);
+    assert!(!bucket.entries.contains_key("k00"));
+    assert!(!bucket.entries.contains_key("k01"));
+    assert!(bucket.entries["z_first"].seq < bucket.entries["a_second"].seq);
+
+    // 7. merge_store recomputes value size and skips spoofed oversized entries (`bytes = 0`).
+    drop(reg);
+    let huge = Arc::new(JsonValue::String(
+        "Z".repeat(runtime::MAX_STORED_VALUE_BYTES + 1024),
+    ));
+    merge_store(&stores, &key, vec![("spoof".into(), huge, 0)]);
+    let reg = stores.lock().unwrap();
+    assert!(!reg.buckets[&key].entries.contains_key("spoof"));
+    assert_eq!(
+        reg.buckets[&key].entries.len(),
+        runtime::MAX_STORE_KEYS_PER_PRINCIPAL
+    );
+}
+
+#[tokio::test]
+async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
+    let env = TestEnv::new();
+    let p = env.issue("dev", &["read", "write", "exec", "tasks"], Profile::Code);
+
+    #[cfg(windows)]
+    let sleep_cmd = "Start-Sleep -Seconds 30";
+    #[cfg(not(windows))]
+    let sleep_cmd = "sleep 30";
+
+    // F9: Resizable ArrayBuffers are rejected (including constructor alias & getter TOCTOU),
+    // while fixed ArrayBuffers and TypedArray .buffer continue working.
+    // F12: Forbidden globals deleted, dynamic import rejected, as_settled Map, stream_settled,
+    // content iterable, and clearTimeout.
+    let sandbox = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: r#"
+                    const checks = [];
+                    const expectRange = (name, fn) => {
+                        try { fn(); checks.push(name + ":FAIL"); }
+                        catch (e) { checks.push(name + ":" + (e instanceof RangeError ? "OK" : e.name)); }
+                    };
+                    expectRange("rab_ctor", () => new ArrayBuffer(0, { maxByteLength: 1024 }));
+                    const Ctor = new Uint8Array(0).buffer.constructor;
+                    expectRange("rab_alias", () => new Ctor(0, { maxByteLength: 1024 }));
+                    expectRange("rab_reflect", () => Reflect.construct(ArrayBuffer, [0, { maxByteLength: 1024 }]));
+                    const fixed = new ArrayBuffer(16);
+                    checks.push("fixed_inst:" + (fixed instanceof ArrayBuffer));
+                    checks.push("fixed_slice:" + fixed.slice(0, 4).byteLength);
+                    checks.push("u8_inst:" + (new Uint8Array(4).buffer instanceof ArrayBuffer));
+                    if (typeof fixed.resize === "function") {
+                        expectRange("rab_resize", () => fixed.resize(8));
+                    }
+                    let reads = 0;
+                    const toctou = new ArrayBuffer(16, { get maxByteLength() { return reads++ ? 1024 : undefined; } });
+                    checks.push("toctou_fixed:" + (!toctou.resizable && toctou.byteLength === 16));
+
+                    checks.push("globals:" + [typeof Atomics, typeof SharedArrayBuffer, typeof WebAssembly].join(","));
+                    try { await import("./x.js"); checks.push("dyn_import:FAIL"); }
+                    catch { checks.push("dyn_import:OK"); }
+
+                    const map = new Map([["a", Promise.resolve(1)], ["b", Promise.reject(new Error("no"))]]);
+                    const seen = {};
+                    await stream_settled(map, (r) => { seen[r.index] = r.status; });
+                    checks.push("map:" + seen.a + "," + seen.b);
+
+                    let fired = false;
+                    const tid = setTimeout(() => { fired = true; }, 10);
+                    clearTimeout(tid);
+                    await new Promise((r) => setTimeout(r, 40));
+                    checks.push("clearTimeout:" + (!fired));
+
+                    text(checks.join(" "));
+                    content([{ type: "text", text: "c1" }, { type: "text", text: "c2" }]);
+                "#
+                .into(),
+                yield_time_ms: Some(5000),
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(sandbox.status, CellStatus::Completed, "{sandbox:?}");
+    let txt = sandbox.render().0;
+    for needle in [
+        "rab_ctor:OK",
+        "rab_alias:OK",
+        "rab_reflect:OK",
+        "fixed_inst:true",
+        "fixed_slice:4",
+        "u8_inst:true",
+        "toctou_fixed:true",
+        "globals:undefined,undefined,undefined",
+        "dyn_import:OK",
+        "map:fulfilled,rejected",
+        "clearTimeout:true",
+        "c1",
+        "c2",
+    ] {
+        assert!(txt.contains(needle), "missing {needle} in:\n{txt}");
+    }
+
+    // F12: Static import is rejected at compile/link time.
+    let static_imp = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: r#"import x from "fs"; text(x);"#.into(),
+                yield_time_ms: None,
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(static_imp.status, CellStatus::Failed);
+
+    // F8: Exhausting 64 MiB ArrayBuffer budget and accessing Uint8Array.buffer fails cleanly (no abort).
+    let f8 = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: r#"globalThis.keep = new ArrayBuffer(64 * 1024 * 1024); new Uint8Array(16).buffer; text("NO");"#
+                    .into(),
+                yield_time_ms: None,
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(f8.status, CellStatus::Failed, "{f8:?}");
+
+    // F11: Pending nested tool input bytes are capped at 16 MiB per cell.
+    let f11 = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: r#"
+                    const big = "x".repeat(3_500_000);
+                    let rejected = false;
+                    for (let i = 0; i < 6; i++) {
+                        try { tools.info({ pad: big }).catch(() => {}); }
+                        catch (e) { if (String(e).includes("input buffer exceeded")) { rejected = true; break; } }
+                    }
+                    text("rejected=" + rejected);
+                "#
+                .into(),
+                yield_time_ms: Some(5000),
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(f11.status, CellStatus::Completed, "{f11:?}");
+    assert!(f11.render().0.contains("rejected=true"), "{f11:?}");
+
+    // F6: inject_reply_images enforces aggregate 16 MiB base64 budget per nested reply.
+    let make_img = |len: usize| crate::image::Image {
+        path: PathBuf::from("pic.png"),
+        mime_type: "image/png".into(),
+        bytes: len,
+        sha256: "0".repeat(64),
+        width: Some(1),
+        height: Some(1),
+        original_width: None,
+        original_height: None,
+        resized: false,
+        data: "A".repeat(len),
+    };
+    let batch_reply = crate::operation::Reply::Read(crate::files::ReadBatch {
+        files: vec![
+            crate::files::ReadEntry::Image(make_img(6 * 1024 * 1024)),
+            crate::files::ReadEntry::Image(make_img(6 * 1024 * 1024)),
+            crate::files::ReadEntry::Image(make_img(6 * 1024 * 1024)),
+        ],
+    });
+    let mut val = serde_json::to_value(&batch_reply).unwrap();
+    inject_reply_images(&batch_reply, &mut val);
+    let arr = val["files"].as_array().unwrap();
+    assert!(arr[0].get("data").is_some());
+    assert!(arr[1].get("data").is_some());
+    assert!(arr[2].get("data").is_none());
+    assert_eq!(arr[2]["data_omitted"], JsonValue::Bool(true));
+
+    // F3: Single cell launching 32 slow shells cannot starve global_tool_slots (32) for another cell.
+    let hog = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            false,
+            ExecArgs {
+                code: format!(
+                    r#"
+                        for (let i = 0; i < 32; i++) {{
+                            tools.shell({{ command: {sleep_cmd:?}, wait_seconds: 30 }}).catch(() => {{}});
+                        }}
+                        yield_control();
+                        await new Promise(r => setTimeout(r, 30000));
+                    "#
+                ),
+                yield_time_ms: Some(5000),
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(hog.status, CellStatus::Yielded);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let fast_other = tokio::time::timeout(
+        Duration::from_secs(5),
+        env.hand.code_mode.execute(
+            env.hand.clone(),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: r#"const info = await tools.info(); text("ok:" + !!info);"#.into(),
+                yield_time_ms: Some(5000),
+                max_output_tokens: None,
+            },
+        ),
+    )
+    .await
+    .expect("second cell must not be starved by 32 pending calls in first cell")
+    .unwrap();
+    assert!(fast_other.render().0.contains("ok:true"));
+    let _ = env
+        .hand
+        .code_mode
+        .wait(
+            &p,
+            WaitArgs {
+                cell_id: hog.cell_id,
+                yield_time_ms: None,
+                max_tokens: None,
+                terminate: true,
+            },
+        )
+        .await
+        .unwrap();
+    for _ in 0..40 {
+        if env.hand.jobs.active_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // F16: Queued non-Shell file mutation is cancelled when cell terminates before it starts.
+    let target_file = env.dir.path().join("queued_never_written.txt");
+    let queued = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            false,
+            ExecArgs {
+                code: format!(
+                    r#"
+                        for (let i = 0; i < 4; i++) {{
+                            tools.shell({{ command: {sleep_cmd:?}, wait_seconds: 30 }}).catch(() => {{}});
+                        }}
+                        await new Promise(r => setTimeout(r, 250));
+                        tools.write({{ path: "queued_never_written.txt", update: {{ mode: "create", content: "nope" }} }}).catch((e) => {{
+                            if (String(e).includes("invalid_arguments")) text("BAD_WRITE_ARGS");
+                        }});
+                        await new Promise(r => setTimeout(r, 100));
+                        yield_control();
+                        await new Promise(r => setTimeout(r, 30000));
+                    "#
+                ),
+                yield_time_ms: Some(5000),
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!queued.render().0.contains("BAD_WRITE_ARGS"));
+    assert_eq!(queued.status, CellStatus::Yielded);
+    let _ = env
+        .hand
+        .code_mode
+        .wait(
+            &p,
+            WaitArgs {
+                cell_id: queued.cell_id,
+                yield_time_ms: None,
+                max_tokens: None,
+                terminate: true,
+            },
+        )
+        .await
+        .unwrap();
+    for _ in 0..40 {
+        if env.hand.jobs.active_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        !target_file.exists(),
+        "queued Write should have been cancelled when cell terminated"
+    );
+
+    // F19: Pre-cancelled TerminalOpen fails without creating a terminal session.
+    let term_p = env.issue("term_dev", &["terminal"], Profile::Code);
+    let Err(term_err) = env
+        .hand
+        .execute_for_cancellable(
+            &term_p,
+            "TerminalOpen",
+            serde_json::json!({}),
+            Arc::new(AtomicBool::new(true)),
+            None,
+        )
+        .await
+    else {
+        panic!("expected pre-cancelled TerminalOpen to fail");
+    };
+    assert_eq!(term_err.code, Code::Interrupted);
+    assert!(env.hand.terminals.list("term_dev").is_empty());
+
+    // F4: Denied (revoked) nested tool calls write audit rows with ok=false.
+    let rev = env.issue("audit_rev", &["read"], Profile::Code);
+    let rev_cell = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            rev.clone(),
+            true,
+            ExecArgs {
+                code: r#"
+                    yield_control();
+                    await new Promise(r => setTimeout(r, 150));
+                    try { await tools.info(); } catch {}
+                "#
+                .into(),
+                yield_time_ms: Some(5000),
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    let mut store = Store::load(&env.auth_file).unwrap();
+    store
+        .credentials
+        .get_mut(&rev.credential_id)
+        .unwrap()
+        .revoked = true;
+    store.save(&env.auth_file).unwrap();
+    let _ = env
+        .hand
+        .code_mode
+        .wait(
+            &rev,
+            WaitArgs {
+                cell_id: rev_cell.cell_id,
+                yield_time_ms: Some(5000),
+                max_tokens: None,
+                terminate: false,
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let audit_log = std::fs::read_to_string(env.dir.path().join("state/audit.jsonl")).unwrap();
+    assert!(
+        audit_log.lines().any(|l| l.contains("\"audit_rev\"")
+            && l.contains("\"code:Info\"")
+            && l.contains("\"ok\":false")),
+        "expected denied code:Info audit entry in:\n{audit_log}"
+    );
+    assert!(
+        audit_log
+            .lines()
+            .any(|l| l.contains("\"code:Shell\"") && l.contains("\"ok\":false")),
+        "expected cancelled code:Shell audit entry in:\n{audit_log}"
+    );
+
+    // F2 + F5: Hard deadline firing before yield_time_ms returns Terminated + is_error() == true.
+    let short_env = TestEnv::new();
+    short_env
+        .hand
+        .code_mode
+        .set_cell_lifetime_for_test(Duration::from_millis(150));
+    let sp = short_env.issue("short", &["read"], Profile::Code);
+    let expired = short_env
+        .hand
+        .code_mode
+        .execute(
+            short_env.hand.clone(),
+            sp,
+            true,
+            ExecArgs {
+                code: "while (true) {}".into(),
+                yield_time_ms: Some(5_000),
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(expired.status, CellStatus::Terminated, "{expired:?}");
+    assert!(expired.error.is_some(), "{expired:?}");
+    assert!(expired.is_error(), "{expired:?}");
+
+    // F20 + F21: Grep retains file_hashes when hitting limit mid-file, and files_only prints (v=hash).
+    std::fs::write(env.dir.path().join("multi.txt"), "hit1\nhit2\nhit3\nhit4\n").unwrap();
+    let grep_lim = env
+        .hand
+        .execute_for(
+            &p,
+            "Grep",
+            serde_json::json!({ "pattern": "hit", "limit": 2 }),
+        )
+        .await
+        .unwrap();
+    let grep_json = serde_json::to_value(&grep_lim).unwrap();
+    assert_eq!(grep_json["matches"].as_array().unwrap().len(), 2);
+    assert!(
+        grep_json["file_hashes"].get("multi.txt").is_some(),
+        "file_hashes missing multi.txt on limit cutoff: {grep_json}"
+    );
+    let grep_fo = env
+        .hand
+        .execute_for(
+            &p,
+            "Grep",
+            serde_json::json!({ "pattern": "hit", "files_only": true }),
+        )
+        .await
+        .unwrap();
+    let fo_rendered = crate::format::reply(&grep_fo);
+    assert!(
+        fo_rendered.contains("multi.txt (v="),
+        "files_only render missing (v=hash): {fo_rendered}"
+    );
+
+    // F18: Delayed Shell failure (wait_seconds: 0) still exposes error_context on Tasks and Poll.
+    std::fs::write(env.dir.path().join("err.rs"), "fn main() { oops }\n").unwrap();
+    #[cfg(windows)]
+    let fail_cmd =
+        "Start-Sleep -Milliseconds 200; [Console]::Error.WriteLine(' --> err.rs:1:13'); exit 1";
+    #[cfg(not(windows))]
+    let fail_cmd = "sleep 0.2; echo ' --> err.rs:1:13' >&2; exit 1";
+    let started_sh = env
+        .hand
+        .execute_for(
+            &p,
+            "Shell",
+            serde_json::json!({ "command": fail_cmd, "wait_seconds": 0 }),
+        )
+        .await
+        .unwrap();
+    let task_id = serde_json::to_value(&started_sh).unwrap()["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let waited = env
+        .hand
+        .execute_for(
+            &p,
+            "Tasks",
+            serde_json::json!({ "task_id": task_id, "wait_seconds": 10 }),
+        )
+        .await
+        .unwrap();
+    let waited_json = serde_json::to_value(&waited).unwrap();
+    let ctx = waited_json["result"]["error_context"].as_array();
+    assert!(
+        ctx.is_some_and(|a| !a.is_empty()),
+        "Tasks report missing error_context after delayed completion: {waited_json}"
+    );
+    let polled = env
+        .hand
+        .execute_for(&p, "Poll", serde_json::json!({ "task_id": task_id }))
+        .await
+        .unwrap();
+    let polled_json = serde_json::to_value(&polled).unwrap();
+    assert!(
+        polled_json["result"]["error_context"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "Poll report missing error_context: {polled_json}"
+    );
+
+    // Code Mode durable tasks without explicit operation_id (or with null) remain ephemeral
+    // (`caller_id = false`), while explicit operation_id preserves `caller_id = true`.
+    let explicit_id = Uuid::new_v4();
+    let eph = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            false,
+            ExecArgs {
+                code: format!(
+                    r#"
+                        const w1 = await tools.write({{ path: "e1.txt", update: {{ mode: "create", content: "1" }} }});
+                        const w2 = await tools.write({{ path: "e2.txt", update: {{ mode: "create", content: "2" }}, operation_id: null }});
+                        const w3 = await tools.write({{ path: "e3.txt", update: {{ mode: "create", content: "3" }}, operation_id: {id:?} }});
+                        text(JSON.stringify([w1.task_id, w2.task_id, w3.task_id]));
+                    "#,
+                    id = explicit_id.to_string(),
+                ),
+                yield_time_ms: Some(5000),
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(eph.status, CellStatus::Completed, "{eph:?}");
+    let out_text = match &eph.items[0] {
+        OutputItem::Text { text } => text,
+        other => panic!("expected text output, got {other:?}"),
+    };
+    let ids: Vec<String> = serde_json::from_str(out_text).unwrap();
+    let is_caller_id = |id_str: &str| {
+        let tid = Uuid::parse_str(id_str).unwrap();
+        let t = env.hand.jobs.get_owned(&p.id, tid).unwrap();
+        t.record.lock().unwrap().caller_id
+    };
+    assert!(
+        !is_caller_id(&ids[0]),
+        "omitted operation_id must be ephemeral"
+    );
+    assert!(
+        !is_caller_id(&ids[1]),
+        "null operation_id must be ephemeral"
+    );
+    assert!(
+        is_caller_id(&ids[2]),
+        "explicit operation_id must retain caller_id"
+    );
+}

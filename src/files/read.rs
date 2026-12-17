@@ -61,6 +61,7 @@ fn split_path_spec(cwd: &Path, raw: &str) -> (PathBuf, PathSpec) {
 fn read_file_outline(
     path: &Path,
     limit: usize,
+    owner: &str,
     cache: Option<&SnapshotCache>,
     budget: &mut usize,
 ) -> Result<ReadEntry> {
@@ -80,7 +81,7 @@ fn read_file_outline(
     let text = changes::text(&bytes)?;
     let sha256 = hash(&bytes);
     if let Some(c) = cache {
-        c.insert(&sha256, bytes.clone());
+        c.insert(owner, path, &sha256, bytes.clone());
     }
     let total_lines = text.lines().count();
     let parsed = crate::outline::extract(path, text)?;
@@ -113,6 +114,7 @@ fn read_file_streaming(
     tail: bool,
     since_sha256: Option<&str>,
     image_opts: crate::image::Options,
+    owner: &str,
     cache: Option<&SnapshotCache>,
     budget: &mut usize,
 ) -> Result<ReadEntry> {
@@ -242,7 +244,7 @@ fn read_file_streaming(
         let lower = prefix.trim().to_ascii_lowercase();
         if sha256.starts_with(&lower) {
             if let (Some(c), Some(buf)) = (cache, snapshot_buf) {
-                c.insert(&sha256, buf);
+                c.insert(owner, path, &sha256, buf);
             }
             *budget = budget.saturating_sub(96);
             return Ok(ReadEntry::Unchanged(UnchangedFile {
@@ -253,7 +255,7 @@ fn read_file_streaming(
             }));
         }
         if let (Some(c), Some(new_buf)) = (cache, snapshot_buf.as_ref())
-            && let Some((from_sha256, old_buf)) = c.get_prefix(&lower)
+            && let Some((from_sha256, old_buf)) = c.get_prefix(owner, path, &lower)
             && let (Ok(old_str), Ok(new_str)) =
                 (std::str::from_utf8(&old_buf), std::str::from_utf8(new_buf))
         {
@@ -274,7 +276,7 @@ fn read_file_streaming(
                 && (full_len == 0 || unified.len() < full_len)
             {
                 *budget = budget.saturating_sub(unified.len() + 64);
-                c.insert(&sha256, snapshot_buf.unwrap());
+                c.insert(owner, path, &sha256, snapshot_buf.unwrap());
                 return Ok(ReadEntry::Diff(DiffFile {
                     path: crate::policy::clean_path(path),
                     from_sha256,
@@ -289,7 +291,7 @@ fn read_file_streaming(
     }
 
     if let (Some(c), Some(buf)) = (cache, snapshot_buf) {
-        c.insert(&sha256, buf);
+        c.insert(owner, path, &sha256, buf);
     }
 
     if tail {
@@ -377,13 +379,14 @@ fn list_dir_recursive(
 }
 
 pub fn read(cwd: &Path, a: &ReadArgs, policy: &Policy) -> Result<ReadBatch> {
-    read_with_cache(cwd, a, policy, None)
+    read_with_cache(cwd, a, policy, "", None)
 }
 
 pub fn read_with_cache(
     cwd: &Path,
     a: &ReadArgs,
     policy: &Policy,
+    owner: &str,
     cache: Option<&SnapshotCache>,
 ) -> Result<ReadBatch> {
     let mut requested: Vec<&str> = Vec::new();
@@ -483,7 +486,7 @@ pub fn read_with_cache(
                 }));
             }
             if a.outline && requested_symbol.is_none() {
-                return read_file_outline(&path, default_limit, cache, &mut budget);
+                return read_file_outline(&path, default_limit, owner, cache, &mut budget);
             }
             let (offset, limit, use_tail) = if let Some(sym) = requested_symbol {
                 let bytes = match changes::bytes(&path)? {
@@ -513,6 +516,7 @@ pub fn read_with_cache(
                 use_tail,
                 a.since_sha256.as_deref(),
                 image_opts,
+                owner,
                 cache,
                 &mut budget,
             )

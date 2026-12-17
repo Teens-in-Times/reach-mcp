@@ -24,9 +24,13 @@ pub fn secret() -> Result<String> {
 #[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
 #[serde(rename_all = "snake_case")]
 pub enum Profile {
+    /// Read/write split OpenAI Codex-style Code Mode: `Explore` (read-only), `Exec`, `Wait`.
     #[default]
-    Compact,
-    Balanced,
+    #[serde(alias = "balanced", alias = "compact")]
+    Code,
+    /// Pure OpenAI Codex `code_mode_only`: `Exec` and `Wait` (best for autonomous clients).
+    CodeOnly,
+    /// Direct per-operation MCP tools (one tool per Reach operation).
     Native,
 }
 
@@ -175,6 +179,20 @@ impl Store {
             profile: c.profile,
         })
     }
+    /// Re-validate an existing credential ID (for long-running Code Mode cells) without needing the raw token.
+    pub fn refresh_principal(&self, credential_id: &str) -> Option<Principal> {
+        let c = self.credentials.get(credential_id)?;
+        if c.revoked || c.expires_at.is_some_and(|t| t <= now()) {
+            return None;
+        }
+        Some(Principal {
+            credential_id: credential_id.into(),
+            id: c.principal.clone(),
+            scopes: c.scopes.clone(),
+            roots: c.roots.clone(),
+            profile: c.profile,
+        })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -230,13 +248,7 @@ mod tests {
     fn hashed_expiring_revocable_identity() {
         let mut s = Store::default();
         let (id, token) = s
-            .issue(
-                "tui-a",
-                "A",
-                vec!["read".into()],
-                Profile::Compact,
-                Some(60),
-            )
+            .issue("tui-a", "A", vec!["read".into()], Profile::Code, Some(60))
             .unwrap();
         assert!(!serde_json::to_string(&s).unwrap().contains(&token));
         let p = s.authenticate(&token).unwrap();
@@ -257,7 +269,7 @@ mod tests {
         let path = d.path().join("credentials.json");
         let mut s = Store::default();
         let (id, token) = s
-            .issue("a", "A", vec!["read".into()], Profile::Compact, Some(60))
+            .issue("a", "A", vec!["read".into()], Profile::Code, Some(60))
             .unwrap();
         s.save(&path).unwrap();
         let cache = CachedStore::new(path.clone());

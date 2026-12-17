@@ -46,21 +46,22 @@ enum Command {
         no_open: bool,
     },
     Catalog {
-        #[arg(long, value_enum, default_value = "balanced")]
+        #[arg(long, value_enum, default_value = "code")]
         profile: ProfileArg,
     },
 }
 #[derive(Clone, Copy, ValueEnum)]
 enum ProfileArg {
-    Balanced,
-    Compact,
+    Code,
+    #[value(name = "code_only", alias = "code-only")]
+    CodeOnly,
     Native,
 }
 impl From<ProfileArg> for Profile {
     fn from(p: ProfileArg) -> Self {
         match p {
-            ProfileArg::Balanced => Profile::Balanced,
-            ProfileArg::Compact => Profile::Compact,
+            ProfileArg::Code => Profile::Code,
+            ProfileArg::CodeOnly => Profile::CodeOnly,
             ProfileArg::Native => Profile::Native,
         }
     }
@@ -74,7 +75,7 @@ enum TokenCommand {
         label: String,
         #[arg(long, value_delimiter = ',', default_value = "read,write,exec,tasks")]
         scopes: Vec<String>,
-        #[arg(long, value_enum, default_value = "balanced")]
+        #[arg(long, value_enum, default_value = "code")]
         profile: ProfileArg,
         #[arg(long, default_value_t = 720)]
         ttl_hours: u64,
@@ -149,8 +150,23 @@ fn secure_file(path: &std::path::Path) -> Result<()> {
     }
     Ok(())
 }
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // Intercept the hidden one-shot V8 worker BEFORE initializing Tokio or parsing config/CLI
+    // flags so worker processes never read credentials, touch state, or open sockets.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == reach_mcp::code_mode::WORKER_ARG)
+    {
+        return reach_mcp::code_mode::run_worker();
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("Failed to start Tokio runtime")?
+        .block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     let args = Args::parse();
     let command = args.command.unwrap_or(Command::Serve { background: false });
     if let Command::Init {
@@ -525,6 +541,7 @@ async fn main() -> Result<()> {
     let hand = Hand::open(config.clone())?;
     let jobs = hand.jobs.clone();
     let terminals = hand.terminals.clone();
+    let code_mode = hand.code_mode.clone();
     let tunnel_status = hand.tunnel_status();
     let cleanup_jobs = jobs.clone();
     let cleanup_stop = stop.clone();
@@ -566,6 +583,7 @@ async fn main() -> Result<()> {
         })
         .await;
     stop.cancel();
+    code_mode.shutdown();
     jobs.cancel_all();
     maintenance.await?;
     tokio::task::spawn_blocking(move || terminals.shutdown()).await?;

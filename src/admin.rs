@@ -295,6 +295,7 @@ async fn state(State(admin): State<Admin>, request: Request) -> ApiResult {
         "tunnel": admin.tunnel.snapshot(),
         "active_tasks": admin.hand.jobs.active_count(),
         "active_terminals": admin.hand.terminals.active_count(),
+        "active_cells": admin.hand.code_mode.active_count(),
         "ledger": {
             "tasks": tasks_used,
             "tasks_limit": tasks_limit,

@@ -2,12 +2,13 @@
 
 # Reach
 
-**给 AI Agent 装上一双真正的本机手**
+**给 AI Agent 装上一双真正的本机手（V8 Code Mode 驱动）**
 
-单文件、零运行时依赖的 Rust MCP 服务 —— 让本地或远程 Agent 直接、安全、低 Token 消耗地操作你的电脑。
+基于 Rust + 内嵌 V8 引擎的独立 MCP 服务 —— 以一次往返编排整段工具链，让本地或远程 Agent 高效、安全地操控你的电脑。
 
 [![Release](https://img.shields.io/github/v/release/Teens-in-Times/reach-mcp?style=flat-square&color=24684f)](https://github.com/Teens-in-Times/reach-mcp/releases)
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-24684f?style=flat-square&logo=rust)](Cargo.toml)
+[![Runtime](https://img.shields.io/badge/Code%20Mode-V8%20ES%20Module-24684f?style=flat-square)](src/code_mode/mod.rs)
 [![Platform](https://img.shields.io/badge/Windows-x86__64%20ConPTY-24684f?style=flat-square)](THIRD_PARTY_NOTICES.md)
 [![License](https://img.shields.io/badge/License-MIT-4e5b54?style=flat-square)](LICENSE)
 
@@ -15,16 +16,21 @@
 
 ---
 
-Reach 直接向支持 Streamable HTTP 的 MCP 客户端提供原生级**文件读写、AST 代码导航、精确编辑与多文件补丁、一次性 Shell 与持久 ConPTY 终端**能力。不套娃第二个 Agent，不依赖 Python / Node 运行时胶水层；由 MCP 客户端负责调用审批，Reach 负责鉴权、路径沙箱、参数校验、资源归属与进程树兜底。
+Reach 直接向支持 Streamable HTTP 的 MCP 客户端提供 **OpenAI Codex 风格 V8 Code Mode** 与原生级底层原语（文件读写、AST 代码导航、精确编辑与多文件补丁、一次性 Shell、持久 ConPTY 终端）。不套娃第二个 Agent，不依赖外部 Python / Node 运行时；由 MCP 客户端负责调用审批，Reach 负责鉴权、路径沙箱、参数校验、资源归属与进程树兜底。
+
+> **v0.6.0 破坏性更新**：工具暴露模式已全面切换为 Code Mode 优先（`code` / `code_only` / `native`），移除了旧版 `compact` 与 `balanced` 模式。
 
 ## 核心特性
 
-- **极轻交付，开箱即用**：独立 Rust 二进制（Windows 附带微软签名 ConPTY 运行库），内置浅/暗色双主题本机 Web 控制台与可选 SSH 反向隧道，零外部运行时依赖。
-- **为低 Token 与高命中率打磨**：默认 `balanced` 模式仅暴露 5–6 个全厂商兼容的扁平强类型工具，配合双轨输出（紧凑纯文本 + 强类型 JSON）与 HTTP `gzip` 透明压缩，大幅压低上下文开销。
-- **代码原生级阅读与编辑**：单趟流式读、条件差分读（`since_sha256`）、`tree-sitter` 多语言 AST 大纲与 `#Symbol` 直达、图片智能缩放；编辑强制 12 位短 SHA-256 乐观锁（OCC），支持行区间替换、`*** Begin Patch` 与标准 Unified Diff 双格式补丁。
-- **崩溃原子与可追溯恢复**：Windows 单文件优先使用 `ReplaceFileW` 崩溃原子替换，多文件提交落盘前保留原始副本并持有排他句柄；可通过 `Recover` 显式安全回滚，服务中断或重启绝不静默重放未完成命令。
-- **顺手的 Shell 与真 PTY 终端**：自动探测 `pwsh` 7+ / `powershell` / `cmd` / Git `bash`，支持免 Shell 直启 `argv`、一次性 `stdin`、ANSI/`\r` 降噪与 SSE 进度保活；按需授予 `terminal` scope 即可使用完整 ConPTY 全屏持久终端。
-- **清晰的本机安全边界**：默认仅监听回环地址；每个客户端独立签发 Bearer 密钥，支持工作目录热更新与即时撤销；Windows 子进程与终端全程受 Job Object 进程树护栏（可选内存上限与受限令牌降权）约束，管理控制台与 Agent 密钥完全隔离。
+- **OpenAI Codex 风格 V8 Code Mode**：每次 `Explore` / `Exec` 在全新隔离的 V8 Isolate 中运行 ES 模块 JavaScript（支持顶层 `await` 与 `Promise.all` 并发），通过 `tools.*` 直接调用本机底层操作，把过去 5–10 轮「搜 → 读 → 改 → 测」往返压缩成 1 次请求。
+- **完整 Cell 生命周期与跨轮状态**：原生支持 `// @exec: {"yield_time_ms": 10000, "max_output_tokens": 10000}` 首行 pragma、`yield_control()` 主动让出与超时返回 `cell_id`、`Wait` 增量续读或强杀（`terminate: true`）、`exit()` 提前成功退出、`store()` / `load()` 按 `principal` 隔离的跨轮持久化、`as_settled` / `stream_settled` 并发流式组合器与 `ALL_TOOLS` 元数据。
+- **顺手上下文（Piggyback Context）**：大幅减少无意义的补充 `Read` 往返：
+  - `Shell` 非零退出时，自动从 `stderr`/`stdout` 解析前 3 个授权目录内的报错位置（Rust/Go/TS/Python/MSVC），附带上下 3 行源码与 12 位短 `v=<hash>`（硬上限 1,500 字节，严格过路径沙箱，即时响应与 `Tasks`/`Poll` 延迟查询一致）。
+  - `Grep` 搜索时顺手附带最多 32 个命中文件的 12 位短 `file_hashes`（复用已读内存零额外 I/O，`files_only` 文本输出同样附带 `(v=hash)`），命中即改无需先读。
+  - `Edit` / `Write` 发生乐观锁版本冲突时，若快照缓存命中，自动附上统一 Diff 与最新版本号。
+- **代码原生级阅读、编辑与恢复**：单趟流式读、`since_sha256` 条件差分读、`tree-sitter` 多语言 AST 大纲与 `#Symbol` 直达、图片智能缩放；编辑强制 12 位短 SHA-256 乐观锁，支持行区间替换、`*** Begin Patch` 与标准 Unified Diff 双格式补丁；Windows 单文件优先 `ReplaceFileW` 崩溃原子替换，支持 `Recover` 显式安全回滚。
+- **顺手的 Shell 与真 PTY 终端**：自动探测 `pwsh` 7+ / `powershell` / `cmd` / Git `bash`，支持免 Shell 直启 `argv`、一次性 `stdin`、ANSI/`\r` 降噪与 SSE 进度保活；按需授予 `terminal` scope 即可使用微软签名 ConPTY 全屏持久终端。
+- **内置管理台与安全边界**：仅监听回环地址，内置浅/暗色双主题本机 Web 控制台（一次性登录票据 + `HttpOnly` Cookie + CSRF）与可选 SSH 反向隧道；每个 V8 Cell 运行在独立一次性 `reach __v8-worker` 子进程（剥离 `Atomics` / `SharedArrayBuffer` / `WebAssembly`、禁止所有 `import` 与可缩放 `ArrayBuffer`，Windows 受 `KILL_ON_JOB_CLOSE` + `ActiveProcessLimit=1` + 384 MiB Job Object 内存上限约束），单次超大堆分配导致的 V8 abort 不会拖垮主服务。
 
 ## 架构一览
 
@@ -33,31 +39,83 @@ flowchart LR
     Agent["本地 / 远程 AI Agent<br/>(MCP Client)"] -->|"Loopback 或 SSH 反向隧道<br/>Streamable HTTP + gzip"| Server["reach serve<br/>127.0.0.1:42373/mcp"]
     Browser["本机浏览器<br/>(一次性登录票据)"] -->|"Local Only + CSRF"| Admin["内嵌 Web 控制台<br/>127.0.0.1:42374"]
 
-    subgraph Reach["Reach 单体执行器 (Rust)"]
+    subgraph Reach["Reach 执行器 (Rust + V8)"]
         Server --> Guard["Bearer 鉴权 · 路径沙箱 · 限流 · 审计"]
         Admin --> Guard
-        Guard --> Files["Read / Search / Edit<br/>AST 大纲 · OCC · ReplaceFileW · Recover"]
-        Guard --> Exec["Shell / Tasks<br/>Job Object · SSE 保活 · 崩溃不重放"]
-        Guard --> Pty["Terminal (可选)<br/>ConPTY · VT100 屏幕快照"]
+        Guard --> CM["V8 Code Mode 调度器<br/>Explore / Exec / Wait · store/load"]
+        CM -->|"Promise.all 并发路由"| Core["统一强类型执行核心 (Hand)"]
+        Guard -->|"native 模式直调"| Core
+        Core --> Files["Read / Glob / Grep / Edit / Patch<br/>AST 大纲 · OCC · ReplaceFileW · Recover"]
+        Core --> Exec["Shell / Tasks + 错误源码上下文<br/>Job Object · SSE 保活 · 崩溃不重放"]
+        Core --> Pty["Terminal (可选)<br/>ConPTY · VT100 屏幕快照"]
     end
 ```
+
+## 工具面与暴露模式
+
+Reach 提供三种模式，可按客户端密钥分别指定；Code Mode 下所有内部工具均以 **TypeScript `.d.ts` 声明**注入工具描述（而非冗长嵌套 JSON Schema）：
+
+| 模式 | 暴露工具 | 适用场景 |
+| :--- | :--- | :--- |
+| **`code`** *(推荐默认)* | `Explore` · `Exec` · `Wait` | **读写分离**：`Explore` 仅注入只读 `tools.*`（客户端可放心自动放行）；`Exec` 注入全部已授权 `tools.*`；两者共享 `store()` / `load()` |
+| **`code_only`** | `Exec` · `Wait` | **极致精简**：对标 Codex CLI `code_mode_only`，适合全自动放行的主力 Agent |
+| **`native`** | 最多 20 个原子工具 | 直接暴露每个底层 MCP 操作，适合需要逐操作细粒度审批或兼容传统客户端的场景 |
+
+### Code Mode 示例（1 次往返完成搜 → 读 → 改 → 验）
+
+```js
+// @exec: {"yield_time_ms": 15000, "max_output_tokens": 4000}
+const hits = await tools.grep({ cwd: "src", pattern: "old_name" });
+const files = [...new Set(hits.matches.map((m) => m.path))];
+
+await Promise.all(
+  files.map((path) =>
+    tools.edit({
+      cwd: "src",
+      path,
+      old_string: "old_name",
+      new_string: "new_name",
+      expected_sha256: hits.file_hashes[path.replace(/\\/g, "/")],
+      replace_all: true,
+    })
+  )
+);
+
+const check = await tools.shell({ argv: ["cargo", "check"], wait_seconds: 60 });
+text({ updated: files.length, exit: check.result?.exit_code, errors: check.result?.error_context });
+```
+
+### 内置全局辅助函数（V8 Isolate 内）
+
+| 辅助 API | 说明 |
+| :--- | :--- |
+| `tools.<snake_case>(args)` | 异步调用已授权的 Reach 原语（如 `tools.read`、`tools.apply_patch`、`tools.terminal_open`），resolve 为强类型 JSON 结果，失败 reject |
+| `ALL_TOOLS` | 当前 Cell 可用工具的 `{ name, description, signature }[]` 数组 |
+| `text(val)` / `console.log(...)` | 输出文本（对象自动 `JSON.stringify`，不污染宿主 stdout） |
+| `image(item)` / `content(block)` | 输出原生 MCP 图片或 `ContentBlock`（支持 `data:` URI、`{ image_url }` 或直接传入 `tools.read`/`tools.image` 的结果；拒绝 `http(s)` 外链） |
+| `store(key, val)` / `load(key)` | 按 `(principal, 只读/读写级别)` 分桶的跨轮 JSON 键值存储（每桶上限 64 键 / 4 MiB） |
+| `yield_control()` / `exit()` | 主动刷新输出并返回 `cell_id` 继续后台运行 / 立即成功退出并保留已写入的 `store()` |
+| `setTimeout` / `clearTimeout` | 异步定时器（Isolate 退出时自动取消） |
+| `as_settled` / `stream_settled` | 按完成顺序异步消费并发 Promise 集合 |
 
 ## 快速开始
 
 ### 1. 获取二进制
 
-**方式 A：直接下载预编译便携包（Windows x86_64 推荐）**
+**方式 A：下载预编译便携包（Windows x86_64 推荐）**
 
 前往 [GitHub Releases](https://github.com/Teens-in-Times/reach-mcp/releases/latest) 下载 `reach-*-windows-x86_64.zip` 并解压。请保持 `reach.exe`、`conpty.dll` 和 `x64/OpenConsole.exe` 的相对目录结构不变。
 
 **方式 B：从源码构建**
 
 ```powershell
+# Windows 提示：若未开启系统「开发者模式」，请确保 CARGO_TARGET_DIR 与 CARGO_HOME 位于同一盘符
+# （否则 v8 构建脚本创建跨盘符符号链接会报权限错误 1314）
 cargo build --release --locked
 ./scripts/prepare-windows-runtime.ps1 -Destination ./target/release
 ```
 
-> 如需更小体积且不需要 `tree-sitter` 代码大纲，可加上 `--no-default-features` 构建（仍保留 Markdown / TOML 大纲与全部核心能力）。
+> 如不需要 `tree-sitter` 代码大纲，可附加 `--no-default-features`（仍保留 Markdown / TOML 大纲与完整 V8 Code Mode）。
 
 ### 2. 初始化并启动
 
@@ -68,28 +126,28 @@ reach init --directory C:\Reach\private --cwd C:\Workspace
 # 后台启动服务（默认 MCP: 127.0.0.1:42373，管理台: 127.0.0.1:42374）
 reach --config C:\Reach\private\config.json serve --background
 
-# 查看运行状态 / 打开本机 Web 控制台 / 停止服务
+# 查看状态 / 打开本机 Web 控制台 / 停止服务
 reach --config C:\Reach\private\config.json status
 reach --config C:\Reach\private\config.json ui
 reach --config C:\Reach\private\config.json stop
 ```
 
-> 不需要 Web 控制台可在 `init` 时附加 `--no-admin`。`stop` 会校验 `daemon.pid` 对应镜像并清理整个进程树；未完成任务在下次启动时统一标记为 `interrupted`，绝不重放。
+> 不需要 Web 控制台可在 `init` 时附加 `--no-admin`。`stop` 会校验 `daemon.pid` 镜像并清理整个进程树；未完成任务在下次启动时标记 `interrupted`，绝不重放。
 
 ## 接入 MCP 客户端
 
-### 方式 A：通过本机 Web 控制台（最省事）
+### 方式 A：通过本机 Web 控制台（推荐）
 
-运行 `reach --config C:\Reach\private\config.json ui`，浏览器会自动打开带 3 分钟一次性登录票据的控制台。点击**「添加客户端」**选择权限与工作目录，即可一键复制完整的 MCP JSON 配置；后续也可在页面里随时**热更新工作目录**、**轮换**或**撤销**密钥，无需重启服务。
+运行 `reach --config C:\Reach\private\config.json ui`，浏览器自动打开带 3 分钟一次性登录票据的控制台。点击**「添加客户端」**选择权限、模式（`code` / `code_only` / `native`）与工作目录，一键复制完整 MCP JSON 配置；后续支持**热更新工作目录**、**轮换**与**撤销**密钥，无需重启服务。
 
 ### 方式 B：通过 CLI 签发密钥
 
 ```powershell
-# 签发一把编码助手钥匙（默认 balanced 模式）
+# 签发一把编码助手钥匙（默认 code 模式；全自动客户端可改为 --profile code_only）
 reach --config C:\Reach\private\config.json token issue `
   --principal coding-agent `
   --label "代码助手" `
-  --profile balanced `
+  --profile code `
   --scopes read,write,exec,tasks `
   --root C:\Workspace `
   --ttl-hours 2160 `
@@ -101,7 +159,7 @@ reach --config C:\Reach\private\config.json token roots <credential-id> --add C:
 reach --config C:\Reach\private\config.json token revoke <credential-id>
 ```
 
-将签发好的密钥写入你的 MCP 客户端配置（具体外层字段名依客户端而定）：
+将签发好的密钥写入你的 MCP 客户端配置：
 
 ```json
 {
@@ -117,28 +175,7 @@ reach --config C:\Reach\private\config.json token revoke <credential-id>
 }
 ```
 
-**远程 Agent 接入**：在 `config.json` 中填写 `ssh` 配置段（参考 [config.example.json](config.example.json)），Reach 会自动维护一条指向远端回环端口的 SSH 反向隧道（`-R 127.0.0.1:<remote_port>:127.0.0.1:42373`），加密传输且不修改系统 VPN、路由或 DNS；管理端口 `42374` 永远不会被自动转发。
-
-## 工具面与暴露模式
-
-Reach 提供三种工具呈现模式，共用同一套强类型执行引擎，可按客户端分别指定：
-
-| 模式 | 工具数量 | 特点与适用场景 |
-| :--- | :---: | :--- |
-| **`balanced`** *(推荐默认)* | 5–6 个 | 读写/搜索/编辑/执行权限清晰分离，零顶层 `oneOf` 全厂商 Schema 兼容，Token 成本与一次命中率最均衡 |
-| **`compact`** | 2 个 | 仅注册 `Run` 与 `Discover`，极度压缩工具列表体积，按需查询详细参数签名 |
-| **`native`** | 全展开 | 每个底层操作独立注册为单独工具，适合需要逐操作细粒度审批的客户端 |
-
-### 核心能力一览（以 `balanced` 为例）
-
-| 工具 | 涵盖操作 | 核心亮点 |
-| :--- | :--- | :--- |
-| **`Read`** | 读文件 · 目录树 · 看图 | 单趟流式读、`path:start-end` 行切片、`outline:true` 多语言 AST 大纲（Rust / Python / TS / JS / Markdown / TOML）、`path#Symbol` 符号直达、`since_sha256` 条件差分读、递归目录树（`depth: 1..4`）、PNG/JPEG/GIF/WebP 自动缩放到 1568px（可选 `original_image:true`） |
-| **`Search`** | `glob` · `grep` | 并行有序遍历与正则检索，自动遵循 `.gitignore`（可开关），支持上下文行与结果上界控制 |
-| **`Edit`** | `edit` · `write` · `patch` · `recover` | 显式 `create`/`replace`/`append` 杜绝隐式覆盖；精确文本或 `start_line`/`end_line` 行区间单次/批量替换；CRLF 自适应、行尾空白容错与失配邻近行诊断；同时支持 `*** Begin Patch` 与 Unified Diff；支持 `preview:true` 预览与 `Recover` 显式回滚 |
-| **`Shell`** | `run` · `poll` · `input` · `cancel` · `tasks` | 支持 Shell 命令或免冷启动 `argv` 直启、单次覆盖 `shell`/`env`/`stdin`；默认 `PYTHONUTF8=1` 与 Windows OEM/ACP 解码；ANSI/`\r` 进度条自动降噪；运行中实时尾部预览、非零退出码不误报 `isError`；最长 300s 等待并支持 SSE `notifications/progress` 保活 |
-| **`Terminal`** *(可选)* | `open` · `read` · `input` · `resize` · `close` · `list` | 需显式授予 `terminal` scope；真正的微软签名 ConPTY 持久会话，支持全屏 TUI、VT100 屏幕快照差分、回滚历史与扩展按键（Ctrl/Alt/F1–F12/ShiftTab） |
-| **`Info`** | 环境自省 | 返回服务版本、当前与可用 Shell 列表、当前身份/权限/授权根目录与实际终端后端能力 |
+**远程 Agent 接入**：在 `config.json` 中填写 `ssh` 配置段（参考 [config.example.json](config.example.json)），Reach 会自动维护一条指向远端回环端口的 SSH 反向隧道，加密传输且不修改系统 VPN、路由或 DNS；管理端口 `42374` 永远不会被自动转发。
 
 ## 常用配置项
 
@@ -147,43 +184,41 @@ Reach 提供三种工具呈现模式，共用同一套强类型执行引擎，�
 | 配置字段 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `listen` | `127.0.0.1:42373` | MCP 服务监听地址（仅限回环） |
-| `admin.listen` | `127.0.0.1:42374` | 本地 Web 管理台地址（可删去或用 `--no-admin` 关闭） |
-| `shell` | `"auto"` | Shell 选择：`auto`（Windows 优先 `pwsh` → `powershell` → `cmd`，其他平台 `bash`）或固定为 `pwsh` / `powershell` / `cmd` / `bash` |
+| `admin.listen` | `127.0.0.1:42374` | 本地 Web 管理台地址（可用 `--no-admin` 关闭） |
+| `shell` | `"auto"` | Shell 选择：`auto`（Windows 优先 `pwsh` → `powershell` → `cmd`，其他平台 `bash`）或显式指定 |
 | `ssh` | `null` | 可选内置 SSH 反向隧道配置（`host` / `hostname` / `host_key_alias` / `remote_port`） |
-| `exec_limits` | `max_processes: 256` | Windows Job Object 护栏：进程数上限、可选 `max_memory_mb` 内存上限、可选 `restricted_token: true` 剥离管理员特权 |
+| `exec_limits` | `max_processes: 256` | Windows Job Object 护栏：进程数上限、可选 `max_memory_mb`、可选 `restricted_token: true` |
 | `protected_paths` | `[私有目录]` | 禁止所有文件工具访问的受保护路径（建议包含私有目录、程序目录与 `.ssh`） |
 | `requests_per_minute` | `240` | 单客户端每分钟请求速率上限 |
 
 ## 安全边界与进阶保证
 
-- **密钥与归属**：密钥格式为 `reach_<id>.<secret>`（32 字节 OS 随机数），服务端仅落盘 SHA-256。相同 `principal` 共享任务与终端视图，不同 `principal` 相互不可见。管理台登录票据有效期 3 分钟且用后即废，兑换 `HttpOnly; SameSite=Strict` Cookie（最长 8 小时 / 闲置 30 分钟失效）并强制校验 CSRF 与 `Origin`/`Host`。
-- **执行边界**：文件工具严格限制在授权 `roots` 内并拒绝访问 `protected_paths`；但授予 `exec` / `terminal` 后，命令运行在当前 OS 用户上下文下（即使启用了 `restricted_token`），面向不可信代码仍建议结合独立 OS 账户、容器或 VM 隔离。Bearer 鉴权不替代公网 OAuth/TLS，如需公网暴露请前置 TLS/OAuth 网关。
+- **密钥与归属**：密钥格式 `reach_<id>.<secret>`（32 字节 OS 随机数），服务端仅存 SHA-256。相同 `principal` 共享任务、终端与 Cell；`store()` / `load()` 进一步按 `(principal, 只读/读写级别)` 分桶（同一读写凭证的 `Explore` 与 `Exec` 共享状态，同 `principal` 的只读与读写凭证彼此隔离）；不同 `principal` 严格隔离。
+- **V8 隔离边界**：使用 `denoland/rusty_v8` 预编译库（未启用需自定义 fork 的 `v8_enable_sandbox` 编译开关，但每个 Cell 运行在独立一次性 `reach __v8-worker` 子进程中，最小环境变量与 stdio 句柄继承，通过带 magic 与 24 MiB 帧上限的管道 IPC 通信）。Windows 下子进程受 `KILL_ON_JOB_CLOSE` + `ActiveProcessLimit=1` + 384 MiB Job Object 内存上限约束，单次超大堆分配或 V8 内部 fatal OOM abort 仅终止该 worker 而不影响主 MCP 服务。Isolate 内设 128 MiB 堆上限 + 64 MiB 固定 `ArrayBuffer` 堆外上限 + 引导层禁用可缩放 `ArrayBuffer`（`maxByteLength`）+ 单次近 OOM 终止回调，移除 `Atomics`/`SharedArrayBuffer`/`WebAssembly`，禁止静态与动态 `import`，单 Cell 上限 500 次嵌套调用（并发 8，先于全局 32 槽位获取）、16 MiB 待处理输入 / 单次回复 / 待排空回复预算、256 个活跃定时器、最长存活 10 分钟；每次嵌套工具调用均实时重校验密钥状态（撤销与目录热更新即时生效），并记录执行、拒绝与取消审计日志。
+- **OS 执行边界**：文件工具严格限制在授权 `roots` 内并拒绝 `protected_paths`；授予 `exec` / `terminal` 后命令运行在当前 OS 用户上下文下，面向不可信代码仍建议结合独立 OS 账户、容器或 VM 隔离。
 
 <details>
-<summary>展开查看完整默认配额、文件原子性与断连/重试语义</summary>
+<summary>展开查看底层原语清单与默认容量配额</summary>
 
-### 文件版本、提交与恢复
-- 修改已有文件必须提供当前内容 SHA-256（完整 64 位或 12 位以上短前缀，如 `Read` 返回的 `v=a1b2c3d4e5f6`；补丁亦支持文件头内联 `@<hash>`）。
-- 完整保留 UTF-8/BOM、CRLF、混合换行与无尾换行；显式拒绝 UTF-16 与二进制文件文本修改。
-- 单文件覆盖优先走崩溃原子路径（Windows 同目录落盘 + `ReplaceFileW`，Unix `NamedTempFile::persist`，回执标记 `crash_atomic: true`）；遇跨卷/ACL 限制自动回退为排他句柄原位写入。多文件提交持有排他句柄统一核验、写入与回滚，逐文件报告 `applied` / `rolled_back` / `rollback_failed`。
-- `Recover(source_task_id)` 会对比原始、目标与当前版本，恢复时须显式传入各文件当前版本并作为新任务执行，避免误覆盖外部改动。
-
-### 任务、终端与断连语义
-- HTTP 断连不会取消已提交的任务或终端。需要幂等安全重试时，应在首次调用显式指定 `operation_id`（终端输入对应 `input_id`）；未指定 ID 的临时任务到期自动回收，避免长期运行占满账本。
-- 服务重启后，上次未结束的任务与终端均标记 `interrupted`，不会自动重建或重放。
+### 底层原语（20 个，对应 `tools.<snake_case>`）
+- **文件与搜索**：`Read` / `Glob` / `Grep` / `Image`
+- **编辑与恢复**：`Write` / `Edit` / `ApplyPatch` / `Recover`
+- **命令与任务**：`Shell` / `Tasks` / `Poll` / `Input` / `Cancel`
+- **持久终端**：`TerminalOpen` / `TerminalRead` / `TerminalInput` / `TerminalResize` / `TerminalClose` / `Terminals`
+- **自省**：`Info`
 
 ### 默认容量配额
 | 资源 | 默认上限 |
 | :--- | :--- |
+| 活跃 V8 Cell | 总计 16 / 单 `principal` 8 / 最长存活 10 分钟 |
+| 单 Cell 嵌套工具调用 / 堆内存 | 500 次 / 128 MiB |
+| `store()` / `load()` 存储 | 每桶 64 键 / 4 MiB / 单值 1 MiB（按 `(principal, 读写级别)` 分桶，全局 64 桶） |
 | 并发执行 Worker | 4 |
 | 活跃/排队任务 | 总计 32 / 单 `principal` 8 |
 | 结束任务保留 | 128 条 / 日志总计 256 MiB / 恢复数据 256 MiB / 最长 7 天 |
-| 单流日志 / 单页读取 | 16 MiB / 12 KiB |
 | 显式 `operation_id` 幂等墓碑 | 10,000 条 |
 | 持久终端会话 | 总计 8 / 单 `principal` 4 / 闲置 30 分钟回收 |
-| 终端输出环 / 结束缓存 | 单会话 1 MiB / 结束后最多 64 个、保留 1 小时 |
-| 终端输入队列 | 32 项 / 单次最大 8 KiB |
-| 审计日志轮转 | 5 MiB（保留 1 个历史代，仅记录元数据不记录正文） |
+| 审计日志轮转 | 5 MiB（保留 1 个历史代，仅记录元数据） |
 
 </details>
 
@@ -193,20 +228,17 @@ Reach 提供三种工具呈现模式，共用同一套强类型执行引擎，�
 # 准备测试所需的微软签名 ConPTY 运行库
 ./scripts/prepare-windows-runtime.ps1 -Destination ./target/debug/deps
 
-# 格式、静态检查（双 feature）与单元测试
+# 格式、静态检查与单元测试
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
-cargo clippy --locked --no-default-features -- -D warnings
 cargo test --locked
 
 # 打包 Windows 便携 Release ZIP 与校验文件
 ./scripts/build-windows-release.ps1 -Destination .\dist
 ```
 
-仓库中的 `scripts/test-service-recovery.cjs` 与 `scripts/test-ui.cjs` 仅用于开发期真实进程故障恢复与管理页 DOM 行为验收，服务端运行不依赖 Node。
+## 文档与致谢
 
-## 文档与许可
-
-- [架构说明](docs/architecture.md) · [v0.3 重构验收记录](docs/refactor-v0.3.md) · [配置示例](config.example.json) · [第三方声明（ConPTY 等）](THIRD_PARTY_NOTICES.md)
-- Windows x86_64 为核心验证目标；非 Windows 平台可用，但不保证同等的强制文件锁与进程树清理语义。
+- [架构说明](docs/architecture.md) · [配置示例](config.example.json) · [第三方声明（ConPTY / V8 / Codex 致谢）](THIRD_PARTY_NOTICES.md)
+- Code Mode 运行时设计致敬 [openai/codex](https://github.com/openai/codex)（`codex-rs/code-mode*`，Apache-2.0）。
 - 本项目采用 [MIT License](LICENSE) 开源。

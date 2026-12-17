@@ -160,14 +160,21 @@ pub enum ReadEntry {
 }
 
 /// Bounded in-memory snapshot LRU owned by each `Hand` instance for conditional diff-reads
-/// (`since_sha256`), avoiding re-sending unchanged or slightly-edited files in long sessions.
+/// (`since_sha256`) and edit-conflict diffs. Entries are strictly scoped by
+/// `(owner, canonical_path, sha256)` so one principal can never read another principal's
+/// snapshots or diff against an unrelated file.
 #[derive(Default)]
 pub struct SnapshotCache {
     inner: Mutex<SnapshotState>,
 }
+struct SnapshotKey {
+    owner: String,
+    path: PathBuf,
+    sha256: String,
+}
 #[derive(Default)]
 struct SnapshotState {
-    entries: std::collections::VecDeque<(String, Vec<u8>)>,
+    entries: std::collections::VecDeque<(SnapshotKey, Vec<u8>)>,
     total_bytes: usize,
 }
 impl SnapshotCache {
@@ -175,12 +182,23 @@ impl SnapshotCache {
     const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
     pub(crate) const MAX_SINGLE_FILE: usize = 2 * 1024 * 1024;
 
-    pub fn insert(&self, sha256: &str, bytes: Vec<u8>) {
+    pub fn is_valid_prefix(prefix: &str) -> bool {
+        let t = prefix.trim();
+        (12..=64).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
+    pub fn insert(&self, owner: &str, path: &Path, sha256: &str, bytes: Vec<u8>) {
         if bytes.len() > Self::MAX_SINGLE_FILE {
             return;
         }
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let key_path = normalize_cache_path(&canon);
         let mut st = self.inner.lock().expect("snapshot cache");
-        if let Some(pos) = st.entries.iter().position(|(k, _)| k == sha256) {
+        if let Some(pos) = st
+            .entries
+            .iter()
+            .position(|(k, _)| k.owner == owner && k.path == key_path && k.sha256 == sha256)
+        {
             if let Some(entry) = st.entries.remove(pos) {
                 st.entries.push_back(entry);
             }
@@ -194,18 +212,43 @@ impl SnapshotCache {
             }
         }
         st.total_bytes += bytes.len();
-        st.entries.push_back((sha256.to_owned(), bytes));
+        st.entries.push_back((
+            SnapshotKey {
+                owner: owner.to_owned(),
+                path: key_path,
+                sha256: sha256.to_owned(),
+            },
+            bytes,
+        ));
     }
 
-    pub fn get_prefix(&self, prefix: &str) -> Option<(String, Vec<u8>)> {
-        let needle = prefix.to_ascii_lowercase();
+    pub fn get_prefix(&self, owner: &str, path: &Path, prefix: &str) -> Option<(String, Vec<u8>)> {
+        let trimmed = prefix.trim();
+        if !Self::is_valid_prefix(trimmed) {
+            return None;
+        }
+        let needle = trimmed.to_ascii_lowercase();
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let key_path = normalize_cache_path(&canon);
         let st = self.inner.lock().expect("snapshot cache");
         st.entries
             .iter()
             .rev()
-            .find(|(k, _)| k.starts_with(&needle))
-            .cloned()
+            .find(|(k, _)| k.owner == owner && k.path == key_path && k.sha256.starts_with(&needle))
+            .map(|(k, b)| (k.sha256.clone(), b.clone()))
     }
+}
+#[cfg(windows)]
+fn normalize_cache_path(p: &Path) -> PathBuf {
+    PathBuf::from(
+        crate::policy::clean_path(p)
+            .to_string_lossy()
+            .to_ascii_lowercase(),
+    )
+}
+#[cfg(not(windows))]
+fn normalize_cache_path(p: &Path) -> PathBuf {
+    p.to_path_buf()
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadBatch {

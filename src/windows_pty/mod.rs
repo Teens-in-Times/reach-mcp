@@ -5,7 +5,9 @@ mod conpty;
 mod piped;
 
 pub use conpty::{System, capabilities};
-pub(crate) use piped::{CommandLine, PipedProcess, spawn_piped_in_job, wait_process};
+pub(crate) use piped::{
+    CommandLine, PipedProcess, spawn_piped_in_job, spawn_piped_in_job_clean, wait_process,
+};
 
 use anyhow::{Result, ensure};
 use std::{

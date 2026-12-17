@@ -39,6 +39,9 @@ pub struct CommandOutput {
     pub output_truncated: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub logs_truncated: bool,
+    /// Auto-attached bounded source snippets referenced by a non-zero exit (with short SHA-256).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub error_context: Vec<crate::context::ErrorSnippet>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]

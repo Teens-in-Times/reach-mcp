@@ -222,44 +222,6 @@ args!(ImageArgs {
     #[serde(default)] pub original_image: bool,
 });
 args!(Empty {});
-args!(RunArgs { pub tool: String, pub arguments: serde_json::Map<String, Value> });
-args!(DiscoverArgs { pub tool: Option<String> });
-
-/// Balanced 6-tool profile composites: 100% typed JSON Schema with ~80% less schema weight
-/// than 20 native tools, aligned cleanly to read / write / exec approval tiers.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
-pub enum BalancedSearchArgs {
-    Glob(GlobArgs),
-    Grep(GrepArgs),
-}
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-pub enum BalancedEditArgs {
-    Edit(EditArgs),
-    Write(WriteArgs),
-    Patch(PatchArgs),
-    Recover(RecoverArgs),
-}
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-pub enum BalancedShellArgs {
-    Run(ShellArgs),
-    Poll(PollArgs),
-    Input(InputArgs),
-    Cancel(TaskId),
-    Tasks(TasksArgs),
-}
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-pub enum BalancedTerminalArgs {
-    Open(crate::terminal::OpenArgs),
-    Read(crate::terminal::ReadArgs),
-    Input(crate::terminal::InputArgs),
-    Resize(crate::terminal::ResizeArgs),
-    Close(crate::terminal::Id),
-    List(Empty),
-}
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RecoveryAction {
@@ -300,50 +262,6 @@ macro_rules! operations {
             pub fn plan(&self,cwd:&std::path::Path,policy:&crate::policy::Policy)->Result<Vec<crate::changes::Change>> {match self {$(Self::$mutation(a)=>$planner(cwd,a,policy)),+}}
         }
         impl Operation {
-            pub fn decode_balanced(name: &str, args: Value) -> Result<Self> {
-                match name {
-                    "Read" => serde_json::from_value(args)
-                        .map(Self::Read)
-                        .map_err(|e| Failure::invalid(e.to_string())),
-                    "Info" => serde_json::from_value(args)
-                        .map(Self::Info)
-                        .map_err(|e| Failure::invalid(e.to_string())),
-                    "Search" => match serde_json::from_value::<BalancedSearchArgs>(args)
-                        .map_err(|e| Failure::invalid(e.to_string()))?
-                    {
-                        BalancedSearchArgs::Glob(a) => Ok(Self::Glob(a)),
-                        BalancedSearchArgs::Grep(a) => Ok(Self::Grep(a)),
-                    },
-                    "Edit" => match serde_json::from_value::<BalancedEditArgs>(args)
-                        .map_err(|e| Failure::invalid(e.to_string()))?
-                    {
-                        BalancedEditArgs::Edit(a) => Ok(Self::Edit(a)),
-                        BalancedEditArgs::Write(a) => Ok(Self::Write(a)),
-                        BalancedEditArgs::Patch(a) => Ok(Self::ApplyPatch(a)),
-                        BalancedEditArgs::Recover(a) => Ok(Self::Recover(a)),
-                    },
-                    "Shell" => match serde_json::from_value::<BalancedShellArgs>(args)
-                        .map_err(|e| Failure::invalid(e.to_string()))?
-                    {
-                        BalancedShellArgs::Run(a) => Ok(Self::Shell(a)),
-                        BalancedShellArgs::Poll(a) => Ok(Self::Poll(a)),
-                        BalancedShellArgs::Input(a) => Ok(Self::Input(a)),
-                        BalancedShellArgs::Cancel(a) => Ok(Self::Cancel(a)),
-                        BalancedShellArgs::Tasks(a) => Ok(Self::Tasks(a)),
-                    },
-                    "Terminal" => match serde_json::from_value::<BalancedTerminalArgs>(args)
-                        .map_err(|e| Failure::invalid(e.to_string()))?
-                    {
-                        BalancedTerminalArgs::Open(a) => Ok(Self::TerminalOpen(a)),
-                        BalancedTerminalArgs::Read(a) => Ok(Self::TerminalRead(a)),
-                        BalancedTerminalArgs::Input(a) => Ok(Self::TerminalInput(a)),
-                        BalancedTerminalArgs::Resize(a) => Ok(Self::TerminalResize(a)),
-                        BalancedTerminalArgs::Close(a) => Ok(Self::TerminalClose(a)),
-                        BalancedTerminalArgs::List(a) => Ok(Self::Terminals(a)),
-                    },
-                    _ => Err(Failure::invalid("Unknown balanced tool")),
-                }
-            }
             pub fn decode(name:&str,args:Value)->Result<Self> {match name {
                 $(stringify!($name)=>serde_json::from_value(args).map(Self::$name).map_err(|e|Failure::invalid(e.to_string())),)+
                 $(stringify!($mutation)=>serde_json::from_value(args).map(Self::$mutation).map_err(|e|Failure::invalid(e.to_string())),)+

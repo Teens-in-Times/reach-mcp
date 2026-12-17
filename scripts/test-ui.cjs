@@ -27,7 +27,7 @@ async function click(element){assert(element,'Missing UI control');element.click
   await until(()=>!d.getElementById('workspace').hidden,'Login did not reveal workspace');
   assert.equal(w.location.hash,'');assert(d.getElementById('runtime').textContent.includes(conf.default_cwd));checks.push('One-time login removes URL fragment and reveals runtime');
   await click(d.getElementById('new-client'));assert(d.getElementById('create-dialog').open);
-  const form=d.getElementById('client-form');form.elements.label.value='DOM test <img src=x onerror=alert(1)>';form.elements.access.value='read';form.elements.profile.value='compact';form.elements.roots.value=conf.default_cwd;
+  const form=d.getElementById('client-form');form.elements.label.value='DOM test <img src=x onerror=alert(1)>';form.elements.access.value='read';form.elements.profile.value='code';form.elements.roots.value=conf.default_cwd;
   form.dispatchEvent(new w.Event('submit',{bubbles:true,cancelable:true}));
   await until(()=>d.getElementById('secret-dialog').open,'Issuing did not show one-time configuration');
   const config=JSON.parse(d.getElementById('connection-config').value);assert(config.mcpServers.reach.headers.Authorization.startsWith('Bearer reach_'));assert.equal(config.mcpServers.reach.url,`http://${conf.listen}/mcp`);

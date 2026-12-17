@@ -297,10 +297,19 @@ fn render_grep(r: &SearchResult) -> String {
         .matches
         .iter()
         .any(|m| !m.before.is_empty() || !m.after.is_empty());
+    let mut last_path: Option<&std::path::Path> = None;
     for (idx, m) in r.matches.iter().enumerate() {
-        if has_context && idx > 0 {
+        let same_file = last_path == Some(m.path.as_path());
+        if has_context && idx > 0 && same_file {
             out.push_str("--\n");
         }
+        if !same_file && m.line.is_some() {
+            let key = rel_slash(&m.path);
+            if let Some(h) = r.file_hashes.get(key.as_ref()) {
+                let _ = writeln!(out, "=== {key} (v={h}) ===");
+            }
+        }
+        last_path = Some(m.path.as_path());
         let path = rel_slash(&m.path);
         match (m.line, m.text.as_deref()) {
             (Some(line), Some(text)) => {
@@ -319,7 +328,11 @@ fn render_grep(r: &SearchResult) -> String {
                 }
             }
             _ => {
-                let _ = writeln!(out, "{path}");
+                if let Some(h) = r.file_hashes.get(path.as_ref()) {
+                    let _ = writeln!(out, "{path} (v={h})");
+                } else {
+                    let _ = writeln!(out, "{path}");
+                }
             }
         }
     }
@@ -386,6 +399,22 @@ fn render_command(out: &mut String, task_id: uuid::Uuid, c: &CommandOutput) {
     }
     if !notes.is_empty() {
         let _ = writeln!(out, "[notes: {}]", notes.join("; "));
+    }
+    if !c.error_context.is_empty() {
+        out.push_str("--- Error Context (auto-attached) ---\n");
+        for s in &c.error_context {
+            let _ = writeln!(
+                out,
+                "{} (v={}) around L{}:",
+                rel_slash(&s.path),
+                s.sha256,
+                s.line
+            );
+            out.push_str(&s.snippet);
+            if !s.snippet.ends_with('\n') {
+                out.push('\n');
+            }
+        }
     }
 }
 

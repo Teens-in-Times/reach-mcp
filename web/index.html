@@ -131,8 +131,8 @@
         <label>
           工具权限
           <select name="access">
-            <option value="exec">编码助手（推荐 · 5 工具不含终端）</option>
-            <option value="full">全权限（含持久终端 · 6 工具）</option>
+            <option value="exec">编码助手（推荐 · 读写与命令）</option>
+            <option value="full">全权限（含持久终端）</option>
             <option value="write">项目读写</option>
             <option value="read">项目只读</option>
           </select>
@@ -140,8 +140,8 @@
         <label>
           工具呈现
           <select name="profile">
-            <option value="balanced">均衡 5–6 工具 · 推荐</option>
-            <option value="compact">精简 2 工具</option>
+            <option value="code">Code Mode 读写分离 · 推荐</option>
+            <option value="code_only">纯 Code Mode（Exec/Wait · 全自动）</option>
             <option value="native">原生全展开</option>
           </select>
         </label>
@@ -176,7 +176,7 @@
       </div>
 
       <p class="help">
-        均衡模式暴露 5–6 个全厂商兼容强类型工具（读写/执行独立审批、极低 Schema 占用）；精简模式仅注册 Run/Discover；原生模式为全部独立工具。
+        Code Mode 基于独立 V8 沙箱运行 ES 模块 JS，一次往返编排多次工具调用；<code>code</code> 拆分 <code>Explore</code>/<code>Exec</code>/<code>Wait</code> 便于区分读写审批；<code>code_only</code> 仅暴露 <code>Exec</code>/<code>Wait</code> 适合全自动客户端；<code>native</code> 直接展开全部原子工具。
       </p>
 
       <div class="dialog-actions">

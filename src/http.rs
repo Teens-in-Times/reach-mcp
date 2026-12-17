@@ -82,10 +82,9 @@ impl ServerHandler for Hand {
         })
     }
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        catalog::tools()
+        catalog::code_mode_placeholders()
             .into_iter()
-            .chain(catalog::balanced())
-            .chain(catalog::compact())
+            .chain(catalog::tools())
             .find(|t| t.name == name)
     }
     async fn call_tool(
@@ -103,101 +102,87 @@ impl ServerHandler for Hand {
                 None,
             ));
         }
-        let mut audit_operation = name.clone();
+        let audit_operation = name.clone();
         let progress_token = ctx.meta.get_progress_token();
         let peer = ctx.peer.clone();
         let outcome: crate::error::Result<(String, Value, bool, Vec<ContentBlock>)> = async {
-            if p.profile == Profile::Compact && name == "Discover" {
-                let args: crate::operation::DiscoverArgs = serde_json::from_value(arguments.clone())
-                    .map_err(|e| crate::error::Failure::invalid(e.to_string()))?;
-                let allowed: Vec<Tool> = catalog::tools()
-                    .into_iter()
-                    .filter(|t| p.allows(&t.name))
-                    .collect();
-                let (text, value) = if let Some(name) = args.tool {
-                    let tool = allowed
-                        .into_iter()
-                        .find(|t| t.name == name)
-                        .ok_or_else(|| {
-                            crate::error::Failure::invalid("Unknown or unavailable operation")
-                        })?;
-                    let val = serde_json::to_value(&tool).expect("tool");
-                    let sig = catalog::signature(&tool.name).unwrap_or_default();
-                    let text = format!("{sig}\n{val}");
-                    (text, val)
-                } else {
-                    let lines: Vec<String> = allowed
-                        .iter()
-                        .filter_map(|t| catalog::signature(&t.name))
-                        .collect();
-                    let val = json!({"operations": allowed.iter().map(|t| json!({"name": t.name, "description": t.description})).collect::<Vec<_>>()});
-                    (lines.join("\n"), val)
-                };
-                return Ok((text, value, false, Vec::new()));
-            }
-            let decoded = match p.profile {
-                Profile::Compact => {
-                    let args: crate::operation::RunArgs = serde_json::from_value(arguments)
-                        .map_err(|e| crate::error::Failure::invalid(e.to_string()))?;
-                    audit_operation = args.tool.clone();
-                    crate::operation::Operation::decode(&args.tool, Value::Object(args.arguments))
-                }
-                Profile::Balanced => {
-                    let op = crate::operation::Operation::decode_balanced(&name, arguments);
-                    if let Ok(ref decoded) = op {
-                        audit_operation = decoded.name().to_owned();
-                    }
-                    op
-                }
-                Profile::Native => crate::operation::Operation::decode(&name, arguments),
-            };
-            let op = decoded.map_err(|mut err| {
-                if err.code == crate::error::Code::InvalidArguments {
-                    if p.profile == Profile::Balanced {
-                        if let Some(sig) = catalog::balanced_signature(&name) {
-                            err.recovery = format!("Signature: {sig}");
-                        }
-                    } else if let Some(sig) =
-                        catalog::signature(&audit_operation).filter(|_| p.allows(&audit_operation))
-                    {
-                        err.recovery = format!("Signature: {sig}");
-                    } else if let Some(suggested) = catalog::suggest_operation(&audit_operation, &p)
-                        && let Some(sig) = catalog::signature(suggested)
-                    {
-                        err.recovery = format!("Did you mean `{suggested}`? Signature: {sig}");
-                    }
-                }
-                err
-            })?;
             // Emit SSE progress keepalives ONLY when the client supplied a progressToken AND
             // the operation runs > 2s, preserving fast application/json for quick calls.
-            let progress_stop = CancellationToken::new();
-            let progress_task = progress_token.map(|token| {
-                let stop = progress_stop.clone();
-                let op_label = audit_operation.clone();
-                tokio::spawn(async move {
-                    let started_at = Instant::now();
-                    tokio::select! {
-                        _ = stop.cancelled() => return,
-                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                    }
-                    let mut interval = tokio::time::interval(Duration::from_secs(3));
-                    loop {
+            let spawn_progress = |op_label: String| {
+                let stop = CancellationToken::new();
+                let handle = progress_token.clone().map(|token| {
+                    let stop_inner = stop.clone();
+                    let peer_inner = peer.clone();
+                    tokio::spawn(async move {
+                        let started_at = Instant::now();
                         tokio::select! {
-                            _ = stop.cancelled() => break,
-                            _ = interval.tick() => {
-                                let elapsed = started_at.elapsed().as_secs();
-                                let param =
-                                    ProgressNotificationParam::new(token.clone(), elapsed as f64)
-                                        .with_message(format!("{op_label} running ({elapsed}s)"));
-                                if peer.notify_progress(param).await.is_err() {
-                                    break;
+                            _ = stop_inner.cancelled() => return,
+                            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                        }
+                        let mut interval = tokio::time::interval(Duration::from_secs(3));
+                        loop {
+                            tokio::select! {
+                                _ = stop_inner.cancelled() => break,
+                                _ = interval.tick() => {
+                                    let elapsed = started_at.elapsed().as_secs();
+                                    let param =
+                                        ProgressNotificationParam::new(token.clone(), elapsed as f64)
+                                            .with_message(format!("{op_label} running ({elapsed}s)"));
+                                    if peer_inner.notify_progress(param).await.is_err() {
+                                        break;
+                                    }
                                 }
                             }
                         }
+                    })
+                });
+                (stop, handle)
+            };
+
+            if matches!(p.profile, Profile::Code | Profile::CodeOnly) {
+                let (progress_stop, progress_task) = spawn_progress(audit_operation.clone());
+                let cell_res = match name.as_str() {
+                    "Explore" | "Exec" => {
+                        let args: crate::code_mode::ExecArgs =
+                            serde_json::from_value(arguments)
+                                .map_err(|e| crate::error::Failure::invalid(e.to_string()))?;
+                        let read_only = name == "Explore";
+                        self.code_mode
+                            .execute(self.clone(), p.clone(), read_only, args)
+                            .await
                     }
-                })
-            });
+                    "Wait" => {
+                        let args: crate::code_mode::WaitArgs =
+                            serde_json::from_value(arguments)
+                                .map_err(|e| crate::error::Failure::invalid(e.to_string()))?;
+                        self.code_mode.wait(&p, args).await
+                    }
+                    _ => Err(crate::error::Failure::invalid("Unknown code-mode tool")),
+                };
+                progress_stop.cancel();
+                if let Some(handle) = progress_task {
+                    let _ = handle.await;
+                }
+                let cell = cell_res?;
+                let (text, raw_images) = cell.render();
+                let images: Vec<ContentBlock> = raw_images
+                    .into_iter()
+                    .map(|(data, mime_type)| ContentBlock::image(data, mime_type))
+                    .collect();
+                let is_err = cell.is_error();
+                let value = serde_json::to_value(&cell).expect("cell output");
+                return Ok((text, value, is_err, images));
+            }
+
+            let op = crate::operation::Operation::decode(&name, arguments).map_err(|mut err| {
+                if err.code == crate::error::Code::InvalidArguments
+                    && let Some(sig) = catalog::signature(&name).filter(|_| p.allows(&name))
+                {
+                    err.recovery = format!("Signature: {sig}");
+                }
+                err
+            })?;
+            let (progress_stop, progress_task) = spawn_progress(audit_operation.clone());
             let exec_result = self.execute_operation(&p, op).await;
             progress_stop.cancel();
             if let Some(handle) = progress_task {

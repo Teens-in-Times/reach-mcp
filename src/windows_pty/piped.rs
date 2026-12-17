@@ -85,6 +85,30 @@ pub(crate) fn spawn_piped_in_job(
     keep_stdin: bool,
     limits: &crate::config::ExecLimits,
 ) -> Result<PipedProcess> {
+    spawn_piped_in_job_inner(program, args, cwd, extra_env, keep_stdin, limits, true)
+}
+
+/// Like `spawn_piped_in_job`, but starts with a clean environment containing only `env`.
+pub(crate) fn spawn_piped_in_job_clean(
+    program: &str,
+    args: CommandLine<'_>,
+    cwd: &Path,
+    env: &std::collections::BTreeMap<String, String>,
+    keep_stdin: bool,
+    limits: &crate::config::ExecLimits,
+) -> Result<PipedProcess> {
+    spawn_piped_in_job_inner(program, args, cwd, env, keep_stdin, limits, false)
+}
+
+fn spawn_piped_in_job_inner(
+    program: &str,
+    args: CommandLine<'_>,
+    cwd: &Path,
+    extra_env: &std::collections::BTreeMap<String, String>,
+    keep_stdin: bool,
+    limits: &crate::config::ExecLimits,
+    inherit_env: bool,
+) -> Result<PipedProcess> {
     let custom_path = extra_env
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
@@ -146,13 +170,15 @@ pub(crate) fn spawn_piped_in_job(
     let exe_wide = wide(exe_path.as_os_str())?;
     let clean_cwd = process_cwd(cwd);
     let cwd_wide = wide(clean_cwd.as_os_str())?;
-    let env_block = if extra_env.is_empty() {
+    let env_block = if inherit_env && extra_env.is_empty() {
         None
     } else {
         let mut merged: std::collections::BTreeMap<String, (OsString, OsString)> =
             std::collections::BTreeMap::new();
-        for (k, v) in std::env::vars_os() {
-            merged.insert(k.to_string_lossy().to_uppercase(), (k, v));
+        if inherit_env {
+            for (k, v) in std::env::vars_os() {
+                merged.insert(k.to_string_lossy().to_uppercase(), (k, v));
+            }
         }
         for (k, v) in extra_env {
             ensure!(
@@ -162,11 +188,15 @@ pub(crate) fn spawn_piped_in_job(
             merged.insert(k.to_uppercase(), (OsString::from(k), OsString::from(v)));
         }
         let mut block = Vec::new();
-        for (_, (k, v)) in merged {
-            block.extend(k.encode_wide());
-            block.push(b'=' as u16);
-            block.extend(v.encode_wide());
+        if merged.is_empty() {
             block.push(0);
+        } else {
+            for (_, (k, v)) in merged {
+                block.extend(k.encode_wide());
+                block.push(b'=' as u16);
+                block.extend(v.encode_wide());
+                block.push(0);
+            }
         }
         block.push(0);
         Some(block)

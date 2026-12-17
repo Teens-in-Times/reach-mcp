@@ -622,6 +622,7 @@ async fn collect(
         stderr_encoding_errors,
         output_truncated: out.total > stdout_next_offset || err.total > stderr_next_offset,
         logs_truncated: out.total > out.stored || err.total > err.stored,
+        error_context: Vec::new(),
     };
     Ok(match reason {
         Reason::Cancelled => Completion::Cancelled {

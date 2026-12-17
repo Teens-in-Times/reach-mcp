@@ -1,0 +1,251 @@
+//! Integration test exercising the real one-shot `reach __v8-worker` subprocess backend.
+use base64::Engine;
+use reach_mcp::{
+    Config, ShellKind,
+    auth::{Principal, Profile, Store},
+    catalog,
+    code_mode::{CellStatus, ExecArgs, WaitArgs},
+    engine::Hand,
+};
+use std::{path::PathBuf, time::Duration};
+
+fn open_worker_hand() -> (tempfile::TempDir, Hand, Principal, Principal) {
+    let dir = tempfile::tempdir().unwrap();
+    let auth_file = dir.path().join("auth.json");
+    let mut store = Store::default();
+    let (rw_id, _) = store
+        .issue(
+            "dev",
+            "dev",
+            vec!["read".into(), "exec".into(), "tasks".into()],
+            Profile::Code,
+            Some(3600),
+        )
+        .unwrap();
+    let (ro_id, _) = store
+        .issue(
+            "reader",
+            "reader",
+            vec!["read".into()],
+            Profile::Code,
+            Some(3600),
+        )
+        .unwrap();
+    store.save(&auth_file).unwrap();
+
+    let cfg = Config {
+        listen: "127.0.0.1:42373".parse().unwrap(),
+        auth_file,
+        default_cwd: dir.path().to_path_buf(),
+        state_dir: dir.path().join("state"),
+        ssh: None,
+        requests_per_minute: 240,
+        admin: None,
+        protected_paths: vec![],
+        shell: ShellKind::Auto,
+        exec_limits: Default::default(),
+    };
+    let worker_exe = PathBuf::from(env!("CARGO_BIN_EXE_reach"));
+    let hand = Hand::open_with_worker(cfg, worker_exe).unwrap();
+    let rw = Principal {
+        credential_id: rw_id,
+        id: "dev".into(),
+        scopes: vec!["read".into(), "exec".into(), "tasks".into()],
+        roots: vec![],
+        profile: Profile::Code,
+    };
+    let ro = Principal {
+        credential_id: ro_id,
+        id: "reader".into(),
+        scopes: vec!["read".into()],
+        roots: vec![],
+        profile: Profile::Code,
+    };
+    (dir, hand, rw, ro)
+}
+
+#[tokio::test]
+async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates() {
+    let (dir, hand, rw, ro) = open_worker_hand();
+    std::fs::write(dir.path().join("hello.txt"), "from_disk\n").unwrap();
+
+    // A. Read-only Profile::Code guide omits `Exec`.
+    let ro_guide = catalog::guide(&ro, dir.path(), ShellKind::Auto);
+    assert!(ro_guide.contains("`Explore`"));
+    assert!(!ro_guide.contains("`Exec`"), "{ro_guide}");
+
+    // B. Full IPC round-trip: tools.read + setTimeout + image() base64 preservation + store().
+    let png_b64 = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nworker");
+    let first = hand
+        .code_mode
+        .execute(
+            hand.clone(),
+            rw.clone(),
+            true,
+            ExecArgs {
+                code: format!(
+                    r#"
+                        const r = await tools.read({{ path: "hello.txt" }});
+                        await new Promise((res) => setTimeout(res, 25));
+                        store("saved", {{ line: r.files[0].text.trim() }});
+                        image("data:image/png;base64,{png_b64}");
+                        text("disk=" + r.files[0].text.trim());
+                    "#
+                ),
+                yield_time_ms: Some(15_000),
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.status, CellStatus::Completed, "{first:?}");
+    let (rendered, images) = first.render();
+    assert!(rendered.contains("disk=1: from_disk"), "{rendered}");
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].0, png_b64);
+    assert_eq!(images[0].1, "image/png");
+
+    // Second one-shot worker reads back store() persisted by first worker.
+    let second = hand
+        .code_mode
+        .execute(
+            hand.clone(),
+            rw.clone(),
+            true,
+            ExecArgs {
+                code: r#"text("loaded=" + load("saved").line);"#.into(),
+                yield_time_ms: Some(15_000),
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.status, CellStatus::Completed, "{second:?}");
+    assert!(second.render().0.contains("loaded=1: from_disk"));
+
+    // C. F10: Single oversized JS allocation aborts ONLY the worker subprocess, NOT this process.
+    let crashed = hand
+        .code_mode
+        .execute(
+            hand.clone(),
+            ro.clone(),
+            true,
+            ExecArgs {
+                code: r#"const a = new Array(33_000_000).fill(1.5); text(a.length);"#.into(),
+                yield_time_ms: Some(20_000),
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(crashed.status, CellStatus::Failed, "{crashed:?}");
+    assert!(crashed.is_error(), "{crashed:?}");
+    assert!(
+        crashed
+            .error
+            .as_deref()
+            .is_some_and(|e| e.to_ascii_lowercase().contains("memory")),
+        "expected sanitized memory-limit error, got: {crashed:?}"
+    );
+    for _ in 0..40 {
+        if hand.code_mode.active_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(hand.code_mode.active_count(), 0);
+
+    // Host remains healthy and immediately serves the next cell.
+    let after = hand
+        .code_mode
+        .execute(
+            hand.clone(),
+            ro.clone(),
+            true,
+            ExecArgs {
+                code: r#"text("still_alive");"#.into(),
+                yield_time_ms: Some(15_000),
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(after.status, CellStatus::Completed, "{after:?}");
+    assert!(after.render().0.contains("still_alive"));
+
+    // D. F9: Resizable ArrayBuffer is rejected cleanly inside the worker.
+    let rab = hand
+        .code_mode
+        .execute(
+            hand.clone(),
+            ro.clone(),
+            true,
+            ExecArgs {
+                code: r#"
+                    try { new ArrayBuffer(0, { maxByteLength: 64 * 1024 * 1024 }); text("BAD"); }
+                    catch (e) { text("ERR:" + e.name); }
+                "#
+                .into(),
+                yield_time_ms: Some(15_000),
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(rab.status, CellStatus::Completed, "{rab:?}");
+    assert!(rab.render().0.contains("ERR:RangeError"), "{rab:?}");
+
+    // E. Wait(terminate=true) kills a spinning worker AND cancels its in-flight Shell task.
+    #[cfg(windows)]
+    let sleep_cmd = "Start-Sleep -Seconds 30";
+    #[cfg(not(windows))]
+    let sleep_cmd = "sleep 30";
+    let running = hand
+        .code_mode
+        .execute(
+            hand.clone(),
+            rw.clone(),
+            false,
+            ExecArgs {
+                code: format!(
+                    r#"
+                        tools.shell({{ command: {sleep_cmd:?}, wait_seconds: 30 }}).catch(() => {{}});
+                        yield_control();
+                        while (true) {{}}
+                    "#
+                ),
+                yield_time_ms: Some(15_000),
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(running.status, CellStatus::Yielded, "{running:?}");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let term = hand
+        .code_mode
+        .wait(
+            &rw,
+            WaitArgs {
+                cell_id: running.cell_id,
+                yield_time_ms: None,
+                max_tokens: None,
+                terminate: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(term.status, CellStatus::Terminated, "{term:?}");
+    assert!(
+        !term.is_error(),
+        "explicit Wait(terminate=true) must not be an error"
+    );
+    for _ in 0..40 {
+        if hand.code_mode.active_count() == 0 && hand.jobs.active_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(hand.code_mode.active_count(), 0);
+    assert_eq!(hand.jobs.active_count(), 0);
+}

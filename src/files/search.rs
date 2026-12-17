@@ -11,6 +11,7 @@ use ignore::{DirEntry, ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, Wal
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -37,6 +38,8 @@ pub struct SearchMatch {
 pub struct SearchResult {
     pub root: PathBuf,
     pub matches: Vec<SearchMatch>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub file_hashes: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
     #[serde(default)]
@@ -257,6 +260,7 @@ fn search_glob(
     Ok(SearchResult {
         root: crate::policy::clean_path(root),
         matches: kept,
+        file_hashes: BTreeMap::new(),
         truncated,
         skipped: job.skipped.load(Ordering::Relaxed),
     })
@@ -278,6 +282,7 @@ struct GrepJob {
     skipped: AtomicUsize,
     overflow: AtomicBool,
     matches: Mutex<Vec<SearchMatch>>,
+    hashes: Mutex<BTreeMap<String, String>>,
 }
 impl GrepJob {
     fn stop(&self) -> WalkState {
@@ -287,9 +292,33 @@ impl GrepJob {
 }
 /// Each walk thread collects locally and merges on drop, so the lock is never
 /// held while scanning files.
+const MAX_FILE_HASHES: usize = 32;
+
 struct GrepThread<'job> {
     job: &'job GrepJob,
     local: Vec<SearchMatch>,
+    local_hashes: BTreeMap<String, String>,
+}
+impl GrepThread<'_> {
+    /// Keep at most `MAX_FILE_HASHES` lexicographically smallest forward-slash keys so parallel
+    /// merges are 100% deterministic regardless of filesystem walk order.
+    fn record_hash(&mut self, relative: &Path, bytes: &[u8]) {
+        let key = relative.to_string_lossy().replace('\\', "/");
+        if self.local_hashes.contains_key(&key) {
+            return;
+        }
+        if self.local_hashes.len() >= MAX_FILE_HASHES {
+            if let Some(last) = self.local_hashes.keys().next_back()
+                && key.as_str() >= last.as_str()
+            {
+                return;
+            }
+            self.local_hashes.pop_last();
+        }
+        let full = super::hash(bytes);
+        self.local_hashes
+            .insert(key, changes::short_hash(&full).to_owned());
+    }
 }
 impl Drop for GrepThread<'_> {
     fn drop(&mut self) {
@@ -299,6 +328,12 @@ impl Drop for GrepThread<'_> {
                 .lock()
                 .expect("grep merge")
                 .append(&mut self.local);
+        }
+        if !self.local_hashes.is_empty() {
+            let mut dst = self.job.hashes.lock().expect("grep hash merge");
+            for (k, v) in std::mem::take(&mut self.local_hashes) {
+                dst.entry(k).or_insert(v);
+            }
         }
     }
 }
@@ -375,14 +410,17 @@ impl ParallelVisitor for GrepThread<'_> {
                 before: Vec::new(),
                 after: Vec::new(),
             });
+            self.record_hash(relative, &bytes);
             return WalkState::Continue;
         }
         let mut file_hits = 0usize;
+        let mut stopped = false;
         if job.context > 0 {
             let all_lines: Vec<&str> = body.lines().collect();
             for (i, line) in all_lines.iter().enumerate() {
                 if i % 1024 == 0 && Instant::now() > job.deadline {
-                    return job.stop();
+                    stopped = true;
+                    break;
                 }
                 if !job.regex.is_match(line) {
                     continue;
@@ -392,7 +430,8 @@ impl ParallelVisitor for GrepThread<'_> {
                     break;
                 }
                 if self.local.len() >= job.max {
-                    return job.stop();
+                    stopped = true;
+                    break;
                 }
                 file_hits += 1;
                 let (shown, line_truncated) = truncate_chars(line, 1500);
@@ -418,7 +457,8 @@ impl ParallelVisitor for GrepThread<'_> {
         } else {
             for (i, line) in body.lines().enumerate() {
                 if i % 1024 == 0 && Instant::now() > job.deadline {
-                    return job.stop();
+                    stopped = true;
+                    break;
                 }
                 if !job.regex.is_match(line) {
                     continue;
@@ -428,7 +468,8 @@ impl ParallelVisitor for GrepThread<'_> {
                     break;
                 }
                 if self.local.len() >= job.max {
-                    return job.stop();
+                    stopped = true;
+                    break;
                 }
                 file_hits += 1;
                 let (shown, line_truncated) = truncate_chars(line, 1500);
@@ -442,7 +483,14 @@ impl ParallelVisitor for GrepThread<'_> {
                 });
             }
         }
-        WalkState::Continue
+        if file_hits > 0 {
+            self.record_hash(relative, &bytes);
+        }
+        if stopped {
+            job.stop()
+        } else {
+            WalkState::Continue
+        }
     }
 }
 struct GrepBuilder<'job>(&'job GrepJob);
@@ -451,6 +499,7 @@ impl<'s> ParallelVisitorBuilder<'s> for GrepBuilder<'s> {
         Box::new(GrepThread {
             job: self.0,
             local: Vec::new(),
+            local_hashes: BTreeMap::new(),
         })
     }
 }
@@ -481,6 +530,7 @@ fn search_grep(
         skipped: AtomicUsize::new(0),
         overflow: AtomicBool::new(false),
         matches: Mutex::new(Vec::new()),
+        hashes: Mutex::new(BTreeMap::new()),
     };
     configure_walker(root, include_ignored)
         .build_parallel()
@@ -508,9 +558,21 @@ fn search_grep(
         budget -= size;
         kept.push(m);
     }
+    let mut all_hashes = job.hashes.into_inner().expect("grep hash merge");
+    let mut file_hashes = BTreeMap::new();
+    for m in &kept {
+        if file_hashes.len() >= MAX_FILE_HASHES {
+            break;
+        }
+        let key = m.path.to_string_lossy().replace('\\', "/");
+        if let Some(h) = all_hashes.remove(&key) {
+            file_hashes.insert(key, h);
+        }
+    }
     Ok(SearchResult {
         root: crate::policy::clean_path(root),
         matches: kept,
+        file_hashes,
         truncated,
         skipped: job.skipped.load(Ordering::Relaxed),
     })

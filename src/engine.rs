@@ -15,7 +15,10 @@ use serde::Serialize;
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use uuid::Uuid;
 #[derive(Clone)]
@@ -24,6 +27,7 @@ pub struct Hand {
     pub jobs: Arc<Jobs>,
     pub audit: Arc<Audit>,
     pub terminals: Arc<crate::terminal::Terminals>,
+    pub code_mode: Arc<crate::code_mode::CodeMode>,
     pub(crate) base_policy: Arc<BasePolicy>,
     pub(crate) auth_cache: Arc<CachedStore>,
     pub(crate) snapshots: Arc<files::SnapshotCache>,
@@ -32,6 +36,16 @@ pub struct Hand {
 impl Hand {
     /// Open all stateful subsystems cleanly under one instance with zero global mutable caches.
     pub fn open(config: Config) -> anyhow::Result<Self> {
+        Self::open_inner(config, crate::code_mode::CodeMode::new())
+    }
+    /// Open `Hand` with an explicit `reach` worker executable path for Code Mode subprocesses.
+    pub fn open_with_worker(config: Config, worker_exe: PathBuf) -> anyhow::Result<Self> {
+        Self::open_inner(
+            config,
+            crate::code_mode::CodeMode::with_worker_exe(worker_exe),
+        )
+    }
+    fn open_inner(config: Config, code_mode: crate::code_mode::CodeMode) -> anyhow::Result<Self> {
         let jobs = Arc::new(Jobs::open(&config.state_dir)?);
         let audit = Arc::new(Audit::open(&config.state_dir)?);
         let terminals = crate::terminal::Terminals::open_with_config(
@@ -48,6 +62,7 @@ impl Hand {
             jobs,
             audit,
             terminals,
+            code_mode: Arc::new(code_mode),
             base_policy,
             auth_cache,
             snapshots,
@@ -150,6 +165,8 @@ fn ended_task(jobs: &Jobs, owner: &str, id: Uuid) -> Result<()> {
 pub(crate) struct Context<'a> {
     hand: &'a Hand,
     principal: &'a Principal,
+    cancel: Option<Arc<AtomicBool>>,
+    internal_task_id: Option<Uuid>,
 }
 impl Hand {
     fn resolve_cwd_blocking(
@@ -187,22 +204,56 @@ impl Hand {
         self.execute_operation(p, Operation::decode(name, args)?)
             .await
     }
+    pub(crate) async fn execute_for_cancellable(
+        &self,
+        p: &Principal,
+        name: &str,
+        args: Value,
+        cancel: Arc<AtomicBool>,
+        internal_task_id: Option<Uuid>,
+    ) -> Result<Reply> {
+        self.execute_operation_with_cancel(
+            p,
+            Operation::decode(name, args)?,
+            Some(cancel),
+            internal_task_id,
+        )
+        .await
+    }
     pub async fn execute_operation(&self, p: &Principal, operation: Operation) -> Result<Reply> {
+        self.execute_operation_with_cancel(p, operation, None, None)
+            .await
+    }
+    async fn execute_operation_with_cancel(
+        &self,
+        p: &Principal,
+        operation: Operation,
+        cancel: Option<Arc<AtomicBool>>,
+        internal_task_id: Option<Uuid>,
+    ) -> Result<Reply> {
         if !p.allows(operation.name()) {
             return Err(Failure::new(
                 Code::PermissionDenied,
                 "Operation is not permitted",
-                "Use Discover for permitted operations.",
+                "Inspect your token scopes or `ALL_TOOLS` in Code Mode.",
             ));
         }
         operation
             .dispatch(Context {
                 hand: self,
                 principal: p,
+                cancel,
+                internal_task_id,
             })
             .await
     }
-    async fn submit(&self, p: &Principal, mut work: Work) -> Result<MutationReply> {
+    async fn submit_with_cancel(
+        &self,
+        p: &Principal,
+        mut work: Work,
+        cancel: Option<Arc<AtomicBool>>,
+        internal_task_id: Option<Uuid>,
+    ) -> Result<MutationReply> {
         let (req_cwd, id, preview, wait) = work.options();
         let config = self.config.clone();
         let base_policy = self.base_policy.clone();
@@ -211,6 +262,7 @@ impl Hand {
         let owner = p.id.clone();
         let shell_kind = self.config.shell;
         let exec_limits = self.config.exec_limits.clone();
+        let snapshots = self.snapshots.clone();
         if preview {
             return blocking(move || {
                 let cwd = Self::resolve_cwd_blocking(&config, req_cwd.as_deref(), &principal)?;
@@ -220,7 +272,10 @@ impl Hand {
                 {
                     policy.check(&files::resolve(&cwd, path))?;
                 }
-                changes::execute(&work.plan(&cwd, &policy, &jobs, &owner)?, true)
+                let plan = work.plan(&cwd, &policy, &jobs, &owner).map_err(|err| {
+                    enrich_conflict(err, &work, &cwd, &policy, &principal, &snapshots)
+                })?;
+                changes::execute(&plan, true)
             })
             .await
             .map(MutationReply::Preview);
@@ -230,10 +285,18 @@ impl Hand {
         // When a worker slot (and mutation gate if needed) is immediately free, reserve directly
         // as `Running` to skip a redundant `Queued -> Running` fsync cycle.
         let t = blocking(move || {
+            let is_cancelled = || cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst));
+            if is_cancelled() {
+                return Err(cancelled_failure());
+            }
             let cwd = Self::resolve_cwd_blocking(&config, req_cwd.as_deref(), &principal)?;
             let is_shell = matches!(&work, Work::Shell(_));
             let policy = if is_shell {
-                None
+                if principal.allows("Read") {
+                    Policy::with_base(&base_policy, &config, &principal).ok()
+                } else {
+                    None
+                }
             } else {
                 let pol = Policy::with_base(&base_policy, &config, &principal)?;
                 if let Work::Mutation(m) = &work
@@ -253,9 +316,19 @@ impl Hand {
                 None => (None, None),
             };
             let start_running = fast_permit.is_some();
-            let (task, created) =
-                jobs.start_owned_with_phase(&owner, work.kind(), &cwd, &work, id, start_running)?;
+            let (task, created) = jobs.start_owned_with_phase_internal(
+                &owner,
+                work.kind(),
+                &cwd,
+                &work,
+                id,
+                internal_task_id,
+                start_running,
+            )?;
             if created {
+                if is_cancelled() {
+                    task.cancel.cancel();
+                }
                 tokio::spawn(run_work(
                     jobs.clone(),
                     task.clone(),
@@ -265,9 +338,13 @@ impl Hand {
                     policy,
                     shell_kind,
                     exec_limits,
+                    snapshots,
+                    principal.allows("Read"),
                     fast_permit,
                     fast_gate,
                 ));
+            } else if is_cancelled() {
+                let _ = jobs.cancel(&task);
             }
             Ok(task)
         })
@@ -319,7 +396,7 @@ impl Context<'_> {
         blocking(move || {
             let cwd = Hand::resolve_cwd_blocking(&config, a.cwd.as_deref(), &principal)?;
             let policy = Policy::with_base(&base_policy, &config, &principal)?;
-            files::read_with_cache(&cwd, &a, &policy, Some(&snapshots))
+            files::read_with_cache(&cwd, &a, &policy, &principal.id, Some(&snapshots))
         })
         .await
     }
@@ -357,7 +434,14 @@ impl Context<'_> {
         .await
     }
     pub(crate) async fn mutation(self, m: Mutation) -> Result<MutationReply> {
-        self.hand.submit(self.principal, Work::Mutation(m)).await
+        self.hand
+            .submit_with_cancel(
+                self.principal,
+                Work::Mutation(m),
+                self.cancel.clone(),
+                self.internal_task_id,
+            )
+            .await
     }
     pub(crate) async fn shell(self, a: ShellArgs) -> Result<crate::jobs::Report> {
         let has_cmd = a.command.as_deref().is_some_and(|s| !s.trim().is_empty());
@@ -398,7 +482,16 @@ impl Context<'_> {
         if a.stdin.as_ref().is_some_and(|s| s.len() > 256 * 1024) {
             return Err(Failure::invalid("Shell stdin exceeds 256 KiB"));
         }
-        let MutationReply::Task(r) = self.hand.submit(self.principal, Work::Shell(a)).await? else {
+        let MutationReply::Task(r) = self
+            .hand
+            .submit_with_cancel(
+                self.principal,
+                Work::Shell(a),
+                self.cancel.clone(),
+                self.internal_task_id,
+            )
+            .await?
+        else {
             unreachable!("command has no preview")
         };
         Ok(r)
@@ -423,7 +516,12 @@ impl Context<'_> {
             .map(results::RecoveryReply::Inspection)
         } else {
             self.hand
-                .submit(self.principal, Work::Recover(a))
+                .submit_with_cancel(
+                    self.principal,
+                    Work::Recover(a),
+                    self.cancel.clone(),
+                    self.internal_task_id,
+                )
                 .await
                 .map(results::RecoveryReply::Mutation)
         }
@@ -478,14 +576,23 @@ impl Context<'_> {
             stdin_closed: a.eof,
         })
     }
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::SeqCst))
+    }
     pub(crate) async fn terminal_open(
         self,
         mut a: crate::terminal::OpenArgs,
     ) -> Result<crate::terminal::Record> {
+        if self.is_cancelled() {
+            return Err(cancelled_failure());
+        }
         let cwd = self.cwd(a.cwd.take()).await?;
         let m = self.hand.terminals.clone();
         let owner = self.principal.id.clone();
-        blocking(move || m.create(&owner, &cwd, a)).await
+        let cancel = self.cancel.clone();
+        blocking(move || m.create_cancellable(&owner, &cwd, a, cancel.as_deref())).await
     }
     pub(crate) async fn terminal_read(
         self,
@@ -497,23 +604,46 @@ impl Context<'_> {
         self,
         a: crate::terminal::InputArgs,
     ) -> Result<crate::terminal::InputReceipt> {
+        if self.is_cancelled() {
+            return Err(cancelled_failure());
+        }
         self.hand.terminals.input(&self.principal.id, a).await
     }
     pub(crate) async fn terminal_resize(
         self,
         a: crate::terminal::ResizeArgs,
     ) -> Result<crate::terminal::Record> {
+        if self.is_cancelled() {
+            return Err(cancelled_failure());
+        }
         let m = self.hand.terminals.clone();
         let owner = self.principal.id.clone();
-        blocking(move || m.resize(&owner, a)).await
+        let cancel = self.cancel.clone();
+        blocking(move || {
+            if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+                return Err(cancelled_failure());
+            }
+            m.resize(&owner, a)
+        })
+        .await
     }
     pub(crate) async fn terminal_close(
         self,
         a: crate::terminal::Id,
     ) -> Result<crate::terminal::Record> {
+        if self.is_cancelled() {
+            return Err(cancelled_failure());
+        }
         let m = self.hand.terminals.clone();
         let owner = self.principal.id.clone();
-        blocking(move || m.close(&owner, a.terminal_id)).await
+        let cancel = self.cancel.clone();
+        blocking(move || {
+            if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+                return Err(cancelled_failure());
+            }
+            m.close(&owner, a.terminal_id)
+        })
+        .await
     }
     pub(crate) async fn terminals(self, _: Empty) -> Result<results::TerminalList> {
         let m = self.hand.terminals.clone();
@@ -522,6 +652,72 @@ impl Context<'_> {
             terminals: blocking(move || Ok(m.list(&owner))).await?,
         })
     }
+}
+fn cancelled_failure() -> Failure {
+    Failure::new(
+        Code::Interrupted,
+        "Operation was cancelled before it started",
+        "Start a new call if the action is still needed.",
+    )
+}
+fn enrich_conflict(
+    err: Failure,
+    work: &Work,
+    cwd: &Path,
+    policy: &Policy,
+    principal: &Principal,
+    snapshots: &files::SnapshotCache,
+) -> Failure {
+    if !principal.allows("Read") {
+        return err;
+    }
+    enrich_conflict_for(err, work, cwd, policy, &principal.id, snapshots)
+}
+
+fn enrich_conflict_for(
+    mut err: Failure,
+    work: &Work,
+    cwd: &Path,
+    policy: &Policy,
+    owner: &str,
+    snapshots: &files::SnapshotCache,
+) -> Failure {
+    if err.code != Code::Conflict {
+        return err;
+    }
+    let (target_path, expected) = match work {
+        Work::Mutation(Mutation::Edit(a)) => {
+            (Some(a.path.as_str()), Some(a.expected_sha256.as_str()))
+        }
+        Work::Mutation(Mutation::Write(a)) => match &a.update {
+            WriteContent::Replace {
+                expected_sha256, ..
+            }
+            | WriteContent::Append {
+                expected_sha256, ..
+            } => (Some(a.path.as_str()), Some(expected_sha256.as_str())),
+            WriteContent::Create { .. } => (None, None),
+        },
+        _ => (None, None),
+    };
+    if let (Some(path), Some(expected)) = (target_path, expected)
+        && files::SnapshotCache::is_valid_prefix(expected)
+    {
+        let resolved = files::resolve(cwd, path);
+        if policy.check(&resolved).is_ok()
+            && let Ok(meta) = std::fs::metadata(&resolved)
+            && meta.len() as usize <= files::SnapshotCache::MAX_SINGLE_FILE
+            && let Ok(Some(current)) = changes::bytes(&resolved)
+            && !files::hash(&current).starts_with(&expected.trim().to_ascii_lowercase())
+            && let Some(diff) =
+                crate::context::conflict_diff(snapshots, owner, &resolved, expected, &current)
+        {
+            err.recovery = format!(
+                "Changes since your expected version (use current v= above to reconcile without re-reading):\n{diff}"
+            );
+        }
+    }
+    err
 }
 async fn finish_blocking(jobs: &Arc<Jobs>, task: &Arc<crate::jobs::Task>, completion: Completion) {
     let jobs = jobs.clone();
@@ -538,6 +734,8 @@ async fn run_work(
     policy: Option<Policy>,
     shell_kind: crate::ShellKind,
     exec_limits: crate::config::ExecLimits,
+    snapshots: Arc<files::SnapshotCache>,
+    can_read: bool,
     fast_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     fast_gate: Option<tokio::sync::OwnedMutexGuard<()>>,
 ) {
@@ -599,17 +797,66 @@ async fn run_work(
             }
         }
     }
+    // On the fast path (already reserved as Running), no OS process or journal commit has started
+    // yet, so a pre-execution cancel still aborts cleanly for both Shell and file mutations.
+    if already_running && task.cancel.is_cancelled() {
+        finish_blocking(
+            &jobs,
+            &task,
+            Completion::Cancelled {
+                result: None,
+                not_started: true,
+            },
+        )
+        .await;
+        return;
+    }
     let completion = if let Work::Shell(a) = work {
-        crate::process::shell(jobs.clone(), task.clone(), a, shell_kind, exec_limits)
+        let mut res = crate::process::shell(jobs.clone(), task.clone(), a, shell_kind, exec_limits)
             .await
-            .map_err(Failure::from)
+            .map_err(Failure::from);
+        if can_read
+            && let Some(policy) = policy
+            && let Ok(ref mut comp) = res
+            && !matches!(comp, Completion::Cancelled { .. })
+            && let Some(cmd) = comp.command_mut()
+            && cmd.exit_code.is_some_and(|c| c != 0)
+            && cmd.error_context.is_empty()
+        {
+            let stdout = cmd.stdout.clone();
+            let stderr = cmd.stderr.clone();
+            let stdout_tail = cmd.stdout_tail.clone();
+            let stderr_tail = cmd.stderr_tail.clone();
+            let task_cwd = cwd.clone();
+            if let Ok(snippets) = blocking(move || {
+                Ok(crate::context::extract_error_context(
+                    &task_cwd,
+                    &policy,
+                    &stdout,
+                    &stderr,
+                    stdout_tail.as_deref(),
+                    stderr_tail.as_deref(),
+                ))
+            })
+            .await
+            {
+                cmd.error_context = snippets;
+            }
+        }
+        res
     } else {
         let id = task.record.lock().expect("task").task_id;
         let j = jobs.clone();
         let tracked = task.clone();
         let policy = policy.expect("file mutation policy");
         blocking(move || {
-            let changes = work.plan(&cwd, &policy, &j, &owner)?;
+            let changes = work.plan(&cwd, &policy, &j, &owner).map_err(|err| {
+                if can_read {
+                    enrich_conflict_for(err, &work, &cwd, &policy, &owner, &snapshots)
+                } else {
+                    err
+                }
+            })?;
             let committed = crate::journal::commit(&j.recovery_root(), id, &owner, &changes)?;
             // A successful commit persisted its manifest, so recovery is inspectable now.
             tracked
