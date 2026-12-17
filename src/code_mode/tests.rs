@@ -1107,6 +1107,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
     // F6: inject_reply_images enforces aggregate 16 MiB base64 budget per nested reply.
     let make_img = |len: usize| crate::image::Image {
         path: PathBuf::from("pic.png"),
+        rel_path: None,
         mime_type: "image/png".into(),
         bytes: len,
         sha256: "0".repeat(64),

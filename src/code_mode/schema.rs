@@ -120,7 +120,7 @@ pub fn parse_exec_source(
 fn return_ts_type(op_name: &str) -> &'static str {
     match op_name {
         "Read" => {
-            "{ files: Array<{ path: string; sha256?: string; bytes?: number; encoding?: \"utf8\" | \"utf8_bom\"; line_endings?: { lf: number; crlf: number; lone_cr: number }; total_lines?: number; text?: string; next_offset?: number; long_lines_truncated?: boolean; metadata_only?: boolean; unchanged?: boolean; from_sha256?: string; diff?: string; added_lines?: number; removed_lines?: number; language?: string; symbols?: Array<{ kind: string; name: string; start_line: number; end_line: number; signature?: string; depth?: number }>; entries?: Array<{ name: string; directory: boolean; bytes?: number }>; truncated?: boolean; type?: \"image\"; mime_type?: string; mimeType?: string; width?: number; height?: number; original_width?: number; original_height?: number; resized?: boolean; data?: string; data_omitted?: boolean; data_omitted_reason?: string; error?: ReachErr }> }"
+            "{ files: Array<{ path: string; rel_path?: string; sha256?: string; bytes?: number; encoding?: \"utf8\" | \"utf8_bom\"; line_endings?: { lf: number; crlf: number; lone_cr: number }; total_lines?: number; text?: string; next_offset?: number; long_lines_truncated?: boolean; metadata_only?: boolean; unchanged?: boolean; from_sha256?: string; diff?: string; added_lines?: number; removed_lines?: number; language?: string; symbols?: Array<{ kind: string; name: string; start_line: number; end_line: number; signature?: string; depth?: number }>; entries?: Array<{ name: string; directory: boolean; bytes?: number }>; truncated?: boolean; type?: \"image\"; mime_type?: string; mimeType?: string; width?: number; height?: number; original_width?: number; original_height?: number; resized?: boolean; data?: string; data_omitted?: boolean; data_omitted_reason?: string; error?: ReachErr }> }"
         }
         "Glob" | "Grep" => {
             "{ root: string; matches: Array<{ path: string; line?: number; text?: string; line_truncated?: boolean; before?: string[]; after?: string[] }>; file_hashes?: Record<string, string>; truncated?: boolean; skipped: number }"
@@ -228,7 +228,7 @@ pub fn render_tool_description(
         "{scope_line}\n\
 - Evaluates raw ES module JavaScript in a fresh isolated V8 worker with top-level `await` and `Promise.all`.\n\
 - No Node, no filesystem, no network, no `import`. All permitted tools are async methods on `tools` (e.g. `await tools.read({{ path: \"Cargo.toml\" }})`).\n\
-- Optional top-level `cwd` sets the default working directory inherited by all `tools.*` calls in this script unless overridden per call (stateless per call).\n\
+- Optional top-level existing `cwd` sets the default working directory inherited by all `tools.*` calls in this script unless overridden per call (stateless per call; must already exist).\n\
 - Tool methods resolve directly to their structured JSON result object and reject with an Error on failure (including failed `edit`/`write`/`apply_patch`/`delete`/`rename` mutations). Note: routine non-zero `shell` exits resolve normally with `res.result.exit_code` and `res.result.error_context`, and `read` reports per-file errors inside `files[i].error`.\n\
 {shell_tip}\
 {sha_tip}\
@@ -363,7 +363,11 @@ fn render_ts_type(
     match kind {
         "string" => "string".to_string(),
         "boolean" => "boolean".to_string(),
-        "integer" | "number" => "number".to_string(),
+        "integer" => match (schema.get("minimum"), schema.get("maximum")) {
+            (Some(lo), Some(hi)) => format!("number /* {lo}..={hi} */"),
+            _ => "number".to_string(),
+        },
+        "number" => "number".to_string(),
         "null" => "null".to_string(),
         "array" => {
             let item = schema

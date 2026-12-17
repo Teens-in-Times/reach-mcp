@@ -202,9 +202,9 @@ reach --config C:\Reach\private\config.json token revoke <credential-id>
 <summary>展开查看底层原语清单与默认容量配额</summary>
 
 ### 底层原语（22 个，对应 `tools.<snake_case>`）
-- **文件与搜索**：`Read` / `Glob` / `Grep` / `Image`
-- **编辑与恢复**：`Write` / `Edit` / `ApplyPatch` / `Delete` / `Rename` / `Recover`（`Read` 另支持 `metadata_only: true` 批量流式取哈希与行尾统计；`Explore`/`Exec` 支持顶层无状态 `cwd` 继承）
-- **命令与任务**：`Shell` / `Tasks` / `Poll` / `Input` / `Cancel`
+- **文件与搜索**：`Read` / `Glob` / `Grep` / `Image`（`Read` 支持 `metadata_only: true` 批量取哈希与行尾统计、`raw: true` 去行号，并在命中 `cwd` 内时附带 POSIX `rel_path`）
+- **编辑与恢复**：`Write` / `Edit` / `ApplyPatch` / `Delete` / `Rename` / `Recover`（`Delete` 支持 `empty_dir: true` 安全删空目录；`Explore`/`Exec` 支持顶层无状态已存在 `cwd` 继承）
+- **命令与任务**：`Shell` / `Tasks`（`limit` `1..=200`） / `Poll` / `Input` / `Cancel`
 - **持久终端**：`TerminalOpen` / `TerminalRead` / `TerminalInput` / `TerminalResize` / `TerminalClose` / `Terminals`
 - **自省**：`Info`
 

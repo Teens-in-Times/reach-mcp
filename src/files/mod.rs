@@ -80,6 +80,8 @@ impl LineEndings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TextFile {
     pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rel_path: Option<String>,
     pub sha256: String,
     pub encoding: Encoding,
     pub line_endings: LineEndings,
@@ -100,6 +102,8 @@ pub struct DirectoryEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Directory {
     pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rel_path: Option<String>,
     pub entries: Vec<DirectoryEntry>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
@@ -107,11 +111,15 @@ pub struct Directory {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PathFailure {
     pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rel_path: Option<String>,
     pub error: Failure,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnchangedFile {
     pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rel_path: Option<String>,
     pub sha256: String,
     pub total_lines: usize,
     pub unchanged: bool,
@@ -119,6 +127,8 @@ pub struct UnchangedFile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiffFile {
     pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rel_path: Option<String>,
     pub from_sha256: String,
     pub sha256: String,
     pub total_lines: usize,
@@ -140,6 +150,8 @@ pub struct OutlineSymbol {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutlineFile {
     pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rel_path: Option<String>,
     pub sha256: String,
     pub language: String,
     pub total_lines: usize,
@@ -150,6 +162,8 @@ pub struct OutlineFile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetadataFile {
     pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rel_path: Option<String>,
     pub sha256: String,
     pub bytes: usize,
     pub encoding: Encoding,

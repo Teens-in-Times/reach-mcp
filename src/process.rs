@@ -688,7 +688,7 @@ pub async fn tunnel(
     status: TunnelStatus,
 ) {
     use tokio::io::{AsyncBufReadExt, BufReader};
-    let mut backoff_secs = 2u64;
+    let mut backoff_secs = 1u64;
     while !stop.is_cancelled() {
         status.set("connecting", None, true);
         let started = std::time::Instant::now();
@@ -702,11 +702,13 @@ pub async fn tunnel(
                 "-o",
                 "ExitOnForwardFailure=yes",
                 "-o",
-                "ServerAliveInterval=15",
+                "TCPKeepAlive=yes",
                 "-o",
-                "ServerAliveCountMax=3",
+                "ServerAliveInterval=8",
                 "-o",
-                "ConnectTimeout=10",
+                "ServerAliveCountMax=2",
+                "-o",
+                "ConnectTimeout=8",
             ])
             .arg("-o")
             .arg(format!("HostName={}", config.hostname))
@@ -766,7 +768,7 @@ pub async fn tunnel(
                         eprintln!("SSH transport exited: {msg}");
                         status.set("reconnecting", Some(msg), false);
                         if started.elapsed() >= Duration::from_secs(15) {
-                            backoff_secs = 2;
+                            backoff_secs = 1;
                         }
                     }
                 }
@@ -790,7 +792,7 @@ pub async fn tunnel(
             _ = stop.cancelled() => {}
             _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
         }
-        backoff_secs = (backoff_secs * 2).min(30);
+        backoff_secs = (backoff_secs * 2).min(20);
     }
     status.set("stopped", None, false);
 }

@@ -494,6 +494,11 @@ impl Context<'_> {
         .await
     }
     pub(crate) async fn mutation(self, m: Mutation) -> Result<MutationReply> {
+        if let Mutation::Delete(a) = &m
+            && a.empty_dir
+        {
+            return self.delete_empty_dir(a.clone()).await;
+        }
         self.hand
             .submit_with_cancel(
                 self.principal,
@@ -503,6 +508,118 @@ impl Context<'_> {
                 self.default_cwd.map(Path::to_path_buf),
             )
             .await
+    }
+    async fn delete_empty_dir(self, a: DeleteArgs) -> Result<MutationReply> {
+        if a.expected_sha256.is_some() {
+            return Err(Failure::invalid(
+                "`expected_sha256` cannot be combined with `empty_dir: true`",
+            ));
+        }
+        if self.is_cancelled() {
+            return Err(cancelled_failure());
+        }
+        let _gate = self.hand.jobs.mutation_gate.clone().lock_owned().await;
+        let config = self.hand.config.clone();
+        let base_policy = self.hand.base_policy.clone();
+        let principal = self.principal.clone();
+        let default_cwd = self.default_cwd.map(Path::to_path_buf);
+        let cancel = self.cancel.clone();
+        blocking(move || {
+            if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+                return Err(cancelled_failure());
+            }
+            let cwd = Hand::resolve_cwd_blocking(
+                &config,
+                a.cwd.as_deref(),
+                default_cwd.as_deref(),
+                &principal,
+            )?;
+            let path = strip_trailing_dir_seps(&files::resolve(&cwd, &a.path));
+            let policy = Policy::with_base(&base_policy, &config, &principal)?;
+            policy.check(&path)?;
+            if policy.is_root(&path)? {
+                return Err(Failure::new(
+                    Code::PermissionDenied,
+                    "Refusing to delete a granted workspace root directory",
+                    "Only empty subdirectories inside a workspace root may be deleted.",
+                ));
+            }
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(Failure::new(
+                        Code::NotFound,
+                        "Directory not found",
+                        "Check the path or list its parent directory.",
+                    ));
+                }
+                Err(e) => return Err(e.into()),
+            };
+            #[cfg(windows)]
+            let is_reparse_dir = {
+                use std::os::windows::fs::MetadataExt;
+                meta.is_dir() && (meta.file_attributes() & 0x0400 != 0)
+            };
+            #[cfg(not(windows))]
+            let is_reparse_dir = false;
+            if meta.file_type().is_symlink() || is_reparse_dir {
+                return Err(Failure::new(
+                    Code::PermissionDenied,
+                    "Delete target is a symbolic link or directory junction",
+                    "Remove links/junctions with an explicit filesystem command.",
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(Failure::invalid(
+                    "`empty_dir: true` requires a directory; omit it to delete a regular file",
+                ));
+            }
+            if std::fs::read_dir(&path)?.next().transpose()?.is_some() {
+                return Err(Failure::new(
+                    Code::Conflict,
+                    "Directory is not empty",
+                    "Remove or relocate files inside the directory first; Delete never deletes recursively.",
+                ));
+            }
+            if !a.preview {
+                std::fs::remove_dir(&path).map_err(|e| {
+                    let not_empty = e.kind() == std::io::ErrorKind::DirectoryNotEmpty
+                        || (cfg!(windows) && e.raw_os_error() == Some(145));
+                    if not_empty {
+                        Failure::new(
+                            Code::Conflict,
+                            "Directory is not empty",
+                            "Remove or relocate files inside the directory first; Delete never deletes recursively.",
+                        )
+                    } else {
+                        e.into()
+                    }
+                })?;
+            }
+            let outcome = if a.preview {
+                changes::Outcome::Planned
+            } else {
+                changes::Outcome::Applied
+            };
+            Ok(MutationReply::Preview(changes::Receipt {
+                preview: a.preview,
+                success: true,
+                crash_atomic: false,
+                files: vec![changes::FileReceipt {
+                    path: crate::policy::clean_path(&path),
+                    before_sha256: None,
+                    proposed_sha256: None,
+                    outcome,
+                    error: None,
+                    diff: String::new(),
+                    diff_truncated: false,
+                    added_lines: 0,
+                    removed_lines: 0,
+                }],
+                error: None,
+            }))
+        })
+        .await
     }
     pub(crate) async fn shell(self, a: ShellArgs) -> Result<crate::jobs::Report> {
         let has_cmd = a.command.as_deref().is_some_and(|s| !s.trim().is_empty());
@@ -716,6 +833,36 @@ impl Context<'_> {
         })
     }
 }
+fn strip_trailing_dir_seps(path: &Path) -> PathBuf {
+    use std::path::Component;
+    #[cfg(windows)]
+    let normalized = {
+        let s = path.to_string_lossy();
+        if s.starts_with(r"\\?\") && s.contains('/') {
+            PathBuf::from(s.replace('/', r"\"))
+        } else {
+            path.to_path_buf()
+        }
+    };
+    #[cfg(not(windows))]
+    let normalized = path.to_path_buf();
+    let mut comps: Vec<Component<'_>> = normalized.components().collect();
+    while comps.len() > 1 {
+        let is_trailing_dot = matches!(comps.last(), Some(Component::CurDir))
+            || matches!(comps.last(), Some(Component::Normal(s)) if *s == ".");
+        if is_trailing_dot {
+            comps.pop();
+        } else {
+            break;
+        }
+    }
+    let mut out = PathBuf::new();
+    for c in comps {
+        out.push(c.as_os_str());
+    }
+    out
+}
+
 fn cancelled_failure() -> Failure {
     Failure::new(
         Code::Interrupted,

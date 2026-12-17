@@ -221,6 +221,11 @@ impl Policy {
             denied: base.denied.clone(),
         })
     }
+    pub fn is_root(&self, path: &Path) -> Result<bool> {
+        let actual = normalize(path)?;
+        let key = path_key(&actual);
+        Ok(self.roots.iter().any(|root| root.exact == key))
+    }
     pub fn check(&self, path: &Path) -> Result<()> {
         let actual = normalize(path)?;
         let key = path_key(&actual);

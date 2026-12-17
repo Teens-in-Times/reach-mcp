@@ -99,6 +99,7 @@ fn read_file_outline(
     }
     Ok(ReadEntry::Outline(OutlineFile {
         path: crate::policy::clean_path(path),
+        rel_path: None,
         sha256,
         language: parsed.language.to_owned(),
         total_lines,
@@ -114,6 +115,7 @@ fn read_file_streaming(
     limit: usize,
     tail: bool,
     metadata_only: bool,
+    raw: bool,
     since_sha256: Option<&str>,
     image_opts: crate::image::Options,
     owner: &str,
@@ -233,7 +235,11 @@ fn read_file_streaming(
             tail_ring.push_back((total_lines, shown, was_trunc));
         } else if !slice_budget_hit && total_lines >= offset && lines.len() < limit {
             let (shown, was_trunc) = truncate_chars(body, 2000);
-            let row = format!("{total_lines}: {shown}");
+            let row = if raw {
+                shown
+            } else {
+                format!("{total_lines}: {shown}")
+            };
             if row.len() + 32 > *budget && !lines.is_empty() {
                 slice_budget_hit = true;
             } else {
@@ -251,6 +257,7 @@ fn read_file_streaming(
         *budget = budget.saturating_sub(96);
         return Ok(ReadEntry::Metadata(MetadataFile {
             path: crate::policy::clean_path(path),
+            rel_path: None,
             sha256,
             bytes: total_bytes,
             encoding,
@@ -269,6 +276,7 @@ fn read_file_streaming(
             *budget = budget.saturating_sub(96);
             return Ok(ReadEntry::Unchanged(UnchangedFile {
                 path: crate::policy::clean_path(path),
+                rel_path: None,
                 sha256,
                 total_lines,
                 unchanged: true,
@@ -299,6 +307,7 @@ fn read_file_streaming(
                 c.insert(owner, path, &sha256, snapshot_buf.unwrap());
                 return Ok(ReadEntry::Diff(DiffFile {
                     path: crate::policy::clean_path(path),
+                    rel_path: None,
                     from_sha256,
                     sha256,
                     total_lines,
@@ -319,7 +328,11 @@ fn read_file_streaming(
         let mut selected = Vec::new();
         let mut used = 0usize;
         for (line_no, shown, was_trunc) in tail_ring.into_iter().rev() {
-            let row = format!("{line_no}: {shown}");
+            let row = if raw {
+                shown
+            } else {
+                format!("{line_no}: {shown}")
+            };
             if used + row.len() + 32 > *budget && !selected.is_empty() {
                 break;
             }
@@ -339,6 +352,7 @@ fn read_file_streaming(
 
     Ok(ReadEntry::Text(TextFile {
         path: crate::policy::clean_path(path),
+        rel_path: None,
         sha256,
         encoding,
         line_endings: endings,
@@ -502,6 +516,7 @@ pub fn read_with_cache(
                 };
                 return Ok(ReadEntry::Directory(Directory {
                     path: crate::policy::clean_path(&path),
+                    rel_path: None,
                     entries,
                     truncated,
                 }));
@@ -513,6 +528,7 @@ pub fn read_with_cache(
                     1,
                     false,
                     true,
+                    false,
                     None,
                     image_opts,
                     owner,
@@ -550,6 +566,7 @@ pub fn read_with_cache(
                 limit,
                 use_tail,
                 false,
+                a.raw,
                 a.since_sha256.as_deref(),
                 image_opts,
                 owner,
@@ -557,12 +574,127 @@ pub fn read_with_cache(
                 &mut budget,
             )
         })();
-        files.push(entry.unwrap_or_else(|error| {
+        let mut resolved_entry = entry.unwrap_or_else(|error| {
             ReadEntry::Error(PathFailure {
                 path: crate::policy::clean_path(&path),
+                rel_path: None,
                 error,
             })
-        }));
+        });
+        attach_rel_path(&mut resolved_entry, cwd, &path);
+        files.push(resolved_entry);
     }
     Ok(ReadBatch { files })
+}
+
+fn split_lexical(path: &Path) -> (Option<String>, Vec<String>) {
+    use std::path::Component;
+    let mut prefix = None;
+    let mut segs = Vec::new();
+    for c in path.components() {
+        match c {
+            Component::Prefix(p) => {
+                let mut s = p.as_os_str().to_string_lossy().into_owned();
+                #[cfg(windows)]
+                {
+                    if s.contains('/') {
+                        s = s.replace('/', "\\");
+                    }
+                    if let Some(rest) = s.strip_prefix("\\\\?\\") {
+                        s = if rest
+                            .get(..4)
+                            .is_some_and(|h| h.eq_ignore_ascii_case("unc\\"))
+                        {
+                            format!("\\\\{}", &rest[4..])
+                        } else {
+                            rest.to_owned()
+                        };
+                    }
+                }
+                prefix = Some(s);
+            }
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                segs.pop();
+            }
+            Component::Normal(s) => {
+                segs.push(s.to_string_lossy().into_owned());
+            }
+        }
+    }
+    (prefix, segs)
+}
+
+fn rel_posix(cwd: &Path, path: &Path) -> Option<String> {
+    let (bp, bsegs) = split_lexical(&crate::policy::clean_path(cwd));
+    let (tp, tsegs) = split_lexical(&crate::policy::clean_path(path));
+    let same_seg = |a: &str, b: &str| {
+        if cfg!(windows) {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    let same_prefix = match (bp.as_deref(), tp.as_deref()) {
+        (Some(a), Some(b)) => same_seg(a, b),
+        (None, None) => true,
+        _ => false,
+    };
+    if !same_prefix || tsegs.len() < bsegs.len() {
+        return None;
+    }
+    if !bsegs.iter().zip(tsegs.iter()).all(|(a, b)| same_seg(a, b)) {
+        return None;
+    }
+    let rest = &tsegs[bsegs.len()..];
+    if rest.is_empty() {
+        Some(".".to_string())
+    } else {
+        Some(rest.join("/"))
+    }
+}
+
+fn attach_rel_path(entry: &mut ReadEntry, cwd: &Path, path: &Path) {
+    let rel = rel_posix(cwd, path);
+    match entry {
+        ReadEntry::Metadata(m) => m.rel_path = rel,
+        ReadEntry::Unchanged(u) => u.rel_path = rel,
+        ReadEntry::Diff(d) => d.rel_path = rel,
+        ReadEntry::Outline(o) => o.rel_path = rel,
+        ReadEntry::Text(t) => t.rel_path = rel,
+        ReadEntry::Directory(d) => d.rel_path = rel,
+        ReadEntry::Image(i) => i.rel_path = rel,
+        ReadEntry::Error(e) => e.rel_path = rel,
+    }
+}
+
+#[cfg(all(test, windows))]
+mod rel_posix_tests {
+    use super::rel_posix;
+    use std::path::Path;
+
+    #[test]
+    fn handles_windows_verbatim_long_and_unc_prefixes() {
+        let deep = format!(r"\\?\C:\ws\{}\leaf.txt", "a".repeat(260));
+        assert_eq!(
+            rel_posix(Path::new(r"\\?\C:\ws"), Path::new(&deep)).as_deref(),
+            Some(format!("{}/leaf.txt", "a".repeat(260)).as_str())
+        );
+        assert_eq!(
+            rel_posix(
+                Path::new(r"C:\ws"),
+                Path::new(r"\\?\C:\ws\sub\trail. \f.txt")
+            )
+            .as_deref(),
+            Some("sub/trail. /f.txt")
+        );
+        assert_eq!(
+            rel_posix(
+                Path::new(r"\\?\UNC\server\share\dir"),
+                Path::new("//server/share/dir/a/b.txt")
+            )
+            .as_deref(),
+            Some("a/b.txt")
+        );
+    }
 }

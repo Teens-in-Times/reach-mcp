@@ -21,6 +21,8 @@ use crate::util::is_false;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Image {
     pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rel_path: Option<String>,
     pub mime_type: String,
     pub bytes: usize,
     pub sha256: String,
@@ -138,6 +140,7 @@ pub fn load_open_with_options(path: PathBuf, file: std::fs::File, opts: Options)
 
     Ok(Image {
         path: crate::policy::clean_path(&path),
+        rel_path: None,
         mime_type: out_mime,
         bytes: out_bytes.len(),
         sha256,

@@ -29,6 +29,8 @@ pub use config::{Config, ShellKind, SshConfig};
 #[cfg(test)]
 mod admin_tests;
 #[cfg(test)]
+mod behavioral_tests;
+#[cfg(test)]
 mod http_tests;
 #[cfg(test)]
 mod integration_tests;

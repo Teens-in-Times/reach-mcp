@@ -647,7 +647,11 @@ fn render_poll(p: &PollReport) -> String {
 fn render_mutation(m: &MutationReply) -> String {
     match m {
         MutationReply::Preview(r) => {
-            let mut out = format!("[Preview {}]\n", if r.success { "ok" } else { "failed" });
+            let mut out = if r.preview {
+                format!("[Preview {}]\n", if r.success { "ok" } else { "failed" })
+            } else {
+                format!("[{}]\n", if r.success { "ok" } else { "failed" })
+            };
             render_receipt(&mut out, r);
             out.trim_end().to_owned()
         }

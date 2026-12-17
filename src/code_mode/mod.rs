@@ -73,7 +73,7 @@ pub struct ExecArgs {
     /// Optional list of raw `{ key, value }` string inputs exposed inside JS as a frozen strict `INPUTS` lookup object (max 64 entries, unique keys <= 256 bytes, 8 MiB total). Prefer this over inline JS string literals for file contents, `edit`/`apply_patch` snippets, or regexes to avoid double-escaping.
     #[serde(default)]
     pub inputs: Vec<InputEntry>,
-    /// Optional default working directory inherited by all `tools.*` calls inside this script unless overridden per call. Stateless per call.
+    /// Optional existing default working directory inherited by all `tools.*` calls inside this script unless overridden per call. Stateless per call (must already exist; create new project directories via `tools.write` from an existing parent `cwd`).
     #[serde(default)]
     pub cwd: Option<PathBuf>,
     /// Optional wait budget in ms before yielding a running `cell_id` (default 10000, max 300000). Overrides pragma if provided.

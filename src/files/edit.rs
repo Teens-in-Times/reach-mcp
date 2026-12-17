@@ -105,6 +105,11 @@ pub fn plan_delete(
     args: &crate::operation::DeleteArgs,
     policy: &Policy,
 ) -> Result<Vec<changes::Change>> {
+    if args.empty_dir {
+        return Err(Failure::invalid(
+            "empty_dir deletion must be executed through Hand, not the file journal planner",
+        ));
+    }
     let path = resolve(cwd, &args.path);
     policy.check(&path)?;
     let before = check_regular_source("Delete", &path, args.expected_sha256.as_deref())?;

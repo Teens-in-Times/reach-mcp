@@ -106,6 +106,8 @@ args!(ReadArgs {
     #[serde(default)] pub original_image: bool,
     /// When true, stream-hash UTF-8 text files and return only metadata (`sha256`, `bytes`, `encoding`, `line_endings`, `total_lines`) without file text (ideal for batch SHA-256 fetches without exhausting the 48 KiB text budget).
     #[serde(default)] pub metadata_only: bool,
+    /// When true, omit the `1: ` line-number prefix from returned `text` (useful for `JSON.parse` or exact comparison inside Code Mode). Still bounded by the 2000-char/line and 48 KiB batch caps; check `long_lines_truncated` and `next_offset`.
+    #[serde(default)] pub raw: bool,
 });
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
@@ -130,10 +132,12 @@ args!(WriteArgs {
     pub cwd: Option<PathBuf>, pub operation_id: Option<Uuid>,
 });
 args!(DeleteArgs {
-    /// Path to a single existing UTF-8 text file (up to 16 MiB) to delete. Directories and symlinks are rejected.
+    /// Path to a single existing UTF-8 text file (up to 16 MiB) to delete, or an empty directory when `empty_dir: true`. Symlinks and non-empty directories are rejected.
     pub path: String,
-    /// Optional SHA-256 guard (12+ hex prefix or full 64-char).
+    /// Optional SHA-256 guard (12+ hex prefix or full 64-char) for regular files. Cannot be combined with `empty_dir: true`.
     #[serde(default)] pub expected_sha256: Option<String>,
+    /// When true, delete a single empty subdirectory inside a workspace root (refuses regular files, non-empty directories, symlinks/junctions, and workspace roots; non-journaled, not tracked by Recover).
+    #[serde(default)] pub empty_dir: bool,
     #[serde(default)] pub preview: bool,
     pub cwd: Option<PathBuf>, pub operation_id: Option<Uuid>,
 });
@@ -213,7 +217,9 @@ args!(ShellArgs {
     pub wait_seconds: Option<Wait>, pub timeout_seconds: Option<Number<1, 86400>>,
 });
 args!(TasksArgs {
-    pub task_id: Option<Uuid>, pub cwd: Option<PathBuf>, pub limit: Option<Number<1, 50>>, pub wait_seconds: Option<Wait>,
+    pub task_id: Option<Uuid>, pub cwd: Option<PathBuf>,
+    /// Maximum tasks to return when listing (1..=200, default 5).
+    pub limit: Option<Number<1, 200>>, pub wait_seconds: Option<Wait>,
 });
 args!(TaskId { pub task_id: Uuid });
 args!(PatchArgs {
@@ -323,7 +329,7 @@ macro_rules! operations {
 }
 operations! {
     direct {
-        Read(ReadArgs)->crate::files::ReadBatch => read, "read", true, "Read bounded numbered UTF-8 text (supports path:start-end, #Symbol, metadata_only) and SHA-256, or list directories.";
+        Read(ReadArgs)->crate::files::ReadBatch => read, "read", true, "Read bounded UTF-8 text (supports path:start-end, #Symbol, metadata_only, raw without line numbers) and SHA-256, or list directories. Each entry includes POSIX `rel_path` when inside cwd.";
         Glob(GlobArgs)->crate::files::SearchResult => glob, "read", true, "Find sorted relative paths, respecting ignore files and workspace policy.";
         Grep(GrepArgs)->crate::files::SearchResult => grep, "read", true, "Search UTF-8 files by regex or literal with optional context lines, respecting policy.";
         Shell(ShellArgs)->crate::jobs::Report => shell, "exec", false, "Run one fresh command (prefer `argv` over `command` when no shell syntax is needed to avoid shell startup overhead) with separate stdout/stderr and head+tail preview.",error=crate::results::task_failed;
@@ -345,7 +351,7 @@ operations! {
         Write(WriteArgs) => crate::files::plan_write, "Create, replace or append UTF-8 content. Creates missing parent directories automatically. Existing files require a current version; returns a durable task.",path=path;
         Edit(EditArgs) => crate::files::plan_edit, "Replace exact text (single or batch `edits`) with mandatory SHA-256 guard and CRLF adaptation.",path=path;
         ApplyPatch(PatchArgs) => crate::patch::plan, "Preview or apply a contextual multi-file patch (supports @@ anchors). Per-file version guards and rollback outcomes.";
-        Delete(DeleteArgs) => crate::files::plan_delete, "Delete a single regular UTF-8 text file (up to 16 MiB; no directories or symlinks). Optional SHA-256 guard; backed up for Recover.",path=path;
+        Delete(DeleteArgs) => crate::files::plan_delete, "Delete a single regular UTF-8 text file (up to 16 MiB; optional SHA-256 guard, backed up for Recover), or a single empty subdirectory when `empty_dir: true` (non-journaled; never deletes non-empty dirs, symlinks, or workspace roots).",path=path;
         Rename(RenameArgs) => crate::files::plan_rename, "Rename or move a single regular UTF-8 text file (up to 16 MiB; creates missing destination parent directories, refuses overwriting existing files). Optional SHA-256 guard; backed up for Recover.",path=from;
     }
 }
