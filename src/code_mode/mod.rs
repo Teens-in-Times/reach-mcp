@@ -7,15 +7,22 @@
 //! - `yield_control()` and `yield_time_ms` yielding random `cell_id`s resumed via `Wait`
 //! - `exit()` early successful termination, `setTimeout`/`clearTimeout`, `text`/`image`/`content`
 //! - `as_settled`/`stream_settled` promise combinators and `ALL_TOOLS` metadata
+pub(crate) mod common;
+#[cfg(feature = "js-quickjs")]
+pub(crate) mod quickjs_runtime;
+#[cfg(feature = "js-v8")]
 pub(crate) mod runtime;
 pub mod schema;
+#[cfg(feature = "js-v8")]
 mod v8_init;
+#[cfg(feature = "js-v8")]
 pub mod worker;
 
 use crate::{
     audit::Audit,
     auth::Principal,
     catalog,
+    config::JsEngine,
     engine::Hand,
     error::{Code, Failure, Result},
 };
@@ -34,11 +41,12 @@ use std::{
 use tokio::sync::{Semaphore, mpsc as tokio_mpsc, oneshot};
 use uuid::Uuid;
 
-pub use runtime::OutputItem;
+pub use common::OutputItem;
 pub use schema::{
     DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_YIELD_TIME_MS, ToolSpecEntry, parse_exec_source,
     render_tool_description, render_wait_description,
 };
+#[cfg(feature = "js-v8")]
 pub use worker::{WORKER_ARG, run_worker};
 
 const MAX_ACTIVE_CELLS_GLOBAL: usize = 16;
@@ -47,7 +55,7 @@ const MAX_CELL_LIFETIME: Duration = Duration::from_secs(600);
 const TERMINAL_GRACE_TTL: Duration = Duration::from_secs(60);
 const MAX_INFLIGHT_TOOLS_GLOBAL: usize = 32;
 const MAX_INFLIGHT_TOOLS_PER_CELL: usize = 8;
-const MAX_STORE_BUCKETS_GLOBAL: usize = 64;
+const MAX_STORE_BUCKETS_GLOBAL: usize = 16;
 const MAX_IMAGES_PER_RESPONSE: usize = 8;
 const BYTES_PER_TOKEN: usize = 4;
 const REPLY_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -124,14 +132,18 @@ pub struct CellOutput {
 impl CellOutput {
     /// Render the Codex-style concise text header + collected text output, plus separate native image items.
     pub fn render(&self) -> (String, Vec<(String, String)>) {
-        let secs = (self.wall_time_ms as f64) / 1000.0;
         let header = match self.status {
             CellStatus::Yielded => format!("Script running with cell ID {}", self.cell_id),
             CellStatus::Completed => "Script succeeded".to_string(),
             CellStatus::Failed => "Script failed".to_string(),
             CellStatus::Terminated => "Script terminated".to_string(),
         };
-        let mut text = format!("{header}\nWall time {secs:.1} seconds\nOutput:\n");
+        let wall = if self.wall_time_ms < 1000 {
+            format!("{}ms", self.wall_time_ms)
+        } else {
+            format!("{:.1}s", (self.wall_time_ms as f64) / 1000.0)
+        };
+        let mut text = format!("{header}\nWall time {wall}\nOutput:\n");
         let mut images = Vec::new();
         for item in &self.items {
             match item {
@@ -167,6 +179,42 @@ impl CellOutput {
     pub fn is_error(&self) -> bool {
         matches!(self.status, CellStatus::Failed) || self.error.is_some()
     }
+
+    /// Compact metadata-only projection for MCP `structuredContent` so full text payloads are not
+    /// duplicated alongside `content[0].text`.
+    pub fn structured_meta(&self) -> CellMeta<'_> {
+        let mut text_bytes = 0usize;
+        let mut image_count = 0usize;
+        for item in &self.items {
+            match item {
+                OutputItem::Text { text } => text_bytes += text.len(),
+                OutputItem::Image { .. } => image_count += 1,
+            }
+        }
+        CellMeta {
+            cell_id: &self.cell_id,
+            status: self.status,
+            wall_time_ms: self.wall_time_ms,
+            truncated: self.truncated,
+            text_bytes,
+            image_count,
+            error: self.error.as_deref(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct CellMeta<'a> {
+    pub cell_id: &'a str,
+    pub status: CellStatus,
+    pub wall_time_ms: u64,
+    #[serde(skip_serializing_if = "crate::util::is_false")]
+    pub truncated: bool,
+    pub text_bytes: usize,
+    #[serde(skip_serializing_if = "crate::util::is_zero")]
+    pub image_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<&'a str>,
 }
 
 fn has_js_error_prefix(err: &str) -> bool {
@@ -180,7 +228,11 @@ fn has_js_error_prefix(err: &str) -> bool {
         "EvalError:",
         "AggregateError:",
     ];
-    PREFIXES.iter().any(|p| err.starts_with(p))
+    PREFIXES.iter().any(|p| {
+        err.starts_with(p)
+            || err == p.trim_end_matches(':')
+            || err.starts_with(&format!("{}\n", p.trim_end_matches(':')))
+    })
 }
 
 enum ActorRequest {
@@ -210,9 +262,130 @@ struct StoreBucket {
 }
 
 struct StoredEntry {
-    value: runtime::SharedRawJson,
+    value: common::SharedRawJson,
     bytes: usize,
     seq: u64,
+}
+
+enum RuntimeBackend {
+    #[cfg(feature = "js-quickjs")]
+    QuickJs,
+    #[cfg(feature = "js-v8")]
+    V8Worker(Arc<worker::WorkerPool>),
+    #[cfg(all(test, feature = "js-v8"))]
+    V8InProcess,
+}
+
+impl RuntimeBackend {
+    fn for_engine(engine: JsEngine) -> Self {
+        match engine {
+            JsEngine::QuickJs => {
+                #[cfg(feature = "js-quickjs")]
+                {
+                    Self::QuickJs
+                }
+                #[cfg(all(not(feature = "js-quickjs"), feature = "js-v8"))]
+                {
+                    Self::for_v8_default()
+                }
+                #[cfg(not(any(feature = "js-quickjs", feature = "js-v8")))]
+                {
+                    panic!(
+                        "At least one of Cargo features `js-quickjs` or `js-v8` must be enabled"
+                    );
+                }
+            }
+            JsEngine::V8 => {
+                #[cfg(feature = "js-v8")]
+                {
+                    Self::for_v8_default()
+                }
+                #[cfg(all(not(feature = "js-v8"), feature = "js-quickjs"))]
+                {
+                    Self::QuickJs
+                }
+                #[cfg(not(any(feature = "js-quickjs", feature = "js-v8")))]
+                {
+                    panic!(
+                        "At least one of Cargo features `js-quickjs` or `js-v8` must be enabled"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "js-v8")]
+    fn for_v8_default() -> Self {
+        #[cfg(test)]
+        {
+            Self::V8InProcess
+        }
+        #[cfg(not(test))]
+        {
+            Self::V8Worker(worker::WorkerPool::new(None, 4))
+        }
+    }
+
+    fn evict_idle(&self) {
+        match self {
+            #[cfg(feature = "js-quickjs")]
+            Self::QuickJs => {}
+            #[cfg(feature = "js-v8")]
+            Self::V8Worker(pool) => pool.evict_idle(),
+            #[cfg(all(test, feature = "js-v8"))]
+            Self::V8InProcess => {}
+        }
+    }
+
+    fn shutdown(&self) {
+        match self {
+            #[cfg(feature = "js-quickjs")]
+            Self::QuickJs => {}
+            #[cfg(feature = "js-v8")]
+            Self::V8Worker(pool) => pool.shutdown(),
+            #[cfg(all(test, feature = "js-v8"))]
+            Self::V8InProcess => {}
+        }
+    }
+
+    async fn spawn(
+        &self,
+        owner: String,
+        spec: common::RuntimeSpec,
+        enabled_tools_raw: &RawValue,
+        terminated_flag: Arc<AtomicBool>,
+        event_tx: tokio_mpsc::UnboundedSender<common::RuntimeEvent>,
+    ) -> Result<common::RuntimeSender> {
+        let _ = (&owner, enabled_tools_raw);
+        match self {
+            #[cfg(feature = "js-quickjs")]
+            Self::QuickJs => quickjs_runtime::spawn_runtime(spec, terminated_flag, event_tx)
+                .map_err(|msg| {
+                    Failure::new(Code::Internal, msg, "Retry or inspect executor logs.")
+                }),
+            #[cfg(feature = "js-v8")]
+            Self::V8Worker(pool) => {
+                worker::spawn_worker(
+                    pool,
+                    owner,
+                    spec,
+                    enabled_tools_raw,
+                    terminated_flag,
+                    event_tx,
+                )
+                .await
+            }
+            #[cfg(all(test, feature = "js-v8"))]
+            Self::V8InProcess => {
+                let (tx, isolate) = runtime::spawn_runtime(spec, terminated_flag, event_tx)
+                    .await
+                    .map_err(|msg| {
+                        Failure::new(Code::Internal, msg, "Retry or inspect executor logs.")
+                    })?;
+                Ok(common::RuntimeSender::V8InProcess { tx, isolate })
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -253,7 +426,8 @@ pub struct CodeMode {
     global_tool_slots: Arc<Semaphore>,
     all_specs: Vec<ToolSpecEntry>,
     specs_cache: Mutex<HashMap<(u8, bool), Arc<CachedSpecs>>>,
-    backend: worker::RuntimeBackend,
+    backend: RuntimeBackend,
+    engine: JsEngine,
     #[cfg(test)]
     cell_lifetime_override: Mutex<Option<Duration>>,
 }
@@ -266,20 +440,37 @@ impl Default for CodeMode {
 
 impl CodeMode {
     pub fn new() -> Self {
-        #[cfg(test)]
-        let backend = worker::RuntimeBackend::InProcess;
-        #[cfg(not(test))]
-        let backend = worker::RuntimeBackend::new_worker(None);
-        Self::with_backend(backend)
+        Self::new_with_engine(JsEngine::default())
+    }
+
+    pub fn new_with_engine(engine: JsEngine) -> Self {
+        Self::with_backend(RuntimeBackend::for_engine(engine), engine)
     }
 
     /// Construct a `CodeMode` service backed by an explicit `reach` worker executable path
     /// (useful for integration tests invoking `CARGO_BIN_EXE_reach`).
+    #[cfg(feature = "js-v8")]
     pub fn with_worker_exe(exe: PathBuf) -> Self {
-        Self::with_backend(worker::RuntimeBackend::new_worker(Some(exe)))
+        Self::with_backend(
+            RuntimeBackend::V8Worker(worker::WorkerPool::new(Some(exe), 2)),
+            JsEngine::V8,
+        )
     }
 
-    fn with_backend(backend: worker::RuntimeBackend) -> Self {
+    #[cfg(not(feature = "js-v8"))]
+    pub fn with_worker_exe(_exe: PathBuf) -> Self {
+        Self::new_with_engine(JsEngine::QuickJs)
+    }
+
+    pub fn engine_name(&self) -> &'static str {
+        self.engine.as_str()
+    }
+
+    pub fn evict_idle(&self) {
+        self.backend.evict_idle();
+    }
+
+    fn with_backend(backend: RuntimeBackend, engine: JsEngine) -> Self {
         let all_specs = schema::build_specs(&catalog::tools());
         Self {
             cells: Arc::new(Mutex::new(HashMap::new())),
@@ -288,6 +479,7 @@ impl CodeMode {
             all_specs,
             specs_cache: Mutex::new(HashMap::new()),
             backend,
+            engine,
             #[cfg(test)]
             cell_lifetime_override: Mutex::new(None),
         }
@@ -395,13 +587,13 @@ impl CodeMode {
         read_only: bool,
         args: ExecArgs,
     ) -> Result<CellOutput> {
-        if args.code.len() > runtime::MAX_INPUT_TOTAL_BYTES {
+        if args.code.len() > common::MAX_INPUT_TOTAL_BYTES {
             return Err(Failure::invalid(format!(
                 "`code` exceeds {}-byte limit",
-                runtime::MAX_INPUT_TOTAL_BYTES
+                common::MAX_INPUT_TOTAL_BYTES
             )));
         }
-        runtime::validate_inputs(
+        common::validate_inputs(
             args.inputs
                 .iter()
                 .map(|e| (e.key.as_str(), e.value.as_str())),
@@ -477,19 +669,21 @@ impl CodeMode {
 
         let terminated_flag = Arc::new(AtomicBool::new(false));
         let (event_tx, event_rx) = tokio_mpsc::unbounded_channel();
-        let cmd_tx = match worker::spawn_backend(
-            &self.backend,
-            runtime::RuntimeSpec {
-                source: parsed.code,
-                enabled_tools: specs,
-                stored_values: initial_store,
-                inputs,
-            },
-            cached.raw_json.as_ref(),
-            Arc::clone(&terminated_flag),
-            event_tx,
-        )
-        .await
+        let cmd_tx = match self
+            .backend
+            .spawn(
+                principal.id.clone(),
+                common::RuntimeSpec {
+                    source: parsed.code,
+                    enabled_tools: specs,
+                    stored_values: initial_store,
+                    inputs,
+                },
+                cached.raw_json.as_ref(),
+                Arc::clone(&terminated_flag),
+                event_tx,
+            )
+            .await
         {
             Ok(sender) => sender,
             Err(err) => {
@@ -675,15 +869,14 @@ struct ActorDropGuard {
     owner: String,
     hand: Hand,
     terminated_flag: Arc<AtomicBool>,
-    cmd_tx: worker::RuntimeSender,
+    cmd_tx: common::RuntimeSender,
     active_tasks: Arc<Mutex<TaskTracker>>,
     cells: Arc<Mutex<HashMap<String, CellHandle>>>,
+    completed_cleanly: AtomicBool,
 }
 
 impl ActorDropGuard {
-    fn stop_runtime_and_tasks(&self) {
-        self.terminated_flag.store(true, Ordering::SeqCst);
-        self.cmd_tx.terminate();
+    fn cancel_active_tasks(&self) {
         let task_ids = {
             let mut st = self.active_tasks.lock().expect("active tasks");
             st.terminated = true;
@@ -696,6 +889,19 @@ impl ActorDropGuard {
                 let _ = self.hand.jobs.cancel(&task);
             }
         }
+    }
+
+    fn finish_cleanly(&self) {
+        self.completed_cleanly.store(true, Ordering::Release);
+        self.cancel_active_tasks();
+    }
+
+    fn stop_runtime_and_tasks(&self) {
+        if !self.completed_cleanly.load(Ordering::Acquire) {
+            self.terminated_flag.store(true, Ordering::SeqCst);
+            self.cmd_tx.terminate();
+        }
+        self.cancel_active_tasks();
     }
 }
 
@@ -718,9 +924,9 @@ async fn run_cell_actor(
     cell_cwd: Option<PathBuf>,
     store_key: (String, bool),
     allowed_mask: u64,
-    cmd_tx: worker::RuntimeSender,
+    cmd_tx: common::RuntimeSender,
     terminated_flag: Arc<AtomicBool>,
-    mut event_rx: tokio_mpsc::UnboundedReceiver<runtime::RuntimeEvent>,
+    mut event_rx: tokio_mpsc::UnboundedReceiver<common::RuntimeEvent>,
     mut req_rx: tokio_mpsc::UnboundedReceiver<ActorRequest>,
     initial_observer: PendingObserver,
     cell_lifetime: Duration,
@@ -737,11 +943,12 @@ async fn run_cell_actor(
         cmd_tx: cmd_tx.clone(),
         active_tasks: Arc::clone(&active_tasks),
         cells: Arc::clone(&cells),
+        completed_cleanly: AtomicBool::new(false),
     };
 
     let cell_tool_slots = Arc::new(Semaphore::new(MAX_INFLIGHT_TOOLS_PER_CELL));
     let pending_input_bytes = Arc::new(AtomicUsize::new(0));
-    let reply_budget_kib = runtime::MAX_PENDING_HOST_BYTES_PER_CELL.div_ceil(1024);
+    let reply_budget_kib = common::MAX_PENDING_HOST_BYTES_PER_CELL.div_ceil(1024);
     let reply_sem = Arc::new(Semaphore::new(reply_budget_kib));
     let inflight_reply_kib: Arc<Mutex<HashMap<String, usize>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -854,7 +1061,7 @@ async fn run_cell_actor(
             biased;
             event = event_rx.recv(), if terminal.is_none() => {
                 match event {
-                    Some(runtime::RuntimeEvent::Output(item)) => {
+                    Some(common::RuntimeEvent::Output(item)) => {
                         if emitted_items_total >= MAX_CELL_OUTPUT_ITEMS {
                             runtime_truncated = true;
                             continue;
@@ -870,9 +1077,9 @@ async fn run_cell_actor(
                                 emitted_text_total += text.len();
                             }
                             OutputItem::Image { data, .. } => {
-                                if emitted_images_total >= runtime::MAX_CELL_IMAGES
+                                if emitted_images_total >= common::MAX_CELL_IMAGES
                                     || emitted_image_bytes_total.saturating_add(data.len())
-                                        > runtime::MAX_CELL_IMAGE_B64_BYTES
+                                        > common::MAX_CELL_IMAGE_B64_BYTES
                                 {
                                     runtime_truncated = true;
                                     continue;
@@ -884,16 +1091,16 @@ async fn run_cell_actor(
                         emitted_items_total += 1;
                         buffer.push_back(item);
                     }
-                    Some(runtime::RuntimeEvent::OutputTruncated) => {
+                    Some(common::RuntimeEvent::OutputTruncated) => {
                         runtime_truncated = true;
                     }
-                    Some(runtime::RuntimeEvent::YieldRequested) => {
+                    Some(common::RuntimeEvent::YieldRequested) => {
                         // Ignore stale yield requests when nobody is currently observing.
                         if observer.is_some() {
                             yield_pending = true;
                         }
                     }
-                    Some(runtime::RuntimeEvent::ToolAck { id }) => {
+                    Some(common::RuntimeEvent::ToolAck { id }) => {
                         if let Some(kib) = inflight_reply_kib
                             .lock()
                             .expect("inflight replies")
@@ -902,7 +1109,7 @@ async fn run_cell_actor(
                             reply_sem.add_permits(kib);
                         }
                     }
-                    Some(runtime::RuntimeEvent::ToolCall {
+                    Some(common::RuntimeEvent::ToolCall {
                         id,
                         op_name,
                         input,
@@ -922,13 +1129,15 @@ async fn run_cell_actor(
                             cmd_tx.send_error_nonblocking(
                                 id,
                                 format!("Operation `{op_name}` is not permitted in this cell"),
+                                Some("permission_denied".to_string()),
+                                Some("Inspect your token scopes or `ALL_TOOLS`.".to_string()),
                             );
                             continue;
                         }
                         let Some(input_reservation) = try_reserve_bytes(
                             &pending_input_bytes,
                             input_bytes.max(1),
-                            runtime::MAX_PENDING_HOST_BYTES_PER_CELL,
+                            common::MAX_PENDING_HOST_BYTES_PER_CELL,
                         ) else {
                             drop(input);
                             record_audit_sync(
@@ -942,8 +1151,10 @@ async fn run_cell_actor(
                                 id,
                                 format!(
                                     "Pending nested tool input buffer exceeded ({} bytes); await existing calls first",
-                                    runtime::MAX_PENDING_HOST_BYTES_PER_CELL
+                                    common::MAX_PENDING_HOST_BYTES_PER_CELL
                                 ),
+                                Some("capacity_exceeded".to_string()),
+                                Some("Await existing nested tool calls before queuing more.".to_string()),
                             );
                             continue;
                         };
@@ -974,7 +1185,12 @@ async fn run_cell_actor(
                                 AuditGuard::new(h.audit.clone(), fallback_principal, audit_op, started)
                                     .finish(false);
                                 let _ = tx
-                                    .send_error(id, "Credential revoked or expired".to_string())
+                                    .send_error(
+                                        id,
+                                        "Credential revoked or expired".to_string(),
+                                        Some("permission_denied".to_string()),
+                                        None,
+                                    )
                                     .await;
                                 return;
                             };
@@ -984,7 +1200,12 @@ async fn run_cell_actor(
                                 AuditGuard::new(h.audit.clone(), p, audit_op, started)
                                     .finish(false);
                                 let _ = tx
-                                    .send_error(id, format!("Operation `{op_name}` is not permitted"))
+                                    .send_error(
+                                        id,
+                                        format!("Operation `{op_name}` is not permitted"),
+                                        Some("permission_denied".to_string()),
+                                        None,
+                                    )
                                     .await;
                                 return;
                             }
@@ -1062,7 +1283,10 @@ async fn run_cell_actor(
 
                             match res {
                                 Ok(reply) if reply.execution_failed() => {
-                                    let _ = tx.send_error(id, crate::format::reply(&reply)).await;
+                                    let (code, recovery) = reply_failure_meta(&reply);
+                                    let _ = tx
+                                        .send_error(id, crate::format::reply(&reply), code, recovery)
+                                        .await;
                                 }
                                 Ok(reply) => {
                                     let encoded_json = if reply.images().is_empty() {
@@ -1076,14 +1300,16 @@ async fn run_cell_actor(
                                     match encoded_json {
                                         Ok(json_str) => {
                                             let reply_bytes = json_str.len();
-                                            if reply_bytes > runtime::MAX_TOOL_REPLY_BYTES {
+                                            if reply_bytes > common::MAX_TOOL_REPLY_BYTES {
                                                 let _ = tx
                                                     .send_error(
                                                         id,
                                                         format!(
                                                             "Tool reply exceeds {}-byte Code Mode budget; narrow the request or read fewer/smaller images.",
-                                                            runtime::MAX_TOOL_REPLY_BYTES
+                                                            common::MAX_TOOL_REPLY_BYTES
                                                         ),
+                                                        Some("capacity_exceeded".to_string()),
+                                                        None,
                                                     )
                                                     .await;
                                                 return;
@@ -1095,6 +1321,8 @@ async fn run_cell_actor(
                                                         .send_error(
                                                             id,
                                                             format!("Failed to serialize tool reply: {err}"),
+                                                            Some("internal".to_string()),
+                                                            None,
                                                         )
                                                         .await;
                                                     return;
@@ -1130,6 +1358,8 @@ async fn run_cell_actor(
                                                         .send_error(
                                                             id,
                                                             "Pending tool reply buffer is full; await previous calls without blocking the event loop.".to_string(),
+                                                            Some("capacity_exceeded".to_string()),
+                                                            None,
                                                         )
                                                         .await;
                                                 }
@@ -1140,39 +1370,51 @@ async fn run_cell_actor(
                                                 .send_error(
                                                     id,
                                                     format!("Failed to serialize tool reply: {err}"),
+                                                    Some("internal".to_string()),
+                                                    None,
                                                 )
                                                 .await;
                                         }
                                     }
                                 }
                                 Err(err) => {
-                                    let _ = tx.send_error(id, crate::format::failure(&err)).await;
+                                    let code = serde_json::to_value(err.code)
+                                        .ok()
+                                        .and_then(|v| v.as_str().map(str::to_owned));
+                                    let recovery = (!err.recovery.is_empty()).then(|| err.recovery.clone());
+                                    let _ = tx
+                                        .send_error(id, crate::format::failure(&err), code, recovery)
+                                        .await;
                                 }
                             }
                         }));
                     }
-                    Some(runtime::RuntimeEvent::Result { stored_writes, error_text }) => {
+                    Some(common::RuntimeEvent::Result { stored_writes, error_text }) => {
                         if !stored_writes.is_empty() {
                             merge_store(&stores, &store_key, stored_writes);
                         }
                         abort_tools(&mut tool_tasks);
-                        guard.stop_runtime_and_tasks();
+                        if error_text.is_none() {
+                            guard.finish_cleanly();
+                        } else {
+                            guard.stop_runtime_and_tasks();
+                        }
                         terminal = Some(TerminalState {
                             status: if error_text.is_some() { CellStatus::Failed } else { CellStatus::Completed },
                             error: error_text,
                             at: Instant::now(),
                         });
                     }
-                    Some(runtime::RuntimeEvent::ThreadPanicked) => {
+                    Some(common::RuntimeEvent::ThreadPanicked) => {
                         abort_tools(&mut tool_tasks);
                         guard.stop_runtime_and_tasks();
                         terminal = Some(TerminalState {
                             status: CellStatus::Failed,
-                            error: Some("V8 runtime worker thread panicked".to_string()),
+                            error: Some("JS runtime worker thread panicked".to_string()),
                             at: Instant::now(),
                         });
                     }
-                    Some(runtime::RuntimeEvent::WorkerFailed(msg)) => {
+                    Some(common::RuntimeEvent::WorkerFailed(msg)) => {
                         abort_tools(&mut tool_tasks);
                         guard.stop_runtime_and_tasks();
                         terminal = Some(TerminalState {
@@ -1186,7 +1428,7 @@ async fn run_cell_actor(
                         guard.stop_runtime_and_tasks();
                         terminal = Some(TerminalState {
                             status: CellStatus::Failed,
-                            error: Some("V8 runtime ended without returning a result".to_string()),
+                            error: Some("JS runtime ended without returning a result".to_string()),
                             at: Instant::now(),
                         });
                     }
@@ -1330,8 +1572,8 @@ fn inject_image_fields(
 ) {
     obj.insert("type".into(), JsonValue::String("image".into()));
     obj.insert("mimeType".into(), JsonValue::String(img.mime_type.clone()));
-    if *count >= runtime::MAX_CELL_IMAGES
-        || total_b64_bytes.saturating_add(img.data.len()) > runtime::MAX_CELL_IMAGE_B64_BYTES
+    if *count >= common::MAX_CELL_IMAGES
+        || total_b64_bytes.saturating_add(img.data.len()) > common::MAX_CELL_IMAGE_B64_BYTES
     {
         obj.insert("data_omitted".into(), JsonValue::Bool(true));
         obj.insert(
@@ -1343,6 +1585,45 @@ fn inject_image_fields(
     *count += 1;
     *total_b64_bytes += img.data.len();
     obj.insert("data".into(), JsonValue::String(img.data.clone()));
+}
+
+fn reply_failure_meta(reply: &crate::operation::Reply) -> (Option<String>, Option<String>) {
+    let extract_failure = |f: &Failure| {
+        let code = serde_json::to_value(f.code)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned));
+        let recovery = (!f.recovery.is_empty()).then(|| f.recovery.clone());
+        (code, recovery)
+    };
+    let from_report = |r: &crate::jobs::Report| match &r.phase {
+        crate::jobs::Phase::Failed { error, .. }
+        | crate::jobs::Phase::Interrupted { error }
+        | crate::jobs::Phase::Unknown { error, .. } => extract_failure(error),
+        crate::jobs::Phase::TimedOut { .. } => (Some("timed_out".to_string()), None),
+        crate::jobs::Phase::Cancelled { .. } => (Some("cancelled".to_string()), None),
+        _ => (None, None),
+    };
+    let from_mutation = |m: &crate::results::MutationReply| match m {
+        crate::results::MutationReply::Preview(rec) => rec
+            .error
+            .as_ref()
+            .or_else(|| rec.files.iter().find_map(|f| f.error.as_ref()))
+            .map(extract_failure)
+            .unwrap_or((None, None)),
+        crate::results::MutationReply::Task(r) => from_report(r),
+    };
+    match reply {
+        crate::operation::Reply::Write(m)
+        | crate::operation::Reply::Edit(m)
+        | crate::operation::Reply::ApplyPatch(m)
+        | crate::operation::Reply::Delete(m)
+        | crate::operation::Reply::Rename(m)
+        | crate::operation::Reply::Recover(crate::results::RecoveryReply::Mutation(m)) => {
+            from_mutation(m)
+        }
+        crate::operation::Reply::Shell(r) | crate::operation::Reply::Cancel(r) => from_report(r),
+        _ => (None, None),
+    }
 }
 
 fn inject_reply_images(reply: &crate::operation::Reply, value: &mut JsonValue) {
@@ -1436,7 +1717,7 @@ fn drain_budgeted(
 fn merge_store(
     stores: &Arc<Mutex<StoreRegistry>>,
     key: &(String, bool),
-    writes: Vec<(String, runtime::SharedRawJson, usize)>,
+    writes: Vec<common::StoredWrite>,
 ) {
     let mut reg = stores.lock().expect("code_mode stores");
     reg.global_seq += 1;
@@ -1455,18 +1736,24 @@ fn merge_store(
 
     let bucket = reg.buckets.entry(key.clone()).or_default();
     bucket.last_touched = gseq;
-    for (k, v, _reported_bytes) in writes
+    for (k, val_opt) in writes
         .into_iter()
-        .take(runtime::MAX_STORE_KEYS_PER_PRINCIPAL)
+        .take(common::MAX_STORE_KEYS_PER_PRINCIPAL)
     {
-        if k.len() > runtime::MAX_STORE_KEY_BYTES {
+        if k.len() > common::MAX_STORE_KEY_BYTES {
             continue;
         }
+        let Some((v, _reported_bytes)) = val_opt else {
+            if let Some(prev) = bucket.entries.remove(&k) {
+                bucket.total_bytes = bucket.total_bytes.saturating_sub(k.len() + prev.bytes);
+            }
+            continue;
+        };
         // Use actual parent-observed raw JSON byte length so a compromised worker cannot bypass caps.
         let v_bytes = v.get().len();
         let entry_bytes = k.len().saturating_add(v_bytes);
-        if v_bytes > runtime::MAX_STORED_VALUE_BYTES
-            || entry_bytes > runtime::MAX_STORE_BYTES_PER_PRINCIPAL
+        if v_bytes > common::MAX_STORED_VALUE_BYTES
+            || entry_bytes > common::MAX_STORE_BYTES_PER_PRINCIPAL
         {
             continue;
         }
@@ -1475,9 +1762,9 @@ fn merge_store(
         if let Some(prev) = bucket.entries.remove(&k) {
             bucket.total_bytes = bucket.total_bytes.saturating_sub(k.len() + prev.bytes);
         }
-        while bucket.entries.len() >= runtime::MAX_STORE_KEYS_PER_PRINCIPAL
+        while bucket.entries.len() >= common::MAX_STORE_KEYS_PER_PRINCIPAL
             || (bucket.total_bytes.saturating_add(entry_bytes)
-                > runtime::MAX_STORE_BYTES_PER_PRINCIPAL
+                > common::MAX_STORE_BYTES_PER_PRINCIPAL
                 && !bucket.entries.is_empty())
         {
             if let Some(oldest_k) = bucket

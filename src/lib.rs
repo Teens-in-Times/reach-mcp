@@ -25,7 +25,7 @@ pub mod terminal_output;
 pub(crate) mod util;
 #[cfg(windows)]
 mod windows_pty;
-pub use config::{Config, Durability, ShellKind, SshConfig};
+pub use config::{Config, Durability, JsEngine, ShellKind, SshConfig};
 #[cfg(test)]
 mod admin_tests;
 #[cfg(test)]

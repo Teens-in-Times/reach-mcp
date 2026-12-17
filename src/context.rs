@@ -297,6 +297,7 @@ mod tests {
             shell: crate::ShellKind::Auto,
             exec_limits: crate::config::ExecLimits::default(),
             durability: Default::default(),
+            js_engine: Default::default(),
         };
         let base = BasePolicy::new(&cfg).unwrap();
         let policy = Policy::with_base(&base, &cfg, &Principal::full("t")).unwrap();
@@ -363,6 +364,7 @@ mod tests {
             shell: crate::ShellKind::Auto,
             exec_limits: crate::config::ExecLimits::default(),
             durability: Default::default(),
+            js_engine: Default::default(),
         };
         let base = BasePolicy::new(&cfg).unwrap();
         let policy = Policy::with_base(&base, &cfg, &Principal::full("t")).unwrap();

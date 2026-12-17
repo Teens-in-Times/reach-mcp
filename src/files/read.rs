@@ -1,7 +1,7 @@
 use super::{
-    DiffFile, Directory, DirectoryEntry, Encoding, LineEndings, MetadataFile, OutlineFile,
-    PRUNED_DIRECTORIES, PathFailure, ReadBatch, ReadEntry, SnapshotCache, TextFile, UnchangedFile,
-    hash, resolve,
+    CachedSnapshot, DiffFile, Directory, DirectoryEntry, Encoding, LineEndings, MetadataFile,
+    OutlineFile, PRUNED_DIRECTORIES, PathFailure, ReadBatch, ReadEntry, SnapshotCache, TextFile,
+    UnchangedFile, resolve,
 };
 use crate::{
     changes,
@@ -15,7 +15,11 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::SystemTime,
 };
 
 enum PathSpec {
@@ -73,6 +77,10 @@ fn split_path_spec(cwd: &Path, raw: &str) -> (PathBuf, PathSpec) {
     (direct, PathSpec::Plain)
 }
 
+fn meta_stamp(meta: &fs::Metadata) -> Option<(u64, SystemTime)> {
+    meta.modified().ok().map(|m| (meta.len(), m))
+}
+
 fn get_or_extract_outline(
     path: &Path,
     canon_path: &Path,
@@ -92,14 +100,19 @@ fn get_or_extract_outline(
     Ok(parsed)
 }
 
-fn read_file_outline(
-    path: &Path,
+fn load_cached_or_read_text(
     canon_path: &Path,
-    limit: usize,
     owner: &str,
     cache: Option<&SnapshotCache>,
-    budget: &mut usize,
-) -> Result<ReadEntry> {
+) -> Result<(Arc<CachedSnapshot>, bool)> {
+    if let Some(c) = cache
+        && let Ok(meta) = fs::metadata(canon_path)
+        && let Some(st) = meta_stamp(&meta)
+        && let Some(hit) = c.get_fresh_canonical(owner, canon_path, st)
+    {
+        return Ok((hit, true));
+    }
+    let stamp = fs::metadata(canon_path).ok().and_then(|m| meta_stamp(&m));
     let bytes = match changes::bytes(canon_path)? {
         Some(b) => b,
         None => {
@@ -113,12 +126,23 @@ fn read_file_outline(
     if bytes.len() > changes::MAX_FILE {
         return Err(Failure::invalid("File exceeds 16 MiB"));
     }
-    let text = changes::text(&bytes)?;
-    let sha256 = hash(&bytes);
-    let total_lines = text.lines().count();
-    let parsed = get_or_extract_outline(path, canon_path, &sha256, text, cache)?;
-    if let Some(c) = cache {
-        c.insert_canonical(owner, canon_path, &sha256, bytes);
+    let snap = Arc::new(CachedSnapshot::from_utf8_bytes(bytes, None, stamp)?);
+    Ok((snap, false))
+}
+
+fn read_file_outline(
+    path: &Path,
+    canon_path: &Path,
+    limit: usize,
+    owner: &str,
+    cache: Option<&SnapshotCache>,
+    budget: &mut usize,
+) -> Result<ReadEntry> {
+    let (snap, from_cache) = load_cached_or_read_text(canon_path, owner, cache)?;
+    let text = changes::text(&snap.bytes)?;
+    let parsed = get_or_extract_outline(path, canon_path, &snap.sha256, text, cache)?;
+    if !from_cache && let Some(c) = cache {
+        c.insert_snapshot_canonical(owner, canon_path, Arc::clone(&snap));
     }
     let mut kept = Vec::new();
     let mut truncated = false;
@@ -134,9 +158,9 @@ fn read_file_outline(
     Ok(ReadEntry::Outline(OutlineFile {
         path: crate::policy::clean_path(path),
         rel_path: None,
-        sha256,
+        sha256: snap.sha256.clone(),
         language: parsed.language.to_owned(),
-        total_lines,
+        total_lines: snap.total_lines,
         symbols: kept,
         truncated,
     }))
@@ -148,61 +172,39 @@ fn strip_line_ending(raw: &str) -> &str {
         .unwrap_or(raw)
 }
 
-/// Fast single-pass in-memory reader for files <= 2 MiB (and pre-loaded `#Symbol` buffers).
+/// Render a `ReadEntry` from a pre-analyzed `CachedSnapshot` in O(returned lines) time
+/// using `line_offsets` (zero re-hashing, zero full-file rescan).
 #[allow(clippy::too_many_arguments)]
-fn read_file_from_bytes(
+fn read_file_from_snapshot(
     path: &Path,
     canon_path: &Path,
-    bytes: Vec<u8>,
-    precomputed_sha: Option<String>,
+    snap: Arc<CachedSnapshot>,
+    already_cached: bool,
     offset: usize,
     limit: usize,
     tail: bool,
     metadata_only: bool,
     raw: bool,
     since_sha256: Option<&str>,
-    image_opts: crate::image::Options,
     owner: &str,
     cache: Option<&SnapshotCache>,
     budget: &mut usize,
 ) -> Result<ReadEntry> {
-    if !metadata_only && crate::image::detect_mime(&bytes[..bytes.len().min(16)]).is_some() {
-        return Ok(ReadEntry::Image(crate::image::load_bytes_with_options(
-            path.to_path_buf(),
-            bytes,
-            image_opts,
-        )?));
-    }
-    if bytes.len() > changes::MAX_FILE {
-        return Err(Failure::invalid("File exceeds 16 MiB"));
-    }
-    let total_bytes = bytes.len();
-    let full_text = changes::text(&bytes)?;
-    let (encoding, body_text) = if let Some(stripped) = full_text.strip_prefix('\u{feff}') {
-        (Encoding::Utf8Bom, stripped)
-    } else {
-        (Encoding::Utf8, full_text)
-    };
-    let endings = LineEndings::of(body_text);
-    let newlines = endings.lf + endings.crlf;
-    let total_lines = if total_bytes == 0 {
-        0
-    } else if body_text.ends_with('\n') {
-        newlines
-    } else {
-        newlines + 1
-    };
-    let sha256 = precomputed_sha.unwrap_or_else(|| hash(&bytes));
+    let total_bytes = snap.bytes.len();
+    let full_text = changes::text(&snap.bytes)?;
+    let body_text = full_text.strip_prefix('\u{feff}').unwrap_or(full_text);
+    let total_lines = snap.total_lines;
+    let sha256 = &snap.sha256;
 
     if metadata_only {
         *budget = budget.saturating_sub(96);
         return Ok(ReadEntry::Metadata(MetadataFile {
             path: crate::policy::clean_path(path),
             rel_path: None,
-            sha256,
+            sha256: sha256.clone(),
             bytes: total_bytes,
-            encoding,
-            line_endings: endings,
+            encoding: snap.encoding.clone(),
+            line_endings: snap.line_endings.clone(),
             total_lines,
             metadata_only: true,
         }));
@@ -211,14 +213,14 @@ fn read_file_from_bytes(
     if let Some(prefix) = since_sha256 {
         let lower = prefix.trim().to_ascii_lowercase();
         if sha256.starts_with(&lower) {
-            if let Some(c) = cache {
-                c.insert_canonical(owner, canon_path, &sha256, bytes);
+            if !already_cached && let Some(c) = cache {
+                c.insert_snapshot_canonical(owner, canon_path, Arc::clone(&snap));
             }
             *budget = budget.saturating_sub(96);
             return Ok(ReadEntry::Unchanged(UnchangedFile {
                 path: crate::policy::clean_path(path),
                 rel_path: None,
-                sha256,
+                sha256: sha256.clone(),
                 total_lines,
                 unchanged: true,
             }));
@@ -232,45 +234,44 @@ fn read_file_from_bytes(
 
     if tail {
         if total_lines > 0 && limit > 0 {
-            let start_line = total_lines.saturating_sub(limit) + 1;
-            let body_bytes = body_text.as_bytes();
-            let start_byte = if start_line <= 1 {
-                0
-            } else {
-                // Find the (start_line - 1)-th newline from the start, scanning from the back.
-                let search_end = if body_bytes.ends_with(b"\n") {
-                    body_bytes.len() - 1
-                } else {
-                    body_bytes.len()
-                };
-                let needed = total_lines - start_line + 1;
-                memchr::memrchr_iter(b'\n', &body_bytes[..search_end])
-                    .nth(needed - 1)
-                    .map_or(0, |pos| pos + 1)
-            };
-            let mut ring: Vec<(usize, String, bool)> = Vec::with_capacity(limit.min(total_lines));
-            for (lineno, raw_line) in
-                (start_line..).zip(body_text[start_byte..].split_inclusive('\n'))
-            {
-                let (shown, was_trunc) = truncate_chars(strip_line_ending(raw_line), 2000);
-                ring.push((lineno, shown, was_trunc));
-            }
-            let mut selected = Vec::with_capacity(ring.len());
-            for (line_no, shown, was_trunc) in ring.into_iter().rev() {
-                let row = if raw {
-                    shown
-                } else {
-                    format!("{line_no}: {shown}")
-                };
-                if formatted_budget_used + row.len() + 32 > *budget && !selected.is_empty() {
-                    break;
-                }
+            if total_lines == 1 && body_text.is_empty() {
+                // BOM-only file: 1 empty line (matches non-tail behavior)
+                let row = if raw { String::new() } else { "1: ".to_owned() };
                 formatted_budget_used += row.len() + 32;
-                long_lines_truncated |= was_trunc;
-                selected.push(row);
+                lines.push(row);
+            } else {
+                let start_line = total_lines.saturating_sub(limit) + 1;
+                let start_byte = snap
+                    .line_offsets
+                    .get(start_line - 1)
+                    .copied()
+                    .map(|v| v as usize)
+                    .unwrap_or(0);
+                let mut ring: Vec<(usize, String, bool)> =
+                    Vec::with_capacity(limit.min(total_lines));
+                for (lineno, raw_line) in
+                    (start_line..).zip(body_text[start_byte..].split_inclusive('\n'))
+                {
+                    let (shown, was_trunc) = truncate_chars(strip_line_ending(raw_line), 2000);
+                    ring.push((lineno, shown, was_trunc));
+                }
+                let mut selected = Vec::with_capacity(ring.len());
+                for (line_no, shown, was_trunc) in ring.into_iter().rev() {
+                    let row = if raw {
+                        shown
+                    } else {
+                        format!("{line_no}: {shown}")
+                    };
+                    if formatted_budget_used + row.len() + 32 > *budget && !selected.is_empty() {
+                        break;
+                    }
+                    formatted_budget_used += row.len() + 32;
+                    long_lines_truncated |= was_trunc;
+                    selected.push(row);
+                }
+                selected.reverse();
+                lines = selected;
             }
-            selected.reverse();
-            lines = selected;
         }
         next = total_lines + 1;
     } else {
@@ -280,14 +281,12 @@ fn read_file_from_bytes(
             )));
         }
         if total_lines > 0 && limit > 0 {
-            let body_bytes = body_text.as_bytes();
-            let start_byte = if offset <= 1 {
-                0
-            } else {
-                memchr::memchr_iter(b'\n', body_bytes)
-                    .nth(offset - 2)
-                    .map_or(body_bytes.len(), |pos| pos + 1)
-            };
+            let start_byte = snap
+                .line_offsets
+                .get(offset - 1)
+                .copied()
+                .map(|v| v as usize)
+                .unwrap_or(body_text.len());
             let mut cur_line = offset;
             if start_byte < body_text.len() || (total_lines == 1 && body_text.is_empty()) {
                 let slice = &body_text[start_byte..];
@@ -349,12 +348,14 @@ fn read_file_from_bytes(
                 && (full_len == 0 || unified.len() < full_len)
             {
                 *budget = budget.saturating_sub(unified.len() + 64);
-                c.insert_canonical(owner, canon_path, &sha256, bytes);
+                if !already_cached {
+                    c.insert_snapshot_canonical(owner, canon_path, Arc::clone(&snap));
+                }
                 return Ok(ReadEntry::Diff(DiffFile {
                     path: crate::policy::clean_path(path),
                     rel_path: None,
                     from_sha256,
-                    sha256,
+                    sha256: sha256.clone(),
                     total_lines,
                     added_lines,
                     removed_lines,
@@ -365,21 +366,67 @@ fn read_file_from_bytes(
     }
 
     *budget = budget.saturating_sub(formatted_budget_used);
-    if let Some(c) = cache {
-        c.insert_canonical(owner, canon_path, &sha256, bytes);
+    if !already_cached && let Some(c) = cache {
+        c.insert_snapshot_canonical(owner, canon_path, Arc::clone(&snap));
     }
 
     Ok(ReadEntry::Text(TextFile {
         path: crate::policy::clean_path(path),
         rel_path: None,
-        sha256,
-        encoding,
-        line_endings: endings,
+        sha256: sha256.clone(),
+        encoding: snap.encoding.clone(),
+        line_endings: snap.line_endings.clone(),
         total_lines,
         text: lines.join("\n"),
         next_offset: (!tail && next <= total_lines).then_some(next),
         long_lines_truncated,
     }))
+}
+
+/// Fast single-pass in-memory reader for files <= 1 MiB.
+#[allow(clippy::too_many_arguments)]
+fn read_file_from_bytes(
+    path: &Path,
+    canon_path: &Path,
+    bytes: Vec<u8>,
+    stamp: Option<(u64, SystemTime)>,
+    offset: usize,
+    limit: usize,
+    tail: bool,
+    metadata_only: bool,
+    raw: bool,
+    since_sha256: Option<&str>,
+    image_opts: crate::image::Options,
+    owner: &str,
+    cache: Option<&SnapshotCache>,
+    budget: &mut usize,
+) -> Result<ReadEntry> {
+    if !metadata_only && crate::image::detect_mime(&bytes[..bytes.len().min(16)]).is_some() {
+        return Ok(ReadEntry::Image(crate::image::load_bytes_with_options(
+            path.to_path_buf(),
+            bytes,
+            image_opts,
+        )?));
+    }
+    if bytes.len() > changes::MAX_FILE {
+        return Err(Failure::invalid("File exceeds 16 MiB"));
+    }
+    let snap = Arc::new(CachedSnapshot::from_utf8_bytes(bytes, None, stamp)?);
+    read_file_from_snapshot(
+        path,
+        canon_path,
+        snap,
+        false,
+        offset,
+        limit,
+        tail,
+        metadata_only,
+        raw,
+        since_sha256,
+        owner,
+        cache,
+        budget,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -408,6 +455,29 @@ fn read_file_streaming(
         }
     }
 
+    // Warm snapshot cache hit: avoid opening, reading, UTF-8 scanning, and SHA-256 hashing.
+    if let Some(c) = cache
+        && let Ok(meta) = fs::metadata(canon_path)
+        && let Some(st) = meta_stamp(&meta)
+        && let Some(snap) = c.get_fresh_canonical(owner, canon_path, st)
+    {
+        return read_file_from_snapshot(
+            path,
+            canon_path,
+            snap,
+            true,
+            offset,
+            limit,
+            tail,
+            metadata_only,
+            raw,
+            since_sha256,
+            owner,
+            cache,
+            budget,
+        );
+    }
+
     let mut file = match fs::File::open(canon_path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -420,20 +490,23 @@ fn read_file_streaming(
         Err(e) if changes::exclusive(&e) => return Err(changes::exclusively_held()),
         Err(e) => return Err(e.into()),
     };
-    let meta_len = file.metadata()?.len();
+    let file_meta = file.metadata()?;
+    let meta_len = file_meta.len();
+    let stamp = meta_stamp(&file_meta);
 
-    // Fast path for files <= 2 MiB (99.9% of source files): single read + single SIMD/SHA-NI pass.
+    // Fast path for files <= 1 MiB (99.9% of source files): single read + single SIMD/SHA-NI pass.
     if meta_len <= SnapshotCache::MAX_SINGLE_FILE as u64 {
         let mut buf = Vec::with_capacity(meta_len as usize);
         std::io::Read::by_ref(&mut file)
             .take(SnapshotCache::MAX_SINGLE_FILE as u64 + 1)
             .read_to_end(&mut buf)?;
         if buf.len() <= SnapshotCache::MAX_SINGLE_FILE {
+            let store_cache = if metadata_only { None } else { cache };
             return read_file_from_bytes(
                 path,
                 canon_path,
                 buf,
-                None,
+                stamp,
                 offset,
                 limit,
                 tail,
@@ -442,27 +515,27 @@ fn read_file_streaming(
                 since_sha256,
                 image_opts,
                 owner,
-                cache,
+                store_cache,
                 budget,
             );
         }
-        // File grew concurrently past 2 MiB: reopen for streaming pass.
+        // File grew concurrently past 1 MiB: reopen for streaming pass.
         file = fs::File::open(canon_path)?;
     }
 
-    // Large-file (> 2 MiB) streaming path: peek magic bytes via BufReader::fill_buf() with zero seek.
+    // Large-file (> 1 MiB) streaming path: peek magic bytes via BufReader::fill_buf() with zero seek.
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     if !metadata_only {
         let peek = reader.fill_buf()?;
         let magic_len = peek.len().min(16);
         if crate::image::detect_mime(&peek[..magic_len]).is_some() {
-            let cap = (meta_len as usize).min(32 * 1024 * 1024 + 1);
-            let mut raw_img = Vec::with_capacity(cap);
             let read_cap = if image_opts.original {
                 8 * 1024 * 1024
             } else {
                 32 * 1024 * 1024
             };
+            let cap = (meta_len as usize).min(read_cap + 1);
+            let mut raw_img = Vec::with_capacity(cap);
             reader.take(read_cap as u64 + 1).read_to_end(&mut raw_img)?;
             return Ok(ReadEntry::Image(crate::image::load_bytes_with_options(
                 path.to_path_buf(),
@@ -679,6 +752,274 @@ fn list_dir_recursive(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn read_directory(
+    path: &Path,
+    canon_path: &Path,
+    depth: usize,
+    offset: usize,
+    limit: usize,
+    policy: &Policy,
+    budget: &mut usize,
+) -> Result<ReadEntry> {
+    let no_denied = !policy.has_denied_descendant(canon_path);
+    let skip = offset.saturating_sub(1);
+    let mut entries = Vec::new();
+    let truncated = if depth <= 1 {
+        let mut all: Vec<(std::ffi::OsString, fs::DirEntry)> = fs::read_dir(canon_path)?
+            .take(4001)
+            .map(|res| res.map(|e| (e.file_name(), e)))
+            .collect::<std::io::Result<_>>()?;
+        let raw_capped = all.len() > 4000;
+        all.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut visible_index = 0usize;
+        let mut has_more = false;
+        for (fname, e) in &all {
+            let ft = e.file_type()?;
+            if (!no_denied || ft.is_symlink()) && policy.check(&e.path()).is_err() {
+                continue;
+            }
+            if visible_index < skip {
+                visible_index += 1;
+                continue;
+            }
+            if entries.len() >= limit {
+                has_more = true;
+                break;
+            }
+            let name = fname.to_string_lossy().into_owned();
+            if name.len() + 64 > *budget {
+                has_more = true;
+                break;
+            }
+            *budget -= name.len() + 64;
+            let is_dir = ft.is_dir();
+            let bytes = (!is_dir)
+                .then(|| e.metadata().ok().map(|m| m.len()))
+                .flatten();
+            entries.push(DirectoryEntry {
+                name,
+                directory: is_dir,
+                bytes,
+            });
+            visible_index += 1;
+        }
+        has_more || raw_capped
+    } else {
+        let mut all = Vec::new();
+        list_dir_recursive(
+            canon_path, canon_path, depth, policy, no_denied, &mut all, 4001,
+        )?;
+        for (name, is_dir, bytes) in all.iter().skip(skip).take(limit) {
+            if name.len() + 64 > *budget {
+                break;
+            }
+            *budget -= name.len() + 64;
+            entries.push(DirectoryEntry {
+                name: name.clone(),
+                directory: *is_dir,
+                bytes: *bytes,
+            });
+        }
+        skip + entries.len() < all.len()
+    };
+    Ok(ReadEntry::Directory(Directory {
+        path: crate::policy::clean_path(path),
+        rel_path: None,
+        entries,
+        truncated,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_single(
+    cwd: &Path,
+    name: &str,
+    a: &ReadArgs,
+    default_offset: usize,
+    default_limit: usize,
+    depth: usize,
+    image_opts: crate::image::Options,
+    policy: &Policy,
+    owner: &str,
+    cache: Option<&SnapshotCache>,
+    budget: &mut usize,
+    prefetched: Option<(PathBuf, Arc<CachedSnapshot>, bool)>,
+) -> (PathBuf, Result<ReadEntry>) {
+    let (path, spec) = split_path_spec(cwd, name);
+    let (inline_range, inline_symbol) = match spec {
+        PathSpec::Plain => (None, None),
+        PathSpec::Range(s, l) => (Some((s, l)), None),
+        PathSpec::Symbol(sym) => (None, Some(sym)),
+    };
+    let requested_symbol = inline_symbol.as_deref().or(a.symbol.as_deref());
+    let entry = (|| -> Result<ReadEntry> {
+        let min_budget = if a.metadata_only { 96 } else { 512 };
+        if let Some((canon_path, snap, already_cached)) = prefetched {
+            if *budget < min_budget {
+                return Err(Failure::new(
+                    Code::CapacityExceeded,
+                    "Batch output budget reached",
+                    "Pass metadata_only: true for hashes/stats, or read this path separately.",
+                ));
+            }
+            let (offset, limit, use_tail) = (
+                inline_range.map(|(s, _)| s).unwrap_or(default_offset),
+                inline_range.and_then(|(_, l)| l).unwrap_or(default_limit),
+                a.tail && a.offset.is_none() && inline_range.is_none(),
+            );
+            return read_file_from_snapshot(
+                &path,
+                &canon_path,
+                snap,
+                already_cached,
+                offset,
+                limit,
+                use_tail,
+                false,
+                a.raw,
+                a.since_sha256.as_deref(),
+                owner,
+                cache,
+                budget,
+            );
+        }
+        let canon_path = policy.check_canonical(&path)?;
+        if *budget < min_budget {
+            return Err(Failure::new(
+                Code::CapacityExceeded,
+                "Batch output budget reached",
+                "Pass metadata_only: true for hashes/stats, or read this path separately.",
+            ));
+        }
+        if canon_path.is_dir() {
+            let offset = inline_range.map(|(s, _)| s).unwrap_or(default_offset);
+            let limit = inline_range.and_then(|(_, l)| l).unwrap_or(default_limit);
+            return read_directory(&path, &canon_path, depth, offset, limit, policy, budget);
+        }
+        if a.metadata_only {
+            return read_file_streaming(
+                &path,
+                &canon_path,
+                1,
+                1,
+                false,
+                true,
+                false,
+                None,
+                image_opts,
+                owner,
+                cache,
+                budget,
+            );
+        }
+        if a.outline && requested_symbol.is_none() {
+            return read_file_outline(&path, &canon_path, default_limit, owner, cache, budget);
+        }
+        if let Some(sym) = requested_symbol {
+            if let Some(prefix) = a.since_sha256.as_deref() {
+                let trimmed = prefix.trim();
+                if !(12..=64).contains(&trimmed.len())
+                    || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Err(Failure::invalid(
+                        "since_sha256 must be 12-64 hexadecimal characters",
+                    ));
+                }
+            }
+            let (snap, from_cache) = load_cached_or_read_text(&canon_path, owner, cache)?;
+            let text = changes::text(&snap.bytes)?;
+            let parsed = get_or_extract_outline(&path, &canon_path, &snap.sha256, text, cache)?;
+            let (s, e) = crate::outline::resolve_symbol_in(&path, text, &parsed, sym)?;
+            return read_file_from_snapshot(
+                &path,
+                &canon_path,
+                snap,
+                from_cache,
+                s,
+                (e - s + 1).min(2000),
+                false,
+                false,
+                a.raw,
+                a.since_sha256.as_deref(),
+                owner,
+                cache,
+                budget,
+            );
+        }
+        let (offset, limit, use_tail) = (
+            inline_range.map(|(s, _)| s).unwrap_or(default_offset),
+            inline_range.and_then(|(_, l)| l).unwrap_or(default_limit),
+            a.tail && a.offset.is_none() && inline_range.is_none(),
+        );
+        read_file_streaming(
+            &path,
+            &canon_path,
+            offset,
+            limit,
+            use_tail,
+            false,
+            a.raw,
+            a.since_sha256.as_deref(),
+            image_opts,
+            owner,
+            cache,
+            budget,
+        )
+    })();
+    (path, entry)
+}
+
+/// Best-effort parallel prefetch for a small regular text file (`<= MAX_SINGLE_FILE`).
+/// Returns `None` for directories, images, large files, or errors so the sequential path handles them identically.
+fn prefetch_small_text(
+    cwd: &Path,
+    name: &str,
+    a: &ReadArgs,
+    policy: &Policy,
+    owner: &str,
+    cache: Option<&SnapshotCache>,
+) -> Option<(PathBuf, Arc<CachedSnapshot>, bool)> {
+    if a.outline || a.symbol.is_some() {
+        return None;
+    }
+    let (path, spec) = split_path_spec(cwd, name);
+    if matches!(spec, PathSpec::Symbol(_)) {
+        return None;
+    }
+    let canon_path = policy.check_canonical(&path).ok()?;
+    if canon_path.is_dir() {
+        return None;
+    }
+    let meta = fs::metadata(&canon_path).ok()?;
+    let stamp = meta_stamp(&meta);
+    if let (Some(c), Some(st)) = (cache, stamp)
+        && let Some(hit) = c.get_fresh_canonical(owner, &canon_path, st)
+    {
+        return Some((canon_path, hit, true));
+    }
+    if meta.len() > SnapshotCache::MAX_SINGLE_FILE as u64 {
+        return None;
+    }
+    let file = fs::File::open(&canon_path).ok()?;
+    let file_meta = file.metadata().ok()?;
+    if file_meta.len() > SnapshotCache::MAX_SINGLE_FILE as u64 {
+        return None;
+    }
+    let stamp = meta_stamp(&file_meta);
+    let mut buf = Vec::with_capacity(file_meta.len() as usize);
+    file.take(SnapshotCache::MAX_SINGLE_FILE as u64 + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > SnapshotCache::MAX_SINGLE_FILE
+        || crate::image::detect_mime(&buf[..buf.len().min(16)]).is_some()
+    {
+        return None;
+    }
+    let snap = Arc::new(CachedSnapshot::from_utf8_bytes(buf, None, stamp).ok()?);
+    Some((canon_path, snap, false))
+}
+
 pub fn read(cwd: &Path, a: &ReadArgs, policy: &Policy) -> Result<ReadBatch> {
     read_with_cache(cwd, a, policy, "", None)
 }
@@ -702,8 +1043,16 @@ pub fn read_with_cache(
             "Provide `paths` (array) or `path` (string)",
         ));
     }
-    if requested.len() > 20 {
-        return Err(Failure::invalid("At most 20 paths may be read per call"));
+    let max_paths = if a.metadata_only { 100 } else { 20 };
+    if requested.len() > max_paths {
+        return Err(Failure::invalid(format!(
+            "At most {max_paths} paths may be read per call{}",
+            if a.metadata_only {
+                ""
+            } else {
+                " (up to 100 with metadata_only: true)"
+            }
+        )));
     }
     let default_offset = a.offset.map(|n| n.get() as usize).unwrap_or(1);
     let default_limit = a.limit.map(|n| n.get() as usize).unwrap_or(200);
@@ -718,177 +1067,8 @@ pub fn read_with_cache(
     let cwd_lex = split_lexical(&crate::policy::clean_path(cwd));
     let mut budget = 48000usize;
     let mut files = Vec::with_capacity(requested.len());
-    for name in requested {
-        let (path, spec) = split_path_spec(cwd, name);
-        let (inline_range, inline_symbol) = match spec {
-            PathSpec::Plain => (None, None),
-            PathSpec::Range(s, l) => (Some((s, l)), None),
-            PathSpec::Symbol(sym) => (None, Some(sym)),
-        };
-        let requested_symbol = inline_symbol.as_deref().or(a.symbol.as_deref());
-        let entry = (|| -> Result<ReadEntry> {
-            let canon_path = policy.check_canonical(&path)?;
-            let min_budget = if a.metadata_only { 96 } else { 512 };
-            if budget < min_budget {
-                return Err(Failure::new(
-                    Code::CapacityExceeded,
-                    "Batch output budget reached",
-                    "Pass metadata_only: true for hashes/stats, or read this path separately.",
-                ));
-            }
-            if canon_path.is_dir() {
-                let no_denied = !policy.has_denied_descendant(&canon_path);
-                let offset = inline_range.map(|(s, _)| s).unwrap_or(default_offset);
-                let limit = inline_range.and_then(|(_, l)| l).unwrap_or(default_limit);
-                let skip = offset.saturating_sub(1);
-                let mut entries = Vec::new();
-                let truncated = if depth <= 1 {
-                    let mut all: Vec<(std::ffi::OsString, fs::DirEntry)> =
-                        fs::read_dir(&canon_path)?
-                            .take(4001)
-                            .map(|res| res.map(|e| (e.file_name(), e)))
-                            .collect::<std::io::Result<_>>()?;
-                    all.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                    for (fname, e) in all.iter().skip(skip).take(limit) {
-                        let ft = e.file_type()?;
-                        if (!no_denied || ft.is_symlink()) && policy.check(&e.path()).is_err() {
-                            continue;
-                        }
-                        let name = fname.to_string_lossy().into_owned();
-                        if name.len() + 64 > budget {
-                            break;
-                        }
-                        budget -= name.len() + 64;
-                        let is_dir = ft.is_dir();
-                        let bytes = (!is_dir)
-                            .then(|| e.metadata().ok().map(|m| m.len()))
-                            .flatten();
-                        entries.push(DirectoryEntry {
-                            name,
-                            directory: is_dir,
-                            bytes,
-                        });
-                    }
-                    skip + entries.len() < all.len()
-                } else {
-                    let mut all = Vec::new();
-                    list_dir_recursive(
-                        &canon_path,
-                        &canon_path,
-                        depth,
-                        policy,
-                        no_denied,
-                        &mut all,
-                        4001,
-                    )?;
-                    for (name, is_dir, bytes) in all.iter().skip(skip).take(limit) {
-                        if name.len() + 64 > budget {
-                            break;
-                        }
-                        budget -= name.len() + 64;
-                        entries.push(DirectoryEntry {
-                            name: name.clone(),
-                            directory: *is_dir,
-                            bytes: *bytes,
-                        });
-                    }
-                    skip + entries.len() < all.len()
-                };
-                return Ok(ReadEntry::Directory(Directory {
-                    path: crate::policy::clean_path(&path),
-                    rel_path: None,
-                    entries,
-                    truncated,
-                }));
-            }
-            if a.metadata_only {
-                return read_file_streaming(
-                    &path,
-                    &canon_path,
-                    1,
-                    1,
-                    false,
-                    true,
-                    false,
-                    None,
-                    image_opts,
-                    owner,
-                    None,
-                    &mut budget,
-                );
-            }
-            if a.outline && requested_symbol.is_none() {
-                return read_file_outline(
-                    &path,
-                    &canon_path,
-                    default_limit,
-                    owner,
-                    cache,
-                    &mut budget,
-                );
-            }
-            if let Some(sym) = requested_symbol {
-                if let Some(prefix) = a.since_sha256.as_deref() {
-                    let trimmed = prefix.trim();
-                    if !(12..=64).contains(&trimmed.len())
-                        || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
-                    {
-                        return Err(Failure::invalid(
-                            "since_sha256 must be 12-64 hexadecimal characters",
-                        ));
-                    }
-                }
-                let bytes = match changes::bytes(&canon_path)? {
-                    Some(b) => b,
-                    None => {
-                        return Err(Failure::new(
-                            Code::NotFound,
-                            "File not found",
-                            "Check the path or list its parent directory.",
-                        ));
-                    }
-                };
-                let text = changes::text(&bytes)?;
-                let sha256 = hash(&bytes);
-                let parsed = get_or_extract_outline(&path, &canon_path, &sha256, text, cache)?;
-                let (s, e) = crate::outline::resolve_symbol_in(&path, text, &parsed, sym)?;
-                return read_file_from_bytes(
-                    &path,
-                    &canon_path,
-                    bytes,
-                    Some(sha256),
-                    s,
-                    (e - s + 1).min(2000),
-                    false,
-                    false,
-                    a.raw,
-                    a.since_sha256.as_deref(),
-                    image_opts,
-                    owner,
-                    cache,
-                    &mut budget,
-                );
-            }
-            let (offset, limit, use_tail) = (
-                inline_range.map(|(s, _)| s).unwrap_or(default_offset),
-                inline_range.and_then(|(_, l)| l).unwrap_or(default_limit),
-                a.tail && a.offset.is_none() && inline_range.is_none(),
-            );
-            read_file_streaming(
-                &path,
-                &canon_path,
-                offset,
-                limit,
-                use_tail,
-                false,
-                a.raw,
-                a.since_sha256.as_deref(),
-                image_opts,
-                owner,
-                cache,
-                &mut budget,
-            )
-        })();
+
+    let push_resolved = |files: &mut Vec<ReadEntry>, path: PathBuf, entry: Result<ReadEntry>| {
         let mut resolved_entry = entry.unwrap_or_else(|error| {
             ReadEntry::Error(PathFailure {
                 path: crate::policy::clean_path(&path),
@@ -898,6 +1078,168 @@ pub fn read_with_cache(
         });
         attach_rel_path(&mut resolved_entry, &cwd_lex, &path);
         files.push(resolved_entry);
+    };
+
+    if a.metadata_only && requested.len() >= 4 {
+        // Parallel metadata_only batch (up to 4 workers, deterministic original order).
+        enum MetaWork {
+            Done(PathBuf, Result<ReadEntry>),
+            Dir(PathBuf, PathBuf, Option<(usize, Option<usize>)>),
+        }
+        let workers = requested.len().min(4);
+        let next_idx = AtomicUsize::new(0);
+        let slots: Vec<std::sync::Mutex<Option<MetaWork>>> = (0..requested.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    loop {
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if i >= requested.len() {
+                            break;
+                        }
+                        let (path, spec) = split_path_spec(cwd, requested[i]);
+                        let inline_range = match spec {
+                            PathSpec::Range(s, l) => Some((s, l)),
+                            _ => None,
+                        };
+                        let item = match policy.check_canonical(&path) {
+                            Ok(canon_path) if canon_path.is_dir() => {
+                                MetaWork::Dir(path, canon_path, inline_range)
+                            }
+                            Ok(canon_path) => {
+                                let mut local_budget = usize::MAX;
+                                let res = read_file_streaming(
+                                    &path,
+                                    &canon_path,
+                                    1,
+                                    1,
+                                    false,
+                                    true,
+                                    false,
+                                    None,
+                                    image_opts,
+                                    owner,
+                                    cache,
+                                    &mut local_budget,
+                                );
+                                MetaWork::Done(path, res)
+                            }
+                            Err(e) => MetaWork::Done(path, Err(e)),
+                        };
+                        *slots[i].lock().expect("slot") = Some(item);
+                    }
+                });
+            }
+        });
+        for slot in slots {
+            match slot.into_inner().expect("slot").expect("filled") {
+                MetaWork::Done(path, res) => {
+                    if budget < 96 {
+                        push_resolved(
+                            &mut files,
+                            path,
+                            Err(Failure::new(
+                                Code::CapacityExceeded,
+                                "Batch output budget reached",
+                                "Pass metadata_only: true for hashes/stats, or read this path separately.",
+                            )),
+                        );
+                    } else {
+                        if res.is_ok() {
+                            budget = budget.saturating_sub(96);
+                        }
+                        push_resolved(&mut files, path, res);
+                    }
+                }
+                MetaWork::Dir(path, canon_path, inline_range) => {
+                    let res = if budget < 96 {
+                        Err(Failure::new(
+                            Code::CapacityExceeded,
+                            "Batch output budget reached",
+                            "Pass metadata_only: true for hashes/stats, or read this path separately.",
+                        ))
+                    } else {
+                        let offset = inline_range.map(|(s, _)| s).unwrap_or(default_offset);
+                        let limit = inline_range.and_then(|(_, l)| l).unwrap_or(default_limit);
+                        read_directory(
+                            &path,
+                            &canon_path,
+                            depth,
+                            offset,
+                            limit,
+                            policy,
+                            &mut budget,
+                        )
+                    };
+                    push_resolved(&mut files, path, res);
+                }
+            }
+        }
+        return Ok(ReadBatch { files });
+    }
+
+    if !a.metadata_only && requested.len() >= 4 {
+        // Windowed 4-way parallel prefetch preserves exact sequential budget semantics while
+        // parallelizing disk reads, UTF-8 validation, line indexing, and SHA-256 hashing.
+        for chunk in requested.chunks(4) {
+            let prefetched: Vec<Option<(PathBuf, Arc<CachedSnapshot>, bool)>> =
+                if budget >= 512 && chunk.len() >= 2 && !a.outline && a.symbol.is_none() {
+                    std::thread::scope(|s| {
+                        let handles: Vec<_> = chunk
+                            .iter()
+                            .map(|&name| {
+                                s.spawn(move || {
+                                    prefetch_small_text(cwd, name, a, policy, owner, cache)
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| h.join().ok().flatten())
+                            .collect()
+                    })
+                } else {
+                    vec![None; chunk.len()]
+                };
+            for (&name, pre) in chunk.iter().zip(prefetched) {
+                let (path, entry) = read_single(
+                    cwd,
+                    name,
+                    a,
+                    default_offset,
+                    default_limit,
+                    depth,
+                    image_opts,
+                    policy,
+                    owner,
+                    cache,
+                    &mut budget,
+                    pre,
+                );
+                push_resolved(&mut files, path, entry);
+            }
+        }
+        return Ok(ReadBatch { files });
+    }
+
+    for name in requested {
+        let (path, entry) = read_single(
+            cwd,
+            name,
+            a,
+            default_offset,
+            default_limit,
+            depth,
+            image_opts,
+            policy,
+            owner,
+            cache,
+            &mut budget,
+            None,
+        );
+        push_resolved(&mut files, path, entry);
     }
     Ok(ReadBatch { files })
 }

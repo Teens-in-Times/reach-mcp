@@ -296,3 +296,63 @@ async fn balanced_ndjson_ledger_and_flat_journal_survive_restart_and_truncated_t
         Phase::Interrupted { .. }
     ));
 }
+
+#[tokio::test]
+async fn expired_tombstone_conflict_and_not_started_cancel_accounting() {
+    let d = tempfile::tempdir().unwrap();
+    let limits = Limits {
+        retained: 1,
+        ledger: 4,
+        log_bytes: 4,
+        ..Default::default()
+    };
+    let jobs = Jobs::with_limits(d.path(), limits).unwrap();
+
+    // 1. Explicit operation_id that expires gets compacted into `ExpiredTombstone`:
+    //    same fingerprint returns the Expired task without replaying; mismatched payload returns Conflict.
+    let op_id = Uuid::new_v4();
+    let (t1, created) = jobs
+        .start_owned("alice", Kind::Shell, d.path(), &("cmd", 1), Some(op_id))
+        .unwrap();
+    assert!(created);
+    fs::write(jobs.logs(op_id).0, b"too large to retain").unwrap();
+    jobs.finish(&t1, success());
+    assert!(matches!(jobs.report(&t1, 0).await.phase, Phase::Expired {}));
+
+    let (retry_same, retry_created) = jobs
+        .start_owned("alice", Kind::Shell, d.path(), &("cmd", 1), Some(op_id))
+        .unwrap();
+    assert!(!retry_created);
+    assert!(matches!(
+        jobs.report(&retry_same, 0).await.phase,
+        Phase::Expired {}
+    ));
+
+    let conflict = jobs
+        .start_owned("alice", Kind::Shell, d.path(), &("cmd", 2), Some(op_id))
+        .err()
+        .unwrap();
+    assert_eq!(conflict.code, Code::Conflict);
+
+    // 2. Finishing a never-started cancelled Shell task marks `log_sizes_known = true`.
+    let (t2, _) = jobs
+        .start_owned("alice", Kind::Shell, d.path(), &("cmd", 3), None)
+        .unwrap();
+    assert!(!t2.log_sizes_known.load(Ordering::Acquire));
+    jobs.finish(
+        &t2,
+        Completion::Cancelled {
+            result: None,
+            not_started: true,
+        },
+    );
+    let cancelled = jobs.report(&t2, 0).await;
+    assert!(matches!(
+        cancelled.phase,
+        Phase::Cancelled {
+            not_started: true,
+            ..
+        }
+    ));
+    assert!(t2.log_sizes_known.load(Ordering::Acquire));
+}

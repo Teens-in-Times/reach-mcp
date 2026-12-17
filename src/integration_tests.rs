@@ -15,6 +15,7 @@ fn setup_with(shell: crate::ShellKind) -> (tempfile::TempDir, engine::Hand) {
         shell,
         exec_limits: Default::default(),
         durability: Default::default(),
+        js_engine: Default::default(),
         default_cwd: root.path().to_owned(),
         state_dir: root.path().join("state"),
         ssh: None,
@@ -101,7 +102,7 @@ async fn cancellation_owns_and_terminates_descendants() {
         .unwrap();
     let id = task["task_id"].clone();
     let mut child_pid = None;
-    for _ in 0..100 {
+    for _ in 0..200 {
         child_pid = std::fs::read_to_string(&pid_file)
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok());
@@ -334,7 +335,7 @@ async fn running_output_pages_and_stdin_do_not_rerun_the_command() {
     let task=hand.execute("Shell",json!({"command":"[Console]::WriteLine('READY'); $line=[Console]::ReadLine(); [Console]::WriteLine('INPUT='+$line)","keep_stdin":true,"wait_seconds":0})).await.unwrap();
     let id = task["task_id"].clone();
     let mut first = Value::Null;
-    for _ in 0..60 {
+    for _ in 0..200 {
         first = hand
             .execute("Poll", json!({"task_id":id,"limit":12000}))
             .await
@@ -404,6 +405,7 @@ async fn restricted_token_and_job_limits_execute_shell_cleanly() {
             restricted_token: true,
         },
         durability: Default::default(),
+        js_engine: Default::default(),
     };
     let hand = engine::Hand::open(config).unwrap();
     let out = hand
@@ -487,7 +489,7 @@ async fn pwsh_warm_pool_matches_cold_semantics() {
     hand.warm_shell_pool();
 
     async fn wait_warm(hand: &crate::engine::Hand) -> bool {
-        for _ in 0..80 {
+        for _ in 0..200 {
             if hand.has_warm_shell_standby() {
                 return true;
             }

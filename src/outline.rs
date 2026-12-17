@@ -102,19 +102,53 @@ pub fn resolve_symbol_in(
     parsed: &ParsedOutline,
     query: &str,
 ) -> Result<(usize, usize)> {
-    let q = query.trim();
-    if q.is_empty() {
+    let raw_q = query.trim();
+    if raw_q.is_empty() {
         return Err(Failure::invalid("symbol must not be empty"));
     }
+    // Optional kind filter syntax: e.g. `struct:Hand`, `impl:Hand`, `fn:open`.
+    // Never confuse Rust `::` qualified paths with a single-colon kind prefix.
+    let (kind_filter, q) = match raw_q.split_once(':') {
+        Some((k, rest))
+            if !k.is_empty()
+                && !rest.starts_with(':')
+                && !rest.trim().is_empty()
+                && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
+        {
+            (Some(k.to_ascii_lowercase()), rest.trim())
+        }
+        _ => (None, raw_q),
+    };
     let q_norm = q.replace('.', "::");
     let q_lower = q_norm.to_ascii_lowercase();
 
+    let kind_ok = |i: usize| -> bool {
+        kind_filter
+            .as_deref()
+            .is_none_or(|k| parsed.symbols[i].kind.eq_ignore_ascii_case(k))
+    };
     let match_indices = |pred: &dyn Fn(usize) -> bool| -> Vec<usize> {
-        (0..parsed.symbols.len()).filter(|&i| pred(i)).collect()
+        (0..parsed.symbols.len())
+            .filter(|&i| kind_ok(i) && pred(i))
+            .collect()
     };
 
-    // Priority: exact qualified -> exact bare -> case-insensitive exact -> case-insensitive substring
-    let candidates = {
+    // Priority: exact qualified -> exact bare -> case-insensitive exact -> case-insensitive substring.
+    // When no explicit kind filter is given and both a definition and `impl` block(s) match,
+    // prefer the non-`impl` definition so `#Hand` resolves `struct Hand` cleanly instead of
+    // colliding with `impl Hand`.
+    let prefer_def = |list: Vec<usize>| -> Vec<usize> {
+        if kind_filter.is_some() || list.len() <= 1 {
+            return list;
+        }
+        let defs: Vec<usize> = list
+            .iter()
+            .copied()
+            .filter(|&i| parsed.symbols[i].kind != "impl")
+            .collect();
+        if defs.len() == 1 { defs } else { list }
+    };
+    let candidates = prefer_def({
         let m = match_indices(&|i| parsed.qualified[i].replace('.', "::") == q_norm);
         if !m.is_empty() {
             m
@@ -139,7 +173,7 @@ pub fn resolve_symbol_in(
                 }
             }
         }
-    };
+    });
 
     match candidates.as_slice() {
         [] => Err(Failure::new(
@@ -492,6 +526,16 @@ fn visit_rust(
                 .unwrap_or(&target_type)
                 .trim()
                 .to_owned();
+            let trait_name = node
+                .child_by_field_name("trait")
+                .map(|n| node_text(n, src).trim().to_owned())
+                .map(|t| t.split('<').next().unwrap_or(&t).trim().to_owned())
+                .filter(|t| !t.is_empty());
+            let impl_label = match trait_name {
+                Some(tr) if !short_target.is_empty() => format!("impl {tr} for {short_target}"),
+                _ if !short_target.is_empty() => format!("impl {short_target}"),
+                _ => "impl".to_owned(),
+            };
             let sig = clean_sig(node_text(node, src));
             let next_parent = match parent {
                 Some(p) if !p.is_empty() && !short_target.is_empty() => {
@@ -500,16 +544,7 @@ fn visit_rust(
                 _ => short_target.clone(),
             };
             push_symbol(
-                symbols,
-                qualified,
-                parent,
-                "::",
-                "impl",
-                short_target,
-                start,
-                end,
-                sig,
-                depth,
+                symbols, qualified, parent, "::", "impl", impl_label, start, end, sig, depth,
             );
             if let Some(body) = node.child_by_field_name("body") {
                 walk_node(

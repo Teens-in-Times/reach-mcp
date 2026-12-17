@@ -139,12 +139,16 @@ fn convert_unified_diff(raw: &str) -> Option<String> {
         let new_path = parse_unified_path(lines[i + 1], "+++ ", "b/")?;
         i += 2;
         blocks += 1;
+        let is_next_file_header = |idx: usize| -> bool {
+            lines[idx].starts_with("diff --git ")
+                || (lines[idx].starts_with("--- ")
+                    && lines
+                        .get(idx + 1)
+                        .is_some_and(|next| next.starts_with("+++ ")))
+        };
         if old_path == "/dev/null" && new_path != "/dev/null" {
             out.push_str(&format!("*** Add File: {new_path}\n"));
-            while i < lines.len()
-                && !lines[i].starts_with("diff --git ")
-                && !lines[i].starts_with("--- ")
-            {
+            while i < lines.len() && !is_next_file_header(i) {
                 let l = lines[i];
                 if l.starts_with("@@") || l.starts_with("\\ No newline") {
                     i += 1;
@@ -158,10 +162,7 @@ fn convert_unified_diff(raw: &str) -> Option<String> {
             }
         } else if new_path == "/dev/null" && old_path != "/dev/null" {
             out.push_str(&format!("*** Delete File: {old_path}\n"));
-            while i < lines.len()
-                && !lines[i].starts_with("diff --git ")
-                && !lines[i].starts_with("--- ")
-            {
+            while i < lines.len() && !is_next_file_header(i) {
                 i += 1;
             }
         } else {
@@ -170,10 +171,7 @@ fn convert_unified_diff(raw: &str) -> Option<String> {
                 out.push_str(&format!("*** Move to: {new_path}\n"));
             }
             let mut saw_hunk = false;
-            while i < lines.len()
-                && !lines[i].starts_with("diff --git ")
-                && !lines[i].starts_with("--- ")
-            {
+            while i < lines.len() && !is_next_file_header(i) {
                 let l = lines[i];
                 if l.starts_with("@@") {
                     saw_hunk = true;
@@ -738,5 +736,34 @@ index 1111111..2222222 100644
             "hello\nworld\n"
         );
         assert!(!d.path().join("chapters/old.py").exists());
+    }
+
+    #[test]
+    fn unified_diff_deleting_double_dash_line_does_not_end_hunk() {
+        let d = tempfile::tempdir().unwrap();
+        let policy = Policy::unrestricted_for_test(d.path());
+        let initial = "SELECT 1;\n-- old comment\nSELECT 2;\n";
+        fs::write(d.path().join("query.sql"), initial).unwrap();
+        let sha = &crate::files::hash(initial.as_bytes())[..12];
+        let udiff = "\
+--- a/query.sql
++++ b/query.sql
+@@ -1,3 +1,2 @@
+ SELECT 1;
+--- old comment
+ SELECT 2;
+";
+        let args: PatchArgs = serde_json::from_value(json!({
+            "patch": udiff,
+            "expected_sha256": { "query.sql": sha }
+        }))
+        .unwrap();
+        let planned = super::plan(d.path(), &args, &policy).unwrap();
+        let receipt = changes::execute(&planned, false).unwrap();
+        assert!(receipt.success, "{receipt:?}");
+        assert_eq!(
+            fs::read_to_string(d.path().join("query.sql")).unwrap(),
+            "SELECT 1;\nSELECT 2;\n"
+        );
     }
 }

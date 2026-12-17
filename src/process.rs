@@ -76,9 +76,16 @@ pub(crate) mod tree {
     }
 }
 
+#[cfg(not(windows))]
 fn hide(command: &mut Command) {
+    let _ = command;
+}
+
+/// Spawn a non-console child process (e.g. `ssh.exe -N -T`) detached so Windows does not allocate
+/// a hidden `conhost.exe` (~7-11 MB). Never combine `DETACHED_PROCESS` with `CREATE_NO_WINDOW`.
+fn detach(command: &mut Command) {
     #[cfg(windows)]
-    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    command.creation_flags(0x00000008); // DETACHED_PROCESS
     #[cfg(not(windows))]
     let _ = command;
 }
@@ -221,7 +228,7 @@ mod pwsh_pool {
     use std::sync::Mutex;
     use std::time::Instant;
 
-    const PWSH_IDLE_TTL: Duration = Duration::from_secs(300);
+    const PWSH_IDLE_TTL: Duration = Duration::from_secs(90);
 
     struct WarmPwsh {
         proc: crate::windows_pty::PipedProcess,
@@ -373,16 +380,22 @@ mod pwsh_pool {
                 let _ = warm.proc.job.terminate();
                 return None;
             };
+            // Deduplicate case-insensitively by uppercase key to match `piped.rs` env block semantics.
+            let mut dedup_upper: BTreeMap<String, (&str, &str)> = BTreeMap::new();
+            for (k, v) in extra_env {
+                dedup_upper.insert(k.to_uppercase(), (k.as_str(), v.as_str()));
+            }
+            let dedup_env: BTreeMap<&str, &str> = dedup_upper.into_values().collect();
             #[derive(serde::Serialize)]
             struct Payload<'a> {
                 cwd: &'a str,
                 cmd: &'a str,
-                env: &'a BTreeMap<String, String>,
+                env: BTreeMap<&'a str, &'a str>,
             }
             let Ok(bytes) = serde_json::to_vec(&Payload {
                 cwd: cwd_str,
                 cmd: command,
-                env: extra_env,
+                env: dedup_env,
             }) else {
                 let _ = warm.proc.job.terminate();
                 return None;
@@ -448,8 +461,9 @@ mod pwsh_pool {
                 "$cmd=$r.GetProperty('cmd').GetString();",
                 "foreach($p in $r.GetProperty('env').EnumerateObject()){{[System.Environment]::SetEnvironmentVariable($p.Name,$p.Value.GetString())}}",
                 "$j.Dispose();",
-                "Set-Location -LiteralPath $cwd;",
-                "[System.IO.Directory]::SetCurrentDirectory($cwd);",
+                "$psCwd=if($cwd.StartsWith('\\\\?\\')){{'Microsoft.PowerShell.Core\\FileSystem::'+$cwd}}else{{$cwd}};",
+                "Set-Location -LiteralPath $psCwd;",
+                "if($cwd.StartsWith('\\\\?\\')){{try{{[System.IO.Directory]::SetCurrentDirectory($cwd)}}catch{{}}}}else{{[System.IO.Directory]::SetCurrentDirectory($cwd)}};",
                 "try{{[ScriptBlock]::Create(\"`$global:LASTEXITCODE=0`n\"+$cmd+\"`nif (-not `$?) {{ if (`$LASTEXITCODE) {{ exit `$LASTEXITCODE }} else {{ exit 1 }} }}\")}}",
                 "catch{{[Console]::Error.WriteLine($_.Exception.Message);exit 1}}",
                 "}});",
@@ -1084,10 +1098,12 @@ pub async fn tunnel(
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        hide(&mut command);
+        detach(&mut command);
         match command.spawn() {
             Ok(mut child) => match tree::attach(&child) {
                 Ok(owner) => {
+                    let saw_stderr = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let saw_stderr_clone = Arc::clone(&saw_stderr);
                     let stderr_task = child.stderr.take().map(|err| {
                         tokio::spawn(async move {
                             let mut reader = BufReader::new(err).lines();
@@ -1095,13 +1111,17 @@ pub async fn tunnel(
                             while let Ok(Some(line)) = reader.next_line().await {
                                 let trimmed = line.trim();
                                 if !trimmed.is_empty() {
+                                    saw_stderr_clone
+                                        .store(true, std::sync::atomic::Ordering::Relaxed);
                                     last = Some(trimmed.chars().take(240).collect::<String>());
                                 }
                             }
                             last
                         })
                     });
-                    let alive_mark = tokio::time::sleep(Duration::from_secs(3));
+                    // Wait beyond ConnectTimeout (8s) before declaring connected so slow/failing
+                    // handshakes are never falsely reported as "connected".
+                    let alive_mark = tokio::time::sleep(Duration::from_secs(9));
                     tokio::pin!(alive_mark);
                     let mut marked_connected = false;
                     let exited = loop {
@@ -1109,7 +1129,9 @@ pub async fn tunnel(
                             result = child.wait() => break Some(result),
                             _ = &mut alive_mark, if !marked_connected => {
                                 marked_connected = true;
-                                status.set("connected", None, false);
+                                if !saw_stderr.load(std::sync::atomic::Ordering::Relaxed) {
+                                    status.set("connected", None, false);
+                                }
                             }
                             _ = stop.cancelled() => {
                                 let _ = child.kill().await;
@@ -1125,10 +1147,16 @@ pub async fn tunnel(
                     };
                     if let Some(result) = exited {
                         let msg = last_err.unwrap_or_else(|| format!("exit: {result:?}"));
+                        let forward_busy = msg
+                            .to_ascii_lowercase()
+                            .contains("remote port forwarding failed");
                         eprintln!("SSH transport exited: {msg}");
                         status.set("reconnecting", Some(msg), false);
                         if started.elapsed() >= Duration::from_secs(15) {
                             backoff_secs = 1;
+                        } else if forward_busy {
+                            // Stale remote sshd usually releases the forwarded port within 1-3s.
+                            backoff_secs = backoff_secs.min(2);
                         }
                     }
                 }

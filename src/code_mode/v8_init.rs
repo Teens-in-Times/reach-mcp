@@ -7,7 +7,7 @@ struct V8Platform {
 
 static V8_INIT: OnceLock<Result<V8Platform, String>> = OnceLock::new();
 
-/// Initialize V8 once per process with ICU data and conservative array-sort flags.
+/// Initialize V8 once per process with ICU data and memory-conscious compiler flags.
 pub(crate) fn ensure_initialized() -> Result<(), String> {
     match V8_INIT.get_or_init(init_once) {
         Ok(_) => Ok(()),

@@ -140,7 +140,7 @@ fn return_ts_type(op_name: &str) -> &'static str {
             "{ type?: \"image\"; path: string; mime_type: string; mimeType?: string; bytes: number; sha256: string; width?: number; height?: number; original_width?: number; original_height?: number; resized?: boolean; data?: string; data_omitted?: boolean; data_omitted_reason?: string }"
         }
         "Info" => {
-            "{ server: string; version: string; os: string; shell: string; available_shells: string[]; default_cwd: string; roots: string[]; principal: string; scopes: string[]; profile: string; stateless_http: boolean; pty: boolean; terminal_backend: { available: boolean; implementation: string; alternate_screen: boolean; process_tree_owned_before_start: boolean; error?: string } }"
+            "{ server: string; version: string; os: string; shell: string; available_shells: string[]; default_cwd: string; roots: string[]; principal: string; scopes: string[]; profile: string; js_engine: string; stateless_http: boolean; pty: boolean; terminal_backend: { available: boolean; implementation: string; alternate_screen: boolean; process_tree_owned_before_start: boolean; error?: string } }"
         }
         "Write" | "Edit" | "ApplyPatch" | "Delete" | "Rename" => "MutationRes",
         "Recover" => {
@@ -226,24 +226,21 @@ pub fn render_tool_description(
     };
     let mut out = format!(
         "{scope_line}\n\
-- Evaluates raw ES module JavaScript in a fresh isolated V8 worker with top-level `await` and `Promise.all`.\n\
+- Evaluates raw ES module JavaScript in a fresh isolated JS sandbox with top-level `await` and `Promise.all`.\n\
 - No Node, no filesystem, no network, no `import`. All permitted tools are async methods on `tools` (e.g. `await tools.read({{ path: \"Cargo.toml\" }})`).\n\
-- Optional top-level existing `cwd` sets the default working directory inherited by all `tools.*` calls in this script unless overridden per call (stateless per call; must already exist).\n\
-- Tool methods resolve directly to their structured JSON result object and reject with an Error on failure (including failed `edit`/`write`/`apply_patch`/`delete`/`rename` mutations). Note: routine non-zero `shell` exits resolve normally with `res.result.exit_code` and `res.result.error_context`, and `read` reports per-file errors inside `files[i].error`.\n\
+- Optional top-level existing `cwd` sets the default working directory inherited by all `tools.*` calls unless overridden per call (stateless per call; must already exist).\n\
+- Tool methods resolve to their structured JSON result and reject with an `Error` (with `.code` and `.recovery` when available) on failure. Routine non-zero `shell` exits resolve normally with `res.result.exit_code` and `res.result.error_context`; `read` reports per-file errors inside `files[i].error`.\n\
 {shell_tip}\
 {sha_tip}\
 - Optional first-line pragma: `// @exec: {{\"yield_time_ms\": 10000, \"max_output_tokens\": 10000}}` (or pass the matching fields).\n\
 - Global helpers:\n\
 {inputs_hint}\n\
-  - `text(value)` (and `console.log`): emit text output; objects are JSON-stringified.\n\
-  - `image(item)`: emit a native MCP image block (`data:` URI, `{{ image_url }}`, or `{{\"data\",\"mimeType\"}}` / `{{\"data\",\"mime_type\"}}` from `tools.read`/`tools.image`).\n\
-  - `content(blockOrIterable)`: emit MCP text/image ContentBlock(s).\n\
-  - `store(key, value)` / `load(key)`: persist JSON-serializable values across `Explore`/`Exec` calls for your principal/scope tier.\n\
-  - `yield_control()`: immediately flush accumulated output and return a `cell_id` while the script keeps running.\n\
-  - `exit()`: stop immediately as succeeded, preserving emitted output and prior `store()` writes.\n\
-  - `setTimeout(cb, ms?)` / `clearTimeout(id?)`: async timers (auto-cancelled on exit).\n\
-  - `as_settled(promises)` / `stream_settled(promises, fn)`: consume concurrent promises in completion order.\n\
-  - `ALL_TOOLS`: array of `{{ name, description, signature }}` for every enabled tool.\n\
+  - `text(...args)` (and `console.log`): emit text output; objects are JSON-stringified, multiple args space-joined.\n\
+  - `image(item)` / `content(blockOrIterable)`: emit native MCP text/image ContentBlock(s) (`data:` URI, `{{ image_url }}`, or `{{\"data\",\"mimeType\"}}` from `tools.read`/`tools.image`).\n\
+  - `store(key, value)` / `load(key)` / `store_keys()`: persist JSON values across calls (pass `undefined` to delete a key).\n\
+  - `performance.now()`: monotonic elapsed milliseconds within this cell.\n\
+  - `yield_control()` / `exit()` / `setTimeout(cb, ms?)` / `clearTimeout(id?)`: async flow control and timers.\n\
+  - `as_settled(promises)` / `stream_settled(promises, fn)` / `ALL_TOOLS`: concurrency combinators and enabled tool metadata.\n\
 - If `{tool_name}` returns `Script running with cell ID <id>`, call `Wait` with that `cell_id`.\n\n\
 ```ts\n"
     );
@@ -290,7 +287,7 @@ pub fn render_wait_description() -> String {
 - `cell_id`: identifier returned in `Script running with cell ID ...`.\n\
 - `yield_time_ms`: how long to wait before yielding again (default 10000 ms, max 300000 ms).\n\
 - `max_tokens`: output token budget for this wait response (default 10000).\n\
-- `terminate`: when true, stops the running V8 worker and cancels pending operations."
+- `terminate`: when true, stops the running JS cell and cancels pending operations."
         .to_string()
 }
 
@@ -374,10 +371,15 @@ fn render_ts_type(
                 .get("items")
                 .map(|i| render_ts_type(i, root, depth + 1, visiting))
                 .unwrap_or_else(|| "any".to_string());
-            if item.contains(" | ") {
+            let base = if item.contains(" | ") {
                 format!("({item})[]")
             } else {
                 format!("{item}[]")
+            };
+            match (schema.get("minItems"), schema.get("maxItems")) {
+                (Some(lo), Some(hi)) => format!("{base} /* {lo}..={hi} */"),
+                (None, Some(hi)) => format!("{base} /* max {hi} */"),
+                _ => base,
             }
         }
         "object" => {

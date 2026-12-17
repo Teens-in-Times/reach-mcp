@@ -1,4 +1,4 @@
-// Built-in runtime helpers executed inside each fresh V8 cell isolate.
+// Built-in runtime helpers executed inside each fresh JS cell sandbox (QuickJS-NG & V8).
 // Inspired by OpenAI Codex code-mode-runtime's settled/content helpers.
 (() => {
   const emitBlock = globalThis.content;
@@ -7,13 +7,14 @@
   const apply = Reflect.apply;
   const construct = Reflect.construct;
 
-  // Reject resizable ArrayBuffers (`maxByteLength`): in non-sandboxed V8 builds, RAB allocations
-  // use the platform page allocator and bypass `BoundedArrayBufferAllocator` (the worker Job Object
-  // also enforces an OS-level memory ceiling).
+  // Reject resizable ArrayBuffers (`maxByteLength`) and oversized single ArrayBuffer/TypedArray
+  // allocations (> 64 MiB) with a clean catchable RangeError across both V8 and QuickJS-NG.
+  const MAX_AB_BYTES = 64 * 1024 * 1024;
   const NativeArrayBuffer = globalThis.ArrayBuffer;
   const NativeRangeError = globalThis.RangeError;
   const defineProperty = Object.defineProperty;
   const setPrototypeOf = Object.setPrototypeOf;
+  const freeze = Object.freeze;
   const GuardedArrayBuffer = new Proxy(
     NativeArrayBuffer,
     setPrototypeOf(
@@ -29,6 +30,9 @@
             }
           }
           // Forward only `length` so getters on `options` cannot switch `maxByteLength` on a second read.
+          if (args.length > 0 && typeof args[0] === "number" && args[0] > MAX_AB_BYTES) {
+            throw new NativeRangeError("Array buffer allocation failed");
+          }
           const fwd = args.length > 0 ? [args[0]] : [];
           return construct(target, fwd, newTarget === GuardedArrayBuffer ? target : newTarget);
         },
@@ -56,6 +60,51 @@
     configurable: false,
   });
 
+  // Guard single-allocation TypedArrays (> 64 MiB) so QuickJS-NG surfaces a clean catchable
+  // RangeError identical to V8's BoundedArrayBufferAllocator (cumulative allocations remain
+  // enforced by the native C/V8 memory ceiling).
+  for (const taName of [
+    "Int8Array",
+    "Uint8Array",
+    "Uint8ClampedArray",
+    "Int16Array",
+    "Uint16Array",
+    "Int32Array",
+    "Uint32Array",
+    "Float32Array",
+    "Float64Array",
+    "BigInt64Array",
+    "BigUint64Array",
+  ]) {
+    const NativeTA = globalThis[taName];
+    if (typeof NativeTA !== "function") continue;
+    const bpe = NativeTA.BYTES_PER_ELEMENT || 1;
+    const GuardedTA = new Proxy(
+      NativeTA,
+      setPrototypeOf(
+        {
+          construct(target, args, newTarget) {
+            if (args.length === 1 && typeof args[0] === "number" && args[0] * bpe > MAX_AB_BYTES) {
+              throw new NativeRangeError("Array buffer allocation failed");
+            }
+            return construct(target, args, newTarget === GuardedTA ? target : newTarget);
+          },
+        },
+        null,
+      ),
+    );
+    defineProperty(NativeTA.prototype, "constructor", {
+      value: GuardedTA,
+      writable: false,
+      configurable: false,
+    });
+    defineProperty(globalThis, taName, {
+      value: GuardedTA,
+      writable: false,
+      configurable: false,
+    });
+  }
+
   // Wrap the frozen null-prototype inputs map in a strict Proxy so missing keys fail fast with
   // the list of available keys instead of silently flowing `undefined` into `tools.*` calls.
   // Returned to Rust so warm-started isolates install `INPUTS` on Init with zero global leak.
@@ -75,6 +124,7 @@
     "$$typeof",
   ]);
   function installInputs(rawInputs) {
+    freeze(rawInputs);
     const allInputKeys = objectKeys(rawInputs);
     let availSummary = "(none)";
     if (allInputKeys.length > 0) {
@@ -145,8 +195,16 @@
       .join(" ");
   }
 
+  // Variadic text(...args): single-arg keeps direct zero-overcopy native fast path; multi-arg joins with spaces.
+  globalThis.text = function text(...args) {
+    if (args.length <= 1) {
+      return emitText(args.length === 0 ? undefined : args[0]);
+    }
+    return emitText(formatArgs(args));
+  };
+
   // Route console methods to text() instead of host stdout.
-  globalThis.console = Object.freeze({
+  globalThis.console = freeze({
     log: (...args) => emitText(formatArgs(args)),
     info: (...args) => emitText(formatArgs(args)),
     warn: (...args) => emitText(formatArgs(args)),

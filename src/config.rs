@@ -210,8 +210,8 @@ impl Default for ExecLimits {
 
 /// Controls `FlushFileBuffers` / `fsync` timing for task ledger, recovery journal, and file commits.
 /// - `Balanced` (default): writes hit the OS kernel page cache immediately (survives `SIGKILL` /
-///   process crashes with zero data loss), with coalesced background `fsync` (~50 ms) on WAL files
-///   and atomic `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` on Windows.
+///   process crashes with atomic temp-file + `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` on Windows),
+///   skipping synchronous per-write `FlushFileBuffers` / `sync_all()`.
 /// - `Strict`: synchronous `sync_all()` on every durability barrier for abrupt OS power-loss safety.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -225,6 +225,52 @@ impl Durability {
     #[inline]
     pub fn is_strict(self) -> bool {
         matches!(self, Self::Strict)
+    }
+}
+
+/// Embedded JavaScript engine for Code Mode (`Explore` / `Exec`).
+/// - `QuickJs` (default): in-process QuickJS-NG with hard 64 MiB memory limit, zero subprocess/conhost
+///   overhead, and sub-millisecond cold start.
+/// - `V8`: isolated V8 worker subprocess pool for full V8 JIT performance on heavy compute scripts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum JsEngine {
+    #[serde(rename = "quickjs", alias = "quick-js", alias = "quick_js")]
+    QuickJs,
+    #[serde(rename = "v8")]
+    V8,
+}
+
+#[allow(clippy::derivable_impls)]
+impl Default for JsEngine {
+    fn default() -> Self {
+        #[cfg(feature = "js-quickjs")]
+        {
+            Self::QuickJs
+        }
+        #[cfg(all(not(feature = "js-quickjs"), feature = "js-v8"))]
+        {
+            Self::V8
+        }
+        #[cfg(not(any(feature = "js-quickjs", feature = "js-v8")))]
+        {
+            Self::QuickJs
+        }
+    }
+}
+
+impl JsEngine {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::QuickJs => "quickjs",
+            Self::V8 => "v8",
+        }
+    }
+
+    pub fn is_compiled(self) -> bool {
+        match self {
+            Self::QuickJs => cfg!(feature = "js-quickjs"),
+            Self::V8 => cfg!(feature = "js-v8"),
+        }
     }
 }
 
@@ -248,6 +294,8 @@ pub struct Config {
     pub exec_limits: ExecLimits,
     #[serde(default)]
     pub durability: Durability,
+    #[serde(default)]
+    pub js_engine: JsEngine,
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -293,6 +341,11 @@ impl Config {
         ensure!(
             self.requests_per_minute > 0,
             "requests_per_minute must be positive"
+        );
+        ensure!(
+            self.js_engine.is_compiled(),
+            "JS engine '{}' is not enabled in this build; rebuild with matching Cargo feature or select another --js-engine",
+            self.js_engine.as_str()
         );
         crate::auth::Store::load(&self.auth_file)?;
         Ok(())

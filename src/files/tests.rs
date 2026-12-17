@@ -399,3 +399,220 @@ fn v050_line_range_edits_batch_bottom_to_top_diff_read_and_outline() {
         assert_eq!(sym_tf.text.lines().count(), 1);
     }
 }
+
+#[test]
+fn v072_search_read_edit_cache_and_batch_fixes() {
+    use std::time::{Duration, SystemTime};
+
+    let d = tempfile::tempdir().unwrap();
+    let policy = Policy::unrestricted_for_test(d.path());
+    let cache = SnapshotCache::default();
+
+    // 1. Grep `^`/`$` on LF & CRLF + cross-line regex (`\s+`, `[^x]+`, `\D+`), NUL binary early-bail,
+    //    and POSIX path normalization matching `file_hashes` keys.
+    fs::create_dir_all(d.path().join("sub/dir")).unwrap();
+    fs::write(
+        d.path().join("sub/dir/crlf.txt"),
+        "alpha\r\nbeta\r\nalpha   beta\r\n",
+    )
+    .unwrap();
+    fs::write(
+        d.path().join("sub/dir/lf.txt"),
+        "alpha\nbeta\nalpha   beta\n",
+    )
+    .unwrap();
+    fs::write(d.path().join("sub/dir/bin.dat"), b"header\0binary\nbeta\n").unwrap();
+
+    let anchor_args: GrepArgs =
+        serde_json::from_value(serde_json::json!({"pattern": "^beta$"})).unwrap();
+    let anchored = search(d.path(), Search::Grep(&anchor_args), &policy).unwrap();
+    let matched_paths: Vec<&str> = anchored
+        .matches
+        .iter()
+        .map(|m| m.path.to_str().unwrap())
+        .collect();
+    assert_eq!(matched_paths, vec!["sub/dir/crlf.txt", "sub/dir/lf.txt"]);
+    assert!(anchored.matches.iter().all(|m| m.line == Some(2)));
+    let hashes = &anchored.file_hashes;
+    assert!(hashes.contains_key("sub/dir/crlf.txt"));
+    assert!(hashes.contains_key("sub/dir/lf.txt"));
+    assert!(!hashes.contains_key("sub/dir/bin.dat"));
+
+    // Cross-line-capable regex classes (\s, [^...], \D) must not false-match across line 1->2
+    // and must still find the real same-line match on line 3 in both LF and CRLF files.
+    for pat in [r"alpha\s+beta", r"alpha[^x]+beta", r"alpha\D+beta"] {
+        let args: GrepArgs = serde_json::from_value(serde_json::json!({"pattern": pat})).unwrap();
+        let found = search(d.path(), Search::Grep(&args), &policy).unwrap();
+        assert_eq!(
+            found.matches.len(),
+            2,
+            "line-scoped regex {pat:?} must match line 3 only in LF & CRLF files: {:?}",
+            found.matches
+        );
+        assert!(
+            found.matches.iter().all(|m| m.line == Some(3)),
+            "expected only line 3 for {pat:?}, got {:?}",
+            found.matches
+        );
+    }
+
+    // 2. Glob with limit > 250 must not truncate early at 247.
+    let many = d.path().join("many");
+    fs::create_dir_all(&many).unwrap();
+    for i in 0..260 {
+        fs::write(many.join(format!("f{i:03}.txt")), "x\n").unwrap();
+    }
+    let glob_args: GlobArgs =
+        serde_json::from_value(serde_json::json!({"pattern": "many/*.txt", "limit": 300})).unwrap();
+    let globbed = search(d.path(), Search::Glob(&glob_args), &policy).unwrap();
+    assert_eq!(globbed.matches.len(), 260);
+    assert!(!globbed.truncated);
+
+    // 3. AST `#Symbol` prioritizes struct/fn definition over `impl` and labels `impl Trait for Type`.
+    #[cfg(feature = "ast")]
+    {
+        fs::write(
+            d.path().join("widget.rs"),
+            "impl Widget {\n    pub fn new() -> Self { Self { id: 1 } }\n}\n\npub struct Widget {\n    pub id: u32,\n}\n\nimpl std::fmt::Display for Widget {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, \"{}\", self.id) }\n}\n",
+        )
+        .unwrap();
+        let ro: ReadArgs =
+            serde_json::from_value(serde_json::json!({"path": "widget.rs", "outline": true}))
+                .unwrap();
+        let bo = read_with_cache(d.path(), &ro, &policy, "test", Some(&cache)).unwrap();
+        let ReadEntry::Outline(ol) = &bo.files[0] else {
+            panic!("expected outline");
+        };
+        assert!(
+            ol.symbols
+                .iter()
+                .any(|s| s.name.contains("Display for Widget")),
+            "expected labeled trait impl in {:?}",
+            ol.symbols
+        );
+
+        let rsym: ReadArgs =
+            serde_json::from_value(serde_json::json!({"path": "widget.rs#Widget"})).unwrap();
+        let bsym = read_with_cache(d.path(), &rsym, &policy, "test", Some(&cache)).unwrap();
+        let ReadEntry::Text(tf) = &bsym.files[0] else {
+            panic!("expected struct text");
+        };
+        assert!(
+            tf.text.contains("pub struct Widget"),
+            "bare #Widget should resolve struct over impl: {}",
+            tf.text
+        );
+    }
+
+    // 4. `depth=1` directory read with a policy-denied child must NOT falsely set `truncated: true`.
+    let guarded_dir = d.path().join("guarded");
+    fs::create_dir_all(&guarded_dir).unwrap();
+    fs::write(guarded_dir.join("ok.txt"), "ok\n").unwrap();
+    fs::write(guarded_dir.join("secret.env"), "SECRET=1\n").unwrap();
+    let cfg = crate::Config {
+        listen: "127.0.0.1:42373".parse().unwrap(),
+        auth_file: d.path().join("auth.json"),
+        default_cwd: d.path().to_path_buf(),
+        state_dir: d.path().join("state"),
+        ssh: None,
+        requests_per_minute: 240,
+        admin: None,
+        protected_paths: vec![guarded_dir.join("secret.env")],
+        shell: crate::ShellKind::Auto,
+        exec_limits: Default::default(),
+        durability: Default::default(),
+        js_engine: Default::default(),
+    };
+    let principal = crate::auth::Principal {
+        credential_id: "c1".into(),
+        id: "alice".into(),
+        scopes: vec!["read".into()],
+        roots: vec![d.path().to_path_buf()],
+        profile: crate::auth::Profile::Code,
+    };
+    let restricted = Policy::new(&cfg, &principal).unwrap();
+    let dir_args: ReadArgs =
+        serde_json::from_value(serde_json::json!({"path": "guarded", "depth": 1})).unwrap();
+    let dir_res = read_with_cache(d.path(), &dir_args, &restricted, "alice", Some(&cache)).unwrap();
+    let ReadEntry::Directory(listing) = &dir_res.files[0] else {
+        panic!("expected dir listing");
+    };
+    assert_eq!(listing.entries.len(), 1);
+    assert_eq!(listing.entries[0].name, "ok.txt");
+    assert!(
+        !listing.truncated,
+        "policy-denied sibling must not mark depth=1 listing truncated"
+    );
+
+    // 5. BOM-only 3-byte file returns identical 1-empty-line result for `tail: false` and `tail: true`.
+    fs::write(d.path().join("bom_only.txt"), [0xEF, 0xBB, 0xBF]).unwrap();
+    let mut bom_results = Vec::new();
+    for tail in [false, true] {
+        let args: ReadArgs =
+            serde_json::from_value(serde_json::json!({"path": "bom_only.txt", "tail": tail}))
+                .unwrap();
+        let res = read_with_cache(d.path(), &args, &policy, "test", Some(&cache)).unwrap();
+        let ReadEntry::Text(tf) = &res.files[0] else {
+            panic!("expected text entry for BOM-only file");
+        };
+        assert_eq!(tf.total_lines, 1, "tail={tail}");
+        assert_eq!(tf.text, "1: ", "tail={tail}");
+        bom_results.push((tf.total_lines, tf.text.clone()));
+    }
+    assert_eq!(bom_results[0], bom_results[1]);
+
+    // 6. SnapshotCache warm hit (with aged mtime > 2s) + paginated slicing + metadata_only > 20 cap.
+    let aged = d.path().join("aged.txt");
+    fs::write(&aged, "l1\nl2\nl3\nl4\nl5\n").unwrap();
+    let past = SystemTime::now() - Duration::from_secs(5);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&aged)
+        .unwrap()
+        .set_modified(past)
+        .unwrap();
+    let r_full: ReadArgs = serde_json::from_value(serde_json::json!({"path": "aged.txt"})).unwrap();
+    let _ = read_with_cache(d.path(), &r_full, &policy, "test", Some(&cache)).unwrap();
+    let r_page: ReadArgs = serde_json::from_value(
+        serde_json::json!({"path": "aged.txt", "offset": 2, "limit": 2, "raw": true}),
+    )
+    .unwrap();
+    let page = read_with_cache(d.path(), &r_page, &policy, "test", Some(&cache)).unwrap();
+    let ReadEntry::Text(page_tf) = &page.files[0] else {
+        panic!("expected text");
+    };
+    assert_eq!(page_tf.text, "l2\nl3");
+    assert_eq!(page_tf.next_offset, Some(4));
+
+    let batch25: Vec<String> = (0..25).map(|i| format!("many/f{i:03}.txt")).collect();
+    let meta25: ReadArgs =
+        serde_json::from_value(serde_json::json!({"paths": batch25, "metadata_only": true}))
+            .unwrap();
+    let meta_res = read_with_cache(d.path(), &meta25, &policy, "test", Some(&cache)).unwrap();
+    assert_eq!(meta_res.files.len(), 25);
+    assert!(
+        meta_res
+            .files
+            .iter()
+            .all(|e| matches!(e, ReadEntry::Metadata(m) if m.metadata_only))
+    );
+
+    let full25: ReadArgs = serde_json::from_value(serde_json::json!({"paths": batch25})).unwrap();
+    let err25 = read_with_cache(d.path(), &full25, &policy, "test", Some(&cache)).unwrap_err();
+    assert_eq!(err25.code, Code::InvalidArguments);
+
+    // 7. Edit single-line `old_string` with multi-line LF `new_string` on CRLF file preserves CRLF.
+    let crlf_path = d.path().join("crlf_multi.txt");
+    let orig_crlf = "line1\r\nTARGET\r\nline3\r\n";
+    fs::write(&crlf_path, orig_crlf).unwrap();
+    let edit_args: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+        "path": "crlf_multi.txt",
+        "expected_sha256": &hash(orig_crlf.as_bytes())[..12],
+        "old_string": "TARGET",
+        "new_string": "NEW_A\nNEW_B"
+    }))
+    .unwrap();
+    changes::execute(&plan_edit(d.path(), &edit_args, &policy).unwrap(), false).unwrap();
+    let edited = fs::read_to_string(&crlf_path).unwrap();
+    assert_eq!(edited, "line1\r\nNEW_A\r\nNEW_B\r\nline3\r\n");
+}

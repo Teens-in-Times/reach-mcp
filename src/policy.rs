@@ -351,6 +351,7 @@ mod tests {
             shell: Default::default(),
             exec_limits: Default::default(),
             durability: Default::default(),
+            js_engine: Default::default(),
         };
         let p = Policy::new(&c, &crate::auth::Principal::full("a")).unwrap();
         assert!(p.check(&project.join("new/file")).is_ok());

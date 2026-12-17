@@ -79,6 +79,7 @@ pub struct Info {
     pub principal: String,
     pub scopes: Vec<String>,
     pub profile: Profile,
+    pub js_engine: &'static str,
     pub stateless_http: bool,
     pub pty: bool,
     pub terminal_backend: terminal::Backend,

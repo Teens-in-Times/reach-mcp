@@ -53,6 +53,7 @@ fn fixture(rate: u32) -> Fixture {
         shell: Default::default(),
         exec_limits: Default::default(),
         durability: Default::default(),
+        js_engine: Default::default(),
     };
     let hand = Hand::open(config).unwrap();
     Fixture {
@@ -174,6 +175,16 @@ async fn stateless_discovery_code_mode_dispatch_and_scope_enforcement() {
             .as_str()
             .unwrap()
             .contains("cm")
+    );
+    // Code Mode structuredContent emits compact metadata only (no duplicated `items` text payload).
+    let meta = &info["result"]["structuredContent"];
+    assert_eq!(meta["status"], "completed", "{meta}");
+    assert_eq!(meta["text_bytes"], 2, "{meta}");
+    assert!(meta["wall_time_ms"].is_u64(), "{meta}");
+    assert!(meta["cell_id"].is_string(), "{meta}");
+    assert!(
+        meta.get("items").is_none(),
+        "must not duplicate items: {meta}"
     );
 
     // Read-only Code profile cannot call Exec or Shell

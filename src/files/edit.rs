@@ -375,7 +375,19 @@ fn apply_single_edit(
         }
     };
 
-    if let Some(res) = replace_in(old_string, new_string) {
+    // Adapt LF-only multi-line replacements to CRLF when editing a CRLF-dominant file,
+    // even when `old_string` itself is single-line and matches verbatim.
+    let adapted_new = if !new_string.contains('\r') && new_string.contains('\n') {
+        let endings = super::LineEndings::of(text);
+        if endings.crlf > endings.lf {
+            std::borrow::Cow::Owned(new_string.replace('\n', "\r\n"))
+        } else {
+            std::borrow::Cow::Borrowed(new_string)
+        }
+    } else {
+        std::borrow::Cow::Borrowed(new_string)
+    };
+    if let Some(res) = replace_in(old_string, adapted_new.as_ref()) {
         return res;
     }
     if !old_string.contains('\r') && old_string.contains('\n') {

@@ -37,7 +37,13 @@ pub struct Hand {
 impl Hand {
     /// Open all stateful subsystems cleanly under one instance with zero global mutable caches.
     pub fn open(config: Config) -> anyhow::Result<Self> {
-        Self::open_inner(config, crate::code_mode::CodeMode::new())
+        anyhow::ensure!(
+            config.js_engine.is_compiled(),
+            "JS engine '{}' is not enabled in this build",
+            config.js_engine.as_str()
+        );
+        let code_mode = crate::code_mode::CodeMode::new_with_engine(config.js_engine);
+        Self::open_inner(config, code_mode)
     }
     /// Open `Hand` with an explicit `reach` worker executable path for Code Mode subprocesses.
     pub fn open_with_worker(config: Config, worker_exe: PathBuf) -> anyhow::Result<Self> {
@@ -506,6 +512,7 @@ impl Context<'_> {
             principal: self.principal.id.clone(),
             scopes: self.principal.scopes.clone(),
             profile: self.principal.profile,
+            js_engine: self.hand.code_mode.engine_name(),
             stateless_http: true,
             pty: true,
             terminal_backend: crate::terminal::backend(),
@@ -1209,6 +1216,22 @@ fn execute_mutation_blocking(
         .store(committed.disk_bytes, Ordering::Release);
     tracked.recovery.store(true, Ordering::Release);
     let output = TaskOutput::Files(committed.receipt.clone());
+    if committed.receipt.success {
+        for (change, file_rec) in changes.iter().zip(committed.receipt.files.iter()) {
+            if file_rec.outcome == changes::Outcome::Applied {
+                if let (Some(after), Some(sha)) = (&change.after, &file_rec.proposed_sha256)
+                    && after.len() <= files::SnapshotCache::MAX_SINGLE_FILE
+                {
+                    let stamp = std::fs::metadata(&change.path)
+                        .ok()
+                        .and_then(|m| m.modified().ok().map(|t| (m.len(), t)));
+                    snapshots.insert_with_stamp(owner, &change.path, sha, after.clone(), stamp);
+                } else if change.after.is_none() {
+                    snapshots.invalidate_fresh(owner, &change.path);
+                }
+            }
+        }
+    }
     if let Some(error) = committed.recording_error {
         Ok(Completion::Unknown {
             error,

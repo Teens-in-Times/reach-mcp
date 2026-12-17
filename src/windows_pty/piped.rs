@@ -123,6 +123,7 @@ pub(crate) fn spawn_piped_in_job(
         limits,
         true,
         true,
+        false,
         &[],
     )
 }
@@ -146,11 +147,14 @@ pub(crate) fn spawn_piped_in_job_extra(
         limits,
         true,
         true,
+        false,
         extra_handles,
     )
 }
 
-/// Like `spawn_piped_in_job`, but starts with a clean environment containing only `env`.
+/// Like `spawn_piped_in_job`, but starts with a clean environment containing only `env` and
+/// `DETACHED_PROCESS` (no hidden `conhost.exe` attached to non-console pipe-only workers).
+#[cfg(feature = "js-v8")]
 pub(crate) fn spawn_piped_in_job_clean(
     program: &str,
     args: CommandLine<'_>,
@@ -168,6 +172,7 @@ pub(crate) fn spawn_piped_in_job_clean(
         limits,
         false,
         false,
+        true,
         &[],
     )
 }
@@ -182,6 +187,7 @@ fn spawn_piped_in_job_inner(
     limits: &crate::config::ExecLimits,
     inherit_env: bool,
     inject_python_utf8: bool,
+    detached: bool,
     extra_handles: &[HANDLE],
 ) -> Result<PipedProcess> {
     let custom_path = extra_env
@@ -329,7 +335,14 @@ fn spawn_piped_in_job_inner(
     startup.StartupInfo.hStdOutput = inherited[1];
     startup.StartupInfo.hStdError = inherited[2];
     let mut info: PROCESS_INFORMATION = unsafe { mem::zeroed() };
-    let mut flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_SUSPENDED;
+    // DETACHED_PROCESS and CREATE_NO_WINDOW are mutually exclusive on Win32; use DETACHED_PROCESS
+    // for pure-pipe worker processes so Windows does not spawn a hidden conhost.exe per worker.
+    let console_flag = if detached {
+        DETACHED_PROCESS
+    } else {
+        CREATE_NO_WINDOW
+    };
+    let mut flags = EXTENDED_STARTUPINFO_PRESENT | console_flag | CREATE_SUSPENDED;
     if !env_ptr.is_null() {
         flags |= CREATE_UNICODE_ENVIRONMENT;
     }

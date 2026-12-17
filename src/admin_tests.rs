@@ -56,6 +56,7 @@ fn fixture() -> Fixture {
         shell: Default::default(),
         exec_limits: Default::default(),
         durability: Default::default(),
+        js_engine: Default::default(),
     };
     let hand = Hand::open(config.clone()).unwrap();
     let app = crate::admin::router(hand.clone(), admin.clone());

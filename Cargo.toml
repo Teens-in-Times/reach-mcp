@@ -6,7 +6,9 @@ license = "MIT"
 description = "Independent native remote hand for an MCP client"
 
 [features]
-default = ["ast"]
+default = ["ast", "js-quickjs", "js-v8"]
+js-quickjs = ["dep:rquickjs"]
+js-v8 = ["dep:v8", "dep:deno_core_icudata"]
 ast = [
     "dep:tree-sitter",
     "dep:tree-sitter-rust",
@@ -20,7 +22,7 @@ anyhow = "1"
 base64 = "0.22"
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
-deno_core_icudata = "0.78"
+deno_core_icudata = { version = "0.78", optional = true }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 fs2 = "0.4"
 globset = "0.4"
@@ -32,6 +34,7 @@ regex = "1"
 rmcp = { version = "=3.5.0", default-features = false, features = ["server", "transport-streamable-http-server"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+serde_path_to_error = "0.1"
 sha2 = "0.10"
 subtle = "2"
 tempfile = "3"
@@ -43,7 +46,8 @@ tree-sitter-python = { version = "0.23", optional = true }
 tree-sitter-typescript = { version = "0.23", optional = true }
 tree-sitter-javascript = { version = "0.23", optional = true }
 uuid = { version = "1", features = ["v4", "serde"] }
-v8 = "158.1"
+rquickjs = { version = "0.15", features = ["loader", "array-buffer", "properties"], optional = true }
+v8 = { version = "158.1", optional = true }
 schemars = { version = "1.2.3", features = ["derive", "uuid1"] }
 portable-pty = "0.9.0"
 vt100 = "0.18.1"

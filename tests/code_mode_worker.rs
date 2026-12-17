@@ -1,4 +1,5 @@
-//! Integration test exercising the real one-shot `reach __v8-worker` subprocess backend.
+//! Integration test exercising the real `reach __v8-worker` subprocess backend.
+#![cfg(feature = "js-v8")]
 use base64::Engine;
 use reach_mcp::{
     Config, ShellKind,
@@ -45,6 +46,7 @@ fn open_worker_hand() -> (tempfile::TempDir, Hand, Principal, Principal) {
         shell: ShellKind::Auto,
         exec_limits: Default::default(),
         durability: Default::default(),
+        js_engine: Default::default(),
     };
     let worker_exe = PathBuf::from(env!("CARGO_BIN_EXE_reach"));
     let hand = Hand::open_with_worker(cfg, worker_exe).unwrap();
@@ -173,7 +175,7 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
     assert_eq!(images[0].0, png_b64);
     assert_eq!(images[0].1, "image/png");
 
-    // Second one-shot worker reads back store() persisted by first worker.
+    // Second cell (reusing same-principal worker with a fresh Isolate) reads back store() and checks engine/isolation.
     let second = hand
         .code_mode
         .execute(
@@ -181,7 +183,11 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
             rw.clone(),
             true,
             ExecArgs {
-                code: r#"text("loaded=" + load("saved").line);"#.into(),
+                code: r#"
+                    const info = await tools.info();
+                    text("loaded=" + load("saved").line + "|engine=" + info.js_engine);
+                "#
+                .into(),
                 yield_time_ms: Some(15_000),
                 max_output_tokens: None,
                 ..Default::default()
@@ -190,7 +196,30 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
         .await
         .unwrap();
     assert_eq!(second.status, CellStatus::Completed, "{second:?}");
-    assert!(second.render().0.contains("loaded=1: from_disk"));
+    let second_rendered = second.render().0;
+    assert!(
+        second_rendered.contains("loaded=1: from_disk|engine=v8"),
+        "{second_rendered}"
+    );
+
+    // Cross-principal cell never reuses `rw`'s worker or sees its store().
+    let other_p = hand
+        .code_mode
+        .execute(
+            hand.clone(),
+            ro.clone(),
+            true,
+            ExecArgs {
+                code: r#"text("other_saved=" + String(load("saved")));"#.into(),
+                yield_time_ms: Some(15_000),
+                max_output_tokens: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(other_p.status, CellStatus::Completed, "{other_p:?}");
+    assert!(other_p.render().0.contains("other_saved=undefined"));
 
     // C. F10: Single oversized JS allocation aborts ONLY the worker subprocess, NOT this process.
     let crashed = hand

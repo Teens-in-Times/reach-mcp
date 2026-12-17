@@ -3,15 +3,20 @@ use anyhow::Result;
 use serde::Serialize;
 use std::{
     fs::{File, OpenOptions},
-    io::Write,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        mpsc::{self, SyncSender},
+    },
+    thread::JoinHandle,
     time::Instant,
 };
 
 /// No commands, paths, arguments, file contents or secrets are recorded.
 /// The log is rotated by size, keeping exactly one previous generation.
 const ROTATE_BYTES: u64 = 5 * 1024 * 1024;
+const AUDIT_CHANNEL_CAPACITY: usize = 1024;
 
 #[derive(Serialize)]
 struct EventRow<'a> {
@@ -30,15 +35,54 @@ struct CallRow<'a> {
     duration_ms: u128,
 }
 
+enum AuditMsg {
+    Line(Vec<u8>),
+    Flush(SyncSender<()>),
+}
+
 struct Writer {
-    file: Option<File>,
+    path: PathBuf,
+    file: Option<BufWriter<File>>,
     bytes: u64,
     limit: u64,
 }
 
+impl Writer {
+    fn write_line(&mut self, line: &[u8]) -> Result<()> {
+        if self.file.is_none() || self.bytes + line.len() as u64 > self.limit {
+            // Windows cannot rename a file that is still open: flush, close, archive, reopen.
+            if let Some(mut old) = self.file.take() {
+                let _ = old.flush();
+                drop(old);
+                let rotated = self.path.with_extension("jsonl.1");
+                if rotated.exists() {
+                    std::fs::remove_file(&rotated)?;
+                }
+                std::fs::rename(&self.path, &rotated)?;
+            }
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)?;
+            self.bytes = file.metadata()?.len();
+            self.file = Some(BufWriter::with_capacity(16 * 1024, file));
+        }
+        let file = self.file.as_mut().expect("audit file");
+        file.write_all(line)?;
+        self.bytes += line.len() as u64;
+        Ok(())
+    }
+
+    fn flush(&mut self) {
+        if let Some(f) = self.file.as_mut() {
+            let _ = f.flush();
+        }
+    }
+}
+
 pub struct Audit {
-    path: PathBuf,
-    writer: Mutex<Writer>,
+    tx: Mutex<Option<SyncSender<AuditMsg>>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Audit {
@@ -50,13 +94,39 @@ impl Audit {
         let path = state.join("audit.jsonl");
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         let bytes = file.metadata()?.len();
-        Ok(Self {
+        let mut writer = Writer {
             path,
-            writer: Mutex::new(Writer {
-                file: Some(file),
-                bytes,
-                limit,
-            }),
+            file: Some(BufWriter::with_capacity(16 * 1024, file)),
+            bytes,
+            limit,
+        };
+        let (tx, rx) = mpsc::sync_channel::<AuditMsg>(AUDIT_CHANNEL_CAPACITY);
+        let worker = std::thread::Builder::new()
+            .name("reach-audit".into())
+            .spawn(move || {
+                while let Ok(first) = rx.recv() {
+                    let mut handle_msg = |msg: AuditMsg| match msg {
+                        AuditMsg::Line(line) => {
+                            if let Err(e) = writer.write_line(&line) {
+                                eprintln!("Audit write failed: {e}");
+                            }
+                        }
+                        AuditMsg::Flush(done) => {
+                            writer.flush();
+                            let _ = done.send(());
+                        }
+                    };
+                    handle_msg(first);
+                    while let Ok(next) = rx.try_recv() {
+                        handle_msg(next);
+                    }
+                    writer.flush();
+                }
+                writer.flush();
+            })?;
+        Ok(Self {
+            tx: Mutex::new(Some(tx)),
+            worker: Mutex::new(Some(worker)),
         })
     }
     pub fn event(&self, action: &str, target: &str) -> Result<()> {
@@ -71,7 +141,7 @@ impl Audit {
             },
         )?;
         buf.push(b'\n');
-        self.write_line(&buf)
+        self.enqueue(buf)
     }
     pub fn record(&self, p: &Principal, tool: &str, started: Instant, ok: bool) -> Result<()> {
         let mut buf = Vec::with_capacity(192);
@@ -87,30 +157,38 @@ impl Audit {
             },
         )?;
         buf.push(b'\n');
-        self.write_line(&buf)
+        self.enqueue(buf)
     }
-    fn write_line(&self, line: &[u8]) -> Result<()> {
-        let mut w = self.writer.lock().expect("audit lock");
-        if w.file.is_none() || w.bytes + line.len() as u64 > w.limit {
-            // Windows cannot rename a file that is still open: close, archive, reopen.
-            if w.file.take().is_some() {
-                let rotated = self.path.with_extension("jsonl.1");
-                if rotated.exists() {
-                    std::fs::remove_file(&rotated)?;
-                }
-                std::fs::rename(&self.path, &rotated)?;
+    fn enqueue(&self, line: Vec<u8>) -> Result<()> {
+        let sender = self.tx.lock().expect("audit tx").clone();
+        let Some(tx) = sender else {
+            return Ok(());
+        };
+        tx.send(AuditMsg::Line(line))
+            .map_err(|_| anyhow::anyhow!("audit writer stopped"))
+    }
+    /// Wait until all previously enqueued audit entries are flushed to disk.
+    pub fn flush(&self) {
+        let sender = self.tx.lock().expect("audit tx").clone();
+        if let Some(tx) = sender {
+            let (done_tx, done_rx) = mpsc::sync_channel(1);
+            if tx.send(AuditMsg::Flush(done_tx)).is_ok() {
+                let _ = done_rx.recv();
             }
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)?;
-            w.bytes = file.metadata()?.len();
-            w.file = Some(file);
         }
-        let file = w.file.as_mut().expect("audit file");
-        file.write_all(line)?;
-        w.bytes += line.len() as u64;
-        Ok(())
+    }
+}
+
+impl Drop for Audit {
+    fn drop(&mut self) {
+        if let Ok(mut tx) = self.tx.lock() {
+            tx.take();
+        }
+        if let Ok(mut worker) = self.worker.lock()
+            && let Some(h) = worker.take()
+        {
+            let _ = h.join();
+        }
     }
 }
 
@@ -142,6 +220,7 @@ mod tests {
                 .event("test", &format!("{i:02}_{}", "x".repeat(120)))
                 .unwrap();
         }
+        audit.flush();
         let rotated = std::fs::read_to_string(d.path().join("audit.jsonl.1")).unwrap();
         let current = std::fs::read_to_string(d.path().join("audit.jsonl")).unwrap();
         assert!(!rotated.is_empty() && !current.is_empty());
@@ -160,6 +239,7 @@ mod tests {
                 .event("test", &format!("{i:02}_{}", "x".repeat(120)))
                 .unwrap();
         }
+        audit.flush();
         let after = std::fs::read_to_string(d.path().join("audit.jsonl.1"))
             .unwrap()
             .lines()

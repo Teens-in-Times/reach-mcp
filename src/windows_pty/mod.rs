@@ -5,9 +5,11 @@ mod conpty;
 mod piped;
 
 pub use conpty::{System, capabilities};
+#[cfg(feature = "js-v8")]
+pub(crate) use piped::spawn_piped_in_job_clean;
 pub(crate) use piped::{
     CommandLine, PipedProcess, is_process_alive, set_inheritable, spawn_piped_in_job,
-    spawn_piped_in_job_clean, spawn_piped_in_job_extra, wait_process,
+    spawn_piped_in_job_extra, wait_process,
 };
 
 use anyhow::{Result, ensure};
@@ -221,23 +223,52 @@ pub(super) fn quote(s: &OsStr, out: &mut Vec<u16>) -> Result<()> {
     out.push(34);
     Ok(())
 }
+static EXEC_PATH_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<(
+        std::ffi::OsString,
+        std::collections::HashMap<String, PathBuf>,
+    )>,
+> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new((std::ffi::OsString::new(), std::collections::HashMap::new()))
+});
+
 pub(crate) fn resolve_executable(
     program: &Path,
     cwd: &Path,
     path_env: Option<&OsStr>,
 ) -> Result<PathBuf> {
-    let candidates: Vec<PathBuf> = if program.is_absolute() || program.components().count() > 1 {
+    let is_bare = !program.is_absolute() && program.components().count() == 1;
+    let default_path = if is_bare && path_env.is_none() {
+        let cur_path = std::env::var_os("PATH").unwrap_or_default();
+        let key = program.to_string_lossy().to_ascii_lowercase();
+        {
+            let guard = EXEC_PATH_CACHE.lock().expect("exec path cache");
+            if guard.0 == cur_path
+                && let Some(hit) = guard.1.get(&key)
+                && hit.is_file()
+            {
+                return Ok(hit.clone());
+            }
+        }
+        Some((cur_path, key))
+    } else {
+        None
+    };
+
+    let candidates: Vec<PathBuf> = if !is_bare {
         vec![cwd.join(program)]
     } else {
         // Never prefer workspace cwd over PATH for bare executable names (prevents cwd hijacking).
         let search = path_env
             .map(OsStr::to_os_string)
+            .or_else(|| default_path.as_ref().map(|(p, _)| p.clone()))
             .or_else(|| std::env::var_os("PATH"))
             .unwrap_or_default();
         std::env::split_paths(&search)
             .map(|p| p.join(program))
             .collect()
     };
+    let mut found = None;
     for p in &candidates {
         let p = if p.extension().is_none() {
             p.with_extension("exe")
@@ -245,18 +276,34 @@ pub(crate) fn resolve_executable(
             p.clone()
         };
         if p.is_file() {
-            return Ok(p);
+            found = Some(p);
+            break;
         }
     }
-    if program.extension().is_none() {
-        for ext in ["cmd", "bat"] {
+    if found.is_none() && program.extension().is_none() {
+        'outer: for ext in ["cmd", "bat"] {
             for p in &candidates {
                 let candidate = p.with_extension(ext);
                 if candidate.is_file() {
-                    return Ok(candidate);
+                    found = Some(candidate);
+                    break 'outer;
                 }
             }
         }
+    }
+    if let Some(resolved) = found {
+        if let Some((cur_path, key)) = default_path {
+            let mut guard = EXEC_PATH_CACHE.lock().expect("exec path cache");
+            if guard.0 != cur_path {
+                guard.0 = cur_path;
+                guard.1.clear();
+            }
+            if guard.1.len() >= 64 {
+                guard.1.clear();
+            }
+            guard.1.insert(key, resolved.clone());
+        }
+        return Ok(resolved);
     }
     anyhow::bail!("Executable not found: {}", program.display())
 }

@@ -15,11 +15,29 @@ struct Args {
     #[command(subcommand)]
     command: Option<Command>,
 }
+#[derive(Clone, Copy, ValueEnum)]
+enum JsEngineArg {
+    #[value(name = "quickjs", alias = "quick-js", alias = "quick_js")]
+    QuickJs,
+    #[value(name = "v8")]
+    V8,
+}
+impl From<JsEngineArg> for reach_mcp::JsEngine {
+    fn from(v: JsEngineArg) -> Self {
+        match v {
+            JsEngineArg::QuickJs => reach_mcp::JsEngine::QuickJs,
+            JsEngineArg::V8 => reach_mcp::JsEngine::V8,
+        }
+    }
+}
 #[derive(Subcommand)]
 enum Command {
     Serve {
         #[arg(long)]
         background: bool,
+        /// Override Code Mode JavaScript engine (`quickjs` default, or `v8`).
+        #[arg(long, value_enum)]
+        js_engine: Option<JsEngineArg>,
     },
     Stop,
     Init {
@@ -151,8 +169,9 @@ fn secure_file(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 fn main() -> Result<()> {
-    // Intercept the hidden one-shot V8 worker BEFORE initializing Tokio or parsing config/CLI
+    // Intercept the hidden V8 worker BEFORE initializing Tokio or parsing config/CLI
     // flags so worker processes never read credentials, touch state, or open sockets.
+    #[cfg(feature = "js-v8")]
     if std::env::args_os()
         .nth(1)
         .is_some_and(|a| a == reach_mcp::code_mode::WORKER_ARG)
@@ -168,7 +187,10 @@ fn main() -> Result<()> {
 
 async fn async_main() -> Result<()> {
     let args = Args::parse();
-    let command = args.command.unwrap_or(Command::Serve { background: false });
+    let command = args.command.unwrap_or(Command::Serve {
+        background: false,
+        js_engine: None,
+    });
     if let Command::Init {
         directory,
         cwd,
@@ -210,6 +232,7 @@ async fn async_main() -> Result<()> {
             shell: Default::default(),
             exec_limits: Default::default(),
             durability: Default::default(),
+            js_engine: Default::default(),
         };
         if let Some(admin) = &c.admin {
             reach_mcp::admin::prepare(&admin.tickets_file)?;
@@ -457,7 +480,14 @@ async fn async_main() -> Result<()> {
             let _ = std::fs::remove_file(&pid_file);
             return Ok(());
         }
-        Command::Serve { background: true } => {
+        Command::Serve {
+            background: true,
+            js_engine,
+        } => {
+            if let Some(eng) = js_engine {
+                config.js_engine = eng.into();
+                config.validate()?;
+            }
             std::fs::create_dir_all(&config.state_dir)?;
             let probe = std::fs::OpenOptions::new()
                 .create(true)
@@ -470,10 +500,12 @@ async fn async_main() -> Result<()> {
             )?;
             drop(probe);
             let mut child = std::process::Command::new(std::env::current_exe()?);
+            child.arg("--config").arg(config_path.clone()).arg("serve");
+            if let Some(eng) = js_engine {
+                let eng: reach_mcp::JsEngine = eng.into();
+                child.arg("--js-engine").arg(eng.as_str());
+            }
             child
-                .arg("--config")
-                .arg(config_path.clone())
-                .arg("serve")
                 .stdin(std::process::Stdio::null())
                 .stdout(std::fs::File::create(
                     config.state_dir.join("server.stdout.log"),
@@ -484,8 +516,8 @@ async fn async_main() -> Result<()> {
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
-                // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
-                child.creation_flags(0x08000000 | 0x00000200);
+                // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP (no hidden conhost.exe).
+                child.creation_flags(0x00000008 | 0x00000200);
             }
             let mut child = child.spawn()?;
             let pid = child.id();
@@ -528,6 +560,13 @@ async fn async_main() -> Result<()> {
             );
             return Ok(());
         }
+        Command::Serve {
+            background: false,
+            js_engine: Some(eng),
+        } => {
+            config.js_engine = eng.into();
+            config.validate()?;
+        }
         _ => {}
     }
     std::fs::create_dir_all(&config.state_dir)?;
@@ -540,7 +579,6 @@ async fn async_main() -> Result<()> {
     fs2::FileExt::try_lock_exclusive(&lock).context("Another reach owns this state directory")?;
     let stop = CancellationToken::new();
     let hand = Hand::open(config.clone())?;
-    hand.warm_shell_pool();
     let jobs = hand.jobs.clone();
     let terminals = hand.terminals.clone();
     let code_mode = hand.code_mode.clone();
@@ -550,10 +588,11 @@ async fn async_main() -> Result<()> {
     let cleanup_hand = hand.clone();
     let cleanup_stop = stop.clone();
     let maintenance = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
         loop {
             tokio::select! {_=cleanup_stop.cancelled()=>break,_=interval.tick()=>{
                 cleanup_hand.evict_idle_shell_pool();
+                cleanup_hand.code_mode.evict_idle();
                 let jobs=cleanup_jobs.clone();
                 if let Err(error)=tokio::task::spawn_blocking(move||jobs.cleanup()).await.unwrap_or_else(|e|Err(reach_mcp::error::Failure::new(reach_mcp::error::Code::Internal,e.to_string(),"Inspect cleanup worker."))){eprintln!("Background task cleanup failed: {error}");}
             }}
@@ -683,6 +722,7 @@ fn print_status(config: &Config) -> Result<()> {
             "effective": config.shell.resolve().as_str(),
             "available": detected.names(),
         },
+        "js_engine": config.js_engine.as_str(),
         "terminal_backend": backend,
         "exec_limits": {
             "max_processes": config.exec_limits.max_processes,

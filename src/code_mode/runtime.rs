@@ -1,9 +1,9 @@
 //! Supervised V8 isolate worker thread implementing OpenAI Codex's async ES module execution.
+use super::common::*;
 use super::schema::ToolSpecEntry;
 use super::v8_init::ensure_initialized;
-use base64::Engine;
-use serde::{Deserialize, Serialize};
-use serde_json::{Value as JsonValue, value::RawValue};
+use serde::Serialize;
+use serde_json::value::RawValue;
 use std::{
     alloc::{Layout, alloc, alloc_zeroed, dealloc},
     cmp::Reverse,
@@ -18,96 +18,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) const MAX_STORE_KEYS_PER_PRINCIPAL: usize = 64;
-pub(crate) const MAX_STORE_BYTES_PER_PRINCIPAL: usize = 4 * 1024 * 1024;
-pub(crate) const MAX_STORE_KEY_BYTES: usize = 256;
-pub(crate) const MAX_STORED_VALUE_BYTES: usize = 1024 * 1024;
-pub(crate) const MAX_INPUT_KEYS: usize = 64;
-pub(crate) const MAX_INPUT_KEY_BYTES: usize = 256;
-pub(crate) const MAX_INPUT_TOTAL_BYTES: usize = 8 * 1024 * 1024;
-pub(crate) const MAX_CELL_IMAGE_B64_BYTES: usize = 16 * 1024 * 1024;
-pub(crate) const MAX_CELL_IMAGES: usize = 16;
-pub(crate) const MAX_TOOL_REPLY_BYTES: usize = 16 * 1024 * 1024;
-pub(crate) const MAX_PENDING_HOST_BYTES_PER_CELL: usize = 16 * 1024 * 1024;
-
 const MAX_HEAP_BYTES: usize = 128 * 1024 * 1024;
-const MAX_ARRAY_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 const AB_ALIGN: usize = 16;
-const MAX_NESTED_TOOL_CALLS: usize = 500;
-const MAX_PENDING_TIMEOUTS: usize = 256;
-const MAX_TOTAL_TIMEOUTS: usize = 4_096;
-const MAX_TOOL_INPUT_BYTES: usize = 4 * 1024 * 1024;
-const MAX_SINGLE_TEXT_BYTES: usize = 256 * 1024;
-const MAX_CELL_TEXT_BYTES: usize = 1024 * 1024;
-const MAX_SINGLE_IMAGE_B64_BYTES: usize = 11 * 1024 * 1024; // ~8 MiB decoded
-const MAX_OUTPUT_ITEMS_PER_CELL: usize = 10_000;
-const MAX_ERROR_TEXT_BYTES: usize = 16 * 1024;
-const ALLOWED_IMAGE_MIMES: &[&str] = &["image/png", "image/jpeg", "image/gif", "image/webp"];
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum OutputItem {
-    Text {
-        text: String,
-    },
-    Image {
-        /// Omitted when serialized into `structuredContent` so base64 payloads are not duplicated
-        /// alongside native MCP `ContentBlock::image` blocks.
-        #[serde(default, skip_serializing)]
-        data: String,
-        mime_type: String,
-        bytes: usize,
-    },
-}
-
-pub(crate) type SharedRawJson = Arc<Box<RawValue>>;
-
-#[derive(Debug)]
-pub(crate) enum RuntimeCommand {
-    ToolResponse { id: String, value: Box<RawValue> },
-    ToolError { id: String, error_text: String },
-    Terminate,
-}
-
-#[derive(Debug)]
-pub(crate) enum RuntimeEvent {
-    Output(OutputItem),
-    OutputTruncated,
-    YieldRequested,
-    ToolCall {
-        id: String,
-        op_name: String,
-        input: Box<RawValue>,
-        input_bytes: usize,
-    },
-    ToolAck {
-        id: String,
-    },
-    Result {
-        stored_writes: Vec<(String, SharedRawJson, usize)>,
-        error_text: Option<String>,
-    },
-    ThreadPanicked,
-    WorkerFailed(String),
-}
-
-pub(crate) enum EventSink {
-    #[cfg(test)]
-    Channel(tokio::sync::mpsc::UnboundedSender<RuntimeEvent>),
-    Callback(Box<dyn FnMut(RuntimeEvent) + Send>),
-}
-
-impl EventSink {
-    #[inline]
-    pub(crate) fn send(&mut self, ev: RuntimeEvent) {
-        match self {
-            #[cfg(test)]
-            Self::Channel(tx) => {
-                let _ = tx.send(ev);
-            }
-            Self::Callback(cb) => cb(ev),
-        }
-    }
+pub(crate) struct IsolateOutcome {
+    /// True only when the cell ran to normal completion without JS errors, OOM, or termination.
+    pub(crate) clean: bool,
 }
 
 struct RuntimeState {
@@ -117,7 +33,7 @@ struct RuntimeState {
     pending_timeouts: HashMap<u64, v8::Global<v8::Function>>,
     timer_heap: BinaryHeap<Reverse<(Instant, u64)>>,
     stored_values: HashMap<String, (SharedRawJson, usize)>,
-    stored_writes: HashMap<String, (SharedRawJson, usize, u64)>,
+    stored_writes: HashMap<String, (Option<(SharedRawJson, usize)>, u64)>,
     stored_write_seq: u64,
     stored_total_bytes: usize,
     enabled_tools: Arc<Vec<ToolSpecEntry>>,
@@ -131,6 +47,8 @@ struct RuntimeState {
     emitted_image_bytes: usize,
     truncation_notified: bool,
     exit_requested: bool,
+    had_error: bool,
+    started_at: Instant,
     oom_flag: Arc<AtomicBool>,
     terminated_flag: Arc<AtomicBool>,
 }
@@ -138,40 +56,6 @@ struct RuntimeState {
 enum CompletionState {
     Pending,
     Completed { error_text: Option<String> },
-}
-
-pub(crate) struct RuntimeSpec {
-    pub source: String,
-    pub enabled_tools: Arc<Vec<ToolSpecEntry>>,
-    pub stored_values: HashMap<String, (SharedRawJson, usize)>,
-    pub inputs: Vec<(String, String)>,
-}
-
-pub(crate) fn validate_inputs<'a>(
-    inputs: impl ExactSizeIterator<Item = (&'a str, &'a str)>,
-) -> Result<(), String> {
-    if inputs.len() > MAX_INPUT_KEYS {
-        return Err(format!("`inputs` exceeds {MAX_INPUT_KEYS}-key limit"));
-    }
-    let mut seen = std::collections::HashSet::with_capacity(inputs.len());
-    let mut total = 0usize;
-    for (k, v) in inputs {
-        if k.len() > MAX_INPUT_KEY_BYTES {
-            return Err(format!(
-                "`inputs` key exceeds {MAX_INPUT_KEY_BYTES}-byte limit"
-            ));
-        }
-        if !seen.insert(k) {
-            return Err(format!("duplicate `inputs` key `{k}`"));
-        }
-        total = total.saturating_add(k.len()).saturating_add(v.len());
-        if total > MAX_INPUT_TOTAL_BYTES {
-            return Err(format!(
-                "`inputs` total size exceeds {MAX_INPUT_TOTAL_BYTES}-byte limit"
-            ));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -358,7 +242,7 @@ pub(crate) fn run_warm_isolate(
     command_rx: std_mpsc::Receiver<RuntimeCommand>,
     on_ready: impl FnOnce(v8::IsolateHandle) -> Result<Option<RuntimeSpec>, String>,
     event_sink: EventSink,
-) -> Result<(), String> {
+) -> Result<IsolateOutcome, String> {
     ensure_initialized()?;
     let ab_handle = Box::into_raw(Box::new(BoundedArrayBufferAllocator {
         used: AtomicUsize::new(0),
@@ -381,60 +265,69 @@ pub(crate) fn run_warm_isolate(
         isolate: Some(isolate),
         oom_ptr,
     };
-    let iso = guarded.isolate.as_mut().expect("isolate");
-    v8::scope!(let scope, iso);
-    let context = v8::Context::new(scope, Default::default());
-    let scope = &mut v8::ContextScope::new(scope, context);
+    let clean = {
+        let iso = guarded.isolate.as_mut().expect("isolate");
+        v8::scope!(let scope, iso);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
 
-    let install_inputs_fn = install_base_globals(scope)?;
+        let install_inputs_fn = install_base_globals(scope)?;
 
-    let spec = match on_ready(isolate_handle)? {
-        Some(s) => s,
-        None => return Ok(()),
+        let spec = match on_ready(isolate_handle)? {
+            Some(s) => s,
+            None => return Ok(IsolateOutcome { clean: false }),
+        };
+        if terminated_flag.load(Ordering::Acquire) {
+            return Ok(IsolateOutcome { clean: false });
+        }
+
+        let RuntimeSpec {
+            source,
+            enabled_tools,
+            stored_values,
+            inputs,
+        } = spec;
+        let stored_total_bytes: usize = stored_values.iter().map(|(k, (_, b))| k.len() + *b).sum();
+        scope.set_slot(RuntimeState {
+            event_sink,
+            pending_tool_calls: HashMap::new(),
+            pending_tool_input_bytes: 0,
+            pending_timeouts: HashMap::new(),
+            timer_heap: BinaryHeap::new(),
+            stored_values,
+            stored_writes: HashMap::new(),
+            stored_write_seq: 0,
+            stored_total_bytes,
+            enabled_tools,
+            next_tool_call_id: 1,
+            total_tool_calls: 0,
+            next_timeout_id: 1,
+            total_timeouts: 0,
+            emitted_items: 0,
+            emitted_text_bytes: 0,
+            emitted_images: 0,
+            emitted_image_bytes: 0,
+            truncation_notified: false,
+            exit_requested: false,
+            had_error: false,
+            started_at: Instant::now(),
+            oom_flag: Arc::clone(&oom_flag),
+            terminated_flag: Arc::clone(&terminated_flag),
+        });
+
+        if let Err(err) = install_inputs(scope, install_inputs_fn, &inputs) {
+            send_result(scope, Some(err));
+            false
+        } else {
+            drive_isolate(scope, &source, &command_rx);
+            scope
+                .get_slot::<RuntimeState>()
+                .is_some_and(|s| !s.had_error && !s.oom_flag.load(Ordering::Acquire))
+                && !terminated_flag.load(Ordering::Acquire)
+        }
     };
-    if terminated_flag.load(Ordering::Acquire) {
-        return Ok(());
-    }
-
-    let RuntimeSpec {
-        source,
-        enabled_tools,
-        stored_values,
-        inputs,
-    } = spec;
-    let stored_total_bytes: usize = stored_values.iter().map(|(k, (_, b))| k.len() + *b).sum();
-    scope.set_slot(RuntimeState {
-        event_sink,
-        pending_tool_calls: HashMap::new(),
-        pending_tool_input_bytes: 0,
-        pending_timeouts: HashMap::new(),
-        timer_heap: BinaryHeap::new(),
-        stored_values,
-        stored_writes: HashMap::new(),
-        stored_write_seq: 0,
-        stored_total_bytes,
-        enabled_tools,
-        next_tool_call_id: 1,
-        total_tool_calls: 0,
-        next_timeout_id: 1,
-        total_timeouts: 0,
-        emitted_items: 0,
-        emitted_text_bytes: 0,
-        emitted_images: 0,
-        emitted_image_bytes: 0,
-        truncation_notified: false,
-        exit_requested: false,
-        oom_flag,
-        terminated_flag,
-    });
-
-    if let Err(err) = install_inputs(scope, install_inputs_fn, &inputs) {
-        send_result(scope, Some(err));
-        return Ok(());
-    }
-
-    drive_isolate(scope, &source, &command_rx);
-    Ok(())
+    drop(guarded);
+    Ok(IsolateOutcome { clean })
 }
 
 #[inline]
@@ -565,8 +458,13 @@ fn drive_isolate(
                     return;
                 }
             }
-            RuntimeCommand::ToolError { id, error_text } => {
-                if let Err(err) = resolve_tool(iter_scope, &id, Err(error_text)) {
+            RuntimeCommand::ToolError {
+                id,
+                error_text,
+                code,
+                recovery,
+            } => {
+                if let Err(err) = resolve_tool(iter_scope, &id, Err((error_text, code, recovery))) {
                     send_result(iter_scope, Some(err));
                     return;
                 }
@@ -584,13 +482,10 @@ fn send_result(scope: &mut v8::PinScope<'_, '_>, error_text: Option<String>) {
         let mut writes: Vec<_> = s
             .stored_writes
             .drain()
-            .map(|(k, (v, bytes, seq))| (k, v, bytes, seq))
+            .map(|(k, (val, seq))| (k, val, seq))
             .collect();
-        writes.sort_by_key(|(_, _, _, seq)| *seq);
-        let ordered = writes
-            .into_iter()
-            .map(|(k, v, bytes, _)| (k, v, bytes))
-            .collect();
+        writes.sort_by_key(|(_, _, seq)| *seq);
+        let ordered: Vec<StoredWrite> = writes.into_iter().map(|(k, v, _)| (k, v)).collect();
         let error_text = if s.exit_requested {
             None
         } else if s.oom_flag.load(Ordering::Acquire) {
@@ -598,6 +493,9 @@ fn send_result(scope: &mut v8::PinScope<'_, '_>, error_text: Option<String>) {
         } else {
             error_text
         };
+        if error_text.is_some() {
+            s.had_error = true;
+        }
         s.event_sink.send(RuntimeEvent::Result {
             stored_writes: ordered,
             error_text,
@@ -654,10 +552,19 @@ fn install_base_globals<'s>(
     bind_fn(scope, global, "image", image_callback)?;
     bind_fn(scope, global, "store", store_callback)?;
     bind_fn(scope, global, "load", load_callback)?;
+    bind_fn(scope, global, "store_keys", store_keys_callback)?;
     bind_fn(scope, global, "yield_control", yield_control_callback)?;
     bind_fn(scope, global, "exit", exit_callback)?;
     bind_fn(scope, global, "setTimeout", set_timeout_callback)?;
     bind_fn(scope, global, "clearTimeout", clear_timeout_callback)?;
+
+    let perf = v8::Object::new(scope);
+    bind_fn(scope, perf, "now", perf_now_callback)?;
+    let _ = perf.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+    let perf_key = v8::String::new(scope, "performance").ok_or("alloc performance key")?;
+    if global.set(scope, perf_key.into(), perf.into()) != Some(true) {
+        return Err("set `performance`".to_string());
+    }
 
     let tc = std::pin::pin!(v8::TryCatch::new(scope));
     let mut tc = tc.init();
@@ -836,7 +743,7 @@ fn completion_state(
 fn resolve_tool(
     scope: &mut v8::PinScope<'_, '_>,
     id: &str,
-    response: Result<Box<RawValue>, String>,
+    response: Result<Box<RawValue>, (String, Option<String>, Option<String>)>,
 ) -> Result<(), String> {
     let resolver = scope
         .get_slot_mut::<RuntimeState>()
@@ -856,9 +763,23 @@ fn resolve_tool(
                 .ok_or_else(|| "failed to serialize tool response into V8".to_string())?;
             resolver.resolve(&tc, v);
         }
-        Err(msg) => {
+        Err((msg, code, recovery)) => {
             let s = v8::String::new(&tc, &msg).ok_or("alloc error msg")?;
             let err = v8::Exception::error(&tc, s);
+            if let Ok(obj) = v8::Local::<v8::Object>::try_from(err) {
+                if let Some(c) = code
+                    && let (Some(k), Some(v)) =
+                        (v8::String::new(&tc, "code"), v8::String::new(&tc, &c))
+                {
+                    let _ = obj.set(&tc, k.into(), v.into());
+                }
+                if let Some(r) = recovery
+                    && let (Some(k), Some(v)) =
+                        (v8::String::new(&tc, "recovery"), v8::String::new(&tc, &r))
+                {
+                    let _ = obj.set(&tc, k.into(), v.into());
+                }
+            }
             resolver.reject(&tc, err);
         }
     }
@@ -866,10 +787,6 @@ fn resolve_tool(
         return Err(extract_catch!(tc));
     }
     Ok(())
-}
-
-fn empty_raw_object() -> Box<RawValue> {
-    RawValue::from_string("{}".to_string()).expect("empty object json")
 }
 
 fn tool_callback(
@@ -1153,6 +1070,55 @@ fn image_callback(
     }
 }
 
+fn get_v8_string_prop(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<'_, v8::Object>,
+    name: &str,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
+    let tc = std::pin::pin!(v8::TryCatch::new(scope));
+    let mut tc = tc.init();
+    let Some(k) = v8::String::new(&tc, name) else {
+        return Err("alloc property key".to_string());
+    };
+    let Some(val) = obj.get(&tc, k.into()) else {
+        if tc.has_caught() || tc.has_terminated() {
+            return Err(extract_catch!(tc));
+        }
+        return Ok(None);
+    };
+    if tc.has_caught() || tc.has_terminated() {
+        return Err(extract_catch!(tc));
+    }
+    if let Ok(s) = v8::Local::<v8::String>::try_from(val) {
+        if s.utf8_length(&tc) > max_bytes {
+            return Err(format!("`{name}` exceeds {max_bytes}-byte limit"));
+        }
+        Ok(Some(s.to_rust_string_lossy(&tc)))
+    } else {
+        Ok(None)
+    }
+}
+
+fn parse_image_object(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<'_, v8::Object>,
+) -> Result<OutputItem, String> {
+    if let Some(url) = get_v8_string_prop(scope, obj, "image_url", MAX_SINGLE_IMAGE_B64_BYTES + 64)?
+    {
+        return parse_data_uri(&url);
+    }
+    let data = get_v8_string_prop(scope, obj, "data", MAX_SINGLE_IMAGE_B64_BYTES)
+        .map_err(|_| "image() payload exceeds 8 MiB limit".to_string())?
+        .ok_or("image() object requires non-empty `data` or `image_url`")?;
+    let mime = match get_v8_string_prop(scope, obj, "mimeType", 128)? {
+        Some(m) => m,
+        None => get_v8_string_prop(scope, obj, "mime_type", 128)?
+            .ok_or("image() object requires non-empty `mimeType`")?,
+    };
+    validate_image_item(&mime, &data)
+}
+
 fn content_callback(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
@@ -1162,27 +1128,47 @@ fn content_callback(
         throw_error(scope, "content() expects a ContentBlock");
         return;
     }
-    let val = match v8_to_json(scope, args.get(0), MAX_SINGLE_IMAGE_B64_BYTES + 4096) {
-        Ok(Some((v, _))) if v.is_object() => v,
-        Ok(_) => {
-            throw_error(scope, "content() expects a ContentBlock object");
-            return;
-        }
+    let raw = args.get(0);
+    if !raw.is_object() || raw.is_null() || raw.is_array() {
+        throw_error(scope, "content() expects a ContentBlock object");
+        return;
+    }
+    let Ok(obj) = v8::Local::<v8::Object>::try_from(raw) else {
+        throw_error(scope, "content() expects a ContentBlock object");
+        return;
+    };
+    let kind = match get_v8_string_prop(scope, obj, "type", 64) {
+        Ok(Some(k)) => k,
+        Ok(None) => String::new(),
         Err(e) => {
             throw_error(scope, &e);
             return;
         }
     };
-    let kind = val.get("type").and_then(JsonValue::as_str).unwrap_or("");
-    match kind {
+    match kind.as_str() {
         "text" => {
-            if let Some(t) = val.get("text").and_then(JsonValue::as_str) {
-                emit_text(scope, t.to_string(), false);
+            let remain = remaining_text_budget(scope);
+            let tc = std::pin::pin!(v8::TryCatch::new(scope));
+            let mut tc = tc.init();
+            let Some(k) = v8::String::new(&tc, "text") else {
+                return;
+            };
+            let val = obj.get(&tc, k.into());
+            if tc.has_caught() || tc.has_terminated() {
+                let err = extract_catch!(tc);
+                throw_error(&mut tc, &err);
+                return;
+            }
+            if let Some(v) = val
+                && let Ok(s) = v8::Local::<v8::String>::try_from(v)
+            {
+                let (text, cut) = copy_v8_string_truncated(&mut tc, s, remain);
+                emit_text(&mut tc, text, cut);
             } else {
-                throw_error(scope, "text ContentBlock requires string `text`");
+                throw_error(&mut tc, "text ContentBlock requires string `text`");
             }
         }
-        "image" => match parse_image_json(&val) {
+        "image" => match parse_image_object(scope, obj) {
             Ok(item) => emit_image(scope, item),
             Err(e) => throw_error(scope, &e),
         },
@@ -1200,83 +1186,12 @@ fn parse_image_value(
         }
         return parse_data_uri(&s.to_rust_string_lossy(scope));
     }
-    let Some((json, _)) = v8_to_json(scope, val, MAX_SINGLE_IMAGE_B64_BYTES + 4096)? else {
+    if !val.is_object() || val.is_null() || val.is_array() {
         return Err("image() expects a data: URI or image object".to_string());
-    };
-    parse_image_json(&json)
-}
-
-fn validate_image_item(mime: &str, data: &str) -> Result<OutputItem, String> {
-    let mime_lower = mime.trim().to_ascii_lowercase();
-    if !ALLOWED_IMAGE_MIMES.contains(&mime_lower.as_str()) {
-        return Err(format!(
-            "unsupported image MIME `{mime}` (allowed: png, jpeg, gif, webp)"
-        ));
     }
-    if data.is_empty() || data.len() > MAX_SINGLE_IMAGE_B64_BYTES {
-        return Err("image() payload must be non-empty and <= 8 MiB decoded".to_string());
-    }
-    let mut decoded_len = 0usize;
-    let mut scratch = [0u8; 3072];
-    let bytes = data.as_bytes();
-    let chunks = bytes.chunks(4096);
-    let total_chunks = chunks.len();
-    for (idx, chunk) in chunks.enumerate() {
-        if idx + 1 < total_chunks && chunk.ends_with(b"=") {
-            return Err("image() payload is not valid base64".to_string());
-        }
-        let n = base64::engine::general_purpose::STANDARD
-            .decode_slice(chunk, &mut scratch)
-            .map_err(|_| "image() payload is not valid base64".to_string())?;
-        decoded_len += n;
-        if decoded_len > 8 * 1024 * 1024 {
-            return Err("image() payload exceeds 8 MiB decoded".to_string());
-        }
-    }
-    Ok(OutputItem::Image {
-        data: data.to_string(),
-        mime_type: mime_lower,
-        bytes: decoded_len,
-    })
-}
-
-fn parse_image_json(json: &JsonValue) -> Result<OutputItem, String> {
-    let Some(obj) = json.as_object() else {
-        return Err("image() expects a data: URI or image object".to_string());
-    };
-    if let Some(url) = obj.get("image_url").and_then(JsonValue::as_str) {
-        return parse_data_uri(url);
-    }
-    let data = obj
-        .get("data")
-        .and_then(JsonValue::as_str)
-        .ok_or("image() object requires non-empty `data` or `image_url`")?;
-    let mime = obj
-        .get("mimeType")
-        .or_else(|| obj.get("mime_type"))
-        .and_then(JsonValue::as_str)
-        .ok_or("image() object requires non-empty `mimeType`")?;
-    validate_image_item(mime, data)
-}
-
-fn parse_data_uri(uri: &str) -> Result<OutputItem, String> {
-    let Some((scheme, rest)) = uri.split_once(':') else {
-        return Err("invalid image URL; pass a base64 data: URI".to_string());
-    };
-    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
-        return Err("remote http(s) image URLs are not supported; pass a data: URI".to_string());
-    }
-    if !scheme.eq_ignore_ascii_case("data") {
-        return Err("invalid image URL; pass a base64 data: URI".to_string());
-    }
-    let (meta, data) = rest
-        .split_once(',')
-        .ok_or("invalid data: URI (missing comma)")?;
-    let (mime, _) = meta
-        .rsplit_once(';')
-        .filter(|(_, enc)| enc.eq_ignore_ascii_case("base64"))
-        .ok_or("data: URI must be base64-encoded")?;
-    validate_image_item(mime, data)
+    let obj = v8::Local::<v8::Object>::try_from(val)
+        .map_err(|_| "image() expects a data: URI or image object".to_string())?;
+    parse_image_object(scope, obj)
 }
 
 fn store_callback(
@@ -1299,6 +1214,21 @@ fn store_callback(
         return;
     }
     let key = key_v8.to_rust_string_lossy(scope);
+    // `store(key, undefined)` (or omitting the value) deletes the persisted key.
+    if args.length() < 2 || args.get(1).is_undefined() {
+        if let Some(state) = scope.get_slot_mut::<RuntimeState>()
+            && !state.exit_requested
+        {
+            if let Some((_, prev_b)) = state.stored_values.remove(&key) {
+                state.stored_total_bytes =
+                    state.stored_total_bytes.saturating_sub(key.len() + prev_b);
+            }
+            state.stored_write_seq += 1;
+            let seq = state.stored_write_seq;
+            state.stored_writes.insert(key, (None, seq));
+        }
+        return;
+    }
     let (val, val_bytes) = match v8_to_raw_json(scope, args.get(1), MAX_STORED_VALUE_BYTES) {
         Ok(Some(pair)) => pair,
         Ok(None) => {
@@ -1348,7 +1278,39 @@ fn store_callback(
     state
         .stored_values
         .insert(key.clone(), (Arc::clone(&val), val_bytes));
-    state.stored_writes.insert(key, (val, val_bytes, seq));
+    state
+        .stored_writes
+        .insert(key, (Some((val, val_bytes)), seq));
+}
+
+fn store_keys_callback(
+    scope: &mut v8::PinScope<'_, '_>,
+    _args: v8::FunctionCallbackArguments,
+    mut retval: v8::ReturnValue<v8::Value>,
+) {
+    let mut keys: Vec<String> = scope
+        .get_slot::<RuntimeState>()
+        .map(|s| s.stored_values.keys().cloned().collect())
+        .unwrap_or_default();
+    keys.sort();
+    let arr = v8::Array::new(scope, keys.len() as i32);
+    for (i, k) in keys.iter().enumerate() {
+        if let Some(js_k) = v8::String::new(scope, k) {
+            let _ = arr.set_index(scope, i as u32, js_k.into());
+        }
+    }
+    retval.set(arr.into());
+}
+
+fn perf_now_callback(
+    scope: &mut v8::PinScope<'_, '_>,
+    _args: v8::FunctionCallbackArguments,
+    mut retval: v8::ReturnValue<v8::Value>,
+) {
+    let ms = scope
+        .get_slot::<RuntimeState>()
+        .map_or(0.0, |s| s.started_at.elapsed().as_secs_f64() * 1000.0);
+    retval.set(v8::Number::new(scope, ms).into());
 }
 
 fn load_callback(
@@ -1565,35 +1527,13 @@ fn v8_to_raw_json(
         ));
     }
     let json = s.to_rust_string_lossy(&tc);
-    if json.contains("$serde_json::private::")
-        && [
-            r#"{"$serde_json::private::RawValue":"#,
-            r#","$serde_json::private::RawValue":"#,
-            r#"{"$serde_json::private::Number":"#,
-            r#","$serde_json::private::Number":"#,
-        ]
-        .iter()
-        .any(|k| json.contains(k))
-    {
+    if contains_reserved_serde_key(&json) {
         return Err("reserved JSON key is not permitted".to_string());
     }
     let raw = RawValue::from_string(json)
         .map_err(|e| format!("failed to serialize JavaScript value: {e}"))?;
     let bytes = raw.get().len();
     Ok(Some((raw, bytes)))
-}
-
-fn v8_to_json(
-    scope: &mut v8::PinScope<'_, '_>,
-    val: v8::Local<'_, v8::Value>,
-    max_bytes: usize,
-) -> Result<Option<(JsonValue, usize)>, String> {
-    let Some((raw, len)) = v8_to_raw_json(scope, val, max_bytes)? else {
-        return Ok(None);
-    };
-    let parsed: JsonValue = serde_json::from_str(raw.get())
-        .map_err(|e| format!("failed to serialize JavaScript value: {e}"))?;
-    Ok(Some((parsed, len)))
 }
 
 fn raw_json_to_v8<'s>(

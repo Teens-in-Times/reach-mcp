@@ -170,7 +170,7 @@ impl ServerHandler for Hand {
                     .map(|(data, mime_type)| ContentBlock::image(data, mime_type))
                     .collect();
                 let is_err = cell.is_error();
-                let value = serde_json::to_value(&cell).expect("cell output");
+                let value = serde_json::to_value(cell.structured_meta()).expect("cell meta");
                 return Ok((text, value, is_err, images));
             }
 

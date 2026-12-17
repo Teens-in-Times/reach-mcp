@@ -201,12 +201,36 @@ fn prepare_inner(
             Failure::new(Code::Internal, e.to_string(), "Inspect recovery storage.")
         })?;
         line.push(b'\n');
+        struct CleanupGuard {
+            path: Option<PathBuf>,
+            is_dir: bool,
+        }
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                if let Some(p) = self.path.take() {
+                    if self.is_dir {
+                        let _ = fs::remove_dir_all(p);
+                    } else {
+                        let _ = fs::remove_file(p);
+                    }
+                }
+            }
+        }
         let path = flat_path(root, id);
         let mut f = open_create_new_ensuring_dir(root, &path)?;
-        f.write_all(&line)?;
-        if strict {
-            f.sync_all()?;
+        let mut guard = CleanupGuard {
+            path: Some(path),
+            is_dir: false,
+        };
+        if let Err(e) = f
+            .write_all(&line)
+            .and_then(|()| if strict { f.sync_all() } else { Ok(()) })
+        {
+            drop(f);
+            drop(guard);
+            return Err(e.into());
         }
+        guard.path = None;
         return Ok(PreparedJournal {
             manifest: m,
             hashes,
@@ -215,6 +239,14 @@ fn prepare_inner(
         });
     }
 
+    struct DirCleanupGuard(Option<PathBuf>);
+    impl Drop for DirCleanupGuard {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.take() {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+    }
     let directory = root.join(id.to_string());
     if let Err(e) = fs::create_dir(&directory) {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -224,6 +256,7 @@ fn prepare_inner(
             return Err(e.into());
         }
     }
+    let mut dir_guard = DirCleanupGuard(Some(directory.clone()));
     let mut disk_bytes = 0u64;
     for (i, c) in changes.iter().enumerate() {
         if let Some(b) = &c.before {
@@ -262,6 +295,7 @@ fn prepare_inner(
     };
     let manifest_len = persist_manifest_dir(root, &m, strict)?;
     disk_bytes += manifest_len;
+    dir_guard.0 = None;
     Ok(PreparedJournal {
         manifest: m,
         hashes,

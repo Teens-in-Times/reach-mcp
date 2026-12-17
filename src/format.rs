@@ -692,10 +692,11 @@ fn render_info(i: &Info) -> String {
         .map(|p| display_path(p).into_owned())
         .collect();
     format!(
-        "Reach {} ({}) shell={} available=[{}]\ncwd={}\nroots=[{}]\nprincipal={} scopes=[{}] profile={:?}\npty={} alt_screen={}",
+        "Reach {} ({}) shell={} js={} available=[{}]\ncwd={}\nroots=[{}]\nprincipal={} scopes=[{}] profile={:?}\npty={} alt_screen={}",
         i.version,
         i.os,
         i.shell,
+        i.js_engine,
         i.available_shells.join(","),
         display_path(&i.default_cwd),
         roots.join(", "),

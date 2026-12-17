@@ -44,6 +44,7 @@ impl Harness {
             shell: ShellKind::Auto,
             exec_limits: Default::default(),
             durability: Default::default(),
+            js_engine: Default::default(),
         };
         let hand = Hand::open(cfg).expect("open hand");
         Self {

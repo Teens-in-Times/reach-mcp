@@ -250,8 +250,57 @@ impl Default for Limits {
         }
     }
 }
+/// Compact tombstone for expired caller-provided `operation_id` tasks.
+/// Avoids retaining per-task `CancellationToken`, `tokio::sync::Mutex`, `Notify`, and
+/// stream locks across up to 10,000 permanent retry-ledger entries.
+struct ExpiredTombstone {
+    owner: String,
+    tool: Kind,
+    cwd: PathBuf,
+    submitted_ms: u64,
+    finished_ms: Option<u64>,
+    fingerprint: String,
+}
+impl ExpiredTombstone {
+    fn from_record(r: &Record) -> Self {
+        Self {
+            owner: r.owner.clone(),
+            tool: r.tool,
+            cwd: r.cwd.clone(),
+            submitted_ms: r.submitted_ms,
+            finished_ms: r.finished_ms,
+            fingerprint: r.fingerprint.clone(),
+        }
+    }
+    fn to_record(&self, id: Uuid) -> Record {
+        Record {
+            version: 3,
+            owner: self.owner.clone(),
+            task_id: id,
+            tool: self.tool,
+            cwd: self.cwd.clone(),
+            phase: Phase::Expired {},
+            submitted_ms: self.submitted_ms,
+            finished_ms: self.finished_ms,
+            fingerprint: self.fingerprint.clone(),
+            caller_id: true,
+        }
+    }
+    fn summary(&self, id: Uuid) -> Summary {
+        Summary {
+            task_id: id,
+            owner: self.owner.clone(),
+            tool: self.tool,
+            cwd: crate::policy::clean_path(&self.cwd),
+            status: State::Expired,
+            submitted_ms: self.submitted_ms,
+            finished_ms: self.finished_ms,
+        }
+    }
+}
 struct Registry {
     tasks: HashMap<Uuid, Arc<Task>>,
+    tombstones: HashMap<Uuid, ExpiredTombstone>,
     active_total: usize,
     active_by_owner: HashMap<String, usize>,
     retained_count: usize,
@@ -260,6 +309,39 @@ struct Registry {
     retained_oldest_ms: u64,
     unknown_log_tasks: usize,
 }
+impl Registry {
+    fn ledger_len(&self) -> usize {
+        self.tasks.len() + self.tombstones.len()
+    }
+    fn recount_retained(&mut self) {
+        let mut count = 0usize;
+        let mut log_bytes = 0u64;
+        let mut rec_bytes = 0u64;
+        let mut oldest = u64::MAX;
+        let mut unknown = 0usize;
+        for t in self.tasks.values() {
+            let r = t.record.lock().expect("task");
+            if !r.phase.is_terminal() || matches!(r.phase, Phase::Expired { .. }) {
+                continue;
+            }
+            let when = r.finished_ms.unwrap_or(r.submitted_ms);
+            count += 1;
+            log_bytes = log_bytes.saturating_add(t.log_bytes.load(Ordering::Acquire));
+            if t.recovery.load(Ordering::Acquire) {
+                rec_bytes = rec_bytes.saturating_add(t.recovery_bytes.load(Ordering::Acquire));
+            }
+            oldest = oldest.min(when);
+            if !t.log_sizes_known.load(Ordering::Acquire) {
+                unknown += 1;
+            }
+        }
+        self.retained_count = count;
+        self.retained_log_bytes = log_bytes;
+        self.retained_recovery_bytes = rec_bytes;
+        self.retained_oldest_ms = oldest;
+        self.unknown_log_tasks = unknown;
+    }
+}
 pub struct Jobs {
     root: PathBuf,
     recovery_root: PathBuf,
@@ -267,6 +349,7 @@ pub struct Jobs {
     registry: Mutex<Registry>,
     cleanup_pending: Mutex<HashSet<Uuid>>,
     cleanup_running: AtomicBool,
+    cleanup_dirty: AtomicBool,
     limits: Limits,
     pub mutation_gate: Arc<tokio::sync::Mutex<()>>,
     pub slots: Arc<tokio::sync::Semaphore>,
@@ -379,6 +462,7 @@ impl Jobs {
         let recovery_root = root.join("recovery");
         fs::create_dir_all(&recovery_root)?;
         let mut tasks = HashMap::new();
+        let mut tombstones = HashMap::new();
         let mut retained_count = 0usize;
         let mut retained_log_bytes = 0u64;
         let mut retained_recovery_bytes = 0u64;
@@ -389,7 +473,7 @@ impl Jobs {
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            if tasks.len() >= limits.ledger {
+            if tasks.len() + tombstones.len() >= limits.ledger {
                 return Err(Failure::new(
                     Code::CapacityExceeded,
                     "Task ledger exceeds configured capacity",
@@ -424,6 +508,11 @@ impl Jobs {
             }
             let id = record.task_id;
             let is_expired = matches!(record.phase, Phase::Expired { .. });
+            if is_expired && record.caller_id {
+                tombstones.insert(id, ExpiredTombstone::from_record(&record));
+                cleanup_pending.insert(id);
+                continue;
+            }
             let is_shell = record.tool == Kind::Shell;
             let when = record.finished_ms.unwrap_or(record.submitted_ms);
             let t = task(record);
@@ -461,6 +550,7 @@ impl Jobs {
             durability,
             registry: Mutex::new(Registry {
                 tasks,
+                tombstones,
                 active_total: 0,
                 active_by_owner: HashMap::new(),
                 retained_count,
@@ -471,6 +561,7 @@ impl Jobs {
             }),
             cleanup_pending: Mutex::new(cleanup_pending),
             cleanup_running: AtomicBool::new(false),
+            cleanup_dirty: AtomicBool::new(false),
             slots: Arc::new(tokio::sync::Semaphore::new(limits.workers)),
             mutation_gate: Arc::new(tokio::sync::Mutex::new(())),
             limits,
@@ -596,8 +687,19 @@ impl Jobs {
             }
             return Ok((t.clone(), false));
         }
+        if let Some(tomb) = reg.tombstones.get(&id) {
+            if tomb.owner != owner {
+                return Err(not_found());
+            }
+            if tomb.fingerprint != fingerprint {
+                return Err(Failure::conflict(
+                    "operation_id belongs to different arguments; nothing was executed",
+                ));
+            }
+            return Ok((task(tomb.to_record(id)), false));
+        }
         let owned = reg.active_by_owner.get(owner).copied().unwrap_or(0);
-        if reg.tasks.len() >= self.limits.ledger
+        if reg.ledger_len() >= self.limits.ledger
             || reg.active_total >= self.limits.active
             || owned >= self.limits.per_owner
         {
@@ -648,6 +750,15 @@ impl Jobs {
         Ok(true)
     }
     pub fn finish(&self, t: &Task, completion: Completion) {
+        if matches!(
+            completion,
+            Completion::Cancelled {
+                not_started: true,
+                ..
+            }
+        ) {
+            t.log_sizes_known.store(true, Ordering::Release);
+        }
         let (owner, when) = {
             let mut r = t.record.lock().expect("task");
             if r.phase.is_terminal() {
@@ -707,13 +818,14 @@ impl Jobs {
         self.snapshot(t)
     }
     pub fn get(&self, id: Uuid) -> Result<Arc<Task>> {
-        self.registry
-            .lock()
-            .expect("task registry")
-            .tasks
-            .get(&id)
-            .cloned()
-            .ok_or_else(not_found)
+        let reg = self.registry.lock().expect("task registry");
+        if let Some(t) = reg.tasks.get(&id) {
+            return Ok(t.clone());
+        }
+        if let Some(tomb) = reg.tombstones.get(&id) {
+            return Ok(task(tomb.to_record(id)));
+        }
+        Err(not_found())
     }
     pub fn get_owned(&self, owner: &str, id: Uuid) -> Result<Arc<Task>> {
         let t = self.get(id)?;
@@ -773,17 +885,24 @@ impl Jobs {
         }
     }
     pub fn list(&self, owner: &str, cwd: Option<&Path>, limit: usize) -> List {
-        let mut records = self
-            .registry
-            .lock()
-            .expect("task registry")
+        let reg = self.registry.lock().expect("task registry");
+        let mut records: Vec<Summary> = reg
             .tasks
             .values()
             .filter_map(|t| {
                 let r = t.record.lock().expect("task");
                 (r.owner == owner && cwd.is_none_or(|cwd| r.cwd == cwd)).then(|| Self::summary(&r))
             })
-            .collect::<Vec<_>>();
+            .chain(
+                reg.tombstones
+                    .iter()
+                    .filter(|&(&_, tomb)| {
+                        tomb.owner == owner && cwd.is_none_or(|cwd| tomb.cwd == cwd)
+                    })
+                    .map(|(&id, tomb)| tomb.summary(id)),
+            )
+            .collect();
+        drop(reg);
         records.sort_by_key(|r| std::cmp::Reverse(r.submitted_ms));
         let total = records.len();
         records.truncate(limit);
@@ -794,14 +913,14 @@ impl Jobs {
         }
     }
     pub fn summaries(&self, limit: usize) -> Vec<Summary> {
-        let mut rows = self
-            .registry
-            .lock()
-            .expect("task registry")
+        let reg = self.registry.lock().expect("task registry");
+        let mut rows: Vec<Summary> = reg
             .tasks
             .values()
             .map(|t| Self::summary(&t.record.lock().expect("task")))
-            .collect::<Vec<_>>();
+            .chain(reg.tombstones.iter().map(|(&id, tomb)| tomb.summary(id)))
+            .collect();
+        drop(reg);
         rows.sort_by_key(|r| {
             (
                 matches!(r.status, State::Queued | State::Running)
@@ -947,28 +1066,64 @@ impl Jobs {
     }
     pub fn ledger_stats(&self) -> (usize, usize) {
         (
-            self.registry.lock().expect("task registry").tasks.len(),
+            self.registry.lock().expect("task registry").ledger_len(),
             self.limits.ledger,
         )
     }
     /// Expire payloads before deleting data. Retry fingerprints remain durable tombstones.
-    /// Overlapping runs are skipped, not queued: expiry is idempotent and the next
-    /// finish/submit/maintenance pass completes whatever this run leaves behind.
+    /// Concurrent callers coalesce via `cleanup_dirty` so no finish event is ever missed.
     pub fn cleanup(&self) -> Result<()> {
         if self
             .cleanup_running
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
+            self.cleanup_dirty.store(true, Ordering::Release);
             return Ok(());
         }
-        let result = self.cleanup_pass();
-        self.cleanup_running.store(false, Ordering::Release);
-        result
+        loop {
+            self.cleanup_dirty.store(false, Ordering::Release);
+            let result = self.cleanup_pass();
+            if result.is_err() || !self.cleanup_dirty.load(Ordering::Acquire) {
+                self.cleanup_running.store(false, Ordering::Release);
+                if result.is_ok()
+                    && self.cleanup_dirty.swap(false, Ordering::AcqRel)
+                    && self
+                        .cleanup_running
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    continue;
+                }
+                return result;
+            }
+        }
+    }
+    fn remove_task_artifacts(
+        &self,
+        id: Uuid,
+        remove_logs: bool,
+        remove_recovery: bool,
+    ) -> Result<()> {
+        if remove_logs {
+            let paths = self.logs(id);
+            for p in [paths.0, paths.1] {
+                if let Err(e) = fs::remove_file(p)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(e.into());
+                }
+            }
+        }
+        if remove_recovery {
+            crate::journal::remove(&self.recovery_root, id)?;
+        }
+        Ok(())
     }
     /// Registry access happens in one short snapshot; size accounting uses cached per-task byte
-    /// totals (avoiding O(N) disk stats on every finish), and ephemeral evictions delete directly
-    /// without writing a throwaway `Phase::Expired` tombstone first.
+    /// totals (avoiding O(N) disk stats on every finish), ephemeral evictions delete files BEFORE
+    /// dropping from memory, and retained counters are always recounted under lock so concurrent
+    /// `finish()` calls can never be overwritten with stale snapshots.
     fn cleanup_pass(&self) -> Result<()> {
         let has_pending = !self
             .cleanup_pending
@@ -1008,9 +1163,8 @@ impl Jobs {
         let mut logs = 0u64;
         let mut recovery = 0u64;
         let mut retained = 0usize;
-        let mut oldest_retained = u64::MAX;
-        let mut expired_tombstones = Vec::new();
-        let mut ephemeral_evict: Vec<(Uuid, u64, bool)> = Vec::new();
+        let mut expired_tombstones: Vec<(Uuid, ExpiredTombstone)> = Vec::new();
+        let mut ephemeral_evict: Vec<(Uuid, Arc<Task>, u64, bool)> = Vec::new();
 
         for (when, id, t) in ended {
             let log_size = if t.log_sizes_known.load(Ordering::Acquire) {
@@ -1039,105 +1193,134 @@ impl Jobs {
                     let mut expired_record = r.clone();
                     expired_record.phase = Phase::Expired {};
                     Self::persist_rewrite(&self.root, &expired_record, self.durability)?;
+                    let tomb = ExpiredTombstone::from_record(&expired_record);
                     *r = expired_record;
-                    expired_tombstones.push(id);
+                    expired_tombstones.push((id, tomb));
                     t.changed.notify_waiters();
                 } else {
-                    r.phase = Phase::Expired {};
-                    t.changed.notify_waiters();
-                    ephemeral_evict.push((id, log_size, had_recovery));
+                    // Defer mutating `r.phase` until disk removal succeeds so a transient I/O
+                    // failure never orphans an ephemeral task in `reg.tasks` as skipped `Expired`.
+                    ephemeral_evict.push((id, t.clone(), log_size, had_recovery));
                 }
             } else {
                 logs += log_size;
                 recovery += recovery_size;
                 retained += 1;
-                oldest_retained = oldest_retained.min(when);
             }
         }
 
-        // Update registry counters immediately after classification.
-        {
+        // Convert expired caller-ID tasks into lightweight tombstones immediately.
+        let mut expired_ids = Vec::with_capacity(expired_tombstones.len());
+        if !expired_tombstones.is_empty() {
             let mut reg = self.registry.lock().expect("task registry");
-            reg.retained_count = retained;
-            reg.retained_log_bytes = logs;
-            reg.retained_recovery_bytes = recovery;
-            reg.retained_oldest_ms = oldest_retained;
-            reg.unknown_log_tasks = 0;
+            for (id, tomb) in expired_tombstones {
+                reg.tasks.remove(&id);
+                reg.tombstones.insert(id, tomb);
+                expired_ids.push(id);
+            }
         }
 
-        // Directly reclaim ephemeral tasks without writing a throwaway Expired tombstone.
-        for (id, log_size, had_recovery) in ephemeral_evict {
-            if log_size > 0 {
-                let paths = self.logs(id);
-                for p in [paths.0, paths.1] {
-                    if let Err(e) = fs::remove_file(p)
-                        && e.kind() != std::io::ErrorKind::NotFound
-                    {
-                        return Err(e.into());
-                    }
-                }
-            }
-            if had_recovery {
-                crate::journal::remove(&self.recovery_root, id)?;
-            }
-            let record_path = self.root.join(format!("{id}.json"));
-            if let Err(e) = fs::remove_file(&record_path)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(e.into());
-            }
-            self.registry
-                .lock()
-                .expect("task registry")
-                .tasks
-                .remove(&id);
-        }
+        let mut first_err: Option<Failure> = None;
 
-        // Finish deletions for caller-ID tombstones and any startup-pending Expired tasks.
-        if !expired_tombstones.is_empty() || has_pending {
-            let mut pending = self.cleanup_pending.lock().expect("cleanup queue");
-            pending.extend(expired_tombstones);
-            let mut reclaim_ephemeral = Vec::new();
-            for id in pending.iter().copied().collect::<Vec<_>>() {
-                let paths = self.logs(id);
-                for p in [paths.0, paths.1] {
-                    if let Err(e) = fs::remove_file(p)
-                        && e.kind() != std::io::ErrorKind::NotFound
-                    {
-                        return Err(e.into());
-                    }
+        // Directly reclaim ephemeral tasks: delete disk artifacts FIRST, then evict from memory.
+        // If one deletion fails, enqueue it into `cleanup_pending` and continue cleaning others.
+        for (id, t, log_size, had_recovery) in ephemeral_evict {
+            let res = (|| -> Result<()> {
+                self.remove_task_artifacts(id, log_size > 0, had_recovery)?;
+                let record_path = self.root.join(format!("{id}.json"));
+                if let Err(e) = fs::remove_file(&record_path)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(e.into());
                 }
-                crate::journal::remove(&self.recovery_root, id)?;
-                pending.remove(&id);
-                reclaim_ephemeral.push(id);
-            }
-            drop(pending);
-            for id in reclaim_ephemeral {
-                let is_ephemeral = self
-                    .registry
-                    .lock()
-                    .expect("task registry")
-                    .tasks
-                    .get(&id)
-                    .is_some_and(|t| {
-                        let r = t.record.lock().expect("task");
-                        !r.caller_id && matches!(r.phase, Phase::Expired {})
-                    });
-                if is_ephemeral {
-                    let record_path = self.root.join(format!("{id}.json"));
-                    if let Err(e) = fs::remove_file(&record_path)
-                        && e.kind() != std::io::ErrorKind::NotFound
-                    {
-                        return Err(e.into());
-                    }
+                Ok(())
+            })();
+            match res {
+                Ok(()) => {
+                    t.record.lock().expect("task").phase = Phase::Expired {};
+                    t.changed.notify_waiters();
                     self.registry
                         .lock()
                         .expect("task registry")
                         .tasks
                         .remove(&id);
                 }
+                Err(e) => {
+                    self.cleanup_pending
+                        .lock()
+                        .expect("cleanup queue")
+                        .insert(id);
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
             }
         }
-        Ok(())
+
+        // Finish deletions for caller-ID tombstones and any pending/failed tasks.
+        if !expired_ids.is_empty() || has_pending {
+            let pending_ids: Vec<Uuid> = {
+                let mut pending = self.cleanup_pending.lock().expect("cleanup queue");
+                pending.extend(expired_ids);
+                pending.iter().copied().collect()
+            };
+            for id in pending_ids {
+                let res = (|| -> Result<()> {
+                    self.remove_task_artifacts(id, true, true)?;
+                    let is_ephemeral = self
+                        .registry
+                        .lock()
+                        .expect("task registry")
+                        .tasks
+                        .get(&id)
+                        .is_some_and(|t| !t.record.lock().expect("task").caller_id);
+                    if is_ephemeral {
+                        let record_path = self.root.join(format!("{id}.json"));
+                        if let Err(e) = fs::remove_file(&record_path)
+                            && e.kind() != std::io::ErrorKind::NotFound
+                        {
+                            return Err(e.into());
+                        }
+                        if let Some(t) = self
+                            .registry
+                            .lock()
+                            .expect("task registry")
+                            .tasks
+                            .remove(&id)
+                        {
+                            t.record.lock().expect("task").phase = Phase::Expired {};
+                            t.changed.notify_waiters();
+                        }
+                    }
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => {
+                        self.cleanup_pending
+                            .lock()
+                            .expect("cleanup queue")
+                            .remove(&id);
+                    }
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Recount retained stats under lock from live `reg.tasks` (which excludes tombstones)
+        // so concurrent `finish()` calls during disk I/O are never lost or drifted.
+        self.registry
+            .lock()
+            .expect("task registry")
+            .recount_retained();
+
+        if let Some(err) = first_err {
+            Err(err)
+        } else {
+            Ok(())
+        }
     }
 }

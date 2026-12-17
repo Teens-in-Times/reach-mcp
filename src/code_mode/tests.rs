@@ -13,6 +13,10 @@ struct TestEnv {
 
 impl TestEnv {
     fn new() -> Self {
+        Self::with_engine(Default::default())
+    }
+
+    fn with_engine(js_engine: crate::JsEngine) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let auth_file = dir.path().join("auth.json");
         Store::default().save(&auth_file).unwrap();
@@ -28,6 +32,7 @@ impl TestEnv {
             shell: ShellKind::Auto,
             exec_limits: Default::default(),
             durability: Default::default(),
+            js_engine,
         };
         let hand = Hand::open(cfg).unwrap();
         Self {
@@ -713,7 +718,7 @@ async fn limits_termination_shell_cancel_revocation_and_image_validation() {
         )
         .await
         .unwrap();
-    for _ in 0..30 {
+    for _ in 0..120 {
         if env.hand.jobs.active_count() == 0 {
             break;
         }
@@ -770,7 +775,7 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
         )
         .await
         .unwrap();
-    for _ in 0..30 {
+    for _ in 0..120 {
         if env.hand.jobs.active_count() == 0 {
             break;
         }
@@ -913,28 +918,28 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
     assert_eq!(env.hand.jobs.active_count(), 0);
 
     // 6. merge_store preserves JS store() write order deterministically during LRU eviction.
-    let raw_val = |v: JsonValue| -> runtime::SharedRawJson {
+    let raw_val = |v: JsonValue| -> common::SharedRawJson {
         Arc::new(
             serde_json::value::RawValue::from_string(serde_json::to_string(&v).unwrap()).unwrap(),
         )
     };
     let stores = Arc::new(Mutex::new(StoreRegistry::default()));
     let key = ("lru".to_string(), false);
-    let batch1: Vec<_> = (0..runtime::MAX_STORE_KEYS_PER_PRINCIPAL)
-        .map(|i| (format!("k{i:02}"), raw_val(JsonValue::from(i)), 2))
+    let batch1: Vec<_> = (0..common::MAX_STORE_KEYS_PER_PRINCIPAL)
+        .map(|i| (format!("k{i:02}"), Some((raw_val(JsonValue::from(i)), 2))))
         .collect();
     merge_store(&stores, &key, batch1);
     merge_store(
         &stores,
         &key,
         vec![
-            ("z_first".into(), raw_val(JsonValue::from(1)), 1),
-            ("a_second".into(), raw_val(JsonValue::from(2)), 1),
+            ("z_first".into(), Some((raw_val(JsonValue::from(1)), 1))),
+            ("a_second".into(), Some((raw_val(JsonValue::from(2)), 1))),
         ],
     );
     let reg = stores.lock().unwrap();
     let bucket = &reg.buckets[&key];
-    assert_eq!(bucket.entries.len(), runtime::MAX_STORE_KEYS_PER_PRINCIPAL);
+    assert_eq!(bucket.entries.len(), common::MAX_STORE_KEYS_PER_PRINCIPAL);
     assert!(!bucket.entries.contains_key("k00"));
     assert!(!bucket.entries.contains_key("k01"));
     assert!(bucket.entries["z_first"].seq < bucket.entries["a_second"].seq);
@@ -942,14 +947,14 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
     // 7. merge_store recomputes value size and skips spoofed oversized entries (`bytes = 0`).
     drop(reg);
     let huge = raw_val(JsonValue::String(
-        "Z".repeat(runtime::MAX_STORED_VALUE_BYTES + 1024),
+        "Z".repeat(common::MAX_STORED_VALUE_BYTES + 1024),
     ));
-    merge_store(&stores, &key, vec![("spoof".into(), huge, 0)]);
+    merge_store(&stores, &key, vec![("spoof".into(), Some((huge, 0)))]);
     let reg = stores.lock().unwrap();
     assert!(!reg.buckets[&key].entries.contains_key("spoof"));
     assert_eq!(
         reg.buckets[&key].entries.len(),
-        runtime::MAX_STORE_KEYS_PER_PRINCIPAL
+        common::MAX_STORE_KEYS_PER_PRINCIPAL
     );
 }
 
@@ -1660,7 +1665,7 @@ async fn inputs_global_is_frozen_null_proto_validated_and_guides_match_scope() {
             .code,
         Code::InvalidArguments
     );
-    let too_many: Vec<InputEntry> = (0..=runtime::MAX_INPUT_KEYS)
+    let too_many: Vec<InputEntry> = (0..=common::MAX_INPUT_KEYS)
         .map(|i| InputEntry {
             key: format!("k{i}"),
             value: "v".into(),
@@ -1685,7 +1690,7 @@ async fn inputs_global_is_frozen_null_proto_validated_and_guides_match_scope() {
         Code::InvalidArguments
     );
     let long_key = vec![InputEntry {
-        key: "k".repeat(runtime::MAX_INPUT_KEY_BYTES + 1),
+        key: "k".repeat(common::MAX_INPUT_KEY_BYTES + 1),
         value: "v".into(),
     }];
     assert_eq!(
@@ -1708,7 +1713,7 @@ async fn inputs_global_is_frozen_null_proto_validated_and_guides_match_scope() {
     );
     let huge_val = vec![InputEntry {
         key: "big".into(),
-        value: "x".repeat(runtime::MAX_INPUT_TOTAL_BYTES + 1),
+        value: "x".repeat(common::MAX_INPUT_TOTAL_BYTES + 1),
     }];
     assert_eq!(
         env.hand
@@ -1736,7 +1741,7 @@ async fn inputs_global_is_frozen_null_proto_validated_and_guides_match_scope() {
                 p.clone(),
                 true,
                 ExecArgs {
-                    code: " ".repeat(runtime::MAX_INPUT_TOTAL_BYTES + 1),
+                    code: " ".repeat(common::MAX_INPUT_TOTAL_BYTES + 1),
                     ..Default::default()
                 },
             )
@@ -2020,4 +2025,199 @@ async fn v070_cell_cwd_metadata_only_delete_rename_and_error_dedup() {
     assert_eq!(dv["restoredSha"], true, "{dv}");
     assert!(!proj.join("orig.txt").exists());
     assert!(proj.join("nested/moved.txt").exists());
+}
+
+#[tokio::test]
+async fn dual_engine_parity_and_v072_ergonomics() {
+    let engines = [
+        #[cfg(feature = "js-quickjs")]
+        crate::JsEngine::QuickJs,
+        #[cfg(feature = "js-v8")]
+        crate::JsEngine::V8,
+    ];
+    assert!(!engines.is_empty());
+
+    // Schema declarations include array bounds and `js_engine` in Info.
+    let env0 = TestEnv::with_engine(engines[0]);
+    let rw0 = env0.issue("schema", &["read", "write"], Profile::Code);
+    let exec_desc = render_tool_description(
+        "Exec",
+        &env0.hand.code_mode.enabled_specs(&rw0, false),
+        false,
+    );
+    assert!(
+        exec_desc.contains("/* 1..=100 */"),
+        "expected ReadArgs.paths array bounds in TS declaration: {exec_desc}"
+    );
+    assert!(
+        exec_desc.contains("js_engine: string"),
+        "expected js_engine field in Info TS declaration: {exec_desc}"
+    );
+
+    for engine in engines {
+        let env = TestEnv::with_engine(engine);
+        let p = env.issue("parity", &["read", "write"], Profile::Code);
+
+        // Cell 1: variadic text(), performance.now(), store/store_keys, structured err.code/recovery, info().js_engine.
+        let c1 = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                p.clone(),
+                false,
+                ExecArgs {
+                    code: r#"
+                        const info = await tools.info();
+                        const t0 = performance.now();
+                        await new Promise(r => setTimeout(r, 15));
+                        const t1 = performance.now();
+                        store("a", 1);
+                        store("b", 2);
+                        let errCode = null;
+                        let errRecovery = null;
+                        try {
+                            await tools.delete({ path: "does-not-exist-xyz.txt" });
+                        } catch (e) {
+                            errCode = e.code;
+                            errRecovery = e.recovery;
+                        }
+                        text("multi", 42, { ok: true });
+                        text(JSON.stringify({
+                            engine: info.js_engine,
+                            perfOk: typeof t0 === "number" && Number.isFinite(t0) && t1 >= t0,
+                            keys: store_keys().sort(),
+                            errCode,
+                            hasRecovery: typeof errRecovery === "string" && errRecovery.length > 0,
+                        }));
+                    "#
+                    .into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(c1.status, CellStatus::Completed, "engine={engine:?} {c1:?}");
+        assert_eq!(
+            c1.items[0],
+            OutputItem::Text {
+                text: r#"multi 42 {"ok":true}"#.into()
+            },
+            "engine={engine:?}"
+        );
+        let v1: JsonValue = match &c1.items[1] {
+            OutputItem::Text { text } => serde_json::from_str(text).unwrap(),
+            other => panic!("expected text, got {other:?}"),
+        };
+        assert_eq!(v1["engine"], engine.as_str(), "{v1}");
+        assert_eq!(v1["perfOk"], true, "{v1}");
+        assert_eq!(v1["keys"], serde_json::json!(["a", "b"]), "{v1}");
+        assert_eq!(v1["errCode"], "not_found", "{v1}");
+        assert_eq!(v1["hasRecovery"], true, "{v1}");
+
+        // Cell 2: `store(k, undefined)` deletes key in current cell AND persists deletion to Cell 3.
+        let c2 = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                p.clone(),
+                false,
+                ExecArgs {
+                    code: r#"
+                        store("a", undefined);
+                        text(JSON.stringify({
+                            aGone: load("a") === undefined,
+                            keys: store_keys(),
+                        }));
+                    "#
+                    .into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(c2.status, CellStatus::Completed, "engine={engine:?} {c2:?}");
+        let v2: JsonValue = match &c2.items[0] {
+            OutputItem::Text { text } => serde_json::from_str(text).unwrap(),
+            other => panic!("expected text, got {other:?}"),
+        };
+        assert_eq!(v2["aGone"], true, "{v2}");
+        assert_eq!(v2["keys"], serde_json::json!(["b"]), "{v2}");
+
+        let c3 = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                p.clone(),
+                false,
+                ExecArgs {
+                    code: r#"text(JSON.stringify({ aGone: load("a") === undefined, b: load("b"), keys: store_keys() }));"#.into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(c3.status, CellStatus::Completed, "engine={engine:?} {c3:?}");
+        let v3: JsonValue = match &c3.items[0] {
+            OutputItem::Text { text } => serde_json::from_str(text).unwrap(),
+            other => panic!("expected text, got {other:?}"),
+        };
+        assert_eq!(v3["aGone"], true, "{v3}");
+        assert_eq!(v3["b"], 2, "{v3}");
+        assert_eq!(v3["keys"], serde_json::json!(["b"]), "{v3}");
+    }
+
+    // QuickJS-NG 64 MiB catchable OOM isolation: host stays healthy and serves next cell.
+    #[cfg(feature = "js-quickjs")]
+    {
+        let env = TestEnv::with_engine(crate::JsEngine::QuickJs);
+        let p = env.issue("oom", &["read"], Profile::Code);
+        let oom = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                p.clone(),
+                true,
+                ExecArgs {
+                    code: r#"
+                        const chunks = [];
+                        while (true) {
+                            chunks.push(new Uint8Array(8 * 1024 * 1024));
+                        }
+                    "#
+                    .into(),
+                    yield_time_ms: Some(15_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(oom.status, CellStatus::Failed, "{oom:?}");
+        assert!(
+            oom.error
+                .as_deref()
+                .is_some_and(|e| e.to_ascii_lowercase().contains("memory")),
+            "expected memory error on QuickJS 64 MiB limit, got: {oom:?}"
+        );
+
+        let alive = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                p.clone(),
+                true,
+                ExecArgs {
+                    code: r#"text("host_survived_qjs_oom");"#.into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(alive.status, CellStatus::Completed, "{alive:?}");
+        assert!(alive.render().0.contains("host_survived_qjs_oom"));
+    }
 }

@@ -185,9 +185,107 @@ pub enum ReadEntry {
     Error(PathFailure),
 }
 
-/// Bounded in-memory snapshot LRU owned by each `Hand` instance for conditional diff-reads
-/// (`since_sha256`) and edit-conflict diffs. Entries are strictly scoped by
-/// `(owner, canonical_path, sha256)` so one principal can never read another principal's
+/// Pre-analyzed UTF-8 text snapshot shared zero-copy across warm reads, paginated slicing,
+/// conditional `since_sha256` diffs, and edit-conflict diffs.
+#[derive(Debug)]
+pub struct CachedSnapshot {
+    pub bytes: Arc<[u8]>,
+    pub sha256: String,
+    pub stamp: Option<(u64, std::time::SystemTime)>,
+    pub encoding: Encoding,
+    pub line_endings: LineEndings,
+    pub total_lines: usize,
+    /// Byte offsets (relative to `body_text` after optional UTF-8 BOM) for each 1-based line start.
+    pub line_offsets: Vec<u32>,
+}
+
+impl CachedSnapshot {
+    /// Analyze raw UTF-8 bytes in a single SIMD pass (encoding + line endings + line start offsets).
+    pub fn from_utf8_bytes(
+        bytes: Vec<u8>,
+        precomputed_sha: Option<String>,
+        stamp: Option<(u64, std::time::SystemTime)>,
+    ) -> Result<Self, Failure> {
+        let full_text = crate::changes::text(&bytes)?;
+        let (encoding, body_text) = if let Some(stripped) = full_text.strip_prefix('\u{feff}') {
+            (Encoding::Utf8Bom, stripped)
+        } else {
+            (Encoding::Utf8, full_text)
+        };
+        let body_bytes = body_text.as_bytes();
+        let mut lf = 0usize;
+        let mut crlf = 0usize;
+        let mut lone_cr = 0usize;
+        let mut line_offsets = Vec::new();
+        if !bytes.is_empty() {
+            line_offsets.push(0u32);
+        }
+        let mut i = 0usize;
+        while let Some(rel) = memchr::memchr2(b'\r', b'\n', &body_bytes[i..]) {
+            let pos = i + rel;
+            if body_bytes[pos] == b'\r' {
+                if body_bytes.get(pos + 1) == Some(&b'\n') {
+                    crlf += 1;
+                    i = pos + 2;
+                    if i < body_bytes.len() {
+                        line_offsets.push(i as u32);
+                    }
+                } else {
+                    lone_cr += 1;
+                    i = pos + 1;
+                }
+            } else {
+                lf += 1;
+                i = pos + 1;
+                if i < body_bytes.len() {
+                    line_offsets.push(i as u32);
+                }
+            }
+        }
+        let total_lines = line_offsets.len();
+        let sha256 = precomputed_sha.unwrap_or_else(|| hash(&bytes));
+        Ok(Self {
+            bytes: Arc::from(bytes),
+            sha256,
+            stamp,
+            encoding,
+            line_endings: LineEndings { lf, crlf, lone_cr },
+            total_lines,
+            line_offsets,
+        })
+    }
+
+    fn from_raw_bytes(
+        bytes: Vec<u8>,
+        sha256: String,
+        stamp: Option<(u64, std::time::SystemTime)>,
+    ) -> Self {
+        if let Ok(snap) = Self::from_utf8_bytes(bytes.clone(), Some(sha256.clone()), stamp) {
+            return snap;
+        }
+        Self {
+            bytes: Arc::from(bytes),
+            sha256,
+            stamp: None,
+            encoding: Encoding::Utf8,
+            line_endings: LineEndings {
+                lf: 0,
+                crlf: 0,
+                lone_cr: 0,
+            },
+            total_lines: 0,
+            line_offsets: Vec::new(),
+        }
+    }
+
+    pub fn mem_bytes(&self) -> usize {
+        self.bytes.len() + self.line_offsets.len() * std::mem::size_of::<u32>()
+    }
+}
+
+/// Bounded in-memory snapshot LRU owned by each `Hand` instance for warm/paginated reads,
+/// conditional diff-reads (`since_sha256`), and edit-conflict diffs. Entries are strictly scoped
+/// by `(owner, canonical_path, sha256)` so one principal can never read another principal's
 /// snapshots or diff against an unrelated file.
 #[derive(Default)]
 pub struct SnapshotCache {
@@ -198,66 +296,165 @@ struct SnapshotKey {
     path: PathBuf,
     sha256: String,
 }
+struct SnapshotEntry {
+    snap: Arc<CachedSnapshot>,
+    stamp: Option<(u64, std::time::SystemTime)>,
+}
 #[derive(Default)]
 struct SnapshotState {
-    entries: std::collections::VecDeque<(SnapshotKey, Vec<u8>)>,
+    entries: std::collections::VecDeque<(SnapshotKey, SnapshotEntry)>,
     total_bytes: usize,
     outlines: std::collections::VecDeque<((PathBuf, String), Arc<ParsedOutline>)>,
 }
 impl SnapshotCache {
     const MAX_ENTRIES: usize = 64;
     const MAX_OUTLINES: usize = 64;
-    const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
-    pub(crate) const MAX_SINGLE_FILE: usize = 2 * 1024 * 1024;
+    const MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+    pub(crate) const MAX_SINGLE_FILE: usize = 1024 * 1024;
+    /// Guard against coarse filesystem mtime ticks (~15.6 ms on Windows NTFS): only trust
+    /// `(len, modified)` cache hits when `modified` is strictly older than this window.
+    const RACY_MTIME_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 
     pub fn is_valid_prefix(prefix: &str) -> bool {
         let t = prefix.trim();
         (12..=64).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_hexdigit())
     }
 
+    pub(crate) fn is_non_racy(modified: std::time::SystemTime) -> bool {
+        std::time::SystemTime::now()
+            .duration_since(modified)
+            .is_ok_and(|age| age >= Self::RACY_MTIME_WINDOW)
+    }
+
     pub fn insert(&self, owner: &str, path: &Path, sha256: &str, bytes: Vec<u8>) {
+        self.insert_with_stamp(owner, path, sha256, bytes, None);
+    }
+
+    pub fn insert_with_stamp(
+        &self,
+        owner: &str,
+        path: &Path,
+        sha256: &str,
+        bytes: Vec<u8>,
+        stamp: Option<(u64, std::time::SystemTime)>,
+    ) {
         if bytes.len() > Self::MAX_SINGLE_FILE {
             return;
         }
         let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        self.insert_canonical(owner, &canon, sha256, bytes);
+        let snap = Arc::new(CachedSnapshot::from_raw_bytes(
+            bytes,
+            sha256.to_owned(),
+            stamp,
+        ));
+        self.insert_snapshot_canonical(owner, &canon, snap);
     }
 
     pub fn insert_canonical(&self, owner: &str, canon_path: &Path, sha256: &str, bytes: Vec<u8>) {
         if bytes.len() > Self::MAX_SINGLE_FILE {
             return;
         }
+        let snap = Arc::new(CachedSnapshot::from_raw_bytes(
+            bytes,
+            sha256.to_owned(),
+            None,
+        ));
+        self.insert_snapshot_canonical(owner, canon_path, snap);
+    }
+
+    pub fn insert_snapshot_canonical(
+        &self,
+        owner: &str,
+        canon_path: &Path,
+        snap: Arc<CachedSnapshot>,
+    ) {
+        if snap.bytes.len() > Self::MAX_SINGLE_FILE {
+            return;
+        }
+        let cost = snap.mem_bytes();
+        let stamp = snap.stamp;
         let key_path = normalize_cache_path(canon_path);
         let mut st = self.inner.lock().expect("snapshot cache");
+        // Clear freshness stamps on older versions of this path while preserving their bytes for diffs.
+        for (k, entry) in &mut st.entries {
+            if k.owner == owner && k.path == key_path && k.sha256 != snap.sha256 {
+                entry.stamp = None;
+            }
+        }
         if let Some(pos) = st
             .entries
             .iter()
-            .position(|(k, _)| k.owner == owner && k.path == key_path && k.sha256 == sha256)
+            .position(|(k, _)| k.owner == owner && k.path == key_path && k.sha256 == snap.sha256)
         {
-            if let Some(entry) = st.entries.remove(pos) {
-                st.entries.push_back(entry);
+            if let Some((k, old)) = st.entries.remove(pos) {
+                st.total_bytes = st.total_bytes.saturating_sub(old.snap.mem_bytes());
+                st.total_bytes += cost;
+                st.entries.push_back((k, SnapshotEntry { snap, stamp }));
             }
             return;
         }
         while st.entries.len() >= Self::MAX_ENTRIES
-            || (st.total_bytes + bytes.len() > Self::MAX_TOTAL_BYTES && !st.entries.is_empty())
+            || (st.total_bytes + cost > Self::MAX_TOTAL_BYTES && !st.entries.is_empty())
         {
             if let Some((_, evicted)) = st.entries.pop_front() {
-                st.total_bytes = st.total_bytes.saturating_sub(evicted.len());
+                st.total_bytes = st.total_bytes.saturating_sub(evicted.snap.mem_bytes());
             }
         }
-        st.total_bytes += bytes.len();
+        st.total_bytes += cost;
         st.entries.push_back((
             SnapshotKey {
                 owner: owner.to_owned(),
                 path: key_path,
-                sha256: sha256.to_owned(),
+                sha256: snap.sha256.clone(),
             },
-            bytes,
+            SnapshotEntry { snap, stamp },
         ));
     }
 
-    pub fn get_prefix(&self, owner: &str, path: &Path, prefix: &str) -> Option<(String, Vec<u8>)> {
+    /// Clear freshness stamps for `(owner, path)` after a file deletion so subsequent reads
+    /// never serve stale cached contents while retaining older bytes for conflict/diff lookups.
+    pub fn invalidate_fresh(&self, owner: &str, path: &Path) {
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let key_path = normalize_cache_path(&canon);
+        let mut st = self.inner.lock().expect("snapshot cache");
+        for (k, entry) in &mut st.entries {
+            if k.owner == owner && k.path == key_path {
+                entry.stamp = None;
+            }
+        }
+    }
+
+    /// Return the most-recent cached snapshot for `(owner, canon_path)` if its `(len, modified)`
+    /// stamp matches and is outside the racy-mtime window.
+    pub fn get_fresh_canonical(
+        &self,
+        owner: &str,
+        canon_path: &Path,
+        stamp: (u64, std::time::SystemTime),
+    ) -> Option<Arc<CachedSnapshot>> {
+        if !Self::is_non_racy(stamp.1) {
+            return None;
+        }
+        let key_path = normalize_cache_path(canon_path);
+        let st = self.inner.lock().expect("snapshot cache");
+        let (_, entry) = st
+            .entries
+            .iter()
+            .rev()
+            .find(|(k, _)| k.owner == owner && k.path == key_path)?;
+        if entry.stamp == Some(stamp) {
+            Some(Arc::clone(&entry.snap))
+        } else {
+            None
+        }
+    }
+
+    pub fn get_prefix(
+        &self,
+        owner: &str,
+        path: &Path,
+        prefix: &str,
+    ) -> Option<(String, Arc<[u8]>)> {
         let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         self.get_prefix_canonical(owner, &canon, prefix)
     }
@@ -267,7 +464,7 @@ impl SnapshotCache {
         owner: &str,
         canon_path: &Path,
         prefix: &str,
-    ) -> Option<(String, Vec<u8>)> {
+    ) -> Option<(String, Arc<[u8]>)> {
         let trimmed = prefix.trim();
         if !Self::is_valid_prefix(trimmed) {
             return None;
@@ -279,7 +476,7 @@ impl SnapshotCache {
             .iter()
             .rev()
             .find(|(k, _)| k.owner == owner && k.path == key_path && k.sha256.starts_with(&needle))
-            .map(|(k, b)| (k.sha256.clone(), b.clone()))
+            .map(|(k, e)| (k.sha256.clone(), Arc::clone(&e.snap.bytes)))
     }
 
     pub fn get_outline(&self, canon_path: &Path, sha256: &str) -> Option<Arc<ParsedOutline>> {

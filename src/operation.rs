@@ -84,8 +84,8 @@ macro_rules! args {
     };
 }
 args!(ReadArgs {
-    /// Paths to read (files, directories, or PNG/JPEG/GIF/WebP images). Files may append `:LINE`, `:START-END`, or `#SymbolName`.
-    #[serde(default)] pub paths: Option<Sequence<String,1,20>>,
+    /// Paths to read (up to 20 files/dirs/images, or up to 100 when `metadata_only: true`). Files may append `:LINE`, `:START-END`, or `#SymbolName`.
+    #[serde(default)] pub paths: Option<Sequence<String,1,100>>,
     /// Optional singular path shorthand (alternative to `paths`).
     #[serde(default)] pub path: Option<String>,
     pub cwd: Option<PathBuf>,
@@ -287,15 +287,33 @@ macro_rules! operations {
             pub fn target(&self)->Option<&str> {match self {$(Self::$mutation(a)=>{let _=a;path_hint!(a $(,$field)?) }),+}}
             pub fn plan(&self,cwd:&std::path::Path,policy:&crate::policy::Policy)->Result<Vec<crate::changes::Change>> {match self {$(Self::$mutation(a)=>$planner(cwd,a,policy)),+}}
         }
+        fn fmt_decode_err<E: std::fmt::Display>(err: serde_path_to_error::Error<E>) -> Failure {
+            let path = err.path().to_string();
+            let inner = err.into_inner();
+            if path.is_empty() || path == "." {
+                Failure::invalid(inner.to_string())
+            } else {
+                Failure::invalid(format!("{path}: {inner}"))
+            }
+        }
+        fn decode_value<T: serde::de::DeserializeOwned>(args: Value) -> Result<T> {
+            serde_path_to_error::deserialize(args).map_err(fmt_decode_err)
+        }
+        fn decode_json_str<T: serde::de::DeserializeOwned>(args: &str) -> Result<T> {
+            let mut de = serde_json::Deserializer::from_str(args);
+            let parsed = serde_path_to_error::deserialize(&mut de).map_err(fmt_decode_err)?;
+            de.end().map_err(|e| Failure::invalid(e.to_string()))?;
+            Ok(parsed)
+        }
         impl Operation {
             pub fn decode(name:&str,args:Value)->Result<Self> {match name {
-                $(stringify!($name)=>serde_json::from_value(args).map(Self::$name).map_err(|e|Failure::invalid(e.to_string())),)+
-                $(stringify!($mutation)=>serde_json::from_value(args).map(Self::$mutation).map_err(|e|Failure::invalid(e.to_string())),)+
+                $(stringify!($name)=>decode_value(args).map(Self::$name),)+
+                $(stringify!($mutation)=>decode_value(args).map(Self::$mutation),)+
                 _=>Err(Failure::invalid("Unknown operation")),
             }}
             pub fn decode_str(name:&str,args:&str)->Result<Self> {match name {
-                $(stringify!($name)=>serde_json::from_str(args).map(Self::$name).map_err(|e|Failure::invalid(e.to_string())),)+
-                $(stringify!($mutation)=>serde_json::from_str(args).map(Self::$mutation).map_err(|e|Failure::invalid(e.to_string())),)+
+                $(stringify!($name)=>decode_json_str(args).map(Self::$name),)+
+                $(stringify!($mutation)=>decode_json_str(args).map(Self::$mutation),)+
                 _=>Err(Failure::invalid("Unknown operation")),
             }}
             pub fn kind(&self)->Kind {match self {$(Self::$name(_)=>Kind::$name,)+$(Self::$mutation(_)=>Kind::$mutation),+}}
@@ -358,5 +376,27 @@ operations! {
         ApplyPatch(PatchArgs) => crate::patch::plan, "Preview or apply a contextual multi-file patch (supports @@ anchors). Per-file version guards and rollback outcomes.";
         Delete(DeleteArgs) => crate::files::plan_delete, "Delete a single regular UTF-8 text file (up to 16 MiB; optional SHA-256 guard, backed up for Recover), or a single empty subdirectory when `empty_dir: true` (non-journaled; never deletes non-empty dirs, symlinks, or workspace roots).",path=path;
         Rename(RenameArgs) => crate::files::plan_rename, "Rename or move a single regular UTF-8 text file (up to 16 MiB; creates missing destination parent directories, refuses overwriting existing files). Optional SHA-256 guard; backed up for Recover.",path=from;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_and_decode_str_include_serde_field_path_on_error() {
+        let err_val = Operation::decode("Read", json!({ "paths": [123] })).unwrap_err();
+        assert!(
+            err_val.message.contains("paths[0]"),
+            "expected nested field path in decode error, got: {}",
+            err_val.message
+        );
+
+        let err_str = Operation::decode_str("Read", r#"{"limit": "not_a_number"}"#).unwrap_err();
+        assert!(
+            err_str.message.contains("limit"),
+            "expected field path in decode_str error, got: {}",
+            err_str.message
+        );
     }
 }
