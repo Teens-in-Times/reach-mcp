@@ -147,12 +147,16 @@ pub(crate) fn validate_inputs<'a>(
     if inputs.len() > MAX_INPUT_KEYS {
         return Err(format!("`inputs` exceeds {MAX_INPUT_KEYS}-key limit"));
     }
+    let mut seen = std::collections::HashSet::with_capacity(inputs.len());
     let mut total = 0usize;
     for (k, v) in inputs {
         if k.len() > MAX_INPUT_KEY_BYTES {
             return Err(format!(
                 "`inputs` key exceeds {MAX_INPUT_KEY_BYTES}-byte limit"
             ));
+        }
+        if !seen.insert(k) {
+            return Err(format!("duplicate `inputs` key `{k}`"));
         }
         total = total.saturating_add(k.len()).saturating_add(v.len());
         if total > MAX_INPUT_TOTAL_BYTES {
@@ -554,11 +558,13 @@ fn install_inputs(
     if obj.set_integrity_level(scope, v8::IntegrityLevel::Frozen) != Some(true) {
         return Err("freeze `INPUTS`".to_string());
     }
+    // Hand the frozen null-prototype map to `helpers.js` so it can wrap it in a strict `Proxy`
+    // and delete this temporary binding before user code runs.
     let global = scope.get_current_context().global(scope);
-    let name = v8::String::new(scope, "INPUTS").ok_or("alloc `INPUTS` key")?;
-    let attr = v8::PropertyAttribute::READ_ONLY | v8::PropertyAttribute::DONT_DELETE;
+    let name = v8::String::new(scope, "__REACH_RAW_INPUTS__").ok_or("alloc raw inputs key")?;
+    let attr = v8::PropertyAttribute::DONT_ENUM;
     if global.define_own_property(scope, name.into(), obj.into(), attr) != Some(true) {
-        return Err("define `INPUTS`".to_string());
+        return Err("define `__REACH_RAW_INPUTS__`".to_string());
     }
     Ok(())
 }

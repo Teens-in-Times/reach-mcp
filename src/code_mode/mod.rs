@@ -23,7 +23,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -56,14 +56,26 @@ const MAX_CELL_OUTPUT_TEXT_BYTES: usize = 1024 * 1024;
 const CELL_MISSING_RECOVERY: &str =
     "Only active yielded cells owned by your principal can be accessed.";
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct InputEntry {
+    /// Unique key (e.g. a relative path like `src/app.py` or a label like `patch_1`; <= 256 bytes).
+    pub key: String,
+    /// Raw string value exposed at `INPUTS[key]` without extra JS string escaping.
+    pub value: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExecArgs {
     /// Raw ES module JavaScript source (supports top-level `await`, `tools.*`, `INPUTS`, `text()`, `image()`, `store()`, `load()`, `yield_control()`, `exit()`). Optional first-line pragma: `// @exec: {"yield_time_ms": 10000, "max_output_tokens": 10000}`.
     pub code: String,
-    /// Optional map of raw string inputs exposed inside JS as frozen `INPUTS` (max 64 keys, key <= 256 bytes, 8 MiB total). Prefer this over inline JS string literals for file contents, patches, or regexes to avoid double-escaping.
+    /// Optional list of raw `{ key, value }` string inputs exposed inside JS as a frozen strict `INPUTS` lookup object (max 64 entries, unique keys <= 256 bytes, 8 MiB total). Prefer this over inline JS string literals for file contents, `edit`/`apply_patch` snippets, or regexes to avoid double-escaping.
     #[serde(default)]
-    pub inputs: BTreeMap<String, String>,
+    pub inputs: Vec<InputEntry>,
+    /// Optional default working directory inherited by all `tools.*` calls inside this script unless overridden per call. Stateless per call.
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
     /// Optional wait budget in ms before yielding a running `cell_id` (default 10000, max 300000). Overrides pragma if provided.
     #[serde(default)]
     pub yield_time_ms: Option<u64>,
@@ -140,7 +152,9 @@ impl CellOutput {
             if !text.ends_with('\n') {
                 text.push('\n');
             }
-            text.push_str("Error: ");
+            if !has_js_error_prefix(err) {
+                text.push_str("Error: ");
+            }
             text.push_str(err);
             text.push('\n');
         }
@@ -153,6 +167,20 @@ impl CellOutput {
     pub fn is_error(&self) -> bool {
         matches!(self.status, CellStatus::Failed) || self.error.is_some()
     }
+}
+
+fn has_js_error_prefix(err: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "Error:",
+        "TypeError:",
+        "ReferenceError:",
+        "SyntaxError:",
+        "RangeError:",
+        "URIError:",
+        "EvalError:",
+        "AggregateError:",
+    ];
+    PREFIXES.iter().any(|p| err.starts_with(p))
 }
 
 enum ActorRequest {
@@ -303,12 +331,26 @@ impl CodeMode {
                 runtime::MAX_INPUT_TOTAL_BYTES
             )));
         }
-        runtime::validate_inputs(args.inputs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-            .map_err(Failure::invalid)?;
+        runtime::validate_inputs(
+            args.inputs
+                .iter()
+                .map(|e| (e.key.as_str(), e.value.as_str())),
+        )
+        .map_err(Failure::invalid)?;
         let parsed =
             schema::parse_exec_source(&args.code, args.yield_time_ms, args.max_output_tokens)
                 .map_err(Failure::invalid)?;
-        let inputs: Vec<(String, String)> = args.inputs.into_iter().collect();
+        let cell_cwd = match args.cwd {
+            Some(c) => {
+                // Validate upfront before reserving a cell slot, but retain the raw path so
+                // relative `cwd` re-resolves against live `principal.roots` on nested calls.
+                let _ = hand.resolve_cwd(Some(c.clone()), None, &principal).await?;
+                Some(c)
+            }
+            None => None,
+        };
+        let inputs: Vec<(String, String)> =
+            args.inputs.into_iter().map(|e| (e.key, e.value)).collect();
 
         let specs = Arc::new(self.enabled_specs(&principal, read_only));
         let allowed_ops: std::collections::HashSet<String> =
@@ -399,6 +441,7 @@ impl CodeMode {
             hand,
             principal,
             read_only,
+            cell_cwd,
             store_key,
             allowed_ops,
             cmd_tx,
@@ -623,6 +666,7 @@ async fn run_cell_actor(
     hand: Hand,
     initial_principal: Principal,
     read_only: bool,
+    cell_cwd: Option<PathBuf>,
     store_key: (String, bool),
     allowed_ops: std::collections::HashSet<String>,
     cmd_tx: worker::RuntimeSender,
@@ -852,9 +896,10 @@ async fn run_cell_actor(
                         let inflight_replies = Arc::clone(&inflight_reply_kib);
                         let tasks = Arc::clone(&active_tasks);
                         let terminated = Arc::clone(&terminated_flag);
+                        let default_cwd = cell_cwd.clone();
                         let is_durable_task = matches!(
                             op_name.as_str(),
-                            "Shell" | "Edit" | "Write" | "ApplyPatch" | "Recover"
+                            "Shell" | "Edit" | "Write" | "ApplyPatch" | "Delete" | "Rename" | "Recover"
                         );
                         tool_tasks.retain(|t| !t.is_finished());
                         tool_tasks.push(tokio::spawn(async move {
@@ -929,6 +974,7 @@ async fn run_cell_actor(
                                     input,
                                     terminated,
                                     internal_task_id,
+                                    default_cwd.as_deref(),
                                 )
                                 .await;
                             drop(_input_res);

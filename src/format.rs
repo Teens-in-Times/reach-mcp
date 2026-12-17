@@ -132,7 +132,11 @@ pub fn reply(reply: &Reply) -> String {
         Reply::TerminalInput(r) => render_terminal_input(r),
         Reply::Terminals(l) => render_terminals(l),
         Reply::Recover(r) => render_recovery(r),
-        Reply::Write(m) | Reply::Edit(m) | Reply::ApplyPatch(m) => render_mutation(m),
+        Reply::Write(m)
+        | Reply::Edit(m)
+        | Reply::ApplyPatch(m)
+        | Reply::Delete(m)
+        | Reply::Rename(m) => render_mutation(m),
     }
 }
 
@@ -143,6 +147,30 @@ fn render_read(batch: &ReadBatch) -> String {
             out.push('\n');
         }
         match entry {
+            ReadEntry::Metadata(m) => {
+                let mut meta = vec![
+                    "metadata".to_string(),
+                    format!("{} lines", m.total_lines),
+                    human_bytes(m.bytes as u64),
+                ];
+                if matches!(m.encoding, Encoding::Utf8Bom) {
+                    meta.push("utf8_bom".into());
+                }
+                if m.line_endings.crlf > 0 && m.line_endings.lf > 0 {
+                    meta.push("mixed_eol".into());
+                } else if m.line_endings.crlf > 0 {
+                    meta.push("crlf".into());
+                } else if m.line_endings.lone_cr > 0 {
+                    meta.push("lone_cr".into());
+                }
+                meta.push(format!("v={}", crate::changes::short_hash(&m.sha256)));
+                let _ = writeln!(
+                    out,
+                    "=== {} ({}) ===",
+                    display_path(&m.path),
+                    meta.join(", ")
+                );
+            }
             ReadEntry::Unchanged(u) => {
                 let _ = writeln!(
                     out,

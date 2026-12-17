@@ -308,10 +308,13 @@ async fn pwsh_shell_runs_when_installed() {
 #[test]
 fn catalog_is_small_and_ids_are_not_required_for_mutations() {
     let tools = catalog::tools();
-    assert_eq!(tools.len(), 20);
-    assert!(serde_json::to_vec(&tools).unwrap().len() < 35000);
+    assert_eq!(tools.len(), 22);
+    assert!(serde_json::to_vec(&tools).unwrap().len() < 38000);
     for tool in tools {
-        if matches!(tool.name.as_ref(), "Write" | "Edit" | "Shell") {
+        if matches!(
+            tool.name.as_ref(),
+            "Write" | "Edit" | "Delete" | "Rename" | "Shell"
+        ) {
             assert!(
                 !tool
                     .input_schema

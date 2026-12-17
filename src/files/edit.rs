@@ -55,6 +55,117 @@ pub fn plan_write(
         after: Some(after),
     }])
 }
+
+fn check_regular_source(op: &str, path: &Path, expected_sha256: Option<&str>) -> Result<Vec<u8>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(Failure::new(
+                    Code::PermissionDenied,
+                    format!("{op} target is a symbolic link"),
+                    "Use its explicit workspace target path; link deletion/replacement requires an explicit filesystem command.",
+                ));
+            }
+            if meta.is_dir() {
+                return Err(Failure::invalid(format!(
+                    "{op} supports a single regular file, not a directory"
+                )));
+            }
+            if !meta.is_file() {
+                return Err(Failure::invalid(format!(
+                    "{op} supports a single regular file"
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Failure::new(
+                Code::NotFound,
+                "File not found",
+                "Check the path or list its parent directory.",
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let old = changes::bytes(path)?.ok_or_else(|| {
+        Failure::new(
+            Code::NotFound,
+            "File not found",
+            "Check the path or list its parent directory.",
+        )
+    })?;
+    changes::text(&old)?;
+    if let Some(expected) = expected_sha256 {
+        changes::verify(expected, &old)?;
+    }
+    Ok(old)
+}
+
+pub fn plan_delete(
+    cwd: &Path,
+    args: &crate::operation::DeleteArgs,
+    policy: &Policy,
+) -> Result<Vec<changes::Change>> {
+    let path = resolve(cwd, &args.path);
+    policy.check(&path)?;
+    let before = check_regular_source("Delete", &path, args.expected_sha256.as_deref())?;
+    Ok(vec![changes::Change {
+        path,
+        before: Some(before),
+        after: None,
+    }])
+}
+
+pub fn plan_rename(
+    cwd: &Path,
+    args: &crate::operation::RenameArgs,
+    policy: &Policy,
+) -> Result<Vec<changes::Change>> {
+    let from = resolve(cwd, &args.from);
+    let to = resolve(cwd, &args.to);
+    policy.check(&from)?;
+    policy.check(&to)?;
+    let before = check_regular_source("Rename", &from, args.expected_sha256.as_deref())?;
+    match std::fs::symlink_metadata(&to) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(Failure::new(
+                    Code::PermissionDenied,
+                    "Rename destination is a symbolic link",
+                    "Choose a new regular file path or use an explicit filesystem command.",
+                ));
+            }
+            if meta.is_dir() {
+                return Err(Failure::conflict(
+                    "Rename destination is an existing directory",
+                ));
+            }
+            if let (Ok(cf), Ok(ct)) = (std::fs::canonicalize(&from), std::fs::canonicalize(&to))
+                && cf == ct
+            {
+                return Err(Failure::invalid(
+                    "Rename source and destination refer to the same file (case-only renames require two steps or Shell)",
+                ));
+            }
+            return Err(Failure::conflict(
+                "Rename destination already exists (refusing to overwrite)",
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(vec![
+        changes::Change {
+            path: from,
+            before: Some(before.clone()),
+            after: None,
+        },
+        changes::Change {
+            path: to,
+            before: None,
+            after: Some(before),
+        },
+    ])
+}
 fn closest_match_diagnostic(text: &str, old_string: &str) -> String {
     let file_lines: Vec<&str> = text.lines().collect();
     if file_lines.is_empty() {

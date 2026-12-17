@@ -13,19 +13,29 @@
   const NativeArrayBuffer = globalThis.ArrayBuffer;
   const NativeRangeError = globalThis.RangeError;
   const defineProperty = Object.defineProperty;
-  const GuardedArrayBuffer = new Proxy(NativeArrayBuffer, {
-    construct(target, args, newTarget) {
-      if (args.length > 1 && args[1] != null) {
-        const opts = args[1];
-        if ((typeof opts === "object" || typeof opts === "function") && opts.maxByteLength !== undefined) {
-          throw new NativeRangeError("Resizable ArrayBuffers are disabled in Code Mode");
-        }
-      }
-      // Forward only `length` so getters on `options` cannot switch `maxByteLength` on a second read.
-      const fwd = args.length > 0 ? [args[0]] : [];
-      return construct(target, fwd, newTarget === GuardedArrayBuffer ? target : newTarget);
-    },
-  });
+  const setPrototypeOf = Object.setPrototypeOf;
+  const GuardedArrayBuffer = new Proxy(
+    NativeArrayBuffer,
+    setPrototypeOf(
+      {
+        construct(target, args, newTarget) {
+          if (args.length > 1 && args[1] != null) {
+            const opts = args[1];
+            if (
+              (typeof opts === "object" || typeof opts === "function") &&
+              opts.maxByteLength !== undefined
+            ) {
+              throw new NativeRangeError("Resizable ArrayBuffers are disabled in Code Mode");
+            }
+          }
+          // Forward only `length` so getters on `options` cannot switch `maxByteLength` on a second read.
+          const fwd = args.length > 0 ? [args[0]] : [];
+          return construct(target, fwd, newTarget === GuardedArrayBuffer ? target : newTarget);
+        },
+      },
+      null,
+    ),
+  );
   defineProperty(NativeArrayBuffer.prototype, "constructor", {
     value: GuardedArrayBuffer,
     writable: false,
@@ -43,6 +53,67 @@
   defineProperty(globalThis, "ArrayBuffer", {
     value: GuardedArrayBuffer,
     writable: false,
+    configurable: false,
+  });
+
+  // Wrap the frozen null-prototype inputs map in a strict Proxy so missing keys fail fast with
+  // the list of available keys instead of silently flowing `undefined` into `tools.*` calls.
+  const rawInputs = globalThis.__REACH_RAW_INPUTS__;
+  delete globalThis.__REACH_RAW_INPUTS__;
+  const NativeReferenceError = globalThis.ReferenceError;
+  const hasOwn = Object.prototype.hasOwnProperty;
+  const reflectGet = Reflect.get;
+  const jsonStringify = JSON.stringify;
+  const setHas = Set.prototype.has;
+  const ignoredInputKeys = new Set([
+    "then",
+    "toJSON",
+    "valueOf",
+    "toString",
+    "constructor",
+    "inspect",
+    "$$typeof",
+  ]);
+  const allInputKeys = Object.keys(rawInputs);
+  const availSummary = (() => {
+    if (allInputKeys.length === 0) return "(none)";
+    let out = "";
+    let shown = 0;
+    for (const k of allInputKeys) {
+      const piece = jsonStringify(k);
+      if (shown >= 16 || (shown > 0 && out.length + 2 + piece.length > 512)) {
+        break;
+      }
+      if (shown > 0) out += ", ";
+      out += piece;
+      shown++;
+    }
+    const rem = allInputKeys.length - shown;
+    return rem > 0 ? `${out}, ... (+${rem} more)` : out;
+  })();
+  const GuardedInputs = new Proxy(
+    rawInputs,
+    setPrototypeOf(
+      {
+        get(target, prop) {
+          if (typeof prop === "symbol" || apply(hasOwn, target, [prop])) {
+            return reflectGet(target, prop, target);
+          }
+          if (apply(setHas, ignoredInputKeys, [prop])) {
+            return undefined;
+          }
+          throw new NativeReferenceError(
+            `Unknown INPUTS key ${jsonStringify(prop)}. Available: ${availSummary}`,
+          );
+        },
+      },
+      null,
+    ),
+  );
+  defineProperty(globalThis, "INPUTS", {
+    value: GuardedInputs,
+    writable: false,
+    enumerable: true,
     configurable: false,
   });
 

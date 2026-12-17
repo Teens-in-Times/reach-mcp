@@ -5,7 +5,7 @@ mod search;
 #[cfg(test)]
 mod tests;
 
-pub use edit::{plan_edit, plan_write};
+pub use edit::{plan_delete, plan_edit, plan_rename, plan_write};
 pub use read::{read, read_with_cache};
 pub use search::{Search, SearchMatch, SearchResult, search};
 
@@ -148,8 +148,19 @@ pub struct OutlineFile {
     pub truncated: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MetadataFile {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub bytes: usize,
+    pub encoding: Encoding,
+    pub line_endings: LineEndings,
+    pub total_lines: usize,
+    pub metadata_only: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ReadEntry {
+    Metadata(MetadataFile),
     Unchanged(UnchangedFile),
     Diff(DiffFile),
     Outline(OutlineFile),

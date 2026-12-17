@@ -4,7 +4,7 @@ use reach_mcp::{
     Config, ShellKind,
     auth::{Principal, Profile, Store},
     catalog,
-    code_mode::{CellStatus, ExecArgs, WaitArgs},
+    code_mode::{CellStatus, ExecArgs, InputEntry, WaitArgs},
     engine::Hand,
 };
 use std::{path::PathBuf, time::Duration};
@@ -79,9 +79,16 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
     // payload that expands ~2x in JSON inside the 32 MiB Init frame).
     let raw_payload = "C:\\path\\to\\file\r\n`tick` ${x} \"q\" 's' 中文";
     let heavy_payload = "\\\"\n".repeat(2 * 1024 * 1024); // 6 MiB raw -> ~12 MiB JSON-escaped
-    let mut inputs = std::collections::BTreeMap::new();
-    inputs.insert("raw".to_string(), raw_payload.to_string());
-    inputs.insert("heavy".to_string(), heavy_payload.clone());
+    let inputs = vec![
+        InputEntry {
+            key: "dir/raw.txt".to_string(),
+            value: raw_payload.to_string(),
+        },
+        InputEntry {
+            key: "heavy".to_string(),
+            value: heavy_payload.clone(),
+        },
+    ];
     let inp_res = hand
         .code_mode
         .execute(
@@ -89,7 +96,8 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
             ro.clone(),
             true,
             ExecArgs {
-                code: r#"text(INPUTS.raw); text("heavy_len=" + INPUTS.heavy.length);"#.into(),
+                code: r#"text(INPUTS["dir/raw.txt"]); text("heavy_len=" + INPUTS.heavy.length);"#
+                    .into(),
                 inputs,
                 yield_time_ms: Some(15_000),
                 ..Default::default()
@@ -111,8 +119,10 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
     );
 
     // A3. Pathological 6x control-char expansion exceeding 32 MiB Init frame returns InvalidArguments.
-    let mut ctrl_inputs = std::collections::BTreeMap::new();
-    ctrl_inputs.insert("nul".to_string(), "\0".repeat(6 * 1024 * 1024));
+    let ctrl_inputs = vec![InputEntry {
+        key: "nul".to_string(),
+        value: "\0".repeat(6 * 1024 * 1024),
+    }];
     let ctrl_err = hand
         .code_mode
         .execute(

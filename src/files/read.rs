@@ -1,6 +1,7 @@
 use super::{
-    DiffFile, Directory, DirectoryEntry, Encoding, LineEndings, OutlineFile, PRUNED_DIRECTORIES,
-    PathFailure, ReadBatch, ReadEntry, SnapshotCache, TextFile, UnchangedFile, hash, resolve,
+    DiffFile, Directory, DirectoryEntry, Encoding, LineEndings, MetadataFile, OutlineFile,
+    PRUNED_DIRECTORIES, PathFailure, ReadBatch, ReadEntry, SnapshotCache, TextFile, UnchangedFile,
+    hash, resolve,
 };
 use crate::{
     changes,
@@ -112,6 +113,7 @@ fn read_file_streaming(
     offset: usize,
     limit: usize,
     tail: bool,
+    metadata_only: bool,
     since_sha256: Option<&str>,
     image_opts: crate::image::Options,
     owner: &str,
@@ -143,16 +145,18 @@ fn read_file_streaming(
         Err(e) => return Err(e.into()),
     };
     let meta_len = file.metadata()?.len();
-    // Peek magic bytes for seamless native image reading (PNG/JPEG/GIF/WebP).
-    let mut magic = [0u8; 16];
-    let peeked = std::io::Read::read(&mut file, &mut magic)?;
-    file.seek(SeekFrom::Start(0))?;
-    if crate::image::detect_mime(&magic[..peeked]).is_some() {
-        return Ok(ReadEntry::Image(crate::image::load_open_with_options(
-            path.to_path_buf(),
-            file,
-            image_opts,
-        )?));
+    if !metadata_only {
+        // Peek magic bytes for seamless native image reading (PNG/JPEG/GIF/WebP).
+        let mut magic = [0u8; 16];
+        let peeked = std::io::Read::read(&mut file, &mut magic)?;
+        file.seek(SeekFrom::Start(0))?;
+        if crate::image::detect_mime(&magic[..peeked]).is_some() {
+            return Ok(ReadEntry::Image(crate::image::load_open_with_options(
+                path.to_path_buf(),
+                file,
+                image_opts,
+            )?));
+        }
     }
     if meta_len > changes::MAX_FILE as u64 {
         return Err(Failure::invalid("File exceeds 16 MiB"));
@@ -162,8 +166,9 @@ fn read_file_streaming(
     // simultaneously computing SHA-256, line endings, BOM, and the requested slice.
     let mut reader = BufReader::with_capacity(16 * 1024, file);
     let mut hasher = Sha256::new();
-    let mut snapshot_buf = (cache.is_some() && meta_len <= SnapshotCache::MAX_SINGLE_FILE as u64)
-        .then(|| Vec::with_capacity(meta_len as usize));
+    let mut snapshot_buf =
+        (!metadata_only && cache.is_some() && meta_len <= SnapshotCache::MAX_SINGLE_FILE as u64)
+            .then(|| Vec::with_capacity(meta_len as usize));
     let mut raw_line = Vec::with_capacity(256);
     let mut total_bytes = 0usize;
     let mut total_lines = 0usize;
@@ -218,7 +223,9 @@ fn read_file_streaming(
         };
         endings.lone_cr += body.bytes().filter(|&b| b == b'\r').count();
 
-        if tail {
+        if metadata_only {
+            // Only collect byte count, SHA-256, encoding, line count, and line endings.
+        } else if tail {
             let (shown, was_trunc) = truncate_chars(body, 2000);
             if tail_ring.len() == limit {
                 tail_ring.pop_front();
@@ -239,6 +246,19 @@ fn read_file_streaming(
     }
 
     let sha256 = format!("{:x}", hasher.finalize());
+
+    if metadata_only {
+        *budget = budget.saturating_sub(96);
+        return Ok(ReadEntry::Metadata(MetadataFile {
+            path: crate::policy::clean_path(path),
+            sha256,
+            bytes: total_bytes,
+            encoding,
+            line_endings: endings,
+            total_lines,
+            metadata_only: true,
+        }));
+    }
 
     if let Some(prefix) = since_sha256 {
         let lower = prefix.trim().to_ascii_lowercase();
@@ -426,11 +446,12 @@ pub fn read_with_cache(
         let requested_symbol = inline_symbol.as_deref().or(a.symbol.as_deref());
         let entry = (|| -> Result<ReadEntry> {
             policy.check(&path)?;
-            if budget < 512 {
+            let min_budget = if a.metadata_only { 96 } else { 512 };
+            if budget < min_budget {
                 return Err(Failure::new(
                     Code::CapacityExceeded,
                     "Batch output budget reached",
-                    "Read this path separately.",
+                    "Pass metadata_only: true for hashes/stats, or read this path separately.",
                 ));
             }
             if path.is_dir() {
@@ -485,6 +506,20 @@ pub fn read_with_cache(
                     truncated,
                 }));
             }
+            if a.metadata_only {
+                return read_file_streaming(
+                    &path,
+                    1,
+                    1,
+                    false,
+                    true,
+                    None,
+                    image_opts,
+                    owner,
+                    None,
+                    &mut budget,
+                );
+            }
             if a.outline && requested_symbol.is_none() {
                 return read_file_outline(&path, default_limit, owner, cache, &mut budget);
             }
@@ -514,6 +549,7 @@ pub fn read_with_cache(
                 offset,
                 limit,
                 use_tail,
+                false,
                 a.since_sha256.as_deref(),
                 image_opts,
                 owner,

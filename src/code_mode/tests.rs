@@ -901,6 +901,7 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
             serde_json::json!({ "command": sleep_cmd, "wait_seconds": 30 }),
             cancel_flag,
             None,
+            None,
         )
         .await
     else {
@@ -1265,6 +1266,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
             serde_json::json!({}),
             Arc::new(AtomicBool::new(true)),
             None,
+            None,
         )
         .await
     else {
@@ -1497,9 +1499,20 @@ async fn inputs_global_is_frozen_null_proto_validated_and_guides_match_scope() {
     let p = env.issue("dev", &["read", "write"], Profile::Code);
 
     let tricky = "C:\\Users\\app\\config\r\n`backticks` ${not_interp} \"quotes\" 'single' 中文";
-    let mut inputs = BTreeMap::new();
-    inputs.insert("src/tricky.js".to_string(), tricky.to_string());
-    inputs.insert("__proto__".to_string(), "polluted?".to_string());
+    let inputs = vec![
+        InputEntry {
+            key: "src/tricky.js".to_string(),
+            value: tricky.to_string(),
+        },
+        InputEntry {
+            key: "__proto__".to_string(),
+            value: "polluted?".to_string(),
+        },
+        InputEntry {
+            key: "pyproject.toml".to_string(),
+            value: "[project]\nname = \"demo\"\n".to_string(),
+        },
+    ];
 
     let out = env
         .hand
@@ -1510,13 +1523,20 @@ async fn inputs_global_is_frozen_null_proto_validated_and_guides_match_scope() {
             false,
             ExecArgs {
                 code: r#"
+                    const awaitedInputs = await Promise.resolve(INPUTS);
                     const res = {
                         nullProto: Object.getPrototypeOf(INPUTS) === null,
                         frozen: Object.isFrozen(INPUTS),
+                        rawDeleted: !("__REACH_RAW_INPUTS__" in globalThis),
                         protoOwn: INPUTS["__proto__"],
+                        dotted: INPUTS["pyproject.toml"],
                         plainClean: ({}).polluted === undefined && Object.prototype.toString.call({}) === "[object Object]",
                         keys: Object.keys(INPUTS).sort(),
                         exact: INPUTS["src/tricky.js"],
+                        inMissing: (() => { Object.prototype.has = () => true; try { return "no_such_key" in INPUTS; } finally { delete Object.prototype.has; } })(),
+                        notThenable: awaitedInputs === INPUTS,
+                        jsonOk: JSON.parse(JSON.stringify(INPUTS))["pyproject.toml"].includes("demo"),
+                        missingErr: (() => { try { return INPUTS.no_such_key; } catch (e) { return `${e.name}:${e.message}`; } })(),
                         mutateErr: (() => { try { INPUTS.x = "1"; return false; } catch (e) { return e instanceof TypeError; } })(),
                         reassignErr: (() => { try { globalThis.INPUTS = {}; return false; } catch (e) { return e instanceof TypeError; } })(),
                     };
@@ -1542,9 +1562,18 @@ async fn inputs_global_is_frozen_null_proto_validated_and_guides_match_scope() {
     let parsed: JsonValue = serde_json::from_str(txt).unwrap();
     assert_eq!(parsed["nullProto"], true);
     assert_eq!(parsed["frozen"], true);
+    assert_eq!(parsed["rawDeleted"], true);
     assert_eq!(parsed["protoOwn"], "polluted?");
+    assert_eq!(parsed["dotted"], "[project]\nname = \"demo\"\n");
     assert_eq!(parsed["plainClean"], true);
     assert_eq!(parsed["exact"], tricky);
+    assert_eq!(parsed["inMissing"], false);
+    assert_eq!(parsed["notThenable"], true);
+    assert_eq!(parsed["jsonOk"], true);
+    let missing_err = parsed["missingErr"].as_str().unwrap();
+    assert!(missing_err.starts_with("ReferenceError:"), "{missing_err}");
+    assert!(missing_err.contains("no_such_key"), "{missing_err}");
+    assert!(missing_err.contains("src/tricky.js"), "{missing_err}");
     assert_eq!(parsed["mutateErr"], true);
     assert_eq!(parsed["reassignErr"], true);
     assert_eq!(
@@ -1574,9 +1603,61 @@ async fn inputs_global_is_frozen_null_proto_validated_and_guides_match_scope() {
     assert!(empty_out.render().0.contains("0:true"));
     assert_eq!(empty_out.render().1.len(), 1);
 
-    // Validation caps: >64 keys, >256B key, >8 MiB total, >8 MiB code.
-    let too_many: BTreeMap<String, String> = (0..=runtime::MAX_INPUT_KEYS)
-        .map(|i| (format!("k{i}"), "v".into()))
+    // Explicit protocol-named key (`then`) is preserved as an own property.
+    let then_out = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: r#"text(INPUTS.then);"#.into(),
+                inputs: vec![InputEntry {
+                    key: "then".into(),
+                    value: "literal-then".into(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(then_out.status, CellStatus::Completed, "{then_out:?}");
+    assert!(then_out.render().0.contains("literal-then"));
+
+    // Validation caps: duplicate key, >64 keys, >256B key, >8 MiB total, >8 MiB code.
+    assert_eq!(
+        env.hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                p.clone(),
+                true,
+                ExecArgs {
+                    code: "text(1)".into(),
+                    inputs: vec![
+                        InputEntry {
+                            key: "dup".into(),
+                            value: "a".into(),
+                        },
+                        InputEntry {
+                            key: "dup".into(),
+                            value: "b".into(),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err()
+            .code,
+        Code::InvalidArguments
+    );
+    let too_many: Vec<InputEntry> = (0..=runtime::MAX_INPUT_KEYS)
+        .map(|i| InputEntry {
+            key: format!("k{i}"),
+            value: "v".into(),
+        })
         .collect();
     assert_eq!(
         env.hand
@@ -1596,8 +1677,10 @@ async fn inputs_global_is_frozen_null_proto_validated_and_guides_match_scope() {
             .code,
         Code::InvalidArguments
     );
-    let mut long_key = BTreeMap::new();
-    long_key.insert("k".repeat(runtime::MAX_INPUT_KEY_BYTES + 1), "v".into());
+    let long_key = vec![InputEntry {
+        key: "k".repeat(runtime::MAX_INPUT_KEY_BYTES + 1),
+        value: "v".into(),
+    }];
     assert_eq!(
         env.hand
             .code_mode
@@ -1616,8 +1699,10 @@ async fn inputs_global_is_frozen_null_proto_validated_and_guides_match_scope() {
             .code,
         Code::InvalidArguments
     );
-    let mut huge_val = BTreeMap::new();
-    huge_val.insert("big".into(), "x".repeat(runtime::MAX_INPUT_TOTAL_BYTES + 1));
+    let huge_val = vec![InputEntry {
+        key: "big".into(),
+        value: "x".repeat(runtime::MAX_INPUT_TOTAL_BYTES + 1),
+    }];
     assert_eq!(
         env.hand
             .code_mode
@@ -1668,6 +1753,264 @@ async fn inputs_global_is_frozen_null_proto_validated_and_guides_match_scope() {
         render_tool_description("Exec", &env.hand.code_mode.enabled_specs(&p, false), false);
     assert!(exec_desc.contains("declare const INPUTS: Readonly<Record<string, string>>;"));
     assert!(exec_desc.contains("Creates missing parent directories automatically"));
+    assert!(exec_desc.contains("type MutationRes"));
+    assert!(exec_desc.contains("type ReachErr"));
+    assert!(exec_desc.contains("proposed_sha256"));
+    assert!(exec_desc.contains("delete(") && exec_desc.contains("rename("));
     assert!(!exec_desc.contains("For `tools.shell`"));
+    assert!(!exec_desc.contains("type TaskRes"));
     assert!(!exec_desc.contains("sandboxed V8 isolate"));
+
+    let explore_desc =
+        render_tool_description("Explore", &env.hand.code_mode.enabled_specs(&p, true), true);
+    assert!(explore_desc.contains("type ReachErr"));
+    assert!(!explore_desc.contains("type MutationRes"));
+    assert!(!explore_desc.contains("delete("));
+
+    // Every registered operation must declare an explicit non-`any` TS return type.
+    for spec in schema::build_specs(&crate::operation::Operation::definitions()) {
+        assert!(
+            !spec.ts_signature.ends_with("Promise<any>"),
+            "missing TS return type for {}: {}",
+            spec.op_name,
+            spec.ts_signature
+        );
+    }
+    let full = env.issue("full", &["read", "write", "exec", "tasks"], Profile::Code);
+    let full_desc = render_tool_description(
+        "Exec",
+        &env.hand.code_mode.enabled_specs(&full, false),
+        false,
+    );
+    assert!(full_desc.contains("type TaskRes"));
+    assert!(full_desc.contains("res.result?.exit_code !== 0"));
+}
+
+#[tokio::test]
+async fn v070_cell_cwd_metadata_only_delete_rename_and_error_dedup() {
+    let env = TestEnv::new();
+    let p = env.issue("dev", &["read", "write", "exec", "tasks"], Profile::Code);
+    let ro = env.issue("ro", &["read"], Profile::Code);
+
+    // 1. Error prefix deduplication.
+    let err1 = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            ro.clone(),
+            true,
+            ExecArgs {
+                code: r#"throw new Error("boom");"#.into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let r1 = err1.render().0;
+    assert!(r1.contains("Error: boom"), "{r1}");
+    assert!(!r1.contains("Error: Error:"), "{r1}");
+
+    let err2 = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            ro.clone(),
+            true,
+            ExecArgs {
+                code: r#"throw new ReferenceError("nope");"#.into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let r2 = err2.render().0;
+    assert!(r2.contains("ReferenceError: nope"), "{r2}");
+    assert!(!r2.contains("Error: ReferenceError:"), "{r2}");
+
+    let err3 = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            ro.clone(),
+            true,
+            ExecArgs {
+                code: r#"await Promise.any([]);"#.into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let r3 = err3.render().0;
+    assert!(r3.contains("AggregateError:"), "{r3}");
+    assert!(!r3.contains("Error: AggregateError:"), "{r3}");
+
+    // 2. Invalid top-level `cwd` fails upfront without leaking an active cell.
+    let bad_cwd = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: "text(1)".into(),
+                cwd: Some(PathBuf::from("does-not-exist-dir")),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad_cwd.code, Code::InvalidArguments);
+    assert_eq!(env.hand.code_mode.active_count(), 0);
+
+    // 3. Batch `metadata_only: true` reads 20 x 4 KiB files (80 KiB > 48 KiB budget) without failing;
+    //    normal read hits CapacityExceeded with a recovery hint pointing to `metadata_only: true`.
+    let sub = env.dir.path().join("batch");
+    std::fs::create_dir_all(&sub).unwrap();
+    let mut names = Vec::new();
+    for i in 0..20 {
+        let name = format!("f{i:02}.txt");
+        let chunk = format!("{}\n", "b".repeat(500)).repeat(10); // 10 lines x 500 chars (~5 KiB/file)
+        let body = if i == 0 {
+            format!("\u{feff}line1\r\nline2\r\n{chunk}")
+        } else {
+            chunk
+        };
+        std::fs::write(sub.join(&name), body).unwrap();
+        names.push(name);
+    }
+    std::fs::write(sub.join("pic.png"), b"\x89PNG\r\n\x1a\n\x00\x00").unwrap();
+    let names_json = serde_json::to_string(&names).unwrap();
+    let meta_out = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            ro.clone(),
+            true,
+            ExecArgs {
+                cwd: Some(PathBuf::from("batch")),
+                code: format!(
+                    r#"
+                    const paths = {names_json};
+                    const meta = await tools.read({{ paths, metadata_only: true }});
+                    const full = await tools.read({{ paths }});
+                    const png = await tools.read({{ path: "pic.png", metadata_only: true }});
+                    text(JSON.stringify({{
+                        metaCount: meta.files.length,
+                        metaAllOk: meta.files.every(f => f.metadata_only === true && typeof f.sha256 === "string" && f.sha256.length === 64 && f.text === undefined),
+                        f0: {{ bytes: meta.files[0].bytes, lines: meta.files[0].total_lines, enc: meta.files[0].encoding, crlf: meta.files[0].line_endings.crlf }},
+                        fullErrors: full.files.filter(f => f.error).map(f => ({{ code: f.error.code, rec: f.error.recovery }})),
+                        pngCode: png.files[0].error && png.files[0].error.code,
+                    }}));
+                    "#
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(meta_out.status, CellStatus::Completed, "{meta_out:?}");
+    let mv: JsonValue = match &meta_out.items[0] {
+        OutputItem::Text { text } => serde_json::from_str(text).unwrap(),
+        other => panic!("expected text, got {other:?}"),
+    };
+    assert_eq!(mv["metaCount"], 20);
+    assert_eq!(mv["metaAllOk"], true, "{mv}");
+    assert_eq!(mv["f0"]["enc"], "utf8_bom");
+    assert_eq!(mv["f0"]["crlf"], 2);
+    assert_eq!(mv["f0"]["lines"], 12);
+    assert!(mv["f0"]["bytes"].as_u64().unwrap() > 5000);
+    let full_errs = mv["fullErrors"].as_array().unwrap();
+    assert!(!full_errs.is_empty(), "expected 48 KiB budget cap: {mv}");
+    assert_eq!(full_errs[0]["code"], "capacity_exceeded");
+    assert!(
+        full_errs[0]["rec"]
+            .as_str()
+            .unwrap()
+            .contains("metadata_only: true")
+    );
+    assert_eq!(mv["pngCode"], "unsupported_encoding");
+
+    // 4. `cwd` inheritance + `Delete` & `Rename` (guards, dir refusal, Recover restore).
+    let proj = env.dir.path().join("proj");
+    std::fs::create_dir_all(proj.join("adir")).unwrap();
+    std::fs::write(proj.join("existing.txt"), "keep\n").unwrap();
+    let dr_out = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            false,
+            ExecArgs {
+                cwd: Some(PathBuf::from("proj")),
+                inputs: vec![InputEntry {
+                    key: "orig.txt".into(),
+                    value: "hello-v070\r\n".into(),
+                }],
+                code: r#"
+                    const w = await tools.write({ path: "orig.txt", update: { mode: "create", content: INPUTS["orig.txt"] } });
+                    const sha = w.result.files[0].proposed_sha256;
+
+                    // Per-call cwd override reaches sibling directory.
+                    const sib = await tools.read({ cwd: "../batch", path: "f00.txt", metadata_only: true });
+
+                    // Rename refuses directory, existing target, same file, and wrong sha.
+                    const errs = [];
+                    for (const fn of [
+                        () => tools.delete({ path: "adir" }),
+                        () => tools.rename({ from: "adir", to: "adir2" }),
+                        () => tools.rename({ from: "orig.txt", to: "existing.txt" }),
+                        () => tools.rename({ from: "orig.txt", to: "./orig.txt" }),
+                        () => tools.delete({ path: "orig.txt", expected_sha256: "000000000000" }),
+                    ]) {
+                        try { await fn(); errs.push("UNEXPECTED_OK"); } catch (e) { errs.push(String(e)); }
+                    }
+
+                    // Rename across new nested dir with short sha prefix.
+                    const rn = await tools.rename({ from: "orig.txt", to: "nested/moved.txt", expected_sha256: sha.slice(0, 12) });
+                    const movedSha = rn.result.files[1].proposed_sha256;
+
+                    // Delete moved file, then inspect & restore via Recover.
+                    const del = await tools.delete({ path: "nested/moved.txt", expected_sha256: movedSha });
+                    const insp = await tools.recover({ source_task_id: del.task_id });
+                    const movedAbs = insp.files[0].path;
+                    await tools.recover({
+                        source_task_id: del.task_id,
+                        recovery: { action: "restore", versions: { [movedAbs]: { state: "absent" } } },
+                    });
+                    const restored = await tools.read({ path: "nested/moved.txt" });
+
+                    text(JSON.stringify({
+                        sibOk: sib.files[0].metadata_only === true,
+                        errCount: errs.length,
+                        noUnexpected: !errs.includes("UNEXPECTED_OK"),
+                        shaMatch: sha === movedSha,
+                        delRecoverable: del.recovery_available === true,
+                        restoredSha: restored.files[0].sha256 === sha,
+                    }));
+                "#
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(dr_out.status, CellStatus::Completed, "{dr_out:?}");
+    let dv: JsonValue = match &dr_out.items[0] {
+        OutputItem::Text { text } => serde_json::from_str(text).unwrap(),
+        other => panic!("expected text, got {other:?}"),
+    };
+    assert_eq!(dv["sibOk"], true, "{dv}");
+    assert_eq!(dv["errCount"], 5, "{dv}");
+    assert_eq!(dv["noUnexpected"], true, "{dv}");
+    assert_eq!(dv["shaMatch"], true, "{dv}");
+    assert_eq!(dv["delRecoverable"], true, "{dv}");
+    assert_eq!(dv["restoredSha"], true, "{dv}");
+    assert!(!proj.join("orig.txt").exists());
+    assert!(proj.join("nested/moved.txt").exists());
 }

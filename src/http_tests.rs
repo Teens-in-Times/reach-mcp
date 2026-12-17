@@ -155,9 +155,9 @@ async fn stateless_discovery_code_mode_dispatch_and_scope_enforcement() {
         .collect();
     assert_eq!(co_names, vec!["Exec", "Wait"]);
 
-    // Profile::Native exposes 20 direct tools
+    // Profile::Native exposes 22 direct tools (including Delete and Rename)
     let (_, native, _) = rpc(&f, Some(&f.b), "tools/list", json!({})).await;
-    assert_eq!(native["result"]["tools"].as_array().unwrap().len(), 20);
+    assert_eq!(native["result"]["tools"].as_array().unwrap().len(), 22);
 
     // Code Mode Explore can run tools.info
     let info = tool(
@@ -310,7 +310,7 @@ async fn bearer_auth_scheme_is_case_insensitive() {
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let body: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 20);
+    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 22);
 }
 
 #[cfg(windows)]

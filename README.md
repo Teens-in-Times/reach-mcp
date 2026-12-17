@@ -59,7 +59,7 @@ Reach 提供三种模式，可按客户端密钥分别指定；Code Mode 下所�
 | :--- | :--- | :--- |
 | **`code`** *(推荐默认)* | `Explore` · `Exec` · `Wait` | **读写分离**：`Explore` 仅注入只读 `tools.*`（客户端可放心自动放行）；`Exec` 注入全部已授权 `tools.*`；两者共享 `store()` / `load()` |
 | **`code_only`** | `Exec` · `Wait` | **极致精简**：对标 Codex CLI `code_mode_only`，适合全自动放行的主力 Agent |
-| **`native`** | 最多 20 个原子工具 | 直接暴露每个底层 MCP 操作，适合需要逐操作细粒度审批或兼容传统客户端的场景 |
+| **`native`** | 最多 22 个原子工具 | 直接暴露每个底层 MCP 操作，适合需要逐操作细粒度审批或兼容传统客户端的场景 |
 
 ### Code Mode 示例（1 次往返完成搜 → 读 → 改 → 验）
 
@@ -89,7 +89,7 @@ text({ updated: files.length, exit: check.result?.exit_code, errors: check.resul
 
 | 辅助 API | 说明 |
 | :--- | :--- |
-| `INPUTS` | 可选 `inputs?: Record<string, string>` 旁路参数注入的只读冻结对象（null 原型，上限 64 键 / 8 MiB），传多行文件内容、补丁或正则可省去 JS 双重转义 |
+| `INPUTS` | 可选 `inputs?: Array<{ key, value }>` 旁路参数注入的只读冻结严格 Proxy 对象（null 原型、访问未知键直接抛 `ReferenceError` 并列出可用键；上限 64 项 / 唯一键 ≤ 256B / 总计 8 MiB），传文件内容、`edit`/`apply_patch` 片段或正则可省去 JS 双重转义（路径名如 `"src/app.py"` 可直接作 `key`） |
 | `tools.<snake_case>(args)` | 异步调用已授权的 Reach 原语（如 `tools.read`、`tools.apply_patch`、`tools.terminal_open`），resolve 为强类型 JSON 结果，失败 reject |
 | `ALL_TOOLS` | 当前 Cell 可用工具的 `{ name, description, signature }[]` 数组 |
 | `text(val)` / `console.log(...)` | 输出文本（对象自动 `JSON.stringify`，不污染宿主 stdout） |
@@ -201,9 +201,9 @@ reach --config C:\Reach\private\config.json token revoke <credential-id>
 <details>
 <summary>展开查看底层原语清单与默认容量配额</summary>
 
-### 底层原语（20 个，对应 `tools.<snake_case>`）
+### 底层原语（22 个，对应 `tools.<snake_case>`）
 - **文件与搜索**：`Read` / `Glob` / `Grep` / `Image`
-- **编辑与恢复**：`Write` / `Edit` / `ApplyPatch` / `Recover`
+- **编辑与恢复**：`Write` / `Edit` / `ApplyPatch` / `Delete` / `Rename` / `Recover`（`Read` 另支持 `metadata_only: true` 批量流式取哈希与行尾统计；`Explore`/`Exec` 支持顶层无状态 `cwd` 继承）
 - **命令与任务**：`Shell` / `Tasks` / `Poll` / `Input` / `Cancel`
 - **持久终端**：`TerminalOpen` / `TerminalRead` / `TerminalInput` / `TerminalResize` / `TerminalClose` / `Terminals`
 - **自省**：`Info`
@@ -212,7 +212,7 @@ reach --config C:\Reach\private\config.json token revoke <credential-id>
 | 资源 | 默认上限 |
 | :--- | :--- |
 | 活跃 V8 Cell | 总计 16 / 单 `principal` 8 / 最长存活 10 分钟 |
-| `inputs` / `INPUTS` 旁路 | 单次调用最多 64 键 / 键名 ≤ 256B / 总计 ≤ 8 MiB（与 `code` 8 MiB 上限独立） |
+| `inputs` / `INPUTS` 旁路 | 单次调用最多 64 项 / 唯一键名 ≤ 256B / 总计 ≤ 8 MiB（与 `code` 8 MiB 上限独立；支持任意路径作 `key`） |
 | 单 Cell 嵌套工具调用 / 堆内存 | 500 次 / 128 MiB |
 | `store()` / `load()` 存储 | 每桶 64 键 / 4 MiB / 单值 1 MiB（按 `(principal, 读写级别)` 分桶，全局 64 桶） |
 | 并发执行 Worker | 4 |

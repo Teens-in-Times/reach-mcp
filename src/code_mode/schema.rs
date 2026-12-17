@@ -115,6 +115,47 @@ pub fn parse_exec_source(
     })
 }
 
+/// Compact TypeScript return shape for each Reach operation (reuses shared aliases emitted by
+/// `render_tool_description` when referenced).
+fn return_ts_type(op_name: &str) -> &'static str {
+    match op_name {
+        "Read" => {
+            "{ files: Array<{ path: string; sha256?: string; bytes?: number; encoding?: \"utf8\" | \"utf8_bom\"; line_endings?: { lf: number; crlf: number; lone_cr: number }; total_lines?: number; text?: string; next_offset?: number; long_lines_truncated?: boolean; metadata_only?: boolean; unchanged?: boolean; from_sha256?: string; diff?: string; added_lines?: number; removed_lines?: number; language?: string; symbols?: Array<{ kind: string; name: string; start_line: number; end_line: number; signature?: string; depth?: number }>; entries?: Array<{ name: string; directory: boolean; bytes?: number }>; truncated?: boolean; type?: \"image\"; mime_type?: string; mimeType?: string; width?: number; height?: number; original_width?: number; original_height?: number; resized?: boolean; data?: string; data_omitted?: boolean; data_omitted_reason?: string; error?: ReachErr }> }"
+        }
+        "Glob" | "Grep" => {
+            "{ root: string; matches: Array<{ path: string; line?: number; text?: string; line_truncated?: boolean; before?: string[]; after?: string[] }>; file_hashes?: Record<string, string>; truncated?: boolean; skipped: number }"
+        }
+        "Shell" => "TaskRes",
+        "Cancel" => {
+            "{ task_id: string; tool: string; cwd: string; status: string; submitted_ms: number; finished_ms?: number; not_started?: boolean; recovery_available?: boolean; result?: any; error?: ReachErr }"
+        }
+        "Tasks" => {
+            "{ task_id?: string; tool?: string; status?: string; submitted_ms?: number; finished_ms?: number; recovery_available?: boolean; live?: any; result?: any; error?: ReachErr; cwd?: string; tasks?: Array<{ task_id: string; owner: string; tool: string; cwd: string; status: string; submitted_ms: number; finished_ms?: number }>; total?: number }"
+        }
+        "Poll" => {
+            "{ task_id: string; tool: string; cwd: string; status: string; submitted_ms: number; finished_ms?: number; recovery_available?: boolean; live?: any; output: { stdout: Page; stderr: Page }; result?: any; error?: ReachErr }"
+        }
+        "Input" => "{ task_id: string; accepted_bytes: number; stdin_closed: boolean }",
+        "Image" => {
+            "{ type?: \"image\"; path: string; mime_type: string; mimeType?: string; bytes: number; sha256: string; width?: number; height?: number; original_width?: number; original_height?: number; resized?: boolean; data?: string; data_omitted?: boolean; data_omitted_reason?: string }"
+        }
+        "Info" => {
+            "{ server: string; version: string; os: string; shell: string; available_shells: string[]; default_cwd: string; roots: string[]; principal: string; scopes: string[]; profile: string; stateless_http: boolean; pty: boolean; terminal_backend: { available: boolean; implementation: string; alternate_screen: boolean; process_tree_owned_before_start: boolean; error?: string } }"
+        }
+        "Write" | "Edit" | "ApplyPatch" | "Delete" | "Rename" => "MutationRes",
+        "Recover" => {
+            "{ source_task_id?: string; preview?: boolean; success?: boolean; crash_atomic?: boolean; files?: FileReceipt[] | any[]; recorded_receipt?: any; task_id?: string; tool?: string; cwd?: string; status?: string; submitted_ms?: number; finished_ms?: number; recovery_available?: boolean; result?: { preview: boolean; success: boolean; crash_atomic?: boolean; files: FileReceipt[]; error?: ReachErr }; error?: ReachErr }"
+        }
+        "TerminalOpen" | "TerminalResize" | "TerminalClose" => "TermRec",
+        "TerminalRead" => "{ terminal: TermRec; screen?: any; stream?: any }",
+        "TerminalInput" => {
+            "{ terminal_id: string; input_id: string; delivery: \"queued\" | \"written\" | \"unknown\"; error?: ReachErr }"
+        }
+        "Terminals" => "{ terminals: TermRec[] }",
+        _ => "any",
+    }
+}
+
 /// Build the TypeScript-annotated tool specs for the given permitted tool definitions.
 pub fn build_specs(tools: &[rmcp::model::Tool]) -> Vec<ToolSpecEntry> {
     tools
@@ -134,12 +175,13 @@ pub fn build_specs(tools: &[rmcp::model::Tool]) -> Vec<ToolSpecEntry> {
                 .and_then(Value::as_array)
                 .is_some_and(|r| !r.is_empty());
             let ts_param = render_ts_type(&schema, &schema, 0, &mut BTreeSet::new());
+            let ts_ret = return_ts_type(&op_name);
             let ts_signature = if ts_param == "{}" {
-                format!("{js_name}(): Promise<any>")
+                format!("{js_name}(): Promise<{ts_ret}>")
             } else if !has_required {
-                format!("{js_name}(args?: {ts_param}): Promise<any>")
+                format!("{js_name}(args?: {ts_param}): Promise<{ts_ret}>")
             } else {
-                format!("{js_name}(args: {ts_param}): Promise<any>")
+                format!("{js_name}(args: {ts_param}): Promise<{ts_ret}>")
             };
             ToolSpecEntry {
                 op_name,
@@ -164,15 +206,21 @@ pub fn render_tool_description(
     };
     let has_shell = !read_only && specs.iter().any(|s| s.js_name == "shell");
     let has_write = !read_only && specs.iter().any(|s| s.js_name == "write");
+    let has_edit = !read_only && specs.iter().any(|s| s.js_name == "edit");
     let inputs_hint = if read_only {
-        "  - `INPUTS`: frozen `Record<string, string>` populated from the optional `inputs` argument (use it for multi-line text, regexes, or quotes to avoid JS string escaping; max 64 keys, key <= 256B, 8 MiB total)."
-    } else if has_write {
-        "  - `INPUTS`: frozen `Record<string, string>` populated from the optional `inputs` argument. Prefer putting multi-line file contents, patches, or strings with backslashes/quotes/backticks in `inputs` instead of JS string literals to avoid double-escaping (e.g. `tools.write({ path, update: { mode: \"create\", content: INPUTS[path] } })` or `tools.apply_patch({ patch: INPUTS.p })`; max 64 keys, key <= 256B, 8 MiB total)."
+        "  - `INPUTS`: frozen strict `Record<string, string>` populated from the optional `inputs` array (`[{ key, value }]`); reading an unknown key throws `ReferenceError` listing available keys. Use it for multi-line text, regexes, or quotes to avoid JS string escaping (max 64 entries, unique keys <= 256B, 8 MiB total)."
+    } else if has_write || has_edit {
+        "  - `INPUTS`: frozen strict `Record<string, string>` populated from the optional `inputs` array (`[{ key, value }]`); reading an unknown key throws `ReferenceError` listing available keys. Prefer `inputs` for file contents, `edit`/`apply_patch` snippets, and strings with backslashes/quotes/backticks (any key such as `\"src/app.py\"` is safe; e.g. `Object.entries(INPUTS)` with `tools.write`, or `old_string: INPUTS.old` / `new_string: INPUTS.new`; max 64 entries, unique keys <= 256B, 8 MiB total)."
     } else {
-        "  - `INPUTS`: frozen `Record<string, string>` populated from the optional `inputs` argument. Prefer putting multi-line text or strings with backslashes/quotes/backticks in `inputs` instead of JS string literals to avoid double-escaping (max 64 keys, key <= 256B, 8 MiB total)."
+        "  - `INPUTS`: frozen strict `Record<string, string>` populated from the optional `inputs` array (`[{ key, value }]`); reading an unknown key throws `ReferenceError` listing available keys. Prefer `inputs` for multi-line text or strings with backslashes/quotes/backticks (max 64 entries, unique keys <= 256B, 8 MiB total)."
     };
     let shell_tip = if has_shell {
-        "- For `tools.shell`, prefer `argv` over `command` when no shell syntax is needed (skips shell startup overhead), batch independent calls with `Promise.all`, and print `result.error_context` whenever `exit_code !== 0` to get source snippets + `sha256` without an extra `read`.\n"
+        "- For `tools.shell`, prefer `argv` over `command` when no shell syntax is needed (skips shell startup overhead), batch independent calls with `Promise.all`, and inspect `res.result?.error_context` whenever `res.result?.exit_code !== 0`.\n"
+    } else {
+        ""
+    };
+    let sha_tip = if has_write || has_edit {
+        "- `write`/`edit`/`apply_patch`/`delete`/`rename` return each file's new SHA-256 at `res.result?.files[i]?.proposed_sha256` (reuse it for chained edits; use `tools.read({ paths, metadata_only: true })` to batch-fetch hashes without pulling file text).\n"
     } else {
         ""
     };
@@ -180,8 +228,10 @@ pub fn render_tool_description(
         "{scope_line}\n\
 - Evaluates raw ES module JavaScript in a fresh isolated V8 worker with top-level `await` and `Promise.all`.\n\
 - No Node, no filesystem, no network, no `import`. All permitted tools are async methods on `tools` (e.g. `await tools.read({{ path: \"Cargo.toml\" }})`).\n\
-- Tool methods resolve directly to their structured JSON result object and reject with an Error on failure (including failed `edit`/`write`/`apply_patch` mutations). Note: routine non-zero `shell` exits resolve normally with `result.exit_code` and `result.error_context`, and `read` reports per-file errors inside `files[i].error`.\n\
+- Optional top-level `cwd` sets the default working directory inherited by all `tools.*` calls in this script unless overridden per call (stateless per call).\n\
+- Tool methods resolve directly to their structured JSON result object and reject with an Error on failure (including failed `edit`/`write`/`apply_patch`/`delete`/`rename` mutations). Note: routine non-zero `shell` exits resolve normally with `res.result.exit_code` and `res.result.error_context`, and `read` reports per-file errors inside `files[i].error`.\n\
 {shell_tip}\
+{sha_tip}\
 - Optional first-line pragma: `// @exec: {{\"yield_time_ms\": 10000, \"max_output_tokens\": 10000}}` (or pass the matching fields).\n\
 - Global helpers:\n\
 {inputs_hint}\n\
@@ -195,7 +245,36 @@ pub fn render_tool_description(
   - `as_settled(promises)` / `stream_settled(promises, fn)`: consume concurrent promises in completion order.\n\
   - `ALL_TOOLS`: array of `{{ name, description, signature }}` for every enabled tool.\n\
 - If `{tool_name}` returns `Script running with cell ID <id>`, call `Wait` with that `cell_id`.\n\n\
-```ts\ndeclare const INPUTS: Readonly<Record<string, string>>;\ndeclare const tools: {{\n"
+```ts\n"
+    );
+    let has_sig = |needle: &str| specs.iter().any(|s| s.ts_signature.contains(needle));
+    let need_mutation = has_sig("MutationRes");
+    let need_file_receipt = need_mutation || has_sig("FileReceipt");
+    let need_task = has_sig("TaskRes");
+    let need_page = has_sig("Page");
+    let need_term = has_sig("TermRec");
+    let need_err =
+        need_mutation || need_file_receipt || need_task || need_term || has_sig("ReachErr");
+    if need_err {
+        out.push_str("type ReachErr = { code: string; message: string; recovery: string };\n");
+    }
+    if need_file_receipt {
+        out.push_str("type FileReceipt = { path: string; before_sha256?: string; proposed_sha256?: string; /* new SHA-256 on success */ outcome: string; diff?: string; diff_truncated?: boolean; added_lines?: number; removed_lines?: number; error?: ReachErr };\n");
+    }
+    if need_mutation {
+        out.push_str("type MutationRes = { task_id?: string; tool?: string; cwd?: string; status?: string; submitted_ms?: number; finished_ms?: number; recovery_available?: boolean; preview?: boolean; success?: boolean; crash_atomic?: boolean; files?: FileReceipt[]; result?: { preview: boolean; success: boolean; crash_atomic?: boolean; files: FileReceipt[]; error?: ReachErr }; error?: ReachErr };\n");
+    }
+    if need_task {
+        out.push_str("type TaskRes = { task_id: string; tool: string; cwd: string; status: string; submitted_ms: number; finished_ms?: number; not_started?: boolean; recovery_available?: boolean; result?: { exit_code?: number; pid?: number; stdout: string; stderr: string; stdout_tail?: string; stderr_tail?: string; stdout_bytes: number; stderr_bytes: number; stdout_next_offset: number; stderr_next_offset: number; output_truncated?: boolean; logs_truncated?: boolean; error_context?: Array<{ path: string; sha256: string; line: number; start_line: number; snippet: string }> }; error?: ReachErr; live?: { elapsed_ms: number; stdout_bytes: number; stderr_bytes: number; stdout_tail?: string; stderr_tail?: string } };\n");
+    }
+    if need_page {
+        out.push_str("type Page = { text?: string; data_base64?: string; encoding_errors?: boolean; next_offset: number; available_bytes: number; total_bytes?: number; has_more?: boolean; truncated?: boolean };\n");
+    }
+    if need_term {
+        out.push_str("type TermRec = { terminal_id: string; owner: string; cwd: string; program: string; pid?: number; state: string; rows: number; cols: number; exit_code?: number; created_ms?: number; last_client_ms?: number; ended_ms?: number; output_closed?: boolean; output_expired?: boolean; close_reason?: string; error?: ReachErr };\n");
+    }
+    out.push_str(
+        "declare const INPUTS: Readonly<Record<string, string>>;\ndeclare const tools: {\n",
     );
     for s in specs {
         let short_desc = s.description.replace("*/", "* /");

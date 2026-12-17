@@ -104,6 +104,8 @@ args!(ReadArgs {
     #[serde(default)] pub max_image_dim: Option<Number<256, 4096>>,
     /// When true, return original unmodified image bytes (up to 8 MiB) without resizing/transcoding.
     #[serde(default)] pub original_image: bool,
+    /// When true, stream-hash UTF-8 text files and return only metadata (`sha256`, `bytes`, `encoding`, `line_endings`, `total_lines`) without file text (ideal for batch SHA-256 fetches without exhausting the 48 KiB text budget).
+    #[serde(default)] pub metadata_only: bool,
 });
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
@@ -125,6 +127,24 @@ args!(WriteArgs {
     /// Create refuses existing paths; replace and append require a current SHA-256.
     pub update:WriteContent,
     #[serde(default)]pub preview:bool,
+    pub cwd: Option<PathBuf>, pub operation_id: Option<Uuid>,
+});
+args!(DeleteArgs {
+    /// Path to a single existing UTF-8 text file (up to 16 MiB) to delete. Directories and symlinks are rejected.
+    pub path: String,
+    /// Optional SHA-256 guard (12+ hex prefix or full 64-char).
+    #[serde(default)] pub expected_sha256: Option<String>,
+    #[serde(default)] pub preview: bool,
+    pub cwd: Option<PathBuf>, pub operation_id: Option<Uuid>,
+});
+args!(RenameArgs {
+    /// Existing source UTF-8 text file path (up to 16 MiB). Directories and symlinks are rejected.
+    pub from: String,
+    /// Destination file path (must not already exist; missing parent directories are created automatically).
+    pub to: String,
+    /// Optional SHA-256 guard (12+ hex prefix or full 64-char) for `from`.
+    #[serde(default)] pub expected_sha256: Option<String>,
+    #[serde(default)] pub preview: bool,
     pub cwd: Option<PathBuf>, pub operation_id: Option<Uuid>,
 });
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -303,7 +323,7 @@ macro_rules! operations {
 }
 operations! {
     direct {
-        Read(ReadArgs)->crate::files::ReadBatch => read, "read", true, "Read bounded numbered UTF-8 text (supports path:start-end) and SHA-256, or list directories.";
+        Read(ReadArgs)->crate::files::ReadBatch => read, "read", true, "Read bounded numbered UTF-8 text (supports path:start-end, #Symbol, metadata_only) and SHA-256, or list directories.";
         Glob(GlobArgs)->crate::files::SearchResult => glob, "read", true, "Find sorted relative paths, respecting ignore files and workspace policy.";
         Grep(GrepArgs)->crate::files::SearchResult => grep, "read", true, "Search UTF-8 files by regex or literal with optional context lines, respecting policy.";
         Shell(ShellArgs)->crate::jobs::Report => shell, "exec", false, "Run one fresh command (prefer `argv` over `command` when no shell syntax is needed to avoid shell startup overhead) with separate stdout/stderr and head+tail preview.",error=crate::results::task_failed;
@@ -325,5 +345,7 @@ operations! {
         Write(WriteArgs) => crate::files::plan_write, "Create, replace or append UTF-8 content. Creates missing parent directories automatically. Existing files require a current version; returns a durable task.",path=path;
         Edit(EditArgs) => crate::files::plan_edit, "Replace exact text (single or batch `edits`) with mandatory SHA-256 guard and CRLF adaptation.",path=path;
         ApplyPatch(PatchArgs) => crate::patch::plan, "Preview or apply a contextual multi-file patch (supports @@ anchors). Per-file version guards and rollback outcomes.";
+        Delete(DeleteArgs) => crate::files::plan_delete, "Delete a single regular UTF-8 text file (up to 16 MiB; no directories or symlinks). Optional SHA-256 guard; backed up for Recover.",path=path;
+        Rename(RenameArgs) => crate::files::plan_rename, "Rename or move a single regular UTF-8 text file (up to 16 MiB; creates missing destination parent directories, refuses overwriting existing files). Optional SHA-256 guard; backed up for Recover.",path=from;
     }
 }

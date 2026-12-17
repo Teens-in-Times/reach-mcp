@@ -196,7 +196,7 @@ pub fn guide(p: &Principal, cwd: &std::path::Path, shell: crate::ShellKind) -> S
         out,
         "The client owns approval. Accepted calls execute directly. Files enforce workspace roots; {exec_note}"
     );
-    const CODE_MODE_RUNTIME: &str = "in a fresh isolated V8 worker with top-level `await`, `Promise.all`, `tools.*`, frozen `INPUTS` (from the optional `inputs` map, preferred for file contents/patches/regexes to avoid JS double-escaping), `text()`, `image()`, `store()`/`load()`, `yield_control()`, and `exit()`. Use `Wait` when a cell yields a `cell_id`.";
+    const CODE_MODE_RUNTIME: &str = "in a fresh isolated V8 worker with top-level `await`, `Promise.all`, optional top-level `cwd`, `tools.*`, frozen strict `INPUTS` (from the optional `inputs` array `[{ key, value }]`, preferred for file contents/`edit`/`apply_patch` snippets/regexes to avoid JS double-escaping), `text()`, `image()`, `store()`/`load()`, `yield_control()`, and `exit()`. Use `Wait` when a cell yields a `cell_id`.";
     match p.profile {
         Profile::Code => {
             if exposes(p, "Exec") {

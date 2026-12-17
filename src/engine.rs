@@ -167,18 +167,25 @@ pub(crate) struct Context<'a> {
     principal: &'a Principal,
     cancel: Option<Arc<AtomicBool>>,
     internal_task_id: Option<Uuid>,
+    default_cwd: Option<&'a Path>,
 }
 impl Hand {
     fn resolve_cwd_blocking(
         config: &Config,
         requested: Option<&Path>,
+        default_cwd: Option<&Path>,
         p: &Principal,
     ) -> Result<PathBuf> {
-        let base = p.roots.first().unwrap_or(&config.default_cwd);
+        let root_base = p.roots.first().unwrap_or(&config.default_cwd);
+        let base = match default_cwd {
+            Some(d) if d.is_absolute() => d.to_path_buf(),
+            Some(d) => root_base.join(d),
+            None => root_base.to_path_buf(),
+        };
         let candidate = match requested {
             Some(req) if req.is_absolute() => req.to_path_buf(),
             Some(req) => base.join(req),
-            None => base.to_path_buf(),
+            None => base,
         };
         if !candidate.is_dir() {
             return Err(Failure::invalid(format!(
@@ -188,11 +195,23 @@ impl Hand {
         }
         Ok(std::fs::canonicalize(candidate)?)
     }
-    async fn cwd(&self, requested: Option<PathBuf>, p: &Principal) -> Result<PathBuf> {
+    pub(crate) async fn resolve_cwd(
+        &self,
+        requested: Option<PathBuf>,
+        default_cwd: Option<PathBuf>,
+        p: &Principal,
+    ) -> Result<PathBuf> {
         let config = self.config.clone();
         let principal = p.clone();
-        blocking(move || Self::resolve_cwd_blocking(&config, requested.as_deref(), &principal))
-            .await
+        blocking(move || {
+            Self::resolve_cwd_blocking(
+                &config,
+                requested.as_deref(),
+                default_cwd.as_deref(),
+                &principal,
+            )
+        })
+        .await
     }
     #[cfg(test)]
     pub async fn execute(&self, name: &str, args: Value) -> Result<Value> {
@@ -211,17 +230,19 @@ impl Hand {
         args: Value,
         cancel: Arc<AtomicBool>,
         internal_task_id: Option<Uuid>,
+        default_cwd: Option<&Path>,
     ) -> Result<Reply> {
         self.execute_operation_with_cancel(
             p,
             Operation::decode(name, args)?,
             Some(cancel),
             internal_task_id,
+            default_cwd,
         )
         .await
     }
     pub async fn execute_operation(&self, p: &Principal, operation: Operation) -> Result<Reply> {
-        self.execute_operation_with_cancel(p, operation, None, None)
+        self.execute_operation_with_cancel(p, operation, None, None, None)
             .await
     }
     async fn execute_operation_with_cancel(
@@ -230,6 +251,7 @@ impl Hand {
         operation: Operation,
         cancel: Option<Arc<AtomicBool>>,
         internal_task_id: Option<Uuid>,
+        default_cwd: Option<&Path>,
     ) -> Result<Reply> {
         if !p.allows(operation.name()) {
             return Err(Failure::new(
@@ -244,6 +266,7 @@ impl Hand {
                 principal: p,
                 cancel,
                 internal_task_id,
+                default_cwd,
             })
             .await
     }
@@ -253,6 +276,7 @@ impl Hand {
         mut work: Work,
         cancel: Option<Arc<AtomicBool>>,
         internal_task_id: Option<Uuid>,
+        default_cwd: Option<PathBuf>,
     ) -> Result<MutationReply> {
         let (req_cwd, id, preview, wait) = work.options();
         let config = self.config.clone();
@@ -265,7 +289,12 @@ impl Hand {
         let snapshots = self.snapshots.clone();
         if preview {
             return blocking(move || {
-                let cwd = Self::resolve_cwd_blocking(&config, req_cwd.as_deref(), &principal)?;
+                let cwd = Self::resolve_cwd_blocking(
+                    &config,
+                    req_cwd.as_deref(),
+                    default_cwd.as_deref(),
+                    &principal,
+                )?;
                 let policy = Policy::with_base(&base_policy, &config, &principal)?;
                 if let Work::Mutation(m) = &work
                     && let Some(path) = m.target()
@@ -289,7 +318,12 @@ impl Hand {
             if is_cancelled() {
                 return Err(cancelled_failure());
             }
-            let cwd = Self::resolve_cwd_blocking(&config, req_cwd.as_deref(), &principal)?;
+            let cwd = Self::resolve_cwd_blocking(
+                &config,
+                req_cwd.as_deref(),
+                default_cwd.as_deref(),
+                &principal,
+            )?;
             let is_shell = matches!(&work, Work::Shell(_));
             let policy = if is_shell {
                 if principal.allows("Read") {
@@ -354,7 +388,9 @@ impl Hand {
 }
 impl Context<'_> {
     async fn cwd(&self, cwd: Option<PathBuf>) -> Result<PathBuf> {
-        self.hand.cwd(cwd, self.principal).await
+        self.hand
+            .resolve_cwd(cwd, self.default_cwd.map(Path::to_path_buf), self.principal)
+            .await
     }
     pub(crate) async fn info(self, _: Empty) -> Result<results::Info> {
         let roots: Vec<PathBuf> = if self.principal.roots.is_empty() {
@@ -393,8 +429,14 @@ impl Context<'_> {
         let base_policy = self.hand.base_policy.clone();
         let snapshots = self.hand.snapshots.clone();
         let principal = self.principal.clone();
+        let default_cwd = self.default_cwd.map(Path::to_path_buf);
         blocking(move || {
-            let cwd = Hand::resolve_cwd_blocking(&config, a.cwd.as_deref(), &principal)?;
+            let cwd = Hand::resolve_cwd_blocking(
+                &config,
+                a.cwd.as_deref(),
+                default_cwd.as_deref(),
+                &principal,
+            )?;
             let policy = Policy::with_base(&base_policy, &config, &principal)?;
             files::read_with_cache(&cwd, &a, &policy, &principal.id, Some(&snapshots))
         })
@@ -404,8 +446,14 @@ impl Context<'_> {
         let config = self.hand.config.clone();
         let base_policy = self.hand.base_policy.clone();
         let principal = self.principal.clone();
+        let default_cwd = self.default_cwd.map(Path::to_path_buf);
         blocking(move || {
-            let cwd = Hand::resolve_cwd_blocking(&config, a.cwd.as_deref(), &principal)?;
+            let cwd = Hand::resolve_cwd_blocking(
+                &config,
+                a.cwd.as_deref(),
+                default_cwd.as_deref(),
+                &principal,
+            )?;
             let policy = Policy::with_base(&base_policy, &config, &principal)?;
             files::search(&cwd, files::Search::Glob(&a), &policy)
         })
@@ -415,8 +463,14 @@ impl Context<'_> {
         let config = self.hand.config.clone();
         let base_policy = self.hand.base_policy.clone();
         let principal = self.principal.clone();
+        let default_cwd = self.default_cwd.map(Path::to_path_buf);
         blocking(move || {
-            let cwd = Hand::resolve_cwd_blocking(&config, a.cwd.as_deref(), &principal)?;
+            let cwd = Hand::resolve_cwd_blocking(
+                &config,
+                a.cwd.as_deref(),
+                default_cwd.as_deref(),
+                &principal,
+            )?;
             let policy = Policy::with_base(&base_policy, &config, &principal)?;
             files::search(&cwd, files::Search::Grep(&a), &policy)
         })
@@ -426,8 +480,14 @@ impl Context<'_> {
         let config = self.hand.config.clone();
         let base_policy = self.hand.base_policy.clone();
         let principal = self.principal.clone();
+        let default_cwd = self.default_cwd.map(Path::to_path_buf);
         blocking(move || {
-            let cwd = Hand::resolve_cwd_blocking(&config, a.cwd.as_deref(), &principal)?;
+            let cwd = Hand::resolve_cwd_blocking(
+                &config,
+                a.cwd.as_deref(),
+                default_cwd.as_deref(),
+                &principal,
+            )?;
             let policy = Policy::with_base(&base_policy, &config, &principal)?;
             crate::image::load(&cwd, &a, &policy)
         })
@@ -440,6 +500,7 @@ impl Context<'_> {
                 Work::Mutation(m),
                 self.cancel.clone(),
                 self.internal_task_id,
+                self.default_cwd.map(Path::to_path_buf),
             )
             .await
     }
@@ -489,6 +550,7 @@ impl Context<'_> {
                 Work::Shell(a),
                 self.cancel.clone(),
                 self.internal_task_id,
+                self.default_cwd.map(Path::to_path_buf),
             )
             .await?
         else {
@@ -521,6 +583,7 @@ impl Context<'_> {
                     Work::Recover(a),
                     self.cancel.clone(),
                     self.internal_task_id,
+                    self.default_cwd.map(Path::to_path_buf),
                 )
                 .await
                 .map(results::RecoveryReply::Mutation)
@@ -698,6 +761,12 @@ fn enrich_conflict_for(
             } => (Some(a.path.as_str()), Some(expected_sha256.as_str())),
             WriteContent::Create { .. } => (None, None),
         },
+        Work::Mutation(Mutation::Delete(a)) => {
+            (Some(a.path.as_str()), a.expected_sha256.as_deref())
+        }
+        Work::Mutation(Mutation::Rename(a)) => {
+            (Some(a.from.as_str()), a.expected_sha256.as_deref())
+        }
         _ => (None, None),
     };
     if let (Some(path), Some(expected)) = (target_path, expected)
