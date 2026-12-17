@@ -1078,8 +1078,8 @@ fn ssh_tunnel_args(config: &SshConfig, local_port: u16) -> Vec<String> {
         "-T".into(),
         "-o".into(),
         "BatchMode=yes".into(),
-        "-o".into(),
-        "ClearAllForwardings=yes".into(),
+        // Do NOT set ClearAllForwardings=yes: per ssh_config(5), OpenSSH clears `-L`/`-R`/`-D`
+        // forwardings from the command line too, silently disabling our own `-R` tunnel.
         "-o".into(),
         "ExitOnForwardFailure=yes".into(),
         "-o".into(),
@@ -1312,7 +1312,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ssh_tunnel_args_prevents_option_injection_and_clears_forwardings() {
+    fn ssh_tunnel_args_prevents_option_injection_and_keeps_reverse_forward() {
         let cfg = SshConfig {
             host: "-oProxyCommand=evil".into(),
             hostname: "example.com".into(),
@@ -1321,8 +1321,15 @@ mod tests {
         };
         let args = ssh_tunnel_args(&cfg, 8080);
         assert!(
+            !args
+                .windows(2)
+                .any(|w| w == ["-o", "ClearAllForwardings=yes"]),
+            "ClearAllForwardings=yes wipes OpenSSH CLI -R forwardings"
+        );
+        assert!(
             args.windows(2)
-                .any(|w| w == ["-o", "ClearAllForwardings=yes"])
+                .any(|w| w == ["-R", "127.0.0.1:9000:127.0.0.1:8080"]),
+            "missing -R reverse forwarding arg: {args:?}"
         );
         let dash_pos = args
             .iter()

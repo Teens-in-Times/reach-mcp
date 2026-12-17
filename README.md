@@ -137,7 +137,7 @@ Reach 拒绝直接绑定 `0.0.0.0`。要让运行在远端服务器或云端的 
 
 **1. 准备免密 SSH 与主机指纹**
 
-Reach 会以 `BatchMode=yes` 与 `ClearAllForwardings=yes` 调用本机 `ssh.exe` / `ssh`，因此必须先能免密登录且 `known_hosts` 中已有对应条目。在 `~/.ssh/config` 添加：
+Reach 会以 `BatchMode=yes` 与 `ExitOnForwardFailure=yes` 调用本机 `ssh.exe` / `ssh`，因此必须先能免密登录且 `known_hosts` 中已有对应条目。在 `~/.ssh/config` 添加：
 
 ```sshconfig
 Host reach-relay
