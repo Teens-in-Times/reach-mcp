@@ -45,16 +45,15 @@ static PATTERNS: LazyLock<[Regex; 3]> = LazyLock::new(|| {
     ]
 });
 
-/// Strip `base` from `target` case-insensitively on Windows (and after canonicalizing both).
-fn relative_display_path(target: &Path, cwd: &Path) -> PathBuf {
+/// Strip `base` from `target` case-insensitively on Windows (given an already-canonicalized `cwd`).
+fn relative_display_path(target: &Path, canon_cwd: &Path) -> PathBuf {
     let clean_target = crate::policy::clean_path(target);
-    let canon_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    if let Ok(rel) = target.strip_prefix(&canon_cwd) {
+    if let Ok(rel) = target.strip_prefix(canon_cwd) {
         return rel.to_path_buf();
     }
     #[cfg(windows)]
     {
-        let clean_cwd = crate::policy::clean_path(&canon_cwd);
+        let clean_cwd = crate::policy::clean_path(canon_cwd);
         let t_str = clean_target.to_string_lossy();
         let c_str = clean_cwd.to_string_lossy();
         let c_trim = c_str.trim_end_matches(['\\', '/']);
@@ -124,21 +123,16 @@ pub fn extract_error_context(
     let mut out = Vec::new();
     let mut seen_canon: HashSet<(PathBuf, usize)> = HashSet::new();
     let mut used_bytes = 0usize;
+    let canon_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
 
     for (raw_path, line) in locations {
         if out.len() >= MAX_SNIPPETS || used_bytes >= MAX_TOTAL_BYTES {
             break;
         }
         let candidate = files::resolve(cwd, &raw_path);
-        if policy.check(&candidate).is_err() {
-            continue;
-        }
-        let Ok(canon) = std::fs::canonicalize(&candidate) else {
+        let Ok(canon) = policy.check_canonical(&candidate) else {
             continue;
         };
-        if policy.check(&canon).is_err() {
-            continue;
-        }
         let Ok(meta) = std::fs::metadata(&canon) else {
             continue;
         };
@@ -183,7 +177,7 @@ pub fn extract_error_context(
         let full_hash = files::hash(&bytes);
         let short = changes::short_hash(&full_hash).to_owned();
         out.push(ErrorSnippet {
-            path: relative_display_path(&canon, cwd),
+            path: relative_display_path(&canon, &canon_cwd),
             sha256: short,
             line,
             start_line: start + 1,
@@ -302,6 +296,7 @@ mod tests {
             protected_paths: vec![],
             shell: crate::ShellKind::Auto,
             exec_limits: crate::config::ExecLimits::default(),
+            durability: Default::default(),
         };
         let base = BasePolicy::new(&cfg).unwrap();
         let policy = Policy::with_base(&base, &cfg, &Principal::full("t")).unwrap();
@@ -367,6 +362,7 @@ mod tests {
             protected_paths: vec![],
             shell: crate::ShellKind::Auto,
             exec_limits: crate::config::ExecLimits::default(),
+            durability: Default::default(),
         };
         let base = BasePolicy::new(&cfg).unwrap();
         let policy = Policy::with_base(&base, &cfg, &Principal::full("t")).unwrap();

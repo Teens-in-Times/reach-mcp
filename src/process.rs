@@ -121,7 +121,7 @@ fn capture_blocking(
     stream: usize,
 ) -> Result<Capture> {
     use std::io::{Read, Write};
-    let mut file = std::fs::File::create(&path)?;
+    let mut file: Option<std::fs::File> = None;
     let mut result = Capture::new();
     let mut buffer = [0u8; 16384];
     loop {
@@ -141,7 +141,11 @@ fn capture_blocking(
             .saturating_sub(result.stored)
             .min(n as u64) as usize;
         if store > 0 {
-            file.write_all(&buffer[..store])?;
+            let f = match file.as_mut() {
+                Some(f) => f,
+                None => file.insert(std::fs::File::create(&path)?),
+            };
+            f.write_all(&buffer[..store])?;
             result.stored += store as u64;
         }
         task.streams.lock().expect("streams")[stream] = Some(StreamStats {
@@ -150,7 +154,9 @@ fn capture_blocking(
         });
         task.changed.notify_waiters();
     }
-    file.flush()?;
+    if let Some(mut f) = file {
+        f.flush()?;
+    }
     Ok(result)
 }
 
@@ -162,7 +168,7 @@ async fn capture_async(
     stream: usize,
 ) -> Result<Capture> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut file = tokio::fs::File::create(&path).await?;
+    let mut file: Option<tokio::fs::File> = None;
     let mut result = Capture::new();
     let mut buffer = [0u8; 16384];
     loop {
@@ -180,8 +186,12 @@ async fn capture_async(
             .saturating_sub(result.stored)
             .min(n as u64) as usize;
         if store > 0 {
-            file.write_all(&buffer[..store]).await?;
-            file.flush().await?;
+            let f = match file.as_mut() {
+                Some(f) => f,
+                None => file.insert(tokio::fs::File::create(&path).await?),
+            };
+            f.write_all(&buffer[..store]).await?;
+            f.flush().await?;
             result.stored += store as u64;
         }
         task.streams.lock().expect("streams")[stream] = Some(StreamStats {
@@ -190,7 +200,9 @@ async fn capture_async(
         });
         task.changed.notify_waiters();
     }
-    file.flush().await?;
+    if let Some(mut f) = file {
+        f.flush().await?;
+    }
     Ok(result)
 }
 
@@ -199,6 +211,330 @@ fn encode_utf16le_base64(script: &str) -> String {
     use base64::Engine;
     let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+#[cfg(windows)]
+mod pwsh_pool {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    const PWSH_IDLE_TTL: Duration = Duration::from_secs(300);
+
+    struct WarmPwsh {
+        proc: crate::windows_pty::PipedProcess,
+        ctrl_write: std::fs::File,
+        ready_at: Instant,
+    }
+
+    #[derive(Default)]
+    struct State {
+        standby: Option<WarmPwsh>,
+        in_flight_job: Option<Arc<crate::windows_pty::Job>>,
+        spawning: bool,
+        closed: bool,
+    }
+
+    /// One-shot warm standby pool for `pwsh.exe`.
+    /// Keeps at most 1 pre-initialized `pwsh.exe` (in its own Job Object, parked in `temp_dir()`
+    /// so it never locks workspace directories) waiting on a private control pipe while keeping
+    /// stdin/stdout/stderr completely untouched. Each acquired `pwsh.exe` executes a single command
+    /// and exits immediately (never reused across commands).
+    pub(crate) struct PwshPool {
+        proactive_warm: bool,
+        exec_limits: crate::config::ExecLimits,
+        state: Arc<Mutex<State>>,
+    }
+
+    impl PwshPool {
+        pub(crate) fn new(
+            default_shell: ShellKind,
+            exec_limits: crate::config::ExecLimits,
+        ) -> Self {
+            let has_pwsh = crate::config::detected_shells().pwsh_path.is_some();
+            Self {
+                proactive_warm: has_pwsh && default_shell.resolve() == ShellKind::Pwsh,
+                exec_limits,
+                state: Arc::new(Mutex::new(State::default())),
+            }
+        }
+
+        pub(crate) fn warm(&self) {
+            if self.proactive_warm {
+                self.ensure_warm();
+            }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn has_standby(&self) -> bool {
+            self.state.lock().expect("pwsh pool").standby.is_some()
+        }
+
+        pub(crate) fn evict_idle(&self) {
+            let stale = {
+                let mut s = self.state.lock().expect("pwsh pool");
+                if s.standby
+                    .as_ref()
+                    .is_some_and(|w| w.ready_at.elapsed() >= PWSH_IDLE_TTL)
+                {
+                    s.standby.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(w) = stale {
+                let _ = w.proc.job.terminate();
+            }
+        }
+
+        pub(crate) fn shutdown(&self) {
+            let (standby, in_flight) = {
+                let mut s = self.state.lock().expect("pwsh pool");
+                s.closed = true;
+                (s.standby.take(), s.in_flight_job.take())
+            };
+            if let Some(w) = standby {
+                let _ = w.proc.job.terminate();
+            }
+            if let Some(job) = in_flight {
+                let _ = job.terminate();
+            }
+        }
+
+        fn ensure_warm(&self) {
+            if crate::config::detected_shells().pwsh_path.is_none() {
+                return;
+            }
+            {
+                let mut s = self.state.lock().expect("pwsh pool");
+                if s.closed || s.spawning || s.standby.is_some() {
+                    return;
+                }
+                s.spawning = true;
+            }
+            let state = self.state.clone();
+            let limits = self.exec_limits.clone();
+            let spawned = std::thread::Builder::new()
+                .name("reach-pwsh-warm".into())
+                .spawn(move || {
+                    let warm = spawn_warm_pwsh(&limits, &state);
+                    let mut discard: Option<WarmPwsh> = None;
+                    {
+                        let mut s = state.lock().expect("pwsh pool");
+                        s.spawning = false;
+                        s.in_flight_job = None;
+                        if let Some(w) = warm {
+                            if s.closed || s.standby.is_some() {
+                                discard = Some(w);
+                            } else {
+                                s.standby = Some(w);
+                            }
+                        }
+                    }
+                    if let Some(w) = discard {
+                        let _ = w.proc.job.terminate();
+                    }
+                });
+            if spawned.is_err() {
+                let mut s = self.state.lock().expect("pwsh pool");
+                s.spawning = false;
+            }
+        }
+
+        pub(crate) fn acquire(
+            &self,
+            cwd: &std::path::Path,
+            extra_env: &BTreeMap<String, String>,
+            command: &str,
+        ) -> Option<crate::windows_pty::PipedProcess> {
+            if crate::config::detected_shells().pwsh_path.is_none()
+                || env_affects_pwsh_startup(extra_env)
+            {
+                return None;
+            }
+            let warm = {
+                let mut s = self.state.lock().expect("pwsh pool");
+                if s.closed {
+                    return None;
+                }
+                s.standby.take()
+            };
+            // Always replenish asynchronously in the background after a pwsh invocation.
+            self.ensure_warm();
+            let mut warm = warm?;
+            if !crate::windows_pty::is_process_alive(&warm.proc.process) {
+                let _ = warm.proc.job.terminate();
+                return None;
+            }
+            let clean_cwd = crate::windows_pty::process_cwd(cwd);
+            let Some(cwd_str) = clean_cwd.to_str() else {
+                let _ = warm.proc.job.terminate();
+                return None;
+            };
+            #[derive(serde::Serialize)]
+            struct Payload<'a> {
+                cwd: &'a str,
+                cmd: &'a str,
+                env: &'a BTreeMap<String, String>,
+            }
+            let Ok(bytes) = serde_json::to_vec(&Payload {
+                cwd: cwd_str,
+                cmd: command,
+                env: extra_env,
+            }) else {
+                let _ = warm.proc.job.terminate();
+                return None;
+            };
+            if bytes.len() <= 48 * 1024 {
+                if warm.ctrl_write.write_all(&bytes).is_err() {
+                    let _ = warm.proc.job.terminate();
+                    return None;
+                }
+                drop(warm.ctrl_write);
+            } else {
+                let mut w = warm.ctrl_write;
+                if std::thread::Builder::new()
+                    .name("reach-pwsh-ctrl".into())
+                    .spawn(move || {
+                        let _ = w.write_all(&bytes);
+                    })
+                    .is_err()
+                {
+                    let _ = warm.proc.job.terminate();
+                    return None;
+                }
+            }
+            Some(warm.proc)
+        }
+    }
+
+    impl Drop for PwshPool {
+        fn drop(&mut self) {
+            self.shutdown();
+        }
+    }
+
+    fn env_affects_pwsh_startup(extra_env: &BTreeMap<String, String>) -> bool {
+        extra_env.keys().any(|k| {
+            let upper = k.to_ascii_uppercase();
+            upper.starts_with("PS")
+                || upper.starts_with("POWERSHELL_")
+                || upper.starts_with("DOTNET_")
+                || upper.starts_with("COMPLUS_")
+        })
+    }
+
+    fn warm_pwsh_bootstrap(ready_handle: usize, ctrl_handle: usize) -> String {
+        format!(
+            concat!(
+                "$global:ProgressPreference='SilentlyContinue';",
+                "$global:OutputEncoding=[System.Text.UTF8Encoding]::new($false);",
+                "[Console]::OutputEncoding=$global:OutputEncoding;",
+                "try{{[Console]::InputEncoding=$global:OutputEncoding}}catch{{}};",
+                "&(&{{",
+                "$d=[System.Text.Json.JsonDocument]::Parse('{{}}');$d.Dispose();",
+                "$null=[ScriptBlock]::Create('');",
+                "Set-Location -LiteralPath ([System.IO.Directory]::GetCurrentDirectory());",
+                "$rf=[System.IO.FileStream]::new([Microsoft.Win32.SafeHandles.SafeFileHandle]::new([IntPtr]{ready_h},$true),[System.IO.FileAccess]::Write);",
+                "$rf.WriteByte(82);$rf.Dispose();",
+                "$cf=[System.IO.FileStream]::new([Microsoft.Win32.SafeHandles.SafeFileHandle]::new([IntPtr]{ctrl_h},$true),[System.IO.FileAccess]::Read);",
+                "$sr=[System.IO.StreamReader]::new($cf,$global:OutputEncoding);",
+                "$raw=$sr.ReadToEnd();$sr.Dispose();",
+                "if([string]::IsNullOrEmpty($raw)){{exit 0}}",
+                "$j=[System.Text.Json.JsonDocument]::Parse($raw);$r=$j.RootElement;",
+                "$cwd=$r.GetProperty('cwd').GetString();",
+                "$cmd=$r.GetProperty('cmd').GetString();",
+                "foreach($p in $r.GetProperty('env').EnumerateObject()){{[System.Environment]::SetEnvironmentVariable($p.Name,$p.Value.GetString())}}",
+                "$j.Dispose();",
+                "Set-Location -LiteralPath $cwd;",
+                "[System.IO.Directory]::SetCurrentDirectory($cwd);",
+                "try{{[ScriptBlock]::Create(\"`$global:LASTEXITCODE=0`n\"+$cmd+\"`nif (-not `$?) {{ if (`$LASTEXITCODE) {{ exit `$LASTEXITCODE }} else {{ exit 1 }} }}\")}}",
+                "catch{{[Console]::Error.WriteLine($_.Exception.Message);exit 1}}",
+                "}});",
+                "if(-not $?){{if($LASTEXITCODE){{exit $LASTEXITCODE}}else{{exit 1}}}}"
+            ),
+            ready_h = ready_handle,
+            ctrl_h = ctrl_handle
+        )
+    }
+
+    fn spawn_warm_pwsh(
+        limits: &crate::config::ExecLimits,
+        state: &Arc<Mutex<State>>,
+    ) -> Option<WarmPwsh> {
+        let pwsh = crate::config::detected_shells().pwsh_path.as_ref()?;
+        let (ctrl_read, ctrl_write) = crate::windows_pty::pipe().ok()?;
+        let (mut ready_read, ready_write) = crate::windows_pty::pipe().ok()?;
+        crate::windows_pty::set_inheritable(&ctrl_read).ok()?;
+        crate::windows_pty::set_inheritable(&ready_write).ok()?;
+        let ctrl_raw = ctrl_read.as_raw_handle();
+        let ready_raw = ready_write.as_raw_handle();
+        let script = warm_pwsh_bootstrap(ready_raw as usize, ctrl_raw as usize);
+        let encoded = encode_utf16le_base64(&script);
+        let argv = [
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-OutputFormat",
+            "Text",
+            "-EncodedCommand",
+            &encoded,
+        ];
+        let program = pwsh.to_string_lossy();
+        let temp_cwd = std::env::temp_dir();
+        let empty_env = BTreeMap::new();
+        let proc = crate::windows_pty::spawn_piped_in_job_extra(
+            &program,
+            crate::windows_pty::CommandLine::Args(&argv),
+            &temp_cwd,
+            &empty_env,
+            false,
+            limits,
+            &[ctrl_raw as _, ready_raw as _],
+        )
+        .ok()?;
+        // Drop child-side handles in parent so EOF propagates cleanly on exit.
+        drop(ctrl_read);
+        drop(ready_write);
+        {
+            let mut s = state.lock().expect("pwsh pool");
+            if s.closed {
+                drop(s);
+                let _ = proc.job.terminate();
+                return None;
+            }
+            s.in_flight_job = Some(proc.job.clone());
+        }
+        let mut ready = [0u8; 1];
+        if ready_read.read(&mut ready).ok() != Some(1) || ready[0] != b'R' {
+            let _ = proc.job.terminate();
+            return None;
+        }
+        drop(ready_read);
+        Some(WarmPwsh {
+            proc,
+            ctrl_write,
+            ready_at: Instant::now(),
+        })
+    }
+}
+
+#[cfg(windows)]
+pub(crate) use pwsh_pool::PwshPool;
+
+#[cfg(not(windows))]
+pub(crate) struct PwshPool;
+
+#[cfg(not(windows))]
+impl PwshPool {
+    pub(crate) fn new(_default_shell: ShellKind, _exec_limits: crate::config::ExecLimits) -> Self {
+        Self
+    }
+    pub(crate) fn warm(&self) {}
+    pub(crate) fn evict_idle(&self) {}
+    pub(crate) fn shutdown(&self) {}
 }
 
 /// Spawn a Windows shell directly inside a kill-on-close Job Object (via CREATE_SUSPENDED
@@ -211,15 +547,31 @@ fn spawn_windows_shell(
     keep_stdin: bool,
     kind: ShellKind,
     exec_limits: &crate::config::ExecLimits,
+    pwsh_pool: &PwshPool,
 ) -> Result<crate::windows_pty::PipedProcess> {
     use crate::windows_pty::{CommandLine, spawn_piped_in_job};
     let resolved = kind.resolve();
+    let detected = crate::config::detected_shells();
     match resolved {
         ShellKind::Powershell | ShellKind::Pwsh | ShellKind::Auto => {
-            let program = if resolved == ShellKind::Pwsh {
-                "pwsh.exe"
+            if resolved == ShellKind::Pwsh
+                && !keep_stdin
+                && let Some(warm) = pwsh_pool.acquire(cwd, extra_env, command)
+            {
+                return Ok(warm);
+            }
+            let program_cow: std::borrow::Cow<'_, str> = if resolved == ShellKind::Pwsh {
+                detected
+                    .pwsh_path
+                    .as_deref()
+                    .map(|p| p.to_string_lossy())
+                    .unwrap_or(std::borrow::Cow::Borrowed("pwsh.exe"))
             } else {
-                "powershell.exe"
+                detected
+                    .powershell_path
+                    .as_deref()
+                    .map(|p| p.to_string_lossy())
+                    .unwrap_or(std::borrow::Cow::Borrowed("powershell.exe"))
             };
             // Propagate native command exit codes ($LASTEXITCODE) and PowerShell errors ($?)
             // faithfully, suppress CLIXML progress noise, and enforce UTF-8 stdio.
@@ -235,7 +587,7 @@ fn spawn_windows_shell(
             if encoded.len() <= 31_000 {
                 argv.extend(["-EncodedCommand", &encoded]);
                 spawn_piped_in_job(
-                    program,
+                    &program_cow,
                     CommandLine::Args(&argv),
                     cwd,
                     extra_env,
@@ -245,7 +597,7 @@ fn spawn_windows_shell(
             } else {
                 argv.extend(["-Command", &script]);
                 spawn_piped_in_job(
-                    program,
+                    &program_cow,
                     CommandLine::Args(&argv),
                     cwd,
                     extra_env,
@@ -257,10 +609,16 @@ fn spawn_windows_shell(
         ShellKind::Cmd => {
             // /d disables AutoRun; /s strips only the outermost quotes around the command.
             // Without a stdin gate, /v:on and (...) wrappers are no longer needed, so `!`
-            // and unmatched `)` behave normally.
-            let raw = format!("/d /s /c \"chcp 65001>nul & {command}\"");
+            // and unmatched `)` behave normally. Avoid spawning `chcp.com` because it cannot
+            // alter piped stdout encoding under CREATE_NO_WINDOW anyway.
+            let raw = format!("/d /s /c \"{command}\"");
+            let program_cow = detected
+                .cmd_path
+                .as_deref()
+                .map(|p| p.to_string_lossy())
+                .unwrap_or(std::borrow::Cow::Borrowed("cmd.exe"));
             spawn_piped_in_job(
-                "cmd.exe",
+                &program_cow,
                 CommandLine::Raw(&raw),
                 cwd,
                 extra_env,
@@ -269,14 +627,11 @@ fn spawn_windows_shell(
             )
         }
         ShellKind::Bash => {
-            let bash = crate::config::detected_shells()
-                .bash_path
-                .as_ref()
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Git Bash was not found on this Windows host; install Git for Windows or choose pwsh/powershell/cmd"
-                    )
-                })?;
+            let bash = detected.bash_path.as_ref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Git Bash was not found on this Windows host; install Git for Windows or choose pwsh/powershell/cmd"
+                )
+            })?;
             let program = bash.to_string_lossy();
             let argv = ["--noprofile", "--norc", "-c", command];
             spawn_piped_in_job(
@@ -300,29 +655,24 @@ impl Drop for AbortOnDrop {
     }
 }
 
+#[cfg(not(windows))]
 fn inject_default_utf8_env(env: &mut BTreeMap<String, String>) {
-    let has_key = |env: &BTreeMap<String, String>, needle: &str| {
-        if cfg!(windows) {
-            env.keys().any(|k| k.eq_ignore_ascii_case(needle))
-        } else {
-            env.contains_key(needle)
-        }
-    };
-    if !has_key(env, "PYTHONUTF8") {
+    if !env.contains_key("PYTHONUTF8") {
         env.insert("PYTHONUTF8".into(), "1".into());
     }
-    if !has_key(env, "PYTHONIOENCODING") {
+    if !env.contains_key("PYTHONIOENCODING") {
         env.insert("PYTHONIOENCODING".into(), "utf-8".into());
     }
 }
 
 #[cfg(windows)]
-pub async fn shell(
+pub(crate) async fn shell(
     jobs: Arc<Jobs>,
     task: Arc<Task>,
     args: crate::operation::ShellArgs,
     kind: ShellKind,
     exec_limits: crate::config::ExecLimits,
+    pwsh_pool: Arc<PwshPool>,
 ) -> Result<Completion> {
     let (id, cwd) = {
         let record = task.record.lock().expect("task");
@@ -335,8 +685,7 @@ pub async fn shell(
     let initial_stdin = args.stdin;
     let need_stdin = keep_stdin || initial_stdin.is_some();
     let effective_kind = args.shell.unwrap_or(kind);
-    let mut extra_env = args.env;
-    inject_default_utf8_env(&mut extra_env);
+    let extra_env = args.env;
     let spawned = tokio::task::spawn_blocking(move || {
         if let Some(argv) = argv {
             let rest: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
@@ -356,6 +705,7 @@ pub async fn shell(
                 need_stdin,
                 effective_kind,
                 &exec_limits,
+                &pwsh_pool,
             )
         }
     })
@@ -413,34 +763,35 @@ pub async fn shell(
             task.stdin.lock().await.take();
             let _ = job.terminate();
             let code = waiter.await??;
-            return collect(Reason::Io, code, pid, out, err).await;
+            return collect(&task, Reason::Io, code, pid, out, err).await;
         },
         _ = task.cancel.cancelled() => {
             task.stdin.lock().await.take();
             let _ = job.terminate();
             let code = waiter.await??;
-            return collect(Reason::Cancelled, code, pid, out, err).await;
+            return collect(&task, Reason::Cancelled, code, pid, out, err).await;
         },
         _ = tokio::time::sleep(Duration::from_secs(timeout)) => {
             task.stdin.lock().await.take();
             let _ = job.terminate();
             let code = waiter.await??;
-            return collect(Reason::Timeout, code, pid, out, err).await;
+            return collect(&task, Reason::Timeout, code, pid, out, err).await;
         }
     };
     // Terminate any lingering descendants still holding stdout/stderr pipes after the shell exits.
     task.stdin.lock().await.take();
     let _ = job.terminate();
-    collect(state, code, pid, out, err).await
+    collect(&task, state, code, pid, out, err).await
 }
 
 #[cfg(not(windows))]
-pub async fn shell(
+pub(crate) async fn shell(
     jobs: Arc<Jobs>,
     task: Arc<Task>,
     args: crate::operation::ShellArgs,
     _kind: ShellKind,
     _exec_limits: crate::config::ExecLimits,
+    _pwsh_pool: Arc<PwshPool>,
 ) -> Result<Completion> {
     use anyhow::Context;
     let (id, cwd) = {
@@ -530,26 +881,26 @@ pub async fn shell(
     let (state, status) = tokio::select! {
         status=child.wait()=> (Reason::Exit,status?),
         _=failure.cancelled()=> {
-            task.stdin.lock().await.take();drop(owner);let _=child.kill().await;let status=child.wait().await?;return collect(Reason::Io,status.code(),pid,out,err).await;
+            task.stdin.lock().await.take();drop(owner);let _=child.kill().await;let status=child.wait().await?;return collect(&task,Reason::Io,status.code(),pid,out,err).await;
         },
         _=task.cancel.cancelled()=> {
             task.stdin.lock().await.take();
             drop(owner);
             let _=child.kill().await;
             let status=child.wait().await?;
-            return collect(Reason::Cancelled,status.code(),pid,out,err).await;
+            return collect(&task,Reason::Cancelled,status.code(),pid,out,err).await;
         },
         _=tokio::time::sleep(Duration::from_secs(timeout))=> {
             task.stdin.lock().await.take();
             drop(owner);
             let _=child.kill().await;
             let status=child.wait().await?;
-            return collect(Reason::Timeout,status.code(),pid,out,err).await;
+            return collect(&task,Reason::Timeout,status.code(),pid,out,err).await;
         }
     };
     task.stdin.lock().await.take();
     drop(owner);
-    collect(state, status.code(), pid, out, err).await
+    collect(&task, state, status.code(), pid, out, err).await
 }
 
 enum Reason {
@@ -559,6 +910,7 @@ enum Reason {
     Io,
 }
 async fn collect(
+    task: &Task,
     reason: Reason,
     code: Option<i32>,
     pid: Option<u32>,
@@ -569,6 +921,12 @@ async fn collect(
     let (out, err) = tokio::join!(out, err);
     let out = out??;
     let err = err??;
+    task.log_bytes.store(
+        out.stored.saturating_add(err.stored),
+        std::sync::atomic::Ordering::Release,
+    );
+    task.log_sizes_known
+        .store(true, std::sync::atomic::Ordering::Release);
     fn preview(bytes: &[u8], total: u64) -> (String, u64, bool) {
         let bytes = if total > bytes.len() as u64 {
             let trimmed = trim_incomplete_utf8_tail(bytes);
@@ -709,6 +1067,8 @@ pub async fn tunnel(
                 "ServerAliveCountMax=2",
                 "-o",
                 "ConnectTimeout=8",
+                "-o",
+                "Compression=no",
             ])
             .arg("-o")
             .arg(format!("HostName={}", config.hostname))

@@ -60,28 +60,38 @@ impl Audit {
         })
     }
     pub fn event(&self, action: &str, target: &str) -> Result<()> {
-        let row = serde_json::to_string(&EventRow {
-            at: crate::auth::now(),
-            principal: "local-admin",
-            action,
-            target,
-        })?;
-        self.write(&row)
+        let mut buf = Vec::with_capacity(192);
+        serde_json::to_writer(
+            &mut buf,
+            &EventRow {
+                at: crate::auth::now(),
+                principal: "local-admin",
+                action,
+                target,
+            },
+        )?;
+        buf.push(b'\n');
+        self.write_line(&buf)
     }
     pub fn record(&self, p: &Principal, tool: &str, started: Instant, ok: bool) -> Result<()> {
-        let row = serde_json::to_string(&CallRow {
-            at: crate::auth::now(),
-            principal: &p.id,
-            credential_id: &p.credential_id,
-            tool,
-            ok,
-            duration_ms: started.elapsed().as_millis(),
-        })?;
-        self.write(&row)
+        let mut buf = Vec::with_capacity(192);
+        serde_json::to_writer(
+            &mut buf,
+            &CallRow {
+                at: crate::auth::now(),
+                principal: &p.id,
+                credential_id: &p.credential_id,
+                tool,
+                ok,
+                duration_ms: started.elapsed().as_millis(),
+            },
+        )?;
+        buf.push(b'\n');
+        self.write_line(&buf)
     }
-    fn write(&self, row: &str) -> Result<()> {
+    fn write_line(&self, line: &[u8]) -> Result<()> {
         let mut w = self.writer.lock().expect("audit lock");
-        if w.file.is_none() || w.bytes + row.len() as u64 + 1 > w.limit {
+        if w.file.is_none() || w.bytes + line.len() as u64 > w.limit {
             // Windows cannot rename a file that is still open: close, archive, reopen.
             if w.file.take().is_some() {
                 let rotated = self.path.with_extension("jsonl.1");
@@ -98,9 +108,8 @@ impl Audit {
             w.file = Some(file);
         }
         let file = w.file.as_mut().expect("audit file");
-        writeln!(file, "{row}")?;
-        file.flush()?;
-        w.bytes += row.len() as u64 + 1;
+        file.write_all(line)?;
+        w.bytes += line.len() as u64;
         Ok(())
     }
 }

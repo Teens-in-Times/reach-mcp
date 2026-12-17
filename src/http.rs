@@ -192,12 +192,7 @@ impl ServerHandler for Hand {
             let images: Vec<ContentBlock> = reply
                 .images()
                 .into_iter()
-                .map(|i| {
-                    serde_json::from_value(
-                        json!({"type":"image","data":i.data,"mimeType":i.mime_type}),
-                    )
-                    .expect("native image block")
-                })
+                .map(|i| ContentBlock::image(i.data.clone(), i.mime_type.clone()))
                 .collect();
             let text = crate::format::reply(&reply);
             let value = serde_json::to_value(&reply).expect("typed reply");
@@ -213,16 +208,9 @@ impl ServerHandler for Hand {
                 Vec::new(),
             ),
         };
-        let audit = self.audit.clone();
-        let audit_principal = p.clone();
-        let audit_op = audit_operation;
-        let audit_ok = !error;
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Err(e) = audit.record(&audit_principal, &audit_op, started, audit_ok) {
-                eprintln!("Audit write failed: {e}");
-            }
-        })
-        .await;
+        if let Err(e) = self.audit.record(&p, &audit_operation, started, !error) {
+            eprintln!("Audit write failed: {e}");
+        }
         let mut blocks: Vec<ContentBlock> = Vec::with_capacity(1 + images.len());
         blocks.push(ContentBlock::text(text));
         blocks.extend(images);
@@ -357,7 +345,10 @@ async fn compress_json_response(request: Request, next: Next) -> Response {
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
+        .is_some_and(|ct| {
+            ct.get(..16)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("application/json"))
+        });
     if !is_json {
         return response;
     }
@@ -372,12 +363,25 @@ async fn compress_json_response(request: Request, next: Next) -> Response {
     if bytes.len() <= 1024 {
         return Response::from_parts(parts, axum::body::Body::from(bytes));
     }
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    if std::io::Write::write_all(&mut encoder, &bytes).is_err() {
-        return Response::from_parts(parts, axum::body::Body::from(bytes));
-    }
-    let Ok(compressed) = encoder.finish() else {
-        return Response::from_parts(parts, axum::body::Body::from(bytes));
+    let compress = |raw: &[u8]| -> Option<Vec<u8>> {
+        let mut encoder = flate2::write::GzEncoder::new(
+            Vec::with_capacity((raw.len() / 2).max(256)),
+            flate2::Compression::fast(),
+        );
+        std::io::Write::write_all(&mut encoder, raw).ok()?;
+        encoder.finish().ok()
+    };
+    let compressed = if bytes.len() > 64 * 1024 {
+        let raw = bytes.clone();
+        match tokio::task::spawn_blocking(move || compress(&raw)).await {
+            Ok(Some(c)) => c,
+            _ => return Response::from_parts(parts, axum::body::Body::from(bytes)),
+        }
+    } else {
+        match compress(&bytes) {
+            Some(c) => c,
+            None => return Response::from_parts(parts, axum::body::Body::from(bytes)),
+        }
     };
     if compressed.len() >= bytes.len() {
         return Response::from_parts(parts, axum::body::Body::from(bytes));

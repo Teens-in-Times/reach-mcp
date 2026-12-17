@@ -19,7 +19,7 @@ fn init_once() -> Result<V8Platform, String> {
     v8::icu::set_common_data_78(deno_core_icudata::ICU_DATA)
         .map_err(|code| format!("failed to initialize V8 ICU data: {code}"))?;
     v8::V8::set_flags_from_string("--no-maglev --no-turbolev --no-turbo-inline-array-builtins");
-    let platform = v8::new_default_platform(0, false).make_shared();
+    let platform = v8::new_default_platform(1, false).make_shared();
     v8::V8::initialize_platform(platform.clone());
     v8::V8::initialize();
     Ok(V8Platform {

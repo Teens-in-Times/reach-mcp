@@ -21,7 +21,7 @@ use crate::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value as JsonValue;
+use serde_json::{Value as JsonValue, value::RawValue};
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
@@ -210,7 +210,7 @@ struct StoreBucket {
 }
 
 struct StoredEntry {
-    value: Arc<JsonValue>,
+    value: runtime::SharedRawJson,
     bytes: usize,
     seq: u64,
 }
@@ -224,12 +224,35 @@ struct StoreRegistry {
     global_seq: u64,
 }
 
+struct CachedSpecs {
+    specs: Arc<Vec<ToolSpecEntry>>,
+    raw_json: Arc<Box<RawValue>>,
+    allowed_mask: u64,
+}
+
+fn scopes_mask(scopes: &[String]) -> u8 {
+    let mut mask = 0u8;
+    for s in scopes {
+        match s.as_str() {
+            "*" => return 0x3F,
+            "read" => mask |= 1,
+            "write" => mask |= 2,
+            "exec" => mask |= 4,
+            "terminal" => mask |= 8,
+            "tasks" => mask |= 16,
+            _ => {}
+        }
+    }
+    mask
+}
+
 /// Owned by `Hand`; manages active V8 cells and per-principal `store()`/`load()` state.
 pub struct CodeMode {
     cells: Arc<Mutex<HashMap<String, CellHandle>>>,
     stores: Arc<Mutex<StoreRegistry>>,
     global_tool_slots: Arc<Semaphore>,
     all_specs: Vec<ToolSpecEntry>,
+    specs_cache: Mutex<HashMap<(u8, bool), Arc<CachedSpecs>>>,
     backend: worker::RuntimeBackend,
     #[cfg(test)]
     cell_lifetime_override: Mutex<Option<Duration>>,
@@ -246,14 +269,14 @@ impl CodeMode {
         #[cfg(test)]
         let backend = worker::RuntimeBackend::InProcess;
         #[cfg(not(test))]
-        let backend = worker::RuntimeBackend::Worker(None);
+        let backend = worker::RuntimeBackend::new_worker(None);
         Self::with_backend(backend)
     }
 
     /// Construct a `CodeMode` service backed by an explicit `reach` worker executable path
     /// (useful for integration tests invoking `CARGO_BIN_EXE_reach`).
     pub fn with_worker_exe(exe: PathBuf) -> Self {
-        Self::with_backend(worker::RuntimeBackend::Worker(Some(exe)))
+        Self::with_backend(worker::RuntimeBackend::new_worker(Some(exe)))
     }
 
     fn with_backend(backend: worker::RuntimeBackend) -> Self {
@@ -263,10 +286,56 @@ impl CodeMode {
             stores: Arc::new(Mutex::new(StoreRegistry::default())),
             global_tool_slots: Arc::new(Semaphore::new(MAX_INFLIGHT_TOOLS_GLOBAL)),
             all_specs,
+            specs_cache: Mutex::new(HashMap::new()),
             backend,
             #[cfg(test)]
             cell_lifetime_override: Mutex::new(None),
         }
+    }
+
+    fn cached_specs(&self, principal: &Principal, read_only: bool) -> Arc<CachedSpecs> {
+        let key = (scopes_mask(&principal.scopes), read_only);
+        if let Some(hit) = self
+            .specs_cache
+            .lock()
+            .expect("specs cache")
+            .get(&key)
+            .cloned()
+        {
+            return hit;
+        }
+        let mut list = Vec::with_capacity(self.all_specs.len());
+        let mut mask = 0u64;
+        for (i, s) in self.all_specs.iter().enumerate() {
+            if principal.allows(&s.op_name) && (!read_only || s.read_only) {
+                if i < 64 {
+                    mask |= 1u64 << i;
+                }
+                list.push(s.clone());
+            }
+        }
+        let raw = RawValue::from_string(
+            serde_json::to_string(&list).expect("serialize enabled_tools specs"),
+        )
+        .expect("valid specs raw json");
+        let entry = Arc::new(CachedSpecs {
+            specs: Arc::new(list),
+            raw_json: Arc::new(raw),
+            allowed_mask: mask,
+        });
+        self.specs_cache
+            .lock()
+            .expect("specs cache")
+            .insert(key, Arc::clone(&entry));
+        entry
+    }
+
+    fn op_bit(&self, op_name: &str) -> u64 {
+        self.all_specs
+            .iter()
+            .position(|s| s.op_name == op_name)
+            .filter(|&i| i < 64)
+            .map_or(0, |i| 1u64 << i)
     }
 
     #[cfg(test)]
@@ -288,8 +357,9 @@ impl CodeMode {
         map.len()
     }
 
-    /// Terminate all currently active V8 cells (called on graceful server shutdown).
+    /// Terminate all currently active V8 cells and idle warm workers (called on graceful shutdown).
     pub fn shutdown(&self) {
+        self.backend.shutdown();
         let handles: Vec<tokio_mpsc::UnboundedSender<ActorRequest>> = {
             let mut map = self.cells.lock().expect("code_mode cells");
             map.drain().map(|(_, h)| h.req_tx).collect()
@@ -352,9 +422,9 @@ impl CodeMode {
         let inputs: Vec<(String, String)> =
             args.inputs.into_iter().map(|e| (e.key, e.value)).collect();
 
-        let specs = Arc::new(self.enabled_specs(&principal, read_only));
-        let allowed_ops: std::collections::HashSet<String> =
-            specs.iter().map(|s| s.op_name.clone()).collect();
+        let cached = self.cached_specs(&principal, read_only);
+        let specs = Arc::clone(&cached.specs);
+        let allowed_mask = cached.allowed_mask;
         let store_key = (principal.id.clone(), self.has_mutating_scope(&principal));
 
         // Non-sequential random cell_id prevents cross-principal cell count/ID enumeration.
@@ -415,6 +485,7 @@ impl CodeMode {
                 stored_values: initial_store,
                 inputs,
             },
+            cached.raw_json.as_ref(),
             Arc::clone(&terminated_flag),
             event_tx,
         )
@@ -443,7 +514,7 @@ impl CodeMode {
             read_only,
             cell_cwd,
             store_key,
-            allowed_ops,
+            allowed_mask,
             cmd_tx,
             terminated_flag,
             event_rx,
@@ -561,18 +632,8 @@ fn try_reserve_bytes(
         })
 }
 
-fn spawn_audit_detached(
-    audit: Arc<Audit>,
-    principal: Principal,
-    op: String,
-    started: Instant,
-    ok: bool,
-) {
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn_blocking(move || {
-            let _ = audit.record(&principal, &op, started, ok);
-        });
-    }
+fn record_audit_sync(audit: &Audit, principal: &Principal, op: &str, started: Instant, ok: bool) {
+    let _ = audit.record(principal, op, started, ok);
 }
 
 struct AuditGuard {
@@ -592,15 +653,9 @@ impl AuditGuard {
         }
     }
 
-    async fn finish(mut self, ok: bool) {
+    fn finish(mut self, ok: bool) {
         if let Some(p) = self.principal.take() {
-            let audit = self.audit.clone();
-            let op = std::mem::take(&mut self.op);
-            let started = self.started;
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = audit.record(&p, &op, started, ok);
-            })
-            .await;
+            record_audit_sync(&self.audit, &p, &self.op, self.started, ok);
         }
     }
 }
@@ -608,13 +663,7 @@ impl AuditGuard {
 impl Drop for AuditGuard {
     fn drop(&mut self) {
         if let Some(p) = self.principal.take() {
-            spawn_audit_detached(
-                self.audit.clone(),
-                p,
-                std::mem::take(&mut self.op),
-                self.started,
-                false,
-            );
+            record_audit_sync(&self.audit, &p, &self.op, self.started, false);
         }
     }
 }
@@ -668,7 +717,7 @@ async fn run_cell_actor(
     read_only: bool,
     cell_cwd: Option<PathBuf>,
     store_key: (String, bool),
-    allowed_ops: std::collections::HashSet<String>,
+    allowed_mask: u64,
     cmd_tx: worker::RuntimeSender,
     terminated_flag: Arc<AtomicBool>,
     mut event_rx: tokio_mpsc::UnboundedReceiver<runtime::RuntimeEvent>,
@@ -715,6 +764,13 @@ async fn run_cell_actor(
             t.abort();
         }
     };
+
+    let mut armed_wake = observer
+        .as_ref()
+        .map(|o| o.deadline.min(hard_deadline))
+        .unwrap_or(hard_deadline);
+    let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(armed_wake));
+    tokio::pin!(sleep);
 
     loop {
         // 1. Always deliver an already-reached terminal state to an attached observer first.
@@ -787,8 +843,12 @@ async fn run_cell_actor(
             .as_ref()
             .map(|o| o.deadline.min(effective_deadline))
             .unwrap_or(effective_deadline);
-        let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(next_wake));
-        tokio::pin!(sleep);
+        if next_wake != armed_wake {
+            armed_wake = next_wake;
+            sleep
+                .as_mut()
+                .reset(tokio::time::Instant::from_std(armed_wake));
+        }
 
         tokio::select! {
             biased;
@@ -850,11 +910,12 @@ async fn run_cell_actor(
                     }) => {
                         let started = Instant::now();
                         let audit_op = format!("code:{op_name}");
-                        if !allowed_ops.contains(&op_name) {
-                            spawn_audit_detached(
-                                hand.audit.clone(),
-                                initial_principal.clone(),
-                                audit_op,
+                        let bit = hand.code_mode.op_bit(&op_name);
+                        if bit == 0 || (allowed_mask & bit) == 0 {
+                            record_audit_sync(
+                                &hand.audit,
+                                &initial_principal,
+                                &audit_op,
                                 started,
                                 false,
                             );
@@ -870,10 +931,10 @@ async fn run_cell_actor(
                             runtime::MAX_PENDING_HOST_BYTES_PER_CELL,
                         ) else {
                             drop(input);
-                            spawn_audit_detached(
-                                hand.audit.clone(),
-                                initial_principal.clone(),
-                                audit_op,
+                            record_audit_sync(
+                                &hand.audit,
+                                &initial_principal,
+                                &audit_op,
                                 started,
                                 false,
                             );
@@ -911,8 +972,7 @@ async fn run_cell_actor(
                             };
                             let Some(p) = refreshed else {
                                 AuditGuard::new(h.audit.clone(), fallback_principal, audit_op, started)
-                                    .finish(false)
-                                    .await;
+                                    .finish(false);
                                 let _ = tx
                                     .send_error(id, "Credential revoked or expired".to_string())
                                     .await;
@@ -922,8 +982,7 @@ async fn run_cell_actor(
                                 || (read_only && !h.code_mode.is_read_only_op(&op_name))
                             {
                                 AuditGuard::new(h.audit.clone(), p, audit_op, started)
-                                    .finish(false)
-                                    .await;
+                                    .finish(false);
                                 let _ = tx
                                     .send_error(id, format!("Operation `{op_name}` is not permitted"))
                                     .await;
@@ -943,11 +1002,20 @@ async fn run_cell_actor(
                             // so calls lacking an explicit `operation_id` stay ephemeral (`caller_id = false`)
                             // and are reclaimed after expiry instead of consuming permanent ledger tombstones.
                             let (tracked_task_id, internal_task_id) = if is_durable_task {
-                                let explicit = input
-                                    .as_object()
-                                    .and_then(|obj| obj.get("operation_id"))
-                                    .and_then(JsonValue::as_str)
-                                    .and_then(|s| Uuid::parse_str(s).ok());
+                                #[derive(Deserialize)]
+                                struct OpIdOnly<'a> {
+                                    #[serde(default)]
+                                    operation_id: Option<&'a str>,
+                                }
+                                let raw_str = input.get();
+                                let explicit = if raw_str.contains("\"operation_id\"") {
+                                    serde_json::from_str::<OpIdOnly<'_>>(raw_str)
+                                        .ok()
+                                        .and_then(|o| o.operation_id)
+                                        .and_then(|s| Uuid::parse_str(s).ok())
+                                } else {
+                                    None
+                                };
                                 let (tid, synth) = match explicit {
                                     Some(id) => (id, None),
                                     None => {
@@ -968,10 +1036,10 @@ async fn run_cell_actor(
                             };
 
                             let res = h
-                                .execute_for_cancellable(
+                                .execute_for_cancellable_raw(
                                     &p,
                                     &op_name,
-                                    input,
+                                    input.get(),
                                     terminated,
                                     internal_task_id,
                                     default_cwd.as_deref(),
@@ -990,85 +1058,93 @@ async fn run_cell_actor(
                                 Ok(reply) => !reply.execution_failed(),
                                 Err(_) => false,
                             };
-                            audit_guard.finish(audit_ok).await;
+                            audit_guard.finish(audit_ok);
 
                             match res {
                                 Ok(reply) if reply.execution_failed() => {
                                     let _ = tx.send_error(id, crate::format::reply(&reply)).await;
                                 }
-                                Ok(reply) => match serde_json::to_value(&reply) {
-                                    Ok(mut value) => {
-                                        inject_reply_images(&reply, &mut value);
-                                        let reply_bytes = match serde_json::to_vec(&value) {
-                                            Ok(buf) => buf.len(),
-                                            Err(err) => {
+                                Ok(reply) => {
+                                    let encoded_json = if reply.images().is_empty() {
+                                        serde_json::to_string(&reply)
+                                    } else {
+                                        serde_json::to_value(&reply).and_then(|mut value| {
+                                            inject_reply_images(&reply, &mut value);
+                                            serde_json::to_string(&value)
+                                        })
+                                    };
+                                    match encoded_json {
+                                        Ok(json_str) => {
+                                            let reply_bytes = json_str.len();
+                                            if reply_bytes > runtime::MAX_TOOL_REPLY_BYTES {
                                                 let _ = tx
                                                     .send_error(
                                                         id,
                                                         format!(
-                                                            "Failed to serialize tool reply: {err}"
+                                                            "Tool reply exceeds {}-byte Code Mode budget; narrow the request or read fewer/smaller images.",
+                                                            runtime::MAX_TOOL_REPLY_BYTES
                                                         ),
                                                     )
                                                     .await;
                                                 return;
                                             }
-                                        };
-                                        if reply_bytes > runtime::MAX_TOOL_REPLY_BYTES {
+                                            let raw_val = match RawValue::from_string(json_str) {
+                                                Ok(v) => v,
+                                                Err(err) => {
+                                                    let _ = tx
+                                                        .send_error(
+                                                            id,
+                                                            format!("Failed to serialize tool reply: {err}"),
+                                                        )
+                                                        .await;
+                                                    return;
+                                                }
+                                            };
+                                            let kib =
+                                                reply_bytes.div_ceil(1024).clamp(1, reply_budget_kib);
+                                            match tokio::time::timeout(
+                                                REPLY_BACKPRESSURE_TIMEOUT,
+                                                reply_slots.acquire_many(kib as u32),
+                                            )
+                                            .await
+                                            {
+                                                Ok(Ok(permit)) => {
+                                                    inflight_replies
+                                                        .lock()
+                                                        .expect("inflight replies")
+                                                        .insert(id.clone(), kib);
+                                                    permit.forget();
+                                                    if !tx.send_response(id.clone(), raw_val).await
+                                                        && let Some(n) = inflight_replies
+                                                            .lock()
+                                                            .expect("inflight replies")
+                                                            .remove(&id)
+                                                    {
+                                                        reply_slots.add_permits(n);
+                                                    }
+                                                }
+                                                Ok(Err(_)) => {}
+                                                Err(_) => {
+                                                    drop(raw_val);
+                                                    let _ = tx
+                                                        .send_error(
+                                                            id,
+                                                            "Pending tool reply buffer is full; await previous calls without blocking the event loop.".to_string(),
+                                                        )
+                                                        .await;
+                                                }
+                                            }
+                                        }
+                                        Err(err) => {
                                             let _ = tx
                                                 .send_error(
                                                     id,
-                                                    format!(
-                                                        "Tool reply exceeds {}-byte Code Mode budget; narrow the request or read fewer/smaller images.",
-                                                        runtime::MAX_TOOL_REPLY_BYTES
-                                                    ),
+                                                    format!("Failed to serialize tool reply: {err}"),
                                                 )
                                                 .await;
-                                            return;
-                                        }
-                                        let kib =
-                                            reply_bytes.div_ceil(1024).clamp(1, reply_budget_kib);
-                                        match tokio::time::timeout(
-                                            REPLY_BACKPRESSURE_TIMEOUT,
-                                            reply_slots.acquire_many(kib as u32),
-                                        )
-                                        .await
-                                        {
-                                            Ok(Ok(permit)) => {
-                                                inflight_replies
-                                                    .lock()
-                                                    .expect("inflight replies")
-                                                    .insert(id.clone(), kib);
-                                                permit.forget();
-                                                if !tx.send_response(id.clone(), value).await
-                                                    && let Some(n) = inflight_replies
-                                                        .lock()
-                                                        .expect("inflight replies")
-                                                        .remove(&id)
-                                                {
-                                                    reply_slots.add_permits(n);
-                                                }
-                                            }
-                                            Ok(Err(_)) => {}
-                                            Err(_) => {
-                                                drop(value);
-                                                let _ = tx
-                                                    .send_error(
-                                                        id,
-                                                        "Pending tool reply buffer is full; await previous calls without blocking the event loop.".to_string(),
-                                                    )
-                                                    .await;
-                                            }
                                         }
                                     }
-                                    Err(err) => {
-                                        let _ = tx
-                                            .send_error(
-                                                id,
-                                                format!("Failed to serialize tool reply: {err}"),
-                                            )
-                                            .await;
-                                    }
-                                },
+                                }
                                 Err(err) => {
                                     let _ = tx.send_error(id, crate::format::failure(&err)).await;
                                 }
@@ -1360,7 +1436,7 @@ fn drain_budgeted(
 fn merge_store(
     stores: &Arc<Mutex<StoreRegistry>>,
     key: &(String, bool),
-    writes: Vec<(String, Arc<JsonValue>, usize)>,
+    writes: Vec<(String, runtime::SharedRawJson, usize)>,
 ) {
     let mut reg = stores.lock().expect("code_mode stores");
     reg.global_seq += 1;
@@ -1386,10 +1462,8 @@ fn merge_store(
         if k.len() > runtime::MAX_STORE_KEY_BYTES {
             continue;
         }
-        // Recompute serialized size on the parent side so a compromised worker cannot bypass caps.
-        let Ok(v_bytes) = serde_json::to_vec(v.as_ref()).map(|b| b.len()) else {
-            continue;
-        };
+        // Use actual parent-observed raw JSON byte length so a compromised worker cannot bypass caps.
+        let v_bytes = v.get().len();
         let entry_bytes = k.len().saturating_add(v_bytes);
         if v_bytes > runtime::MAX_STORED_VALUE_BYTES
             || entry_bytes > runtime::MAX_STORE_BYTES_PER_PRINCIPAL

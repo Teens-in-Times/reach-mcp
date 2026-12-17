@@ -43,6 +43,7 @@ impl Harness {
             protected_paths: vec![],
             shell: ShellKind::Auto,
             exec_limits: Default::default(),
+            durability: Default::default(),
         };
         let hand = Hand::open(cfg).expect("open hand");
         Self {

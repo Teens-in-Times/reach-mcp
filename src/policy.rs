@@ -1,8 +1,8 @@
 use crate::error::{Code, Failure, Result};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Component, Path, PathBuf},
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Mutex},
 };
 
 #[derive(Clone, Debug)]
@@ -28,8 +28,8 @@ impl Prefix {
 
 #[derive(Clone)]
 pub struct Policy {
-    roots: Vec<Prefix>,
-    display_roots: Vec<PathBuf>,
+    roots: Arc<Vec<Prefix>>,
+    display_roots: Arc<Vec<PathBuf>>,
     denied: Arc<Vec<Prefix>>,
 }
 
@@ -71,9 +71,15 @@ fn normalize(path: &Path) -> Result<PathBuf> {
             _ => clean.push(part.as_os_str()),
         }
     }
+    // Fast path: 1 syscall for existing paths (avoids a separate `exists()` stat first).
+    match std::fs::canonicalize(&clean) {
+        Ok(canon) => return Ok(canon),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
     let mut ancestor = clean.as_path();
     let mut suffix = Vec::new();
-    while !ancestor.exists() {
+    loop {
         suffix.push(
             ancestor
                 .file_name()
@@ -83,17 +89,33 @@ fn normalize(path: &Path) -> Result<PathBuf> {
         ancestor = ancestor
             .parent()
             .ok_or_else(|| Failure::invalid("Missing path ancestor"))?;
+        match std::fs::canonicalize(ancestor) {
+            Ok(mut result) => {
+                for part in suffix.into_iter().rev() {
+                    result.push(part);
+                }
+                return Ok(result);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        }
     }
-    let mut result = std::fs::canonicalize(ancestor)?;
-    for part in suffix.into_iter().rev() {
-        result.push(part);
-    }
-    Ok(result)
 }
 
 fn path_key(path: &Path) -> String {
     if cfg!(windows) {
         let s = path.to_string_lossy();
+        if s.is_ascii() {
+            let mut out = Vec::with_capacity(s.len());
+            for &b in s.as_bytes() {
+                out.push(if b == b'/' {
+                    b'\\'
+                } else {
+                    b.to_ascii_lowercase()
+                });
+            }
+            return String::from_utf8(out).expect("ascii");
+        }
         let mut out = String::with_capacity(s.len());
         for ch in s.chars() {
             if ch == '/' {
@@ -152,10 +174,13 @@ static CURRENT_EXE_PATHS: LazyLock<Option<Vec<PathBuf>>> = LazyLock::new(|| {
     Some(list)
 });
 
-/// Pre-normalized, immutable denied-path set owned by a `Hand` instance (no global mutable cache).
+type CachedRoots = (Arc<Vec<Prefix>>, Arc<Vec<PathBuf>>);
+
+/// Pre-normalized, immutable denied-path set + bounded root-normalization cache owned by a `Hand`.
 #[derive(Clone)]
 pub struct BasePolicy {
     denied: Arc<Vec<Prefix>>,
+    root_cache: Arc<Mutex<HashMap<Vec<PathBuf>, CachedRoots>>>,
 }
 impl BasePolicy {
     pub fn new(config: &crate::Config) -> Result<Self> {
@@ -180,7 +205,10 @@ impl BasePolicy {
                 .map(|p| normalize(p).map(|n| Prefix::from_path(&n)))
                 .collect::<Result<Vec<_>>>()?,
         );
-        Ok(Self { denied: prefixes })
+        Ok(Self {
+            denied: prefixes,
+            root_cache: Arc::new(Mutex::new(HashMap::new())),
+        })
     }
 }
 
@@ -189,8 +217,8 @@ impl Policy {
     pub fn unrestricted_for_test(root: &Path) -> Self {
         let canon = std::fs::canonicalize(root).unwrap();
         Self {
-            display_roots: vec![clean_path(&canon)],
-            roots: vec![Prefix::from_path(&canon)],
+            display_roots: Arc::new(vec![clean_path(&canon)]),
+            roots: Arc::new(vec![Prefix::from_path(&canon)]),
             denied: Arc::new(vec![]),
         }
     }
@@ -208,12 +236,37 @@ impl Policy {
         } else {
             p.roots.as_slice()
         };
+        if let Some((roots, display_roots)) = base
+            .root_cache
+            .lock()
+            .expect("policy root cache")
+            .get(raw_roots)
+            .cloned()
+        {
+            return Ok(Self {
+                roots,
+                display_roots,
+                denied: base.denied.clone(),
+            });
+        }
         let mut roots = Vec::with_capacity(raw_roots.len());
         let mut display_roots = Vec::with_capacity(raw_roots.len());
         for r in raw_roots {
             let norm = normalize(r)?;
             display_roots.push(clean_path(&norm));
             roots.push(Prefix::from_path(&norm));
+        }
+        let roots = Arc::new(roots);
+        let display_roots = Arc::new(display_roots);
+        {
+            let mut cache = base.root_cache.lock().expect("policy root cache");
+            if cache.len() >= 64 {
+                cache.clear();
+            }
+            cache.insert(
+                raw_roots.to_vec(),
+                (Arc::clone(&roots), Arc::clone(&display_roots)),
+            );
         }
         Ok(Self {
             roots,
@@ -227,6 +280,9 @@ impl Policy {
         Ok(self.roots.iter().any(|root| root.exact == key))
     }
     pub fn check(&self, path: &Path) -> Result<()> {
+        self.check_canonical(path).map(|_| ())
+    }
+    pub fn check_canonical(&self, path: &Path) -> Result<PathBuf> {
         let actual = normalize(path)?;
         let key = path_key(&actual);
         if self.denied.iter().any(|denied| denied.contains(&key)) {
@@ -251,7 +307,18 @@ impl Policy {
                 ),
             ));
         }
-        Ok(())
+        Ok(actual)
+    }
+    /// True if any denied path lies strictly inside `canon_dir` (which has already passed `check_canonical`).
+    /// When false, non-symlink descendants of `canon_dir` cannot hit any denied path or escape the root.
+    pub fn has_denied_descendant(&self, canon_dir: &Path) -> bool {
+        if self.denied.is_empty() {
+            return false;
+        }
+        let dir = Prefix::from_path(canon_dir);
+        self.denied
+            .iter()
+            .any(|d| d.exact == dir.exact || d.exact.starts_with(&dir.dir))
     }
     pub fn allows_walk(&self, path: &Path) -> bool {
         let key = path_key(path);
@@ -283,6 +350,7 @@ mod tests {
             protected_paths: vec![],
             shell: Default::default(),
             exec_limits: Default::default(),
+            durability: Default::default(),
         };
         let p = Policy::new(&c, &crate::auth::Principal::full("a")).unwrap();
         assert!(p.check(&project.join("new/file")).is_ok());

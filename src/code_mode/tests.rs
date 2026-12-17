@@ -27,6 +27,7 @@ impl TestEnv {
             protected_paths: vec![],
             shell: ShellKind::Auto,
             exec_limits: Default::default(),
+            durability: Default::default(),
         };
         let hand = Hand::open(cfg).unwrap();
         Self {
@@ -912,18 +913,23 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
     assert_eq!(env.hand.jobs.active_count(), 0);
 
     // 6. merge_store preserves JS store() write order deterministically during LRU eviction.
+    let raw_val = |v: JsonValue| -> runtime::SharedRawJson {
+        Arc::new(
+            serde_json::value::RawValue::from_string(serde_json::to_string(&v).unwrap()).unwrap(),
+        )
+    };
     let stores = Arc::new(Mutex::new(StoreRegistry::default()));
     let key = ("lru".to_string(), false);
     let batch1: Vec<_> = (0..runtime::MAX_STORE_KEYS_PER_PRINCIPAL)
-        .map(|i| (format!("k{i:02}"), Arc::new(JsonValue::from(i)), 2))
+        .map(|i| (format!("k{i:02}"), raw_val(JsonValue::from(i)), 2))
         .collect();
     merge_store(&stores, &key, batch1);
     merge_store(
         &stores,
         &key,
         vec![
-            ("z_first".into(), Arc::new(JsonValue::from(1)), 1),
-            ("a_second".into(), Arc::new(JsonValue::from(2)), 1),
+            ("z_first".into(), raw_val(JsonValue::from(1)), 1),
+            ("a_second".into(), raw_val(JsonValue::from(2)), 1),
         ],
     );
     let reg = stores.lock().unwrap();
@@ -935,7 +941,7 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
 
     // 7. merge_store recomputes value size and skips spoofed oversized entries (`bytes = 0`).
     drop(reg);
-    let huge = Arc::new(JsonValue::String(
+    let huge = raw_val(JsonValue::String(
         "Z".repeat(runtime::MAX_STORED_VALUE_BYTES + 1024),
     ));
     merge_store(&stores, &key, vec![("spoof".into(), huge, 0)]);

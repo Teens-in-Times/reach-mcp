@@ -13,7 +13,7 @@ use std::{
     },
     path::Path,
     ptr,
-    sync::Arc,
+    sync::{Arc, LazyLock},
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -33,6 +33,9 @@ pub(crate) struct PipedProcess {
     pub(crate) stdin: Option<File>,
     pub(crate) stdout: File,
     pub(crate) stderr: File,
+}
+pub(crate) fn is_process_alive(process: &OwnedHandle) -> bool {
+    unsafe { WaitForSingleObject(process.as_raw_handle() as _, 0) == WAIT_TIMEOUT }
 }
 pub(crate) fn wait_process(process: &OwnedHandle) -> io::Result<Option<i32>> {
     if unsafe { WaitForSingleObject(process.as_raw_handle() as _, INFINITE) } != WAIT_OBJECT_0 {
@@ -62,7 +65,7 @@ fn open_nul_read() -> io::Result<File> {
     }
     Ok(unsafe { File::from_raw_handle(handle as _) })
 }
-fn set_inheritable(file: &File) -> io::Result<()> {
+pub(crate) fn set_inheritable(file: &File) -> io::Result<()> {
     if unsafe {
         SetHandleInformation(
             file.as_raw_handle() as _,
@@ -75,6 +78,32 @@ fn set_inheritable(file: &File) -> io::Result<()> {
     }
     Ok(())
 }
+
+/// Cached UTF-16 Windows environment block with default `PYTHONUTF8=1` and `PYTHONIOENCODING=utf-8`
+/// injected on top of the current process environment (avoids rebuilding on every default Shell call).
+static DEFAULT_UTF8_ENV_BLOCK: LazyLock<Vec<u16>> = LazyLock::new(|| {
+    let mut merged: std::collections::BTreeMap<String, (OsString, OsString)> =
+        std::collections::BTreeMap::new();
+    for (k, v) in std::env::vars_os() {
+        merged.insert(k.to_string_lossy().to_uppercase(), (k, v));
+    }
+    merged
+        .entry("PYTHONUTF8".into())
+        .or_insert_with(|| (OsString::from("PYTHONUTF8"), OsString::from("1")));
+    merged
+        .entry("PYTHONIOENCODING".into())
+        .or_insert_with(|| (OsString::from("PYTHONIOENCODING"), OsString::from("utf-8")));
+    let mut block = Vec::with_capacity(4096);
+    for (_, (k, v)) in merged {
+        block.extend(k.encode_wide());
+        block.push(b'=' as u16);
+        block.extend(v.encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    block
+});
+
 /// Spawn a hidden child process attached to a kill-on-close Job Object BEFORE its main
 /// thread resumes, inheriting strictly the three stdio handles. No stdin handshake needed.
 pub(crate) fn spawn_piped_in_job(
@@ -85,7 +114,40 @@ pub(crate) fn spawn_piped_in_job(
     keep_stdin: bool,
     limits: &crate::config::ExecLimits,
 ) -> Result<PipedProcess> {
-    spawn_piped_in_job_inner(program, args, cwd, extra_env, keep_stdin, limits, true)
+    spawn_piped_in_job_inner(
+        program,
+        args,
+        cwd,
+        extra_env,
+        keep_stdin,
+        limits,
+        true,
+        true,
+        &[],
+    )
+}
+
+/// Like `spawn_piped_in_job`, plus explicit extra inheritable handles (e.g. warm `pwsh` control pipes).
+pub(crate) fn spawn_piped_in_job_extra(
+    program: &str,
+    args: CommandLine<'_>,
+    cwd: &Path,
+    extra_env: &std::collections::BTreeMap<String, String>,
+    keep_stdin: bool,
+    limits: &crate::config::ExecLimits,
+    extra_handles: &[HANDLE],
+) -> Result<PipedProcess> {
+    spawn_piped_in_job_inner(
+        program,
+        args,
+        cwd,
+        extra_env,
+        keep_stdin,
+        limits,
+        true,
+        true,
+        extra_handles,
+    )
 }
 
 /// Like `spawn_piped_in_job`, but starts with a clean environment containing only `env`.
@@ -97,9 +159,20 @@ pub(crate) fn spawn_piped_in_job_clean(
     keep_stdin: bool,
     limits: &crate::config::ExecLimits,
 ) -> Result<PipedProcess> {
-    spawn_piped_in_job_inner(program, args, cwd, env, keep_stdin, limits, false)
+    spawn_piped_in_job_inner(
+        program,
+        args,
+        cwd,
+        env,
+        keep_stdin,
+        limits,
+        false,
+        false,
+        &[],
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_piped_in_job_inner(
     program: &str,
     args: CommandLine<'_>,
@@ -108,6 +181,8 @@ fn spawn_piped_in_job_inner(
     keep_stdin: bool,
     limits: &crate::config::ExecLimits,
     inherit_env: bool,
+    inject_python_utf8: bool,
+    extra_handles: &[HANDLE],
 ) -> Result<PipedProcess> {
     let custom_path = extra_env
         .iter()
@@ -170,14 +245,28 @@ fn spawn_piped_in_job_inner(
     let exe_wide = wide(exe_path.as_os_str())?;
     let clean_cwd = process_cwd(cwd);
     let cwd_wide = wide(clean_cwd.as_os_str())?;
-    let env_block = if inherit_env && extra_env.is_empty() {
-        None
+    let owned_env_block: Option<Vec<u16>>;
+    let env_ptr: *const u16 = if inherit_env && extra_env.is_empty() {
+        owned_env_block = None;
+        if inject_python_utf8 {
+            DEFAULT_UTF8_ENV_BLOCK.as_ptr()
+        } else {
+            ptr::null()
+        }
     } else {
         let mut merged: std::collections::BTreeMap<String, (OsString, OsString)> =
             std::collections::BTreeMap::new();
         if inherit_env {
             for (k, v) in std::env::vars_os() {
                 merged.insert(k.to_string_lossy().to_uppercase(), (k, v));
+            }
+            if inject_python_utf8 {
+                merged
+                    .entry("PYTHONUTF8".into())
+                    .or_insert_with(|| (OsString::from("PYTHONUTF8"), OsString::from("1")));
+                merged.entry("PYTHONIOENCODING".into()).or_insert_with(|| {
+                    (OsString::from("PYTHONIOENCODING"), OsString::from("utf-8"))
+                });
             }
         }
         for (k, v) in extra_env {
@@ -199,7 +288,9 @@ fn spawn_piped_in_job_inner(
             }
         }
         block.push(0);
-        Some(block)
+        let p = block.as_ptr();
+        owned_env_block = Some(block);
+        p
     };
     let (stdin_child, stdin_parent) = if keep_stdin {
         let (r, w) = pipe()?;
@@ -214,11 +305,11 @@ fn spawn_piped_in_job_inner(
     set_inheritable(&stderr_write)?;
     let job = Job::with_limits(limits)?;
     let jobs = [job.handle()];
-    let inherited = [
-        stdin_child.as_raw_handle() as HANDLE,
-        stdout_write.as_raw_handle() as HANDLE,
-        stderr_write.as_raw_handle() as HANDLE,
-    ];
+    let mut inherited = Vec::with_capacity(3 + extra_handles.len());
+    inherited.push(stdin_child.as_raw_handle() as HANDLE);
+    inherited.push(stdout_write.as_raw_handle() as HANDLE);
+    inherited.push(stderr_write.as_raw_handle() as HANDLE);
+    inherited.extend_from_slice(extra_handles);
     let mut attrs = Attributes::new(2)?;
     attrs.set(
         PROC_THREAD_ATTRIBUTE_JOB_LIST,
@@ -228,7 +319,7 @@ fn spawn_piped_in_job_inner(
     attrs.set(
         PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
         inherited.as_ptr() as _,
-        mem::size_of_val(&inherited),
+        inherited.len() * mem::size_of::<HANDLE>(),
     )?;
     let mut startup: STARTUPINFOEXW = unsafe { mem::zeroed() };
     startup.StartupInfo.cb = mem::size_of_val(&startup) as _;
@@ -239,7 +330,7 @@ fn spawn_piped_in_job_inner(
     startup.StartupInfo.hStdError = inherited[2];
     let mut info: PROCESS_INFORMATION = unsafe { mem::zeroed() };
     let mut flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_SUSPENDED;
-    if env_block.is_some() {
+    if !env_ptr.is_null() {
         flags |= CREATE_UNICODE_ENVIRONMENT;
     }
     let spawned = if limits.restricted_token {
@@ -253,7 +344,7 @@ fn spawn_piped_in_job_inner(
                 ptr::null(),
                 1,
                 flags,
-                env_block.as_ref().map_or(ptr::null(), |b| b.as_ptr() as _),
+                env_ptr as _,
                 cwd_wide.as_ptr(),
                 &startup.StartupInfo,
                 &mut info,
@@ -268,13 +359,14 @@ fn spawn_piped_in_job_inner(
                 ptr::null(),
                 1,
                 flags,
-                env_block.as_ref().map_or(ptr::null(), |b| b.as_ptr() as _),
+                env_ptr as _,
                 cwd_wide.as_ptr(),
                 &startup.StartupInfo,
                 &mut info,
             )
         }
     };
+    let _ = owned_env_block;
     ensure!(
         spawned != 0,
         "CreateProcess: {}",

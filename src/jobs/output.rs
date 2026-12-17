@@ -233,15 +233,26 @@ fn decode_windows_codepage(bytes: &[u8]) -> Option<String> {
 /// overwrites (preserving normal `\r\n` newlines) for clean LLM text output; raw log bytes
 /// remain untouched for `Poll(encoding="base64")`.
 pub fn clean_terminal_noise(input: &str) -> String {
-    if !input.contains('\x1b') && !input.contains('\r') {
+    let bytes = input.as_bytes();
+    let has_esc = memchr::memchr(0x1B, bytes).is_some();
+    let has_bare_cr =
+        memchr::memchr_iter(b'\r', bytes).any(|idx| bytes.get(idx + 1) != Some(&b'\n'));
+    if !has_esc && !has_bare_cr {
         return input.to_owned();
     }
-    // Pass 1: strip ANSI CSI / OSC / short ESC sequences.
-    let mut stripped = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == 0x1B {
+    // Pass 1: strip ANSI CSI / OSC / short ESC sequences using SIMD jump between ESC bytes.
+    let stripped: std::borrow::Cow<'_, str> = if has_esc {
+        let mut out = String::with_capacity(input.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            let Some(rel) = memchr::memchr(0x1B, &bytes[i..]) else {
+                out.push_str(&input[i..]);
+                break;
+            };
+            if rel > 0 {
+                out.push_str(&input[i..i + rel]);
+            }
+            i += rel;
             if i + 1 < bytes.len() {
                 match bytes[i + 1] {
                     b'[' => {
@@ -279,14 +290,14 @@ pub fn clean_terminal_noise(input: &str) -> String {
                 }
             }
             i += 1;
-            continue;
         }
-        let ch = input[i..].chars().next().expect("utf8 char");
-        stripped.push(ch);
-        i += ch.len_utf8();
-    }
-    if !stripped.contains('\r') {
-        return stripped;
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(input)
+    };
+    let sbytes = stripped.as_bytes();
+    if !memchr::memchr_iter(b'\r', sbytes).any(|idx| sbytes.get(idx + 1) != Some(&b'\n')) {
+        return stripped.into_owned();
     }
     // Pass 2: collapse bare `\r` progress overwrites while preserving ordinary `\r\n`.
     let mut out = String::with_capacity(stripped.len());
@@ -298,7 +309,7 @@ pub fn clean_terminal_noise(input: &str) -> String {
         } else {
             (segment, "")
         };
-        if body.contains('\r') {
+        if memchr::memchr(b'\r', body.as_bytes()).is_some() {
             let kept = body
                 .split('\r')
                 .rfind(|part| !part.is_empty())

@@ -337,59 +337,66 @@ fn apply_single_edit(
     if old_string.is_empty() {
         return Err(Failure::invalid("old_string must not be empty"));
     }
-    let exact = text.matches(old_string).count();
-    let (old_target, new_target, matches) = if exact > 0 {
-        (
-            std::borrow::Cow::Borrowed(old_string),
-            std::borrow::Cow::Borrowed(new_string),
-            exact,
-        )
-    } else if !old_string.contains('\r') && old_string.contains('\n') {
+    let replace_in = |target: &str, replacement: &str| -> Option<Result<String>> {
+        if replace_all {
+            let mut iter = text.match_indices(target);
+            let (first_pos, _) = iter.next()?;
+            let mut out = String::with_capacity(text.len());
+            out.push_str(&text[..first_pos]);
+            out.push_str(replacement);
+            let mut last = first_pos + target.len();
+            for (pos, _) in iter {
+                out.push_str(&text[last..pos]);
+                out.push_str(replacement);
+                last = pos + target.len();
+            }
+            out.push_str(&text[last..]);
+            Some(Ok(out))
+        } else {
+            let mut iter = text.match_indices(target);
+            let (first_pos, _) = iter.next()?;
+            if iter.next().is_some() {
+                let count = 2 + iter.count();
+                return Some(Err(Failure::new(
+                    Code::AmbiguousMatch,
+                    format!("old_string occurs {count} times"),
+                    "Include unique context, or explicitly choose replace_all.",
+                )));
+            }
+            let mut out = String::with_capacity(
+                text.len()
+                    .saturating_sub(target.len())
+                    .saturating_add(replacement.len()),
+            );
+            out.push_str(&text[..first_pos]);
+            out.push_str(replacement);
+            out.push_str(&text[first_pos + target.len()..]);
+            Some(Ok(out))
+        }
+    };
+
+    if let Some(res) = replace_in(old_string, new_string) {
+        return res;
+    }
+    if !old_string.contains('\r') && old_string.contains('\n') {
         // Read strips `\r` for display; transparently adapt LF inputs against CRLF files
         // while preserving CRLF in the replacement text.
         let crlf_old = old_string.replace('\n', "\r\n");
-        let crlf_matches = text.matches(&crlf_old).count();
-        if crlf_matches > 0 {
-            let crlf_new = if new_string.contains('\r') {
-                std::borrow::Cow::Borrowed(new_string)
-            } else {
-                std::borrow::Cow::Owned(new_string.replace('\n', "\r\n"))
-            };
-            (std::borrow::Cow::Owned(crlf_old), crlf_new, crlf_matches)
+        let crlf_new = if new_string.contains('\r') {
+            std::borrow::Cow::Borrowed(new_string)
         } else {
-            (
-                std::borrow::Cow::Borrowed(old_string),
-                std::borrow::Cow::Borrowed(new_string),
-                0,
-            )
-        }
-    } else {
-        (
-            std::borrow::Cow::Borrowed(old_string),
-            std::borrow::Cow::Borrowed(new_string),
-            0,
-        )
-    };
-    if matches == 0 {
-        if let Some(res) = try_trimmed_line_edit(text, old_string, new_string, replace_all) {
+            std::borrow::Cow::Owned(new_string.replace('\n', "\r\n"))
+        };
+        if let Some(res) = replace_in(&crlf_old, crlf_new.as_ref()) {
             return res;
         }
-        return Err(Failure::conflict(closest_match_diagnostic(
-            text, old_string,
-        )));
     }
-    if matches > 1 && !replace_all {
-        return Err(Failure::new(
-            Code::AmbiguousMatch,
-            format!("old_string occurs {matches} times"),
-            "Include unique context, or explicitly choose replace_all.",
-        ));
+    if let Some(res) = try_trimmed_line_edit(text, old_string, new_string, replace_all) {
+        return res;
     }
-    Ok(if replace_all {
-        text.replace(old_target.as_ref(), new_target.as_ref())
-    } else {
-        text.replacen(old_target.as_ref(), new_target.as_ref(), 1)
-    })
+    Err(Failure::conflict(closest_match_diagnostic(
+        text, old_string,
+    )))
 }
 
 fn apply_line_range_edit(
@@ -461,15 +468,16 @@ pub fn plan_edit(
         )
     })?;
     changes::verify(&args.expected_sha256, &before)?;
-    let mut current = changes::text(&before)?.to_owned();
+    let before_str = changes::text(&before)?;
     let has_single_range = args.start_line.is_some() || args.end_line.is_some();
-    match (
+    let current = match (
         &args.edits,
         &args.old_string,
         has_single_range,
         &args.new_string,
     ) {
         (Some(edits), None, false, None) => {
+            let mut current = before_str.to_owned();
             let all_ranges = edits.iter().all(|op| {
                 op.old_string.is_none() && (op.start_line.is_some() || op.end_line.is_some())
             });
@@ -532,9 +540,10 @@ pub fn plan_edit(
                     }
                 }
             }
+            current
         }
         (None, Some(old_string), false, Some(new_string)) => {
-            current = apply_single_edit(&current, old_string, new_string, args.replace_all)?;
+            apply_single_edit(before_str, old_string, new_string, args.replace_all)?
         }
         (None, None, true, Some(new_string)) => {
             let s = args
@@ -542,7 +551,7 @@ pub fn plan_edit(
                 .ok_or_else(|| Failure::invalid("start_line is required when end_line is set"))?
                 .get() as usize;
             let e = args.end_line.map(|n| n.get() as usize).unwrap_or(s);
-            current = apply_line_range_edit(&current, s, e, new_string)?;
+            apply_line_range_edit(before_str, s, e, new_string)?
         }
         (Some(_), _, _, _) => {
             return Err(Failure::invalid(
@@ -559,7 +568,7 @@ pub fn plan_edit(
                 "Edit requires (`old_string` or `start_line`) + `new_string`, or `edits`",
             ));
         }
-    }
+    };
     let after = current.into_bytes();
     changes::text(&after)?;
     if after.len() > changes::MAX_FILE {

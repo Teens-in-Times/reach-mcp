@@ -21,16 +21,17 @@ base64 = "0.22"
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
 deno_core_icudata = "0.78"
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 fs2 = "0.4"
 globset = "0.4"
 getrandom = "0.4"
 ignore = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+memchr = "2"
 regex = "1"
 rmcp = { version = "=3.5.0", default-features = false, features = ["server", "transport-streamable-http-server"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
 subtle = "2"
 tempfile = "3"
@@ -57,7 +58,8 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 
 [profile.release]
 strip = true
-lto = "thin"
+lto = "fat"
+codegen-units = 1
 
 
 [[bin]]

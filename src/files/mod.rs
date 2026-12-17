@@ -10,12 +10,13 @@ pub use read::{read, read_with_cache};
 pub use search::{Search, SearchMatch, SearchResult, search};
 
 use crate::error::Failure;
+use crate::outline::ParsedOutline;
 use crate::util::{is_false, is_zero};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 /// Vendored/build trees that are never descended, in both sequential and parallel walks.
@@ -59,20 +60,20 @@ impl LineEndings {
         let mut crlf = 0usize;
         let mut lone_cr = 0usize;
         let mut i = 0;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'\r' => {
-                    if bytes.get(i + 1) == Some(&b'\n') {
-                        crlf += 1;
-                        i += 2;
-                        continue;
-                    }
+        while let Some(rel) = memchr::memchr2(b'\r', b'\n', &bytes[i..]) {
+            let pos = i + rel;
+            if bytes[pos] == b'\r' {
+                if bytes.get(pos + 1) == Some(&b'\n') {
+                    crlf += 1;
+                    i = pos + 2;
+                } else {
                     lone_cr += 1;
+                    i = pos + 1;
                 }
-                b'\n' => lf += 1,
-                _ => {}
+            } else {
+                lf += 1;
+                i = pos + 1;
             }
-            i += 1;
         }
         Self { lf, crlf, lone_cr }
     }
@@ -201,9 +202,11 @@ struct SnapshotKey {
 struct SnapshotState {
     entries: std::collections::VecDeque<(SnapshotKey, Vec<u8>)>,
     total_bytes: usize,
+    outlines: std::collections::VecDeque<((PathBuf, String), Arc<ParsedOutline>)>,
 }
 impl SnapshotCache {
     const MAX_ENTRIES: usize = 64;
+    const MAX_OUTLINES: usize = 64;
     const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
     pub(crate) const MAX_SINGLE_FILE: usize = 2 * 1024 * 1024;
 
@@ -217,7 +220,14 @@ impl SnapshotCache {
             return;
         }
         let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let key_path = normalize_cache_path(&canon);
+        self.insert_canonical(owner, &canon, sha256, bytes);
+    }
+
+    pub fn insert_canonical(&self, owner: &str, canon_path: &Path, sha256: &str, bytes: Vec<u8>) {
+        if bytes.len() > Self::MAX_SINGLE_FILE {
+            return;
+        }
+        let key_path = normalize_cache_path(canon_path);
         let mut st = self.inner.lock().expect("snapshot cache");
         if let Some(pos) = st
             .entries
@@ -248,19 +258,58 @@ impl SnapshotCache {
     }
 
     pub fn get_prefix(&self, owner: &str, path: &Path, prefix: &str) -> Option<(String, Vec<u8>)> {
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.get_prefix_canonical(owner, &canon, prefix)
+    }
+
+    pub fn get_prefix_canonical(
+        &self,
+        owner: &str,
+        canon_path: &Path,
+        prefix: &str,
+    ) -> Option<(String, Vec<u8>)> {
         let trimmed = prefix.trim();
         if !Self::is_valid_prefix(trimmed) {
             return None;
         }
         let needle = trimmed.to_ascii_lowercase();
-        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let key_path = normalize_cache_path(&canon);
+        let key_path = normalize_cache_path(canon_path);
         let st = self.inner.lock().expect("snapshot cache");
         st.entries
             .iter()
             .rev()
             .find(|(k, _)| k.owner == owner && k.path == key_path && k.sha256.starts_with(&needle))
             .map(|(k, b)| (k.sha256.clone(), b.clone()))
+    }
+
+    pub fn get_outline(&self, canon_path: &Path, sha256: &str) -> Option<Arc<ParsedOutline>> {
+        let key_path = normalize_cache_path(canon_path);
+        let st = self.inner.lock().expect("snapshot cache");
+        st.outlines
+            .iter()
+            .rev()
+            .find(|((p, h), _)| p == &key_path && h == sha256)
+            .map(|(_, o)| Arc::clone(o))
+    }
+
+    pub fn insert_outline(&self, canon_path: &Path, sha256: &str, outline: Arc<ParsedOutline>) {
+        let key_path = normalize_cache_path(canon_path);
+        let mut st = self.inner.lock().expect("snapshot cache");
+        if let Some(pos) = st
+            .outlines
+            .iter()
+            .position(|((p, h), _)| p == &key_path && h == sha256)
+        {
+            if let Some(entry) = st.outlines.remove(pos) {
+                st.outlines.push_back(entry);
+            }
+            return;
+        }
+        if st.outlines.len() >= Self::MAX_OUTLINES {
+            st.outlines.pop_front();
+        }
+        st.outlines
+            .push_back(((key_path, sha256.to_owned()), outline));
     }
 }
 #[cfg(windows)]

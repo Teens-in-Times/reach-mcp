@@ -220,7 +220,9 @@ impl CachedStore {
         }
     }
     pub async fn load(&self) -> Result<Arc<Store>> {
-        let meta = tokio::fs::metadata(&self.path).await?;
+        // Lightweight local stat avoids a `spawn_blocking` hop on every HTTP request and every
+        // nested Code Mode tool call while preserving 0 ms hot-reload / revocation visibility.
+        let meta = fs::metadata(&self.path)?;
         let stamp = FileStamp {
             len: meta.len(),
             modified: meta.modified().ok(),

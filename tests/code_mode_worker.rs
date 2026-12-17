@@ -44,6 +44,7 @@ fn open_worker_hand() -> (tempfile::TempDir, Hand, Principal, Principal) {
         protected_paths: vec![],
         shell: ShellKind::Auto,
         exec_limits: Default::default(),
+        durability: Default::default(),
     };
     let worker_exe = PathBuf::from(env!("CARGO_BIN_EXE_reach"));
     let hand = Hand::open_with_worker(cfg, worker_exe).unwrap();

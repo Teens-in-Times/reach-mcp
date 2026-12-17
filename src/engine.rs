@@ -32,6 +32,7 @@ pub struct Hand {
     pub(crate) auth_cache: Arc<CachedStore>,
     pub(crate) snapshots: Arc<files::SnapshotCache>,
     pub(crate) tunnel: TunnelStatus,
+    pub(crate) pwsh_pool: Arc<crate::process::PwshPool>,
 }
 impl Hand {
     /// Open all stateful subsystems cleanly under one instance with zero global mutable caches.
@@ -46,7 +47,10 @@ impl Hand {
         )
     }
     fn open_inner(config: Config, code_mode: crate::code_mode::CodeMode) -> anyhow::Result<Self> {
-        let jobs = Arc::new(Jobs::open(&config.state_dir)?);
+        let jobs = Arc::new(Jobs::open_with_durability(
+            &config.state_dir,
+            config.durability,
+        )?);
         let audit = Arc::new(Audit::open(&config.state_dir)?);
         let terminals = crate::terminal::Terminals::open_with_config(
             &config.state_dir,
@@ -57,6 +61,10 @@ impl Hand {
         let auth_cache = Arc::new(CachedStore::new(config.auth_file.clone()));
         let snapshots = Arc::new(files::SnapshotCache::default());
         let tunnel = TunnelStatus::new(config.ssh.is_some());
+        let pwsh_pool = Arc::new(crate::process::PwshPool::new(
+            config.shell,
+            config.exec_limits.clone(),
+        ));
         Ok(Self {
             config: Arc::new(config),
             jobs,
@@ -67,10 +75,31 @@ impl Hand {
             auth_cache,
             snapshots,
             tunnel,
+            pwsh_pool,
         })
     }
     pub fn tunnel_status(&self) -> TunnelStatus {
         self.tunnel.clone()
+    }
+    pub fn warm_shell_pool(&self) {
+        self.pwsh_pool.warm();
+    }
+    #[cfg(test)]
+    pub(crate) fn has_warm_shell_standby(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.pwsh_pool.has_standby()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+    pub fn evict_idle_shell_pool(&self) {
+        self.pwsh_pool.evict_idle();
+    }
+    pub fn shutdown_shell_pool(&self) {
+        self.pwsh_pool.shutdown();
     }
 }
 /// Scheduling distinguishes ordinary command execution, file mutation planning, and recovery.
@@ -223,6 +252,7 @@ impl Hand {
         self.execute_operation(p, Operation::decode(name, args)?)
             .await
     }
+    #[cfg(test)]
     pub(crate) async fn execute_for_cancellable(
         &self,
         p: &Principal,
@@ -235,6 +265,24 @@ impl Hand {
         self.execute_operation_with_cancel(
             p,
             Operation::decode(name, args)?,
+            Some(cancel),
+            internal_task_id,
+            default_cwd,
+        )
+        .await
+    }
+    pub(crate) async fn execute_for_cancellable_raw(
+        &self,
+        p: &Principal,
+        name: &str,
+        args_json: &str,
+        cancel: Arc<AtomicBool>,
+        internal_task_id: Option<Uuid>,
+        default_cwd: Option<&Path>,
+    ) -> Result<Reply> {
+        self.execute_operation_with_cancel(
+            p,
+            Operation::decode_str(name, args_json)?,
             Some(cancel),
             internal_task_id,
             default_cwd,
@@ -287,6 +335,7 @@ impl Hand {
         let shell_kind = self.config.shell;
         let exec_limits = self.config.exec_limits.clone();
         let snapshots = self.snapshots.clone();
+        let pwsh_pool = self.pwsh_pool.clone();
         if preview {
             return blocking(move || {
                 let cwd = Self::resolve_cwd_blocking(
@@ -311,9 +360,15 @@ impl Hand {
         }
         // Reservation and worker dispatch share a non-cancellable blocking section. A disconnected
         // HTTP caller cannot leave a durable queued task with no worker to service it.
-        // When a worker slot (and mutation gate if needed) is immediately free, reserve directly
-        // as `Running` to skip a redundant `Queued -> Running` fsync cycle.
-        let t = blocking(move || {
+        // When a worker slot (and mutation gate if needed) is immediately free:
+        // - File mutations execute plan + journal commit + finish inline in this single blocking
+        //   thread (eliminating 3 thread-pool hops, `tokio::spawn`, and `Notify` wakeups).
+        // - Shell commands reserve directly as `Running` to skip a `Queued -> Running` write.
+        enum SubmitOutcome {
+            Done(Box<crate::jobs::Report>),
+            Pending(Arc<crate::jobs::Task>),
+        }
+        let outcome = blocking(move || {
             let is_cancelled = || cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst));
             if is_cancelled() {
                 return Err(cancelled_failure());
@@ -325,8 +380,9 @@ impl Hand {
                 &principal,
             )?;
             let is_shell = matches!(&work, Work::Shell(_));
+            let can_read = principal.allows("Read");
             let policy = if is_shell {
-                if principal.allows("Read") {
+                if can_read {
                     Policy::with_base(&base_policy, &config, &principal).ok()
                 } else {
                     None
@@ -359,31 +415,62 @@ impl Hand {
                 internal_task_id,
                 start_running,
             )?;
-            if created {
+            if !created {
                 if is_cancelled() {
-                    task.cancel.cancel();
+                    let _ = jobs.cancel(&task);
                 }
-                tokio::spawn(run_work(
-                    jobs.clone(),
-                    task.clone(),
-                    owner,
-                    work,
-                    cwd,
-                    policy,
-                    shell_kind,
-                    exec_limits,
-                    snapshots,
-                    principal.allows("Read"),
-                    fast_permit,
-                    fast_gate,
-                ));
-            } else if is_cancelled() {
-                let _ = jobs.cancel(&task);
+                return Ok(SubmitOutcome::Pending(task));
             }
-            Ok(task)
+            if !is_shell && fast_permit.is_some() && fast_gate.is_some() {
+                let _permit = fast_permit;
+                let _gate = fast_gate;
+                if is_cancelled() {
+                    let report = jobs.finish_and_snapshot(
+                        &task,
+                        Completion::Cancelled {
+                            result: None,
+                            not_started: true,
+                        },
+                    );
+                    return Ok(SubmitOutcome::Done(Box::new(report)));
+                }
+                let policy = policy.expect("file mutation policy");
+                let completion = execute_mutation_blocking(
+                    &jobs, &task, &owner, &work, &cwd, &policy, &snapshots, can_read,
+                )
+                .unwrap_or_else(|error| Completion::Failed {
+                    error,
+                    result: None,
+                });
+                let report = jobs.finish_and_snapshot(&task, completion);
+                return Ok(SubmitOutcome::Done(Box::new(report)));
+            }
+            if is_cancelled() {
+                task.cancel.cancel();
+            }
+            tokio::spawn(run_work(
+                jobs.clone(),
+                task.clone(),
+                owner,
+                work,
+                cwd,
+                policy,
+                shell_kind,
+                exec_limits,
+                snapshots,
+                pwsh_pool,
+                can_read,
+                fast_permit,
+                fast_gate,
+            ));
+            Ok(SubmitOutcome::Pending(task))
         })
         .await?;
-        Ok(MutationReply::Task(self.jobs.report(&t, wait).await))
+        let report = match outcome {
+            SubmitOutcome::Done(r) => *r,
+            SubmitOutcome::Pending(t) => self.jobs.report(&t, wait).await,
+        };
+        Ok(MutationReply::Task(report))
     }
 }
 impl Context<'_> {
@@ -951,6 +1038,7 @@ async fn run_work(
     shell_kind: crate::ShellKind,
     exec_limits: crate::config::ExecLimits,
     snapshots: Arc<files::SnapshotCache>,
+    pwsh_pool: Arc<crate::process::PwshPool>,
     can_read: bool,
     fast_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     fast_gate: Option<tokio::sync::OwnedMutexGuard<()>>,
@@ -1028,9 +1116,16 @@ async fn run_work(
         return;
     }
     let completion = if let Work::Shell(a) = work {
-        let mut res = crate::process::shell(jobs.clone(), task.clone(), a, shell_kind, exec_limits)
-            .await
-            .map_err(Failure::from);
+        let mut res = crate::process::shell(
+            jobs.clone(),
+            task.clone(),
+            a,
+            shell_kind,
+            exec_limits,
+            pwsh_pool,
+        )
+        .await
+        .map_err(Failure::from);
         if can_read
             && let Some(policy) = policy
             && let Ok(ref mut comp) = res
@@ -1061,43 +1156,13 @@ async fn run_work(
         }
         res
     } else {
-        let id = task.record.lock().expect("task").task_id;
         let j = jobs.clone();
         let tracked = task.clone();
         let policy = policy.expect("file mutation policy");
         blocking(move || {
-            let changes = work.plan(&cwd, &policy, &j, &owner).map_err(|err| {
-                if can_read {
-                    enrich_conflict_for(err, &work, &cwd, &policy, &owner, &snapshots)
-                } else {
-                    err
-                }
-            })?;
-            let committed = crate::journal::commit(&j.recovery_root(), id, &owner, &changes)?;
-            // A successful commit persisted its manifest, so recovery is inspectable now.
-            tracked
-                .recovery
-                .store(true, std::sync::atomic::Ordering::Release);
-            let output = TaskOutput::Files(committed.receipt.clone());
-            if let Some(error) = committed.recording_error {
-                Ok(Completion::Unknown {
-                    error,
-                    result: Some(output),
-                })
-            } else if committed.receipt.success {
-                Ok(Completion::Completed { result: output })
-            } else {
-                Ok(Completion::Failed {
-                    error: committed.receipt.error.unwrap_or_else(|| {
-                        Failure::new(
-                            Code::Io,
-                            "File commit failed",
-                            "Inspect every file outcome and Recover before retrying.",
-                        )
-                    }),
-                    result: Some(output),
-                })
-            }
+            execute_mutation_blocking(
+                &j, &tracked, &owner, &work, &cwd, &policy, &snapshots, can_read,
+            )
         })
         .await
     };
@@ -1110,4 +1175,57 @@ async fn run_work(
         }),
     )
     .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_mutation_blocking(
+    jobs: &Jobs,
+    tracked: &crate::jobs::Task,
+    owner: &str,
+    work: &Work,
+    cwd: &Path,
+    policy: &Policy,
+    snapshots: &files::SnapshotCache,
+    can_read: bool,
+) -> Result<Completion> {
+    let id = tracked.record.lock().expect("task").task_id;
+    let changes = work.plan(cwd, policy, jobs, owner).map_err(|err| {
+        if can_read {
+            enrich_conflict_for(err, work, cwd, policy, owner, snapshots)
+        } else {
+            err
+        }
+    })?;
+    let committed = crate::journal::commit_with_durability(
+        &jobs.recovery_root(),
+        id,
+        owner,
+        &changes,
+        jobs.durability(),
+    )?;
+    // A successful commit persisted its manifest, so recovery is inspectable now.
+    tracked
+        .recovery_bytes
+        .store(committed.disk_bytes, Ordering::Release);
+    tracked.recovery.store(true, Ordering::Release);
+    let output = TaskOutput::Files(committed.receipt.clone());
+    if let Some(error) = committed.recording_error {
+        Ok(Completion::Unknown {
+            error,
+            result: Some(output),
+        })
+    } else if committed.receipt.success {
+        Ok(Completion::Completed { result: output })
+    } else {
+        Ok(Completion::Failed {
+            error: committed.receipt.error.unwrap_or_else(|| {
+                Failure::new(
+                    Code::Io,
+                    "File commit failed",
+                    "Inspect every file outcome and Recover before retrying.",
+                )
+            }),
+            result: Some(output),
+        })
+    }
 }

@@ -14,6 +14,7 @@ fn setup_with(shell: crate::ShellKind) -> (tempfile::TempDir, engine::Hand) {
         protected_paths: vec![],
         shell,
         exec_limits: Default::default(),
+        durability: Default::default(),
         default_cwd: root.path().to_owned(),
         state_dir: root.path().join("state"),
         ssh: None,
@@ -402,6 +403,7 @@ async fn restricted_token_and_job_limits_execute_shell_cleanly() {
             max_memory_mb: Some(1024),
             restricted_token: true,
         },
+        durability: Default::default(),
     };
     let hand = engine::Hand::open(config).unwrap();
     let out = hand
@@ -471,4 +473,134 @@ async fn v041_running_shell_returns_live_tail_preview_and_utf8_python_env() {
     }
     let _ = hand.execute("Cancel", json!({"task_id": tid})).await;
     assert!(saw_live, "expected live stdout_tail on running task");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn pwsh_warm_pool_matches_cold_semantics() {
+    if !crate::config::detected_shells().pwsh {
+        return;
+    }
+    let (root, hand) = setup_with(crate::ShellKind::Pwsh);
+    let bracket_dir = root.path().join("dir[1]");
+    std::fs::create_dir_all(&bracket_dir).unwrap();
+    hand.warm_shell_pool();
+
+    async fn wait_warm(hand: &crate::engine::Hand) -> bool {
+        for _ in 0..80 {
+            if hand.has_warm_shell_standby() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        false
+    }
+    assert!(
+        wait_warm(&hand).await,
+        "warm pwsh standby did not become ready"
+    );
+
+    // 1. CWD with literal brackets, clean path (no \\?\), and zero leaked bootstrap variables.
+    let ok = hand
+        .execute(
+            "Shell",
+            json!({
+                "cwd": bracket_dir,
+                "command": "Write-Output \"PWD=$($PWD.Path)|NET=$([IO.Directory]::GetCurrentDirectory())|LEAK=$($null -ne $d -or $null -ne $raw -or $null -ne $cwd -or $null -ne $cmd)\""
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok["status"], "completed", "{ok}");
+    let out = ok["result"]["stdout"].as_str().unwrap_or("");
+    assert!(out.contains("dir[1]"), "{out}");
+    assert!(!out.contains(r"\\?\"), "{out}");
+    assert!(out.contains("LEAK=False"), "{out}");
+
+    // Wait for background replenishment so every subsequent case also hits the warm pool.
+    assert!(wait_warm(&hand).await);
+    let native_fail = hand
+        .execute("Shell", json!({"command": "cmd /c exit 5"}))
+        .await
+        .unwrap();
+    assert_eq!(native_fail["status"], "failed", "{native_fail}");
+    assert_eq!(native_fail["result"]["exit_code"], 5, "{native_fail}");
+
+    assert!(wait_warm(&hand).await);
+    let recovered = hand
+        .execute(
+            "Shell",
+            json!({"command": "cmd /c exit 5; Write-Output 'recovered'"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(recovered["status"], "completed", "{recovered}");
+    assert_eq!(recovered["result"]["exit_code"], 0, "{recovered}");
+    assert!(
+        recovered["result"]["stdout"]
+            .as_str()
+            .unwrap_or("")
+            .contains("recovered")
+    );
+
+    assert!(wait_warm(&hand).await);
+    let write_err = hand
+        .execute("Shell", json!({"command": "Write-Error 'ps-err'"}))
+        .await
+        .unwrap();
+    assert_eq!(write_err["status"], "failed", "{write_err}");
+    assert_eq!(write_err["result"]["exit_code"], 1, "{write_err}");
+
+    assert!(wait_warm(&hand).await);
+    let thrown = hand
+        .execute("Shell", json!({"command": "throw 'boom'"}))
+        .await
+        .unwrap();
+    assert_eq!(thrown["status"], "failed", "{thrown}");
+    assert_eq!(thrown["result"]["exit_code"], 1, "{thrown}");
+
+    assert!(wait_warm(&hand).await);
+    let explicit_exit = hand
+        .execute("Shell", json!({"command": "exit 7"}))
+        .await
+        .unwrap();
+    assert_eq!(explicit_exit["status"], "failed", "{explicit_exit}");
+    assert_eq!(explicit_exit["result"]["exit_code"], 7, "{explicit_exit}");
+
+    assert!(wait_warm(&hand).await);
+    let syntax_err = hand
+        .execute("Shell", json!({"command": "if ("}))
+        .await
+        .unwrap();
+    assert_eq!(syntax_err["status"], "failed", "{syntax_err}");
+    assert_eq!(syntax_err["result"]["exit_code"], 1, "{syntax_err}");
+    assert!(
+        !syntax_err["result"]["stderr"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty()
+    );
+
+    assert!(wait_warm(&hand).await);
+    let env_out = hand
+        .execute(
+            "Shell",
+            json!({
+                "command": "Write-Output \"$env:REACH_WARM_TEST|$env:PYTHONUTF8\"",
+                "env": {"REACH_WARM_TEST": "ok42", "PYTHONUTF8": "0"}
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(env_out["status"], "completed", "{env_out}");
+    assert!(
+        env_out["result"]["stdout"]
+            .as_str()
+            .unwrap_or("")
+            .contains("ok42|0"),
+        "{env_out}"
+    );
+
+    hand.shutdown_shell_pool();
+    assert!(!hand.has_warm_shell_standby());
 }

@@ -3,22 +3,20 @@ use super::schema::ToolSpecEntry;
 use super::v8_init::ensure_initialized;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use serde_json::Value as JsonValue;
+use serde_json::{Value as JsonValue, value::RawValue};
 use std::{
     alloc::{Layout, alloc, alloc_zeroed, dealloc},
-    collections::HashMap,
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap},
     ffi::c_void,
-    panic::{AssertUnwindSafe, catch_unwind},
     ptr::null_mut,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc as std_mpsc,
     },
-    thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
-use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 
 pub(crate) const MAX_STORE_KEYS_PER_PRINCIPAL: usize = 64;
 pub(crate) const MAX_STORE_BYTES_PER_PRINCIPAL: usize = 4 * 1024 * 1024;
@@ -62,11 +60,12 @@ pub enum OutputItem {
     },
 }
 
+pub(crate) type SharedRawJson = Arc<Box<RawValue>>;
+
 #[derive(Debug)]
 pub(crate) enum RuntimeCommand {
-    ToolResponse { id: String, value: JsonValue },
+    ToolResponse { id: String, value: Box<RawValue> },
     ToolError { id: String, error_text: String },
-    TimeoutFired { id: u64 },
     Terminate,
 }
 
@@ -78,40 +77,47 @@ pub(crate) enum RuntimeEvent {
     ToolCall {
         id: String,
         op_name: String,
-        input: JsonValue,
+        input: Box<RawValue>,
         input_bytes: usize,
     },
     ToolAck {
         id: String,
     },
     Result {
-        stored_writes: Vec<(String, Arc<JsonValue>, usize)>,
+        stored_writes: Vec<(String, SharedRawJson, usize)>,
         error_text: Option<String>,
     },
     ThreadPanicked,
     WorkerFailed(String),
 }
 
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
+pub(crate) enum EventSink {
+    #[cfg(test)]
+    Channel(tokio::sync::mpsc::UnboundedSender<RuntimeEvent>),
+    Callback(Box<dyn FnMut(RuntimeEvent) + Send>),
+}
+
+impl EventSink {
+    #[inline]
+    pub(crate) fn send(&mut self, ev: RuntimeEvent) {
+        match self {
+            #[cfg(test)]
+            Self::Channel(tx) => {
+                let _ = tx.send(ev);
+            }
+            Self::Callback(cb) => cb(ev),
+        }
     }
 }
 
-struct ScheduledTimeout {
-    callback: v8::Global<v8::Function>,
-    _task: AbortOnDrop,
-}
-
 struct RuntimeState {
-    event_tx: tokio_mpsc::UnboundedSender<RuntimeEvent>,
-    command_tx: std_mpsc::Sender<RuntimeCommand>,
+    event_sink: EventSink,
     pending_tool_calls: HashMap<String, (v8::Global<v8::PromiseResolver>, usize)>,
     pending_tool_input_bytes: usize,
-    pending_timeouts: HashMap<u64, ScheduledTimeout>,
-    stored_values: HashMap<String, (Arc<JsonValue>, usize)>,
-    stored_writes: HashMap<String, (Arc<JsonValue>, usize, u64)>,
+    pending_timeouts: HashMap<u64, v8::Global<v8::Function>>,
+    timer_heap: BinaryHeap<Reverse<(Instant, u64)>>,
+    stored_values: HashMap<String, (SharedRawJson, usize)>,
+    stored_writes: HashMap<String, (SharedRawJson, usize, u64)>,
     stored_write_seq: u64,
     stored_total_bytes: usize,
     enabled_tools: Arc<Vec<ToolSpecEntry>>,
@@ -137,7 +143,7 @@ enum CompletionState {
 pub(crate) struct RuntimeSpec {
     pub source: String,
     pub enabled_tools: Arc<Vec<ToolSpecEntry>>,
-    pub stored_values: HashMap<String, (Arc<JsonValue>, usize)>,
+    pub stored_values: HashMap<String, (SharedRawJson, usize)>,
     pub inputs: Vec<(String, String)>,
 }
 
@@ -168,36 +174,44 @@ pub(crate) fn validate_inputs<'a>(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) async fn spawn_runtime(
     spec: RuntimeSpec,
     terminated_flag: Arc<AtomicBool>,
-    event_tx: tokio_mpsc::UnboundedSender<RuntimeEvent>,
+    event_tx: tokio::sync::mpsc::UnboundedSender<RuntimeEvent>,
 ) -> Result<(std_mpsc::Sender<RuntimeCommand>, v8::IsolateHandle), String> {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
     tokio::task::spawn_blocking(ensure_initialized)
         .await
         .map_err(|e| format!("V8 init task failed: {e}"))??;
 
     let (command_tx, command_rx) = std_mpsc::channel();
-    let runtime_command_tx = command_tx.clone();
-    let (handle_tx, handle_rx) = oneshot::channel();
-    let tokio_handle = tokio::runtime::Handle::current();
+    let (handle_tx, handle_rx) = tokio::sync::oneshot::channel();
+    let mut handle_tx = Some(handle_tx);
+    let mut spec = Some(spec);
 
-    thread::Builder::new()
+    std::thread::Builder::new()
         .name("reach-v8-cell".to_string())
         .spawn(move || {
-            let _guard = tokio_handle.enter();
+            let panic_tx = event_tx.clone();
             let res = catch_unwind(AssertUnwindSafe(|| {
-                run_isolate(
-                    spec,
+                let _ = run_warm_isolate(
                     terminated_flag,
-                    event_tx.clone(),
-                    runtime_command_tx,
                     command_rx,
-                    handle_tx,
+                    |iso_handle| {
+                        if handle_tx
+                            .take()
+                            .is_none_or(|tx| tx.send(iso_handle).is_err())
+                        {
+                            return Ok(None);
+                        }
+                        Ok(spec.take())
+                    },
+                    EventSink::Channel(event_tx),
                 );
             }));
             if res.is_err() {
-                let _ = event_tx.send(RuntimeEvent::ThreadPanicked);
+                let _ = panic_tx.send(RuntimeEvent::ThreadPanicked);
             }
         })
         .map_err(|e| format!("failed to spawn V8 worker thread: {e}"))?;
@@ -336,20 +350,16 @@ impl Drop for GuardedIsolate {
     }
 }
 
-fn run_isolate(
-    spec: RuntimeSpec,
+/// Initialize a fresh V8 isolate, context, globals, and `helpers.js` upfront, then invoke
+/// `on_ready` (which receives the `IsolateHandle` and blocks waiting for the cell's `RuntimeSpec`).
+/// Returning `Ok(None)` shuts the isolate down cleanly without running user code.
+pub(crate) fn run_warm_isolate(
     terminated_flag: Arc<AtomicBool>,
-    event_tx: tokio_mpsc::UnboundedSender<RuntimeEvent>,
-    command_tx: std_mpsc::Sender<RuntimeCommand>,
     command_rx: std_mpsc::Receiver<RuntimeCommand>,
-    handle_tx: oneshot::Sender<v8::IsolateHandle>,
-) {
-    let RuntimeSpec {
-        source,
-        enabled_tools,
-        stored_values,
-        inputs,
-    } = spec;
+    on_ready: impl FnOnce(v8::IsolateHandle) -> Result<Option<RuntimeSpec>, String>,
+    event_sink: EventSink,
+) -> Result<(), String> {
+    ensure_initialized()?;
     let ab_handle = Box::into_raw(Box::new(BoundedArrayBufferAllocator {
         used: AtomicUsize::new(0),
     }));
@@ -371,68 +381,105 @@ fn run_isolate(
         isolate: Some(isolate),
         oom_ptr,
     };
+    let iso = guarded.isolate.as_mut().expect("isolate");
+    v8::scope!(let scope, iso);
+    let context = v8::Context::new(scope, Default::default());
+    let scope = &mut v8::ContextScope::new(scope, context);
 
-    if handle_tx.send(isolate_handle).is_err() || terminated_flag.load(Ordering::Acquire) {
-        return;
+    let install_inputs_fn = install_base_globals(scope)?;
+
+    let spec = match on_ready(isolate_handle)? {
+        Some(s) => s,
+        None => return Ok(()),
+    };
+    if terminated_flag.load(Ordering::Acquire) {
+        return Ok(());
     }
 
-    let stored_total_bytes: usize = stored_values.iter().map(|(k, (_, b))| k.len() + *b).sum();
-    let iso = guarded.isolate.as_mut().expect("isolate");
-    drive_isolate(
-        iso,
+    let RuntimeSpec {
         source,
+        enabled_tools,
+        stored_values,
         inputs,
-        RuntimeState {
-            event_tx: event_tx.clone(),
-            command_tx,
-            pending_tool_calls: HashMap::new(),
-            pending_tool_input_bytes: 0,
-            pending_timeouts: HashMap::new(),
-            stored_values,
-            stored_writes: HashMap::new(),
-            stored_write_seq: 0,
-            stored_total_bytes,
-            enabled_tools,
-            next_tool_call_id: 1,
-            total_tool_calls: 0,
-            next_timeout_id: 1,
-            total_timeouts: 0,
-            emitted_items: 0,
-            emitted_text_bytes: 0,
-            emitted_images: 0,
-            emitted_image_bytes: 0,
-            truncation_notified: false,
-            exit_requested: false,
-            oom_flag,
-            terminated_flag,
-        },
-        &event_tx,
-        &command_rx,
-    );
+    } = spec;
+    let stored_total_bytes: usize = stored_values.iter().map(|(k, (_, b))| k.len() + *b).sum();
+    scope.set_slot(RuntimeState {
+        event_sink,
+        pending_tool_calls: HashMap::new(),
+        pending_tool_input_bytes: 0,
+        pending_timeouts: HashMap::new(),
+        timer_heap: BinaryHeap::new(),
+        stored_values,
+        stored_writes: HashMap::new(),
+        stored_write_seq: 0,
+        stored_total_bytes,
+        enabled_tools,
+        next_tool_call_id: 1,
+        total_tool_calls: 0,
+        next_timeout_id: 1,
+        total_timeouts: 0,
+        emitted_items: 0,
+        emitted_text_bytes: 0,
+        emitted_images: 0,
+        emitted_image_bytes: 0,
+        truncation_notified: false,
+        exit_requested: false,
+        oom_flag,
+        terminated_flag,
+    });
+
+    if let Err(err) = install_inputs(scope, install_inputs_fn, &inputs) {
+        send_result(scope, Some(err));
+        return Ok(());
+    }
+
+    drive_isolate(scope, &source, &command_rx);
+    Ok(())
+}
+
+#[inline]
+fn is_terminated(scope: &v8::PinScope<'_, '_>) -> bool {
+    scope
+        .get_slot::<RuntimeState>()
+        .is_some_and(|s| s.terminated_flag.load(Ordering::Acquire))
+}
+
+fn drain_microtasks_and_check(
+    scope: &mut v8::PinScope<'_, '_>,
+    pending_promise: &mut Option<v8::Global<v8::Promise>>,
+) -> bool {
+    {
+        let tc = std::pin::pin!(v8::TryCatch::new(scope));
+        let mut tc = tc.init();
+        tc.perform_microtask_checkpoint();
+        if tc.has_terminated() || !tc.can_continue() {
+            send_result(&mut tc, Some("JavaScript execution terminated".to_string()));
+            return false;
+        }
+    }
+    if let CompletionState::Completed { error_text } =
+        completion_state(scope, pending_promise.as_ref())
+    {
+        send_result(scope, error_text);
+        return false;
+    }
+    if let Some(p) = pending_promise.as_ref()
+        && v8::Local::new(scope, p).state() != v8::PromiseState::Pending
+    {
+        *pending_promise = None;
+    }
+    true
 }
 
 fn drive_isolate(
-    isolate: &mut v8::OwnedIsolate,
-    source: String,
-    inputs: Vec<(String, String)>,
-    state: RuntimeState,
-    event_tx: &tokio_mpsc::UnboundedSender<RuntimeEvent>,
+    scope: &mut v8::PinScope<'_, '_>,
+    source: &str,
     command_rx: &std_mpsc::Receiver<RuntimeCommand>,
 ) {
-    v8::scope!(let scope, isolate);
-    let context = v8::Context::new(scope, Default::default());
-    let scope = &mut v8::ContextScope::new(scope, context);
-    scope.set_slot(state);
-
-    if let Err(err) = install_globals(scope, &inputs) {
-        send_result(scope, event_tx, Some(err));
-        return;
-    }
-
-    let mut pending_promise = match evaluate_main_module(scope, &source) {
+    let mut pending_promise = match evaluate_main_module(scope, source) {
         Ok(p) => p,
         Err(err) => {
-            send_result(scope, event_tx, Some(err));
+            send_result(scope, Some(err));
             return;
         }
     };
@@ -440,110 +487,127 @@ fn drive_isolate(
     if let CompletionState::Completed { error_text } =
         completion_state(scope, pending_promise.as_ref())
     {
-        send_result(scope, event_tx, error_text);
+        send_result(scope, error_text);
         return;
     }
 
-    while let Ok(command) = command_rx.recv() {
-        if scope
-            .get_slot::<RuntimeState>()
-            .is_some_and(|s| s.terminated_flag.load(Ordering::Acquire))
-        {
+    loop {
+        // 1. Fire all due timers without needing a Tokio runtime inside the worker.
+        loop {
+            let due_id = scope.get_slot_mut::<RuntimeState>().and_then(|s| {
+                let now = Instant::now();
+                while let Some(&Reverse((when, id))) = s.timer_heap.peek() {
+                    if !s.pending_timeouts.contains_key(&id) {
+                        s.timer_heap.pop();
+                        continue;
+                    }
+                    if when <= now {
+                        s.timer_heap.pop();
+                        return Some(id);
+                    }
+                    break;
+                }
+                None
+            });
+            let Some(id) = due_id else { break };
+            if is_terminated(scope) {
+                return;
+            }
+            v8::scope!(let iter_scope, scope);
+            if let Err(err) = invoke_timeout(iter_scope, id) {
+                send_result(iter_scope, Some(err));
+                return;
+            }
+            if !drain_microtasks_and_check(iter_scope, &mut pending_promise) {
+                return;
+            }
+        }
+        if is_terminated(scope) {
+            return;
+        }
+
+        // 2. Block until the next host command or earliest scheduled timer.
+        let next_deadline = scope.get_slot_mut::<RuntimeState>().and_then(|s| {
+            while let Some(&Reverse((when, id))) = s.timer_heap.peek() {
+                if s.pending_timeouts.contains_key(&id) {
+                    return Some(when);
+                }
+                s.timer_heap.pop();
+            }
+            None
+        });
+        let command = match next_deadline {
+            Some(when) => {
+                let wait = when.saturating_duration_since(Instant::now());
+                match command_rx.recv_timeout(wait) {
+                    Ok(c) => c,
+                    Err(std_mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            None => match command_rx.recv() {
+                Ok(c) => c,
+                Err(_) => break,
+            },
+        };
+        if is_terminated(scope) {
             break;
         }
         v8::scope!(let iter_scope, scope);
         match command {
             RuntimeCommand::Terminate => break,
             RuntimeCommand::ToolResponse { id, value } => {
-                let _ = event_tx.send(RuntimeEvent::ToolAck { id: id.clone() });
+                if let Some(s) = iter_scope.get_slot_mut::<RuntimeState>() {
+                    s.event_sink.send(RuntimeEvent::ToolAck { id: id.clone() });
+                }
                 if let Err(err) = resolve_tool(iter_scope, &id, Ok(value)) {
-                    send_result(iter_scope, event_tx, Some(err));
+                    send_result(iter_scope, Some(err));
                     return;
                 }
             }
             RuntimeCommand::ToolError { id, error_text } => {
                 if let Err(err) = resolve_tool(iter_scope, &id, Err(error_text)) {
-                    send_result(iter_scope, event_tx, Some(err));
-                    return;
-                }
-            }
-            RuntimeCommand::TimeoutFired { id } => {
-                if let Err(err) = invoke_timeout(iter_scope, id) {
-                    send_result(iter_scope, event_tx, Some(err));
+                    send_result(iter_scope, Some(err));
                     return;
                 }
             }
         }
 
-        {
-            let tc = std::pin::pin!(v8::TryCatch::new(iter_scope));
-            let mut tc = tc.init();
-            tc.perform_microtask_checkpoint();
-            if tc.has_terminated() || !tc.can_continue() {
-                send_result(
-                    &mut tc,
-                    event_tx,
-                    Some("JavaScript execution terminated".to_string()),
-                );
-                return;
-            }
-        }
-
-        if let CompletionState::Completed { error_text } =
-            completion_state(iter_scope, pending_promise.as_ref())
-        {
-            send_result(iter_scope, event_tx, error_text);
+        if !drain_microtasks_and_check(iter_scope, &mut pending_promise) {
             return;
-        }
-
-        if let Some(p) = pending_promise.as_ref()
-            && v8::Local::new(iter_scope, p).state() != v8::PromiseState::Pending
-        {
-            pending_promise = None;
         }
     }
 }
 
-fn send_result(
-    scope: &mut v8::PinScope<'_, '_>,
-    event_tx: &tokio_mpsc::UnboundedSender<RuntimeEvent>,
-    error_text: Option<String>,
-) {
-    let (stored_writes, exit_requested, oom) = scope
-        .get_slot::<RuntimeState>()
-        .map(|s| {
-            let mut writes: Vec<_> = s
-                .stored_writes
-                .iter()
-                .map(|(k, (v, bytes, seq))| (k.clone(), Arc::clone(v), *bytes, *seq))
-                .collect();
-            writes.sort_by_key(|(_, _, _, seq)| *seq);
-            let ordered = writes
-                .into_iter()
-                .map(|(k, v, bytes, _)| (k, v, bytes))
-                .collect();
-            (
-                ordered,
-                s.exit_requested,
-                s.oom_flag.load(Ordering::Acquire),
-            )
-        })
-        .unwrap_or_default();
-    let error_text = if exit_requested {
-        None
-    } else if oom {
-        Some("JavaScript heap memory limit exceeded".to_string())
-    } else {
-        error_text
-    };
-    let _ = event_tx.send(RuntimeEvent::Result {
-        stored_writes,
-        error_text,
-    });
+fn send_result(scope: &mut v8::PinScope<'_, '_>, error_text: Option<String>) {
+    if let Some(s) = scope.get_slot_mut::<RuntimeState>() {
+        let mut writes: Vec<_> = s
+            .stored_writes
+            .drain()
+            .map(|(k, (v, bytes, seq))| (k, v, bytes, seq))
+            .collect();
+        writes.sort_by_key(|(_, _, _, seq)| *seq);
+        let ordered = writes
+            .into_iter()
+            .map(|(k, v, bytes, _)| (k, v, bytes))
+            .collect();
+        let error_text = if s.exit_requested {
+            None
+        } else if s.oom_flag.load(Ordering::Acquire) {
+            Some("JavaScript heap memory limit exceeded".to_string())
+        } else {
+            error_text
+        };
+        s.event_sink.send(RuntimeEvent::Result {
+            stored_writes: ordered,
+            error_text,
+        });
+    }
 }
 
-fn install_inputs(
-    scope: &mut v8::PinScope<'_, '_>,
+fn install_inputs<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    installer: v8::Local<'s, v8::Function>,
     inputs: &[(String, String)],
 ) -> Result<(), String> {
     let null = v8::null(scope);
@@ -558,21 +622,19 @@ fn install_inputs(
     if obj.set_integrity_level(scope, v8::IntegrityLevel::Frozen) != Some(true) {
         return Err("freeze `INPUTS`".to_string());
     }
-    // Hand the frozen null-prototype map to `helpers.js` so it can wrap it in a strict `Proxy`
-    // and delete this temporary binding before user code runs.
-    let global = scope.get_current_context().global(scope);
-    let name = v8::String::new(scope, "__REACH_RAW_INPUTS__").ok_or("alloc raw inputs key")?;
-    let attr = v8::PropertyAttribute::DONT_ENUM;
-    if global.define_own_property(scope, name.into(), obj.into(), attr) != Some(true) {
-        return Err("define `__REACH_RAW_INPUTS__`".to_string());
-    }
+    let tc = std::pin::pin!(v8::TryCatch::new(scope));
+    let mut tc = tc.init();
+    tc.set_verbose(false);
+    let recv = v8::undefined(&tc).into();
+    installer
+        .call(&tc, recv, &[obj.into()])
+        .ok_or_else(|| "install `INPUTS` proxy".to_string())?;
     Ok(())
 }
 
-fn install_globals(
-    scope: &mut v8::PinScope<'_, '_>,
-    inputs: &[(String, String)],
-) -> Result<(), String> {
+fn install_base_globals<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+) -> Result<v8::Local<'s, v8::Function>, String> {
     let global = scope.get_current_context().global(scope);
     for forbidden in ["console", "Atomics", "SharedArrayBuffer", "WebAssembly"] {
         if let Some(k) = v8::String::new(scope, forbidden) {
@@ -596,15 +658,15 @@ fn install_globals(
     bind_fn(scope, global, "exit", exit_callback)?;
     bind_fn(scope, global, "setTimeout", set_timeout_callback)?;
     bind_fn(scope, global, "clearTimeout", clear_timeout_callback)?;
-    install_inputs(scope, inputs)?;
 
     let tc = std::pin::pin!(v8::TryCatch::new(scope));
     let mut tc = tc.init();
     tc.set_verbose(false);
     let src = v8::String::new(&tc, include_str!("helpers.js")).ok_or("alloc helpers.js")?;
     let script = v8::Script::compile(&tc, src, None).ok_or("compile helpers.js")?;
-    script.run(&tc).ok_or("run helpers.js")?;
-    Ok(())
+    let ret = script.run(&tc).ok_or("run helpers.js")?;
+    v8::Local::<v8::Function>::try_from(ret)
+        .map_err(|_| "helpers.js did not return installer".to_string())
 }
 
 fn bind_fn<'s, F: v8::MapFnTo<v8::FunctionCallback>>(
@@ -645,10 +707,7 @@ fn catalog_global(
                 throw_error(scope, "alloc tool name");
                 return;
             };
-            let Some(data) = v8::String::new(scope, &idx.to_string()) else {
-                throw_error(scope, "alloc tool data");
-                return;
-            };
+            let data = v8::Integer::new(scope, idx as i32);
             let tmpl = v8::FunctionTemplate::builder(tool_callback)
                 .data(data.into())
                 .build(scope);
@@ -660,17 +719,24 @@ fn catalog_global(
         }
         retval.set(obj.into());
     } else {
-        let arr: Vec<JsonValue> = tools
+        #[derive(Serialize)]
+        struct AllToolEntry<'a> {
+            name: &'a str,
+            description: &'a str,
+            signature: &'a str,
+        }
+        let arr: Vec<AllToolEntry<'_>> = tools
             .iter()
-            .map(|t| {
-                serde_json::json!({
-                    "name": t.js_name,
-                    "description": t.description,
-                    "signature": t.ts_signature,
-                })
+            .map(|t| AllToolEntry {
+                name: &t.js_name,
+                description: &t.description,
+                signature: &t.ts_signature,
             })
             .collect();
-        match json_to_v8(scope, &JsonValue::Array(arr)) {
+        match serde_json::to_string(&arr)
+            .ok()
+            .and_then(|s| raw_json_to_v8(scope, &s))
+        {
             Some(v) => retval.set(v),
             None => throw_error(scope, "failed to construct ALL_TOOLS"),
         }
@@ -770,7 +836,7 @@ fn completion_state(
 fn resolve_tool(
     scope: &mut v8::PinScope<'_, '_>,
     id: &str,
-    response: Result<JsonValue, String>,
+    response: Result<Box<RawValue>, String>,
 ) -> Result<(), String> {
     let resolver = scope
         .get_slot_mut::<RuntimeState>()
@@ -786,7 +852,7 @@ fn resolve_tool(
     let resolver = v8::Local::new(&tc, &resolver);
     match response {
         Ok(val) => {
-            let v = json_to_v8(&mut tc, &val)
+            let v = raw_json_to_v8(&mut tc, val.get())
                 .ok_or_else(|| "failed to serialize tool response into V8".to_string())?;
             resolver.resolve(&tc, v);
         }
@@ -802,21 +868,29 @@ fn resolve_tool(
     Ok(())
 }
 
+fn empty_raw_object() -> Box<RawValue> {
+    RawValue::from_string("{}".to_string()).expect("empty object json")
+}
+
 fn tool_callback(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
     mut retval: v8::ReturnValue<v8::Value>,
 ) {
-    let Ok(idx) = args.data().to_rust_string_lossy(scope).parse::<usize>() else {
+    let Some(idx) = args
+        .data()
+        .int32_value(scope)
+        .and_then(|i| usize::try_from(i).ok())
+    else {
         throw_error(scope, "invalid tool callback index");
         return;
     };
     let (input, input_bytes) = if args.length() == 0 || args.get(0).is_undefined() {
-        (JsonValue::Object(Default::default()), 2)
+        (empty_raw_object(), 2)
     } else {
-        match v8_to_json(scope, args.get(0), MAX_TOOL_INPUT_BYTES) {
+        match v8_to_raw_json(scope, args.get(0), MAX_TOOL_INPUT_BYTES) {
             Ok(Some((v, len))) => (v, len),
-            Ok(None) => (JsonValue::Object(Default::default()), 2),
+            Ok(None) => (empty_raw_object(), 2),
             Err(e) => {
                 throw_error(scope, &e);
                 return;
@@ -875,7 +949,7 @@ fn tool_callback(
         state
             .pending_tool_calls
             .insert(id.clone(), (global_resolver, input_bytes));
-        let _ = state.event_tx.send(RuntimeEvent::ToolCall {
+        state.event_sink.send(RuntimeEvent::ToolCall {
             id,
             op_name,
             input,
@@ -891,7 +965,7 @@ fn mark_truncated(state: &mut RuntimeState) {
     }
     if !state.truncation_notified {
         state.truncation_notified = true;
-        let _ = state.event_tx.send(RuntimeEvent::OutputTruncated);
+        state.event_sink.send(RuntimeEvent::OutputTruncated);
     }
 }
 
@@ -943,8 +1017,8 @@ fn emit_text(scope: &mut v8::PinScope<'_, '_>, text: String, was_truncated: bool
     };
     state.emitted_text_bytes += kept.len();
     state.emitted_items += 1;
-    let _ = state
-        .event_tx
+    state
+        .event_sink
         .send(RuntimeEvent::Output(OutputItem::Text { text: kept }));
     if cut {
         mark_truncated(state);
@@ -971,7 +1045,7 @@ fn emit_image(scope: &mut v8::PinScope<'_, '_>, item: OutputItem) {
     state.emitted_images += 1;
     state.emitted_image_bytes += data.len();
     state.emitted_items += 1;
-    let _ = state.event_tx.send(RuntimeEvent::Output(item));
+    state.event_sink.send(RuntimeEvent::Output(item));
 }
 
 fn copy_v8_string_truncated(
@@ -1142,16 +1216,27 @@ fn validate_image_item(mime: &str, data: &str) -> Result<OutputItem, String> {
     if data.is_empty() || data.len() > MAX_SINGLE_IMAGE_B64_BYTES {
         return Err("image() payload must be non-empty and <= 8 MiB decoded".to_string());
     }
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(data)
-        .map_err(|_| "image() payload is not valid base64".to_string())?;
-    if decoded.len() > 8 * 1024 * 1024 {
-        return Err("image() payload exceeds 8 MiB decoded".to_string());
+    let mut decoded_len = 0usize;
+    let mut scratch = [0u8; 3072];
+    let bytes = data.as_bytes();
+    let chunks = bytes.chunks(4096);
+    let total_chunks = chunks.len();
+    for (idx, chunk) in chunks.enumerate() {
+        if idx + 1 < total_chunks && chunk.ends_with(b"=") {
+            return Err("image() payload is not valid base64".to_string());
+        }
+        let n = base64::engine::general_purpose::STANDARD
+            .decode_slice(chunk, &mut scratch)
+            .map_err(|_| "image() payload is not valid base64".to_string())?;
+        decoded_len += n;
+        if decoded_len > 8 * 1024 * 1024 {
+            return Err("image() payload exceeds 8 MiB decoded".to_string());
+        }
     }
     Ok(OutputItem::Image {
         data: data.to_string(),
         mime_type: mime_lower,
-        bytes: decoded.len(),
+        bytes: decoded_len,
     })
 }
 
@@ -1214,7 +1299,7 @@ fn store_callback(
         return;
     }
     let key = key_v8.to_rust_string_lossy(scope);
-    let (val, val_bytes) = match v8_to_json(scope, args.get(1), MAX_STORED_VALUE_BYTES) {
+    let (val, val_bytes) = match v8_to_raw_json(scope, args.get(1), MAX_STORED_VALUE_BYTES) {
         Ok(Some(pair)) => pair,
         Ok(None) => {
             throw_error(
@@ -1288,7 +1373,7 @@ fn load_callback(
         .and_then(|s| s.stored_values.get(&key))
         .map(|(v, _)| Arc::clone(v));
     match found {
-        Some(v) => match json_to_v8(scope, &v) {
+        Some(v) => match raw_json_to_v8(scope, v.get()) {
             Some(js) => retval.set(js),
             None => throw_error(scope, "failed to deserialize stored value"),
         },
@@ -1301,10 +1386,10 @@ fn yield_control_callback(
     _args: v8::FunctionCallbackArguments,
     _retval: v8::ReturnValue<v8::Value>,
 ) {
-    if let Some(state) = scope.get_slot::<RuntimeState>()
+    if let Some(state) = scope.get_slot_mut::<RuntimeState>()
         && !state.exit_requested
     {
-        let _ = state.event_tx.send(RuntimeEvent::YieldRequested);
+        state.event_sink.send(RuntimeEvent::YieldRequested);
     }
 }
 
@@ -1358,18 +1443,9 @@ fn set_timeout_callback(
     let id = state.next_timeout_id;
     state.next_timeout_id += 1;
     state.total_timeouts += 1;
-    let tx = state.command_tx.clone();
-    let handle = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(delay)).await;
-        let _ = tx.send(RuntimeCommand::TimeoutFired { id });
-    });
-    state.pending_timeouts.insert(
-        id,
-        ScheduledTimeout {
-            callback: global_cb,
-            _task: AbortOnDrop(handle),
-        },
-    );
+    let fire_at = Instant::now() + Duration::from_millis(delay);
+    state.pending_timeouts.insert(id, global_cb);
+    state.timer_heap.push(Reverse((fire_at, id)));
     retval.set(v8::Number::new(scope, id as f64).into());
 }
 
@@ -1393,7 +1469,7 @@ fn clear_timeout_callback(
 }
 
 fn invoke_timeout(scope: &mut v8::PinScope<'_, '_>, id: u64) -> Result<(), String> {
-    let Some(entry) = scope
+    let Some(callback) = scope
         .get_slot_mut::<RuntimeState>()
         .and_then(|s| s.pending_timeouts.remove(&id))
     else {
@@ -1402,7 +1478,7 @@ fn invoke_timeout(scope: &mut v8::PinScope<'_, '_>, id: u64) -> Result<(), Strin
     v8::scope!(let scope, scope);
     let tc = std::pin::pin!(v8::TryCatch::new(scope));
     let mut tc = tc.init();
-    let cb = v8::Local::new(&tc, &entry.callback);
+    let cb = v8::Local::new(&tc, &callback);
     let recv = v8::undefined(&tc).into();
     let _ = cb.call(&tc, recv, &[]);
     if tc.has_caught() || tc.has_terminated() {
@@ -1459,11 +1535,11 @@ fn stringify_v8_truncated(
     Ok(None)
 }
 
-fn v8_to_json(
+fn v8_to_raw_json(
     scope: &mut v8::PinScope<'_, '_>,
     val: v8::Local<'_, v8::Value>,
     max_bytes: usize,
-) -> Result<Option<(JsonValue, usize)>, String> {
+) -> Result<Option<(Box<RawValue>, usize)>, String> {
     if scope.is_execution_terminating() {
         return Err("JavaScript execution terminated".to_string());
     }
@@ -1489,31 +1565,45 @@ fn v8_to_json(
         ));
     }
     let json = s.to_rust_string_lossy(&tc);
-    if [
-        r#"{"$serde_json::private::RawValue":"#,
-        r#","$serde_json::private::RawValue":"#,
-        r#"{"$serde_json::private::Number":"#,
-        r#","$serde_json::private::Number":"#,
-    ]
-    .iter()
-    .any(|k| json.contains(k))
+    if json.contains("$serde_json::private::")
+        && [
+            r#"{"$serde_json::private::RawValue":"#,
+            r#","$serde_json::private::RawValue":"#,
+            r#"{"$serde_json::private::Number":"#,
+            r#","$serde_json::private::Number":"#,
+        ]
+        .iter()
+        .any(|k| json.contains(k))
     {
         return Err("reserved JSON key is not permitted".to_string());
     }
-    let parsed: JsonValue = serde_json::from_str(&json)
+    let raw = RawValue::from_string(json)
         .map_err(|e| format!("failed to serialize JavaScript value: {e}"))?;
-    Ok(Some((parsed, json.len())))
+    let bytes = raw.get().len();
+    Ok(Some((raw, bytes)))
 }
 
-fn json_to_v8<'s>(
+fn v8_to_json(
+    scope: &mut v8::PinScope<'_, '_>,
+    val: v8::Local<'_, v8::Value>,
+    max_bytes: usize,
+) -> Result<Option<(JsonValue, usize)>, String> {
+    let Some((raw, len)) = v8_to_raw_json(scope, val, max_bytes)? else {
+        return Ok(None);
+    };
+    let parsed: JsonValue = serde_json::from_str(raw.get())
+        .map_err(|e| format!("failed to serialize JavaScript value: {e}"))?;
+    Ok(Some((parsed, len)))
+}
+
+fn raw_json_to_v8<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    val: &JsonValue,
+    raw_json: &str,
 ) -> Option<v8::Local<'s, v8::Value>> {
-    let s = serde_json::to_string(val).ok()?;
-    if s.len() > MAX_TOOL_REPLY_BYTES {
+    if raw_json.len() > MAX_TOOL_REPLY_BYTES {
         return None;
     }
-    let js = v8::String::new(scope, &s)?;
+    let js = v8::String::new(scope, raw_json)?;
     v8::json::parse(scope, js)
 }
 

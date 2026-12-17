@@ -209,6 +209,7 @@ async fn async_main() -> Result<()> {
             protected_paths: vec![directory],
             shell: Default::default(),
             exec_limits: Default::default(),
+            durability: Default::default(),
         };
         if let Some(admin) = &c.admin {
             reach_mcp::admin::prepare(&admin.tickets_file)?;
@@ -539,16 +540,20 @@ async fn async_main() -> Result<()> {
     fs2::FileExt::try_lock_exclusive(&lock).context("Another reach owns this state directory")?;
     let stop = CancellationToken::new();
     let hand = Hand::open(config.clone())?;
+    hand.warm_shell_pool();
     let jobs = hand.jobs.clone();
     let terminals = hand.terminals.clone();
     let code_mode = hand.code_mode.clone();
+    let shutdown_hand = hand.clone();
     let tunnel_status = hand.tunnel_status();
     let cleanup_jobs = jobs.clone();
+    let cleanup_hand = hand.clone();
     let cleanup_stop = stop.clone();
     let maintenance = tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
         loop {
             tokio::select! {_=cleanup_stop.cancelled()=>break,_=interval.tick()=>{
+                cleanup_hand.evict_idle_shell_pool();
                 let jobs=cleanup_jobs.clone();
                 if let Err(error)=tokio::task::spawn_blocking(move||jobs.cleanup()).await.unwrap_or_else(|e|Err(reach_mcp::error::Failure::new(reach_mcp::error::Code::Internal,e.to_string(),"Inspect cleanup worker."))){eprintln!("Background task cleanup failed: {error}");}
             }}
@@ -584,6 +589,7 @@ async fn async_main() -> Result<()> {
         .await;
     stop.cancel();
     code_mode.shutdown();
+    shutdown_hand.shutdown_shell_pool();
     jobs.cancel_all();
     maintenance.await?;
     tokio::task::spawn_blocking(move || terminals.shutdown()).await?;

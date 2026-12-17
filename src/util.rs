@@ -28,7 +28,11 @@ pub(crate) fn now_ms() -> u64 {
 }
 
 /// Truncate a string to at most `max_chars` Unicode scalar values, reporting whether truncation occurred.
+#[inline]
 pub(crate) fn truncate_chars(line: &str, max_chars: usize) -> (String, bool) {
+    if line.len() <= max_chars {
+        return (line.to_owned(), false);
+    }
     match line.char_indices().nth(max_chars) {
         Some((idx, _)) => (line[..idx].to_owned(), true),
         None => (line.to_owned(), false),

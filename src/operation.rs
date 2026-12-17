@@ -293,6 +293,11 @@ macro_rules! operations {
                 $(stringify!($mutation)=>serde_json::from_value(args).map(Self::$mutation).map_err(|e|Failure::invalid(e.to_string())),)+
                 _=>Err(Failure::invalid("Unknown operation")),
             }}
+            pub fn decode_str(name:&str,args:&str)->Result<Self> {match name {
+                $(stringify!($name)=>serde_json::from_str(args).map(Self::$name).map_err(|e|Failure::invalid(e.to_string())),)+
+                $(stringify!($mutation)=>serde_json::from_str(args).map(Self::$mutation).map_err(|e|Failure::invalid(e.to_string())),)+
+                _=>Err(Failure::invalid("Unknown operation")),
+            }}
             pub fn kind(&self)->Kind {match self {$(Self::$name(_)=>Kind::$name,)+$(Self::$mutation(_)=>Kind::$mutation),+}}
             pub fn name(&self)->&'static str {self.kind().name()}
             pub fn scope(name:&str)->Option<&'static str> {match name {$(stringify!($name)=>Some($scope),)+$(stringify!($mutation)=>Some("write"),)+_=>None}}

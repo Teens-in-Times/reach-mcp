@@ -58,6 +58,9 @@ pub struct DetectedShells {
     pub pwsh: bool,
     pub powershell: bool,
     pub cmd: bool,
+    pub pwsh_path: Option<PathBuf>,
+    pub powershell_path: Option<PathBuf>,
+    pub cmd_path: Option<PathBuf>,
     pub bash_path: Option<PathBuf>,
 }
 impl DetectedShells {
@@ -134,16 +137,19 @@ static DETECTED_SHELLS: LazyLock<DetectedShells> = LazyLock::new(|| {
     #[cfg(windows)]
     {
         let dummy = Path::new(".");
+        let pwsh_path =
+            crate::windows_pty::resolve_executable(Path::new("pwsh.exe"), dummy, None).ok();
+        let powershell_path =
+            crate::windows_pty::resolve_executable(Path::new("powershell.exe"), dummy, None).ok();
+        let cmd_path =
+            crate::windows_pty::resolve_executable(Path::new("cmd.exe"), dummy, None).ok();
         DetectedShells {
-            pwsh: crate::windows_pty::resolve_executable(Path::new("pwsh.exe"), dummy, None)
-                .is_ok(),
-            powershell: crate::windows_pty::resolve_executable(
-                Path::new("powershell.exe"),
-                dummy,
-                None,
-            )
-            .is_ok(),
-            cmd: crate::windows_pty::resolve_executable(Path::new("cmd.exe"), dummy, None).is_ok(),
+            pwsh: pwsh_path.is_some(),
+            powershell: powershell_path.is_some(),
+            cmd: cmd_path.is_some(),
+            pwsh_path,
+            powershell_path,
+            cmd_path,
             bash_path: detect_windows_bash(),
         }
     }
@@ -163,6 +169,9 @@ static DETECTED_SHELLS: LazyLock<DetectedShells> = LazyLock::new(|| {
             pwsh: false,
             powershell: false,
             cmd: false,
+            pwsh_path: None,
+            powershell_path: None,
+            cmd_path: None,
             bash_path,
         }
     }
@@ -199,6 +208,26 @@ impl Default for ExecLimits {
     }
 }
 
+/// Controls `FlushFileBuffers` / `fsync` timing for task ledger, recovery journal, and file commits.
+/// - `Balanced` (default): writes hit the OS kernel page cache immediately (survives `SIGKILL` /
+///   process crashes with zero data loss), with coalesced background `fsync` (~50 ms) on WAL files
+///   and atomic `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` on Windows.
+/// - `Strict`: synchronous `sync_all()` on every durability barrier for abrupt OS power-loss safety.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Durability {
+    #[default]
+    Balanced,
+    Strict,
+}
+
+impl Durability {
+    #[inline]
+    pub fn is_strict(self) -> bool {
+        matches!(self, Self::Strict)
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -217,6 +246,8 @@ pub struct Config {
     pub shell: ShellKind,
     #[serde(default)]
     pub exec_limits: ExecLimits,
+    #[serde(default)]
+    pub durability: Durability,
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

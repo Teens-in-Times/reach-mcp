@@ -52,6 +52,7 @@ fn fixture(rate: u32) -> Fixture {
         protected_paths: vec![],
         shell: Default::default(),
         exec_limits: Default::default(),
+        durability: Default::default(),
     };
     let hand = Hand::open(config).unwrap();
     Fixture {

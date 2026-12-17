@@ -64,8 +64,21 @@ pub fn load_open_with_options(path: PathBuf, file: std::fs::File, opts: Options)
     } else {
         MAX_SOURCE_BYTES
     };
-    let mut raw = Vec::new();
+    let cap = file
+        .metadata()
+        .ok()
+        .map_or(0, |m| (m.len() as usize).min(read_cap + 1));
+    let mut raw = Vec::with_capacity(cap);
     file.take(read_cap as u64 + 1).read_to_end(&mut raw)?;
+    load_bytes_with_options(path, raw, opts)
+}
+
+pub fn load_bytes_with_options(path: PathBuf, raw: Vec<u8>, opts: Options) -> Result<Image> {
+    let read_cap = if opts.original {
+        MAX_WIRE_BYTES
+    } else {
+        MAX_SOURCE_BYTES
+    };
     if raw.len() > read_cap {
         return Err(Failure::invalid(if opts.original {
             "Image exceeds 8 MiB (omit `original_image` to auto-resize)"
@@ -86,21 +99,30 @@ pub fn load_open_with_options(path: PathBuf, file: std::fs::File, opts: Options)
     let mut original_height = None;
     let mut resized = false;
 
-    if let Ok(decoded) = image::load_from_memory(&out_bytes) {
-        let (ow, oh) = decoded.dimensions();
+    // Fast header-only dimension probe: skips full pixel decode whenever no resize/transcode is needed.
+    let header_dims = image::ImageReader::new(Cursor::new(&out_bytes))
+        .with_guessed_format()
+        .ok()
+        .and_then(|r| r.into_dimensions().ok());
+    if let Some((ow, oh)) = header_dims {
         width = Some(ow);
         height = Some(oh);
         let need_resize = !opts.original && (ow > opts.max_dim || oh > opts.max_dim);
         let need_shrink = !opts.original && out_bytes.len() > TRANSCODE_THRESHOLD_BYTES;
-        if need_resize || need_shrink {
+        if (need_resize || need_shrink)
+            && let Ok(decoded) = image::load_from_memory(&out_bytes)
+        {
             let processed = if need_resize {
                 decoded.resize(opts.max_dim, opts.max_dim, FilterType::Triangle)
             } else {
                 decoded
             };
             let (nw, nh) = processed.dimensions();
-            let has_alpha =
-                processed.color().has_alpha() && processed.to_rgba8().pixels().any(|p| p[3] < 255);
+            let has_alpha = processed.color().has_alpha()
+                && match processed.as_rgba8() {
+                    Some(rgba) => rgba.pixels().any(|p| p[3] < 255),
+                    None => processed.to_rgba8().pixels().any(|p| p[3] < 255),
+                };
             let mut encoded = Vec::new();
             let candidate_mime = if has_alpha {
                 if processed
@@ -112,7 +134,7 @@ pub fn load_open_with_options(path: PathBuf, file: std::fs::File, opts: Options)
                     None
                 }
             } else {
-                let rgb = processed.to_rgb8();
+                let rgb = processed.into_rgb8();
                 let mut enc = JpegEncoder::new_with_quality(&mut encoded, 88);
                 if enc.encode_image(&rgb).is_ok() {
                     Some("image/jpeg")

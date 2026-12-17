@@ -6,7 +6,8 @@ mod piped;
 
 pub use conpty::{System, capabilities};
 pub(crate) use piped::{
-    CommandLine, PipedProcess, spawn_piped_in_job, spawn_piped_in_job_clean, wait_process,
+    CommandLine, PipedProcess, is_process_alive, set_inheritable, spawn_piped_in_job,
+    spawn_piped_in_job_clean, spawn_piped_in_job_extra, wait_process,
 };
 
 use anyhow::{Result, ensure};
@@ -113,9 +114,9 @@ pub(super) fn create_restricted_primary_token() -> Result<OwnedHandle> {
     );
     Ok(unsafe { OwnedHandle::from_raw_handle(restricted as _) })
 }
-pub(super) fn pipe() -> io::Result<(File, File)> {
+pub(crate) fn pipe() -> io::Result<(File, File)> {
     let (mut read, mut write) = (ptr::null_mut(), ptr::null_mut());
-    if unsafe { CreatePipe(&mut read, &mut write, ptr::null(), 0) } == 0 {
+    if unsafe { CreatePipe(&mut read, &mut write, ptr::null(), 64 * 1024) } == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(unsafe {
@@ -173,7 +174,7 @@ impl Drop for Attributes {
     }
 }
 
-pub(super) fn process_cwd(cwd: &Path) -> PathBuf {
+pub(crate) fn process_cwd(cwd: &Path) -> PathBuf {
     let s = cwd.to_string_lossy();
     if let Some(rest) = s.strip_prefix(r"\\?\")
         && !rest.starts_with("UNC\\")

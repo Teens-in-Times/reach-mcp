@@ -55,6 +55,7 @@ fn fixture() -> Fixture {
         protected_paths: vec![private],
         shell: Default::default(),
         exec_limits: Default::default(),
+        durability: Default::default(),
     };
     let hand = Hand::open(config.clone()).unwrap();
     let app = crate::admin::router(hand.clone(), admin.clone());

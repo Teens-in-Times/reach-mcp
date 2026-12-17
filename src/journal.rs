@@ -2,6 +2,7 @@
 //! A journal is recovery material, not evidence of crash-atomic filesystem mutation.
 use crate::{
     changes::{self, Change, Receipt},
+    config::Durability,
     error::{Code, Failure, Result},
     files::hash,
     policy::Policy,
@@ -10,11 +11,15 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs,
+    fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
+
+const INLINE_BEFORE_FILE_LIMIT: usize = 256 * 1024;
+const INLINE_BEFORE_TOTAL_LIMIT: usize = 512 * 1024;
+const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
@@ -32,6 +37,12 @@ struct Entry {
     path: PathBuf,
     before: Version,
     proposed: Version,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    before_inline: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct FinishDelta {
+    finished: Receipt,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -67,41 +78,179 @@ pub struct Inspection {
 pub struct Commit {
     pub receipt: Receipt,
     pub recording_error: Option<Failure>,
+    pub disk_bytes: u64,
 }
 
+fn flat_path(root: &Path, id: Uuid) -> PathBuf {
+    root.join(format!("{id}.json"))
+}
 fn manifest_path(root: &Path, id: Uuid) -> PathBuf {
     root.join(id.to_string()).join("manifest.json")
 }
-fn persist(root: &Path, m: &Manifest) -> Result<()> {
-    let mut f = tempfile::NamedTempFile::new_in(root.join(m.task_id.to_string()))?;
-    f.write_all(
-        &serde_json::to_vec(m).map_err(|e| {
-            Failure::new(Code::Internal, e.to_string(), "Inspect recovery storage.")
-        })?,
-    )?;
-    f.as_file().sync_all()?;
-    f.persist(manifest_path(root, m.task_id))
-        .map_err(|e| e.error)?;
-    Ok(())
+pub(crate) fn exists(root: &Path, id: Uuid) -> bool {
+    flat_path(root, id).is_file() || manifest_path(root, id).is_file()
 }
-fn prepare(root: &Path, id: Uuid, owner: &str, changes: &[Change]) -> Result<Manifest> {
+pub(crate) fn disk_usage_for(root: &Path, id: Uuid) -> Result<u64> {
+    let flat = flat_path(root, id);
+    match fs::metadata(&flat) {
+        Ok(m) if m.is_file() => return Ok(m.len()),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    disk_usage(&root.join(id.to_string()))
+}
+fn persist_manifest_dir(root: &Path, m: &Manifest, strict: bool) -> Result<u64> {
+    let dir = root.join(m.task_id.to_string());
+    let mut bytes = serde_json::to_vec(m)
+        .map_err(|e| Failure::new(Code::Internal, e.to_string(), "Inspect recovery storage."))?;
+    bytes.push(b'\n');
+    let len = bytes.len() as u64;
+    let tmp = changes::fast_temp_path(&dir);
+    let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let write_res = f
+        .write_all(&bytes)
+        .and_then(|()| if strict { f.sync_all() } else { Ok(()) });
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    let target = manifest_path(root, m.task_id);
+    #[cfg(windows)]
+    let move_res = changes::atomic_replace_existing(&target, &tmp, strict);
+    #[cfg(not(windows))]
+    let move_res = fs::rename(&tmp, &target);
+    if let Err(e) = move_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(len)
+}
+
+struct PreparedJournal {
+    manifest: Manifest,
+    hashes: Vec<(Option<String>, Option<String>)>,
+    handle: Option<File>,
+    disk_bytes: u64,
+}
+
+fn open_create_new_ensuring_dir(dir: &Path, path: &Path) -> std::io::Result<File> {
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(f) => Ok(f),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir)?;
+            OpenOptions::new().write(true).create_new(true).open(path)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn prepare_inner(
+    root: &Path,
+    id: Uuid,
+    owner: &str,
+    changes: &[Change],
+    durability: Durability,
+) -> Result<PreparedJournal> {
+    let strict = durability.is_strict();
+    let total_before: usize = changes
+        .iter()
+        .map(|c| c.before.as_ref().map_or(0, Vec::len))
+        .sum();
+    let can_inline = total_before <= INLINE_BEFORE_TOTAL_LIMIT
+        && changes.iter().all(|c| {
+            c.before
+                .as_ref()
+                .is_none_or(|b| b.len() <= INLINE_BEFORE_FILE_LIMIT)
+        });
+
+    let mut files = Vec::with_capacity(changes.len());
+    let mut hashes = Vec::with_capacity(changes.len());
+
+    if can_inline {
+        for c in changes {
+            let b_hash = c.before.as_deref().map(hash);
+            let a_hash = c.after.as_deref().map(hash);
+            let before_inline = match c.before.as_deref() {
+                Some(b) => Some(changes::text(b)?.to_owned()),
+                None => None,
+            };
+            let before_ver = b_hash
+                .as_ref()
+                .map_or(Version::Absent, |s| Version::Present { sha256: s.clone() });
+            let proposed_ver = a_hash
+                .as_ref()
+                .map_or(Version::Absent, |s| Version::Present { sha256: s.clone() });
+            hashes.push((b_hash, a_hash));
+            files.push(Entry {
+                path: c.path.clone(),
+                before: before_ver,
+                proposed: proposed_ver,
+                before_inline,
+            });
+        }
+        let m = Manifest {
+            version: 3,
+            task_id: id,
+            owner: owner.into(),
+            files,
+            phase: Phase::Prepared,
+        };
+        let mut line = serde_json::to_vec(&m).map_err(|e| {
+            Failure::new(Code::Internal, e.to_string(), "Inspect recovery storage.")
+        })?;
+        line.push(b'\n');
+        let path = flat_path(root, id);
+        let mut f = open_create_new_ensuring_dir(root, &path)?;
+        f.write_all(&line)?;
+        if strict {
+            f.sync_all()?;
+        }
+        return Ok(PreparedJournal {
+            manifest: m,
+            hashes,
+            handle: Some(f),
+            disk_bytes: line.len() as u64,
+        });
+    }
+
     let directory = root.join(id.to_string());
-    fs::create_dir_all(root)?;
-    fs::create_dir(&directory)?;
-    let mut files = Vec::new();
+    if let Err(e) = fs::create_dir(&directory) {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            fs::create_dir_all(root)?;
+            fs::create_dir(&directory)?;
+        } else {
+            return Err(e.into());
+        }
+    }
+    let mut disk_bytes = 0u64;
     for (i, c) in changes.iter().enumerate() {
         if let Some(b) = &c.before {
-            let mut f = fs::OpenOptions::new()
+            let mut f = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(directory.join(format!("{i}.before")))?;
             f.write_all(b)?;
-            f.sync_all()?;
+            if strict {
+                f.sync_all()?;
+            }
+            disk_bytes += b.len() as u64;
         }
+        let b_hash = c.before.as_deref().map(hash);
+        let a_hash = c.after.as_deref().map(hash);
+        let before_ver = b_hash
+            .as_ref()
+            .map_or(Version::Absent, |s| Version::Present { sha256: s.clone() });
+        let proposed_ver = a_hash
+            .as_ref()
+            .map_or(Version::Absent, |s| Version::Present { sha256: s.clone() });
+        hashes.push((b_hash, a_hash));
         files.push(Entry {
             path: c.path.clone(),
-            before: Version::of(c.before.as_deref()),
-            proposed: Version::of(c.after.as_deref()),
+            before: before_ver,
+            proposed: proposed_ver,
+            before_inline: None,
         });
     }
     let m = Manifest {
@@ -111,14 +260,45 @@ fn prepare(root: &Path, id: Uuid, owner: &str, changes: &[Change]) -> Result<Man
         files,
         phase: Phase::Prepared,
     };
-    persist(root, &m)?;
-    Ok(m)
-}
-pub fn commit(root: &Path, id: Uuid, owner: &str, changes: &[Change]) -> Result<Commit> {
-    commit_with(root, id, owner, changes, |changes| {
-        changes::execute(changes, false)
+    let manifest_len = persist_manifest_dir(root, &m, strict)?;
+    disk_bytes += manifest_len;
+    Ok(PreparedJournal {
+        manifest: m,
+        hashes,
+        handle: None,
+        disk_bytes,
     })
 }
+
+#[cfg(test)]
+fn prepare(root: &Path, id: Uuid, owner: &str, changes: &[Change]) -> Result<Manifest> {
+    Ok(prepare_inner(root, id, owner, changes, Durability::Balanced)?.manifest)
+}
+
+pub fn commit(root: &Path, id: Uuid, owner: &str, changes: &[Change]) -> Result<Commit> {
+    commit_with_durability(root, id, owner, changes, Durability::Balanced)
+}
+
+pub fn commit_with_durability(
+    root: &Path,
+    id: Uuid,
+    owner: &str,
+    changes: &[Change],
+    durability: Durability,
+) -> Result<Commit> {
+    changes::validate(changes)?;
+    let mut prepared = prepare_inner(root, id, owner, changes, durability).map_err(|e| {
+        Failure::new(
+            e.code,
+            format!("Cannot prepare durable before-images: {}", e.message),
+            "This operation did not modify workspace files. Fix recovery storage before submitting distinct new work.",
+        )
+    })?;
+    let receipt = changes::execute_prepared(changes, &prepared.hashes, durability)?;
+    finish_commit(root, &mut prepared, receipt, durability)
+}
+
+#[cfg(test)]
 fn commit_with(
     root: &Path,
     id: Uuid,
@@ -127,43 +307,112 @@ fn commit_with(
     apply: impl FnOnce(&[Change]) -> Result<Receipt>,
 ) -> Result<Commit> {
     changes::validate(changes)?;
-    let mut m = prepare(root, id, owner, changes).map_err(|e|Failure::new(e.code,format!("Cannot prepare durable before-images: {}",e.message),"This operation did not modify workspace files. Fix recovery storage before submitting distinct new work."))?;
-    // No workspace write can happen before every before-image and the manifest are flushed.
-    let receipt = apply(changes)?;
-    m.phase = Phase::Finished {
-        receipt: receipt.clone(),
-    };
-    let recording_error = persist(root, &m).err().map(|e| {
+    let mut prepared = prepare_inner(root, id, owner, changes, Durability::Balanced).map_err(|e| {
         Failure::new(
-            Code::DurabilityLost,
-            format!("Files were processed but the recovery receipt could not be saved: {e}"),
-            "Inspect the returned per-file receipt and Recover before repeating any action.",
+            e.code,
+            format!("Cannot prepare durable before-images: {}", e.message),
+            "This operation did not modify workspace files. Fix recovery storage before submitting distinct new work.",
         )
-    });
+    })?;
+    // No workspace write can happen before every before-image and the manifest are written.
+    let receipt = apply(changes)?;
+    finish_commit(root, &mut prepared, receipt, Durability::Balanced)
+}
+
+fn finish_commit(
+    root: &Path,
+    prepared: &mut PreparedJournal,
+    receipt: Receipt,
+    durability: Durability,
+) -> Result<Commit> {
+    let strict = durability.is_strict();
+    let rec_res: Result<u64> = if let Some(mut handle) = prepared.handle.take() {
+        let mut line = serde_json::to_vec(&FinishDelta {
+            finished: receipt.clone(),
+        })
+        .map_err(|e| Failure::new(Code::Internal, e.to_string(), "Inspect recovery storage."))?;
+        line.push(b'\n');
+        handle.write_all(&line)?;
+        if strict {
+            handle.sync_all()?;
+        }
+        Ok(prepared.disk_bytes + line.len() as u64)
+    } else {
+        prepared.manifest.phase = Phase::Finished {
+            receipt: receipt.clone(),
+        };
+        let extra = persist_manifest_dir(root, &prepared.manifest, strict)?;
+        Ok(prepared.disk_bytes.max(extra))
+    };
+    let (disk_bytes, recording_error) = match rec_res {
+        Ok(b) => (b, None),
+        Err(e) => (
+            prepared.disk_bytes,
+            Some(Failure::new(
+                Code::DurabilityLost,
+                format!("Files were processed but the recovery receipt could not be saved: {e}"),
+                "Inspect the returned per-file receipt and Recover before repeating any action.",
+            )),
+        ),
+    };
     Ok(Commit {
         receipt,
         recording_error,
+        disk_bytes,
     })
 }
+
 fn load(root: &Path, id: Uuid, owner: &str) -> Result<Manifest> {
-    let mut bytes = Vec::new();
-    fs::File::open(manifest_path(root, id))?
-        .take(1024 * 1024 + 1)
+    let file = match fs::File::open(flat_path(root, id)) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::File::open(manifest_path(root, id))?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let mut bytes = Vec::with_capacity(
+        file.metadata()
+            .ok()
+            .map_or(0, |m| (m.len() as usize).min(MAX_MANIFEST_BYTES + 1)),
+    );
+    file.take(MAX_MANIFEST_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() > 1024 * 1024 {
+    if bytes.len() > MAX_MANIFEST_BYTES {
         return Err(Failure::new(
             Code::InvalidState,
             "Oversized recovery manifest",
             "Inspect private storage.",
         ));
     }
-    let m: Manifest = serde_json::from_slice(&bytes).map_err(|e| {
+    let text = std::str::from_utf8(&bytes).map_err(|e| {
         Failure::new(
             Code::InvalidState,
             e.to_string(),
             "Inspect the recovery manifest before proceeding.",
         )
     })?;
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let first = lines.next().ok_or_else(|| {
+        Failure::new(
+            Code::InvalidState,
+            "Empty recovery manifest",
+            "Inspect the recovery manifest before proceeding.",
+        )
+    })?;
+    let mut m: Manifest = serde_json::from_str(first).map_err(|e| {
+        Failure::new(
+            Code::InvalidState,
+            e.to_string(),
+            "Inspect the recovery manifest before proceeding.",
+        )
+    })?;
+    if let Some(second) = lines.next()
+        && let Ok(delta) = serde_json::from_str::<FinishDelta>(second)
+    {
+        m.phase = Phase::Finished {
+            receipt: delta.finished,
+        };
+    }
     if m.version != 3 || m.task_id != id || m.owner != owner {
         return Err(Failure::new(
             Code::NotFound,
@@ -245,7 +494,17 @@ pub fn restore_plan(
         let after = match f.before {
             Version::Absent => None,
             Version::Present { sha256 } => {
-                let bytes=changes::bytes(&root.join(id.to_string()).join(format!("{i}.before")))?.ok_or_else(||Failure::new(Code::InvalidState,"Recovery before-image missing","Restore from another trusted backup; no workspace write was attempted."))?;
+                let bytes = match f.before_inline {
+                    Some(inline) => inline.into_bytes(),
+                    None => changes::bytes(&root.join(id.to_string()).join(format!("{i}.before")))?
+                        .ok_or_else(|| {
+                            Failure::new(
+                                Code::InvalidState,
+                                "Recovery before-image missing",
+                                "Restore from another trusted backup; no workspace write was attempted.",
+                            )
+                        })?,
+                };
                 changes::verify(&sha256, &bytes)?;
                 Some(bytes)
             }
@@ -290,6 +549,19 @@ pub fn disk_usage(path: &Path) -> Result<u64> {
     Ok(bytes)
 }
 pub fn remove(root: &Path, id: Uuid) -> Result<()> {
+    let flat = flat_path(root, id);
+    match fs::symlink_metadata(&flat) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(Failure::new(
+                Code::InvalidState,
+                "Recovery file is a link",
+                "Inspect private storage before cleanup.",
+            ));
+        }
+        Ok(_) => fs::remove_file(&flat)?,
+    }
     let path = root.join(id.to_string());
     match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),

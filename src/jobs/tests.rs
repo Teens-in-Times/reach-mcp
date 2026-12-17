@@ -246,3 +246,53 @@ fn clean_terminal_noise_strips_ansi_and_collapses_cr_progress_bars() {
     // Plain CRLF text without ANSI or interior CR stays identical
     assert_eq!(clean_terminal_noise("a\r\nb\r\n"), "a\r\nb\r\n");
 }
+
+#[tokio::test]
+async fn balanced_ndjson_ledger_and_flat_journal_survive_restart_and_truncated_tail() {
+    let d = tempfile::tempdir().unwrap();
+    let jobs = Jobs::open_with_durability(d.path(), Durability::Balanced).unwrap();
+    let (t1, created) = jobs
+        .start_owned_with_phase_internal("alice", Kind::Edit, d.path(), &1, None, None, true)
+        .unwrap();
+    assert!(created);
+    let id1 = t1.record.lock().unwrap().task_id;
+    let rep = jobs.finish_and_snapshot(
+        &t1,
+        Completion::Completed {
+            result: TaskOutput::Files(changes::Receipt {
+                preview: false,
+                success: true,
+                crash_atomic: true,
+                files: vec![],
+                error: None,
+            }),
+        },
+    );
+    assert!(matches!(rep.phase, Phase::Completed { .. }));
+
+    // Simulate a torn line-2 write on a second task: restart must recover line 1 and mark Interrupted.
+    let (t2, _) = jobs
+        .start_owned_with_phase_internal("alice", Kind::Write, d.path(), &2, None, None, true)
+        .unwrap();
+    let id2 = t2.record.lock().unwrap().task_id;
+    {
+        use std::io::Write;
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(d.path().join("tasks").join(format!("{id2}.json")))
+            .unwrap();
+        f.write_all(b"{\"phase\":{\"status\":\"completed\" TRUNCATED")
+            .unwrap();
+    }
+    drop(jobs);
+
+    let reopened = Jobs::open_with_durability(d.path(), Durability::Balanced).unwrap();
+    assert!(matches!(
+        reopened.report(&reopened.get(id1).unwrap(), 0).await.phase,
+        Phase::Completed { .. }
+    ));
+    assert!(matches!(
+        reopened.report(&reopened.get(id2).unwrap(), 0).await.phase,
+        Phase::Interrupted { .. }
+    ));
+}

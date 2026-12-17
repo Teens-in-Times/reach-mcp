@@ -6,8 +6,16 @@ use crate::{
     error::{Code, Failure, Result},
     files::OutlineSymbol,
 };
+#[cfg(feature = "ast")]
+use std::cell::RefCell;
 use std::path::Path;
 
+#[cfg(feature = "ast")]
+thread_local! {
+    static TS_PARSER: RefCell<tree_sitter::Parser> = RefCell::new(tree_sitter::Parser::new());
+}
+
+#[derive(Clone)]
 pub struct ParsedOutline {
     pub language: &'static str,
     pub symbols: Vec<OutlineSymbol>,
@@ -85,6 +93,19 @@ pub fn resolve_symbol(path: &Path, source: &str, query: &str) -> Result<(usize, 
         return Err(Failure::invalid("symbol must not be empty"));
     }
     let parsed = extract(path, source)?;
+    resolve_symbol_in(path, source, &parsed, q)
+}
+
+pub fn resolve_symbol_in(
+    path: &Path,
+    source: &str,
+    parsed: &ParsedOutline,
+    query: &str,
+) -> Result<(usize, usize)> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Err(Failure::invalid("symbol must not be empty"));
+    }
     let q_norm = q.replace('.', "::");
     let q_lower = q_norm.to_ascii_lowercase();
 
@@ -154,7 +175,10 @@ pub fn resolve_symbol(path: &Path, source: &str, query: &str) -> Result<(usize, 
 }
 
 fn expand_leading_docs(source: &str, start_line: usize) -> usize {
-    let lines: Vec<&str> = source.lines().collect();
+    if start_line <= 1 {
+        return start_line;
+    }
+    let lines: Vec<&str> = source.lines().take(start_line).collect();
     let mut cur = start_line;
     while cur > 1 {
         let prev = lines.get(cur - 2).map(|s| s.trim()).unwrap_or("");
@@ -296,20 +320,22 @@ fn outline_ts(
     source: &str,
     lang: Lang,
 ) -> Result<ParsedOutline> {
-    let mut parser = tree_sitter::Parser::new();
-    parser.set_language(&ts_lang).map_err(|e| {
-        Failure::new(
-            Code::Internal,
-            format!("AST parser init failed: {e}"),
-            "Read the file directly instead.",
-        )
-    })?;
-    let tree = parser.parse(source, None).ok_or_else(|| {
-        Failure::new(
-            Code::Internal,
-            "AST parse failed",
-            "Read the file directly instead.",
-        )
+    let tree = TS_PARSER.with(|cell| {
+        let mut parser = cell.borrow_mut();
+        parser.set_language(&ts_lang).map_err(|e| {
+            Failure::new(
+                Code::Internal,
+                format!("AST parser init failed: {e}"),
+                "Read the file directly instead.",
+            )
+        })?;
+        parser.parse(source, None).ok_or_else(|| {
+            Failure::new(
+                Code::Internal,
+                "AST parse failed",
+                "Read the file directly instead.",
+            )
+        })
     })?;
     let mut symbols = Vec::new();
     let mut qualified = Vec::new();
