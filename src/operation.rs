@@ -105,9 +105,9 @@ args!(ReadArgs {
     #[serde(default)] pub max_image_dim: Option<Number<256, 4096>>,
     /// When true, return original unmodified image bytes (up to 8 MiB) without resizing/transcoding.
     #[serde(default)] pub original_image: bool,
-    /// When true, stream-hash UTF-8 text files and return only metadata (`sha256`, `bytes`, `encoding`, `line_endings`, `total_lines`) without file text (ideal for batch SHA-256 fetches without exhausting the 48 KiB text budget).
+    /// When true, stream-hash UTF-8 text files and return only metadata (`sha256`, `bytes`, `encoding`, `line_endings`, `total_lines`) without file text (ideal for batch SHA-256 fetches without exhausting the 48 KiB text budget). Mutually exclusive with `since_sha256`, `outline`, and `symbol`/`#Symbol`.
     #[serde(default)] pub metadata_only: bool,
-    /// When true, omit the `1: ` line-number prefix from returned `text` (useful for `JSON.parse` or exact comparison inside Code Mode). Still bounded by the 2000-char/line and 48 KiB batch caps; check `long_lines_truncated` and `next_offset`.
+    /// When true, omit the `1: ` line-number prefix from returned `text` (useful for `JSON.parse` inside Code Mode). Strips line endings and joins lines with `\n` (does not preserve CRLF or trailing newline). Still bounded by the 2000-char/line and 48 KiB batch caps; check `long_lines_truncated` and `next_offset`.
     #[serde(default)] pub raw: bool,
 });
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -359,30 +359,30 @@ macro_rules! operations {
 }
 operations! {
     direct {
-        Read(ReadArgs)->crate::files::ReadBatch => read, "read", true, "Read bounded UTF-8 text (supports path:start-end, #Symbol, metadata_only, raw without line numbers) and SHA-256, or list directories. Each entry includes POSIX `rel_path` when inside cwd.";
-        Glob(GlobArgs)->crate::files::SearchResult => glob, "read", true, "Find sorted relative paths, respecting ignore files and workspace policy.";
-        Grep(GrepArgs)->crate::files::SearchResult => grep, "read", true, "Search UTF-8 files by regex or literal with optional context lines, respecting policy.";
-        Shell(ShellArgs)->crate::jobs::Report => shell, "exec", false, "Run one fresh command (prefer `argv` over `command` when no shell syntax is needed to avoid shell startup overhead) with separate stdout/stderr and head+tail preview.",error=crate::results::task_failed;
-        Tasks(TasksArgs)->crate::results::TasksReply => tasks, "tasks", true, "Get or wait for an owned durable task, or list recent tasks. Interrupted work is never replayed.";
-        Cancel(TaskId)->crate::jobs::Report => cancel, "tasks", false, "Cancel an owned command process tree or queued task; wait for its confirmed state.";
-        Poll(PollArgs)->crate::jobs::PollReport => poll, "tasks", true, "Read bounded stdout/stderr by byte cursor or tail without repeating execution.";
-        Input(InputArgs)->crate::results::InputReceipt => input, "exec", false, "Write bounded pipe stdin to a command created with keep_stdin. Distinct from a terminal.";
-        Image(ImageArgs)->crate::image::Image => image, "read", true, "Read a local PNG, JPEG, GIF or WebP as native MCP image content, up to 8 MiB.";
-        Info(Empty)->crate::results::Info => info, "", true, "Report runtime, detected shells and effective permissions.";
-        TerminalOpen(crate::terminal::OpenArgs)->crate::terminal::Record => terminal_open, "terminal", false, "Open an owned persistent PTY with real terminal semantics. Returns terminal_id. cwd and environment persist inside this shell; optional operation_id deduplicates lost submissions.",error=crate::results::terminal_failed;
-        TerminalRead(crate::terminal::ReadArgs)->crate::terminal::ReadReceipt => terminal_read, "terminal", true, "Read an owned PTY screen/scrollback/raw stream. wait_seconds waits only when since_screen matches current screen or cursor is at end.";
-        TerminalInput(crate::terminal::InputArgs)->crate::terminal::InputReceipt => terminal_input, "terminal", false, "Send text, named keys, or ctrl/alt combos to a PTY. Optional input_id prevents duplicate input.",error=crate::results::terminal_input_failed;
-        TerminalResize(crate::terminal::ResizeArgs)->crate::terminal::Record => terminal_resize, "terminal", false, "Resize the actual PTY and its screen model; applications receive the OS terminal resize event.";
-        TerminalClose(crate::terminal::Id)->crate::terminal::Record => terminal_close, "terminal", false, "Close an owned PTY and its process tree. Closing is distinct from confirmed process exit; read until closed.",error=crate::results::terminal_failed;
-        Terminals(Empty)->crate::results::TerminalList => terminals, "terminal", true, "Recover owned terminal IDs and lifecycle metadata. Never reruns commands or recreates a terminal.";
-        Recover(RecoverArgs)->crate::results::RecoveryReply => recover, "write", false, "Inspect an owned ended file task's durable before-images, or explicitly restore them with current per-path versions. Restoration is a new guarded task; interrupted work is never replayed.",error=crate::results::recovery_failed;
+        Read(ReadArgs)->crate::files::ReadBatch => read, "read", true, "Read UTF-8 text (supports path:start-end, #Symbol, metadata_only, raw without line numbers) and SHA-256, or list directories. `paths` accepts up to 20 items (100 with metadata_only). Each entry includes POSIX `rel_path` when inside cwd.";
+        Glob(GlobArgs)->crate::files::SearchResult => glob, "read", true, "Find sorted relative paths, respecting ignore files and workspace roots.";
+        Grep(GrepArgs)->crate::files::SearchResult => grep, "read", true, "Search UTF-8 files by regex or literal with optional context lines, respecting ignore files and workspace roots.";
+        Shell(ShellArgs)->crate::jobs::Report => shell, "exec", false, "Run a fresh command (prefer `argv` over `command` when no shell syntax is needed) with separate stdout/stderr and head+tail preview.",error=crate::results::task_failed;
+        Tasks(TasksArgs)->crate::results::TasksReply => tasks, "tasks", true, "Get or wait for a task, or list recent tasks (interrupted tasks are never replayed).";
+        Cancel(TaskId)->crate::jobs::Report => cancel, "tasks", false, "Cancel a running command (and its process tree) or queued task, and wait for its final state.";
+        Poll(PollArgs)->crate::jobs::PollReport => poll, "tasks", true, "Read stdout/stderr from a task by byte offset or tail.";
+        Input(InputArgs)->crate::results::InputReceipt => input, "exec", false, "Write pipe stdin to a command started with `keep_stdin` (not a PTY terminal).";
+        Image(ImageArgs)->crate::image::Image => image, "read", true, "Read a local PNG, JPEG, GIF, or WebP as an MCP image (up to 8 MiB).";
+        Info(Empty)->crate::results::Info => info, "", true, "Report runtime info, detected shells, and effective permissions.";
+        TerminalOpen(crate::terminal::OpenArgs)->crate::terminal::Record => terminal_open, "terminal", false, "Open a persistent PTY terminal and return `terminal_id` (cwd and env persist inside it; optional `operation_id` deduplicates retries).",error=crate::results::terminal_failed;
+        TerminalRead(crate::terminal::ReadArgs)->crate::terminal::ReadReceipt => terminal_read, "terminal", true, "Read a PTY screen, scrollback, or raw stream (`wait_seconds` waits only while `since_screen` matches or cursor is at end).";
+        TerminalInput(crate::terminal::InputArgs)->crate::terminal::InputReceipt => terminal_input, "terminal", false, "Send text, named keys, or ctrl/alt combos to a PTY (optional `input_id` deduplicates retries).",error=crate::results::terminal_input_failed;
+        TerminalResize(crate::terminal::ResizeArgs)->crate::terminal::Record => terminal_resize, "terminal", false, "Resize a PTY and notify the running process.";
+        TerminalClose(crate::terminal::Id)->crate::terminal::Record => terminal_close, "terminal", false, "Close a PTY and its process tree (read until closed to confirm exit).",error=crate::results::terminal_failed;
+        Terminals(Empty)->crate::results::TerminalList => terminals, "terminal", true, "List active/recent terminal IDs and status.";
+        Recover(RecoverArgs)->crate::results::RecoveryReply => recover, "write", false, "Inspect an ended file task's before-images, or restore them using current per-path versions (runs as a new guarded task).",error=crate::results::recovery_failed;
     }
     mutations {
-        Write(WriteArgs) => crate::files::plan_write, "Create, replace or append UTF-8 content. Creates missing parent directories automatically. Existing files require a current version; returns a durable task.",path=path;
-        Edit(EditArgs) => crate::files::plan_edit, "Replace exact text (single or batch `edits`) with mandatory SHA-256 guard and CRLF adaptation.",path=path;
-        ApplyPatch(PatchArgs) => crate::patch::plan, "Preview or apply a contextual multi-file patch (supports @@ anchors). Per-file version guards and rollback outcomes.";
-        Delete(DeleteArgs) => crate::files::plan_delete, "Delete a single regular UTF-8 text file (up to 16 MiB; optional SHA-256 guard, backed up for Recover), or a single empty subdirectory when `empty_dir: true` (non-journaled; never deletes non-empty dirs, symlinks, or workspace roots).",path=path;
-        Rename(RenameArgs) => crate::files::plan_rename, "Rename or move a single regular UTF-8 text file (up to 16 MiB; creates missing destination parent directories, refuses overwriting existing files). Optional SHA-256 guard; backed up for Recover.",path=from;
+        Write(WriteArgs) => crate::files::plan_write, "Create, replace, or append a UTF-8 file. Creates missing parent directories automatically; existing files require `expected_sha256`.",path=path;
+        Edit(EditArgs) => crate::files::plan_edit, "Replace exact text or line ranges (single or batch `edits`) with mandatory `expected_sha256` and CRLF preservation.",path=path;
+        ApplyPatch(PatchArgs) => crate::patch::plan, "Preview or apply a multi-file patch (`*** Begin Patch` or unified diff, with `@@` anchors) and per-file version guards.";
+        Delete(DeleteArgs) => crate::files::plan_delete, "Delete one regular UTF-8 file (up to 16 MiB; optional SHA-256 guard, backed up for Recover), or one empty subdirectory with `empty_dir: true` (never deletes non-empty dirs, symlinks, or workspace roots).",path=path;
+        Rename(RenameArgs) => crate::files::plan_rename, "Rename or move one regular UTF-8 file (up to 16 MiB; creates missing parent dirs, refuses overwriting existing files; optional SHA-256 guard, backed up for Recover).",path=from;
     }
 }
 

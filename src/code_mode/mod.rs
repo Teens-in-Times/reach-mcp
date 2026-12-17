@@ -1991,11 +1991,48 @@ fn drain_budgeted(
 }
 
 fn merge_store(stores: &Arc<Mutex<StoreRegistry>>, key: &str, writes: Vec<common::StoredWrite>) {
+    let mut deletes: Vec<String> = Vec::new();
+    let mut upserts: Vec<(String, common::SharedRawJson, usize)> = Vec::new();
+    for (k, val_opt) in writes
+        .into_iter()
+        .take(common::MAX_STORE_KEYS_PER_PRINCIPAL * 2)
+    {
+        if k.len() > common::MAX_STORE_KEY_BYTES {
+            continue;
+        }
+        match val_opt {
+            None => deletes.push(k),
+            Some((v, _reported_bytes)) => {
+                // Use actual parent-observed raw JSON byte length so a compromised worker cannot bypass caps.
+                let v_bytes = v.get().len();
+                let entry_bytes = k.len().saturating_add(v_bytes);
+                if v_bytes <= common::MAX_STORED_VALUE_BYTES
+                    && entry_bytes <= common::MAX_STORE_BYTES_PER_PRINCIPAL
+                {
+                    upserts.push((k, v, v_bytes));
+                }
+            }
+        }
+    }
+    if deletes.is_empty() && upserts.is_empty() {
+        return;
+    }
+
     let mut reg = stores.lock().expect("code_mode stores");
+    let bucket_exists = reg.buckets.contains_key(key);
+    let has_effective_delete = bucket_exists
+        && reg
+            .buckets
+            .get(key)
+            .is_some_and(|b| deletes.iter().any(|k| b.entries.contains_key(k)));
+    if upserts.is_empty() && !has_effective_delete {
+        return;
+    }
+
     reg.global_seq += 1;
     let gseq = reg.global_seq;
 
-    if !reg.buckets.contains_key(key)
+    if !bucket_exists
         && reg.buckets.len() >= MAX_STORE_BUCKETS_GLOBAL
         && let Some(oldest_bucket) = reg
             .buckets
@@ -2008,35 +2045,15 @@ fn merge_store(stores: &Arc<Mutex<StoreRegistry>>, key: &str, writes: Vec<common
 
     let bucket = reg.buckets.entry(key.to_owned()).or_default();
     bucket.last_touched = gseq;
-    let (deletes, upserts): (Vec<_>, Vec<_>) = writes
-        .into_iter()
-        .take(common::MAX_STORE_KEYS_PER_PRINCIPAL * 2)
-        .partition(|(_, v)| v.is_none());
 
-    for (k, _) in deletes {
-        if k.len() > common::MAX_STORE_KEY_BYTES {
-            continue;
-        }
+    for k in deletes {
         if let Some(prev) = bucket.entries.remove(&k) {
             bucket.total_bytes = bucket.total_bytes.saturating_sub(k.len() + prev.bytes);
         }
     }
 
-    for (k, val_opt) in upserts {
-        if k.len() > common::MAX_STORE_KEY_BYTES {
-            continue;
-        }
-        let Some((v, _reported_bytes)) = val_opt else {
-            continue;
-        };
-        // Use actual parent-observed raw JSON byte length so a compromised worker cannot bypass caps.
-        let v_bytes = v.get().len();
+    for (k, v, v_bytes) in upserts {
         let entry_bytes = k.len().saturating_add(v_bytes);
-        if v_bytes > common::MAX_STORED_VALUE_BYTES
-            || entry_bytes > common::MAX_STORE_BYTES_PER_PRINCIPAL
-        {
-            continue;
-        }
         bucket.seq += 1;
         let eseq = bucket.seq;
         if let Some(prev) = bucket.entries.remove(&k) {

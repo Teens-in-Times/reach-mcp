@@ -1,6 +1,6 @@
 //! Tool catalog and initialization instructions across `code`, `code_only`, and `native` profiles.
 
-pub(crate) const CODE_MODE_RUNTIME: &str = "in a fresh isolated JS sandbox with top-level `await`, `Promise.all`, `INPUTS`, optional top-level `cwd`, and `tools.*` (use `Wait` when a cell yields a `cell_id`).";
+pub(crate) const CODE_MODE_RUNTIME: &str = "in a fresh isolated JS sandbox with top-level `await`, `Promise.all`, `INPUTS`, optional top-level `cwd`, and `tools.*` (call `Wait` when a cell yields a `cell_id`).";
 
 use crate::{
     auth::{Principal, Profile},
@@ -229,7 +229,24 @@ pub fn guide(p: &Principal, cwd: &std::path::Path, shell: crate::ShellKind) -> S
             }
         }
     }
-    out.push_str("ApplyPatch accepts `*** Begin Patch` (`*** Add/Update/Delete File: <rel> [@<12+hex>]`, `@@ [anchor]`, `*** End Patch`) OR unified diff (`--- a/<rel>` / `+++ b/<rel>` / `@@ ... @@`). Version guards accept the 12-char `v=...` prefix from Read/Grep/Edit or full 64-char SHA-256. Non-zero Shell exits auto-attach `error_context` source snippets with short hashes when readable. Version conflicts attach a unified diff when the prior snapshot is cached.\n");
+    let has_write = has_mutating_scope(p) && (p.allows("Write") || p.allows("Edit"));
+    let mut notes = Vec::new();
+    if p.allows("ApplyPatch") {
+        notes.push("ApplyPatch accepts `*** Begin Patch` (`*** Add/Update/Delete File: <rel> [@<12+hex>]`, `@@ [anchor]`, `*** End Patch`) or unified diff (`--- a/<rel>` / `+++ b/<rel>` / `@@ ... @@`).");
+    }
+    if has_write || p.allows("Read") {
+        notes.push("Version guards accept the 12-char `v=...` prefix from Read/Grep/Edit or full 64-char SHA-256.");
+    }
+    if has_shell {
+        notes.push("Non-zero Shell exits auto-attach `error_context` source snippets with short hashes when readable.");
+    }
+    if has_write {
+        notes.push("Version conflicts attach a unified diff when the prior snapshot is cached.");
+    }
+    if !notes.is_empty() {
+        out.push_str(&notes.join(" "));
+        out.push('\n');
+    }
     out
 }
 

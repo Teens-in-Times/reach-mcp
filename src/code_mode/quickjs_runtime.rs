@@ -95,6 +95,7 @@ struct QjsState<'js> {
     terminated_flag: Arc<AtomicBool>,
     yield_queued: Arc<AtomicBool>,
     yield_sent_this_turn: bool,
+    unhandled_rejections: Rc<RefCell<UnhandledRejections>>,
 }
 
 impl<'js> QjsState<'js> {
@@ -250,6 +251,27 @@ fn run_quickjs_cell(
     rt.set_max_stack_size(QUICKJS_MAX_STACK_BYTES);
     rt.set_loader(DenyResolver, DenyLoader);
 
+    let unhandled_rejections = Rc::new(RefCell::new(UnhandledRejections::default()));
+    {
+        let tracker_ref = Rc::clone(&unhandled_rejections);
+        rt.set_host_promise_rejection_tracker(Some(Box::new(
+            move |ctx, promise, reason, is_handled| {
+                let key =
+                    unsafe { rquickjs::qjs::JS_VALUE_GET_PTR(promise.as_raw()) } as usize as u64;
+                if is_handled {
+                    if let Ok(mut ur) = tracker_ref.try_borrow_mut() {
+                        ur.mark_handled(key);
+                    }
+                } else {
+                    let msg = format_exception_value(&ctx, reason);
+                    if let Ok(mut ur) = tracker_ref.try_borrow_mut() {
+                        ur.record(key, msg);
+                    }
+                }
+            },
+        )));
+    }
+
     let exit_flag = Arc::new(AtomicBool::new(false));
     {
         let term = Arc::clone(&terminated_flag);
@@ -306,6 +328,7 @@ fn run_quickjs_cell(
             terminated_flag: Arc::clone(&terminated_flag),
             yield_queued,
             yield_sent_this_turn: false,
+            unhandled_rejections: Rc::clone(&unhandled_rejections),
         }));
 
         struct ClearHandlesGuard<'a, 'js> {
@@ -332,6 +355,7 @@ fn run_quickjs_cell(
 
         drive_quickjs(&ctx, &state, &spec.source, &command_rx);
     });
+    rt.set_host_promise_rejection_tracker(None);
 }
 
 fn qjs_string_to_lossy_truncated<'js>(
@@ -1202,7 +1226,15 @@ fn check_module_done<'js>(
     }
     match module_promise.state() {
         PromiseState::Pending => None,
-        PromiseState::Resolved => Some(None),
+        PromiseState::Resolved => {
+            let err = state
+                .borrow()
+                .unhandled_rejections
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut ur| ur.take_error());
+            Some(err)
+        }
         PromiseState::Rejected => {
             if let Some(Err(QjsError::Exception)) = module_promise.result::<Value<'js>>() {
                 let exc = ctx.catch();

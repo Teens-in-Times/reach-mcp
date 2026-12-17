@@ -20,11 +20,12 @@ capacity and process-state preconditions are runtime checks, not model hints.
 The initialized guide resolves generated schema references, sums and optional
 fields; detailed schema remains discoverable without repetition in every result.
 
-Native mode exposes each permitted operation. Compact mode exposes Run with an
-object argument and Discover; both dispatch the same typed Operation. The adapter
-serializes Reply only when constructing MCP content. Image bytes become native
-image blocks without duplication in structured metadata. Compact mode's single
-Run annotation remains conservatively mutating. Reach cannot control host prompt
+Reach exposes three per-credential tool modes: `code` (read-only `Explore`,
+full `Exec`, and `Wait`), `code_only` (`Exec` and `Wait`), and `native` (each
+permitted operation directly). All modes dispatch the same typed `Operation`.
+The adapter serializes `Reply` only when constructing MCP content, and image
+bytes become native image blocks without duplication in structured metadata.
+Reach cannot control host prompt
 assembly, provider caching or whether a host uses initialization instructions.
 
 `error::Failure` carries a stable code, message and recovery guidance. Invalid or

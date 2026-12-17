@@ -1470,9 +1470,6 @@ fn sanitize_worker_error(raw: &str) -> String {
 }
 
 fn classify_worker_exit(exit_code: Option<i32>, stderr: &str, proto_err: Option<&str>) -> String {
-    if proto_err.is_some() {
-        return "V8 worker terminated due to IPC protocol error".to_string();
-    }
     const STATUS_BREAKPOINT: i32 = 0x8000_0003u32 as i32;
     const STATUS_NO_MEMORY: i32 = 0xC000_0017u32 as i32;
     if matches!(exit_code, Some(STATUS_BREAKPOINT) | Some(STATUS_NO_MEMORY))
@@ -1484,8 +1481,38 @@ fn classify_worker_exit(exit_code: Option<i32>, stderr: &str, proto_err: Option<
     {
         return "JavaScript worker terminated due to memory limit".to_string();
     }
+    if proto_err.is_some() {
+        return "V8 worker terminated due to IPC protocol error".to_string();
+    }
     match exit_code {
         Some(code) => format!("V8 worker exited unexpectedly (exit 0x{:x})", code as u32),
         None => "V8 worker terminated unexpectedly".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::classify_worker_exit;
+
+    #[test]
+    fn classify_worker_exit_prioritizes_oom_over_ipc_protocol_error() {
+        const STATUS_BREAKPOINT: i32 = 0x8000_0003u32 as i32;
+        const STATUS_NO_MEMORY: i32 = 0xC000_0017u32 as i32;
+
+        let msg_bp = classify_worker_exit(Some(STATUS_BREAKPOINT), "", Some("truncated frame"));
+        assert!(msg_bp.contains("memory limit"), "{msg_bp}");
+
+        let msg_nm = classify_worker_exit(Some(STATUS_NO_MEMORY), "", Some("unexpected eof"));
+        assert!(msg_nm.contains("memory limit"), "{msg_nm}");
+
+        let msg_stderr = classify_worker_exit(
+            Some(134),
+            "FATAL ERROR: Reached heap limit Allocation failed",
+            Some("broken pipe"),
+        );
+        assert!(msg_stderr.contains("memory limit"), "{msg_stderr}");
+
+        let msg_proto = classify_worker_exit(Some(1), "normal stderr", Some("bad json"));
+        assert!(msg_proto.contains("IPC protocol error"), "{msg_proto}");
     }
 }

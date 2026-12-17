@@ -3065,3 +3065,179 @@ async fn phase2_shell_wait_inheritance_background_footnote_and_config_default_to
         "expected accurate finished-in-background footnote: {rendered_fin}"
     );
 }
+
+#[tokio::test]
+async fn unhandled_promise_rejections_fail_cell_unless_handled_or_exited() {
+    let engines = [
+        #[cfg(feature = "js-quickjs")]
+        JsEngine::QuickJs,
+        #[cfg(feature = "js-v8")]
+        JsEngine::V8,
+    ];
+
+    for engine in engines {
+        let env = TestEnv::with_engine(engine);
+        let p = Principal::full("unhandled_rej");
+
+        // 1. Single unhandled rejection fails the cell with formatted error text.
+        let r1 = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                p.clone(),
+                false,
+                ExecArgs {
+                    code: r#"Promise.reject(new Error("boom_unhandled")); text("ok");"#.to_string(),
+                    yield_time_ms: Some(5000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status, CellStatus::Failed);
+        let err1 = r1.error.as_deref().unwrap_or("");
+        assert!(
+            err1.contains("Unhandled promise rejection") && err1.contains("boom_unhandled"),
+            "engine={engine:?} unexpected error: {err1}"
+        );
+
+        // 2. Multiple unhandled rejections report the first plus remaining count.
+        let r2 = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                p.clone(),
+                false,
+                ExecArgs {
+                    code: r#"Promise.reject(new Error("first_rej")); Promise.reject(new Error("second_rej"));"#
+                        .to_string(),
+                    yield_time_ms: Some(5000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status, CellStatus::Failed);
+        let err2 = r2.error.as_deref().unwrap_or("");
+        assert!(
+            err2.contains("first_rej") && err2.contains("(+1 more unhandled rejection(s))"),
+            "engine={engine:?} unexpected error: {err2}"
+        );
+
+        // 3. Rejection handled later on a subsequent microtask clears tracking and succeeds.
+        let r3 = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                p.clone(),
+                false,
+                ExecArgs {
+                    code: r#"const p = Promise.reject(new Error("handled_later")); await Promise.resolve(); p.catch(() => {}); text("caught");"#
+                        .to_string(),
+                    yield_time_ms: Some(5000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status, CellStatus::Completed, "error: {:?}", r3.error);
+        assert!(r3.error.is_none());
+
+        // 4. Explicit exit() after an unhandled rejection still succeeds cleanly.
+        let r4 = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                p,
+                false,
+                ExecArgs {
+                    code: r#"Promise.reject(new Error("ignored_on_exit")); exit();"#.to_string(),
+                    yield_time_ms: Some(5000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(r4.status, CellStatus::Completed, "error: {:?}", r4.error);
+        assert!(r4.error.is_none());
+    }
+
+    // 5. Overflowed rejections still report failure even if all tracked entries are later handled.
+    let mut ur = common::UnhandledRejections::default();
+    for i in 0..(common::MAX_TRACKED_UNHANDLED_REJECTIONS + 2) {
+        ur.record(i as u64, format!("err_{i}"));
+    }
+    for i in 0..common::MAX_TRACKED_UNHANDLED_REJECTIONS {
+        ur.mark_handled(i as u64);
+    }
+    let overflow_err = ur.take_error().expect("overflow error");
+    assert!(
+        overflow_err.contains("2 unhandled rejection(s)"),
+        "{overflow_err}"
+    );
+    assert!(ur.take_error().is_none());
+}
+
+#[test]
+fn merge_store_ignores_noop_deletes_and_invalid_writes_before_eviction() {
+    let stores = Arc::new(Mutex::new(StoreRegistry::default()));
+    let val = || -> common::SharedRawJson {
+        Arc::from(serde_json::value::RawValue::from_string("1".to_string()).unwrap())
+    };
+
+    // Fill registry to MAX_STORE_BUCKETS_GLOBAL.
+    for i in 0..MAX_STORE_BUCKETS_GLOBAL {
+        merge_store(
+            &stores,
+            &format!("b{i}"),
+            vec![("k".to_string(), Some((val(), 1)))],
+        );
+    }
+    assert_eq!(
+        stores.lock().unwrap().buckets.len(),
+        MAX_STORE_BUCKETS_GLOBAL
+    );
+
+    // Pure delete on a non-existent bucket must neither create a bucket nor evict b0.
+    merge_store(&stores, "ghost", vec![("missing".to_string(), None)]);
+    {
+        let reg = stores.lock().unwrap();
+        assert_eq!(reg.buckets.len(), MAX_STORE_BUCKETS_GLOBAL);
+        assert!(!reg.buckets.contains_key("ghost"));
+        assert!(reg.buckets.contains_key("b0"));
+    }
+
+    // Invalid oversized key on a non-existent bucket must neither create nor evict.
+    let huge_key = "x".repeat(common::MAX_STORE_KEY_BYTES + 1);
+    merge_store(&stores, "ghost2", vec![(huge_key, Some((val(), 1)))]);
+    {
+        let reg = stores.lock().unwrap();
+        assert!(!reg.buckets.contains_key("ghost2"));
+        assert!(reg.buckets.contains_key("b0"));
+    }
+
+    // Valid delete on an existing bucket removes the entry without evicting other buckets.
+    merge_store(&stores, "b0", vec![("k".to_string(), None)]);
+    {
+        let reg = stores.lock().unwrap();
+        assert!(reg.buckets.get("b0").unwrap().entries.is_empty());
+        assert_eq!(reg.buckets.len(), MAX_STORE_BUCKETS_GLOBAL);
+    }
+
+    // Valid upsert on a new bucket evicts the oldest untouched bucket (b1, since b0 was just touched).
+    merge_store(
+        &stores,
+        "new_bucket",
+        vec![("k".to_string(), Some((val(), 1)))],
+    );
+    {
+        let reg = stores.lock().unwrap();
+        assert_eq!(reg.buckets.len(), MAX_STORE_BUCKETS_GLOBAL);
+        assert!(reg.buckets.contains_key("new_bucket"));
+        assert!(!reg.buckets.contains_key("b1"));
+    }
+}

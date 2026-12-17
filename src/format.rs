@@ -447,20 +447,25 @@ fn render_command(out: &mut String, task_id: uuid::Uuid, c: &CommandOutput) {
     if !notes.is_empty() {
         let _ = writeln!(out, "[notes: {}]", notes.join("; "));
     }
-    if !c.error_context.is_empty() {
-        out.push_str("--- Error Context (auto-attached) ---\n");
-        for s in &c.error_context {
-            let _ = writeln!(
-                out,
-                "{} (v={}) around L{}:",
-                rel_slash(&s.path),
-                s.sha256,
-                s.line
-            );
-            out.push_str(&s.snippet);
-            if !s.snippet.ends_with('\n') {
-                out.push('\n');
-            }
+    render_error_context(out, &c.error_context);
+}
+
+fn render_error_context(out: &mut String, snippets: &[crate::context::ErrorSnippet]) {
+    if snippets.is_empty() {
+        return;
+    }
+    out.push_str("--- Error Context (auto-attached) ---\n");
+    for s in snippets {
+        let _ = writeln!(
+            out,
+            "{} (v={}) around L{}:",
+            rel_slash(&s.path),
+            s.sha256,
+            s.line
+        );
+        out.push_str(&s.snippet);
+        if !s.snippet.ends_with('\n') {
+            out.push('\n');
         }
     }
 }
@@ -666,6 +671,9 @@ fn render_poll(p: &PollReport) -> String {
     let _ = writeln!(out, " task={}]", p.task.task_id);
     render_page(&mut out, "stdout", &p.output.stdout);
     render_page(&mut out, "stderr", &p.output.stderr);
+    if let Some(c) = p.task.phase.command() {
+        render_error_context(&mut out, &c.error_context);
+    }
     match &p.task.phase {
         Phase::Failed { error, result } | Phase::Unknown { error, result } => {
             let routine_nonzero_exit = matches!(
@@ -894,5 +902,100 @@ fn render_recovery(r: &RecoveryReply) -> String {
     match r {
         RecoveryReply::Inspection(i) => render_inspection(i),
         RecoveryReply::Mutation(m) => render_mutation(m),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        context::ErrorSnippet,
+        jobs::{Data, OutputPages, Page, Phase, PollReport, Report},
+        operation::Kind,
+        results::{CommandOutput, TaskOutput},
+    };
+    use std::path::PathBuf;
+    use uuid::Uuid;
+
+    #[test]
+    fn render_poll_includes_auto_attached_error_context() {
+        let cmd = CommandOutput {
+            exit_code: Some(1),
+            pid: None,
+            stdout: String::new(),
+            stderr: "error[E0425]".to_string(),
+            stdout_tail: None,
+            stderr_tail: None,
+            stdout_bytes: 0,
+            stderr_bytes: 12,
+            stdout_stored: 0,
+            stderr_stored: 12,
+            stdout_next_offset: 0,
+            stderr_next_offset: 12,
+            stdout_encoding_errors: false,
+            stderr_encoding_errors: false,
+            output_truncated: false,
+            logs_truncated: false,
+            error_context: vec![ErrorSnippet {
+                path: PathBuf::from("src/main.rs"),
+                sha256: "abcdef123456".to_string(),
+                line: 4,
+                start_line: 2,
+                snippet: ">    4 |     let y = oops;\n".to_string(),
+            }],
+        };
+        let empty_page = Page {
+            data: Data::Text {
+                text: String::new(),
+                encoding_errors: false,
+            },
+            next_offset: 0,
+            available_bytes: 0,
+            total_bytes: Some(0),
+            has_more: false,
+            truncated: None,
+        };
+        let report = PollReport {
+            task: Report {
+                task_id: Uuid::nil(),
+                tool: Kind::Shell,
+                cwd: PathBuf::from("."),
+                phase: Phase::Failed {
+                    error: crate::error::Failure::new(Code::ExecutionFailed, "exit 1", "fix it"),
+                    result: Some(TaskOutput::Command(Box::new(cmd))),
+                },
+                submitted_ms: 0,
+                finished_ms: Some(10),
+                recovery_available: false,
+                live: None,
+            },
+            output: OutputPages {
+                stdout: empty_page,
+                stderr: Page {
+                    data: Data::Text {
+                        text: "error[E0425]\n".to_string(),
+                        encoding_errors: false,
+                    },
+                    next_offset: 13,
+                    available_bytes: 13,
+                    total_bytes: Some(13),
+                    has_more: false,
+                    truncated: None,
+                },
+            },
+        };
+        let rendered = render_poll(&report);
+        assert!(
+            rendered.contains("--- Error Context (auto-attached) ---"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("src/main.rs (v=abcdef123456) around L4:"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(">    4 |     let y = oops;"),
+            "{rendered}"
+        );
     }
 }

@@ -1169,13 +1169,6 @@ pub fn read_with_cache(
             "Provide `paths` (array) or `path` (string)",
         ));
     }
-    if let Some(prefix) = a.since_sha256.as_deref()
-        && !SnapshotCache::is_valid_prefix(prefix)
-    {
-        return Err(Failure::invalid(
-            "since_sha256 must be 12-64 hexadecimal characters",
-        ));
-    }
     let max_paths = if a.metadata_only { 100 } else { 20 };
     if requested.len() > max_paths {
         return Err(Failure::invalid(format!(
@@ -1186,6 +1179,25 @@ pub fn read_with_cache(
                 " (up to 100 with metadata_only: true)"
             }
         )));
+    }
+    if a.metadata_only
+        && (a.since_sha256.is_some()
+            || a.outline
+            || a.symbol.is_some()
+            || requested
+                .iter()
+                .any(|raw| matches!(split_path_spec(cwd, raw, policy).1, PathSpec::Symbol(_))))
+    {
+        return Err(Failure::invalid(
+            "`metadata_only: true` cannot be combined with `since_sha256`, `outline`, or `symbol`/`#Symbol`",
+        ));
+    }
+    if let Some(prefix) = a.since_sha256.as_deref()
+        && !SnapshotCache::is_valid_prefix(prefix)
+    {
+        return Err(Failure::invalid(
+            "since_sha256 must be 12-64 hexadecimal characters",
+        ));
     }
     let default_offset = a.offset.map(|n| n.get() as usize).unwrap_or(1);
     let default_limit = a.limit.map(|n| n.get() as usize).unwrap_or(200);

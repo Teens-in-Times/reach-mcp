@@ -152,6 +152,8 @@ pub fn search(cwd: &Path, query: Search<'_>, policy: &Policy) -> Result<SearchRe
             let jump_safe = is_jump_safe(pattern, a.fixed_strings)
                 && (a.fixed_strings
                     || (!regex.is_match(b"") && !regex.is_match(b"\n") && !regex.is_match(b"\r")));
+            let skip_prefilter = !a.fixed_strings
+                && (pattern.contains("\\A") || pattern.contains("\\z") || pattern.contains("\\Z"));
             let literal = if a.fixed_strings && !a.case_insensitive && jump_safe {
                 Some(memmem::Finder::new(pattern.as_bytes()).into_owned())
             } else {
@@ -163,6 +165,7 @@ pub fn search(cwd: &Path, query: Search<'_>, policy: &Policy) -> Result<SearchRe
                 regex,
                 literal,
                 jump_safe,
+                skip_prefilter,
                 max,
                 files_only,
                 a.include_ignored,
@@ -430,6 +433,7 @@ struct GrepJob {
     regex: regex::bytes::Regex,
     literal: Option<memmem::Finder<'static>>,
     jump_safe: bool,
+    skip_prefilter: bool,
     files_only: bool,
     include_ignored: bool,
     context: usize,
@@ -630,8 +634,13 @@ impl GrepThread<'_> {
         if body_bytes.is_empty() {
             return WalkState::Continue;
         }
-        let Some(first_start) = self.find_first(body_bytes) else {
-            return WalkState::Continue;
+        let first_start = if job.skip_prefilter {
+            0
+        } else {
+            let Some(pos) = self.find_first(body_bytes) else {
+                return WalkState::Continue;
+            };
+            pos
         };
         // Validate full UTF-8 only on files that actually matched (or >8 KiB remainder).
         let text = match std::str::from_utf8(&self.scratch) {
@@ -857,6 +866,7 @@ fn search_grep(
     regex: regex::bytes::Regex,
     literal: Option<memmem::Finder<'static>>,
     jump_safe: bool,
+    skip_prefilter: bool,
     max: usize,
     files_only: bool,
     include_ignored: bool,
@@ -873,6 +883,7 @@ fn search_grep(
         regex,
         literal,
         jump_safe,
+        skip_prefilter,
         files_only,
         include_ignored,
         context,

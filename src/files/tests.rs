@@ -755,3 +755,48 @@ fn read_gif_text_since_sha_validation_cache_cross_owner_and_grep_empty() {
     let found = search(d.path(), Search::Grep(&g_empty), &policy).unwrap();
     assert!(found.matches.is_empty());
 }
+
+#[test]
+fn grep_text_anchors_match_non_first_lines_and_metadata_only_rejects_conflicts() {
+    let d = tempfile::tempdir().unwrap();
+    let policy = Policy::unrestricted_for_test(d.path());
+    fs::write(
+        d.path().join("sample.rs"),
+        "first line\nfn target() {}\nlast_token\n",
+    )
+    .unwrap();
+
+    // `\A` and `\z` / `\Z` must skip whole-file prefilter and match per-line on non-first lines.
+    for pat in [r"\Afn target", r"target\(\) \{\}\z"] {
+        let g: GrepArgs = serde_json::from_value(serde_json::json!({
+            "path": ".",
+            "pattern": pat
+        }))
+        .unwrap();
+        let res = search(d.path(), Search::Grep(&g), &policy).unwrap();
+        assert_eq!(
+            res.matches.len(),
+            1,
+            "pattern {pat} matches: {:?}",
+            res.matches
+        );
+        assert_eq!(res.matches[0].line, Some(2));
+    }
+
+    // `metadata_only: true` must reject `since_sha256`, `outline`, `symbol`, and inline `#Symbol`.
+    let sha = "0123456789ab";
+    for bad in [
+        serde_json::json!({"path": "sample.rs", "metadata_only": true, "since_sha256": sha}),
+        serde_json::json!({"path": "sample.rs", "metadata_only": true, "outline": true}),
+        serde_json::json!({"path": "sample.rs", "metadata_only": true, "symbol": "target"}),
+        serde_json::json!({"path": "sample.rs#target", "metadata_only": true}),
+    ] {
+        let args: ReadArgs = serde_json::from_value(bad.clone()).unwrap();
+        let err = read_with_cache(d.path(), &args, &policy, "u1", None).unwrap_err();
+        assert_eq!(
+            err.code,
+            Code::InvalidArguments,
+            "expected InvalidArguments for {bad}"
+        );
+    }
+}

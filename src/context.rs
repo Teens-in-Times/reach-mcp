@@ -32,7 +32,7 @@ pub struct ErrorSnippet {
     pub snippet: String,
 }
 
-static PATTERNS: LazyLock<[Regex; 3]> = LazyLock::new(|| {
+static PATTERNS: LazyLock<[Regex; 7]> = LazyLock::new(|| {
     [
         // Python tracebacks: File "path/to/file.py", line 42
         Regex::new(r#"File "([^"\r\n]+)", line (\d+)"#).expect("python error regex"),
@@ -42,6 +42,18 @@ static PATTERNS: LazyLock<[Regex; 3]> = LazyLock::new(|| {
         // Rust / Go / TS / JS / gcc / clang / ESLint: `--> path:42:10` or `path:42`
         Regex::new(r#"(?m)(?:^|[\s(>\["']|-->\s*)((?:[A-Za-z]:[\\/])?[^\s"':()<>|?*\[\]]+\.[A-Za-z0-9_]+):(\d+)(?::\d+)?"#)
             .expect("colon error regex"),
+        // MSVC / MSBuild absolute paths with single-space segments
+        Regex::new(r#"(?m)(?:^|[\s(>\["'])((?:[A-Za-z]:[\\/]|/)[^\s"':()<>|?*\[\]]+(?: [^\s"':()<>|?*\[\]]+)+\.[A-Za-z0-9_]+)\((\d+)(?:,\d+)?\)"#)
+            .expect("msvc abs spaced error regex"),
+        // MSVC / MSBuild relative paths with single-space segments (anchored)
+        Regex::new(r#"(?m)(?:^[ \t]*|[:(\["'][ \t]*)([^\s"':()<>|?*\[\]]+(?: [^\s"':()<>|?*\[\]]+)+\.[A-Za-z0-9_]+)\((\d+)(?:,\d+)?\)"#)
+            .expect("msvc rel spaced error regex"),
+        // Colon absolute paths with single-space segments
+        Regex::new(r#"(?m)(?:^|[\s(>\["']|-->[ \t]*)((?:[A-Za-z]:[\\/]|/)[^\s"':()<>|?*\[\]]+(?: [^\s"':()<>|?*\[\]]+)+\.[A-Za-z0-9_]+):(\d+)(?::\d+)?"#)
+            .expect("colon abs spaced error regex"),
+        // Colon relative paths with single-space segments (anchored)
+        Regex::new(r#"(?m)(?:^[ \t]*|-->[ \t]*|[:(\["'][ \t]*)([^\s"':()<>|?*\[\]]+(?: [^\s"':()<>|?*\[\]]+)+\.[A-Za-z0-9_]+):(\d+)(?::\d+)?"#)
+            .expect("colon rel spaced error regex"),
     ]
 });
 
@@ -406,5 +418,70 @@ mod tests {
             diff.len()
         );
         assert!(diff.ends_with("[diff truncated]"));
+    }
+
+    #[test]
+    fn extracts_error_snippets_for_paths_with_spaces_without_swallowing_log_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let spaced_dir = dir.path().join("my dir");
+        std::fs::create_dir_all(&spaced_dir).unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            spaced_dir.join("main.rs"),
+            "fn a() {}\nfn b() {\n    let bad = 1;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            spaced_dir.join("my file.cpp"),
+            "int ok = 0;\nint broken = undeclared;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/plain.rs"),
+            "fn f() {\n    panic!();\n}\n",
+        )
+        .unwrap();
+
+        let cfg = Config {
+            listen: "127.0.0.1:42373".parse().unwrap(),
+            auth_file: dir.path().join("auth.json"),
+            default_cwd: dir.path().to_path_buf(),
+            state_dir: dir.path().join("state"),
+            ssh: None,
+            requests_per_minute: 240,
+            admin: None,
+            protected_paths: vec![],
+            shell: crate::ShellKind::Auto,
+            exec_limits: crate::config::ExecLimits::default(),
+            durability: Default::default(),
+            js_engine: Default::default(),
+            default_max_output_tokens: None,
+        };
+        let base = BasePolicy::new(&cfg).unwrap();
+        let policy = Policy::with_base(&base, &cfg, &Principal::full("t")).unwrap();
+
+        let stderr = "error[E0425]: fail\n --> my dir/main.rs:3:5\nmy dir/my file.cpp(2,14): error C2065\nbuild failed at src/plain.rs:2:5\n";
+        let snippets = extract_error_context(dir.path(), &policy, "", stderr, None, None);
+        assert_eq!(snippets.len(), 3, "{snippets:?}");
+        assert!(snippets[0].snippet.contains(">    3 |     let bad = 1;"));
+        assert!(
+            snippets[1]
+                .snippet
+                .contains(">    2 | int broken = undeclared;")
+        );
+        assert!(snippets[2].snippet.contains(">    2 |     panic!();"));
+
+        // Absolute path with spaces after multi-word log prefix also matches cleanly.
+        let abs_stderr = format!(
+            "build failed at {}:3:5\n",
+            spaced_dir.join("main.rs").display()
+        );
+        let abs_snippets = extract_error_context(dir.path(), &policy, "", &abs_stderr, None, None);
+        assert_eq!(abs_snippets.len(), 1, "{abs_snippets:?}");
+        assert!(
+            abs_snippets[0]
+                .snippet
+                .contains(">    3 |     let bad = 1;")
+        );
     }
 }

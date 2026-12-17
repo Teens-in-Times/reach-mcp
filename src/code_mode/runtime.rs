@@ -54,6 +54,7 @@ struct RuntimeState {
     terminated_flag: Arc<AtomicBool>,
     yield_sent_this_turn: bool,
     yield_queued: Option<Arc<AtomicBool>>,
+    unhandled_rejections: UnhandledRejections,
 }
 
 enum CompletionState {
@@ -266,6 +267,7 @@ pub(crate) fn run_warm_isolate(
     }));
     isolate.add_near_heap_limit_callback(near_heap_limit, oom_ptr as *mut c_void);
     isolate.set_host_import_module_dynamically_callback(dynamic_import_callback);
+    isolate.set_promise_reject_callback(promise_reject_callback);
 
     let mut guarded = GuardedIsolate {
         isolate: Some(isolate),
@@ -323,6 +325,7 @@ pub(crate) fn run_warm_isolate(
             terminated_flag: Arc::clone(&terminated_flag),
             yield_sent_this_turn: false,
             yield_queued,
+            unhandled_rejections: UnhandledRejections::default(),
         });
 
         if let Err(err) = install_inputs(scope, install_inputs_fn, &inputs) {
@@ -754,12 +757,20 @@ fn completion_state(
         };
     }
     let Some(p) = pending_promise else {
-        return CompletionState::Completed { error_text: None };
+        let error_text = scope
+            .get_slot_mut::<RuntimeState>()
+            .and_then(|s| s.unhandled_rejections.take_error());
+        return CompletionState::Completed { error_text };
     };
     let promise = v8::Local::new(scope, p);
     match promise.state() {
         v8::PromiseState::Pending => CompletionState::Pending,
-        v8::PromiseState::Fulfilled => CompletionState::Completed { error_text: None },
+        v8::PromiseState::Fulfilled => {
+            let error_text = scope
+                .get_slot_mut::<RuntimeState>()
+                .and_then(|s| s.unhandled_rejections.take_error());
+            CompletionState::Completed { error_text }
+        }
         v8::PromiseState::Rejected => {
             let err = promise.result(scope);
             CompletionState::Completed {
@@ -1536,6 +1547,28 @@ fn invoke_timeout(scope: &mut v8::PinScope<'_, '_>, id: u64) -> Result<(), Strin
         return Err(extract_catch!(tc));
     }
     Ok(())
+}
+
+extern "C" fn promise_reject_callback(msg: v8::PromiseRejectMessage) {
+    v8::callback_scope!(unsafe scope, &msg);
+    let key = msg.get_promise().get_identity_hash().get() as u32 as u64;
+    match msg.get_event() {
+        v8::PromiseRejectEvent::PromiseRejectWithNoHandler => {
+            let text = msg
+                .get_value()
+                .map(|v| value_to_error_text(scope, v))
+                .unwrap_or_else(|| "Promise rejected".to_string());
+            if let Some(state) = scope.get_slot_mut::<RuntimeState>() {
+                state.unhandled_rejections.record(key, text);
+            }
+        }
+        v8::PromiseRejectEvent::PromiseHandlerAddedAfterReject => {
+            if let Some(state) = scope.get_slot_mut::<RuntimeState>() {
+                state.unhandled_rejections.mark_handled(key);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn resolve_module_callback<'s>(

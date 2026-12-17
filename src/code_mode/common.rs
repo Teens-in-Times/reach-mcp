@@ -435,3 +435,46 @@ pub(crate) fn parse_data_uri(uri: &str) -> Result<OutputItem, String> {
         .ok_or("data: URI must be base64-encoded")?;
     validate_image_item(mime, data)
 }
+
+pub(crate) const MAX_TRACKED_UNHANDLED_REJECTIONS: usize = 64;
+
+#[derive(Default)]
+pub(crate) struct UnhandledRejections {
+    entries: Vec<(u64, String)>,
+    overflow: usize,
+}
+
+impl UnhandledRejections {
+    pub(crate) fn record(&mut self, key: u64, message: String) {
+        if self.entries.len() < MAX_TRACKED_UNHANDLED_REJECTIONS {
+            self.entries.push((key, message));
+        } else {
+            self.overflow = self.overflow.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn mark_handled(&mut self, key: u64) {
+        if let Some(pos) = self.entries.iter().rposition(|(k, _)| *k == key) {
+            self.entries.remove(pos);
+        }
+    }
+
+    pub(crate) fn take_error(&mut self) -> Option<String> {
+        let total = self.entries.len().saturating_add(self.overflow);
+        if total == 0 {
+            return None;
+        }
+        let first = self.entries.first().map(|(_, m)| m.clone());
+        self.entries.clear();
+        self.overflow = 0;
+        let msg = match first {
+            Some(first) if total > 1 => format!(
+                "Unhandled promise rejection: {first} (+{} more unhandled rejection(s))",
+                total - 1
+            ),
+            Some(first) => format!("Unhandled promise rejection: {first}"),
+            None => format!("Unhandled promise rejection ({total} unhandled rejection(s))"),
+        };
+        Some(truncate_utf8(&msg, MAX_ERROR_TEXT_BYTES).0)
+    }
+}

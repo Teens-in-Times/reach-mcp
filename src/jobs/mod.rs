@@ -663,16 +663,22 @@ impl Jobs {
         let mut bytes = serde_json::to_vec(r)
             .map_err(|e| Failure::new(Code::Internal, e.to_string(), "Inspect task storage."))?;
         bytes.push(b'\n');
-        let target = self.root.join(format!("{}.json", r.task_id));
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target)?;
-        if let Err(e) = f.write_all(&bytes) {
-            drop(f);
-            let _ = fs::remove_file(&target);
-            return Err(e.into());
+        struct TempCleanup(Option<PathBuf>);
+        impl Drop for TempCleanup {
+            fn drop(&mut self) {
+                if let Some(p) = self.0.take() {
+                    let _ = fs::remove_file(p);
+                }
+            }
         }
+        let (tmp, mut f) = changes::create_temp_file(&self.root)?;
+        let mut guard = TempCleanup(Some(tmp.clone()));
+        let write_res = f.write_all(&bytes);
+        drop(f);
+        write_res?;
+        let target = self.root.join(format!("{}.json", r.task_id));
+        fs::rename(&tmp, &target)?;
+        guard.0 = None;
         Ok(())
     }
     fn persist_delta(&self, r: &Record) -> Result<()> {

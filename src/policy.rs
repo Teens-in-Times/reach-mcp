@@ -126,6 +126,25 @@ fn normalize(path: &Path) -> Result<PathBuf> {
         Some(Component::Prefix(p)) if p.kind().is_verbatim()
     );
 
+    let mut has_parent_dir = false;
+    for part in path.components() {
+        match part {
+            Component::ParentDir => has_parent_dir = true,
+            Component::Normal(_name) => {
+                #[cfg(windows)]
+                validate_windows_component(&_name.to_string_lossy(), is_verbatim)?;
+            }
+            _ => {}
+        }
+    }
+    if !has_parent_dir {
+        match std::fs::canonicalize(path) {
+            Ok(canon) => return Ok(canon),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+
     let mut resolved = PathBuf::new();
     let mut canonicalized = false;
     let mut in_missing_suffix = false;
