@@ -6,7 +6,7 @@ license = "MIT"
 description = "Independent native remote hand for an MCP client"
 
 [features]
-default = ["ast", "js-quickjs", "js-v8"]
+default = ["ast", "js-quickjs"]
 js-quickjs = ["dep:rquickjs"]
 js-v8 = ["dep:v8", "dep:deno_core_icudata"]
 ast = [

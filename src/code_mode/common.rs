@@ -99,7 +99,7 @@ pub(crate) enum EventSink {
     #[cfg(any(test, feature = "js-quickjs"))]
     Channel(tokio_mpsc::UnboundedSender<RuntimeEvent>),
     #[cfg(feature = "js-v8")]
-    Callback(Box<dyn FnMut(RuntimeEvent) + Send>),
+    Callback(Box<dyn FnMut(Option<RuntimeEvent>) + Send>),
 }
 
 impl EventSink {
@@ -111,7 +111,17 @@ impl EventSink {
                 let _ = tx.send(ev);
             }
             #[cfg(feature = "js-v8")]
-            Self::Callback(cb) => cb(ev),
+            Self::Callback(cb) => cb(Some(ev)),
+        }
+    }
+
+    #[cfg(feature = "js-v8")]
+    #[inline]
+    pub(crate) fn flush(&mut self) {
+        match self {
+            #[cfg(any(test, feature = "js-quickjs"))]
+            Self::Channel(_) => {}
+            Self::Callback(cb) => cb(None),
         }
     }
 }
@@ -135,6 +145,7 @@ pub(crate) enum RuntimeSender {
         tx: tokio_mpsc::Sender<super::worker::WriterCmd>,
         stopper: Arc<dyn Fn() + Send + Sync>,
         cell_active: Arc<AtomicBool>,
+        cell_seq: u64,
     },
     #[cfg(all(test, feature = "js-v8"))]
     V8InProcess {
@@ -149,12 +160,25 @@ impl RuntimeSender {
             #[cfg(feature = "js-quickjs")]
             Self::QuickJs { tx, .. } => tx.send(RuntimeCommand::ToolResponse { id, value }).is_ok(),
             #[cfg(feature = "js-v8")]
-            Self::V8Worker { tx, .. } => tx
-                .send(super::worker::WriterCmd::Msg(
-                    super::worker::ParentMsg::ToolResponse { id, value },
+            Self::V8Worker {
+                tx,
+                cell_active,
+                cell_seq,
+                ..
+            } => {
+                if !cell_active.load(std::sync::atomic::Ordering::Acquire) {
+                    return false;
+                }
+                tx.send(super::worker::WriterCmd::Msg(
+                    super::worker::ParentMsg::ToolResponse {
+                        cell_seq: *cell_seq,
+                        id,
+                        value,
+                    },
                 ))
                 .await
-                .is_ok(),
+                .is_ok()
+            }
             #[cfg(all(test, feature = "js-v8"))]
             Self::V8InProcess { tx, .. } => {
                 tx.send(RuntimeCommand::ToolResponse { id, value }).is_ok()
@@ -180,9 +204,18 @@ impl RuntimeSender {
                 })
                 .is_ok(),
             #[cfg(feature = "js-v8")]
-            Self::V8Worker { tx, .. } => tx
-                .send(super::worker::WriterCmd::Msg(
+            Self::V8Worker {
+                tx,
+                cell_active,
+                cell_seq,
+                ..
+            } => {
+                if !cell_active.load(std::sync::atomic::Ordering::Acquire) {
+                    return false;
+                }
+                tx.send(super::worker::WriterCmd::Msg(
                     super::worker::ParentMsg::ToolError {
+                        cell_seq: *cell_seq,
                         id,
                         error_text,
                         code,
@@ -190,7 +223,8 @@ impl RuntimeSender {
                     },
                 ))
                 .await
-                .is_ok(),
+                .is_ok()
+            }
             #[cfg(all(test, feature = "js-v8"))]
             Self::V8InProcess { tx, .. } => tx
                 .send(RuntimeCommand::ToolError {
@@ -222,8 +256,17 @@ impl RuntimeSender {
                 });
             }
             #[cfg(feature = "js-v8")]
-            Self::V8Worker { tx, .. } => {
+            Self::V8Worker {
+                tx,
+                cell_active,
+                cell_seq,
+                ..
+            } => {
+                if !cell_active.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
                 let cmd = super::worker::WriterCmd::Msg(super::worker::ParentMsg::ToolError {
+                    cell_seq: *cell_seq,
                     id,
                     error_text,
                     code,
@@ -231,8 +274,11 @@ impl RuntimeSender {
                 });
                 if let Err(tokio_mpsc::error::TrySendError::Full(msg)) = tx.try_send(cmd) {
                     let tx = tx.clone();
+                    let active = Arc::clone(cell_active);
                     tokio::spawn(async move {
-                        let _ = tx.send(msg).await;
+                        if active.load(std::sync::atomic::Ordering::Acquire) {
+                            let _ = tx.send(msg).await;
+                        }
                     });
                 }
             }
@@ -261,6 +307,7 @@ impl RuntimeSender {
                 tx,
                 stopper,
                 cell_active,
+                ..
             } => {
                 // Only kill the subprocess if this cell still owns it (never kill a worker
                 // that has already completed cleanly and returned to the pool).

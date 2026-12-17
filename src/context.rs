@@ -7,7 +7,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use similar::TextDiff;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt::{self, Write},
     path::{Path, PathBuf},
     sync::LazyLock,
@@ -122,6 +122,7 @@ pub fn extract_error_context(
 
     let mut out = Vec::new();
     let mut seen_canon: HashSet<(PathBuf, usize)> = HashSet::new();
+    let mut file_cache: HashMap<PathBuf, Option<(String, String)>> = HashMap::new();
     let mut used_bytes = 0usize;
     let canon_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
 
@@ -133,22 +134,24 @@ pub fn extract_error_context(
         let Ok(canon) = policy.check_canonical(&candidate) else {
             continue;
         };
-        let Ok(meta) = std::fs::metadata(&canon) else {
-            continue;
-        };
-        if !meta.is_file() || meta.len() > MAX_SNIPPET_FILE_BYTES {
-            continue;
-        }
         if !seen_canon.insert((canon.clone(), line)) {
             continue;
         }
-        let Ok(Some(bytes)) = changes::bytes(&canon) else {
+        let cached = file_cache.entry(canon.clone()).or_insert_with(|| {
+            let meta = std::fs::metadata(&canon).ok()?;
+            if !meta.is_file() || meta.len() > MAX_SNIPPET_FILE_BYTES {
+                return None;
+            }
+            let bytes = changes::bytes(&canon).ok()??;
+            let text = changes::text(&bytes).ok()?;
+            let body = text.strip_prefix('\u{feff}').unwrap_or(text).to_owned();
+            let full_hash = files::hash(&bytes);
+            let short = changes::short_hash(&full_hash).to_owned();
+            Some((body, short))
+        });
+        let Some((body, short)) = cached.as_ref() else {
             continue;
         };
-        let Ok(text) = changes::text(&bytes) else {
-            continue;
-        };
-        let body = text.strip_prefix('\u{feff}').unwrap_or(text);
         let lines: Vec<&str> = body.lines().collect();
         if lines.is_empty() || line > lines.len() {
             continue;
@@ -171,14 +174,12 @@ pub fn extract_error_context(
         }
         let entry_cost = snippet.len() + ENTRY_OVERHEAD;
         if used_bytes + entry_cost > MAX_TOTAL_BYTES {
-            break;
+            continue;
         }
         used_bytes += entry_cost;
-        let full_hash = files::hash(&bytes);
-        let short = changes::short_hash(&full_hash).to_owned();
         out.push(ErrorSnippet {
             path: relative_display_path(&canon, &canon_cwd),
-            sha256: short,
+            sha256: short.clone(),
             line,
             start_line: start + 1,
             snippet,
@@ -239,12 +240,23 @@ pub fn conflict_diff(
     expected_prefix: &str,
     current_bytes: &[u8],
 ) -> Option<String> {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    conflict_diff_canonical(cache, owner, &canon, expected_prefix, current_bytes)
+}
+
+pub fn conflict_diff_canonical(
+    cache: &files::SnapshotCache,
+    owner: &str,
+    canon_path: &Path,
+    expected_prefix: &str,
+    current_bytes: &[u8],
+) -> Option<String> {
     if !files::SnapshotCache::is_valid_prefix(expected_prefix)
         || current_bytes.len() > files::SnapshotCache::MAX_SINGLE_FILE
     {
         return None;
     }
-    let (_, old_bytes) = cache.get_prefix(owner, path, expected_prefix)?;
+    let (_, old_bytes) = cache.get_prefix_canonical(owner, canon_path, expected_prefix)?;
     let old_text = changes::text(&old_bytes).ok()?;
     let new_text = changes::text(current_bytes).ok()?;
     let mut cfg = TextDiff::configure();
@@ -298,6 +310,7 @@ mod tests {
             exec_limits: crate::config::ExecLimits::default(),
             durability: Default::default(),
             js_engine: Default::default(),
+            default_max_output_tokens: None,
         };
         let base = BasePolicy::new(&cfg).unwrap();
         let policy = Policy::with_base(&base, &cfg, &Principal::full("t")).unwrap();
@@ -365,6 +378,7 @@ mod tests {
             exec_limits: crate::config::ExecLimits::default(),
             durability: Default::default(),
             js_engine: Default::default(),
+            default_max_output_tokens: None,
         };
         let base = BasePolicy::new(&cfg).unwrap();
         let policy = Policy::with_base(&base, &cfg, &Principal::full("t")).unwrap();

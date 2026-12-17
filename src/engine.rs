@@ -42,15 +42,15 @@ impl Hand {
             "JS engine '{}' is not enabled in this build",
             config.js_engine.as_str()
         );
-        let code_mode = crate::code_mode::CodeMode::new_with_engine(config.js_engine);
+        let code_mode = crate::code_mode::CodeMode::new_with_engine(config.js_engine)
+            .with_default_max_output_tokens(config.default_max_output_tokens);
         Self::open_inner(config, code_mode)
     }
     /// Open `Hand` with an explicit `reach` worker executable path for Code Mode subprocesses.
     pub fn open_with_worker(config: Config, worker_exe: PathBuf) -> anyhow::Result<Self> {
-        Self::open_inner(
-            config,
-            crate::code_mode::CodeMode::with_worker_exe(worker_exe),
-        )
+        let code_mode = crate::code_mode::CodeMode::with_worker_exe(worker_exe)
+            .with_default_max_output_tokens(config.default_max_output_tokens);
+        Self::open_inner(config, code_mode)
     }
     fn open_inner(config: Config, code_mode: crate::code_mode::CodeMode) -> anyhow::Result<Self> {
         let jobs = Arc::new(Jobs::open_with_durability(
@@ -91,6 +91,7 @@ impl Hand {
         self.pwsh_pool.warm();
     }
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn has_warm_shell_standby(&self) -> bool {
         #[cfg(windows)]
         {
@@ -124,7 +125,10 @@ impl Work {
             Self::Shell(_) => Kind::Shell,
         }
     }
-    fn options(&mut self) -> (Option<PathBuf>, Option<Uuid>, bool, u64) {
+    fn options(
+        &mut self,
+        default_shell_wait_secs: Option<u64>,
+    ) -> (Option<PathBuf>, Option<Uuid>, bool, u64) {
         match self {
             Self::Mutation(m) => {
                 let (cwd, id, preview) = m.options();
@@ -135,7 +139,10 @@ impl Work {
                 a.cwd.take(),
                 a.operation_id.take(),
                 false,
-                a.wait_seconds.take().map(|n| n.get()).unwrap_or(10),
+                a.wait_seconds
+                    .take()
+                    .map(|n| n.get())
+                    .unwrap_or_else(|| default_shell_wait_secs.unwrap_or(10)),
             ),
         }
     }
@@ -203,14 +210,33 @@ pub(crate) struct Context<'a> {
     cancel: Option<Arc<AtomicBool>>,
     internal_task_id: Option<Uuid>,
     default_cwd: Option<&'a Path>,
+    default_shell_wait_secs: Option<u64>,
 }
 impl Hand {
+    fn validate_cwd_component_form(p: &Path) -> Result<()> {
+        if !p.is_absolute()
+            && (p.has_root()
+                || matches!(p.components().next(), Some(std::path::Component::Prefix(_))))
+        {
+            return Err(Failure::invalid(
+                "cwd must be either fully absolute or a plain relative path",
+            ));
+        }
+        Ok(())
+    }
     fn resolve_cwd_blocking(
         config: &Config,
         requested: Option<&Path>,
         default_cwd: Option<&Path>,
         p: &Principal,
+        policy: Option<&Policy>,
     ) -> Result<PathBuf> {
+        if let Some(d) = default_cwd {
+            Self::validate_cwd_component_form(d)?;
+        }
+        if let Some(req) = requested {
+            Self::validate_cwd_component_form(req)?;
+        }
         let root_base = p.roots.first().unwrap_or(&config.default_cwd);
         let base = match default_cwd {
             Some(d) if d.is_absolute() => d.to_path_buf(),
@@ -222,6 +248,16 @@ impl Hand {
             Some(req) => base.join(req),
             None => base,
         };
+        if let Some(pol) = policy {
+            let canon = pol.check_canonical(&candidate)?;
+            if !canon.is_dir() {
+                return Err(Failure::invalid(format!(
+                    "cwd must be an existing directory (resolved: {})",
+                    crate::policy::clean_path(&canon).display()
+                )));
+            }
+            return Ok(canon);
+        }
         if !candidate.is_dir() {
             return Err(Failure::invalid(format!(
                 "cwd must be an existing directory (resolved: {})",
@@ -236,14 +272,32 @@ impl Hand {
         default_cwd: Option<PathBuf>,
         p: &Principal,
     ) -> Result<PathBuf> {
+        let enforce_policy = !p.allows("Shell") && !p.allows("TerminalOpen");
+        self.resolve_cwd_checked(requested, default_cwd, p, enforce_policy)
+            .await
+    }
+    pub(crate) async fn resolve_cwd_checked(
+        &self,
+        requested: Option<PathBuf>,
+        default_cwd: Option<PathBuf>,
+        p: &Principal,
+        enforce_policy: bool,
+    ) -> Result<PathBuf> {
         let config = self.config.clone();
+        let base_policy = self.base_policy.clone();
         let principal = p.clone();
         blocking(move || {
+            let pol = if enforce_policy {
+                Some(Policy::with_base(&base_policy, &config, &principal)?)
+            } else {
+                None
+            };
             Self::resolve_cwd_blocking(
                 &config,
                 requested.as_deref(),
                 default_cwd.as_deref(),
                 &principal,
+                pol.as_ref(),
             )
         })
         .await
@@ -274,9 +328,11 @@ impl Hand {
             Some(cancel),
             internal_task_id,
             default_cwd,
+            None,
         )
         .await
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn execute_for_cancellable_raw(
         &self,
         p: &Principal,
@@ -285,6 +341,7 @@ impl Hand {
         cancel: Arc<AtomicBool>,
         internal_task_id: Option<Uuid>,
         default_cwd: Option<&Path>,
+        default_shell_wait_secs: Option<u64>,
     ) -> Result<Reply> {
         self.execute_operation_with_cancel(
             p,
@@ -292,11 +349,12 @@ impl Hand {
             Some(cancel),
             internal_task_id,
             default_cwd,
+            default_shell_wait_secs,
         )
         .await
     }
     pub async fn execute_operation(&self, p: &Principal, operation: Operation) -> Result<Reply> {
-        self.execute_operation_with_cancel(p, operation, None, None, None)
+        self.execute_operation_with_cancel(p, operation, None, None, None, None)
             .await
     }
     async fn execute_operation_with_cancel(
@@ -306,6 +364,7 @@ impl Hand {
         cancel: Option<Arc<AtomicBool>>,
         internal_task_id: Option<Uuid>,
         default_cwd: Option<&Path>,
+        default_shell_wait_secs: Option<u64>,
     ) -> Result<Reply> {
         if !p.allows(operation.name()) {
             return Err(Failure::new(
@@ -321,6 +380,7 @@ impl Hand {
                 cancel,
                 internal_task_id,
                 default_cwd,
+                default_shell_wait_secs,
             })
             .await
     }
@@ -331,8 +391,9 @@ impl Hand {
         cancel: Option<Arc<AtomicBool>>,
         internal_task_id: Option<Uuid>,
         default_cwd: Option<PathBuf>,
+        default_shell_wait_secs: Option<u64>,
     ) -> Result<MutationReply> {
-        let (req_cwd, id, preview, wait) = work.options();
+        let (req_cwd, id, preview, wait) = work.options(default_shell_wait_secs);
         let config = self.config.clone();
         let base_policy = self.base_policy.clone();
         let principal = p.clone();
@@ -344,22 +405,32 @@ impl Hand {
         let pwsh_pool = self.pwsh_pool.clone();
         if preview {
             return blocking(move || {
+                let policy = Policy::with_base(&base_policy, &config, &principal)?;
                 let cwd = Self::resolve_cwd_blocking(
                     &config,
                     req_cwd.as_deref(),
                     default_cwd.as_deref(),
                     &principal,
+                    Some(&policy),
                 )?;
-                let policy = Policy::with_base(&base_policy, &config, &principal)?;
-                if let Work::Mutation(m) = &work
-                    && let Some(path) = m.target()
-                {
-                    policy.check(&files::resolve(&cwd, path))?;
+                if let Work::Mutation(m) = &work {
+                    for path in m.targets() {
+                        policy.check_canonical_no_follow_leaf(&files::resolve(&cwd, path))?;
+                    }
                 }
+                let can_read = principal.allows("Read");
                 let plan = work.plan(&cwd, &policy, &jobs, &owner).map_err(|err| {
-                    enrich_conflict(err, &work, &cwd, &policy, &principal, &snapshots)
+                    if can_read {
+                        enrich_conflict(err, &work, &cwd, &policy, &principal, &snapshots)
+                    } else {
+                        scrub_write_only_error(err, &work)
+                    }
                 })?;
-                changes::execute(&plan, true)
+                let mut receipt = changes::execute(&plan, true)?;
+                if !can_read {
+                    scrub_write_only_receipt(&mut receipt, true);
+                }
+                Ok(receipt)
             })
             .await
             .map(MutationReply::Preview);
@@ -379,12 +450,6 @@ impl Hand {
             if is_cancelled() {
                 return Err(cancelled_failure());
             }
-            let cwd = Self::resolve_cwd_blocking(
-                &config,
-                req_cwd.as_deref(),
-                default_cwd.as_deref(),
-                &principal,
-            )?;
             let is_shell = matches!(&work, Work::Shell(_));
             let can_read = principal.allows("Read");
             let policy = if is_shell {
@@ -394,14 +459,25 @@ impl Hand {
                     None
                 }
             } else {
-                let pol = Policy::with_base(&base_policy, &config, &principal)?;
-                if let Work::Mutation(m) = &work
-                    && let Some(path) = m.target()
-                {
-                    pol.check(&files::resolve(&cwd, path))?;
-                }
-                Some(pol)
+                Some(Policy::with_base(&base_policy, &config, &principal)?)
             };
+            let cwd = Self::resolve_cwd_blocking(
+                &config,
+                req_cwd.as_deref(),
+                default_cwd.as_deref(),
+                &principal,
+                if is_shell { None } else { policy.as_ref() },
+            )?;
+            if !is_shell {
+                let pol = policy.as_ref().expect("file mutation policy");
+                if let Work::Mutation(m) = &work {
+                    for path in m.targets() {
+                        pol.check_canonical_no_follow_leaf(&files::resolve(&cwd, path))?;
+                    }
+                } else if let Work::Recover(a) = &work {
+                    ended_task(&jobs, &owner, a.source_task_id)?;
+                }
+            }
             let fast_permit = jobs.slots.clone().try_acquire_owned().ok();
             let (fast_permit, fast_gate) = match fast_permit {
                 Some(p) if is_shell => (Some(p), None),
@@ -423,14 +499,15 @@ impl Hand {
             )?;
             if !created {
                 if is_cancelled() {
-                    let _ = jobs.cancel(&task);
+                    return Err(cancelled_failure());
                 }
                 return Ok(SubmitOutcome::Pending(task));
             }
             if !is_shell && fast_permit.is_some() && fast_gate.is_some() {
                 let _permit = fast_permit;
                 let _gate = fast_gate;
-                if is_cancelled() {
+                let _active_guard = crate::jobs::ActiveTaskGuard::new(jobs.clone(), task.clone());
+                if is_cancelled() || task.cancel.is_cancelled() {
                     let report = jobs.finish_and_snapshot(
                         &task,
                         Completion::Cancelled {
@@ -525,13 +602,14 @@ impl Context<'_> {
         let principal = self.principal.clone();
         let default_cwd = self.default_cwd.map(Path::to_path_buf);
         blocking(move || {
+            let policy = Policy::with_base(&base_policy, &config, &principal)?;
             let cwd = Hand::resolve_cwd_blocking(
                 &config,
                 a.cwd.as_deref(),
                 default_cwd.as_deref(),
                 &principal,
+                Some(&policy),
             )?;
-            let policy = Policy::with_base(&base_policy, &config, &principal)?;
             files::read_with_cache(&cwd, &a, &policy, &principal.id, Some(&snapshots))
         })
         .await
@@ -542,13 +620,14 @@ impl Context<'_> {
         let principal = self.principal.clone();
         let default_cwd = self.default_cwd.map(Path::to_path_buf);
         blocking(move || {
+            let policy = Policy::with_base(&base_policy, &config, &principal)?;
             let cwd = Hand::resolve_cwd_blocking(
                 &config,
                 a.cwd.as_deref(),
                 default_cwd.as_deref(),
                 &principal,
+                Some(&policy),
             )?;
-            let policy = Policy::with_base(&base_policy, &config, &principal)?;
             files::search(&cwd, files::Search::Glob(&a), &policy)
         })
         .await
@@ -559,13 +638,14 @@ impl Context<'_> {
         let principal = self.principal.clone();
         let default_cwd = self.default_cwd.map(Path::to_path_buf);
         blocking(move || {
+            let policy = Policy::with_base(&base_policy, &config, &principal)?;
             let cwd = Hand::resolve_cwd_blocking(
                 &config,
                 a.cwd.as_deref(),
                 default_cwd.as_deref(),
                 &principal,
+                Some(&policy),
             )?;
-            let policy = Policy::with_base(&base_policy, &config, &principal)?;
             files::search(&cwd, files::Search::Grep(&a), &policy)
         })
         .await
@@ -576,13 +656,14 @@ impl Context<'_> {
         let principal = self.principal.clone();
         let default_cwd = self.default_cwd.map(Path::to_path_buf);
         blocking(move || {
+            let policy = Policy::with_base(&base_policy, &config, &principal)?;
             let cwd = Hand::resolve_cwd_blocking(
                 &config,
                 a.cwd.as_deref(),
                 default_cwd.as_deref(),
                 &principal,
+                Some(&policy),
             )?;
-            let policy = Policy::with_base(&base_policy, &config, &principal)?;
             crate::image::load(&cwd, &a, &policy)
         })
         .await
@@ -600,6 +681,7 @@ impl Context<'_> {
                 self.cancel.clone(),
                 self.internal_task_id,
                 self.default_cwd.map(Path::to_path_buf),
+                self.default_shell_wait_secs,
             )
             .await
     }
@@ -609,28 +691,39 @@ impl Context<'_> {
                 "`expected_sha256` cannot be combined with `empty_dir: true`",
             ));
         }
+        if a.operation_id.is_some() {
+            return Err(Failure::invalid(
+                "`operation_id` cannot be combined with `empty_dir: true`",
+            ));
+        }
         if self.is_cancelled() {
             return Err(cancelled_failure());
         }
-        let _gate = self.hand.jobs.mutation_gate.clone().lock_owned().await;
+        let gate = if a.preview {
+            None
+        } else {
+            Some(self.hand.jobs.mutation_gate.clone().lock_owned().await)
+        };
         let config = self.hand.config.clone();
         let base_policy = self.hand.base_policy.clone();
         let principal = self.principal.clone();
         let default_cwd = self.default_cwd.map(Path::to_path_buf);
         let cancel = self.cancel.clone();
         blocking(move || {
+            let _gate = gate;
             if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
                 return Err(cancelled_failure());
             }
+            let policy = Policy::with_base(&base_policy, &config, &principal)?;
             let cwd = Hand::resolve_cwd_blocking(
                 &config,
                 a.cwd.as_deref(),
                 default_cwd.as_deref(),
                 &principal,
+                Some(&policy),
             )?;
-            let path = strip_trailing_dir_seps(&files::resolve(&cwd, &a.path));
-            let policy = Policy::with_base(&base_policy, &config, &principal)?;
-            policy.check(&path)?;
+            let raw_path = strip_trailing_dir_seps(&files::resolve(&cwd, &a.path));
+            let path = policy.check_canonical_no_follow_leaf(&raw_path)?;
             if policy.is_root(&path)? {
                 return Err(Failure::new(
                     Code::PermissionDenied,
@@ -751,6 +844,23 @@ impl Context<'_> {
                 "Invalid shell environment variables (max 128 entries / 16 KiB)",
             ));
         }
+        if let Some(cmd) = &a.command {
+            if cmd.contains('\0') {
+                return Err(Failure::invalid("Shell command must not contain NUL bytes"));
+            }
+            if cmd.len() > 256 * 1024 {
+                return Err(Failure::invalid("Shell command exceeds 256 KiB"));
+            }
+        }
+        if let Some(argv) = &a.argv {
+            let total: usize = argv.iter().map(String::len).sum();
+            if argv.iter().any(|arg| arg.contains('\0')) {
+                return Err(Failure::invalid("Shell argv must not contain NUL bytes"));
+            }
+            if total > 256 * 1024 {
+                return Err(Failure::invalid("Shell argv exceeds 256 KiB"));
+            }
+        }
         if a.stdin.as_ref().is_some_and(|s| s.len() > 256 * 1024) {
             return Err(Failure::invalid("Shell stdin exceeds 256 KiB"));
         }
@@ -762,6 +872,7 @@ impl Context<'_> {
                 self.cancel.clone(),
                 self.internal_task_id,
                 self.default_cwd.map(Path::to_path_buf),
+                self.default_shell_wait_secs,
             )
             .await?
         else {
@@ -795,6 +906,7 @@ impl Context<'_> {
                     self.cancel.clone(),
                     self.internal_task_id,
                     self.default_cwd.map(Path::to_path_buf),
+                    None,
                 )
                 .await
                 .map(results::RecoveryReply::Mutation)
@@ -811,7 +923,16 @@ impl Context<'_> {
             ))
         } else {
             let cwd = match a.cwd {
-                Some(c) => Some(self.cwd(Some(c)).await?),
+                Some(c) => Some(
+                    self.hand
+                        .resolve_cwd_checked(
+                            Some(c),
+                            self.default_cwd.map(Path::to_path_buf),
+                            self.principal,
+                            true,
+                        )
+                        .await?,
+                ),
                 None => None,
             };
             Ok(results::TasksReply::List(self.hand.jobs.list(
@@ -822,6 +943,9 @@ impl Context<'_> {
         }
     }
     pub(crate) async fn cancel(self, a: TaskId) -> Result<crate::jobs::Report> {
+        if self.is_cancelled() {
+            return Err(cancelled_failure());
+        }
         let t = self.hand.jobs.get_owned(&self.principal.id, a.task_id)?;
         self.hand.jobs.cancel(&t)?;
         Ok(self.hand.jobs.report(&t, 10).await)
@@ -842,6 +966,9 @@ impl Context<'_> {
             .await
     }
     pub(crate) async fn input(self, a: InputArgs) -> Result<results::InputReceipt> {
+        if self.is_cancelled() {
+            return Err(cancelled_failure());
+        }
         let t = self.hand.jobs.get_owned(&self.principal.id, a.task_id)?;
         self.hand.jobs.input(&t, &a.text, a.eof).await?;
         Ok(results::InputReceipt {
@@ -1014,13 +1141,15 @@ fn enrich_conflict_for(
         && files::SnapshotCache::is_valid_prefix(expected)
     {
         let resolved = files::resolve(cwd, path);
-        if policy.check(&resolved).is_ok()
-            && let Ok(meta) = std::fs::metadata(&resolved)
-            && meta.len() as usize <= files::SnapshotCache::MAX_SINGLE_FILE
-            && let Ok(Some(current)) = changes::bytes(&resolved)
+        if let Ok(canon) = policy.check_canonical(&resolved)
+            && let Ok(meta) = std::fs::metadata(&canon)
+            && meta.is_file()
+            && meta.len() <= files::SnapshotCache::MAX_SINGLE_FILE as u64
+            && let Ok(Some(current)) = changes::bytes(&canon)
             && !files::hash(&current).starts_with(&expected.trim().to_ascii_lowercase())
-            && let Some(diff) =
-                crate::context::conflict_diff(snapshots, owner, &resolved, expected, &current)
+            && let Some(diff) = crate::context::conflict_diff_canonical(
+                snapshots, owner, &canon, expected, &current,
+            )
         {
             err.recovery = format!(
                 "Changes since your expected version (use current v= above to reconcile without re-reading):\n{diff}"
@@ -1050,6 +1179,7 @@ async fn run_work(
     fast_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     fast_gate: Option<tokio::sync::OwnedMutexGuard<()>>,
 ) {
+    let _active_guard = crate::jobs::ActiveTaskGuard::new(jobs.clone(), task.clone());
     let already_running = fast_permit.is_some();
     let _permit = match fast_permit {
         Some(p) => p,
@@ -1184,6 +1314,46 @@ async fn run_work(
     .await;
 }
 
+fn scrub_write_only_error(mut err: Failure, work: &Work) -> Failure {
+    match err.code {
+        Code::Conflict => {
+            if matches!(work, Work::Mutation(Mutation::Edit(_))) {
+                err.message = "Edit target did not match current file".into();
+                err.recovery = "Verify expected_sha256 and target text before retrying.".into();
+            } else if err.message.contains("current v=") {
+                err.message = "Version mismatch against current file".into();
+                err.recovery = "Provide the current file version before retrying.".into();
+            } else if matches!(work, Work::Mutation(Mutation::ApplyPatch(_))) {
+                err.message = "Patch context did not match current file".into();
+                err.recovery = "Verify expected_sha256 and patch context before retrying.".into();
+            }
+        }
+        Code::AmbiguousMatch => {
+            err.message = "Target text matched multiple locations".into();
+            err.recovery = "Provide more surrounding context to disambiguate.".into();
+        }
+        Code::InvalidArguments
+            if err.message.contains("exceeds ") && err.message.contains(" lines") =>
+        {
+            err.message = "Line range is out of bounds for the current file".into();
+        }
+        _ => {}
+    }
+    err
+}
+
+fn scrub_write_only_receipt(receipt: &mut crate::changes::Receipt, is_preview: bool) {
+    for f in &mut receipt.files {
+        f.diff.clear();
+        f.diff_truncated = false;
+        if is_preview {
+            f.before_sha256 = None;
+            f.added_lines = 0;
+            f.removed_lines = 0;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_mutation_blocking(
     jobs: &Jobs,
@@ -1200,7 +1370,7 @@ fn execute_mutation_blocking(
         if can_read {
             enrich_conflict_for(err, work, cwd, policy, owner, snapshots)
         } else {
-            err
+            scrub_write_only_error(err, work)
         }
     })?;
     let committed = crate::journal::commit_with_durability(
@@ -1215,20 +1385,30 @@ fn execute_mutation_blocking(
         .recovery_bytes
         .store(committed.disk_bytes, Ordering::Release);
     tracked.recovery.store(true, Ordering::Release);
-    let output = TaskOutput::Files(committed.receipt.clone());
+    let mut out_receipt = committed.receipt.clone();
+    if !can_read {
+        scrub_write_only_receipt(&mut out_receipt, false);
+    }
+    let output = TaskOutput::Files(out_receipt);
     if committed.receipt.success {
         for (change, file_rec) in changes.iter().zip(committed.receipt.files.iter()) {
             if file_rec.outcome == changes::Outcome::Applied {
                 if let (Some(after), Some(sha)) = (&change.after, &file_rec.proposed_sha256)
                     && after.len() <= files::SnapshotCache::MAX_SINGLE_FILE
                 {
-                    let stamp = std::fs::metadata(&change.path)
-                        .ok()
-                        .and_then(|m| m.modified().ok().map(|t| (m.len(), t)));
-                    snapshots.insert_with_stamp(owner, &change.path, sha, after.clone(), stamp);
-                } else if change.after.is_none() {
+                    snapshots.insert_with_stamp(owner, &change.path, sha, after.clone(), None);
+                } else {
                     snapshots.invalidate_fresh(owner, &change.path);
                 }
+            }
+        }
+    } else {
+        for (change, file_rec) in changes.iter().zip(committed.receipt.files.iter()) {
+            if matches!(
+                file_rec.outcome,
+                changes::Outcome::Applied | changes::Outcome::RollbackFailed
+            ) {
+                snapshots.invalidate_fresh(owner, &change.path);
             }
         }
     }

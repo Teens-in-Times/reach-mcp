@@ -4,7 +4,10 @@ use crate::{
     policy::Policy,
 };
 use base64::Engine;
-use image::{GenericImageView, ImageFormat, codecs::jpeg::JpegEncoder, imageops::FilterType};
+use image::{
+    DynamicImage, GenericImageView, ImageDecoder, ImageFormat, Limits, codecs::jpeg::JpegEncoder,
+    imageops::FilterType, metadata::Orientation,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Cursor, Read},
@@ -15,6 +18,9 @@ pub const DEFAULT_MAX_DIM: u32 = 1568;
 const MAX_WIRE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SOURCE_BYTES: usize = 32 * 1024 * 1024;
 const TRANSCODE_THRESHOLD_BYTES: usize = 512 * 1024;
+const MAX_IMAGE_DIM: u32 = 16384;
+const MAX_IMAGE_PIXELS: u64 = 64_000_000;
+const MAX_DECODE_ALLOC: u64 = 128 * 1024 * 1024;
 
 use crate::util::is_false;
 
@@ -52,6 +58,33 @@ impl Default for Options {
             original: false,
         }
     }
+}
+
+fn is_animated_webp(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || !bytes.starts_with(b"RIFF") || &bytes[8..12] != b"WEBP" {
+        return false;
+    }
+    let mut pos = 12usize;
+    while let Some(header) = bytes.get(pos..pos + 8) {
+        let fourcc = &header[0..4];
+        let chunk_len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+        let payload_start = pos + 8;
+        if fourcc == b"ANIM" {
+            return true;
+        }
+        if fourcc == b"VP8X"
+            && let Some(&flags) = bytes.get(payload_start)
+            && (flags & 0x02) != 0
+        {
+            return true;
+        }
+        let padded = chunk_len.saturating_add(chunk_len & 1);
+        match payload_start.checked_add(padded) {
+            Some(next) if next > pos => pos = next,
+            _ => break,
+        }
+    }
+    false
 }
 
 pub fn load_open(path: PathBuf, file: std::fs::File) -> Result<Image> {
@@ -93,65 +126,122 @@ pub fn load_bytes_with_options(path: PathBuf, raw: Vec<u8>, opts: Options) -> Re
 
     let mut out_bytes = raw;
     let mut out_mime = orig_mime.to_owned();
-    let mut width = None;
-    let mut height = None;
-    let mut original_width = None;
-    let mut original_height = None;
-    let mut resized = false;
 
-    // Fast header-only dimension probe: skips full pixel decode whenever no resize/transcode is needed.
+    // Fast header-only dimension probe: reject invalid/zero headers and decompression bombs pre-decode.
     let header_dims = image::ImageReader::new(Cursor::new(&out_bytes))
         .with_guessed_format()
         .ok()
         .and_then(|r| r.into_dimensions().ok());
-    if let Some((ow, oh)) = header_dims {
-        width = Some(ow);
-        height = Some(oh);
-        let need_resize = !opts.original && (ow > opts.max_dim || oh > opts.max_dim);
-        let need_shrink = !opts.original && out_bytes.len() > TRANSCODE_THRESHOLD_BYTES;
-        if (need_resize || need_shrink)
-            && let Ok(decoded) = image::load_from_memory(&out_bytes)
-        {
-            let processed = if need_resize {
-                decoded.resize(opts.max_dim, opts.max_dim, FilterType::Triangle)
-            } else {
-                decoded
-            };
-            let (nw, nh) = processed.dimensions();
-            let has_alpha = processed.color().has_alpha()
-                && match processed.as_rgba8() {
-                    Some(rgba) => rgba.pixels().any(|p| p[3] < 255),
-                    None => processed.to_rgba8().pixels().any(|p| p[3] < 255),
+    let (ow, oh) = match header_dims {
+        Some((w, h)) if w > 0 && h > 0 => (w, h),
+        _ => {
+            return Err(Failure::invalid(
+                "Invalid or corrupted image header (missing or zero dimensions)",
+            ));
+        }
+    };
+    if ow > MAX_IMAGE_DIM || oh > MAX_IMAGE_DIM || (ow as u64) * (oh as u64) > MAX_IMAGE_PIXELS {
+        return Err(Failure::invalid(format!(
+            "Image dimensions {ow}x{oh} exceed maximum allowed ({MAX_IMAGE_DIM}px per side, {MAX_IMAGE_PIXELS} pixels)"
+        )));
+    }
+
+    let mut width = Some(ow);
+    let mut height = Some(oh);
+    let mut original_width = None;
+    let mut original_height = None;
+    let mut resized = false;
+
+    let is_animated =
+        orig_mime == "image/gif" || (orig_mime == "image/webp" && is_animated_webp(&out_bytes));
+    let need_resize = !opts.original && (ow > opts.max_dim || oh > opts.max_dim);
+    let must_reencode = need_resize || out_bytes.len() > MAX_WIRE_BYTES;
+    let skip_reencode_animated = is_animated && !need_resize && out_bytes.len() <= MAX_WIRE_BYTES;
+    let need_shrink =
+        !opts.original && !skip_reencode_animated && out_bytes.len() > TRANSCODE_THRESHOLD_BYTES;
+
+    if must_reencode || need_shrink {
+        let decode_res = (|| -> std::result::Result<DynamicImage, String> {
+            let mut reader = image::ImageReader::new(Cursor::new(&out_bytes))
+                .with_guessed_format()
+                .map_err(|e| format!("Failed to read image format: {e}"))?;
+            let mut limits = Limits::default();
+            limits.max_image_width = Some(MAX_IMAGE_DIM);
+            limits.max_image_height = Some(MAX_IMAGE_DIM);
+            limits.max_alloc = Some(MAX_DECODE_ALLOC);
+            reader.limits(limits);
+            let mut decoder = reader
+                .into_decoder()
+                .map_err(|e| format!("Failed to initialize image decoder: {e}"))?;
+            let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+            let mut decoded = DynamicImage::from_decoder(decoder)
+                .map_err(|e| format!("Failed to decode image: {e}"))?;
+            decoded.apply_orientation(orientation);
+            Ok(decoded)
+        })();
+        match decode_res {
+            Ok(decoded) => {
+                let (dw, dh) = decoded.dimensions();
+                let need_resize_after_orient =
+                    !opts.original && (dw > opts.max_dim || dh > opts.max_dim);
+                let processed = if need_resize_after_orient {
+                    decoded.resize(opts.max_dim, opts.max_dim, FilterType::Triangle)
+                } else {
+                    decoded
                 };
-            let mut encoded = Vec::new();
-            let candidate_mime = if has_alpha {
-                if processed
-                    .write_to(&mut Cursor::new(&mut encoded), ImageFormat::Png)
-                    .is_ok()
-                {
-                    Some("image/png")
+                let (nw, nh) = processed.dimensions();
+                let has_alpha = processed.color().has_alpha()
+                    && match processed.as_rgba8() {
+                        Some(rgba) => rgba.pixels().any(|p| p[3] < 255),
+                        None => processed.to_rgba8().pixels().any(|p| p[3] < 255),
+                    };
+                let mut encoded = Vec::new();
+                let candidate_mime = if has_alpha {
+                    if processed
+                        .write_to(&mut Cursor::new(&mut encoded), ImageFormat::Png)
+                        .is_ok()
+                    {
+                        Some("image/png")
+                    } else {
+                        None
+                    }
                 } else {
-                    None
+                    let rgb = processed.into_rgb8();
+                    let mut enc = JpegEncoder::new_with_quality(&mut encoded, 88);
+                    if enc.encode_image(&rgb).is_ok() {
+                        Some("image/jpeg")
+                    } else {
+                        None
+                    }
+                };
+                match candidate_mime {
+                    Some(cmime)
+                        if need_resize
+                            || need_resize_after_orient
+                            || out_bytes.len() > MAX_WIRE_BYTES
+                            || encoded.len() < out_bytes.len() =>
+                    {
+                        let dims_changed = (nw, nh) != (ow, oh);
+                        if dims_changed {
+                            original_width = Some(ow);
+                            original_height = Some(oh);
+                            resized = true;
+                        }
+                        width = Some(nw);
+                        height = Some(nh);
+                        out_bytes = encoded;
+                        out_mime = cmime.to_owned();
+                    }
+                    None if must_reencode => {
+                        return Err(Failure::invalid("Failed to re-encode resized image"));
+                    }
+                    _ => {}
                 }
-            } else {
-                let rgb = processed.into_rgb8();
-                let mut enc = JpegEncoder::new_with_quality(&mut encoded, 88);
-                if enc.encode_image(&rgb).is_ok() {
-                    Some("image/jpeg")
-                } else {
-                    None
+            }
+            Err(msg) => {
+                if must_reencode {
+                    return Err(Failure::invalid(msg));
                 }
-            };
-            if let Some(cmime) = candidate_mime
-                && (need_resize || encoded.len() < out_bytes.len())
-            {
-                original_width = Some(ow);
-                original_height = Some(oh);
-                width = Some(nw);
-                height = Some(nh);
-                out_bytes = encoded;
-                out_mime = cmime.to_owned();
-                resized = true;
             }
         }
     }
@@ -191,7 +281,7 @@ pub fn detect_mime(bytes: &[u8]) -> Option<&'static str> {
 
 pub fn load(cwd: &Path, args: &ImageArgs, policy: &Policy) -> Result<Image> {
     let path = crate::files::resolve(cwd, &args.path);
-    policy.check(&path)?;
+    let path = policy.check_canonical(&path)?;
     let file = std::fs::File::open(&path).map_err(|e| {
         if crate::changes::exclusive(&e) {
             crate::changes::exclusively_held()
@@ -212,6 +302,7 @@ pub fn load(cwd: &Path, args: &ImageArgs, policy: &Policy) -> Result<Image> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::Code;
 
     #[test]
     fn auto_resizes_large_images_and_honors_original_opt_out() {
@@ -255,5 +346,30 @@ mod tests {
         assert_eq!(full.mime_type, "image/png");
         assert_eq!(full.bytes, orig_bytes);
         assert_eq!(full.sha256, resized.sha256);
+    }
+
+    #[test]
+    fn rejects_forged_png_bomb_and_truncated_jpeg() {
+        // Forged 30000x30000 PNG IHDR header
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&30_000u32.to_be_bytes());
+        png.extend_from_slice(&30_000u32.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0]); // bit depth, color type, compression, filter, interlace
+        png.extend_from_slice(&0u32.to_be_bytes()); // dummy CRC (dimensions probe reads IHDR width/height)
+        let err = load_bytes_with_options(PathBuf::from("bomb.png"), png, Options::default())
+            .unwrap_err();
+        assert_eq!(err.code, Code::InvalidArguments);
+
+        // Truncated JPEG
+        let err = load_bytes_with_options(
+            PathBuf::from("trunc.jpg"),
+            b"\xff\xd8\xff".to_vec(),
+            Options::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, Code::InvalidArguments);
     }
 }

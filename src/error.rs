@@ -81,6 +81,7 @@ impl From<anyhow::Error> for Failure {
             .map_or(Code::Internal, |io| match io.kind() {
                 std::io::ErrorKind::NotFound => Code::NotFound,
                 std::io::ErrorKind::PermissionDenied => Code::PermissionDenied,
+                std::io::ErrorKind::AlreadyExists => Code::Conflict,
                 _ => Code::Io,
             });
         Self::new(

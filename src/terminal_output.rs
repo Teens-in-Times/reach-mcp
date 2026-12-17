@@ -148,12 +148,13 @@ impl Output {
         let (rows, cols) = s.size();
         let version = hash(
             format!(
-                "{}:{}:{:?}:{}:{}:{}",
+                "{}:{}:{:?}:{}:{}:{}:{}",
                 rows,
                 cols,
                 s.cursor_position(),
                 s.alternate_screen(),
                 s.hide_cursor(),
+                s.scrollback_len(),
                 s.contents()
             )
             .as_bytes(),
@@ -237,22 +238,30 @@ impl Output {
             self.parser
                 .screen_mut()
                 .set_scrollback(scrollback_lines as usize);
-            let mut remaining = self.parser.screen().scrollback();
+            let total = self.parser.screen().scrollback();
             let height = rows as usize;
-            while remaining > 0 {
-                self.parser.screen_mut().set_scrollback(remaining);
-                let step = remaining.min(height);
-                for line in self.parser.screen().rows(0, cols).take(step) {
+            let mut collected = 0usize;
+            while collected < total {
+                let step = (total - collected).min(height);
+                let offset = collected + step;
+                self.parser.screen_mut().set_scrollback(offset);
+                let chunk: Vec<String> = self.parser.screen().rows(0, cols).take(step).collect();
+                let mut exhausted = false;
+                for line in chunk.into_iter().rev() {
                     if line.len() > sb_budget {
-                        remaining = 0;
+                        exhausted = true;
                         break;
                     }
                     sb_budget -= line.len();
                     scrollback.push(line);
                 }
-                remaining = remaining.saturating_sub(step);
+                if exhausted {
+                    break;
+                }
+                collected += step;
             }
             self.parser.screen_mut().set_scrollback(0);
+            scrollback.reverse();
         }
         Ok(Some(Screen {
             version,
@@ -307,5 +316,43 @@ mod tests {
             "live screen must remain at bottom: {:?}",
             s.lines
         );
+    }
+    #[test]
+    fn scrollback_budget_keeps_newest_lines_adjacent_to_viewport() {
+        let mut o = Output::new(4, 200, 65536);
+        let pad = "x".repeat(150);
+        for i in 1..=250 {
+            o.push(format!("line-{i:03}-{pad}\r\n").as_bytes());
+        }
+        let s = o.screen(None, 0, 4, 300).unwrap().unwrap();
+        assert!(!s.scrollback.is_empty());
+        let total_bytes: usize = s.scrollback.iter().map(String::len).sum();
+        assert!(total_bytes <= 24000);
+        // The last scrollback line must be immediately before `lines[0]`.
+        let first_visible = s.lines[0]
+            .strip_prefix("line-")
+            .and_then(|rest| rest.get(..3))
+            .and_then(|n| n.parse::<usize>().ok())
+            .expect("visible line number");
+        let last_sb = s
+            .scrollback
+            .last()
+            .unwrap()
+            .strip_prefix("line-")
+            .and_then(|rest| rest.get(..3))
+            .and_then(|n| n.parse::<usize>().ok())
+            .expect("last scrollback line number");
+        assert_eq!(last_sb + 1, first_visible);
+    }
+    #[test]
+    fn screen_version_changes_when_scrollback_grows_with_identical_viewport() {
+        let mut o = Output::new(3, 40, 4096);
+        for _ in 0..4 {
+            o.push(b"same\r\n");
+        }
+        let v1 = o.screen_version();
+        o.push(b"same\r\n");
+        let v2 = o.screen_version();
+        assert_ne!(v1, v2);
     }
 }

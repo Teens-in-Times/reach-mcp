@@ -13,7 +13,7 @@ pub fn plan_write(
 ) -> Result<Vec<changes::Change>> {
     use crate::operation::WriteContent;
     let path = resolve(cwd, &args.path);
-    policy.check(&path)?;
+    let path = policy.check_canonical_no_follow_leaf(&path)?;
     let (content, expected, append) = match &args.update {
         WriteContent::Create { content } => (content, None, false),
         WriteContent::Replace {
@@ -111,7 +111,7 @@ pub fn plan_delete(
         ));
     }
     let path = resolve(cwd, &args.path);
-    policy.check(&path)?;
+    let path = policy.check_canonical_no_follow_leaf(&path)?;
     let before = check_regular_source("Delete", &path, args.expected_sha256.as_deref())?;
     Ok(vec![changes::Change {
         path,
@@ -127,8 +127,8 @@ pub fn plan_rename(
 ) -> Result<Vec<changes::Change>> {
     let from = resolve(cwd, &args.from);
     let to = resolve(cwd, &args.to);
-    policy.check(&from)?;
-    policy.check(&to)?;
+    let from = policy.check_canonical_no_follow_leaf(&from)?;
+    let to = policy.check_canonical_no_follow_leaf(&to)?;
     let before = check_regular_source("Rename", &from, args.expected_sha256.as_deref())?;
     match std::fs::symlink_metadata(&to) {
         Ok(meta) => {
@@ -160,14 +160,14 @@ pub fn plan_rename(
     }
     Ok(vec![
         changes::Change {
-            path: from,
-            before: Some(before.clone()),
-            after: None,
-        },
-        changes::Change {
             path: to,
             before: None,
-            after: Some(before),
+            after: Some(before.clone()),
+        },
+        changes::Change {
+            path: from,
+            before: Some(before),
+            after: None,
         },
     ])
 }
@@ -226,8 +226,8 @@ fn closest_match_diagnostic(text: &str, old_string: &str) -> String {
     if best_score == 0 {
         return "old_string was not found".into();
     }
-    let start = best_line.saturating_sub(1);
-    let end = (best_line + 4).min(file_lines.len());
+    let start = best_line.saturating_sub(4);
+    let end = (best_line + 7).min(file_lines.len());
     let mut snippet = String::new();
     for (idx, line) in file_lines[start..end].iter().enumerate() {
         let (shown, _) = truncate_chars(line.trim_end_matches('\r'), 160);
@@ -236,6 +236,23 @@ fn closest_match_diagnostic(text: &str, old_string: &str) -> String {
     format!(
         "old_string was not found. Closest lines near L{}:{snippet}",
         best_line + 1
+    )
+}
+
+fn push_bounded(out: &mut String, chunk: &str) -> Result<()> {
+    if out.len().saturating_add(chunk.len()) > changes::MAX_FILE {
+        return Err(Failure::invalid("Result exceeds 16 MiB"));
+    }
+    out.push_str(chunk);
+    Ok(())
+}
+
+fn format_ambiguous_message(lines: &[usize], total: usize, suffix: &str) -> String {
+    let shown: Vec<String> = lines.iter().take(8).map(usize::to_string).collect();
+    let more = if total > 8 { ", ..." } else { "" };
+    format!(
+        "old_string occurs {total} times (lines {}{more}){suffix}",
+        shown.join(", ")
     )
 }
 
@@ -250,25 +267,20 @@ fn try_trimmed_line_edit(
         body_end: usize,
         end: usize,
         body: &'a str,
-        crlf: bool,
     }
     let mut lines = Vec::new();
     let mut offset = 0usize;
     for raw in text.split_inclusive('\n') {
         let end = offset + raw.len();
-        let (body, crlf) = if let Some(b) = raw.strip_suffix("\r\n") {
-            (b, true)
-        } else if let Some(b) = raw.strip_suffix('\n') {
-            (b, false)
-        } else {
-            (raw, false)
-        };
+        let body = raw
+            .strip_suffix("\r\n")
+            .or_else(|| raw.strip_suffix('\n'))
+            .unwrap_or(raw);
         lines.push(Span {
             start: offset,
             body_end: offset + body.len(),
             end,
             body,
-            crlf,
         });
         offset = end;
     }
@@ -281,11 +293,17 @@ fn try_trimmed_line_edit(
         .split('\n')
         .map(|l| l.trim_end_matches(['\r', ' ', '\t']))
         .collect();
-    if old_lines.is_empty() || old_lines.len() > lines.len() {
+    if old_lines.is_empty()
+        || old_lines.len() > lines.len()
+        || old_lines.iter().all(|l| l.trim().is_empty())
+    {
         return None;
     }
+    let endings = super::LineEndings::of(text);
+    let file_crlf = endings.crlf > endings.lf;
     let k = old_lines.len();
-    let mut hits: Vec<(usize, usize, bool)> = Vec::new();
+    let mut hits: Vec<(usize, usize)> = Vec::new();
+    let mut hit_lines: Vec<usize> = Vec::new();
     let mut i = 0;
     while i + k <= lines.len() {
         let ok = (0..k).all(|j| lines[i + j].body.trim_end_matches([' ', '\t']) == old_lines[j]);
@@ -293,9 +311,11 @@ fn try_trimmed_line_edit(
             let span_start = lines[i].start;
             let last = &lines[i + k - 1];
             let span_end = if old_ends_nl { last.end } else { last.body_end };
-            let uses_crlf = lines[i..i + k].iter().any(|l| l.crlf);
-            hits.push((span_start, span_end, uses_crlf));
-            i += k;
+            hits.push((span_start, span_end));
+            if hit_lines.len() < 8 {
+                hit_lines.push(i + 1);
+            }
+            i += if replace_all { k } else { 1 };
         } else {
             i += 1;
         }
@@ -306,25 +326,29 @@ fn try_trimmed_line_edit(
     if hits.len() > 1 && !replace_all {
         return Some(Err(Failure::new(
             Code::AmbiguousMatch,
-            format!(
-                "old_string occurs {} times (ignoring trailing whitespace)",
-                hits.len()
-            ),
+            format_ambiguous_message(&hit_lines, hits.len(), " (ignoring trailing whitespace)"),
             "Include unique context, or explicitly choose replace_all.",
         )));
     }
-    let mut out = String::with_capacity(text.len());
+    let replacement: std::borrow::Cow<'_, str> = if file_crlf && !new_string.contains('\r') {
+        std::borrow::Cow::Owned(new_string.replace('\n', "\r\n"))
+    } else {
+        std::borrow::Cow::Borrowed(new_string)
+    };
+    let mut out = String::with_capacity(text.len().min(changes::MAX_FILE));
     let mut cursor = 0usize;
-    for (s, e, uses_crlf) in hits {
-        out.push_str(&text[cursor..s]);
-        if uses_crlf && !new_string.contains('\r') {
-            out.push_str(&new_string.replace('\n', "\r\n"));
-        } else {
-            out.push_str(new_string);
+    for (s, e) in hits {
+        if let Err(err) = push_bounded(&mut out, &text[cursor..s]) {
+            return Some(Err(err));
+        }
+        if let Err(err) = push_bounded(&mut out, replacement.as_ref()) {
+            return Some(Err(err));
         }
         cursor = e;
     }
-    out.push_str(&text[cursor..]);
+    if let Err(err) = push_bounded(&mut out, &text[cursor..]) {
+        return Some(Err(err));
+    }
     Some(Ok(out))
 }
 
@@ -341,33 +365,65 @@ fn apply_single_edit(
         if replace_all {
             let mut iter = text.match_indices(target);
             let (first_pos, _) = iter.next()?;
-            let mut out = String::with_capacity(text.len());
-            out.push_str(&text[..first_pos]);
-            out.push_str(replacement);
+            let mut out = String::with_capacity(text.len().min(changes::MAX_FILE));
+            if let Err(err) = push_bounded(&mut out, &text[..first_pos]) {
+                return Some(Err(err));
+            }
+            if let Err(err) = push_bounded(&mut out, replacement) {
+                return Some(Err(err));
+            }
             let mut last = first_pos + target.len();
             for (pos, _) in iter {
-                out.push_str(&text[last..pos]);
-                out.push_str(replacement);
+                if let Err(err) = push_bounded(&mut out, &text[last..pos]) {
+                    return Some(Err(err));
+                }
+                if let Err(err) = push_bounded(&mut out, replacement) {
+                    return Some(Err(err));
+                }
                 last = pos + target.len();
             }
-            out.push_str(&text[last..]);
+            if let Err(err) = push_bounded(&mut out, &text[last..]) {
+                return Some(Err(err));
+            }
             Some(Ok(out))
         } else {
-            let mut iter = text.match_indices(target);
-            let (first_pos, _) = iter.next()?;
-            if iter.next().is_some() {
-                let count = 2 + iter.count();
+            let first_pos = text.find(target)?;
+            let first_char_len = target.chars().next().map_or(1, char::len_utf8);
+            let next_start = first_pos + first_char_len;
+            if next_start <= text.len() && text[next_start..].contains(target) {
+                let bytes = text.as_bytes();
+                let mut line_num = 1usize + memchr::memchr_iter(b'\n', &bytes[..first_pos]).count();
+                let mut last_byte = first_pos;
+                let mut lines = vec![line_num];
+                let mut count = 1usize;
+                let mut pos = next_start;
+                while let Some(rel) = text[pos..].find(target) {
+                    let hit = pos + rel;
+                    count += 1;
+                    if lines.len() < 8 {
+                        line_num += memchr::memchr_iter(b'\n', &bytes[last_byte..hit]).count();
+                        last_byte = hit;
+                        lines.push(line_num);
+                    }
+                    pos = hit + first_char_len;
+                    if pos > text.len() {
+                        break;
+                    }
+                }
                 return Some(Err(Failure::new(
                     Code::AmbiguousMatch,
-                    format!("old_string occurs {count} times"),
+                    format_ambiguous_message(&lines, count, ""),
                     "Include unique context, or explicitly choose replace_all.",
                 )));
             }
-            let mut out = String::with_capacity(
-                text.len()
-                    .saturating_sub(target.len())
-                    .saturating_add(replacement.len()),
-            );
+            let result_len = text
+                .len()
+                .saturating_sub(target.len())
+                .saturating_add(replacement.len());
+            if result_len > changes::MAX_FILE {
+                return Some(Err(Failure::invalid("Result exceeds 16 MiB")));
+            }
+            let mut out = String::with_capacity(result_len);
             out.push_str(&text[..first_pos]);
             out.push_str(replacement);
             out.push_str(&text[first_pos + target.len()..]);
@@ -375,24 +431,34 @@ fn apply_single_edit(
         }
     };
 
+    let endings = super::LineEndings::of(text);
+    let file_crlf = endings.crlf > endings.lf;
+
+    // On CRLF files when `old_string` has LF without CR, prefer the CRLF-adapted match first
+    // so we never split `\r\n` and leave an orphan `\r`.
+    if file_crlf && !old_string.contains('\r') && old_string.contains('\n') {
+        let crlf_old = old_string.replace('\n', "\r\n");
+        let crlf_new = if new_string.contains('\r') {
+            std::borrow::Cow::Borrowed(new_string)
+        } else {
+            std::borrow::Cow::Owned(new_string.replace('\n', "\r\n"))
+        };
+        if let Some(res) = replace_in(&crlf_old, crlf_new.as_ref()) {
+            return res;
+        }
+    }
+
     // Adapt LF-only multi-line replacements to CRLF when editing a CRLF-dominant file,
     // even when `old_string` itself is single-line and matches verbatim.
-    let adapted_new = if !new_string.contains('\r') && new_string.contains('\n') {
-        let endings = super::LineEndings::of(text);
-        if endings.crlf > endings.lf {
-            std::borrow::Cow::Owned(new_string.replace('\n', "\r\n"))
-        } else {
-            std::borrow::Cow::Borrowed(new_string)
-        }
+    let adapted_new = if !new_string.contains('\r') && new_string.contains('\n') && file_crlf {
+        std::borrow::Cow::Owned(new_string.replace('\n', "\r\n"))
     } else {
         std::borrow::Cow::Borrowed(new_string)
     };
     if let Some(res) = replace_in(old_string, adapted_new.as_ref()) {
         return res;
     }
-    if !old_string.contains('\r') && old_string.contains('\n') {
-        // Read strips `\r` for display; transparently adapt LF inputs against CRLF files
-        // while preserving CRLF in the replacement text.
+    if !file_crlf && !old_string.contains('\r') && old_string.contains('\n') && endings.crlf > 0 {
         let crlf_old = old_string.replace('\n', "\r\n");
         let crlf_new = if new_string.contains('\r') {
             std::borrow::Cow::Borrowed(new_string)
@@ -406,9 +472,11 @@ fn apply_single_edit(
     if let Some(res) = try_trimmed_line_edit(text, old_string, new_string, replace_all) {
         return res;
     }
-    Err(Failure::conflict(closest_match_diagnostic(
-        text, old_string,
-    )))
+    Err(Failure::new(
+        Code::Conflict,
+        closest_match_diagnostic(text, old_string),
+        "Compare against the closest lines above (or read path:START-END) and retry; file SHA-256 matched.",
+    ))
 }
 
 fn apply_line_range_edit(
@@ -471,16 +539,35 @@ pub fn plan_edit(
         error::{Code, Failure},
     };
     let path = resolve(cwd, &args.path);
-    policy.check(&path)?;
+    let path = policy.check_canonical_no_follow_leaf(&path)?;
+    let display_path = crate::policy::clean_path(&path);
+    let display_label = display_path.to_string_lossy();
+    let tag_err = |mut err: Failure, idx: Option<usize>| -> Failure {
+        let prefix = match idx {
+            Some(i) => format!("{display_label} edits[{i}]: "),
+            None => format!("{display_label}: "),
+        };
+        if !err.message.starts_with(&prefix) {
+            err.message = format!("{prefix}{}", err.message);
+        }
+        err
+    };
     let before = changes::bytes(&path)?.ok_or_else(|| {
-        Failure::new(
-            Code::NotFound,
-            "Edit target not found",
-            "Read the target first.",
+        tag_err(
+            Failure::new(
+                Code::NotFound,
+                "Edit target not found",
+                "Read the target first.",
+            ),
+            None,
         )
     })?;
-    changes::verify(&args.expected_sha256, &before)?;
-    let before_str = changes::text(&before)?;
+    changes::verify(&args.expected_sha256, &before).map_err(|err| tag_err(err, None))?;
+    let before_str = changes::text(&before).map_err(|err| tag_err(err, None))?;
+    let (body_str, has_bom) = match before_str.strip_prefix('\u{feff}') {
+        Some(stripped) => (stripped, true),
+        None => (before_str, false),
+    };
     let has_single_range = args.start_line.is_some() || args.end_line.is_some();
     let current = match (
         &args.edits,
@@ -489,40 +576,55 @@ pub fn plan_edit(
         &args.new_string,
     ) {
         (Some(edits), None, false, None) => {
-            let mut current = before_str.to_owned();
+            let mut current = body_str.to_owned();
             let all_ranges = edits.iter().all(|op| {
                 op.old_string.is_none() && (op.start_line.is_some() || op.end_line.is_some())
             });
             if all_ranges {
-                let mut ranges: Vec<(usize, usize, &str)> = Vec::with_capacity(edits.len());
-                for op in edits.iter() {
+                let mut ranges: Vec<(usize, usize, usize, &str)> = Vec::with_capacity(edits.len());
+                for (idx, op) in edits.iter().enumerate() {
                     let s = op
                         .start_line
-                        .ok_or_else(|| Failure::invalid("start_line is required with end_line"))?
+                        .ok_or_else(|| {
+                            tag_err(
+                                Failure::invalid("start_line is required with end_line"),
+                                Some(idx),
+                            )
+                        })?
                         .get() as usize;
                     let e = op.end_line.map(|n| n.get() as usize).unwrap_or(s);
                     if e < s {
-                        return Err(Failure::invalid(format!("Invalid line range {s}..={e}")));
+                        return Err(tag_err(
+                            Failure::invalid(format!("Invalid line range {s}..={e}")),
+                            Some(idx),
+                        ));
                     }
-                    ranges.push((s, e, op.new_string.as_str()));
+                    ranges.push((s, e, idx, op.new_string.as_str()));
                 }
-                ranges.sort_by_key(|(s, e, _)| (*s, *e));
+                ranges.sort_by_key(|(s, e, _, _)| (*s, *e));
                 for pair in ranges.windows(2) {
                     if pair[0].1 >= pair[1].0 {
-                        return Err(Failure::invalid(format!(
-                            "Overlapping line ranges {}..={} and {}..={}",
-                            pair[0].0, pair[0].1, pair[1].0, pair[1].1
-                        )));
+                        return Err(tag_err(
+                            Failure::invalid(format!(
+                                "Overlapping line ranges {}..={} and {}..={}",
+                                pair[0].0, pair[0].1, pair[1].0, pair[1].1
+                            )),
+                            Some(pair[1].2),
+                        ));
                     }
                 }
-                for (s, e, new_str) in ranges.into_iter().rev() {
-                    current = apply_line_range_edit(&current, s, e, new_str)?;
+                for (s, e, idx, new_str) in ranges.into_iter().rev() {
+                    current = apply_line_range_edit(&current, s, e, new_str)
+                        .map_err(|err| tag_err(err, Some(idx)))?;
                     if current.len() > changes::MAX_FILE {
-                        return Err(Failure::invalid("Result exceeds 16 MiB"));
+                        return Err(tag_err(
+                            Failure::invalid("Result exceeds 16 MiB"),
+                            Some(idx),
+                        ));
                     }
                 }
             } else {
-                for op in edits.iter() {
+                for (idx, op) in edits.iter().enumerate() {
                     let op_range = op.start_line.is_some() || op.end_line.is_some();
                     current = match (&op.old_string, op_range) {
                         (Some(old), false) => apply_single_edit(
@@ -530,40 +632,57 @@ pub fn plan_edit(
                             old,
                             &op.new_string,
                             op.replace_all || args.replace_all,
-                        )?,
+                        )
+                        .map_err(|err| tag_err(err, Some(idx)))?,
                         (None, true) => {
                             let s = op
                                 .start_line
                                 .ok_or_else(|| {
-                                    Failure::invalid("start_line is required with end_line")
+                                    tag_err(
+                                        Failure::invalid("start_line is required with end_line"),
+                                        Some(idx),
+                                    )
                                 })?
                                 .get() as usize;
                             let e = op.end_line.map(|n| n.get() as usize).unwrap_or(s);
-                            apply_line_range_edit(&current, s, e, &op.new_string)?
+                            apply_line_range_edit(&current, s, e, &op.new_string)
+                                .map_err(|err| tag_err(err, Some(idx)))?
                         }
                         _ => {
-                            return Err(Failure::invalid(
-                                "Each edit op requires either `old_string` or `start_line` (not both)",
+                            return Err(tag_err(
+                                Failure::invalid(
+                                    "Each edit op requires either `old_string` or `start_line` (not both)",
+                                ),
+                                Some(idx),
                             ));
                         }
                     };
                     if current.len() > changes::MAX_FILE {
-                        return Err(Failure::invalid("Result exceeds 16 MiB"));
+                        return Err(tag_err(
+                            Failure::invalid("Result exceeds 16 MiB"),
+                            Some(idx),
+                        ));
                     }
                 }
             }
             current
         }
         (None, Some(old_string), false, Some(new_string)) => {
-            apply_single_edit(before_str, old_string, new_string, args.replace_all)?
+            apply_single_edit(body_str, old_string, new_string, args.replace_all)
+                .map_err(|err| tag_err(err, None))?
         }
         (None, None, true, Some(new_string)) => {
             let s = args
                 .start_line
-                .ok_or_else(|| Failure::invalid("start_line is required when end_line is set"))?
+                .ok_or_else(|| {
+                    tag_err(
+                        Failure::invalid("start_line is required when end_line is set"),
+                        None,
+                    )
+                })?
                 .get() as usize;
             let e = args.end_line.map(|n| n.get() as usize).unwrap_or(s);
-            apply_line_range_edit(before_str, s, e, new_string)?
+            apply_line_range_edit(body_str, s, e, new_string).map_err(|err| tag_err(err, None))?
         }
         (Some(_), _, _, _) => {
             return Err(Failure::invalid(
@@ -581,10 +700,17 @@ pub fn plan_edit(
             ));
         }
     };
-    let after = current.into_bytes();
-    changes::text(&after)?;
+    let after = if has_bom {
+        let mut with_bom = String::with_capacity(current.len().saturating_add(3));
+        with_bom.push('\u{feff}');
+        with_bom.push_str(&current);
+        with_bom.into_bytes()
+    } else {
+        current.into_bytes()
+    };
+    changes::text(&after).map_err(|err| tag_err(err, None))?;
     if after.len() > changes::MAX_FILE {
-        return Err(Failure::invalid("Result exceeds 16 MiB"));
+        return Err(tag_err(Failure::invalid("Result exceeds 16 MiB"), None));
     }
     Ok(vec![Change {
         path,

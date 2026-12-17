@@ -33,6 +33,7 @@ impl TestEnv {
             exec_limits: Default::default(),
             durability: Default::default(),
             js_engine,
+            default_max_output_tokens: None,
         };
         let hand = Hand::open(cfg).unwrap();
         Self {
@@ -234,7 +235,7 @@ async fn concurrent_tools_as_settled_readonly_and_failed_mutation_rejects() {
     let env = TestEnv::new();
     std::fs::write(env.dir.path().join("a.txt"), "alpha\n").unwrap();
     std::fs::write(env.dir.path().join("b.txt"), "beta\n").unwrap();
-    let p = env.issue("dev", &["read", "write", "exec", "tasks"], Profile::Code);
+    let p = env.issue("dev", &["*"], Profile::Code);
 
     let out = env
         .hand
@@ -924,7 +925,7 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
         )
     };
     let stores = Arc::new(Mutex::new(StoreRegistry::default()));
-    let key = ("lru".to_string(), false);
+    let key = "lru".to_string();
     let batch1: Vec<_> = (0..common::MAX_STORE_KEYS_PER_PRINCIPAL)
         .map(|i| (format!("k{i:02}"), Some((raw_val(JsonValue::from(i)), 2))))
         .collect();
@@ -1985,7 +1986,7 @@ async fn v070_cell_cwd_metadata_only_delete_rename_and_error_dedup() {
 
                     // Rename across new nested dir with short sha prefix.
                     const rn = await tools.rename({ from: "orig.txt", to: "nested/moved.txt", expected_sha256: sha.slice(0, 12) });
-                    const movedSha = rn.result.files[1].proposed_sha256;
+                    const movedSha = rn.result.files[0].proposed_sha256;
 
                     // Delete moved file, then inspect & restore via Recover.
                     const del = await tools.delete({ path: "nested/moved.txt", expected_sha256: movedSha });
@@ -2040,11 +2041,17 @@ async fn dual_engine_parity_and_v072_ergonomics() {
     // Schema declarations include array bounds and `js_engine` in Info.
     let env0 = TestEnv::with_engine(engines[0]);
     let rw0 = env0.issue("schema", &["read", "write"], Profile::Code);
-    let exec_desc = render_tool_description(
-        "Exec",
-        &env0.hand.code_mode.enabled_specs(&rw0, false),
-        false,
-    );
+    let mut specs_with_term = env0.hand.code_mode.enabled_specs(&rw0, false);
+    if !specs_with_term.iter().any(|s| s.op_name == "Terminals") {
+        specs_with_term.push(crate::code_mode::ToolSpecEntry {
+            js_name: "terminals".into(),
+            op_name: "Terminals".into(),
+            description: "List owned terminal sessions.".into(),
+            read_only: true,
+            ts_signature: "terminals(): Promise<{ terminals: TermRec[] }>".into(),
+        });
+    }
+    let exec_desc = render_tool_description("Exec", &specs_with_term, false);
     assert!(
         exec_desc.contains("/* 1..=100 */"),
         "expected ReadArgs.paths array bounds in TS declaration: {exec_desc}"
@@ -2220,4 +2227,841 @@ async fn dual_engine_parity_and_v072_ergonomics() {
         assert_eq!(alive.status, CellStatus::Completed, "{alive:?}");
         assert!(alive.render().0.contains("host_survived_qjs_oom"));
     }
+}
+
+#[tokio::test]
+async fn recursion_exception_store_yield_and_dual_engine_security_regressions() {
+    let engines = [
+        #[cfg(feature = "js-quickjs")]
+        crate::JsEngine::QuickJs,
+        #[cfg(feature = "js-v8")]
+        crate::JsEngine::V8,
+    ];
+    assert!(!engines.is_empty());
+
+    // Schema & catalog updates: engine-neutral runtime doc + new fields.
+    assert!(
+        !crate::catalog::CODE_MODE_RUNTIME.contains("V8 worker"),
+        "CODE_MODE_RUNTIME should be engine-neutral: {}",
+        crate::catalog::CODE_MODE_RUNTIME
+    );
+    let env0 = TestEnv::with_engine(engines[0]);
+    let rw0 = env0.issue("schema-v072", &["*"], Profile::Code);
+    let mut specs_with_term = env0.hand.code_mode.enabled_specs(&rw0, false);
+    if !specs_with_term.iter().any(|s| s.op_name == "Terminals") {
+        specs_with_term.push(crate::code_mode::ToolSpecEntry {
+            js_name: "terminals".into(),
+            op_name: "Terminals".into(),
+            description: "List owned terminal sessions.".into(),
+            read_only: true,
+            ts_signature: "terminals(): Promise<{ terminals: TermRec[] }>".into(),
+        });
+    }
+    let exec_desc = render_tool_description("Exec", &specs_with_term, false);
+    assert!(exec_desc.contains("rel_path?: string"), "{exec_desc}");
+    assert!(exec_desc.contains("stdout_stored: number"), "{exec_desc}");
+    assert!(exec_desc.contains("stderr_stored: number"), "{exec_desc}");
+    assert!(exec_desc.contains("live?: any"), "{exec_desc}");
+    assert!(
+        exec_desc.contains("created_ms: number") && exec_desc.contains("last_client_ms: number"),
+        "{exec_desc}"
+    );
+
+    // 1. Infinite recursion fails cleanly without crashing the host, and next cell still runs.
+    for engine in engines {
+        let env = TestEnv::with_engine(engine);
+        let p = env.issue("rec", &["read", "write"], Profile::Code);
+        let rec = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                p.clone(),
+                false,
+                ExecArgs {
+                    code: "function f() { return f(); } f();".into(),
+                    yield_time_ms: Some(10_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rec.status, CellStatus::Failed, "engine={engine:?} {rec:?}");
+
+        let ok = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                p.clone(),
+                false,
+                ExecArgs {
+                    code: r#"text("after_recursion_ok");"#.into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status, CellStatus::Completed, "engine={engine:?} {ok:?}");
+        assert!(ok.render().0.contains("after_recursion_ok"));
+    }
+
+    // 2. QuickJS exception formatting must never mutually recurse on adversarial error objects.
+    #[cfg(feature = "js-quickjs")]
+    {
+        let env = TestEnv::with_engine(crate::JsEngine::QuickJs);
+        let p = env.issue("qjs-exc", &["read"], Profile::Code);
+        let cases = [
+            "const o = { toString() { throw o; } }; throw o;",
+            "globalThis.String = 42; throw { toString() { return 'x'; } };",
+            "globalThis.String = () => { throw new Error('str_boom'); }; throw { a: 1 };",
+            "const e = new Error('msg'); Object.defineProperty(e, 'name', { get() { throw new Error('name_boom'); } }); Object.defineProperty(e, 'stack', { get() { throw new Error('stack_boom'); } }); throw e;",
+        ];
+        for (idx, code) in cases.iter().enumerate() {
+            let res = env
+                .hand
+                .code_mode
+                .execute(
+                    env.hand.clone(),
+                    p.clone(),
+                    true,
+                    ExecArgs {
+                        code: (*code).into(),
+                        yield_time_ms: Some(10_000),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status, CellStatus::Failed, "case {idx}: {res:?}");
+            assert!(res.error.is_some(), "case {idx}: {res:?}");
+        }
+        let alive = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                p.clone(),
+                true,
+                ExecArgs {
+                    code: r#"text("qjs_exc_survived");"#.into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(alive.status, CellStatus::Completed, "{alive:?}");
+        assert!(alive.render().0.contains("qjs_exc_survived"));
+    }
+
+    // 3. store(k, undefined) OOM/tombstone fix, 64 deletes + fresh write, and yield_control() coalescing.
+    for engine in engines {
+        let env = TestEnv::with_engine(engine);
+        let p = env.issue("store-yield", &["read", "write"], Profile::Code);
+
+        // 3a. Delete 1000 non-existent keys then write "keep" -> "keep" persists.
+        let c1 = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                p.clone(),
+                false,
+                ExecArgs {
+                    code: r#"
+                        for (let i = 0; i < 1000; i++) store("ghost_" + i, undefined);
+                        store("keep", "yes");
+                    "#
+                    .into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(c1.status, CellStatus::Completed, "engine={engine:?} {c1:?}");
+
+        // 3b. Verify "keep" persisted, then populate 64 existing keys.
+        let c2 = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                p.clone(),
+                false,
+                ExecArgs {
+                    code: r#"
+                        text("keep=" + load("keep"));
+                        store("keep", undefined);
+                        for (let i = 0; i < 64; i++) store("k" + i, i);
+                    "#
+                    .into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(c2.status, CellStatus::Completed, "engine={engine:?} {c2:?}");
+        assert!(
+            c2.render().0.contains("keep=yes"),
+            "engine={engine:?} {c2:?}"
+        );
+
+        // 3c. Delete all 64 existing keys then write "fresh" -> deletes applied before upserts.
+        let c3 = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                p.clone(),
+                false,
+                ExecArgs {
+                    code: r#"
+                        for (let i = 0; i < 64; i++) store("k" + i, undefined);
+                        store("fresh", 99);
+                    "#
+                    .into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(c3.status, CellStatus::Completed, "engine={engine:?} {c3:?}");
+
+        let c4 = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                p.clone(),
+                false,
+                ExecArgs {
+                    code: r#"text(JSON.stringify({ fresh: load("fresh"), keys: store_keys() }));"#
+                        .into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(c4.status, CellStatus::Completed, "engine={engine:?} {c4:?}");
+        let v4: JsonValue = match &c4.items[0] {
+            OutputItem::Text { text } => serde_json::from_str(text).unwrap(),
+            other => panic!("expected text, got {other:?}"),
+        };
+        assert_eq!(v4["fresh"], 99, "engine={engine:?} {v4}");
+        assert_eq!(
+            v4["keys"],
+            serde_json::json!(["fresh"]),
+            "engine={engine:?} {v4}"
+        );
+
+        // 3d. High-frequency yield_control() loop does not OOM and finishes cleanly.
+        let cy = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                p.clone(),
+                false,
+                ExecArgs {
+                    code: r#"
+                        for (let i = 0; i < 50000; i++) yield_control();
+                        text("yield_flood_ok");
+                    "#
+                    .into(),
+                    yield_time_ms: Some(10_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mut final_cy = cy;
+        let mut yield_rounds = 0usize;
+        while final_cy.status == CellStatus::Yielded && yield_rounds < 32 {
+            yield_rounds += 1;
+            final_cy = env
+                .hand
+                .code_mode
+                .wait(
+                    &p,
+                    WaitArgs {
+                        cell_id: final_cy.cell_id,
+                        yield_time_ms: Some(10_000),
+                        max_tokens: None,
+                        terminate: false,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            final_cy.status,
+            CellStatus::Completed,
+            "engine={engine:?} {final_cy:?}"
+        );
+        assert!(final_cy.render().0.contains("yield_flood_ok"));
+    }
+
+    // 4. Multi-credential isolation (same principal.id, distinct credential_id) + revoked store write.
+    for engine in engines {
+        let env = TestEnv::with_engine(engine);
+        let cred_a = env.issue("shared-user", &["read", "write"], Profile::Code);
+        let cred_b = env.issue("shared-user", &["read", "write"], Profile::Code);
+        assert_eq!(cred_a.id, cred_b.id);
+        assert_ne!(cred_a.credential_id, cred_b.credential_id);
+
+        // cred_a writes to store(); cred_b must NOT see it.
+        let sa = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                cred_a.clone(),
+                false,
+                ExecArgs {
+                    code: r#"store("secret", "from_a");"#.into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(sa.status, CellStatus::Completed, "engine={engine:?} {sa:?}");
+
+        let sb = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                cred_b.clone(),
+                false,
+                ExecArgs {
+                    code: r#"text("seen=" + String(load("secret")));"#.into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(sb.status, CellStatus::Completed, "engine={engine:?} {sb:?}");
+        assert!(
+            sb.render().0.contains("seen=undefined"),
+            "engine={engine:?} {sb:?}"
+        );
+
+        // cred_a starts a yielded cell; cred_b must NOT be allowed to Wait on it.
+        let yielded_a = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                cred_a.clone(),
+                false,
+                ExecArgs {
+                    code: r#"await new Promise(r => setTimeout(r, 300)); text("a_done");"#.into(),
+                    yield_time_ms: Some(50),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            yielded_a.status,
+            CellStatus::Yielded,
+            "engine={engine:?} {yielded_a:?}"
+        );
+        let cross_wait = env
+            .hand
+            .code_mode
+            .wait(
+                &cred_b,
+                WaitArgs {
+                    cell_id: yielded_a.cell_id.clone(),
+                    yield_time_ms: Some(500),
+                    max_tokens: None,
+                    terminate: true,
+                },
+            )
+            .await;
+        assert!(
+            cross_wait.is_err(),
+            "engine={engine:?} cross-credential Wait must fail"
+        );
+        let _ = env
+            .hand
+            .code_mode
+            .wait(
+                &cred_a,
+                WaitArgs {
+                    cell_id: yielded_a.cell_id,
+                    yield_time_ms: Some(2_000),
+                    max_tokens: None,
+                    terminate: true,
+                },
+            )
+            .await;
+
+        // Revoking credential mid-cell prevents store() writes from persisting via merge_store.
+        let rev_cell = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                cred_a.clone(),
+                false,
+                ExecArgs {
+                    code: r#"
+                        await new Promise(r => setTimeout(r, 250));
+                        store("secret", "mutated_after_revoke");
+                        text("done");
+                    "#
+                    .into(),
+                    yield_time_ms: Some(50),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rev_cell.status, CellStatus::Yielded);
+        {
+            let mut st = Store::load(&env.auth_file).unwrap();
+            st.credentials
+                .get_mut(&cred_a.credential_id)
+                .unwrap()
+                .revoked = true;
+            st.save(&env.auth_file).unwrap();
+            env.hand.auth_cache.invalidate();
+        }
+        let _ = env
+            .hand
+            .code_mode
+            .wait(
+                &cred_a,
+                WaitArgs {
+                    cell_id: rev_cell.cell_id,
+                    yield_time_ms: Some(2_000),
+                    max_tokens: None,
+                    terminate: false,
+                },
+            )
+            .await;
+        // Re-enable credential to inspect its store bucket: "mutated_after_revoke" must NOT have persisted.
+        {
+            let mut st = Store::load(&env.auth_file).unwrap();
+            st.credentials
+                .get_mut(&cred_a.credential_id)
+                .unwrap()
+                .revoked = false;
+            st.save(&env.auth_file).unwrap();
+            env.hand.auth_cache.invalidate();
+        }
+        let check_rev = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                cred_a.clone(),
+                false,
+                ExecArgs {
+                    code: r#"text("val=" + load("secret"));"#.into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(check_rev.status, CellStatus::Completed);
+        assert!(
+            check_rev.render().0.contains("val=from_a"),
+            "engine={engine:?} revoked cell should not persist store writes: {check_rev:?}"
+        );
+    }
+
+    // 5. Hanging await fails immediately + dual-engine parity (helpers.js, numeric delay, Symbol keys,
+    //    uncatchable exit(), resolve_tool prototype pollution, text()/console.log() alignment).
+    for engine in engines {
+        let env = TestEnv::with_engine(engine);
+        let p = env.issue("parity2", &["read", "write"], Profile::Code);
+
+        // 5a. Hanging top-level await fails immediately instead of waiting for the 10-minute cap.
+        let t0 = std::time::Instant::now();
+        let hung = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                p.clone(),
+                false,
+                ExecArgs {
+                    code: "await new Promise(() => {});".into(),
+                    yield_time_ms: Some(15_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            hung.status,
+            CellStatus::Failed,
+            "engine={engine:?} {hung:?}"
+        );
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(5),
+            "engine={engine:?} hanging await took too long: {:?}",
+            t0.elapsed()
+        );
+
+        // 5b. helpers.js guards, numeric-string setTimeout, Symbol store/load errors, text/console parity.
+        let parity = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                p.clone(),
+                false,
+                ExecArgs {
+                    code: r#"
+                        let n = 0;
+                        const abToctou = new ArrayBuffer({ valueOf() { return ++n === 1 ? 8 : 65 * 1024 * 1024; } });
+                        const toctou = n === 1 && abToctou.byteLength === 8;
+
+                        let strBypass = false;
+                        try { new Uint8Array("67108865"); }
+                        catch (e) { strBypass = e.name === "RangeError"; }
+
+                        let transferBlocked = true;
+                        if (typeof ArrayBuffer.prototype.transfer === "function") {
+                            transferBlocked = false;
+                            try { new ArrayBuffer(8).transfer(65 * 1024 * 1024); }
+                            catch (e) { transferBlocked = e.name === "RangeError"; }
+                        }
+
+                        let symStoreErr = false;
+                        try { store(Symbol("k"), 1); } catch (_) { symStoreErr = true; }
+                        let symLoadErr = false;
+                        try { load(Symbol("k")); } catch (_) { symLoadErr = true; }
+
+                        let numericDelayOk = false;
+                        await new Promise(r => setTimeout(() => { numericDelayOk = true; r(); }, "15"));
+
+                        const circ = { a: 1 };
+                        circ.self = circ;
+                        const undJson = { toJSON() { return undefined; } };
+                        text(circ, Symbol("s"), undJson);
+                        console.log(circ, Symbol("s"), undJson);
+
+                        // Prototype pollution on Object.prototype must not break resolve_tool.
+                        Object.defineProperty(Object.prototype, "code", {
+                            configurable: true,
+                            get() { throw new Error("proto_polluted"); }
+                        });
+                        let protoSafe = false;
+                        try {
+                            await tools.delete({ path: "missing-proto-test.txt" });
+                        } catch (e) {
+                            protoSafe = e.code === "not_found";
+                        } finally {
+                            delete Object.prototype.code;
+                        }
+
+                        text(JSON.stringify({
+                            toctou,
+                            strBypass,
+                            transferBlocked,
+                            symStoreErr,
+                            symLoadErr,
+                            numericDelayOk,
+                            protoSafe,
+                        }));
+                    "#
+                    .into(),
+                    yield_time_ms: Some(10_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            parity.status,
+            CellStatus::Completed,
+            "engine={engine:?} {parity:?}"
+        );
+        // text() and console.log() must format circular/Symbol/toJSON->undefined identically.
+        assert_eq!(
+            parity.items[0], parity.items[1],
+            "engine={engine:?} {:?}",
+            parity.items
+        );
+        let pv: JsonValue = match &parity.items[2] {
+            OutputItem::Text { text } => serde_json::from_str(text).unwrap(),
+            other => panic!("expected text, got {other:?}"),
+        };
+        assert_eq!(pv["toctou"], true, "engine={engine:?} {pv}");
+        assert_eq!(pv["strBypass"], true, "engine={engine:?} {pv}");
+        assert_eq!(pv["transferBlocked"], true, "engine={engine:?} {pv}");
+        assert_eq!(pv["symStoreErr"], true, "engine={engine:?} {pv}");
+        assert_eq!(pv["symLoadErr"], true, "engine={engine:?} {pv}");
+        assert_eq!(pv["numericDelayOk"], true, "engine={engine:?} {pv}");
+        assert_eq!(pv["protoSafe"], true, "engine={engine:?} {pv}");
+
+        // 5c. exit() is uncatchable even inside try/catch.
+        let exited = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                p.clone(),
+                false,
+                ExecArgs {
+                    code: r#"
+                        text("before_exit");
+                        try { exit(); } catch (e) { text("CAUGHT_EXIT"); }
+                        text("after_exit");
+                    "#
+                    .into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            exited.status,
+            CellStatus::Completed,
+            "engine={engine:?} {exited:?}"
+        );
+        let rendered = exited.render().0;
+        assert!(
+            rendered.contains("before_exit"),
+            "engine={engine:?} {rendered}"
+        );
+        assert!(
+            !rendered.contains("CAUGHT_EXIT"),
+            "engine={engine:?} {rendered}"
+        );
+        assert!(
+            !rendered.contains("after_exit"),
+            "engine={engine:?} {rendered}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn phase2_shell_wait_inheritance_background_footnote_and_config_default_tokens() {
+    // 1. Config.default_max_output_tokens validation & runtime effect
+    let dir = tempfile::tempdir().unwrap();
+    let auth_file = dir.path().join("auth.json");
+    Store::default().save(&auth_file).unwrap();
+    let make_cfg = |default_max_output_tokens: Option<usize>| Config {
+        listen: "127.0.0.1:42373".parse().unwrap(),
+        auth_file: auth_file.clone(),
+        default_cwd: dir.path().to_path_buf(),
+        state_dir: dir.path().join("state"),
+        ssh: None,
+        requests_per_minute: 240,
+        admin: None,
+        protected_paths: vec![],
+        shell: ShellKind::Auto,
+        exec_limits: Default::default(),
+        durability: Default::default(),
+        js_engine: JsEngine::default(),
+        default_max_output_tokens,
+    };
+    assert!(make_cfg(Some(127)).validate().is_err());
+    assert!(make_cfg(Some(50_001)).validate().is_err());
+    assert!(make_cfg(Some(128)).validate().is_ok());
+
+    let hand = Hand::open(make_cfg(Some(128))).unwrap();
+    let p_tok = {
+        let mut store = Store::load(&auth_file).unwrap();
+        let (cred_id, _) = store
+            .issue("tok", "tok", vec!["*".into()], Profile::Code, Some(3600))
+            .unwrap();
+        store.save(&auth_file).unwrap();
+        Principal {
+            credential_id: cred_id,
+            id: "tok".into(),
+            scopes: vec!["*".into()],
+            roots: vec![],
+            profile: Profile::Code,
+        }
+    };
+    let out_default = hand
+        .code_mode
+        .execute(
+            hand.clone(),
+            p_tok.clone(),
+            false,
+            ExecArgs {
+                code: "text('x'.repeat(2000));".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        out_default.truncated,
+        "expected default_max_output_tokens=128 to truncate 2000-byte output"
+    );
+    let out_override = hand
+        .code_mode
+        .execute(
+            hand.clone(),
+            p_tok.clone(),
+            false,
+            ExecArgs {
+                code: "text('x'.repeat(2000));".into(),
+                max_output_tokens: Some(1000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !out_override.truncated,
+        "explicit max_output_tokens=1000 should override config default"
+    );
+
+    // 2. Shell wait_seconds inheritance from yield_time_ms + background footnote
+    let env = TestEnv::new();
+    let p = env.issue("shell_p2", &["*"], Profile::Code);
+
+    #[cfg(unix)]
+    let sleep_2s = r#"await tools.shell({ argv: ["sh", "-c", "sleep 2; echo done_ok"] })"#;
+    #[cfg(windows)]
+    let sleep_2s =
+        r#"await tools.shell({ command: "Start-Sleep -Seconds 2; Write-Output done_ok" })"#;
+
+    let completed = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            false,
+            ExecArgs {
+                code: format!("const r = {sleep_2s}; text(r.status, r.result?.exit_code, r.result?.stdout?.trim());"),
+                yield_time_ms: Some(6500),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(completed.status, CellStatus::Completed);
+    let (rendered_ok, _) = completed.render();
+    assert!(
+        rendered_ok.contains("completed 0 done_ok"),
+        "expected inherited wait_seconds to wait >2s and complete: {rendered_ok}"
+    );
+    assert!(
+        !rendered_ok.contains("[note: Shell task"),
+        "completed shell should have 0-byte footnote overhead: {rendered_ok}"
+    );
+
+    #[cfg(unix)]
+    let slow_cmd =
+        r#"await tools.shell({ argv: ["sh", "-c", "sleep 5; echo late"], wait_seconds: 1 })"#;
+    #[cfg(windows)]
+    let slow_cmd = r#"await tools.shell({ command: "Start-Sleep -Seconds 5; Write-Output late", wait_seconds: 1 })"#;
+
+    let bg = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            false,
+            ExecArgs {
+                code: format!("const r = {slow_cmd}; text('st=' + r.status);"),
+                yield_time_ms: Some(5000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(bg.status, CellStatus::Completed);
+    let (rendered_bg, _) = bg.render();
+    assert!(rendered_bg.contains("st=running"), "{rendered_bg}");
+    assert!(
+        rendered_bg.contains("[note: Shell task ")
+            && rendered_bg
+                .contains("is still running in background; inspect via tools.poll({ task_id: \""),
+        "expected background shell footnote: {rendered_bg}"
+    );
+
+    // If the same cell cancels the background shell task, the footnote is NOT appended.
+    let cancelled_bg = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            false,
+            ExecArgs {
+                code: format!("const r = {slow_cmd}; await tools.cancel({{ task_id: r.task_id }}); text('cancelled');"),
+                yield_time_ms: Some(5000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancelled_bg.status, CellStatus::Completed);
+    let (rendered_cancel, _) = cancelled_bg.render();
+    assert!(
+        !rendered_cancel.contains("[note: Shell task"),
+        "cancelled shell should not emit background footnote: {rendered_cancel}"
+    );
+
+    // If a cell fails after starting a background shell, it still emits the background footnote.
+    let failed_bg = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            false,
+            ExecArgs {
+                code: format!("const r = {slow_cmd}; throw new Error('boom');"),
+                yield_time_ms: Some(5000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed_bg.status, CellStatus::Failed);
+    let (rendered_fail, _) = failed_bg.render();
+    assert!(
+        rendered_fail.contains("[note: Shell task ")
+            && rendered_fail.contains("is still running in background"),
+        "failed cell should still report running background shell: {rendered_fail}"
+    );
+
+    // If a background shell finishes naturally before the cell completes (without being polled),
+    // the footnote reports `finished in background` rather than stale `is still running`.
+    #[cfg(unix)]
+    let quick_bg_cmd = r#"await tools.shell({ argv: ["sh", "-c", "sleep 0.2; echo quick_done"], wait_seconds: 0 })"#;
+    #[cfg(windows)]
+    let quick_bg_cmd = r#"await tools.shell({ command: "Start-Sleep -Milliseconds 200; Write-Output quick_done", wait_seconds: 0 })"#;
+
+    #[cfg(unix)]
+    let quick_bg_wait_ms = 1200;
+    #[cfg(windows)]
+    let quick_bg_wait_ms = 3000;
+
+    let finished_bg = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            false,
+            ExecArgs {
+                code: format!("const r = {quick_bg_cmd}; await new Promise(res => setTimeout(res, {quick_bg_wait_ms})); text('done');"),
+                yield_time_ms: Some(8000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(finished_bg.status, CellStatus::Completed);
+    let (rendered_fin, _) = finished_bg.render();
+    assert!(
+        rendered_fin.contains("finished in background; inspect via tools.poll("),
+        "expected accurate finished-in-background footnote: {rendered_fin}"
+    );
 }

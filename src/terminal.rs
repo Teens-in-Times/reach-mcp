@@ -9,14 +9,13 @@ use portable_pty::{CommandBuilder, MasterPty, PtySize};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc,
     },
     time::Duration,
 };
@@ -178,6 +177,8 @@ pub struct Record {
     pub fingerprint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub close_reason: Option<State>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub caller_id: bool,
 }
 // Record's durable representation must include the fingerprint, but public responses must not.
 #[derive(Serialize, Deserialize)]
@@ -205,13 +206,108 @@ pub struct InputReceipt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<Failure>,
 }
+const USER_INPUT_CAPACITY: usize = 32;
+const RESPONSE_CAPACITY: usize = 32;
+const MAX_EXPIRED_EPHEMERAL: usize = 512;
+
+struct InputQueueState {
+    user: VecDeque<(Vec<u8>, Arc<Sent>)>,
+    responses: VecDeque<Vec<u8>>,
+    closed: bool,
+}
+struct InputQueue {
+    state: Mutex<InputQueueState>,
+    ready: Condvar,
+}
+enum TrySendInputError {
+    Full,
+    Disconnected,
+}
+struct InputSender(Arc<InputQueue>);
+impl InputSender {
+    fn try_send(
+        &self,
+        bytes: Vec<u8>,
+        sent: Arc<Sent>,
+    ) -> std::result::Result<(), TrySendInputError> {
+        let mut q = self.0.state.lock().expect("input queue");
+        if q.closed {
+            return Err(TrySendInputError::Disconnected);
+        }
+        if q.user.len() >= USER_INPUT_CAPACITY {
+            return Err(TrySendInputError::Full);
+        }
+        q.user.push_back((bytes, sent));
+        self.0.ready.notify_one();
+        Ok(())
+    }
+}
+impl Drop for InputSender {
+    fn drop(&mut self) {
+        let mut q = self.0.state.lock().expect("input queue");
+        q.closed = true;
+        self.0.ready.notify_all();
+    }
+}
+struct ResponseSender(Arc<InputQueue>);
+impl ResponseSender {
+    fn try_send(&self, bytes: Vec<u8>) -> bool {
+        let mut q = self.0.state.lock().expect("input queue");
+        if q.closed || q.responses.len() >= RESPONSE_CAPACITY {
+            return false;
+        }
+        q.responses.push_back(bytes);
+        self.0.ready.notify_one();
+        true
+    }
+}
 enum Message {
     Input(Vec<u8>, Arc<Sent>),
     Response(Vec<u8>),
 }
+struct InputReceiver(Arc<InputQueue>);
+impl InputReceiver {
+    fn recv(&self) -> Option<Message> {
+        let mut q = self.0.state.lock().expect("input queue");
+        loop {
+            if let Some((b, s)) = q.user.pop_front() {
+                return Some(Message::Input(b, s));
+            }
+            if let Some(b) = q.responses.pop_front() {
+                return Some(Message::Response(b));
+            }
+            if q.closed {
+                return None;
+            }
+            q = self.0.ready.wait(q).expect("input queue");
+        }
+    }
+}
+impl Drop for InputReceiver {
+    fn drop(&mut self) {
+        let mut q = self.0.state.lock().expect("input queue");
+        q.closed = true;
+        self.0.ready.notify_all();
+    }
+}
+fn input_channel() -> (InputSender, ResponseSender, InputReceiver) {
+    let queue = Arc::new(InputQueue {
+        state: Mutex::new(InputQueueState {
+            user: VecDeque::new(),
+            responses: VecDeque::new(),
+            closed: false,
+        }),
+        ready: Condvar::new(),
+    });
+    (
+        InputSender(queue.clone()),
+        ResponseSender(queue.clone()),
+        InputReceiver(queue),
+    )
+}
 struct Controls {
     master: Box<dyn MasterPty + Send>,
-    sender: mpsc::SyncSender<Message>,
+    sender: InputSender,
     killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
 }
 struct Session {
@@ -307,6 +403,9 @@ impl Session {
     }
     fn close(&self, state: State) {
         let _lifecycle = self.lifecycle.lock().expect("terminal lifecycle");
+        if !self.record.lock().expect("terminal").state.active() {
+            return;
+        }
         self.update(|r| {
             if r.state.active() {
                 r.state = State::Closing;
@@ -492,6 +591,7 @@ impl Terminals {
             ));
         }
         a.cwd = None;
+        let caller_id = a.operation_id.is_some();
         let id = a.operation_id.take().unwrap_or_else(Uuid::new_v4);
         let fingerprint = hash(&serde_json::to_vec(&(owner, cwd, &a)).expect("terminal args"));
         let mut sessions = self.sessions.lock().expect("terminals");
@@ -618,6 +718,7 @@ impl Terminals {
             error: None,
             fingerprint,
             close_reason: None,
+            caller_id,
         };
         // Register under the lock so duplicate operation_id and quota checks see this
         // terminal, but persist and spawn without holding the shared sessions lock.
@@ -655,7 +756,15 @@ impl Terminals {
                 .expect("save error"));
         }
         if cancelled() {
-            s.close(State::Closed);
+            let _lifecycle = s.lifecycle.lock().expect("terminal lifecycle");
+            s.update(|r| {
+                if r.state.active() {
+                    r.state = State::Closed;
+                    r.close_reason = Some(State::Closed);
+                    r.ended_ms = Some(now());
+                }
+                r.output_closed = true;
+            });
             return Err(cancel_err());
         }
         if let Err(e) = spawn(s.clone(), command, rows, cols, &self.limits.exec_limits) {
@@ -781,6 +890,13 @@ impl Terminals {
                     ));
                 }
                 let r = s.record.lock().expect("terminal");
+                if r.output_expired {
+                    return Err(Failure::new(
+                        Code::OutputExpired,
+                        "Terminal output expired or executor restarted",
+                        "Open a new terminal; expired terminals cannot accept input.",
+                    ));
+                }
                 if r.state != State::Running {
                     return Err(Failure::new(
                         Code::InvalidState,
@@ -798,7 +914,20 @@ impl Terminals {
                 let c = controls.as_ref().ok_or_else(|| {
                     Failure::new(Code::InvalidState, "Terminal is closing", "Read its state.")
                 })?;
-                c.sender.try_send(Message::Input(bytes,sent.clone())).map_err(|_|Failure::new(Code::CapacityExceeded,"Terminal input queue is full","Read terminal state and retry later with the same input_id; this call was not queued."))?;
+                c.sender
+                    .try_send(bytes, sent.clone())
+                    .map_err(|err| match err {
+                        TrySendInputError::Full => Failure::new(
+                            Code::CapacityExceeded,
+                            "Terminal input queue is full",
+                            "Read terminal state and retry later with the same input_id; this call was not queued.",
+                        ),
+                        TrySendInputError::Disconnected => Failure::new(
+                            Code::InvalidState,
+                            "Terminal is closing",
+                            "Read terminal state; input was not queued.",
+                        ),
+                    })?;
                 inputs.insert(id, sent.clone());
                 sent
             }
@@ -902,32 +1031,64 @@ impl Terminals {
             })
             .collect();
         entries.sort_by_key(|(ended, _)| std::cmp::Reverse(*ended));
-        let mut retained = 0;
+        let idle_ms = u64::try_from(self.limits.idle.as_millis()).unwrap_or(u64::MAX);
+        let retention_ms = u64::try_from(self.limits.retention.as_millis()).unwrap_or(u64::MAX);
+        let mut total_sessions = entries.len();
+        let mut retained = 0usize;
+        let mut expired_ephemeral = 0usize;
+        let mut reclaim: Vec<(Uuid, Arc<Session>)> = Vec::new();
         for (_, s) in entries {
-            let r = s.record.lock().expect("terminal").clone();
-            if r.state == State::Running
-                && now().saturating_sub(r.last_client_ms) > self.limits.idle.as_millis() as u64
-            {
+            let mut r = s.record.lock().expect("terminal").clone();
+            if r.state == State::Running && now().saturating_sub(r.last_client_ms) > idle_ms {
                 s.close(State::IdleExpired);
+                r = s.record.lock().expect("terminal").clone();
             }
-            if !r.state.active()
-                && !r.output_expired
-                && (retained >= self.limits.retained
-                    || r.ended_ms.is_some_and(|end| {
-                        now().saturating_sub(end) > self.limits.retention.as_millis() as u64
-                    }))
+            if !r.state.active() && r.output_closed && !r.output_expired {
+                if retained >= self.limits.retained
+                    || r.ended_ms
+                        .is_some_and(|end| now().saturating_sub(end) > retention_ms)
+                {
+                    s.output.lock().expect("output").take();
+                    s.inputs.lock().expect("inputs").clear();
+                    s.update(|rec| rec.output_expired = true);
+                    r.output_expired = true;
+                } else {
+                    retained += 1;
+                }
+            }
+            if !r.state.active() && r.output_closed && r.output_expired && !r.caller_id {
+                if expired_ephemeral >= MAX_EXPIRED_EPHEMERAL || total_sessions >= 9_500 {
+                    reclaim.push((r.terminal_id, s));
+                    total_sessions = total_sessions.saturating_sub(1);
+                } else {
+                    expired_ephemeral += 1;
+                }
+            }
+        }
+        if !reclaim.is_empty() {
             {
-                s.output.lock().expect("output").take();
-                s.inputs.lock().expect("inputs").clear();
-                s.update(|r| r.output_expired = true);
-            } else if !r.state.active() && !r.output_expired {
-                retained += 1;
+                let mut sessions = self.sessions.lock().expect("terminals");
+                for (id, _) in &reclaim {
+                    sessions.remove(id);
+                }
+            }
+            for (id, s) in reclaim {
+                let _save = s.save_lock.lock().expect("terminal save");
+                let _ = fs::remove_file(self.root.join(format!("{id}.json")));
             }
         }
     }
     pub fn shutdown(&self) {
         self.stopped.store(true, Ordering::SeqCst);
-        for s in self.sessions.lock().expect("terminals").values() {
+        let active: Vec<Arc<Session>> = self
+            .sessions
+            .lock()
+            .expect("terminals")
+            .values()
+            .filter(|s| s.record.lock().expect("terminal").state.active())
+            .cloned()
+            .collect();
+        for s in active {
             s.close(State::Closed);
         }
     }
@@ -972,6 +1133,11 @@ pub struct ReadReceipt {
 fn encode(input: &Input, s: &Session) -> Result<Vec<u8>> {
     Ok(match input {
         Input::Text { text, paste } => {
+            if *paste && text.contains("\x1b[201~") {
+                return Err(Failure::invalid(
+                    "Bracketed paste text must not contain paste-end sequence",
+                ));
+            }
             let bracketed = *paste
                 && s.output
                     .lock()
@@ -1082,13 +1248,13 @@ fn spawn(
     let mut reader = pair.master.try_clone_reader().map_err(Failure::from)?;
     let mut writer = pair.master.take_writer().map_err(Failure::from)?;
     // Drain output before spawning: ConPTY creation/startup can issue terminal queries.
-    let (sender, receiver) = mpsc::sync_channel::<Message>(32);
+    let (sender, responses, receiver) = input_channel();
     let read_session = s.clone();
-    let responses = sender.clone();
     std::thread::Builder::new()
         .name("reach-pty-output".into())
         .spawn(move || {
             let mut b = [0; 8192];
+            let mut response_dropped = false;
             loop {
                 match reader.read(&mut b) {
                     Ok(0) => break,
@@ -1102,15 +1268,33 @@ fn spawn(
                             .unwrap_or_default();
                         read_session.changed.notify_waiters();
                         for r in replies {
-                            if responses.try_send(Message::Response(r)).is_err(){read_session.update(|r|r.error=Some(Failure::new(Code::CapacityExceeded,"Terminal response queue saturated","Reduce input traffic and inspect the screen; a terminal query response was dropped.")));}
+                            if !responses.try_send(r) && !response_dropped {
+                                response_dropped = true;
+                                read_session.update(|r| {
+                                    r.error = Some(Failure::new(
+                                        Code::CapacityExceeded,
+                                        "Terminal response queue saturated",
+                                        "Reduce input traffic and inspect the screen; a terminal query response was dropped.",
+                                    ));
+                                });
+                            }
                         }
                     }
                     Err(e) => {
                         if e.kind() != std::io::ErrorKind::BrokenPipe {
-                            read_session.update(|r|{r.error=Some(e.into());if r.state.active(){r.state=State::Closing;r.close_reason=Some(State::Interrupted);}});
+                            read_session.update(|r| {
+                                r.error = Some(e.into());
+                                if r.state.active() {
+                                    r.state = State::Closing;
+                                    r.close_reason = Some(State::Interrupted);
+                                }
+                            });
                             // Destroying ConPTY on its drain thread can deadlock shutdown.
                             // Terminate the child here; the exit thread owns console teardown.
-                            if let Some(c)=read_session.controls.lock().expect("controls").as_mut(){let _=c.killer.kill();}
+                            if let Some(c) = read_session.controls.lock().expect("controls").as_mut()
+                            {
+                                let _ = c.killer.kill();
+                            }
                         }
                         break;
                     }
@@ -1118,16 +1302,38 @@ fn spawn(
             }
             read_session.update(|r| r.output_closed = true);
         })?;
-    std::thread::Builder::new().name("reach-pty-input".into()).spawn(move|| {
-        while let Ok(message)=receiver.recv() {
-            let (b,sent)=match message {Message::Input(b,s)=>(b,Some(s)),Message::Response(b)=>(b,None)};
-            let result=writer.write_all(&b).and_then(|()|writer.flush());
-            if let Some(sent)=sent {
-                *sent.delivery.lock().expect("delivery")=match result {Ok(())=>(Delivery::Written,None),Err(e)=>(Delivery::Unknown,Some(Failure::new(Code::Io,e.to_string(),"Input may have been partly delivered. Inspect the terminal; do not resend under a new ID.")))};
-                sent.changed.notify_waiters();
+    std::thread::Builder::new()
+        .name("reach-pty-input".into())
+        .spawn(move || {
+            while let Some(message) = receiver.recv() {
+                match message {
+                    Message::Input(b, sent) => {
+                        if !matches!(sent.delivery.lock().expect("delivery").0, Delivery::Queued) {
+                            continue;
+                        }
+                        let result = writer.write_all(&b).and_then(|()| writer.flush());
+                        let mut delivery = sent.delivery.lock().expect("delivery");
+                        if matches!(delivery.0, Delivery::Queued) {
+                            *delivery = match result {
+                                Ok(()) => (Delivery::Written, None),
+                                Err(e) => (
+                                    Delivery::Unknown,
+                                    Some(Failure::new(
+                                        Code::Io,
+                                        e.to_string(),
+                                        "Input may have been partly delivered. Inspect the terminal; do not resend under a new ID.",
+                                    )),
+                                ),
+                            };
+                            sent.changed.notify_waiters();
+                        }
+                    }
+                    Message::Response(b) => {
+                        let _ = writer.write_all(&b).and_then(|()| writer.flush());
+                    }
+                }
             }
-        }
-    })?;
+        })?;
     let mut child = pair.slave.spawn_command(command).map_err(Failure::from)?;
     drop(pair.slave);
     let pid = child.process_id();
@@ -1136,17 +1342,24 @@ fn spawn(
         sender,
         killer: child.clone_killer(),
     });
+    let mut should_close = false;
     s.update(|r| {
-        r.state = State::Running;
         r.pid = pid;
+        if r.state == State::Starting && !r.output_closed {
+            r.state = State::Running;
+        } else {
+            should_close = true;
+        }
     });
     drop(lifecycle);
+    let exit_session = s.clone();
     std::thread::Builder::new()
         .name("reach-pty-exit".into())
         .spawn(move || {
             let result = child.wait();
-            s.controls.lock().expect("controls").take();
-            s.update(|r| {
+            let controls = exit_session.controls.lock().expect("controls").take();
+            drop(controls);
+            exit_session.update(|r| {
                 if r.state.active() {
                     r.state = r.close_reason.unwrap_or(if result.is_ok() {
                         State::Exited
@@ -1161,5 +1374,208 @@ fn spawn(
                 }
             });
         })?;
+    if should_close {
+        s.close(State::Interrupted);
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    fn dummy_session(root: &Path, record: Record) -> Arc<Session> {
+        Arc::new(Session {
+            record: Mutex::new(record),
+            save_lock: Mutex::new(()),
+            output: Mutex::new(Some(Output::new(24, 80, 4096))),
+            controls: Mutex::new(None),
+            inputs: Mutex::new(HashMap::new()),
+            changed: Notify::new(),
+            root: root.to_path_buf(),
+            lifecycle: Mutex::new(()),
+        })
+    }
+
+    #[test]
+    fn input_channel_decouples_responses_from_user_input_and_detects_disconnect() {
+        let (sender, responses, receiver) = input_channel();
+        // Saturate the response queue; user Ctrl+C must still enqueue and be prioritized first.
+        for _ in 0..RESPONSE_CAPACITY {
+            assert!(responses.try_send(b"\x1b[0n".to_vec()));
+        }
+        assert!(!responses.try_send(b"\x1b[0n".to_vec()));
+        let sent = Arc::new(Sent {
+            fingerprint: "fp".into(),
+            delivery: Mutex::new((Delivery::Queued, None)),
+            changed: Notify::new(),
+        });
+        assert!(sender.try_send(b"\x03".to_vec(), sent).is_ok());
+        match receiver.recv() {
+            Some(Message::Input(b, _)) => assert_eq!(b, b"\x03"),
+            _ => panic!("expected prioritized user input"),
+        }
+        drop(receiver);
+        let sent2 = Arc::new(Sent {
+            fingerprint: "fp2".into(),
+            delivery: Mutex::new((Delivery::Queued, None)),
+            changed: Notify::new(),
+        });
+        assert!(matches!(
+            sender.try_send(b"x".to_vec(), sent2),
+            Err(TrySendInputError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn bracketed_paste_rejects_paste_end_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = Record {
+            terminal_id: Uuid::new_v4(),
+            owner: "a".into(),
+            cwd: dir.path().to_path_buf(),
+            program: "bash".into(),
+            pid: None,
+            state: State::Running,
+            rows: 24,
+            cols: 80,
+            created_ms: 1,
+            last_client_ms: 1,
+            ended_ms: None,
+            exit_code: None,
+            output_closed: false,
+            output_expired: false,
+            error: None,
+            fingerprint: "fp".into(),
+            close_reason: None,
+            caller_id: false,
+        };
+        let s = dummy_session(dir.path(), rec);
+        let err = encode(
+            &Input::Text {
+                text: "hello\x1b[201~evil".into(),
+                paste: true,
+            },
+            &s,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, Code::InvalidArguments);
+    }
+
+    #[test]
+    fn sweep_reclaims_expired_ephemeral_records_and_waits_for_output_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = Terminals::with_limits(
+            dir.path(),
+            Limits {
+                retention: Duration::from_millis(1),
+                retained: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // 1. Exited session with output_closed == false must NOT expire output yet.
+        let open_id = Uuid::new_v4();
+        let open_rec = Record {
+            terminal_id: open_id,
+            owner: "a".into(),
+            cwd: dir.path().to_path_buf(),
+            program: "bash".into(),
+            pid: None,
+            state: State::Exited,
+            rows: 24,
+            cols: 80,
+            created_ms: 1,
+            last_client_ms: 1,
+            ended_ms: Some(1),
+            exit_code: Some(0),
+            output_closed: false,
+            output_expired: false,
+            error: None,
+            fingerprint: "open".into(),
+            close_reason: None,
+            caller_id: false,
+        };
+        m.sessions
+            .lock()
+            .expect("terminals")
+            .insert(open_id, dummy_session(&m.root, open_rec));
+
+        // 2. Caller-provided operation_id expired session must be preserved.
+        let caller_uuid = Uuid::new_v4();
+        let caller_rec = Record {
+            terminal_id: caller_uuid,
+            owner: "a".into(),
+            cwd: dir.path().to_path_buf(),
+            program: "bash".into(),
+            pid: None,
+            state: State::Closed,
+            rows: 24,
+            cols: 80,
+            created_ms: 1,
+            last_client_ms: 1,
+            ended_ms: Some(1),
+            exit_code: Some(0),
+            output_closed: true,
+            output_expired: true,
+            error: None,
+            fingerprint: "caller".into(),
+            close_reason: None,
+            caller_id: true,
+        };
+        save(&m.root, &caller_rec).unwrap();
+        m.sessions
+            .lock()
+            .expect("terminals")
+            .insert(caller_uuid, dummy_session(&m.root, caller_rec));
+
+        // 3. Insert MAX_EXPIRED_EPHEMERAL + 10 expired ephemeral sessions.
+        let mut eph_ids = Vec::new();
+        for i in 0..(MAX_EXPIRED_EPHEMERAL + 10) {
+            let id = Uuid::new_v4();
+            eph_ids.push(id);
+            let rec = Record {
+                terminal_id: id,
+                owner: "a".into(),
+                cwd: dir.path().to_path_buf(),
+                program: "bash".into(),
+                pid: None,
+                state: State::Closed,
+                rows: 24,
+                cols: 80,
+                created_ms: (i + 2) as u64,
+                last_client_ms: (i + 2) as u64,
+                ended_ms: Some((i + 2) as u64),
+                exit_code: Some(0),
+                output_closed: true,
+                output_expired: true,
+                error: None,
+                fingerprint: format!("eph-{i}"),
+                close_reason: None,
+                caller_id: false,
+            };
+            m.sessions
+                .lock()
+                .expect("terminals")
+                .insert(id, dummy_session(&m.root, rec));
+        }
+
+        m.sweep();
+        let sessions = m.sessions.lock().expect("terminals");
+        assert!(
+            !sessions
+                .get(&open_id)
+                .unwrap()
+                .record
+                .lock()
+                .unwrap()
+                .output_expired
+        );
+        assert!(sessions.contains_key(&caller_uuid));
+        // Oldest 10 ephemeral sessions must have been reclaimed.
+        assert_eq!(sessions.len(), MAX_EXPIRED_EPHEMERAL + 2);
+        assert!(!sessions.contains_key(&eph_ids[0]));
+        assert!(sessions.contains_key(eph_ids.last().unwrap()));
+    }
 }

@@ -64,6 +64,20 @@ pub fn parse_exec_source(
     explicit_yield_ms: Option<u64>,
     explicit_max_tokens: Option<usize>,
 ) -> Result<ParsedSource, String> {
+    parse_exec_source_with_default(
+        input,
+        explicit_yield_ms,
+        explicit_max_tokens,
+        DEFAULT_MAX_OUTPUT_TOKENS,
+    )
+}
+
+pub fn parse_exec_source_with_default(
+    input: &str,
+    explicit_yield_ms: Option<u64>,
+    explicit_max_tokens: Option<usize>,
+    default_max_tokens: usize,
+) -> Result<ParsedSource, String> {
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     if input.trim().is_empty() {
         return Err(
@@ -105,7 +119,7 @@ pub fn parse_exec_source(
         .clamp(1, MAX_YIELD_TIME_MS);
     let max_output_tokens = explicit_max_tokens
         .or(pragma.max_output_tokens)
-        .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
+        .unwrap_or(default_max_tokens)
         .clamp(MIN_MAX_OUTPUT_TOKENS, MAX_MAX_OUTPUT_TOKENS);
 
     Ok(ParsedSource {
@@ -120,31 +134,27 @@ pub fn parse_exec_source(
 fn return_ts_type(op_name: &str) -> &'static str {
     match op_name {
         "Read" => {
-            "{ files: Array<{ path: string; rel_path?: string; sha256?: string; bytes?: number; encoding?: \"utf8\" | \"utf8_bom\"; line_endings?: { lf: number; crlf: number; lone_cr: number }; total_lines?: number; text?: string; next_offset?: number; long_lines_truncated?: boolean; metadata_only?: boolean; unchanged?: boolean; from_sha256?: string; diff?: string; added_lines?: number; removed_lines?: number; language?: string; symbols?: Array<{ kind: string; name: string; start_line: number; end_line: number; signature?: string; depth?: number }>; entries?: Array<{ name: string; directory: boolean; bytes?: number }>; truncated?: boolean; type?: \"image\"; mime_type?: string; mimeType?: string; width?: number; height?: number; original_width?: number; original_height?: number; resized?: boolean; data?: string; data_omitted?: boolean; data_omitted_reason?: string; error?: ReachErr }> }"
+            "{ files: Array<ImgMeta & { path: string; rel_path?: string; sha256?: string; bytes?: number; encoding?: \"utf8\" | \"utf8_bom\"; line_endings?: { lf: number; crlf: number; lone_cr: number }; total_lines?: number; text?: string; next_offset?: number; long_lines_truncated?: boolean; metadata_only?: boolean; unchanged?: boolean; from_sha256?: string; diff?: string; added_lines?: number; removed_lines?: number; language?: string; symbols?: Array<{ kind: string; name: string; start_line: number; end_line: number; signature?: string; depth?: number }>; entries?: Array<{ name: string; directory: boolean; bytes?: number }>; truncated?: boolean; error?: ReachErr }> }"
         }
         "Glob" | "Grep" => {
-            "{ root: string; matches: Array<{ path: string; line?: number; text?: string; line_truncated?: boolean; before?: string[]; after?: string[] }>; file_hashes?: Record<string, string>; truncated?: boolean; skipped: number }"
+            "{ root: string; matches: Array<{ path: string; line?: number; text?: string; line_truncated?: boolean; before?: string[]; after?: string[]; snippet?: string /* formatted context when context > 0 */ }>; file_hashes?: Record<string, string>; truncated?: boolean; skipped: number }"
         }
         "Shell" => "TaskRes",
-        "Cancel" => {
-            "{ task_id: string; tool: string; cwd: string; status: string; submitted_ms: number; finished_ms?: number; not_started?: boolean; recovery_available?: boolean; result?: any; error?: ReachErr }"
-        }
+        "Cancel" => "JobBase & { not_started?: boolean; result?: any }",
         "Tasks" => {
-            "{ task_id?: string; tool?: string; status?: string; submitted_ms?: number; finished_ms?: number; recovery_available?: boolean; live?: any; result?: any; error?: ReachErr; cwd?: string; tasks?: Array<{ task_id: string; owner: string; tool: string; cwd: string; status: string; submitted_ms: number; finished_ms?: number }>; total?: number }"
+            "Partial<JobBase> & { result?: any; cwd?: string; tasks?: Array<{ task_id: string; owner: string; tool: string; cwd: string; status: string; submitted_ms: number; finished_ms?: number }>; total?: number }"
         }
-        "Poll" => {
-            "{ task_id: string; tool: string; cwd: string; status: string; submitted_ms: number; finished_ms?: number; recovery_available?: boolean; live?: any; output: { stdout: Page; stderr: Page }; result?: any; error?: ReachErr }"
-        }
+        "Poll" => "JobBase & { output: { stdout: Page; stderr: Page }; result?: any }",
         "Input" => "{ task_id: string; accepted_bytes: number; stdin_closed: boolean }",
         "Image" => {
-            "{ type?: \"image\"; path: string; mime_type: string; mimeType?: string; bytes: number; sha256: string; width?: number; height?: number; original_width?: number; original_height?: number; resized?: boolean; data?: string; data_omitted?: boolean; data_omitted_reason?: string }"
+            "ImgMeta & { path: string; rel_path?: string; mime_type: string; bytes: number; sha256: string }"
         }
         "Info" => {
             "{ server: string; version: string; os: string; shell: string; available_shells: string[]; default_cwd: string; roots: string[]; principal: string; scopes: string[]; profile: string; js_engine: string; stateless_http: boolean; pty: boolean; terminal_backend: { available: boolean; implementation: string; alternate_screen: boolean; process_tree_owned_before_start: boolean; error?: string } }"
         }
         "Write" | "Edit" | "ApplyPatch" | "Delete" | "Rename" => "MutationRes",
         "Recover" => {
-            "{ source_task_id?: string; preview?: boolean; success?: boolean; crash_atomic?: boolean; files?: FileReceipt[] | any[]; recorded_receipt?: any; task_id?: string; tool?: string; cwd?: string; status?: string; submitted_ms?: number; finished_ms?: number; recovery_available?: boolean; result?: { preview: boolean; success: boolean; crash_atomic?: boolean; files: FileReceipt[]; error?: ReachErr }; error?: ReachErr }"
+            "Partial<JobBase> & { source_task_id?: string; preview?: boolean; success?: boolean; crash_atomic?: boolean; files?: FileReceipt[] | any[]; recorded_receipt?: any; result?: Receipt }"
         }
         "TerminalOpen" | "TerminalResize" | "TerminalClose" => "TermRec",
         "TerminalRead" => "{ terminal: TermRec; screen?: any; stream?: any }",
@@ -194,6 +204,91 @@ pub fn build_specs(tools: &[rmcp::model::Tool]) -> Vec<ToolSpecEntry> {
         .collect()
 }
 
+#[derive(Default)]
+struct AliasNeeds {
+    err: bool,
+    job_base: bool,
+    img_meta: bool,
+    file_receipt: bool,
+    receipt: bool,
+    mutation: bool,
+    task: bool,
+    page: bool,
+    term: bool,
+}
+
+impl AliasNeeds {
+    fn for_specs(specs: &[ToolSpecEntry]) -> Self {
+        let has_sig = |needle: &str| specs.iter().any(|s| s.ts_signature.contains(needle));
+        let mutation = has_sig("MutationRes");
+        let receipt = mutation || has_sig("Receipt");
+        let file_receipt = receipt || has_sig("FileReceipt");
+        let task = has_sig("TaskRes");
+        let page = has_sig("Page");
+        let term = has_sig("TermRec");
+        let img_meta = has_sig("ImgMeta");
+        let job_base = mutation || task || has_sig("JobBase");
+        let err = job_base || receipt || file_receipt || term || has_sig("ReachErr");
+        Self {
+            err,
+            job_base,
+            img_meta,
+            file_receipt,
+            receipt,
+            mutation,
+            task,
+            page,
+            term,
+        }
+    }
+
+    fn emit_into(&self, out: &mut String, already_emitted: Option<&AliasNeeds>) {
+        let skip = already_emitted.copied().unwrap_or_default();
+        if self.err && !skip.err {
+            out.push_str("type ReachErr = { code: string; message: string; recovery: string };\n");
+        }
+        if self.job_base && !skip.job_base {
+            out.push_str("type JobBase = { task_id: string; tool: string; cwd: string; status: string; submitted_ms: number; finished_ms?: number; recovery_available?: boolean; live?: any; error?: ReachErr };\n");
+        }
+        if self.img_meta && !skip.img_meta {
+            out.push_str("type ImgMeta = { type?: \"image\"; mime_type?: string; mimeType?: string; width?: number; height?: number; original_width?: number; original_height?: number; resized?: boolean; data?: string; data_omitted?: boolean; data_omitted_reason?: string };\n");
+        }
+        if self.file_receipt && !skip.file_receipt {
+            out.push_str("type FileReceipt = { path: string; before_sha256?: string; proposed_sha256?: string; /* new SHA-256 on success */ outcome: string; diff?: string; diff_truncated?: boolean; added_lines?: number; removed_lines?: number; error?: ReachErr };\n");
+        }
+        if self.receipt && !skip.receipt {
+            out.push_str("type Receipt = { preview: boolean; success: boolean; crash_atomic?: boolean; files: FileReceipt[]; error?: ReachErr };\n");
+        }
+        if self.mutation && !skip.mutation {
+            out.push_str("type MutationRes = Partial<JobBase> & { preview?: boolean; success?: boolean; crash_atomic?: boolean; files?: FileReceipt[]; result?: Receipt };\n");
+        }
+        if self.task && !skip.task {
+            out.push_str("type TaskRes = JobBase & { not_started?: boolean; result?: { exit_code?: number; pid?: number; stdout: string; stderr: string; stdout_tail?: string; stderr_tail?: string; stdout_bytes: number; stderr_bytes: number; stdout_stored: number; stderr_stored: number; stdout_next_offset: number; stderr_next_offset: number; stdout_encoding_errors?: boolean; stderr_encoding_errors?: boolean; output_truncated?: boolean; logs_truncated?: boolean; error_context?: Array<{ path: string; sha256: string; line: number; start_line: number; snippet: string }> }; live?: { elapsed_ms: number; stdout_bytes: number; stderr_bytes: number; stdout_tail?: string; stderr_tail?: string } };\n");
+        }
+        if self.page && !skip.page {
+            out.push_str("type Page = { text?: string; data_base64?: string; encoding_errors?: boolean; next_offset: number; available_bytes: number; total_bytes?: number; has_more?: boolean; truncated?: boolean };\n");
+        }
+        if self.term && !skip.term {
+            out.push_str("type TermRec = { terminal_id: string; owner: string; cwd: string; program: string; pid?: number; state: string; rows: number; cols: number; exit_code?: number; created_ms: number; last_client_ms: number; ended_ms?: number; output_closed?: boolean; output_expired?: boolean; close_reason?: string; error?: ReachErr };\n");
+        }
+    }
+}
+
+impl Copy for AliasNeeds {}
+impl Clone for AliasNeeds {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+fn render_specs_block(out: &mut String, specs: &[ToolSpecEntry]) {
+    for s in specs {
+        let short_desc = s.description.replace("*/", "* /");
+        let _ = writeln!(out, "  /** {short_desc} */");
+        let _ = writeln!(out, "  {};", s.ts_signature);
+    }
+}
+
 pub fn render_tool_description(
     tool_name: &str,
     specs: &[ToolSpecEntry],
@@ -204,6 +299,8 @@ pub fn render_tool_description(
     } else {
         "Run JavaScript code to orchestrate and compose local tool calls in one round-trip."
     };
+    let has_read = specs.iter().any(|s| s.js_name == "read");
+    let has_grep = specs.iter().any(|s| s.js_name == "grep");
     let has_shell = !read_only && specs.iter().any(|s| s.js_name == "shell");
     let has_write = !read_only && specs.iter().any(|s| s.js_name == "write");
     let has_edit = !read_only && specs.iter().any(|s| s.js_name == "edit");
@@ -214,13 +311,18 @@ pub fn render_tool_description(
     } else {
         "  - `INPUTS`: frozen strict `Record<string, string>` populated from the optional `inputs` array (`[{ key, value }]`); reading an unknown key throws `ReferenceError` listing available keys. Prefer `inputs` for multi-line text or strings with backslashes/quotes/backticks (max 64 entries, unique keys <= 256B, 8 MiB total)."
     };
+    let read_tip = if has_read || has_grep {
+        "- Prefer `outline: true` or `path#Symbol` (e.g. `src/engine.rs#run_work`) to locate symbols, batch reads via `paths: [\"a.rs:1-200\", \"b.rs:1-200\"]` / `Promise.all`, and print `m.snippet` for `grep` with `context`.\n"
+    } else {
+        ""
+    };
     let shell_tip = if has_shell {
-        "- For `tools.shell`, prefer `argv` over `command` when no shell syntax is needed (skips shell startup overhead), batch independent calls with `Promise.all`, and inspect `res.result?.error_context` whenever `res.result?.exit_code !== 0`.\n"
+        "- For `tools.shell`, prefer `argv` over `command` when no shell syntax is needed, batch via `Promise.all`, check `res.result?.exit_code !== 0` / `res.result?.error_context`, and if `r.status === \"running\"`, print `r.task_id` and `r.live?.stdout_tail`.\n"
     } else {
         ""
     };
     let sha_tip = if has_write || has_edit {
-        "- `write`/`edit`/`apply_patch`/`delete`/`rename` return each file's new SHA-256 at `res.result?.files[i]?.proposed_sha256` (reuse it for chained edits; use `tools.read({ paths, metadata_only: true })` to batch-fetch hashes without pulling file text).\n"
+        "- `write`/`edit`/`apply_patch`/`delete`/`rename` accept 12-char `f.sha256.slice(0, 12)` (print `v=${f.sha256.slice(0, 12)}` while reading to skip extra `metadata_only` calls) and return new hashes at `res.result?.files[i]?.proposed_sha256`.\n"
     } else {
         ""
     };
@@ -228,8 +330,9 @@ pub fn render_tool_description(
         "{scope_line}\n\
 - Evaluates raw ES module JavaScript in a fresh isolated JS sandbox with top-level `await` and `Promise.all`.\n\
 - No Node, no filesystem, no network, no `import`. All permitted tools are async methods on `tools` (e.g. `await tools.read({{ path: \"Cargo.toml\" }})`).\n\
-- Optional top-level existing `cwd` sets the default working directory inherited by all `tools.*` calls unless overridden per call (stateless per call; must already exist).\n\
+- Pass top-level `cwd` once instead of repeating per `tools.*` call (stateless per call; must already exist).\n\
 - Tool methods resolve to their structured JSON result and reject with an `Error` (with `.code` and `.recovery` when available) on failure. Routine non-zero `shell` exits resolve normally with `res.result.exit_code` and `res.result.error_context`; `read` reports per-file errors inside `files[i].error`.\n\
+{read_tip}\
 {shell_tip}\
 {sha_tip}\
 - Optional first-line pragma: `// @exec: {{\"yield_time_ms\": 10000, \"max_output_tokens\": 10000}}` (or pass the matching fields).\n\
@@ -244,50 +347,57 @@ pub fn render_tool_description(
 - If `{tool_name}` returns `Script running with cell ID <id>`, call `Wait` with that `cell_id`.\n\n\
 ```ts\n"
     );
-    let has_sig = |needle: &str| specs.iter().any(|s| s.ts_signature.contains(needle));
-    let need_mutation = has_sig("MutationRes");
-    let need_file_receipt = need_mutation || has_sig("FileReceipt");
-    let need_task = has_sig("TaskRes");
-    let need_page = has_sig("Page");
-    let need_term = has_sig("TermRec");
-    let need_err =
-        need_mutation || need_file_receipt || need_task || need_term || has_sig("ReachErr");
-    if need_err {
-        out.push_str("type ReachErr = { code: string; message: string; recovery: string };\n");
-    }
-    if need_file_receipt {
-        out.push_str("type FileReceipt = { path: string; before_sha256?: string; proposed_sha256?: string; /* new SHA-256 on success */ outcome: string; diff?: string; diff_truncated?: boolean; added_lines?: number; removed_lines?: number; error?: ReachErr };\n");
-    }
-    if need_mutation {
-        out.push_str("type MutationRes = { task_id?: string; tool?: string; cwd?: string; status?: string; submitted_ms?: number; finished_ms?: number; recovery_available?: boolean; preview?: boolean; success?: boolean; crash_atomic?: boolean; files?: FileReceipt[]; result?: { preview: boolean; success: boolean; crash_atomic?: boolean; files: FileReceipt[]; error?: ReachErr }; error?: ReachErr };\n");
-    }
-    if need_task {
-        out.push_str("type TaskRes = { task_id: string; tool: string; cwd: string; status: string; submitted_ms: number; finished_ms?: number; not_started?: boolean; recovery_available?: boolean; result?: { exit_code?: number; pid?: number; stdout: string; stderr: string; stdout_tail?: string; stderr_tail?: string; stdout_bytes: number; stderr_bytes: number; stdout_next_offset: number; stderr_next_offset: number; output_truncated?: boolean; logs_truncated?: boolean; error_context?: Array<{ path: string; sha256: string; line: number; start_line: number; snippet: string }> }; error?: ReachErr; live?: { elapsed_ms: number; stdout_bytes: number; stderr_bytes: number; stdout_tail?: string; stderr_tail?: string } };\n");
-    }
-    if need_page {
-        out.push_str("type Page = { text?: string; data_base64?: string; encoding_errors?: boolean; next_offset: number; available_bytes: number; total_bytes?: number; has_more?: boolean; truncated?: boolean };\n");
-    }
-    if need_term {
-        out.push_str("type TermRec = { terminal_id: string; owner: string; cwd: string; program: string; pid?: number; state: string; rows: number; cols: number; exit_code?: number; created_ms?: number; last_client_ms?: number; ended_ms?: number; output_closed?: boolean; output_expired?: boolean; close_reason?: string; error?: ReachErr };\n");
-    }
+    let needs = AliasNeeds::for_specs(specs);
+    needs.emit_into(&mut out, None);
     out.push_str(
         "declare const INPUTS: Readonly<Record<string, string>>;\ndeclare const tools: {\n",
     );
-    for s in specs {
-        let short_desc = s.description.replace("*/", "* /");
-        let _ = writeln!(out, "  /** {short_desc} */");
-        let _ = writeln!(out, "  {};", s.ts_signature);
-    }
+    render_specs_block(&mut out, specs);
+    out.push_str("};\n```");
+    out
+}
+
+/// Incremental `Exec` description for `Profile::Code` when `Explore` is also exposed,
+/// avoiding duplicating the full sandbox preamble and read-only tool signatures.
+pub fn render_exec_incremental_description(
+    rw_only_specs: &[ToolSpecEntry],
+    ro_specs: &[ToolSpecEntry],
+) -> String {
+    let ro_names = ro_specs
+        .iter()
+        .map(|s| s.js_name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let has_shell = rw_only_specs.iter().any(|s| s.js_name == "shell");
+    let has_write = rw_only_specs.iter().any(|s| s.js_name == "write");
+    let has_edit = rw_only_specs.iter().any(|s| s.js_name == "edit");
+    let shell_tip = if has_shell {
+        "- For `tools.shell`, prefer `argv` over `command` when no shell syntax is needed, batch via `Promise.all`, check `res.result?.exit_code !== 0` / `res.result?.error_context`, and if `r.status === \"running\"`, print `r.task_id` and `r.live?.stdout_tail`.\n"
+    } else {
+        ""
+    };
+    let sha_tip = if has_write || has_edit {
+        "- `write`/`edit`/`apply_patch`/`delete`/`rename` accept 12-char `f.sha256.slice(0, 12)` (print `v=${f.sha256.slice(0, 12)}` while reading to skip extra `metadata_only` calls) and return new hashes at `res.result?.files[i]?.proposed_sha256`. Prefer `inputs` (`INPUTS`) for file contents and edit/patch snippets.\n"
+    } else {
+        ""
+    };
+    let mut out = format!(
+        "Run JavaScript code with write/exec/terminal tools. Same JS sandbox, helpers, INPUTS, and read-only tools.* declared in Explore ({ro_names}), plus:\n\
+{shell_tip}\
+{sha_tip}\n\
+```ts\n"
+    );
+    let ro_needs = AliasNeeds::for_specs(ro_specs);
+    let rw_needs = AliasNeeds::for_specs(rw_only_specs);
+    rw_needs.emit_into(&mut out, Some(&ro_needs));
+    out.push_str("declare const tools: {\n");
+    render_specs_block(&mut out, rw_only_specs);
     out.push_str("};\n```");
     out
 }
 
 pub fn render_wait_description() -> String {
-    "Waits on a yielded `Explore`/`Exec` cell and returns only new output since the last yield, or its final completion/termination result.\n\
-- `cell_id`: identifier returned in `Script running with cell ID ...`.\n\
-- `yield_time_ms`: how long to wait before yielding again (default 10000 ms, max 300000 ms).\n\
-- `max_tokens`: output token budget for this wait response (default 10000).\n\
-- `terminate`: when true, stops the running JS cell and cancels pending operations."
+    "Waits on a yielded `Explore`/`Exec` cell and returns only new output since the last yield, or its final completion/termination result."
         .to_string()
 }
 
@@ -361,7 +471,9 @@ fn render_ts_type(
         "string" => "string".to_string(),
         "boolean" => "boolean".to_string(),
         "integer" => match (schema.get("minimum"), schema.get("maximum")) {
-            (Some(lo), Some(hi)) => format!("number /* {lo}..={hi} */"),
+            (Some(lo), Some(hi)) if hi.as_u64().is_some_and(|v| v < 1_000_000) => {
+                format!("number /* {lo}..={hi} */")
+            }
             _ => "number".to_string(),
         },
         "number" => "number".to_string(),

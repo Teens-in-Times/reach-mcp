@@ -225,6 +225,47 @@ pub struct Task {
     pub log_sizes_known: AtomicBool,
     pub recovery_bytes: AtomicU64,
 }
+
+/// RAII guard that finishes an unfinished task with `Completion::Failed` on drop
+/// (e.g. if a worker task panics or is aborted), preventing active-quota leaks.
+#[allow(dead_code)]
+pub(crate) struct ActiveTaskGuard {
+    jobs: Arc<Jobs>,
+    task: Option<Arc<Task>>,
+}
+#[allow(dead_code)]
+impl ActiveTaskGuard {
+    pub(crate) fn new(jobs: Arc<Jobs>, task: Arc<Task>) -> Self {
+        Self {
+            jobs,
+            task: Some(task),
+        }
+    }
+    pub(crate) fn disarm(&mut self) {
+        self.task = None;
+    }
+}
+impl Drop for ActiveTaskGuard {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            let terminal = task.record.lock().is_ok_and(|r| r.phase.is_terminal());
+            if !terminal {
+                self.jobs.finish(
+                    &task,
+                    Completion::Failed {
+                        error: Failure::new(
+                            Code::Internal,
+                            "Task aborted unexpectedly before recording an outcome",
+                            "Inspect files, logs, and Recover before retrying.",
+                        ),
+                        result: None,
+                    },
+                );
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Limits {
     pub active: usize,
@@ -348,6 +389,7 @@ pub struct Jobs {
     durability: Durability,
     registry: Mutex<Registry>,
     cleanup_pending: Mutex<HashSet<Uuid>>,
+    cleanup_lock: Mutex<()>,
     cleanup_running: AtomicBool,
     cleanup_dirty: AtomicBool,
     limits: Limits,
@@ -396,25 +438,25 @@ fn task(record: Record) -> Arc<Task> {
 }
 fn load_record(path: &Path) -> Result<Record> {
     let bytes = fs::read(path)?;
-    let text = std::str::from_utf8(&bytes).map_err(|e| {
-        Failure::new(
-            Code::InvalidState,
-            format!("Cannot recover task {}: {e}", path.display()),
-            "Use a separate state namespace or repair the damaged record; tasks are never silently replayed.",
-        )
-    })?;
-    let lines: Vec<&str> = text
-        .lines()
-        .map(str::trim)
+    let raw_lines: Vec<&[u8]> = bytes
+        .split(|&b| b == b'\n')
+        .map(|l| l.trim_ascii())
         .filter(|l| !l.is_empty())
         .collect();
-    let Some((&first, rest)) = lines.split_first() else {
+    let Some((&first_bytes, rest)) = raw_lines.split_first() else {
         return Err(Failure::new(
             Code::InvalidState,
             format!("Cannot recover empty task {}", path.display()),
             "Use a separate state namespace or repair the damaged record; tasks are never silently replayed.",
         ));
     };
+    let first = std::str::from_utf8(first_bytes).map_err(|e| {
+        Failure::new(
+            Code::InvalidState,
+            format!("Cannot recover task {}: {e}", path.display()),
+            "Use a separate state namespace or repair the damaged record; tasks are never silently replayed.",
+        )
+    })?;
     let mut record: Record = serde_json::from_str(first).map_err(|e| {
         Failure::new(
             Code::InvalidState,
@@ -422,13 +464,28 @@ fn load_record(path: &Path) -> Result<Record> {
             "Use a separate state namespace or repair the damaged record; tasks are never silently replayed.",
         )
     })?;
-    for (idx, line) in rest.iter().enumerate() {
+    for (idx, line_bytes) in rest.iter().enumerate() {
+        let is_last = idx + 1 == rest.len();
+        let line = match std::str::from_utf8(line_bytes) {
+            Ok(s) => s,
+            Err(_) if is_last => {
+                // Ignore a truncated trailing UTF-8 sequence from an abrupt crash.
+                break;
+            }
+            Err(e) => {
+                return Err(Failure::new(
+                    Code::InvalidState,
+                    format!("Cannot recover task {}: {e}", path.display()),
+                    "Use a separate state namespace or repair the damaged record; tasks are never silently replayed.",
+                ));
+            }
+        };
         match serde_json::from_str::<RecordDelta>(line) {
             Ok(delta) => {
                 record.phase = delta.phase;
                 record.finished_ms = delta.finished_ms;
             }
-            Err(_) if idx + 1 == rest.len() => {
+            Err(_) if is_last => {
                 // Ignore a truncated trailing delta line from an abrupt crash.
                 break;
             }
@@ -560,6 +617,7 @@ impl Jobs {
                 unknown_log_tasks: 0,
             }),
             cleanup_pending: Mutex::new(cleanup_pending),
+            cleanup_lock: Mutex::new(()),
             cleanup_running: AtomicBool::new(false),
             cleanup_dirty: AtomicBool::new(false),
             slots: Arc::new(tokio::sync::Semaphore::new(limits.workers)),
@@ -574,8 +632,7 @@ impl Jobs {
         let mut bytes = serde_json::to_vec(r)
             .map_err(|e| Failure::new(Code::Internal, e.to_string(), "Inspect task storage."))?;
         bytes.push(b'\n');
-        let tmp = changes::fast_temp_path(root);
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let (tmp, mut f) = changes::create_temp_file(root)?;
         let write_res = f
             .write_all(&bytes)
             .and_then(|()| if strict { f.sync_all() } else { Ok(()) });
@@ -593,6 +650,10 @@ impl Jobs {
             let _ = fs::remove_file(&tmp);
             return Err(e.into());
         }
+        #[cfg(not(windows))]
+        if strict {
+            fs::File::open(root)?.sync_all()?;
+        }
         Ok(())
     }
     fn persist_new(&self, r: &Record) -> Result<()> {
@@ -607,7 +668,11 @@ impl Jobs {
             .write(true)
             .create_new(true)
             .open(&target)?;
-        f.write_all(&bytes)?;
+        if let Err(e) = f.write_all(&bytes) {
+            drop(f);
+            let _ = fs::remove_file(&target);
+            return Err(e.into());
+        }
         Ok(())
     }
     fn persist_delta(&self, r: &Record) -> Result<()> {
@@ -622,7 +687,11 @@ impl Jobs {
         bytes.push(b'\n');
         let target = self.root.join(format!("{}.json", r.task_id));
         let mut f = OpenOptions::new().append(true).open(&target)?;
-        f.write_all(&bytes)?;
+        let prev_len = f.metadata()?.len();
+        if let Err(e) = f.write_all(&bytes) {
+            let _ = f.set_len(prev_len);
+            return Err(e.into());
+        }
         Ok(())
     }
     pub fn start_owned(
@@ -674,63 +743,94 @@ impl Jobs {
         let fingerprint = hash_json(&(owner, tool, cwd, args))?;
         let caller_id = id.is_some();
         let id = id.or(internal_id).unwrap_or_else(Uuid::new_v4);
-        let mut reg = self.registry.lock().expect("task registry");
-        if let Some(t) = reg.tasks.get(&id) {
-            let r = t.record.lock().expect("task");
-            if r.owner != owner {
-                return Err(not_found());
+        let mut retried_cleanup = false;
+        loop {
+            let mut reg = self.registry.lock().expect("task registry");
+            if let Some(t) = reg.tasks.get(&id) {
+                let r = t.record.lock().expect("task");
+                if r.owner != owner {
+                    return Err(not_found());
+                }
+                if r.fingerprint != fingerprint {
+                    return Err(Failure::conflict(
+                        "operation_id belongs to different arguments; nothing was executed",
+                    ));
+                }
+                return Ok((t.clone(), false));
             }
-            if r.fingerprint != fingerprint {
-                return Err(Failure::conflict(
-                    "operation_id belongs to different arguments; nothing was executed",
+            if let Some(tomb) = reg.tombstones.get(&id) {
+                if tomb.owner != owner {
+                    return Err(not_found());
+                }
+                if tomb.fingerprint != fingerprint {
+                    return Err(Failure::conflict(
+                        "operation_id belongs to different arguments; nothing was executed",
+                    ));
+                }
+                return Ok((task(tomb.to_record(id)), false));
+            }
+            let owned = reg.active_by_owner.get(owner).copied().unwrap_or(0);
+            if reg.ledger_len() >= self.limits.ledger
+                && reg.active_total < self.limits.active
+                && owned < self.limits.per_owner
+                && !retried_cleanup
+            {
+                let retention_ms = self.limits.retention.as_millis() as u64;
+                let now_ms = now();
+                let has_reclaimable = self.cleanup_running.load(Ordering::Acquire)
+                    || !self
+                        .cleanup_pending
+                        .lock()
+                        .expect("cleanup queue")
+                        .is_empty()
+                    || reg.retained_count > self.limits.retained
+                    || reg.retained_log_bytes > self.limits.log_bytes
+                    || reg.retained_recovery_bytes > self.limits.recovery_bytes
+                    || now_ms.saturating_sub(reg.retained_oldest_ms) > retention_ms
+                    || reg.tasks.values().any(|t| {
+                        let r = t.record.lock().expect("task");
+                        !r.caller_id && matches!(r.phase, Phase::Expired { .. })
+                    });
+                if has_reclaimable {
+                    retried_cleanup = true;
+                    drop(reg);
+                    let _ = self.cleanup_sync();
+                    continue;
+                }
+            }
+            if reg.ledger_len() >= self.limits.ledger
+                || reg.active_total >= self.limits.active
+                || owned >= self.limits.per_owner
+            {
+                return Err(Failure::new(
+                    Code::CapacityExceeded,
+                    "Task or durable retry-ledger capacity reached",
+                    "Wait/cancel pending work. A full identity ledger requires an explicitly new state namespace; old IDs must not be retried there.",
                 ));
             }
-            return Ok((t.clone(), false));
+            let r = Record {
+                version: 3,
+                owner: owner.into(),
+                task_id: id,
+                tool,
+                cwd: cwd.to_owned(),
+                phase: if start_running {
+                    Phase::Running
+                } else {
+                    Phase::Queued
+                },
+                submitted_ms: now(),
+                finished_ms: None,
+                fingerprint,
+                caller_id,
+            };
+            self.persist_new(&r)?;
+            let t = task(r);
+            reg.tasks.insert(id, t.clone());
+            reg.active_total += 1;
+            *reg.active_by_owner.entry(owner.to_owned()).or_insert(0) += 1;
+            return Ok((t, true));
         }
-        if let Some(tomb) = reg.tombstones.get(&id) {
-            if tomb.owner != owner {
-                return Err(not_found());
-            }
-            if tomb.fingerprint != fingerprint {
-                return Err(Failure::conflict(
-                    "operation_id belongs to different arguments; nothing was executed",
-                ));
-            }
-            return Ok((task(tomb.to_record(id)), false));
-        }
-        let owned = reg.active_by_owner.get(owner).copied().unwrap_or(0);
-        if reg.ledger_len() >= self.limits.ledger
-            || reg.active_total >= self.limits.active
-            || owned >= self.limits.per_owner
-        {
-            return Err(Failure::new(
-                Code::CapacityExceeded,
-                "Task or durable retry-ledger capacity reached",
-                "Wait/cancel pending work. A full identity ledger requires an explicitly new state namespace; old IDs must not be retried there.",
-            ));
-        }
-        let r = Record {
-            version: 3,
-            owner: owner.into(),
-            task_id: id,
-            tool,
-            cwd: cwd.to_owned(),
-            phase: if start_running {
-                Phase::Running
-            } else {
-                Phase::Queued
-            },
-            submitted_ms: now(),
-            finished_ms: None,
-            fingerprint,
-            caller_id,
-        };
-        self.persist_new(&r)?;
-        let t = task(r);
-        reg.tasks.insert(id, t.clone());
-        reg.active_total += 1;
-        *reg.active_by_owner.entry(owner.to_owned()).or_insert(0) += 1;
-        Ok((t, true))
     }
     pub fn running(&self, t: &Task) -> Result<bool> {
         let mut r = t.record.lock().expect("task");
@@ -744,8 +844,10 @@ impl Jobs {
         if t.cancel.is_cancelled() {
             return Ok(false);
         }
+        let mut next = r.clone();
+        next.phase = Phase::Running;
+        self.persist_delta(&next)?;
         r.phase = Phase::Running;
-        self.persist_delta(&r)?;
         t.changed.notify_waiters();
         Ok(true)
     }
@@ -778,6 +880,10 @@ impl Jobs {
                         result: Some(result),
                         ..
                     } => Some(result.clone()),
+                    Phase::Cancelled {
+                        result: Some(c), ..
+                    }
+                    | Phase::TimedOut { result: c } => Some(TaskOutput::Command(c.clone())),
                     _ => None,
                 };
                 r.phase = Phase::Unknown {
@@ -950,19 +1056,27 @@ impl Jobs {
             return Err(Failure::invalid("Pipe input exceeds 64 KiB"));
         }
         let mut input = t.stdin.lock().await;
-        let stdin=input.as_mut().ok_or_else(||Failure::new(Code::InvalidState,"Pipe stdin is not available","Use keep_stdin when submitting Shell and wait for process startup; read task state before retrying input."))?;
-        tokio::time::timeout(Duration::from_secs(5), async {
-            stdin.write_all(text.as_bytes()).await?;
-            stdin.flush().await
-        })
-        .await
-        .map_err(|_| {
+        let stdin = input.as_mut().ok_or_else(|| {
             Failure::new(
-                Code::Io,
-                "Pipe input timed out and may be partly delivered",
-                "Inspect output before sending more input; do not blindly resend.",
+                Code::InvalidState,
+                "Pipe stdin is not available",
+                "Use keep_stdin when submitting Shell and wait for process startup; read task state before retrying input.",
             )
-        })??;
+        })?;
+        if !text.is_empty() {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                stdin.write_all(text.as_bytes()).await?;
+                stdin.flush().await
+            })
+            .await
+            .map_err(|_| {
+                Failure::new(
+                    Code::Io,
+                    "Pipe input timed out and may be partly delivered",
+                    "Inspect output before sending more input; do not blindly resend.",
+                )
+            })??;
+        }
         if eof {
             input.take();
         }
@@ -989,8 +1103,19 @@ impl Jobs {
             ));
         }
         let paths = self.logs(id);
-        let wait_out = out.unwrap_or(0);
-        let wait_err = err.unwrap_or(0);
+        let (watch_out, watch_err) = match (out, err) {
+            (Some(o), Some(e)) => (Some(o), Some(e)),
+            (Some(o), None) => (Some(o), None),
+            (None, Some(e)) => (None, Some(e)),
+            (None, None) if tail => {
+                let s = t.streams.lock().expect("streams");
+                (
+                    Some(s[0].map_or(0, |st| st.stored)),
+                    Some(s[1].map_or(0, |st| st.stored)),
+                )
+            }
+            (None, None) => (Some(0), Some(0)),
+        };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(wait);
         loop {
             let notified = t.changed.notified();
@@ -999,8 +1124,8 @@ impl Jobs {
             let done = t.record.lock().expect("task").phase.is_terminal();
             let ready = {
                 let s = t.streams.lock().expect("streams");
-                s[0].is_some_and(|st| st.stored > wait_out)
-                    || s[1].is_some_and(|st| st.stored > wait_err)
+                watch_out.is_some_and(|w| s[0].is_some_and(|st| st.stored > w))
+                    || watch_err.is_some_and(|w| s[1].is_some_and(|st| st.stored > w))
             };
             if done || ready || tokio::time::Instant::now() >= deadline {
                 break;
@@ -1071,33 +1196,54 @@ impl Jobs {
         )
     }
     /// Expire payloads before deleting data. Retry fingerprints remain durable tombstones.
-    /// Concurrent callers coalesce via `cleanup_dirty` so no finish event is ever missed.
+    /// Serialized via `cleanup_lock` + `cleanup_dirty` so concurrent callers coalesce with zero lost wakeups.
     pub fn cleanup(&self) -> Result<()> {
-        if self
-            .cleanup_running
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            self.cleanup_dirty.store(true, Ordering::Release);
-            return Ok(());
-        }
-        loop {
-            self.cleanup_dirty.store(false, Ordering::Release);
-            let result = self.cleanup_pass();
-            if result.is_err() || !self.cleanup_dirty.load(Ordering::Acquire) {
-                self.cleanup_running.store(false, Ordering::Release);
-                if result.is_ok()
-                    && self.cleanup_dirty.swap(false, Ordering::AcqRel)
-                    && self
-                        .cleanup_running
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                        .is_ok()
-                {
-                    continue;
-                }
-                return result;
+        struct ResetRunning<'a>(&'a AtomicBool);
+        impl Drop for ResetRunning<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
             }
         }
+        self.cleanup_dirty.store(true, Ordering::Release);
+        loop {
+            let Ok(_guard) = self.cleanup_lock.try_lock() else {
+                return Ok(());
+            };
+            self.cleanup_running.store(true, Ordering::Release);
+            let _reset = ResetRunning(&self.cleanup_running);
+            let mut res = Ok(());
+            while self.cleanup_dirty.swap(false, Ordering::AcqRel) {
+                if let Err(e) = self.cleanup_pass() {
+                    res = Err(e);
+                    break;
+                }
+            }
+            drop(_reset);
+            drop(_guard);
+            if res.is_err() || !self.cleanup_dirty.load(Ordering::Acquire) {
+                return res;
+            }
+        }
+    }
+    fn cleanup_sync(&self) -> Result<()> {
+        struct ResetRunning<'a>(&'a AtomicBool);
+        impl Drop for ResetRunning<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        self.cleanup_dirty.store(true, Ordering::Release);
+        let _guard = self.cleanup_lock.lock().expect("cleanup lock");
+        self.cleanup_running.store(true, Ordering::Release);
+        let _reset = ResetRunning(&self.cleanup_running);
+        let mut res = Ok(());
+        while self.cleanup_dirty.swap(false, Ordering::AcqRel) {
+            if let Err(e) = self.cleanup_pass() {
+                res = Err(e);
+                break;
+            }
+        }
+        res
     }
     fn remove_task_artifacts(
         &self,
@@ -1160,11 +1306,12 @@ impl Jobs {
             ended
         };
 
+        let mut first_err: Option<Failure> = None;
         let mut logs = 0u64;
         let mut recovery = 0u64;
         let mut retained = 0usize;
         let mut expired_tombstones: Vec<(Uuid, ExpiredTombstone)> = Vec::new();
-        let mut ephemeral_evict: Vec<(Uuid, Arc<Task>, u64, bool)> = Vec::new();
+        let mut ephemeral_evict: Vec<(Uuid, Arc<Task>)> = Vec::new();
 
         for (when, id, t) in ended {
             let log_size = if t.log_sizes_known.load(Ordering::Acquire) {
@@ -1188,19 +1335,37 @@ impl Jobs {
                 || recovery + recovery_size > self.limits.recovery_bytes
                 || now_ms.saturating_sub(when) > retention_ms
             {
-                let mut r = t.record.lock().expect("task");
-                if r.caller_id {
-                    let mut expired_record = r.clone();
-                    expired_record.phase = Phase::Expired {};
-                    Self::persist_rewrite(&self.root, &expired_record, self.durability)?;
+                // Clone and drop `t.record.lock()` BEFORE `persist_rewrite` so readers/waiters
+                // never block on disk I/O, and never early-return on error.
+                let expired_candidate = {
+                    let r = t.record.lock().expect("task");
+                    if r.caller_id {
+                        let mut expired_record = r.clone();
+                        expired_record.phase = Phase::Expired {};
+                        Some(expired_record)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(expired_record) = expired_candidate {
+                    if let Err(e) =
+                        Self::persist_rewrite(&self.root, &expired_record, self.durability)
+                    {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                        continue;
+                    }
                     let tomb = ExpiredTombstone::from_record(&expired_record);
-                    *r = expired_record;
+                    {
+                        let mut r = t.record.lock().expect("task");
+                        *r = expired_record;
+                    }
+                    t.recovery.store(false, Ordering::Release);
                     expired_tombstones.push((id, tomb));
                     t.changed.notify_waiters();
                 } else {
-                    // Defer mutating `r.phase` until disk removal succeeds so a transient I/O
-                    // failure never orphans an ephemeral task in `reg.tasks` as skipped `Expired`.
-                    ephemeral_evict.push((id, t.clone(), log_size, had_recovery));
+                    ephemeral_evict.push((id, t.clone()));
                 }
             } else {
                 logs += log_size;
@@ -1220,13 +1385,22 @@ impl Jobs {
             }
         }
 
-        let mut first_err: Option<Failure> = None;
-
-        // Directly reclaim ephemeral tasks: delete disk artifacts FIRST, then evict from memory.
-        // If one deletion fails, enqueue it into `cleanup_pending` and continue cleaning others.
-        for (id, t, log_size, had_recovery) in ephemeral_evict {
+        // Directly reclaim ephemeral tasks: enqueue `cleanup_pending` and mark `Expired` /
+        // `recovery = false` BEFORE deleting from disk, then evict from memory on success.
+        let mut just_failed = HashSet::new();
+        for (id, t) in ephemeral_evict {
+            self.cleanup_pending
+                .lock()
+                .expect("cleanup queue")
+                .insert(id);
+            {
+                let mut r = t.record.lock().expect("task");
+                r.phase = Phase::Expired {};
+            }
+            t.recovery.store(false, Ordering::Release);
+            t.changed.notify_waiters();
             let res = (|| -> Result<()> {
-                self.remove_task_artifacts(id, log_size > 0, had_recovery)?;
+                self.remove_task_artifacts(id, true, true)?;
                 let record_path = self.root.join(format!("{id}.json"));
                 if let Err(e) = fs::remove_file(&record_path)
                     && e.kind() != std::io::ErrorKind::NotFound
@@ -1237,8 +1411,10 @@ impl Jobs {
             })();
             match res {
                 Ok(()) => {
-                    t.record.lock().expect("task").phase = Phase::Expired {};
-                    t.changed.notify_waiters();
+                    self.cleanup_pending
+                        .lock()
+                        .expect("cleanup queue")
+                        .remove(&id);
                     self.registry
                         .lock()
                         .expect("task registry")
@@ -1246,10 +1422,7 @@ impl Jobs {
                         .remove(&id);
                 }
                 Err(e) => {
-                    self.cleanup_pending
-                        .lock()
-                        .expect("cleanup queue")
-                        .insert(id);
+                    just_failed.insert(id);
                     if first_err.is_none() {
                         first_err = Some(e);
                     }
@@ -1262,7 +1435,11 @@ impl Jobs {
             let pending_ids: Vec<Uuid> = {
                 let mut pending = self.cleanup_pending.lock().expect("cleanup queue");
                 pending.extend(expired_ids);
-                pending.iter().copied().collect()
+                pending
+                    .iter()
+                    .copied()
+                    .filter(|id| !just_failed.contains(id))
+                    .collect()
             };
             for id in pending_ids {
                 let res = (|| -> Result<()> {
@@ -1289,6 +1466,7 @@ impl Jobs {
                             .remove(&id)
                         {
                             t.record.lock().expect("task").phase = Phase::Expired {};
+                            t.recovery.store(false, Ordering::Release);
                             t.changed.notify_waiters();
                         }
                     }

@@ -106,8 +106,7 @@ fn persist_manifest_dir(root: &Path, m: &Manifest, strict: bool) -> Result<u64> 
         .map_err(|e| Failure::new(Code::Internal, e.to_string(), "Inspect recovery storage."))?;
     bytes.push(b'\n');
     let len = bytes.len() as u64;
-    let tmp = changes::fast_temp_path(&dir);
-    let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let (tmp, mut f) = changes::create_temp_file(&dir)?;
     let write_res = f
         .write_all(&bytes)
         .and_then(|()| if strict { f.sync_all() } else { Ok(()) });
@@ -125,6 +124,10 @@ fn persist_manifest_dir(root: &Path, m: &Manifest, strict: bool) -> Result<u64> 
         let _ = fs::remove_file(&tmp);
         return Err(e.into());
     }
+    #[cfg(not(windows))]
+    if strict {
+        File::open(&dir)?.sync_all()?;
+    }
     Ok(len)
 }
 
@@ -133,6 +136,7 @@ struct PreparedJournal {
     hashes: Vec<(Option<String>, Option<String>)>,
     handle: Option<File>,
     disk_bytes: u64,
+    manifest_len: u64,
 }
 
 fn open_create_new_ensuring_dir(dir: &Path, path: &Path) -> std::io::Result<File> {
@@ -141,6 +145,17 @@ fn open_create_new_ensuring_dir(dir: &Path, path: &Path) -> std::io::Result<File
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             fs::create_dir_all(dir)?;
             OpenOptions::new().write(true).create_new(true).open(path)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn create_temp_file_ensuring_dir(dir: &Path) -> std::io::Result<(PathBuf, File)> {
+    match changes::create_temp_file(dir) {
+        Ok(res) => Ok(res),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir)?;
+            changes::create_temp_file(dir)
         }
         Err(e) => Err(e),
     }
@@ -201,42 +216,58 @@ fn prepare_inner(
             Failure::new(Code::Internal, e.to_string(), "Inspect recovery storage.")
         })?;
         line.push(b'\n');
-        struct CleanupGuard {
-            path: Option<PathBuf>,
-            is_dir: bool,
-        }
-        impl Drop for CleanupGuard {
-            fn drop(&mut self) {
-                if let Some(p) = self.path.take() {
-                    if self.is_dir {
-                        let _ = fs::remove_dir_all(p);
-                    } else {
+        // Fall back to directory-backed `{id}/{i}.before` when JSON escaping inflates the
+        // manifest past half the reader cap, preventing unreadable >2 MiB flat manifests.
+        if line.len() <= MAX_MANIFEST_BYTES / 2 {
+            struct CleanupGuard(Option<PathBuf>);
+            impl Drop for CleanupGuard {
+                fn drop(&mut self) {
+                    if let Some(p) = self.0.take() {
                         let _ = fs::remove_file(p);
                     }
                 }
             }
+            let path = flat_path(root, id);
+            let f = if strict {
+                let (tmp, mut tmp_file) = create_temp_file_ensuring_dir(root)?;
+                let mut tmp_guard = CleanupGuard(Some(tmp.clone()));
+                let write_res = tmp_file.write_all(&line).and_then(|()| tmp_file.sync_all());
+                drop(tmp_file);
+                write_res?;
+                #[cfg(windows)]
+                changes::atomic_replace_existing(&path, &tmp, true)?;
+                #[cfg(not(windows))]
+                fs::rename(&tmp, &path)?;
+                tmp_guard.0 = None;
+                let mut path_guard = CleanupGuard(Some(path.clone()));
+                #[cfg(not(windows))]
+                File::open(root)?.sync_all()?;
+                let append_handle = OpenOptions::new().append(true).open(&path)?;
+                path_guard.0 = None;
+                append_handle
+            } else {
+                let mut f = open_create_new_ensuring_dir(root, &path)?;
+                let mut guard = CleanupGuard(Some(path));
+                if let Err(e) = f.write_all(&line) {
+                    drop(f);
+                    drop(guard);
+                    return Err(e.into());
+                }
+                guard.0 = None;
+                f
+            };
+            let len = line.len() as u64;
+            return Ok(PreparedJournal {
+                manifest: m,
+                hashes,
+                handle: Some(f),
+                disk_bytes: len,
+                manifest_len: len,
+            });
         }
-        let path = flat_path(root, id);
-        let mut f = open_create_new_ensuring_dir(root, &path)?;
-        let mut guard = CleanupGuard {
-            path: Some(path),
-            is_dir: false,
-        };
-        if let Err(e) = f
-            .write_all(&line)
-            .and_then(|()| if strict { f.sync_all() } else { Ok(()) })
-        {
-            drop(f);
-            drop(guard);
-            return Err(e.into());
-        }
-        guard.path = None;
-        return Ok(PreparedJournal {
-            manifest: m,
-            hashes,
-            handle: Some(f),
-            disk_bytes: line.len() as u64,
-        });
+        // Reset before falling through to directory-backed storage.
+        files = Vec::with_capacity(changes.len());
+        hashes.clear();
     }
 
     struct DirCleanupGuard(Option<PathBuf>);
@@ -301,6 +332,7 @@ fn prepare_inner(
         hashes,
         handle: None,
         disk_bytes,
+        manifest_len,
     })
 }
 
@@ -333,6 +365,7 @@ pub fn commit_with_durability(
 }
 
 #[cfg(test)]
+#[cfg_attr(not(windows), allow(dead_code))]
 fn commit_with(
     root: &Path,
     id: Uuid,
@@ -360,24 +393,28 @@ fn finish_commit(
     durability: Durability,
 ) -> Result<Commit> {
     let strict = durability.is_strict();
-    let rec_res: Result<u64> = if let Some(mut handle) = prepared.handle.take() {
-        let mut line = serde_json::to_vec(&FinishDelta {
-            finished: receipt.clone(),
-        })
-        .map_err(|e| Failure::new(Code::Internal, e.to_string(), "Inspect recovery storage."))?;
-        line.push(b'\n');
-        handle.write_all(&line)?;
-        if strict {
-            handle.sync_all()?;
+    let rec_res: Result<u64> = (|| -> Result<u64> {
+        if let Some(mut handle) = prepared.handle.take() {
+            let mut line = serde_json::to_vec(&FinishDelta {
+                finished: receipt.clone(),
+            })
+            .map_err(|e| {
+                Failure::new(Code::Internal, e.to_string(), "Inspect recovery storage.")
+            })?;
+            line.push(b'\n');
+            handle.write_all(&line)?;
+            if strict {
+                handle.sync_all()?;
+            }
+            Ok(prepared.disk_bytes + line.len() as u64)
+        } else {
+            prepared.manifest.phase = Phase::Finished {
+                receipt: receipt.clone(),
+            };
+            let new_manifest_len = persist_manifest_dir(root, &prepared.manifest, strict)?;
+            Ok(prepared.disk_bytes.saturating_sub(prepared.manifest_len) + new_manifest_len)
         }
-        Ok(prepared.disk_bytes + line.len() as u64)
-    } else {
-        prepared.manifest.phase = Phase::Finished {
-            receipt: receipt.clone(),
-        };
-        let extra = persist_manifest_dir(root, &prepared.manifest, strict)?;
-        Ok(prepared.disk_bytes.max(extra))
-    };
+    })();
     let (disk_bytes, recording_error) = match rec_res {
         Ok(b) => (b, None),
         Err(e) => (
@@ -418,18 +455,21 @@ fn load(root: &Path, id: Uuid, owner: &str) -> Result<Manifest> {
             "Inspect private storage.",
         ));
     }
-    let text = std::str::from_utf8(&bytes).map_err(|e| {
-        Failure::new(
-            Code::InvalidState,
-            e.to_string(),
-            "Inspect the recovery manifest before proceeding.",
-        )
-    })?;
-    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-    let first = lines.next().ok_or_else(|| {
+    let mut raw_lines = bytes
+        .split(|&b| b == b'\n')
+        .map(|l| l.trim_ascii())
+        .filter(|l| !l.is_empty());
+    let first_bytes = raw_lines.next().ok_or_else(|| {
         Failure::new(
             Code::InvalidState,
             "Empty recovery manifest",
+            "Inspect the recovery manifest before proceeding.",
+        )
+    })?;
+    let first = std::str::from_utf8(first_bytes).map_err(|e| {
+        Failure::new(
+            Code::InvalidState,
+            e.to_string(),
             "Inspect the recovery manifest before proceeding.",
         )
     })?;
@@ -440,7 +480,9 @@ fn load(root: &Path, id: Uuid, owner: &str) -> Result<Manifest> {
             "Inspect the recovery manifest before proceeding.",
         )
     })?;
-    if let Some(second) = lines.next()
+    // Tolerate truncated UTF-8 or truncated JSON on the trailing delta line after an abrupt crash.
+    if let Some(second_bytes) = raw_lines.next()
+        && let Ok(second) = std::str::from_utf8(second_bytes)
         && let Ok(delta) = serde_json::from_str::<FinishDelta>(second)
     {
         m.phase = Phase::Finished {
@@ -480,15 +522,20 @@ pub fn inspect(root: &Path, id: Uuid, owner: &str, policy: &Policy) -> Result<In
         },
     })
 }
-fn normalize_version_key(path: &Path) -> String {
-    let mut s = path.to_string_lossy().replace('/', "\\");
-    if let Some(rest) = s.strip_prefix(r"\\?\")
-        && !rest.starts_with("UNC\\")
-    {
-        s = rest.to_owned();
+fn normalize_windows_version_key(raw: &str) -> String {
+    let mut s = raw.replace('/', "\\");
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("UNC\\") {
+            s = format!(r"\\{}", &rest[4..]);
+        } else {
+            s = rest.to_owned();
+        }
     }
+    s.to_lowercase()
+}
+fn normalize_version_key(path: &Path) -> String {
     if cfg!(windows) {
-        s.to_lowercase()
+        normalize_windows_version_key(&path.to_string_lossy())
     } else {
         path.to_string_lossy().into_owned()
     }
@@ -583,32 +630,56 @@ pub fn disk_usage(path: &Path) -> Result<u64> {
     Ok(bytes)
 }
 pub fn remove(root: &Path, id: Uuid) -> Result<()> {
+    let mut first_err: Option<Failure> = None;
     let flat = flat_path(root, id);
     match fs::symlink_metadata(&flat) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
+        Err(e) => first_err = Some(e.into()),
         Ok(m) if m.file_type().is_symlink() => {
-            return Err(Failure::new(
+            first_err = Some(Failure::new(
                 Code::InvalidState,
                 "Recovery file is a link",
                 "Inspect private storage before cleanup.",
             ));
         }
-        Ok(_) => fs::remove_file(&flat)?,
+        Ok(_) => {
+            if let Err(e) = fs::remove_file(&flat)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                first_err = Some(e.into());
+            }
+        }
     }
     let path = root.join(id.to_string());
     match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e.into()),
-        Ok(m) if m.file_type().is_symlink() => Err(Failure::new(
-            Code::InvalidState,
-            "Recovery directory is a link",
-            "Inspect private storage before cleanup.",
-        )),
-        Ok(_) => {
-            fs::remove_dir_all(path)?;
-            Ok(())
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            if first_err.is_none() {
+                first_err = Some(e.into());
+            }
         }
+        Ok(m) if m.file_type().is_symlink() => {
+            if first_err.is_none() {
+                first_err = Some(Failure::new(
+                    Code::InvalidState,
+                    "Recovery directory is a link",
+                    "Inspect private storage before cleanup.",
+                ));
+            }
+        }
+        Ok(_) => {
+            if let Err(e) = fs::remove_dir_all(&path)
+                && e.kind() != std::io::ErrorKind::NotFound
+                && first_err.is_none()
+            {
+                first_err = Some(e.into());
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        Err(err)
+    } else {
+        Ok(())
     }
 }
 
@@ -646,6 +717,132 @@ mod tests {
         assert!(changes::execute(&plan, false).unwrap().success);
         assert_eq!(fs::read(&file).unwrap(), b"before\r\n");
         assert!(inspect(&root, id, "another", &policy).is_err());
+    }
+    #[test]
+    fn finish_commit_reports_durability_lost_when_manifest_write_fails() {
+        let d = tempfile::tempdir().unwrap();
+        let workspace = d.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let root = d.path().join("recovery");
+        let file = workspace.join("big.txt");
+        let big = vec![b'a'; INLINE_BEFORE_FILE_LIMIT + 1024];
+        fs::write(&file, &big).unwrap();
+        let id = Uuid::new_v4();
+        let changes = vec![Change {
+            path: file.clone(),
+            before: Some(big),
+            after: Some(b"small".to_vec()),
+        }];
+        let mut prepared =
+            prepare_inner(&root, id, "owner", &changes, Durability::Balanced).unwrap();
+        // Remove the journal directory so `persist_manifest_dir` fails during `finish_commit`.
+        fs::remove_dir_all(root.join(id.to_string())).unwrap();
+        let receipt = Receipt {
+            preview: false,
+            success: true,
+            crash_atomic: false,
+            files: vec![],
+            error: None,
+        };
+        let commit = finish_commit(&root, &mut prepared, receipt, Durability::Balanced).unwrap();
+        assert!(commit.receipt.success);
+        let err = commit.recording_error.expect("expected DurabilityLost");
+        assert_eq!(err.code, Code::DurabilityLost);
+    }
+    #[test]
+    fn directory_backed_journal_tracks_manifest_len_in_disk_bytes() {
+        let d = tempfile::tempdir().unwrap();
+        let workspace = d.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let root = d.path().join("recovery");
+        let file = workspace.join("big.txt");
+        let big = vec![b'x'; INLINE_BEFORE_FILE_LIMIT + 512];
+        fs::write(&file, &big).unwrap();
+        let id = Uuid::new_v4();
+        let changes = vec![Change {
+            path: file.clone(),
+            before: Some(big),
+            after: Some(b"after".to_vec()),
+        }];
+        let committed = commit(&root, id, "owner", &changes).unwrap();
+        assert!(committed.recording_error.is_none());
+        let actual = disk_usage_for(&root, id).unwrap();
+        assert_eq!(committed.disk_bytes, actual);
+    }
+    #[test]
+    fn control_char_heavy_inline_before_falls_back_to_directory_journal() {
+        let d = tempfile::tempdir().unwrap();
+        let workspace = d.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let root = d.path().join("recovery");
+        let file = workspace.join("ctrl.txt");
+        // 200 KiB of 0x01 control chars expands 6x (\u0001) -> ~1.2 MiB > MAX_MANIFEST_BYTES / 2.
+        let before = vec![0x01u8; 200 * 1024];
+        fs::write(&file, &before).unwrap();
+        let id = Uuid::new_v4();
+        let changes = vec![Change {
+            path: file.clone(),
+            before: Some(before.clone()),
+            after: Some(b"clean".to_vec()),
+        }];
+        let committed =
+            commit_with_durability(&root, id, "owner", &changes, Durability::Strict).unwrap();
+        assert!(committed.recording_error.is_none());
+        assert!(!flat_path(&root, id).exists());
+        assert!(manifest_path(&root, id).is_file());
+        let policy = Policy::unrestricted_for_test(&workspace);
+        let inspected = inspect(&root, id, "owner", &policy).unwrap();
+        assert!(inspected.recorded_receipt.is_some());
+    }
+    #[test]
+    fn load_tolerates_truncated_utf8_on_trailing_delta_line() {
+        let d = tempfile::tempdir().unwrap();
+        let workspace = d.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let root = d.path().join("recovery");
+        let file = workspace.join("a.txt");
+        fs::write(&file, b"before").unwrap();
+        let id = Uuid::new_v4();
+        let changes = vec![Change {
+            path: file.clone(),
+            before: Some(b"before".to_vec()),
+            after: Some(b"after".to_vec()),
+        }];
+        prepare_inner(&root, id, "owner", &changes, Durability::Strict).unwrap();
+        // Append invalid truncated UTF-8 bytes as a torn line 2.
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(flat_path(&root, id))
+            .unwrap();
+        f.write_all(&[b'{', b'"', 0xE4, 0xB8]).unwrap();
+        drop(f);
+        let m = load(&root, id, "owner").unwrap();
+        assert!(matches!(m.phase, Phase::Prepared));
+    }
+    #[test]
+    fn normalize_windows_version_key_maps_unc_verbatim_prefix() {
+        assert_eq!(
+            normalize_windows_version_key(r"\\?\UNC\Server\Share\dir\File.txt"),
+            normalize_windows_version_key(r"\\server\share\dir\file.txt")
+        );
+        assert_eq!(
+            normalize_windows_version_key(r"\\?\C:\Users\Alice\a.txt"),
+            normalize_windows_version_key(r"c:/users/alice/a.txt")
+        );
+    }
+    #[test]
+    fn remove_cleans_both_flat_json_and_leftover_dir() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("recovery");
+        fs::create_dir_all(&root).unwrap();
+        let id = Uuid::new_v4();
+        fs::write(flat_path(&root, id), b"{}\n").unwrap();
+        let dir = root.join(id.to_string());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("0.before"), b"data").unwrap();
+        remove(&root, id).unwrap();
+        assert!(!flat_path(&root, id).exists());
+        assert!(!dir.exists());
     }
     #[cfg(windows)]
     #[test]

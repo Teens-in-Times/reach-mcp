@@ -24,13 +24,13 @@ use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{HashMap, VecDeque},
     io::{self, BufReader, Read, Write},
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc as std_mpsc,
     },
     thread,
@@ -60,6 +60,7 @@ const OUTPUT_BATCH_MAX_BYTES: usize = 32 * 1024;
 const WORKER_MEMORY_LIMIT_MB: u64 = 384;
 
 static CACHED_EXE: OnceLock<PathBuf> = OnceLock::new();
+static NEXT_CELL_SEQ: AtomicU64 = AtomicU64::new(1);
 static CACHED_TEMP_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 fn resolve_exe(override_exe: Option<&Path>) -> Result<PathBuf> {
@@ -84,11 +85,12 @@ enum ParentInitOut<'a> {
     Init {
         protocol: u32,
         version: &'static str,
+        cell_seq: u64,
         source: &'a str,
         enabled_tools: &'a RawValue,
         stored_values: Vec<(&'a str, &'a RawValue, usize)>,
-        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-        inputs: BTreeMap<&'a str, &'a str>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        inputs: Vec<(&'a str, &'a str)>,
     },
 }
 
@@ -99,17 +101,20 @@ pub(crate) enum ParentMsg {
     Init {
         protocol: u32,
         version: String,
+        cell_seq: u64,
         source: String,
         enabled_tools: Vec<ToolSpecEntry>,
         stored_values: Vec<(String, Box<RawValue>, usize)>,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        inputs: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        inputs: Vec<(String, String)>,
     },
     ToolResponse {
+        cell_seq: u64,
         id: String,
         value: Box<RawValue>,
     },
     ToolError {
+        cell_seq: u64,
         id: String,
         error_text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,6 +174,7 @@ struct AttachPayload {
     owner: String,
     event_tx: tokio_mpsc::UnboundedSender<RuntimeEvent>,
     terminated_flag: Arc<AtomicBool>,
+    yield_queued: Arc<AtomicBool>,
     cell_active: Arc<AtomicBool>,
 }
 
@@ -195,8 +201,10 @@ impl WarmWorker {
     fn attach(
         mut self,
         owner: String,
+        cell_seq: u64,
         init_bytes: Vec<u8>,
         terminated_flag: Arc<AtomicBool>,
+        yield_queued: Arc<AtomicBool>,
         event_tx: tokio_mpsc::UnboundedSender<RuntimeEvent>,
     ) -> std::result::Result<RuntimeSender, Failure> {
         let attach_tx = self
@@ -209,6 +217,7 @@ impl WarmWorker {
                 owner,
                 event_tx,
                 terminated_flag,
+                yield_queued,
                 cell_active: Arc::clone(&cell_active),
             }))
             .map_err(|_| internal_failure("V8 worker reader exited before attach"))?;
@@ -220,6 +229,7 @@ impl WarmWorker {
             tx: self.cmd_tx.clone(),
             stopper: Arc::clone(&self.stopper),
             cell_active,
+            cell_seq,
         })
     }
 }
@@ -364,7 +374,7 @@ impl WorkerPool {
                 } else {
                     pool.ready_notify.notify_waiters();
                 }
-                if need_more {
+                if pushed && need_more {
                     pool.ensure_warm();
                 }
             };
@@ -449,9 +459,11 @@ pub(crate) async fn spawn_worker(
     spec: RuntimeSpec,
     enabled_tools_raw: &RawValue,
     terminated_flag: Arc<AtomicBool>,
+    yield_queued: Arc<AtomicBool>,
     event_tx: tokio_mpsc::UnboundedSender<RuntimeEvent>,
 ) -> std::result::Result<RuntimeSender, Failure> {
-    let inputs: BTreeMap<&str, &str> = spec
+    let cell_seq = NEXT_CELL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let inputs: Vec<(&str, &str)> = spec
         .inputs
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -464,6 +476,7 @@ pub(crate) async fn spawn_worker(
     let init_msg = ParentInitOut::Init {
         protocol: PROTOCOL_VERSION,
         version: env!("CARGO_PKG_VERSION"),
+        cell_seq,
         source: &spec.source,
         enabled_tools: enabled_tools_raw,
         stored_values,
@@ -483,7 +496,14 @@ pub(crate) async fn spawn_worker(
     })?;
 
     let warm = pool.acquire(&owner).await?;
-    warm.attach(owner, init_bytes, terminated_flag, event_tx)
+    warm.attach(
+        owner,
+        cell_seq,
+        init_bytes,
+        terminated_flag,
+        yield_queued,
+        event_tx,
+    )
 }
 
 fn spawn_and_warm_worker(exe: &Path, pool_weak: Weak<WorkerPool>) -> Result<WarmWorker> {
@@ -622,6 +642,7 @@ fn spawn_and_warm_worker(exe: &Path, pool_weak: Weak<WorkerPool>) -> Result<Warm
                     owner,
                     event_tx,
                     terminated_flag: reader_terminated,
+                    yield_queued,
                     cell_active,
                 } = payload;
 
@@ -636,7 +657,15 @@ fn spawn_and_warm_worker(exe: &Path, pool_weak: Weak<WorkerPool>) -> Result<Warm
                         MAX_IPC_FRAME_BYTES,
                     ) {
                         Ok(Some((msg, frame_len))) => match msg {
-                            WorkerMsg::Ready { .. } => {}
+                            WorkerMsg::Ready { .. } => {
+                                let _ = event_tx.send(RuntimeEvent::WorkerFailed(
+                                    "V8 worker sent unexpected Ready frame during cell execution"
+                                        .to_string(),
+                                ));
+                                saw_terminal = true;
+                                reader_stopper();
+                                break;
+                            }
                             WorkerMsg::Fatal { message } => {
                                 let safe = sanitize_worker_error(&message);
                                 let _ = event_tx.send(RuntimeEvent::WorkerFailed(safe));
@@ -684,7 +713,9 @@ fn spawn_and_warm_worker(exe: &Path, pool_weak: Weak<WorkerPool>) -> Result<Warm
                                 let _ = event_tx.send(RuntimeEvent::OutputTruncated);
                             }
                             WorkerMsg::YieldRequested => {
-                                let _ = event_tx.send(RuntimeEvent::YieldRequested);
+                                if !yield_queued.swap(true, Ordering::AcqRel) {
+                                    let _ = event_tx.send(RuntimeEvent::YieldRequested);
+                                }
                             }
                             WorkerMsg::ToolCall { id, op_name, input } => {
                                 // Charge actual IPC frame size so a faulty worker cannot under-report.
@@ -755,9 +786,12 @@ fn spawn_and_warm_worker(exe: &Path, pool_weak: Weak<WorkerPool>) -> Result<Warm
                 last_protocol_err = protocol_err;
 
                 if !want_reuse {
-                    if saw_terminal {
-                        // Clean exit for non-reused worker; ensure child exits promptly.
-                        let _ = reuse_cmd_tx.try_send(WriterCmd::Msg(ParentMsg::Terminate));
+                    if !saw_terminal
+                        || reuse_cmd_tx
+                            .try_send(WriterCmd::Msg(ParentMsg::Terminate))
+                            .is_err()
+                    {
+                        reader_stopper();
                     }
                     break;
                 }
@@ -799,6 +833,8 @@ fn spawn_and_warm_worker(exe: &Path, pool_weak: Weak<WorkerPool>) -> Result<Warm
                 }
             }
 
+            drop(reuse_cmd_tx);
+            drop(reuse_attach_tx);
             let exit_code = waiter();
             let stderr_bytes = stderr_handle.join().unwrap_or_default();
             let was_terminated = last_terminated
@@ -959,7 +995,7 @@ fn spawn_worker_process(exe: &Path) -> Result<SpawnedWorker> {
 
 #[derive(Default)]
 struct ActiveCellCtrl {
-    command_tx: Option<std_mpsc::Sender<RuntimeCommand>>,
+    command_tx: Option<(u64, std_mpsc::Sender<RuntimeCommand>)>,
     isolate_handle: Option<v8::IsolateHandle>,
     terminated: Option<Arc<AtomicBool>>,
     shutdown: bool,
@@ -1019,13 +1055,24 @@ pub fn run_worker() -> Result<()> {
                             break;
                         }
                     }
-                    Ok(Some((ParentMsg::ToolResponse { id, value }, _))) => {
-                        if let Some(tx) = in_ctrl.lock().expect("ctrl").command_tx.as_ref() {
+                    Ok(Some((
+                        ParentMsg::ToolResponse {
+                            cell_seq,
+                            id,
+                            value,
+                        },
+                        _,
+                    ))) => {
+                        if let Some((active_seq, tx)) =
+                            in_ctrl.lock().expect("ctrl").command_tx.as_ref()
+                            && *active_seq == cell_seq
+                        {
                             let _ = tx.send(RuntimeCommand::ToolResponse { id, value });
                         }
                     }
                     Ok(Some((
                         ParentMsg::ToolError {
+                            cell_seq,
                             id,
                             error_text,
                             code,
@@ -1033,7 +1080,10 @@ pub fn run_worker() -> Result<()> {
                         },
                         _,
                     ))) => {
-                        if let Some(tx) = in_ctrl.lock().expect("ctrl").command_tx.as_ref() {
+                        if let Some((active_seq, tx)) =
+                            in_ctrl.lock().expect("ctrl").command_tx.as_ref()
+                            && *active_seq == cell_seq
+                        {
                             let _ = tx.send(RuntimeCommand::ToolError {
                                 id,
                                 error_text,
@@ -1051,7 +1101,7 @@ pub fn run_worker() -> Result<()> {
                         if let Some(h) = c.isolate_handle.as_ref() {
                             h.terminate_execution();
                         }
-                        if let Some(tx) = c.command_tx.as_ref() {
+                        if let Some((_, tx)) = c.command_tx.as_ref() {
                             let _ = tx.send(RuntimeCommand::Terminate);
                         }
                         break;
@@ -1072,7 +1122,7 @@ pub fn run_worker() -> Result<()> {
         let mut pending_batch_bytes = 0usize;
         let cell_sink_out = io::stdout();
         let mut cell_out_buf = Vec::with_capacity(4096);
-        let event_sink = EventSink::Callback(Box::new(move |ev: RuntimeEvent| {
+        let event_sink = EventSink::Callback(Box::new(move |ev: Option<RuntimeEvent>| {
             let mut w = cell_sink_out.lock();
             let flush_batch = |w: &mut io::StdoutLock<'_>,
                                buf: &mut Vec<u8>,
@@ -1081,8 +1131,19 @@ pub fn run_worker() -> Result<()> {
                 if !batch.is_empty() {
                     let items = std::mem::take(batch);
                     *bytes = 0;
-                    let _ = write_frame_buf(w, buf, &WorkerMsg::OutputBatch { items });
+                    if write_frame_buf(w, buf, &WorkerMsg::OutputBatch { items }).is_err() {
+                        std::process::exit(1);
+                    }
                 }
+            };
+            let Some(ev) = ev else {
+                flush_batch(
+                    &mut w,
+                    &mut cell_out_buf,
+                    &mut pending_batch,
+                    &mut pending_batch_bytes,
+                );
+                return;
             };
             if let RuntimeEvent::Output(OutputItem::Text { text }) = ev {
                 let len = text.len();
@@ -1146,7 +1207,9 @@ pub fn run_worker() -> Result<()> {
                 RuntimeEvent::ThreadPanicked => WorkerMsg::ThreadPanicked,
                 RuntimeEvent::WorkerFailed(message) => WorkerMsg::Fatal { message },
             };
-            let _ = write_frame_buf(&mut w, &mut cell_out_buf, &msg);
+            if write_frame_buf(&mut w, &mut cell_out_buf, &msg).is_err() {
+                std::process::exit(1);
+            }
             if cell_out_buf.capacity() > 256 * 1024 {
                 cell_out_buf.clear();
                 cell_out_buf.shrink_to(4096);
@@ -1160,6 +1223,7 @@ pub fn run_worker() -> Result<()> {
         let run_res = catch_unwind(AssertUnwindSafe(move || {
             runtime::run_warm_isolate(
                 terminated_flag,
+                None,
                 command_rx,
                 move |isolate_handle| {
                     {
@@ -1167,7 +1231,6 @@ pub fn run_worker() -> Result<()> {
                         if c.shutdown {
                             return Ok(None);
                         }
-                        c.command_tx = Some(command_tx);
                         c.isolate_handle = Some(isolate_handle);
                         c.terminated = Some(term_for_cell);
                     }
@@ -1192,11 +1255,12 @@ pub fn run_worker() -> Result<()> {
                         Ok(msg) => msg,
                         Err(_) => return Ok(None),
                     };
-                    let (protocol, version, source, enabled_tools, stored_values, inputs) =
+                    let (protocol, version, cell_seq, source, enabled_tools, stored_values, inputs) =
                         match first {
                             ParentMsg::Init {
                                 protocol,
                                 version,
+                                cell_seq,
                                 source,
                                 enabled_tools,
                                 stored_values,
@@ -1204,6 +1268,7 @@ pub fn run_worker() -> Result<()> {
                             } => (
                                 protocol,
                                 version,
+                                cell_seq,
                                 source,
                                 enabled_tools,
                                 stored_values,
@@ -1227,6 +1292,14 @@ pub fn run_worker() -> Result<()> {
                     }
                     validate_inputs(inputs.iter().map(|(k, v)| (k.as_str(), v.as_str())))?;
 
+                    {
+                        let mut c = ctrl_for_cell.lock().expect("ctrl");
+                        if c.shutdown {
+                            return Ok(None);
+                        }
+                        c.command_tx = Some((cell_seq, command_tx));
+                    }
+
                     let stored_map: HashMap<String, (SharedRawJson, usize)> = stored_values
                         .into_iter()
                         .map(|(k, v, bytes)| (k, (Arc::new(v), bytes)))
@@ -1236,7 +1309,7 @@ pub fn run_worker() -> Result<()> {
                         source,
                         enabled_tools: Arc::new(enabled_tools),
                         stored_values: stored_map,
-                        inputs: inputs.into_iter().collect(),
+                        inputs,
                     }))
                 },
                 event_sink,

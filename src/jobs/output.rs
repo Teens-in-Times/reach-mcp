@@ -101,6 +101,13 @@ pub(super) fn page(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
+    if file.is_none() && stats.is_some_and(|s| s.total > 0 || s.stored > 0) {
+        return Err(Failure::new(
+            Code::OutputExpired,
+            "Task output log is no longer available",
+            "The output log was removed or expired.",
+        ));
+    }
     let len = file
         .as_ref()
         .map(|f| f.metadata())
@@ -119,12 +126,18 @@ pub(super) fn page(
         ));
     }
     let mut data = vec![0; limit];
-    let n = if let Some(f) = file.as_mut() {
+    let mut n = 0usize;
+    if let Some(f) = file.as_mut() {
         f.seek(SeekFrom::Start(offset))?;
-        f.read(&mut data)?
-    } else {
-        0
-    };
+        while n < limit {
+            match f.read(&mut data[n..]) {
+                Ok(0) => break,
+                Ok(k) => n += k,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
     data.truncate(n);
     if from_tail && offset > 0 && matches!(encoding, OutputEncoding::Text) {
         let mut lead = 0usize;
@@ -138,11 +151,12 @@ pub(super) fn page(
     }
     if matches!(encoding, OutputEncoding::Text) && (offset + (data.len() as u64) < len || running) {
         let trimmed = trim_incomplete_utf8_tail(&data).len();
-        if trimmed > 0 {
+        if trimmed > 0 || (running && offset + (data.len() as u64) >= len) {
             data.truncate(trimmed);
         }
     }
     let next_offset = offset + data.len() as u64;
+    let available = len.max(next_offset);
     let data = match encoding {
         OutputEncoding::Text => {
             let (raw_text, encoding_errors) = decode_text_bytes(&data);
@@ -158,9 +172,9 @@ pub(super) fn page(
     Ok(Page {
         data,
         next_offset,
-        available_bytes: len,
-        total_bytes: stats.map(|s| s.total),
-        has_more: next_offset < len,
+        available_bytes: available,
+        total_bytes: stats.map(|s| s.total.max(available)),
+        has_more: next_offset < available,
         truncated: stats.map(|s| s.total > s.stored),
     })
 }
@@ -256,29 +270,48 @@ pub fn clean_terminal_noise(input: &str) -> String {
             if i + 1 < bytes.len() {
                 match bytes[i + 1] {
                     b'[' => {
-                        // CSI: ESC [ <params 0x30..=0x3F>* <interm 0x20..=0x2F>* <final 0x40..=0x7E>
+                        // CSI: ESC [ <params/interm 0x20..=0x3F>* <final 0x40..=0x7E>?
+                        // Never swallow newlines or UTF-8 bytes on malformed/unterminated sequences.
                         i += 2;
-                        while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
+                        while i < bytes.len() && (0x20..=0x3F).contains(&bytes[i]) {
                             i += 1;
                         }
-                        if i < bytes.len() {
+                        if i < bytes.len() && (0x40..=0x7E).contains(&bytes[i]) {
                             i += 1;
                         }
                         continue;
                     }
                     b']' => {
-                        // OSC: ESC ] ... (BEL | ESC \)
-                        i += 2;
-                        while i < bytes.len() {
-                            if bytes[i] == 0x07 {
-                                i += 1;
+                        // OSC: ESC ] ... (BEL | ESC \), bounded to 1024 bytes and aborting on CR/LF.
+                        let start = i + 2;
+                        let limit = (start + 1024).min(bytes.len());
+                        let mut j = start;
+                        let mut terminated = false;
+                        while j < limit {
+                            if bytes[j] == 0x07 {
+                                j += 1;
+                                terminated = true;
                                 break;
                             }
-                            if bytes[i] == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                                i += 2;
+                            if bytes[j] == 0x1B && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
+                                j += 2;
+                                terminated = true;
                                 break;
                             }
-                            i += 1;
+                            if bytes[j] == b'\n' || bytes[j] == b'\r' {
+                                break;
+                            }
+                            j += 1;
+                        }
+                        i = if terminated { j } else { start };
+                        continue;
+                    }
+                    b'(' | b')' | b'*' | b'+' => {
+                        // 3-byte character set designation sequences such as `ESC ( B`.
+                        if i + 2 < bytes.len() && bytes[i + 2].is_ascii() {
+                            i += 3;
+                        } else {
+                            i += 2;
                         }
                         continue;
                     }
@@ -386,5 +419,102 @@ pub(super) fn read_live_preview(
         } else {
             String::new()
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_defers_incomplete_multibyte_utf8_at_running_tail() {
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("out.log");
+        // Write only the first 2 bytes of 3-byte UTF-8 '中' (0xE4, 0xB8, 0xAD).
+        fs::write(&log, [0xE4u8, 0xB8]).unwrap();
+        let p = page(
+            &log,
+            Some(0),
+            64,
+            false,
+            Some(StreamStats {
+                total: 2,
+                stored: 2,
+            }),
+            OutputEncoding::Text,
+            true,
+        )
+        .unwrap();
+        assert_eq!(p.next_offset, 0);
+        assert_eq!(p.available_bytes, 2);
+        assert_eq!(p.total_bytes, Some(2));
+        assert!(matches!(
+            p.data,
+            Data::Text {
+                ref text,
+                encoding_errors: false
+            } if text.is_empty()
+        ));
+
+        // Once the final byte arrives, reading from offset 0 yields '中' cleanly.
+        fs::write(&log, "中").unwrap();
+        let p2 = page(
+            &log,
+            Some(0),
+            64,
+            false,
+            Some(StreamStats {
+                total: 3,
+                stored: 3,
+            }),
+            OutputEncoding::Text,
+            true,
+        )
+        .unwrap();
+        assert_eq!(p2.next_offset, 3);
+        assert!(matches!(
+            p2.data,
+            Data::Text {
+                ref text,
+                encoding_errors: false
+            } if text == "中"
+        ));
+    }
+
+    #[test]
+    fn page_returns_output_expired_when_missing_log_had_output() {
+        let d = tempfile::tempdir().unwrap();
+        let missing = d.path().join("missing.log");
+        let err = page(
+            &missing,
+            Some(0),
+            64,
+            false,
+            Some(StreamStats {
+                total: 10,
+                stored: 10,
+            }),
+            OutputEncoding::Text,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, Code::OutputExpired);
+    }
+
+    #[test]
+    fn clean_terminal_noise_handles_malformed_csi_osc_and_charset_sequences() {
+        // Malformed CSI must not swallow newline or UTF-8 text.
+        assert_eq!(clean_terminal_noise("\x1b[12\n中文"), "\n中文");
+        assert_eq!(clean_terminal_noise("\x1b[12中文"), "中文");
+        // Unterminated OSC aborts on newline and does not swallow subsequent lines.
+        assert_eq!(
+            clean_terminal_noise("\x1b]0;unterminated\nkept line"),
+            "0;unterminated\nkept line"
+        );
+        // Unterminated OSC longer than 1024 bytes aborts cleanly.
+        let long_osc = format!("\x1b]{}", "a".repeat(1200));
+        assert_eq!(clean_terminal_noise(&long_osc), "a".repeat(1200));
+        // 3-byte charset designation `ESC ( B` is stripped cleanly.
+        assert_eq!(clean_terminal_noise("\x1b(Bhello\x1b)0world"), "helloworld");
     }
 }

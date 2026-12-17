@@ -47,6 +47,7 @@ fn open_worker_hand() -> (tempfile::TempDir, Hand, Principal, Principal) {
         exec_limits: Default::default(),
         durability: Default::default(),
         js_engine: Default::default(),
+        default_max_output_tokens: None,
     };
     let worker_exe = PathBuf::from(env!("CARGO_BIN_EXE_reach"));
     let hand = Hand::open_with_worker(cfg, worker_exe).unwrap();
@@ -350,4 +351,175 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
     }
     assert_eq!(hand.code_mode.active_count(), 0);
     assert_eq!(hand.jobs.active_count(), 0);
+}
+
+#[tokio::test]
+async fn worker_preserves_inputs_order_flushes_before_yield_and_isolates_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let auth_file = dir.path().join("auth.json");
+    let mut store = Store::default();
+    let (cred1_id, _) = store
+        .issue(
+            "same-user",
+            "same-user-1",
+            vec!["read".into(), "write".into()],
+            Profile::Code,
+            Some(3600),
+        )
+        .unwrap();
+    let (cred2_id, _) = store
+        .issue(
+            "same-user",
+            "same-user-2",
+            vec!["read".into(), "write".into()],
+            Profile::Code,
+            Some(3600),
+        )
+        .unwrap();
+    store.save(&auth_file).unwrap();
+
+    let cfg = Config {
+        listen: "127.0.0.1:42373".parse().unwrap(),
+        auth_file,
+        default_cwd: dir.path().to_path_buf(),
+        state_dir: dir.path().join("state"),
+        ssh: None,
+        requests_per_minute: 240,
+        admin: None,
+        protected_paths: vec![],
+        shell: ShellKind::Auto,
+        exec_limits: Default::default(),
+        durability: Default::default(),
+        js_engine: Default::default(),
+        default_max_output_tokens: None,
+    };
+    let worker_exe = PathBuf::from(env!("CARGO_BIN_EXE_reach"));
+    let hand = Hand::open_with_worker(cfg, worker_exe).unwrap();
+
+    let p1 = Principal {
+        credential_id: cred1_id,
+        id: "same-user".into(),
+        scopes: vec!["read".into(), "write".into()],
+        roots: vec![],
+        profile: Profile::Code,
+    };
+    let p2 = Principal {
+        credential_id: cred2_id,
+        id: "same-user".into(),
+        scopes: vec!["read".into(), "write".into()],
+        roots: vec![],
+        profile: Profile::Code,
+    };
+
+    // 1. INPUTS preserves insertion order across worker IPC.
+    let ordered = hand
+        .code_mode
+        .execute(
+            hand.clone(),
+            p1.clone(),
+            false,
+            ExecArgs {
+                code: r#"text(JSON.stringify(Object.keys(INPUTS)));"#.into(),
+                inputs: vec![
+                    InputEntry {
+                        key: "z_first".into(),
+                        value: "1".into(),
+                    },
+                    InputEntry {
+                        key: "a_second".into(),
+                        value: "2".into(),
+                    },
+                    InputEntry {
+                        key: "m_third".into(),
+                        value: "3".into(),
+                    },
+                ],
+                yield_time_ms: Some(15_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ordered.status, CellStatus::Completed, "{ordered:?}");
+    assert_eq!(
+        ordered.items,
+        vec![reach_mcp::code_mode::OutputItem::Text {
+            text: r#"["z_first","a_second","m_third"]"#.into()
+        }]
+    );
+
+    // 2. Buffered text() output is flushed before blocking/yielding inside the worker.
+    let yielded = hand
+        .code_mode
+        .execute(
+            hand.clone(),
+            p1.clone(),
+            false,
+            ExecArgs {
+                code: r#"
+                    text("flushed_before_sleep");
+                    await new Promise((r) => setTimeout(r, 400));
+                    text("after_sleep");
+                "#
+                .into(),
+                yield_time_ms: Some(100),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(yielded.status, CellStatus::Yielded, "{yielded:?}");
+    assert!(
+        yielded.render().0.contains("flushed_before_sleep"),
+        "expected flushed output before yield: {yielded:?}"
+    );
+    let done = hand
+        .code_mode
+        .wait(
+            &p1,
+            WaitArgs {
+                cell_id: yielded.cell_id,
+                yield_time_ms: Some(15_000),
+                max_tokens: None,
+                terminate: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(done.status, CellStatus::Completed, "{done:?}");
+    assert!(done.render().0.contains("after_sleep"), "{done:?}");
+
+    // 3. Distinct credentials sharing the same principal.id do not share store() or worker buckets.
+    let w1 = hand
+        .code_mode
+        .execute(
+            hand.clone(),
+            p1.clone(),
+            false,
+            ExecArgs {
+                code: r#"store("token", "cred1_only");"#.into(),
+                yield_time_ms: Some(15_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(w1.status, CellStatus::Completed, "{w1:?}");
+
+    let r2 = hand
+        .code_mode
+        .execute(
+            hand.clone(),
+            p2.clone(),
+            false,
+            ExecArgs {
+                code: r#"text("p2_token=" + String(load("token")));"#.into(),
+                yield_time_ms: Some(15_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status, CellStatus::Completed, "{r2:?}");
+    assert!(r2.render().0.contains("p2_token=undefined"), "{r2:?}");
 }

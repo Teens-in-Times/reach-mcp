@@ -430,3 +430,48 @@ async fn windows_pty_ctrl_combo_and_extended_keys_work() {
     m.close("a", id).unwrap();
     closed(&m, id).await;
 }
+
+#[tokio::test]
+async fn windows_pty_rejects_bracketed_paste_escape_and_runs_batch_safely() {
+    let root = tempfile::tempdir().unwrap();
+    let bat = root.path().join("echo_arg.cmd");
+    std::fs::write(&bat, "@echo off\r\necho ARG=%1\r\n").unwrap();
+    let m = Terminals::open(&root.path().join("state")).unwrap();
+
+    // Batch file execution via ConPTY uses build_batch_command_line and prevents injection.
+    let marker = root.path().join("injected.txt");
+    let payload = format!("safe&echo pwned>{}", marker.display());
+    let r = m
+        .create(
+            "a",
+            root.path(),
+            args(json!({"program": bat.to_str().unwrap(), "args": [payload]})),
+        )
+        .unwrap();
+    closed(&m, r.terminal_id).await;
+    assert!(!marker.exists(), "batch metacharacter injection executed");
+
+    // Bracketed paste containing ESC[201~ must be rejected.
+    let term = m
+        .create(
+            "a",
+            root.path(),
+            args(json!({"program": "powershell.exe", "args": ["-NoLogo", "-NoProfile", "-Command", "[Console]::WriteLine('PASTE_READY'); Start-Sleep -Seconds 30"]})),
+        )
+        .unwrap();
+    screen(&m, "a", term.terminal_id, "PASTE_READY").await;
+    let err = m
+        .input(
+            "a",
+            args(json!({
+                "terminal_id": term.terminal_id,
+                "input": {"kind": "text", "text": "ok\u{001b}[201~injected", "paste": true}
+            })),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.code, crate::error::Code::InvalidArguments);
+    m.close("a", term.terminal_id).unwrap();
+    closed(&m, term.terminal_id).await;
+}

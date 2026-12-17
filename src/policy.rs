@@ -39,15 +39,20 @@ pub fn clean_path(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let s = path.to_string_lossy();
+        let has_trailing_dot_or_space = |p: &str| {
+            p.split('\\')
+                .any(|seg| seg.ends_with(' ') || (seg.ends_with('.') && seg != "." && seg != ".."))
+        };
         if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{unc}"));
+            if unc.len() + 2 < 248 && !has_trailing_dot_or_space(unc) {
+                return PathBuf::from(format!(r"\\{unc}"));
+            }
+            return path.to_path_buf();
         }
         if let Some(rest) = s.strip_prefix(r"\\?\")
             && rest.len() < 248
             && rest.as_bytes().get(1) == Some(&b':')
-            && !rest
-                .split('\\')
-                .any(|seg| seg.ends_with(' ') || (seg.ends_with('.') && seg != "." && seg != ".."))
+            && !has_trailing_dot_or_space(rest)
         {
             return PathBuf::from(rest);
         }
@@ -55,51 +60,152 @@ pub fn clean_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_windows_reserved_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    if stem.eq_ignore_ascii_case("CON")
+        || stem.eq_ignore_ascii_case("PRN")
+        || stem.eq_ignore_ascii_case("AUX")
+        || stem.eq_ignore_ascii_case("NUL")
+    {
+        return true;
+    }
+    if stem.len() == 4 {
+        let (prefix, digit) = stem.split_at(3);
+        if (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+            && matches!(digit.as_bytes(), [b'1'..=b'9'])
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn validate_windows_component(name: &str, is_verbatim: bool) -> Result<()> {
+    if name.contains(':') {
+        return Err(Failure::invalid(
+            "Path component must not contain ':' (NTFS alternate data streams are forbidden)",
+        ));
+    }
+    if !is_verbatim && (name.ends_with(' ') || (name.ends_with('.') && name != "." && name != ".."))
+    {
+        return Err(Failure::invalid(
+            "Path component must not end with a trailing dot or space",
+        ));
+    }
+    if is_windows_reserved_device(name) {
+        return Err(Failure::invalid(
+            "Path component uses a reserved Windows device name",
+        ));
+    }
+    Ok(())
+}
+
 fn normalize(path: &Path) -> Result<PathBuf> {
     if !path.is_absolute() {
         return Err(Failure::invalid("Filesystem path must be absolute"));
     }
-    let mut clean = PathBuf::new();
+    #[cfg(windows)]
+    let is_verbatim = matches!(
+        path.components().next(),
+        Some(Component::Prefix(p)) if p.kind().is_verbatim()
+    );
+
+    let mut resolved = PathBuf::new();
+    let mut canonicalized = false;
+    let mut in_missing_suffix = false;
+
     for part in path.components() {
         match part {
+            Component::Prefix(p) => {
+                resolved.push(p.as_os_str());
+            }
+            Component::RootDir => {
+                resolved.push(part.as_os_str());
+            }
             Component::CurDir => {}
             Component::ParentDir => {
-                if !clean.pop() {
+                if in_missing_suffix {
+                    return Err(Failure::invalid(
+                        "Parent directory traversal (`..`) is not allowed in non-existent path suffix",
+                    ));
+                }
+                if !canonicalized {
+                    resolved = std::fs::canonicalize(&resolved)?;
+                    canonicalized = true;
+                }
+                let meta = std::fs::metadata(&resolved)?;
+                if !meta.is_dir() {
+                    return Err(Failure::invalid(
+                        "Parent directory traversal through non-directory component",
+                    ));
+                }
+                if !resolved.pop() {
                     return Err(Failure::invalid("Path escapes its root"));
                 }
+                resolved = std::fs::canonicalize(&resolved)?;
             }
-            _ => clean.push(part.as_os_str()),
-        }
-    }
-    // Fast path: 1 syscall for existing paths (avoids a separate `exists()` stat first).
-    match std::fs::canonicalize(&clean) {
-        Ok(canon) => return Ok(canon),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    let mut ancestor = clean.as_path();
-    let mut suffix = Vec::new();
-    loop {
-        suffix.push(
-            ancestor
-                .file_name()
-                .ok_or_else(|| Failure::invalid("Cannot resolve path"))?
-                .to_owned(),
-        );
-        ancestor = ancestor
-            .parent()
-            .ok_or_else(|| Failure::invalid("Missing path ancestor"))?;
-        match std::fs::canonicalize(ancestor) {
-            Ok(mut result) => {
-                for part in suffix.into_iter().rev() {
-                    result.push(part);
+            Component::Normal(name) => {
+                #[cfg(windows)]
+                validate_windows_component(&name.to_string_lossy(), is_verbatim)?;
+
+                if in_missing_suffix {
+                    resolved.push(name);
+                    continue;
                 }
-                return Ok(result);
+
+                let candidate = resolved.join(name);
+                match std::fs::canonicalize(&candidate) {
+                    Ok(canon) => {
+                        resolved = canon;
+                        canonicalized = true;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        match std::fs::symlink_metadata(&candidate) {
+                            Ok(meta) if is_symlink_or_reparse(&meta) => {
+                                return Err(Failure::new(
+                                    Code::PermissionDenied,
+                                    "Refusing to traverse dangling symlink or reparse point",
+                                    "Use a direct path inside a granted workspace rather than a dangling symlink.",
+                                ));
+                            }
+                            Ok(_) => return Err(e.into()),
+                            Err(sm_err) if sm_err.kind() == std::io::ErrorKind::NotFound => {
+                                if !canonicalized {
+                                    resolved = std::fs::canonicalize(&resolved)?;
+                                    canonicalized = true;
+                                }
+                                resolved.push(name);
+                                in_missing_suffix = true;
+                            }
+                            Err(sm_err) => return Err(sm_err.into()),
+                        }
+                    }
+                    Err(e) => return Err(e.into()),
+                }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
         }
     }
+
+    if !canonicalized {
+        resolved = std::fs::canonicalize(&resolved)?;
+    }
+    Ok(resolved)
 }
 
 fn path_key(path: &Path) -> String {
@@ -127,6 +233,13 @@ fn path_key(path: &Path) -> String {
             }
         }
         out
+    } else if cfg!(target_os = "macos") {
+        let s = path.to_string_lossy();
+        if s.is_ascii() {
+            s.to_ascii_lowercase()
+        } else {
+            s.to_lowercase()
+        }
     } else {
         path.to_string_lossy().into_owned()
     }
@@ -137,10 +250,17 @@ pub fn root_key(path: &Path) -> String {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let key = path_key(&canonical);
     if cfg!(windows) {
-        if key.len() > 3 {
-            key.trim_end_matches('\\').to_owned()
+        let stripped = if let Some(unc) = key.strip_prefix(r"\\?\unc\") {
+            format!(r"\\{unc}")
+        } else if let Some(rest) = key.strip_prefix(r"\\?\") {
+            rest.to_owned()
         } else {
             key
+        };
+        if stripped.len() > 3 {
+            stripped.trim_end_matches('\\').to_owned()
+        } else {
+            stripped
         }
     } else {
         let trimmed = key.trim_end_matches('/');
@@ -209,6 +329,10 @@ impl BasePolicy {
             denied: prefixes,
             root_cache: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    pub fn invalidate_roots(&self) {
+        self.root_cache.lock().expect("policy root cache").clear();
     }
 }
 
@@ -309,6 +433,68 @@ impl Policy {
         }
         Ok(actual)
     }
+    /// Canonicalize and check `path`'s parent directory against granted roots and denied paths,
+    /// reject if the leaf itself is a symlink or Windows reparse point, validate the leaf name
+    /// against Windows ADS/trailing-dot/space/reserved-device rules, and verify the joined path
+    /// is not denied.
+    pub fn check_canonical_no_follow_leaf(&self, path: &Path) -> Result<PathBuf> {
+        if !path.is_absolute() {
+            return Err(Failure::invalid("Filesystem path must be absolute"));
+        }
+        let leaf = path
+            .file_name()
+            .ok_or_else(|| Failure::invalid("Path must include a leaf file or directory name"))?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| Failure::invalid("Path must include a parent directory"))?;
+        #[cfg(windows)]
+        {
+            let is_verbatim = matches!(
+                path.components().next(),
+                Some(Component::Prefix(p)) if p.kind().is_verbatim()
+            );
+            validate_windows_component(&leaf.to_string_lossy(), is_verbatim)?;
+        }
+        let canon_parent = self.check_canonical(parent)?;
+        let candidate = canon_parent.join(leaf);
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) => {
+                if is_symlink_or_reparse(&meta) {
+                    return Err(Failure::new(
+                        Code::PermissionDenied,
+                        "Refusing to follow symlink or reparse point at target path",
+                        "Use a direct path inside a granted workspace rather than a symlink.",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let key = path_key(&candidate);
+        if self.denied.iter().any(|denied| denied.contains(&key)) {
+            return Err(Failure::new(
+                Code::PermissionDenied,
+                "Path is outside granted workspaces or belongs to protected executor data",
+                "Choose a granted workspace path outside protected executor data.",
+            ));
+        }
+        if !self.roots.iter().any(|root| root.contains(&key)) {
+            let granted = self
+                .display_roots
+                .iter()
+                .map(|r| r.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(Failure::new(
+                Code::PermissionDenied,
+                "Path is outside granted workspaces or belongs to protected executor data",
+                format!(
+                    "Granted roots: [{granted}]. Use a path inside a granted root, or add a root via Web UI / `reach token roots`."
+                ),
+            ));
+        }
+        Ok(candidate)
+    }
     /// True if any denied path lies strictly inside `canon_dir` (which has already passed `check_canonical`).
     /// When false, non-symlink descendants of `canon_dir` cannot hit any denied path or escape the root.
     pub fn has_denied_descendant(&self, canon_dir: &Path) -> bool {
@@ -330,6 +516,26 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_policy(project: &Path, state: &Path, auth: &Path) -> Policy {
+        let c = crate::Config {
+            listen: "127.0.0.1:1".parse().unwrap(),
+            auth_file: auth.to_path_buf(),
+            default_cwd: project.to_path_buf(),
+            state_dir: state.to_path_buf(),
+            ssh: None,
+            requests_per_minute: 240,
+            admin: None,
+            protected_paths: vec![],
+            shell: Default::default(),
+            exec_limits: Default::default(),
+            durability: Default::default(),
+            js_engine: Default::default(),
+            default_max_output_tokens: None,
+        };
+        Policy::new(&c, &crate::auth::Principal::full("a")).unwrap()
+    }
+
     #[test]
     fn workspace_and_secret_paths_cannot_be_reached_by_parent_components() {
         let d = tempfile::tempdir().unwrap();
@@ -339,26 +545,148 @@ mod tests {
         std::fs::create_dir(&state).unwrap();
         let auth = state.join("credentials.json");
         std::fs::write(&auth, b"{}").unwrap();
-        let c = crate::Config {
-            listen: "127.0.0.1:1".parse().unwrap(),
-            auth_file: auth.clone(),
-            default_cwd: project.clone(),
-            state_dir: state,
-            ssh: None,
-            requests_per_minute: 240,
-            admin: None,
-            protected_paths: vec![],
-            shell: Default::default(),
-            exec_limits: Default::default(),
-            durability: Default::default(),
-            js_engine: Default::default(),
-        };
-        let p = Policy::new(&c, &crate::auth::Principal::full("a")).unwrap();
+        let p = test_policy(&project, &state, &auth);
         assert!(p.check(&project.join("new/file")).is_ok());
         assert!(
             p.check(&project.join("../private/credentials.json"))
                 .is_err()
         );
         assert!(p.check(&auth).is_err());
+        // `..` in non-existent suffix is rejected immediately.
+        assert!(p.check(&project.join("missing/../ok.txt")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_parent_traversal_and_dangling_symlinks_are_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let d = tempfile::tempdir().unwrap();
+        let project = d.path().join("project");
+        let outside = d.path().join("outside");
+        let outside_sub = outside.join("sub");
+        let state = d.path().join("private");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&outside_sub).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let auth = state.join("credentials.json");
+        std::fs::write(&auth, b"{}").unwrap();
+        std::fs::write(outside.join("secret.txt"), b"secret").unwrap();
+
+        // Symlink inside project pointing to outside/sub; traversing `..` must resolve
+        // through the symlink target to `outside`, NOT lexically back to `project`.
+        let link = project.join("escape_link");
+        symlink(&outside_sub, &link).unwrap();
+
+        let p = test_policy(&project, &state, &auth);
+        let err = p
+            .check_canonical(&link.join("..").join("secret.txt"))
+            .unwrap_err();
+        assert_eq!(err.code, Code::PermissionDenied);
+
+        // Even `link/..` alone resolves to `outside`, which is outside `project`.
+        let err = p.check_canonical(&link.join("..")).unwrap_err();
+        assert_eq!(err.code, Code::PermissionDenied);
+
+        // Dangling symlink must be rejected with PermissionDenied.
+        let dangling = project.join("dangling");
+        symlink(outside.join("nonexistent_target"), &dangling).unwrap();
+        let err = p.check_canonical(&dangling).unwrap_err();
+        assert_eq!(err.code, Code::PermissionDenied);
+        let err = p.check_canonical(&dangling.join("child.txt")).unwrap_err();
+        assert_eq!(err.code, Code::PermissionDenied);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_canonical_no_follow_leaf_refuses_leaf_symlink_and_allows_regular_or_missing() {
+        use std::os::unix::fs::symlink;
+
+        let d = tempfile::tempdir().unwrap();
+        let project = d.path().join("project");
+        let state = d.path().join("private");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let auth = state.join("credentials.json");
+        std::fs::write(&auth, b"{}").unwrap();
+        let regular = project.join("real.txt");
+        std::fs::write(&regular, b"ok").unwrap();
+        let leaf_link = project.join("link.txt");
+        symlink(&regular, &leaf_link).unwrap();
+
+        let p = test_policy(&project, &state, &auth);
+        // Existing regular file passes.
+        assert!(p.check_canonical_no_follow_leaf(&regular).is_ok());
+        // Non-existent leaf inside valid parent passes.
+        assert!(
+            p.check_canonical_no_follow_leaf(&project.join("brand_new.txt"))
+                .is_ok()
+        );
+        // Leaf symlink (even pointing inside the same workspace) is refused.
+        let err = p.check_canonical_no_follow_leaf(&leaf_link).unwrap_err();
+        assert_eq!(err.code, Code::PermissionDenied);
+        // Denied leaf is refused.
+        let denied_dir = project.join("denied_sub");
+        std::fs::create_dir_all(&denied_dir).unwrap();
+        let mut c = crate::Config {
+            listen: "127.0.0.1:1".parse().unwrap(),
+            auth_file: auth,
+            default_cwd: project.clone(),
+            state_dir: state,
+            ssh: None,
+            requests_per_minute: 240,
+            admin: None,
+            protected_paths: vec![denied_dir.clone()],
+            shell: Default::default(),
+            exec_limits: Default::default(),
+            durability: Default::default(),
+            js_engine: Default::default(),
+            default_max_output_tokens: None,
+        };
+        c.protected_paths.push(denied_dir.clone());
+        let p2 = Policy::new(&c, &crate::auth::Principal::full("a")).unwrap();
+        let err = p2.check_canonical_no_follow_leaf(&denied_dir).unwrap_err();
+        assert_eq!(err.code, Code::PermissionDenied);
+    }
+
+    #[test]
+    fn windows_component_validation_blocks_ads_trailing_dot_space_and_devices() {
+        // Normal names pass.
+        assert!(validate_windows_component("readme.md", false).is_ok());
+        assert!(validate_windows_component("console.txt", false).is_ok());
+        assert!(validate_windows_component("com10.log", false).is_ok());
+
+        // NTFS Alternate Data Streams (`:`).
+        assert!(validate_windows_component("file.txt:stream", false).is_err());
+        assert!(validate_windows_component("file.txt::$DATA", false).is_err());
+        assert!(validate_windows_component("file.txt:stream", true).is_err());
+
+        // Trailing dot or space (non-verbatim rejected, verbatim allowed).
+        assert!(validate_windows_component("file.", false).is_err());
+        assert!(validate_windows_component("file ", false).is_err());
+        assert!(validate_windows_component("file.", true).is_ok());
+        assert!(validate_windows_component("file ", true).is_ok());
+
+        // Reserved Windows device names (with or without extensions, case-insensitive).
+        for bad in [
+            "CON",
+            "con",
+            "PRN",
+            "AUX",
+            "NUL",
+            "COM1",
+            "com9",
+            "LPT1",
+            "lpt9",
+            "CON.txt",
+            "nul.tar.gz",
+            "LPT3.log",
+            "CON .txt",
+        ] {
+            assert!(
+                validate_windows_component(bad, false).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
     }
 }

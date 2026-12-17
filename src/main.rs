@@ -117,19 +117,97 @@ enum TokenCommand {
     },
 }
 use reach_mcp::policy::{dedupe_roots, root_key};
+#[cfg(windows)]
+fn windows_system32_exe(name: &str) -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("System32")
+        .join(name)
+}
+
+#[cfg(windows)]
+fn current_user_sid_string() -> Result<String> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        Security::{GetTokenInformation, SID, TOKEN_QUERY, TOKEN_USER, TokenUser},
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+    let mut token: HANDLE = std::ptr::null_mut();
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    anyhow::ensure!(
+        ok != 0,
+        "OpenProcessToken failed: {}",
+        std::io::Error::last_os_error()
+    );
+    let _guard = HandleGuard(token);
+
+    let mut needed: u32 = 0;
+    unsafe {
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+    }
+    anyhow::ensure!(
+        (needed as usize) >= std::mem::size_of::<TOKEN_USER>(),
+        "GetTokenInformation size query failed"
+    );
+    let mut buf = vec![0u64; (needed as usize).div_ceil(std::mem::size_of::<u64>())];
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    };
+    anyhow::ensure!(
+        ok != 0,
+        "GetTokenInformation failed: {}",
+        std::io::Error::last_os_error()
+    );
+    let user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
+    let sid_ptr = user.User.Sid.cast::<SID>();
+    anyhow::ensure!(!sid_ptr.is_null(), "TokenUser SID was null");
+    let sid = unsafe { &*sid_ptr };
+    let b = sid.IdentifierAuthority.Value;
+    let auth: u64 = ((b[0] as u64) << 40)
+        | ((b[1] as u64) << 32)
+        | ((b[2] as u64) << 24)
+        | ((b[3] as u64) << 16)
+        | ((b[4] as u64) << 8)
+        | (b[5] as u64);
+    let mut out = format!("S-{}-{auth}", sid.Revision);
+    let sub_ptr = std::ptr::addr_of!(sid.SubAuthority).cast::<u32>();
+    for i in 0..usize::from(sid.SubAuthorityCount) {
+        let sub = unsafe { sub_ptr.add(i).read_unaligned() };
+        out.push('-');
+        out.push_str(&sub.to_string());
+    }
+    Ok(out)
+}
+
 fn secure_directory(path: &std::path::Path) -> Result<()> {
     std::fs::create_dir_all(path)?;
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let user = std::env::var("USERNAME")?;
-        let status = std::process::Command::new("icacls.exe")
+        let sid = current_user_sid_string()?;
+        let status = std::process::Command::new(windows_system32_exe("icacls.exe"))
             .arg(path)
             .args([
                 "/inheritance:r",
                 "/grant:r",
-                &format!("{user}:(OI)(CI)F"),
-                "SYSTEM:(OI)(CI)F",
+                &format!("*{sid}:(OI)(CI)F"),
+                "*S-1-5-18:(OI)(CI)F",
             ])
             .creation_flags(0x08000000)
             .stdout(std::process::Stdio::null())
@@ -147,14 +225,14 @@ fn secure_file(path: &std::path::Path) -> Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let user = std::env::var("USERNAME")?;
-        let status = std::process::Command::new("icacls.exe")
+        let sid = current_user_sid_string()?;
+        let status = std::process::Command::new(windows_system32_exe("icacls.exe"))
             .arg(path)
             .args([
                 "/inheritance:r",
                 "/grant:r",
-                &format!("{user}:F"),
-                "SYSTEM:F",
+                &format!("*{sid}:F"),
+                "*S-1-5-18:F",
             ])
             .creation_flags(0x08000000)
             .stdout(std::process::Stdio::null())
@@ -233,6 +311,7 @@ async fn async_main() -> Result<()> {
             exec_limits: Default::default(),
             durability: Default::default(),
             js_engine: Default::default(),
+            default_max_output_tokens: None,
         };
         if let Some(admin) = &c.admin {
             reach_mcp::admin::prepare(&admin.tickets_file)?;
@@ -259,10 +338,20 @@ async fn async_main() -> Result<()> {
         );
         return Ok(());
     }
-    let config_path = args.config.context("--config is required")?;
+    let raw_config_path = args.config.context("--config is required")?;
+    let config_path = std::fs::canonicalize(&raw_config_path)
+        .with_context(|| format!("Cannot resolve config path {}", raw_config_path.display()))?;
     let mut config: Config = serde_json::from_slice(&std::fs::read(&config_path)?)?;
     config.protected_paths.push(config_path.clone());
-    config.validate()?;
+    if let Command::Serve {
+        js_engine: Some(eng),
+        ..
+    } = command
+    {
+        config.js_engine = eng.into();
+    }
+    let require_compiled_js = matches!(command, Command::Serve { .. } | Command::Check);
+    config.validate_with_options(require_compiled_js)?;
     match command {
         Command::Token { command } => {
             let lock = std::fs::OpenOptions::new()
@@ -435,7 +524,7 @@ async fn async_main() -> Result<()> {
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
-                let listing = std::process::Command::new("tasklist.exe")
+                let listing = std::process::Command::new(windows_system32_exe("tasklist.exe"))
                     .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
                     .creation_flags(0x08000000)
                     .output()?;
@@ -457,7 +546,7 @@ async fn async_main() -> Result<()> {
                 if row.to_ascii_lowercase().starts_with(&expected_csv)
                     || row.to_ascii_lowercase().starts_with("\"reach.exe\"")
                 {
-                    let out = std::process::Command::new("taskkill.exe")
+                    let out = std::process::Command::new(windows_system32_exe("taskkill.exe"))
                         .args(["/PID", &pid.to_string(), "/T", "/F"])
                         .creation_flags(0x08000000)
                         .output()?;
@@ -471,11 +560,45 @@ async fn async_main() -> Result<()> {
             }
             #[cfg(not(windows))]
             {
-                let status = std::process::Command::new("kill")
-                    .arg(pid.to_string())
-                    .status()?;
-                anyhow::ensure!(status.success(), "Could not stop daemon PID {pid}");
-                println!("Stopped Reach daemon PID {pid}");
+                let expected_name = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .unwrap_or_else(|| "reach".to_owned());
+                let ps_out = std::process::Command::new("ps")
+                    .args(["-p", &pid.to_string(), "-o", "comm="])
+                    .output()?;
+                let comm = String::from_utf8_lossy(&ps_out.stdout).trim().to_owned();
+                if comm.is_empty() {
+                    println!("Daemon PID {pid} is not running");
+                } else {
+                    let base = std::path::Path::new(&comm)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| comm.clone());
+                    let is_reach = base == expected_name
+                        || base == "reach"
+                        || base.starts_with("reach-")
+                        || std::fs::read(format!("/proc/{pid}/cmdline"))
+                            .ok()
+                            .is_some_and(|raw| {
+                                let first = raw.split(|&b| b == 0).next().unwrap_or_default();
+                                let arg0 = String::from_utf8_lossy(first);
+                                let exe = std::path::Path::new(arg0.as_ref())
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                                exe == expected_name || exe == "reach"
+                            });
+                    anyhow::ensure!(
+                        is_reach,
+                        "PID {pid} now belongs to another program ({comm}); inspect daemon.pid"
+                    );
+                    let status = std::process::Command::new("kill")
+                        .arg(pid.to_string())
+                        .status()?;
+                    anyhow::ensure!(status.success(), "Could not stop daemon PID {pid}");
+                    println!("Stopped Reach daemon PID {pid}");
+                }
             }
             let _ = std::fs::remove_file(&pid_file);
             return Ok(());
@@ -484,10 +607,6 @@ async fn async_main() -> Result<()> {
             background: true,
             js_engine,
         } => {
-            if let Some(eng) = js_engine {
-                config.js_engine = eng.into();
-                config.validate()?;
-            }
             std::fs::create_dir_all(&config.state_dir)?;
             let probe = std::fs::OpenOptions::new()
                 .create(true)
@@ -522,13 +641,12 @@ async fn async_main() -> Result<()> {
             let mut child = child.spawn()?;
             let pid = child.id();
             let pid_file = config.state_dir.join("daemon.pid");
-            std::fs::write(&pid_file, pid.to_string())?;
-            // Probe briefly so immediate startup failures (port in use, bad state) surface now.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            // Wait until the child acquires instance.lock, binds sockets, writes daemon.pid,
+            // and accepts a connection (or exits with an error).
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             let mut ready = false;
             while std::time::Instant::now() < deadline {
                 if let Some(status) = child.try_wait()? {
-                    let _ = std::fs::remove_file(&pid_file);
                     let err_tail =
                         std::fs::read_to_string(config.state_dir.join("server.stderr.log"))
                             .unwrap_or_default();
@@ -542,11 +660,16 @@ async fn async_main() -> Result<()> {
                         }
                     );
                 }
-                if std::net::TcpStream::connect_timeout(
-                    &config.listen,
-                    std::time::Duration::from_millis(80),
-                )
-                .is_ok()
+                let pid_matches = std::fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    == Some(pid);
+                if pid_matches
+                    && std::net::TcpStream::connect_timeout(
+                        &config.listen,
+                        std::time::Duration::from_millis(80),
+                    )
+                    .is_ok()
                 {
                     ready = true;
                     break;
@@ -561,12 +684,8 @@ async fn async_main() -> Result<()> {
             return Ok(());
         }
         Command::Serve {
-            background: false,
-            js_engine: Some(eng),
-        } => {
-            config.js_engine = eng.into();
-            config.validate()?;
-        }
+            background: false, ..
+        } => {}
         _ => {}
     }
     std::fs::create_dir_all(&config.state_dir)?;
@@ -598,6 +717,22 @@ async fn async_main() -> Result<()> {
             }}
         }
     });
+    struct PidFileGuard {
+        path: PathBuf,
+        pid: u32,
+    }
+    impl Drop for PidFileGuard {
+        fn drop(&mut self) {
+            if std::fs::read_to_string(&self.path)
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                == Some(self.pid)
+            {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     let admin_server = if let Some(admin) = config.admin.clone() {
         let listener = tokio::net::TcpListener::bind(admin.listen).await?;
@@ -611,6 +746,13 @@ async fn async_main() -> Result<()> {
     } else {
         None
     };
+    let pid_file = config.state_dir.join("daemon.pid");
+    let my_pid = std::process::id();
+    let _ = std::fs::write(&pid_file, my_pid.to_string());
+    let _pid_guard = PidFileGuard {
+        path: pid_file,
+        pid: my_pid,
+    };
     let tunnel = config.ssh.clone().map(|ssh| {
         tokio::spawn(reach_mcp::process::tunnel(
             ssh,
@@ -622,7 +764,22 @@ async fn async_main() -> Result<()> {
     let server_stop = stop.clone();
     let result = axum::serve(listener, reach_mcp::http::router(hand, stop.clone()))
         .with_graceful_shutdown(async move {
-            let _ = tokio::signal::ctrl_c().await;
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{SignalKind, signal};
+                if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = sigterm.recv() => {}
+                    }
+                } else {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = tokio::signal::ctrl_c().await;
+            }
             server_stop.cancel();
         })
         .await;
@@ -752,7 +909,7 @@ fn open_browser(url: &str) -> Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        std::process::Command::new("rundll32.exe")
+        std::process::Command::new(windows_system32_exe("rundll32.exe"))
             .args(["url.dll,FileProtocolHandler", url])
             .creation_flags(0x08000000)
             .spawn()?;

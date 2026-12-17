@@ -1,6 +1,6 @@
 use crate::{
     Config,
-    auth::{Profile, Store},
+    auth::{self, Profile, Store},
     config::AdminConfig,
     engine::Hand,
 };
@@ -22,6 +22,9 @@ struct Fixture {
     mcp_token: String,
 }
 fn fixture() -> Fixture {
+    fixture_with_login_limit(None)
+}
+fn fixture_with_login_limit(login_limit: Option<usize>) -> Fixture {
     let root = tempfile::tempdir().unwrap();
     let project = root.path().join("project");
     let private = project.join(".private");
@@ -57,9 +60,15 @@ fn fixture() -> Fixture {
         exec_limits: Default::default(),
         durability: Default::default(),
         js_engine: Default::default(),
+        default_max_output_tokens: None,
     };
     let hand = Hand::open(config.clone()).unwrap();
-    let app = crate::admin::router(hand.clone(), admin.clone());
+    let app = match login_limit {
+        Some(limit) => {
+            crate::admin::router_for_test_with_login_limit(hand.clone(), admin.clone(), limit)
+        }
+        None => crate::admin::router(hand.clone(), admin.clone()),
+    };
     Fixture {
         _root: root,
         config,
@@ -74,6 +83,7 @@ async fn request(
     path: &str,
     body: Option<Value>,
     cookie: Option<&str>,
+    session: Option<&str>,
     csrf: Option<&str>,
     origin: Option<&str>,
 ) -> (StatusCode, Value, HeaderMap) {
@@ -82,6 +92,9 @@ async fn request(
         .header("host", f.admin.listen.to_string());
     if let Some(c) = cookie {
         req = req.header("cookie", c);
+    }
+    if let Some(s) = session {
+        req = req.header("x-reach-session", s);
     }
     if let Some(c) = csrf {
         req = req.header("x-reach-csrf", c);
@@ -112,7 +125,7 @@ async fn request(
         headers,
     )
 }
-async fn login(f: &Fixture) -> (String, String) {
+async fn login(f: &Fixture) -> (String, String, String) {
     let url = crate::admin::login_url(&f.admin).unwrap();
     let ticket = url.split("#ticket=").nth(1).unwrap();
     let (s, b, h) = request(
@@ -121,23 +134,49 @@ async fn login(f: &Fixture) -> (String, String) {
         Some(json!({"ticket":ticket})),
         None,
         None,
+        None,
         Some("http://127.0.0.1:42374"),
     )
     .await;
     assert_eq!(s, 200);
     let set = h.get("set-cookie").unwrap().to_str().unwrap();
+    assert!(set.starts_with("reach_admin_42374="));
     assert!(set.contains("HttpOnly") && set.contains("SameSite=Strict"));
     (
         set.split(';').next().unwrap().to_string(),
+        b["session"].as_str().unwrap().to_string(),
         b["csrf"].as_str().unwrap().to_string(),
     )
+}
+fn assert_security_headers(headers: &HeaderMap) {
+    assert!(headers.contains_key("content-security-policy"));
+    assert_eq!(
+        headers.get("x-frame-options").and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    assert_eq!(
+        headers
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        headers.get("referrer-policy").and_then(|v| v.to_str().ok()),
+        Some("no-referrer")
+    );
+    assert_eq!(
+        headers.get("cache-control").and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
 }
 
 #[tokio::test]
 async fn local_ticket_is_one_use_and_agent_key_is_not_admin() {
     let f = fixture();
     assert_eq!(
-        request(&f, "/api/state", None, None, None, None).await.0,
+        request(&f, "/api/state", None, None, None, None, None)
+            .await
+            .0,
         401
     );
     assert_eq!(
@@ -145,7 +184,8 @@ async fn local_ticket_is_one_use_and_agent_key_is_not_admin() {
             &f,
             "/api/state",
             None,
-            Some(&format!("reach_admin={}", f.mcp_token)),
+            Some(&format!("reach_admin_42374={}", f.mcp_token)),
+            Some(&f.mcp_token),
             None,
             None
         )
@@ -163,6 +203,7 @@ async fn local_ticket_is_one_use_and_agent_key_is_not_admin() {
             body.clone(),
             None,
             None,
+            None,
             Some("https://evil.example")
         )
         .await
@@ -170,27 +211,40 @@ async fn local_ticket_is_one_use_and_agent_key_is_not_admin() {
         403
     );
     assert_eq!(
-        request(&f, "/api/login", body.clone(), None, None, None)
+        request(&f, "/api/login", body.clone(), None, None, None, None)
             .await
             .0,
         200
     );
     assert_eq!(
-        request(&f, "/api/login", body, None, None, None).await.0,
+        request(&f, "/api/login", body, None, None, None, None)
+            .await
+            .0,
         401
     );
-    let (cookie, csrf) = login(&f).await;
-    let (_, state, headers) = request(&f, "/api/state", None, Some(&cookie), None, None).await;
+    let (cookie, session, csrf) = login(&f).await;
+    let (status, state, headers) = request(
+        &f,
+        "/api/state",
+        None,
+        Some(&cookie),
+        Some(&session),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
     assert_eq!(state["name"], "Reach");
     assert!(!state.to_string().contains("sha256"));
     assert!(!state.to_string().contains(&f.mcp_token));
-    assert!(headers.contains_key("content-security-policy"));
+    assert_security_headers(&headers);
     assert_eq!(
         request(
             &f,
             "/api/credentials",
             Some(json!({})),
             Some(&cookie),
+            Some(&session),
             None,
             None
         )
@@ -204,6 +258,7 @@ async fn local_ticket_is_one_use_and_agent_key_is_not_admin() {
             "/api/logout",
             Some(json!({})),
             Some(&cookie),
+            Some(&session),
             Some(&csrf),
             None
         )
@@ -212,9 +267,17 @@ async fn local_ticket_is_one_use_and_agent_key_is_not_admin() {
         200
     );
     assert_eq!(
-        request(&f, "/api/state", None, Some(&cookie), None, None)
-            .await
-            .0,
+        request(
+            &f,
+            "/api/state",
+            None,
+            Some(&cookie),
+            Some(&session),
+            None,
+            None
+        )
+        .await
+        .0,
         401
     );
 }
@@ -222,8 +285,17 @@ async fn local_ticket_is_one_use_and_agent_key_is_not_admin() {
 #[tokio::test]
 async fn management_issues_rotates_and_revokes_without_restarting() {
     let f = fixture();
-    let (cookie, csrf) = login(&f).await;
-    let(s,created,_)=request(&f,"/api/credentials",Some(json!({"label":"New client","scopes":["read","tasks"],"profile":"code","roots":[f.config.default_cwd],"ttl_hours":24,"remote":false})),Some(&cookie),Some(&csrf),None).await;
+    let (cookie, session, csrf) = login(&f).await;
+    let (s, created, _) = request(
+        &f,
+        "/api/credentials",
+        Some(json!({"label":"New client","scopes":["read","tasks"],"profile":"code","roots":[f.config.default_cwd],"ttl_hours":24,"remote":false})),
+        Some(&cookie),
+        Some(&session),
+        Some(&csrf),
+        None,
+    )
+    .await;
     assert_eq!(s, 200);
     let token = created["token"].as_str().unwrap();
     let id = created["id"].as_str().unwrap();
@@ -242,6 +314,7 @@ async fn management_issues_rotates_and_revokes_without_restarting() {
         &format!("/api/credentials/{id}/rotate"),
         Some(json!({})),
         Some(&cookie),
+        Some(&session),
         Some(&csrf),
         None,
     )
@@ -263,6 +336,7 @@ async fn management_issues_rotates_and_revokes_without_restarting() {
             ),
             Some(json!({})),
             Some(&cookie),
+            Some(&session),
             Some(&csrf),
             None
         )
@@ -365,7 +439,7 @@ async fn admin_updates_credential_roots_live_without_restarting() {
     let extra_file = extra.join("note.txt");
     std::fs::write(&extra_file, "extra-ok").unwrap();
 
-    let (cookie, csrf) = login(&f).await;
+    let (cookie, session, csrf) = login(&f).await;
     let (s, created, _) = request(
         &f,
         "/api/credentials",
@@ -378,6 +452,7 @@ async fn admin_updates_credential_roots_live_without_restarting() {
             "remote": false
         })),
         Some(&cookie),
+        Some(&session),
         Some(&csrf),
         None,
     )
@@ -410,6 +485,7 @@ async fn admin_updates_credential_roots_live_without_restarting() {
             &format!("/api/credentials/{id}/roots"),
             Some(json!({"roots": [&f.config.default_cwd, &extra]})),
             Some(&cookie),
+            Some(&session),
             None,
             None,
         )
@@ -423,6 +499,7 @@ async fn admin_updates_credential_roots_live_without_restarting() {
             &format!("/api/credentials/{id}/roots"),
             Some(json!({"roots": []})),
             Some(&cookie),
+            Some(&session),
             Some(&csrf),
             None,
         )
@@ -436,6 +513,7 @@ async fn admin_updates_credential_roots_live_without_restarting() {
             &format!("/api/credentials/{id}/roots"),
             Some(json!({"roots": ["relative/path"]})),
             Some(&cookie),
+            Some(&session),
             Some(&csrf),
             None,
         )
@@ -450,6 +528,7 @@ async fn admin_updates_credential_roots_live_without_restarting() {
         &format!("/api/credentials/{id}/roots"),
         Some(json!({"roots": [&f.config.default_cwd, &extra, &extra]})),
         Some(&cookie),
+        Some(&session),
         Some(&csrf),
         None,
     )
@@ -490,6 +569,7 @@ async fn admin_updates_credential_roots_live_without_restarting() {
         &format!("/api/credentials/{id}/roots"),
         Some(json!({"roots": [&f.config.default_cwd]})),
         Some(&cookie),
+        Some(&session),
         Some(&csrf),
         None,
     )
@@ -518,6 +598,7 @@ async fn admin_updates_credential_roots_live_without_restarting() {
             &format!("/api/credentials/{id}/revoke"),
             Some(json!({})),
             Some(&cookie),
+            Some(&session),
             Some(&csrf),
             None,
         )
@@ -531,6 +612,7 @@ async fn admin_updates_credential_roots_live_without_restarting() {
             &format!("/api/credentials/{id}/roots"),
             Some(json!({"roots": [&f.config.default_cwd]})),
             Some(&cookie),
+            Some(&session),
             Some(&csrf),
             None,
         )
@@ -543,7 +625,7 @@ async fn admin_updates_credential_roots_live_without_restarting() {
 #[tokio::test]
 async fn admin_state_exposes_diagnostics_custom_principal_and_terminal_close() {
     let f = fixture();
-    let (cookie, csrf) = login(&f).await;
+    let (cookie, session, csrf) = login(&f).await;
     let (s, created, _) = request(
         &f,
         "/api/credentials",
@@ -557,6 +639,7 @@ async fn admin_state_exposes_diagnostics_custom_principal_and_terminal_close() {
             "remote": false
         })),
         Some(&cookie),
+        Some(&session),
         Some(&csrf),
         None,
     )
@@ -576,7 +659,16 @@ async fn admin_state_exposes_diagnostics_custom_principal_and_terminal_close() {
     let crate::operation::Reply::TerminalOpen(term) = opened else {
         panic!("expected TerminalOpen")
     };
-    let (s, state, _) = request(&f, "/api/state", None, Some(&cookie), None, None).await;
+    let (s, state, _) = request(
+        &f,
+        "/api/state",
+        None,
+        Some(&cookie),
+        Some(&session),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(s, 200);
     assert!(state["shell"].is_string());
     assert!(state["available_shells"].is_array());
@@ -588,6 +680,7 @@ async fn admin_state_exposes_diagnostics_custom_principal_and_terminal_close() {
         &format!("/api/terminals/{}/close", term.terminal_id),
         Some(json!({})),
         Some(&cookie),
+        Some(&session),
         Some(&csrf),
         None,
     )
@@ -597,4 +690,270 @@ async fn admin_state_exposes_diagnostics_custom_principal_and_terminal_close() {
         closed["state"].as_str(),
         Some("closing" | "closed" | "exited")
     ));
+}
+
+#[tokio::test]
+async fn two_factor_auth_rejects_single_factor_and_survives_cookie_tossing() {
+    let f = fixture();
+    let (cookie, session, _csrf) = login(&f).await;
+
+    // Cookie-only -> 401
+    let (s, _, h) = request(&f, "/api/state", None, Some(&cookie), None, None, None).await;
+    assert_eq!(s, 401);
+    assert_security_headers(&h);
+
+    // Header-only -> 401
+    let (s, _, h) = request(&f, "/api/state", None, None, Some(&session), None, None).await;
+    assert_eq!(s, 401);
+    assert_security_headers(&h);
+
+    // Cookie Tossing with forged prefix in same Cookie header still succeeds.
+    let tossed = format!("reach_admin_42374=forged_attacker_value; {cookie}");
+    let (s, state, _) = request(
+        &f,
+        "/api/state",
+        None,
+        Some(&tossed),
+        Some(&session),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert_eq!(state["name"], "Reach");
+
+    // Cookie Tossing across multiple Cookie headers still succeeds.
+    let req = Request::builder()
+        .uri("/api/state")
+        .header("host", f.admin.listen.to_string())
+        .header("cookie", "reach_admin_42374=forged_header_1")
+        .header("cookie", &cookie)
+        .header("x-reach-session", &session)
+        .body(Body::empty())
+        .unwrap();
+    let resp = f.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn login_rate_limit_returns_429_with_retry_after_and_security_headers() {
+    let f = fixture();
+    let bad_ticket = "0".repeat(64);
+    for _ in 0..30 {
+        let (s, _, h) = request(
+            &f,
+            "/api/login",
+            Some(json!({"ticket": bad_ticket})),
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(s, 401);
+        assert_security_headers(&h);
+    }
+    let (s, _, h) = request(
+        &f,
+        "/api/login",
+        Some(json!({"ticket": bad_ticket})),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, 429);
+    assert!(h.contains_key("retry-after"));
+    assert_security_headers(&h);
+}
+
+#[tokio::test]
+async fn full_32_sessions_does_not_burn_unused_login_ticket() {
+    let f = fixture_with_login_limit(Some(100));
+    let mut sessions = Vec::new();
+    for _ in 0..32 {
+        sessions.push(login(&f).await);
+    }
+
+    // Issue a 33rd ticket while all 32 session slots are full.
+    let url = crate::admin::login_url(&f.admin).unwrap();
+    let ticket33 = url.split("#ticket=").nth(1).unwrap().to_string();
+
+    let (s, _, h) = request(
+        &f,
+        "/api/login",
+        Some(json!({"ticket": ticket33})),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, 429);
+    assert_security_headers(&h);
+
+    // Free one session slot via logout, then retry with the EXACT SAME 33rd ticket.
+    let (cookie0, session0, csrf0) = &sessions[0];
+    assert_eq!(
+        request(
+            &f,
+            "/api/logout",
+            Some(json!({})),
+            Some(cookie0),
+            Some(session0),
+            Some(csrf0),
+            None
+        )
+        .await
+        .0,
+        200
+    );
+
+    let (s, b, _) = request(
+        &f,
+        "/api/login",
+        Some(json!({"ticket": ticket33})),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert!(b["session"].is_string());
+    assert!(b["csrf"].is_string());
+}
+
+#[tokio::test]
+async fn rotate_rejects_expired_key_and_preserves_never_expiring_key() {
+    let f = fixture();
+    let (cookie, session, csrf) = login(&f).await;
+
+    // 1. Insert an expired credential and verify rotate rejects it.
+    let mut store = Store::load(&f.config.auth_file).unwrap();
+    let (expired_id, _) = store
+        .issue(
+            "exp-user",
+            "Expired",
+            vec!["read".into()],
+            Profile::Code,
+            Some(60),
+        )
+        .unwrap();
+    store.credentials.get_mut(&expired_id).unwrap().expires_at =
+        Some(auth::now().saturating_sub(10));
+    // 2. Insert a never-expiring credential (`expires_at: None`).
+    let (forever_id, _) = store
+        .issue(
+            "forever-user",
+            "Forever",
+            vec!["read".into()],
+            Profile::Code,
+            None,
+        )
+        .unwrap();
+    store.save(&f.config.auth_file).unwrap();
+
+    let (s, _, _) = request(
+        &f,
+        &format!("/api/credentials/{expired_id}/rotate"),
+        Some(json!({})),
+        Some(&cookie),
+        Some(&session),
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(s, 400);
+
+    // Never-expiring key rotates cleanly and preserves `expires_at == None`.
+    let (s, rotated, _) = request(
+        &f,
+        &format!("/api/credentials/{forever_id}/rotate"),
+        Some(json!({})),
+        Some(&cookie),
+        Some(&session),
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+    let new_id = rotated["id"].as_str().unwrap();
+    let updated = Store::load(&f.config.auth_file).unwrap();
+    assert_eq!(updated.credentials[new_id].expires_at, None);
+    assert!(updated.credentials[&forever_id].revoked);
+}
+
+#[tokio::test]
+async fn error_responses_carry_security_headers_charset_utf8_and_head_supported() {
+    let f = fixture();
+    let (cookie, session, csrf) = login(&f).await;
+
+    // 403 bad Host
+    let bad_host = Request::builder()
+        .uri("/api/state")
+        .header("host", "evil.example:42374")
+        .body(Body::empty())
+        .unwrap();
+    let resp = f.app.clone().oneshot(bad_host).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_security_headers(resp.headers());
+
+    // 403 bad Origin
+    let (s, _, h) = request(
+        &f,
+        "/api/state",
+        None,
+        Some(&cookie),
+        Some(&session),
+        None,
+        Some("https://evil.example"),
+    )
+    .await;
+    assert_eq!(s, 403);
+    assert_security_headers(&h);
+
+    // 415 wrong Content-Type
+    let bad_ct = Request::builder()
+        .method("POST")
+        .uri("/api/logout")
+        .header("host", f.admin.listen.to_string())
+        .header("content-type", "text/plain")
+        .header("cookie", &cookie)
+        .header("x-reach-session", &session)
+        .header("x-reach-csrf", &csrf)
+        .body(Body::from("{}"))
+        .unwrap();
+    let resp = f.app.clone().oneshot(bad_ct).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_security_headers(resp.headers());
+
+    // HEAD /api/state is treated as read-only (no Content-Type or CSRF required).
+    let head_req = Request::builder()
+        .method("HEAD")
+        .uri("/api/state")
+        .header("host", f.admin.listen.to_string())
+        .header("cookie", &cookie)
+        .header("x-reach-session", &session)
+        .body(Body::empty())
+        .unwrap();
+    let resp = f.app.clone().oneshot(head_req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_security_headers(resp.headers());
+
+    // `application/json; charset=utf-8` is accepted on mutating endpoints.
+    let utf8_req = Request::builder()
+        .method("POST")
+        .uri("/api/logout")
+        .header("host", f.admin.listen.to_string())
+        .header("content-type", "application/json; charset=utf-8")
+        .header("cookie", &cookie)
+        .header("x-reach-session", &session)
+        .header("x-reach-csrf", &csrf)
+        .body(Body::from("{}"))
+        .unwrap();
+    let resp = f.app.clone().oneshot(utf8_req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_security_headers(resp.headers());
 }

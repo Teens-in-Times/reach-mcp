@@ -2,7 +2,7 @@
 //!
 //! Default JS engine for Reach:
 //! - ~1 ms cold start, ~2-4 MB per active cell, 0 MB idle, zero subprocess/conhost overhead.
-//! - Hard 64 MiB per-cell memory limit (`Runtime::set_memory_limit`) and 2 MiB stack cap —
+//! - Hard 64 MiB per-cell memory limit (`Runtime::set_memory_limit`) and 512 KiB stack cap —
 //!   oversized allocations fail cleanly inside the cell without aborting the host daemon.
 //! - Runs each cell on its own dedicated OS thread with an interrupt handler wired to cell
 //!   termination / `exit()`, static & dynamic `import` denied via `DenyResolver`/`DenyLoader`,
@@ -10,10 +10,11 @@
 use super::common::*;
 use super::schema::ToolSpecEntry;
 use rquickjs::{
-    Array, Context, Ctx, Error as QjsError, Exception, Function, IntoJs, Module, Object, Runtime,
-    Value,
+    Array, Coerced, Context, Ctx, Error as QjsError, Exception, FromJs, Function, IntoJs, Module,
+    Object, Runtime, Value,
     function::Rest,
     loader::{ImportAttributes, Loader, Resolver},
+    object::Property,
     promise::PromiseState,
 };
 use serde::Serialize;
@@ -21,7 +22,7 @@ use serde_json::value::RawValue;
 use std::{
     cell::RefCell,
     cmp::Reverse,
-    collections::{BinaryHeap, HashMap},
+    collections::{BinaryHeap, HashMap, HashSet},
     panic::{AssertUnwindSafe, catch_unwind},
     rc::Rc,
     sync::{
@@ -34,7 +35,7 @@ use std::{
 use tokio::sync::mpsc as tokio_mpsc;
 
 const QUICKJS_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
-const QUICKJS_MAX_STACK_BYTES: usize = 2 * 1024 * 1024;
+const QUICKJS_MAX_STACK_BYTES: usize = 512 * 1024;
 
 struct DenyResolver;
 impl Resolver for DenyResolver {
@@ -73,6 +74,7 @@ struct QjsState<'js> {
     pending_tool_input_bytes: usize,
     pending_timeouts: HashMap<u64, Function<'js>>,
     timer_heap: BinaryHeap<Reverse<(Instant, u64)>>,
+    initial_store_keys: HashSet<String>,
     stored_values: HashMap<String, (SharedRawJson, usize)>,
     stored_writes: HashMap<String, (Option<(SharedRawJson, usize)>, u64)>,
     stored_write_seq: u64,
@@ -91,6 +93,8 @@ struct QjsState<'js> {
     exit_flag: Arc<AtomicBool>,
     started_at: Instant,
     terminated_flag: Arc<AtomicBool>,
+    yield_queued: Arc<AtomicBool>,
+    yield_sent_this_turn: bool,
 }
 
 impl<'js> QjsState<'js> {
@@ -191,6 +195,7 @@ impl<'js> QjsState<'js> {
 pub(crate) fn spawn_runtime(
     spec: RuntimeSpec,
     terminated_flag: Arc<AtomicBool>,
+    yield_queued: Arc<AtomicBool>,
     event_tx: tokio_mpsc::UnboundedSender<RuntimeEvent>,
 ) -> Result<RuntimeSender, String> {
     let (command_tx, command_rx) = std_mpsc::channel::<RuntimeCommand>();
@@ -200,12 +205,14 @@ pub(crate) fn spawn_runtime(
 
     std::thread::Builder::new()
         .name("reach-qjs-cell".to_string())
+        .stack_size(4 * 1024 * 1024)
         .spawn(move || {
             let res = catch_unwind(AssertUnwindSafe(|| {
                 run_quickjs_cell(
                     spec,
                     terminated_flag,
                     interrupt_for_thread,
+                    yield_queued,
                     command_rx,
                     EventSink::Channel(event_tx),
                 );
@@ -226,6 +233,7 @@ fn run_quickjs_cell(
     spec: RuntimeSpec,
     terminated_flag: Arc<AtomicBool>,
     interrupt_flag: Arc<AtomicBool>,
+    yield_queued: Arc<AtomicBool>,
     command_rx: std_mpsc::Receiver<RuntimeCommand>,
     mut event_sink: EventSink,
 ) {
@@ -265,6 +273,7 @@ fn run_quickjs_cell(
     };
 
     context.with(|ctx| {
+        let initial_store_keys: HashSet<String> = spec.stored_values.keys().cloned().collect();
         let stored_total_bytes: usize = spec
             .stored_values
             .iter()
@@ -276,6 +285,7 @@ fn run_quickjs_cell(
             pending_tool_input_bytes: 0,
             pending_timeouts: HashMap::new(),
             timer_heap: BinaryHeap::new(),
+            initial_store_keys,
             stored_values: spec.stored_values,
             stored_writes: HashMap::new(),
             stored_write_seq: 0,
@@ -294,6 +304,8 @@ fn run_quickjs_cell(
             exit_flag: Arc::clone(&exit_flag),
             started_at: Instant::now(),
             terminated_flag: Arc::clone(&terminated_flag),
+            yield_queued,
+            yield_sent_this_turn: false,
         }));
 
         struct ClearHandlesGuard<'a, 'js> {
@@ -322,51 +334,120 @@ fn run_quickjs_cell(
     });
 }
 
-fn value_to_js_string<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Result<String, String> {
+fn qjs_string_to_lossy_truncated<'js>(
+    s: &rquickjs::String<'js>,
+    max_bytes: usize,
+) -> rquickjs::Result<(String, bool)> {
+    let cstr = s.clone().to_cstring()?;
+    let bytes = cstr.as_bytes();
+    if max_bytes == 0 {
+        return Ok((String::new(), !bytes.is_empty()));
+    }
+    if bytes.len() <= max_bytes {
+        return Ok((String::from_utf8_lossy(bytes).into_owned(), false));
+    }
+    let mut end = max_bytes;
+    while end > 0 && (bytes[end] & 0xC0) == 0x80 {
+        end -= 1;
+    }
+    let out = String::from_utf8_lossy(&bytes[..end]).into_owned();
+    let (kept, _) = truncate_utf8(&out, max_bytes);
+    Ok((kept, true))
+}
+
+fn qjs_string_bounded<'js>(
+    ctx: &Ctx<'js>,
+    s: &rquickjs::String<'js>,
+    max_bytes: usize,
+    err_msg: &str,
+) -> rquickjs::Result<String> {
+    let cstr = s.clone().to_cstring()?;
+    let bytes = cstr.as_bytes();
+    if bytes.len() > max_bytes {
+        return Err(Exception::throw_type(ctx, err_msg));
+    }
+    Ok(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// Non-recursive JS-to-Rust string coercion bounded to `max_bytes`.
+/// Never calls `format_qjs_err` or `format_exception_value`; clears any secondary exception.
+fn value_to_js_string<'js>(
+    ctx: &Ctx<'js>,
+    val: &Value<'js>,
+    max_bytes: usize,
+) -> Option<(String, bool)> {
     if let Some(s) = val.as_string() {
-        return s.to_string().map_err(|e| format_qjs_err(ctx, e));
+        return match qjs_string_to_lossy_truncated(s, max_bytes) {
+            Ok(pair) => Some(pair),
+            Err(_) => {
+                let _ = ctx.catch();
+                None
+            }
+        };
     }
     if val.is_undefined() {
-        return Ok("undefined".to_string());
+        return Some(truncate_utf8("undefined", max_bytes));
     }
     if val.is_null() {
-        return Ok("null".to_string());
+        return Some(truncate_utf8("null", max_bytes));
     }
     if let Some(b) = val.as_bool() {
-        return Ok(if b { "true" } else { "false" }.to_string());
+        return Some(truncate_utf8(if b { "true" } else { "false" }, max_bytes));
     }
     if let Some(i) = val.as_int() {
-        return Ok(i.to_string());
+        let s = i.to_string();
+        return Some(truncate_utf8(&s, max_bytes));
     }
     if let Some(f) = val.as_float() {
-        if f.is_nan() {
-            return Ok("NaN".to_string());
-        }
-        if f.is_infinite() {
-            return Ok(if f.is_sign_positive() {
-                "Infinity"
+        let s = if f.is_nan() {
+            "NaN".to_string()
+        } else if f.is_infinite() {
+            if f.is_sign_positive() {
+                "Infinity".to_string()
             } else {
-                "-Infinity"
+                "-Infinity".to_string()
             }
-            .to_string());
+        } else if f == 0.0 {
+            "0".to_string()
+        } else {
+            f.to_string()
+        };
+        return Some(truncate_utf8(&s, max_bytes));
+    }
+    match Coerced::<rquickjs::String<'js>>::from_js(ctx, val.clone()) {
+        Ok(coerced) => match qjs_string_to_lossy_truncated(&coerced.0, max_bytes) {
+            Ok(pair) => Some(pair),
+            Err(_) => {
+                let _ = ctx.catch();
+                None
+            }
+        },
+        Err(_) => {
+            let _ = ctx.catch();
+            None
         }
     }
-    let string_fn: Function<'js> = ctx
-        .globals()
-        .get("String")
-        .map_err(|e| format_qjs_err(ctx, e))?;
-    string_fn
-        .call::<_, String>((val.clone(),))
-        .map_err(|e| format_qjs_err(ctx, e))
 }
 
 fn format_exception_value<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> String {
     if let Some(exc) = val.as_exception() {
-        let name: String = exc
-            .as_object()
-            .get::<_, String>("name")
-            .unwrap_or_else(|_| "Error".to_string());
+        let name: String = match exc.as_object().get::<_, Value<'js>>("name") {
+            Ok(nv) => {
+                if nv.is_undefined() {
+                    "Error".to_string()
+                } else {
+                    value_to_js_string(ctx, &nv, 256)
+                        .map(|(s, _)| s)
+                        .unwrap_or_else(|| "Error".to_string())
+                }
+            }
+            Err(_) => {
+                let _ = ctx.catch();
+                "Error".to_string()
+            }
+        };
         let msg = exc.message().unwrap_or_default();
+        let _ = ctx.catch();
         if msg.to_ascii_lowercase().contains("out of memory") {
             return "JavaScript heap memory limit exceeded".to_string();
         }
@@ -382,7 +463,9 @@ fn format_exception_value<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> String {
         } else {
             format!("{name}: {msg}")
         };
-        let full = match exc.stack() {
+        let stack_opt = exc.stack();
+        let _ = ctx.catch();
+        let full = match stack_opt {
             Some(stack) if !stack.trim().is_empty() => {
                 if stack.starts_with(&header) {
                     stack
@@ -394,22 +477,37 @@ fn format_exception_value<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> String {
         };
         return truncate_utf8(&full, MAX_ERROR_TEXT_BYTES).0;
     }
-    if let Some(obj) = val.as_object()
-        && let Ok(stack) = obj.get::<_, String>("stack")
-        && !stack.trim().is_empty()
-    {
-        let header = value_to_js_string(ctx, &val).unwrap_or_default();
-        let full = if !header.is_empty() && !stack.starts_with(&header) {
-            format!("{header}\n{}", stack.trim_end())
-        } else {
-            stack
-        };
-        if full.to_ascii_lowercase().contains("out of memory") {
-            return "JavaScript heap memory limit exceeded".to_string();
+    if let Some(obj) = val.as_object() {
+        match obj.get::<_, Value<'js>>("stack") {
+            Ok(stack_val) => {
+                if let Some(stack_s) = stack_val.as_string()
+                    && let Ok((stack, _)) =
+                        qjs_string_to_lossy_truncated(stack_s, MAX_ERROR_TEXT_BYTES)
+                    && !stack.trim().is_empty()
+                {
+                    let header = value_to_js_string(ctx, &val, MAX_ERROR_TEXT_BYTES)
+                        .map(|(s, _)| s)
+                        .unwrap_or_default();
+                    let full = if !header.is_empty() && !stack.starts_with(&header) {
+                        format!("{header}\n{}", stack.trim_end())
+                    } else {
+                        stack
+                    };
+                    if full.to_ascii_lowercase().contains("out of memory") {
+                        return "JavaScript heap memory limit exceeded".to_string();
+                    }
+                    return truncate_utf8(&full, MAX_ERROR_TEXT_BYTES).0;
+                }
+                let _ = ctx.catch();
+            }
+            Err(_) => {
+                let _ = ctx.catch();
+            }
         }
-        return truncate_utf8(&full, MAX_ERROR_TEXT_BYTES).0;
     }
-    let raw = value_to_js_string(ctx, &val).unwrap_or_else(|_| "JavaScript error".to_string());
+    let raw = value_to_js_string(ctx, &val, MAX_ERROR_TEXT_BYTES)
+        .map(|(s, _)| s)
+        .unwrap_or_else(|| "JavaScript error".to_string());
     if raw.to_ascii_lowercase().contains("out of memory") {
         return "JavaScript heap memory limit exceeded".to_string();
     }
@@ -445,16 +543,18 @@ fn qjs_to_raw_json<'js>(
     let Some(js_str) = ctx.json_stringify(val)? else {
         return Ok(None);
     };
-    let json = js_str.to_string()?;
-    if json.len() > max_bytes {
+    let cstr = js_str.to_cstring()?;
+    let bytes = cstr.as_bytes();
+    if bytes.len() > max_bytes {
         return Err(Exception::throw_type(
             ctx,
             &format!(
                 "serialized JS value exceeds {max_bytes}-byte limit ({} bytes)",
-                json.len()
+                bytes.len()
             ),
         ));
     }
+    let json = String::from_utf8_lossy(bytes).into_owned();
     if contains_reserved_serde_key(&json) {
         return Err(Exception::throw_type(
             ctx,
@@ -476,13 +576,12 @@ fn get_qjs_string_prop<'js>(
 ) -> Result<Option<String>, QjsError> {
     let val: Value<'js> = obj.get(name)?;
     if let Some(s) = val.as_string() {
-        let rust_s = s.to_string()?;
-        if rust_s.len() > max_bytes {
-            return Err(Exception::throw_type(
-                ctx,
-                &format!("`{name}` exceeds {max_bytes}-byte limit"),
-            ));
-        }
+        let rust_s = qjs_string_bounded(
+            ctx,
+            s,
+            max_bytes,
+            &format!("`{name}` exceeds {max_bytes}-byte limit"),
+        )?;
         Ok(Some(rust_s))
     } else {
         Ok(None)
@@ -494,9 +593,8 @@ fn parse_qjs_image_object<'js>(ctx: &Ctx<'js>, obj: &Object<'js>) -> Result<Outp
     {
         return parse_data_uri(&url).map_err(|e| Exception::throw_type(ctx, &e));
     }
-    let data = get_qjs_string_prop(ctx, obj, "data", MAX_SINGLE_IMAGE_B64_BYTES)
-        .map_err(|_| Exception::throw_type(ctx, "image() payload exceeds 8 MiB limit"))?
-        .ok_or_else(|| {
+    let data =
+        get_qjs_string_prop(ctx, obj, "data", MAX_SINGLE_IMAGE_B64_BYTES)?.ok_or_else(|| {
             Exception::throw_type(
                 ctx,
                 "image() object requires non-empty `data` or `image_url`",
@@ -548,23 +646,36 @@ fn install_globals<'js>(
                     || val.is_big_int()
                     || val.is_string()
                 {
-                    let text = value_to_js_string(&ctx, &val)
-                        .map_err(|e| Exception::throw_type(&ctx, &e))?;
-                    let (kept, cut) = truncate_utf8(&text, remain);
+                    let (kept, cut) = value_to_js_string(&ctx, &val, remain)
+                        .unwrap_or_else(|| (String::new(), false));
                     st.borrow_mut().emit_text(kept, cut);
                     return Ok(());
                 }
                 match ctx.json_stringify(val.clone()) {
                     Ok(Some(js_s)) => {
-                        let s = js_s.to_string()?;
-                        let (kept, cut) = truncate_utf8(&s, remain);
+                        let (kept, cut) = qjs_string_to_lossy_truncated(&js_s, remain)?;
                         st.borrow_mut().emit_text(kept, cut);
                         Ok(())
                     }
                     Ok(None) => {
-                        let s = value_to_js_string(&ctx, &val)
-                            .map_err(|e| Exception::throw_type(&ctx, &e))?;
-                        let (kept, cut) = truncate_utf8(&s, remain);
+                        let (kept, cut) = value_to_js_string(&ctx, &val, remain)
+                            .unwrap_or_else(|| truncate_utf8("[object Object]", remain));
+                        st.borrow_mut().emit_text(kept, cut);
+                        Ok(())
+                    }
+                    Err(QjsError::Exception) => {
+                        {
+                            let s = st.borrow();
+                            if s.exit_requested || s.terminated_flag.load(Ordering::Acquire) {
+                                return Err(QjsError::Exception);
+                            }
+                        }
+                        let exc = ctx.catch();
+                        if exc.is_uncatchable_error() {
+                            return Err(ctx.throw(exc));
+                        }
+                        let (kept, cut) = value_to_js_string(&ctx, &val, remain)
+                            .unwrap_or_else(|| truncate_utf8("[object Object]", remain));
                         st.borrow_mut().emit_text(kept, cut);
                         Ok(())
                     }
@@ -600,7 +711,15 @@ fn install_globals<'js>(
                 let kind = get_qjs_string_prop(&ctx, &obj, "type", 64)?.unwrap_or_default();
                 match kind.as_str() {
                     "text" => {
-                        let remain = st.borrow().remaining_text_budget();
+                        let remain = {
+                            let mut s = st.borrow_mut();
+                            let r = s.remaining_text_budget();
+                            if r == 0 {
+                                s.mark_truncated();
+                                return Ok(());
+                            }
+                            r
+                        };
                         let tv: Value<'js> = obj.get("text")?;
                         let Some(s) = tv.as_string() else {
                             return Err(Exception::throw_type(
@@ -608,8 +727,7 @@ fn install_globals<'js>(
                                 "text ContentBlock requires string `text`",
                             ));
                         };
-                        let rust_s = s.to_string()?;
-                        let (kept, cut) = truncate_utf8(&rust_s, remain);
+                        let (kept, cut) = qjs_string_to_lossy_truncated(s, remain)?;
                         st.borrow_mut().emit_text(kept, cut);
                         Ok(())
                     }
@@ -644,13 +762,12 @@ fn install_globals<'js>(
                     ));
                 };
                 let item = if let Some(s) = val.as_string() {
-                    let uri = s.to_string()?;
-                    if uri.len() > MAX_SINGLE_IMAGE_B64_BYTES + 64 {
-                        return Err(Exception::throw_type(
-                            &ctx,
-                            "image() payload exceeds 8 MiB limit",
-                        ));
-                    }
+                    let uri = qjs_string_bounded(
+                        &ctx,
+                        s,
+                        MAX_SINGLE_IMAGE_B64_BYTES + 64,
+                        "image() payload exceeds 8 MiB limit",
+                    )?;
                     parse_data_uri(&uri).map_err(|e| Exception::throw_type(&ctx, &e))?
                 } else if val.is_object() && !val.is_null() && !val.is_array() {
                     let obj = val.into_object().expect("object");
@@ -675,14 +792,13 @@ fn install_globals<'js>(
         let f = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
             let mut it = args.0.into_iter();
             let key_val = it.next().unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-            let key = value_to_js_string(&ctx, &key_val)
-                .map_err(|_| Exception::throw_type(&ctx, "store() key must be a string"))?;
-            if key.len() > MAX_STORE_KEY_BYTES {
-                return Err(Exception::throw_type(
-                    &ctx,
-                    &format!("store() key exceeds {MAX_STORE_KEY_BYTES} bytes"),
-                ));
-            }
+            let key_str = Coerced::<rquickjs::String<'js>>::from_js(&ctx, key_val)?.0;
+            let key = qjs_string_bounded(
+                &ctx,
+                &key_str,
+                MAX_STORE_KEY_BYTES,
+                &format!("store() key exceeds {MAX_STORE_KEY_BYTES} bytes"),
+            )?;
             let val = it.next().unwrap_or_else(|| Value::new_undefined(ctx.clone()));
             if val.is_undefined() {
                 let mut s = st.borrow_mut();
@@ -691,9 +807,13 @@ fn install_globals<'js>(
                         s.stored_total_bytes =
                             s.stored_total_bytes.saturating_sub(key.len() + prev_b);
                     }
-                    s.stored_write_seq += 1;
-                    let seq = s.stored_write_seq;
-                    s.stored_writes.insert(key, (None, seq));
+                    if s.initial_store_keys.contains(&key) {
+                        s.stored_write_seq += 1;
+                        let seq = s.stored_write_seq;
+                        s.stored_writes.insert(key, (None, seq));
+                    } else {
+                        s.stored_writes.remove(&key);
+                    }
                 }
                 return Ok(());
             }
@@ -753,11 +873,13 @@ fn install_globals<'js>(
                     .into_iter()
                     .next()
                     .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-                let key = value_to_js_string(&ctx, &key_val)
-                    .map_err(|_| Exception::throw_type(&ctx, "load() key must be a string"))?;
-                if key.len() > MAX_STORE_KEY_BYTES {
+                let key_str = Coerced::<rquickjs::String<'js>>::from_js(&ctx, key_val)?.0;
+                let key_cstr = key_str.to_cstring()?;
+                let key_bytes = key_cstr.as_bytes();
+                if key_bytes.len() > MAX_STORE_KEY_BYTES {
                     return Ok(Value::new_undefined(ctx));
                 }
+                let key = String::from_utf8_lossy(key_bytes).into_owned();
                 let found = st
                     .borrow()
                     .stored_values
@@ -799,8 +921,11 @@ fn install_globals<'js>(
         let st = Rc::clone(state);
         let f = Function::new(ctx.clone(), move || {
             let mut s = st.borrow_mut();
-            if !s.exit_requested {
-                s.event_sink.send(RuntimeEvent::YieldRequested);
+            if !s.exit_requested && !s.yield_sent_this_turn {
+                s.yield_sent_this_turn = true;
+                if !s.yield_queued.swap(true, Ordering::AcqRel) {
+                    s.event_sink.send(RuntimeEvent::YieldRequested);
+                }
             }
         })
         .map_err(|e| format_qjs_err(ctx, e))?;
@@ -818,7 +943,15 @@ fn install_globals<'js>(
                 s.exit_requested = true;
                 s.exit_flag.store(true, Ordering::SeqCst);
             }
-            Err(Exception::throw_internal(&ctx, "exit"))
+            if let Ok(exc) = Exception::from_message(ctx.clone(), "exit") {
+                let val = exc.into_object().into_value();
+                unsafe {
+                    rquickjs::qjs::JS_SetUncatchableError(ctx.as_raw().as_ptr(), val.as_raw());
+                }
+                Err(ctx.throw(val))
+            } else {
+                Err(Exception::throw_internal(&ctx, "exit"))
+            }
         })
         .map_err(|e| format_qjs_err(ctx, e))?;
         global.set("exit", f).map_err(|e| format_qjs_err(ctx, e))?;
@@ -841,12 +974,17 @@ fn install_globals<'js>(
                     "setTimeout expects a function callback",
                 ));
             };
-            let delay_ms = it
-                .next()
-                .and_then(|v| v.as_number())
-                .filter(|n| n.is_finite() && *n > 0.0)
-                .map(|n| n.trunc().min(600_000.0) as u64)
-                .unwrap_or(0);
+            let delay_ms = match it.next() {
+                Some(v) if !v.is_undefined() => {
+                    let n = Coerced::<f64>::from_js(&ctx, v)?.0;
+                    if n.is_finite() && n > 0.0 {
+                        n.trunc().min(600_000.0) as u64
+                    } else {
+                        0
+                    }
+                }
+                _ => 0,
+            };
             let mut s = st.borrow_mut();
             if s.exit_requested {
                 return Ok(0.0);
@@ -878,16 +1016,22 @@ fn install_globals<'js>(
     // clearTimeout(id?)
     {
         let st = Rc::clone(state);
-        let f = Function::new(ctx.clone(), move |args: Rest<Value<'js>>| {
-            if let Some(v) = args.0.into_iter().next()
-                && let Some(n) = v.as_number()
-                && n.is_finite()
-                && n > 0.0
-            {
-                let id = n.trunc().min(u64::MAX as f64) as u64;
-                st.borrow_mut().pending_timeouts.remove(&id);
-            }
-        })
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
+                if let Some(v) = args.0.into_iter().next()
+                    && !v.is_null()
+                    && !v.is_undefined()
+                {
+                    let n = Coerced::<f64>::from_js(&ctx, v)?.0;
+                    if n.is_finite() && n > 0.0 {
+                        let id = n.trunc().min(u64::MAX as f64) as u64;
+                        st.borrow_mut().pending_timeouts.remove(&id);
+                    }
+                }
+                Ok(())
+            },
+        )
         .map_err(|e| format_qjs_err(ctx, e))?;
         global
             .set("clearTimeout", f)
@@ -1102,10 +1246,16 @@ fn resolve_tool<'js>(
                 Exception::from_message(ctx.clone(), &msg).map_err(|e| format_qjs_err(ctx, e))?;
             let obj = exc.as_object();
             if let Some(c) = code {
-                let _ = obj.set("code", c);
+                let _ = obj.prop(
+                    "code",
+                    Property::from(c).writable().enumerable().configurable(),
+                );
             }
             if let Some(r) = recovery {
-                let _ = obj.set("recovery", r);
+                let _ = obj.prop(
+                    "recovery",
+                    Property::from(r).writable().enumerable().configurable(),
+                );
             }
             reject
                 .call::<_, ()>((exc,))
@@ -1195,6 +1345,13 @@ fn drive_quickjs<'js>(
             }
             out
         };
+        if next_deadline.is_none() && state.borrow().pending_tool_calls.is_empty() {
+            state.borrow_mut().send_result(Some(
+                "Top-level await never settled (no pending tool calls or timers)".to_string(),
+            ));
+            return;
+        }
+        state.borrow_mut().yield_sent_this_turn = false;
         let command = match next_deadline {
             Some(when) => {
                 let wait = when.saturating_duration_since(Instant::now());

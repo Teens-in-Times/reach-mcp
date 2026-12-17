@@ -1,6 +1,6 @@
 use super::{
-    Attributes, Job, create_restricted_primary_token, pipe, process_cwd, quote, resolve_executable,
-    wide,
+    Attributes, Job, build_batch_command_line, create_restricted_primary_token, is_batch_file,
+    pipe, process_cwd, quote, quote_bat_arg, resolve_executable, resolve_system_cmd_exe, wide,
 };
 use anyhow::{Result, ensure};
 use std::{
@@ -190,40 +190,34 @@ fn spawn_piped_in_job_inner(
     detached: bool,
     extra_handles: &[HANDLE],
 ) -> Result<PipedProcess> {
+    // Match final child PATH semantics (BTreeMap iteration overwrites earlier case-variants).
     let custom_path = extra_env
         .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .rfind(|(k, _)| k.eq_ignore_ascii_case("PATH"))
         .map(|(_, v)| OsStr::new(v.as_str()));
     let resolved = resolve_executable(Path::new(program), cwd, custom_path)?;
-    let is_batch = resolved
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
-    let (exe_path, mut command_line) = if is_batch {
-        let cmd_exe = resolve_executable(Path::new("cmd.exe"), cwd, custom_path)?;
-        let mut cl = Vec::new();
-        quote(cmd_exe.as_os_str(), &mut cl)?;
-        for tok in ["/d", "/c"] {
-            cl.push(32);
-            cl.extend(tok.encode_utf16());
-        }
-        cl.push(32);
-        quote(resolved.as_os_str(), &mut cl)?;
+    let (exe_path, mut command_line) = if is_batch_file(&resolved) {
         match args {
-            CommandLine::Args(items) => {
-                for a in items {
-                    cl.push(32);
-                    quote(OsStr::new(a), &mut cl)?;
-                }
-            }
+            CommandLine::Args(items) => build_batch_command_line(&resolved, items)?,
             CommandLine::Raw(raw) => {
                 let w: Vec<u16> = OsStr::new(raw).encode_wide().collect();
-                ensure!(!w.contains(&0), "NUL in process arguments");
-                cl.push(32);
+                ensure!(
+                    !w.iter()
+                        .any(|&c| c == 0 || c == b'\r' as u16 || c == b'\n' as u16),
+                    "NUL, CR, or LF in batch arguments"
+                );
+                let cmd_exe = resolve_system_cmd_exe()?;
+                let clean_batch = process_cwd(&resolved);
+                let mut cl = Vec::new();
+                quote(cmd_exe.as_os_str(), &mut cl)?;
+                cl.extend(" /d /s /c \"".encode_utf16());
+                quote_bat_arg(clean_batch.as_os_str(), &mut cl, true)?;
+                cl.push(b' ' as u16);
                 cl.extend(w);
+                cl.push(b'"' as u16);
+                (cmd_exe, cl)
             }
         }
-        (cmd_exe, cl)
     } else {
         let mut cl = Vec::new();
         quote(resolved.as_os_str(), &mut cl)?;
@@ -346,9 +340,9 @@ fn spawn_piped_in_job_inner(
     if !env_ptr.is_null() {
         flags |= CREATE_UNICODE_ENVIRONMENT;
     }
-    let spawned = if limits.restricted_token {
+    let create_err = if limits.restricted_token {
         let token = create_restricted_primary_token()?;
-        unsafe {
+        let spawned = unsafe {
             CreateProcessAsUserW(
                 token.as_raw_handle() as _,
                 exe_wide.as_ptr(),
@@ -362,9 +356,10 @@ fn spawn_piped_in_job_inner(
                 &startup.StartupInfo,
                 &mut info,
             )
-        }
+        };
+        (spawned == 0).then(io::Error::last_os_error)
     } else {
-        unsafe {
+        let spawned = unsafe {
             CreateProcessW(
                 exe_wide.as_ptr(),
                 command_line.as_mut_ptr(),
@@ -377,22 +372,22 @@ fn spawn_piped_in_job_inner(
                 &startup.StartupInfo,
                 &mut info,
             )
-        }
+        };
+        (spawned == 0).then(io::Error::last_os_error)
     };
     let _ = owned_env_block;
-    ensure!(
-        spawned != 0,
-        "CreateProcess: {}",
-        io::Error::last_os_error()
-    );
+    if let Some(err) = create_err {
+        anyhow::bail!("CreateProcess: {err}");
+    }
     drop(stdin_child);
     drop(stdout_write);
     drop(stderr_write);
     let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess as _) };
     let thread = unsafe { OwnedHandle::from_raw_handle(info.hThread as _) };
     if unsafe { ResumeThread(thread.as_raw_handle() as _) } == u32::MAX {
+        let err = io::Error::last_os_error();
         let _ = job.terminate();
-        return Err(io::Error::last_os_error().into());
+        return Err(err.into());
     }
     Ok(PipedProcess {
         process,

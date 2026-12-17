@@ -5,6 +5,7 @@ const {JSDOM}=require('jsdom');
 const [binary,configFile,base,reportPath]=process.argv.slice(2);
 assert(binary&&configFile&&base&&reportPath,'Usage: node test-ui.cjs <reach.exe> <config.json> <admin-url> <report.json>');
 const conf=JSON.parse(fs.readFileSync(configFile));
+const adminPort=new URL(base).port;
 const url=cp.execFileSync(binary,['--config',configFile,'ui','--no-open'],{encoding:'utf8',windowsHide:true}).trim();
 const source=path.resolve(__dirname,'..');
 const dom=new JSDOM(fs.readFileSync(path.join(source,'web/index.html'),'utf8'),{url,runScripts:'outside-only',pretendToBeVisual:true});
@@ -13,7 +14,9 @@ const requests=[];
 w.fetch=async(route,options={})=>{
  const headers={...options.headers};if(cookie)headers.Cookie=cookie;if(options.method==='POST')headers.Origin=base;
  const response=await fetch(new URL(route,base),{...options,headers});
- const set=response.headers.get('set-cookie');if(set)cookie=set.split(';')[0];requests.push({route,status:response.status});return response;
+ const set=response.headers.get('set-cookie');if(set)cookie=set.split(';')[0];
+ requests.push({route,status:response.status,hasSession:Boolean(headers['X-Reach-Session']),hasCsrf:Boolean(headers['X-Reach-CSRF']),method:options.method||'GET'});
+ return response;
 };
 Object.defineProperty(w.navigator,'clipboard',{value:{writeText:async text=>{copied=text;}}});
 w.HTMLDialogElement.prototype.showModal=function(){this.open=true;};
@@ -25,7 +28,11 @@ async function click(element){assert(element,'Missing UI control');element.click
  try{
   w.eval(fs.readFileSync(path.join(source,'web/app.js'),'utf8'));
   await until(()=>!d.getElementById('workspace').hidden,'Login did not reveal workspace');
-  assert.equal(w.location.hash,'');assert(d.getElementById('runtime').textContent.includes(conf.default_cwd));checks.push('One-time login removes URL fragment and reveals runtime');
+  assert.equal(w.location.hash,'');assert(d.getElementById('runtime').textContent.includes(conf.default_cwd));
+  assert(cookie.startsWith(`reach_admin_${adminPort}=`),'Expected port-scoped admin cookie');
+  assert(w.sessionStorage.getItem('reach_session'),'Expected session token in sessionStorage');
+  assert(requests.some(x=>x.route==='/api/state'&&x.hasSession),'Expected X-Reach-Session on /api/state');
+  checks.push('One-time login removes URL fragment, establishes two-factor session, and reveals runtime');
   await click(d.getElementById('new-client'));assert(d.getElementById('create-dialog').open);
   const form=d.getElementById('client-form');form.elements.label.value='DOM test <img src=x onerror=alert(1)>';form.elements.access.value='read';form.elements.profile.value='code';form.elements.roots.value=conf.default_cwd;
   form.dispatchEvent(new w.Event('submit',{bubbles:true,cancelable:true}));
@@ -41,7 +48,9 @@ async function click(element){assert(element,'Missing UI control');element.click
   row=[...d.querySelectorAll('.client')].find(n=>n.textContent.includes('DOM test')&&!n.textContent.includes('已撤销'));assert(row);
   await click(row.querySelector('[data-action="revoke"]'));await click(d.getElementById('confirm-accept'));
   await until(()=>![...d.querySelectorAll('.client')].some(n=>n.textContent.includes('DOM test')&&!n.textContent.includes('已撤销')),'Revoke did not update status');checks.push('Revocation confirmation updates client state');
-  await click(d.getElementById('logout'));await until(()=>d.getElementById('workspace').hidden,'Logout did not finish');checks.push('Logout returns to locked state');
+  await click(d.getElementById('logout'));await until(()=>d.getElementById('workspace').hidden,'Logout did not finish');
+  assert.equal(w.sessionStorage.getItem('reach_session'),null,'Expected session token cleared on logout');
+  checks.push('Logout returns to locked state and clears sessionStorage');
   assert(!requests.some(x=>x.status>=400));
   fs.writeFileSync(reportPath,JSON.stringify({ok:true,checks,requests:requests.length,renderingVerified:false,reason:'Browser interaction disabled by Work settings; DOM behavior and real local API verified'},null,2));
   console.log(JSON.stringify({ok:true,checks:checks.length,renderingVerified:false}));

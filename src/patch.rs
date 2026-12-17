@@ -56,29 +56,23 @@ fn target(cwd: &Path, canonical_cwd: &Path, name: &str, policy: &Policy) -> Resu
         ));
     }
     let path = cwd.join(relative);
-    policy.check(&path)?;
-    let mut ancestor = path.as_path();
-    while !ancestor.exists() {
-        ancestor = ancestor
-            .parent()
-            .ok_or_else(|| Failure::invalid("Missing path parent"))?;
-    }
-    if !fs::canonicalize(ancestor)?.starts_with(canonical_cwd) {
+    let canon = policy.check_canonical_no_follow_leaf(&path)?;
+    if !canon.starts_with(canonical_cwd) {
         return Err(Failure::new(
             Code::PermissionDenied,
             "Patch target leaves cwd through a link",
             "Choose a path inside cwd.",
         ));
     }
-    if path.is_dir() {
+    if fs::symlink_metadata(&canon).is_ok_and(|m| m.is_dir()) {
         return Err(Failure::invalid("Patch target is a directory"));
     }
-    Ok(path)
+    Ok(canon)
 }
 fn key(p: &Path) -> String {
     let p = p.to_string_lossy();
     if cfg!(windows) {
-        p.to_lowercase()
+        p.replace('/', "\\").to_lowercase()
     } else {
         p.into_owned()
     }
@@ -97,22 +91,57 @@ fn normalize_hash_key(name: &str) -> String {
     if cfg!(windows) { s.to_lowercase() } else { s }
 }
 
-fn parse_unified_path<'a>(line: &'a str, prefix: &str, git_strip: &str) -> Option<&'a str> {
+fn parse_unified_path<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
     let rest = line.strip_prefix(prefix)?;
     // Strip optional timestamp after a tab (e.g. `--- a/foo.py\t2026-12-14 ...`)
     let raw = rest.split('\t').next().unwrap_or(rest).trim();
     let unquoted = raw.trim_matches('"');
-    if unquoted == "/dev/null" {
-        return Some("/dev/null");
+    if unquoted.is_empty() {
+        return None;
     }
-    Some(unquoted.strip_prefix(git_strip).unwrap_or(unquoted))
+    Some(unquoted)
+}
+
+fn strip_paired_git_prefixes<'a>(old_raw: &'a str, new_raw: &'a str) -> (&'a str, &'a str) {
+    if old_raw == "/dev/null" {
+        return (old_raw, new_raw.strip_prefix("b/").unwrap_or(new_raw));
+    }
+    if new_raw == "/dev/null" {
+        return (old_raw.strip_prefix("a/").unwrap_or(old_raw), new_raw);
+    }
+    if let (Some(a), Some(b)) = (old_raw.strip_prefix("a/"), new_raw.strip_prefix("b/")) {
+        (a, b)
+    } else {
+        (old_raw, new_raw)
+    }
+}
+
+fn parse_hunk_counts(header: &str) -> Option<(usize, usize)> {
+    let rest = header.strip_prefix("@@")?.trim_start();
+    let (ranges, _) = rest.split_once("@@")?;
+    let mut parts = ranges.split_whitespace();
+    let old_part = parts.next()?.strip_prefix('-')?;
+    let new_part = parts.next()?.strip_prefix('+')?;
+    let parse_count = |spec: &str| -> Option<usize> {
+        match spec.split_once(',') {
+            Some((start, count)) => {
+                let _ = start.parse::<usize>().ok()?;
+                count.parse::<usize>().ok()
+            }
+            None => {
+                let _ = spec.parse::<usize>().ok()?;
+                Some(1)
+            }
+        }
+    };
+    Some((parse_count(old_part)?, parse_count(new_part)?))
 }
 
 /// Translate standard Unified Diff (`--- a/path` / `+++ b/path` / `@@ ... @@`) into
 /// Reach's strict `*** Begin Patch` format so both patch dialects pass through the
 /// exact same path safety, version guard, and contextual matching pipeline.
 fn convert_unified_diff(raw: &str) -> Option<String> {
-    let lines: Vec<&str> = raw.trim().lines().collect();
+    let lines: Vec<&str> = raw.trim_matches(['\r', '\n']).lines().collect();
     let mut out = String::from("*** Begin Patch\n");
     let mut blocks = 0usize;
     let mut i = 0;
@@ -132,11 +161,12 @@ fn convert_unified_diff(raw: &str) -> Option<String> {
             i += 1;
             continue;
         }
-        let old_path = parse_unified_path(line, "--- ", "a/")?;
+        let raw_old = parse_unified_path(line, "--- ")?;
         if i + 1 >= lines.len() {
             return None;
         }
-        let new_path = parse_unified_path(lines[i + 1], "+++ ", "b/")?;
+        let raw_new = parse_unified_path(lines[i + 1], "+++ ")?;
+        let (old_path, new_path) = strip_paired_git_prefixes(raw_old, raw_new);
         i += 2;
         blocks += 1;
         let is_next_file_header = |idx: usize| -> bool {
@@ -148,21 +178,94 @@ fn convert_unified_diff(raw: &str) -> Option<String> {
         };
         if old_path == "/dev/null" && new_path != "/dev/null" {
             out.push_str(&format!("*** Add File: {new_path}\n"));
-            while i < lines.len() && !is_next_file_header(i) {
+            let mut rem_new: Option<usize> = None;
+            while i < lines.len() {
                 let l = lines[i];
-                if l.starts_with("@@") || l.starts_with("\\ No newline") {
+                if let Some(rem) = rem_new {
+                    if rem == 0 {
+                        rem_new = None;
+                        if l.starts_with("\\ No newline") {
+                            i += 1;
+                            continue;
+                        }
+                        continue;
+                    }
+                    if l.starts_with("\\ No newline") {
+                        i += 1;
+                        continue;
+                    }
+                    if l.starts_with('+') {
+                        out.push_str(l);
+                        out.push('\n');
+                        rem_new = Some(rem - 1);
+                        i += 1;
+                        continue;
+                    }
+                    return None;
+                }
+                if is_next_file_header(i) {
+                    break;
+                }
+                if l.starts_with("@@") {
+                    if let Some((old_c, new_c)) = parse_hunk_counts(l) {
+                        if old_c != 0 {
+                            return None;
+                        }
+                        rem_new = Some(new_c);
+                    }
+                    i += 1;
+                    continue;
+                }
+                if l.starts_with("\\ No newline") || l.is_empty() {
                     i += 1;
                     continue;
                 }
                 if l.starts_with('+') {
                     out.push_str(l);
                     out.push('\n');
+                    i += 1;
+                    continue;
                 }
-                i += 1;
+                return None;
+            }
+            if rem_new.is_some_and(|r| r > 0) {
+                return None;
             }
         } else if new_path == "/dev/null" && old_path != "/dev/null" {
             out.push_str(&format!("*** Delete File: {old_path}\n"));
-            while i < lines.len() && !is_next_file_header(i) {
+            let mut rem_old: Option<usize> = None;
+            while i < lines.len() {
+                let l = lines[i];
+                if let Some(rem) = rem_old {
+                    if rem == 0 {
+                        rem_old = None;
+                        if l.starts_with("\\ No newline") {
+                            i += 1;
+                            continue;
+                        }
+                        continue;
+                    }
+                    if l.starts_with("\\ No newline") {
+                        i += 1;
+                        continue;
+                    }
+                    if l.starts_with('-') {
+                        rem_old = Some(rem - 1);
+                        i += 1;
+                        continue;
+                    }
+                    return None;
+                }
+                if is_next_file_header(i) {
+                    break;
+                }
+                if l.starts_with("@@") {
+                    if let Some((old_c, _)) = parse_hunk_counts(l) {
+                        rem_old = Some(old_c);
+                    }
+                    i += 1;
+                    continue;
+                }
                 i += 1;
             }
         } else {
@@ -170,25 +273,76 @@ fn convert_unified_diff(raw: &str) -> Option<String> {
             if old_path != new_path {
                 out.push_str(&format!("*** Move to: {new_path}\n"));
             }
-            let mut saw_hunk = false;
-            while i < lines.len() && !is_next_file_header(i) {
+            let mut remaining: Option<(usize, usize)> = None;
+            while i < lines.len() {
                 let l = lines[i];
-                if l.starts_with("@@") {
-                    saw_hunk = true;
-                    out.push_str(l);
-                    out.push('\n');
-                } else if l.starts_with("\\ No newline") {
-                    // Preserve EOF semantics cleanly without confusing hunk lines.
-                } else if l.starts_with(' ') || l.starts_with('+') || l.starts_with('-') {
-                    out.push_str(l);
-                    out.push('\n');
-                } else if l.is_empty() && saw_hunk {
-                    // Some LLMs emit blank context lines without a leading space.
-                    out.push_str(" \n");
-                } else {
+                if let Some((rem_old, rem_new)) = remaining {
+                    if rem_old == 0 && rem_new == 0 {
+                        remaining = None;
+                        if l.starts_with("\\ No newline") {
+                            i += 1;
+                            continue;
+                        }
+                        continue;
+                    }
+                    if l.starts_with("\\ No newline") {
+                        i += 1;
+                        continue;
+                    }
+                    if l.starts_with(' ') && rem_old > 0 && rem_new > 0 {
+                        out.push_str(l);
+                        out.push('\n');
+                        remaining = Some((rem_old - 1, rem_new - 1));
+                        i += 1;
+                        continue;
+                    }
+                    if l.starts_with('-') && rem_old > 0 {
+                        out.push_str(l);
+                        out.push('\n');
+                        remaining = Some((rem_old - 1, rem_new));
+                        i += 1;
+                        continue;
+                    }
+                    if l.starts_with('+') && rem_new > 0 {
+                        out.push_str(l);
+                        out.push('\n');
+                        remaining = Some((rem_old, rem_new - 1));
+                        i += 1;
+                        continue;
+                    }
+                    if l.is_empty() && rem_old > 0 && rem_new > 0 {
+                        // Some LLMs emit blank context lines inside a hunk without a leading space.
+                        out.push_str(" \n");
+                        remaining = Some((rem_old - 1, rem_new - 1));
+                        i += 1;
+                        continue;
+                    }
+                    return None;
+                }
+                if is_next_file_header(i) {
                     break;
                 }
-                i += 1;
+                if l.starts_with("@@") {
+                    remaining = parse_hunk_counts(l);
+                    out.push_str(l);
+                    out.push('\n');
+                    i += 1;
+                    continue;
+                }
+                if l.starts_with("\\ No newline") || l.is_empty() {
+                    i += 1;
+                    continue;
+                }
+                if l.starts_with(' ') || l.starts_with('+') || l.starts_with('-') {
+                    out.push_str(l);
+                    out.push('\n');
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            if remaining.is_some_and(|(o, n)| o > 0 || n > 0) {
+                return None;
             }
         }
     }
@@ -214,6 +368,7 @@ fn extract_anchor(header: &str) -> &str {
 fn lookup_expected<'a>(
     normalized: &'a std::collections::HashMap<String, &'a str>,
     cwd: &Path,
+    canonical_cwd: &Path,
     name: &str,
     path: &Path,
 ) -> Option<&'a str> {
@@ -226,11 +381,14 @@ fn lookup_expected<'a>(
                 .copied()
         })
         .or_else(|| {
-            path.strip_prefix(cwd).ok().and_then(|rel| {
-                normalized
-                    .get(&normalize_hash_key(&rel.to_string_lossy()))
-                    .copied()
-            })
+            path.strip_prefix(canonical_cwd)
+                .or_else(|_| path.strip_prefix(cwd))
+                .ok()
+                .and_then(|rel| {
+                    normalized
+                        .get(&normalize_hash_key(&rel.to_string_lossy()))
+                        .copied()
+                })
         })
 }
 fn split_inline_hash(raw: &str) -> (&str, Option<&str>) {
@@ -259,7 +417,7 @@ pub fn plan(cwd: &Path, args: &PatchArgs, policy: &Policy) -> Result<Vec<Change>
             )));
         }
     }
-    let trimmed_patch = args.patch.trim();
+    let trimmed_patch = args.patch.trim_matches(['\r', '\n']);
     let owned_patch;
     let effective_patch = if trimmed_patch.starts_with("*** Begin Patch") {
         trimmed_patch
@@ -302,7 +460,7 @@ pub fn plan(cwd: &Path, args: &PatchArgs, policy: &Policy) -> Result<Vec<Change>
             return Err(Failure::invalid("Duplicate patch target"));
         }
         let before = changes::bytes(&path)?;
-        let map_hash = lookup_expected(&expected_map, cwd, name, &path);
+        let map_hash = lookup_expected(&expected_map, cwd, &canonical_cwd, name, &path);
         let expected_hash = match (inline_hash, map_hash) {
             (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b) => {
                 return Err(Failure::invalid(format!(
@@ -457,16 +615,22 @@ pub fn plan(cwd: &Path, args: &PatchArgs, policy: &Policy) -> Result<Vec<Change>
                     } else {
                         cursor
                     };
-                    let found = content
-                        .windows(old.len())
-                        .enumerate()
-                        .filter(|(pos, w)| {
-                            *pos >= search_start
-                                && w.iter().map(|l| l.body.as_str()).eq(old.iter().copied())
-                                && (!eof || pos + old.len() == content.len())
-                        })
-                        .map(|(p, _)| p)
-                        .collect::<Vec<_>>();
+                    let find_from = |start: usize| -> Vec<usize> {
+                        content
+                            .windows(old.len())
+                            .enumerate()
+                            .filter(|(pos, w)| {
+                                *pos >= start
+                                    && w.iter().map(|l| l.body.as_str()).eq(old.iter().copied())
+                                    && (!eof || pos + old.len() == content.len())
+                            })
+                            .map(|(p, _)| p)
+                            .collect()
+                    };
+                    let mut found = find_from(search_start);
+                    if found.is_empty() && search_start > cursor {
+                        found = find_from(cursor);
+                    }
                     if found.is_empty() {
                         return Err(Failure::conflict(format!(
                             "Patch context missing in {name}"
@@ -764,6 +928,67 @@ index 1111111..2222222 100644
         assert_eq!(
             fs::read_to_string(d.path().join("query.sql")).unwrap(),
             "SELECT 1;\nSELECT 2;\n"
+        );
+    }
+
+    #[test]
+    fn unified_diff_paired_prefixes_counted_hunks_blank_lines_and_anchor_fallback() {
+        let d = tempfile::tempdir().unwrap();
+        let policy = Policy::unrestricted_for_test(d.path());
+        fs::create_dir_all(d.path().join("a")).unwrap();
+        let initial = "first\n-- old\nlast\n";
+        fs::write(d.path().join("a/file.sql"), initial).unwrap();
+        let sha = &crate::files::hash(initial.as_bytes())[..12];
+
+        // Non-git paths both starting with `a/` must NOT strip `a/` into a move;
+        // `-- old` followed by `++ new` inside a counted hunk must NOT split the hunk;
+        // trailing blank line between files must NOT become context.
+        let udiff = "\
+--- a/file.sql
++++ a/file.sql
+@@ -1,3 +1,3 @@
+ first
+--- old
++++ new
+ last
+
+--- /dev/null
++++ b/added.txt
+@@ -0,0 +1,1 @@
++ok
+";
+        let args: PatchArgs = serde_json::from_value(json!({
+            "patch": udiff,
+            "expected_sha256": { "a/file.sql": sha }
+        }))
+        .unwrap();
+        let planned = super::plan(d.path(), &args, &policy).unwrap();
+        let receipt = changes::execute(&planned, false).unwrap();
+        assert!(receipt.success, "{receipt:?}");
+        assert_eq!(
+            fs::read_to_string(d.path().join("a/file.sql")).unwrap(),
+            "first\n++ new\nlast\n"
+        );
+        assert_eq!(
+            fs::read_to_string(d.path().join("added.txt")).unwrap(),
+            "ok\n"
+        );
+
+        // Anchor that appears AFTER the hunk context falls back to cursor cleanly
+        let anchor_file = "target_line\nother\nANCHOR_BELOW\n";
+        fs::write(d.path().join("fb.txt"), anchor_file).unwrap();
+        let sha_fb = &crate::files::hash(anchor_file.as_bytes())[..12];
+        let fb_patch = "*** Begin Patch\n*** Update File: fb.txt\n@@ ANCHOR_BELOW\n-target_line\n+TARGET_LINE\n*** End Patch";
+        let fb_args: PatchArgs = serde_json::from_value(json!({
+            "patch": fb_patch,
+            "expected_sha256": { "fb.txt": sha_fb }
+        }))
+        .unwrap();
+        let planned = super::plan(d.path(), &fb_args, &policy).unwrap();
+        changes::execute(&planned, false).unwrap();
+        assert_eq!(
+            fs::read_to_string(d.path().join("fb.txt")).unwrap(),
+            "TARGET_LINE\nother\nANCHOR_BELOW\n"
         );
     }
 }

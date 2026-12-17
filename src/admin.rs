@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -17,11 +17,17 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io::Write,
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
+use subtle::ConstantTimeEq;
+
+const DEFAULT_LOGIN_RATE_LIMIT: usize = 30;
+const LOGIN_RATE_WINDOW: Duration = Duration::from_secs(60);
+const MAX_SESSIONS: usize = 32;
 
 #[derive(Default, Serialize, Deserialize)]
 struct Tickets {
@@ -33,14 +39,29 @@ struct Ticket {
     expires: u64,
 }
 fn ticket_lock(path: &std::path::Path) -> Result<std::fs::File> {
+    let file_name = path
+        .file_name()
+        .context("Lock target path missing file name")?
+        .to_string_lossy();
+    let lock_path = path.with_file_name(format!("{file_name}.lock"));
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(path.with_extension("lock"))?;
-    fs2::FileExt::try_lock_exclusive(&file).context("Login ticket store is busy")?;
-    Ok(file)
+        .open(lock_path)?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut backoff = Duration::from_millis(10);
+    loop {
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => return Ok(file),
+            Err(_) if Instant::now() < deadline => {
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(Duration::from_millis(100));
+            }
+            Err(e) => return Err(e).context("Login ticket store is busy"),
+        }
+    }
 }
 fn read_tickets(path: &std::path::Path) -> Result<Tickets> {
     match std::fs::read(path) {
@@ -74,16 +95,22 @@ pub fn login_url(admin: &AdminConfig) -> Result<String> {
     Ok(format!("http://{}/#ticket={secret}", admin.listen))
 }
 struct Session {
+    session_sha256: String,
     csrf: String,
     expires: u64,
     last: u64,
 }
+#[derive(Clone)]
+struct MatchedSessionKey(String);
+
 #[derive(Clone)]
 struct Admin {
     hand: Hand,
     config: AdminConfig,
     tunnel: crate::process::TunnelStatus,
     sessions: Arc<Mutex<HashMap<String, Session>>>,
+    login_attempts: Arc<Mutex<VecDeque<Instant>>>,
+    login_rate_limit: usize,
 }
 type ApiResult = std::result::Result<Json<Value>, (StatusCode, Json<Value>)>;
 fn fail(status: StatusCode, message: &str) -> (StatusCode, Json<Value>) {
@@ -96,15 +123,78 @@ fn internal(error: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
         "Local operation failed; inspect executor logs",
     )
 }
-fn cookie(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(header::COOKIE)?
-        .to_str()
-        .ok()?
-        .split(';')
-        .find_map(|p| p.trim().strip_prefix("reach_admin="))
+fn cookie_name(admin: &Admin) -> String {
+    format!("reach_admin_{}", admin.config.listen.port())
 }
-async fn guard(State(admin): State<Admin>, mut request: Request, next: Next) -> Response {
+fn cookie_candidates<'a>(headers: &'a HeaderMap, name: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    for value in headers.get_all(header::COOKIE) {
+        if let Ok(raw) = value.to_str() {
+            for part in raw.split(';') {
+                let trimmed = part.trim();
+                if let Some(rest) = trimmed.strip_prefix(name)
+                    && let Some(val) = rest.strip_prefix('=')
+                    && !val.is_empty()
+                {
+                    out.push(val);
+                }
+            }
+        }
+    }
+    out
+}
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+    else {
+        return false;
+    };
+    let mut parts = raw.split(';');
+    let Some(mime) = parts.next() else {
+        return false;
+    };
+    if !mime.trim().eq_ignore_ascii_case("application/json") {
+        return false;
+    }
+    for param in parts {
+        let param = param.trim();
+        if param.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = param.split_once('=') else {
+            return false;
+        };
+        if !k.trim().eq_ignore_ascii_case("charset")
+            || !v.trim().trim_matches('"').eq_ignore_ascii_case("utf-8")
+        {
+            return false;
+        }
+    }
+    true
+}
+fn apply_security_headers(mut response: Response) -> Response {
+    for (name, value) in [
+        (
+            "content-security-policy",
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        ),
+        ("x-frame-options", "DENY"),
+        ("x-content-type-options", "nosniff"),
+        ("referrer-policy", "no-referrer"),
+        ("cache-control", "no-store"),
+    ] {
+        response.headers_mut().insert(
+            header::HeaderName::from_static(name),
+            HeaderValue::from_static(value),
+        );
+    }
+    response
+}
+async fn guard(State(admin): State<Admin>, request: Request, next: Next) -> Response {
+    apply_security_headers(guard_inner(admin, request, next).await)
+}
+async fn guard_inner(admin: Admin, mut request: Request, next: Next) -> Response {
     let expected = admin.config.listen.to_string();
     if request
         .headers()
@@ -124,59 +214,71 @@ async fn guard(State(admin): State<Admin>, mut request: Request, next: Next) -> 
         .into_response();
     }
     if request.uri().path().starts_with("/api/") {
-        let write = request.method() != axum::http::Method::GET;
-        if write
-            && request
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|h| h.to_str().ok())
-                != Some("application/json")
-        {
+        let write = !matches!(*request.method(), Method::GET | Method::HEAD);
+        if write && !is_json_content_type(request.headers()) {
             return fail(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Use application/json")
                 .into_response();
         }
         if request.uri().path() != "/api/login" {
-            let key = cookie(request.headers()).map(|c| crate::files::hash(c.as_bytes()));
-            let mut sessions = admin.sessions.lock().expect("admin sessions");
-            let now = auth::now();
-            sessions.retain(|_, s| s.expires > now && s.last + 1800 > now);
-            let Some(session) = key.as_ref().and_then(|key| sessions.get_mut(key)) else {
+            let Some(session_header) = request
+                .headers()
+                .get("x-reach-session")
+                .and_then(|h| h.to_str().ok())
+                .filter(|s| !s.is_empty())
+            else {
                 return fail(
                     StatusCode::UNAUTHORIZED,
                     "Run reach ui on this machine to sign in",
                 )
                 .into_response();
             };
-            if write
-                && request
+            let session_digest = crate::files::hash(session_header.as_bytes());
+            let cname = cookie_name(&admin);
+            let candidates = cookie_candidates(request.headers(), &cname);
+            let now = auth::now();
+            let mut sessions = admin.sessions.lock().expect("admin sessions");
+            sessions.retain(|_, s| s.expires > now && s.last + 1800 > now);
+
+            let mut matched_key: Option<String> = None;
+            for cand in candidates {
+                let key = crate::files::hash(cand.as_bytes());
+                if let Some(s) = sessions.get(&key)
+                    && bool::from(session_digest.as_bytes().ct_eq(s.session_sha256.as_bytes()))
+                {
+                    matched_key = Some(key);
+                    break;
+                }
+            }
+            let Some(matched_key) = matched_key else {
+                return fail(
+                    StatusCode::UNAUTHORIZED,
+                    "Run reach ui on this machine to sign in",
+                )
+                .into_response();
+            };
+            let session = sessions
+                .get_mut(&matched_key)
+                .expect("matched session present");
+            if write {
+                let csrf_ok = request
                     .headers()
                     .get("x-reach-csrf")
                     .and_then(|h| h.to_str().ok())
-                    != Some(session.csrf.as_str())
-            {
-                return fail(StatusCode::FORBIDDEN, "Invalid CSRF token").into_response();
+                    .is_some_and(|h| bool::from(h.as_bytes().ct_eq(session.csrf.as_bytes())));
+                if !csrf_ok {
+                    return fail(StatusCode::FORBIDDEN, "Invalid CSRF token").into_response();
+                }
             }
             session.last = now;
-            request.extensions_mut().insert(session.csrf.clone());
+            let csrf = session.csrf.clone();
+            drop(sessions);
+            request.extensions_mut().insert(csrf);
+            request
+                .extensions_mut()
+                .insert(MatchedSessionKey(matched_key));
         }
     }
-    let mut response = next.run(request).await;
-    for (name, value) in [
-        (
-            "content-security-policy",
-            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
-        ),
-        ("x-frame-options", "DENY"),
-        ("x-content-type-options", "nosniff"),
-        ("referrer-policy", "no-referrer"),
-        ("cache-control", "no-store"),
-    ] {
-        response.headers_mut().insert(
-            header::HeaderName::from_static(name),
-            HeaderValue::from_static(value),
-        );
-    }
-    response
+    next.run(request).await
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -187,11 +289,50 @@ async fn login(
     State(admin): State<Admin>,
     Json(input): Json<Login>,
 ) -> std::result::Result<Response, (StatusCode, Json<Value>)> {
+    {
+        let now_inst = Instant::now();
+        let mut attempts = admin.login_attempts.lock().expect("admin login attempts");
+        while attempts
+            .front()
+            .is_some_and(|t| now_inst.duration_since(*t) >= LOGIN_RATE_WINDOW)
+        {
+            attempts.pop_front();
+        }
+        if attempts.len() >= admin.login_rate_limit {
+            let retry_after = attempts
+                .front()
+                .and_then(|oldest| LOGIN_RATE_WINDOW.checked_sub(now_inst.duration_since(*oldest)))
+                .map(|d| d.as_secs().clamp(1, 60))
+                .unwrap_or(60);
+            let mut resp = fail(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many login attempts; try again shortly",
+            )
+            .into_response();
+            if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            return Ok(resp);
+        }
+        attempts.push_back(now_inst);
+    }
     if input.ticket.len() != 64 {
         return Err(fail(
             StatusCode::UNAUTHORIZED,
             "Login ticket expired or invalid",
         ));
+    }
+    // Prune expired sessions and verify capacity BEFORE consuming the on-disk ticket.
+    {
+        let now = auth::now();
+        let mut sessions = admin.sessions.lock().expect("admin sessions");
+        sessions.retain(|_, s| s.expires > now && s.last + 1800 > now);
+        if sessions.len() >= MAX_SESSIONS {
+            return Err(fail(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many management sessions",
+            ));
+        }
     }
     let tickets_file = admin.config.tickets_file.clone();
     let ticket = input.ticket;
@@ -201,13 +342,14 @@ async fn login(
         let digest = crate::files::hash(ticket.as_bytes());
         let now = auth::now();
         let before = tickets.tickets.len();
-        let valid = tickets
-            .tickets
-            .iter()
-            .any(|t| t.expires > now && t.sha256 == digest);
-        tickets
-            .tickets
-            .retain(|t| t.expires > now && t.sha256 != digest);
+        let valid = tickets.tickets.iter().any(|t| {
+            let hash_eq = bool::from(t.sha256.as_bytes().ct_eq(digest.as_bytes()));
+            (t.expires > now) & hash_eq
+        });
+        tickets.tickets.retain(|t| {
+            let hash_eq = bool::from(t.sha256.as_bytes().ct_eq(digest.as_bytes()));
+            t.expires > now && !hash_eq
+        });
         if before != tickets.tickets.len() {
             save_tickets(&tickets_file, &tickets)?;
         }
@@ -223,31 +365,34 @@ async fn login(
             "Login ticket expired or already used",
         ));
     }
-    let token = auth::secret().map_err(internal)?;
+    let cookie_secret = auth::secret().map_err(internal)?;
+    let session_token = auth::secret().map_err(internal)?;
     let csrf = auth::secret().map_err(internal)?;
     {
         let mut sessions = admin.sessions.lock().expect("admin sessions");
         sessions.retain(|_, s| s.expires > now && s.last + 1800 > now);
-        if sessions.len() >= 32 {
+        if sessions.len() >= MAX_SESSIONS {
             return Err(fail(
                 StatusCode::TOO_MANY_REQUESTS,
                 "Too many management sessions",
             ));
         }
         sessions.insert(
-            crate::files::hash(token.as_bytes()),
+            crate::files::hash(cookie_secret.as_bytes()),
             Session {
+                session_sha256: crate::files::hash(session_token.as_bytes()),
                 csrf: csrf.clone(),
                 expires: now + 8 * 3600,
                 last: now,
             },
         );
     }
-    let mut response = Json(json!({"csrf":csrf})).into_response();
+    let cname = cookie_name(&admin);
+    let mut response = Json(json!({"session": session_token, "csrf": csrf})).into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,
         HeaderValue::from_str(&format!(
-            "reach_admin={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800"
+            "{cname}={cookie_secret}; Path=/; HttpOnly; SameSite=Strict; Max-Age=28800"
         ))
         .map_err(internal)?,
     );
@@ -353,6 +498,7 @@ async fn issue(State(admin): State<Admin>, Json(input): Json<Issue>) -> ApiResul
     }
     let auth_file = admin.hand.config.auth_file.clone();
     let default_cwd = admin.hand.config.default_cwd.clone();
+    let auth_cache = admin.hand.auth_cache.clone();
     let (id, token) = tokio::task::spawn_blocking(
         move || -> std::result::Result<(String, String), (StatusCode, Json<Value>)> {
             let roots = if input.roots.is_empty() {
@@ -398,6 +544,7 @@ async fn issue(State(admin): State<Admin>, Json(input): Json<Issue>) -> ApiResul
                 .expect("issued credential")
                 .roots = roots;
             store.save(&auth_file).map_err(internal)?;
+            auth_cache.invalidate();
             Ok((id, token))
         },
     )
@@ -418,11 +565,13 @@ async fn rotate(
     Json(input): Json<Rotate>,
 ) -> ApiResult {
     let auth_file = admin.hand.config.auth_file.clone();
+    let auth_cache = admin.hand.auth_cache.clone();
     let target_id = id.clone();
     let (new, token) = tokio::task::spawn_blocking(
         move || -> std::result::Result<(String, String), (StatusCode, Json<Value>)> {
             let _lock = ticket_lock(&auth_file).map_err(internal)?;
             let mut store = Store::load(&auth_file).map_err(internal)?;
+            let now = auth::now();
             let old = store
                 .credentials
                 .get(&target_id)
@@ -434,19 +583,20 @@ async fn rotate(
                         "Credential not found or already revoked",
                     )
                 })?;
-            let ttl = old
-                .expires_at
-                .and_then(|t| t.checked_sub(auth::now()))
-                .filter(|t| *t > 0)
-                .unwrap_or(30 * 86400);
+            let ttl = match old.expires_at {
+                None => None,
+                Some(exp) => match exp.checked_sub(now).filter(|t| *t > 0) {
+                    Some(rem) => Some(rem),
+                    None => {
+                        return Err(fail(
+                            StatusCode::BAD_REQUEST,
+                            "Expired credentials cannot be rotated",
+                        ));
+                    }
+                },
+            };
             let (new, token) = store
-                .issue(
-                    &old.principal,
-                    &old.label,
-                    old.scopes,
-                    old.profile,
-                    Some(ttl),
-                )
+                .issue(&old.principal, &old.label, old.scopes, old.profile, ttl)
                 .map_err(internal)?;
             store
                 .credentials
@@ -459,6 +609,7 @@ async fn rotate(
                 .expect("old credential")
                 .revoked = true;
             store.save(&auth_file).map_err(internal)?;
+            auth_cache.invalidate();
             Ok((new, token))
         },
     )
@@ -484,6 +635,8 @@ async fn update_roots(
         ));
     }
     let auth_file = admin.hand.config.auth_file.clone();
+    let auth_cache = admin.hand.auth_cache.clone();
+    let base_policy = admin.hand.base_policy.clone();
     let target_id = id.clone();
     let roots = tokio::task::spawn_blocking(
         move || -> std::result::Result<Vec<PathBuf>, (StatusCode, Json<Value>)> {
@@ -510,6 +663,8 @@ async fn update_roots(
                 })?;
             cred.roots = roots.clone();
             store.save(&auth_file).map_err(internal)?;
+            auth_cache.invalidate();
+            base_policy.invalidate_roots();
             Ok(roots)
         },
     )
@@ -520,6 +675,7 @@ async fn update_roots(
 }
 async fn revoke(State(admin): State<Admin>, Path(id): Path<String>) -> ApiResult {
     let auth_file = admin.hand.config.auth_file.clone();
+    let auth_cache = admin.hand.auth_cache.clone();
     let target_id = id.clone();
     tokio::task::spawn_blocking(
         move || -> std::result::Result<(), (StatusCode, Json<Value>)> {
@@ -531,6 +687,7 @@ async fn revoke(State(admin): State<Admin>, Path(id): Path<String>) -> ApiResult
                 .ok_or_else(|| fail(StatusCode::NOT_FOUND, "Credential not found"))?
                 .revoked = true;
             store.save(&auth_file).map_err(internal)?;
+            auth_cache.invalidate();
             Ok(())
         },
     )
@@ -567,19 +724,21 @@ async fn close_terminal(State(admin): State<Admin>, Path(id): Path<String>) -> A
     audit(&admin, "terminal.close", &id.to_string()).await;
     Ok(Json(json!(rec)))
 }
-async fn logout(State(admin): State<Admin>, headers: HeaderMap) -> Response {
-    if let Some(token) = cookie(&headers) {
+async fn logout(State(admin): State<Admin>, request: Request) -> Response {
+    if let Some(matched) = request.extensions().get::<MatchedSessionKey>() {
         admin
             .sessions
             .lock()
             .expect("admin sessions")
-            .remove(&crate::files::hash(token.as_bytes()));
+            .remove(&matched.0);
     }
+    let cname = cookie_name(&admin);
     let mut response = Json(json!({"ok":true})).into_response();
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        HeaderValue::from_static("reach_admin=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"),
-    );
+    if let Ok(val) = HeaderValue::from_str(&format!(
+        "{cname}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+    )) {
+        response.headers_mut().insert(header::SET_COOKIE, val);
+    }
     response
 }
 pub fn router(hand: Hand, config: AdminConfig) -> Router {
@@ -591,11 +750,30 @@ pub fn router_with_tunnel(
     config: AdminConfig,
     tunnel: crate::process::TunnelStatus,
 ) -> Router {
+    router_inner(hand, config, tunnel, DEFAULT_LOGIN_RATE_LIMIT)
+}
+#[cfg(test)]
+pub(crate) fn router_for_test_with_login_limit(
+    hand: Hand,
+    config: AdminConfig,
+    login_rate_limit: usize,
+) -> Router {
+    let tunnel = hand.tunnel_status();
+    router_inner(hand, config, tunnel, login_rate_limit)
+}
+fn router_inner(
+    hand: Hand,
+    config: AdminConfig,
+    tunnel: crate::process::TunnelStatus,
+    login_rate_limit: usize,
+) -> Router {
     let admin = Admin {
         hand,
         config,
         tunnel,
         sessions: Arc::new(Mutex::new(HashMap::new())),
+        login_attempts: Arc::new(Mutex::new(VecDeque::new())),
+        login_rate_limit,
     };
     Router::new()
         .route(

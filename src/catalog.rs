@@ -1,4 +1,7 @@
 //! Tool catalog and initialization instructions across `code`, `code_only`, and `native` profiles.
+
+pub(crate) const CODE_MODE_RUNTIME: &str = "in a fresh isolated JS sandbox with top-level `await`, `Promise.all`, `INPUTS`, optional top-level `cwd`, and `tools.*` (use `Wait` when a cell yields a `cell_id`).";
+
 use crate::{
     auth::{Principal, Profile},
     code_mode::{self, ExecArgs, ToolSpecEntry, WaitArgs},
@@ -83,11 +86,14 @@ pub fn exposed(p: &Principal) -> Vec<Tool> {
             if has_mutating_scope(p) {
                 let rw_specs = specs_for(p, false);
                 let open_world = p.allows("Shell") || p.allows("TerminalOpen");
+                let exec_desc = if ro_specs.is_empty() {
+                    code_mode::render_tool_description("Exec", &rw_specs, false)
+                } else {
+                    let rw_only: Vec<_> = rw_specs.into_iter().filter(|s| !s.read_only).collect();
+                    code_mode::render_exec_incremental_description(&rw_only, &ro_specs)
+                };
                 out.push(typed_tool::<ExecArgs>(
-                    "Exec",
-                    &code_mode::render_tool_description("Exec", &rw_specs, false),
-                    false,
-                    open_world,
+                    "Exec", &exec_desc, false, open_world,
                 ));
             }
             out.push(typed_tool::<WaitArgs>(
@@ -196,7 +202,6 @@ pub fn guide(p: &Principal, cwd: &std::path::Path, shell: crate::ShellKind) -> S
         out,
         "The client owns approval. Accepted calls execute directly. Files enforce workspace roots; {exec_note}"
     );
-    const CODE_MODE_RUNTIME: &str = "in a fresh isolated V8 worker with top-level `await`, `Promise.all`, optional top-level `cwd`, `tools.*`, frozen strict `INPUTS` (from the optional `inputs` array `[{ key, value }]`, preferred for file contents/`edit`/`apply_patch` snippets/regexes to avoid JS double-escaping), `text()`, `image()`, `store()`/`load()`, `yield_control()`, and `exit()`. Use `Wait` when a cell yields a `cell_id`.";
     match p.profile {
         Profile::Code => {
             if exposes(p, "Exec") {
@@ -364,7 +369,8 @@ mod tests {
         let exec_desc = list[1].description.as_deref().unwrap();
         assert!(explore_desc.contains("read(") && !explore_desc.contains("edit("));
         assert!(
-            exec_desc.contains("read(")
+            exec_desc.contains("Explore")
+                && !exec_desc.contains("read(")
                 && exec_desc.contains("edit(")
                 && exec_desc.contains("shell(")
         );
@@ -409,5 +415,96 @@ mod tests {
                 tool.name
             );
         }
+    }
+
+    #[test]
+    fn phase2_static_dedup_invariants_and_code_budget() {
+        let full = Principal {
+            credential_id: "c".into(),
+            id: "c".into(),
+            scopes: vec!["*".into()],
+            roots: vec![],
+            profile: Profile::Code,
+        };
+        let list = exposed(&full);
+        let names: Vec<&str> = list.iter().map(|t| &*t.name).collect();
+        assert_eq!(names, vec!["Explore", "Exec", "Wait"]);
+        let explore_desc = list[0].description.as_deref().unwrap();
+        let exec_desc = list[1].description.as_deref().unwrap();
+        let wait_desc = list[2].description.as_deref().unwrap();
+
+        // Incremental Exec references Explore and all authorized read-only methods without redeclaring read(
+        assert!(exec_desc.contains("Explore"), "{exec_desc}");
+        for ro_method in [
+            "read",
+            "glob",
+            "grep",
+            "tasks",
+            "poll",
+            "image",
+            "info",
+            "terminal_read",
+            "terminals",
+        ] {
+            assert!(
+                exec_desc.contains(ro_method),
+                "expected {ro_method} listed in incremental Exec: {exec_desc}"
+            );
+        }
+        assert!(!exec_desc.contains("read("), "{exec_desc}");
+        assert!(explore_desc.contains("snippet?: string"), "{explore_desc}");
+        assert!(explore_desc.contains("0..=25"), "{explore_desc}");
+        assert!(exec_desc.contains("0..=300"), "{exec_desc}");
+        assert!(!explore_desc.contains("4294967295"), "{explore_desc}");
+        assert!(!exec_desc.contains("4294967295"), "{exec_desc}");
+        assert!(
+            !wait_desc.contains("- `cell_id`"),
+            "Wait.description should not repeat inputSchema parameter bullets: {wait_desc}"
+        );
+
+        // Profile::CodeOnly Exec stays self-contained with read(
+        let co = Principal {
+            profile: Profile::CodeOnly,
+            ..full.clone()
+        };
+        let co_list = exposed(&co);
+        let co_exec = co_list[0].description.as_deref().unwrap();
+        assert!(co_exec.contains("read("), "{co_exec}");
+        assert!(co_exec.contains("declare const INPUTS"), "{co_exec}");
+
+        // Write-only Profile::Code still exposes Explore (for `info`), so Exec references Explore (info)
+        // while write-only Profile::CodeOnly (no Explore) keeps Exec fully self-contained.
+        let wo = Principal {
+            scopes: vec!["write".into()],
+            ..full.clone()
+        };
+        let wo_list = exposed(&wo);
+        let wo_names: Vec<&str> = wo_list.iter().map(|t| &*t.name).collect();
+        assert_eq!(wo_names, vec!["Explore", "Exec", "Wait"]);
+        let wo_exec = wo_list[1].description.as_deref().unwrap();
+        assert!(wo_exec.contains("declared in Explore (info)"), "{wo_exec}");
+        let wo_co = Principal {
+            profile: Profile::CodeOnly,
+            ..wo
+        };
+        let wo_co_list = exposed(&wo_co);
+        assert_eq!(
+            wo_co_list.iter().map(|t| &*t.name).collect::<Vec<_>>(),
+            vec!["Exec", "Wait"]
+        );
+        let wo_co_exec = wo_co_list[0].description.as_deref().unwrap();
+        assert!(!wo_co_exec.contains("declared in Explore"), "{wo_co_exec}");
+        assert!(wo_co_exec.contains("declare const INPUTS"), "{wo_co_exec}");
+
+        // Total code (*) tools/list + instructions size must be < 22 KB
+        let instructions = guide(&full, std::path::Path::new("/tmp"), crate::ShellKind::Auto);
+        let tools_json = serde_json::to_string(&list).unwrap();
+        let total_bytes = instructions.len() + tools_json.len();
+        assert!(
+            total_bytes < 22_000,
+            "code (*) total size {total_bytes} B (instructions={} B, tools/list={} B) must be < 22,000 B",
+            instructions.len(),
+            tools_json.len()
+        );
     }
 }

@@ -140,24 +140,40 @@ impl ServerHandler for Hand {
             };
 
             if matches!(p.profile, Profile::Code | Profile::CodeOnly) {
-                let (progress_stop, progress_task) = spawn_progress(audit_operation.clone());
-                let cell_res = match name.as_str() {
+                enum CodeOp {
+                    Exec {
+                        read_only: bool,
+                        args: crate::code_mode::ExecArgs,
+                    },
+                    Wait(crate::code_mode::WaitArgs),
+                }
+                let code_op = match name.as_str() {
                     "Explore" | "Exec" => {
                         let args: crate::code_mode::ExecArgs =
                             serde_json::from_value(arguments)
                                 .map_err(|e| crate::error::Failure::invalid(e.to_string()))?;
-                        let read_only = name == "Explore";
-                        self.code_mode
-                            .execute(self.clone(), p.clone(), read_only, args)
-                            .await
+                        CodeOp::Exec {
+                            read_only: name == "Explore",
+                            args,
+                        }
                     }
                     "Wait" => {
                         let args: crate::code_mode::WaitArgs =
                             serde_json::from_value(arguments)
                                 .map_err(|e| crate::error::Failure::invalid(e.to_string()))?;
-                        self.code_mode.wait(&p, args).await
+                        CodeOp::Wait(args)
                     }
-                    _ => Err(crate::error::Failure::invalid("Unknown code-mode tool")),
+                    _ => return Err(crate::error::Failure::invalid("Unknown code-mode tool")),
+                };
+                let (progress_stop, progress_task) = spawn_progress(audit_operation.clone());
+                let _progress_guard = progress_stop.clone().drop_guard();
+                let cell_res = match code_op {
+                    CodeOp::Exec { read_only, args } => {
+                        self.code_mode
+                            .execute(self.clone(), p.clone(), read_only, args)
+                            .await
+                    }
+                    CodeOp::Wait(args) => self.code_mode.wait(&p, args).await,
                 };
                 progress_stop.cancel();
                 if let Some(handle) = progress_task {
@@ -183,6 +199,7 @@ impl ServerHandler for Hand {
                 err
             })?;
             let (progress_stop, progress_task) = spawn_progress(audit_operation.clone());
+            let _progress_guard = progress_stop.clone().drop_guard();
             let exec_result = self.execute_operation(&p, op).await;
             progress_stop.cancel();
             if let Some(handle) = progress_task {
@@ -208,9 +225,7 @@ impl ServerHandler for Hand {
                 Vec::new(),
             ),
         };
-        if let Err(e) = self.audit.record(&p, &audit_operation, started, !error) {
-            eprintln!("Audit write failed: {e}");
-        }
+        self.audit.try_record(&p, &audit_operation, started, !error);
         let mut blocks: Vec<ContentBlock> = Vec::with_capacity(1 + images.len());
         blocks.push(ContentBlock::text(text));
         blocks.extend(images);
@@ -253,9 +268,11 @@ async fn authenticate(State(guard): State<Guard>, mut request: Request, next: Ne
         .headers()
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.contains('@'))
         .and_then(|v| v.parse::<axum::http::uri::Authority>().ok());
     if !host.as_ref().is_some_and(|h| {
-        ["localhost", "127.0.0.1", "::1"].contains(&h.host().trim_matches(['[', ']']))
+        let bare = h.host().trim_matches(['[', ']']);
+        bare.eq_ignore_ascii_case("localhost") || bare == "127.0.0.1" || bare == "::1"
     }) {
         return reject(StatusCode::FORBIDDEN, "Invalid local host", None);
     }
@@ -352,8 +369,21 @@ async fn compress_json_response(request: Request, next: Next) -> Response {
     if !is_json {
         return response;
     }
+    const MAX_COMPRESS_BYTES: usize = 32 * 1024 * 1024;
+    if let Some(cl) = response
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+        && cl > MAX_COMPRESS_BYTES
+    {
+        return response;
+    }
+    if axum::body::HttpBody::size_hint(response.body()).lower() > MAX_COMPRESS_BYTES as u64 {
+        return response;
+    }
     let (mut parts, body) = response.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, 32 * 1024 * 1024).await else {
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_COMPRESS_BYTES).await else {
         return reject(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Response body error",

@@ -10,6 +10,12 @@ use crate::{
 use std::cell::RefCell;
 use std::path::Path;
 
+const MAX_EXTRACTED_SYMBOLS: usize = 4096;
+#[cfg(feature = "ast")]
+const MAX_AST_DEPTH: usize = 64;
+#[cfg(feature = "ast")]
+const PARSE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+
 #[cfg(feature = "ast")]
 thread_local! {
     static TS_PARSER: RefCell<tree_sitter::Parser> = RefCell::new(tree_sitter::Parser::new());
@@ -21,9 +27,32 @@ pub struct ParsedOutline {
     pub symbols: Vec<OutlineSymbol>,
     /// Qualified names parallel to `symbols` (e.g. `Hand::open`, `MyClass.render`).
     pub qualified: Vec<String>,
+    pub truncated: bool,
+}
+
+impl ParsedOutline {
+    pub fn mem_bytes(&self) -> usize {
+        let sym_bytes: usize = self
+            .symbols
+            .iter()
+            .map(|s| {
+                std::mem::size_of::<OutlineSymbol>()
+                    + s.kind.len()
+                    + s.name.len()
+                    + s.signature.len()
+            })
+            .sum();
+        let qual_bytes: usize = self
+            .qualified
+            .iter()
+            .map(|q| std::mem::size_of::<String>() + q.len())
+            .sum();
+        std::mem::size_of::<Self>() + sym_bytes + qual_bytes
+    }
 }
 
 pub fn extract(path: &Path, source: &str) -> Result<ParsedOutline> {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -102,6 +131,7 @@ pub fn resolve_symbol_in(
     parsed: &ParsedOutline,
     query: &str,
 ) -> Result<(usize, usize)> {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let raw_q = query.trim();
     if raw_q.is_empty() {
         return Err(Failure::invalid("symbol must not be empty"));
@@ -187,7 +217,7 @@ pub fn resolve_symbol_in(
         )),
         [idx] => {
             let sym = &parsed.symbols[*idx];
-            let start = expand_leading_docs(source, sym.start_line);
+            let start = expand_leading_docs(source, sym.start_line, parsed.language);
             Ok((start, sym.end_line))
         }
         many => {
@@ -208,22 +238,35 @@ pub fn resolve_symbol_in(
     }
 }
 
-fn expand_leading_docs(source: &str, start_line: usize) -> usize {
-    if start_line <= 1 {
+fn expand_leading_docs(source: &str, start_line: usize, language: &str) -> usize {
+    if start_line <= 1 || language == "markdown" {
         return start_line;
     }
     let lines: Vec<&str> = source.lines().take(start_line).collect();
     let mut cur = start_line;
     while cur > 1 {
         let prev = lines.get(cur - 2).map(|s| s.trim()).unwrap_or("");
-        if prev.starts_with("///")
-            || prev.starts_with("#[")
-            || prev.starts_with('@')
-            || prev.starts_with('#')
-            || prev.starts_with("/**")
-            || prev.starts_with('*')
-            || prev.starts_with("//")
-        {
+        let is_doc = match language {
+            "rust" => {
+                prev.starts_with("///")
+                    || prev.starts_with("//!")
+                    || prev.starts_with("//")
+                    || prev.starts_with("#[")
+                    || prev.starts_with("/**")
+                    || prev.starts_with('*')
+            }
+            "python" => prev.starts_with('#') || prev.starts_with('@'),
+            "typescript" | "tsx" | "javascript" => {
+                prev.starts_with("///")
+                    || prev.starts_with("//")
+                    || prev.starts_with("/**")
+                    || prev.starts_with('*')
+                    || prev.starts_with('@')
+            }
+            "toml" => prev.starts_with('#'),
+            _ => false,
+        };
+        if is_doc {
             cur -= 1;
         } else {
             break;
@@ -257,20 +300,38 @@ fn outline_markdown(source: &str) -> ParsedOutline {
     let lines: Vec<&str> = source.lines().collect();
     let total = lines.len().max(1);
     let mut raw: Vec<(usize, usize, String)> = Vec::new();
-    let mut in_fence = false;
+    let mut fence: Option<(u8, usize)> = None;
+    let mut truncated = false;
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
+        let bytes = trimmed.as_bytes();
+        if let Some(&fc) = bytes.first()
+            && (fc == b'`' || fc == b'~')
+        {
+            let flen = bytes.iter().take_while(|&&b| b == fc).count();
+            if flen >= 3 {
+                if let Some((open_ch, open_len)) = fence {
+                    if fc == open_ch && flen >= open_len && trimmed[flen..].trim().is_empty() {
+                        fence = None;
+                    }
+                    continue;
+                } else if fc != b'`' || !trimmed[flen..].contains('`') {
+                    fence = Some((fc, flen));
+                    continue;
+                }
+            }
+        }
+        if fence.is_some() {
             continue;
         }
-        if in_fence {
-            continue;
-        }
-        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-        if (1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ') {
+        let hashes = bytes.iter().take_while(|&&b| b == b'#').count();
+        if (1..=6).contains(&hashes) && bytes.get(hashes) == Some(&b' ') {
             let title = trimmed[hashes..].trim().to_owned();
             if !title.is_empty() {
+                if raw.len() >= MAX_EXTRACTED_SYMBOLS {
+                    truncated = true;
+                    break;
+                }
                 raw.push((idx + 1, hashes, title));
             }
         }
@@ -298,6 +359,104 @@ fn outline_markdown(source: &str) -> ParsedOutline {
         language: "markdown",
         symbols,
         qualified,
+        truncated,
+    }
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'#' => return &line[..i],
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    line
+}
+
+fn update_toml_state(line: &str, in_multiline: &mut Option<u8>, bracket_depth: &mut usize) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < bytes.len() {
+        if let Some(delim) = *in_multiline {
+            if delim == b'"' && bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if i + 2 < bytes.len()
+                && bytes[i] == delim
+                && bytes[i + 1] == delim
+                && bytes[i + 2] == delim
+            {
+                *in_multiline = None;
+                i += 3;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            break;
+        }
+        if (b == b'"' || b == b'\'')
+            && i + 2 < bytes.len()
+            && bytes[i + 1] == b
+            && bytes[i + 2] == b
+        {
+            *in_multiline = Some(b);
+            i += 3;
+            continue;
+        }
+        match b {
+            b'"' => in_double = true,
+            b'\'' => in_single = true,
+            b'[' => *bracket_depth = bracket_depth.saturating_add(1),
+            b']' => *bracket_depth = bracket_depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
     }
 }
 
@@ -305,14 +464,25 @@ fn outline_toml(source: &str) -> ParsedOutline {
     let lines: Vec<&str> = source.lines().collect();
     let total = lines.len().max(1);
     let mut raw: Vec<(usize, String)> = Vec::new();
+    let mut in_multiline: Option<u8> = None;
+    let mut bracket_depth = 0usize;
+    let mut truncated = false;
     for (idx, line) in lines.iter().enumerate() {
-        let t = line.trim();
-        if t.starts_with('[') && t.ends_with(']') && !t.starts_with("#") {
-            let name = t.trim_matches(['[', ']']).trim().to_owned();
-            if !name.is_empty() {
-                raw.push((idx + 1, name));
+        if in_multiline.is_none() && bracket_depth == 0 {
+            let t = strip_toml_comment(line).trim();
+            if t.starts_with('[') && t.ends_with(']') {
+                let name = t.trim_matches(['[', ']']).trim().to_owned();
+                if !name.is_empty() {
+                    if raw.len() >= MAX_EXTRACTED_SYMBOLS {
+                        truncated = true;
+                        break;
+                    }
+                    raw.push((idx + 1, name));
+                }
+                continue;
             }
         }
+        update_toml_state(line, &mut in_multiline, &mut bracket_depth);
     }
     let mut symbols = Vec::with_capacity(raw.len());
     let mut qualified = Vec::with_capacity(raw.len());
@@ -336,6 +506,7 @@ fn outline_toml(source: &str) -> ParsedOutline {
         language: "toml",
         symbols,
         qualified,
+        truncated,
     }
 }
 
@@ -345,6 +516,13 @@ enum Lang {
     Rust,
     Python,
     TsJs,
+}
+
+#[cfg(feature = "ast")]
+struct WalkOut {
+    symbols: Vec<OutlineSymbol>,
+    qualified: Vec<String>,
+    truncated: bool,
 }
 
 #[cfg(feature = "ast")]
@@ -363,30 +541,52 @@ fn outline_ts(
                 "Read the file directly instead.",
             )
         })?;
-        parser.parse(source, None).ok_or_else(|| {
-            Failure::new(
-                Code::Internal,
-                "AST parse failed",
-                "Read the file directly instead.",
-            )
-        })
+        let deadline = std::time::Instant::now() + PARSE_TIMEOUT;
+        let mut timed_out = false;
+        let src_bytes = source.as_bytes();
+        let mut input = |byte_offset: usize, _position: tree_sitter::Point| -> &[u8] {
+            src_bytes.get(byte_offset..).unwrap_or(&[])
+        };
+        let parsed = {
+            let mut progress = |_state: &tree_sitter::ParseState| -> bool {
+                if std::time::Instant::now() >= deadline {
+                    timed_out = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            let opts = tree_sitter::ParseOptions::new().progress_callback(&mut progress);
+            parser.parse_with_options(&mut input, None, Some(opts))
+        };
+        match parsed {
+            Some(tree) => Ok(tree),
+            None => {
+                parser.reset();
+                Err(Failure::new(
+                    Code::Internal,
+                    if timed_out {
+                        "AST parse timed out"
+                    } else {
+                        "AST parse failed"
+                    },
+                    "Read the file directly instead.",
+                ))
+            }
+        }
     })?;
-    let mut symbols = Vec::new();
-    let mut qualified = Vec::new();
+    let mut out = WalkOut {
+        symbols: Vec::new(),
+        qualified: Vec::new(),
+        truncated: false,
+    };
     let src = source.as_bytes();
-    walk_node(
-        tree.root_node(),
-        src,
-        lang,
-        None,
-        0,
-        &mut symbols,
-        &mut qualified,
-    );
+    walk_node(tree.root_node(), src, lang, None, 0, &mut out);
     Ok(ParsedOutline {
         language: language_name,
-        symbols,
-        qualified,
+        symbols: out.symbols,
+        qualified: out.qualified,
+        truncated: out.truncated,
     })
 }
 
@@ -415,8 +615,7 @@ fn child_name(node: tree_sitter::Node<'_>, src: &[u8]) -> String {
 #[cfg(feature = "ast")]
 #[allow(clippy::too_many_arguments)]
 fn push_symbol(
-    symbols: &mut Vec<OutlineSymbol>,
-    qualified: &mut Vec<String>,
+    out: &mut WalkOut,
     parent: Option<&str>,
     sep: &str,
     kind: &str,
@@ -425,12 +624,16 @@ fn push_symbol(
     end_line: usize,
     signature: String,
     depth: usize,
-) {
+) -> bool {
+    if out.symbols.len() >= MAX_EXTRACTED_SYMBOLS {
+        out.truncated = true;
+        return false;
+    }
     let qname = match parent {
         Some(p) if !p.is_empty() && !name.is_empty() => format!("{p}{sep}{name}"),
         _ => name.clone(),
     };
-    symbols.push(OutlineSymbol {
+    out.symbols.push(OutlineSymbol {
         kind: kind.to_owned(),
         name,
         start_line,
@@ -438,7 +641,8 @@ fn push_symbol(
         signature,
         depth,
     });
-    qualified.push(qname);
+    out.qualified.push(qname);
+    true
 }
 
 #[cfg(feature = "ast")]
@@ -448,15 +652,26 @@ fn walk_node(
     lang: Lang,
     parent: Option<&str>,
     depth: usize,
-    symbols: &mut Vec<OutlineSymbol>,
-    qualified: &mut Vec<String>,
+    out: &mut WalkOut,
 ) {
+    if depth >= MAX_AST_DEPTH {
+        out.truncated = true;
+        return;
+    }
+    if out.symbols.len() >= MAX_EXTRACTED_SYMBOLS {
+        out.truncated = true;
+        return;
+    }
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
+        if out.symbols.len() >= MAX_EXTRACTED_SYMBOLS {
+            out.truncated = true;
+            break;
+        }
         match lang {
-            Lang::Rust => visit_rust(child, src, parent, depth, symbols, qualified),
-            Lang::Python => visit_python(child, src, parent, depth, symbols, qualified),
-            Lang::TsJs => visit_tsjs(child, src, parent, depth, symbols, qualified, None),
+            Lang::Rust => visit_rust(child, src, parent, depth, out),
+            Lang::Python => visit_python(child, src, parent, depth, out),
+            Lang::TsJs => visit_tsjs(child, src, parent, depth, out, None),
         }
     }
 }
@@ -467,9 +682,12 @@ fn visit_rust(
     src: &[u8],
     parent: Option<&str>,
     depth: usize,
-    symbols: &mut Vec<OutlineSymbol>,
-    qualified: &mut Vec<String>,
+    out: &mut WalkOut,
 ) {
+    if depth >= MAX_AST_DEPTH {
+        out.truncated = true;
+        return;
+    }
     let start = node.start_position().row + 1;
     let end = node.end_position().row + 1;
     match node.kind() {
@@ -481,16 +699,12 @@ fn visit_rust(
                 .trim_end_matches("_definition");
             let name = child_name(node, src);
             let sig = clean_sig(node_text(node, src));
-            push_symbol(
-                symbols, qualified, parent, "::", kind, name, start, end, sig, depth,
-            );
+            push_symbol(out, parent, "::", kind, name, start, end, sig, depth);
         }
         "function_item" | "function_signature_item" => {
             let name = child_name(node, src);
             let sig = clean_sig(node_text(node, src));
-            push_symbol(
-                symbols, qualified, parent, "::", "fn", name, start, end, sig, depth,
-            );
+            push_symbol(out, parent, "::", "fn", name, start, end, sig, depth);
         }
         "trait_item" | "mod_item" => {
             let kind = node.kind().trim_end_matches("_item");
@@ -500,19 +714,11 @@ fn visit_rust(
                 Some(p) if !p.is_empty() => format!("{p}::{name}"),
                 _ => name.clone(),
             };
-            push_symbol(
-                symbols, qualified, parent, "::", kind, name, start, end, sig, depth,
-            );
+            if !push_symbol(out, parent, "::", kind, name, start, end, sig, depth) {
+                return;
+            }
             if let Some(body) = node.child_by_field_name("body") {
-                walk_node(
-                    body,
-                    src,
-                    Lang::Rust,
-                    Some(&next_parent),
-                    depth + 1,
-                    symbols,
-                    qualified,
-                );
+                walk_node(body, src, Lang::Rust, Some(&next_parent), depth + 1, out);
             }
         }
         "impl_item" => {
@@ -543,19 +749,13 @@ fn visit_rust(
                 }
                 _ => short_target.clone(),
             };
-            push_symbol(
-                symbols, qualified, parent, "::", "impl", impl_label, start, end, sig, depth,
-            );
+            if !push_symbol(
+                out, parent, "::", "impl", impl_label, start, end, sig, depth,
+            ) {
+                return;
+            }
             if let Some(body) = node.child_by_field_name("body") {
-                walk_node(
-                    body,
-                    src,
-                    Lang::Rust,
-                    Some(&next_parent),
-                    depth + 1,
-                    symbols,
-                    qualified,
-                );
+                walk_node(body, src, Lang::Rust, Some(&next_parent), depth + 1, out);
             }
         }
         _ => {}
@@ -568,9 +768,12 @@ fn visit_python(
     src: &[u8],
     parent: Option<&str>,
     depth: usize,
-    symbols: &mut Vec<OutlineSymbol>,
-    qualified: &mut Vec<String>,
+    out: &mut WalkOut,
 ) {
+    if depth >= MAX_AST_DEPTH {
+        out.truncated = true;
+        return;
+    }
     let outer_start = node.start_position().row + 1;
     let target = if node.kind() == "decorated_definition" {
         match node.child_by_field_name("definition") {
@@ -589,9 +792,8 @@ fn visit_python(
                 Some(p) if !p.is_empty() => format!("{p}.{name}"),
                 _ => name.clone(),
             };
-            push_symbol(
-                symbols,
-                qualified,
+            if !push_symbol(
+                out,
                 parent,
                 ".",
                 "class",
@@ -600,25 +802,18 @@ fn visit_python(
                 end,
                 sig,
                 depth,
-            );
+            ) {
+                return;
+            }
             if let Some(body) = target.child_by_field_name("body") {
-                walk_node(
-                    body,
-                    src,
-                    Lang::Python,
-                    Some(&next_parent),
-                    depth + 1,
-                    symbols,
-                    qualified,
-                );
+                walk_node(body, src, Lang::Python, Some(&next_parent), depth + 1, out);
             }
         }
         "function_definition" => {
             let name = child_name(target, src);
             let sig = clean_sig(node_text(target, src));
             push_symbol(
-                symbols,
-                qualified,
+                out,
                 parent,
                 ".",
                 if parent.is_some() { "method" } else { "def" },
@@ -639,16 +834,21 @@ fn visit_tsjs(
     src: &[u8],
     parent: Option<&str>,
     depth: usize,
-    symbols: &mut Vec<OutlineSymbol>,
-    qualified: &mut Vec<String>,
+    out: &mut WalkOut,
     override_start: Option<usize>,
 ) {
+    if depth >= MAX_AST_DEPTH {
+        out.truncated = true;
+        return;
+    }
     let start = override_start.unwrap_or_else(|| node.start_position().row + 1);
     let end = node.end_position().row + 1;
     match node.kind() {
         "export_statement" => {
-            if let Some(decl) = node.child_by_field_name("declaration") {
-                visit_tsjs(decl, src, parent, depth, symbols, qualified, Some(start));
+            if let Some(decl) = node.child_by_field_name("declaration")
+                && decl.kind() != "export_statement"
+            {
+                visit_tsjs(decl, src, parent, depth, out, Some(start));
             }
         }
         "class_declaration" | "abstract_class_declaration" => {
@@ -658,19 +858,11 @@ fn visit_tsjs(
                 Some(p) if !p.is_empty() => format!("{p}.{name}"),
                 _ => name.clone(),
             };
-            push_symbol(
-                symbols, qualified, parent, ".", "class", name, start, end, sig, depth,
-            );
+            if !push_symbol(out, parent, ".", "class", name, start, end, sig, depth) {
+                return;
+            }
             if let Some(body) = node.child_by_field_name("body") {
-                walk_node(
-                    body,
-                    src,
-                    Lang::TsJs,
-                    Some(&next_parent),
-                    depth + 1,
-                    symbols,
-                    qualified,
-                );
+                walk_node(body, src, Lang::TsJs, Some(&next_parent), depth + 1, out);
             }
         }
         "interface_declaration" | "type_alias_declaration" | "enum_declaration" => {
@@ -680,9 +872,7 @@ fn visit_tsjs(
                 .trim_end_matches("_alias");
             let name = child_name(node, src);
             let sig = clean_sig(node_text(node, src));
-            push_symbol(
-                symbols, qualified, parent, ".", kind, name, start, end, sig, depth,
-            );
+            push_symbol(out, parent, ".", kind, name, start, end, sig, depth);
         }
         "function_declaration" | "generator_function_declaration" | "method_definition" => {
             let name = child_name(node, src);
@@ -692,9 +882,7 @@ fn visit_tsjs(
             } else {
                 "function"
             };
-            push_symbol(
-                symbols, qualified, parent, ".", kind, name, start, end, sig, depth,
-            );
+            push_symbol(out, parent, ".", kind, name, start, end, sig, depth);
         }
         "lexical_declaration" | "variable_declaration" => {
             let mut cursor = node.walk();
@@ -712,9 +900,9 @@ fn visit_tsjs(
                     let name = child_name(decl, src);
                     if !name.is_empty() {
                         let sig = clean_sig(node_text(node, src));
-                        push_symbol(
-                            symbols, qualified, parent, ".", "fn", name, start, end, sig, depth,
-                        );
+                        if !push_symbol(out, parent, ".", "fn", name, start, end, sig, depth) {
+                            break;
+                        }
                     }
                 }
             }
@@ -732,6 +920,7 @@ mod tests {
         let md = "# Title\nintro\n## Section A\nbody a\n```md\n# Not A Heading\n```\n## Section B\nbody b\n";
         let out = extract(Path::new("README.md"), md).unwrap();
         assert_eq!(out.language, "markdown");
+        assert!(!out.truncated);
         assert_eq!(out.symbols.len(), 3);
         assert_eq!(out.symbols[1].name, "Section A");
         assert_eq!(out.symbols[1].start_line, 3);
@@ -740,9 +929,52 @@ mod tests {
         let toml = "[package]\nname = \"reach\"\n\n[dependencies]\nserde = \"1\"\n";
         let tout = extract(Path::new("Cargo.toml"), toml).unwrap();
         assert_eq!(tout.language, "toml");
+        assert!(!tout.truncated);
         assert_eq!(tout.symbols.len(), 2);
         assert_eq!(tout.symbols[0].name, "package");
         assert_eq!(tout.symbols[0].end_line, 3);
+    }
+
+    #[test]
+    fn markdown_caps_symbols_tracks_fences_strips_bom_and_skips_doc_expansion() {
+        let mut huge = String::with_capacity(20_000 * 4);
+        for _ in 0..20_000 {
+            huge.push_str("# h\n");
+        }
+        let capped = extract(Path::new("big.md"), &huge).unwrap();
+        assert!(capped.truncated);
+        assert_eq!(capped.symbols.len(), MAX_EXTRACTED_SYMBOLS);
+
+        let fenced = "\u{feff}# First\n## Second\n````md\n```\n# Inside Fence\n````\n### Third\n";
+        let out = extract(Path::new("doc.md"), fenced).unwrap();
+        let names: Vec<&str> = out.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["First", "Second", "Third"]);
+        let (s, _) = resolve_symbol(Path::new("doc.md"), fenced, "Second").unwrap();
+        assert_eq!(s, 2, "markdown must not expand into previous # heading");
+    }
+
+    #[test]
+    fn toml_strips_trailing_comments_and_ignores_multiline_arrays() {
+        let toml = "\u{feff}[package] # comment\nitems = [\n  [1, 2],\n  \"[not_a_section]\",\n]\n[[bin]] # binary target\nname = \"reach\"\n";
+        let out = extract(Path::new("Cargo.toml"), toml).unwrap();
+        let names: Vec<&str> = out.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["package", "bin"]);
+    }
+
+    #[cfg(feature = "ast")]
+    #[test]
+    fn deeply_nested_rust_mods_do_not_crash() {
+        let mut src = String::with_capacity(5000 * 8 + 5000);
+        for _ in 0..5000 {
+            src.push_str("mod a { ");
+        }
+        for _ in 0..5000 {
+            src.push('}');
+        }
+        if let Ok(out) = extract(Path::new("deep.rs"), &src) {
+            assert!(out.truncated);
+            assert!(out.symbols.len() <= MAX_EXTRACTED_SYMBOLS);
+        }
     }
 
     #[cfg(feature = "ast")]

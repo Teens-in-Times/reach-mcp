@@ -1,4 +1,4 @@
-use super::{PRUNED_DIRECTORIES, resolve};
+use super::{is_pruned_dir, resolve};
 use crate::{
     changes,
     error::{Failure, Result},
@@ -36,6 +36,8 @@ pub struct SearchMatch {
     pub before: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,7 +95,7 @@ fn is_jump_safe(pattern: &str, fixed_strings: bool) -> bool {
     }
     const UNSAFE_SUBSTRINGS: &[&str] = &[
         "^", "$", "\\A", "\\z", "\\Z", "\\n", "\\r", "\\s", "\\W", "\\D", "[^", "(?", "[[:", "\\p",
-        "\\P",
+        "\\P", "\\x", "\\u", "\\U", "\\b", "\\B",
     ];
     !UNSAFE_SUBSTRINGS.iter().any(|s| pattern.contains(s))
 }
@@ -147,7 +149,9 @@ pub fn search(cwd: &Path, query: Search<'_>, policy: &Policy) -> Result<SearchRe
                 .size_limit(2 * 1024 * 1024)
                 .build()
                 .map_err(|e| Failure::invalid(e.to_string()))?;
-            let jump_safe = is_jump_safe(pattern, a.fixed_strings);
+            let jump_safe = is_jump_safe(pattern, a.fixed_strings)
+                && (a.fixed_strings
+                    || (!regex.is_match(b"") && !regex.is_match(b"\n") && !regex.is_match(b"\r")));
             let literal = if a.fixed_strings && !a.case_insensitive && jump_safe {
                 Some(memmem::Finder::new(pattern.as_bytes()).into_owned())
             } else {
@@ -171,7 +175,12 @@ pub fn search(cwd: &Path, query: Search<'_>, policy: &Policy) -> Result<SearchRe
     }
 }
 
-fn configure_walker(root: &Path, include_ignored: bool) -> WalkBuilder {
+fn configure_walker(
+    root: &Path,
+    include_ignored: bool,
+    policy: &Policy,
+    no_denied: bool,
+) -> WalkBuilder {
     let mut wb = WalkBuilder::new(root);
     wb.hidden(false)
         .follow_links(false)
@@ -183,6 +192,20 @@ fn configure_walker(root: &Path, include_ignored: bool) -> WalkBuilder {
             .git_exclude(false)
             .parents(false);
     }
+    let pol = policy.clone();
+    wb.filter_entry(move |e| {
+        if !no_denied && !pol.allows_walk(e.path()) {
+            return false;
+        }
+        if !include_ignored
+            && e.depth() > 0
+            && e.file_type().is_some_and(|t| t.is_dir())
+            && is_pruned_dir(e.file_name().to_str().unwrap_or(""))
+        {
+            return false;
+        }
+        true
+    });
     wb
 }
 
@@ -197,9 +220,7 @@ fn choose_walk_threads(root: &Path, include_ignored: bool, is_grep: bool) -> usi
     for entry in rd.take(64).flatten() {
         if let Ok(ft) = entry.file_type() {
             if ft.is_dir() {
-                if include_ignored
-                    || !PRUNED_DIRECTORIES.contains(&entry.file_name().to_str().unwrap_or(""))
-                {
+                if include_ignored || !is_pruned_dir(entry.file_name().to_str().unwrap_or("")) {
                     subdirs += 1;
                 }
             } else if ft.is_file() {
@@ -278,7 +299,7 @@ impl GlobThread<'_> {
         if !job.include_ignored
             && e.depth() > 0
             && ft.is_some_and(|t| t.is_dir())
-            && PRUNED_DIRECTORIES.contains(&e.file_name().to_str().unwrap_or(""))
+            && is_pruned_dir(e.file_name().to_str().unwrap_or(""))
         {
             return WalkState::Skip;
         }
@@ -314,6 +335,7 @@ impl GlobThread<'_> {
             line_truncated: None,
             before: Vec::new(),
             after: Vec::new(),
+            snippet: None,
         });
         WalkState::Continue
     }
@@ -355,27 +377,13 @@ fn search_glob(
         matches: Mutex::new(Vec::new()),
     };
     let threads = choose_walk_threads(root, include_ignored, false);
+    let mut wb = configure_walker(root, include_ignored, policy, no_denied);
     if threads <= 1 {
         let mut visitor = GlobThread {
             job: &job,
             local: Vec::new(),
             local_visited: 0,
         };
-        let mut wb = configure_walker(root, include_ignored);
-        let pol = policy.clone();
-        wb.filter_entry(move |e| {
-            if !no_denied && !pol.allows_walk(e.path()) {
-                return false;
-            }
-            if !include_ignored
-                && e.depth() > 0
-                && e.file_type().is_some_and(|t| t.is_dir())
-                && PRUNED_DIRECTORIES.contains(&e.file_name().to_str().unwrap_or(""))
-            {
-                return false;
-            }
-            true
-        });
         for entry in wb.build() {
             if matches!(visitor.visit_entry(entry), WalkState::Quit) {
                 break;
@@ -383,7 +391,6 @@ fn search_glob(
         }
         drop(visitor);
     } else {
-        let mut wb = configure_walker(root, include_ignored);
         wb.threads(threads);
         wb.build_parallel().visit(&mut GlobBuilder(&job));
     }
@@ -586,7 +593,7 @@ impl GrepThread<'_> {
         if !job.include_ignored
             && e.depth() > 0
             && ft.is_some_and(|t| t.is_dir())
-            && PRUNED_DIRECTORIES.contains(&e.file_name().to_str().unwrap_or(""))
+            && is_pruned_dir(e.file_name().to_str().unwrap_or(""))
         {
             return WalkState::Skip;
         }
@@ -620,6 +627,9 @@ impl GrepThread<'_> {
             .scratch
             .strip_prefix(b"\xef\xbb\xbf")
             .unwrap_or(&self.scratch);
+        if body_bytes.is_empty() {
+            return WalkState::Continue;
+        }
         let Some(first_start) = self.find_first(body_bytes) else {
             return WalkState::Continue;
         };
@@ -648,6 +658,7 @@ impl GrepThread<'_> {
                 line_truncated: None,
                 before: Vec::new(),
                 after: Vec::new(),
+                snippet: None,
             });
             return WalkState::Continue;
         }
@@ -676,14 +687,41 @@ impl GrepThread<'_> {
                 let (shown, line_truncated) = truncate_chars(line, 1500);
                 let b_start = i.saturating_sub(job.context);
                 let a_end = (i + 1 + job.context).min(all_lines.len());
-                let before = all_lines[b_start..i]
+                let before: Vec<String> = all_lines[b_start..i]
                     .iter()
                     .map(|l| truncate_chars(l, 500).0)
                     .collect();
-                let after = all_lines[(i + 1)..a_end]
+                let after: Vec<String> = all_lines[(i + 1)..a_end]
                     .iter()
                     .map(|l| truncate_chars(l, 500).0)
                     .collect();
+                let snippet = if !before.is_empty() || !after.is_empty() {
+                    let max_ln = a_end;
+                    let width = max_ln.to_string().len();
+                    let mut buf = String::new();
+                    for (off, l) in before.iter().enumerate() {
+                        let ln = b_start + off + 1;
+                        let _ = std::fmt::Write::write_fmt(
+                            &mut buf,
+                            format_args!(" {ln:>width$}: {l}\n"),
+                        );
+                    }
+                    let match_ln = i + 1;
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut buf,
+                        format_args!(">{match_ln:>width$}: {shown}"),
+                    );
+                    for (off, l) in after.iter().enumerate() {
+                        let ln = match_ln + off + 1;
+                        let _ = std::fmt::Write::write_fmt(
+                            &mut buf,
+                            format_args!("\n {ln:>width$}: {l}"),
+                        );
+                    }
+                    Some(buf)
+                } else {
+                    None
+                };
                 self.local.push(SearchMatch {
                     path: rel_path.clone(),
                     line: Some(i + 1),
@@ -691,6 +729,7 @@ impl GrepThread<'_> {
                     line_truncated: line_truncated.then_some(true),
                     before,
                     after,
+                    snippet,
                 });
             }
         } else if job.jump_safe {
@@ -711,7 +750,10 @@ impl GrepThread<'_> {
                 cursor_line += memchr::memchr_iter(b'\n', &b[cursor_byte..line_start]).count();
                 let line_end_nl =
                     memchr::memchr(b'\n', &b[m_start..]).map_or(b.len(), |rel| m_start + rel);
-                let line_end = if line_end_nl > line_start && b[line_end_nl - 1] == b'\r' {
+                let line_end = if line_end_nl < b.len()
+                    && line_end_nl > line_start
+                    && b[line_end_nl - 1] == b'\r'
+                {
                     line_end_nl - 1
                 } else {
                     line_end_nl
@@ -734,8 +776,9 @@ impl GrepThread<'_> {
                     line_truncated: line_truncated.then_some(true),
                     before: Vec::new(),
                     after: Vec::new(),
+                    snippet: None,
                 });
-                if line_end_nl >= b.len() {
+                if line_end_nl + 1 >= b.len() {
                     break;
                 }
                 cursor_byte = line_end_nl + 1;
@@ -768,6 +811,7 @@ impl GrepThread<'_> {
                     line_truncated: line_truncated.then_some(true),
                     before: Vec::new(),
                     after: Vec::new(),
+                    snippet: None,
                 });
             }
         }
@@ -841,6 +885,7 @@ fn search_grep(
         matches: Mutex::new(Vec::new()),
     };
     let threads = choose_walk_threads(root, include_ignored, true);
+    let mut wb = configure_walker(root, include_ignored, policy, no_denied);
     if threads <= 1 {
         let mut visitor = GrepThread {
             job: &job,
@@ -848,21 +893,6 @@ fn search_grep(
             scratch: Vec::with_capacity(64 * 1024),
             local_visited: 0,
         };
-        let mut wb = configure_walker(root, include_ignored);
-        let pol = policy.clone();
-        wb.filter_entry(move |e| {
-            if !no_denied && !pol.allows_walk(e.path()) {
-                return false;
-            }
-            if !include_ignored
-                && e.depth() > 0
-                && e.file_type().is_some_and(|t| t.is_dir())
-                && PRUNED_DIRECTORIES.contains(&e.file_name().to_str().unwrap_or(""))
-            {
-                return false;
-            }
-            true
-        });
         for entry in wb.build() {
             if matches!(visitor.visit_entry(entry), WalkState::Quit) {
                 break;
@@ -870,7 +900,6 @@ fn search_grep(
         }
         drop(visitor);
     } else {
-        let mut wb = configure_walker(root, include_ignored);
         wb.threads(threads);
         wb.build_parallel().visit(&mut GrepBuilder(&job));
     }
@@ -892,11 +921,11 @@ fn search_grep(
             .sum();
         let size =
             m.path.as_os_str().len() + m.text.as_ref().map_or(0, String::len) + ctx_bytes + 48;
-        if kept.len() >= max || size > budget {
+        if kept.len() >= max || (size > budget && !kept.is_empty()) {
             truncated = true;
             break;
         }
-        budget -= size;
+        budget = budget.saturating_sub(size);
         kept.push(m);
     }
     // Lazy SHA-256: compute short hashes ONLY for the final kept unique files (<= 32)

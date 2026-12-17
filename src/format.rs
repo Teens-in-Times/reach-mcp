@@ -279,10 +279,13 @@ fn render_read(batch: &ReadBatch) -> String {
                     code_name(e.error.code),
                     e.error.message
                 );
+                if !e.error.recovery.is_empty() {
+                    let _ = writeln!(out, "Hint: {}", e.error.recovery);
+                }
             }
         }
     }
-    out.trim_end().to_owned()
+    out.trim_end_matches('\n').to_owned()
 }
 
 fn render_glob(r: &SearchResult) -> String {
@@ -303,7 +306,7 @@ fn render_glob(r: &SearchResult) -> String {
     for m in &r.matches {
         let _ = writeln!(out, "{}", rel_slash(&m.path));
     }
-    out.trim_end().to_owned()
+    out.trim_end_matches('\n').to_owned()
 }
 
 fn render_grep(r: &SearchResult) -> String {
@@ -364,12 +367,13 @@ fn render_grep(r: &SearchResult) -> String {
             }
         }
     }
-    out.trim_end().to_owned()
+    out.trim_end_matches('\n').to_owned()
 }
 
 fn render_command(out: &mut String, task_id: uuid::Uuid, c: &CommandOutput) {
     let both = !c.stdout.is_empty() && !c.stderr.is_empty();
-    if !c.stdout.is_empty() || c.stdout_tail.is_some() {
+    let stdout_has_more = c.stdout_bytes > c.stdout_next_offset;
+    if !c.stdout.is_empty() || c.stdout_tail.is_some() || stdout_has_more {
         if both {
             out.push_str("--- stdout ---\n");
         }
@@ -391,9 +395,17 @@ fn render_command(out: &mut String, task_id: uuid::Uuid, c: &CommandOutput) {
             if !tail.ends_with('\n') {
                 out.push('\n');
             }
+        } else if stdout_has_more {
+            let omitted = c.stdout_bytes.saturating_sub(c.stdout_next_offset);
+            let _ = writeln!(
+                out,
+                "... [{omitted} bytes truncated; Poll(task_id={task_id}, stdout_offset={})] ...",
+                c.stdout_next_offset
+            );
         }
     }
-    if !c.stderr.is_empty() || c.stderr_tail.is_some() {
+    let stderr_has_more = c.stderr_bytes > c.stderr_next_offset;
+    if !c.stderr.is_empty() || c.stderr_tail.is_some() || stderr_has_more {
         out.push_str("--- stderr ---\n");
         out.push_str(&c.stderr);
         if !c.stderr.is_empty() && !c.stderr.ends_with('\n') {
@@ -413,6 +425,13 @@ fn render_command(out: &mut String, task_id: uuid::Uuid, c: &CommandOutput) {
             if !tail.ends_with('\n') {
                 out.push('\n');
             }
+        } else if stderr_has_more {
+            let omitted = c.stderr_bytes.saturating_sub(c.stderr_next_offset);
+            let _ = writeln!(
+                out,
+                "... [{omitted} stderr bytes truncated; Poll(task_id={task_id}, stderr_offset={})] ...",
+                c.stderr_next_offset
+            );
         }
     }
     let mut notes = Vec::new();
@@ -448,10 +467,12 @@ fn render_command(out: &mut String, task_id: uuid::Uuid, c: &CommandOutput) {
 
 fn render_file_receipt(out: &mut String, f: &FileReceipt) {
     let _ = write!(out, "{} {}", outcome_name(f.outcome), display_path(&f.path));
-    if let Some(sha) = &f.proposed_sha256 {
-        let _ = write!(out, " v={}", crate::changes::short_hash(sha));
-    } else if f.before_sha256.is_some() {
-        out.push_str(" (deleted)");
+    if matches!(f.outcome, Outcome::Planned | Outcome::Applied) {
+        if let Some(sha) = &f.proposed_sha256 {
+            let _ = write!(out, " v={}", crate::changes::short_hash(sha));
+        } else if f.before_sha256.is_some() {
+            out.push_str(" (deleted)");
+        }
     }
     if f.added_lines > 0 || f.removed_lines > 0 {
         let _ = write!(out, " (+{}/-{})", f.added_lines, f.removed_lines);
@@ -533,8 +554,12 @@ fn render_report(r: &Report) -> String {
         Phase::Failed { error, result } | Phase::Unknown { error, result } => {
             let routine_nonzero_exit = matches!(
                 (&r.phase, result),
-                (Phase::Failed { .. }, Some(TaskOutput::Command(_)))
-                    if error.code == Code::ExecutionFailed
+                (Phase::Failed { .. }, Some(TaskOutput::Command(c)))
+                    if error.code == Code::ExecutionFailed && c.exit_code.is_some()
+            );
+            let receipt_has_error = matches!(
+                result,
+                Some(TaskOutput::Files(rc)) if rc.error.is_some()
             );
             if let Some(res) = result {
                 match res {
@@ -542,7 +567,7 @@ fn render_report(r: &Report) -> String {
                     TaskOutput::Files(rc) => render_receipt(&mut out, rc),
                 }
             }
-            if !routine_nonzero_exit {
+            if !routine_nonzero_exit && !receipt_has_error {
                 let _ = writeln!(out, "{}", failure(error));
             }
         }
@@ -568,7 +593,7 @@ fn render_report(r: &Report) -> String {
             out.push_str("Task payload expired; retry identity retained.\n");
         }
     }
-    out.trim_end().to_owned()
+    out.trim_end_matches('\n').to_owned()
 }
 
 fn render_tasks(t: &TasksReply) -> String {
@@ -586,7 +611,7 @@ fn render_tasks(t: &TasksReply) -> String {
                     display_path(&s.cwd)
                 );
             }
-            out.trim_end().to_owned()
+            out.trim_end_matches('\n').to_owned()
         }
     }
 }
@@ -641,7 +666,23 @@ fn render_poll(p: &PollReport) -> String {
     let _ = writeln!(out, " task={}]", p.task.task_id);
     render_page(&mut out, "stdout", &p.output.stdout);
     render_page(&mut out, "stderr", &p.output.stderr);
-    out.trim_end().to_owned()
+    match &p.task.phase {
+        Phase::Failed { error, result } | Phase::Unknown { error, result } => {
+            let routine_nonzero_exit = matches!(
+                (&p.task.phase, result),
+                (Phase::Failed { .. }, Some(TaskOutput::Command(c)))
+                    if error.code == Code::ExecutionFailed && c.exit_code.is_some()
+            );
+            if !routine_nonzero_exit {
+                let _ = writeln!(out, "{}", failure(error));
+            }
+        }
+        Phase::Interrupted { error } => {
+            let _ = writeln!(out, "{}", failure(error));
+        }
+        _ => {}
+    }
+    out.trim_end_matches('\n').to_owned()
 }
 
 fn render_mutation(m: &MutationReply) -> String {
@@ -653,7 +694,7 @@ fn render_mutation(m: &MutationReply) -> String {
                 format!("[{}]\n", if r.success { "ok" } else { "failed" })
             };
             render_receipt(&mut out, r);
-            out.trim_end().to_owned()
+            out.trim_end_matches('\n').to_owned()
         }
         MutationReply::Task(r) => render_report(r),
     }
@@ -735,7 +776,7 @@ fn render_terminals(l: &TerminalList) -> String {
     for t in &l.terminals {
         let _ = writeln!(out, "{}", render_terminal(t));
     }
-    out.trim_end().to_owned()
+    out.trim_end_matches('\n').to_owned()
 }
 
 fn render_terminal_read(r: &ReadReceipt) -> String {
@@ -801,7 +842,10 @@ fn render_terminal_read(r: &ReadReceipt) -> String {
         }
         let _ = writeln!(out, ") ---\n{}", st.data_base64);
     }
-    out.trim_end().to_owned()
+    if let Some(err) = &r.terminal.error {
+        let _ = writeln!(out, "{}", failure(err));
+    }
+    out.trim_end_matches('\n').to_owned()
 }
 
 fn render_terminal_input(r: &crate::terminal::InputReceipt) -> String {
@@ -843,7 +887,7 @@ fn render_inspection(i: &Inspection) -> String {
             render_version(&f.current)
         );
     }
-    out.trim_end().to_owned()
+    out.trim_end_matches('\n').to_owned()
 }
 
 fn render_recovery(r: &RecoveryReply) -> String {

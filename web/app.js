@@ -2,12 +2,38 @@
 
 const $ = id => document.getElementById(id);
 
+const SESSION_STORAGE_KEY = 'reach_session';
+const CSRF_STORAGE_KEY = 'reach_csrf';
+
+let session = '';
 let csrf = '';
 let snapshot = null;
 let currentSecret = '';
 let editingRootsId = '';
 let toastTimer = null;
 let refreshing = false;
+
+function loadStoredAuth() {
+  try {
+    session = sessionStorage.getItem(SESSION_STORAGE_KEY) || '';
+    csrf = sessionStorage.getItem(CSRF_STORAGE_KEY) || '';
+  } catch {
+    // Ignore restricted storage contexts.
+  }
+}
+
+function saveStoredAuth(nextSession, nextCsrf) {
+  session = nextSession || '';
+  csrf = nextCsrf || '';
+  try {
+    if (session) sessionStorage.setItem(SESSION_STORAGE_KEY, session);
+    else sessionStorage.removeItem(SESSION_STORAGE_KEY);
+    if (csrf) sessionStorage.setItem(CSRF_STORAGE_KEY, csrf);
+    else sessionStorage.removeItem(CSRF_STORAGE_KEY);
+  } catch {
+    // Ignore restricted storage contexts.
+  }
+}
 
 const statusText = {
   queued: '排队中',
@@ -85,10 +111,19 @@ function initTheme() {
 }
 
 function locked(message) {
+  for (const dialog of document.querySelectorAll('dialog')) {
+    if (dialog.open) {
+      try {
+        dialog.close();
+      } catch {
+        dialog.open = false;
+      }
+    }
+  }
   $('workspace').hidden = true;
   $('locked').hidden = false;
   $('logout').hidden = true;
-  csrf = '';
+  saveStoredAuth('', '');
   if (message) $('login-message').textContent = message;
 }
 
@@ -99,16 +134,27 @@ async function api(path, body) {
     redirect: 'error',
     headers: {},
   };
+  if (session) {
+    options.headers['X-Reach-Session'] = session;
+  }
   if (body !== undefined) {
     options.method = 'POST';
-    options.headers = {
-      'Content-Type': 'application/json',
-      'X-Reach-CSRF': csrf,
-    };
+    options.headers['Content-Type'] = 'application/json';
+    if (csrf) {
+      options.headers['X-Reach-CSRF'] = csrf;
+    }
     options.body = JSON.stringify(body);
   }
   const response = await fetch(path, options);
-  const data = await response.json();
+  const text = await response.text();
+  let data = {};
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = { error: text };
+    }
+  }
   if (!response.ok) {
     if (response.status === 401) locked(data.error);
     throw new Error(data.error || '请求失败');
@@ -329,7 +375,9 @@ function renderTasks(s) {
 
 function render(s) {
   snapshot = s;
-  csrf = s.csrf;
+  if (s.csrf) {
+    saveStoredAuth(session, s.csrf);
+  }
   $('locked').hidden = true;
   $('workspace').hidden = false;
   $('logout').hidden = false;
@@ -370,7 +418,7 @@ async function refresh() {
   try {
     render(await api('/api/state'));
   } catch (err) {
-    if (csrf) toast(err.message);
+    if (session) toast(err.message);
   } finally {
     refreshing = false;
   }
@@ -445,7 +493,7 @@ function bindEvents() {
         .split(/\r?\n/)
         .map(x => x.trim())
         .filter(Boolean);
-      await api(`/api/credentials/${editingRootsId}/roots`, { roots });
+      await api(`/api/credentials/${encodeURIComponent(editingRootsId)}/roots`, { roots });
       $('roots-dialog').close();
       toast('工作目录已热更新');
       await refresh();
@@ -472,7 +520,7 @@ function bindEvents() {
       ask(
         `撤销「${client.label}」？`,
         '该钥匙将立即无法提交新调用。已经运行的任务不会自动取消，其他客户端不受影响。',
-        () => api(`/api/credentials/${client.id}/revoke`, {})
+        () => api(`/api/credentials/${encodeURIComponent(client.id)}/revoke`, {})
       );
     } else {
       ask(
@@ -480,7 +528,7 @@ function bindEvents() {
         '保留原来的任务归属和权限，立即撤销旧钥匙。生成后请更新 agent 的连接配置。',
         async () =>
           showSecret(
-            await api(`/api/credentials/${client.id}/rotate`, {
+            await api(`/api/credentials/${encodeURIComponent(client.id)}/rotate`, {
               remote: !!snapshot.ssh_mcp,
             })
           )
@@ -494,7 +542,7 @@ function bindEvents() {
       ask(
         '关闭这个终端？',
         '将终止该 PTY 及其全部子进程树，终端会话不可恢复。',
-        () => api(`/api/terminals/${btn.dataset.id}/close`, {})
+        () => api(`/api/terminals/${encodeURIComponent(btn.dataset.id)}/close`, {})
       );
     }
   });
@@ -505,7 +553,7 @@ function bindEvents() {
       ask(
         '停止这个任务？',
         '将终止该命令及其子进程。其他任务和 SSH 连接保持运行。',
-        () => api(`/api/tasks/${btn.dataset.id}/cancel`, {})
+        () => api(`/api/tasks/${encodeURIComponent(btn.dataset.id)}/cancel`, {})
       );
     }
   });
@@ -524,6 +572,7 @@ function bindEvents() {
 }
 
 initTheme();
+loadStoredAuth();
 bindEvents();
 
 (async () => {
@@ -534,7 +583,7 @@ bindEvents();
   if (ticket) {
     try {
       const data = await api('/api/login', { ticket });
-      csrf = data.csrf;
+      saveStoredAuth(data.session, data.csrf);
     } catch (err) {
       locked(err.message);
       return;
@@ -544,5 +593,5 @@ bindEvents();
 })();
 
 setInterval(() => {
-  if (csrf && !document.hidden) refresh();
+  if (session && csrf && !document.hidden) refresh();
 }, 5000);

@@ -7,7 +7,7 @@ use serde_json::value::RawValue;
 use std::{
     alloc::{Layout, alloc, alloc_zeroed, dealloc},
     cmp::Reverse,
-    collections::{BinaryHeap, HashMap},
+    collections::{BinaryHeap, HashMap, HashSet},
     ffi::c_void,
     ptr::null_mut,
     sync::{
@@ -32,6 +32,7 @@ struct RuntimeState {
     pending_tool_input_bytes: usize,
     pending_timeouts: HashMap<u64, v8::Global<v8::Function>>,
     timer_heap: BinaryHeap<Reverse<(Instant, u64)>>,
+    initial_store_keys: HashSet<String>,
     stored_values: HashMap<String, (SharedRawJson, usize)>,
     stored_writes: HashMap<String, (Option<(SharedRawJson, usize)>, u64)>,
     stored_write_seq: u64,
@@ -51,6 +52,8 @@ struct RuntimeState {
     started_at: Instant,
     oom_flag: Arc<AtomicBool>,
     terminated_flag: Arc<AtomicBool>,
+    yield_sent_this_turn: bool,
+    yield_queued: Option<Arc<AtomicBool>>,
 }
 
 enum CompletionState {
@@ -62,6 +65,7 @@ enum CompletionState {
 pub(crate) async fn spawn_runtime(
     spec: RuntimeSpec,
     terminated_flag: Arc<AtomicBool>,
+    yield_queued: Arc<AtomicBool>,
     event_tx: tokio::sync::mpsc::UnboundedSender<RuntimeEvent>,
 ) -> Result<(std_mpsc::Sender<RuntimeCommand>, v8::IsolateHandle), String> {
     use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -81,6 +85,7 @@ pub(crate) async fn spawn_runtime(
             let res = catch_unwind(AssertUnwindSafe(|| {
                 let _ = run_warm_isolate(
                     terminated_flag,
+                    Some(yield_queued),
                     command_rx,
                     |iso_handle| {
                         if handle_tx
@@ -239,6 +244,7 @@ impl Drop for GuardedIsolate {
 /// Returning `Ok(None)` shuts the isolate down cleanly without running user code.
 pub(crate) fn run_warm_isolate(
     terminated_flag: Arc<AtomicBool>,
+    yield_queued: Option<Arc<AtomicBool>>,
     command_rx: std_mpsc::Receiver<RuntimeCommand>,
     on_ready: impl FnOnce(v8::IsolateHandle) -> Result<Option<RuntimeSpec>, String>,
     event_sink: EventSink,
@@ -287,6 +293,7 @@ pub(crate) fn run_warm_isolate(
             stored_values,
             inputs,
         } = spec;
+        let initial_store_keys: HashSet<String> = stored_values.keys().cloned().collect();
         let stored_total_bytes: usize = stored_values.iter().map(|(k, (_, b))| k.len() + *b).sum();
         scope.set_slot(RuntimeState {
             event_sink,
@@ -294,6 +301,7 @@ pub(crate) fn run_warm_isolate(
             pending_tool_input_bytes: 0,
             pending_timeouts: HashMap::new(),
             timer_heap: BinaryHeap::new(),
+            initial_store_keys,
             stored_values,
             stored_writes: HashMap::new(),
             stored_write_seq: 0,
@@ -313,6 +321,8 @@ pub(crate) fn run_warm_isolate(
             started_at: Instant::now(),
             oom_flag: Arc::clone(&oom_flag),
             terminated_flag: Arc::clone(&terminated_flag),
+            yield_sent_this_turn: false,
+            yield_queued,
         });
 
         if let Err(err) = install_inputs(scope, install_inputs_fn, &inputs) {
@@ -406,6 +416,9 @@ fn drive_isolate(
             if is_terminated(scope) {
                 return;
             }
+            if let Some(s) = scope.get_slot_mut::<RuntimeState>() {
+                s.yield_sent_this_turn = false;
+            }
             v8::scope!(let iter_scope, scope);
             if let Err(err) = invoke_timeout(iter_scope, id) {
                 send_result(iter_scope, Some(err));
@@ -419,7 +432,10 @@ fn drive_isolate(
             return;
         }
 
-        // 2. Block until the next host command or earliest scheduled timer.
+        // 2. Flush buffered text output and block until the next host command or timer.
+        if let Some(s) = scope.get_slot_mut::<RuntimeState>() {
+            s.event_sink.flush();
+        }
         let next_deadline = scope.get_slot_mut::<RuntimeState>().and_then(|s| {
             while let Some(&Reverse((when, id))) = s.timer_heap.peek() {
                 if s.pending_timeouts.contains_key(&id) {
@@ -429,6 +445,16 @@ fn drive_isolate(
             }
             None
         });
+        let no_pending_tools = scope
+            .get_slot::<RuntimeState>()
+            .is_some_and(|s| s.pending_tool_calls.is_empty());
+        if next_deadline.is_none() && no_pending_tools {
+            send_result(
+                scope,
+                Some("Top-level await never settled (no pending tool calls or timers)".to_string()),
+            );
+            return;
+        }
         let command = match next_deadline {
             Some(when) => {
                 let wait = when.saturating_duration_since(Instant::now());
@@ -445,6 +471,9 @@ fn drive_isolate(
         };
         if is_terminated(scope) {
             break;
+        }
+        if let Some(s) = scope.get_slot_mut::<RuntimeState>() {
+            s.yield_sent_this_turn = false;
         }
         v8::scope!(let iter_scope, scope);
         match command {
@@ -771,13 +800,13 @@ fn resolve_tool(
                     && let (Some(k), Some(v)) =
                         (v8::String::new(&tc, "code"), v8::String::new(&tc, &c))
                 {
-                    let _ = obj.set(&tc, k.into(), v.into());
+                    let _ = obj.create_data_property(&tc, k.into(), v.into());
                 }
                 if let Some(r) = recovery
                     && let (Some(k), Some(v)) =
                         (v8::String::new(&tc, "recovery"), v8::String::new(&tc, &r))
                 {
-                    let _ = obj.set(&tc, k.into(), v.into());
+                    let _ = obj.create_data_property(&tc, k.into(), v.into());
                 }
             }
             resolver.reject(&tc, err);
@@ -1036,19 +1065,29 @@ fn text_callback(
 
     match stringify_v8_truncated(scope, val, remain) {
         Ok(Some((s, cut))) => emit_text(scope, s, cut),
-        Ok(None) => {
-            if !scope.is_execution_terminating() {
+        Ok(None) | Err(_) => {
+            if !scope.is_execution_terminating()
+                && !scope
+                    .get_slot::<RuntimeState>()
+                    .is_some_and(|s| s.exit_requested)
+            {
                 let tc = std::pin::pin!(v8::TryCatch::new(scope));
                 let mut tc = tc.init();
-                let s = val.to_rust_string_lossy(&tc);
-                if tc.has_terminated() || !tc.can_continue() {
+                if let Some(s) = val.to_string(&tc) {
+                    if tc.has_terminated() || !tc.can_continue() {
+                        tc.rethrow();
+                        return;
+                    }
+                    let (kept, cut) = copy_v8_string_truncated(&mut tc, s, remain);
+                    emit_text(&mut tc, kept, cut);
+                } else if tc.has_terminated() || !tc.can_continue() {
                     tc.rethrow();
-                    return;
+                } else {
+                    let (kept, cut) = truncate_utf8("[object Object]", remain);
+                    emit_text(&mut tc, kept, cut);
                 }
-                emit_text(&mut tc, s, false);
             }
         }
-        Err(e) => throw_error(scope, &e),
     }
 }
 
@@ -1108,8 +1147,7 @@ fn parse_image_object(
     {
         return parse_data_uri(&url);
     }
-    let data = get_v8_string_prop(scope, obj, "data", MAX_SINGLE_IMAGE_B64_BYTES)
-        .map_err(|_| "image() payload exceeds 8 MiB limit".to_string())?
+    let data = get_v8_string_prop(scope, obj, "data", MAX_SINGLE_IMAGE_B64_BYTES)?
         .ok_or("image() object requires non-empty `data` or `image_url`")?;
     let mime = match get_v8_string_prop(scope, obj, "mimeType", 128)? {
         Some(m) => m,
@@ -1148,6 +1186,12 @@ fn content_callback(
     match kind.as_str() {
         "text" => {
             let remain = remaining_text_budget(scope);
+            if remain == 0 {
+                if let Some(state) = scope.get_slot_mut::<RuntimeState>() {
+                    mark_truncated(state);
+                }
+                return;
+            }
             let tc = std::pin::pin!(v8::TryCatch::new(scope));
             let mut tc = tc.init();
             let Some(k) = v8::String::new(&tc, "text") else {
@@ -1199,21 +1243,30 @@ fn store_callback(
     args: v8::FunctionCallbackArguments,
     _retval: v8::ReturnValue<v8::Value>,
 ) {
-    let Some(key_v8) = args.get(0).to_string(scope) else {
-        throw_error(scope, "store() key must be a string");
-        return;
+    let key = {
+        let tc = std::pin::pin!(v8::TryCatch::new(scope));
+        let mut tc = tc.init();
+        let Some(key_v8) = args.get(0).to_string(&tc) else {
+            if tc.has_caught() || tc.has_terminated() {
+                tc.rethrow();
+            } else {
+                throw_error(&mut tc, "store() key must be a string");
+            }
+            return;
+        };
+        if tc.has_caught() || tc.has_terminated() {
+            tc.rethrow();
+            return;
+        }
+        if key_v8.utf8_length(&tc) > MAX_STORE_KEY_BYTES {
+            throw_error(
+                &mut tc,
+                &format!("store() key exceeds {MAX_STORE_KEY_BYTES} bytes"),
+            );
+            return;
+        }
+        key_v8.to_rust_string_lossy(&tc)
     };
-    if scope.is_execution_terminating() {
-        return;
-    }
-    if key_v8.utf8_length(scope) > MAX_STORE_KEY_BYTES {
-        throw_error(
-            scope,
-            &format!("store() key exceeds {MAX_STORE_KEY_BYTES} bytes"),
-        );
-        return;
-    }
-    let key = key_v8.to_rust_string_lossy(scope);
     // `store(key, undefined)` (or omitting the value) deletes the persisted key.
     if args.length() < 2 || args.get(1).is_undefined() {
         if let Some(state) = scope.get_slot_mut::<RuntimeState>()
@@ -1223,9 +1276,13 @@ fn store_callback(
                 state.stored_total_bytes =
                     state.stored_total_bytes.saturating_sub(key.len() + prev_b);
             }
-            state.stored_write_seq += 1;
-            let seq = state.stored_write_seq;
-            state.stored_writes.insert(key, (None, seq));
+            if state.initial_store_keys.contains(&key) {
+                state.stored_write_seq += 1;
+                let seq = state.stored_write_seq;
+                state.stored_writes.insert(key, (None, seq));
+            } else {
+                state.stored_writes.remove(&key);
+            }
         }
         return;
     }
@@ -1318,18 +1375,27 @@ fn load_callback(
     args: v8::FunctionCallbackArguments,
     mut retval: v8::ReturnValue<v8::Value>,
 ) {
-    let Some(key_v8) = args.get(0).to_string(scope) else {
-        throw_error(scope, "load() key must be a string");
-        return;
+    let key = {
+        let tc = std::pin::pin!(v8::TryCatch::new(scope));
+        let mut tc = tc.init();
+        let Some(key_v8) = args.get(0).to_string(&tc) else {
+            if tc.has_caught() || tc.has_terminated() {
+                tc.rethrow();
+            } else {
+                throw_error(&mut tc, "load() key must be a string");
+            }
+            return;
+        };
+        if tc.has_caught() || tc.has_terminated() {
+            tc.rethrow();
+            return;
+        }
+        if key_v8.utf8_length(&tc) > MAX_STORE_KEY_BYTES {
+            retval.set(v8::undefined(&tc).into());
+            return;
+        }
+        key_v8.to_rust_string_lossy(&tc)
     };
-    if scope.is_execution_terminating() {
-        return;
-    }
-    if key_v8.utf8_length(scope) > MAX_STORE_KEY_BYTES {
-        retval.set(v8::undefined(scope).into());
-        return;
-    }
-    let key = key_v8.to_rust_string_lossy(scope);
     let found = scope
         .get_slot::<RuntimeState>()
         .and_then(|s| s.stored_values.get(&key))
@@ -1350,8 +1416,16 @@ fn yield_control_callback(
 ) {
     if let Some(state) = scope.get_slot_mut::<RuntimeState>()
         && !state.exit_requested
+        && !state.yield_sent_this_turn
     {
-        state.event_sink.send(RuntimeEvent::YieldRequested);
+        state.yield_sent_this_turn = true;
+        let should_send = state
+            .yield_queued
+            .as_ref()
+            .is_none_or(|f| !f.swap(true, Ordering::AcqRel));
+        if should_send {
+            state.event_sink.send(RuntimeEvent::YieldRequested);
+        }
     }
 }
 
@@ -1375,15 +1449,20 @@ fn set_timeout_callback(
         throw_error(scope, "setTimeout expects a function callback");
         return;
     };
-    let delay = args
-        .get(1)
-        .number_value(scope)
-        .filter(|n| n.is_finite() && *n > 0.0)
-        .map(|n| n.trunc().min(600_000.0) as u64)
-        .unwrap_or(0);
-    if scope.is_execution_terminating() {
-        return;
-    }
+    let delay = if args.length() < 2 || args.get(1).is_undefined() {
+        0
+    } else {
+        let tc = std::pin::pin!(v8::TryCatch::new(scope));
+        let mut tc = tc.init();
+        let num = args.get(1).number_value(&tc);
+        if tc.has_caught() || tc.has_terminated() {
+            tc.rethrow();
+            return;
+        }
+        num.filter(|n| n.is_finite() && *n > 0.0)
+            .map(|n| n.trunc().min(600_000.0) as u64)
+            .unwrap_or(0)
+    };
     let global_cb = v8::Global::new(scope, cb);
     let Some(state) = scope.get_slot_mut::<RuntimeState>() else {
         return;
@@ -1419,7 +1498,17 @@ fn clear_timeout_callback(
     if args.length() == 0 || args.get(0).is_null_or_undefined() {
         return;
     }
-    if let Some(n) = args.get(0).number_value(scope)
+    let num = {
+        let tc = std::pin::pin!(v8::TryCatch::new(scope));
+        let mut tc = tc.init();
+        let n = args.get(0).number_value(&tc);
+        if tc.has_caught() || tc.has_terminated() {
+            tc.rethrow();
+            return;
+        }
+        n
+    };
+    if let Some(n) = num
         && n.is_finite()
         && n > 0.0
     {

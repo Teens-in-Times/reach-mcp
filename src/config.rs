@@ -1,11 +1,7 @@
 use anyhow::{Result, ensure};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::{
-    net::SocketAddr,
-    path::{Path, PathBuf},
-    sync::LazyLock,
-};
+use std::{net::SocketAddr, path::PathBuf, sync::LazyLock};
 
 /// Which shell implements the Shell tool and default TerminalOpen.
 /// `Auto` prefers `pwsh` (PowerShell 7+) on Windows, falling back to `powershell` (5.1)
@@ -83,10 +79,11 @@ impl DetectedShells {
 }
 
 #[cfg(windows)]
-fn is_wsl_bash_stub(path: &Path) -> bool {
+fn is_wsl_bash_stub(path: &std::path::Path) -> bool {
     let lower = path.to_string_lossy().to_ascii_lowercase();
     lower.contains("\\windows\\system32\\bash.exe")
         || lower.contains("\\windows\\sysnative\\bash.exe")
+        || lower.contains("\\windows\\syswow64\\bash.exe")
         || lower.contains("\\windowsapps\\bash.exe")
 }
 
@@ -94,14 +91,14 @@ fn is_wsl_bash_stub(path: &Path) -> bool {
 fn detect_windows_bash() -> Option<PathBuf> {
     let search = std::env::var_os("PATH").unwrap_or_default();
     // 1. Prefer an explicit non-WSL bash.exe on PATH (e.g. Git Bash / MSYS2).
-    for dir in std::env::split_paths(&search) {
+    for dir in std::env::split_paths(&search).filter(|d| !d.as_os_str().is_empty()) {
         let candidate = dir.join("bash.exe");
         if candidate.is_file() && !is_wsl_bash_stub(&candidate) {
             return Some(candidate);
         }
     }
     // 2. Derive Git Bash from git.exe on PATH (e.g. Git/cmd/git.exe -> Git/bin/bash.exe).
-    for dir in std::env::split_paths(&search) {
+    for dir in std::env::split_paths(&search).filter(|d| !d.as_os_str().is_empty()) {
         let git = dir.join("git.exe");
         if git.is_file()
             && let Some(parent) = dir.parent()
@@ -136,13 +133,19 @@ fn detect_windows_bash() -> Option<PathBuf> {
 static DETECTED_SHELLS: LazyLock<DetectedShells> = LazyLock::new(|| {
     #[cfg(windows)]
     {
-        let dummy = Path::new(".");
+        let dummy = std::path::Path::new(".");
         let pwsh_path =
-            crate::windows_pty::resolve_executable(Path::new("pwsh.exe"), dummy, None).ok();
-        let powershell_path =
-            crate::windows_pty::resolve_executable(Path::new("powershell.exe"), dummy, None).ok();
+            crate::windows_pty::resolve_executable(std::path::Path::new("pwsh.exe"), dummy, None)
+                .ok();
+        let powershell_path = crate::windows_pty::resolve_executable(
+            std::path::Path::new("powershell.exe"),
+            dummy,
+            None,
+        )
+        .ok();
         let cmd_path =
-            crate::windows_pty::resolve_executable(Path::new("cmd.exe"), dummy, None).ok();
+            crate::windows_pty::resolve_executable(std::path::Path::new("cmd.exe"), dummy, None)
+                .ok();
         DetectedShells {
             pwsh: pwsh_path.is_some(),
             powershell: powershell_path.is_some(),
@@ -158,6 +161,7 @@ static DETECTED_SHELLS: LazyLock<DetectedShells> = LazyLock::new(|| {
         let bash_path = std::env::var_os("PATH")
             .and_then(|p| {
                 std::env::split_paths(&p)
+                    .filter(|d| !d.as_os_str().is_empty())
                     .map(|d| d.join("bash"))
                     .find(|c| c.is_file())
             })
@@ -296,6 +300,8 @@ pub struct Config {
     pub durability: Durability,
     #[serde(default)]
     pub js_engine: JsEngine,
+    #[serde(default)]
+    pub default_max_output_tokens: Option<usize>,
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -314,9 +320,22 @@ pub struct SshConfig {
     pub host_key_alias: String,
     pub remote_port: u16,
 }
+fn is_safe_ssh_token(value: &str) -> bool {
+    !value.is_empty() && !value.starts_with('-') && value.bytes().all(|b| b > 0x20 && b != 0x7f)
+}
+
 impl Config {
     pub fn validate(&self) -> Result<()> {
+        self.validate_with_options(true)
+    }
+
+    pub fn validate_with_options(&self, require_compiled_js_engine: bool) -> Result<()> {
+        ensure!(self.listen.port() > 0, "Listener port must be positive");
         if let Some(admin) = &self.admin {
+            ensure!(
+                admin.listen.port() > 0,
+                "Admin listener port must be positive"
+            );
             ensure!(
                 admin.listen.ip().is_loopback() && admin.listen != self.listen,
                 "Admin must use a separate loopback listener"
@@ -338,15 +357,47 @@ impl Config {
             self.default_cwd.is_absolute() && self.default_cwd.is_dir(),
             "default_cwd must be an existing absolute directory"
         );
+        for p in &self.protected_paths {
+            ensure!(
+                p.is_absolute(),
+                "protected_paths entry must be absolute: {}",
+                p.display()
+            );
+        }
+        if let Some(tokens) = self.default_max_output_tokens {
+            let min = crate::code_mode::schema::MIN_MAX_OUTPUT_TOKENS;
+            let max = crate::code_mode::schema::MAX_MAX_OUTPUT_TOKENS;
+            anyhow::ensure!(
+                (min..=max).contains(&tokens),
+                "default_max_output_tokens must be in {min}..={max}, got {tokens}"
+            );
+        }
+        if let Some(ssh) = &self.ssh {
+            ensure!(ssh.remote_port > 0, "ssh.remote_port must be positive");
+            ensure!(
+                is_safe_ssh_token(&ssh.host),
+                "ssh.host must be non-empty, without whitespace/control chars or leading '-'"
+            );
+            ensure!(
+                is_safe_ssh_token(&ssh.hostname),
+                "ssh.hostname must be non-empty, without whitespace/control chars or leading '-'"
+            );
+            ensure!(
+                is_safe_ssh_token(&ssh.host_key_alias),
+                "ssh.host_key_alias must be non-empty, without whitespace/control chars or leading '-'"
+            );
+        }
         ensure!(
             self.requests_per_minute > 0,
             "requests_per_minute must be positive"
         );
-        ensure!(
-            self.js_engine.is_compiled(),
-            "JS engine '{}' is not enabled in this build; rebuild with matching Cargo feature or select another --js-engine",
-            self.js_engine.as_str()
-        );
+        if require_compiled_js_engine {
+            ensure!(
+                self.js_engine.is_compiled(),
+                "JS engine '{}' is not enabled in this build; rebuild with matching Cargo feature or select another --js-engine",
+                self.js_engine.as_str()
+            );
+        }
         crate::auth::Store::load(&self.auth_file)?;
         Ok(())
     }

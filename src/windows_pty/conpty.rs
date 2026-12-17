@@ -1,6 +1,6 @@
 use super::{
-    Attributes, Job, create_restricted_primary_token, pipe, process_cwd, quote, resolve_executable,
-    wide,
+    Attributes, Job, build_batch_command_line, create_restricted_primary_token, is_batch_file,
+    pipe, process_cwd, quote, resolve_executable, wide,
 };
 use anyhow::{Context, Result, ensure};
 use portable_pty::{
@@ -105,17 +105,31 @@ fn load_api() -> Result<Api> {
         "Bundled ConPTY could not load: {}",
         io::Error::last_os_error()
     );
-    // The module stays loaded for the process lifetime, keeping every function pointer valid.
-    let create = unsafe { GetProcAddress(lib, c"ConptyCreatePseudoConsole".as_ptr() as _) }
-        .context("ConptyCreatePseudoConsole export missing")?;
-    let resize = unsafe { GetProcAddress(lib, c"ConptyResizePseudoConsole".as_ptr() as _) }
-        .context("ConptyResizePseudoConsole export missing")?;
-    let close = unsafe { GetProcAddress(lib, c"ConptyClosePseudoConsole".as_ptr() as _) }
-        .context("ConptyClosePseudoConsole export missing")?;
+    // The module stays loaded for the process lifetime on success; free it if any export is missing.
+    let exports = (|| -> Result<(Create, Resize, Close)> {
+        let create = unsafe { GetProcAddress(lib, c"ConptyCreatePseudoConsole".as_ptr() as _) }
+            .context("ConptyCreatePseudoConsole export missing")?;
+        let resize = unsafe { GetProcAddress(lib, c"ConptyResizePseudoConsole".as_ptr() as _) }
+            .context("ConptyResizePseudoConsole export missing")?;
+        let close = unsafe { GetProcAddress(lib, c"ConptyClosePseudoConsole".as_ptr() as _) }
+            .context("ConptyClosePseudoConsole export missing")?;
+        Ok((
+            unsafe { mem::transmute::<unsafe extern "system" fn() -> isize, Create>(create) },
+            unsafe { mem::transmute::<unsafe extern "system" fn() -> isize, Resize>(resize) },
+            unsafe { mem::transmute::<unsafe extern "system" fn() -> isize, Close>(close) },
+        ))
+    })();
+    let (create, resize, close) = match exports {
+        Ok(fns) => fns,
+        Err(e) => {
+            unsafe { FreeLibrary(lib) };
+            return Err(e);
+        }
+    };
     Ok(Api {
-        create: unsafe { mem::transmute::<unsafe extern "system" fn() -> isize, Create>(create) },
-        resize: unsafe { mem::transmute::<unsafe extern "system" fn() -> isize, Resize>(resize) },
-        close: unsafe { mem::transmute::<unsafe extern "system" fn() -> isize, Close>(close) },
+        create,
+        resize,
+        close,
         _library: lib as isize,
     })
 }
@@ -142,6 +156,7 @@ pub struct System {
 }
 impl PtySystem for System {
     fn openpty(&self, size: PtySize) -> Result<PtyPair> {
+        let job = Job::with_limits(&self.limits)?;
         let (input, writer) = pipe()?;
         let (reader, output) = pipe()?;
         let mut pc = 0;
@@ -163,7 +178,6 @@ impl PtySystem for System {
             "CreatePseudoConsole failed: HRESULT {result:#x}"
         );
         let console = Console(pc, api);
-        let job = Job::with_limits(&self.limits)?;
         drop(input);
         drop(output);
         let inner = Arc::new(Mutex::new(Inner {
@@ -227,19 +241,24 @@ fn executable(cmd: &CommandBuilder) -> Result<PathBuf> {
 impl SlavePty for Slave {
     fn spawn_command(&self, cmd: CommandBuilder) -> Result<Box<dyn Child + Send + Sync>> {
         let inner = self.0.lock().expect("ConPTY");
-        let exe = executable(&cmd)?;
-        let mut command_line = Vec::new();
-        quote(exe.as_os_str(), &mut command_line)?;
-        for a in cmd.get_argv().iter().skip(1) {
-            command_line.push(32);
-            quote(a, &mut command_line)?;
-        }
+        let resolved = executable(&cmd)?;
+        let (exe_path, mut command_line) = if is_batch_file(&resolved) {
+            build_batch_command_line(&resolved, &cmd.get_argv()[1..])?
+        } else {
+            let mut cl = Vec::new();
+            quote(resolved.as_os_str(), &mut cl)?;
+            for a in cmd.get_argv().iter().skip(1) {
+                cl.push(32);
+                quote(a, &mut cl)?;
+            }
+            (resolved, cl)
+        };
         command_line.push(0);
         ensure!(
             command_line.len() <= 32767,
             "Terminal command line exceeds Windows limit"
         );
-        let exe = wide(exe.as_os_str())?;
+        let exe = wide(exe_path.as_os_str())?;
         let cwd = cmd
             .get_cwd()
             .map(|p| wide(process_cwd(Path::new(p)).as_os_str()))
@@ -247,13 +266,22 @@ impl SlavePty for Slave {
         let mut env: Vec<_> = cmd.iter_full_env_as_str().collect();
         env.sort_by_key(|(k, _)| k.to_uppercase());
         let mut block = Vec::new();
-        for (k, v) in env {
-            block.extend(OsString::from(format!("{k}={v}")).encode_wide());
+        if env.is_empty() {
             block.push(0);
+        } else {
+            for (k, v) in env {
+                ensure!(
+                    !k.is_empty() && !k.contains(['=', '\0']) && !v.contains('\0'),
+                    "Invalid environment variable"
+                );
+                block.extend(OsString::from(format!("{k}={v}")).encode_wide());
+                block.push(0);
+            }
         }
         block.push(0);
-        let mut attrs = Attributes::new(2)?;
+        // Declare `jobs` before `attrs` so `jobs` outlives `DeleteProcThreadAttributeList`.
         let jobs = [inner.job.handle()];
+        let mut attrs = Attributes::new(2)?;
         attrs.set(
             PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
             inner.console.0 as _,
@@ -272,9 +300,9 @@ impl SlavePty for Slave {
         startup.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
         startup.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
         let mut info: PROCESS_INFORMATION = unsafe { mem::zeroed() };
-        let created = if inner.restricted_token {
+        let create_err = if inner.restricted_token {
             let token = create_restricted_primary_token()?;
-            unsafe {
+            let created = unsafe {
                 CreateProcessAsUserW(
                     token.as_raw_handle() as _,
                     exe.as_ptr(),
@@ -288,9 +316,10 @@ impl SlavePty for Slave {
                     &startup.StartupInfo,
                     &mut info,
                 )
-            }
+            };
+            (created == 0).then(io::Error::last_os_error)
         } else {
-            unsafe {
+            let created = unsafe {
                 CreateProcessW(
                     exe.as_ptr(),
                     command_line.as_mut_ptr(),
@@ -303,19 +332,19 @@ impl SlavePty for Slave {
                     &startup.StartupInfo,
                     &mut info,
                 )
-            }
+            };
+            (created == 0).then(io::Error::last_os_error)
         };
-        ensure!(
-            created != 0,
-            "CreateProcess: {}",
-            io::Error::last_os_error()
-        );
+        if let Some(err) = create_err {
+            anyhow::bail!("CreateProcess: {err}");
+        }
         let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess as _) };
         let thread = unsafe { OwnedHandle::from_raw_handle(info.hThread as _) };
         // Job assignment was performed by CreateProcess. Only now release the main thread.
         if unsafe { ResumeThread(thread.as_raw_handle() as _) } == u32::MAX {
+            let err = io::Error::last_os_error();
             let _ = inner.job.terminate();
-            return Err(io::Error::last_os_error().into());
+            return Err(err.into());
         }
         Ok(Box::new(Process {
             handle: Arc::new(process),

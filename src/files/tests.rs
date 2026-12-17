@@ -522,6 +522,7 @@ fn v072_search_read_edit_cache_and_batch_fixes() {
         exec_limits: Default::default(),
         durability: Default::default(),
         js_engine: Default::default(),
+        default_max_output_tokens: None,
     };
     let principal = crate::auth::Principal {
         credential_id: "c1".into(),
@@ -615,4 +616,142 @@ fn v072_search_read_edit_cache_and_batch_fixes() {
     changes::execute(&plan_edit(d.path(), &edit_args, &policy).unwrap(), false).unwrap();
     let edited = fs::read_to_string(&crlf_path).unwrap();
     assert_eq!(edited, "line1\r\nNEW_A\r\nNEW_B\r\nline3\r\n");
+}
+
+#[test]
+fn edit_replace_all_oom_bomb_returns_invalid_arguments() {
+    let d = tempfile::tempdir().unwrap();
+    let policy = Policy::unrestricted_for_test(d.path());
+    let content = "a".repeat(100 * 1024);
+    fs::write(d.path().join("bomb.txt"), &content).unwrap();
+    let args: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+        "path": "bomb.txt",
+        "expected_sha256": hash(content.as_bytes()),
+        "old_string": "a",
+        "new_string": "b".repeat(512),
+        "replace_all": true
+    }))
+    .unwrap();
+    let err = plan_edit(d.path(), &args, &policy).err().unwrap();
+    assert_eq!(err.code, Code::InvalidArguments);
+}
+
+#[test]
+fn edit_bom_overlap_crlf_and_rename_order() {
+    let d = tempfile::tempdir().unwrap();
+    let policy = Policy::unrestricted_for_test(d.path());
+
+    // BOM is stripped for matching line 1 and restored in output
+    let bom_file = d.path().join("bom.txt");
+    let bom_orig = "\u{feff}hello\nworld\n";
+    fs::write(&bom_file, bom_orig).unwrap();
+    let edit_bom: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+        "path": "bom.txt",
+        "expected_sha256": hash(bom_orig.as_bytes()),
+        "start_line": 1,
+        "end_line": 1,
+        "new_string": "HELLO"
+    }))
+    .unwrap();
+    changes::execute(&plan_edit(d.path(), &edit_bom, &policy).unwrap(), false).unwrap();
+    assert_eq!(
+        fs::read(&bom_file).unwrap(),
+        "\u{feff}HELLO\nworld\n".as_bytes()
+    );
+
+    // Overlapping matches are detected as AmbiguousMatch when !replace_all
+    let ov_file = d.path().join("overlap.txt");
+    fs::write(&ov_file, "aaa\n").unwrap();
+    let edit_ov: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+        "path": "overlap.txt",
+        "expected_sha256": hash(b"aaa\n"),
+        "old_string": "aa",
+        "new_string": "bb"
+    }))
+    .unwrap();
+    let err = plan_edit(d.path(), &edit_ov, &policy).err().unwrap();
+    assert_eq!(err.code, Code::AmbiguousMatch);
+
+    // CRLF file with LF old_string starting with \n does not leave orphan \r
+    let crlf_file = d.path().join("crlf.txt");
+    let crlf_orig = b"one\r\ntwo\r\nthree\r\n";
+    fs::write(&crlf_file, crlf_orig).unwrap();
+    let edit_crlf: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+        "path": "crlf.txt",
+        "expected_sha256": hash(crlf_orig),
+        "old_string": "\ntwo\n",
+        "new_string": "\nTWO\n"
+    }))
+    .unwrap();
+    changes::execute(&plan_edit(d.path(), &edit_crlf, &policy).unwrap(), false).unwrap();
+    assert_eq!(fs::read(&crlf_file).unwrap(), b"one\r\nTWO\r\nthree\r\n");
+
+    // plan_rename orders changes as [Create(to), Delete(from)]
+    let rename_args: crate::operation::RenameArgs = serde_json::from_value(serde_json::json!({
+        "from": "overlap.txt",
+        "to": "renamed.txt",
+        "expected_sha256": hash(b"aaa\n")
+    }))
+    .unwrap();
+    let planned = plan_rename(d.path(), &rename_args, &policy).unwrap();
+    assert_eq!(planned.len(), 2);
+    assert!(planned[0].before.is_none() && planned[0].after.is_some());
+    assert!(planned[1].before.is_some() && planned[1].after.is_none());
+}
+
+#[test]
+fn read_gif_text_since_sha_validation_cache_cross_owner_and_grep_empty() {
+    use std::time::{Duration, SystemTime};
+
+    let d = tempfile::tempdir().unwrap();
+    let policy = Policy::unrestricted_for_test(d.path());
+    let cache = SnapshotCache::default();
+
+    // Plain UTF-8 text starting with GIF89a must stay ReadEntry::Text
+    fs::write(d.path().join("note.txt"), "GIF89a is a header string\n").unwrap();
+    let r_gif: ReadArgs = serde_json::from_value(serde_json::json!({"path": "note.txt"})).unwrap();
+    let b_gif = read(d.path(), &r_gif, &policy).unwrap();
+    assert!(matches!(&b_gif.files[0], ReadEntry::Text(_)));
+
+    // Invalid since_sha256 rejected at read_with_cache entry even for >=4 paths
+    for i in 0..4 {
+        fs::write(d.path().join(format!("p{i}.txt")), format!("line {i}\n")).unwrap();
+    }
+    let bad_since: ReadArgs = serde_json::from_value(serde_json::json!({
+        "paths": ["p0.txt", "p1.txt", "p2.txt", "p3.txt"],
+        "since_sha256": "short"
+    }))
+    .unwrap();
+    let err = read_with_cache(d.path(), &bad_since, &policy, "u1", Some(&cache)).unwrap_err();
+    assert_eq!(err.code, Code::InvalidArguments);
+
+    // Cross-owner invalidation clears stamps for other owners
+    let shared = d.path().join("shared.txt");
+    fs::write(&shared, "v1\n").unwrap();
+    let past = SystemTime::now() - Duration::from_secs(5);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&shared)
+        .unwrap()
+        .set_modified(past)
+        .unwrap();
+    let canon = fs::canonicalize(&shared).unwrap();
+    let meta = fs::metadata(&canon).unwrap();
+    let st = (meta.len(), meta.modified().unwrap());
+    cache.insert_with_stamp("alice", &canon, &hash(b"v1\n"), b"v1\n".to_vec(), Some(st));
+    assert!(cache.get_fresh_canonical("alice", &canon, st).is_some());
+    cache.invalidate_fresh("bob", &canon);
+    assert!(cache.get_fresh_canonical("alice", &canon, st).is_none());
+
+    // Grep skips empty files even with empty-matching regex
+    let empty_dir = d.path().join("empty_only");
+    fs::create_dir_all(&empty_dir).unwrap();
+    fs::write(empty_dir.join("zero.txt"), "").unwrap();
+    let g_empty: GrepArgs = serde_json::from_value(serde_json::json!({
+        "path": "empty_only",
+        "pattern": "^$"
+    }))
+    .unwrap();
+    let found = search(d.path(), Search::Grep(&g_empty), &policy).unwrap();
+    assert!(found.matches.is_empty());
 }

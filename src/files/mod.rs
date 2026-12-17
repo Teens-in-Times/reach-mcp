@@ -30,6 +30,16 @@ pub(super) const PRUNED_DIRECTORIES: &[&str] = &[
     "__pycache__",
     ".next",
 ];
+
+pub(super) fn is_pruned_dir(name: &str) -> bool {
+    if cfg!(windows) {
+        PRUNED_DIRECTORIES
+            .iter()
+            .any(|d| d.eq_ignore_ascii_case(name))
+    } else {
+        PRUNED_DIRECTORIES.contains(&name)
+    }
+}
 pub fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -304,12 +314,15 @@ struct SnapshotEntry {
 struct SnapshotState {
     entries: std::collections::VecDeque<(SnapshotKey, SnapshotEntry)>,
     total_bytes: usize,
-    outlines: std::collections::VecDeque<((PathBuf, String), Arc<ParsedOutline>)>,
+    outlines: std::collections::VecDeque<((PathBuf, String, String), Arc<ParsedOutline>)>,
+    outline_bytes: usize,
 }
 impl SnapshotCache {
     const MAX_ENTRIES: usize = 64;
     const MAX_OUTLINES: usize = 64;
     const MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_OUTLINE_SINGLE_BYTES: usize = 512 * 1024;
+    const MAX_OUTLINE_BYTES: usize = 4 * 1024 * 1024;
     pub(crate) const MAX_SINGLE_FILE: usize = 1024 * 1024;
     /// Guard against coarse filesystem mtime ticks (~15.6 ms on Windows NTFS): only trust
     /// `(len, modified)` cache hits when `modified` is strictly older than this window.
@@ -320,10 +333,17 @@ impl SnapshotCache {
         (12..=64).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_hexdigit())
     }
 
-    pub(crate) fn is_non_racy(modified: std::time::SystemTime) -> bool {
-        std::time::SystemTime::now()
+    pub(crate) fn is_non_racy_at(
+        read_start: std::time::SystemTime,
+        modified: std::time::SystemTime,
+    ) -> bool {
+        read_start
             .duration_since(modified)
             .is_ok_and(|age| age >= Self::RACY_MTIME_WINDOW)
+    }
+
+    pub(crate) fn is_non_racy(modified: std::time::SystemTime) -> bool {
+        Self::is_non_racy_at(std::time::SystemTime::now(), modified)
     }
 
     pub fn insert(&self, owner: &str, path: &Path, sha256: &str, bytes: Vec<u8>) {
@@ -341,6 +361,7 @@ impl SnapshotCache {
         if bytes.len() > Self::MAX_SINGLE_FILE {
             return;
         }
+        let stamp = stamp.filter(|(_, m)| Self::is_non_racy(*m));
         let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let snap = Arc::new(CachedSnapshot::from_raw_bytes(
             bytes,
@@ -375,9 +396,9 @@ impl SnapshotCache {
         let stamp = snap.stamp;
         let key_path = normalize_cache_path(canon_path);
         let mut st = self.inner.lock().expect("snapshot cache");
-        // Clear freshness stamps on older versions of this path while preserving their bytes for diffs.
+        // Clear freshness stamps on older versions of this path across ALL owners while preserving their bytes for diffs.
         for (k, entry) in &mut st.entries {
-            if k.owner == owner && k.path == key_path && k.sha256 != snap.sha256 {
+            if k.path == key_path && k.sha256 != snap.sha256 {
                 entry.stamp = None;
             }
         }
@@ -411,14 +432,14 @@ impl SnapshotCache {
         ));
     }
 
-    /// Clear freshness stamps for `(owner, path)` after a file deletion so subsequent reads
-    /// never serve stale cached contents while retaining older bytes for conflict/diff lookups.
-    pub fn invalidate_fresh(&self, owner: &str, path: &Path) {
+    /// Clear freshness stamps for `path` across all owners after a file deletion or mutation
+    /// so subsequent reads never serve stale cached contents while retaining older bytes for diffs.
+    pub fn invalidate_fresh(&self, _owner: &str, path: &Path) {
         let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let key_path = normalize_cache_path(&canon);
         let mut st = self.inner.lock().expect("snapshot cache");
         for (k, entry) in &mut st.entries {
-            if k.owner == owner && k.path == key_path {
+            if k.path == key_path {
                 entry.stamp = None;
             }
         }
@@ -479,34 +500,56 @@ impl SnapshotCache {
             .map(|(k, e)| (k.sha256.clone(), Arc::clone(&e.snap.bytes)))
     }
 
-    pub fn get_outline(&self, canon_path: &Path, sha256: &str) -> Option<Arc<ParsedOutline>> {
+    pub fn get_outline(
+        &self,
+        canon_path: &Path,
+        sha256: &str,
+        lang_key: &str,
+    ) -> Option<Arc<ParsedOutline>> {
         let key_path = normalize_cache_path(canon_path);
         let st = self.inner.lock().expect("snapshot cache");
         st.outlines
             .iter()
             .rev()
-            .find(|((p, h), _)| p == &key_path && h == sha256)
+            .find(|((p, h, l), _)| p == &key_path && h == sha256 && l == lang_key)
             .map(|(_, o)| Arc::clone(o))
     }
 
-    pub fn insert_outline(&self, canon_path: &Path, sha256: &str, outline: Arc<ParsedOutline>) {
+    pub fn insert_outline(
+        &self,
+        canon_path: &Path,
+        sha256: &str,
+        lang_key: &str,
+        outline: Arc<ParsedOutline>,
+    ) {
+        let cost = outline.mem_bytes();
+        if cost > Self::MAX_OUTLINE_SINGLE_BYTES {
+            return;
+        }
         let key_path = normalize_cache_path(canon_path);
         let mut st = self.inner.lock().expect("snapshot cache");
         if let Some(pos) = st
             .outlines
             .iter()
-            .position(|((p, h), _)| p == &key_path && h == sha256)
+            .position(|((p, h, l), _)| p == &key_path && h == sha256 && l == lang_key)
         {
-            if let Some(entry) = st.outlines.remove(pos) {
-                st.outlines.push_back(entry);
+            if let Some((k, old)) = st.outlines.remove(pos) {
+                st.outline_bytes = st.outline_bytes.saturating_sub(old.mem_bytes());
+                st.outline_bytes += cost;
+                st.outlines.push_back((k, outline));
             }
             return;
         }
-        if st.outlines.len() >= Self::MAX_OUTLINES {
-            st.outlines.pop_front();
+        while st.outlines.len() >= Self::MAX_OUTLINES
+            || (st.outline_bytes + cost > Self::MAX_OUTLINE_BYTES && !st.outlines.is_empty())
+        {
+            if let Some((_, evicted)) = st.outlines.pop_front() {
+                st.outline_bytes = st.outline_bytes.saturating_sub(evicted.mem_bytes());
+            }
         }
+        st.outline_bytes += cost;
         st.outlines
-            .push_back(((key_path, sha256.to_owned()), outline));
+            .push_back(((key_path, sha256.to_owned(), lang_key.to_owned()), outline));
     }
 }
 #[cfg(windows)]
@@ -514,6 +557,7 @@ fn normalize_cache_path(p: &Path) -> PathBuf {
     PathBuf::from(
         crate::policy::clean_path(p)
             .to_string_lossy()
+            .replace('/', "\\")
             .to_ascii_lowercase(),
     )
 }

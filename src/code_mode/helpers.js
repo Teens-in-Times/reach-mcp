@@ -12,6 +12,9 @@
   const MAX_AB_BYTES = 64 * 1024 * 1024;
   const NativeArrayBuffer = globalThis.ArrayBuffer;
   const NativeRangeError = globalThis.RangeError;
+  const NativeNumber = globalThis.Number;
+  const NativeString = globalThis.String;
+  const objectToString = Object.prototype.toString;
   const defineProperty = Object.defineProperty;
   const setPrototypeOf = Object.setPrototypeOf;
   const freeze = Object.freeze;
@@ -29,11 +32,16 @@
               throw new NativeRangeError("Resizable ArrayBuffers are disabled in Code Mode");
             }
           }
-          // Forward only `length` so getters on `options` cannot switch `maxByteLength` on a second read.
-          if (args.length > 0 && typeof args[0] === "number" && args[0] > MAX_AB_BYTES) {
-            throw new NativeRangeError("Array buffer allocation failed");
+          // Coerce `length` once to a primitive number to prevent `valueOf` TOCTOU or string bypass,
+          // and forward only `length` so getters on `options` cannot switch `maxByteLength`.
+          let fwd = [];
+          if (args.length > 0 && args[0] !== undefined) {
+            const len = +args[0];
+            if (len > MAX_AB_BYTES) {
+              throw new NativeRangeError("Array buffer allocation failed");
+            }
+            fwd = [len];
           }
-          const fwd = args.length > 0 ? [args[0]] : [];
           return construct(target, fwd, newTarget === GuardedArrayBuffer ? target : newTarget);
         },
       },
@@ -54,6 +62,25 @@
       configurable: false,
     });
   }
+  for (const methodName of ["transfer", "transferToFixedLength"]) {
+    const nativeMethod = NativeArrayBuffer.prototype[methodName];
+    if (typeof nativeMethod === "function") {
+      defineProperty(NativeArrayBuffer.prototype, methodName, {
+        value: function (newByteLength) {
+          if (arguments.length === 0 || newByteLength === undefined) {
+            return apply(nativeMethod, this, []);
+          }
+          const len = +newByteLength;
+          if (len > MAX_AB_BYTES) {
+            throw new NativeRangeError("Array buffer allocation failed");
+          }
+          return apply(nativeMethod, this, [len]);
+        },
+        writable: false,
+        configurable: false,
+      });
+    }
+  }
   defineProperty(globalThis, "ArrayBuffer", {
     value: GuardedArrayBuffer,
     writable: false,
@@ -71,6 +98,7 @@
     "Uint16Array",
     "Int32Array",
     "Uint32Array",
+    "Float16Array",
     "Float32Array",
     "Float64Array",
     "BigInt64Array",
@@ -84,8 +112,25 @@
       setPrototypeOf(
         {
           construct(target, args, newTarget) {
-            if (args.length === 1 && typeof args[0] === "number" && args[0] * bpe > MAX_AB_BYTES) {
-              throw new NativeRangeError("Array buffer allocation failed");
+            if (args.length > 0) {
+              const first = args[0];
+              if (first !== null && typeof first === "object") {
+                if (!(first instanceof NativeArrayBuffer)) {
+                  const rawLen = first.length;
+                  if (rawLen !== undefined) {
+                    const len = NativeNumber(rawLen);
+                    if (len * bpe > MAX_AB_BYTES) {
+                      throw new NativeRangeError("Array buffer allocation failed");
+                    }
+                  }
+                }
+                return construct(target, args, newTarget === GuardedTA ? target : newTarget);
+              }
+              const len = first === undefined ? 0 : +first;
+              if (len * bpe > MAX_AB_BYTES) {
+                throw new NativeRangeError("Array buffer allocation failed");
+              }
+              return construct(target, [len], newTarget === GuardedTA ? target : newTarget);
             }
             return construct(target, args, newTarget === GuardedTA ? target : newTarget);
           },
@@ -181,24 +226,50 @@
     }
   };
 
-  function formatArgs(args) {
-    return args
-      .map((v) => {
-        if (typeof v === "string") return v;
-        if (v === null || v === undefined || typeof v !== "object") return String(v);
-        try {
-          return JSON.stringify(v);
-        } catch {
-          return String(v);
-        }
-      })
-      .join(" ");
+  function formatArg(v) {
+    if (typeof v === "string") return v;
+    if (v === null || v === undefined || typeof v !== "object") return NativeString(v);
+    try {
+      const s = jsonStringify(v);
+      if (s !== undefined) return s;
+    } catch {
+      // circular object or non-JSON-serializable value; fall through to String coercion
+    }
+    try {
+      return NativeString(v);
+    } catch {
+      return apply(objectToString, v, []);
+    }
   }
 
-  // Variadic text(...args): single-arg keeps direct zero-overcopy native fast path; multi-arg joins with spaces.
+  function formatArgs(args) {
+    let out = "";
+    for (let i = 0; i < args.length; i++) {
+      if (i > 0) out += " ";
+      out += formatArg(args[i]);
+    }
+    return out;
+  }
+
+  // Variadic text(...args): single-arg primitive keeps direct zero-overcopy native fast path;
+  // objects/symbols/multi-arg use formatArg so text() and console.log() stay aligned.
   globalThis.text = function text(...args) {
-    if (args.length <= 1) {
-      return emitText(args.length === 0 ? undefined : args[0]);
+    if (args.length === 0) {
+      return emitText(undefined);
+    }
+    if (args.length === 1) {
+      const v = args[0];
+      if (
+        v === null ||
+        v === undefined ||
+        typeof v === "string" ||
+        typeof v === "boolean" ||
+        typeof v === "number" ||
+        typeof v === "bigint"
+      ) {
+        return emitText(v);
+      }
+      return emitText(formatArg(v));
     }
     return emitText(formatArgs(args));
   };

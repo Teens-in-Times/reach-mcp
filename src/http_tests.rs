@@ -54,6 +54,7 @@ fn fixture(rate: u32) -> Fixture {
         exec_limits: Default::default(),
         durability: Default::default(),
         js_engine: Default::default(),
+        default_max_output_tokens: None,
     };
     let hand = Hand::open(config).unwrap();
     Fixture {
@@ -888,4 +889,209 @@ async fn v050_http_gzip_compression_shell_argv_direct_exec_and_outline() {
         let sym_text = sym["result"]["content"][0]["text"].as_str().unwrap();
         assert!(sym_text.contains("\"pong\""), "{sym_text}");
     }
+}
+
+#[tokio::test]
+async fn write_only_preview_does_not_leak_file_contents_over_http() {
+    let f = fixture(240);
+    let mut store = Store::load(&f.auth).unwrap();
+    let (_, writer) = store
+        .issue("w", "W", vec!["write".into()], Profile::Native, Some(600))
+        .unwrap();
+    store.save(&f.auth).unwrap();
+
+    let secret = "TOP_SECRET_MARKER_991827";
+    let body = format!("line1\n{secret}\n");
+    let sha = crate::files::hash(body.as_bytes());
+    std::fs::write(f.root.path().join("secret.txt"), &body).unwrap();
+
+    // Preview Write over an existing file must succeed without echoing existing secret in diff.
+    let preview_write = tool(
+        &f,
+        &writer,
+        "Write",
+        json!({
+            "path": "secret.txt",
+            "update": { "mode": "replace", "content": "replaced\n", "expected_sha256": sha },
+            "preview": true
+        }),
+    )
+    .await;
+    assert_ne!(preview_write["result"]["isError"], true, "{preview_write}");
+    let serialized = preview_write.to_string();
+    assert!(
+        !serialized.contains(secret),
+        "write-only preview leaked secret: {serialized}"
+    );
+
+    // Preview and real Edit with a near-match old_string must return Conflict without leaking lines.
+    for preview in [true, false] {
+        let edit = tool(
+            &f,
+            &writer,
+            "Edit",
+            json!({
+                "path": "secret.txt",
+                "old_string": "TOP_SECRET_MARKER_991828",
+                "new_string": "x",
+                "expected_sha256": sha,
+                "preview": preview
+            }),
+        )
+        .await;
+        assert_eq!(edit["result"]["isError"], true, "preview={preview}: {edit}");
+        let edit_serialized = edit.to_string();
+        assert!(
+            edit_serialized.contains("Edit target did not match current file"),
+            "preview={preview} did not scrub conflict: {edit_serialized}"
+        );
+        assert!(
+            !edit_serialized.contains(secret),
+            "preview={preview} write-only edit conflict leaked secret: {edit_serialized}"
+        );
+    }
+
+    // Real (non-preview) Write replace must also omit the replaced secret from its receipt diff.
+    let applied_write = tool(
+        &f,
+        &writer,
+        "Write",
+        json!({
+            "path": "secret.txt",
+            "update": { "mode": "replace", "content": "replaced\n", "expected_sha256": sha },
+            "preview": false
+        }),
+    )
+    .await;
+    assert_ne!(applied_write["result"]["isError"], true, "{applied_write}");
+    let applied_serialized = applied_write.to_string();
+    assert!(
+        !applied_serialized.contains(secret),
+        "write-only non-preview write leaked secret: {applied_serialized}"
+    );
+}
+
+#[tokio::test]
+async fn restricted_credential_cwd_outside_root_and_protected_is_denied_over_http() {
+    let outside = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let protected = root.path().join("protected_dir");
+    std::fs::create_dir_all(&protected).unwrap();
+    let auth = root.path().join("credentials.json");
+    let mut store = Store::default();
+    let (tasks_cred, tasks_only) = store
+        .issue("t", "T", vec!["tasks".into()], Profile::Native, Some(600))
+        .unwrap();
+    let (reader_cred, reader_rooted) = store
+        .issue("r", "R", vec!["read".into()], Profile::Native, Some(600))
+        .unwrap();
+    store.credentials.get_mut(&tasks_cred).unwrap().roots = vec![root.path().to_path_buf()];
+    store.credentials.get_mut(&reader_cred).unwrap().roots = vec![root.path().to_path_buf()];
+    store.save(&auth).unwrap();
+
+    let config = Config {
+        listen: "127.0.0.1:1".parse().unwrap(),
+        auth_file: auth.clone(),
+        default_cwd: root.path().to_path_buf(),
+        state_dir: root.path().join("state"),
+        ssh: None,
+        requests_per_minute: 240,
+        admin: None,
+        protected_paths: vec![protected.clone()],
+        shell: Default::default(),
+        exec_limits: Default::default(),
+        durability: Default::default(),
+        js_engine: Default::default(),
+        default_max_output_tokens: None,
+    };
+    let hand = Hand::open(config).unwrap();
+    let f = Fixture {
+        app: crate::http::router(hand, CancellationToken::new()),
+        root,
+        a: tasks_only.clone(),
+        b: reader_rooted.clone(),
+        read: reader_rooted.clone(),
+        auth,
+    };
+
+    // Reader with cwd outside root -> PermissionDenied (not NotFound)
+    let r_out = tool(
+        &f,
+        &reader_rooted,
+        "Read",
+        json!({ "cwd": outside.path().to_string_lossy(), "path": "a.txt" }),
+    )
+    .await;
+    assert_eq!(r_out["result"]["isError"], true, "{r_out}");
+    assert_eq!(
+        r_out["result"]["structuredContent"]["error"]["code"], "permission_denied",
+        "{r_out}"
+    );
+
+    // Reader with cwd inside protected_paths -> PermissionDenied
+    let r_prot = tool(
+        &f,
+        &reader_rooted,
+        "Read",
+        json!({ "cwd": protected.to_string_lossy(), "path": "a.txt" }),
+    )
+    .await;
+    assert_eq!(r_prot["result"]["isError"], true, "{r_prot}");
+    assert_eq!(
+        r_prot["result"]["structuredContent"]["error"]["code"], "permission_denied",
+        "{r_prot}"
+    );
+
+    // Tasks-only credential with cwd outside root -> PermissionDenied
+    let t_out = tool(
+        &f,
+        &tasks_only,
+        "Tasks",
+        json!({ "cwd": outside.path().to_string_lossy() }),
+    )
+    .await;
+    assert_eq!(t_out["result"]["isError"], true, "{t_out}");
+    assert_eq!(
+        t_out["result"]["structuredContent"]["error"]["code"], "permission_denied",
+        "{t_out}"
+    );
+
+    // Tasks-only credential cannot invoke Read (not exposed)
+    let t_read = tool(&f, &tasks_only, "Read", json!({ "path": "a.txt" })).await;
+    assert_eq!(t_read["error"]["code"], -32602, "{t_read}");
+}
+
+#[tokio::test]
+async fn host_header_rejects_at_sign_and_accepts_uppercase_localhost() {
+    let f = fixture(240);
+
+    let bad_req = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("host", "localhost@evil.com")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2025-11-25")
+        .header("authorization", format!("Bearer {}", f.a))
+        .body(Body::from(
+            json!({"jsonrpc":"2.0","id":1,"method":"ping","params":{}}).to_string(),
+        ))
+        .unwrap();
+    let bad_resp = f.app.clone().oneshot(bad_req).await.unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::FORBIDDEN);
+
+    let ok_req = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("host", "LOCALHOST:8080")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2025-11-25")
+        .header("authorization", format!("Bearer {}", f.a))
+        .body(Body::from(
+            json!({"jsonrpc":"2.0","id":1,"method":"ping","params":{}}).to_string(),
+        ))
+        .unwrap();
+    let ok_resp = f.app.clone().oneshot(ok_req).await.unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
 }

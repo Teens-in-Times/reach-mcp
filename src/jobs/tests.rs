@@ -356,3 +356,205 @@ async fn expired_tombstone_conflict_and_not_started_cancel_accounting() {
     ));
     assert!(t2.log_sizes_known.load(Ordering::Acquire));
 }
+
+#[tokio::test]
+async fn load_record_tolerates_truncated_trailing_utf8_delta() {
+    let d = tempfile::tempdir().unwrap();
+    let jobs = Jobs::open_with_durability(d.path(), Durability::Balanced).unwrap();
+    let (t, _) = jobs
+        .start_owned_with_phase_internal("alice", Kind::Write, d.path(), &10, None, None, true)
+        .unwrap();
+    let id = t.record.lock().unwrap().task_id;
+    {
+        use std::io::Write;
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(d.path().join("tasks").join(format!("{id}.json")))
+            .unwrap();
+        // Torn line 2 containing incomplete multi-byte UTF-8 sequence.
+        f.write_all(&[b'{', b'"', 0xE4, 0xB8]).unwrap();
+    }
+    drop(jobs);
+    let reopened = Jobs::open_with_durability(d.path(), Durability::Balanced).unwrap();
+    assert!(matches!(
+        reopened.report(&reopened.get(id).unwrap(), 0).await.phase,
+        Phase::Interrupted { .. }
+    ));
+}
+
+#[tokio::test]
+async fn active_task_guard_finishes_unfinished_task_on_drop_and_releases_quota() {
+    let d = tempfile::tempdir().unwrap();
+    let limits = Limits {
+        active: 1,
+        per_owner: 1,
+        ..Default::default()
+    };
+    let jobs = Arc::new(Jobs::with_limits(d.path(), limits).unwrap());
+    let (t, _) = jobs
+        .start_owned("alice", Kind::Write, d.path(), &1, None)
+        .unwrap();
+    assert_eq!(jobs.active_count(), 1);
+    {
+        let _guard = ActiveTaskGuard::new(jobs.clone(), t.clone());
+        // Drop without finishing (simulating panic/early abort).
+    }
+    assert_eq!(jobs.active_count(), 0);
+    assert!(matches!(
+        jobs.report(&t, 0).await.phase,
+        Phase::Failed { .. }
+    ));
+    // Quota is released and new work can proceed immediately.
+    let (_t2, created) = jobs
+        .start_owned("alice", Kind::Write, d.path(), &2, None)
+        .unwrap();
+    assert!(created);
+}
+
+#[tokio::test]
+async fn poll_single_stream_offset_and_tail_watermark_avoid_spurious_wakeup() {
+    let d = tempfile::tempdir().unwrap();
+    let jobs = Arc::new(Jobs::open(d.path()).unwrap());
+    let (task, _) = jobs
+        .start_owned("alice", Kind::Shell, d.path(), &"cmd", None)
+        .unwrap();
+    jobs.running(&task).unwrap();
+    let id = task.record.lock().unwrap().task_id;
+    // Seed stderr with existing bytes while stdout is still empty.
+    fs::write(jobs.logs(id).1, b"warn").unwrap();
+    task.streams.lock().unwrap()[1] = Some(StreamStats {
+        total: 4,
+        stored: 4,
+    });
+
+    // Waiting on stdout only (`out: Some(0), err: None`) must NOT return immediately due to stderr.
+    let j = jobs.clone();
+    let t = task.clone();
+    let waiter = tokio::spawn(async move {
+        j.poll(&t, 5, Some(0), None, 64, false, OutputEncoding::Text)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        !waiter.is_finished(),
+        "stdout-only poll woke up spuriously on stderr bytes"
+    );
+    fs::write(jobs.logs(id).0, b"hello").unwrap();
+    task.streams.lock().unwrap()[0] = Some(StreamStats {
+        total: 5,
+        stored: 5,
+    });
+    task.changed.notify_waiters();
+    let rep = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(rep.output.stdout.next_offset, 5);
+
+    // Waiting with `tail: true, out: None, err: None` must wait on the initial watermark.
+    let j2 = jobs.clone();
+    let t2 = task.clone();
+    let tail_waiter = tokio::spawn(async move {
+        j2.poll(&t2, 5, None, None, 64, true, OutputEncoding::Text)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        !tail_waiter.is_finished(),
+        "tail poll busy-spun on already-existing bytes"
+    );
+    fs::write(jobs.logs(id).0, b"hello world").unwrap();
+    task.streams.lock().unwrap()[0] = Some(StreamStats {
+        total: 11,
+        stored: 11,
+    });
+    task.changed.notify_waiters();
+    let rep2 = tokio::time::timeout(Duration::from_secs(2), tail_waiter)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(rep2.output.stdout.next_offset, 11);
+}
+
+#[tokio::test]
+async fn ephemeral_cleanup_removes_both_flat_and_dir_recovery_and_reclaims_ledger() {
+    let d = tempfile::tempdir().unwrap();
+    let limits = Limits {
+        retained: 1,
+        ledger: 2,
+        ..Default::default()
+    };
+    let jobs = Jobs::with_limits(d.path(), limits).unwrap();
+    let (t1, _) = jobs
+        .start_owned("alice", Kind::Write, d.path(), &1, None)
+        .unwrap();
+    let id1 = t1.record.lock().unwrap().task_id;
+    // Plant both a flat recovery file and a leftover recovery directory for t1.
+    let flat_rec = jobs.recovery_root().join(format!("{id1}.json"));
+    let dir_rec = jobs.recovery_root().join(id1.to_string());
+    fs::write(&flat_rec, b"{}\n").unwrap();
+    fs::create_dir_all(&dir_rec).unwrap();
+    fs::write(dir_rec.join("0.before"), b"old").unwrap();
+    jobs.finish(&t1, success());
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    // Second task finishes -> t1 is evicted; both recovery artifacts must be removed.
+    let (t2, _) = jobs
+        .start_owned("alice", Kind::Write, d.path(), &2, None)
+        .unwrap();
+    jobs.finish(&t2, success());
+    jobs.cleanup_sync().unwrap();
+    assert!(!flat_rec.exists());
+    assert!(!dir_rec.exists());
+
+    // Third task must succeed without CapacityExceeded because t1 was reclaimed.
+    let (_t3, created) = jobs
+        .start_owned("alice", Kind::Write, d.path(), &3, None)
+        .unwrap();
+    assert!(created);
+}
+
+#[tokio::test]
+async fn durability_lost_preserves_command_output_for_timed_out_and_cancelled() {
+    let d = tempfile::tempdir().unwrap();
+    let jobs = Jobs::open_with_durability(d.path(), Durability::Balanced).unwrap();
+    let (t, _) = jobs
+        .start_owned("alice", Kind::Shell, d.path(), &"slow", None)
+        .unwrap();
+    let id = t.record.lock().unwrap().task_id;
+    // Remove the task record file so `persist_delta` fails with NotFound -> DurabilityLost.
+    fs::remove_file(jobs.root.join(format!("{id}.json"))).unwrap();
+    let cmd_out = Box::new(CommandOutput {
+        exit_code: None,
+        pid: Some(42),
+        stdout: "partial".into(),
+        stderr: String::new(),
+        stdout_tail: None,
+        stderr_tail: None,
+        stdout_bytes: 7,
+        stderr_bytes: 0,
+        stdout_stored: 7,
+        stderr_stored: 0,
+        stdout_next_offset: 7,
+        stderr_next_offset: 0,
+        stdout_encoding_errors: false,
+        stderr_encoding_errors: false,
+        output_truncated: false,
+        logs_truncated: false,
+        error_context: vec![],
+    });
+    jobs.finish(&t, Completion::TimedOut { result: cmd_out });
+    let rep = jobs.report(&t, 0).await;
+    assert!(matches!(
+        rep.phase,
+        Phase::Unknown {
+            error: Failure {
+                code: Code::DurabilityLost,
+                ..
+            },
+            result: Some(TaskOutput::Command(ref c)),
+        } if c.stdout == "partial"
+    ));
+}

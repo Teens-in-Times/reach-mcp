@@ -20,7 +20,7 @@ impl<'de, const MIN: u64, const MAX: u64> Deserialize<'de> for Number<MIN, MAX> 
         let n = u64::deserialize(d)?;
         if !(MIN..=MAX).contains(&n) {
             return Err(serde::de::Error::custom(format!(
-                "expected integer in {MIN}..={MAX}"
+                "expected integer in {MIN}..={MAX}, got {n}"
             )));
         }
         Ok(Self(n))
@@ -57,7 +57,8 @@ impl<'de, T: Deserialize<'de>, const MIN: usize, const MAX: usize> Deserialize<'
         let items = Vec::<T>::deserialize(d)?;
         if !(MIN..=MAX).contains(&items.len()) {
             return Err(serde::de::Error::custom(format!(
-                "expected {MIN}..={MAX} items"
+                "expected {MIN}..={MAX} items, got {}",
+                items.len()
             )));
         }
         Ok(Self(items))
@@ -196,7 +197,7 @@ args!(GrepArgs {
     #[serde(default)] pub files_only: bool,
     #[serde(default)] pub include_ignored: bool,
     /// Number of context lines before and after each match (like `rg -C`).
-    pub context: Option<Number<0, 10>>,
+    pub context: Option<Number<0, 25>>,
     /// Maximum matches returned from any single file.
     pub max_per_file: Option<Number<1, 500>>,
     pub limit: Option<Number<1, 1000>>,
@@ -285,6 +286,12 @@ macro_rules! operations {
             pub fn kind(&self)->Kind {match self {$(Self::$mutation(_)=>Kind::$mutation),+}}
             pub fn options(&mut self)->(Option<PathBuf>,Option<Uuid>,bool) {match self {$(Self::$mutation(a)=>(a.cwd.take(),a.operation_id.take(),a.preview)),+}}
             pub fn target(&self)->Option<&str> {match self {$(Self::$mutation(a)=>{let _=a;path_hint!(a $(,$field)?) }),+}}
+            pub fn targets(&self) -> Vec<&str> {
+                match self {
+                    Self::Rename(a) => vec![a.from.as_str(), a.to.as_str()],
+                    other => other.target().into_iter().collect(),
+                }
+            }
             pub fn plan(&self,cwd:&std::path::Path,policy:&crate::policy::Policy)->Result<Vec<crate::changes::Change>> {match self {$(Self::$mutation(a)=>$planner(cwd,a,policy)),+}}
         }
         fn fmt_decode_err<E: std::fmt::Display>(err: serde_path_to_error::Error<E>) -> Failure {
@@ -320,7 +327,7 @@ macro_rules! operations {
             pub fn name(&self)->&'static str {self.kind().name()}
             pub fn scope(name:&str)->Option<&'static str> {match name {$(stringify!($name)=>Some($scope),)+$(stringify!($mutation)=>Some("write"),)+_=>None}}
             pub fn definitions()->Vec<rmcp::model::Tool> {vec![
-                $(crate::catalog::typed_tool::<$args>(stringify!($name),$description,$read_only,matches!($scope,"exec"|"terminal")),)+
+                $(crate::catalog::typed_tool::<$args>(stringify!($name),$description,$read_only,!$read_only && matches!($scope,"exec"|"terminal")),)+
                 $(crate::catalog::typed_tool::<$margs>(stringify!($mutation),$mdescription,false,false)),+
             ]}
             pub(crate) async fn dispatch(self,ctx:crate::engine::Context<'_>)->Result<Reply> {match self {
@@ -364,9 +371,9 @@ operations! {
         Info(Empty)->crate::results::Info => info, "", true, "Report runtime, detected shells and effective permissions.";
         TerminalOpen(crate::terminal::OpenArgs)->crate::terminal::Record => terminal_open, "terminal", false, "Open an owned persistent PTY with real terminal semantics. Returns terminal_id. cwd and environment persist inside this shell; optional operation_id deduplicates lost submissions.",error=crate::results::terminal_failed;
         TerminalRead(crate::terminal::ReadArgs)->crate::terminal::ReadReceipt => terminal_read, "terminal", true, "Read an owned PTY screen/scrollback/raw stream. wait_seconds waits only when since_screen matches current screen or cursor is at end.";
-        TerminalInput(crate::terminal::InputArgs)->crate::terminal::InputReceipt => terminal_input, "terminal", false, "Send text, named keys, or ctrl/alt combos to a PTY. Optional input_id prevents duplicate input.";
+        TerminalInput(crate::terminal::InputArgs)->crate::terminal::InputReceipt => terminal_input, "terminal", false, "Send text, named keys, or ctrl/alt combos to a PTY. Optional input_id prevents duplicate input.",error=crate::results::terminal_input_failed;
         TerminalResize(crate::terminal::ResizeArgs)->crate::terminal::Record => terminal_resize, "terminal", false, "Resize the actual PTY and its screen model; applications receive the OS terminal resize event.";
-        TerminalClose(crate::terminal::Id)->crate::terminal::Record => terminal_close, "terminal", false, "Close an owned PTY and its process tree. Closing is distinct from confirmed process exit; read until closed.";
+        TerminalClose(crate::terminal::Id)->crate::terminal::Record => terminal_close, "terminal", false, "Close an owned PTY and its process tree. Closing is distinct from confirmed process exit; read until closed.",error=crate::results::terminal_failed;
         Terminals(Empty)->crate::results::TerminalList => terminals, "terminal", true, "Recover owned terminal IDs and lifecycle metadata. Never reruns commands or recreates a terminal.";
         Recover(RecoverArgs)->crate::results::RecoveryReply => recover, "write", false, "Inspect an owned ended file task's durable before-images, or explicitly restore them with current per-path versions. Restoration is a new guarded task; interrupted work is never replayed.",error=crate::results::recovery_failed;
     }

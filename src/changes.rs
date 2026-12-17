@@ -8,19 +8,37 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    path::{Component, Path, PathBuf},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static TMP_NONCE: OnceLock<u64> = OnceLock::new();
 
 pub(crate) fn fast_temp_path(dir: &Path) -> PathBuf {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    dir.join(format!(".reach-tmp-{pid}-{seq}"))
+    let nonce = *TMP_NONCE.get_or_init(|| uuid::Uuid::new_v4().as_u128() as u64);
+    dir.join(format!(".reach-tmp-{pid}-{nonce:016x}-{seq}"))
+}
+
+pub(crate) fn create_temp_file(dir: &Path) -> std::io::Result<(PathBuf, File)> {
+    for attempt in 0..16 {
+        let path = fast_temp_path(dir);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 15 => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
 }
 
 struct TempPathGuard(Option<PathBuf>);
@@ -46,6 +64,33 @@ pub struct Change {
     pub before: Option<Vec<u8>>,
     pub after: Option<Vec<u8>>,
 }
+
+fn normalize_target_key(path: &Path) -> String {
+    let mut clean = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                clean.pop();
+            }
+            _ => clean.push(part.as_os_str()),
+        }
+    }
+    if cfg!(windows) {
+        let mut s = clean.to_string_lossy().replace('/', "\\");
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("UNC\\") {
+                s = format!(r"\\{}", &rest[4..]);
+            } else {
+                s = rest.to_owned();
+            }
+        }
+        s.to_lowercase()
+    } else {
+        clean.to_string_lossy().into_owned()
+    }
+}
+
 pub fn validate(changes: &[Change]) -> Result<()> {
     if changes.is_empty()
         || changes.len() > 100
@@ -64,11 +109,18 @@ pub fn validate(changes: &[Change]) -> Result<()> {
             "Change set exceeds 100 files, 32 KiB of paths, or 64 MiB of contents",
         ));
     }
+    let mut seen = HashSet::with_capacity(changes.len());
     for c in changes {
         if !c.path.is_absolute() {
             return Err(Failure::invalid(
                 "Change targets must be absolute local paths",
             ));
+        }
+        if !seen.insert(normalize_target_key(&c.path)) {
+            return Err(Failure::invalid(format!(
+                "Duplicate target path in change set: {}",
+                c.path.display()
+            )));
         }
         if fs::symlink_metadata(&c.path).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err(Failure::new(
@@ -270,10 +322,89 @@ impl Change {
     }
 }
 
+#[cfg(unix)]
+const O_NOFOLLOW: i32 = {
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "aarch64", target_arch = "arm")
+    ))]
+    {
+        0x10000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+};
+
+#[cfg(unix)]
+fn is_eloop(e: &std::io::Error) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        e.raw_os_error() == Some(40)
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        e.raw_os_error() == Some(62)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        let _ = e;
+        false
+    }
+}
+
 struct Locked {
     file: File,
     path: PathBuf,
     created: bool,
+    #[cfg(not(windows))]
+    deleted: bool,
+    #[cfg(not(windows))]
+    orig_mode: Option<u32>,
 }
 impl Locked {
     fn open(change: &Change) -> Result<Self> {
@@ -293,11 +424,34 @@ impl Locked {
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
-            // DELETE access lets deletion be marked through this same exclusive handle.
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            // DELETE access lets deletion be marked through this same exclusive handle;
+            // FILE_FLAG_OPEN_REPARSE_POINT opens the link itself so the handle check below
+            // detects symlinks/reparse points without following them.
             opts.share_mode(0)
-                .access_mode(0x80000000 | 0x40000000 | 0x00010000);
+                .access_mode(0x80000000 | 0x40000000 | 0x00010000)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            if O_NOFOLLOW != 0 {
+                opts.custom_flags(O_NOFOLLOW);
+            }
+        }
+        // Declare before `file` so on error `file` drops (releasing OS locks) before removal.
+        let mut create_guard: Option<TempPathGuard> = None;
         let mut file = opts.open(&change.path).map_err(|e| {
+            #[cfg(unix)]
+            if is_eloop(&e)
+                || fs::symlink_metadata(&change.path).is_ok_and(|m| m.file_type().is_symlink())
+            {
+                return Failure::new(
+                    Code::PermissionDenied,
+                    "Mutation target is a symbolic link",
+                    "Use its explicit workspace target path; link deletion/replacement requires an explicit filesystem command.",
+                );
+            }
             if exclusive(&e) || e.kind() == std::io::ErrorKind::AlreadyExists {
                 Failure::conflict(format!(
                     "File is locked or appeared during validation: {}",
@@ -307,8 +461,37 @@ impl Locked {
                 e.into()
             }
         })?;
+        if change.before.is_none() {
+            create_guard = Some(TempPathGuard::new(change.path.clone()));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
+                GetFileInformationByHandle,
+            };
+            let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+            if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(Failure::new(
+                    Code::PermissionDenied,
+                    "Mutation target is a symbolic link or reparse point",
+                    "Use its explicit workspace target path; link deletion/replacement requires an explicit filesystem command.",
+                ));
+            }
+        }
         #[cfg(not(windows))]
         fs2::FileExt::try_lock_exclusive(&file)?;
+        #[cfg(not(windows))]
+        let orig_mode = if change.before.is_some() {
+            use std::os::unix::fs::PermissionsExt;
+            Some(file.metadata()?.permissions().mode())
+        } else {
+            None
+        };
         let cap = change.before.as_ref().map_or(0, Vec::len).min(MAX_FILE + 1);
         let mut current = Vec::with_capacity(cap);
         (&mut file)
@@ -320,10 +503,17 @@ impl Locked {
                 change.path.display()
             )));
         }
+        if let Some(g) = create_guard.as_mut() {
+            g.disarm();
+        }
         Ok(Self {
             file,
             path: change.path.clone(),
             created: change.before.is_none(),
+            #[cfg(not(windows))]
+            deleted: false,
+            #[cfg(not(windows))]
+            orig_mode,
         })
     }
     fn store(&mut self, bytes: &[u8], strict: bool) -> Result<()> {
@@ -356,7 +546,10 @@ impl Locked {
             }
         }
         #[cfg(not(windows))]
-        fs::remove_file(&self.path)?;
+        {
+            fs::remove_file(&self.path)?;
+            self.deleted = true;
+        }
         Ok(())
     }
     fn undelete(&mut self) -> Result<()> {
@@ -381,13 +574,27 @@ impl Locked {
         }
         #[cfg(not(windows))]
         {
-            if !self.path.exists() {
-                self.file = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .open(&self.path)?;
+            if !self.deleted {
+                return Ok(());
             }
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut opts = OpenOptions::new();
+            opts.read(true).write(true).create_new(true);
+            if O_NOFOLLOW != 0 {
+                opts.custom_flags(O_NOFOLLOW);
+            }
+            if let Some(mode) = self.orig_mode {
+                opts.mode(mode);
+            }
+            let file = opts.open(&self.path)?;
+            let mut guard = TempPathGuard::new(self.path.clone());
+            if let Some(mode) = self.orig_mode {
+                file.set_permissions(fs::Permissions::from_mode(mode))?;
+            }
+            fs2::FileExt::try_lock_exclusive(&file)?;
+            guard.disarm();
+            self.file = file;
+            self.deleted = false;
         }
         Ok(())
     }
@@ -433,17 +640,19 @@ fn try_atomic_single_update(
     after: &[u8],
     locked: &mut Option<Locked>,
     strict: bool,
+    mutated: &mut bool,
 ) -> Result<bool> {
     let parent = change
         .path
         .parent()
         .ok_or_else(|| Failure::invalid("Missing parent"))?;
-    let temp_path = fast_temp_path(parent);
-    let mut temp_file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp_path)?;
+    let (temp_path, mut temp_file) = create_temp_file(parent)?;
     let mut guard = TempPathGuard::new(temp_path.clone());
+    #[cfg(not(windows))]
+    if let Some(l) = locked.as_ref() {
+        let perms = l.file.metadata()?.permissions();
+        temp_file.set_permissions(perms)?;
+    }
     temp_file.write_all(after)?;
     if strict {
         temp_file.sync_all()?;
@@ -455,15 +664,17 @@ fn try_atomic_single_update(
         drop(locked.take());
         match atomic_replace_existing(&change.path, &temp_path, strict) {
             Ok(()) => {
+                *mutated = true;
                 guard.disarm();
                 Ok(true)
             }
             Err(_) => {
                 // Clean up sibling temp and fall back to verified in-place exclusive store.
                 drop(guard);
-                let mut reopened = Locked::open(change)?;
-                reopened.store(after, strict)?;
+                let reopened = Locked::open(change)?;
                 *locked = Some(reopened);
+                *mutated = true;
+                locked.as_mut().expect("reopened").store(after, strict)?;
                 Ok(false)
             }
         }
@@ -472,7 +683,11 @@ fn try_atomic_single_update(
     {
         drop(locked.take());
         fs::rename(&temp_path, &change.path)?;
+        *mutated = true;
         guard.disarm();
+        if strict {
+            File::open(parent)?.sync_all()?;
+        }
         Ok(true)
     }
 }
@@ -553,7 +768,7 @@ fn execute_inner(
     }
     // Fast crash-atomic path for single-file updates (Write replace/append, Edit).
     if changes.len() == 1
-        && let (Some(_before), Some(after)) = (&changes[0].before, &changes[0].after)
+        && let (Some(before), Some(after)) = (&changes[0].before, &changes[0].after)
     {
         let mut handle = match Locked::open(&changes[0]) {
             Ok(f) => Some(f),
@@ -565,8 +780,11 @@ fn execute_inner(
                 return Ok(receipt);
             }
         };
+        let mut mutated = false;
         let step = before_write(Point::Apply(0))
-            .and_then(|()| try_atomic_single_update(&changes[0], after, &mut handle, strict))
+            .and_then(|()| {
+                try_atomic_single_update(&changes[0], after, &mut handle, strict, &mut mutated)
+            })
             .and_then(|atomic| {
                 receipt.crash_atomic = atomic;
                 before_write(Point::AfterApply(0))
@@ -580,7 +798,32 @@ fn execute_inner(
                 receipt.success = false;
                 receipt.error = Some(e.clone());
                 receipt.files[0].error = Some(e);
-                receipt.files[0].outcome = Outcome::Failed;
+                if mutated {
+                    let rb = before_write(Point::Rollback(0)).and_then(|()| {
+                        if let Some(h) = handle.as_mut() {
+                            h.store(before, strict)
+                        } else {
+                            let revert = Change {
+                                path: changes[0].path.clone(),
+                                before: Some(after.clone()),
+                                after: Some(before.clone()),
+                            };
+                            let mut h = Some(Locked::open(&revert)?);
+                            let mut _m = false;
+                            try_atomic_single_update(&revert, before, &mut h, strict, &mut _m)
+                                .map(|_| ())
+                        }
+                    });
+                    receipt.files[0].outcome = match rb {
+                        Ok(()) => Outcome::RolledBack,
+                        Err(re) => {
+                            receipt.files[0].error = Some(re);
+                            Outcome::RollbackFailed
+                        }
+                    };
+                } else {
+                    receipt.files[0].outcome = Outcome::Failed;
+                }
                 return Ok(receipt);
             }
         }
@@ -595,6 +838,7 @@ fn execute_inner(
                 receipt.files[i].error = Some(e);
                 receipt.files[i].outcome = Outcome::Failed;
                 for (j, f) in locked.iter_mut().enumerate().filter(|(_, f)| f.created) {
+                    let _ = f.file.set_len(0);
                     if let Err(e) = f.delete() {
                         receipt.files[j].outcome = Outcome::RollbackFailed;
                         receipt.files[j].error = Some(e);
@@ -604,7 +848,12 @@ fn execute_inner(
             }
         }
     }
-    for (i, c) in changes.iter().enumerate() {
+    // Execute creates/modifies BEFORE deletes while preserving `receipt.files[i]` indexing.
+    let mut order: Vec<usize> = (0..changes.len()).collect();
+    order.sort_by_key(|&i| changes[i].after.is_none());
+
+    for (step_idx, &i) in order.iter().enumerate() {
+        let c = &changes[i];
         let result = before_write(Point::Apply(i))
             .and_then(|()| match &c.after {
                 Some(b) => locked[i].store(b, strict),
@@ -615,30 +864,63 @@ fn execute_inner(
             receipt.success = false;
             receipt.error = Some(e.clone());
             receipt.files[i].error = Some(e);
-            // The failing write may already have changed bytes: roll it back too.
-            for j in (0..=i).rev() {
-                let result =
-                    before_write(Point::Rollback(j)).and_then(|()| match &changes[j].before {
-                        Some(b) => locked[j]
-                            .undelete()
-                            .and_then(|()| locked[j].store(b, strict)),
-                        None => locked[j].delete(),
+            let attempted = &order[..=step_idx];
+            // Phase 1: free space by truncating and deleting newly created files first.
+            for &j in attempted.iter().rev() {
+                if changes[j].before.is_none() {
+                    let result = before_write(Point::Rollback(j)).and_then(|()| {
+                        let _ = locked[j].file.set_len(0);
+                        locked[j].delete()
                     });
-                receipt.files[j].outcome = match result {
-                    Ok(()) => Outcome::RolledBack,
-                    Err(e) => {
-                        receipt.files[j].error = Some(e);
-                        Outcome::RollbackFailed
-                    }
-                };
+                    receipt.files[j].outcome = match result {
+                        Ok(()) => Outcome::RolledBack,
+                        Err(e) => {
+                            receipt.files[j].error = Some(e);
+                            Outcome::RollbackFailed
+                        }
+                    };
+                }
             }
             // Reservations for not-yet-attempted new files also need removal.
-            for (j, file) in locked.iter_mut().enumerate().skip(i + 1) {
-                if file.created
-                    && let Err(e) = file.delete()
-                {
-                    receipt.files[j].outcome = Outcome::RollbackFailed;
-                    receipt.files[j].error = Some(e);
+            for &j in &order[step_idx + 1..] {
+                if locked[j].created {
+                    let _ = locked[j].file.set_len(0);
+                    if let Err(e) = locked[j].delete() {
+                        receipt.files[j].outcome = Outcome::RollbackFailed;
+                        receipt.files[j].error = Some(e);
+                    }
+                }
+            }
+            // Phase 2: restore modified and deleted existing files.
+            for &j in attempted.iter().rev() {
+                if let Some(b) = &changes[j].before {
+                    let result = before_write(Point::Rollback(j)).and_then(|()| {
+                        if changes[j].after.is_none() {
+                            #[cfg(windows)]
+                            {
+                                locked[j].undelete()
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                if locked[j].deleted {
+                                    locked[j]
+                                        .undelete()
+                                        .and_then(|()| locked[j].store(b, strict))
+                                } else {
+                                    Ok(())
+                                }
+                            }
+                        } else {
+                            locked[j].store(b, strict)
+                        }
+                    });
+                    receipt.files[j].outcome = match result {
+                        Ok(()) => Outcome::RolledBack,
+                        Err(e) => {
+                            receipt.files[j].error = Some(e);
+                            Outcome::RollbackFailed
+                        }
+                    };
                 }
             }
             return Ok(receipt);
@@ -778,5 +1060,161 @@ mod tests {
         assert!(r.files.iter().map(|f| f.diff.len()).sum::<usize>() <= 32000);
         assert!(r.files.iter().any(|f| f.diff_truncated));
         assert!(fs::read_dir(d.path()).unwrap().next().is_none());
+    }
+    #[test]
+    fn validate_rejects_duplicate_normalized_target_paths() {
+        let d = tempfile::tempdir().unwrap();
+        let sub = d.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let a = d.path().join("target.txt");
+        let a_alias = sub.join("..").join("target.txt");
+        let changes = vec![
+            Change {
+                path: a,
+                before: None,
+                after: Some(b"one".to_vec()),
+            },
+            Change {
+                path: a_alias,
+                before: None,
+                after: Some(b"two".to_vec()),
+            },
+        ];
+        let err = validate(&changes).unwrap_err();
+        assert_eq!(err.code, Code::InvalidArguments);
+    }
+    #[test]
+    fn single_file_after_apply_failure_rolls_back_content() {
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("single.txt");
+        fs::write(&a, b"original").unwrap();
+        let changes = vec![Change {
+            path: a.clone(),
+            before: Some(b"original".to_vec()),
+            after: Some(b"updated".to_vec()),
+        }];
+        let r = execute_with(&changes, false, |point| {
+            if point == Point::AfterApply(0) {
+                Err(Failure::new(Code::Io, "injected after-apply", "inspect"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert!(!r.success);
+        assert_eq!(r.files[0].outcome, Outcome::RolledBack);
+        assert_eq!(fs::read(&a).unwrap(), b"original");
+    }
+    #[test]
+    fn creates_and_modifies_run_before_deletes_preserving_receipt_order() {
+        let d = tempfile::tempdir().unwrap();
+        let del = d.path().join("del.txt");
+        let create = d.path().join("create.txt");
+        fs::write(&del, b"keep-me").unwrap();
+        let changes = vec![
+            Change {
+                path: del.clone(),
+                before: Some(b"keep-me".to_vec()),
+                after: None,
+            },
+            Change {
+                path: create.clone(),
+                before: None,
+                after: Some(b"new-file".to_vec()),
+            },
+        ];
+        let mut applied_order = Vec::new();
+        let r = execute_with(&changes, false, |point| {
+            if let Point::Apply(idx) = point {
+                applied_order.push(idx);
+                if idx == 1 {
+                    return Err(Failure::new(Code::Io, "fail create", "inspect"));
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(applied_order, vec![1]);
+        assert!(!r.success);
+        assert_eq!(r.files[0].outcome, Outcome::NotAttempted);
+        assert_eq!(r.files[1].outcome, Outcome::RolledBack);
+        assert_eq!(fs::read(&del).unwrap(), b"keep-me");
+        assert!(!create.exists());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn unix_undelete_fails_rollback_when_path_externally_occupied_and_restores_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("a.txt");
+        let b = d.path().join("b.txt");
+        fs::write(&a, b"old-a").unwrap();
+        fs::write(&b, b"old-b").unwrap();
+        fs::set_permissions(&a, fs::Permissions::from_mode(0o600)).unwrap();
+        let changes = vec![
+            Change {
+                path: a.clone(),
+                before: Some(b"old-a".to_vec()),
+                after: None,
+            },
+            Change {
+                path: b.clone(),
+                before: Some(b"old-b".to_vec()),
+                after: None,
+            },
+        ];
+        let a_for_hook = a.clone();
+        let r = execute_with(&changes, false, move |point| {
+            if point == Point::Apply(1) {
+                // Occupy the just-deleted path `a` externally before rollback runs.
+                fs::write(&a_for_hook, b"external-occupant").unwrap();
+                return Err(Failure::new(Code::Io, "fail second delete", "inspect"));
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(!r.success);
+        assert_eq!(r.files[0].outcome, Outcome::RollbackFailed);
+        assert_eq!(fs::read(&a).unwrap(), b"external-occupant");
+
+        // When not externally occupied, undelete restores both content and original mode.
+        fs::write(&a, b"old-a").unwrap();
+        fs::set_permissions(&a, fs::Permissions::from_mode(0o600)).unwrap();
+        let r2 = execute_with(&changes, false, |point| {
+            if point == Point::Apply(1) {
+                Err(Failure::new(Code::Io, "fail second delete", "inspect"))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert!(!r2.success);
+        assert_eq!(r2.files[0].outcome, Outcome::RolledBack);
+        assert_eq!(fs::read(&a).unwrap(), b"old-a");
+        assert_eq!(
+            fs::metadata(&a).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn unix_single_file_atomic_update_preserves_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("script.sh");
+        fs::write(&a, b"#!/bin/sh\necho old\n").unwrap();
+        fs::set_permissions(&a, fs::Permissions::from_mode(0o750)).unwrap();
+        let changes = vec![Change {
+            path: a.clone(),
+            before: Some(b"#!/bin/sh\necho old\n".to_vec()),
+            after: Some(b"#!/bin/sh\necho new\n".to_vec()),
+        }];
+        let r = execute(&changes, false).unwrap();
+        assert!(r.success);
+        assert!(r.crash_atomic);
+        assert_eq!(
+            fs::metadata(&a).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
     }
 }

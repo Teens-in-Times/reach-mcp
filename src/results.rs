@@ -109,13 +109,16 @@ pub fn task_failed(r: &Report) -> bool {
         // hosts don't treat routine exit-1 commands as failed tool executions.
         crate::jobs::Phase::Failed {
             error,
-            result: Some(TaskOutput::Command(_)),
-        } if error.code == crate::error::Code::ExecutionFailed => false,
+            result: Some(TaskOutput::Command(c)),
+        } if error.code == crate::error::Code::ExecutionFailed && c.exit_code.is_some() => false,
         other => other.is_failure(),
     }
 }
 pub fn terminal_failed(r: &terminal::Record) -> bool {
     r.state == terminal::State::Interrupted
+}
+pub fn terminal_input_failed(r: &terminal::InputReceipt) -> bool {
+    r.error.is_some() || matches!(r.delivery, terminal::Delivery::Unknown)
 }
 pub fn recovery_failed(r: &RecoveryReply) -> bool {
     match r {

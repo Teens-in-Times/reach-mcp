@@ -1,13 +1,14 @@
 //! Private-transport credentials. This is deliberately not an OAuth authorization server.
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+#[cfg(not(windows))]
+use std::time::SystemTime;
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
-    time::SystemTime,
 };
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
@@ -164,11 +165,12 @@ impl Store {
             return None;
         }
         let c = self.credentials.get(id)?;
+        // Unconditionally compute SHA-256 and constant-time comparison before combining
+        // with revoked/expiration status so timing does not leak credential state.
         let digest = crate::files::hash(token.as_bytes());
-        if c.revoked
-            || c.expires_at.is_some_and(|t| t <= now())
-            || !bool::from(digest.as_bytes().ct_eq(c.sha256.as_bytes()))
-        {
+        let hash_ok = bool::from(digest.as_bytes().ct_eq(c.sha256.as_bytes()));
+        let active = !c.revoked && !c.expires_at.is_some_and(|t| t <= now());
+        if !(hash_ok & active) {
             return None;
         }
         Some(Principal {
@@ -195,11 +197,107 @@ impl Store {
     }
 }
 
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    volume_serial: u32,
+    file_index_high: u32,
+    file_index_low: u32,
+    creation_time: (u32, u32),
+    last_write_time: (u32, u32),
+    len: u64,
+}
+
+#[cfg(windows)]
+impl FileStamp {
+    fn from_file(file: &fs::File) -> Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(Self {
+            volume_serial: info.dwVolumeSerialNumber,
+            file_index_high: info.nFileIndexHigh,
+            file_index_low: info.nFileIndexLow,
+            creation_time: (
+                info.ftCreationTime.dwHighDateTime,
+                info.ftCreationTime.dwLowDateTime,
+            ),
+            last_write_time: (
+                info.ftLastWriteTime.dwHighDateTime,
+                info.ftLastWriteTime.dwLowDateTime,
+            ),
+            len: ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64),
+        })
+    }
+    fn from_path(path: &Path) -> Result<Self> {
+        let file = fs::File::open(path)?;
+        Self::from_file(&file)
+    }
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    ctime: i64,
+    ctime_nsec: i64,
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+#[cfg(unix)]
+impl FileStamp {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            modified: meta.modified().ok(),
+            len: meta.len(),
+        }
+    }
+    fn from_file(file: &fs::File) -> Result<Self> {
+        Ok(Self::from_metadata(&file.metadata()?))
+    }
+    fn from_path(path: &Path) -> Result<Self> {
+        Ok(Self::from_metadata(&fs::metadata(path)?))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
     len: u64,
     modified: Option<SystemTime>,
 }
+
+#[cfg(not(any(unix, windows)))]
+impl FileStamp {
+    fn from_file(file: &fs::File) -> Result<Self> {
+        let meta = file.metadata()?;
+        Ok(Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+    fn from_path(path: &Path) -> Result<Self> {
+        let meta = fs::metadata(path)?;
+        Ok(Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
 struct Snapshot {
     stamp: FileStamp,
     store: Arc<Store>,
@@ -211,32 +309,49 @@ struct Snapshot {
 pub struct CachedStore {
     path: PathBuf,
     cache: RwLock<Option<Snapshot>>,
+    reload_lock: tokio::sync::Mutex<()>,
 }
 impl CachedStore {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
             cache: RwLock::new(None),
+            reload_lock: tokio::sync::Mutex::new(()),
         }
     }
+    pub fn invalidate(&self) {
+        *self.cache.write().expect("auth cache") = None;
+    }
     pub async fn load(&self) -> Result<Arc<Store>> {
-        // Lightweight local stat avoids a `spawn_blocking` hop on every HTTP request and every
-        // nested Code Mode tool call while preserving 0 ms hot-reload / revocation visibility.
-        let meta = fs::metadata(&self.path)?;
-        let stamp = FileStamp {
-            len: meta.len(),
-            modified: meta.modified().ok(),
-        };
-        if stamp.modified.is_some()
-            && let Some(cached) = self.cache.read().expect("auth cache").as_ref()
+        // Lightweight local identity check avoids a `spawn_blocking` hop on every HTTP request
+        // and nested Code Mode tool call while preserving 0 ms hot-reload / revocation visibility.
+        let stamp = FileStamp::from_path(&self.path)?;
+        if let Some(cached) = self.cache.read().expect("auth cache").as_ref()
             && cached.stamp == stamp
         {
             return Ok(cached.store.clone());
         }
-        let bytes = tokio::fs::read(&self.path).await?;
-        let store = Arc::new(serde_json::from_slice::<Store>(&bytes)?);
+        let _guard = self.reload_lock.lock().await;
+        let stamp_now = FileStamp::from_path(&self.path)?;
+        if let Some(cached) = self.cache.read().expect("auth cache").as_ref()
+            && cached.stamp == stamp_now
+        {
+            return Ok(cached.store.clone());
+        }
+        let path = self.path.clone();
+        let (new_stamp, store) =
+            tokio::task::spawn_blocking(move || -> Result<(FileStamp, Arc<Store>)> {
+                let mut file = fs::File::open(&path)?;
+                let file_stamp = FileStamp::from_file(&file)?;
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                let store = Arc::new(serde_json::from_slice::<Store>(&bytes)?);
+                Ok((file_stamp, store))
+            })
+            .await
+            .context("Credential cache reload task failed")??;
         *self.cache.write().expect("auth cache") = Some(Snapshot {
-            stamp,
+            stamp: new_stamp,
             store: store.clone(),
         });
         Ok(store)
@@ -284,5 +399,33 @@ mod tests {
         let reloaded = cache.load().await.unwrap();
         assert!(!Arc::ptr_eq(&first, &reloaded));
         assert!(reloaded.authenticate(&token).is_none());
+    }
+    #[tokio::test]
+    async fn cached_store_reloads_same_length_back_to_back_root_update_without_sleep() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("credentials.json");
+        let root_a = d.path().join("root_aaa");
+        let root_b = d.path().join("root_bbb");
+        fs::create_dir_all(&root_a).unwrap();
+        fs::create_dir_all(&root_b).unwrap();
+
+        let mut s = Store::default();
+        let (id, token) = s
+            .issue("a", "A", vec!["read".into()], Profile::Code, Some(60))
+            .unwrap();
+        s.credentials.get_mut(&id).unwrap().roots = vec![root_a.clone()];
+        s.save(&path).unwrap();
+
+        let cache = CachedStore::new(path.clone());
+        let first = cache.load().await.unwrap();
+        assert_eq!(first.authenticate(&token).unwrap().roots, vec![root_a]);
+
+        // Replace with an equal-length root immediately without sleeping.
+        s.credentials.get_mut(&id).unwrap().roots = vec![root_b.clone()];
+        s.save(&path).unwrap();
+
+        let second = cache.load().await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(second.authenticate(&token).unwrap().roots, vec![root_b]);
     }
 }
