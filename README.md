@@ -89,6 +89,7 @@ text({ updated: files.length, exit: check.result?.exit_code, errors: check.resul
 
 | 辅助 API | 说明 |
 | :--- | :--- |
+| `INPUTS` | 可选 `inputs?: Record<string, string>` 旁路参数注入的只读冻结对象（null 原型，上限 64 键 / 8 MiB），传多行文件内容、补丁或正则可省去 JS 双重转义 |
 | `tools.<snake_case>(args)` | 异步调用已授权的 Reach 原语（如 `tools.read`、`tools.apply_patch`、`tools.terminal_open`），resolve 为强类型 JSON 结果，失败 reject |
 | `ALL_TOOLS` | 当前 Cell 可用工具的 `{ name, description, signature }[]` 数组 |
 | `text(val)` / `console.log(...)` | 输出文本（对象自动 `JSON.stringify`，不污染宿主 stdout） |
@@ -211,6 +212,7 @@ reach --config C:\Reach\private\config.json token revoke <credential-id>
 | 资源 | 默认上限 |
 | :--- | :--- |
 | 活跃 V8 Cell | 总计 16 / 单 `principal` 8 / 最长存活 10 分钟 |
+| `inputs` / `INPUTS` 旁路 | 单次调用最多 64 键 / 键名 ≤ 256B / 总计 ≤ 8 MiB（与 `code` 8 MiB 上限独立） |
 | 单 Cell 嵌套工具调用 / 堆内存 | 500 次 / 128 MiB |
 | `store()` / `load()` 存储 | 每桶 64 键 / 4 MiB / 单值 1 MiB（按 `(principal, 读写级别)` 分桶，全局 64 桶） |
 | 并发执行 Worker | 4 |

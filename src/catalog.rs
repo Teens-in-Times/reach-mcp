@@ -7,7 +7,7 @@ use crate::{
 use rmcp::model::Tool;
 use schemars::JsonSchema;
 use serde_json::{Value, json};
-use std::sync::LazyLock;
+use std::{fmt::Write, sync::LazyLock};
 
 pub fn typed_tool<T: JsonSchema>(
     name: &str,
@@ -176,17 +176,46 @@ pub fn guide(p: &Principal, cwd: &std::path::Path, shell: crate::ShellKind) -> S
         cwd.display(),
         p.id
     );
-    out.push_str("The client owns approval. Accepted calls execute directly. Files enforce workspace roots; commands and terminals have the OS account's execution rights. cwd is per call. Shell is a fresh process with separate stdout/stderr; persistent terminals are separate resources.\n");
+    let has_shell = p.allows("Shell");
+    let has_terminal = p.allows("TerminalOpen");
+    let exec_note = match (has_shell, has_terminal) {
+        (true, true) => {
+            "commands and terminals have the OS account's execution rights. cwd is per call. Shell is a fresh process with separate stdout/stderr; persistent terminals are separate resources."
+        }
+        (true, false) => {
+            "commands have the OS account's execution rights. cwd is per call. Shell is a fresh process with separate stdout/stderr (persistent terminals require the `terminal` scope)."
+        }
+        (false, true) => {
+            "terminals have the OS account's execution rights. cwd is per call. Persistent terminals are separate resources (one-shot Shell requires the `exec` scope)."
+        }
+        (false, false) => {
+            "cwd is per call (Shell requires `exec` and persistent terminals require `terminal`)."
+        }
+    };
+    let _ = writeln!(
+        out,
+        "The client owns approval. Accepted calls execute directly. Files enforce workspace roots; {exec_note}"
+    );
+    const CODE_MODE_RUNTIME: &str = "in a fresh isolated V8 worker with top-level `await`, `Promise.all`, `tools.*`, frozen `INPUTS` (from the optional `inputs` map, preferred for file contents/patches/regexes to avoid JS double-escaping), `text()`, `image()`, `store()`/`load()`, `yield_control()`, and `exit()`. Use `Wait` when a cell yields a `cell_id`.";
     match p.profile {
         Profile::Code => {
             if exposes(p, "Exec") {
-                out.push_str("Code Mode (read/write split): use `Explore` for read-only JavaScript orchestration (auto-approvable) and `Exec` when editing files or running commands. Both run ES module JS in a fresh isolated V8 worker with top-level `await`, `Promise.all`, `tools.*`, `text()`, `image()`, `store()`/`load()`, `yield_control()`, and `exit()`. Use `Wait` when a cell yields a `cell_id`. Combine multiple searches/reads/edits/checks into a single script to minimize round-trips.\n");
+                let _ = writeln!(
+                    out,
+                    "Code Mode (read/write split): use `Explore` for read-only JavaScript orchestration (auto-approvable) and `Exec` when editing files or running commands. Both run ES module JS {CODE_MODE_RUNTIME} Combine multiple searches/reads/edits/checks into a single script to minimize round-trips."
+                );
             } else {
-                out.push_str("Code Mode (read-only): use `Explore` for read-only JavaScript orchestration (auto-approvable). It runs ES module JS in a fresh isolated V8 worker with top-level `await`, `Promise.all`, `tools.*`, `text()`, `image()`, `store()`/`load()`, `yield_control()`, and `exit()`. Use `Wait` when a cell yields a `cell_id`. Combine multiple searches and reads into a single script to minimize round-trips.\n");
+                let _ = writeln!(
+                    out,
+                    "Code Mode (read-only): use `Explore` for read-only JavaScript orchestration (auto-approvable). It runs ES module JS {CODE_MODE_RUNTIME} Combine multiple searches and reads into a single script to minimize round-trips."
+                );
             }
         }
         Profile::CodeOnly => {
-            out.push_str("Code Mode (`code_only`): use `Exec` to run ES module JavaScript in a fresh sandboxed V8 isolate with top-level `await`, `Promise.all`, `tools.*`, `text()`, `image()`, `store()`/`load()`, `yield_control()`, and `exit()`. Use `Wait` when a cell yields a `cell_id`. Combine multiple searches/reads/edits/checks into a single script to minimize round-trips.\n");
+            let _ = writeln!(
+                out,
+                "Code Mode (`code_only`): use `Exec` to run ES module JS {CODE_MODE_RUNTIME} Combine multiple searches/reads/edits/checks into a single script to minimize round-trips."
+            );
         }
         Profile::Native => {
             for t in TOOLS.iter().filter(|t| p.allows(&t.name)) {

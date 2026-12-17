@@ -162,24 +162,40 @@ pub fn render_tool_description(
     } else {
         "Run JavaScript code to orchestrate and compose local tool calls in one round-trip."
     };
+    let has_shell = !read_only && specs.iter().any(|s| s.js_name == "shell");
+    let has_write = !read_only && specs.iter().any(|s| s.js_name == "write");
+    let inputs_hint = if read_only {
+        "  - `INPUTS`: frozen `Record<string, string>` populated from the optional `inputs` argument (use it for multi-line text, regexes, or quotes to avoid JS string escaping; max 64 keys, key <= 256B, 8 MiB total)."
+    } else if has_write {
+        "  - `INPUTS`: frozen `Record<string, string>` populated from the optional `inputs` argument. Prefer putting multi-line file contents, patches, or strings with backslashes/quotes/backticks in `inputs` instead of JS string literals to avoid double-escaping (e.g. `tools.write({ path, update: { mode: \"create\", content: INPUTS[path] } })` or `tools.apply_patch({ patch: INPUTS.p })`; max 64 keys, key <= 256B, 8 MiB total)."
+    } else {
+        "  - `INPUTS`: frozen `Record<string, string>` populated from the optional `inputs` argument. Prefer putting multi-line text or strings with backslashes/quotes/backticks in `inputs` instead of JS string literals to avoid double-escaping (max 64 keys, key <= 256B, 8 MiB total)."
+    };
+    let shell_tip = if has_shell {
+        "- For `tools.shell`, prefer `argv` over `command` when no shell syntax is needed (skips shell startup overhead), batch independent calls with `Promise.all`, and print `result.error_context` whenever `exit_code !== 0` to get source snippets + `sha256` without an extra `read`.\n"
+    } else {
+        ""
+    };
     let mut out = format!(
         "{scope_line}\n\
-- Evaluates raw ES module JavaScript in a fresh sandboxed V8 isolate with top-level `await` and `Promise.all`.\n\
+- Evaluates raw ES module JavaScript in a fresh isolated V8 worker with top-level `await` and `Promise.all`.\n\
 - No Node, no filesystem, no network, no `import`. All permitted tools are async methods on `tools` (e.g. `await tools.read({{ path: \"Cargo.toml\" }})`).\n\
 - Tool methods resolve directly to their structured JSON result object and reject with an Error on failure (including failed `edit`/`write`/`apply_patch` mutations). Note: routine non-zero `shell` exits resolve normally with `result.exit_code` and `result.error_context`, and `read` reports per-file errors inside `files[i].error`.\n\
+{shell_tip}\
 - Optional first-line pragma: `// @exec: {{\"yield_time_ms\": 10000, \"max_output_tokens\": 10000}}` (or pass the matching fields).\n\
 - Global helpers:\n\
+{inputs_hint}\n\
   - `text(value)` (and `console.log`): emit text output; objects are JSON-stringified.\n\
   - `image(item)`: emit a native MCP image block (`data:` URI, `{{ image_url }}`, or `{{\"data\",\"mimeType\"}}` / `{{\"data\",\"mime_type\"}}` from `tools.read`/`tools.image`).\n\
   - `content(blockOrIterable)`: emit MCP text/image ContentBlock(s).\n\
-  - `store(key, value)` / `load(key)`: persist JSON-serializable values across `Explore`/`Exec` calls for your principal.\n\
+  - `store(key, value)` / `load(key)`: persist JSON-serializable values across `Explore`/`Exec` calls for your principal/scope tier.\n\
   - `yield_control()`: immediately flush accumulated output and return a `cell_id` while the script keeps running.\n\
   - `exit()`: stop immediately as succeeded, preserving emitted output and prior `store()` writes.\n\
   - `setTimeout(cb, ms?)` / `clearTimeout(id?)`: async timers (auto-cancelled on exit).\n\
   - `as_settled(promises)` / `stream_settled(promises, fn)`: consume concurrent promises in completion order.\n\
   - `ALL_TOOLS`: array of `{{ name, description, signature }}` for every enabled tool.\n\
 - If `{tool_name}` returns `Script running with cell ID <id>`, call `Wait` with that `cell_id`.\n\n\
-```ts\ndeclare const tools: {{\n"
+```ts\ndeclare const INPUTS: Readonly<Record<string, string>>;\ndeclare const tools: {{\n"
     );
     for s in specs {
         let short_desc = s.description.replace("*/", "* /");
@@ -195,7 +211,7 @@ pub fn render_wait_description() -> String {
 - `cell_id`: identifier returned in `Script running with cell ID ...`.\n\
 - `yield_time_ms`: how long to wait before yielding again (default 10000 ms, max 300000 ms).\n\
 - `max_tokens`: output token budget for this wait response (default 10000).\n\
-- `terminate`: when true, stops the running V8 isolate and cancels pending operations."
+- `terminate`: when true, stops the running V8 worker and cancels pending operations."
         .to_string()
 }
 

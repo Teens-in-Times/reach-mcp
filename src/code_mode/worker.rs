@@ -6,14 +6,15 @@
 //! daemon from V8 fatal OOM aborts (e.g. a single oversized JS heap allocation that bypasses
 //! near-heap-limit) and caps any off-heap allocator bypasses at the OS level.
 use super::{
-    runtime::{self, OutputItem, RuntimeCommand, RuntimeEvent},
+    runtime::{self, OutputItem, RuntimeCommand, RuntimeEvent, RuntimeSpec},
     schema::ToolSpecEntry,
 };
+use crate::error::{Code, Failure};
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value as JsonValue;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     io::{self, Read, Write},
     path::PathBuf,
     sync::{
@@ -32,6 +33,7 @@ pub const WORKER_ARG: &str = "__v8-worker";
 const PROTOCOL_VERSION: u32 = 1;
 const FRAME_MAGIC: [u8; 4] = *b"RCM1";
 const MAX_IPC_FRAME_BYTES: usize = 24 * 1024 * 1024;
+const MAX_INIT_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const MAX_WORKER_STDERR_BYTES: usize = 4 * 1024;
 const WORKER_READY_TIMEOUT: Duration = Duration::from_secs(15);
 const WORKER_CMD_QUEUE_CAP: usize = 64;
@@ -57,6 +59,8 @@ pub(crate) enum ParentMsg {
         source: String,
         enabled_tools: Vec<ToolSpecEntry>,
         stored_values: Vec<(String, JsonValue, usize)>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        inputs: BTreeMap<String, String>,
     },
     ToolResponse {
         id: String,
@@ -190,36 +194,25 @@ impl Drop for KillOnDrop {
     }
 }
 
+fn internal_failure(msg: impl Into<String>) -> Failure {
+    Failure::new(Code::Internal, msg, "Retry or inspect executor logs.")
+}
+
 pub(crate) async fn spawn_backend(
     backend: &RuntimeBackend,
-    source: String,
-    enabled_tools: Arc<Vec<ToolSpecEntry>>,
-    stored_values: HashMap<String, (Arc<JsonValue>, usize)>,
+    spec: RuntimeSpec,
     terminated_flag: Arc<AtomicBool>,
     event_tx: tokio_mpsc::UnboundedSender<RuntimeEvent>,
-) -> std::result::Result<RuntimeSender, String> {
+) -> std::result::Result<RuntimeSender, Failure> {
     match backend {
         RuntimeBackend::Worker(override_exe) => {
-            spawn_worker(
-                override_exe.clone(),
-                source,
-                enabled_tools,
-                stored_values,
-                terminated_flag,
-                event_tx,
-            )
-            .await
+            spawn_worker(override_exe.clone(), spec, terminated_flag, event_tx).await
         }
         #[cfg(test)]
         RuntimeBackend::InProcess => {
-            let (tx, isolate) = runtime::spawn_runtime(
-                source,
-                enabled_tools,
-                stored_values,
-                terminated_flag,
-                event_tx,
-            )
-            .await?;
+            let (tx, isolate) = runtime::spawn_runtime(spec, terminated_flag, event_tx)
+                .await
+                .map_err(internal_failure)?;
             Ok(RuntimeSender::InProcess { tx, isolate })
         }
     }
@@ -227,22 +220,22 @@ pub(crate) async fn spawn_backend(
 
 async fn spawn_worker(
     override_exe: Option<PathBuf>,
-    source: String,
-    enabled_tools: Arc<Vec<ToolSpecEntry>>,
-    stored_values: HashMap<String, (Arc<JsonValue>, usize)>,
+    spec: RuntimeSpec,
     terminated_flag: Arc<AtomicBool>,
     event_tx: tokio_mpsc::UnboundedSender<RuntimeEvent>,
-) -> std::result::Result<RuntimeSender, String> {
+) -> std::result::Result<RuntimeSender, Failure> {
     let exe = match override_exe {
         Some(p) => p,
-        None => std::env::current_exe().map_err(|e| format!("resolve worker executable: {e}"))?,
+        None => std::env::current_exe()
+            .map_err(|e| internal_failure(format!("resolve worker executable: {e}")))?,
     };
     let init_msg = ParentMsg::Init {
         protocol: PROTOCOL_VERSION,
         version: env!("CARGO_PKG_VERSION").to_string(),
-        source,
-        enabled_tools: (*enabled_tools).clone(),
-        stored_values: stored_values
+        source: spec.source,
+        enabled_tools: (*spec.enabled_tools).clone(),
+        stored_values: spec
+            .stored_values
             .into_iter()
             .map(|(k, (v, bytes))| {
                 (
@@ -252,14 +245,22 @@ async fn spawn_worker(
                 )
             })
             .collect(),
+        inputs: spec.inputs.into_iter().collect(),
     };
-    let init_bytes =
-        encode_frame(&init_msg).map_err(|e| format!("serialize worker init frame: {e}"))?;
+    let init_bytes = encode_frame_with_limit(&init_msg, MAX_INIT_FRAME_BYTES).map_err(|e| {
+        if e.kind() == io::ErrorKind::InvalidData && e.to_string().contains("exceeds") {
+            Failure::invalid(format!(
+                "Encoded worker init payload is too large ({e}); reduce `code`, `inputs`, or persisted `store` size."
+            ))
+        } else {
+            internal_failure(format!("serialize worker init frame: {e}"))
+        }
+    })?;
 
     let spawned = tokio::task::spawn_blocking(move || spawn_worker_process(&exe))
         .await
-        .map_err(|e| format!("spawn worker task failed: {e}"))?
-        .map_err(|e| format!("failed to spawn V8 worker process: {e}"))?;
+        .map_err(|e| internal_failure(format!("spawn worker task failed: {e}")))?
+        .map_err(|e| internal_failure(format!("failed to spawn V8 worker process: {e}")))?;
 
     let SpawnedWorker {
         mut stdin,
@@ -296,12 +297,12 @@ async fn spawn_worker(
                 }
             }
         })
-        .map_err(|e| format!("spawn worker writer thread: {e}"))?;
+        .map_err(|e| internal_failure(format!("spawn worker writer thread: {e}")))?;
 
     let stderr_handle = thread::Builder::new()
         .name("reach-cm-e".to_string())
         .spawn(move || drain_bounded(stderr, MAX_WORKER_STDERR_BYTES))
-        .map_err(|e| format!("spawn worker stderr thread: {e}"))?;
+        .map_err(|e| internal_failure(format!("spawn worker stderr thread: {e}")))?;
 
     let (ready_tx, ready_rx) = oneshot::channel::<std::result::Result<(), String>>();
     let reader_stopper = Arc::clone(&stopper);
@@ -445,7 +446,7 @@ async fn spawn_worker(
                 let _ = tx.send(Err("V8 worker exited before initialization".to_string()));
             }
         })
-        .map_err(|e| format!("spawn worker reader thread: {e}"))?;
+        .map_err(|e| internal_failure(format!("spawn worker reader thread: {e}")))?;
 
     match tokio::time::timeout(WORKER_READY_TIMEOUT, ready_rx).await {
         Ok(Ok(Ok(()))) => {
@@ -455,9 +456,11 @@ async fn spawn_worker(
                 stopper,
             })
         }
-        Ok(Ok(Err(err))) => Err(err),
-        Ok(Err(_)) => Err("V8 worker exited before completing handshake".to_string()),
-        Err(_) => Err("Timed out waiting for V8 worker startup".to_string()),
+        Ok(Ok(Err(err))) => Err(internal_failure(err)),
+        Ok(Err(_)) => Err(internal_failure(
+            "V8 worker exited before completing handshake",
+        )),
+        Err(_) => Err(internal_failure("Timed out waiting for V8 worker startup")),
     }
 }
 
@@ -562,17 +565,26 @@ fn spawn_worker_process(exe: &std::path::Path) -> Result<SpawnedWorker> {
 /// Entry point for the hidden `reach __v8-worker` child process.
 pub fn run_worker() -> Result<()> {
     let mut stdin = io::stdin();
-    let Some((first, _)) = read_frame::<_, ParentMsg>(&mut stdin)? else {
+    let Some((first, _)) = read_frame_with_limit::<_, ParentMsg>(&mut stdin, MAX_INIT_FRAME_BYTES)?
+    else {
         return Ok(());
     };
-    let (protocol, version, source, enabled_tools, stored_values) = match first {
+    let (protocol, version, source, enabled_tools, stored_values, inputs) = match first {
         ParentMsg::Init {
             protocol,
             version,
             source,
             enabled_tools,
             stored_values,
-        } => (protocol, version, source, enabled_tools, stored_values),
+            inputs,
+        } => (
+            protocol,
+            version,
+            source,
+            enabled_tools,
+            stored_values,
+            inputs,
+        ),
         _ => anyhow::bail!("expected Init frame"),
     };
 
@@ -607,6 +619,19 @@ pub fn run_worker() -> Result<()> {
         );
         std::process::exit(2);
     }
+    if source.len() > runtime::MAX_INPUT_TOTAL_BYTES {
+        finish_fatal(
+            out_tx,
+            writer_handle,
+            format!("code exceeds {}-byte limit", runtime::MAX_INPUT_TOTAL_BYTES),
+        );
+        std::process::exit(2);
+    }
+    if let Err(err) = runtime::validate_inputs(inputs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+    {
+        finish_fatal(out_tx, writer_handle, err);
+        std::process::exit(2);
+    }
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -621,9 +646,12 @@ pub fn run_worker() -> Result<()> {
     let (event_tx, mut event_rx) = tokio_mpsc::unbounded_channel();
 
     let spawn_res = rt.block_on(runtime::spawn_runtime(
-        source,
-        Arc::new(enabled_tools),
-        stored_map,
+        RuntimeSpec {
+            source,
+            enabled_tools: Arc::new(enabled_tools),
+            stored_values: stored_map,
+            inputs: inputs.into_iter().collect(),
+        },
         Arc::clone(&terminated_flag),
         event_tx,
     ));
@@ -748,13 +776,17 @@ fn finish_fatal(
 }
 
 fn encode_frame(msg: &impl Serialize) -> io::Result<Vec<u8>> {
+    encode_frame_with_limit(msg, MAX_IPC_FRAME_BYTES)
+}
+
+fn encode_frame_with_limit(msg: &impl Serialize, limit: usize) -> io::Result<Vec<u8>> {
     let payload =
         serde_json::to_vec(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    if payload.len() > MAX_IPC_FRAME_BYTES {
+    if payload.len() > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "IPC frame exceeds {MAX_IPC_FRAME_BYTES}-byte limit ({} bytes)",
+                "IPC frame exceeds {limit}-byte limit ({} bytes)",
                 payload.len()
             ),
         ));
@@ -773,6 +805,13 @@ fn write_frame<W: Write>(w: &mut W, msg: &impl Serialize) -> io::Result<()> {
 }
 
 fn read_frame<R: Read, T: DeserializeOwned>(r: &mut R) -> io::Result<Option<(T, usize)>> {
+    read_frame_with_limit(r, MAX_IPC_FRAME_BYTES)
+}
+
+fn read_frame_with_limit<R: Read, T: DeserializeOwned>(
+    r: &mut R,
+    limit: usize,
+) -> io::Result<Option<(T, usize)>> {
     let mut magic = [0u8; 4];
     let mut read = 0usize;
     while read < magic.len() {
@@ -799,10 +838,10 @@ fn read_frame<R: Read, T: DeserializeOwned>(r: &mut R) -> io::Result<Option<(T, 
     let mut len_buf = [0u8; 4];
     r.read_exact(&mut len_buf)?;
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len > MAX_IPC_FRAME_BYTES {
+    if len > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("IPC frame exceeds {MAX_IPC_FRAME_BYTES}-byte limit ({len} bytes)"),
+            format!("IPC frame exceeds {limit}-byte limit ({len} bytes)"),
         ));
     }
     let mut payload = vec![0u8; len];

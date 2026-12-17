@@ -24,6 +24,9 @@ pub(crate) const MAX_STORE_KEYS_PER_PRINCIPAL: usize = 64;
 pub(crate) const MAX_STORE_BYTES_PER_PRINCIPAL: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_STORE_KEY_BYTES: usize = 256;
 pub(crate) const MAX_STORED_VALUE_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_INPUT_KEYS: usize = 64;
+pub(crate) const MAX_INPUT_KEY_BYTES: usize = 256;
+pub(crate) const MAX_INPUT_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_CELL_IMAGE_B64_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_CELL_IMAGES: usize = 16;
 pub(crate) const MAX_TOOL_REPLY_BYTES: usize = 16 * 1024 * 1024;
@@ -131,10 +134,38 @@ enum CompletionState {
     Completed { error_text: Option<String> },
 }
 
+pub(crate) struct RuntimeSpec {
+    pub source: String,
+    pub enabled_tools: Arc<Vec<ToolSpecEntry>>,
+    pub stored_values: HashMap<String, (Arc<JsonValue>, usize)>,
+    pub inputs: Vec<(String, String)>,
+}
+
+pub(crate) fn validate_inputs<'a>(
+    inputs: impl ExactSizeIterator<Item = (&'a str, &'a str)>,
+) -> Result<(), String> {
+    if inputs.len() > MAX_INPUT_KEYS {
+        return Err(format!("`inputs` exceeds {MAX_INPUT_KEYS}-key limit"));
+    }
+    let mut total = 0usize;
+    for (k, v) in inputs {
+        if k.len() > MAX_INPUT_KEY_BYTES {
+            return Err(format!(
+                "`inputs` key exceeds {MAX_INPUT_KEY_BYTES}-byte limit"
+            ));
+        }
+        total = total.saturating_add(k.len()).saturating_add(v.len());
+        if total > MAX_INPUT_TOTAL_BYTES {
+            return Err(format!(
+                "`inputs` total size exceeds {MAX_INPUT_TOTAL_BYTES}-byte limit"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn spawn_runtime(
-    source: String,
-    enabled_tools: Arc<Vec<ToolSpecEntry>>,
-    stored_values: HashMap<String, (Arc<JsonValue>, usize)>,
+    spec: RuntimeSpec,
     terminated_flag: Arc<AtomicBool>,
     event_tx: tokio_mpsc::UnboundedSender<RuntimeEvent>,
 ) -> Result<(std_mpsc::Sender<RuntimeCommand>, v8::IsolateHandle), String> {
@@ -153,9 +184,7 @@ pub(crate) async fn spawn_runtime(
             let _guard = tokio_handle.enter();
             let res = catch_unwind(AssertUnwindSafe(|| {
                 run_isolate(
-                    source,
-                    enabled_tools,
-                    stored_values,
+                    spec,
                     terminated_flag,
                     event_tx.clone(),
                     runtime_command_tx,
@@ -303,17 +332,20 @@ impl Drop for GuardedIsolate {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_isolate(
-    source: String,
-    enabled_tools: Arc<Vec<ToolSpecEntry>>,
-    stored_values: HashMap<String, (Arc<JsonValue>, usize)>,
+    spec: RuntimeSpec,
     terminated_flag: Arc<AtomicBool>,
     event_tx: tokio_mpsc::UnboundedSender<RuntimeEvent>,
     command_tx: std_mpsc::Sender<RuntimeCommand>,
     command_rx: std_mpsc::Receiver<RuntimeCommand>,
     handle_tx: oneshot::Sender<v8::IsolateHandle>,
 ) {
+    let RuntimeSpec {
+        source,
+        enabled_tools,
+        stored_values,
+        inputs,
+    } = spec;
     let ab_handle = Box::into_raw(Box::new(BoundedArrayBufferAllocator {
         used: AtomicUsize::new(0),
     }));
@@ -345,6 +377,7 @@ fn run_isolate(
     drive_isolate(
         iso,
         source,
+        inputs,
         RuntimeState {
             event_tx: event_tx.clone(),
             command_tx,
@@ -377,6 +410,7 @@ fn run_isolate(
 fn drive_isolate(
     isolate: &mut v8::OwnedIsolate,
     source: String,
+    inputs: Vec<(String, String)>,
     state: RuntimeState,
     event_tx: &tokio_mpsc::UnboundedSender<RuntimeEvent>,
     command_rx: &std_mpsc::Receiver<RuntimeCommand>,
@@ -386,7 +420,7 @@ fn drive_isolate(
     let scope = &mut v8::ContextScope::new(scope, context);
     scope.set_slot(state);
 
-    if let Err(err) = install_globals(scope) {
+    if let Err(err) = install_globals(scope, &inputs) {
         send_result(scope, event_tx, Some(err));
         return;
     }
@@ -504,7 +538,35 @@ fn send_result(
     });
 }
 
-fn install_globals(scope: &mut v8::PinScope<'_, '_>) -> Result<(), String> {
+fn install_inputs(
+    scope: &mut v8::PinScope<'_, '_>,
+    inputs: &[(String, String)],
+) -> Result<(), String> {
+    let null = v8::null(scope);
+    let obj = v8::Object::with_prototype_and_properties(scope, null.into(), &[], &[]);
+    for (k, v) in inputs {
+        let key = v8::String::new(scope, k).ok_or("alloc input key")?;
+        let val = v8::String::new(scope, v).ok_or("alloc input value")?;
+        if obj.create_data_property(scope, key.into(), val.into()) != Some(true) {
+            return Err("define `INPUTS` entry".to_string());
+        }
+    }
+    if obj.set_integrity_level(scope, v8::IntegrityLevel::Frozen) != Some(true) {
+        return Err("freeze `INPUTS`".to_string());
+    }
+    let global = scope.get_current_context().global(scope);
+    let name = v8::String::new(scope, "INPUTS").ok_or("alloc `INPUTS` key")?;
+    let attr = v8::PropertyAttribute::READ_ONLY | v8::PropertyAttribute::DONT_DELETE;
+    if global.define_own_property(scope, name.into(), obj.into(), attr) != Some(true) {
+        return Err("define `INPUTS`".to_string());
+    }
+    Ok(())
+}
+
+fn install_globals(
+    scope: &mut v8::PinScope<'_, '_>,
+    inputs: &[(String, String)],
+) -> Result<(), String> {
     let global = scope.get_current_context().global(scope);
     for forbidden in ["console", "Atomics", "SharedArrayBuffer", "WebAssembly"] {
         if let Some(k) = v8::String::new(scope, forbidden) {
@@ -528,6 +590,7 @@ fn install_globals(scope: &mut v8::PinScope<'_, '_>) -> Result<(), String> {
     bind_fn(scope, global, "exit", exit_callback)?;
     bind_fn(scope, global, "setTimeout", set_timeout_callback)?;
     bind_fn(scope, global, "clearTimeout", clear_timeout_callback)?;
+    install_inputs(scope, inputs)?;
 
     let tc = std::pin::pin!(v8::TryCatch::new(scope));
     let mut tc = tc.init();
@@ -1118,8 +1181,9 @@ fn parse_data_uri(uri: &str) -> Result<OutputItem, String> {
     let (meta, data) = rest
         .split_once(',')
         .ok_or("invalid data: URI (missing comma)")?;
-    let mime = meta
-        .strip_suffix(";base64")
+    let (mime, _) = meta
+        .rsplit_once(';')
+        .filter(|(_, enc)| enc.eq_ignore_ascii_case("base64"))
         .ok_or("data: URI must be base64-encoded")?;
     validate_image_item(mime, data)
 }

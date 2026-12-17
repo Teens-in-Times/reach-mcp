@@ -306,7 +306,7 @@ operations! {
         Read(ReadArgs)->crate::files::ReadBatch => read, "read", true, "Read bounded numbered UTF-8 text (supports path:start-end) and SHA-256, or list directories.";
         Glob(GlobArgs)->crate::files::SearchResult => glob, "read", true, "Find sorted relative paths, respecting ignore files and workspace policy.";
         Grep(GrepArgs)->crate::files::SearchResult => grep, "read", true, "Search UTF-8 files by regex or literal with optional context lines, respecting policy.";
-        Shell(ShellArgs)->crate::jobs::Report => shell, "exec", false, "Run one fresh shell (supports optional shell/env) with separate stdout/stderr and head+tail preview.",error=crate::results::task_failed;
+        Shell(ShellArgs)->crate::jobs::Report => shell, "exec", false, "Run one fresh command (prefer `argv` over `command` when no shell syntax is needed to avoid shell startup overhead) with separate stdout/stderr and head+tail preview.",error=crate::results::task_failed;
         Tasks(TasksArgs)->crate::results::TasksReply => tasks, "tasks", true, "Get or wait for an owned durable task, or list recent tasks. Interrupted work is never replayed.";
         Cancel(TaskId)->crate::jobs::Report => cancel, "tasks", false, "Cancel an owned command process tree or queued task; wait for its confirmed state.";
         Poll(PollArgs)->crate::jobs::PollReport => poll, "tasks", true, "Read bounded stdout/stderr by byte cursor or tail without repeating execution.";
@@ -322,7 +322,7 @@ operations! {
         Recover(RecoverArgs)->crate::results::RecoveryReply => recover, "write", false, "Inspect an owned ended file task's durable before-images, or explicitly restore them with current per-path versions. Restoration is a new guarded task; interrupted work is never replayed.",error=crate::results::recovery_failed;
     }
     mutations {
-        Write(WriteArgs) => crate::files::plan_write, "Create, replace or append UTF-8 content. Existing files require a current version; returns a durable task.",path=path;
+        Write(WriteArgs) => crate::files::plan_write, "Create, replace or append UTF-8 content. Creates missing parent directories automatically. Existing files require a current version; returns a durable task.",path=path;
         Edit(EditArgs) => crate::files::plan_edit, "Replace exact text (single or batch `edits`) with mandatory SHA-256 guard and CRLF adaptation.",path=path;
         ApplyPatch(PatchArgs) => crate::patch::plan, "Preview or apply a contextual multi-file patch (supports @@ anchors). Per-file version guards and rollback outcomes.";
     }

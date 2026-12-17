@@ -23,7 +23,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -56,11 +56,14 @@ const MAX_CELL_OUTPUT_TEXT_BYTES: usize = 1024 * 1024;
 const CELL_MISSING_RECOVERY: &str =
     "Only active yielded cells owned by your principal can be accessed.";
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExecArgs {
-    /// Raw ES module JavaScript source (supports top-level `await`, `tools.*`, `text()`, `image()`, `store()`, `load()`, `yield_control()`, `exit()`). Optional first-line pragma: `// @exec: {"yield_time_ms": 10000, "max_output_tokens": 10000}`.
+    /// Raw ES module JavaScript source (supports top-level `await`, `tools.*`, `INPUTS`, `text()`, `image()`, `store()`, `load()`, `yield_control()`, `exit()`). Optional first-line pragma: `// @exec: {"yield_time_ms": 10000, "max_output_tokens": 10000}`.
     pub code: String,
+    /// Optional map of raw string inputs exposed inside JS as frozen `INPUTS` (max 64 keys, key <= 256 bytes, 8 MiB total). Prefer this over inline JS string literals for file contents, patches, or regexes to avoid double-escaping.
+    #[serde(default)]
+    pub inputs: BTreeMap<String, String>,
     /// Optional wait budget in ms before yielding a running `cell_id` (default 10000, max 300000). Overrides pragma if provided.
     #[serde(default)]
     pub yield_time_ms: Option<u64>,
@@ -80,7 +83,7 @@ pub struct WaitArgs {
     /// Output token budget for this wait response (default 10000).
     #[serde(default)]
     pub max_tokens: Option<usize>,
-    /// When true, stops the running V8 isolate and cancels in-flight nested Shell tasks.
+    /// When true, stops the running V8 worker and cancels pending nested tasks.
     #[serde(default)]
     pub terminate: bool,
 }
@@ -286,7 +289,7 @@ impl CodeMode {
             .any(|s| !s.read_only && principal.allows(&s.op_name))
     }
 
-    /// Start a fresh V8 isolate cell and wait up to `yield_time_ms` for output or completion.
+    /// Start a fresh isolated V8 worker cell and wait up to `yield_time_ms` for output or completion.
     pub async fn execute(
         &self,
         hand: Hand,
@@ -294,9 +297,18 @@ impl CodeMode {
         read_only: bool,
         args: ExecArgs,
     ) -> Result<CellOutput> {
+        if args.code.len() > runtime::MAX_INPUT_TOTAL_BYTES {
+            return Err(Failure::invalid(format!(
+                "`code` exceeds {}-byte limit",
+                runtime::MAX_INPUT_TOTAL_BYTES
+            )));
+        }
+        runtime::validate_inputs(args.inputs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .map_err(Failure::invalid)?;
         let parsed =
             schema::parse_exec_source(&args.code, args.yield_time_ms, args.max_output_tokens)
                 .map_err(Failure::invalid)?;
+        let inputs: Vec<(String, String)> = args.inputs.into_iter().collect();
 
         let specs = Arc::new(self.enabled_specs(&principal, read_only));
         let allowed_ops: std::collections::HashSet<String> =
@@ -355,9 +367,12 @@ impl CodeMode {
         let (event_tx, event_rx) = tokio_mpsc::unbounded_channel();
         let cmd_tx = match worker::spawn_backend(
             &self.backend,
-            parsed.code,
-            specs,
-            initial_store,
+            runtime::RuntimeSpec {
+                source: parsed.code,
+                enabled_tools: specs,
+                stored_values: initial_store,
+                inputs,
+            },
             Arc::clone(&terminated_flag),
             event_tx,
         )
@@ -366,11 +381,7 @@ impl CodeMode {
             Ok(sender) => sender,
             Err(err) => {
                 self.cells.lock().expect("code_mode cells").remove(&cell_id);
-                return Err(Failure::new(
-                    Code::Internal,
-                    err,
-                    "Retry or inspect executor logs.",
-                ));
+                return Err(err);
             }
         };
 

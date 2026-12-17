@@ -69,10 +69,66 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
     let (dir, hand, rw, ro) = open_worker_hand();
     std::fs::write(dir.path().join("hello.txt"), "from_disk\n").unwrap();
 
-    // A. Read-only Profile::Code guide omits `Exec`.
+    // A. Read-only Profile::Code guide omits `Exec` and marks shell/terminals scope-gated.
     let ro_guide = catalog::guide(&ro, dir.path(), ShellKind::Auto);
     assert!(ro_guide.contains("`Explore`"));
     assert!(!ro_guide.contains("`Exec`"), "{ro_guide}");
+    assert!(ro_guide.contains("Shell requires `exec`"), "{ro_guide}");
+
+    // A2. `inputs` bypass crosses the worker IPC boundary intact (including large backslash-heavy
+    // payload that expands ~2x in JSON inside the 32 MiB Init frame).
+    let raw_payload = "C:\\path\\to\\file\r\n`tick` ${x} \"q\" 's' 中文";
+    let heavy_payload = "\\\"\n".repeat(2 * 1024 * 1024); // 6 MiB raw -> ~12 MiB JSON-escaped
+    let mut inputs = std::collections::BTreeMap::new();
+    inputs.insert("raw".to_string(), raw_payload.to_string());
+    inputs.insert("heavy".to_string(), heavy_payload.clone());
+    let inp_res = hand
+        .code_mode
+        .execute(
+            hand.clone(),
+            ro.clone(),
+            true,
+            ExecArgs {
+                code: r#"text(INPUTS.raw); text("heavy_len=" + INPUTS.heavy.length);"#.into(),
+                inputs,
+                yield_time_ms: Some(15_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(inp_res.status, CellStatus::Completed, "{inp_res:?}");
+    assert_eq!(
+        inp_res.items,
+        vec![
+            reach_mcp::code_mode::OutputItem::Text {
+                text: raw_payload.to_string()
+            },
+            reach_mcp::code_mode::OutputItem::Text {
+                text: format!("heavy_len={}", heavy_payload.len())
+            },
+        ]
+    );
+
+    // A3. Pathological 6x control-char expansion exceeding 32 MiB Init frame returns InvalidArguments.
+    let mut ctrl_inputs = std::collections::BTreeMap::new();
+    ctrl_inputs.insert("nul".to_string(), "\0".repeat(6 * 1024 * 1024));
+    let ctrl_err = hand
+        .code_mode
+        .execute(
+            hand.clone(),
+            ro.clone(),
+            true,
+            ExecArgs {
+                code: "text(1)".into(),
+                inputs: ctrl_inputs,
+                yield_time_ms: Some(15_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(ctrl_err.code, reach_mcp::error::Code::InvalidArguments);
 
     // B. Full IPC round-trip: tools.read + setTimeout + image() base64 preservation + store().
     let png_b64 = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nworker");
@@ -94,6 +150,7 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
                 ),
                 yield_time_ms: Some(15_000),
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -116,6 +173,7 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
                 code: r#"text("loaded=" + load("saved").line);"#.into(),
                 yield_time_ms: Some(15_000),
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -134,6 +192,7 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
                 code: r#"const a = new Array(33_000_000).fill(1.5); text(a.length);"#.into(),
                 yield_time_ms: Some(20_000),
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -166,6 +225,7 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
                 code: r#"text("still_alive");"#.into(),
                 yield_time_ms: Some(15_000),
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -188,6 +248,7 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
                 .into(),
                 yield_time_ms: Some(15_000),
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -216,6 +277,7 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
                 ),
                 yield_time_ms: Some(15_000),
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await

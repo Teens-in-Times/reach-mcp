@@ -137,6 +137,7 @@ async fn text_console_store_load_and_principal_isolation() {
                 .into(),
                 yield_time_ms: None,
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -159,6 +160,7 @@ async fn text_console_store_load_and_principal_isolation() {
                 code: r#"text(JSON.stringify(load("answer")));"#.into(),
                 yield_time_ms: None,
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -177,6 +179,7 @@ async fn text_console_store_load_and_principal_isolation() {
                 code: r#"store("answer", "poison"); text("ro=" + String(load("missing")));"#.into(),
                 yield_time_ms: None,
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -193,6 +196,7 @@ async fn text_console_store_load_and_principal_isolation() {
                 code: r#"text(JSON.stringify(load("answer")));"#.into(),
                 yield_time_ms: None,
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -211,6 +215,7 @@ async fn text_console_store_load_and_principal_isolation() {
                 code: r#"text(String(load("answer")));"#.into(),
                 yield_time_ms: None,
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -254,6 +259,7 @@ async fn concurrent_tools_as_settled_readonly_and_failed_mutation_rejects() {
                 .into(),
                 yield_time_ms: None,
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -287,6 +293,7 @@ async fn concurrent_tools_as_settled_readonly_and_failed_mutation_rejects() {
                 .into(),
                 yield_time_ms: None,
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -315,6 +322,7 @@ async fn concurrent_tools_as_settled_readonly_and_failed_mutation_rejects() {
                 .into(),
                 yield_time_ms: None,
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -349,6 +357,7 @@ async fn yield_wait_uniform_error_and_exit_preserve_store() {
                 .into(),
                 yield_time_ms: Some(5000),
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -423,6 +432,7 @@ async fn yield_wait_uniform_error_and_exit_preserve_store() {
                 .into(),
                 yield_time_ms: None,
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -442,6 +452,7 @@ async fn yield_wait_uniform_error_and_exit_preserve_store() {
                 code: r#"text(load("early"));"#.into(),
                 yield_time_ms: None,
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -466,6 +477,7 @@ async fn limits_termination_shell_cancel_revocation_and_image_validation() {
                 code: "while (true) {}".into(),
                 yield_time_ms: Some(60),
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -503,6 +515,7 @@ async fn limits_termination_shell_cancel_revocation_and_image_validation() {
                 .into(),
                 yield_time_ms: None,
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -526,6 +539,7 @@ async fn limits_termination_shell_cancel_revocation_and_image_validation() {
                 .into(),
                 yield_time_ms: None,
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -549,6 +563,7 @@ async fn limits_termination_shell_cancel_revocation_and_image_validation() {
                 .into(),
                 yield_time_ms: None,
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -572,6 +587,7 @@ async fn limits_termination_shell_cancel_revocation_and_image_validation() {
                 code: format!(r#"image("data:image/png;base64,{b64}"); text("ok");"#),
                 yield_time_ms: None,
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -600,6 +616,7 @@ async fn limits_termination_shell_cancel_revocation_and_image_validation() {
                     code: bad.into(),
                     yield_time_ms: None,
                     max_output_tokens: None,
+                    ..Default::default()
                 },
             )
             .await
@@ -625,6 +642,7 @@ async fn limits_termination_shell_cancel_revocation_and_image_validation() {
                 .into(),
                 yield_time_ms: Some(30),
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -674,6 +692,7 @@ async fn limits_termination_shell_cancel_revocation_and_image_validation() {
                 ),
                 yield_time_ms: Some(300),
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -730,6 +749,7 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
                 ),
                 yield_time_ms: Some(300),
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -773,6 +793,7 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
                 code: "while (true) {}".into(),
                 yield_time_ms: Some(300_000),
                 max_output_tokens: None,
+                ..Default::default()
             },
         ),
     )
@@ -814,6 +835,7 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
                 ),
                 yield_time_ms: Some(5000),
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -860,6 +882,7 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
                 code: r#"text({ toJSON() { exit(); return "late"; } });"#.into(),
                 yield_time_ms: None,
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -987,6 +1010,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
                 .into(),
                 yield_time_ms: Some(5000),
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -1023,6 +1047,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
                 code: r#"import x from "fs"; text(x);"#.into(),
                 yield_time_ms: None,
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -1042,6 +1067,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
                     .into(),
                 yield_time_ms: None,
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -1069,6 +1095,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
                 .into(),
                 yield_time_ms: Some(5000),
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -1124,6 +1151,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
                 ),
                 yield_time_ms: Some(5000),
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -1140,6 +1168,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
                 code: r#"const info = await tools.info(); text("ok:" + !!info);"#.into(),
                 yield_time_ms: Some(5000),
                 max_output_tokens: None,
+                ..Default::default()
             },
         ),
     )
@@ -1194,6 +1223,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
                 ),
                 yield_time_ms: Some(5000),
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -1261,6 +1291,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
                 .into(),
                 yield_time_ms: Some(5000),
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -1319,6 +1350,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
                 code: "while (true) {}".into(),
                 yield_time_ms: Some(5_000),
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -1429,6 +1461,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
                 ),
                 yield_time_ms: Some(5000),
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -1456,4 +1489,185 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
         is_caller_id(&ids[2]),
         "explicit operation_id must retain caller_id"
     );
+}
+
+#[tokio::test]
+async fn inputs_global_is_frozen_null_proto_validated_and_guides_match_scope() {
+    let env = TestEnv::new();
+    let p = env.issue("dev", &["read", "write"], Profile::Code);
+
+    let tricky = "C:\\Users\\app\\config\r\n`backticks` ${not_interp} \"quotes\" 'single' 中文";
+    let mut inputs = BTreeMap::new();
+    inputs.insert("src/tricky.js".to_string(), tricky.to_string());
+    inputs.insert("__proto__".to_string(), "polluted?".to_string());
+
+    let out = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            false,
+            ExecArgs {
+                code: r#"
+                    const res = {
+                        nullProto: Object.getPrototypeOf(INPUTS) === null,
+                        frozen: Object.isFrozen(INPUTS),
+                        protoOwn: INPUTS["__proto__"],
+                        plainClean: ({}).polluted === undefined && Object.prototype.toString.call({}) === "[object Object]",
+                        keys: Object.keys(INPUTS).sort(),
+                        exact: INPUTS["src/tricky.js"],
+                        mutateErr: (() => { try { INPUTS.x = "1"; return false; } catch (e) { return e instanceof TypeError; } })(),
+                        reassignErr: (() => { try { globalThis.INPUTS = {}; return false; } catch (e) { return e instanceof TypeError; } })(),
+                    };
+                    for (const [path, content] of Object.entries(INPUTS)) {
+                        if (path.endsWith(".js")) {
+                            await tools.write({ cwd: ".", path, update: { mode: "create", content } });
+                        }
+                    }
+                    text(JSON.stringify(res));
+                "#
+                .into(),
+                inputs,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.status, CellStatus::Completed, "{out:?}");
+    let txt = match &out.items[0] {
+        OutputItem::Text { text } => text,
+        other => panic!("expected text, got {other:?}"),
+    };
+    let parsed: JsonValue = serde_json::from_str(txt).unwrap();
+    assert_eq!(parsed["nullProto"], true);
+    assert_eq!(parsed["frozen"], true);
+    assert_eq!(parsed["protoOwn"], "polluted?");
+    assert_eq!(parsed["plainClean"], true);
+    assert_eq!(parsed["exact"], tricky);
+    assert_eq!(parsed["mutateErr"], true);
+    assert_eq!(parsed["reassignErr"], true);
+    assert_eq!(
+        std::fs::read_to_string(env.dir.path().join("src/tricky.js")).unwrap(),
+        tricky
+    );
+
+    // Omitted `inputs` still exposes an empty frozen `INPUTS`, and `;BASE64` data URI works.
+    let b64 = base64::engine::general_purpose::STANDARD.encode(b"pngbytes");
+    let empty_out = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: format!(
+                    r#"image("DATA:image/png;BASE64,{b64}"); text(Object.keys(INPUTS).length + ":" + Object.isFrozen(INPUTS));"#
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_out.status, CellStatus::Completed, "{empty_out:?}");
+    assert!(empty_out.render().0.contains("0:true"));
+    assert_eq!(empty_out.render().1.len(), 1);
+
+    // Validation caps: >64 keys, >256B key, >8 MiB total, >8 MiB code.
+    let too_many: BTreeMap<String, String> = (0..=runtime::MAX_INPUT_KEYS)
+        .map(|i| (format!("k{i}"), "v".into()))
+        .collect();
+    assert_eq!(
+        env.hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                p.clone(),
+                true,
+                ExecArgs {
+                    code: "text(1)".into(),
+                    inputs: too_many,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err()
+            .code,
+        Code::InvalidArguments
+    );
+    let mut long_key = BTreeMap::new();
+    long_key.insert("k".repeat(runtime::MAX_INPUT_KEY_BYTES + 1), "v".into());
+    assert_eq!(
+        env.hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                p.clone(),
+                true,
+                ExecArgs {
+                    code: "text(1)".into(),
+                    inputs: long_key,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err()
+            .code,
+        Code::InvalidArguments
+    );
+    let mut huge_val = BTreeMap::new();
+    huge_val.insert("big".into(), "x".repeat(runtime::MAX_INPUT_TOTAL_BYTES + 1));
+    assert_eq!(
+        env.hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                p.clone(),
+                true,
+                ExecArgs {
+                    code: "text(1)".into(),
+                    inputs: huge_val,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err()
+            .code,
+        Code::InvalidArguments
+    );
+    assert_eq!(
+        env.hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                p.clone(),
+                true,
+                ExecArgs {
+                    code: " ".repeat(runtime::MAX_INPUT_TOTAL_BYTES + 1),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err()
+            .code,
+        Code::InvalidArguments
+    );
+
+    // Guide & tool descriptions reflect actual scope and INPUTS / parent-dir behavior.
+    let no_term_guide = catalog::guide(&p, env.dir.path(), ShellKind::Auto);
+    assert!(no_term_guide.contains("Shell requires `exec`"));
+    assert!(!no_term_guide.contains("sandboxed V8 isolate"));
+    assert!(no_term_guide.contains("INPUTS"));
+    let with_term = env.issue("term", &["read", "exec", "terminal"], Profile::Code);
+    assert!(
+        catalog::guide(&with_term, env.dir.path(), ShellKind::Auto)
+            .contains("persistent terminals are separate resources")
+    );
+    let exec_desc =
+        render_tool_description("Exec", &env.hand.code_mode.enabled_specs(&p, false), false);
+    assert!(exec_desc.contains("declare const INPUTS: Readonly<Record<string, string>>;"));
+    assert!(exec_desc.contains("Creates missing parent directories automatically"));
+    assert!(!exec_desc.contains("For `tools.shell`"));
+    assert!(!exec_desc.contains("sandboxed V8 isolate"));
 }
