@@ -193,8 +193,9 @@ async fn read_raw_rel_path_and_metadata_only_contracts() {
             .await
             .unwrap(),
     );
-    let nf = &numbered["files"][0];
-    assert_eq!(nf["rel_path"], "lines.txt");
+    let nf = &numbered;
+    assert_eq!(nf["path"], "lines.txt");
+    assert!(nf.get("rel_path").is_none());
     assert!(nf["text"].as_str().unwrap().starts_with("1: l1\n2: l2"));
 
     let raw_slice = reply_json(
@@ -207,10 +208,7 @@ async fn read_raw_rel_path_and_metadata_only_contracts() {
             .await
             .unwrap(),
     );
-    assert_eq!(
-        raw_slice["files"][0]["text"].as_str().unwrap().trim_end(),
-        "l2\nl3"
-    );
+    assert_eq!(raw_slice["text"].as_str().unwrap().trim_end(), "l2\nl3");
 
     let raw_tail = reply_json(
         &h.hand
@@ -222,10 +220,7 @@ async fn read_raw_rel_path_and_metadata_only_contracts() {
             .await
             .unwrap(),
     );
-    assert_eq!(
-        raw_tail["files"][0]["text"].as_str().unwrap().trim_end(),
-        "l4\nl5"
-    );
+    assert_eq!(raw_tail["text"].as_str().unwrap().trim_end(), "l4\nl5");
 
     let raw_json = reply_json(
         &h.hand
@@ -237,8 +232,8 @@ async fn read_raw_rel_path_and_metadata_only_contracts() {
             .await
             .unwrap(),
     );
-    let jf = &raw_json["files"][0];
-    assert_eq!(jf["rel_path"], "sub/nested/data.json");
+    let jf = &raw_json;
+    assert_eq!(jf["path"], "sub/nested/data.json");
     let parsed: Value = serde_json::from_str(jf["text"].as_str().unwrap().trim()).unwrap();
     assert_eq!(parsed["name"], "reach");
     assert_eq!(parsed["items"], json!([1, 2, 3]));
@@ -254,7 +249,7 @@ async fn read_raw_rel_path_and_metadata_only_contracts() {
             .await
             .unwrap(),
     );
-    let lf = &raw_long["files"][0];
+    let lf = &raw_long;
     assert_eq!(lf["long_lines_truncated"], true);
     assert!(!lf["text"].as_str().unwrap().starts_with("1: "));
     assert!(lf["text"].as_str().unwrap().chars().count() < 2500);
@@ -266,7 +261,7 @@ async fn read_raw_rel_path_and_metadata_only_contracts() {
             .await
             .unwrap(),
     );
-    assert_eq!(dir_res["files"][0]["rel_path"], ".");
+    assert_eq!(dir_res["path"], ".");
 
     let meta_res = reply_json(
         &h.hand
@@ -278,8 +273,8 @@ async fn read_raw_rel_path_and_metadata_only_contracts() {
             .await
             .unwrap(),
     );
-    assert_eq!(meta_res["files"][0]["metadata_only"], true);
-    assert_eq!(meta_res["files"][0]["rel_path"], "sub/nested/data.json");
+    assert_eq!(meta_res["metadata_only"], true);
+    assert_eq!(meta_res["path"], "sub/nested/data.json");
 
     let unch_res = reply_json(
         &h.hand
@@ -291,8 +286,8 @@ async fn read_raw_rel_path_and_metadata_only_contracts() {
             .await
             .unwrap(),
     );
-    assert_eq!(unch_res["files"][0]["unchanged"], true);
-    assert_eq!(unch_res["files"][0]["rel_path"], "sub/nested/data.json");
+    assert_eq!(unch_res["unchanged"], true);
+    assert_eq!(unch_res["path"], "sub/nested/data.json");
 
     // Mutate a 20-line cached file so unified diff is shorter than full text -> Diff carries rel_path.
     let mut notes_lines: Vec<String> = (1..=20)
@@ -313,10 +308,7 @@ async fn read_raw_rel_path_and_metadata_only_contracts() {
             .await
             .unwrap(),
     );
-    let notes_sha = notes_init["files"][0]["sha256"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let notes_sha = notes_init["sha256"].as_str().unwrap().to_owned();
     notes_lines[0] = "note-line-01: UPDATED content".into();
     std::fs::write(
         work.join("sub/nested/notes.txt"),
@@ -333,21 +325,17 @@ async fn read_raw_rel_path_and_metadata_only_contracts() {
             .await
             .unwrap(),
     );
-    assert!(diff_res["files"][0]["diff"].is_string(), "{diff_res}");
-    assert_eq!(diff_res["files"][0]["rel_path"], "sub/nested/notes.txt");
+    assert!(diff_res["diff"].is_string(), "{diff_res}");
+    assert_eq!(diff_res["path"], "sub/nested/notes.txt");
 
-    let err_res = reply_json(
-        &h.hand
-            .execute_for(
-                &p,
-                "Read",
-                json!({ "cwd": work, "path": "sub/missing.txt" }),
-            )
-            .await
-            .unwrap(),
-    );
-    assert_eq!(err_res["files"][0]["error"]["code"], "not_found");
-    assert_eq!(err_res["files"][0]["rel_path"], "sub/missing.txt");
+    let err_res = h
+        .call_err(
+            &p,
+            "Read",
+            json!({ "cwd": work, "path": "sub/missing.txt" }),
+        )
+        .await;
+    assert_eq!(err_res.code, Code::NotFound);
 
     let sib_res = reply_json(
         &h.hand
@@ -356,8 +344,8 @@ async fn read_raw_rel_path_and_metadata_only_contracts() {
             .unwrap(),
     );
     assert!(
-        sib_res["files"][0].get("rel_path").is_none(),
-        "outside-cwd file must omit rel_path: {sib_res}"
+        sib_res.get("rel_path").is_none(),
+        "rel_path must be omitted: {sib_res}"
     );
 
     // 3. Batch metadata_only bypasses the 48 KiB text cap; normal read reports capacity_exceeded.
@@ -365,7 +353,7 @@ async fn read_raw_rel_path_and_metadata_only_contracts() {
         &h.hand
             .execute_for(
                 &p,
-                "Read",
+                "ReadMany",
                 json!({ "cwd": work, "paths": batch_paths, "metadata_only": true }),
             )
             .await
@@ -375,14 +363,14 @@ async fn read_raw_rel_path_and_metadata_only_contracts() {
     assert_eq!(mfiles.len(), 20);
     for (i, entry) in mfiles.iter().enumerate() {
         assert_eq!(entry["metadata_only"], true);
-        assert_eq!(entry["sha256"].as_str().unwrap().len(), 64);
+        assert_eq!(entry["sha256"].as_str().unwrap().len(), 16);
         assert!(entry.get("text").is_none());
-        assert_eq!(entry["rel_path"], format!("batch/f{i:02}.txt"));
+        assert_eq!(entry["path"], format!("batch/f{i:02}.txt"));
     }
 
     let full_batch = reply_json(
         &h.hand
-            .execute_for(&p, "Read", json!({ "cwd": work, "paths": batch_paths }))
+            .execute_for(&p, "ReadMany", json!({ "cwd": work, "paths": batch_paths }))
             .await
             .unwrap(),
     );
@@ -426,7 +414,7 @@ async fn delete_rename_empty_dir_and_recover_contracts() {
             .await
             .unwrap(),
     );
-    let sha = read_doc["files"][0]["sha256"].as_str().unwrap().to_owned();
+    let sha = read_doc["sha256"].as_str().unwrap().to_owned();
 
     // 1. File Delete guards & preview.
     let del_prev = h
@@ -734,7 +722,7 @@ async fn delete_rename_empty_dir_and_recover_contracts() {
     let moved = h.root.join("deep/nested/moved.txt");
     assert!(!target.exists());
     assert_eq!(std::fs::read(&moved).unwrap(), bom_crlf);
-    assert_eq!(rn_ok["result"]["files"][0]["proposed_sha256"], sha);
+    assert_eq!(rn_ok["files"][0]["sha256"], sha);
 
     let rn_task_id = rn_ok["task_id"].as_str().unwrap().to_owned();
     let rn_insp = reply_json(
@@ -791,7 +779,7 @@ async fn code_mode_cwd_isolation_inputs_proxy_and_tasks_limit_contracts() {
                     await new Promise(r => setTimeout(r, 30));
                     const own = await tools.read({ path: "who.txt", raw: true });
                     const over = await tools.read({ cwd: "../b", path: "who.txt", raw: true });
-                    text(JSON.stringify({ own: own.files[0].text.trim(), over: over.files[0].text.trim() }));
+                    text(JSON.stringify({ own: own.text.trim(), over: over.text.trim() }));
                 "#
                 .into(),
                 ..Default::default()
@@ -804,7 +792,7 @@ async fn code_mode_cwd_isolation_inputs_proxy_and_tasks_limit_contracts() {
                 cwd: Some(PathBuf::from("b")),
                 code: r#"
                     const own = await tools.read({ path: "who.txt", raw: true });
-                    text(JSON.stringify({ own: own.files[0].text.trim() }));
+                    text(JSON.stringify({ own: own.text.trim() }));
                 "#
                 .into(),
                 ..Default::default()
@@ -853,16 +841,18 @@ async fn code_mode_cwd_isolation_inputs_proxy_and_tasks_limit_contracts() {
                     yield_control();
                     let flagSeen = false;
                     for (let i = 0; i < 300; i++) {{
-                        const flag = await tools.read({{ cwd: keep, path: "go.flag", raw: true }});
-                        if (!flag.files[0].error) {{ flagSeen = true; break; }}
+                        try {{
+                            await tools.read({{ cwd: keep, path: "go.flag", raw: true }});
+                            flagSeen = true; break;
+                        }} catch (_) {{}}
                         await new Promise(r => setTimeout(r, 20));
                     }}
                     let afterReadCode = null;
                     let afterReadHasText = false;
                     try {{
                         const after = await tools.read({{ path: "who.txt", raw: true }});
-                        afterReadCode = after.files[0].error && after.files[0].error.code;
-                        afterReadHasText = after.files[0].text !== undefined;
+                        afterReadCode = after.error && after.error.code;
+                        afterReadHasText = after.text !== undefined;
                     }} catch (e) {{
                         afterReadCode = (e && e.code) ? e.code : ("threw:" + String(e));
                     }}
@@ -872,7 +862,7 @@ async fn code_mode_cwd_isolation_inputs_proxy_and_tasks_limit_contracts() {
                     }} catch (e) {{
                         afterGlobErr = String(e);
                     }}
-                    text(JSON.stringify({{ before: before.files[0].text.trim(), flagSeen, afterReadCode, afterReadHasText, afterGlobErr }}));
+                    text(JSON.stringify({{ before: before.text.trim(), flagSeen, afterReadCode, afterReadHasText, afterGlobErr }}));
                     "#
                 ),
                 ..Default::default()
@@ -892,7 +882,7 @@ async fn code_mode_cwd_isolation_inputs_proxy_and_tasks_limit_contracts() {
             WaitArgs {
                 cell_id: yielded.cell_id,
                 yield_time_ms: Some(5000),
-                max_tokens: None,
+                max_output_tokens: None,
             },
         )
         .await
@@ -1066,7 +1056,7 @@ async fn authorization_roots_and_recovery_ownership_contracts() {
     let denied_calls = [
         (
             "Write",
-            json!({ "path": "x.txt", "update": { "mode": "create", "content": "x" } }),
+            json!({ "path": "x.txt", "mode": "create", "content": "x" }),
         ),
         (
             "Edit",
@@ -1096,7 +1086,7 @@ async fn authorization_roots_and_recovery_ownership_contracts() {
             .execute_for(
                 &bob,
                 "Write",
-                json!({ "path": "bob.txt", "update": { "mode": "create", "content": "bob\n" } }),
+                json!({ "path": "bob.txt", "mode": "create", "content": "bob\n" }),
             )
             .await
             .unwrap(),
@@ -1133,19 +1123,15 @@ async fn authorization_roots_and_recovery_ownership_contracts() {
     }
 
     // 3. Traversal outside granted root denied across Read, Write, Delete, Delete(empty_dir), Rename, Glob, Grep.
-    let read_sec = reply_json(
-        &h.hand
-            .execute_for(&alice, "Read", json!({ "path": "../secret.txt" }))
-            .await
-            .unwrap(),
-    );
-    assert_eq!(read_sec["files"][0]["error"]["code"], "permission_denied");
-    assert!(read_sec["files"][0].get("rel_path").is_none());
+    let read_sec = h
+        .call_err(&alice, "Read", json!({ "path": "../secret.txt" }))
+        .await;
+    assert_eq!(read_sec.code, Code::PermissionDenied);
 
     for (op, args) in [
         (
             "Write",
-            json!({ "path": "../escape.txt", "update": { "mode": "create", "content": "x" } }),
+            json!({ "path": "../escape.txt", "mode": "create", "content": "x" }),
         ),
         ("Delete", json!({ "path": "../secret.txt" })),
         (
@@ -1193,20 +1179,20 @@ async fn schema_and_chained_sha_invariants() {
     }
     let read_spec = specs.iter().find(|s| s.op_name == "Read").unwrap();
     assert!(
-        read_spec.ts_signature.contains("rel_path?: string;"),
+        read_spec.ts_signature.contains("ReadOpts")
+            && read_spec.ts_signature.contains("Promise<FileEntry>"),
         "{}",
         read_spec.ts_signature
     );
     assert!(
-        read_spec.ts_signature.contains("1..=4"),
+        read_spec.full_ts_signature.contains("1..=4"),
+        "{}",
+        read_spec.full_ts_signature
+    );
+    assert!(
+        !read_spec.ts_signature.contains("rel_path"),
         "{}",
         read_spec.ts_signature
-    );
-    let tasks_spec = specs.iter().find(|s| s.op_name == "Tasks").unwrap();
-    assert!(
-        tasks_spec.ts_signature.contains("1..=200"),
-        "{}",
-        tasks_spec.ts_signature
     );
 
     // 2. Exposed Exec & Explore tool schemas/descriptions.
@@ -1226,32 +1212,34 @@ async fn schema_and_chained_sha_invariants() {
     assert!(cwd_desc.contains("existing"), "{cwd_desc}");
 
     let exec_desc = exec_tool.description.as_deref().unwrap();
-    assert!(exec_desc.contains("res.result?.exit_code"), "{exec_desc}");
-    assert!(exec_desc.contains("proposed_sha256"), "{exec_desc}");
+    assert!(exec_desc.contains("r.exit_code!==0"), "{exec_desc}");
+    assert!(exec_desc.contains("r.sha256"), "{exec_desc}");
+    assert!(exec_desc.contains("type EditOp"), "{exec_desc}");
+    assert!(exec_desc.contains("type ShellRes"), "{exec_desc}");
+    assert!(exec_desc.contains("type MutRes"), "{exec_desc}");
 
     let explore_desc = explore_tool.description.as_deref().unwrap();
-    assert!(explore_desc.contains("1..=200"), "{explore_desc}");
-    assert!(explore_desc.contains("rel_path?: string"), "{explore_desc}");
-    assert!(!explore_desc.contains("type MutationRes"));
-    assert!(!explore_desc.contains("type TaskRes"));
+    assert!(explore_desc.contains("1..=4"), "{explore_desc}");
+    assert!(explore_desc.contains("type FileEntry"), "{explore_desc}");
+    assert!(!explore_desc.contains("rel_path"));
+    assert!(!explore_desc.contains("type MutRes"));
+    assert!(!explore_desc.contains("type ShellRes"));
     assert!(!explore_desc.contains("delete("));
     assert!(!explore_desc.contains("rename("));
 
-    // 3. Chained proposed_sha256: Write(create) -> Edit -> Rename -> Delete -> Recover, zero Reads.
+    // 3. Chained 16-hex sha256: Write(create) -> Edit -> Rename -> Delete -> Recover, zero Reads.
     let w = reply_json(
         &h.hand
             .execute_for(
                 &full,
                 "Write",
-                json!({ "path": "chain.txt", "update": { "mode": "create", "content": "v1\r\n" } }),
+                json!({ "path": "chain.txt", "mode": "create", "content": "v1\r\n" }),
             )
             .await
             .unwrap(),
     );
-    let sha1 = w["result"]["files"][0]["proposed_sha256"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let sha1 = w["sha256"].as_str().unwrap().to_owned();
+    assert_eq!(sha1.len(), 16);
 
     let e = reply_json(
         &h.hand
@@ -1268,10 +1256,8 @@ async fn schema_and_chained_sha_invariants() {
             .await
             .unwrap(),
     );
-    let sha2 = e["result"]["files"][0]["proposed_sha256"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let sha2 = e["sha256"].as_str().unwrap().to_owned();
+    assert_eq!(sha2.len(), 16);
     assert_ne!(sha1, sha2);
 
     let r = reply_json(
@@ -1284,10 +1270,7 @@ async fn schema_and_chained_sha_invariants() {
             .await
             .unwrap(),
     );
-    let sha3 = r["result"]["files"][0]["proposed_sha256"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let sha3 = r["files"][0]["sha256"].as_str().unwrap().to_owned();
     assert_eq!(sha2, sha3);
 
     let d = reply_json(
@@ -1418,7 +1401,7 @@ async fn phase2_grep_snippet_context_bounds_and_edit_diagnostics() {
     // Sequence out-of-range includes `got N`
     let empty_paths = h
         .hand
-        .execute_for(&full, "Read", json!({ "paths": [] }))
+        .execute_for(&full, "ReadMany", json!({ "paths": [] }))
         .await
         .err()
         .expect("empty paths must fail");
@@ -1602,7 +1585,8 @@ async fn phase2_grep_snippet_context_bounds_and_edit_diagnostics() {
             json!({
                 "path": "dup.txt",
                 "preview": true,
-                "update": { "mode": "create", "content": "new" }
+                "mode": "create",
+                "content": "new"
             }),
         )
         .await

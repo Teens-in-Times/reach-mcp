@@ -6,7 +6,7 @@ mod search;
 mod tests;
 
 pub use edit::{plan_delete, plan_edit, plan_rename, plan_write};
-pub use read::{read, read_with_cache};
+pub use read::{read_many, read_many_with_cache, read_one, read_one_with_cache};
 pub use search::{Search, SearchMatch, SearchResult, search};
 
 use crate::error::Failure;
@@ -51,11 +51,24 @@ pub fn resolve(cwd: &Path, path: &str) -> PathBuf {
         cwd.join(p)
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Encoding {
+    #[default]
     Utf8,
     Utf8Bom,
+}
+impl Encoding {
+    pub fn is_default(&self) -> bool {
+        matches!(self, Self::Utf8)
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LineEndingKind {
+    Crlf,
+    Mixed,
+    LoneCr,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LineEndings {
@@ -87,15 +100,26 @@ impl LineEndings {
         }
         Self { lf, crlf, lone_cr }
     }
+    /// Compact wire representation: `None` for pure LF (or no line endings), otherwise `Crlf | Mixed | LoneCr`.
+    pub fn compact(&self) -> Option<LineEndingKind> {
+        match (self.lf > 0, self.crlf > 0, self.lone_cr > 0) {
+            (false, true, false) => Some(LineEndingKind::Crlf),
+            (false, false, true) => Some(LineEndingKind::LoneCr),
+            (true, true, _) | (true, false, true) | (false, true, true) => {
+                Some(LineEndingKind::Mixed)
+            }
+            (true, false, false) | (false, false, false) => None,
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TextFile {
     pub path: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rel_path: Option<String>,
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Encoding::is_default")]
     pub encoding: Encoding,
-    pub line_endings: LineEndings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_endings: Option<LineEndingKind>,
     pub total_lines: usize,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,8 +137,6 @@ pub struct DirectoryEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Directory {
     pub path: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rel_path: Option<String>,
     pub entries: Vec<DirectoryEntry>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
@@ -122,15 +144,11 @@ pub struct Directory {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PathFailure {
     pub path: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rel_path: Option<String>,
     pub error: Failure,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnchangedFile {
     pub path: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rel_path: Option<String>,
     pub sha256: String,
     pub total_lines: usize,
     pub unchanged: bool,
@@ -138,12 +156,12 @@ pub struct UnchangedFile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiffFile {
     pub path: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rel_path: Option<String>,
     pub from_sha256: String,
     pub sha256: String,
     pub total_lines: usize,
+    #[serde(default, skip_serializing)]
     pub added_lines: usize,
+    #[serde(default, skip_serializing)]
     pub removed_lines: usize,
     pub diff: String,
 }
@@ -161,8 +179,6 @@ pub struct OutlineSymbol {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutlineFile {
     pub path: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rel_path: Option<String>,
     pub sha256: String,
     pub language: String,
     pub total_lines: usize,
@@ -173,12 +189,12 @@ pub struct OutlineFile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetadataFile {
     pub path: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rel_path: Option<String>,
     pub sha256: String,
     pub bytes: usize,
+    #[serde(default, skip_serializing_if = "Encoding::is_default")]
     pub encoding: Encoding,
-    pub line_endings: LineEndings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_endings: Option<LineEndingKind>,
     pub total_lines: usize,
     pub metadata_only: bool,
 }
@@ -569,4 +585,191 @@ fn normalize_cache_path(p: &Path) -> PathBuf {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadBatch {
     pub files: Vec<ReadEntry>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LexicalPath {
+    prefix: Option<String>,
+    rooted: bool,
+    segs: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct WireCwd {
+    orig: LexicalPath,
+    canon: Option<LexicalPath>,
+}
+
+impl WireCwd {
+    pub(crate) fn new(cwd: &Path) -> Self {
+        let orig = split_lexical(&crate::policy::clean_path(cwd));
+        let canon = std::fs::canonicalize(cwd)
+            .ok()
+            .map(|c| split_lexical(&crate::policy::clean_path(&c)));
+        Self { orig, canon }
+    }
+}
+
+pub(crate) fn split_lexical(path: &Path) -> LexicalPath {
+    use std::path::Component;
+    let mut prefix = None;
+    let mut rooted = false;
+    let mut segs = Vec::new();
+    for c in path.components() {
+        match c {
+            Component::Prefix(p) => {
+                #[cfg_attr(not(windows), allow(unused_mut))]
+                let mut s = p.as_os_str().to_string_lossy().into_owned();
+                #[cfg(windows)]
+                {
+                    if s.contains('/') {
+                        s = s.replace('/', "\\");
+                    }
+                    if let Some(rest) = s.strip_prefix("\\\\?\\") {
+                        s = if rest
+                            .get(..4)
+                            .is_some_and(|h| h.eq_ignore_ascii_case("unc\\"))
+                        {
+                            format!("\\\\{}", &rest[4..])
+                        } else {
+                            rest.to_owned()
+                        };
+                    }
+                }
+                prefix = Some(s);
+            }
+            Component::RootDir => {
+                rooted = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                segs.pop();
+            }
+            Component::Normal(s) => {
+                segs.push(s.to_string_lossy().into_owned());
+            }
+        }
+    }
+    LexicalPath {
+        prefix,
+        rooted,
+        segs,
+    }
+}
+
+fn rel_posix_lex(base: &LexicalPath, target: &LexicalPath) -> Option<String> {
+    if base.rooted != target.rooted {
+        return None;
+    }
+    let same_seg = |a: &str, b: &str| {
+        if cfg!(windows) {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    let same_prefix = match (base.prefix.as_deref(), target.prefix.as_deref()) {
+        (Some(a), Some(b)) => same_seg(a, b),
+        (None, None) => true,
+        _ => false,
+    };
+    if !same_prefix || target.segs.len() < base.segs.len() {
+        return None;
+    }
+    if !base
+        .segs
+        .iter()
+        .zip(target.segs.iter())
+        .all(|(a, b)| same_seg(a, b))
+    {
+        return None;
+    }
+    let rest = &target.segs[base.segs.len()..];
+    if rest.is_empty() {
+        Some(".".to_string())
+    } else {
+        Some(rest.join("/"))
+    }
+}
+
+pub(crate) fn rel_posix_pre(cwd: &WireCwd, path: &Path) -> Option<String> {
+    if let Some(canon_cwd) = &cwd.canon
+        && let Ok(canon_path) = std::fs::canonicalize(path)
+    {
+        let canon_target = split_lexical(&crate::policy::clean_path(&canon_path));
+        if let Some(rel) = rel_posix_lex(canon_cwd, &canon_target) {
+            return Some(rel);
+        }
+    }
+    let orig_target = split_lexical(&crate::policy::clean_path(path));
+    if let Some(rel) = rel_posix_lex(&cwd.orig, &orig_target) {
+        return Some(rel);
+    }
+    if let Some(canon_cwd) = &cwd.canon {
+        return rel_posix_lex(canon_cwd, &orig_target);
+    }
+    None
+}
+
+/// Format `path` for wire output: POSIX relative path (with `/` separators) when inside `cwd`,
+/// or cleaned absolute path when outside `cwd`.
+pub(crate) fn wire_path_pre(cwd: &WireCwd, path: &Path) -> PathBuf {
+    match rel_posix_pre(cwd, path) {
+        Some(rel) => PathBuf::from(rel),
+        None => crate::policy::clean_path(path),
+    }
+}
+
+/// Format `path` for wire output relative to `cwd` (POSIX `/` separators inside `cwd`, absolute outside).
+pub fn wire_path(cwd: &Path, path: &Path) -> PathBuf {
+    let wire_cwd = WireCwd::new(cwd);
+    wire_path_pre(&wire_cwd, path)
+}
+
+#[cfg(test)]
+mod wire_path_tests {
+    use super::*;
+
+    #[test]
+    fn relative_path_never_matches_absolute_cwd() {
+        let cwd = Path::new("/tmp/ws");
+        let rel = Path::new("tmp/ws/src/main.rs");
+        assert_eq!(wire_path(cwd, rel), PathBuf::from("tmp/ws/src/main.rs"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wire_path_handles_symlinked_workspace_and_missing_leaf() {
+        let root = tempfile::tempdir().unwrap();
+        let real_ws = root.path().join("real_ws");
+        let src_dir = real_ws.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let main_rs = src_dir.join("main.rs");
+        std::fs::write(
+            &main_rs,
+            "fn main() {}
+",
+        )
+        .unwrap();
+
+        let sym_ws = root.path().join("sym_ws");
+        std::os::unix::fs::symlink(&real_ws, &sym_ws).unwrap();
+
+        assert_eq!(
+            wire_path(&real_ws, &sym_ws.join("src/main.rs")),
+            PathBuf::from("src/main.rs")
+        );
+        assert_eq!(wire_path(&sym_ws, &main_rs), PathBuf::from("src/main.rs"));
+        assert_eq!(
+            wire_path(&sym_ws, &sym_ws.join("src/missing.rs")),
+            PathBuf::from("src/missing.rs")
+        );
+
+        let outside = root.path().join("other.rs");
+        std::fs::write(&outside, "x").unwrap();
+        assert_eq!(
+            wire_path(&real_ws, &outside),
+            crate::policy::clean_path(&outside)
+        );
+    }
 }

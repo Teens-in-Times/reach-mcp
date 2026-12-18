@@ -1,7 +1,8 @@
 //! Approval-friendly 5-tool Code Mode MCP catalog (`Explore`, `Exec`, `Wait`, `Tasks`, `Cancel`).
 
-const TASKS_DESCRIPTION: &str = "Read-only durable task observer. Omit `task_id` to list recent tasks; pass `task_id` to poll status, paginated stdout/stderr, and `error_context` without re-running.";
-const CANCEL_DESCRIPTION: &str = "Stop a running `Explore`/`Exec` JS cell (`cell_id`) or cancel an owned durable task (`task_id`). Provide exactly one of `cell_id` or `task_id`.";
+const TASKS_DESCRIPTION: &str = "List recent tasks (omit `task_id`) or poll status, stdout/stderr, and `error_context` (pass `task_id`).";
+const CANCEL_DESCRIPTION: &str =
+    "Stop a running cell (`cell_id`) or durable task (`task_id`). Pass exactly one.";
 
 use crate::{
     auth::Principal,
@@ -92,6 +93,52 @@ fn inline_defs(
     }
 }
 
+fn simplify_optional_property(prop: &mut Value) {
+    let Some(map) = prop.as_object_mut() else {
+        return;
+    };
+    // Remove noisy `"default": false` and `"default": []` on optional properties.
+    if let Some(def) = map.get("default") {
+        let noisy = def.is_null()
+            || def == &Value::Bool(false)
+            || def.as_array().is_some_and(Vec::is_empty);
+        if noisy {
+            map.remove("default");
+        }
+    }
+    // Fold `"type": ["T", "null"]` -> `"type": "T"`.
+    if let Some(arr) = map.get("type").and_then(Value::as_array) {
+        let non_null: Vec<Value> = arr
+            .iter()
+            .filter(|v| v.as_str() != Some("null"))
+            .cloned()
+            .collect();
+        if non_null.len() == 1 && arr.len() == 2 {
+            map.insert("type".to_string(), non_null.into_iter().next().unwrap());
+        }
+    }
+    // Fold `"anyOf": [X, {"type": "null"}]` -> merge `X` into the property map.
+    if let Some(arr) = map.get("anyOf").and_then(Value::as_array) {
+        let non_null: Vec<&Value> = arr
+            .iter()
+            .filter(|v| {
+                !(v.as_object().is_some_and(|o| {
+                    o.len() == 1 && o.get("type").and_then(Value::as_str) == Some("null")
+                }))
+            })
+            .collect();
+        if non_null.len() == 1
+            && arr.len() == 2
+            && let Some(inner_obj) = non_null[0].as_object().cloned()
+        {
+            map.remove("anyOf");
+            for (k, v) in inner_obj {
+                map.entry(k).or_insert(v);
+            }
+        }
+    }
+}
+
 fn strip_redundant_schema_fields(node: &mut Value) {
     match node {
         Value::Object(map) => {
@@ -104,6 +151,23 @@ fn strip_redundant_schema_fields(node: &mut Value) {
                 .is_some_and(|f| matches!(f, "uint" | "uint64" | "uint32" | "uint16" | "uint8"))
             {
                 map.remove("format");
+            }
+            let required: BTreeSet<String> = map
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(Value::Object(props)) = map.get_mut("properties") {
+                for (name, prop_val) in props.iter_mut() {
+                    if !required.contains(name) {
+                        simplify_optional_property(prop_val);
+                    }
+                }
             }
             for v in map.values_mut() {
                 strip_redundant_schema_fields(v);
@@ -226,6 +290,14 @@ fn has_readonly_scope(p: &Principal) -> bool {
 }
 
 pub fn exposed(p: &Principal) -> Vec<Tool> {
+    exposed_with_env(p, None, crate::ShellKind::Auto)
+}
+
+pub fn exposed_with_env(
+    p: &Principal,
+    default_cwd: Option<&std::path::Path>,
+    shell: crate::ShellKind,
+) -> Vec<Tool> {
     let mut out = Vec::new();
     let ro_specs = specs_for(p, true);
     let has_explore = !ro_specs.is_empty();
@@ -235,7 +307,13 @@ pub fn exposed(p: &Principal) -> Vec<Tool> {
     if has_explore {
         out.push(typed_tool::<ExecArgs>(
             "Explore",
-            &code_mode::render_tool_description("Explore", &ro_specs, true),
+            &code_mode::render_tool_description_with_env(
+                "Explore",
+                &ro_specs,
+                true,
+                default_cwd,
+                shell,
+            ),
             true,
             false,
         ));
@@ -244,7 +322,13 @@ pub fn exposed(p: &Principal) -> Vec<Tool> {
         let rw_specs = specs_for(p, false);
         let open_world = p.allows("Shell") || p.allows("TerminalOpen");
         let exec_desc = if ro_specs.is_empty() {
-            code_mode::render_tool_description("Exec", &rw_specs, false)
+            code_mode::render_tool_description_with_env(
+                "Exec",
+                &rw_specs,
+                false,
+                default_cwd,
+                shell,
+            )
         } else {
             let rw_only: Vec<_> = rw_specs.into_iter().filter(|s| !s.read_only).collect();
             code_mode::render_exec_incremental_description(&rw_only, &ro_specs)
@@ -577,11 +661,11 @@ mod tests {
         assert!(exec_desc.contains("Explore"), "{exec_desc}");
         for ro_method in [
             "read",
+            "read_many",
             "glob",
             "grep",
             "tasks",
             "poll",
-            "image",
             "info",
             "terminal_read",
             "terminals",
@@ -592,11 +676,28 @@ mod tests {
             );
         }
         assert!(!exec_desc.contains("read("), "{exec_desc}");
-        assert!(explore_desc.contains("snippet?: string"), "{explore_desc}");
+        assert!(explore_desc.contains("snippet?:string"), "{explore_desc}");
         assert!(explore_desc.contains("0..=25"), "{explore_desc}");
-        assert!(exec_desc.contains("0..=300"), "{exec_desc}");
+        assert!(
+            !exec_desc.contains("0..=300"),
+            "large numeric ranges (>=100) should be dropped: {exec_desc}"
+        );
         assert!(!explore_desc.contains("4294967295"), "{explore_desc}");
         assert!(!exec_desc.contains("4294967295"), "{exec_desc}");
+        assert!(!explore_desc.contains("rel_path"), "{explore_desc}");
+        assert!(!explore_desc.contains("mimeType"), "{explore_desc}");
+        assert!(
+            explore_desc.contains("// All tools accept optional cwd."),
+            "{explore_desc}"
+        );
+        assert!(
+            exec_desc.contains("// All tools accept optional cwd; file mutations also accept preview, operation_id."),
+            "{exec_desc}"
+        );
+        assert!(exec_desc.contains("type EditOp="), "{exec_desc}");
+        assert!(exec_desc.contains("type ShellRes="), "{exec_desc}");
+        assert!(exec_desc.contains("type MutRes="), "{exec_desc}");
+        assert!(exec_desc.contains("// Cold (help(name)):"), "{exec_desc}");
         assert!(
             !wait_desc.contains("- `cell_id`"),
             "Wait.description should not repeat inputSchema parameter bullets: {wait_desc}"
@@ -612,18 +713,96 @@ mod tests {
             ..full.clone()
         };
         let wo_list = exposed(&wo);
-        let wo_names: Vec<&str> = wo_list.iter().map(|t| &*t.name).collect();
+        let wo_names: Vec<String> = wo_list.iter().map(|t| t.name.to_string()).collect();
         assert_eq!(wo_names, vec!["Explore", "Exec", "Wait", "Cancel"]);
         let wo_exec = wo_list[1].description.as_deref().unwrap();
         assert!(wo_exec.contains("declared in Explore (info)"), "{wo_exec}");
 
-        // Total 5-tool (*) tools/list + instructions size must stay under 19 KB.
+        // Dynamic env anchor on Explore line 1 uses effective_default_cwd.
+        let with_env = exposed_with_env(
+            &full,
+            Some(std::path::Path::new("/workspace/demo")),
+            crate::ShellKind::Bash,
+        );
+        let env_first_line = with_env[0]
+            .description
+            .as_deref()
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap();
+        assert!(
+            env_first_line.starts_with("Env: ")
+                && env_first_line.contains("shell=bash")
+                && env_first_line.contains("cwd=/workspace/demo"),
+            "expected compact env anchor on Explore line 1, got: {env_first_line}"
+        );
+
+        // 1-to-1 static TS == dynamic wire JSON alignment assertions.
+        assert!(
+            !explore_desc.contains("result?:any"),
+            "poll must not declare phantom result?:any: {explore_desc}"
+        );
+        let file_entry_line = explore_desc
+            .lines()
+            .find(|l| l.starts_with("type FileEntry="))
+            .expect("type FileEntry= line");
+        assert!(
+            !file_entry_line.contains("line_truncated?:boolean"),
+            "FileEntry must not declare phantom line_truncated: {file_entry_line}"
+        );
+        assert!(
+            explore_desc.contains("total_bytes?:number"),
+            "Page must include total_bytes?:number: {explore_desc}"
+        );
+        assert!(explore_desc.contains("type ErrCtx={path:string;sha256:string;line:number;start_line:number;snippet:string}"), "{explore_desc}");
+        assert!(
+            explore_desc.contains("from_sha256?:string")
+                && explore_desc.contains("bytes?:number")
+                && explore_desc.contains("language?:string")
+                && explore_desc.contains("width?:number")
+                && explore_desc.contains("height?:number")
+                && explore_desc.contains("data_omitted?:boolean"),
+            "{explore_desc}"
+        );
+        assert!(
+            exec_desc.contains("status:\"queued\"|\"running\"|\"exited\""),
+            "ShellRes status union must include queued: {exec_desc}"
+        );
+
+        // Standalone Exec (render_tool_description_with_env with read_only=false) still emits Env line.
+        let exec_standalone = crate::code_mode::render_tool_description_with_env(
+            "Exec",
+            &[],
+            false,
+            Some(std::path::Path::new("/workspace/demo")),
+            crate::ShellKind::Bash,
+        );
+        assert!(
+            exec_standalone.starts_with("Env: ")
+                && exec_standalone.contains("shell=bash")
+                && exec_standalone.contains("cwd=/workspace/demo"),
+            "standalone Exec must emit Env anchor: {exec_standalone}"
+        );
+
+        // Total 5-tool (*) tools/list + instructions size must stay under 10,800 B.
         let instructions = guide(&full, std::path::Path::new("/tmp"), crate::ShellKind::Auto);
         let tools_json = serde_json::to_string(&list).unwrap();
         let total_bytes = instructions.len() + tools_json.len();
+        eprintln!(
+            "=== BYTE BUDGET (*) ===\ninstructions: {} B\nExplore: {} B\nExec: {} B\nWait: {} B\nTasks: {} B\nCancel: {} B\ntools/list: {} B\nTotal (instructions + tools/list): {} B",
+            instructions.len(),
+            serde_json::to_string(&list[0]).unwrap().len(),
+            serde_json::to_string(&list[1]).unwrap().len(),
+            serde_json::to_string(&list[2]).unwrap().len(),
+            serde_json::to_string(&list[3]).unwrap().len(),
+            serde_json::to_string(&list[4]).unwrap().len(),
+            tools_json.len(),
+            total_bytes
+        );
         assert!(
-            total_bytes < 19_000,
-            "code (*) total size {total_bytes} B (instructions={} B, tools/list={} B) must be < 19,000 B",
+            total_bytes < 10_800,
+            "code (*) total size {total_bytes} B (instructions={} B, tools/list={} B) must be < 10,800 B",
             instructions.len(),
             tools_json.len()
         );

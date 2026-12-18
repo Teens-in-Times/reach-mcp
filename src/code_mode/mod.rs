@@ -2,7 +2,6 @@
 //!
 //! Each `Explore` / `Exec` call runs raw ES module JavaScript in a fresh isolated JS sandbox with:
 //! - top-level `await` and concurrent `Promise.all` nested tool calls routed through `Hand`
-//! - `// @exec: {"yield_time_ms": ..., "max_output_tokens": ...}` pragma support
 //! - `store(key, value)` / `load(key)` deterministic-LRU persistence scoped by `credential_id`
 //! - `yield_control()` and `yield_time_ms` yielding random `cell_id`s resumed via `Wait`
 //! - `exit()` early successful termination, `setTimeout`/`clearTimeout`, `text`/`image`/`content`
@@ -45,7 +44,7 @@ pub use common::OutputItem;
 pub use schema::{
     DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_YIELD_TIME_MS, ToolSpecEntry, parse_exec_source,
     parse_exec_source_with_default, render_exec_incremental_description, render_tool_description,
-    render_wait_description,
+    render_tool_description_with_env, render_wait_description,
 };
 #[cfg(feature = "js-v8")]
 pub use worker::{WORKER_ARG, run_worker};
@@ -68,27 +67,25 @@ const CELL_MISSING_RECOVERY: &str =
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct InputEntry {
-    /// Unique key (<= 256 B).
     pub key: String,
-    /// Raw string exposed at `INPUTS[key]`.
     pub value: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExecArgs {
-    /// ES module JS source (`await`, `tools.*`, `INPUTS`).
+    /// ES module JS.
     pub code: String,
-    /// Raw `{ key, value }` pairs for frozen `INPUTS`.
+    /// Frozen INPUTS pairs.
     #[serde(default)]
     pub inputs: Vec<InputEntry>,
-    /// Default existing working directory for `tools.*` calls.
+    /// Default existing working dir.
     #[serde(default)]
     pub cwd: Option<PathBuf>,
-    /// Yield timeout in ms (default 10000, max 300000).
+    /// Yield ms (10000, max 300000).
     #[serde(default)]
     pub yield_time_ms: Option<u64>,
-    /// Output token budget (default 10000, ~4 B/token).
+    /// Max tokens (10000).
     #[serde(default)]
     pub max_output_tokens: Option<usize>,
 }
@@ -96,14 +93,14 @@ pub struct ExecArgs {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WaitArgs {
-    /// Running `Explore`/`Exec` cell ID.
+    /// Cell ID.
     pub cell_id: String,
-    /// Wait timeout in ms (default 10000, max 300000).
+    /// Wait ms (10000, max 300000).
     #[serde(default)]
     pub yield_time_ms: Option<u64>,
-    /// Output token budget (default 10000).
+    /// Max tokens (10000).
     #[serde(default)]
-    pub max_tokens: Option<usize>,
+    pub max_output_tokens: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -133,7 +130,10 @@ impl CellOutput {
     /// Render the Codex-style concise text header + collected text output, plus separate native image items.
     pub fn render(&self) -> (String, Vec<(String, String)>) {
         let header = match self.status {
-            CellStatus::Yielded => format!("Script running with cell ID {}", self.cell_id),
+            CellStatus::Yielded => format!(
+                "Script running with cell ID {}. Call Wait({{ cell_id }}) or Cancel({{ cell_id }}).",
+                self.cell_id
+            ),
             CellStatus::Completed => "Script succeeded".to_string(),
             CellStatus::Failed => "Script failed".to_string(),
             CellStatus::Terminated => "Script terminated".to_string(),
@@ -169,6 +169,13 @@ impl CellOutput {
             }
             text.push_str(err);
             text.push('\n');
+        }
+        if self.status == CellStatus::Completed
+            && self.items.is_empty()
+            && self.error.is_none()
+            && !self.truncated
+        {
+            text.push_str("[no output; call text(...) or console.log(...) to emit results]\n");
         }
         if self.truncated {
             text.push_str("[output truncated to token budget]\n");
@@ -807,7 +814,7 @@ impl CodeMode {
         };
         let req_tx = self.lookup_owned_cell(principal, &args.cell_id)?;
         let max_tokens = args
-            .max_tokens
+            .max_output_tokens
             .unwrap_or(self.default_max_output_tokens)
             .clamp(schema::MIN_MAX_OUTPUT_TOKENS, schema::MAX_MAX_OUTPUT_TOKENS);
         let yield_ms = args
@@ -1409,7 +1416,16 @@ async fn run_cell_actor(
                             match res {
                                 Ok(reply) if reply.execution_failed() => {
                                     update_running_shell_tasks(&bg_shells, &reply);
-                                    let (code, recovery) = reply_failure_meta(&reply);
+                                    let (code, mut recovery) = reply_failure_meta(&reply);
+                                    if code.as_deref() == Some("invalid_arguments")
+                                        && let Some(sig) = h.code_mode.ts_signature_for_op(&op_name)
+                                    {
+                                        let sig_hint = format!("Signature: tools.{sig}");
+                                        recovery = Some(match recovery {
+                                            Some(r) => format!("{r} {sig_hint}"),
+                                            None => sig_hint,
+                                        });
+                                    }
                                     let _ = tx
                                         .send_error(id, crate::format::reply(&reply), code, recovery)
                                         .await;
@@ -1504,7 +1520,16 @@ async fn run_cell_actor(
                                         }
                                     }
                                 }
-                                Err(err) => {
+                                Err(mut err) => {
+                                    if err.code == Code::InvalidArguments
+                                        && let Some(sig) = h.code_mode.ts_signature_for_op(&op_name)
+                                    {
+                                        if !err.recovery.is_empty() {
+                                            err.recovery.push(' ');
+                                        }
+                                        err.recovery.push_str("Signature: tools.");
+                                        err.recovery.push_str(sig);
+                                    }
                                     let code = serde_json::to_value(err.code)
                                         .ok()
                                         .and_then(|v| v.as_str().map(str::to_owned));
@@ -1761,6 +1786,19 @@ impl CodeMode {
             .find(|s| s.op_name == op_name)
             .is_some_and(|s| s.read_only)
     }
+
+    fn ts_signature_for_op(&self, op_name: &str) -> Option<&str> {
+        self.all_specs
+            .iter()
+            .find(|s| s.op_name == op_name)
+            .map(|s| {
+                if !s.full_ts_signature.is_empty() {
+                    s.full_ts_signature.as_str()
+                } else {
+                    s.ts_signature.as_str()
+                }
+            })
+    }
 }
 
 fn collect_background_shells(
@@ -1793,7 +1831,8 @@ fn cancel_background_shells(hand: &Hand, owner: &str, running: &Mutex<Vec<String
 
 fn update_running_shell_tasks(running: &Mutex<Vec<String>>, reply: &crate::operation::Reply) {
     match reply {
-        crate::operation::Reply::Shell(report) => {
+        crate::operation::Reply::Shell(shell_reply) => {
+            let report = &shell_reply.0;
             let tid = report.task_id.to_string();
             let mut list = running.lock().expect("running shell tasks");
             if !report.phase.is_terminal() {
@@ -1813,7 +1852,8 @@ fn update_running_shell_tasks(running: &Mutex<Vec<String>>, reply: &crate::opera
                     .retain(|x| x != &tid);
             }
         }
-        crate::operation::Reply::Cancel(report) => {
+        crate::operation::Reply::Cancel(cancel_reply) => {
+            let report = &cancel_reply.0;
             if report.phase.is_terminal() {
                 let tid = report.task_id.to_string();
                 running
@@ -1857,15 +1897,9 @@ fn inject_image_fields(
     total_b64_bytes: &mut usize,
     budget_bytes: usize,
 ) {
-    obj.insert("type".into(), JsonValue::String("image".into()));
-    obj.insert("mimeType".into(), JsonValue::String(img.mime_type.clone()));
     let charge = img.data.len().saturating_add(64);
     if *count >= common::MAX_CELL_IMAGES || total_b64_bytes.saturating_add(charge) > budget_bytes {
         obj.insert("data_omitted".into(), JsonValue::Bool(true));
-        obj.insert(
-            "data_omitted_reason".into(),
-            JsonValue::String("Nested reply image budget (16 images / 16 MiB) exceeded".into()),
-        );
         return;
     }
     *count += 1;
@@ -1907,7 +1941,8 @@ fn reply_failure_meta(reply: &crate::operation::Reply) -> (Option<String>, Optio
         | crate::operation::Reply::Recover(crate::results::RecoveryReply::Mutation(m)) => {
             from_mutation(m)
         }
-        crate::operation::Reply::Shell(r) | crate::operation::Reply::Cancel(r) => from_report(r),
+        crate::operation::Reply::Shell(s) => from_report(&s.0),
+        crate::operation::Reply::Cancel(r) => from_report(&r.0),
         _ => (None, None),
     }
 }
@@ -1923,12 +1958,12 @@ fn inject_reply_images(reply: &crate::operation::Reply, value: &mut JsonValue) {
     let mut count = 0usize;
     let mut total_b64_bytes = 0usize;
     match reply {
-        crate::operation::Reply::Image(img) => {
+        crate::operation::Reply::Read(crate::files::ReadEntry::Image(img)) => {
             if let Some(obj) = value.as_object_mut() {
                 inject_image_fields(obj, img, &mut count, &mut total_b64_bytes, budget_bytes);
             }
         }
-        crate::operation::Reply::Read(batch) => {
+        crate::operation::Reply::ReadMany(batch) => {
             if let Some(arr) = value.get_mut("files").and_then(JsonValue::as_array_mut) {
                 for (entry, slot) in batch.files.iter().zip(arr.iter_mut()) {
                     if let crate::files::ReadEntry::Image(img) = entry

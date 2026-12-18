@@ -156,7 +156,7 @@ pub struct FileReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub proposed_sha256: Option<String>,
+    pub sha256: Option<String>,
     pub outcome: Outcome,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<Failure>,
@@ -178,6 +178,9 @@ pub struct Receipt {
     pub files: Vec<FileReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<Failure>,
+    /// Effective `cwd` for wire path relativization (never persisted in journals or job records).
+    #[serde(skip)]
+    pub cwd: Option<PathBuf>,
 }
 
 pub fn text(bytes: &[u8]) -> Result<&str> {
@@ -230,9 +233,14 @@ pub(crate) fn exclusively_held() -> Failure {
     )
 }
 pub const SHORT_HASH_LEN: usize = 8;
+pub const WIRE_HASH_LEN: usize = 16;
 
 pub fn short_hash(full: &str) -> &str {
     &full[..full.len().min(SHORT_HASH_LEN)]
+}
+
+pub fn wire_hash(full: &str) -> &str {
+    &full[..full.len().min(WIRE_HASH_LEN)]
 }
 /// Verify optimistic-concurrency version guard. Accepts either a full 64-char SHA-256
 /// or a short 8+ hex character prefix (32+ bits of entropy).
@@ -303,7 +311,7 @@ impl Change {
             // Real commits record outcomes; the bounded diff belongs to previews only.
             (String::new(), false, 0, 0)
         };
-        let (before_sha256, proposed_sha256) = match precomputed {
+        let (before_sha256, sha256) = match precomputed {
             Some((b, a)) => (b.clone(), a.clone()),
             None => (
                 self.before.as_deref().map(hash),
@@ -313,7 +321,7 @@ impl Change {
         Ok(FileReceipt {
             path: crate::policy::clean_path(&self.path),
             before_sha256,
-            proposed_sha256,
+            sha256,
             outcome: Outcome::Planned,
             error: None,
             diff,
@@ -749,6 +757,7 @@ fn execute_inner(
             .map(|(i, c)| c.receipt(preview, precomputed_hashes.and_then(|h| h.get(i))))
             .collect::<Result<_>>()?,
         error: None,
+        cwd: None,
     };
     let mut diff_budget = 32000usize;
     for file in &mut receipt.files {

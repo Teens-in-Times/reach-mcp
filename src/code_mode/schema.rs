@@ -1,15 +1,15 @@
-//! Pragma parsing, snake_case tool naming, and JSON Schema -> TypeScript declaration rendering.
+//! Snake_case tool naming, logical TypeScript declaration rendering, and Code Mode prompts.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fmt::Write;
+use std::path::Path;
 
 pub const DEFAULT_YIELD_TIME_MS: u64 = 10_000;
 pub const MAX_YIELD_TIME_MS: u64 = 300_000;
 pub const DEFAULT_MAX_OUTPUT_TOKENS: usize = 10_000;
 pub const MIN_MAX_OUTPUT_TOKENS: usize = 128;
 pub const MAX_MAX_OUTPUT_TOKENS: usize = 50_000;
-pub const PRAGMA_PREFIX: &str = "// @exec:";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolSpecEntry {
@@ -19,16 +19,17 @@ pub struct ToolSpecEntry {
     pub js_name: String,
     pub description: String,
     pub read_only: bool,
+    /// Cold-tier tools appear as a 1-line index in `Explore`/`Exec` and full docs via `help(name)`.
+    #[serde(default)]
+    pub cold: bool,
+    /// Compact TS signature (hoisted common params omitted) used in `Explore`/`Exec` prompts.
     pub ts_signature: String,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ExecPragma {
+    /// Full TS signature (including `cwd`, `preview`, `operation_id`) used by `help(name)` and `ALL_TOOLS`.
     #[serde(default)]
-    yield_time_ms: Option<u64>,
+    pub full_ts_signature: String,
+    /// Logically ordered `(field_name, doc)` parameter descriptions for `help(name)` and `ALL_TOOLS`.
     #[serde(default)]
-    max_output_tokens: Option<usize>,
+    pub params: Vec<(String, String)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -38,7 +39,7 @@ pub struct ParsedSource {
     pub max_output_tokens: usize,
 }
 
-/// Convert PascalCase Reach operation names to OpenAI Codex-style snake_case JS identifiers.
+/// Convert PascalCase Reach operation names to snake_case JS identifiers.
 pub fn to_js_name(op_name: &str) -> String {
     let mut out = String::with_capacity(op_name.len() + 4);
     for (i, ch) in op_name.chars().enumerate() {
@@ -56,9 +57,7 @@ pub fn to_js_name(op_name: &str) -> String {
     out
 }
 
-/// Parse optional OpenAI Codex first-line pragma:
-/// `// @exec: {"yield_time_ms": 10000, "max_output_tokens": 2000}`
-/// Explicit tool arguments override pragma values when both are provided.
+/// Validate JavaScript source text and clamp explicit `yield_time_ms` / `max_output_tokens`.
 pub fn parse_exec_source(
     input: &str,
     explicit_yield_ms: Option<u64>,
@@ -80,91 +79,67 @@ pub fn parse_exec_source_with_default(
 ) -> Result<ParsedSource, String> {
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     if input.trim().is_empty() {
-        return Err(
-            "exec expects non-empty JavaScript source text, optionally preceded by `// @exec: {\"yield_time_ms\": 10000, \"max_output_tokens\": 10000}`."
-                .to_string(),
-        );
-    }
-
-    let mut pragma = ExecPragma::default();
-    let mut code = input.to_string();
-
-    let mut lines = input.splitn(2, '\n');
-    let first_line = lines.next().unwrap_or_default();
-    let rest = lines.next().unwrap_or_default();
-    if let Some(raw_directive) = first_line.trim_start().strip_prefix(PRAGMA_PREFIX) {
-        if rest.trim().is_empty() {
-            return Err(
-                "exec pragma must be followed by JavaScript source on subsequent lines".to_string(),
-            );
-        }
-        let directive = raw_directive.trim();
-        if directive.is_empty() {
-            return Err(
-                "exec pragma must be a JSON object with `yield_time_ms` and/or `max_output_tokens`"
-                    .to_string(),
-            );
-        }
-        pragma = serde_json::from_str(directive).map_err(|err| {
-            format!(
-                "exec pragma must be valid JSON with only `yield_time_ms` and `max_output_tokens`: {err}"
-            )
-        })?;
-        code = rest.to_string();
+        return Err("code must be non-empty JavaScript source.".to_string());
     }
 
     let yield_time_ms = explicit_yield_ms
-        .or(pragma.yield_time_ms)
         .unwrap_or(DEFAULT_YIELD_TIME_MS)
         .clamp(1, MAX_YIELD_TIME_MS);
     let max_output_tokens = explicit_max_tokens
-        .or(pragma.max_output_tokens)
         .unwrap_or(default_max_tokens)
         .clamp(MIN_MAX_OUTPUT_TOKENS, MAX_MAX_OUTPUT_TOKENS);
 
     Ok(ParsedSource {
-        code,
+        code: input.to_string(),
         yield_time_ms,
         max_output_tokens,
     })
 }
 
-/// Compact TypeScript return shape for each Reach operation (reuses shared aliases emitted by
-/// `render_tool_description` when referenced).
+fn is_cold_op(op_name: &str) -> bool {
+    matches!(op_name, "Recover" | "Info" | "Input")
+}
+
+fn cold_summary(op_name: &str) -> Option<&'static str> {
+    match op_name {
+        "Info" => Some("info (runtime/scopes/PTY)"),
+        "Input" => Some("input (pipe stdin)"),
+        "Recover" => Some("recover (inspect/restore file task)"),
+        _ => None,
+    }
+}
+
+/// Compact TypeScript return shape for each Reach operation, aligned 1-to-1 with Stage 1 wire JSON.
 fn return_ts_type(op_name: &str) -> &'static str {
     match op_name {
-        "Read" => {
-            "{ files: Array<ImgMeta & { path: string; rel_path?: string; sha256?: string; bytes?: number; encoding?: \"utf8\" | \"utf8_bom\"; line_endings?: { lf: number; crlf: number; lone_cr: number }; total_lines?: number; text?: string; next_offset?: number; long_lines_truncated?: boolean; metadata_only?: boolean; unchanged?: boolean; from_sha256?: string; diff?: string; added_lines?: number; removed_lines?: number; language?: string; symbols?: Array<{ kind: string; name: string; start_line: number; end_line: number; signature?: string; depth?: number }>; entries?: Array<{ name: string; directory: boolean; bytes?: number }>; truncated?: boolean; error?: ReachErr }> }"
-        }
-        "Glob" => {
-            "{ root: string; matches: Array<{ path: string }>; truncated?: boolean; skipped: number }"
-        }
+        "Read" => "FileEntry",
+        "ReadMany" => "{files:FileEntry[]}",
+        "Glob" => "{root:string;matches:{path:string}[];truncated?:boolean;skipped:number}",
         "Grep" => {
-            "{ root: string; matches: Array<{ path: string; line?: number; text?: string; line_truncated?: boolean; snippet?: string /* formatted context when context > 0 */ }>; file_hashes?: Record<string, string>; truncated?: boolean; skipped: number }"
+            "{root:string;matches:{path:string;line?:number;text?:string;line_truncated?:boolean;snippet?:string}[];file_hashes?:Record<string,string>;truncated?:boolean;skipped:number}"
         }
-        "Shell" => "TaskRes",
-        "Cancel" => "JobBase & { not_started?: boolean; result?: any }",
+        "Shell" => "ShellRes",
+        "Cancel" => {
+            "{task_id:string;tool:string;status:string;not_started?:boolean;exit_code?:number;error?:Err}"
+        }
         "Tasks" => {
-            "Partial<JobBase> & { result?: any; cwd?: string; tasks?: Array<{ task_id: string; owner: string; tool: string; cwd: string; status: string; submitted_ms: number; finished_ms?: number }>; total?: number }"
+            "{tasks:{task_id:string;tool:string;cwd:string;status:string}[];total:number;cwd?:string}"
         }
-        "Poll" => "JobBase & { output: { stdout: Page; stderr: Page }; result?: any }",
-        "Input" => "{ task_id: string; accepted_bytes: number; stdin_closed: boolean }",
-        "Image" => {
-            "ImgMeta & { path: string; rel_path?: string; mime_type: string; bytes: number; sha256: string }"
+        "Poll" => {
+            "{task_id:string;tool:string;status:string;exit_code?:number;output:{stdout:Page;stderr:Page};error_context?:ErrCtx[];error?:Err}"
         }
+        "Input" => "{task_id:string;accepted_bytes:number;stdin_closed:boolean}",
         "Info" => {
-            "{ server: string; version: string; os: string; shell: string; available_shells: string[]; default_cwd: string; roots: string[]; principal: string; scopes: string[]; js_engine: string; stateless_http: boolean; pty: boolean; terminal_backend: { available: boolean; implementation: string; alternate_screen: boolean; process_tree_owned_before_start: boolean; error?: string } }"
+            "{server:string;version:string;os:string;shell:string;available_shells:string[];default_cwd:string;roots:string[];principal:string;scopes:string[];js_engine:string;pty:boolean;terminal_backend:{available:boolean;implementation:string;error?:string}}"
         }
-        "Write" | "Edit" | "ApplyPatch" | "Delete" | "Rename" => "MutationRes",
-        "Recover" => {
-            "Partial<JobBase> & { source_task_id?: string; preview?: boolean; success?: boolean; crash_atomic?: boolean; files?: FileReceipt[] | any[]; recorded_receipt?: any; result?: Receipt }"
-        }
+        "Write" | "Edit" | "ApplyPatch" | "Delete" | "Rename" => "MutRes",
+        "Recover" => "MutRes&{source_task_id?:string;recorded_receipt?:any}",
         "TerminalOpen" | "TerminalResize" | "TerminalClose" => "TermRec",
-        "TerminalRead" => "{ terminal: TermRec; screen?: any; stream?: any }",
+        "TerminalRead" => "{terminal:TermRec;screen?:any;stream?:any}",
         "TerminalInput" => {
-            "{ terminal_id: string; input_id: string; delivery: \"queued\" | \"written\" | \"unknown\"; error?: ReachErr }"
+            "{terminal_id:string;input_id:string;delivery:\"queued\"|\"written\"|\"unknown\";error?:Err}"
         }
-        "Terminals" => "{ terminals: TermRec[] }",
+        "Terminals" => "{terminals:TermRec[]}",
         _ => "any",
     }
 }
@@ -182,64 +157,226 @@ pub fn build_specs(tools: &[rmcp::model::Tool]) -> Vec<ToolSpecEntry> {
                 .as_ref()
                 .and_then(|a| a.read_only_hint)
                 .unwrap_or(false);
+            let cold = is_cold_op(&op_name);
             let schema = Value::Object((*t.input_schema).clone());
-            let has_required = schema
-                .get("required")
-                .and_then(Value::as_array)
-                .is_some_and(|r| !r.is_empty());
-            let ts_param = render_ts_type(&schema, &schema, 0, &mut BTreeSet::new());
             let ts_ret = return_ts_type(&op_name);
-            let ts_signature = if ts_param == "{}" {
-                format!("{js_name}(): Promise<{ts_ret}>")
-            } else if !has_required {
-                format!("{js_name}(args?: {ts_param}): Promise<{ts_ret}>")
-            } else {
-                format!("{js_name}(args: {ts_param}): Promise<{ts_ret}>")
-            };
+            let ts_signature = format_signature(&op_name, &js_name, &schema, ts_ret, true);
+            let full_ts_signature = format_signature(&op_name, &js_name, &schema, ts_ret, false);
+            let params = extract_param_docs(&schema);
             ToolSpecEntry {
                 op_name,
                 js_name,
                 description,
                 read_only,
+                cold,
                 ts_signature,
+                full_ts_signature,
+                params,
             }
         })
         .collect()
 }
 
-#[derive(Default)]
+fn format_signature(
+    op_name: &str,
+    js_name: &str,
+    schema: &Value,
+    ts_ret: &str,
+    hoist_common: bool,
+) -> String {
+    let omit: &[&str] = if hoist_common {
+        &["cwd", "preview", "operation_id"]
+    } else {
+        &[]
+    };
+    let has_required = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .is_some_and(|r| {
+            r.iter()
+                .filter_map(Value::as_str)
+                .any(|name| !omit.contains(&name))
+        });
+    if hoist_common && op_name == "Read" {
+        return format!("{js_name}(a:{{path:string}}&ReadOpts):Promise<{ts_ret}>");
+    }
+    if hoist_common && op_name == "ReadMany" {
+        return format!("{js_name}(a:{{paths:string[]}}&ReadOpts):Promise<{ts_ret}>");
+    }
+    let ts_param = render_ts_object(
+        schema,
+        schema,
+        0,
+        &mut BTreeSet::new(),
+        Some(op_name),
+        omit,
+        hoist_common,
+    );
+    if ts_param == "{}" {
+        format!("{js_name}():Promise<{ts_ret}>")
+    } else if !has_required {
+        format!("{js_name}(a?:{ts_param}):Promise<{ts_ret}>")
+    } else {
+        format!("{js_name}(a:{ts_param}):Promise<{ts_ret}>")
+    }
+}
+
+fn extract_param_docs(schema: &Value) -> Vec<(String, String)> {
+    let required = schema.get("required").and_then(Value::as_array);
+    let Some(props) = schema.get("properties").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut ordered: Vec<(&String, &Value, bool)> = props
+        .iter()
+        .map(|(name, prop_schema)| {
+            let is_req = required.is_some_and(|r| r.iter().any(|v| v == name));
+            (name, prop_schema, is_req)
+        })
+        .collect();
+    ordered.sort_by(|(a, _, a_req), (b, _, b_req)| {
+        field_sort_key(a, *a_req).cmp(&field_sort_key(b, *b_req))
+    });
+    ordered
+        .into_iter()
+        .filter_map(|(name, prop_schema, _)| {
+            let desc = prop_schema
+                .get("description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .map(str::to_owned)?;
+            Some((name.clone(), desc))
+        })
+        .collect()
+}
+
+fn rank_in(name: &str, list: &[&str]) -> Option<usize> {
+    list.iter().position(|&item| item == name)
+}
+
+fn field_sort_key(name: &str, is_required: bool) -> (u8, usize, &str) {
+    const PRIMARY_LOCATORS: &[&str] = &[
+        "path",
+        "paths",
+        "from",
+        "to",
+        "pattern",
+        "patch",
+        "argv",
+        "command",
+        "terminal_id",
+        "task_id",
+        "source_task_id",
+        "content",
+        "expected_sha256",
+        "old_string",
+        "start_line",
+        "end_line",
+        "new_string",
+        "edits",
+        "mode",
+        "glob",
+        "text",
+        "key",
+        "recovery",
+        "rows",
+        "cols",
+    ];
+    const COMMON_FLAGS: &[&str] = &[
+        "offset",
+        "limit",
+        "tail",
+        "depth",
+        "outline",
+        "symbol",
+        "since_sha256",
+        "metadata_only",
+        "raw",
+        "fixed_strings",
+        "case_insensitive",
+        "files_only",
+        "context",
+        "max_per_file",
+        "include_ignored",
+        "replace_all",
+        "empty_dir",
+        "stdin",
+        "keep_stdin",
+        "wait_seconds",
+        "timeout_seconds",
+        "shell",
+        "env",
+        "stdout_offset",
+        "stderr_offset",
+        "encoding",
+        "eof",
+        "paste",
+        "view",
+        "cursor",
+        "since_screen",
+        "expected_screen",
+        "start_row",
+        "scrollback",
+        "program",
+        "args",
+        "input_id",
+    ];
+    if is_required {
+        let idx = rank_in(name, PRIMARY_LOCATORS).unwrap_or(usize::MAX);
+        (0, idx, name)
+    } else if let Some(idx) = rank_in(name, PRIMARY_LOCATORS) {
+        (1, idx, name)
+    } else if let Some(idx) = rank_in(name, COMMON_FLAGS) {
+        (2, idx, name)
+    } else {
+        (3, 0, name)
+    }
+}
+
+#[derive(Default, Clone, Copy)]
 struct AliasNeeds {
     err: bool,
-    job_base: bool,
-    img_meta: bool,
-    file_receipt: bool,
-    receipt: bool,
-    mutation: bool,
-    task: bool,
+    read_opts: bool,
+    file_entry: bool,
+    edit_op: bool,
+    err_ctx: bool,
+    file_res: bool,
+    live_preview: bool,
+    shell_res: bool,
+    mut_res: bool,
     page: bool,
     term: bool,
 }
 
 impl AliasNeeds {
     fn for_specs(specs: &[ToolSpecEntry]) -> Self {
-        let has_sig = |needle: &str| specs.iter().any(|s| s.ts_signature.contains(needle));
-        let mutation = has_sig("MutationRes");
-        let receipt = mutation || has_sig("Receipt");
-        let file_receipt = receipt || has_sig("FileReceipt");
-        let task = has_sig("TaskRes");
+        let has_sig = |needle: &str| {
+            specs
+                .iter()
+                .filter(|s| !s.cold)
+                .any(|s| s.ts_signature.contains(needle))
+        };
+        let read_opts = has_sig("ReadOpts");
+        let file_entry = has_sig("FileEntry");
+        let edit_op = has_sig("EditOp");
+        let shell_res = has_sig("ShellRes");
+        let mut_res = has_sig("MutRes");
+        let err_ctx = shell_res || has_sig("ErrCtx");
+        let file_res = mut_res || has_sig("FileRes");
+        let live_preview = shell_res || has_sig("LivePreview");
         let page = has_sig("Page");
         let term = has_sig("TermRec");
-        let img_meta = has_sig("ImgMeta");
-        let job_base = mutation || task || has_sig("JobBase");
-        let err = job_base || receipt || file_receipt || term || has_sig("ReachErr");
+        let err = file_entry || file_res || shell_res || mut_res || term || has_sig("Err");
         Self {
             err,
-            job_base,
-            img_meta,
-            file_receipt,
-            receipt,
-            mutation,
-            task,
+            read_opts,
+            file_entry,
+            edit_op,
+            err_ctx,
+            file_res,
+            live_preview,
+            shell_res,
+            mut_res,
             page,
             term,
         }
@@ -248,129 +385,156 @@ impl AliasNeeds {
     fn emit_into(&self, out: &mut String, already_emitted: Option<&AliasNeeds>) {
         let skip = already_emitted.copied().unwrap_or_default();
         if self.err && !skip.err {
-            out.push_str("type ReachErr = { code: string; message: string; recovery: string };\n");
+            out.push_str("type Err={code:string;message:string;recovery:string};\n");
         }
-        if self.job_base && !skip.job_base {
-            out.push_str("type JobBase = { task_id: string; tool: string; cwd: string; status: string; submitted_ms: number; finished_ms?: number; recovery_available?: boolean; live?: any; error?: ReachErr };\n");
+        if self.read_opts && !skip.read_opts {
+            out.push_str("type ReadOpts={offset?:number/*1-based*/;limit?:number;tail?:boolean;depth?:number/*1..=4 dir tree*/;outline?:boolean;symbol?:string;since_sha256?:string/*diff-read*/;metadata_only?:boolean;raw?:boolean/*strip \"N: \"*/;max_image_dim?:number;original_image?:boolean};\n");
         }
-        if self.img_meta && !skip.img_meta {
-            out.push_str("type ImgMeta = { type?: \"image\"; mime_type?: string; mimeType?: string; width?: number; height?: number; original_width?: number; original_height?: number; resized?: boolean; data?: string; data_omitted?: boolean; data_omitted_reason?: string };\n");
+        if self.file_entry && !skip.file_entry {
+            out.push_str("type FileEntry={path:string;sha256?:string/*16-hex*/;from_sha256?:string;bytes?:number;total_lines?:number;text?:string;next_offset?:number;unchanged?:boolean;metadata_only?:boolean;diff?:string;encoding?:\"utf8_bom\";line_endings?:\"crlf\"|\"mixed\"|\"lone_cr\";language?:string;symbols?:{kind:string;name:string;start_line:number;end_line:number;signature?:string;depth?:number}[];entries?:{name:string;directory:boolean;bytes?:number}[];data?:string;mime_type?:string;width?:number;height?:number;data_omitted?:boolean;truncated?:boolean;long_lines_truncated?:boolean;error?:Err};\n");
         }
-        if self.file_receipt && !skip.file_receipt {
-            out.push_str("type FileReceipt = { path: string; before_sha256?: string; proposed_sha256?: string; /* new SHA-256 on success */ outcome: string; diff?: string; diff_truncated?: boolean; added_lines?: number; removed_lines?: number; error?: ReachErr };\n");
+        if self.edit_op && !skip.edit_op {
+            out.push_str("type EditOp={old_string?:string;start_line?:number/*1-based incl*/;end_line?:number;new_string:string;replace_all?:boolean};\n");
         }
-        if self.receipt && !skip.receipt {
-            out.push_str("type Receipt = { preview: boolean; success: boolean; crash_atomic?: boolean; files: FileReceipt[]; error?: ReachErr };\n");
+        if self.err_ctx && !skip.err_ctx {
+            out.push_str("type ErrCtx={path:string;sha256:string;line:number;start_line:number;snippet:string};\n");
         }
-        if self.mutation && !skip.mutation {
-            out.push_str("type MutationRes = Partial<JobBase> & { preview?: boolean; success?: boolean; crash_atomic?: boolean; files?: FileReceipt[]; result?: Receipt };\n");
+        if self.file_res && !skip.file_res {
+            out.push_str("type FileRes={path:string;sha256?:string;outcome:string;diff?:string;diff_truncated?:boolean;error?:Err};\n");
         }
-        if self.task && !skip.task {
-            out.push_str("type TaskRes = JobBase & { not_started?: boolean; result?: { exit_code?: number; pid?: number; stdout: string; stderr: string; stdout_tail?: string; stderr_tail?: string; stdout_bytes: number; stderr_bytes: number; stdout_stored: number; stderr_stored: number; stdout_next_offset: number; stderr_next_offset: number; stdout_encoding_errors?: boolean; stderr_encoding_errors?: boolean; output_truncated?: boolean; logs_truncated?: boolean; error_context?: Array<{ path: string; sha256: string; line: number; start_line: number; snippet: string }> }; live?: { elapsed_ms: number; stdout_bytes: number; stderr_bytes: number; stdout_tail?: string; stderr_tail?: string } };\n");
+        if self.live_preview && !skip.live_preview {
+            out.push_str("type LivePreview={elapsed_ms:number;stdout_bytes:number;stderr_bytes:number;stdout_tail?:string;stderr_tail?:string};\n");
+        }
+        if self.shell_res && !skip.shell_res {
+            out.push_str("type ShellRes={task_id:string;status:\"queued\"|\"running\"|\"exited\"|\"timed_out\"|\"cancelled\"|\"failed\";exit_code?:number;stdout?:string;stderr?:string;stdout_tail?:string;stderr_tail?:string;stdout_bytes:number;stderr_bytes:number;stdout_next_offset:number;stderr_next_offset:number;output_truncated?:boolean;error_context?:ErrCtx[];live?:LivePreview;error?:Err};\n");
+        }
+        if self.mut_res && !skip.mut_res {
+            out.push_str("type MutRes={status:\"preview\"|\"queued\"|\"running\"|\"completed\"|\"failed\"|\"cancelled\";task_id?:string;success?:boolean;sha256?:string/*16-hex*/;recovery_available?:boolean;files?:FileRes[];error?:Err};\n");
         }
         if self.page && !skip.page {
-            out.push_str("type Page = { text?: string; data_base64?: string; encoding_errors?: boolean; next_offset: number; available_bytes: number; total_bytes?: number; has_more?: boolean; truncated?: boolean };\n");
+            out.push_str("type Page={text?:string;data_base64?:string;next_offset:number;available_bytes:number;total_bytes?:number;has_more?:boolean;truncated?:boolean};\n");
         }
         if self.term && !skip.term {
-            out.push_str("type TermRec = { terminal_id: string; owner: string; cwd: string; program: string; pid?: number; state: string; rows: number; cols: number; exit_code?: number; created_ms: number; last_client_ms: number; ended_ms?: number; output_closed?: boolean; output_expired?: boolean; close_reason?: string; error?: ReachErr };\n");
+            out.push_str("type TermRec={terminal_id:string;cwd:string;program:string;state:string;rows:number;cols:number;exit_code?:number;error?:Err};\n");
         }
-    }
-}
-
-impl Copy for AliasNeeds {}
-impl Clone for AliasNeeds {
-    fn clone(&self) -> Self {
-        *self
     }
 }
 
 fn render_specs_block(out: &mut String, specs: &[ToolSpecEntry]) {
-    for s in specs {
-        let short_desc = s.description.replace("*/", "* /");
-        let _ = writeln!(out, "  /** {short_desc} */");
-        let _ = writeln!(out, "  {};", s.ts_signature);
+    for s in specs.iter().filter(|s| !s.cold) {
+        let _ = writeln!(out, " {};", s.ts_signature);
     }
 }
 
-const SHELL_TIP: &str = "- `tools.shell`: prefer `argv` over `command`, batch with `Promise.all`. Omitting `wait_seconds` inherits remaining `yield_time_ms`. Non-zero exits resolve normally — check `res.result?.exit_code !== 0` and `res.result?.error_context`; when `res.status === \"running\"`, print `res.task_id` and `res.live?.stdout_tail`.\n";
+fn render_cold_index(out: &mut String, specs: &[ToolSpecEntry]) {
+    let cold_items: Vec<String> = specs
+        .iter()
+        .filter(|s| s.cold)
+        .map(|s| {
+            cold_summary(&s.op_name)
+                .map(str::to_owned)
+                .unwrap_or_else(|| s.js_name.clone())
+        })
+        .collect();
+    if !cold_items.is_empty() {
+        let _ = writeln!(out, "// Cold (help(name)): {}.", cold_items.join(", "));
+    }
+}
+
+const SHELL_TIP: &str = "- shell: prefer argv; omit wait_seconds to inherit remaining yield_time_ms. Normal exits resolve status:\"exited\" — check r.exit_code!==0 & r.error_context; if r.status===\"running\", print r.task_id & r.live?.stdout_tail.\n";
+const MUTATION_TIP: &str = "- Mutations accept 8+ hex sha256 prefixes; return 16-hex at r.sha256 (single) & r.files[i].sha256. Use INPUTS for contents/edits/patches.\n";
+const APPLY_PATCH_TIP: &str = "- apply_patch: *** Begin Patch (*** Add|Update|Delete File: <rel> [@<8+hex>], @@ [anchor], *** End Patch) or Unified Diff (needs expected_sha256 map).\n";
 
 pub fn render_tool_description(
-    _tool_name: &str,
+    tool_name: &str,
     specs: &[ToolSpecEntry],
     read_only: bool,
 ) -> String {
+    render_tool_description_with_env(tool_name, specs, read_only, None, crate::ShellKind::Auto)
+}
+
+pub fn render_tool_description_with_env(
+    _tool_name: &str,
+    specs: &[ToolSpecEntry],
+    read_only: bool,
+    default_cwd: Option<&Path>,
+    shell: crate::ShellKind,
+) -> String {
+    let resolved_shell = shell.resolve().as_str();
+    let env_line = match default_cwd {
+        Some(cwd) => format!(
+            "Env: {}, shell={}, cwd={}.\n",
+            std::env::consts::OS,
+            resolved_shell,
+            cwd.display()
+        ),
+        None => format!("Env: {}, shell={}.\n", std::env::consts::OS, resolved_shell),
+    };
     let scope_line = if read_only {
-        "Read-only JavaScript orchestrator for exploring, searching, and inspecting the workspace (no file writes or shell execution)."
+        "Read-only ES module JS sandbox (top-level await, Promise.all; no Node/fs/net/import)."
     } else {
-        "Run JavaScript to orchestrate local tool calls in a single round-trip."
+        "ES module JS sandbox (top-level await, Promise.all; no Node/fs/net/import)."
     };
     let has_read = specs.iter().any(|s| s.js_name == "read");
+    let has_read_many = specs.iter().any(|s| s.js_name == "read_many");
     let has_grep = specs.iter().any(|s| s.js_name == "grep");
     let has_shell = !read_only && specs.iter().any(|s| s.js_name == "shell");
-    let has_write = !read_only && specs.iter().any(|s| s.js_name == "write");
-    let has_edit = !read_only && specs.iter().any(|s| s.js_name == "edit");
-    let inputs_hint = if read_only {
-        "  - `INPUTS`: frozen strict `Record<string, string>` from `inputs` (`[{ key, value }]`, unknown keys throw `ReferenceError`; max 64 entries, keys <= 256 B, 8 MiB total). Prefer for multi-line text, regexes, or quotes."
-    } else if has_write || has_edit {
-        "  - `INPUTS`: frozen strict `Record<string, string>` from `inputs` (`[{ key, value }]`, unknown keys throw `ReferenceError`; max 64 entries, keys <= 256 B, 8 MiB total). Prefer for file contents, `edit`/`apply_patch` snippets, or escaped strings."
-    } else {
-        "  - `INPUTS`: frozen strict `Record<string, string>` from `inputs` (`[{ key, value }]`, unknown keys throw `ReferenceError`; max 64 entries, keys <= 256 B, 8 MiB total). Prefer for multi-line or escaped strings."
-    };
-    let err_tail = if has_read {
-        "; `read` reports per-file errors in `files[i].error`."
-    } else {
-        "."
-    };
-    let read_tip = match (has_read, has_grep) {
-        (true, true) => {
-            "- Prefer `outline: true` or `path#Symbol` to locate symbols, batch reads via `paths`/`Promise.all`, print `v=${f.sha256.slice(0, 8)}` for files to edit, and print `m.snippet` for `grep` with `context`.\n"
+    let has_mut = !read_only
+        && specs
+            .iter()
+            .any(|s| matches!(s.js_name.as_str(), "write" | "edit" | "apply_patch"));
+    let has_patch = !read_only && specs.iter().any(|s| s.js_name == "apply_patch");
+
+    let mut read_tips = String::new();
+    if has_read || has_read_many || has_grep {
+        let mut parts = Vec::new();
+        if has_read {
+            parts.push("read: path:start-end, #Symbol, outline, raw");
         }
-        (true, false) => {
-            "- Prefer `outline: true` or `path#Symbol` to locate symbols, batch reads via `paths`/`Promise.all`, and print `v=${f.sha256.slice(0, 8)}` for files to edit.\n"
+        if has_read_many {
+            parts.push(
+                "read_many: shared 48KiB (20 paths, 100 metadata_only), per-file files[i].error",
+            );
         }
-        (false, true) => "- For `grep` with `context`, print `m.snippet`.\n",
-        (false, false) => "",
-    };
+        if has_grep {
+            parts.push("grep(context): m.snippet & 8-char file_hashes");
+        }
+        let _ = writeln!(read_tips, "- {}.", parts.join("; "));
+    }
     let shell_tip = if has_shell { SHELL_TIP } else { "" };
-    let sha_tip = if has_write || has_edit {
-        "- `write`/`edit`/`apply_patch`/`delete`/`rename` accept 8+ char `sha256` prefixes and return new hashes at `res.result?.files[i]?.proposed_sha256`.\n"
-    } else {
-        ""
-    };
+    let mut_tip = if has_mut { MUTATION_TIP } else { "" };
+    let patch_tip = if has_patch { APPLY_PATCH_TIP } else { "" };
+
     let mut out = format!(
         concat!(
-            "{scope_line}\n",
-            "- Runs raw ES module JS in a fresh isolated sandbox with top-level `await` and `Promise.all` (no Node, fs, network, or `import`).\n",
-            "- Call permitted tools via `tools.*`. Pass top-level `cwd` once (must exist; stateless per call).\n",
-            "- Calls resolve to JSON and reject with `Error` (`.code`, `.recovery`) on failure{err_tail}\n",
-            "{read_tip}",
-            "{shell_tip}",
-            "{sha_tip}",
-            "- Optional first-line pragma: `// @exec: {{\"yield_time_ms\": 10000, \"max_output_tokens\": 10000}}` (explicit args override).\n",
-            "- Helpers:\n",
-            "{inputs_hint}\n",
-            "  - `text(...args)` / `console.log`: emit text (objects JSON-stringified, space-joined).\n",
-            "  - `image(item)` / `content(blockOrIterable)`: emit MCP text/image blocks (`data:` URI, `{{ image_url }}`, or `{{ data, mimeType }}`).\n",
-            "  - `store(k, v)` / `load(k)` / `store_keys()`: cross-call JSON store (`undefined` deletes).\n",
-            "  - `yield_control()` / `exit()` / `performance.now()` / `setTimeout` / `clearTimeout`: flow control & timers (`yield_control()` flushes and yields `cell_id`).\n",
-            "  - `as_settled(ps)` / `stream_settled(ps, fn)` / `ALL_TOOLS`: concurrency helpers & tool metadata.\n",
-            "- On `Script running with cell ID <id>`, call `Wait` (or `Cancel({{ cell_id }})`).\n\n",
+            "{env_line}{scope_line} Call tools.*; cwd is stateless & must exist. Rejects Error(.code,.recovery).\n",
+            "- Helpers: INPUTS (frozen strict Record<string,string>, missing throws ReferenceError, max 64/256B keys/8MiB, use for multi-line code/edits/patches); store(k,v)/load(k)/store_keys() shared across Explore & Exec; text(...args)/console.log; image({{data,mime_type}}|data: URI); help(name?).\n",
+            "{read_tips}{shell_tip}{mut_tip}{patch_tip}\n",
             "```ts\n",
         ),
+        env_line = env_line,
         scope_line = scope_line,
-        err_tail = err_tail,
-        read_tip = read_tip,
+        read_tips = read_tips,
         shell_tip = shell_tip,
-        sha_tip = sha_tip,
-        inputs_hint = inputs_hint,
+        mut_tip = mut_tip,
+        patch_tip = patch_tip,
     );
     let needs = AliasNeeds::for_specs(specs);
     needs.emit_into(&mut out, None);
-    out.push_str(
-        "declare const INPUTS: Readonly<Record<string, string>>;\ndeclare const tools: {\n",
-    );
-    render_specs_block(&mut out, specs);
-    out.push_str("};\n```");
+    let hoist_comment = if !read_only && has_mut {
+        "// All tools accept optional cwd; file mutations also accept preview, operation_id.\n"
+    } else {
+        "// All tools accept optional cwd.\n"
+    };
+    out.push_str(hoist_comment);
+    out.push_str("declare const INPUTS: Readonly<Record<string, string>>;\n");
+    if specs.iter().any(|s| !s.cold) {
+        out.push_str("declare const tools: {\n");
+        render_specs_block(&mut out, specs);
+        out.push_str("};\n");
+    }
+    render_cold_index(&mut out, specs);
+    out.push_str("```");
     out
 }
 
@@ -386,32 +550,135 @@ pub fn render_exec_incremental_description(
         .collect::<Vec<_>>()
         .join(", ");
     let has_shell = rw_only_specs.iter().any(|s| s.js_name == "shell");
-    let has_write = rw_only_specs.iter().any(|s| s.js_name == "write");
-    let has_edit = rw_only_specs.iter().any(|s| s.js_name == "edit");
+    let has_mut = rw_only_specs
+        .iter()
+        .any(|s| matches!(s.js_name.as_str(), "write" | "edit" | "apply_patch"));
+    let has_patch = rw_only_specs.iter().any(|s| s.js_name == "apply_patch");
     let shell_tip = if has_shell { SHELL_TIP } else { "" };
-    let sha_tip = if has_write || has_edit {
-        "- `write`/`edit`/`apply_patch`/`delete`/`rename` accept 8+ char `sha256` prefixes and return new hashes at `res.result?.files[i]?.proposed_sha256`. Prefer `inputs` (`INPUTS`) for file contents and edit/patch snippets.\n"
-    } else {
-        ""
-    };
+    let mut_tip = if has_mut { MUTATION_TIP } else { "" };
+    let patch_tip = if has_patch { APPLY_PATCH_TIP } else { "" };
     let mut out = format!(
-        "Run JS with write/exec/terminal tools. Shares the JS sandbox, helpers, `INPUTS`, and read-only `tools.*` declared in Explore ({ro_names}), plus:\n\
+        "Write/exec/terminal JS sandbox; shares helpers, INPUTS, store/load, and read-only tools.* declared in Explore ({ro_names}).\n\
 {shell_tip}\
-{sha_tip}\n\
+{mut_tip}\
+{patch_tip}\n\
 ```ts\n"
     );
     let ro_needs = AliasNeeds::for_specs(ro_specs);
     let rw_needs = AliasNeeds::for_specs(rw_only_specs);
     rw_needs.emit_into(&mut out, Some(&ro_needs));
-    out.push_str("declare const tools: {\n");
-    render_specs_block(&mut out, rw_only_specs);
-    out.push_str("};\n```");
+    let hoist_comment = if has_mut {
+        "// All tools accept optional cwd; file mutations also accept preview, operation_id.\n"
+    } else {
+        "// All tools accept optional cwd.\n"
+    };
+    out.push_str(hoist_comment);
+    if rw_only_specs.iter().any(|s| !s.cold) {
+        out.push_str("declare const tools: {\n");
+        render_specs_block(&mut out, rw_only_specs);
+        out.push_str("};\n");
+    }
+    render_cold_index(&mut out, rw_only_specs);
+    out.push_str("```");
     out
 }
 
 pub fn render_wait_description() -> String {
-    "Read-only wait on a yielded `Explore`/`Exec` cell; returns only new output since the last yield or its final result. To stop a running cell, call `Cancel({ cell_id })`."
+    "Wait on a yielded `Explore`/`Exec` cell for new output or final result. Call `Cancel({ cell_id })` to stop."
         .to_string()
+}
+
+fn semantic_field_type(
+    op_name: Option<&str>,
+    field_name: &str,
+    base_ty: String,
+    use_aliases: bool,
+) -> String {
+    if use_aliases && op_name == Some("Edit") && field_name == "edits" {
+        return "EditOp[]/*1..=50*/".to_string();
+    }
+    match (op_name, field_name) {
+        (Some("TerminalInput"), "key") => {
+            return format!("{base_ty}/*enter|esc|shift+tab|up|f1..f12|ctrl+c|alt+b*/");
+        }
+        (Some("Write"), "mode") => {
+            return format!("{base_ty}/*default:create if no sha256 else replace;auto-mkdir*/");
+        }
+        (Some("TerminalRead"), "wait_seconds") => {
+            return format!("{base_ty}/*wait if since_screen matches/cursor at end*/");
+        }
+        _ => {}
+    }
+    match field_name {
+        "offset" => "number/*1-based*/".to_string(),
+        "start_line" => "number/*1-based incl*/".to_string(),
+        "depth" => "number/*1..=4 dir tree*/".to_string(),
+        "context" => "number/*0..=25*/".to_string(),
+        "raw" => "boolean/*strip \"N: \"*/".to_string(),
+        "since_sha256" => "string/*diff-read*/".to_string(),
+        "stdin" => "string/*one-shot EOF*/".to_string(),
+        "keep_stdin" => "boolean/*pipe via tools.input*/".to_string(),
+        _ => base_ty,
+    }
+}
+
+fn render_ts_object(
+    schema: &Value,
+    root: &Value,
+    depth: usize,
+    visiting: &mut BTreeSet<String>,
+    op_name: Option<&str>,
+    omit_fields: &[&str],
+    use_aliases: bool,
+) -> String {
+    let required = schema.get("required").and_then(Value::as_array);
+    let props = schema.get("properties").and_then(Value::as_object);
+    if let Some(props) = props
+        && !props.is_empty()
+    {
+        let mut entries: Vec<(&String, &Value, bool)> = props
+            .iter()
+            .filter(|(name, _)| !omit_fields.contains(&name.as_str()))
+            .map(|(name, prop_schema)| {
+                let is_req = required.is_some_and(|r| r.iter().any(|v| v == name));
+                (name, prop_schema, is_req)
+            })
+            .collect();
+        entries.sort_by(|(a, _, a_req), (b, _, b_req)| {
+            field_sort_key(a, *a_req).cmp(&field_sort_key(b, *b_req))
+        });
+        if entries.is_empty() {
+            return "{}".to_string();
+        }
+        let mut fields = Vec::with_capacity(entries.len());
+        for (name, prop_schema, is_req) in entries {
+            let opt = if is_req { "" } else { "?" };
+            let key = if name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+                && !name.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            {
+                name.clone()
+            } else {
+                serde_json::to_string(name).unwrap_or_else(|_| name.clone())
+            };
+            let base_ty = render_ts_type(prop_schema, root, depth + 1, visiting, use_aliases);
+            let ty = semantic_field_type(op_name, name, base_ty, use_aliases);
+            fields.push(format!("{key}{opt}:{ty}"));
+        }
+        return format!("{{{}}}", fields.join(";"));
+    }
+    if let Some(add) = schema.get("additionalProperties")
+        && add != false
+    {
+        let v = if add == true {
+            "any".to_string()
+        } else {
+            render_ts_type(add, root, depth + 1, visiting, use_aliases)
+        };
+        return format!("Record<string,{v}>");
+    }
+    "{}".to_string()
 }
 
 fn render_ts_type(
@@ -419,6 +686,7 @@ fn render_ts_type(
     root: &Value,
     depth: usize,
     visiting: &mut BTreeSet<String>,
+    use_aliases: bool,
 ) -> String {
     if depth > 6 {
         return "any".to_string();
@@ -430,7 +698,7 @@ fn render_ts_type(
             }
             let rendered = root
                 .pointer(ptr)
-                .map(|target| render_ts_type(target, root, depth, visiting))
+                .map(|target| render_ts_type(target, root, depth, visiting, use_aliases))
                 .unwrap_or_else(|| "any".to_string());
             visiting.remove(reference);
             return rendered;
@@ -445,7 +713,7 @@ fn render_ts_type(
             .iter()
             .map(Value::to_string)
             .collect::<Vec<_>>()
-            .join(" | ");
+            .join("|");
     }
     if let Some(variants) = schema
         .get("oneOf")
@@ -457,7 +725,7 @@ fn render_ts_type(
             if v.get("type").and_then(Value::as_str) == Some("null") {
                 continue;
             }
-            let p = render_ts_type(v, root, depth + 1, visiting);
+            let p = render_ts_type(v, root, depth + 1, visiting, use_aliases);
             if !parts.contains(&p) {
                 parts.push(p);
             }
@@ -465,7 +733,7 @@ fn render_ts_type(
         return if parts.is_empty() {
             "any".to_string()
         } else {
-            parts.join(" | ")
+            parts.join("|")
         };
     }
 
@@ -484,8 +752,8 @@ fn render_ts_type(
         "string" => "string".to_string(),
         "boolean" => "boolean".to_string(),
         "integer" => match (schema.get("minimum"), schema.get("maximum")) {
-            (Some(lo), Some(hi)) if hi.as_u64().is_some_and(|v| v < 1_000_000) => {
-                format!("number /* {lo}..={hi} */")
+            (Some(lo), Some(hi)) if hi.as_u64().is_some_and(|v| v < 100) => {
+                format!("number/*{lo}..={hi}*/")
             }
             _ => "number".to_string(),
         },
@@ -494,55 +762,24 @@ fn render_ts_type(
         "array" => {
             let item = schema
                 .get("items")
-                .map(|i| render_ts_type(i, root, depth + 1, visiting))
+                .map(|i| render_ts_type(i, root, depth + 1, visiting, use_aliases))
                 .unwrap_or_else(|| "any".to_string());
-            let base = if item.contains(" | ") {
+            let base = if item.contains('|') {
                 format!("({item})[]")
             } else {
                 format!("{item}[]")
             };
             match (schema.get("minItems"), schema.get("maxItems")) {
-                (Some(lo), Some(hi)) => format!("{base} /* {lo}..={hi} */"),
-                (None, Some(hi)) => format!("{base} /* max {hi} */"),
+                (Some(lo), Some(hi)) if hi.as_u64().is_some_and(|v| v < 100) => {
+                    format!("{base}/*{lo}..={hi}*/")
+                }
+                (None, Some(hi)) if hi.as_u64().is_some_and(|v| v < 100) => {
+                    format!("{base}/*max {hi}*/")
+                }
                 _ => base,
             }
         }
-        "object" => {
-            let required = schema.get("required").and_then(Value::as_array);
-            let props = schema.get("properties").and_then(Value::as_object);
-            if let Some(props) = props
-                && !props.is_empty()
-            {
-                let mut fields = Vec::with_capacity(props.len());
-                for (name, prop_schema) in props {
-                    let is_req = required.is_some_and(|r| r.iter().any(|v| v == name));
-                    let opt = if is_req { "" } else { "?" };
-                    let key = if name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
-                        && !name.as_bytes().first().is_some_and(u8::is_ascii_digit)
-                    {
-                        name.clone()
-                    } else {
-                        serde_json::to_string(name).unwrap_or_else(|_| name.clone())
-                    };
-                    let ty = render_ts_type(prop_schema, root, depth + 1, visiting);
-                    fields.push(format!("{key}{opt}: {ty}"));
-                }
-                return format!("{{ {} }}", fields.join("; "));
-            }
-            if let Some(add) = schema.get("additionalProperties")
-                && add != false
-            {
-                let v = if add == true {
-                    "any".to_string()
-                } else {
-                    render_ts_type(add, root, depth + 1, visiting)
-                };
-                return format!("Record<string, {v}>");
-            }
-            "{}".to_string()
-        }
+        "object" => render_ts_object(schema, root, depth, visiting, None, &[], use_aliases),
         _ => "any".to_string(),
     }
 }

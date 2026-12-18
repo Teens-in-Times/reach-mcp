@@ -47,11 +47,50 @@ pub struct OutputPages {
     pub stdout: Page,
     pub stderr: Page,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct PollReport {
-    #[serde(flatten)]
     pub task: Report,
     pub output: OutputPages,
+}
+impl Serialize for PollReport {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct WirePollReport<'a> {
+            task_id: uuid::Uuid,
+            tool: crate::operation::Kind,
+            status: &'static str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            exit_code: Option<i32>,
+            output: &'a OutputPages,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            error_context: Option<&'a [crate::context::ErrorSnippet]>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            error: Option<&'a Failure>,
+        }
+        let cmd = self.task.phase.command();
+        let error_context = cmd
+            .map(|c| c.error_context.as_slice())
+            .filter(|s| !s.is_empty());
+        let error = match &self.task.phase {
+            super::Phase::Failed { error, .. }
+            | super::Phase::Interrupted { error }
+            | super::Phase::Unknown { error, .. } => Some(error),
+            _ => None,
+        };
+        WirePollReport {
+            task_id: self.task.task_id,
+            tool: self.task.tool,
+            status: super::wire_status(self.task.tool, self.task.phase.status()),
+            exit_code: cmd.and_then(|c| c.exit_code),
+            output: &self.output,
+            error_context,
+            error,
+        }
+        .serialize(serializer)
+    }
 }
 /// Trim up to 3 trailing bytes if they form an incomplete UTF-8 sequence split
 /// across a chunk boundary, even when earlier bytes contain invalid UTF-8 (e.g. OEM output).

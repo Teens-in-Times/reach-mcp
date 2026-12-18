@@ -9,7 +9,7 @@ async function rpc(method,params){const r=await fetch(base+'/mcp',{method:'POST'
  const tools=(await rpc('tools/list',{})).body.tools.map(t=>t.name);
  assert(tools.includes('Exec')&&tools.includes('Wait'),'Expected Code Mode tools Exec/Wait, got '+tools.join(','));
  const probeFile=process.env.REACH_PROBE_FILE||'Cargo.toml';
- const code=`const info=await tools.info();const rd=await tools.read({path:${JSON.stringify(probeFile)}});const sh=await tools.shell({command:'Write-Output "Reach live verification"'});text(JSON.stringify({principal:info.principal,version:info.version,default_cwd:info.default_cwd,read_ok:!rd.files[0].error,shell_ok:sh.status==='completed'}));`;
+ const code=`const info=await tools.info();const rd=await tools.read({path:${JSON.stringify(probeFile)}});const sh=await tools.shell({command:'Write-Output "Reach live verification"'});text(JSON.stringify({principal:info.principal,version:info.version,default_cwd:info.default_cwd,read_ok:typeof rd.text==='string'&&typeof rd.sha256==='string',shell_ok:sh.status==='exited'&&sh.exit_code===0}));`;
  const call=(await rpc('tools/call',{name:'Exec',arguments:{code}})).body;assert(!call.isError,JSON.stringify(call));
  const txt=call.content[0].text;const jsonLine=txt.split('\n').reverse().find(l=>l.trim().startsWith('{'));const parsed=JSON.parse(jsonLine);
  const expectedPrincipal=process.env.REACH_EXPECTED_PRINCIPAL;if(expectedPrincipal)assert.equal(parsed.principal,expectedPrincipal);

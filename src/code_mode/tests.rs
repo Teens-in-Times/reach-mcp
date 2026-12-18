@@ -61,43 +61,38 @@ impl TestEnv {
 }
 
 #[test]
-fn pragma_parsing_and_bom() {
+fn pragma_removed_and_bom_stripped() {
+    // Stage 2: `// @exec:` pragma is removed; it is treated as an ordinary JS comment.
     let p = parse_exec_source(
         "\u{feff}// @exec: {\"yield_time_ms\": 2500, \"max_output_tokens\": 512}\r\ntext('hi');",
         None,
         None,
     )
     .unwrap();
-    assert_eq!(p.yield_time_ms, 2500);
-    assert_eq!(p.max_output_tokens, 512);
-    assert_eq!(p.code, "text('hi');");
+    assert_eq!(p.yield_time_ms, DEFAULT_YIELD_TIME_MS);
+    assert_eq!(p.max_output_tokens, DEFAULT_MAX_OUTPUT_TOKENS);
+    assert!(p.code.starts_with("// @exec:"));
 
-    let p2 = parse_exec_source(
-        "// @exec: {\"yield_time_ms\": 2500}\ntext('hi');",
-        Some(9000),
-        Some(1024),
-    )
-    .unwrap();
+    let p2 = parse_exec_source("text('hi');", Some(9000), Some(1024)).unwrap();
     assert_eq!(p2.yield_time_ms, 9000);
     assert_eq!(p2.max_output_tokens, 1024);
 
     assert!(parse_exec_source("   ", None, None).is_err());
-    assert!(parse_exec_source("// @exec: {\"unknown\": 1}\ntext(1);", None, None).is_err());
-    assert!(parse_exec_source("// @exec: {\"yield_time_ms\": 100}\n", None, None).is_err());
 
-    // Optional args rendered with `args?:` and nested Recover versions not collapsed to `any`.
+    // Optional args rendered with `a?:` and nested Recover versions not collapsed to `any`.
     let specs = schema::build_specs(&catalog::tools());
     let tasks = specs.iter().find(|s| s.js_name == "tasks").unwrap();
     assert!(
-        tasks.ts_signature.starts_with("tasks(args?: "),
+        tasks.ts_signature.starts_with("tasks(a?:"),
         "{}",
         tasks.ts_signature
     );
     let recover = specs.iter().find(|s| s.js_name == "recover").unwrap();
+    assert!(recover.cold);
     assert!(
-        recover.ts_signature.contains("\"present\""),
+        recover.full_ts_signature.contains("\"present\""),
         "{}",
-        recover.ts_signature
+        recover.full_ts_signature
     );
 }
 
@@ -234,7 +229,7 @@ async fn concurrent_tools_as_settled_readonly_and_failed_mutation_rejects() {
                         tools.read({ path: "a.txt" }),
                         tools.read({ path: "b.txt" }),
                     ]);
-                    text(ra.files[0].text.trim() + "+" + rb.files[0].text.trim());
+                    text(ra.text.trim() + "+" + rb.text.trim());
                     const settled = [];
                     for await (const r of as_settled([
                         tools.glob({ pattern: "*.txt" }),
@@ -259,7 +254,7 @@ async fn concurrent_tools_as_settled_readonly_and_failed_mutation_rejects() {
         "{txt}"
     );
     assert!(txt.contains("1: alpha+1: beta"), "{txt}");
-    assert!(txt.contains("settled=fulfilled,fulfilled"), "{txt}");
+    assert!(txt.contains("settled=fulfilled,rejected"), "{txt}");
 
     // Failed edit (wrong sha256) MUST reject the Promise instead of silently resolving.
     let bad_edit = env
@@ -304,7 +299,7 @@ async fn concurrent_tools_as_settled_readonly_and_failed_mutation_rejects() {
             ExecArgs {
                 code: r#"
                     const r = await tools.read({ path: "a.txt" });
-                    const sha = r.files[0].sha256;
+                    const sha = r.sha256;
                     await tools.edit({ path: "a.txt", old_string: "alpha", new_string: "omega", expected_sha256: sha.slice(0, 12) });
                 "#
                 .into(),
@@ -367,7 +362,7 @@ async fn yield_wait_uniform_error_and_exit_preserve_store() {
             WaitArgs {
                 cell_id: "cell-doesnotexist".into(),
                 yield_time_ms: Some(100),
-                max_tokens: None,
+                max_output_tokens: None,
             },
         )
         .await
@@ -383,7 +378,7 @@ async fn yield_wait_uniform_error_and_exit_preserve_store() {
             WaitArgs {
                 cell_id: first.cell_id,
                 yield_time_ms: Some(5000),
-                max_tokens: None,
+                max_output_tokens: None,
             },
         )
         .await
@@ -633,7 +628,7 @@ async fn limits_termination_shell_cancel_revocation_and_image_validation() {
             WaitArgs {
                 cell_id: running.cell_id,
                 yield_time_ms: Some(3000),
-                max_tokens: None,
+                max_output_tokens: None,
             },
         )
         .await
@@ -814,7 +809,7 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
             WaitArgs {
                 cell_id: faf.cell_id,
                 yield_time_ms: Some(1000),
-                max_tokens: None,
+                max_output_tokens: None,
             },
         )
         .await
@@ -1064,7 +1059,6 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
     // F6: inject_reply_images enforces aggregate 16 MiB base64 budget per nested reply.
     let make_img = |len: usize| crate::image::Image {
         path: PathBuf::from("pic.png"),
-        rel_path: None,
         mime_type: "image/png".into(),
         bytes: len,
         sha256: "0".repeat(64),
@@ -1075,7 +1069,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
         resized: false,
         data: "A".repeat(len),
     };
-    let batch_reply = crate::operation::Reply::Read(crate::files::ReadBatch {
+    let batch_reply = crate::operation::Reply::ReadMany(crate::files::ReadBatch {
         files: vec![
             crate::files::ReadEntry::Image(make_img(6 * 1024 * 1024)),
             crate::files::ReadEntry::Image(make_img(6 * 1024 * 1024)),
@@ -1164,7 +1158,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
                             tools.shell({{ command: {sleep_cmd:?}, wait_seconds: 30 }}).catch(() => {{}});
                         }}
                         await new Promise(r => setTimeout(r, 250));
-                        tools.write({{ path: "queued_never_written.txt", update: {{ mode: "create", content: "nope" }} }}).catch((e) => {{
+                        tools.write({{ path: "queued_never_written.txt", mode: "create", content: "nope" }}).catch((e) => {{
                             if (String(e).includes("invalid_arguments")) text("BAD_WRITE_ARGS");
                         }});
                         await new Promise(r => setTimeout(r, 100));
@@ -1255,7 +1249,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
             WaitArgs {
                 cell_id: rev_cell.cell_id,
                 yield_time_ms: Some(5000),
-                max_tokens: None,
+                max_output_tokens: None,
             },
         )
         .await
@@ -1356,15 +1350,18 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
         .to_string();
     let waited = env
         .hand
-        .execute_for(
-            &p,
-            "Tasks",
-            serde_json::json!({ "task_id": task_id, "wait_seconds": 10 }),
-        )
+        .inspect_task(&p, uuid::Uuid::parse_str(&task_id).unwrap(), 10)
         .await
         .unwrap();
     let waited_json = serde_json::to_value(&waited).unwrap();
-    let ctx = waited_json["result"]["error_context"].as_array();
+    assert_eq!(waited_json["status"], "exited", "{waited_json}");
+    assert!(
+        waited_json.get("submitted_ms").is_none()
+            && waited_json.get("stdout_stored").is_none()
+            && waited_json.get("stderr_stored").is_none(),
+        "Tasks wire projection must omit internal telemetry: {waited_json}"
+    );
+    let ctx = waited_json["error_context"].as_array();
     assert!(
         ctx.is_some_and(|a| !a.is_empty()),
         "Tasks report missing error_context after delayed completion: {waited_json}"
@@ -1376,7 +1373,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
         .unwrap();
     let polled_json = serde_json::to_value(&polled).unwrap();
     assert!(
-        polled_json["result"]["error_context"]
+        polled_json["error_context"]
             .as_array()
             .is_some_and(|a| !a.is_empty()),
         "Poll report missing error_context: {polled_json}"
@@ -1395,9 +1392,9 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
             ExecArgs {
                 code: format!(
                     r#"
-                        const w1 = await tools.write({{ path: "e1.txt", update: {{ mode: "create", content: "1" }} }});
-                        const w2 = await tools.write({{ path: "e2.txt", update: {{ mode: "create", content: "2" }}, operation_id: null }});
-                        const w3 = await tools.write({{ path: "e3.txt", update: {{ mode: "create", content: "3" }}, operation_id: {id:?} }});
+                        const w1 = await tools.write({{ path: "e1.txt", mode: "create", content: "1" }});
+                        const w2 = await tools.write({{ path: "e2.txt", mode: "create", content: "2", operation_id: null }});
+                        const w3 = await tools.write({{ path: "e3.txt", mode: "create", content: "3", operation_id: {id:?} }});
                         text(JSON.stringify([w1.task_id, w2.task_id, w3.task_id]));
                     "#,
                     id = explicit_id.to_string(),
@@ -1483,7 +1480,7 @@ async fn inputs_global_is_frozen_null_proto_validated_and_guides_match_scope() {
                     };
                     for (const [path, content] of Object.entries(INPUTS)) {
                         if (path.endsWith(".js")) {
-                            await tools.write({ cwd: ".", path, update: { mode: "create", content } });
+                            await tools.write({ cwd: ".", path, mode: "create", content });
                         }
                     }
                     text(JSON.stringify(res));
@@ -1691,20 +1688,19 @@ async fn inputs_global_is_frozen_null_proto_validated_and_guides_match_scope() {
     );
     let exec_desc =
         render_tool_description("Exec", &env.hand.code_mode.enabled_specs(&p, false), false);
-    assert!(exec_desc.contains("declare const INPUTS: Readonly<Record<string, string>>;"));
-    assert!(exec_desc.contains("Creates missing parent directories automatically"));
-    assert!(exec_desc.contains("type MutationRes"));
-    assert!(exec_desc.contains("type ReachErr"));
-    assert!(exec_desc.contains("proposed_sha256"));
+    assert!(exec_desc.contains("INPUTS"));
+    assert!(exec_desc.contains("type MutRes="));
+    assert!(exec_desc.contains("type EditOp="));
+    assert!(exec_desc.contains("r.sha256"));
     assert!(exec_desc.contains("delete(") && exec_desc.contains("rename("));
-    assert!(!exec_desc.contains("For `tools.shell`"));
-    assert!(!exec_desc.contains("type TaskRes"));
+    assert!(!exec_desc.contains("type ShellRes="));
     assert!(!exec_desc.contains("sandboxed V8 isolate"));
 
     let explore_desc =
         render_tool_description("Explore", &env.hand.code_mode.enabled_specs(&p, true), true);
-    assert!(explore_desc.contains("type ReachErr"));
-    assert!(!explore_desc.contains("type MutationRes"));
+    assert!(explore_desc.contains("type Err="));
+    assert!(explore_desc.contains("INPUTS"));
+    assert!(!explore_desc.contains("type MutRes="));
     assert!(!explore_desc.contains("delete("));
 
     // Every registered operation must declare an explicit non-`any` TS return type.
@@ -1722,8 +1718,8 @@ async fn inputs_global_is_frozen_null_proto_validated_and_guides_match_scope() {
         &env.hand.code_mode.enabled_specs(&full, false),
         false,
     );
-    assert!(full_desc.contains("type TaskRes"));
-    assert!(full_desc.contains("res.result?.exit_code !== 0"));
+    assert!(full_desc.contains("type ShellRes="));
+    assert!(full_desc.contains("r.exit_code!==0"));
 }
 
 #[tokio::test]
@@ -1836,15 +1832,21 @@ async fn v070_cell_cwd_metadata_only_delete_rename_and_error_dedup() {
                 code: format!(
                     r#"
                     const paths = {names_json};
-                    const meta = await tools.read({{ paths, metadata_only: true }});
-                    const full = await tools.read({{ paths }});
-                    const png = await tools.read({{ path: "pic.png", metadata_only: true }});
+                    const meta = await tools.read_many({{ paths, metadata_only: true }});
+                    const full = await tools.read_many({{ paths }});
+                    let pngCode = null;
+                    try {{
+                        const png = await tools.read({{ path: "pic.png", metadata_only: true }});
+                        pngCode = png.error ? png.error.code : "ok";
+                    }} catch (e) {{
+                        pngCode = e.code;
+                    }}
                     text(JSON.stringify({{
                         metaCount: meta.files.length,
-                        metaAllOk: meta.files.every(f => f.metadata_only === true && typeof f.sha256 === "string" && f.sha256.length === 64 && f.text === undefined),
-                        f0: {{ bytes: meta.files[0].bytes, lines: meta.files[0].total_lines, enc: meta.files[0].encoding, crlf: meta.files[0].line_endings.crlf }},
+                        metaAllOk: meta.files.every(f => f.metadata_only === true && typeof f.sha256 === "string" && f.sha256.length === 16 && f.text === undefined),
+                        f0: {{ bytes: meta.files[0].bytes, lines: meta.files[0].total_lines, enc: meta.files[0].encoding, line_endings: meta.files[0].line_endings }},
                         fullErrors: full.files.filter(f => f.error).map(f => ({{ code: f.error.code, rec: f.error.recovery }})),
-                        pngCode: png.files[0].error && png.files[0].error.code,
+                        pngCode,
                     }}));
                     "#
                 ),
@@ -1861,7 +1863,7 @@ async fn v070_cell_cwd_metadata_only_delete_rename_and_error_dedup() {
     assert_eq!(mv["metaCount"], 20);
     assert_eq!(mv["metaAllOk"], true, "{mv}");
     assert_eq!(mv["f0"]["enc"], "utf8_bom");
-    assert_eq!(mv["f0"]["crlf"], 2);
+    assert_eq!(mv["f0"]["line_endings"], "mixed");
     assert_eq!(mv["f0"]["lines"], 12);
     assert!(mv["f0"]["bytes"].as_u64().unwrap() > 5000);
     let full_errs = mv["fullErrors"].as_array().unwrap();
@@ -1893,8 +1895,8 @@ async fn v070_cell_cwd_metadata_only_delete_rename_and_error_dedup() {
                     value: "hello-v070\r\n".into(),
                 }],
                 code: r#"
-                    const w = await tools.write({ path: "orig.txt", update: { mode: "create", content: INPUTS["orig.txt"] } });
-                    const sha = w.result.files[0].proposed_sha256;
+                    const w = await tools.write({ path: "orig.txt", mode: "create", content: INPUTS["orig.txt"] });
+                    const sha = w.sha256;
 
                     // Per-call cwd override reaches sibling directory.
                     const sib = await tools.read({ cwd: "../batch", path: "f00.txt", metadata_only: true });
@@ -1913,7 +1915,7 @@ async fn v070_cell_cwd_metadata_only_delete_rename_and_error_dedup() {
 
                     // Rename across new nested dir with short sha prefix.
                     const rn = await tools.rename({ from: "orig.txt", to: "nested/moved.txt", expected_sha256: sha.slice(0, 12) });
-                    const movedSha = rn.result.files[0].proposed_sha256;
+                    const movedSha = rn.files[0].sha256;
 
                     // Delete moved file, then inspect & restore via Recover.
                     const del = await tools.delete({ path: "nested/moved.txt", expected_sha256: movedSha });
@@ -1926,12 +1928,12 @@ async fn v070_cell_cwd_metadata_only_delete_rename_and_error_dedup() {
                     const restored = await tools.read({ path: "nested/moved.txt" });
 
                     text(JSON.stringify({
-                        sibOk: sib.files[0].metadata_only === true,
+                        sibOk: sib.metadata_only === true,
                         errCount: errs.length,
                         noUnexpected: !errs.includes("UNEXPECTED_OK"),
                         shaMatch: sha === movedSha,
                         delRecoverable: del.recovery_available === true,
-                        restoredSha: restored.files[0].sha256 === sha,
+                        restoredSha: restored.sha256 === sha,
                     }));
                 "#
                 .into(),
@@ -1975,17 +1977,25 @@ async fn dual_engine_parity_and_v072_ergonomics() {
             op_name: "Terminals".into(),
             description: "List owned terminal sessions.".into(),
             read_only: true,
+            cold: false,
             ts_signature: "terminals(): Promise<{ terminals: TermRec[] }>".into(),
+            full_ts_signature: "terminals(): Promise<{ terminals: TermRec[] }>".into(),
+            params: vec![],
         });
     }
     let exec_desc = render_tool_description("Exec", &specs_with_term, false);
     assert!(
-        exec_desc.contains("/* 1..=100 */"),
-        "expected ReadArgs.paths array bounds in TS declaration: {exec_desc}"
+        exec_desc.contains("/*1..=50*/") && exec_desc.contains("type EditOp="),
+        "expected EditOp alias and small bounds in TS declaration: {exec_desc}"
     );
+    let info_spec = specs_with_term
+        .iter()
+        .find(|s| s.op_name == "Info")
+        .unwrap();
     assert!(
-        exec_desc.contains("js_engine: string"),
-        "expected js_engine field in Info TS declaration: {exec_desc}"
+        info_spec.cold && info_spec.full_ts_signature.contains("js_engine:string"),
+        "expected cold Info spec with js_engine: {:?}",
+        info_spec
     );
 
     for engine in engines {
@@ -2181,18 +2191,19 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
             op_name: "Terminals".into(),
             description: "List owned terminal sessions.".into(),
             read_only: true,
+            cold: false,
             ts_signature: "terminals(): Promise<{ terminals: TermRec[] }>".into(),
+            full_ts_signature: "terminals(): Promise<{ terminals: TermRec[] }>".into(),
+            params: vec![],
         });
     }
     let exec_desc = render_tool_description("Exec", &specs_with_term, false);
-    assert!(exec_desc.contains("rel_path?: string"), "{exec_desc}");
-    assert!(exec_desc.contains("stdout_stored: number"), "{exec_desc}");
-    assert!(exec_desc.contains("stderr_stored: number"), "{exec_desc}");
-    assert!(exec_desc.contains("live?: any"), "{exec_desc}");
-    assert!(
-        exec_desc.contains("created_ms: number") && exec_desc.contains("last_client_ms: number"),
-        "{exec_desc}"
-    );
+    assert!(!exec_desc.contains("rel_path"), "{exec_desc}");
+    assert!(!exec_desc.contains("mimeType"), "{exec_desc}");
+    assert!(exec_desc.contains("type ShellRes="), "{exec_desc}");
+    assert!(exec_desc.contains("type MutRes="), "{exec_desc}");
+    assert!(exec_desc.contains("type FileEntry="), "{exec_desc}");
+    assert!(exec_desc.contains("type TermRec="), "{exec_desc}");
 
     // 1. Infinite recursion fails cleanly without crashing the host, and next cell still runs.
     for engine in engines {
@@ -2413,7 +2424,7 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
                     WaitArgs {
                         cell_id: final_cy.cell_id,
                         yield_time_ms: Some(10_000),
-                        max_tokens: None,
+                        max_output_tokens: None,
                     },
                 )
                 .await
@@ -2547,7 +2558,7 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
                 WaitArgs {
                     cell_id: rev_cell.cell_id,
                     yield_time_ms: Some(2_000),
-                    max_tokens: None,
+                    max_output_tokens: None,
                 },
             )
             .await;
@@ -2843,7 +2854,9 @@ async fn phase2_shell_wait_inheritance_background_footnote_and_config_default_to
             p.clone(),
             false,
             ExecArgs {
-                code: format!("const r = {sleep_2s}; text(r.status, r.result?.exit_code, r.result?.stdout?.trim());"),
+                code: format!(
+                    "const r = {sleep_2s}; text(r.status, r.exit_code, r.stdout?.trim());"
+                ),
                 yield_time_ms: Some(6500),
                 ..Default::default()
             },
@@ -2853,7 +2866,7 @@ async fn phase2_shell_wait_inheritance_background_footnote_and_config_default_to
     assert_eq!(completed.status, CellStatus::Completed);
     let (rendered_ok, _) = completed.render();
     assert!(
-        rendered_ok.contains("completed 0 done_ok"),
+        rendered_ok.contains("exited 0 done_ok"),
         "expected inherited wait_seconds to wait >2s and complete: {rendered_ok}"
     );
     assert!(
@@ -3148,4 +3161,248 @@ fn merge_store_ignores_noop_deletes_and_invalid_writes_before_eviction() {
         assert!(reg.buckets.contains_key("new_bucket"));
         assert!(!reg.buckets.contains_key("b1"));
     }
+}
+
+#[tokio::test]
+async fn stage2_help_invalid_args_signature_print_empty_hint_and_yield_message() {
+    let env = TestEnv::new();
+    let p = env.issue("s2", &["*"]);
+
+    // 1. Synchronous help() listing + exact & prefix lookup (cold & hot tools).
+    let help_out = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            false,
+            ExecArgs {
+                code: r#"
+                    const all = help();
+                    const rec = help("recover");
+                    const inf = help("info");
+                    const inp = help("input");
+                    const term = help("terminal");
+                    const sh = help("shell");
+                    text(JSON.stringify({ all, rec, inf, inp, term, sh }));
+                "#
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(help_out.status, CellStatus::Completed, "{help_out:?}");
+    let hv: JsonValue = match &help_out.items[0] {
+        OutputItem::Text { text } => serde_json::from_str(text).unwrap(),
+        other => panic!("expected text, got {other:?}"),
+    };
+    let all = hv["all"].as_str().unwrap();
+    assert!(
+        all.contains("Tools:") && all.contains("Additional (cold):"),
+        "{all}"
+    );
+    assert!(
+        all.contains("recover") && all.contains("info") && all.contains("input"),
+        "{all}"
+    );
+    let rec = hv["rec"].as_str().unwrap();
+    assert!(
+        rec.contains("tools.recover(")
+            && rec.contains("source_task_id:string")
+            && rec.contains("preview?:boolean"),
+        "{rec}"
+    );
+    let sh = hv["sh"].as_str().unwrap();
+    assert!(
+        sh.contains("tools.shell(") && sh.contains("Params:"),
+        "{sh}"
+    );
+    let inf = hv["inf"].as_str().unwrap();
+    assert!(
+        inf.contains("tools.info(") && inf.contains("js_engine"),
+        "{inf}"
+    );
+    let inp = hv["inp"].as_str().unwrap();
+    assert!(
+        inp.contains("tools.input(") && inp.contains("task_id"),
+        "{inp}"
+    );
+    let term = hv["term"].as_str().unwrap();
+    assert!(
+        term.contains("tools.terminal_open(") && term.contains("tools.terminals("),
+        "{term}"
+    );
+
+    // 2. InvalidArguments from nested tools.<op> auto-attaches `Signature: tools.<sig>` to err.recovery.
+    let inv_out = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            false,
+            ExecArgs {
+                code: r#"
+                    try {
+                        await tools.write({ path: "bad.txt", bogus_field: 123 });
+                        text("UNEXPECTED_OK");
+                    } catch (e) {
+                        text(JSON.stringify({ code: e.code, recovery: e.recovery }));
+                    }
+                "#
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(inv_out.status, CellStatus::Completed, "{inv_out:?}");
+    let iv: JsonValue = match &inv_out.items[0] {
+        OutputItem::Text { text } => serde_json::from_str(text).unwrap(),
+        other => panic!("expected text, got {other:?}"),
+    };
+    assert_eq!(iv["code"], "invalid_arguments", "{iv}");
+    let rec_str = iv["recovery"].as_str().unwrap();
+    assert!(
+        rec_str.contains("Signature: tools.write("),
+        "expected auto-attached signature in recovery: {rec_str}"
+    );
+
+    // 3. Silent `print(...)` alias works; empty-output cell appends explicit hint without mentioning `print`.
+    let print_out = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: r#"print("hello_via_print", 42);"#.into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(print_out.status, CellStatus::Completed, "{print_out:?}");
+    assert!(print_out.render().0.contains("hello_via_print 42"));
+
+    let empty_out = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: r#"const x = 1 + 1;"#.into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_out.status, CellStatus::Completed, "{empty_out:?}");
+    let (empty_rendered, _) = empty_out.render();
+    assert!(
+        empty_rendered.contains("[no output; call text(...) or console.log(...) to emit results]"),
+        "expected empty-output hint: {empty_rendered}"
+    );
+    assert!(
+        !empty_rendered.contains("print"),
+        "empty-output hint must NOT mention print: {empty_rendered}"
+    );
+
+    // 4. Self-explaining yield message + WaitArgs.max_output_tokens (rejecting legacy max_tokens).
+    let yielded = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: r#"await new Promise(r => setTimeout(r, 300)); text("A".repeat(4000));"#
+                    .into(),
+                yield_time_ms: Some(50),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(yielded.status, CellStatus::Yielded, "{yielded:?}");
+    let (yield_rendered, _) = yielded.render();
+    assert!(
+        yield_rendered.contains(&format!(
+            "Script running with cell ID {}. Call Wait({{ cell_id }}) or Cancel({{ cell_id }}).",
+            yielded.cell_id
+        )),
+        "expected self-explaining yield header: {yield_rendered}"
+    );
+
+    let legacy_wait: std::result::Result<WaitArgs, _> = serde_json::from_value(serde_json::json!({
+        "cell_id": yielded.cell_id,
+        "max_tokens": 256
+    }));
+    assert!(
+        legacy_wait.is_err(),
+        "legacy WaitArgs.max_tokens must be rejected"
+    );
+
+    let waited = env
+        .hand
+        .code_mode
+        .wait(
+            &p,
+            WaitArgs {
+                cell_id: yielded.cell_id,
+                yield_time_ms: Some(5000),
+                max_output_tokens: Some(128),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(waited.status, CellStatus::Completed, "{waited:?}");
+    assert!(
+        waited.truncated,
+        "expected WaitArgs.max_output_tokens=128 to truncate output"
+    );
+}
+
+#[tokio::test]
+async fn hot_tool_invalid_args_returns_full_signature_with_hoisted_params() {
+    let env = TestEnv::new();
+    let p = env.issue("hot-sig", &["*"]);
+    let res = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p,
+            true,
+            ExecArgs {
+                code: r#"
+                    try {
+                        await tools.read({ path: "a.txt", cwd: 123 });
+                        text("unexpected_ok");
+                    } catch (e) {
+                        text(JSON.stringify({ code: e.code, recovery: e.recovery }));
+                    }
+                "#
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status, CellStatus::Completed, "{res:?}");
+    let v: JsonValue = match &res.items[0] {
+        OutputItem::Text { text } => serde_json::from_str(text).unwrap(),
+        other => panic!("expected text, got {other:?}"),
+    };
+    assert_eq!(v["code"], "invalid_arguments", "{v}");
+    let rec = v["recovery"].as_str().unwrap_or("");
+    assert!(
+        rec.contains("cwd?:string"),
+        "expected full_ts_signature with hoisted cwd param in recovery, got: {rec}"
+    );
 }

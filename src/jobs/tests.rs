@@ -7,6 +7,7 @@ fn success() -> Completion {
             crash_atomic: false,
             files: vec![],
             error: None,
+            cwd: None,
         }),
     }
 }
@@ -265,6 +266,7 @@ async fn balanced_ndjson_ledger_and_flat_journal_survive_restart_and_truncated_t
                 crash_atomic: true,
                 files: vec![],
                 error: None,
+                cwd: None,
             }),
         },
     );

@@ -88,10 +88,32 @@ macro_rules! args {
     };
 }
 args!(ReadArgs {
+    /// Path to read (file, directory, or image). Files may append `:LINE`, `:START-END`, or `#SymbolName`.
+    pub path: String,
+    pub cwd: Option<PathBuf>,
+    pub offset: Option<Number<1, 4294967295>>, pub limit: Option<Number<1, 2000>>,
+    /// When true and no offset/range is given, read the last `limit` lines of the text file.
+    #[serde(default)] pub tail: bool,
+    /// Directory listing depth (1 = immediate children; 2..=4 = compact recursive tree skipping .git/node_modules/target).
+    #[serde(default)] pub depth: Option<Number<1, 4>>,
+    /// Conditional diff-read: pass a previously seen 8+ hex SHA-256 prefix; returns 1-line `unchanged` if identical, or a compact unified diff if changed and cached.
+    #[serde(default)] pub since_sha256: Option<String>,
+    /// Return a compact AST/structural symbol outline with line ranges (Rust/Python/TS/JS/Markdown/TOML) instead of full file contents.
+    #[serde(default)] pub outline: bool,
+    /// Extract a specific named symbol (e.g. `Hand::open` or `shell`) with its exact line range.
+    #[serde(default)] pub symbol: Option<String>,
+    /// Maximum pixel dimension for auto-resized images (default 1568). Ignored when `original_image: true`.
+    #[serde(default)] pub max_image_dim: Option<Number<256, 4096>>,
+    /// When true, return original unmodified image bytes (up to 8 MiB) without resizing/transcoding.
+    #[serde(default)] pub original_image: bool,
+    /// When true, stream-hash UTF-8 text files and return only metadata (`sha256`, `bytes`, `encoding`, `line_endings`, `total_lines`) without file text. Mutually exclusive with `since_sha256`, `outline`, and `symbol`/`#Symbol`.
+    #[serde(default)] pub metadata_only: bool,
+    /// When true, omit the `1: ` line-number prefix from returned `text` (useful for `JSON.parse` inside Code Mode). Strips line endings and joins lines with `\n` (does not preserve CRLF or trailing newline). Still bounded by the 2000-char/line and 48 KiB caps; check `long_lines_truncated` and `next_offset`.
+    #[serde(default)] pub raw: bool,
+});
+args!(ReadManyArgs {
     /// Paths to read (up to 20 files/dirs/images, or up to 100 when `metadata_only: true`). Files may append `:LINE`, `:START-END`, or `#SymbolName`.
-    #[serde(default)] pub paths: Option<Sequence<String,1,100>>,
-    /// Optional singular path shorthand (alternative to `paths`).
-    #[serde(default)] pub path: Option<String>,
+    pub paths: Sequence<String, 1, 100>,
     pub cwd: Option<PathBuf>,
     pub offset: Option<Number<1, 4294967295>>, pub limit: Option<Number<1, 2000>>,
     /// When true and no offset/range is given, read the last `limit` lines of each text file.
@@ -110,29 +132,24 @@ args!(ReadArgs {
     #[serde(default)] pub original_image: bool,
     /// When true, stream-hash UTF-8 text files and return only metadata (`sha256`, `bytes`, `encoding`, `line_endings`, `total_lines`) without file text (ideal for batch SHA-256 fetches without exhausting the 48 KiB text budget). Mutually exclusive with `since_sha256`, `outline`, and `symbol`/`#Symbol`.
     #[serde(default)] pub metadata_only: bool,
-    /// When true, omit the `1: ` line-number prefix from returned `text` (useful for `JSON.parse` inside Code Mode). Strips line endings and joins lines with `\n` (does not preserve CRLF or trailing newline). Still bounded by the 2000-char/line and 48 KiB batch caps; check `long_lines_truncated` and `next_offset`.
+    /// When true, omit the `1: ` line-number prefix from returned `text` (useful for `JSON.parse` inside Code Mode).
     #[serde(default)] pub raw: bool,
 });
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
-pub enum WriteContent {
-    Create {
-        content: String,
-    },
-    Replace {
-        content: String,
-        expected_sha256: String,
-    },
-    Append {
-        content: String,
-        expected_sha256: String,
-    },
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteMode {
+    Create,
+    Replace,
+    Append,
 }
 args!(WriteArgs {
     pub path: String,
-    /// Create refuses existing paths; replace and append require a current SHA-256.
-    pub update:WriteContent,
-    #[serde(default)]pub preview:bool,
+    pub content: String,
+    /// Omit to infer (`create` without `expected_sha256`, `replace` with `expected_sha256`).
+    #[serde(default)] pub mode: Option<WriteMode>,
+    /// Required for `replace` and `append` (8+ hex prefix or full 64-char); forbidden for `create`.
+    #[serde(default)] pub expected_sha256: Option<String>,
+    #[serde(default)] pub preview: bool,
     pub cwd: Option<PathBuf>, pub operation_id: Option<Uuid>,
 });
 args!(DeleteArgs {
@@ -221,9 +238,9 @@ args!(ShellArgs {
     pub wait_seconds: Option<Wait>, pub timeout_seconds: Option<Number<1, 86400>>,
 });
 args!(TasksArgs {
-    pub task_id: Option<Uuid>, pub cwd: Option<PathBuf>,
+    pub cwd: Option<PathBuf>,
     /// Maximum tasks to return when listing (1..=200, default 5).
-    pub limit: Option<Number<1, 200>>, pub wait_seconds: Option<Wait>,
+    pub limit: Option<Number<1, 200>>,
 });
 args!(TaskId { pub task_id: Uuid });
 args!(PatchArgs {
@@ -243,38 +260,30 @@ args!(PollArgs {
     #[serde(default)] pub encoding:crate::jobs::OutputEncoding,
 });
 args!(InputArgs { pub task_id: Uuid, pub text: String, #[serde(default)] pub eof: bool });
-args!(ImageArgs {
-    pub path: String,
-    pub cwd: Option<PathBuf>,
-    /// Maximum pixel dimension for auto-resized images (default 1568).
-    #[serde(default)] pub max_image_dim: Option<Number<256, 4096>>,
-    /// Return original unmodified bytes (up to 8 MiB) without resizing.
-    #[serde(default)] pub original_image: bool,
-});
 args!(Empty {});
 args!(OuterTasksArgs {
-    /// Task ID to poll; omit to list.
+    /// Task ID to poll (omit to list).
     #[serde(default)]
     pub task_id: Option<Uuid>,
-    /// Cwd filter when listing (omit `task_id`).
+    /// Cwd filter (list only).
     #[serde(default)]
     pub cwd: Option<PathBuf>,
-    /// Max tasks (1..=200, default 5) or bytes/stream (4..=12000).
+    /// Max tasks (1..=200) or bytes (4..=12000).
     #[serde(default)]
     pub limit: Option<Number<1, 12000>>,
-    /// Stdout byte cursor (`task_id` only).
+    /// Stdout byte offset.
     #[serde(default, alias = "cursor")]
     pub stdout_offset: Option<u64>,
-    /// Stderr byte cursor (`task_id` only).
+    /// Stderr byte offset.
     #[serde(default)]
     pub stderr_offset: Option<u64>,
-    /// Read trailing bytes when offset omitted (`task_id` only).
+    /// Read trailing bytes.
     #[serde(default)]
     pub tail: bool,
-    /// Wait seconds for output (0..=300; `task_id` only).
+    /// Wait seconds (0..=300).
     #[serde(default)]
     pub wait_seconds: Option<Wait>,
-    /// Output encoding (`task_id` only).
+    /// Output encoding.
     #[serde(default)]
     pub encoding: Option<crate::jobs::OutputEncoding>,
 });
@@ -303,10 +312,8 @@ impl OuterTasksArgs {
                     })
                     .transpose()?;
                 Ok(Operation::Tasks(TasksArgs {
-                    task_id: None,
                     cwd: self.cwd,
                     limit,
-                    wait_seconds: None,
                 }))
             }
             Some(task_id) => {
@@ -339,10 +346,10 @@ impl OuterTasksArgs {
     }
 }
 args!(OuterCancelArgs {
-    /// Running cell ID (exclusive with `task_id`).
+    /// Cell ID.
     #[serde(default)]
     pub cell_id: Option<String>,
-    /// Owned durable task ID (exclusive with `cell_id`).
+    /// Task ID.
     #[serde(default)]
     pub task_id: Option<Uuid>,
 });
@@ -439,8 +446,8 @@ macro_rules! operations {
             }}
             pub fn images(&self) -> Vec<&crate::image::Image> {
                 match self {
-                    Self::Image(i) => vec![i],
-                    Self::Read(batch) => batch
+                    Self::Read(crate::files::ReadEntry::Image(i)) => vec![i],
+                    Self::ReadMany(batch) => batch
                         .files
                         .iter()
                         .filter_map(|e| match e {
@@ -456,15 +463,15 @@ macro_rules! operations {
 }
 operations! {
     direct {
-        Read(ReadArgs)->crate::files::ReadBatch => read, "read", true, "Read UTF-8 text (supports path:start-end, #Symbol, metadata_only, raw without line numbers) and SHA-256, or list directories. `paths` accepts up to 20 items (100 with metadata_only). Each entry includes POSIX `rel_path` when inside cwd.";
+        Read(ReadArgs)->crate::files::ReadEntry => read, "read", true, "Read one UTF-8 text file (supports path:start-end, #Symbol, metadata_only, raw without line numbers), image, or directory listing.";
+        ReadMany(ReadManyArgs)->crate::files::ReadBatch => read_many, "read", true, "Batch-read up to 20 files/dirs/images (100 with metadata_only) within a shared 48 KiB budget; per-file errors appear at files[i].error.";
         Glob(GlobArgs)->crate::files::SearchResult => glob, "read", true, "Find sorted relative paths, respecting ignore files and workspace roots.";
         Grep(GrepArgs)->crate::files::SearchResult => grep, "read", true, "Search UTF-8 files by regex or literal with optional context lines, respecting ignore files and workspace roots.";
-        Shell(ShellArgs)->crate::jobs::Report => shell, "exec", false, "Run a fresh command (prefer `argv` over `command` when no shell syntax is needed) with separate stdout/stderr and head+tail preview.",error=crate::results::task_failed;
-        Tasks(TasksArgs)->crate::results::TasksReply => tasks, "tasks", true, "Get or wait for a task, or list recent tasks (interrupted tasks are never replayed).";
-        Cancel(TaskId)->crate::jobs::Report => cancel, "tasks", false, "Cancel a running command (and its process tree) or queued task, and wait for its final state.";
+        Shell(ShellArgs)->crate::results::ShellReply => shell, "exec", false, "Run a fresh command (prefer `argv` over `command` when no shell syntax is needed) with separate stdout/stderr and head+tail preview.",error=crate::results::shell_failed;
+        Tasks(TasksArgs)->crate::results::TasksReply => tasks, "tasks", true, "List recent durable tasks.";
+        Cancel(TaskId)->crate::results::CancelReply => cancel, "tasks", false, "Cancel a running command (and its process tree) or queued task, and wait for its final state.";
         Poll(PollArgs)->crate::jobs::PollReport => poll, "tasks", true, "Read stdout/stderr from a task by byte offset or tail.";
         Input(InputArgs)->crate::results::InputReceipt => input, "exec", false, "Write pipe stdin to a command started with `keep_stdin` (not a PTY terminal).";
-        Image(ImageArgs)->crate::image::Image => image, "read", true, "Read a local PNG, JPEG, GIF, or WebP as an MCP image (up to 8 MiB).";
         Info(Empty)->crate::results::Info => info, "", true, "Report runtime info, detected shells, and effective permissions.";
         TerminalOpen(crate::terminal::OpenArgs)->crate::terminal::Record => terminal_open, "terminal", false, "Open a persistent PTY terminal and return `terminal_id` (cwd and env persist inside it; optional `operation_id` deduplicates retries).",error=crate::results::terminal_failed;
         TerminalRead(crate::terminal::ReadArgs)->crate::terminal::ReadReceipt => terminal_read, "terminal", true, "Read a PTY screen, scrollback, or raw stream (`wait_seconds` waits only while `since_screen` matches or cursor is at end).";
@@ -489,14 +496,16 @@ mod tests {
 
     #[test]
     fn decode_and_decode_str_include_serde_field_path_on_error() {
-        let err_val = Operation::decode("Read", json!({ "paths": [123] })).unwrap_err();
+        let err_val = Operation::decode("ReadMany", json!({ "paths": [123] })).unwrap_err();
         assert!(
             err_val.message.contains("paths[0]"),
             "expected nested field path in decode error, got: {}",
             err_val.message
         );
 
-        let err_str = Operation::decode_str("Read", r#"{"limit": "not_a_number"}"#).unwrap_err();
+        let err_str =
+            Operation::decode_str("Read", r#"{"path": "a.txt", "limit": "not_a_number"}"#)
+                .unwrap_err();
         assert!(
             err_str.message.contains("limit"),
             "expected field path in decode_str error, got: {}",

@@ -743,6 +743,7 @@ mod tests {
             crash_atomic: false,
             files: vec![],
             error: None,
+            cwd: None,
         };
         let commit = finish_commit(&root, &mut prepared, receipt, Durability::Balanced).unwrap();
         assert!(commit.receipt.success);

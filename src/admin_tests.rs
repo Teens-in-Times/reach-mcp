@@ -357,12 +357,12 @@ async fn file_capabilities_cannot_read_credentials_or_escape_workspace() {
         .hand
         .execute_for(
             &p,
-            "Read",
+            "ReadMany",
             json!({"paths":["hello.txt",f.config.auth_file]}),
         )
         .await
         .unwrap();
-    let crate::operation::Reply::Read(read) = read else {
+    let crate::operation::Reply::ReadMany(read) = read else {
         panic!("wrong reply")
     };
     assert!(matches!(&read.files[0],crate::files::ReadEntry::Text(f)if f.text.contains("hello")));
@@ -380,22 +380,18 @@ async fn file_capabilities_cannot_read_credentials_or_escape_workspace() {
     assert!(found.matches.is_empty());
     let listing = f
         .hand
-        .execute_for(&p, "Read", json!({"paths":["."]}))
+        .execute_for(&p, "Read", json!({"path":"."}))
         .await
         .unwrap();
     let crate::operation::Reply::Read(listing) = listing else {
         panic!("wrong reply")
     };
     assert!(
-        matches!(&listing.files[0],crate::files::ReadEntry::Directory(d)if !d.entries.iter().any(|e|e.name==".private"))
+        matches!(&listing, crate::files::ReadEntry::Directory(d) if !d.entries.iter().any(|e| e.name == ".private"))
     );
     assert!(
         f.hand
-            .execute_for(
-                &p,
-                "Write",
-                json!({"path":"bad","update":{"mode":"create","content":"bad"}})
-            )
+            .execute_for(&p, "Write", json!({"path":"bad","content":"bad"}))
             .await
             .is_err()
     );
@@ -461,15 +457,11 @@ async fn admin_updates_credential_roots_live_without_restarting() {
         .unwrap();
     let denied = f
         .hand
-        .execute_for(&p_before, "Read", json!({"paths": [&extra_file]}))
+        .execute_for(&p_before, "Read", json!({"path": &extra_file}))
         .await
+        .err()
         .unwrap();
-    let crate::operation::Reply::Read(denied) = denied else {
-        panic!("wrong reply")
-    };
-    assert!(
-        matches!(&denied.files[0], crate::files::ReadEntry::Error(e) if e.error.code == crate::error::Code::PermissionDenied)
-    );
+    assert_eq!(denied.code, crate::error::Code::PermissionDenied);
 
     // CSRF and validation checks.
     assert_eq!(
@@ -535,15 +527,13 @@ async fn admin_updates_credential_roots_live_without_restarting() {
         .unwrap();
     let allowed = f
         .hand
-        .execute_for(&p_after, "Read", json!({"paths": [&extra_file]}))
+        .execute_for(&p_after, "Read", json!({"path": &extra_file}))
         .await
         .unwrap();
     let crate::operation::Reply::Read(allowed) = allowed else {
         panic!("wrong reply")
     };
-    assert!(
-        matches!(&allowed.files[0], crate::files::ReadEntry::Text(t) if t.text.contains("extra-ok"))
-    );
+    assert!(matches!(&allowed, crate::files::ReadEntry::Text(t) if t.text.contains("extra-ok")));
 
     let info = f
         .hand
@@ -574,15 +564,11 @@ async fn admin_updates_credential_roots_live_without_restarting() {
         .unwrap();
     let denied_again = f
         .hand
-        .execute_for(&p_shrunk, "Read", json!({"paths": [&extra_file]}))
+        .execute_for(&p_shrunk, "Read", json!({"path": &extra_file}))
         .await
+        .err()
         .unwrap();
-    let crate::operation::Reply::Read(denied_again) = denied_again else {
-        panic!("wrong reply")
-    };
-    assert!(
-        matches!(&denied_again.files[0], crate::files::ReadEntry::Error(e) if e.error.code == crate::error::Code::PermissionDenied)
-    );
+    assert_eq!(denied_again.code, crate::error::Code::PermissionDenied);
 
     // Revoked credentials cannot have their roots modified.
     assert_eq!(

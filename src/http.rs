@@ -43,6 +43,20 @@ fn bearer_token(value: &str) -> Option<&str> {
         .eq_ignore_ascii_case("bearer")
         .then_some(token.trim_start())
 }
+async fn resolve_effective_default_cwd(
+    hand: &Hand,
+    p: &Principal,
+) -> Result<std::path::PathBuf, ErrorData> {
+    let base_policy = hand.base_policy.clone();
+    let cfg = hand.config.clone();
+    let p_for_cwd = p.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::policy::clean_path(&base_policy.effective_default_cwd(&cfg, &p_for_cwd))
+    })
+    .await
+    .map_err(|_| ErrorData::internal_error("Failed to resolve default working directory", None))
+}
+
 impl ServerHandler for Hand {
     fn get_info(&self) -> ServerConfig {
         let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
@@ -65,16 +79,7 @@ impl ServerHandler for Hand {
         let p = principal(&ctx)?;
         ctx.peer.set_peer_info(request.clone());
         let mut info = self.negotiate_initialize(&request)?;
-        let base_policy = self.base_policy.clone();
-        let cfg = self.config.clone();
-        let p_for_cwd = p.clone();
-        let default_cwd = tokio::task::spawn_blocking(move || {
-            crate::policy::clean_path(&base_policy.effective_default_cwd(&cfg, &p_for_cwd))
-        })
-        .await
-        .map_err(|_| {
-            ErrorData::internal_error("Failed to resolve default working directory", None)
-        })?;
+        let default_cwd = resolve_effective_default_cwd(self, &p).await?;
         info.instructions = Some(catalog::guide(&p, &default_cwd, self.config.shell));
         Ok(info)
     }
@@ -83,8 +88,10 @@ impl ServerHandler for Hand {
         _: Option<PaginatedRequestParams>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        let p = principal(&ctx)?;
+        let default_cwd = resolve_effective_default_cwd(self, &p).await?;
         Ok(ListToolsResult {
-            tools: catalog::exposed(&principal(&ctx)?),
+            tools: catalog::exposed_with_env(&p, Some(&default_cwd), self.config.shell),
             ..Default::default()
         })
     }
@@ -152,6 +159,10 @@ impl ServerHandler for Hand {
                 },
                 Wait(crate::code_mode::WaitArgs),
                 CancelCell(String),
+                InspectTask {
+                    task_id: uuid::Uuid,
+                    wait_seconds: u64,
+                },
                 Operation(Operation),
             }
             let decode_outer = |err: serde_json::Error| {
@@ -190,22 +201,20 @@ impl ServerHandler for Hand {
                                 .owned_tool(&p.id, tid)
                                 .is_some_and(|k| k != crate::operation::Kind::Shell)
                     });
-                    let op = if is_non_shell_inspect {
-                        Operation::Tasks(crate::operation::TasksArgs {
-                            task_id: args.task_id,
-                            cwd: None,
-                            limit: None,
-                            wait_seconds: args.wait_seconds,
-                        })
+                    if is_non_shell_inspect {
+                        OuterOp::InspectTask {
+                            task_id: args.task_id.expect("checked is_some_and"),
+                            wait_seconds: args.wait_seconds.map(|n| n.get()).unwrap_or(0),
+                        }
                     } else {
-                        args.into_operation().map_err(|mut err| {
+                        let op = args.into_operation().map_err(|mut err| {
                             if let Some(sig) = catalog::signature(&name) {
                                 err.recovery = format!("Signature: {sig}");
                             }
                             err
-                        })?
-                    };
-                    OuterOp::Operation(op)
+                        })?;
+                        OuterOp::Operation(op)
+                    }
                 }
                 "Cancel" => {
                     let args: OuterCancelArgs =
@@ -285,6 +294,25 @@ impl ServerHandler for Hand {
                     let value = serde_json::to_value(cell.structured_meta()).expect("cell meta");
                     Ok((text, value, is_err, images))
                 }
+                OuterOp::InspectTask {
+                    task_id,
+                    wait_seconds,
+                } => {
+                    let exec_result = self.inspect_task(&p, task_id, wait_seconds).await;
+                    progress_stop.cancel();
+                    if let Some(handle) = progress_task {
+                        let _ = handle.await;
+                    }
+                    let reply = exec_result?;
+                    let images: Vec<ContentBlock> = reply
+                        .images()
+                        .into_iter()
+                        .map(|i| ContentBlock::image(i.data.clone(), i.mime_type.clone()))
+                        .collect();
+                    let text = crate::format::reply(&reply);
+                    let value = operation_structured_meta(&reply);
+                    Ok((text, value, reply.execution_failed(), images))
+                }
                 OuterOp::Operation(op) => {
                     let exec_result = self.execute_operation(&p, op).await;
                     progress_stop.cancel();
@@ -308,7 +336,7 @@ impl ServerHandler for Hand {
             Ok(r) => r,
             Err(error) => (
                 crate::format::failure(&error),
-                json!({"kind":"rejected","error":error}),
+                json!({"kind":"rejected","code":error.code}),
                 true,
                 Vec::new(),
             ),
@@ -327,7 +355,10 @@ fn report_structured_meta(r: &crate::jobs::Report) -> serde_json::Value {
     let mut obj = serde_json::Map::new();
     obj.insert("task_id".into(), json!(r.task_id));
     obj.insert("tool".into(), json!(r.tool));
-    obj.insert("status".into(), json!(r.phase.status()));
+    obj.insert(
+        "status".into(),
+        json!(crate::jobs::wire_status(r.tool, r.phase.status())),
+    );
     if let Some(code) = r.phase.command().and_then(|c| c.exit_code) {
         obj.insert("exit_code".into(), json!(code));
     }
@@ -363,13 +394,18 @@ fn operation_structured_meta(reply: &crate::operation::Reply) -> serde_json::Val
             }
             serde_json::Value::Object(obj)
         }
-        crate::operation::Reply::Tasks(crate::results::TasksReply::Task(r))
-        | crate::operation::Reply::Cancel(r) => report_structured_meta(r),
+        crate::operation::Reply::Tasks(crate::results::TasksReply::Task(r)) => {
+            report_structured_meta(r)
+        }
+        crate::operation::Reply::Cancel(r) => report_structured_meta(&r.0),
         crate::operation::Reply::Poll(p) => {
             let mut obj = serde_json::Map::new();
             obj.insert("task_id".into(), json!(p.task.task_id));
             obj.insert("tool".into(), json!(p.task.tool));
-            obj.insert("status".into(), json!(p.task.phase.status()));
+            obj.insert(
+                "status".into(),
+                json!(crate::jobs::wire_status(p.task.tool, p.task.phase.status())),
+            );
             if let Some(code) = p.task.phase.command().and_then(|c| c.exit_code) {
                 obj.insert("exit_code".into(), json!(code));
             }

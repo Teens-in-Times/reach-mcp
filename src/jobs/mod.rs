@@ -78,6 +78,22 @@ lifecycle! {
     Unknown{error:Failure,result:Option<TaskOutput>},
     Expired{},
 }
+/// Wire status string for a task: Shell commands that ran to exit report `"exited"`,
+/// while file mutations report `"completed"`.
+pub fn wire_status(tool: Kind, state: State) -> &'static str {
+    match (tool, state) {
+        (Kind::Shell, State::Completed) => "exited",
+        (_, State::Queued) => "queued",
+        (_, State::Running) => "running",
+        (_, State::Completed) => "completed",
+        (_, State::Failed) => "failed",
+        (_, State::Cancelled) => "cancelled",
+        (_, State::TimedOut) => "timed_out",
+        (_, State::Interrupted) => "interrupted",
+        (_, State::Unknown) => "unknown",
+        (_, State::Expired) => "expired",
+    }
+}
 impl Completion {
     pub(crate) fn command_mut(&mut self) -> Option<&mut CommandOutput> {
         match self {
@@ -185,7 +201,7 @@ pub struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live: Option<Box<LivePreview>>,
 }
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct Summary {
     pub task_id: Uuid,
     pub owner: String,
@@ -195,8 +211,30 @@ pub struct Summary {
     pub submitted_ms: u64,
     pub finished_ms: Option<u64>,
 }
+impl Serialize for Summary {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct WireSummary<'a> {
+            task_id: Uuid,
+            tool: Kind,
+            cwd: &'a Path,
+            status: &'static str,
+        }
+        WireSummary {
+            task_id: self.task_id,
+            tool: self.tool,
+            cwd: &self.cwd,
+            status: wire_status(self.tool, self.status),
+        }
+        .serialize(serializer)
+    }
+}
 #[derive(Debug, Serialize)]
 pub struct List {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
     pub tasks: Vec<Summary>,
     pub total: usize,

@@ -343,7 +343,7 @@ pub(crate) fn contains_reserved_serde_key(json: &str) -> bool {
         .any(|k| json.contains(k))
 }
 
-#[cfg(feature = "js-quickjs")]
+#[cfg(any(feature = "js-quickjs", feature = "js-v8"))]
 pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> (String, bool) {
     if s.len() <= max_bytes {
         return (s.to_owned(), false);

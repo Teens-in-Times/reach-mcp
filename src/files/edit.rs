@@ -11,19 +11,24 @@ pub fn plan_write(
     args: &crate::operation::WriteArgs,
     policy: &Policy,
 ) -> Result<Vec<changes::Change>> {
-    use crate::operation::WriteContent;
+    use crate::operation::WriteMode;
     let path = resolve(cwd, &args.path);
     let path = policy.check_canonical_no_follow_leaf(&path)?;
-    let (content, expected, append) = match &args.update {
-        WriteContent::Create { content } => (content, None, false),
-        WriteContent::Replace {
-            content,
-            expected_sha256,
-        } => (content, Some(expected_sha256.as_str()), false),
-        WriteContent::Append {
-            content,
-            expected_sha256,
-        } => (content, Some(expected_sha256.as_str()), true),
+    let content = &args.content;
+    let (expected, append) = match (args.mode, args.expected_sha256.as_deref()) {
+        (None, None) | (Some(WriteMode::Create), None) => (None, false),
+        (None, Some(hash)) | (Some(WriteMode::Replace), Some(hash)) => (Some(hash), false),
+        (Some(WriteMode::Append), Some(hash)) => (Some(hash), true),
+        (Some(WriteMode::Create), Some(_)) => {
+            return Err(Failure::invalid(
+                "mode \"create\" cannot be combined with expected_sha256",
+            ));
+        }
+        (Some(WriteMode::Replace | WriteMode::Append), None) => {
+            return Err(Failure::invalid(
+                "mode \"replace\" and mode \"append\" require expected_sha256",
+            ));
+        }
     };
     if content.len() > changes::MAX_FILE {
         return Err(Failure::invalid("Content exceeds 16 MiB"));
@@ -171,6 +176,46 @@ pub fn plan_rename(
         },
     ])
 }
+fn parse_line_number_prefix(
+    line: &str,
+    allow_indent: bool,
+    allow_empty_after_colon: bool,
+) -> Option<usize> {
+    let s = if allow_indent {
+        line.trim_start()
+    } else {
+        line
+    };
+    let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let rest = s[digits..].strip_prefix(':')?;
+    if !(rest.starts_with(' ') || (allow_empty_after_colon && rest.is_empty())) {
+        return None;
+    }
+    s[..digits].parse::<usize>().ok()
+}
+
+fn has_line_number_prefix(s: &str) -> bool {
+    let mut lines = s.lines();
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    if let Some(n1) = parse_line_number_prefix(first, false, false) {
+        if let Some(second) = lines.next() {
+            return parse_line_number_prefix(second, false, true) == Some(n1.saturating_add(1));
+        }
+        return true;
+    }
+    if let Some(n1) = parse_line_number_prefix(first, true, false)
+        && let Some(second) = lines.next()
+    {
+        return parse_line_number_prefix(second, true, true) == Some(n1.saturating_add(1));
+    }
+    false
+}
+
 fn closest_match_diagnostic(text: &str, old_string: &str) -> String {
     let file_lines: Vec<&str> = text.lines().collect();
     if file_lines.is_empty() {
@@ -472,10 +517,15 @@ fn apply_single_edit(
     if let Some(res) = try_trimmed_line_edit(text, old_string, new_string, replace_all) {
         return res;
     }
+    let recovery = if has_line_number_prefix(old_string) {
+        "old_string appears to include \"N: \" line-number prefixes from read(); strip them or pass raw: true."
+    } else {
+        "Compare against the closest lines above (or read path:START-END) and retry; file SHA-256 matched."
+    };
     Err(Failure::new(
         Code::Conflict,
         closest_match_diagnostic(text, old_string),
-        "Compare against the closest lines above (or read path:START-END) and retry; file SHA-256 matched.",
+        recovery,
     ))
 }
 
@@ -717,4 +767,22 @@ pub fn plan_edit(
         before: Some(before),
         after: Some(after),
     }])
+}
+
+#[cfg(test)]
+mod line_prefix_tests {
+    use super::has_line_number_prefix;
+
+    #[test]
+    fn avoids_indented_yaml_false_positives_and_catches_read_prefixes() {
+        assert!(!has_line_number_prefix("  80: http"));
+        assert!(!has_line_number_prefix("  80: http\n  443: https"));
+        assert!(!has_line_number_prefix("80: http\n443: https"));
+        assert!(!has_line_number_prefix("let x = 1;"));
+
+        assert!(has_line_number_prefix("1: let x = 1;"));
+        assert!(has_line_number_prefix("10: fn foo() {\n11:     bar();"));
+        assert!(has_line_number_prefix("  10: fn foo() {\n  11:     bar();"));
+        assert!(has_line_number_prefix("10: let x = 1;\n11:"));
+    }
 }

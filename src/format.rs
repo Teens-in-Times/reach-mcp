@@ -3,9 +3,9 @@
 use crate::{
     changes::{FileReceipt, Outcome, Receipt},
     error::{Code, Failure},
-    files::{Encoding, ReadBatch, ReadEntry, SearchResult},
+    files::{Encoding, LineEndingKind, ReadBatch, ReadEntry, SearchResult},
     image::Image,
-    jobs::{Data, Page, Phase, PollReport, Report, State as JobState},
+    jobs::{Data, Page, Phase, PollReport, Report},
     journal::{Inspection, Version},
     operation::Reply,
     results::{
@@ -60,20 +60,6 @@ fn code_name(c: Code) -> &'static str {
     }
 }
 
-fn job_state_name(s: JobState) -> &'static str {
-    match s {
-        JobState::Queued => "queued",
-        JobState::Running => "running",
-        JobState::Completed => "completed",
-        JobState::Failed => "failed",
-        JobState::Cancelled => "cancelled",
-        JobState::TimedOut => "timed_out",
-        JobState::Interrupted => "interrupted",
-        JobState::Unknown => "unknown",
-        JobState::Expired => "expired",
-    }
-}
-
 fn term_state_name(s: TermState) -> &'static str {
     match s {
         TermState::Starting => "starting",
@@ -116,14 +102,19 @@ pub fn failure(err: &Failure) -> String {
 
 pub fn reply(reply: &Reply) -> String {
     match reply {
-        Reply::Read(b) => render_read(b),
+        Reply::Read(entry) => {
+            let mut out = String::new();
+            render_read_entry(&mut out, entry);
+            out.trim_end_matches('\n').to_owned()
+        }
+        Reply::ReadMany(b) => render_read(b),
         Reply::Glob(r) => render_glob(r),
         Reply::Grep(r) => render_grep(r),
-        Reply::Shell(r) | Reply::Cancel(r) => render_report(r),
+        Reply::Shell(s) => render_report(&s.0),
+        Reply::Cancel(r) => render_report(&r.0),
         Reply::Tasks(t) => render_tasks(t),
         Reply::Poll(p) => render_poll(p),
         Reply::Input(r) => render_input(r),
-        Reply::Image(i) => render_image(i),
         Reply::Info(i) => render_info(i),
         Reply::TerminalOpen(r) | Reply::TerminalResize(r) | Reply::TerminalClose(r) => {
             render_terminal(r)
@@ -146,146 +137,148 @@ fn render_read(batch: &ReadBatch) -> String {
         if idx > 0 {
             out.push('\n');
         }
-        match entry {
-            ReadEntry::Metadata(m) => {
-                let mut meta = vec![
-                    "metadata".to_string(),
-                    format!("{} lines", m.total_lines),
-                    human_bytes(m.bytes as u64),
-                ];
-                if matches!(m.encoding, Encoding::Utf8Bom) {
-                    meta.push("utf8_bom".into());
-                }
-                if m.line_endings.crlf > 0 && m.line_endings.lf > 0 {
-                    meta.push("mixed_eol".into());
-                } else if m.line_endings.crlf > 0 {
-                    meta.push("crlf".into());
-                } else if m.line_endings.lone_cr > 0 {
-                    meta.push("lone_cr".into());
-                }
-                meta.push(format!("v={}", crate::changes::short_hash(&m.sha256)));
-                let _ = writeln!(
-                    out,
-                    "=== {} ({}) ===",
-                    display_path(&m.path),
-                    meta.join(", ")
-                );
+        render_read_entry(&mut out, entry);
+    }
+    out.trim_end_matches('\n').to_owned()
+}
+
+fn render_read_entry(out: &mut String, entry: &ReadEntry) {
+    match entry {
+        ReadEntry::Metadata(m) => {
+            let mut meta = vec![
+                "metadata".to_string(),
+                format!("{} lines", m.total_lines),
+                human_bytes(m.bytes as u64),
+            ];
+            if matches!(m.encoding, Encoding::Utf8Bom) {
+                meta.push("utf8_bom".into());
             }
-            ReadEntry::Unchanged(u) => {
-                let _ = writeln!(
-                    out,
-                    "=== {} (unchanged, {} lines, v={}) ===",
-                    display_path(&u.path),
-                    u.total_lines,
-                    crate::changes::short_hash(&u.sha256)
-                );
+            match m.line_endings {
+                Some(LineEndingKind::Mixed) => meta.push("mixed".into()),
+                Some(LineEndingKind::Crlf) => meta.push("crlf".into()),
+                Some(LineEndingKind::LoneCr) => meta.push("lone_cr".into()),
+                None => {}
             }
-            ReadEntry::Diff(d) => {
-                let _ = writeln!(
-                    out,
-                    "=== {} (diff v={} -> v={}, +{}/-{}, {} lines) ===",
-                    display_path(&d.path),
-                    crate::changes::short_hash(&d.from_sha256),
-                    crate::changes::short_hash(&d.sha256),
-                    d.added_lines,
-                    d.removed_lines,
-                    d.total_lines
-                );
-                out.push_str(&d.diff);
-                if !d.diff.is_empty() && !d.diff.ends_with('\n') {
-                    out.push('\n');
-                }
+            meta.push(format!("v={}", crate::changes::short_hash(&m.sha256)));
+            let _ = writeln!(
+                out,
+                "=== {} ({}) ===",
+                display_path(&m.path),
+                meta.join(", ")
+            );
+        }
+        ReadEntry::Unchanged(u) => {
+            let _ = writeln!(
+                out,
+                "=== {} (unchanged, {} lines, v={}) ===",
+                display_path(&u.path),
+                u.total_lines,
+                crate::changes::short_hash(&u.sha256)
+            );
+        }
+        ReadEntry::Diff(d) => {
+            let _ = writeln!(
+                out,
+                "=== {} (diff v={} -> v={}, +{}/-{}, {} lines) ===",
+                display_path(&d.path),
+                crate::changes::short_hash(&d.from_sha256),
+                crate::changes::short_hash(&d.sha256),
+                d.added_lines,
+                d.removed_lines,
+                d.total_lines
+            );
+            out.push_str(&d.diff);
+            if !d.diff.is_empty() && !d.diff.ends_with('\n') {
+                out.push('\n');
             }
-            ReadEntry::Outline(o) => {
-                let trunc = if o.truncated { ", truncated" } else { "" };
-                let _ = writeln!(
-                    out,
-                    "=== {} (outline {}, {} lines, {} symbols{}, v={}) ===",
-                    display_path(&o.path),
-                    o.language,
-                    o.total_lines,
-                    o.symbols.len(),
-                    trunc,
-                    crate::changes::short_hash(&o.sha256)
-                );
-                for sym in &o.symbols {
-                    let indent = "  ".repeat(sym.depth);
-                    let label = if sym.signature.is_empty() {
-                        format!("{} {}", sym.kind, sym.name)
-                    } else {
-                        sym.signature.clone()
-                    };
-                    let _ = writeln!(out, "L{}-{}  {indent}{label}", sym.start_line, sym.end_line);
-                }
+        }
+        ReadEntry::Outline(o) => {
+            let trunc = if o.truncated { ", truncated" } else { "" };
+            let _ = writeln!(
+                out,
+                "=== {} (outline {}, {} lines, {} symbols{}, v={}) ===",
+                display_path(&o.path),
+                o.language,
+                o.total_lines,
+                o.symbols.len(),
+                trunc,
+                crate::changes::short_hash(&o.sha256)
+            );
+            for sym in &o.symbols {
+                let indent = "  ".repeat(sym.depth);
+                let label = if sym.signature.is_empty() {
+                    format!("{} {}", sym.kind, sym.name)
+                } else {
+                    sym.signature.clone()
+                };
+                let _ = writeln!(out, "L{}-{}  {indent}{label}", sym.start_line, sym.end_line);
             }
-            ReadEntry::Text(f) => {
-                let mut meta = Vec::new();
-                meta.push(format!("{} lines", f.total_lines));
-                if let Some(next) = f.next_offset {
-                    meta.push(format!("next_offset={next}"));
-                }
-                if matches!(f.encoding, Encoding::Utf8Bom) {
-                    meta.push("utf8_bom".into());
-                }
-                if f.line_endings.crlf > 0 && f.line_endings.lf > 0 {
-                    meta.push("mixed_eol".into());
-                } else if f.line_endings.crlf > 0 {
-                    meta.push("crlf".into());
-                } else if f.line_endings.lone_cr > 0 {
-                    meta.push("lone_cr".into());
-                }
-                if f.long_lines_truncated {
-                    meta.push("long_lines_truncated".into());
-                }
-                meta.push(format!("v={}", crate::changes::short_hash(&f.sha256)));
-                let _ = writeln!(
-                    out,
-                    "=== {} ({}) ===",
-                    display_path(&f.path),
-                    meta.join(", ")
-                );
-                out.push_str(&f.text);
-                if !f.text.is_empty() && !f.text.ends_with('\n') {
-                    out.push('\n');
-                }
+        }
+        ReadEntry::Text(f) => {
+            let mut meta = Vec::new();
+            meta.push(format!("{} lines", f.total_lines));
+            if let Some(next) = f.next_offset {
+                meta.push(format!("next_offset={next}"));
             }
-            ReadEntry::Directory(d) => {
-                let trunc = if d.truncated { ", truncated" } else { "" };
-                let _ = writeln!(
-                    out,
-                    "=== {}/ ({} entries{}) ===",
-                    display_path(&d.path),
-                    d.entries.len(),
-                    trunc
-                );
-                for e in &d.entries {
-                    if e.directory {
-                        let _ = writeln!(out, "{}/", e.name);
-                    } else if let Some(bytes) = e.bytes {
-                        let _ = writeln!(out, "{} ({})", e.name, human_bytes(bytes));
-                    } else {
-                        let _ = writeln!(out, "{}", e.name);
-                    }
-                }
+            if matches!(f.encoding, Encoding::Utf8Bom) {
+                meta.push("utf8_bom".into());
             }
-            ReadEntry::Image(i) => {
-                let _ = writeln!(out, "{}", render_image(i));
+            match f.line_endings {
+                Some(LineEndingKind::Mixed) => meta.push("mixed".into()),
+                Some(LineEndingKind::Crlf) => meta.push("crlf".into()),
+                Some(LineEndingKind::LoneCr) => meta.push("lone_cr".into()),
+                None => {}
             }
-            ReadEntry::Error(e) => {
-                let _ = writeln!(
-                    out,
-                    "=== {} [Error: {}] {} ===",
-                    display_path(&e.path),
-                    code_name(e.error.code),
-                    e.error.message
-                );
-                if !e.error.recovery.is_empty() {
-                    let _ = writeln!(out, "Hint: {}", e.error.recovery);
+            if f.long_lines_truncated {
+                meta.push("long_lines_truncated".into());
+            }
+            meta.push(format!("v={}", crate::changes::short_hash(&f.sha256)));
+            let _ = writeln!(
+                out,
+                "=== {} ({}) ===",
+                display_path(&f.path),
+                meta.join(", ")
+            );
+            out.push_str(&f.text);
+            if !f.text.is_empty() && !f.text.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        ReadEntry::Directory(d) => {
+            let trunc = if d.truncated { ", truncated" } else { "" };
+            let _ = writeln!(
+                out,
+                "=== {}/ ({} entries{}) ===",
+                display_path(&d.path),
+                d.entries.len(),
+                trunc
+            );
+            for e in &d.entries {
+                if e.directory {
+                    let _ = writeln!(out, "{}/", e.name);
+                } else if let Some(bytes) = e.bytes {
+                    let _ = writeln!(out, "{} ({})", e.name, human_bytes(bytes));
+                } else {
+                    let _ = writeln!(out, "{}", e.name);
                 }
             }
         }
+        ReadEntry::Image(i) => {
+            let _ = writeln!(out, "{}", render_image(i));
+        }
+        ReadEntry::Error(e) => {
+            let _ = writeln!(
+                out,
+                "=== {} [Error: {}] {} ===",
+                display_path(&e.path),
+                code_name(e.error.code),
+                e.error.message
+            );
+            if !e.error.recovery.is_empty() {
+                let _ = writeln!(out, "Hint: {}", e.error.recovery);
+            }
+        }
     }
-    out.trim_end_matches('\n').to_owned()
 }
 
 fn render_glob(r: &SearchResult) -> String {
@@ -469,7 +462,7 @@ fn render_error_context(out: &mut String, snippets: &[crate::context::ErrorSnipp
 fn render_file_receipt(out: &mut String, f: &FileReceipt) {
     let _ = write!(out, "{} {}", outcome_name(f.outcome), display_path(&f.path));
     if matches!(f.outcome, Outcome::Planned | Outcome::Applied) {
-        if let Some(sha) = &f.proposed_sha256 {
+        if let Some(sha) = &f.sha256 {
             let _ = write!(out, " v={}", crate::changes::short_hash(sha));
         } else if f.before_sha256.is_some() {
             out.push_str(" (deleted)");
@@ -504,7 +497,7 @@ fn render_receipt(out: &mut String, r: &Receipt) {
 
 fn render_report(r: &Report) -> String {
     let mut out = String::new();
-    let status = job_state_name(r.phase.status());
+    let status = crate::jobs::wire_status(r.tool, r.phase.status());
     let _ = write!(out, "[{} {status}", r.tool.name());
     if let Some(code) = r.phase.command().and_then(|c| c.exit_code) {
         let _ = write!(out, " exit={code}");
@@ -552,11 +545,6 @@ fn render_report(r: &Report) -> String {
             TaskOutput::Files(rc) => render_receipt(&mut out, rc),
         },
         Phase::Failed { error, result } | Phase::Unknown { error, result } => {
-            let routine_nonzero_exit = matches!(
-                (&r.phase, result),
-                (Phase::Failed { .. }, Some(TaskOutput::Command(c)))
-                    if error.code == Code::ExecutionFailed && c.exit_code.is_some()
-            );
             let receipt_has_error = matches!(
                 result,
                 Some(TaskOutput::Files(rc)) if rc.error.is_some()
@@ -567,7 +555,7 @@ fn render_report(r: &Report) -> String {
                     TaskOutput::Files(rc) => render_receipt(&mut out, rc),
                 }
             }
-            if !routine_nonzero_exit && !receipt_has_error {
+            if !receipt_has_error {
                 let _ = writeln!(out, "{}", failure(error));
             }
         }
@@ -607,7 +595,7 @@ fn render_tasks(t: &TasksReply) -> String {
                     "{} {} {} {}",
                     s.task_id,
                     s.tool.name(),
-                    job_state_name(s.status),
+                    crate::jobs::wire_status(s.tool, s.status),
                     display_path(&s.cwd)
                 );
             }
@@ -658,7 +646,7 @@ fn render_page(out: &mut String, label: &str, p: &Page) {
 
 fn render_poll(p: &PollReport) -> String {
     let mut out = String::new();
-    let status = job_state_name(p.task.phase.status());
+    let status = crate::jobs::wire_status(p.task.tool, p.task.phase.status());
     let _ = write!(out, "[Poll {status}");
     if let Some(code) = p.task.phase.command().and_then(|c| c.exit_code) {
         let _ = write!(out, " exit={code}");
@@ -670,15 +658,8 @@ fn render_poll(p: &PollReport) -> String {
         render_error_context(&mut out, &c.error_context);
     }
     match &p.task.phase {
-        Phase::Failed { error, result } | Phase::Unknown { error, result } => {
-            let routine_nonzero_exit = matches!(
-                (&p.task.phase, result),
-                (Phase::Failed { .. }, Some(TaskOutput::Command(c)))
-                    if error.code == Code::ExecutionFailed && c.exit_code.is_some()
-            );
-            if !routine_nonzero_exit {
-                let _ = writeln!(out, "{}", failure(error));
-            }
+        Phase::Failed { error, .. } | Phase::Unknown { error, .. } => {
+            let _ = writeln!(out, "{}", failure(error));
         }
         Phase::Interrupted { error } => {
             let _ = writeln!(out, "{}", failure(error));
@@ -991,5 +972,36 @@ mod tests {
             rendered.contains(">    4 |     let y = oops;"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn render_tasks_list_uses_wire_status() {
+        let list = TasksReply::List(crate::jobs::List {
+            cwd: None,
+            tasks: vec![
+                crate::jobs::Summary {
+                    task_id: uuid::Uuid::nil(),
+                    owner: "u".into(),
+                    tool: crate::operation::Kind::Shell,
+                    cwd: std::path::PathBuf::from("/tmp"),
+                    status: crate::jobs::State::Completed,
+                    submitted_ms: 0,
+                    finished_ms: Some(10),
+                },
+                crate::jobs::Summary {
+                    task_id: uuid::Uuid::nil(),
+                    owner: "u".into(),
+                    tool: crate::operation::Kind::Edit,
+                    cwd: std::path::PathBuf::from("/tmp"),
+                    status: crate::jobs::State::Completed,
+                    submitted_ms: 0,
+                    finished_ms: Some(10),
+                },
+            ],
+            total: 2,
+        });
+        let rendered = render_tasks(&list);
+        assert!(rendered.contains("Shell exited "), "{rendered}");
+        assert!(rendered.contains("Edit completed "), "{rendered}");
     }
 }

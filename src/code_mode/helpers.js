@@ -274,6 +274,9 @@
     return emitText(formatArgs(args));
   };
 
+  // Silent defensive alias for models that reach for `print(...)`.
+  globalThis.print = globalThis.text;
+
   // Route console methods to text() instead of host stdout.
   globalThis.console = freeze({
     log: (...args) => emitText(formatArgs(args)),
@@ -282,6 +285,52 @@
     error: (...args) => emitText(formatArgs(args)),
     debug: (...args) => emitText(formatArgs(args)),
   });
+
+  // Synchronous on-demand tool documentation helper backed by `ALL_TOOLS`.
+  function formatToolDoc(t) {
+    let out = `tools.${t.signature}\n  ${t.description}`;
+    if (Array.isArray(t.params) && t.params.length > 0) {
+      out += "\n  Params:";
+      for (const p of t.params) {
+        if (Array.isArray(p) && p.length >= 2) {
+          out += `\n    - ${p[0]}: ${p[1]}`;
+        }
+      }
+    }
+    return out;
+  }
+
+  globalThis.help = function help(nameOrPrefix) {
+    const list = Array.isArray(globalThis.ALL_TOOLS) ? globalThis.ALL_TOOLS : [];
+    const raw = nameOrPrefix === undefined || nameOrPrefix === null ? "" : NativeString(nameOrPrefix).trim();
+    if (!raw) {
+      const hot = [];
+      const cold = [];
+      for (const t of list) {
+        const line = `  ${t.name}: ${t.description}`;
+        if (t.cold) cold.push(line);
+        else hot.push(line);
+      }
+      const sections = [];
+      if (hot.length > 0) sections.push(`Tools:\n${hot.join("\n")}`);
+      if (cold.length > 0) sections.push(`Additional (cold):\n${cold.join("\n")}`);
+      sections.push('Call help("name") or help("prefix") for full TS signature and parameter docs.');
+      return sections.join("\n\n");
+    }
+    const q = raw.toLowerCase().replace(/^tools\./, "");
+    let matches = list.filter((t) => NativeString(t.name).toLowerCase() === q);
+    if (matches.length === 0) {
+      matches = list.filter((t) => NativeString(t.name).toLowerCase().startsWith(q));
+    }
+    if (matches.length === 0) {
+      matches = list.filter((t) => NativeString(t.name).toLowerCase().includes(q));
+    }
+    if (matches.length === 0) {
+      const names = list.map((t) => t.name).join(", ");
+      return `No tool matching ${jsonStringify(raw)}. Available: ${names}`;
+    }
+    return matches.map(formatToolDoc).join("\n\n");
+  };
 
   function as_settled(promises) {
     let ready = [];

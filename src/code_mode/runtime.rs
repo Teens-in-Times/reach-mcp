@@ -663,13 +663,24 @@ fn catalog_global(
             name: &'a str,
             description: &'a str,
             signature: &'a str,
+            read_only: bool,
+            cold: bool,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            params: &'a Vec<(String, String)>,
         }
         let arr: Vec<AllToolEntry<'_>> = tools
             .iter()
             .map(|t| AllToolEntry {
                 name: &t.js_name,
                 description: &t.description,
-                signature: &t.ts_signature,
+                signature: if t.full_ts_signature.is_empty() {
+                    &t.ts_signature
+                } else {
+                    &t.full_ts_signature
+                },
+                read_only: t.read_only,
+                cold: t.cold,
+                params: &t.params,
             })
             .collect();
         match serde_json::to_string(&arr)
@@ -1110,7 +1121,7 @@ fn image_callback(
     if args.length() == 0 {
         throw_error(
             scope,
-            "image() expects a data: URI, { image_url }, or { data, mimeType }",
+            "image() expects a data: URI, { image_url }, or { data, mime_type }",
         );
         return;
     }
@@ -1160,10 +1171,10 @@ fn parse_image_object(
     }
     let data = get_v8_string_prop(scope, obj, "data", MAX_SINGLE_IMAGE_B64_BYTES)?
         .ok_or("image() object requires non-empty `data` or `image_url`")?;
-    let mime = match get_v8_string_prop(scope, obj, "mimeType", 128)? {
+    let mime = match get_v8_string_prop(scope, obj, "mime_type", 128)? {
         Some(m) => m,
-        None => get_v8_string_prop(scope, obj, "mime_type", 128)?
-            .ok_or("image() object requires non-empty `mimeType`")?,
+        None => get_v8_string_prop(scope, obj, "mimeType", 128)?
+            .ok_or("image() object requires non-empty `mime_type`")?,
     };
     validate_image_item(&mime, &data)
 }

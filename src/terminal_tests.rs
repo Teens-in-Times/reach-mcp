@@ -26,10 +26,7 @@ async fn screen(m: &Arc<Terminals>, owner: &str, id: Uuid, needle: &str) -> term
 }
 async fn send(m: &Arc<Terminals>, owner: &str, id: Uuid, text: &str) {
     let r = m
-        .input(
-            owner,
-            args(json!({"terminal_id":id,"input":{"kind":"text","text":text}})),
-        )
+        .input(owner, args(json!({"terminal_id": id, "text": text})))
         .await
         .unwrap();
     assert!(matches!(r.delivery, terminal::Delivery::Written), "{r:?}");
@@ -112,12 +109,9 @@ async fn windows_real_pty_persistent_shell_resize_unicode_and_independent_agents
     m.close("a", id).unwrap();
     closed(&m, id).await;
     assert!(
-        m.input(
-            "a",
-            args(json!({"terminal_id":id,"input":{"kind":"key","key":"enter"}}))
-        )
-        .await
-        .is_err()
+        m.input("a", args(json!({"terminal_id": id, "key": "enter"})))
+            .await
+            .is_err()
     );
     m.close("b", second.terminal_id).unwrap();
 }
@@ -138,7 +132,7 @@ async fn windows_pty_interactive_keys_input_retry_gaps_idle_and_restart() {
     screen(&m, "a", id, "KREADY").await;
     let input_id = Uuid::new_v4();
     let input: terminal::InputArgs =
-        args(json!({"terminal_id":id,"input_id":input_id,"input":{"kind":"key","key":"ctrl_c"}}));
+        args(json!({"terminal_id": id, "input_id": input_id, "key": "ctrl_c"}));
     let sent = m.input("a", input.clone()).await.unwrap();
     assert!(matches!(sent.delivery, terminal::Delivery::Written));
     assert_eq!(m.input("a", input).await.unwrap().input_id, input_id);
@@ -303,7 +297,7 @@ async fn windows_pty_blocked_input_queue_reports_backpressure_and_close_releases
     let mut calls = Vec::new();
     for _ in 0..64 {
         let m = m.clone();
-        calls.push(tokio::spawn(async move{m.input("a",args(json!({"terminal_id":id,"input_id":Uuid::new_v4(),"input":{"kind":"text","text":"x".repeat(8000)}}))).await}));
+        calls.push(tokio::spawn(async move{m.input("a",args(json!({"terminal_id": id, "input_id": Uuid::new_v4(), "text": "x".repeat(8000)}))).await}));
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
     let closer = m.clone();
@@ -419,10 +413,7 @@ async fn windows_pty_ctrl_combo_and_extended_keys_work() {
     let id = r.terminal_id;
     screen(&m, "a", id, "CREADY").await;
     let sent = m
-        .input(
-            "a",
-            args(json!({"terminal_id":id,"input":{"kind":"ctrl","key":"a"}})),
-        )
+        .input("a", args(json!({"terminal_id": id, "key": "ctrl+a"})))
         .await
         .unwrap();
     assert!(matches!(sent.delivery, terminal::Delivery::Written));
@@ -465,7 +456,8 @@ async fn windows_pty_rejects_bracketed_paste_escape_and_runs_batch_safely() {
             "a",
             args(json!({
                 "terminal_id": term.terminal_id,
-                "input": {"kind": "text", "text": "ok\u{001b}[201~injected", "paste": true}
+                "text": "ok\u{001b}[201~injected",
+                "paste": true
             })),
         )
         .await

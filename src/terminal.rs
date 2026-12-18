@@ -59,7 +59,7 @@ pub struct ReadArgs {
     pub limit: Option<Limit>,
     pub wait_seconds: Option<Wait>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Key {
     Enter,
@@ -89,37 +89,108 @@ pub enum Key {
     F10,
     F11,
     F12,
-    CtrlC,
-    CtrlD,
-    CtrlZ,
-    CtrlL,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Input {
-    Text {
-        text: String,
-        #[serde(default)]
-        paste: bool,
-    },
-    Key {
-        key: Key,
-    },
-    /// Send Ctrl+<ascii letter> (a-z, e.g. `{"kind":"ctrl","key":"a"}` for Ctrl+A).
-    Ctrl {
-        key: String,
-    },
-    /// Send Alt+<single ascii char> (ESC + char, e.g. `{"kind":"alt","key":"b"}`).
-    Alt {
-        key: String,
-    },
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+enum NormalizedInput {
+    Text { text: String, paste: bool },
+    Key(Key),
+    Ctrl(u8),
+    Alt(u8),
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InputArgs {
     pub terminal_id: Uuid,
-    pub input: Input,
+    /// Literal text to write to the PTY (mutually exclusive with `key`).
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Wrap `text` in bracketed paste when supported (only valid with `text`).
+    #[serde(default)]
+    pub paste: bool,
+    /// Named key or modifier combo (e.g. `enter`, `esc`, `tab`, `shift+tab`, `up`, `ctrl+c`, `alt+b`, `f1`..`f12`; mutually exclusive with `text`).
+    #[serde(default)]
+    pub key: Option<String>,
     pub input_id: Option<Uuid>,
+}
+
+fn parse_key(raw: &str) -> Result<NormalizedInput> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Failure::invalid("key must not be empty"));
+    }
+    if trimmed.len() >= 4
+        && trimmed.as_bytes()[..3].eq_ignore_ascii_case(b"alt")
+        && matches!(trimmed.as_bytes()[3], b'+' | b'_')
+    {
+        let bytes = &trimmed.as_bytes()[4..];
+        if bytes.len() == 1 && bytes[0].is_ascii_graphic() {
+            return Ok(NormalizedInput::Alt(bytes[0]));
+        }
+        return Err(Failure::invalid(
+            "alt key must be a single printable ASCII character",
+        ));
+    }
+    let s = trimmed.to_ascii_lowercase();
+    let mapped = match s.as_str() {
+        "enter" | "return" | "cr" => Some(NormalizedInput::Key(Key::Enter)),
+        "tab" => Some(NormalizedInput::Key(Key::Tab)),
+        "shift+tab" | "shift_tab" | "backtab" => Some(NormalizedInput::Key(Key::ShiftTab)),
+        "space" => Some(NormalizedInput::Key(Key::Space)),
+        "backspace" | "bs" => Some(NormalizedInput::Key(Key::Backspace)),
+        "esc" | "escape" => Some(NormalizedInput::Key(Key::Escape)),
+        "up" => Some(NormalizedInput::Key(Key::Up)),
+        "down" => Some(NormalizedInput::Key(Key::Down)),
+        "left" => Some(NormalizedInput::Key(Key::Left)),
+        "right" => Some(NormalizedInput::Key(Key::Right)),
+        "home" => Some(NormalizedInput::Key(Key::Home)),
+        "end" => Some(NormalizedInput::Key(Key::End)),
+        "delete" | "del" => Some(NormalizedInput::Key(Key::Delete)),
+        "pageup" | "page_up" | "pgup" => Some(NormalizedInput::Key(Key::PageUp)),
+        "pagedown" | "page_down" | "pgdn" => Some(NormalizedInput::Key(Key::PageDown)),
+        "f1" => Some(NormalizedInput::Key(Key::F1)),
+        "f2" => Some(NormalizedInput::Key(Key::F2)),
+        "f3" => Some(NormalizedInput::Key(Key::F3)),
+        "f4" => Some(NormalizedInput::Key(Key::F4)),
+        "f5" => Some(NormalizedInput::Key(Key::F5)),
+        "f6" => Some(NormalizedInput::Key(Key::F6)),
+        "f7" => Some(NormalizedInput::Key(Key::F7)),
+        "f8" => Some(NormalizedInput::Key(Key::F8)),
+        "f9" => Some(NormalizedInput::Key(Key::F9)),
+        "f10" => Some(NormalizedInput::Key(Key::F10)),
+        "f11" => Some(NormalizedInput::Key(Key::F11)),
+        "f12" => Some(NormalizedInput::Key(Key::F12)),
+        _ => None,
+    };
+    if let Some(hit) = mapped {
+        return Ok(hit);
+    }
+    if let Some(rest) = s.strip_prefix("ctrl+").or_else(|| s.strip_prefix("ctrl_")) {
+        let bytes = rest.as_bytes();
+        if bytes.len() == 1 && bytes[0].is_ascii_lowercase() {
+            return Ok(NormalizedInput::Ctrl(bytes[0]));
+        }
+        return Err(Failure::invalid(
+            "ctrl key must be a single ASCII letter (a-z)",
+        ));
+    }
+    Err(Failure::invalid(format!("Unknown terminal key: {raw}")))
+}
+
+impl InputArgs {
+    fn normalize(&self) -> Result<NormalizedInput> {
+        match (&self.text, &self.key) {
+            (Some(_), Some(_)) => Err(Failure::invalid("Provide either `text` or `key`, not both")),
+            (None, None) => Err(Failure::invalid("Provide either `text` or `key`")),
+            (None, Some(_)) if self.paste => Err(Failure::invalid(
+                "`paste: true` is only allowed with `text`",
+            )),
+            (Some(text), None) => Ok(NormalizedInput::Text {
+                text: text.clone(),
+                paste: self.paste,
+            }),
+            (None, Some(key)) => parse_key(key),
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -150,40 +221,137 @@ impl State {
     }
 }
 use crate::util::is_false;
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct Record {
     pub terminal_id: Uuid,
     pub owner: String,
     pub cwd: PathBuf,
     pub program: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
     pub state: State,
     pub rows: u16,
     pub cols: u16,
     pub created_ms: u64,
     pub last_client_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<u32>,
-    #[serde(default, skip_serializing_if = "is_false")]
     pub output_closed: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
     pub output_expired: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<Failure>,
-    #[serde(skip)]
     pub fingerprint: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub close_reason: Option<State>,
-    #[serde(default, skip_serializing_if = "is_false")]
     pub caller_id: bool,
 }
-// Record's durable representation must include the fingerprint, but public responses must not.
+impl Serialize for Record {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct WireRecord<'a> {
+            terminal_id: Uuid,
+            cwd: &'a Path,
+            program: &'a str,
+            state: State,
+            rows: u16,
+            cols: u16,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            exit_code: Option<u32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            error: Option<&'a Failure>,
+        }
+        WireRecord {
+            terminal_id: self.terminal_id,
+            cwd: &self.cwd,
+            program: &self.program,
+            state: self.state,
+            rows: self.rows,
+            cols: self.cols,
+            exit_code: self.exit_code,
+            error: self.error.as_ref(),
+        }
+        .serialize(serializer)
+    }
+}
+#[derive(Serialize, Deserialize)]
+struct StoredRecord {
+    terminal_id: Uuid,
+    owner: String,
+    cwd: PathBuf,
+    program: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pid: Option<u32>,
+    state: State,
+    rows: u16,
+    cols: u16,
+    created_ms: u64,
+    last_client_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ended_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit_code: Option<u32>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    output_closed: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    output_expired: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<Failure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    close_reason: Option<State>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    caller_id: bool,
+}
+impl From<&Record> for StoredRecord {
+    fn from(r: &Record) -> Self {
+        Self {
+            terminal_id: r.terminal_id,
+            owner: r.owner.clone(),
+            cwd: r.cwd.clone(),
+            program: r.program.clone(),
+            pid: r.pid,
+            state: r.state,
+            rows: r.rows,
+            cols: r.cols,
+            created_ms: r.created_ms,
+            last_client_ms: r.last_client_ms,
+            ended_ms: r.ended_ms,
+            exit_code: r.exit_code,
+            output_closed: r.output_closed,
+            output_expired: r.output_expired,
+            error: r.error.clone(),
+            close_reason: r.close_reason,
+            caller_id: r.caller_id,
+        }
+    }
+}
+impl StoredRecord {
+    fn into_record(self, fingerprint: String) -> Record {
+        Record {
+            terminal_id: self.terminal_id,
+            owner: self.owner,
+            cwd: self.cwd,
+            program: self.program,
+            pid: self.pid,
+            state: self.state,
+            rows: self.rows,
+            cols: self.cols,
+            created_ms: self.created_ms,
+            last_client_ms: self.last_client_ms,
+            ended_ms: self.ended_ms,
+            exit_code: self.exit_code,
+            output_closed: self.output_closed,
+            output_expired: self.output_expired,
+            error: self.error,
+            fingerprint,
+            close_reason: self.close_reason,
+            caller_id: self.caller_id,
+        }
+    }
+}
+// Record's durable representation must include internal state & fingerprint, while wire responses omit them.
 #[derive(Serialize, Deserialize)]
 struct Stored {
-    record: Record,
+    record: StoredRecord,
     fingerprint: String,
 }
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -373,7 +541,7 @@ fn save(root: &Path, r: &Record) -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(root)?;
     temp.write_all(
         &serde_json::to_vec(&Stored {
-            record: r.clone(),
+            record: StoredRecord::from(r),
             fingerprint: r.fingerprint.clone(),
         })
         .map_err(|e| Failure::new(Code::Internal, e.to_string(), "Inspect terminal state."))?,
@@ -494,8 +662,7 @@ impl Terminals {
                     "Repair damaged terminal metadata before serving.",
                 )
             })?;
-            let mut r = stored.record;
-            r.fingerprint = stored.fingerprint;
+            let mut r = stored.record.into_record(stored.fingerprint);
             let mut changed = false;
             if r.state.active() {
                 r.state = State::Interrupted;
@@ -854,9 +1021,10 @@ impl Terminals {
     pub async fn input(&self, owner: &str, a: InputArgs) -> Result<InputReceipt> {
         let s = self.get(owner, a.terminal_id)?;
         let id = a.input_id.unwrap_or_else(Uuid::new_v4);
-        // Hash semantic input before terminal modes encode it; retrying after a mode change
-        // must recover the original delivery rather than conflict or fail on encoded size.
-        let fingerprint = hash(&serde_json::to_vec(&a.input).expect("terminal input"));
+        let normalized = a.normalize()?;
+        // Hash normalized semantic input before terminal modes encode it; retrying after a
+        // mode change or alias form (e.g. `ctrl+c` vs `ctrl_c`) deduplicates identically.
+        let fingerprint = hash(&serde_json::to_vec(&normalized).expect("terminal input"));
         let existing = {
             let inputs = s.inputs.lock().expect("terminal inputs");
             if let Some(sent) = inputs.get(&id) {
@@ -871,7 +1039,7 @@ impl Terminals {
         let sent = if let Some(sent) = existing {
             sent
         } else {
-            let bytes = encode(&a.input, &s)?;
+            let bytes = encode(&normalized, &s)?;
             if bytes.len() > 8192 {
                 return Err(Failure::invalid("Terminal input exceeds 8 KiB"));
             }
@@ -1130,9 +1298,9 @@ pub struct ReadReceipt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream: Option<Stream>,
 }
-fn encode(input: &Input, s: &Session) -> Result<Vec<u8>> {
+fn encode(input: &NormalizedInput, s: &Session) -> Result<Vec<u8>> {
     Ok(match input {
-        Input::Text { text, paste } => {
+        NormalizedInput::Text { text, paste } => {
             if *paste && text.contains("\x1b[201~") {
                 return Err(Failure::invalid(
                     "Bracketed paste text must not contain paste-end sequence",
@@ -1150,25 +1318,9 @@ fn encode(input: &Input, s: &Session) -> Result<Vec<u8>> {
                 text.as_bytes().to_vec()
             }
         }
-        Input::Ctrl { key } => {
-            let bytes = key.as_bytes();
-            if bytes.len() != 1 || !bytes[0].is_ascii_alphabetic() {
-                return Err(Failure::invalid(
-                    "ctrl key must be a single ASCII letter (a-z)",
-                ));
-            }
-            vec![(bytes[0].to_ascii_lowercase() - b'a') + 1]
-        }
-        Input::Alt { key } => {
-            let bytes = key.as_bytes();
-            if bytes.len() != 1 || !bytes[0].is_ascii_graphic() {
-                return Err(Failure::invalid(
-                    "alt key must be a single printable ASCII character",
-                ));
-            }
-            vec![0x1b, bytes[0]]
-        }
-        Input::Key { key } => {
+        NormalizedInput::Ctrl(letter) => vec![(*letter - b'a') + 1],
+        NormalizedInput::Alt(ch) => vec![0x1b, *ch],
+        NormalizedInput::Key(key) => {
             let application_cursor = matches!(
                 key,
                 Key::Up | Key::Down | Key::Right | Key::Left | Key::Home | Key::End
@@ -1212,10 +1364,6 @@ fn encode(input: &Input, s: &Session) -> Result<Vec<u8>> {
                 Key::F10 => b"\x1b[21~",
                 Key::F11 => b"\x1b[23~",
                 Key::F12 => b"\x1b[24~",
-                Key::CtrlC => b"\x03",
-                Key::CtrlD => b"\x04",
-                Key::CtrlZ => b"\x1a",
-                Key::CtrlL => b"\x0c",
             }
             .to_vec()
         }
@@ -1428,6 +1576,67 @@ mod unit_tests {
     }
 
     #[test]
+    fn normalized_input_aliases_and_validation() {
+        let tid = Uuid::new_v4();
+        let a: InputArgs = serde_json::from_value(serde_json::json!({
+            "terminal_id": tid,
+            "key": "ctrl+c"
+        }))
+        .unwrap();
+        let b: InputArgs = serde_json::from_value(serde_json::json!({
+            "terminal_id": tid,
+            "key": "CTRL_C"
+        }))
+        .unwrap();
+        let na = a.normalize().unwrap();
+        let nb = b.normalize().unwrap();
+        assert_eq!(na, nb);
+        assert_eq!(na, NormalizedInput::Ctrl(b'c'));
+        assert_eq!(
+            serde_json::to_vec(&na).unwrap(),
+            serde_json::to_vec(&nb).unwrap()
+        );
+
+        for (lhs, rhs) in [
+            ("esc", "ESCAPE"),
+            ("shift+tab", "Shift_Tab"),
+            ("pageup", "page_up"),
+            ("pagedown", "PAGE_DOWN"),
+            ("alt+x", "ALT_x"),
+            ("alt+X", "ALT_X"),
+        ] {
+            let la: InputArgs = serde_json::from_value(serde_json::json!({
+                "terminal_id": tid,
+                "key": lhs
+            }))
+            .unwrap();
+            let ra: InputArgs = serde_json::from_value(serde_json::json!({
+                "terminal_id": tid,
+                "key": rhs
+            }))
+            .unwrap();
+            assert_eq!(
+                la.normalize().unwrap(),
+                ra.normalize().unwrap(),
+                "{lhs} vs {rhs}"
+            );
+        }
+        assert_eq!(parse_key("alt+X").unwrap(), NormalizedInput::Alt(b'X'));
+        assert_eq!(parse_key("alt+x").unwrap(), NormalizedInput::Alt(b'x'));
+        assert_ne!(parse_key("alt+X").unwrap(), parse_key("alt+x").unwrap());
+
+        // Reject both text and key, neither, and paste: true with key
+        for bad in [
+            serde_json::json!({"terminal_id": tid, "text": "hi", "key": "enter"}),
+            serde_json::json!({"terminal_id": tid}),
+            serde_json::json!({"terminal_id": tid, "key": "enter", "paste": true}),
+        ] {
+            let args: InputArgs = serde_json::from_value(bad).unwrap();
+            assert!(args.normalize().is_err());
+        }
+    }
+
+    #[test]
     fn bracketed_paste_rejects_paste_end_escape() {
         let dir = tempfile::tempdir().unwrap();
         let rec = Record {
@@ -1452,7 +1661,7 @@ mod unit_tests {
         };
         let s = dummy_session(dir.path(), rec);
         let err = encode(
-            &Input::Text {
+            &NormalizedInput::Text {
                 text: "hello\x1b[201~evil".into(),
                 paste: true,
             },

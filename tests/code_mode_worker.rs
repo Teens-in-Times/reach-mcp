@@ -148,9 +148,9 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
                     r#"
                         const r = await tools.read({{ path: "hello.txt" }});
                         await new Promise((res) => setTimeout(res, 25));
-                        store("saved", {{ line: r.files[0].text.trim() }});
+                        store("saved", {{ line: r.text.trim() }});
                         image("data:image/png;base64,{png_b64}");
-                        text("disk=" + r.files[0].text.trim());
+                        text("disk=" + r.text.trim());
                     "#
                 ),
                 yield_time_ms: Some(15_000),
@@ -459,7 +459,7 @@ async fn worker_preserves_inputs_order_flushes_before_yield_and_isolates_credent
             WaitArgs {
                 cell_id: yielded.cell_id,
                 yield_time_ms: Some(15_000),
-                max_tokens: None,
+                max_output_tokens: None,
             },
         )
         .await

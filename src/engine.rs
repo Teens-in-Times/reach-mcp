@@ -362,6 +362,24 @@ impl Hand {
         self.execute_operation_with_cancel(p, operation, None, None, None, None)
             .await
     }
+    pub async fn inspect_task(
+        &self,
+        p: &Principal,
+        task_id: Uuid,
+        wait_seconds: u64,
+    ) -> Result<Reply> {
+        if !p.allows("Tasks") {
+            return Err(Failure::new(
+                Code::PermissionDenied,
+                "Operation is not permitted",
+                "Inspect your token scopes or `ALL_TOOLS` in Code Mode.",
+            ));
+        }
+        let t = self.jobs.get_owned(&p.id, task_id)?;
+        Ok(Reply::Tasks(results::TasksReply::Task(Box::new(
+            self.jobs.report(&t, wait_seconds).await,
+        ))))
+    }
     async fn execute_operation_with_cancel(
         &self,
         p: &Principal,
@@ -433,6 +451,7 @@ impl Hand {
                     }
                 })?;
                 let mut receipt = changes::execute(&plan, true)?;
+                receipt.cwd = Some(cwd);
                 if !can_read {
                     scrub_write_only_receipt(&mut receipt, true);
                 }
@@ -606,7 +625,7 @@ impl Context<'_> {
             terminal_backend: crate::terminal::backend(),
         })
     }
-    pub(crate) async fn read(self, a: ReadArgs) -> Result<files::ReadBatch> {
+    pub(crate) async fn read(self, a: ReadArgs) -> Result<files::ReadEntry> {
         let config = self.hand.config.clone();
         let base_policy = self.hand.base_policy.clone();
         let snapshots = self.hand.snapshots.clone();
@@ -622,7 +641,27 @@ impl Context<'_> {
                 &principal,
                 Some(&policy),
             )?;
-            files::read_with_cache(&cwd, &a, &policy, &principal.id, Some(&snapshots))
+            files::read_one_with_cache(&cwd, &a, &policy, &principal.id, Some(&snapshots))
+        })
+        .await
+    }
+    pub(crate) async fn read_many(self, a: ReadManyArgs) -> Result<files::ReadBatch> {
+        let config = self.hand.config.clone();
+        let base_policy = self.hand.base_policy.clone();
+        let snapshots = self.hand.snapshots.clone();
+        let principal = self.principal.clone();
+        let default_cwd = self.default_cwd.map(Path::to_path_buf);
+        blocking(move || {
+            let policy = Policy::with_base(&base_policy, &config, &principal)?;
+            let cwd = Hand::resolve_cwd_blocking(
+                &config,
+                &base_policy,
+                a.cwd.as_deref(),
+                default_cwd.as_deref(),
+                &principal,
+                Some(&policy),
+            )?;
+            files::read_many_with_cache(&cwd, &a, &policy, &principal.id, Some(&snapshots))
         })
         .await
     }
@@ -661,25 +700,6 @@ impl Context<'_> {
                 Some(&policy),
             )?;
             files::search(&cwd, files::Search::Grep(&a), &policy)
-        })
-        .await
-    }
-    pub(crate) async fn image(self, a: ImageArgs) -> Result<crate::image::Image> {
-        let config = self.hand.config.clone();
-        let base_policy = self.hand.base_policy.clone();
-        let principal = self.principal.clone();
-        let default_cwd = self.default_cwd.map(Path::to_path_buf);
-        blocking(move || {
-            let policy = Policy::with_base(&base_policy, &config, &principal)?;
-            let cwd = Hand::resolve_cwd_blocking(
-                &config,
-                &base_policy,
-                a.cwd.as_deref(),
-                default_cwd.as_deref(),
-                &principal,
-                Some(&policy),
-            )?;
-            crate::image::load(&cwd, &a, &policy)
         })
         .await
     }
@@ -811,7 +831,7 @@ impl Context<'_> {
                 files: vec![changes::FileReceipt {
                     path: crate::policy::clean_path(&path),
                     before_sha256: None,
-                    proposed_sha256: None,
+                    sha256: None,
                     outcome,
                     error: None,
                     diff: String::new(),
@@ -820,11 +840,12 @@ impl Context<'_> {
                     removed_lines: 0,
                 }],
                 error: None,
+                cwd: Some(cwd),
             }))
         })
         .await
     }
-    pub(crate) async fn shell(self, a: ShellArgs) -> Result<crate::jobs::Report> {
+    pub(crate) async fn shell(self, a: ShellArgs) -> Result<results::ShellReply> {
         let has_cmd = a.command.as_deref().is_some_and(|s| !s.trim().is_empty());
         let has_argv = a.argv.is_some();
         match (has_cmd, has_argv) {
@@ -894,7 +915,7 @@ impl Context<'_> {
         else {
             unreachable!("command has no preview")
         };
-        Ok(r)
+        Ok(results::ShellReply(r))
     }
     pub(crate) async fn recover(self, a: RecoverArgs) -> Result<results::RecoveryReply> {
         if matches!(a.recovery, RecoveryAction::Inspect) {
@@ -929,42 +950,32 @@ impl Context<'_> {
         }
     }
     pub(crate) async fn tasks(self, a: TasksArgs) -> Result<results::TasksReply> {
-        if let Some(id) = a.task_id {
-            let t = self.hand.jobs.get_owned(&self.principal.id, id)?;
-            Ok(results::TasksReply::Task(
+        let cwd = match a.cwd {
+            Some(c) => Some(
                 self.hand
-                    .jobs
-                    .report(&t, a.wait_seconds.map(|n| n.get()).unwrap_or(0))
-                    .await,
-            ))
-        } else {
-            let cwd = match a.cwd {
-                Some(c) => Some(
-                    self.hand
-                        .resolve_cwd_checked(
-                            Some(c),
-                            self.default_cwd.map(Path::to_path_buf),
-                            self.principal,
-                            true,
-                        )
-                        .await?,
-                ),
-                None => None,
-            };
-            Ok(results::TasksReply::List(self.hand.jobs.list(
-                &self.principal.id,
-                cwd.as_deref(),
-                a.limit.map(|n| n.get()).unwrap_or(5) as usize,
-            )))
-        }
+                    .resolve_cwd_checked(
+                        Some(c),
+                        self.default_cwd.map(Path::to_path_buf),
+                        self.principal,
+                        true,
+                    )
+                    .await?,
+            ),
+            None => None,
+        };
+        Ok(results::TasksReply::List(self.hand.jobs.list(
+            &self.principal.id,
+            cwd.as_deref(),
+            a.limit.map(|n| n.get()).unwrap_or(5) as usize,
+        )))
     }
-    pub(crate) async fn cancel(self, a: TaskId) -> Result<crate::jobs::Report> {
+    pub(crate) async fn cancel(self, a: TaskId) -> Result<results::CancelReply> {
         if self.is_cancelled() {
             return Err(cancelled_failure());
         }
         let t = self.hand.jobs.get_owned(&self.principal.id, a.task_id)?;
         self.hand.jobs.cancel(&t)?;
-        Ok(self.hand.jobs.report(&t, 10).await)
+        Ok(results::CancelReply(self.hand.jobs.report(&t, 10).await))
     }
     pub(crate) async fn poll(self, a: PollArgs) -> Result<crate::jobs::PollReport> {
         let t = self.hand.jobs.get_owned(&self.principal.id, a.task_id)?;
@@ -1136,15 +1147,7 @@ fn enrich_conflict_for(
         Work::Mutation(Mutation::Edit(a)) => {
             (Some(a.path.as_str()), Some(a.expected_sha256.as_str()))
         }
-        Work::Mutation(Mutation::Write(a)) => match &a.update {
-            WriteContent::Replace {
-                expected_sha256, ..
-            }
-            | WriteContent::Append {
-                expected_sha256, ..
-            } => (Some(a.path.as_str()), Some(expected_sha256.as_str())),
-            WriteContent::Create { .. } => (None, None),
-        },
+        Work::Mutation(Mutation::Write(a)) => (Some(a.path.as_str()), a.expected_sha256.as_deref()),
         Work::Mutation(Mutation::Delete(a)) => {
             (Some(a.path.as_str()), a.expected_sha256.as_deref())
         }
@@ -1409,7 +1412,7 @@ fn execute_mutation_blocking(
     if committed.receipt.success {
         for (change, file_rec) in changes.iter().zip(committed.receipt.files.iter()) {
             if file_rec.outcome == changes::Outcome::Applied {
-                if let (Some(after), Some(sha)) = (&change.after, &file_rec.proposed_sha256)
+                if let (Some(after), Some(sha)) = (&change.after, &file_rec.sha256)
                     && after.len() <= files::SnapshotCache::MAX_SINGLE_FILE
                 {
                     snapshots.insert_with_stamp(owner, &change.path, sha, after.clone(), None);

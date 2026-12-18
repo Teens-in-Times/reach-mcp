@@ -275,7 +275,7 @@ async fn wait_rejects_terminate_and_cancel_handles_cells_and_tasks() {
     .await;
     assert_eq!(bad_wait["result"]["isError"], true, "{bad_wait}");
     assert_eq!(
-        bad_wait["result"]["structuredContent"]["error"]["code"],
+        bad_wait["result"]["structuredContent"]["code"],
         "invalid_arguments"
     );
 
@@ -294,7 +294,7 @@ async fn wait_rejects_terminate_and_cancel_handles_cells_and_tasks() {
     let cancel_neither = tool(&f, &f.a, "Cancel", json!({})).await;
     assert_eq!(cancel_neither["result"]["isError"], true);
     assert_eq!(
-        cancel_neither["result"]["structuredContent"]["error"]["code"],
+        cancel_neither["result"]["structuredContent"]["code"],
         "invalid_arguments"
     );
     let cancel_both = tool(
@@ -306,7 +306,7 @@ async fn wait_rejects_terminate_and_cancel_handles_cells_and_tasks() {
     .await;
     assert_eq!(cancel_both["result"]["isError"], true);
     assert_eq!(
-        cancel_both["result"]["structuredContent"]["error"]["code"],
+        cancel_both["result"]["structuredContent"]["code"],
         "invalid_arguments"
     );
 
@@ -314,7 +314,7 @@ async fn wait_rejects_terminate_and_cancel_handles_cells_and_tasks() {
     let other_cancel = tool(&f, &f.b, "Cancel", json!({"cell_id": cell_id})).await;
     assert_eq!(other_cancel["result"]["isError"], true, "{other_cancel}");
     assert_eq!(
-        other_cancel["result"]["structuredContent"]["error"]["code"],
+        other_cancel["result"]["structuredContent"]["code"],
         "not_found"
     );
 
@@ -339,7 +339,7 @@ async fn wait_rejects_terminate_and_cancel_handles_cells_and_tasks() {
         let resp = tool(&f, &f.a, "Tasks", bad_args.clone()).await;
         assert_eq!(resp["result"]["isError"], true, "{bad_args}: {resp}");
         assert_eq!(
-            resp["result"]["structuredContent"]["error"]["code"],
+            resp["result"]["structuredContent"]["code"],
             "invalid_arguments"
         );
     }
@@ -422,17 +422,14 @@ async fn wait_rejects_terminate_and_cancel_handles_cells_and_tasks() {
     let ro_cancel = tool(&f, &f.read, "Cancel", json!({"task_id": bg_tid})).await;
     assert_eq!(ro_cancel["result"]["isError"], true, "{ro_cancel}");
     assert_eq!(
-        ro_cancel["result"]["structuredContent"]["error"]["code"],
+        ro_cancel["result"]["structuredContent"]["code"],
         "permission_denied"
     );
 
     // Other principal cannot cancel `a`'s task (NotFound).
     let b_cancel = tool(&f, &f.b, "Cancel", json!({"task_id": bg_tid})).await;
     assert_eq!(b_cancel["result"]["isError"], true, "{b_cancel}");
-    assert_eq!(
-        b_cancel["result"]["structuredContent"]["error"]["code"],
-        "not_found"
-    );
+    assert_eq!(b_cancel["result"]["structuredContent"]["code"], "not_found");
 
     // Owner cancels the running task cleanly.
     let a_cancel = tool(&f, &f.a, "Cancel", json!({"task_id": bg_tid})).await;
@@ -451,7 +448,7 @@ async fn ownership_retry_rotation_and_revocation_use_authenticated_identity() {
         &f.a,
         "Exec",
         json!({
-            "code": r#"const r = await tools.write({ path: "sample", update: { content: "hello", mode: "create" } }); text(JSON.stringify({ task_id: r.task_id }));"#
+            "code": r#"const r = await tools.write({ path: "sample", content: "hello", mode: "create" }); text(JSON.stringify({ task_id: r.task_id }));"#
         }),
     )
     .await;
@@ -468,7 +465,7 @@ async fn ownership_retry_rotation_and_revocation_use_authenticated_identity() {
         "Exec",
         json!({
             "code": format!(
-                r#"await tools.write({{ path: "sample", update: {{ content: "hello", mode: "create" }}, operation_id: {} }});"#,
+                r#"await tools.write({{ path: "sample", content: "hello", mode: "create", operation_id: {} }});"#,
                 serde_json::to_string(id.as_str().unwrap()).unwrap()
             )
         }),
@@ -536,7 +533,7 @@ async fn origin_host_rate_and_native_image_contract() {
         &f,
         &f.a,
         "Explore",
-        json!({"code": r#"const im = await tools.image({ path: "pixel.png" }); image(im);"#}),
+        json!({"code": r#"const im = await tools.read({ path: "pixel.png" }); image(im);"#}),
     )
     .await;
     assert_eq!(image["result"]["isError"], false, "{image}");
@@ -597,7 +594,7 @@ async fn terminal_ownership_is_enforced_over_http() {
                 const codes = [];
                 for (const fn of [
                     () => tools.terminal_read({{ terminal_id: id }}),
-                    () => tools.terminal_input({{ terminal_id: id, input: {{ kind: "key", key: "enter" }} }}),
+                    () => tools.terminal_input({{ terminal_id: id, key: "enter" }}),
                     () => tools.terminal_resize({{ terminal_id: id, rows: 30, cols: 100 }}),
                     () => tools.terminal_close({{ terminal_id: id }}),
                 ]) {{
@@ -634,7 +631,7 @@ async fn recovery_inspection_restore_guards_and_retry_ownership_work_over_http()
         &f.a,
         "Exec",
         json!({
-            "code": r#"const r = await tools.write({ path: "recover.txt", update: { mode: "create", content: "original\r\n" } }); text(JSON.stringify({ task_id: r.task_id }));"#
+            "code": r#"const r = await tools.write({ path: "recover.txt", mode: "create", content: "original\r\n" }); text(JSON.stringify({ task_id: r.task_id }));"#
         }),
     )
     .await;
@@ -680,7 +677,7 @@ async fn recovery_inspection_restore_guards_and_retry_ownership_work_over_http()
                     before_state: file.before.state,
                     matches_proposed: file.matches_proposed,
                     stale_code,
-                    preview: preview.preview,
+                    preview: preview.status === "preview",
                     restored_status: restored.status,
                     restore_id: restored.task_id,
                     retry_matches: retry.task_id === restored.task_id && retry.status === restored.status,
@@ -736,13 +733,13 @@ async fn v060_code_mode_orchestration_and_piggyback_context_over_http() {
         "Exec",
         json!({
             "code": r#"
-                await tools.write({ path: "note.txt", update: { mode: "create", content: "alpha\nbeta\n" } });
+                await tools.write({ path: "note.txt", mode: "create", content: "alpha\nbeta\n" });
                 const r = await tools.read({ path: "note.txt" });
-                const sha = r.files[0].sha256.slice(0, 12);
+                const sha = r.sha256.slice(0, 12);
                 const ed = await tools.edit({ path: "note.txt", old_string: "beta", new_string: "gamma", expected_sha256: sha });
                 const g = await tools.grep({ pattern: "gamma" });
                 text(JSON.stringify({
-                    atomic: ed.result.crash_atomic,
+                    atomic: ed.success,
                     matches: g.matches.length,
                     hash_len: (g.file_hashes["note.txt"] || "").length
                 }));
@@ -775,7 +772,7 @@ async fn v060_code_mode_orchestration_and_piggyback_context_over_http() {
         "Exec",
         json!({
             "code": format!(
-                "const r = await tools.shell({{ command: {}, wait_seconds: 10 }}); text(JSON.stringify(r.result.error_context));",
+                "const r = await tools.shell({{ command: {}, wait_seconds: 10 }}); text(JSON.stringify(r.error_context));",
                 serde_json::to_string(fail_cmd).unwrap()
             )
         }),
@@ -792,7 +789,7 @@ async fn v060_code_mode_orchestration_and_piggyback_context_over_http() {
         &f,
         &f.b,
         "Explore",
-        json!({"code": r#"const r = await tools.read({ path: "race.txt" }); text(JSON.stringify({ sha: r.files[0].sha256.slice(0, 12) }));"#}),
+        json!({"code": r#"const r = await tools.read({ path: "race.txt" }); text(JSON.stringify({ sha: r.sha256.slice(0, 12) }));"#}),
     )
     .await;
     let old_sha = cell_json(&r1)["sha"].as_str().unwrap().to_string();
@@ -846,7 +843,7 @@ async fn v060_code_mode_orchestration_and_piggyback_context_over_http() {
         &f,
         &code_tok,
         "Explore",
-        json!({"code": r#"const im = await tools.read({ path: "dot.png" }); image(im.files[0]);"#}),
+        json!({"code": r#"const im = await tools.read({ path: "dot.png" }); image(im);"#}),
     )
     .await;
     assert_eq!(img["result"]["isError"], false, "{img}");
@@ -871,7 +868,7 @@ async fn sse_progress_notification_streams_for_long_running_call() {
             "name": "Exec",
             "arguments": {
                 "code": format!(
-                    "const r = await tools.shell({{ command: {}, wait_seconds: 15 }}); text(r.result.stdout);",
+                    "const r = await tools.shell({{ command: {}, wait_seconds: 15 }}); text(r.stdout);",
                     serde_json::to_string(cmd).unwrap()
                 ),
                 "yield_time_ms": 15000
@@ -953,7 +950,7 @@ async fn v041_shell_exit_not_mcp_error_terminal_scope_relative_cwd_and_roots_hin
         &f,
         &coder_bal,
         "Explore",
-        json!({"cwd": "sub", "code": r#"const r = await tools.read({ path: "hello.txt" }); text(r.files[0].text);"#}),
+        json!({"cwd": "sub", "code": r#"const r = await tools.read({ path: "hello.txt" }); text(r.text);"#}),
     )
     .await;
     assert_eq!(read_rel["result"]["isError"], false, "{read_rel}");
@@ -971,7 +968,7 @@ async fn v041_shell_exit_not_mcp_error_terminal_scope_relative_cwd_and_roots_hin
         "Exec",
         json!({
             "cwd": "sub",
-            "code": r#"const r = await tools.shell({ command: "exit 7", wait_seconds: 10 }); text(JSON.stringify({ exit_code: r.result.exit_code, cwd: r.cwd, task_id: r.task_id }));"#
+            "code": r#"const r = await tools.shell({ command: "exit 7", wait_seconds: 10 }); const info = await tools.info(); text(JSON.stringify({ status: r.status, exit_code: r.exit_code, cwd: info.default_cwd, task_id: r.task_id }));"#
         }),
     )
     .await;
@@ -1001,7 +998,7 @@ async fn v041_shell_exit_not_mcp_error_terminal_scope_relative_cwd_and_roots_hin
         "Exec",
         json!({
             "code": format!(
-                r#"const r = await tools.shell({{ command: {}, stdin: "alpha\nbeta\n", wait_seconds: 10 }}); text(r.result.stdout);"#,
+                r#"const r = await tools.shell({{ command: {}, stdin: "alpha\nbeta\n", wait_seconds: 10 }}); text(r.stdout);"#,
                 serde_json::to_string(stdin_cmd).unwrap()
             )
         }),
@@ -1024,7 +1021,7 @@ async fn v041_shell_exit_not_mcp_error_terminal_scope_relative_cwd_and_roots_hin
         "Explore",
         json!({
             "code": format!(
-                "const r = await tools.read({{ path: {} }}); text(r.files[0].error.recovery);",
+                "try {{ await tools.read({{ path: {} }}); }} catch (e) {{ text(e.recovery || String(e)); }}",
                 serde_json::to_string(&outside_file).unwrap()
             )
         }),
@@ -1073,7 +1070,7 @@ async fn v050_http_gzip_compression_shell_argv_direct_exec_and_outline() {
                 "method": "tools/call",
                 "params": {
                     "name": "Explore",
-                    "arguments": {"code": r#"const r = await tools.read({ path: "demo.rs", limit: 100 }); text(r.files[0].text);"#}
+                    "arguments": {"code": r#"const r = await tools.read({ path: "demo.rs", limit: 100 }); text(r.text);"#}
                 }
             })
             .to_string(),
@@ -1110,7 +1107,7 @@ async fn v050_http_gzip_compression_shell_argv_direct_exec_and_outline() {
         &bal,
         "Exec",
         json!({
-            "code": format!("const r = await tools.shell({{ argv: {argv_json} }}); text(r.result.stdout);")
+            "code": format!("const r = await tools.shell({{ argv: {argv_json} }}); text(r.stdout);")
         }),
     )
     .await;
@@ -1140,7 +1137,7 @@ async fn v050_http_gzip_compression_shell_argv_direct_exec_and_outline() {
             &f,
             &bal,
             "Explore",
-            json!({"code": r#"const r = await tools.read({ path: "demo.rs", outline: true }); text(JSON.stringify(r.files[0]));"#}),
+            json!({"code": r#"const r = await tools.read({ path: "demo.rs", outline: true }); text(JSON.stringify(r));"#}),
         )
         .await;
         assert_eq!(outline["result"]["isError"], false, "{outline}");
@@ -1155,7 +1152,7 @@ async fn v050_http_gzip_compression_shell_argv_direct_exec_and_outline() {
             &f,
             &bal,
             "Explore",
-            json!({"code": r#"const r = await tools.read({ path: "demo.rs#Worker::ping" }); text(r.files[0].text);"#}),
+            json!({"code": r#"const r = await tools.read({ path: "demo.rs#Worker::ping" }); text(r.text);"#}),
         )
         .await;
         assert_eq!(sym["result"]["isError"], false, "{sym}");
@@ -1185,7 +1182,7 @@ async fn write_only_preview_does_not_leak_file_contents_over_http() {
         "Exec",
         json!({
             "code": format!(
-                r#"const r = await tools.write({{ path: "secret.txt", update: {{ mode: "replace", content: "replaced\n", expected_sha256: {} }}, preview: true }}); text(JSON.stringify(r));"#,
+                r#"const r = await tools.write({{ path: "secret.txt", mode: "replace", content: "replaced\n", expected_sha256: {}, preview: true }}); text(JSON.stringify(r));"#,
                 serde_json::to_string(&sha).unwrap()
             )
         }),
@@ -1231,7 +1228,7 @@ async fn write_only_preview_does_not_leak_file_contents_over_http() {
         "Exec",
         json!({
             "code": format!(
-                r#"const r = await tools.write({{ path: "secret.txt", update: {{ mode: "replace", content: "replaced\n", expected_sha256: {} }}, preview: false }}); text(JSON.stringify(r));"#,
+                r#"const r = await tools.write({{ path: "secret.txt", mode: "replace", content: "replaced\n", expected_sha256: {}, preview: false }}); text(JSON.stringify(r));"#,
                 serde_json::to_string(&sha).unwrap()
             )
         }),
@@ -1298,7 +1295,7 @@ async fn restricted_credential_cwd_outside_root_and_protected_is_denied_over_htt
     .await;
     assert_eq!(r_out["result"]["isError"], true, "{r_out}");
     assert_eq!(
-        r_out["result"]["structuredContent"]["error"]["code"], "permission_denied",
+        r_out["result"]["structuredContent"]["code"], "permission_denied",
         "{r_out}"
     );
 
@@ -1312,7 +1309,7 @@ async fn restricted_credential_cwd_outside_root_and_protected_is_denied_over_htt
     .await;
     assert_eq!(r_prot["result"]["isError"], true, "{r_prot}");
     assert_eq!(
-        r_prot["result"]["structuredContent"]["error"]["code"], "permission_denied",
+        r_prot["result"]["structuredContent"]["code"], "permission_denied",
         "{r_prot}"
     );
 
@@ -1326,7 +1323,7 @@ async fn restricted_credential_cwd_outside_root_and_protected_is_denied_over_htt
     .await;
     assert_eq!(t_out["result"]["isError"], true, "{t_out}");
     assert_eq!(
-        t_out["result"]["structuredContent"]["error"]["code"], "permission_denied",
+        t_out["result"]["structuredContent"]["code"], "permission_denied",
         "{t_out}"
     );
 
@@ -1531,6 +1528,51 @@ async fn default_cwd_preference_matches_initialize_info_and_relative_read() {
             );
         }
 
+        // Verify Explore line-1 env anchor uses effective_default_cwd and never leaks forbidden paths.
+        let list_req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("host", "127.0.0.1")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(Body::from(
+                json!({ "jsonrpc": "2.0", "id": 99, "method": "tools/list", "params": {} })
+                    .to_string(),
+            ))
+            .unwrap();
+        let list_res = app.clone().oneshot(list_req).await.unwrap();
+        assert_eq!(list_res.status(), StatusCode::OK);
+        let list_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(list_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let explore_desc = list_body["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "Explore")
+            .unwrap()["description"]
+            .as_str()
+            .unwrap();
+        let explore_line1 = explore_desc.lines().next().unwrap_or("");
+        assert!(
+            explore_line1.starts_with("Env: ")
+                && explore_line1.contains(&format!("cwd={expected_str}")),
+            "expected Explore line-1 env anchor with cwd={expected_str}, got: {explore_line1}"
+        );
+        if let Some(secret_dir) = must_not_leak {
+            let secret_str = crate::policy::clean_path(secret_dir)
+                .to_string_lossy()
+                .into_owned();
+            assert!(
+                !explore_desc.contains(&secret_str),
+                "Explore description leaked forbidden default_cwd {secret_str}: {explore_desc}"
+            );
+        }
+
         let call_req = Request::builder()
             .method("POST")
             .uri("/mcp")
@@ -1546,7 +1588,7 @@ async fn default_cwd_preference_matches_initialize_info_and_relative_read() {
                     "params": {
                         "name": "Explore",
                         "arguments": {
-                            "code": "const info = await tools.info({}); const r = await tools.read({ paths: ['marker.txt'] }); text(JSON.stringify({ default_cwd: info.default_cwd, text: r.files[0].text }));"
+                            "code": "const info = await tools.info({}); const r = await tools.read({ path: 'marker.txt' }); text(JSON.stringify({ default_cwd: info.default_cwd, text: r.text }));"
                         }
                     }
                 })
@@ -1662,7 +1704,7 @@ async fn outer_tasks_inspects_file_mutation_task_and_rejects_poll_only_args() {
         &f.a,
         "Exec",
         json!({
-            "code": "const r = await tools.write({ path: 'note.txt', update: { mode: 'create', content: 'hello\\n' } }); text(r.task_id);"
+            "code": "const r = await tools.write({ path: 'note.txt', mode: 'create', content: 'hello\\n' }); text(r.task_id);"
         }),
     )
     .await;

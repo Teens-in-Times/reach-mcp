@@ -57,30 +57,6 @@ static PATTERNS: LazyLock<[Regex; 7]> = LazyLock::new(|| {
     ]
 });
 
-/// Strip `base` from `target` case-insensitively on Windows (given an already-canonicalized `cwd`).
-fn relative_display_path(target: &Path, canon_cwd: &Path) -> PathBuf {
-    let clean_target = crate::policy::clean_path(target);
-    if let Ok(rel) = target.strip_prefix(canon_cwd) {
-        return rel.to_path_buf();
-    }
-    #[cfg(windows)]
-    {
-        let clean_cwd = crate::policy::clean_path(canon_cwd);
-        let t_str = clean_target.to_string_lossy();
-        let c_str = clean_cwd.to_string_lossy();
-        let c_trim = c_str.trim_end_matches(['\\', '/']);
-        if t_str.len() > c_trim.len()
-            && t_str
-                .get(..c_trim.len())
-                .is_some_and(|p| p.eq_ignore_ascii_case(c_trim))
-            && matches!(t_str.as_bytes()[c_trim.len()], b'\\' | b'/')
-        {
-            return PathBuf::from(&t_str[c_trim.len() + 1..]);
-        }
-    }
-    clean_target
-}
-
 /// Extract up to 3 bounded, policy-checked source snippets referenced by a failed command's
 /// stderr/stdout. Strictly enforces `policy.check` (granted roots & protected paths) and caps
 /// per-file reads to 2 MiB.
@@ -158,7 +134,7 @@ pub fn extract_error_context(
             let text = changes::text(&bytes).ok()?;
             let body = text.strip_prefix('\u{feff}').unwrap_or(text).to_owned();
             let full_hash = files::hash(&bytes);
-            let short = changes::short_hash(&full_hash).to_owned();
+            let short = changes::wire_hash(&full_hash).to_owned();
             Some((body, short))
         });
         let Some((body, short)) = cached.as_ref() else {
@@ -190,7 +166,7 @@ pub fn extract_error_context(
         }
         used_bytes += entry_cost;
         out.push(ErrorSnippet {
-            path: relative_display_path(&canon, &canon_cwd),
+            path: files::wire_path(&canon_cwd, &canon),
             sha256: short.clone(),
             line,
             start_line: start + 1,
@@ -334,7 +310,7 @@ mod tests {
         let snippets = extract_error_context(dir.path(), &policy, "", &stderr, None, None);
         assert_eq!(snippets.len(), 2, "{snippets:?}");
         assert!(snippets[0].snippet.contains(">    4 |     let y = oops;"));
-        assert_eq!(snippets[0].sha256.len(), 8);
+        assert_eq!(snippets[0].sha256.len(), 16);
         assert!(snippets[1].snippet.contains(">    2 | y = boom()"));
     }
 

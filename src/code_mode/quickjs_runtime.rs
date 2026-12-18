@@ -624,10 +624,10 @@ fn parse_qjs_image_object<'js>(ctx: &Ctx<'js>, obj: &Object<'js>) -> Result<Outp
                 "image() object requires non-empty `data` or `image_url`",
             )
         })?;
-    let mime = match get_qjs_string_prop(ctx, obj, "mimeType", 128)? {
+    let mime = match get_qjs_string_prop(ctx, obj, "mime_type", 128)? {
         Some(m) => m,
-        None => get_qjs_string_prop(ctx, obj, "mime_type", 128)?.ok_or_else(|| {
-            Exception::throw_type(ctx, "image() object requires non-empty `mimeType`")
+        None => get_qjs_string_prop(ctx, obj, "mimeType", 128)?.ok_or_else(|| {
+            Exception::throw_type(ctx, "image() object requires non-empty `mime_type`")
         })?,
     };
     validate_image_item(&mime, &data).map_err(|e| Exception::throw_type(ctx, &e))
@@ -782,7 +782,7 @@ fn install_globals<'js>(
                 let Some(val) = args.0.into_iter().next() else {
                     return Err(Exception::throw_type(
                         &ctx,
-                        "image() expects a data: URI, { image_url }, or { data, mimeType }",
+                        "image() expects a data: URI, { image_url }, or { data, mime_type }",
                     ));
                 };
                 let item = if let Some(s) = val.as_string() {
@@ -1154,13 +1154,24 @@ fn install_globals<'js>(
             name: &'a str,
             description: &'a str,
             signature: &'a str,
+            read_only: bool,
+            cold: bool,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            params: &'a Vec<(String, String)>,
         }
         let arr: Vec<AllToolEntry<'_>> = enabled
             .iter()
             .map(|t| AllToolEntry {
                 name: &t.js_name,
                 description: &t.description,
-                signature: &t.ts_signature,
+                signature: if t.full_ts_signature.is_empty() {
+                    &t.ts_signature
+                } else {
+                    &t.full_ts_signature
+                },
+                read_only: t.read_only,
+                cold: t.cold,
+                params: &t.params,
             })
             .collect();
         let json = serde_json::to_string(&arr).map_err(|e| e.to_string())?;

@@ -1,12 +1,12 @@
 use super::{
     CachedSnapshot, DiffFile, Directory, DirectoryEntry, Encoding, LineEndings, MetadataFile,
     OutlineFile, PathFailure, ReadBatch, ReadEntry, SnapshotCache, TextFile, UnchangedFile,
-    is_pruned_dir, resolve,
+    WireCwd, is_pruned_dir, resolve, wire_path_pre,
 };
 use crate::{
     changes,
     error::{Code, Failure, Result},
-    operation::ReadArgs,
+    operation::{ReadArgs, ReadManyArgs},
     policy::Policy,
     util::truncate_chars,
 };
@@ -232,7 +232,6 @@ fn read_file_outline(
     }
     Ok(ReadEntry::Outline(OutlineFile {
         path: crate::policy::clean_path(path),
-        rel_path: None,
         sha256: snap.sha256.clone(),
         language: parsed.language.to_owned(),
         total_lines: snap.total_lines,
@@ -275,11 +274,10 @@ fn read_file_from_snapshot(
         *budget = budget.saturating_sub(96);
         return Ok(ReadEntry::Metadata(MetadataFile {
             path: crate::policy::clean_path(path),
-            rel_path: None,
             sha256: sha256.clone(),
             bytes: total_bytes,
-            encoding: snap.encoding.clone(),
-            line_endings: snap.line_endings.clone(),
+            encoding: snap.encoding,
+            line_endings: snap.line_endings.compact(),
             total_lines,
             metadata_only: true,
         }));
@@ -294,7 +292,6 @@ fn read_file_from_snapshot(
             *budget = budget.saturating_sub(96);
             return Ok(ReadEntry::Unchanged(UnchangedFile {
                 path: crate::policy::clean_path(path),
-                rel_path: None,
                 sha256: sha256.clone(),
                 total_lines,
                 unchanged: true,
@@ -453,7 +450,6 @@ fn read_file_from_snapshot(
                 }
                 return Ok(ReadEntry::Diff(DiffFile {
                     path: crate::policy::clean_path(path),
-                    rel_path: None,
                     from_sha256,
                     sha256: sha256.clone(),
                     total_lines,
@@ -472,10 +468,9 @@ fn read_file_from_snapshot(
 
     Ok(ReadEntry::Text(TextFile {
         path: crate::policy::clean_path(path),
-        rel_path: None,
         sha256: sha256.clone(),
-        encoding: snap.encoding.clone(),
-        line_endings: snap.line_endings.clone(),
+        encoding: snap.encoding,
+        line_endings: snap.line_endings.compact(),
         total_lines,
         text: lines.join("\n"),
         next_offset: (!tail && next <= total_lines).then_some(next),
@@ -729,11 +724,10 @@ fn read_file_streaming(
         *budget = budget.saturating_sub(96);
         return Ok(ReadEntry::Metadata(MetadataFile {
             path: crate::policy::clean_path(path),
-            rel_path: None,
             sha256,
             bytes: total_bytes,
             encoding,
-            line_endings: endings,
+            line_endings: endings.compact(),
             total_lines,
             metadata_only: true,
         }));
@@ -745,7 +739,6 @@ fn read_file_streaming(
             *budget = budget.saturating_sub(96);
             return Ok(ReadEntry::Unchanged(UnchangedFile {
                 path: crate::policy::clean_path(path),
-                rel_path: None,
                 sha256,
                 total_lines,
                 unchanged: true,
@@ -783,10 +776,9 @@ fn read_file_streaming(
 
     Ok(ReadEntry::Text(TextFile {
         path: crate::policy::clean_path(path),
-        rel_path: None,
         sha256,
         encoding,
-        line_endings: endings,
+        line_endings: endings.compact(),
         total_lines,
         text: lines.join("\n"),
         next_offset: (!tail && next <= total_lines).then_some(next),
@@ -946,17 +938,63 @@ fn read_directory(
     };
     Ok(ReadEntry::Directory(Directory {
         path: crate::policy::clean_path(path),
-        rel_path: None,
         entries,
         truncated,
     }))
+}
+
+struct ReadOpts<'a> {
+    offset: Option<usize>,
+    limit: Option<usize>,
+    tail: bool,
+    depth: Option<usize>,
+    since_sha256: Option<&'a str>,
+    outline: bool,
+    symbol: Option<&'a str>,
+    max_image_dim: Option<u32>,
+    original_image: bool,
+    metadata_only: bool,
+    raw: bool,
+}
+
+impl<'a> ReadOpts<'a> {
+    fn from_read(a: &'a ReadArgs) -> Self {
+        Self {
+            offset: a.offset.map(|n| n.get() as usize),
+            limit: a.limit.map(|n| n.get() as usize),
+            tail: a.tail,
+            depth: a.depth.map(|n| n.get() as usize),
+            since_sha256: a.since_sha256.as_deref(),
+            outline: a.outline,
+            symbol: a.symbol.as_deref(),
+            max_image_dim: a.max_image_dim.map(|n| n.get() as u32),
+            original_image: a.original_image,
+            metadata_only: a.metadata_only,
+            raw: a.raw,
+        }
+    }
+    fn from_read_many(a: &'a ReadManyArgs) -> Self {
+        Self {
+            offset: a.offset.map(|n| n.get() as usize),
+            limit: a.limit.map(|n| n.get() as usize),
+            tail: a.tail,
+            depth: a.depth.map(|n| n.get() as usize),
+            since_sha256: a.since_sha256.as_deref(),
+            outline: a.outline,
+            symbol: a.symbol.as_deref(),
+            max_image_dim: a.max_image_dim.map(|n| n.get() as u32),
+            original_image: a.original_image,
+            metadata_only: a.metadata_only,
+            raw: a.raw,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn read_single(
     cwd: &Path,
     name: &str,
-    a: &ReadArgs,
+    a: &ReadOpts<'_>,
     default_offset: usize,
     default_limit: usize,
     depth: usize,
@@ -974,7 +1012,7 @@ fn read_single(
         PathSpec::Range(s, l) => (Some((s, l)), None),
         PathSpec::Symbol(sym) => (None, Some(sym)),
     };
-    let requested_symbol = inline_symbol.as_deref().or(a.symbol.as_deref());
+    let requested_symbol = inline_symbol.as_deref().or(a.symbol);
     let entry = (|| -> Result<ReadEntry> {
         let min_budget = if a.metadata_only { 96 } else { 512 };
         if let Some((canon_path, snap, already_cached)) = prefetched {
@@ -1000,7 +1038,7 @@ fn read_single(
                 use_tail,
                 false,
                 a.raw,
-                a.since_sha256.as_deref(),
+                a.since_sha256,
                 owner,
                 cache,
                 budget,
@@ -1040,7 +1078,7 @@ fn read_single(
             return read_file_outline(&path, &canon_path, default_limit, owner, cache, budget);
         }
         if let Some(sym) = requested_symbol {
-            if let Some(prefix) = a.since_sha256.as_deref()
+            if let Some(prefix) = a.since_sha256
                 && !SnapshotCache::is_valid_prefix(prefix)
             {
                 return Err(Failure::invalid(
@@ -1061,7 +1099,7 @@ fn read_single(
                 false,
                 false,
                 a.raw,
-                a.since_sha256.as_deref(),
+                a.since_sha256,
                 owner,
                 cache,
                 budget,
@@ -1080,7 +1118,7 @@ fn read_single(
             use_tail,
             false,
             a.raw,
-            a.since_sha256.as_deref(),
+            a.since_sha256,
             image_opts,
             owner,
             cache,
@@ -1096,7 +1134,7 @@ fn read_single(
 fn prefetch_small_text(
     cwd: &Path,
     name: &str,
-    a: &ReadArgs,
+    a: &ReadOpts<'_>,
     policy: &Policy,
     owner: &str,
     cache: Option<&SnapshotCache>,
@@ -1143,40 +1181,7 @@ fn prefetch_small_text(
     Some((canon_path, snap, false))
 }
 
-pub fn read(cwd: &Path, a: &ReadArgs, policy: &Policy) -> Result<ReadBatch> {
-    read_with_cache(cwd, a, policy, "", None)
-}
-
-pub fn read_with_cache(
-    cwd: &Path,
-    a: &ReadArgs,
-    policy: &Policy,
-    owner: &str,
-    cache: Option<&SnapshotCache>,
-) -> Result<ReadBatch> {
-    let mut requested: Vec<&str> = Vec::new();
-    if let Some(paths) = &a.paths {
-        requested.extend(paths.iter().map(String::as_str));
-    }
-    if let Some(single) = &a.path {
-        requested.push(single.as_str());
-    }
-    if requested.is_empty() {
-        return Err(Failure::invalid(
-            "Provide `paths` (array) or `path` (string)",
-        ));
-    }
-    let max_paths = if a.metadata_only { 100 } else { 20 };
-    if requested.len() > max_paths {
-        return Err(Failure::invalid(format!(
-            "At most {max_paths} paths may be read per call{}",
-            if a.metadata_only {
-                ""
-            } else {
-                " (up to 100 with metadata_only: true)"
-            }
-        )));
-    }
+fn validate_opts(cwd: &Path, requested: &[&str], a: &ReadOpts<'_>, policy: &Policy) -> Result<()> {
     if a.metadata_only
         && (a.since_sha256.is_some()
             || a.outline
@@ -1189,24 +1194,135 @@ pub fn read_with_cache(
             "`metadata_only: true` cannot be combined with `since_sha256`, `outline`, or `symbol`/`#Symbol`",
         ));
     }
-    if let Some(prefix) = a.since_sha256.as_deref()
+    if let Some(prefix) = a.since_sha256
         && !SnapshotCache::is_valid_prefix(prefix)
     {
         return Err(Failure::invalid(
             "since_sha256 must be 8-64 hexadecimal characters",
         ));
     }
-    let default_offset = a.offset.map(|n| n.get() as usize).unwrap_or(1);
-    let default_limit = a.limit.map(|n| n.get() as usize).unwrap_or(200);
-    let depth = a.depth.map(|n| n.get() as usize).unwrap_or(1);
+    Ok(())
+}
+
+/// Project a `ReadEntry` for wire output: relativize `path` to `cwd` (POSIX `/` separators
+/// when inside `cwd`, clean absolute path outside) and format `sha256` / `from_sha256` as 16-hex.
+fn project_wire_entry(entry: &mut ReadEntry, wire_cwd: &WireCwd, orig_path: &Path) {
+    let wire_p = wire_path_pre(wire_cwd, orig_path);
+    match entry {
+        ReadEntry::Metadata(m) => {
+            m.path = wire_p;
+            m.sha256 = changes::wire_hash(&m.sha256).to_owned();
+        }
+        ReadEntry::Unchanged(u) => {
+            u.path = wire_p;
+            u.sha256 = changes::wire_hash(&u.sha256).to_owned();
+        }
+        ReadEntry::Diff(d) => {
+            d.path = wire_p;
+            d.from_sha256 = changes::wire_hash(&d.from_sha256).to_owned();
+            d.sha256 = changes::wire_hash(&d.sha256).to_owned();
+        }
+        ReadEntry::Outline(o) => {
+            o.path = wire_p;
+            o.sha256 = changes::wire_hash(&o.sha256).to_owned();
+        }
+        ReadEntry::Text(t) => {
+            t.path = wire_p;
+            t.sha256 = changes::wire_hash(&t.sha256).to_owned();
+        }
+        ReadEntry::Directory(d) => {
+            d.path = wire_p;
+        }
+        ReadEntry::Image(i) => {
+            i.path = wire_p;
+            i.sha256 = changes::wire_hash(&i.sha256).to_owned();
+        }
+        ReadEntry::Error(e) => {
+            e.path = wire_p;
+        }
+    }
+}
+
+pub fn read_one(cwd: &Path, a: &ReadArgs, policy: &Policy) -> Result<ReadEntry> {
+    read_one_with_cache(cwd, a, policy, "", None)
+}
+
+pub fn read_one_with_cache(
+    cwd: &Path,
+    a: &ReadArgs,
+    policy: &Policy,
+    owner: &str,
+    cache: Option<&SnapshotCache>,
+) -> Result<ReadEntry> {
+    let opts = ReadOpts::from_read(a);
+    let requested = [a.path.as_str()];
+    validate_opts(cwd, &requested, &opts, policy)?;
+    let default_offset = opts.offset.unwrap_or(1);
+    let default_limit = opts.limit.unwrap_or(200);
+    let depth = opts.depth.unwrap_or(1);
     let image_opts = crate::image::Options {
-        max_dim: a
-            .max_image_dim
-            .map(|n| n.get() as u32)
-            .unwrap_or(crate::image::DEFAULT_MAX_DIM),
-        original: a.original_image,
+        max_dim: opts.max_image_dim.unwrap_or(crate::image::DEFAULT_MAX_DIM),
+        original: opts.original_image,
     };
-    let cwd_lex = split_lexical(&crate::policy::clean_path(cwd));
+    let wire_cwd = WireCwd::new(cwd);
+    let mut budget = 48000usize;
+    let mut image_budget = MAX_BATCH_IMAGE_BYTES;
+    let (path, res) = read_single(
+        cwd,
+        &a.path,
+        &opts,
+        default_offset,
+        default_limit,
+        depth,
+        image_opts,
+        policy,
+        owner,
+        cache,
+        &mut budget,
+        &mut image_budget,
+        None,
+    );
+    let mut entry = res?;
+    project_wire_entry(&mut entry, &wire_cwd, &path);
+    Ok(entry)
+}
+
+pub fn read_many(cwd: &Path, a: &ReadManyArgs, policy: &Policy) -> Result<ReadBatch> {
+    read_many_with_cache(cwd, a, policy, "", None)
+}
+
+pub fn read_many_with_cache(
+    cwd: &Path,
+    a: &ReadManyArgs,
+    policy: &Policy,
+    owner: &str,
+    cache: Option<&SnapshotCache>,
+) -> Result<ReadBatch> {
+    let opts = ReadOpts::from_read_many(a);
+    let requested: Vec<&str> = a.paths.iter().map(String::as_str).collect();
+    if requested.is_empty() {
+        return Err(Failure::invalid("Provide at least one path in `paths`"));
+    }
+    let max_paths = if opts.metadata_only { 100 } else { 20 };
+    if requested.len() > max_paths {
+        return Err(Failure::invalid(format!(
+            "At most {max_paths} paths may be read per call{}",
+            if opts.metadata_only {
+                ""
+            } else {
+                " (up to 100 with metadata_only: true)"
+            }
+        )));
+    }
+    validate_opts(cwd, &requested, &opts, policy)?;
+    let default_offset = opts.offset.unwrap_or(1);
+    let default_limit = opts.limit.unwrap_or(200);
+    let depth = opts.depth.unwrap_or(1);
+    let image_opts = crate::image::Options {
+        max_dim: opts.max_image_dim.unwrap_or(crate::image::DEFAULT_MAX_DIM),
+        original: opts.original_image,
+    };
+    let wire_cwd = WireCwd::new(cwd);
     let mut budget = 48000usize;
     let mut image_budget = MAX_BATCH_IMAGE_BYTES;
     let mut files = Vec::with_capacity(requested.len());
@@ -1215,16 +1331,14 @@ pub fn read_with_cache(
         let mut resolved_entry = entry.unwrap_or_else(|error| {
             ReadEntry::Error(PathFailure {
                 path: crate::policy::clean_path(&path),
-                rel_path: None,
                 error,
             })
         });
-        attach_rel_path(&mut resolved_entry, &cwd_lex, &path);
+        project_wire_entry(&mut resolved_entry, &wire_cwd, &path);
         files.push(resolved_entry);
     };
 
-    if a.metadata_only && requested.len() >= 4 {
-        // Parallel metadata_only batch (up to 4 workers, deterministic original order).
+    if opts.metadata_only && requested.len() >= 4 {
         enum MetaWork {
             Done(PathBuf, Result<ReadEntry>),
             Dir(PathBuf, PathBuf, Option<(usize, Option<usize>)>),
@@ -1325,18 +1439,17 @@ pub fn read_with_cache(
         return Ok(ReadBatch { files });
     }
 
-    if !a.metadata_only && requested.len() >= 4 {
-        // Windowed 4-way parallel prefetch preserves exact sequential budget semantics while
-        // parallelizing disk reads, UTF-8 validation, line indexing, and SHA-256 hashing.
+    if !opts.metadata_only && requested.len() >= 4 {
         for chunk in requested.chunks(4) {
             let prefetched: Vec<Option<(PathBuf, Arc<CachedSnapshot>, bool)>> =
-                if budget >= 512 && chunk.len() >= 2 && !a.outline && a.symbol.is_none() {
+                if budget >= 512 && chunk.len() >= 2 && !opts.outline && opts.symbol.is_none() {
                     std::thread::scope(|s| {
                         let handles: Vec<_> = chunk
                             .iter()
                             .map(|&name| {
+                                let opts_ref = &opts;
                                 s.spawn(move || {
-                                    prefetch_small_text(cwd, name, a, policy, owner, cache)
+                                    prefetch_small_text(cwd, name, opts_ref, policy, owner, cache)
                                 })
                             })
                             .collect();
@@ -1352,7 +1465,7 @@ pub fn read_with_cache(
                 let (path, entry) = read_single(
                     cwd,
                     name,
-                    a,
+                    &opts,
                     default_offset,
                     default_limit,
                     depth,
@@ -1374,7 +1487,7 @@ pub fn read_with_cache(
         let (path, entry) = read_single(
             cwd,
             name,
-            a,
+            &opts,
             default_offset,
             default_limit,
             depth,
@@ -1391,98 +1504,15 @@ pub fn read_with_cache(
     Ok(ReadBatch { files })
 }
 
-fn split_lexical(path: &Path) -> (Option<String>, Vec<String>) {
-    use std::path::Component;
-    let mut prefix = None;
-    let mut segs = Vec::new();
-    for c in path.components() {
-        match c {
-            Component::Prefix(p) => {
-                #[cfg_attr(not(windows), allow(unused_mut))]
-                let mut s = p.as_os_str().to_string_lossy().into_owned();
-                #[cfg(windows)]
-                {
-                    if s.contains('/') {
-                        s = s.replace('/', "\\");
-                    }
-                    if let Some(rest) = s.strip_prefix("\\\\?\\") {
-                        s = if rest
-                            .get(..4)
-                            .is_some_and(|h| h.eq_ignore_ascii_case("unc\\"))
-                        {
-                            format!("\\\\{}", &rest[4..])
-                        } else {
-                            rest.to_owned()
-                        };
-                    }
-                }
-                prefix = Some(s);
-            }
-            Component::RootDir | Component::CurDir => {}
-            Component::ParentDir => {
-                segs.pop();
-            }
-            Component::Normal(s) => {
-                segs.push(s.to_string_lossy().into_owned());
-            }
-        }
-    }
-    (prefix, segs)
-}
-
-fn rel_posix_pre(cwd_lex: &(Option<String>, Vec<String>), path: &Path) -> Option<String> {
-    let (bp, bsegs) = cwd_lex;
-    let (tp, tsegs) = split_lexical(&crate::policy::clean_path(path));
-    let same_seg = |a: &str, b: &str| {
-        if cfg!(windows) {
-            a.eq_ignore_ascii_case(b)
-        } else {
-            a == b
-        }
-    };
-    let same_prefix = match (bp.as_deref(), tp.as_deref()) {
-        (Some(a), Some(b)) => same_seg(a, b),
-        (None, None) => true,
-        _ => false,
-    };
-    if !same_prefix || tsegs.len() < bsegs.len() {
-        return None;
-    }
-    if !bsegs.iter().zip(tsegs.iter()).all(|(a, b)| same_seg(a, b)) {
-        return None;
-    }
-    let rest = &tsegs[bsegs.len()..];
-    if rest.is_empty() {
-        Some(".".to_string())
-    } else {
-        Some(rest.join("/"))
-    }
-}
-
-#[cfg(all(test, windows))]
-fn rel_posix(cwd: &Path, path: &Path) -> Option<String> {
-    let cwd_lex = split_lexical(&crate::policy::clean_path(cwd));
-    rel_posix_pre(&cwd_lex, path)
-}
-
-fn attach_rel_path(entry: &mut ReadEntry, cwd_lex: &(Option<String>, Vec<String>), path: &Path) {
-    let rel = rel_posix_pre(cwd_lex, path);
-    match entry {
-        ReadEntry::Metadata(m) => m.rel_path = rel,
-        ReadEntry::Unchanged(u) => u.rel_path = rel,
-        ReadEntry::Diff(d) => d.rel_path = rel,
-        ReadEntry::Outline(o) => o.rel_path = rel,
-        ReadEntry::Text(t) => t.rel_path = rel,
-        ReadEntry::Directory(d) => d.rel_path = rel,
-        ReadEntry::Image(i) => i.rel_path = rel,
-        ReadEntry::Error(e) => e.rel_path = rel,
-    }
-}
-
 #[cfg(all(test, windows))]
 mod rel_posix_tests {
-    use super::rel_posix;
+    use super::super::{WireCwd, rel_posix_pre};
     use std::path::Path;
+
+    fn rel_posix(cwd: &Path, path: &Path) -> Option<String> {
+        let wire_cwd = WireCwd::new(cwd);
+        rel_posix_pre(&wire_cwd, path)
+    }
 
     #[test]
     fn handles_windows_verbatim_long_and_unc_prefixes() {

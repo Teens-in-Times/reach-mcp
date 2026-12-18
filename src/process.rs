@@ -1023,14 +1023,14 @@ async fn collect(
         Reason::Timeout => Completion::TimedOut {
             result: Box::new(output),
         },
-        Reason::Exit if code == Some(0) => Completion::Completed {
+        Reason::Exit => Completion::Completed {
             result: TaskOutput::Command(Box::new(output)),
         },
-        _ => Completion::Failed {
+        Reason::Io => Completion::Failed {
             error: crate::error::Failure::new(
                 crate::error::Code::ExecutionFailed,
-                format!("Command exited with code {code:?}"),
-                "Inspect stdout/stderr before submitting different work.",
+                "Command execution failed due to process I/O error",
+                "Inspect stdout/stderr and retry the command.",
             ),
             result: Some(TaskOutput::Command(Box::new(output))),
         },

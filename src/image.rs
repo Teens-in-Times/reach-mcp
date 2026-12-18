@@ -1,8 +1,4 @@
-use crate::{
-    error::{Failure, Result},
-    operation::ImageArgs,
-    policy::Policy,
-};
+use crate::error::{Failure, Result};
 use base64::Engine;
 use image::{
     DynamicImage, GenericImageView, ImageDecoder, ImageFormat, Limits, codecs::jpeg::JpegEncoder,
@@ -11,7 +7,7 @@ use image::{
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Cursor, Read},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 pub const DEFAULT_MAX_DIM: u32 = 1568;
@@ -22,13 +18,9 @@ const MAX_IMAGE_DIM: u32 = 16384;
 const MAX_IMAGE_PIXELS: u64 = 64_000_000;
 const MAX_DECODE_ALLOC: u64 = 128 * 1024 * 1024;
 
-use crate::util::is_false;
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Image {
     pub path: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rel_path: Option<String>,
     pub mime_type: String,
     pub bytes: usize,
     pub sha256: String,
@@ -36,11 +28,11 @@ pub struct Image {
     pub width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing)]
     pub original_width: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing)]
     pub original_height: Option<u32>,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing)]
     pub resized: bool,
     #[serde(skip)]
     pub data: String,
@@ -252,7 +244,6 @@ pub fn load_bytes_with_options(path: PathBuf, raw: Vec<u8>, opts: Options) -> Re
 
     Ok(Image {
         path: crate::policy::clean_path(&path),
-        rel_path: None,
         mime_type: out_mime,
         bytes: out_bytes.len(),
         sha256,
@@ -277,26 +268,6 @@ pub fn detect_mime(bytes: &[u8]) -> Option<&'static str> {
     } else {
         None
     }
-}
-
-pub fn load(cwd: &Path, args: &ImageArgs, policy: &Policy) -> Result<Image> {
-    let path = crate::files::resolve(cwd, &args.path);
-    let path = policy.check_canonical(&path)?;
-    let file = std::fs::File::open(&path).map_err(|e| {
-        if crate::changes::exclusive(&e) {
-            crate::changes::exclusively_held()
-        } else {
-            e.into()
-        }
-    })?;
-    let opts = Options {
-        max_dim: args
-            .max_image_dim
-            .map(|n| n.get() as u32)
-            .unwrap_or(DEFAULT_MAX_DIM),
-        original: args.original_image,
-    };
-    load_open_with_options(path, file, opts)
 }
 
 #[cfg(test)]

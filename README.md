@@ -224,10 +224,9 @@ Reach 已移除旧版 `profile` 与 `native` 逐工具直调模式；外层 MCP 
 
 ### Code Mode 示例
 
-顶层参数传入 `cwd: "C:\\Workspace\\my-app"` 与 `inputs: [{ key: "next", value: "new_name" }]`（避开 JS 字符串转义）：
+顶层参数传入 `cwd: "C:\\Workspace\\my-app"`、`yield_time_ms: 30000`、`max_output_tokens: 4000` 与 `inputs: [{ key: "next", value: "new_name" }]`（避开 JS 字符串转义）：
 
 ```js
-// @exec: {"yield_time_ms": 30000, "max_output_tokens": 4000}
 const hits = await tools.grep({ path: "src", pattern: "old_name", context: 1 });
 const files = [...new Set(hits.matches.map((m) => m.path))];
 
@@ -248,7 +247,7 @@ const check = await tools.shell({ argv: ["cargo", "check"] });
 if (check.status === "running") {
   text("running:", check.task_id, check.live?.stdout_tail);
 } else {
-  text({ updated: files.length, exit: check.result?.exit_code, errors: check.result?.error_context });
+  text({ updated: files.length, status: check.status, exit: check.exit_code, errors: check.error_context });
 }
 ```
 
@@ -258,9 +257,9 @@ if (check.status === "running") {
 | :--- | :--- |
 | `INPUTS` | 由可选 `inputs: [{ key, value }]` 注入的冻结严格 Proxy（null 原型，访问不存在的键抛 `ReferenceError`；上限 64 项 / 键名 ≤ 256 B / 总计 ≤ 8 MiB），适合传文件内容、补丁或正则 |
 | `tools.<snake_case>(args)` | 调用已授权原语（如 `tools.read`、`tools.apply_patch`），resolve 为 JSON 结果，失败 reject |
-| `ALL_TOOLS` | 当前 Cell 可用工具的 `{ name, description, signature }[]` |
+| `help(nameOrPrefix?)` / `ALL_TOOLS` | 同步按需查询完整工具 TS 签名与字段说明（支持冷区原语 `recover` / `info` / `input` 及前缀匹配）；`ALL_TOOLS` 暴露结构化元数据 |
 | `text(...args)` / `console.log(...)` | 输出文本到 Cell 响应（对象自动 `JSON.stringify`） |
-| `image(item)` / `content(block)` | 输出原生 MCP 图片或 `ContentBlock`（支持 `data:` URI、`{ image_url }`、`tools.image` 返回值，或 `tools.read` 的单项 `res.files[i]`；拒绝 `http(s)` 外链） |
+| `image(item)` / `content(block)` | 输出原生 MCP 图片或 `ContentBlock`（支持 `data:` URI、`{ image_url }`、`tools.read` 返回值或 `tools.read_many` 单项 `files[i]`；拒绝 `http(s)` 外链） |
 | `store(key, val)` / `load(key)` / `store_keys()` | 按 `credential_id` 分桶的跨轮 JSON 键值存储（同凭证内 `Explore` 与 `Exec` 共享；传 `undefined` 删除；每桶 64 键 / 4 MiB） |
 | `yield_control()` / `exit()` | `yield_control()` 返回 `undefined` 并请求外层 `Explore`/`Exec` 提前刷新输出并返回 `cell_id`；`exit()` 立即成功退出并保留 `store()` 写入 |
 | `setTimeout` / `clearTimeout` | 异步定时器（Cell 退出时自动清理） |
@@ -324,7 +323,7 @@ reach --config <CONFIG> token revoke <CRED_ID>
 
 ### 底层原语（对应 `tools.<snake_case>`）
 
-- **文件与搜索**：`Read` / `Glob` / `Grep` / `Image`
+- **文件与搜索**：`Read` / `ReadMany` / `Glob` / `Grep`
 - **编辑与恢复**：`Write` / `Edit` / `ApplyPatch` / `Delete`（支持 `empty_dir: true`） / `Rename` / `Recover`
 - **命令与任务**：`Shell` / `Tasks`（`limit` `1..=200`） / `Poll` / `Input` / `Cancel`
 - **持久终端**：`TerminalOpen` / `TerminalRead` / `TerminalInput` / `TerminalResize` / `TerminalClose` / `Terminals`
