@@ -34,7 +34,7 @@ async function click(element){assert(element,'Missing UI control');element.click
   assert(requests.some(x=>x.route==='/api/state'&&x.hasSession),'Expected X-Reach-Session on /api/state');
   checks.push('One-time login removes URL fragment, establishes two-factor session, and reveals runtime');
   await click(d.getElementById('new-client'));assert(d.getElementById('create-dialog').open);
-  const form=d.getElementById('client-form');form.elements.label.value='DOM test <img src=x onerror=alert(1)>';form.elements.access.value='read';form.elements.profile.value='code';form.elements.roots.value=conf.default_cwd;
+  const form=d.getElementById('client-form');form.elements.label.value='DOM test <img src=x onerror=alert(1)>';form.elements.access.value='read';form.elements.roots.value=conf.default_cwd;
   form.dispatchEvent(new w.Event('submit',{bubbles:true,cancelable:true}));
   await until(()=>d.getElementById('secret-dialog').open,'Issuing did not show one-time configuration');
   const config=JSON.parse(d.getElementById('connection-config').value);assert(config.mcpServers.reach.headers.Authorization.startsWith('Bearer reach_'));assert.equal(config.mcpServers.reach.url,`http://${conf.listen}/mcp`);

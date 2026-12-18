@@ -153,7 +153,7 @@ fn return_ts_type(op_name: &str) -> &'static str {
             "ImgMeta & { path: string; rel_path?: string; mime_type: string; bytes: number; sha256: string }"
         }
         "Info" => {
-            "{ server: string; version: string; os: string; shell: string; available_shells: string[]; default_cwd: string; roots: string[]; principal: string; scopes: string[]; profile: string; js_engine: string; stateless_http: boolean; pty: boolean; terminal_backend: { available: boolean; implementation: string; alternate_screen: boolean; process_tree_owned_before_start: boolean; error?: string } }"
+            "{ server: string; version: string; os: string; shell: string; available_shells: string[]; default_cwd: string; roots: string[]; principal: string; scopes: string[]; js_engine: string; stateless_http: boolean; pty: boolean; terminal_backend: { available: boolean; implementation: string; alternate_screen: boolean; process_tree_owned_before_start: boolean; error?: string } }"
         }
         "Write" | "Edit" | "ApplyPatch" | "Delete" | "Rename" => "MutationRes",
         "Recover" => {
@@ -355,7 +355,7 @@ pub fn render_tool_description(
             "  - `performance.now()`: monotonic elapsed milliseconds within this cell.\n",
             "  - `yield_control()` / `exit()` / `setTimeout(cb, ms?)` / `clearTimeout(id?)`: async flow control and timers (`yield_control()` flushes output and asks `{tool_name}` to return `cell_id`).\n",
             "  - `as_settled(promises)` / `stream_settled(promises, fn)` / `ALL_TOOLS`: concurrency combinators and enabled tool metadata.\n",
-            "- When `{tool_name}` returns `Script running with cell ID <id>`, call `Wait` with that `cell_id`.\n\n",
+            "- When `{tool_name}` returns `Script running with cell ID <id>`, call `Wait` with that `cell_id` (or `Cancel({{ cell_id }})` to stop it).\n\n",
             "```ts\n",
         ),
         scope_line = scope_line,
@@ -376,7 +376,7 @@ pub fn render_tool_description(
     out
 }
 
-/// Incremental `Exec` description for `Profile::Code` when `Explore` is also exposed,
+/// Incremental `Exec` description when `Explore` is also exposed,
 /// avoiding duplicating the full sandbox preamble and read-only tool signatures.
 pub fn render_exec_incremental_description(
     rw_only_specs: &[ToolSpecEntry],
@@ -412,7 +412,7 @@ pub fn render_exec_incremental_description(
 }
 
 pub fn render_wait_description() -> String {
-    "Wait on a yielded `Explore`/`Exec` cell and return new output since the last yield, or its final result."
+    "Read-only wait on a yielded `Explore`/`Exec` cell; returns only new output since the last yield or its final result. To stop a running cell, call `Cancel({ cell_id })`."
         .to_string()
 }
 

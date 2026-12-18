@@ -946,6 +946,11 @@ impl Jobs {
         }
         Ok(t)
     }
+    pub fn owned_tool(&self, owner: &str, id: Uuid) -> Option<Kind> {
+        let t = self.get(id).ok()?;
+        let r = t.record.lock().expect("task");
+        (r.owner == owner).then_some(r.tool)
+    }
     fn snapshot(&self, t: &Task) -> Report {
         let r = t.record.lock().expect("task");
         Report {
@@ -1105,7 +1110,7 @@ impl Jobs {
         };
         if tool != Kind::Shell {
             return Err(Failure::invalid(
-                "Poll only reads Shell stdout/stderr; use Tasks for file mutation outcomes",
+                "stdout/stderr polling options only apply to Shell tasks; omit them when calling Tasks({ task_id }) for file mutation outcomes",
             ));
         }
         let paths = self.logs(id);

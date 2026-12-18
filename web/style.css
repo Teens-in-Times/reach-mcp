@@ -555,10 +555,6 @@ p {
   color: var(--warm-ink);
 }
 
-.tag.balanced {
-  background: var(--pale);
-  color: var(--green);
-}
 
 .tag.revoked {
   background: var(--danger-bg);

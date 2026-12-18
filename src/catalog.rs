@@ -1,11 +1,14 @@
-//! Tool catalog and initialization instructions across `code`, `code_only`, and `native` profiles.
+//! Approval-friendly 5-tool Code Mode MCP catalog (`Explore`, `Exec`, `Wait`, `Tasks`, `Cancel`).
 
-pub(crate) const CODE_MODE_RUNTIME: &str = "in a fresh isolated JS sandbox with top-level `await`, `Promise.all`, `INPUTS`, optional top-level `cwd`, and `tools.*` (call `Wait` when a cell yields a `cell_id`).";
+pub(crate) const CODE_MODE_RUNTIME: &str = "in a fresh isolated JS sandbox with top-level `await`, `Promise.all`, `INPUTS`, optional top-level `cwd`, and `tools.*` (use `Wait` to read output from a yielded `cell_id`, `Cancel` to stop a cell or task, and `Tasks` to list or poll durable tasks).";
+
+const TASKS_DESCRIPTION: &str = "Read-only durable task observer. Omit `task_id` to list recent tasks; pass `task_id` to poll status, paginated stdout/stderr, and `error_context` without re-running.";
+const CANCEL_DESCRIPTION: &str = "Stop a running `Explore`/`Exec` JS cell (`cell_id`) or cancel an owned durable task (`task_id`). Provide exactly one of `cell_id` or `task_id`.";
 
 use crate::{
-    auth::{Principal, Profile},
+    auth::Principal,
     code_mode::{self, ExecArgs, ToolSpecEntry, WaitArgs},
-    operation::Operation,
+    operation::{Operation, OuterCancelArgs, OuterTasksArgs},
 };
 use rmcp::model::Tool;
 use schemars::JsonSchema;
@@ -56,7 +59,7 @@ fn specs_for(p: &Principal, read_only: bool) -> Vec<ToolSpecEntry> {
         .collect()
 }
 
-/// Static placeholder tool definitions for `ServerHandler::get_tool` lookup.
+/// Static outer tool definitions for `ServerHandler::get_tool` and signature lookup.
 pub fn code_mode_placeholders() -> Vec<Tool> {
     vec![
         typed_tool::<ExecArgs>(
@@ -66,80 +69,82 @@ pub fn code_mode_placeholders() -> Vec<Tool> {
             false,
         ),
         typed_tool::<ExecArgs>("Exec", "JavaScript Code Mode orchestrator.", false, true),
-        typed_tool::<WaitArgs>("Wait", &code_mode::render_wait_description(), false, false),
+        typed_tool::<WaitArgs>("Wait", &code_mode::render_wait_description(), true, false),
+        typed_tool::<OuterTasksArgs>("Tasks", TASKS_DESCRIPTION, true, false),
+        typed_tool::<OuterCancelArgs>("Cancel", CANCEL_DESCRIPTION, false, false),
     ]
 }
 
+fn has_readonly_scope(p: &Principal) -> bool {
+    ALL_SPECS
+        .iter()
+        .any(|s| s.read_only && p.allows(&s.op_name))
+}
+
 pub fn exposed(p: &Principal) -> Vec<Tool> {
-    match p.profile {
-        Profile::Code => {
-            let mut out = Vec::new();
-            let ro_specs = specs_for(p, true);
-            if !ro_specs.is_empty() {
-                out.push(typed_tool::<ExecArgs>(
-                    "Explore",
-                    &code_mode::render_tool_description("Explore", &ro_specs, true),
-                    true,
-                    false,
-                ));
-            }
-            if has_mutating_scope(p) {
-                let rw_specs = specs_for(p, false);
-                let open_world = p.allows("Shell") || p.allows("TerminalOpen");
-                let exec_desc = if ro_specs.is_empty() {
-                    code_mode::render_tool_description("Exec", &rw_specs, false)
-                } else {
-                    let rw_only: Vec<_> = rw_specs.into_iter().filter(|s| !s.read_only).collect();
-                    code_mode::render_exec_incremental_description(&rw_only, &ro_specs)
-                };
-                out.push(typed_tool::<ExecArgs>(
-                    "Exec", &exec_desc, false, open_world,
-                ));
-            }
-            out.push(typed_tool::<WaitArgs>(
-                "Wait",
-                &code_mode::render_wait_description(),
-                false,
-                false,
-            ));
-            out
-        }
-        Profile::CodeOnly => {
-            let mut out = Vec::new();
-            let all_specs = specs_for(p, false);
-            let read_only = !has_mutating_scope(p);
-            let open_world = p.allows("Shell") || p.allows("TerminalOpen");
-            out.push(typed_tool::<ExecArgs>(
-                "Exec",
-                &code_mode::render_tool_description("Exec", &all_specs, read_only),
-                read_only,
-                open_world,
-            ));
-            out.push(typed_tool::<WaitArgs>(
-                "Wait",
-                &code_mode::render_wait_description(),
-                false,
-                false,
-            ));
-            out
-        }
-        Profile::Native => tools().into_iter().filter(|t| p.allows(&t.name)).collect(),
+    let mut out = Vec::new();
+    let ro_specs = specs_for(p, true);
+    let has_explore = !ro_specs.is_empty();
+    let has_exec = has_mutating_scope(p);
+    let has_code_mode = has_explore || has_exec;
+
+    if has_explore {
+        out.push(typed_tool::<ExecArgs>(
+            "Explore",
+            &code_mode::render_tool_description("Explore", &ro_specs, true),
+            true,
+            false,
+        ));
     }
+    if has_exec {
+        let rw_specs = specs_for(p, false);
+        let open_world = p.allows("Shell") || p.allows("TerminalOpen");
+        let exec_desc = if ro_specs.is_empty() {
+            code_mode::render_tool_description("Exec", &rw_specs, false)
+        } else {
+            let rw_only: Vec<_> = rw_specs.into_iter().filter(|s| !s.read_only).collect();
+            code_mode::render_exec_incremental_description(&rw_only, &ro_specs)
+        };
+        out.push(typed_tool::<ExecArgs>(
+            "Exec", &exec_desc, false, open_world,
+        ));
+    }
+    if has_code_mode {
+        out.push(typed_tool::<WaitArgs>(
+            "Wait",
+            &code_mode::render_wait_description(),
+            true,
+            false,
+        ));
+    }
+    if p.allows("Tasks") || p.allows("Poll") {
+        out.push(typed_tool::<OuterTasksArgs>(
+            "Tasks",
+            TASKS_DESCRIPTION,
+            true,
+            false,
+        ));
+    }
+    if has_code_mode || p.allows("Cancel") {
+        out.push(typed_tool::<OuterCancelArgs>(
+            "Cancel",
+            CANCEL_DESCRIPTION,
+            false,
+            false,
+        ));
+    }
+    out
 }
 
 /// Hot-path membership test that mirrors `exposed()` without materializing tool descriptions.
 pub fn exposes(p: &Principal, name: &str) -> bool {
-    match p.profile {
-        Profile::Code => match name {
-            "Explore" => ALL_SPECS
-                .iter()
-                .any(|s| s.read_only && p.allows(&s.op_name)),
-            "Exec" => has_mutating_scope(p),
-            "Wait" => true,
-            _ => false,
-        },
-        Profile::CodeOnly => matches!(name, "Exec" | "Wait"),
-        Profile::Native => p.allows(name),
+    match name {
+        "Explore" => has_readonly_scope(p),
+        "Exec" => has_mutating_scope(p),
+        "Wait" => has_readonly_scope(p) || has_mutating_scope(p),
+        "Tasks" => p.allows("Tasks") || p.allows("Poll"),
+        "Cancel" => has_readonly_scope(p) || has_mutating_scope(p) || p.allows("Cancel"),
+        _ => false,
     }
 }
 
@@ -159,10 +164,10 @@ pub fn signature_for_tool(tool: &Tool) -> String {
 }
 
 pub fn signature(name: &str) -> Option<String> {
-    TOOLS
-        .iter()
+    code_mode_placeholders()
+        .into_iter()
         .find(|t| t.name == name)
-        .map(signature_for_tool)
+        .map(|t| signature_for_tool(&t))
 }
 
 pub fn guide(p: &Principal, cwd: &std::path::Path, shell: crate::ShellKind) -> String {
@@ -202,32 +207,16 @@ pub fn guide(p: &Principal, cwd: &std::path::Path, shell: crate::ShellKind) -> S
         out,
         "The client owns approval. Accepted calls execute directly. Files enforce workspace roots; {exec_note}"
     );
-    match p.profile {
-        Profile::Code => {
-            if exposes(p, "Exec") {
-                let _ = writeln!(
-                    out,
-                    "Code Mode (read/write split): use `Explore` for read-only JavaScript orchestration (auto-approvable) and `Exec` when editing files or running commands. Both run ES module JS {CODE_MODE_RUNTIME} Combine multiple searches/reads/edits/checks into a single script to minimize round-trips."
-                );
-            } else {
-                let _ = writeln!(
-                    out,
-                    "Code Mode (read-only): use `Explore` for read-only JavaScript orchestration (auto-approvable). It runs ES module JS {CODE_MODE_RUNTIME} Combine multiple searches and reads into a single script to minimize round-trips."
-                );
-            }
-        }
-        Profile::CodeOnly => {
-            let _ = writeln!(
-                out,
-                "Code Mode (`code_only`): use `Exec` to run ES module JS {CODE_MODE_RUNTIME} Combine multiple searches/reads/edits/checks into a single script to minimize round-trips."
-            );
-        }
-        Profile::Native => {
-            for t in TOOLS.iter().filter(|t| p.allows(&t.name)) {
-                out.push_str(&signature_for_tool(t));
-                out.push('\n');
-            }
-        }
+    if exposes(p, "Exec") {
+        let _ = writeln!(
+            out,
+            "Code Mode: use `Explore` for read-only JavaScript orchestration (auto-approvable) and `Exec` when editing files or running commands. Both run ES module JS {CODE_MODE_RUNTIME} Combine multiple searches/reads/edits/checks into a single script to minimize round-trips."
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Code Mode (read-only): use `Explore` for read-only JavaScript orchestration (auto-approvable). It runs ES module JS {CODE_MODE_RUNTIME} Combine multiple searches and reads into a single script to minimize round-trips."
+        );
     }
     let has_write = has_mutating_scope(p) && (p.allows("Write") || p.allows("Edit"));
     let mut notes = Vec::new();
@@ -342,48 +331,75 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exposes_matches_materialized_catalog_for_all_profiles() {
-        for profile in [Profile::Code, Profile::CodeOnly, Profile::Native] {
-            for scopes in [
-                vec!["*".to_string()],
-                vec!["read".to_string(), "tasks".to_string()],
+    fn exposes_matches_materialized_catalog_for_all_scope_combinations() {
+        for scopes in [
+            vec!["*".to_string()],
+            vec!["read".to_string()],
+            vec!["write".to_string()],
+            vec!["read".to_string(), "tasks".to_string()],
+            vec![
+                "read".to_string(),
+                "write".to_string(),
+                "exec".to_string(),
+                "tasks".to_string(),
+            ],
+        ] {
+            let p = Principal {
+                credential_id: "t".into(),
+                id: "t".into(),
+                scopes: scopes.clone(),
+                roots: vec![],
+            };
+            let materialized = exposed(&p);
+            let names: Vec<&str> = materialized.iter().map(|t| &*t.name).collect();
+            for tool in tools().into_iter().chain(code_mode_placeholders()) {
+                assert_eq!(
+                    exposes(&p, &tool.name),
+                    names.contains(&&*tool.name),
+                    "{} with {scopes:?}",
+                    tool.name
+                );
+            }
+            assert!(!exposes(&p, "NoSuchTool"));
+            // Native operations are never exposed on the outer MCP surface.
+            for native in [
+                "Read", "Write", "Edit", "Shell", "Poll", "Glob", "Grep", "Info",
             ] {
-                let p = Principal {
-                    credential_id: "t".into(),
-                    id: "t".into(),
-                    scopes: scopes.clone(),
-                    roots: vec![],
-                    profile,
-                };
-                let materialized = exposed(&p);
-                let names: Vec<&str> = materialized.iter().map(|t| &*t.name).collect();
-                for tool in tools().into_iter().chain(code_mode_placeholders()) {
-                    assert_eq!(
-                        exposes(&p, &tool.name),
-                        names.contains(&&*tool.name),
-                        "{} with {scopes:?} ({profile:?})",
-                        tool.name
-                    );
-                }
-                assert!(!exposes(&p, "NoSuchTool"));
+                assert!(
+                    !exposes(&p, native) && !names.contains(&native),
+                    "Native tool {native} must never be exposed ({scopes:?})"
+                );
             }
         }
     }
 
     #[test]
-    fn code_profile_splits_read_only_and_emits_typescript_declarations() {
+    fn five_tool_surface_splits_read_only_and_sets_annotations() {
         let rw = Principal {
             credential_id: "c".into(),
             id: "c".into(),
             scopes: vec!["read".into(), "write".into(), "exec".into(), "tasks".into()],
             roots: vec![],
-            profile: Profile::Code,
         };
         let list = exposed(&rw);
         let names: Vec<&str> = list.iter().map(|t| &*t.name).collect();
-        assert_eq!(names, vec!["Explore", "Exec", "Wait"]);
-        let explore_desc = list[0].description.as_deref().unwrap();
-        let exec_desc = list[1].description.as_deref().unwrap();
+        assert_eq!(names, vec!["Explore", "Exec", "Wait", "Tasks", "Cancel"]);
+        let by_name = |name: &str| list.iter().find(|t| t.name == name).unwrap();
+        let ro_hint = |name: &str| by_name(name).annotations.as_ref().unwrap().read_only_hint;
+        let dest_hint = |name: &str| by_name(name).annotations.as_ref().unwrap().destructive_hint;
+        assert_eq!(ro_hint("Explore"), Some(true));
+        assert_eq!(dest_hint("Explore"), Some(false));
+        assert_eq!(ro_hint("Exec"), Some(false));
+        assert_eq!(dest_hint("Exec"), Some(true));
+        assert_eq!(ro_hint("Wait"), Some(true));
+        assert_eq!(dest_hint("Wait"), Some(false));
+        assert_eq!(ro_hint("Tasks"), Some(true));
+        assert_eq!(dest_hint("Tasks"), Some(false));
+        assert_eq!(ro_hint("Cancel"), Some(false));
+        assert_eq!(dest_hint("Cancel"), Some(true));
+
+        let explore_desc = by_name("Explore").description.as_deref().unwrap();
+        let exec_desc = by_name("Exec").description.as_deref().unwrap();
         assert!(explore_desc.contains("read(") && !explore_desc.contains("edit("));
         assert!(
             exec_desc.contains("Explore")
@@ -395,23 +411,13 @@ mod tests {
 
         let ro = Principal {
             scopes: vec!["read".into()],
-            ..rw.clone()
+            ..rw
         };
         let ro_names: Vec<String> = exposed(&ro)
             .into_iter()
             .map(|t| t.name.to_string())
             .collect();
-        assert_eq!(ro_names, vec!["Explore", "Wait"]);
-
-        let co = Principal {
-            profile: Profile::CodeOnly,
-            ..rw
-        };
-        let co_names: Vec<String> = exposed(&co)
-            .into_iter()
-            .map(|t| t.name.to_string())
-            .collect();
-        assert_eq!(co_names, vec!["Exec", "Wait"]);
+        assert_eq!(ro_names, vec!["Explore", "Wait", "Cancel"]);
     }
 
     #[test]
@@ -441,11 +447,10 @@ mod tests {
             id: "c".into(),
             scopes: vec!["*".into()],
             roots: vec![],
-            profile: Profile::Code,
         };
         let list = exposed(&full);
         let names: Vec<&str> = list.iter().map(|t| &*t.name).collect();
-        assert_eq!(names, vec!["Explore", "Exec", "Wait"]);
+        assert_eq!(names, vec!["Explore", "Exec", "Wait", "Tasks", "Cancel"]);
         let explore_desc = list[0].description.as_deref().unwrap();
         let exec_desc = list[1].description.as_deref().unwrap();
         let wait_desc = list[2].description.as_deref().unwrap();
@@ -478,48 +483,29 @@ mod tests {
             !wait_desc.contains("- `cell_id`"),
             "Wait.description should not repeat inputSchema parameter bullets: {wait_desc}"
         );
+        assert!(
+            wait_desc.contains("Cancel"),
+            "Wait.description should point callers to Cancel: {wait_desc}"
+        );
 
-        // Profile::CodeOnly Exec stays self-contained with read(
-        let co = Principal {
-            profile: Profile::CodeOnly,
-            ..full.clone()
-        };
-        let co_list = exposed(&co);
-        let co_exec = co_list[0].description.as_deref().unwrap();
-        assert!(co_exec.contains("read("), "{co_exec}");
-        assert!(co_exec.contains("declare const INPUTS"), "{co_exec}");
-
-        // Write-only Profile::Code still exposes Explore (for `info`), so Exec references Explore (info)
-        // while write-only Profile::CodeOnly (no Explore) keeps Exec fully self-contained.
+        // Write-only principal still exposes Explore (for `info`), Exec, Wait, Cancel (no Tasks).
         let wo = Principal {
             scopes: vec!["write".into()],
             ..full.clone()
         };
         let wo_list = exposed(&wo);
         let wo_names: Vec<&str> = wo_list.iter().map(|t| &*t.name).collect();
-        assert_eq!(wo_names, vec!["Explore", "Exec", "Wait"]);
+        assert_eq!(wo_names, vec!["Explore", "Exec", "Wait", "Cancel"]);
         let wo_exec = wo_list[1].description.as_deref().unwrap();
         assert!(wo_exec.contains("declared in Explore (info)"), "{wo_exec}");
-        let wo_co = Principal {
-            profile: Profile::CodeOnly,
-            ..wo
-        };
-        let wo_co_list = exposed(&wo_co);
-        assert_eq!(
-            wo_co_list.iter().map(|t| &*t.name).collect::<Vec<_>>(),
-            vec!["Exec", "Wait"]
-        );
-        let wo_co_exec = wo_co_list[0].description.as_deref().unwrap();
-        assert!(!wo_co_exec.contains("declared in Explore"), "{wo_co_exec}");
-        assert!(wo_co_exec.contains("declare const INPUTS"), "{wo_co_exec}");
 
-        // Total code (*) tools/list + instructions size must be < 22 KB
+        // Total 5-tool (*) tools/list + instructions size must stay under 24 KB.
         let instructions = guide(&full, std::path::Path::new("/tmp"), crate::ShellKind::Auto);
         let tools_json = serde_json::to_string(&list).unwrap();
         let total_bytes = instructions.len() + tools_json.len();
         assert!(
-            total_bytes < 22_000,
-            "code (*) total size {total_bytes} B (instructions={} B, tools/list={} B) must be < 22,000 B",
+            total_bytes < 24_000,
+            "code (*) total size {total_bytes} B (instructions={} B, tools/list={} B) must be < 24,000 B",
             instructions.len(),
             tools_json.len()
         );

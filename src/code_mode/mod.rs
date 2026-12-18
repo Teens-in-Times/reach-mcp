@@ -104,9 +104,6 @@ pub struct WaitArgs {
     /// Output token budget for this wait response (default 10000).
     #[serde(default)]
     pub max_tokens: Option<usize>,
-    /// When true, stops the running JS cell and cancels pending nested tasks.
-    #[serde(default)]
-    pub terminate: bool,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -189,7 +186,7 @@ impl CellOutput {
                     "finished in background"
                 };
                 text.push_str(&format!(
-                    "[note: Shell task {tid} {state}; inspect via tools.poll({{ task_id: \"{tid}\", tail: true }})]\n"
+                    "[note: Shell task {tid} {state}; inspect via Tasks({{ task_id: \"{tid}\" }}) or tools.poll({{ task_id: \"{tid}\", tail: true }})]\n"
                 ));
             }
         }
@@ -669,7 +666,7 @@ impl CodeMode {
                 return Err(Failure::new(
                     Code::CapacityExceeded,
                     format!("Too many active code-mode cells (limit {MAX_ACTIVE_CELLS_GLOBAL})"),
-                    "Wait for or terminate an existing cell before starting a new one.",
+                    "Wait for or Cancel({ cell_id }) an existing cell before starting a new one.",
                 ));
             }
             let owned = cells
@@ -682,7 +679,7 @@ impl CodeMode {
                     format!(
                         "Too many active code-mode cells for this principal (limit {MAX_ACTIVE_CELLS_PER_PRINCIPAL})"
                     ),
-                    "Call Wait(cell_id, terminate=true) on finished or unneeded cells.",
+                    "Call Cancel({ cell_id }) on finished or unneeded cells.",
                 ));
             }
             cells.insert(
@@ -775,7 +772,30 @@ impl CodeMode {
         })
     }
 
-    /// Resume a yielded cell (or terminate it), strictly verifying principal ownership with a
+    fn lookup_owned_cell(
+        &self,
+        principal: &Principal,
+        cell_id: &str,
+    ) -> Result<tokio_mpsc::UnboundedSender<ActorRequest>> {
+        let missing = || {
+            Failure::new(
+                Code::NotFound,
+                format!("Unknown or already closed cell `{cell_id}`"),
+                CELL_MISSING_RECOVERY,
+            )
+        };
+        let mut cells = self.cells.lock().expect("code_mode cells");
+        cells.retain(|_, h| !h.req_tx.is_closed());
+        let Some(handle) = cells.get(cell_id) else {
+            return Err(missing());
+        };
+        if handle.owner != principal.credential_id {
+            return Err(missing());
+        }
+        Ok(handle.req_tx.clone())
+    }
+
+    /// Read-only wait on a yielded cell, strictly verifying principal ownership with a
     /// uniform error hint so callers cannot distinguish missing vs other-principal cell IDs.
     pub async fn wait(&self, principal: &Principal, args: WaitArgs) -> Result<CellOutput> {
         let missing = || {
@@ -785,41 +805,44 @@ impl CodeMode {
                 CELL_MISSING_RECOVERY,
             )
         };
-        let req_tx = {
-            let mut cells = self.cells.lock().expect("code_mode cells");
-            cells.retain(|_, h| !h.req_tx.is_closed());
-            let Some(handle) = cells.get(&args.cell_id) else {
-                return Err(missing());
-            };
-            if handle.owner != principal.credential_id {
-                return Err(missing());
-            }
-            handle.req_tx.clone()
-        };
-
+        let req_tx = self.lookup_owned_cell(principal, &args.cell_id)?;
         let max_tokens = args
             .max_tokens
             .unwrap_or(self.default_max_output_tokens)
             .clamp(schema::MIN_MAX_OUTPUT_TOKENS, schema::MAX_MAX_OUTPUT_TOKENS);
+        let yield_ms = args
+            .yield_time_ms
+            .unwrap_or(DEFAULT_YIELD_TIME_MS)
+            .clamp(1, schema::MAX_YIELD_TIME_MS);
         let (reply_tx, reply_rx) = oneshot::channel();
-        let req = if args.terminate {
-            ActorRequest::Terminate {
-                max_tokens,
-                reply: Some(reply_tx),
-            }
-        } else {
-            let yield_ms = args
-                .yield_time_ms
-                .unwrap_or(DEFAULT_YIELD_TIME_MS)
-                .clamp(1, schema::MAX_YIELD_TIME_MS);
-            ActorRequest::Observe {
+        req_tx
+            .send(ActorRequest::Observe {
                 yield_time: Duration::from_millis(yield_ms),
                 max_tokens,
                 reply: reply_tx,
-            }
-        };
+            })
+            .map_err(|_| missing())?;
+        reply_rx.await.map_err(|_| missing())
+    }
 
-        req_tx.send(req).map_err(|_| missing())?;
+    /// Terminate an active yielded cell and cancel its pending nested tasks, strictly verifying
+    /// principal ownership with a uniform error hint.
+    pub async fn cancel_cell(&self, principal: &Principal, cell_id: &str) -> Result<CellOutput> {
+        let missing = || {
+            Failure::new(
+                Code::NotFound,
+                format!("Unknown or already closed cell `{cell_id}`"),
+                CELL_MISSING_RECOVERY,
+            )
+        };
+        let req_tx = self.lookup_owned_cell(principal, cell_id)?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        req_tx
+            .send(ActorRequest::Terminate {
+                max_tokens: self.default_max_output_tokens,
+                reply: Some(reply_tx),
+            })
+            .map_err(|_| missing())?;
         reply_rx.await.map_err(|_| missing())
     }
 }

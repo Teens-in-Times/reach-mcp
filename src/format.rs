@@ -388,7 +388,7 @@ fn render_command(out: &mut String, task_id: uuid::Uuid, c: &CommandOutput) {
                 .saturating_sub(tail.len() as u64);
             let _ = writeln!(
                 out,
-                "... [{omitted} bytes omitted; Poll(task_id={task_id}, stdout_offset={}) for middle] ...",
+                "... [{omitted} bytes omitted; Tasks(task_id={task_id}, stdout_offset={}) for middle] ...",
                 c.stdout_next_offset
             );
             out.push_str(tail);
@@ -399,7 +399,7 @@ fn render_command(out: &mut String, task_id: uuid::Uuid, c: &CommandOutput) {
             let omitted = c.stdout_bytes.saturating_sub(c.stdout_next_offset);
             let _ = writeln!(
                 out,
-                "... [{omitted} bytes truncated; Poll(task_id={task_id}, stdout_offset={})] ...",
+                "... [{omitted} bytes truncated; Tasks(task_id={task_id}, stdout_offset={})] ...",
                 c.stdout_next_offset
             );
         }
@@ -418,7 +418,7 @@ fn render_command(out: &mut String, task_id: uuid::Uuid, c: &CommandOutput) {
                 .saturating_sub(tail.len() as u64);
             let _ = writeln!(
                 out,
-                "... [{omitted} stderr bytes omitted; Poll(task_id={task_id}, stderr_offset={})] ...",
+                "... [{omitted} stderr bytes omitted; Tasks(task_id={task_id}, stderr_offset={})] ...",
                 c.stderr_next_offset
             );
             out.push_str(tail);
@@ -429,17 +429,17 @@ fn render_command(out: &mut String, task_id: uuid::Uuid, c: &CommandOutput) {
             let omitted = c.stderr_bytes.saturating_sub(c.stderr_next_offset);
             let _ = writeln!(
                 out,
-                "... [{omitted} stderr bytes truncated; Poll(task_id={task_id}, stderr_offset={})] ...",
+                "... [{omitted} stderr bytes truncated; Tasks(task_id={task_id}, stderr_offset={})] ...",
                 c.stderr_next_offset
             );
         }
     }
     let mut notes = Vec::new();
     if c.stdout_encoding_errors {
-        notes.push("stdout_encoding_errors (use Poll encoding=base64)");
+        notes.push("stdout_encoding_errors (use Tasks encoding=base64)");
     }
     if c.stderr_encoding_errors {
-        notes.push("stderr_encoding_errors (use Poll encoding=base64)");
+        notes.push("stderr_encoding_errors (use Tasks encoding=base64)");
     }
     if c.logs_truncated {
         notes.push("logs_truncated (>16MiB)");
@@ -523,11 +523,10 @@ fn render_report(r: &Report) -> String {
             if let Some(live) = &r.live {
                 let _ = writeln!(
                     out,
-                    "Still {status} ({:.1}s, stdout={}, stderr={}); call Tasks(task_id={}, wait_seconds=30) or Poll(task_id={}).",
+                    "Still {status} ({:.1}s, stdout={}, stderr={}); call Tasks(task_id={}, wait_seconds=30).",
                     live.elapsed_ms as f64 / 1000.0,
                     human_bytes(live.stdout_bytes),
                     human_bytes(live.stderr_bytes),
-                    r.task_id,
                     r.task_id
                 );
                 if !live.stdout_tail.is_empty() {
@@ -547,8 +546,8 @@ fn render_report(r: &Report) -> String {
             } else {
                 let _ = writeln!(
                     out,
-                    "Still {status}; call Poll(task_id={}) or Tasks(task_id={}, wait_seconds=10).",
-                    r.task_id, r.task_id
+                    "Still {status}; call Tasks(task_id={}, wait_seconds=10).",
+                    r.task_id
                 );
             }
         }
@@ -741,7 +740,7 @@ fn render_info(i: &Info) -> String {
         .map(|p| display_path(p).into_owned())
         .collect();
     format!(
-        "Reach {} ({}) shell={} js={} available=[{}]\ncwd={}\nroots=[{}]\nprincipal={} scopes=[{}] profile={:?}\npty={} alt_screen={}",
+        "Reach {} ({}) shell={} js={} available=[{}]\ncwd={}\nroots=[{}]\nprincipal={} scopes=[{}]\npty={} alt_screen={}",
         i.version,
         i.os,
         i.shell,
@@ -751,7 +750,6 @@ fn render_info(i: &Info) -> String {
         roots.join(", "),
         i.principal,
         i.scopes.join(","),
-        i.profile,
         i.terminal_backend.implementation,
         i.terminal_backend.alternate_screen
     )

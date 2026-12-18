@@ -11,6 +11,7 @@ pub(crate) use piped::{
     CommandLine, PipedProcess, is_process_alive, set_inheritable, spawn_piped_in_job,
     spawn_piped_in_job_extra, wait_process,
 };
+pub use piped::{DetachedProcess, spawn_detached_with_stdio};
 
 use anyhow::{Result, ensure};
 use std::{

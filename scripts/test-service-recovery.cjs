@@ -12,14 +12,26 @@ function launch(){server=spawn(binary,['--config',config,'serve'],{windowsHide:t
 async function terminate(){if(!server||server.exitCode!==null)return;const current=server;const exited=new Promise((resolve,reject)=>{current.once('exit',resolve);current.once('error',reject);});current.kill('SIGKILL');await exited;}
 async function rpc(method,params){const r=await fetch(base+'/mcp',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json',Accept:'application/json, text/event-stream','MCP-Protocol-Version':'2025-11-25'},body:JSON.stringify({jsonrpc:'2.0',id:++id,method,params}),signal:AbortSignal.timeout(15000)});assert.equal(r.status,200);const body=await r.json();assert(!body.error,JSON.stringify(body));return body.result;}
 async function call(tool,args,allowError=false){const r=await rpc('tools/call',{name:tool,arguments:args});if(!allowError)assert(!r.isError,JSON.stringify(r));return r;}
-async function run(tool,args,allowError=false){return(await call(tool,args,allowError)).structuredContent;}
+const INNER_TOOL={Info:'info',TerminalOpen:'terminal_open',TerminalInput:'terminal_input',TerminalRead:'terminal_read',Shell:'shell',Write:'write',Read:'read',Recover:'recover'};
+async function run(tool,args,allowError=false){
+ if(INNER_TOOL[tool]){
+  const fn=INNER_TOOL[tool];
+  const code=`try{const r=await tools.${fn}(JSON.parse(INPUTS.args));text(JSON.stringify({ok:true,value:r}));}catch(e){text(JSON.stringify({ok:false,error:{code:e.code||'error',message:String(e.message||e)}}));}`;
+  const res=await call('Exec',{code,inputs:[{key:'args',value:JSON.stringify(args||{})}]},allowError);
+  const raw=res.content?.[0]?.text||'';const idx=raw.indexOf('Output:\n');const line=(idx>=0?raw.slice(idx+8):raw).split(/\r?\n/,1)[0].trim();
+  let out;try{out=JSON.parse(line);}catch{if(!allowError)assert.fail('Non-JSON Exec output: '+raw);return{ok:false,error:{code:'exec_error',message:raw}};}
+  if(!allowError)assert(out&&out.ok,JSON.stringify(out||res));
+  return out&&out.ok?out.value:out;
+ }
+ return(await call(tool,args,allowError)).structuredContent;
+}
 async function ready(){await until(async()=>{try{return(await fetch(base+'/health',{headers:{Authorization:'Bearer '+token},signal:AbortSignal.timeout(500)})).ok;}catch{return false;}},'Reach listener');}
 function alive(pid){try{process.kill(pid,0);return true;}catch{return false;}}
 async function screen(terminal_id,needle){return until(async()=>{const r=await run('TerminalRead',{terminal_id});return r.screen?.lines.join('\n').includes(needle)&&r;},'terminal '+needle);}
 async function main(){
  const port=await unusedPort();base='http://127.0.0.1:'+port;
  cli(['init','--directory',privateDir,'--cwd',workspace,'--listen','127.0.0.1:'+port,'--no-admin']);config=path.join(privateDir,'config.json');
- const tokenFile=path.join(privateDir,'test.token');cli(['--config',config,'token','issue','--principal','recovery-test','--profile','native','--scopes','read,write,exec,terminal,tasks','--ttl-hours','1','--token-file',tokenFile]);token=fs.readFileSync(tokenFile,'utf8').trim();
+ const tokenFile=path.join(privateDir,'test.token');cli(['--config',config,'token','issue','--principal','recovery-test','--scopes','read,write,exec,terminal,tasks','--ttl-hours','1','--token-file',tokenFile]);token=fs.readFileSync(tokenFile,'utf8').trim();
  launch();await ready();const info=await run('Info',{});assert.equal(info.terminal_backend.implementation,'microsoft_redistributable_conpty');assert(info.terminal_backend.alternate_screen);
  const terminalRequest=randomUUID();const terminalArgs={operation_id:terminalRequest,env:{REACH_TEST_ID:'persistent'}};
  const terminal=await run('TerminalOpen',terminalArgs);assert.equal(terminal.state,'running');

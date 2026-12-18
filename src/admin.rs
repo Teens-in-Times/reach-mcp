@@ -1,7 +1,7 @@
 //! Optional local-only management. Browser login tickets are issued by the local
 //! OS user through the CLI; MCP credentials never authorize this listener.
 use crate::{
-    auth::{self, Profile, Store},
+    auth::{self, Store},
     config::AdminConfig,
     engine::Hand,
 };
@@ -414,7 +414,6 @@ async fn state(State(admin): State<Admin>, request: Request) -> ApiResult {
                 "label": c.label,
                 "scopes": c.scopes,
                 "roots": c.roots,
-                "profile": c.profile,
                 "created_at": c.created_at,
                 "expires_at": c.expires_at,
                 "revoked": c.revoked
@@ -460,7 +459,6 @@ struct Issue {
     #[serde(default)]
     principal: Option<String>,
     scopes: Vec<String>,
-    profile: Profile,
     #[serde(default)]
     roots: Vec<PathBuf>,
     ttl_hours: u64,
@@ -529,7 +527,6 @@ async fn issue(State(admin): State<Admin>, Json(input): Json<Issue>) -> ApiResul
                     &principal,
                     input.label.trim(),
                     input.scopes,
-                    input.profile,
                     Some(input.ttl_hours * 3600),
                 )
                 .map_err(|_| {
@@ -596,7 +593,7 @@ async fn rotate(
                 },
             };
             let (new, token) = store
-                .issue(&old.principal, &old.label, old.scopes, old.profile, ttl)
+                .issue(&old.principal, &old.label, old.scopes, ttl)
                 .map_err(internal)?;
             store
                 .credentials

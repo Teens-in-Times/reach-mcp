@@ -22,19 +22,6 @@ pub fn secret() -> Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
-#[serde(rename_all = "snake_case")]
-pub enum Profile {
-    /// Read/write split OpenAI Codex-style Code Mode: `Explore` (read-only), `Exec`, `Wait`.
-    #[default]
-    #[serde(alias = "balanced", alias = "compact")]
-    Code,
-    /// Pure OpenAI Codex `code_mode_only`: `Exec` and `Wait` (best for autonomous clients).
-    CodeOnly,
-    /// Direct per-operation MCP tools (one tool per Reach operation).
-    Native,
-}
-
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Credential {
@@ -44,8 +31,10 @@ pub struct Credential {
     pub scopes: Vec<String>,
     #[serde(default)]
     pub roots: Vec<std::path::PathBuf>,
-    #[serde(default)]
-    pub profile: Profile,
+    /// Ignore legacy `profile` field from pre-1.0 `credentials.json` files while keeping
+    /// `deny_unknown_fields` active for genuinely unknown keys; omitted on next save.
+    #[serde(default, skip_serializing, rename = "profile")]
+    _legacy_profile: Option<String>,
     pub created_at: u64,
     pub expires_at: Option<u64>,
     #[serde(default)]
@@ -64,7 +53,6 @@ pub struct Principal {
     pub id: String,
     pub scopes: Vec<String>,
     pub roots: Vec<std::path::PathBuf>,
-    pub profile: Profile,
 }
 
 impl Principal {
@@ -84,7 +72,6 @@ impl Principal {
             id: id.into(),
             scopes: vec!["*".into()],
             roots: vec![],
-            profile: Profile::Native,
         }
     }
 }
@@ -109,7 +96,6 @@ impl Store {
         principal: &str,
         label: &str,
         scopes: Vec<String>,
-        profile: Profile,
         ttl: Option<u64>,
     ) -> Result<(String, String)> {
         ensure!(
@@ -142,7 +128,7 @@ impl Store {
                 sha256: crate::files::hash(token.as_bytes()),
                 scopes,
                 roots: vec![],
-                profile,
+                _legacy_profile: None,
                 created_at: now(),
                 expires_at,
                 revoked: false,
@@ -178,7 +164,6 @@ impl Store {
             id: c.principal.clone(),
             scopes: c.scopes.clone(),
             roots: c.roots.clone(),
-            profile: c.profile,
         })
     }
     /// Re-validate an existing credential ID (for long-running Code Mode cells) without needing the raw token.
@@ -192,7 +177,6 @@ impl Store {
             id: c.principal.clone(),
             scopes: c.scopes.clone(),
             roots: c.roots.clone(),
-            profile: c.profile,
         })
     }
 }
@@ -365,7 +349,7 @@ mod tests {
     fn hashed_expiring_revocable_identity() {
         let mut s = Store::default();
         let (id, token) = s
-            .issue("tui-a", "A", vec!["read".into()], Profile::Code, Some(60))
+            .issue("tui-a", "A", vec!["read".into()], Some(60))
             .unwrap();
         assert!(!serde_json::to_string(&s).unwrap().contains(&token));
         let p = s.authenticate(&token).unwrap();
@@ -385,9 +369,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join("credentials.json");
         let mut s = Store::default();
-        let (id, token) = s
-            .issue("a", "A", vec!["read".into()], Profile::Code, Some(60))
-            .unwrap();
+        let (id, token) = s.issue("a", "A", vec!["read".into()], Some(60)).unwrap();
         s.save(&path).unwrap();
         let cache = CachedStore::new(path.clone());
         let first = cache.load().await.unwrap();
@@ -410,9 +392,7 @@ mod tests {
         fs::create_dir_all(&root_b).unwrap();
 
         let mut s = Store::default();
-        let (id, token) = s
-            .issue("a", "A", vec!["read".into()], Profile::Code, Some(60))
-            .unwrap();
+        let (id, token) = s.issue("a", "A", vec!["read".into()], Some(60)).unwrap();
         s.credentials.get_mut(&id).unwrap().roots = vec![root_a.clone()];
         s.save(&path).unwrap();
 
@@ -427,5 +407,29 @@ mod tests {
         let second = cache.load().await.unwrap();
         assert!(!Arc::ptr_eq(&first, &second));
         assert_eq!(second.authenticate(&token).unwrap().roots, vec![root_b]);
+    }
+    #[test]
+    fn legacy_profile_field_loads_and_is_stripped_on_save() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("credentials.json");
+        let mut s = Store::default();
+        let (id, token) = s
+            .issue("legacy", "L", vec!["read".into()], Some(60))
+            .unwrap();
+        let mut json: serde_json::Value = serde_json::to_value(&s).unwrap();
+        json["credentials"][&id]["profile"] = serde_json::json!("code");
+        fs::write(&path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+
+        let loaded = Store::load(&path).unwrap();
+        assert!(loaded.authenticate(&token).is_some());
+        loaded.save(&path).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(saved["credentials"][&id].get("profile").is_none());
+
+        // Genuinely unknown fields are still rejected.
+        let mut bad = saved;
+        bad["credentials"][&id]["bogus"] = serde_json::json!(true);
+        fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+        assert!(Store::load(&path).is_err());
     }
 }

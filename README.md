@@ -39,9 +39,8 @@ flowchart LR
     subgraph Reach["Reach (Rust)"]
         Http --> Guard["Host 校验 · Bearer 鉴权 · 限流 · 审计"]
         Admin --> Guard
-        Guard --> CM["Code Mode (QuickJS-NG / 可选 V8)<br/>Explore / Exec / Wait"]
+        Guard --> CM["Code Mode (QuickJS-NG / 可选 V8)<br/>Explore / Exec / Wait / Tasks / Cancel"]
         CM -->|"Promise.all"| Hand["Hand 统一执行核心"]
-        Guard -->|"native 模式直调"| Hand
         Hand --> Files["文件 / AST / 搜索 / 补丁 / Recover"]
         Hand --> Jobs["Shell / Tasks / Poll / Journal"]
         Hand --> Pty["Terminal (可选 ConPTY)"]
@@ -84,11 +83,10 @@ cargo build --release --locked
 # 1. 初始化私有目录（自动收紧当前用户 SID + SYSTEM 的 Windows ACL / Unix 0700）
 reach init --directory C:\Reach\local --cwd C:\Workspace --no-admin
 
-# 2. 签发一把本地密钥（默认 scopes: read,write,exec,tasks，profile: code）
+# 2. 签发一把本地密钥（默认 scopes: read,write,exec,tasks）
 reach --config C:\Reach\local\config.json token issue `
   --principal local `
   --label "本地助手" `
-  --profile code `
   --root C:\Workspace `
   --ttl-hours 8760 `
   --token-file C:\Reach\local\local.token
@@ -97,7 +95,7 @@ reach --config C:\Reach\local\config.json token issue `
 reach --config C:\Reach\local\config.json serve --background
 ```
 
-在支持 Streamable HTTP 的本地 MCP 客户端（如 Antigravity、Claude Code、Codex、Cursor 等）中填入：
+在支持 Streamable HTTP 的本地 MCP 客户端（如 Antigravity、Claude Code、Codex、Cursor 等）中填入（Antigravity 全局配置位于 `~/.gemini/config/mcp_config.json`，旧版位于 `~/.gemini/antigravity/mcp_config.json`）：
 
 ```json
 {
@@ -203,26 +201,26 @@ Host reach-relay
 
 可用 `scopes`：`read`、`write`、`exec`、`tasks`、`terminal`、`*`。
 
-| 场景 | 建议 `profile` | 建议 `scopes` | `principal` / 密钥策略 |
-| :--- | :--- | :--- | :--- |
-| 只读审查 / 探索 | `code` | `read,tasks` | 独立密钥（客户端可放心自动放行 `Explore`） |
-| 日常编码助手 | `code` | `read,write,exec,tasks` | 读写分离，`Explore` 自动放行、`Exec` 按需审批 |
-| 全自动主力 Agent | `code_only` | `read,write,exec,tasks` | 仅暴露 `Exec` + `Wait` |
-| 需交互式 TUI / REPL | `code` | `read,write,exec,tasks,terminal` | 按需追加 `terminal` |
-| 两个云端会话并行 | `code` | 按需 | **各签一把密钥**：各自 `store()`、`Wait` 与 V8 复用按 `credential_id` 隔离；若要连任务和终端也彻底隔离，设不同 `principal` |
-| 传统逐工具审批客户端 | `native` | 按需 | 最多暴露 22 个原子工具 |
+| 场景 | 建议 `scopes` | `principal` / 密钥策略 |
+| :--- | :--- | :--- |
+| 只读审查 / 探索 | `read`（需观测任务时追加 `tasks`） | 独立密钥（客户端可放心自动放行 `Explore` / `Wait`） |
+| 日常编码助手 | `read,write,exec,tasks` | 读写分离，`Explore` / `Wait` / `Tasks` 自动放行，`Exec` / `Cancel` 按需审批 |
+| 需交互式 TUI / REPL | `read,write,exec,tasks,terminal` | 按需追加 `terminal` |
+| 两个云端会话并行 | 按需 | **各签一把密钥**：各自 `store()`、`Wait`、`Cancel({ cell_id })` 与 V8 复用按 `credential_id` 隔离；若要连任务和终端也彻底隔离，设不同 `principal` |
 
 ---
 
-## 工具模式与 Code Mode
+## 统一 5 工具 MCP 接口与 Code Mode
 
-### 三种暴露模式（按密钥配置）
+Reach 已移除旧版 `profile` 与 `native` 逐工具直调模式；外层 MCP 接口按凭证 `scopes` 精确过滤，最多暴露 5 个审批友好的工具（所有 22 个底层原语均通过 JS 沙箱内 `tools.*` 编排调用）：
 
-| 模式 | 暴露工具 | 说明 |
+| 外层工具 | 审批属性 | 说明 |
 | :--- | :--- | :--- |
-| **`code`** *（推荐）* | `Explore` · `Exec` · `Wait` | `Explore` 仅包含只读 `tools.*`；`Exec` 增量引用 `Explore` 的沙箱与只读方法，只追加写/执行/终端签名以减少静态提示词开销 |
-| **`code_only`** | `Exec` · `Wait` | `Exec` 完整自包含所有已授权 `tools.*` |
-| **`native`** | 最多 22 个原子工具 | 直接暴露每个底层 MCP 操作 |
+| **`Explore`** | `readOnlyHint: true` | 只读 JS 编排沙箱（仅注入已授权只读 `tools.*`，客户端可放心自动放行） |
+| **`Exec`** | `readOnlyHint: false` | 全权限 JS 编排沙箱（增量引用 `Explore` 的沙箱与只读方法，仅追加写/执行/终端等变更签名） |
+| **`Wait`** | `readOnlyHint: true` | 纯只读续读已让出的 `Explore` / `Exec` Cell 输出（不具备终止能力） |
+| **`Tasks`** | `readOnlyHint: true` | 统一只读任务观测：省略 `task_id` 列出近期持久任务；传入 `task_id` 轮询状态、分页日志与 `error_context` |
+| **`Cancel`** | `readOnlyHint: false` | 统一终止入口：传入 `cell_id` 强杀运行中的 JS Cell，或传入 `task_id` 取消已归属的持久任务（二选一） |
 
 ### Code Mode 示例
 
@@ -279,7 +277,7 @@ if (check.status === "running") {
 | :--- | :--- | :--- |
 | `listen` | `127.0.0.1:42373` | MCP 监听地址（**必须为回环地址**） |
 | `auth_file` | *必填* | 密钥存储文件绝对路径（仅存 SHA-256） |
-| `default_cwd` | *必填* | 默认工作目录（已存在的绝对路径） |
+| `default_cwd` | *必填* | 默认工作目录（已存在的绝对路径）；当其位于凭证授权 `roots` 内且未被 `protected_paths` 拒绝时优先使用，否则回退到凭证首个 `root` |
 | `state_dir` | *必填* | 任务账本、日志、恢复记录与 PID 目录（绝对路径） |
 | `admin` | `null` | `{ listen, tickets_file }`；监听地址须为独立回环端口（`init` 默认 `127.0.0.1:42374`） |
 | `ssh` | `null` | 可选反向隧道 `{ host, hostname, host_key_alias, remote_port }` |
@@ -301,10 +299,10 @@ reach --config <CONFIG> serve [--background] [--js-engine quickjs|v8]
 reach --config <CONFIG> status                               # 查看运行状态与隧道状态（别名 doctor）
 reach --config <CONFIG> ui [--no-open]                       # 打开或打印管理台一次性登录链接
 reach --config <CONFIG> stop                                 # 校验 daemon.pid 并停止进程树
-reach --config <CONFIG> catalog [--profile code|code_only|native]  # 导出当前工具目录
+reach --config <CONFIG> catalog                              # 导出当前工具目录
 
 # 密钥管理（均支持热生效，无需重启）
-reach --config <CONFIG> token issue --principal <P> [--label <L>] [--scopes read,write,exec,tasks] [--profile code] [--ttl-hours 720] [--root <ABS_DIR> ...] [--token-file <FILE>]
+reach --config <CONFIG> token issue --principal <P> [--label <L>] [--scopes read,write,exec,tasks] [--ttl-hours 720] [--root <ABS_DIR> ...] [--token-file <FILE>]
 reach --config <CONFIG> token list
 reach --config <CONFIG> token roots <CRED_ID> --add <ABS_DIR>
 reach --config <CONFIG> token roots <CRED_ID> --remove <ABS_DIR>

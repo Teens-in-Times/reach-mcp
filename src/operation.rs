@@ -11,6 +11,9 @@ use uuid::Uuid;
 #[serde(transparent)]
 pub struct Number<const MIN: u64, const MAX: u64>(u64);
 impl<const MIN: u64, const MAX: u64> Number<MIN, MAX> {
+    pub fn new(v: u64) -> Option<Self> {
+        (MIN..=MAX).contains(&v).then_some(Self(v))
+    }
     pub fn get(self) -> u64 {
         self.0
     }
@@ -249,6 +252,100 @@ args!(ImageArgs {
     #[serde(default)] pub original_image: bool,
 });
 args!(Empty {});
+args!(OuterTasksArgs {
+    /// Task ID to poll; omit to list recent tasks.
+    #[serde(default)]
+    pub task_id: Option<Uuid>,
+    /// Working directory filter when listing (requires omitting `task_id`).
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
+    /// Max tasks when listing (1..=200, default 5) or max bytes/stream when polling (4..=12000).
+    #[serde(default)]
+    pub limit: Option<Number<1, 12000>>,
+    /// Stdout byte cursor (requires `task_id`).
+    #[serde(default, alias = "cursor")]
+    pub stdout_offset: Option<u64>,
+    /// Stderr byte cursor (requires `task_id`).
+    #[serde(default)]
+    pub stderr_offset: Option<u64>,
+    /// Read trailing `limit` bytes when offset omitted (requires `task_id`).
+    #[serde(default)]
+    pub tail: bool,
+    /// Seconds to wait for progress/output (0..=300; requires `task_id`).
+    #[serde(default)]
+    pub wait_seconds: Option<Wait>,
+    /// Output encoding when polling (requires `task_id`).
+    #[serde(default)]
+    pub encoding: Option<crate::jobs::OutputEncoding>,
+});
+impl OuterTasksArgs {
+    pub fn into_operation(self) -> Result<Operation> {
+        match self.task_id {
+            None => {
+                if self.stdout_offset.is_some()
+                    || self.stderr_offset.is_some()
+                    || self.wait_seconds.is_some()
+                    || self.tail
+                    || self.encoding.is_some()
+                {
+                    return Err(Failure::invalid(
+                        "stdout_offset, stderr_offset, tail, wait_seconds, and encoding require `task_id`",
+                    ));
+                }
+                let limit = self
+                    .limit
+                    .map(|n| {
+                        Number::<1, 200>::new(n.get()).ok_or_else(|| {
+                            Failure::invalid(
+                                "limit must be in 1..=200 when listing tasks (omit `task_id`)",
+                            )
+                        })
+                    })
+                    .transpose()?;
+                Ok(Operation::Tasks(TasksArgs {
+                    task_id: None,
+                    cwd: self.cwd,
+                    limit,
+                    wait_seconds: None,
+                }))
+            }
+            Some(task_id) => {
+                if self.cwd.is_some() {
+                    return Err(Failure::invalid(
+                        "cwd is only supported when listing tasks (omit `task_id`)",
+                    ));
+                }
+                let limit = self
+                    .limit
+                    .map(|n| {
+                        Limit::new(n.get()).ok_or_else(|| {
+                            Failure::invalid(
+                                "limit must be in 4..=12000 bytes when polling `task_id`",
+                            )
+                        })
+                    })
+                    .transpose()?;
+                Ok(Operation::Poll(PollArgs {
+                    task_id,
+                    wait_seconds: self.wait_seconds,
+                    stdout_offset: self.stdout_offset,
+                    stderr_offset: self.stderr_offset,
+                    limit,
+                    tail: self.tail,
+                    encoding: self.encoding.unwrap_or_default(),
+                }))
+            }
+        }
+    }
+}
+args!(OuterCancelArgs {
+    /// Running `Explore`/`Exec` cell ID to terminate (mutually exclusive with `task_id`).
+    #[serde(default)]
+    pub cell_id: Option<String>,
+    /// Owned durable task ID to cancel (mutually exclusive with `cell_id`).
+    #[serde(default)]
+    pub task_id: Option<Uuid>,
+});
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RecoveryAction {

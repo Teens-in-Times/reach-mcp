@@ -1,10 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use reach_mcp::{
-    Config,
-    auth::{Profile, Store},
-    engine::Hand,
-};
+use reach_mcp::{Config, auth::Store, engine::Hand};
 use std::{io::Write, path::PathBuf};
 use tokio_util::sync::CancellationToken;
 #[derive(Parser)]
@@ -63,26 +59,7 @@ enum Command {
         #[arg(long)]
         no_open: bool,
     },
-    Catalog {
-        #[arg(long, value_enum, default_value = "code")]
-        profile: ProfileArg,
-    },
-}
-#[derive(Clone, Copy, ValueEnum)]
-enum ProfileArg {
-    Code,
-    #[value(name = "code_only", alias = "code-only")]
-    CodeOnly,
-    Native,
-}
-impl From<ProfileArg> for Profile {
-    fn from(p: ProfileArg) -> Self {
-        match p {
-            ProfileArg::Code => Profile::Code,
-            ProfileArg::CodeOnly => Profile::CodeOnly,
-            ProfileArg::Native => Profile::Native,
-        }
-    }
+    Catalog,
 }
 #[derive(Subcommand)]
 enum TokenCommand {
@@ -93,8 +70,6 @@ enum TokenCommand {
         label: String,
         #[arg(long, value_delimiter = ',', default_value = "read,write,exec,tasks")]
         scopes: Vec<String>,
-        #[arg(long, value_enum, default_value = "code")]
-        profile: ProfileArg,
         #[arg(long, default_value_t = 720)]
         ttl_hours: u64,
         #[arg(long)]
@@ -324,13 +299,12 @@ async fn async_main() -> Result<()> {
         );
         return Ok(());
     }
-    if let Command::Catalog { profile } = command {
+    if let Command::Catalog = command {
         let p = reach_mcp::auth::Principal {
             credential_id: "catalog".into(),
             id: "catalog".into(),
             scopes: vec!["*".into()],
             roots: vec![],
-            profile: profile.into(),
         };
         println!(
             "{}",
@@ -368,7 +342,6 @@ async fn async_main() -> Result<()> {
                     principal,
                     label,
                     scopes,
-                    profile,
                     ttl_hours,
                     token_file,
                     roots,
@@ -377,7 +350,6 @@ async fn async_main() -> Result<()> {
                         &principal,
                         &label,
                         scopes,
-                        profile.into(),
                         Some(ttl_hours.checked_mul(3600).context("TTL overflow")?),
                     )?;
                     let roots = if roots.is_empty() {
@@ -418,7 +390,7 @@ async fn async_main() -> Result<()> {
                     }
                 }
                 TokenCommand::List => {
-                    let rows:Vec<_>=store.credentials.iter().map(|(id,c)|serde_json::json!({"id":id,"principal":c.principal,"label":c.label,"scopes":c.scopes,"roots":c.roots,"profile":c.profile,"created_at":c.created_at,"expires_at":c.expires_at,"revoked":c.revoked})).collect();
+                    let rows:Vec<_>=store.credentials.iter().map(|(id,c)|serde_json::json!({"id":id,"principal":c.principal,"label":c.label,"scopes":c.scopes,"roots":c.roots,"created_at":c.created_at,"expires_at":c.expires_at,"revoked":c.revoked})).collect();
                     println!("{}", serde_json::to_string_pretty(&rows)?);
                 }
                 TokenCommand::Revoke { id } => {
@@ -618,27 +590,33 @@ async fn async_main() -> Result<()> {
                 "Another reach owns this state directory; stop it first or inspect daemon.pid",
             )?;
             drop(probe);
-            let mut child = std::process::Command::new(std::env::current_exe()?);
-            child.arg("--config").arg(config_path.clone()).arg("serve");
+            let exe = std::env::current_exe()?;
+            let mut args: Vec<std::ffi::OsString> = vec![
+                std::ffi::OsString::from("--config"),
+                config_path.clone().into_os_string(),
+                std::ffi::OsString::from("serve"),
+            ];
             if let Some(eng) = js_engine {
                 let eng: reach_mcp::JsEngine = eng.into();
-                child.arg("--js-engine").arg(eng.as_str());
+                args.push(std::ffi::OsString::from("--js-engine"));
+                args.push(std::ffi::OsString::from(eng.as_str()));
             }
-            child
-                .stdin(std::process::Stdio::null())
-                .stdout(std::fs::File::create(
-                    config.state_dir.join("server.stdout.log"),
-                )?)
-                .stderr(std::fs::File::create(
-                    config.state_dir.join("server.stderr.log"),
-                )?);
+            let stdout_log = std::fs::File::create(config.state_dir.join("server.stdout.log"))?;
+            let stderr_log = std::fs::File::create(config.state_dir.join("server.stderr.log"))?;
             #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP (no hidden conhost.exe).
-                child.creation_flags(0x00000008 | 0x00000200);
-            }
-            let mut child = child.spawn()?;
+            let child = reach_mcp::spawn_detached_with_stdio(&exe, &args, stdout_log, stderr_log)?;
+            #[cfg(not(windows))]
+            let mut child = {
+                let mut cmd = std::process::Command::new(&exe);
+                cmd.args(&args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(stdout_log)
+                    .stderr(stderr_log);
+                cmd.spawn()?
+            };
+            #[cfg(windows)]
+            let pid = child.pid();
+            #[cfg(not(windows))]
             let pid = child.id();
             let pid_file = config.state_dir.join("daemon.pid");
             // Wait until the child acquires instance.lock, binds sockets, writes daemon.pid,
@@ -646,7 +624,11 @@ async fn async_main() -> Result<()> {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             let mut ready = false;
             while std::time::Instant::now() < deadline {
-                if let Some(status) = child.try_wait()? {
+                #[cfg(windows)]
+                let exited = child.try_wait()?.map(|code| format!("exit code: {code}"));
+                #[cfg(not(windows))]
+                let exited = child.try_wait()?.map(|status| status.to_string());
+                if let Some(status) = exited {
                     let err_tail =
                         std::fs::read_to_string(config.state_dir.join("server.stderr.log"))
                             .unwrap_or_default();

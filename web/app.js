@@ -271,15 +271,8 @@ function renderClients(s, now) {
             : c.scopes.includes('write')
               ? '项目读写'
               : '项目只读';
-    const profileLabel =
-      c.profile === 'code'
-        ? 'Code Mode'
-        : c.profile === 'code_only'
-          ? '纯 Code Mode'
-          : '原生';
     tags.append(
-      node('span', `tag${hasExec || hasTerm ? ' exec' : ''}`, accessLabel),
-      node('span', `tag${c.profile !== 'native' ? ' balanced' : ''}`, profileLabel)
+      node('span', `tag${hasExec || hasTerm ? ' exec' : ''}`, accessLabel)
     );
     if (c.revoked) {
       tags.append(node('span', 'tag revoked', '已撤销'));
@@ -463,7 +456,6 @@ function bindEvents() {
       const payload = {
         label: form.elements.label.value,
         scopes,
-        profile: form.elements.profile.value,
         roots: form.elements.roots.value
           .split(/\r?\n/)
           .map(x => x.trim())

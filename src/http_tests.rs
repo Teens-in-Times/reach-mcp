@@ -1,8 +1,4 @@
-use crate::{
-    Config,
-    auth::{Profile, Store},
-    engine::Hand,
-};
+use crate::{Config, auth::Store, engine::Hand};
 use axum::{
     Router,
     body::Body,
@@ -25,20 +21,10 @@ fn fixture(rate: u32) -> Fixture {
     let root = tempfile::tempdir().unwrap();
     let auth = root.path().join("credentials.json");
     let mut store = Store::default();
-    let (_, a) = store
-        .issue("a", "A", vec!["*".into()], Profile::Native, Some(600))
-        .unwrap();
-    let (_, b) = store
-        .issue("b", "B", vec!["*".into()], Profile::Native, Some(600))
-        .unwrap();
+    let (_, a) = store.issue("a", "A", vec!["*".into()], Some(600)).unwrap();
+    let (_, b) = store.issue("b", "B", vec!["*".into()], Some(600)).unwrap();
     let (_, read) = store
-        .issue(
-            "reader",
-            "read",
-            vec!["read".into()],
-            Profile::Code,
-            Some(600),
-        )
+        .issue("reader", "read", vec!["read".into()], Some(600))
         .unwrap();
     store.save(&auth).unwrap();
     let config = Config {
@@ -110,22 +96,32 @@ async fn tool(f: &Fixture, token: &str, name: &str, args: Value) -> Value {
     assert_eq!(status, StatusCode::OK);
     body
 }
+/// Helper: extract the JSON value emitted via `text(JSON.stringify(...))` from a completed cell.
+fn cell_json(resp: &Value) -> Value {
+    let txt = resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("cell text");
+    let (_, body) = txt.split_once("Output:\n").expect("Output: section");
+    let first = body.lines().next().unwrap_or("").trim();
+    serde_json::from_str(first).unwrap_or_else(|e| panic!("invalid cell json ({e}): {body}"))
+}
 
 #[tokio::test]
-async fn stateless_discovery_code_mode_dispatch_and_scope_enforcement() {
+async fn stateless_discovery_five_tool_surface_annotations_and_scope_enforcement() {
     let f = fixture(240);
     let mut store = Store::load(&f.auth).unwrap();
     let (_, code_full) = store
-        .issue("cm", "CM", vec!["*".into()], Profile::Code, Some(600))
+        .issue("cm", "CM", vec!["*".into()], Some(600))
         .unwrap();
-    let (_, code_only) = store
-        .issue("co", "CO", vec!["*".into()], Profile::CodeOnly, Some(600))
+    let (_, write_only) = store
+        .issue("wo", "WO", vec!["write".into()], Some(600))
         .unwrap();
     store.save(&f.auth).unwrap();
 
     let (status, _, headers) = rpc(&f, None, "tools/list", json!({})).await;
     assert_eq!(status, 401);
     assert!(headers.contains_key("www-authenticate"));
+
     let (status, body, headers) = rpc(
         &f,
         Some(&code_full),
@@ -138,29 +134,56 @@ async fn stateless_discovery_code_mode_dispatch_and_scope_enforcement() {
     let instr = body["result"]["instructions"].as_str().unwrap();
     assert!(instr.contains("Code Mode") && instr.contains("ApplyPatch"));
 
-    // Profile::Code exposes Explore, Exec, Wait
+    // Full scope exposes ONLY the 5-tool Code Mode surface with exact readOnlyHint annotations.
     let (_, listed, _) = rpc(&f, Some(&code_full), "tools/list", json!({})).await;
-    let names: Vec<&str> = listed["result"]["tools"]
+    let tools_arr = listed["result"]["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools_arr
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(names, vec!["Explore", "Exec", "Wait", "Tasks", "Cancel"]);
+    let by_name = |name: &str| tools_arr.iter().find(|t| t["name"] == name).unwrap();
+    assert_eq!(by_name("Explore")["annotations"]["readOnlyHint"], true);
+    assert_eq!(by_name("Explore")["annotations"]["destructiveHint"], false);
+    assert_eq!(by_name("Exec")["annotations"]["readOnlyHint"], false);
+    assert_eq!(by_name("Exec")["annotations"]["destructiveHint"], true);
+    assert_eq!(by_name("Wait")["annotations"]["readOnlyHint"], true);
+    assert_eq!(by_name("Wait")["annotations"]["destructiveHint"], false);
+    assert_eq!(by_name("Tasks")["annotations"]["readOnlyHint"], true);
+    assert_eq!(by_name("Tasks")["annotations"]["destructiveHint"], false);
+    assert_eq!(by_name("Cancel")["annotations"]["readOnlyHint"], false);
+    assert_eq!(by_name("Cancel")["annotations"]["destructiveHint"], true);
+
+    // Read-only scope omits Exec and Tasks.
+    let (_, ro_listed, _) = rpc(&f, Some(&f.read), "tools/list", json!({})).await;
+    let ro_names: Vec<&str> = ro_listed["result"]["tools"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(names, vec!["Explore", "Exec", "Wait"]);
+    assert_eq!(ro_names, vec!["Explore", "Wait", "Cancel"]);
 
-    // Profile::CodeOnly exposes Exec, Wait
-    let (_, co_listed, _) = rpc(&f, Some(&code_only), "tools/list", json!({})).await;
-    let co_names: Vec<&str> = co_listed["result"]["tools"]
+    // Write-only scope exposes Explore, Exec, Wait, Cancel (omits Tasks).
+    let (_, wo_listed, _) = rpc(&f, Some(&write_only), "tools/list", json!({})).await;
+    let wo_names: Vec<&str> = wo_listed["result"]["tools"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(co_names, vec!["Exec", "Wait"]);
+    assert_eq!(wo_names, vec!["Explore", "Exec", "Wait", "Cancel"]);
 
-    // Profile::Native exposes 22 direct tools (including Delete and Rename)
-    let (_, native, _) = rpc(&f, Some(&f.b), "tools/list", json!({})).await;
-    assert_eq!(native["result"]["tools"].as_array().unwrap().len(), 22);
+    // Legacy Native tool names are ALWAYS rejected even for full-scope credentials.
+    for native in [
+        "Read", "Write", "Edit", "Shell", "Poll", "Glob", "Grep", "Info",
+    ] {
+        let rejected = tool(&f, &code_full, native, json!({})).await;
+        assert_eq!(
+            rejected["error"]["code"], -32602,
+            "Native tool {native} must be rejected: {rejected}"
+        );
+    }
 
     // Code Mode Explore can run tools.info
     let info = tool(
@@ -188,11 +211,14 @@ async fn stateless_discovery_code_mode_dispatch_and_scope_enforcement() {
         "must not duplicate items: {meta}"
     );
 
-    // Read-only Code profile cannot call Exec or Shell
+    // Read-only credential cannot call Exec, Tasks, or Shell
     let bypass_exec = tool(&f, &f.read, "Exec", json!({"code":"text(1)"})).await;
     assert!(bypass_exec["error"].is_object());
+    let bypass_tasks = tool(&f, &f.read, "Tasks", json!({})).await;
+    assert!(bypass_tasks["error"].is_object());
     let bypass_shell = tool(&f, &f.read, "Shell", json!({"command":"throw 'bypass'"})).await;
     assert!(bypass_shell["error"].is_object());
+
     // Inside Explore, tools.shell is undefined
     let no_shell = tool(
         &f,
@@ -210,16 +236,220 @@ async fn stateless_discovery_code_mode_dispatch_and_scope_enforcement() {
 }
 
 #[tokio::test]
+async fn wait_rejects_terminate_and_cancel_handles_cells_and_tasks() {
+    let f = fixture(240);
+    std::fs::write(
+        f.root.path().join("broken.rs"),
+        "fn main() {\n    let x = bad;\n}\n",
+    )
+    .unwrap();
+
+    // 1. Start a yielded cell via Exec.
+    let started = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({
+            "code": "text('step1'); await new Promise(r => setTimeout(r, 15000)); text('step2');",
+            "yield_time_ms": 150
+        }),
+    )
+    .await;
+    assert_eq!(started["result"]["isError"], false, "{started}");
+    assert_eq!(started["result"]["structuredContent"]["status"], "yielded");
+    let cell_id = started["result"]["structuredContent"]["cell_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Wait MUST reject `terminate` as an unknown field.
+    let bad_wait = tool(
+        &f,
+        &f.a,
+        "Wait",
+        json!({"cell_id": cell_id, "terminate": true}),
+    )
+    .await;
+    assert_eq!(bad_wait["result"]["isError"], true, "{bad_wait}");
+    assert_eq!(
+        bad_wait["result"]["structuredContent"]["error"]["code"],
+        "invalid_arguments"
+    );
+
+    // 3. Wait read-only observe works without terminating.
+    let waited = tool(
+        &f,
+        &f.a,
+        "Wait",
+        json!({"cell_id": cell_id, "yield_time_ms": 80}),
+    )
+    .await;
+    assert_eq!(waited["result"]["isError"], false, "{waited}");
+    assert_eq!(waited["result"]["structuredContent"]["status"], "yielded");
+
+    // 4. Cancel validates mutually exclusive cell_id / task_id.
+    let cancel_neither = tool(&f, &f.a, "Cancel", json!({})).await;
+    assert_eq!(cancel_neither["result"]["isError"], true);
+    assert_eq!(
+        cancel_neither["result"]["structuredContent"]["error"]["code"],
+        "invalid_arguments"
+    );
+    let cancel_both = tool(
+        &f,
+        &f.a,
+        "Cancel",
+        json!({"cell_id": cell_id, "task_id": uuid::Uuid::new_v4()}),
+    )
+    .await;
+    assert_eq!(cancel_both["result"]["isError"], true);
+    assert_eq!(
+        cancel_both["result"]["structuredContent"]["error"]["code"],
+        "invalid_arguments"
+    );
+
+    // 5. Cross-principal Cancel({ cell_id }) is denied with not_found.
+    let other_cancel = tool(&f, &f.b, "Cancel", json!({"cell_id": cell_id})).await;
+    assert_eq!(other_cancel["result"]["isError"], true, "{other_cancel}");
+    assert_eq!(
+        other_cancel["result"]["structuredContent"]["error"]["code"],
+        "not_found"
+    );
+
+    // 6. Owner Cancel({ cell_id }) terminates the cell cleanly.
+    let cancelled_cell = tool(&f, &f.a, "Cancel", json!({"cell_id": cell_id})).await;
+    assert_eq!(
+        cancelled_cell["result"]["isError"], false,
+        "{cancelled_cell}"
+    );
+    assert_eq!(
+        cancelled_cell["result"]["structuredContent"]["status"],
+        "terminated"
+    );
+
+    // 7. Tasks tool: rejects poll-only args when task_id is omitted.
+    for bad_args in [
+        json!({"stdout_offset": 0}),
+        json!({"stderr_offset": 0}),
+        json!({"wait_seconds": 1}),
+        json!({"tail": true}),
+    ] {
+        let resp = tool(&f, &f.a, "Tasks", bad_args.clone()).await;
+        assert_eq!(resp["result"]["isError"], true, "{bad_args}: {resp}");
+        assert_eq!(
+            resp["result"]["structuredContent"]["error"]["code"],
+            "invalid_arguments"
+        );
+    }
+
+    // 8. Run a failing Shell command inside Exec to produce a durable task with error_context.
+    #[cfg(windows)]
+    let fail_cmd = "Write-Error '--> broken.rs:2:13: not found'; exit 1";
+    #[cfg(not(windows))]
+    let fail_cmd = "echo '--> broken.rs:2:13: not found' >&2; exit 1";
+    let run_fail = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({
+            "code": format!(
+                "const r = await tools.shell({{ command: {}, wait_seconds: 10 }}); text(JSON.stringify({{ task_id: r.task_id }}));",
+                serde_json::to_string(fail_cmd).unwrap()
+            )
+        }),
+    )
+    .await;
+    assert_eq!(run_fail["result"]["isError"], false, "{run_fail}");
+    let fail_tid = cell_json(&run_fail)["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Tasks without task_id lists owned tasks.
+    let listed = tool(&f, &f.a, "Tasks", json!({})).await;
+    assert_eq!(listed["result"]["isError"], false, "{listed}");
+    assert!(
+        listed["result"]["structuredContent"]["total"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+
+    // Tasks with task_id polls status, logs, and auto-attached error_context.
+    let polled = tool(&f, &f.a, "Tasks", json!({"task_id": fail_tid, "cursor": 0})).await;
+    assert_eq!(polled["result"]["isError"], false, "{polled}");
+    let polled_text = polled["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        polled_text.contains("Error Context (auto-attached)")
+            && polled_text.contains("let x = bad;"),
+        "{polled_text}"
+    );
+    assert_eq!(
+        polled["result"]["structuredContent"]["result"]["error_context"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 9. Start a long background Shell task and cancel it via outer Cancel({ task_id }).
+    #[cfg(windows)]
+    let sleep_cmd = "Start-Sleep -Seconds 30";
+    #[cfg(not(windows))]
+    let sleep_cmd = "sleep 30";
+    let bg = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({
+            "code": format!(
+                "const r = await tools.shell({{ command: {}, wait_seconds: 0 }}); text(JSON.stringify({{ task_id: r.task_id }}));",
+                serde_json::to_string(sleep_cmd).unwrap()
+            )
+        }),
+    )
+    .await;
+    assert_eq!(bg["result"]["isError"], false, "{bg}");
+    let bg_tid = cell_json(&bg)["task_id"].as_str().unwrap().to_string();
+
+    // Read-only credential cannot cancel tasks (PermissionDenied).
+    let ro_cancel = tool(&f, &f.read, "Cancel", json!({"task_id": bg_tid})).await;
+    assert_eq!(ro_cancel["result"]["isError"], true, "{ro_cancel}");
+    assert_eq!(
+        ro_cancel["result"]["structuredContent"]["error"]["code"],
+        "permission_denied"
+    );
+
+    // Other principal cannot cancel `a`'s task (NotFound).
+    let b_cancel = tool(&f, &f.b, "Cancel", json!({"task_id": bg_tid})).await;
+    assert_eq!(b_cancel["result"]["isError"], true, "{b_cancel}");
+    assert_eq!(
+        b_cancel["result"]["structuredContent"]["error"]["code"],
+        "not_found"
+    );
+
+    // Owner cancels the running task cleanly.
+    let a_cancel = tool(&f, &f.a, "Cancel", json!({"task_id": bg_tid})).await;
+    assert_eq!(a_cancel["result"]["isError"], false, "{a_cancel}");
+    assert_eq!(
+        a_cancel["result"]["structuredContent"]["status"],
+        "cancelled"
+    );
+}
+
+#[tokio::test]
 async fn ownership_retry_rotation_and_revocation_use_authenticated_identity() {
     let f = fixture(240);
     let created = tool(
         &f,
         &f.a,
-        "Write",
-        json!({"path":"sample","update":{"content":"hello","mode":"create"}}),
+        "Exec",
+        json!({
+            "code": r#"const r = await tools.write({ path: "sample", update: { content: "hello", mode: "create" } }); text(JSON.stringify({ task_id: r.task_id }));"#
+        }),
     )
     .await;
-    let id = created["result"]["structuredContent"]["task_id"].clone();
+    assert_eq!(created["result"]["isError"], false, "{created}");
+    let id = cell_json(&created)["task_id"].clone();
     assert!(id.is_string());
     for name in ["Tasks", "Cancel"] {
         let response = tool(&f, &f.b, name, json!({"task_id":id})).await;
@@ -228,8 +458,13 @@ async fn ownership_retry_rotation_and_revocation_use_authenticated_identity() {
     let retry = tool(
         &f,
         &f.b,
-        "Write",
-        json!({"path":"sample","update":{"content":"hello","mode":"create"},"operation_id":id}),
+        "Exec",
+        json!({
+            "code": format!(
+                r#"await tools.write({{ path: "sample", update: {{ content: "hello", mode: "create" }}, operation_id: {} }});"#,
+                serde_json::to_string(id.as_str().unwrap()).unwrap()
+            )
+        }),
     )
     .await;
     assert_eq!(retry["result"]["isError"], true);
@@ -237,13 +472,7 @@ async fn ownership_retry_rotation_and_revocation_use_authenticated_identity() {
     assert_eq!(list["result"]["structuredContent"]["total"], 0);
     let mut store = Store::load(&f.auth).unwrap();
     let (key, new) = store
-        .issue(
-            "a",
-            "rotated",
-            vec!["tasks".into()],
-            Profile::Native,
-            Some(600),
-        )
+        .issue("a", "rotated", vec!["tasks".into()], Some(600))
         .unwrap();
     let old = store
         .credentials
@@ -257,7 +486,10 @@ async fn ownership_retry_rotation_and_revocation_use_authenticated_identity() {
     let (status, _, _) = rpc(&f, Some(&f.a), "tools/list", json!({})).await;
     assert_eq!(status, 401);
     let owned = tool(&f, &new, "Tasks", json!({"task_id":id})).await;
-    assert_eq!(owned["result"]["structuredContent"]["status"], "completed");
+    assert_eq!(
+        owned["result"]["structuredContent"]["status"], "completed",
+        "{owned}"
+    );
     store.credentials.get_mut(&key).unwrap().expires_at = Some(crate::auth::now());
     store.save(&f.auth).unwrap();
     let (status, _, _) = rpc(&f, Some(&new), "tools/list", json!({})).await;
@@ -289,9 +521,18 @@ async fn origin_host_rate_and_native_image_contract() {
             403
         );
     }
-    let png=base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jK0YAAAAASUVORK5CYII=").unwrap();
+    let png = base64::engine::general_purpose::STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jK0YAAAAASUVORK5CYII=")
+        .unwrap();
     std::fs::write(f.root.path().join("pixel.png"), png).unwrap();
-    let image = tool(&f, &f.a, "Image", json!({"path":"pixel.png"})).await;
+    let image = tool(
+        &f,
+        &f.a,
+        "Explore",
+        json!({"code": r#"const im = await tools.image({ path: "pixel.png" }); image(im);"#}),
+    )
+    .await;
+    assert_eq!(image["result"]["isError"], false, "{image}");
     assert_eq!(image["result"]["content"][1]["type"], "image");
     assert_eq!(image["result"]["content"][1]["mimeType"], "image/png");
     assert!(
@@ -323,45 +564,58 @@ async fn bearer_auth_scheme_is_case_insensitive() {
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let body: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 22);
+    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 5);
 }
 
 #[cfg(windows)]
 #[tokio::test]
-async fn terminal_ownership_is_enforced_over_both_mcp_profiles() {
+async fn terminal_ownership_is_enforced_over_http() {
     let f = fixture(240);
-    let opened = tool(&f, &f.a, "TerminalOpen", json!({})).await;
-    let id = opened["result"]["structuredContent"]["terminal_id"].clone();
-    assert!(id.is_string(), "{opened}");
-    for (name, args) in [
-        ("TerminalRead", json!({"terminal_id":id})),
-        (
-            "TerminalInput",
-            json!({"terminal_id":id,"input":{"kind":"key","key":"enter"}}),
-        ),
-        (
-            "TerminalResize",
-            json!({"terminal_id":id,"rows":30,"cols":100}),
-        ),
-        ("TerminalClose", json!({"terminal_id":id})),
-    ] {
-        let response = tool(&f, &f.b, name, args).await;
-        assert_eq!(response["result"]["isError"], true, "{response}");
-        assert_eq!(
-            response["result"]["structuredContent"]["error"]["code"],
-            "not_found"
-        );
-    }
-    let forbidden = tool(&f, &f.read, "TerminalOpen", json!({})).await;
-    assert!(forbidden["error"].is_object(), "{forbidden}");
-    let list = tool(&f, &f.b, "Terminals", json!({})).await;
-    assert!(
-        list["result"]["structuredContent"]["terminals"]
-            .as_array()
-            .unwrap()
-            .is_empty()
+    let opened = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({"code": "const t = await tools.terminal_open({}); text(JSON.stringify({ id: t.terminal_id }));"}),
+    )
+    .await;
+    assert_eq!(opened["result"]["isError"], false, "{opened}");
+    let id = cell_json(&opened)["id"].as_str().unwrap().to_string();
+    let check_b = tool(
+        &f,
+        &f.b,
+        "Exec",
+        json!({
+            "code": format!(r#"
+                const id = {id_json};
+                const codes = [];
+                for (const fn of [
+                    () => tools.terminal_read({{ terminal_id: id }}),
+                    () => tools.terminal_input({{ terminal_id: id, input: {{ kind: "key", key: "enter" }} }}),
+                    () => tools.terminal_resize({{ terminal_id: id, rows: 30, cols: 100 }}),
+                    () => tools.terminal_close({{ terminal_id: id }}),
+                ]) {{
+                    try {{ await fn(); codes.push("ok"); }} catch (e) {{ codes.push(e.code || "err"); }}
+                }}
+                const list = await tools.terminals();
+                text(JSON.stringify({{ codes, count: list.terminals.length }}));
+            "#, id_json = serde_json::to_string(&id).unwrap())
+        }),
+    )
+    .await;
+    assert_eq!(check_b["result"]["isError"], false, "{check_b}");
+    let res = cell_json(&check_b);
+    assert_eq!(
+        res["codes"],
+        json!(["not_found", "not_found", "not_found", "not_found"])
     );
-    let closed = tool(&f, &f.a, "TerminalClose", json!({"terminal_id":id})).await;
+    assert_eq!(res["count"], 0);
+    let closed = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({"code": format!("await tools.terminal_close({{ terminal_id: {} }}); text('ok');", serde_json::to_string(&id).unwrap())}),
+    )
+    .await;
     assert_eq!(closed["result"]["isError"], false);
 }
 
@@ -371,101 +625,87 @@ async fn recovery_inspection_restore_guards_and_retry_ownership_work_over_http()
     let created = tool(
         &f,
         &f.a,
-        "Write",
-        json!({"path":"recover.txt","update":{"mode":"create","content":"original\r\n"}}),
+        "Exec",
+        json!({
+            "code": r#"const r = await tools.write({ path: "recover.txt", update: { mode: "create", content: "original\r\n" } }); text(JSON.stringify({ task_id: r.task_id }));"#
+        }),
     )
     .await;
-    let id = created["result"]["structuredContent"]["task_id"].clone();
-    assert!(id.is_string(), "{created}");
-    let hidden = tool(&f, &f.b, "Recover", json!({"source_task_id":id})).await;
-    assert_eq!(
-        hidden["result"]["structuredContent"]["error"]["code"],
-        "not_found"
-    );
-    let inspected = tool(&f, &f.a, "Recover", json!({"source_task_id":id})).await;
-    let file = &inspected["result"]["structuredContent"]["files"][0];
-    let path = file["path"].as_str().unwrap().to_owned();
-    assert_eq!(file["before"]["state"], "absent");
-    assert_eq!(file["matches_proposed"], true);
-    let mut wrong = serde_json::Map::new();
-    wrong.insert(path.clone(), json!({"state":"absent"}));
-    let stale = tool(
+    assert_eq!(created["result"]["isError"], false, "{created}");
+    let id = cell_json(&created)["task_id"].as_str().unwrap().to_string();
+
+    // Principal `b` cannot inspect `a`'s task.
+    let hidden = tool(
+        &f,
+        &f.b,
+        "Exec",
+        json!({
+            "code": format!(
+                r#"try {{ await tools.recover({{ source_task_id: {} }}); text(JSON.stringify({{ code: "ok" }})); }} catch (e) {{ text(JSON.stringify({{ code: e.code }})); }}"#,
+                serde_json::to_string(&id).unwrap()
+            )
+        }),
+    )
+    .await;
+    assert_eq!(cell_json(&hidden)["code"], "not_found");
+
+    // Principal `a` inspects, gets conflict on stale version, previews, restores, and retries idempotently.
+    let flow = tool(
         &f,
         &f.a,
-        "Recover",
-        json!({"source_task_id":id,"recovery":{"action":"restore","versions":wrong}}),
+        "Exec",
+        json!({
+            "code": format!(r#"
+                const id = {id_json};
+                const inspected = await tools.recover({{ source_task_id: id }});
+                const file = inspected.files[0];
+                let stale_code = "ok";
+                try {{
+                    await tools.recover({{ source_task_id: id, recovery: {{ action: "restore", versions: {{ [file.path]: {{ state: "absent" }} }} }} }});
+                }} catch (e) {{
+                    stale_code = e.code;
+                }}
+                const versions = {{ [file.path]: file.current }};
+                const preview = await tools.recover({{ source_task_id: id, preview: true, recovery: {{ action: "restore", versions }} }});
+                const restored = await tools.recover({{ source_task_id: id, recovery: {{ action: "restore", versions }} }});
+                const retry = await tools.recover({{ source_task_id: id, operation_id: restored.task_id, recovery: {{ action: "restore", versions }} }});
+                text(JSON.stringify({{
+                    before_state: file.before.state,
+                    matches_proposed: file.matches_proposed,
+                    stale_code,
+                    preview: preview.preview,
+                    restored_status: restored.status,
+                    restore_id: restored.task_id,
+                    retry_matches: retry.task_id === restored.task_id && retry.status === restored.status,
+                }}));
+            "#, id_json = serde_json::to_string(&id).unwrap())
+        }),
     )
     .await;
-    assert_eq!(stale["result"]["isError"], true);
-    assert_eq!(
-        stale["result"]["structuredContent"]["error"]["code"],
-        "conflict"
-    );
-    assert!(f.root.path().join("recover.txt").exists());
-    let mut versions = serde_json::Map::new();
-    versions.insert(path, file["current"].clone());
-    let preview = tool(
-        &f,
-        &f.a,
-        "Recover",
-        json!({"source_task_id":id,"preview":true,"recovery":{"action":"restore","versions":versions}}),
-    )
-    .await;
-    assert_eq!(preview["result"]["structuredContent"]["preview"], true);
-    assert!(f.root.path().join("recover.txt").exists());
-    let restored = tool(
-        &f,
-        &f.a,
-        "Recover",
-        json!({"source_task_id":id,"recovery":{"action":"restore","versions":versions}}),
-    )
-    .await;
-    let restore_id = restored["result"]["structuredContent"]["task_id"].clone();
-    assert_eq!(
-        restored["result"]["structuredContent"]["status"],
-        "completed"
-    );
-    assert_ne!(restore_id, id);
+    assert_eq!(flow["result"]["isError"], false, "{flow}");
+    let out = cell_json(&flow);
+    assert_eq!(out["before_state"], "absent");
+    assert_eq!(out["matches_proposed"], true);
+    assert_eq!(out["stale_code"], "conflict");
+    assert_eq!(out["preview"], true);
+    assert_eq!(out["restored_status"], "completed");
+    assert_ne!(out["restore_id"].as_str().unwrap(), id);
+    assert_eq!(out["retry_matches"], true);
     assert!(!f.root.path().join("recover.txt").exists());
-    let retry = tool(
-        &f,
-        &f.a,
-        "Recover",
-        json!({"source_task_id":id,"operation_id":restore_id,"recovery":{"action":"restore","versions":versions}}),
-    )
-    .await;
-    assert_eq!(
-        retry["result"]["structuredContent"],
-        restored["result"]["structuredContent"]
-    );
 }
 
 #[tokio::test]
-async fn dual_track_compact_text_saves_tokens_and_self_heals_invalid_calls() {
+async fn outer_tool_invalid_args_self_heal_with_signature() {
     let f = fixture(240);
-    let sample = "fn main() {\n    println!(\"hello \\\"world\\\"\");\n}\n".repeat(40);
-    std::fs::write(f.root.path().join("demo.rs"), &sample).unwrap();
-    let read = tool(&f, &f.a, "Read", json!({"paths":["demo.rs"]})).await;
-    let text = read["result"]["content"][0]["text"].as_str().unwrap();
-    let json_len = serde_json::to_string(&read["result"]["structuredContent"])
-        .unwrap()
-        .len();
-    assert!(text.contains("demo.rs"), "{text}");
-    assert!(text.contains("println!(\"hello \\\"world\\\"\")"), "{text}");
-    assert!(
-        !text.starts_with('{'),
-        "content[0].text should be plain text"
-    );
-    assert!(
-        text.len() < json_len,
-        "compact text ({}) should be smaller than JSON ({json_len})",
-        text.len()
-    );
-    // Self-healing invalid argument hint includes exact signature directly
-    let bad_write = tool(&f, &f.a, "Write", json!({"path":"x.txt"})).await;
-    assert_eq!(bad_write["result"]["isError"], true);
-    let err_text = bad_write["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(err_text.contains("Signature: Write("), "{err_text}");
+    let bad_cancel = tool(&f, &f.a, "Cancel", json!({})).await;
+    assert_eq!(bad_cancel["result"]["isError"], true);
+    let err_text = bad_cancel["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(err_text.contains("Signature: Cancel("), "{err_text}");
+
+    let bad_wait = tool(&f, &f.a, "Wait", json!({})).await;
+    assert_eq!(bad_wait["result"]["isError"], true);
+    let wait_err = bad_wait["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(wait_err.contains("Signature: Wait("), "{wait_err}");
 }
 
 #[tokio::test]
@@ -477,7 +717,6 @@ async fn v060_code_mode_orchestration_and_piggyback_context_over_http() {
             "cm-coder",
             "Code Mode Coder",
             vec!["read".into(), "write".into(), "exec".into(), "tasks".into()],
-            Profile::Code,
             Some(600),
         )
         .unwrap();
@@ -526,41 +765,40 @@ async fn v060_code_mode_orchestration_and_piggyback_context_over_http() {
     let failed = tool(
         &f,
         &f.b,
-        "Shell",
-        json!({"command": fail_cmd, "wait_seconds": 10}),
+        "Exec",
+        json!({
+            "code": format!(
+                "const r = await tools.shell({{ command: {}, wait_seconds: 10 }}); text(JSON.stringify(r.result.error_context));",
+                serde_json::to_string(fail_cmd).unwrap()
+            )
+        }),
     )
     .await;
-    let failed_text = failed["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(
-        failed_text.contains("Error Context (auto-attached)")
-            && failed_text.contains("let x = bad;"),
-        "{failed_text}"
-    );
-    assert_eq!(
-        failed["result"]["structuredContent"]["result"]["error_context"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(failed["result"]["isError"], false, "{failed}");
+    let ctx = cell_json(&failed);
+    assert_eq!(ctx.as_array().unwrap().len(), 1);
+    assert!(ctx[0]["snippet"].as_str().unwrap().contains("let x = bad;"));
 
     // 3. Edit conflict attaches unified diff when prior snapshot is cached
     std::fs::write(f.root.path().join("race.txt"), "one\ntwo\nthree\n").unwrap();
-    let r1 = tool(&f, &f.b, "Read", json!({"path": "race.txt"})).await;
-    let old_sha = r1["result"]["structuredContent"]["files"][0]["sha256"]
-        .as_str()
-        .unwrap()[..12]
-        .to_string();
+    let r1 = tool(
+        &f,
+        &f.b,
+        "Explore",
+        json!({"code": r#"const r = await tools.read({ path: "race.txt" }); text(JSON.stringify({ sha: r.files[0].sha256.slice(0, 12) }));"#}),
+    )
+    .await;
+    let old_sha = cell_json(&r1)["sha"].as_str().unwrap().to_string();
     std::fs::write(f.root.path().join("race.txt"), "one\nTWO_EXT\nthree\n").unwrap();
     let conflict = tool(
         &f,
         &f.b,
-        "Edit",
+        "Exec",
         json!({
-            "path": "race.txt",
-            "old_string": "two",
-            "new_string": "two_mine",
-            "expected_sha256": old_sha
+            "code": format!(
+                r#"try {{ await tools.edit({{ path: "race.txt", old_string: "two", new_string: "two_mine", expected_sha256: {} }}); }} catch (e) {{ text(e.message + "\n" + (e.recovery || "")); }}"#,
+                serde_json::to_string(&old_sha).unwrap()
+            )
         }),
     )
     .await;
@@ -575,13 +813,9 @@ async fn v060_code_mode_orchestration_and_piggyback_context_over_http() {
     let exfil = tool(
         &f,
         &f.a,
-        "Edit",
+        "Exec",
         json!({
-            "path": "bob_dummy.txt",
-            "old_string": "hello",
-            "new_string": "x",
-            "expected_sha256": "",
-            "preview": true
+            "code": r#"try { await tools.edit({ path: "bob_dummy.txt", old_string: "hello", new_string: "x", expected_sha256: "", preview: true }); } catch (e) { text(e.message + "\n" + (e.recovery || "")); }"#
         }),
     )
     .await;
@@ -627,8 +861,14 @@ async fn sse_progress_notification_streams_for_long_running_call() {
         "id": 7,
         "method": "tools/call",
         "params": {
-            "name": "Shell",
-            "arguments": {"command": cmd, "wait_seconds": 15},
+            "name": "Exec",
+            "arguments": {
+                "code": format!(
+                    "const r = await tools.shell({{ command: {}, wait_seconds: 15 }}); text(r.result.stdout);",
+                    serde_json::to_string(cmd).unwrap()
+                ),
+                "yield_time_ms": 15000
+            },
             "_meta": {"progressToken": "tok-sse-1"}
         }
     });
@@ -679,14 +919,13 @@ async fn v041_shell_exit_not_mcp_error_terminal_scope_relative_cwd_and_roots_hin
     std::fs::create_dir_all(f.root.path().join("sub")).unwrap();
     std::fs::write(f.root.path().join("sub/hello.txt"), "hi-sub\n").unwrap();
 
-    // Default coding-agent scopes (without `terminal`) omit TerminalOpen in Native profile
+    // Default coding-agent scopes (without `terminal`) omit terminal_open from Exec description.
     let mut store = Store::load(&f.auth).unwrap();
     let (_, coder_bal) = store
         .issue(
             "coder",
             "Coder",
             vec!["read".into(), "write".into(), "exec".into(), "tasks".into()],
-            Profile::Native,
             Some(600),
         )
         .unwrap();
@@ -695,8 +934,10 @@ async fn v041_shell_exit_not_mcp_error_terminal_scope_relative_cwd_and_roots_hin
     let (status, listed, _) = rpc(&f, Some(&coder_bal), "tools/list", json!({})).await;
     assert_eq!(status, StatusCode::OK);
     let tools = listed["result"]["tools"].as_array().unwrap();
-    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    assert!(!names.contains(&"TerminalOpen"));
+    let exec_desc = tools.iter().find(|t| t["name"] == "Exec").unwrap()["description"]
+        .as_str()
+        .unwrap();
+    assert!(!exec_desc.contains("terminal_open("));
     let unexposed_term = tool(&f, &coder_bal, "TerminalOpen", json!({})).await;
     assert_eq!(unexposed_term["error"]["code"], -32602, "{unexposed_term}");
 
@@ -704,8 +945,8 @@ async fn v041_shell_exit_not_mcp_error_terminal_scope_relative_cwd_and_roots_hin
     let read_rel = tool(
         &f,
         &coder_bal,
-        "Read",
-        json!({"cwd": "sub", "path": "hello.txt"}),
+        "Explore",
+        json!({"cwd": "sub", "code": r#"const r = await tools.read({ path: "hello.txt" }); text(r.files[0].text);"#}),
     )
     .await;
     assert_eq!(read_rel["result"]["isError"], false, "{read_rel}");
@@ -716,34 +957,30 @@ async fn v041_shell_exit_not_mcp_error_terminal_scope_relative_cwd_and_roots_hin
             .contains("hi-sub")
     );
 
-    // Non-zero Shell exit is a normal observation (`isError: false`), clean cwd (no \\?\), no noisy boilerplate
+    // Non-zero Shell exit resolves normally in Exec, clean cwd (no \\?\), and outer Tasks polls with `cursor` alias.
     let nonzero = tool(
         &f,
         &coder_bal,
-        "Shell",
-        json!({"cwd": "sub", "command": "exit 7", "wait_seconds": 10}),
+        "Exec",
+        json!({
+            "cwd": "sub",
+            "code": r#"const r = await tools.shell({ command: "exit 7", wait_seconds: 10 }); text(JSON.stringify({ exit_code: r.result.exit_code, cwd: r.cwd, task_id: r.task_id }));"#
+        }),
     )
     .await;
     assert_eq!(nonzero["result"]["isError"], false, "{nonzero}");
-    assert_eq!(
-        nonzero["result"]["structuredContent"]["result"]["exit_code"],
-        7
-    );
-    assert!(
-        !nonzero["result"]["structuredContent"]["cwd"]
-            .as_str()
-            .unwrap()
-            .starts_with(r"\\?\")
-    );
-    let nz_text = nonzero["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(nz_text.contains("exit=7"), "{nz_text}");
-    assert!(!nz_text.contains("[Error: execution_failed]"), "{nz_text}");
+    let nz = cell_json(&nonzero);
+    assert_eq!(nz["exit_code"], 7);
+    assert!(!nz["cwd"].as_str().unwrap().starts_with(r"\\?\"));
 
-    // Poll accepts `cursor` alias for `stdout_offset`
-    let tid = nonzero["result"]["structuredContent"]["task_id"]
-        .as_str()
-        .unwrap();
-    let polled = tool(&f, &coder_bal, "Poll", json!({"task_id": tid, "cursor": 0})).await;
+    let tid = nz["task_id"].as_str().unwrap();
+    let polled = tool(
+        &f,
+        &coder_bal,
+        "Tasks",
+        json!({"task_id": tid, "cursor": 0}),
+    )
+    .await;
     assert_eq!(polled["result"]["isError"], false, "{polled}");
 
     // One-shot Shell `stdin` passes multiline text cleanly and closes EOF without keep_stdin
@@ -754,31 +991,39 @@ async fn v041_shell_exit_not_mcp_error_terminal_scope_relative_cwd_and_roots_hin
     let piped = tool(
         &f,
         &coder_bal,
-        "Shell",
+        "Exec",
         json!({
-            "command": stdin_cmd,
-            "stdin": "alpha\nbeta\n",
-            "wait_seconds": 10
+            "code": format!(
+                r#"const r = await tools.shell({{ command: {}, stdin: "alpha\nbeta\n", wait_seconds: 10 }}); text(r.result.stdout);"#,
+                serde_json::to_string(stdin_cmd).unwrap()
+            )
         }),
     )
     .await;
     assert_eq!(piped["result"]["isError"], false, "{piped}");
-    let piped_out = piped["result"]["structuredContent"]["result"]["stdout"]
-        .as_str()
-        .unwrap();
+    let piped_out = piped["result"]["content"][0]["text"].as_str().unwrap();
     assert!(
         piped_out.contains("GOT:alpha") && piped_out.contains("beta"),
         "{piped}"
     );
 
-    // Out-of-root Read returns actionable `Granted roots:` hint (while protected auth_file does not leak internals)
+    // Out-of-root Read returns actionable `Granted roots:` hint
     let outside = tempfile::tempdir().unwrap();
     let outside_file = outside.path().join("x.txt");
     std::fs::write(&outside_file, "x").unwrap();
-    let denied = tool(&f, &coder_bal, "Read", json!({"path": outside_file})).await;
-    let recovery = denied["result"]["structuredContent"]["files"][0]["error"]["recovery"]
-        .as_str()
-        .unwrap();
+    let denied = tool(
+        &f,
+        &coder_bal,
+        "Explore",
+        json!({
+            "code": format!(
+                "const r = await tools.read({{ path: {} }}); text(r.files[0].error.recovery);",
+                serde_json::to_string(&outside_file).unwrap()
+            )
+        }),
+    )
+    .await;
+    let recovery = denied["result"]["content"][0]["text"].as_str().unwrap();
     assert!(recovery.contains("Granted roots:"), "{denied}");
 }
 
@@ -791,7 +1036,6 @@ async fn v050_http_gzip_compression_shell_argv_direct_exec_and_outline() {
             "v05-coder",
             "v0.5 Coder",
             vec!["read".into(), "write".into(), "exec".into(), "tasks".into()],
-            Profile::Native,
             Some(600),
         )
         .unwrap();
@@ -820,7 +1064,10 @@ async fn v050_http_gzip_compression_shell_argv_direct_exec_and_outline() {
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "tools/call",
-                "params": {"name": "Read", "arguments": {"path": "demo.rs", "limit": 100}}
+                "params": {
+                    "name": "Explore",
+                    "arguments": {"code": r#"const r = await tools.read({ path: "demo.rs", limit: 100 }); text(r.files[0].text);"#}
+                }
             })
             .to_string(),
         ))
@@ -848,13 +1095,21 @@ async fn v050_http_gzip_compression_shell_argv_direct_exec_and_outline() {
 
     // Direct shell-less `argv` execution (zero shell wrapper) + mutual exclusion check
     #[cfg(windows)]
-    let argv_args = json!({"argv": ["cmd", "/c", "echo", "ARGV_DIRECT_OK"]});
+    let argv_json = r#"["cmd", "/c", "echo", "ARGV_DIRECT_OK"]"#;
     #[cfg(not(windows))]
-    let argv_args = json!({"argv": ["sh", "-c", "echo ARGV_DIRECT_OK"]});
-    let direct = tool(&f, &bal, "Shell", argv_args).await;
+    let argv_json = r#"["sh", "-c", "echo ARGV_DIRECT_OK"]"#;
+    let direct = tool(
+        &f,
+        &bal,
+        "Exec",
+        json!({
+            "code": format!("const r = await tools.shell({{ argv: {argv_json} }}); text(r.result.stdout);")
+        }),
+    )
+    .await;
     assert_eq!(direct["result"]["isError"], false, "{direct}");
     assert!(
-        direct["result"]["structuredContent"]["result"]["stdout"]
+        direct["result"]["content"][0]["text"]
             .as_str()
             .unwrap_or("")
             .contains("ARGV_DIRECT_OK"),
@@ -863,28 +1118,39 @@ async fn v050_http_gzip_compression_shell_argv_direct_exec_and_outline() {
     let both_bad = tool(
         &f,
         &bal,
-        "Shell",
-        json!({"command": "echo a", "argv": ["cmd", "/c", "echo", "a"]}),
+        "Exec",
+        json!({
+            "code": r#"await tools.shell({ command: "echo a", argv: ["sh", "-c", "echo a"] });"#
+        }),
     )
     .await;
     assert_eq!(both_bad["result"]["isError"], true);
 
-    // Outline + inline `#Symbol` over HTTP Balanced profile
+    // Outline + inline `#Symbol` over HTTP Explore
     #[cfg(feature = "ast")]
     {
         let outline = tool(
             &f,
             &bal,
-            "Read",
-            json!({"path": "demo.rs", "outline": true}),
+            "Explore",
+            json!({"code": r#"const r = await tools.read({ path: "demo.rs", outline: true }); text(JSON.stringify(r.files[0]));"#}),
         )
         .await;
         assert_eq!(outline["result"]["isError"], false, "{outline}");
         let outline_text = outline["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(outline_text.contains("outline rust"), "{outline_text}");
+        assert!(
+            outline_text.contains("\"language\":\"rust\""),
+            "{outline_text}"
+        );
         assert!(outline_text.contains("pub fn ping"), "{outline_text}");
 
-        let sym = tool(&f, &bal, "Read", json!({"path": "demo.rs#Worker::ping"})).await;
+        let sym = tool(
+            &f,
+            &bal,
+            "Explore",
+            json!({"code": r#"const r = await tools.read({ path: "demo.rs#Worker::ping" }); text(r.files[0].text);"#}),
+        )
+        .await;
         assert_eq!(sym["result"]["isError"], false, "{sym}");
         let sym_text = sym["result"]["content"][0]["text"].as_str().unwrap();
         assert!(sym_text.contains("\"pong\""), "{sym_text}");
@@ -896,7 +1162,7 @@ async fn write_only_preview_does_not_leak_file_contents_over_http() {
     let f = fixture(240);
     let mut store = Store::load(&f.auth).unwrap();
     let (_, writer) = store
-        .issue("w", "W", vec!["write".into()], Profile::Native, Some(600))
+        .issue("w", "W", vec!["write".into()], Some(600))
         .unwrap();
     store.save(&f.auth).unwrap();
 
@@ -909,11 +1175,12 @@ async fn write_only_preview_does_not_leak_file_contents_over_http() {
     let preview_write = tool(
         &f,
         &writer,
-        "Write",
+        "Exec",
         json!({
-            "path": "secret.txt",
-            "update": { "mode": "replace", "content": "replaced\n", "expected_sha256": sha },
-            "preview": true
+            "code": format!(
+                r#"const r = await tools.write({{ path: "secret.txt", update: {{ mode: "replace", content: "replaced\n", expected_sha256: {} }}, preview: true }}); text(JSON.stringify(r));"#,
+                serde_json::to_string(&sha).unwrap()
+            )
         }),
     )
     .await;
@@ -929,13 +1196,12 @@ async fn write_only_preview_does_not_leak_file_contents_over_http() {
         let edit = tool(
             &f,
             &writer,
-            "Edit",
+            "Exec",
             json!({
-                "path": "secret.txt",
-                "old_string": "TOP_SECRET_MARKER_991828",
-                "new_string": "x",
-                "expected_sha256": sha,
-                "preview": preview
+                "code": format!(
+                    r#"await tools.edit({{ path: "secret.txt", old_string: "TOP_SECRET_MARKER_991828", new_string: "x", expected_sha256: {}, preview: {preview} }});"#,
+                    serde_json::to_string(&sha).unwrap()
+                )
             }),
         )
         .await;
@@ -955,11 +1221,12 @@ async fn write_only_preview_does_not_leak_file_contents_over_http() {
     let applied_write = tool(
         &f,
         &writer,
-        "Write",
+        "Exec",
         json!({
-            "path": "secret.txt",
-            "update": { "mode": "replace", "content": "replaced\n", "expected_sha256": sha },
-            "preview": false
+            "code": format!(
+                r#"const r = await tools.write({{ path: "secret.txt", update: {{ mode: "replace", content: "replaced\n", expected_sha256: {} }}, preview: false }}); text(JSON.stringify(r));"#,
+                serde_json::to_string(&sha).unwrap()
+            )
         }),
     )
     .await;
@@ -980,10 +1247,10 @@ async fn restricted_credential_cwd_outside_root_and_protected_is_denied_over_htt
     let auth = root.path().join("credentials.json");
     let mut store = Store::default();
     let (tasks_cred, tasks_only) = store
-        .issue("t", "T", vec!["tasks".into()], Profile::Native, Some(600))
+        .issue("t", "T", vec!["tasks".into()], Some(600))
         .unwrap();
     let (reader_cred, reader_rooted) = store
-        .issue("r", "R", vec!["read".into()], Profile::Native, Some(600))
+        .issue("r", "R", vec!["read".into()], Some(600))
         .unwrap();
     store.credentials.get_mut(&tasks_cred).unwrap().roots = vec![root.path().to_path_buf()];
     store.credentials.get_mut(&reader_cred).unwrap().roots = vec![root.path().to_path_buf()];
@@ -1014,12 +1281,12 @@ async fn restricted_credential_cwd_outside_root_and_protected_is_denied_over_htt
         auth,
     };
 
-    // Reader with cwd outside root -> PermissionDenied (not NotFound)
+    // Reader with cwd outside root -> PermissionDenied
     let r_out = tool(
         &f,
         &reader_rooted,
-        "Read",
-        json!({ "cwd": outside.path().to_string_lossy(), "path": "a.txt" }),
+        "Explore",
+        json!({ "cwd": outside.path().to_string_lossy(), "code": r#"await tools.read({ path: "a.txt" });"# }),
     )
     .await;
     assert_eq!(r_out["result"]["isError"], true, "{r_out}");
@@ -1032,8 +1299,8 @@ async fn restricted_credential_cwd_outside_root_and_protected_is_denied_over_htt
     let r_prot = tool(
         &f,
         &reader_rooted,
-        "Read",
-        json!({ "cwd": protected.to_string_lossy(), "path": "a.txt" }),
+        "Explore",
+        json!({ "cwd": protected.to_string_lossy(), "code": r#"await tools.read({ path: "a.txt" });"# }),
     )
     .await;
     assert_eq!(r_prot["result"]["isError"], true, "{r_prot}");
@@ -1094,4 +1361,337 @@ async fn host_header_rejects_at_sign_and_accepts_uppercase_localhost() {
         .unwrap();
     let ok_resp = f.app.clone().oneshot(ok_req).await.unwrap();
     assert_eq!(ok_resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn outer_cancel_and_tasks_enforce_empty_cell_readonly_cancel_and_limit_bounds() {
+    let f = fixture(240);
+
+    // Empty/whitespace cell_id returns InvalidArguments with signature hint.
+    let empty_cancel = tool(&f, &f.a, "Cancel", json!({"cell_id": "   "})).await;
+    assert_eq!(empty_cancel["result"]["isError"], true);
+    let empty_text = empty_cancel["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        empty_text.contains("Provide exactly one") && empty_text.contains("Signature:"),
+        "{empty_text}"
+    );
+
+    // Read-only credential can cancel its own running Explore cell.
+    let started = tool(
+        &f,
+        &f.read,
+        "Explore",
+        json!({
+            "code": "await new Promise(r => setTimeout(r, 15000)); text('late');",
+            "yield_time_ms": 50
+        }),
+    )
+    .await;
+    assert_ne!(started["result"]["isError"], true, "{started}");
+    let cell_id = started["result"]["structuredContent"]["cell_id"]
+        .as_str()
+        .expect("running Explore cell_id")
+        .to_string();
+    let cancelled = tool(&f, &f.read, "Cancel", json!({"cell_id": cell_id})).await;
+    assert_ne!(cancelled["result"]["isError"], true, "{cancelled}");
+    assert_eq!(
+        cancelled["result"]["structuredContent"]["status"],
+        "terminated"
+    );
+
+    // Tasks rejects poll-only encoding without task_id and out-of-range limit bounds.
+    let bad_enc = tool(&f, &f.a, "Tasks", json!({"encoding": "utf8"})).await;
+    assert_eq!(bad_enc["result"]["isError"], true, "{bad_enc}");
+
+    let bad_list_limit = tool(&f, &f.a, "Tasks", json!({"limit": 201})).await;
+    assert_eq!(
+        bad_list_limit["result"]["isError"], true,
+        "{bad_list_limit}"
+    );
+
+    let bad_poll_limit = tool(
+        &f,
+        &f.a,
+        "Tasks",
+        json!({"task_id": uuid::Uuid::nil().to_string(), "limit": 2}),
+    )
+    .await;
+    assert_eq!(
+        bad_poll_limit["result"]["isError"], true,
+        "{bad_poll_limit}"
+    );
+}
+
+#[tokio::test]
+async fn default_cwd_preference_matches_initialize_info_and_relative_read() {
+    let base = tempfile::tempdir().unwrap();
+    let root_a = base.path().join("root-a");
+    let root_b = base.path().join("root-b");
+    let sub_b = root_b.join("sub");
+    let protected_b = root_b.join("secret-protected-dir");
+    let outside = base.path().join("outside-default-dir");
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&sub_b).unwrap();
+    std::fs::create_dir_all(&protected_b).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(root_a.join("marker.txt"), "from-a").unwrap();
+    std::fs::write(root_b.join("marker.txt"), "from-b").unwrap();
+    std::fs::write(sub_b.join("marker.txt"), "from-sub-b").unwrap();
+    std::fs::write(outside.join("marker.txt"), "from-outside").unwrap();
+
+    async fn check_case(
+        base: &std::path::Path,
+        default_cwd: std::path::PathBuf,
+        protected: Vec<std::path::PathBuf>,
+        roots: Vec<std::path::PathBuf>,
+        expected_cwd: &std::path::Path,
+        expected_marker: &str,
+        must_not_leak: Option<&std::path::Path>,
+    ) {
+        let case_dir = tempfile::tempdir_in(base).unwrap();
+        let auth = case_dir.path().join("credentials.json");
+        let mut store = Store::default();
+        let (cred_id, token) = store
+            .issue("agent", "Agent", vec!["*".into()], Some(600))
+            .unwrap();
+        store.credentials.get_mut(&cred_id).unwrap().roots = roots;
+        store.save(&auth).unwrap();
+
+        let config = Config {
+            listen: "127.0.0.1:1".parse().unwrap(),
+            auth_file: auth,
+            default_cwd,
+            state_dir: case_dir.path().join("state"),
+            ssh: None,
+            requests_per_minute: 240,
+            admin: None,
+            protected_paths: protected,
+            shell: Default::default(),
+            exec_limits: Default::default(),
+            durability: Default::default(),
+            js_engine: Default::default(),
+            default_max_output_tokens: None,
+        };
+        let hand = Hand::open(config).unwrap();
+        let app = crate::http::router(hand, CancellationToken::new());
+
+        let init_req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("host", "127.0.0.1")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {},
+                        "clientInfo": {"name": "test", "version": "1.0"}
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let init_res = app.clone().oneshot(init_req).await.unwrap();
+        assert_eq!(init_res.status(), StatusCode::OK);
+        let init_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(init_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let expected_str = crate::policy::clean_path(expected_cwd)
+            .to_string_lossy()
+            .into_owned();
+        let instructions = init_body["result"]["instructions"].as_str().unwrap_or("");
+        assert!(
+            instructions.contains(&format!("default cwd={expected_str}")),
+            "expected default cwd={expected_str} in instructions: {instructions}"
+        );
+        if let Some(secret_dir) = must_not_leak {
+            let secret_str = crate::policy::clean_path(secret_dir)
+                .to_string_lossy()
+                .into_owned();
+            assert!(
+                !instructions.contains(&secret_str),
+                "initialize instructions leaked forbidden default_cwd {secret_str}: {instructions}"
+            );
+        }
+
+        let call_req = Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("host", "127.0.0.1")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "Explore",
+                        "arguments": {
+                            "code": "const info = await tools.info({}); const r = await tools.read({ paths: ['marker.txt'] }); text(JSON.stringify({ default_cwd: info.default_cwd, text: r.files[0].text }));"
+                        }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let call_res = app.oneshot(call_req).await.unwrap();
+        assert_eq!(call_res.status(), StatusCode::OK);
+        let call_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(call_res.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_ne!(call_body["result"]["isError"], true, "{call_body}");
+        let raw_text = call_body["result"]["content"][0]["text"]
+            .as_str()
+            .expect("Explore content text");
+        let payload = raw_text
+            .split_once("Output:\n")
+            .map(|(_, body)| body)
+            .unwrap_or(raw_text)
+            .trim();
+        let value: Value = serde_json::from_str(payload).expect("Explore JSON payload");
+        assert_eq!(value["default_cwd"], expected_str);
+        assert!(
+            value["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains(expected_marker),
+            "expected {expected_marker} in {:?}",
+            value["text"]
+        );
+        if let Some(secret_dir) = must_not_leak {
+            let secret_str = crate::policy::clean_path(secret_dir)
+                .to_string_lossy()
+                .into_owned();
+            assert!(
+                !raw_text.contains(&secret_str),
+                "Info response leaked forbidden default_cwd {secret_str}: {raw_text}"
+            );
+        }
+    }
+
+    // 1a. default_cwd matches 2nd root -> initialize, Info, and relative read all use root_b.
+    check_case(
+        base.path(),
+        root_b.clone(),
+        vec![],
+        vec![root_a.clone(), root_b.clone()],
+        &root_b,
+        "from-b",
+        None,
+    )
+    .await;
+
+    // 1b. default_cwd is a subdirectory of 2nd root -> all three use sub_b.
+    check_case(
+        base.path(),
+        sub_b.clone(),
+        vec![],
+        vec![root_a.clone(), root_b.clone()],
+        &sub_b,
+        "from-sub-b",
+        None,
+    )
+    .await;
+
+    // 2. default_cwd outside credential roots -> fall back to roots[0] without leaking outside path.
+    check_case(
+        base.path(),
+        outside.clone(),
+        vec![],
+        vec![root_a.clone(), root_b.clone()],
+        &root_a,
+        "from-a",
+        Some(&outside),
+    )
+    .await;
+
+    // 3. default_cwd inside root_b but denied by protected_paths -> fall back to roots[0] without leaking.
+    check_case(
+        base.path(),
+        protected_b.clone(),
+        vec![protected_b.clone()],
+        vec![root_a.clone(), root_b.clone()],
+        &root_a,
+        "from-a",
+        Some(&protected_b),
+    )
+    .await;
+
+    // 4. Empty principal.roots -> use config.default_cwd directly.
+    check_case(
+        base.path(),
+        outside.clone(),
+        vec![],
+        vec![],
+        &outside,
+        "from-outside",
+        None,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn outer_tasks_inspects_file_mutation_task_and_rejects_poll_only_args() {
+    let f = fixture(240);
+
+    // Create a non-shell file-mutation task via Exec -> tools.write.
+    let write_res = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({
+            "code": "const r = await tools.write({ path: 'note.txt', update: { mode: 'create', content: 'hello\\n' } }); text(r.task_id);"
+        }),
+    )
+    .await;
+    assert_ne!(write_res["result"]["isError"], true, "{write_res}");
+    let raw_write = write_res["result"]["content"][0]["text"]
+        .as_str()
+        .expect("file mutation task_id");
+    let task_id = raw_write
+        .split_once("Output:\n")
+        .map(|(_, body)| body)
+        .unwrap_or(raw_write)
+        .trim()
+        .to_string();
+
+    // Pure status inspection via outer Tasks({ task_id }) succeeds for non-shell tasks.
+    let inspected = tool(&f, &f.a, "Tasks", json!({"task_id": task_id})).await;
+    assert_ne!(inspected["result"]["isError"], true, "{inspected}");
+    assert_eq!(
+        inspected["result"]["structuredContent"]["status"],
+        "completed"
+    );
+
+    // Passing poll-only output cursor args on a non-shell task returns a clear Tasks-oriented error.
+    let bad_poll = tool(
+        &f,
+        &f.a,
+        "Tasks",
+        json!({"task_id": task_id, "stdout_offset": 0}),
+    )
+    .await;
+    assert_eq!(bad_poll["result"]["isError"], true, "{bad_poll}");
+    let err_text = bad_poll["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        err_text.contains("Tasks({ task_id })"),
+        "expected Tasks hint in error: {err_text}"
+    );
 }

@@ -3,7 +3,7 @@
 use base64::Engine;
 use reach_mcp::{
     Config, ShellKind,
-    auth::{Principal, Profile, Store},
+    auth::{Principal, Store},
     catalog,
     code_mode::{CellStatus, ExecArgs, InputEntry, WaitArgs},
     engine::Hand,
@@ -19,18 +19,11 @@ fn open_worker_hand() -> (tempfile::TempDir, Hand, Principal, Principal) {
             "dev",
             "dev",
             vec!["read".into(), "exec".into(), "tasks".into()],
-            Profile::Code,
             Some(3600),
         )
         .unwrap();
     let (ro_id, _) = store
-        .issue(
-            "reader",
-            "reader",
-            vec!["read".into()],
-            Profile::Code,
-            Some(3600),
-        )
+        .issue("reader", "reader", vec!["read".into()], Some(3600))
         .unwrap();
     store.save(&auth_file).unwrap();
 
@@ -56,14 +49,12 @@ fn open_worker_hand() -> (tempfile::TempDir, Hand, Principal, Principal) {
         id: "dev".into(),
         scopes: vec!["read".into(), "exec".into(), "tasks".into()],
         roots: vec![],
-        profile: Profile::Code,
     };
     let ro = Principal {
         credential_id: ro_id,
         id: "reader".into(),
         scopes: vec!["read".into()],
         roots: vec![],
-        profile: Profile::Code,
     };
     (dir, hand, rw, ro)
 }
@@ -73,7 +64,7 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
     let (dir, hand, rw, ro) = open_worker_hand();
     std::fs::write(dir.path().join("hello.txt"), "from_disk\n").unwrap();
 
-    // A. Read-only Profile::Code guide omits `Exec` and marks shell/terminals scope-gated.
+    // A. Read-only guide omits `Exec` and marks shell/terminals scope-gated.
     let ro_guide = catalog::guide(&ro, dir.path(), ShellKind::Auto);
     assert!(ro_guide.contains("`Explore`"));
     assert!(!ro_guide.contains("`Exec`"), "{ro_guide}");
@@ -297,7 +288,7 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
     assert_eq!(rab.status, CellStatus::Completed, "{rab:?}");
     assert!(rab.render().0.contains("ERR:RangeError"), "{rab:?}");
 
-    // E. Wait(terminate=true) kills a spinning worker AND cancels its in-flight Shell task.
+    // E. Cancel(cell_id) kills a spinning worker AND cancels its in-flight Shell task.
     #[cfg(windows)]
     let sleep_cmd = "Start-Sleep -Seconds 30";
     #[cfg(not(windows))]
@@ -327,21 +318,13 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
     tokio::time::sleep(Duration::from_millis(200)).await;
     let term = hand
         .code_mode
-        .wait(
-            &rw,
-            WaitArgs {
-                cell_id: running.cell_id,
-                yield_time_ms: None,
-                max_tokens: None,
-                terminate: true,
-            },
-        )
+        .cancel_cell(&rw, &running.cell_id)
         .await
         .unwrap();
     assert_eq!(term.status, CellStatus::Terminated, "{term:?}");
     assert!(
         !term.is_error(),
-        "explicit Wait(terminate=true) must not be an error"
+        "explicit cancel_cell must not be an error"
     );
     for _ in 0..40 {
         if hand.code_mode.active_count() == 0 && hand.jobs.active_count() == 0 {
@@ -363,7 +346,6 @@ async fn worker_preserves_inputs_order_flushes_before_yield_and_isolates_credent
             "same-user",
             "same-user-1",
             vec!["read".into(), "write".into()],
-            Profile::Code,
             Some(3600),
         )
         .unwrap();
@@ -372,7 +354,6 @@ async fn worker_preserves_inputs_order_flushes_before_yield_and_isolates_credent
             "same-user",
             "same-user-2",
             vec!["read".into(), "write".into()],
-            Profile::Code,
             Some(3600),
         )
         .unwrap();
@@ -401,14 +382,12 @@ async fn worker_preserves_inputs_order_flushes_before_yield_and_isolates_credent
         id: "same-user".into(),
         scopes: vec!["read".into(), "write".into()],
         roots: vec![],
-        profile: Profile::Code,
     };
     let p2 = Principal {
         credential_id: cred2_id,
         id: "same-user".into(),
         scopes: vec!["read".into(), "write".into()],
         roots: vec![],
-        profile: Profile::Code,
     };
 
     // 1. INPUTS preserves insertion order across worker IPC.
@@ -481,7 +460,6 @@ async fn worker_preserves_inputs_order_flushes_before_yield_and_isolates_credent
                 cell_id: yielded.cell_id,
                 yield_time_ms: Some(15_000),
                 max_tokens: None,
-                terminate: false,
             },
         )
         .await

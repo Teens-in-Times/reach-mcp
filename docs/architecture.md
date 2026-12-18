@@ -11,7 +11,7 @@ permissions, annotations, descriptions and handler/planner bindings. The registr
 macro derives `Operation`, `Kind`, typed `Reply`, file-mutation dispatch, schema
 discovery and typed execution dispatch. Add an argument type and handler/planner,
 then register it once. There is no second handwritten signature list, permission
-map, schema validator or native/compact execution implementation.
+map, schema validator or separate outer execution implementation.
 
 Serde decodes the same types Schemars inspects. Tagged sums distinguish create,
 replace and append with different required fields. Bounded number/sequence types
@@ -20,9 +20,12 @@ capacity and process-state preconditions are runtime checks, not model hints.
 The initialized guide resolves generated schema references, sums and optional
 fields; detailed schema remains discoverable without repetition in every result.
 
-Reach exposes three per-credential tool modes: `code` (read-only `Explore`,
-full `Exec`, and `Wait`), `code_only` (`Exec` and `Wait`), and `native` (each
-permitted operation directly). All modes dispatch the same typed `Operation`.
+Reach exposes a unified, approval-friendly 5-tool Code Mode MCP surface
+filtered by credential scopes: read-only `Explore`, `Wait`, and `Tasks`
+(`readOnlyHint: true`), plus mutating `Exec` and `Cancel` (`readOnlyHint: false`).
+Legacy per-operation Native tool exposure and credential profiles are removed;
+all inner `tools.*` primitives and outer `Tasks`/`Cancel` calls dispatch the
+same typed `Operation`.
 The adapter serializes `Reply` only when constructing MCP content, and image
 bytes become native image blocks without duplication in structured metadata.
 Reach cannot control host prompt
@@ -144,7 +147,7 @@ destruction occurs on a different thread so draining cannot deadlock teardown.
 ## Authentication and deployment boundaries
 
 256-bit OS-random Bearer secrets are hashed with SHA-256 and compared in constant
-time. Scope/root/profile/expiry/revocation checks occur on each request. Principal
+time. Scope/root/expiry/revocation checks occur on each request. Principal
 is supplied by credentials, never by operation arguments. Loopback Host checks,
 Origin rejection and rate limits protect the private HTTP endpoint. This is not
 an OAuth authorization server. Remote traffic uses SSH; direct public deployment

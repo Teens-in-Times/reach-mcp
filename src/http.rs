@@ -1,7 +1,8 @@
 use crate::{
-    auth::{CachedStore, Principal, Profile},
+    auth::{CachedStore, Principal},
     catalog,
     engine::Hand,
+    operation::{Operation, OuterCancelArgs, OuterTasksArgs, TaskId},
 };
 use axum::{
     Router,
@@ -64,11 +65,17 @@ impl ServerHandler for Hand {
         let p = principal(&ctx)?;
         ctx.peer.set_peer_info(request.clone());
         let mut info = self.negotiate_initialize(&request)?;
-        info.instructions = Some(catalog::guide(
-            &p,
-            p.roots.first().unwrap_or(&self.config.default_cwd),
-            self.config.shell,
-        ));
+        let base_policy = self.base_policy.clone();
+        let cfg = self.config.clone();
+        let p_for_cwd = p.clone();
+        let default_cwd = tokio::task::spawn_blocking(move || {
+            crate::policy::clean_path(&base_policy.effective_default_cwd(&cfg, &p_for_cwd))
+        })
+        .await
+        .map_err(|_| {
+            ErrorData::internal_error("Failed to resolve default working directory", None)
+        })?;
+        info.instructions = Some(catalog::guide(&p, &default_cwd, self.config.shell));
         Ok(info)
     }
     async fn list_tools(
@@ -84,7 +91,6 @@ impl ServerHandler for Hand {
     fn get_tool(&self, name: &str) -> Option<Tool> {
         catalog::code_mode_placeholders()
             .into_iter()
-            .chain(catalog::tools())
             .find(|t| t.name == name)
     }
     async fn call_tool(
@@ -139,81 +145,163 @@ impl ServerHandler for Hand {
                 (stop, handle)
             };
 
-            if matches!(p.profile, Profile::Code | Profile::CodeOnly) {
-                enum CodeOp {
-                    Exec {
-                        read_only: bool,
-                        args: crate::code_mode::ExecArgs,
-                    },
-                    Wait(crate::code_mode::WaitArgs),
+            enum OuterOp {
+                Exec {
+                    read_only: bool,
+                    args: crate::code_mode::ExecArgs,
+                },
+                Wait(crate::code_mode::WaitArgs),
+                CancelCell(String),
+                Operation(Operation),
+            }
+            let decode_outer = |err: serde_json::Error| {
+                let mut f = crate::error::Failure::invalid(err.to_string());
+                if let Some(sig) = catalog::signature(&name) {
+                    f.recovery = format!("Signature: {sig}");
                 }
-                let code_op = match name.as_str() {
-                    "Explore" | "Exec" => {
-                        let args: crate::code_mode::ExecArgs =
-                            serde_json::from_value(arguments)
-                                .map_err(|e| crate::error::Failure::invalid(e.to_string()))?;
-                        CodeOp::Exec {
-                            read_only: name == "Explore",
-                            args,
+                f
+            };
+            let outer_op = match name.as_str() {
+                "Explore" | "Exec" => {
+                    let args: crate::code_mode::ExecArgs =
+                        serde_json::from_value(arguments).map_err(decode_outer)?;
+                    OuterOp::Exec {
+                        read_only: name == "Explore",
+                        args,
+                    }
+                }
+                "Wait" => {
+                    let args: crate::code_mode::WaitArgs =
+                        serde_json::from_value(arguments).map_err(decode_outer)?;
+                    OuterOp::Wait(args)
+                }
+                "Tasks" => {
+                    let args: OuterTasksArgs =
+                        serde_json::from_value(arguments).map_err(decode_outer)?;
+                    let is_non_shell_inspect = args.task_id.is_some_and(|tid| {
+                        args.stdout_offset.is_none()
+                            && args.stderr_offset.is_none()
+                            && !args.tail
+                            && args.encoding.is_none()
+                            && args.limit.is_none()
+                            && args.cwd.is_none()
+                            && self
+                                .jobs
+                                .owned_tool(&p.id, tid)
+                                .is_some_and(|k| k != crate::operation::Kind::Shell)
+                    });
+                    let op = if is_non_shell_inspect {
+                        Operation::Tasks(crate::operation::TasksArgs {
+                            task_id: args.task_id,
+                            cwd: None,
+                            limit: None,
+                            wait_seconds: args.wait_seconds,
+                        })
+                    } else {
+                        args.into_operation().map_err(|mut err| {
+                            if let Some(sig) = catalog::signature(&name) {
+                                err.recovery = format!("Signature: {sig}");
+                            }
+                            err
+                        })?
+                    };
+                    OuterOp::Operation(op)
+                }
+                "Cancel" => {
+                    let args: OuterCancelArgs =
+                        serde_json::from_value(arguments).map_err(decode_outer)?;
+                    match (args.cell_id, args.task_id) {
+                        (Some(cell_id), None) if !cell_id.trim().is_empty() => {
+                            OuterOp::CancelCell(cell_id)
+                        }
+                        (None, Some(task_id)) => {
+                            OuterOp::Operation(Operation::Cancel(TaskId { task_id }))
+                        }
+                        _ => {
+                            let mut err = crate::error::Failure::invalid(
+                                "Provide exactly one of `cell_id` or `task_id`",
+                            );
+                            if let Some(sig) = catalog::signature(&name) {
+                                err.recovery = format!("Signature: {sig}");
+                            }
+                            return Err(err);
                         }
                     }
-                    "Wait" => {
-                        let args: crate::code_mode::WaitArgs =
-                            serde_json::from_value(arguments)
-                                .map_err(|e| crate::error::Failure::invalid(e.to_string()))?;
-                        CodeOp::Wait(args)
-                    }
-                    _ => return Err(crate::error::Failure::invalid("Unknown code-mode tool")),
-                };
-                let (progress_stop, progress_task) = spawn_progress(audit_operation.clone());
-                let _progress_guard = progress_stop.clone().drop_guard();
-                let cell_res = match code_op {
-                    CodeOp::Exec { read_only, args } => {
-                        self.code_mode
-                            .execute(self.clone(), p.clone(), read_only, args)
-                            .await
-                    }
-                    CodeOp::Wait(args) => self.code_mode.wait(&p, args).await,
-                };
-                progress_stop.cancel();
-                if let Some(handle) = progress_task {
-                    let _ = handle.await;
                 }
-                let cell = cell_res?;
-                let (text, raw_images) = cell.render();
-                let images: Vec<ContentBlock> = raw_images
-                    .into_iter()
-                    .map(|(data, mime_type)| ContentBlock::image(data, mime_type))
-                    .collect();
-                let is_err = cell.is_error();
-                let value = serde_json::to_value(cell.structured_meta()).expect("cell meta");
-                return Ok((text, value, is_err, images));
-            }
+                _ => return Err(crate::error::Failure::invalid("Unknown tool")),
+            };
 
-            let op = crate::operation::Operation::decode(&name, arguments).map_err(|mut err| {
-                if err.code == crate::error::Code::InvalidArguments
-                    && let Some(sig) = catalog::signature(&name).filter(|_| p.allows(&name))
-                {
-                    err.recovery = format!("Signature: {sig}");
-                }
-                err
-            })?;
             let (progress_stop, progress_task) = spawn_progress(audit_operation.clone());
             let _progress_guard = progress_stop.clone().drop_guard();
-            let exec_result = self.execute_operation(&p, op).await;
-            progress_stop.cancel();
-            if let Some(handle) = progress_task {
-                let _ = handle.await;
+            match outer_op {
+                OuterOp::Exec { read_only, args } => {
+                    let cell_res = self
+                        .code_mode
+                        .execute(self.clone(), p.clone(), read_only, args)
+                        .await;
+                    progress_stop.cancel();
+                    if let Some(handle) = progress_task {
+                        let _ = handle.await;
+                    }
+                    let cell = cell_res?;
+                    let (text, raw_images) = cell.render();
+                    let images: Vec<ContentBlock> = raw_images
+                        .into_iter()
+                        .map(|(data, mime_type)| ContentBlock::image(data, mime_type))
+                        .collect();
+                    let is_err = cell.is_error();
+                    let value = serde_json::to_value(cell.structured_meta()).expect("cell meta");
+                    Ok((text, value, is_err, images))
+                }
+                OuterOp::Wait(args) => {
+                    let cell_res = self.code_mode.wait(&p, args).await;
+                    progress_stop.cancel();
+                    if let Some(handle) = progress_task {
+                        let _ = handle.await;
+                    }
+                    let cell = cell_res?;
+                    let (text, raw_images) = cell.render();
+                    let images: Vec<ContentBlock> = raw_images
+                        .into_iter()
+                        .map(|(data, mime_type)| ContentBlock::image(data, mime_type))
+                        .collect();
+                    let is_err = cell.is_error();
+                    let value = serde_json::to_value(cell.structured_meta()).expect("cell meta");
+                    Ok((text, value, is_err, images))
+                }
+                OuterOp::CancelCell(cell_id) => {
+                    let cell_res = self.code_mode.cancel_cell(&p, &cell_id).await;
+                    progress_stop.cancel();
+                    if let Some(handle) = progress_task {
+                        let _ = handle.await;
+                    }
+                    let cell = cell_res?;
+                    let (text, raw_images) = cell.render();
+                    let images: Vec<ContentBlock> = raw_images
+                        .into_iter()
+                        .map(|(data, mime_type)| ContentBlock::image(data, mime_type))
+                        .collect();
+                    let is_err = cell.is_error();
+                    let value = serde_json::to_value(cell.structured_meta()).expect("cell meta");
+                    Ok((text, value, is_err, images))
+                }
+                OuterOp::Operation(op) => {
+                    let exec_result = self.execute_operation(&p, op).await;
+                    progress_stop.cancel();
+                    if let Some(handle) = progress_task {
+                        let _ = handle.await;
+                    }
+                    let reply = exec_result?;
+                    let images: Vec<ContentBlock> = reply
+                        .images()
+                        .into_iter()
+                        .map(|i| ContentBlock::image(i.data.clone(), i.mime_type.clone()))
+                        .collect();
+                    let text = crate::format::reply(&reply);
+                    let value = serde_json::to_value(&reply).expect("typed reply");
+                    Ok((text, value, reply.execution_failed(), images))
+                }
             }
-            let reply = exec_result?;
-            let images: Vec<ContentBlock> = reply
-                .images()
-                .into_iter()
-                .map(|i| ContentBlock::image(i.data.clone(), i.mime_type.clone()))
-                .collect();
-            let text = crate::format::reply(&reply);
-            let value = serde_json::to_value(&reply).expect("typed reply");
-            Ok((text, value, reply.execution_failed(), images))
         }
         .await;
         let (text, value, error, images) = match outcome {

@@ -1,7 +1,6 @@
 //! Typed wire results. JSON conversion happens at the transport boundary.
 use crate::util::is_false;
 use crate::{
-    auth::Profile,
     changes::Receipt,
     jobs::{List, Report},
     terminal,
@@ -78,7 +77,6 @@ pub struct Info {
     pub roots: Vec<PathBuf>,
     pub principal: String,
     pub scopes: Vec<String>,
-    pub profile: Profile,
     pub js_engine: &'static str,
     pub stateless_http: bool,
     pub pty: bool,

@@ -1,6 +1,6 @@
 use crate::{
     Config,
-    auth::{self, Profile, Store},
+    auth::{self, Store},
     config::AdminConfig,
     engine::Hand,
 };
@@ -32,13 +32,7 @@ fn fixture_with_login_limit(login_limit: Option<usize>) -> Fixture {
     let auth = private.join("credentials.json");
     let mut store = Store::default();
     let (_, token) = store
-        .issue(
-            "agent",
-            "Agent",
-            vec!["read".into()],
-            Profile::Code,
-            Some(600),
-        )
+        .issue("agent", "Agent", vec!["read".into()], Some(600))
         .unwrap();
     store.save(&auth).unwrap();
     std::fs::write(private.join("secret.txt"), "NEVER_LEAK_PRIVATE_MARKER").unwrap();
@@ -289,7 +283,7 @@ async fn management_issues_rotates_and_revokes_without_restarting() {
     let (s, created, _) = request(
         &f,
         "/api/credentials",
-        Some(json!({"label":"New client","scopes":["read","tasks"],"profile":"code","roots":[f.config.default_cwd],"ttl_hours":24,"remote":false})),
+        Some(json!({"label":"New client","scopes":["read","tasks"],"roots":[f.config.default_cwd],"ttl_hours":24,"remote":false})),
         Some(&cookie),
         Some(&session),
         Some(&csrf),
@@ -446,7 +440,6 @@ async fn admin_updates_credential_roots_live_without_restarting() {
         Some(json!({
             "label": "Scoped agent",
             "scopes": ["read"],
-            "profile": "code",
             "roots": [f.config.default_cwd],
             "ttl_hours": 24,
             "remote": false
@@ -633,7 +626,6 @@ async fn admin_state_exposes_diagnostics_custom_principal_and_terminal_close() {
             "label": "Shared team agent",
             "principal": "shared-team",
             "scopes": ["read", "exec", "terminal", "tasks"],
-            "profile": "code",
             "roots": [&f.config.default_cwd],
             "ttl_hours": 24,
             "remote": false
@@ -833,25 +825,13 @@ async fn rotate_rejects_expired_key_and_preserves_never_expiring_key() {
     // 1. Insert an expired credential and verify rotate rejects it.
     let mut store = Store::load(&f.config.auth_file).unwrap();
     let (expired_id, _) = store
-        .issue(
-            "exp-user",
-            "Expired",
-            vec!["read".into()],
-            Profile::Code,
-            Some(60),
-        )
+        .issue("exp-user", "Expired", vec!["read".into()], Some(60))
         .unwrap();
     store.credentials.get_mut(&expired_id).unwrap().expires_at =
         Some(auth::now().saturating_sub(10));
     // 2. Insert a never-expiring credential (`expires_at: None`).
     let (forever_id, _) = store
-        .issue(
-            "forever-user",
-            "Forever",
-            vec!["read".into()],
-            Profile::Code,
-            None,
-        )
+        .issue("forever-user", "Forever", vec!["read".into()], None)
         .unwrap();
     store.save(&f.config.auth_file).unwrap();
 

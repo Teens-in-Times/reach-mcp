@@ -127,25 +127,15 @@
         <input name="principal" maxlength="64" placeholder="留空自动生成；相同身份共享任务与终端">
       </label>
 
-      <div class="form-row">
-        <label>
-          工具权限
-          <select name="access">
-            <option value="exec">编码助手（推荐 · 读写与命令）</option>
-            <option value="full">全权限（含持久终端）</option>
-            <option value="write">项目读写</option>
-            <option value="read">项目只读</option>
-          </select>
-        </label>
-        <label>
-          工具呈现
-          <select name="profile">
-            <option value="code">Code Mode 读写分离 · 推荐</option>
-            <option value="code_only">纯 Code Mode（Exec/Wait · 全自动）</option>
-            <option value="native">原生全展开</option>
-          </select>
-        </label>
-      </div>
+      <label>
+        工具权限
+        <select name="access">
+          <option value="exec">编码助手（推荐 · 读写与命令）</option>
+          <option value="full">全权限（含持久终端）</option>
+          <option value="write">项目读写</option>
+          <option value="read">项目只读</option>
+        </select>
+      </label>
 
       <label>
         工作目录
@@ -176,7 +166,7 @@
       </div>
 
       <p class="help">
-        Code Mode 基于独立 V8 沙箱运行 ES 模块 JS，一次往返编排多次工具调用；<code>code</code> 拆分 <code>Explore</code>/<code>Exec</code>/<code>Wait</code> 便于区分读写审批；<code>code_only</code> 仅暴露 <code>Exec</code>/<code>Wait</code> 适合全自动客户端；<code>native</code> 直接展开全部原子工具。
+        统一采用审批友好的 5 工具 Code Mode 暴露面：只读免审批组 <code>Explore</code> / <code>Wait</code> / <code>Tasks</code>，变更审批组 <code>Exec</code> / <code>Cancel</code>；凭证权限 scope 自动控制 JS 运行时内可见的 <code>tools.*</code> 能力。
       </p>
 
       <div class="dialog-actions">
@@ -215,7 +205,7 @@
       </div>
       <button class="close" type="button" data-close="secret-dialog" aria-label="关闭">×</button>
     </div>
-    <p class="muted small">密钥只在此显示。关闭后无法找回，丢失时请轮换。</p>
+    <p class="muted small">密钥只在此显示。关闭后无法找回，丢失时请轮换。Antigravity 全局配置路径：<code>~/.gemini/config/mcp_config.json</code>（旧版 <code>~/.gemini/antigravity/mcp_config.json</code>）。</p>
     <textarea id="connection-config" rows="12" readonly spellcheck="false" aria-label="MCP 连接配置"></textarea>
     <div class="dialog-actions">
       <button type="button" class="secondary" id="copy-secret">仅复制密钥</button>

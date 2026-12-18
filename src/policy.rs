@@ -353,9 +353,49 @@ impl BasePolicy {
     pub fn invalidate_roots(&self) {
         self.root_cache.lock().expect("policy root cache").clear();
     }
+
+    /// Pick the principal's effective default working directory:
+    /// prefer `config.default_cwd` whenever it is an existing directory permitted by
+    /// `Policy::with_base` (inside an authorized root and outside all denied/protected paths);
+    /// otherwise fall back to `p.roots[0]`.
+    pub fn effective_default_cwd(
+        &self,
+        config: &crate::Config,
+        p: &crate::auth::Principal,
+    ) -> PathBuf {
+        if p.roots.is_empty() {
+            return config.default_cwd.clone();
+        }
+        match Policy::with_base(self, config, p) {
+            Ok(pol) => pol.effective_default_cwd(config, p),
+            Err(_) => p.roots[0].clone(),
+        }
+    }
 }
 
 impl Policy {
+    /// Pick the principal's effective default working directory using this already-constructed
+    /// `Policy`: prefer `config.default_cwd` only when it resolves to an existing directory
+    /// inside an authorized root and outside denied/protected paths; otherwise fall back to
+    /// `p.roots[0]`.
+    pub fn effective_default_cwd(
+        &self,
+        config: &crate::Config,
+        p: &crate::auth::Principal,
+    ) -> PathBuf {
+        if p.roots.is_empty() {
+            return config.default_cwd.clone();
+        }
+        let permitted = self
+            .check_canonical(&config.default_cwd)
+            .is_ok_and(|canon| canon.is_dir());
+        if permitted {
+            config.default_cwd.clone()
+        } else {
+            p.roots[0].clone()
+        }
+    }
+
     #[cfg(test)]
     pub fn unrestricted_for_test(root: &Path) -> Self {
         let canon = std::fs::canonicalize(root).unwrap();
@@ -707,5 +747,71 @@ mod tests {
                 "expected {bad:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn effective_default_cwd_prefers_config_default_when_permitted_by_roots() {
+        let base_dir = tempfile::tempdir().unwrap();
+        let root_a = base_dir.path().join("a");
+        let root_b = base_dir.path().join("b");
+        let sub_b = root_b.join("work");
+        let protected_b = root_b.join("secret");
+        let outside = base_dir.path().join("out");
+        let state_dir = base_dir.path().join("state");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&sub_b).unwrap();
+        std::fs::create_dir_all(&protected_b).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let make_cfg = |default_cwd: PathBuf| crate::Config {
+            listen: "127.0.0.1:1".parse().unwrap(),
+            auth_file: state_dir.join("credentials.json"),
+            default_cwd,
+            state_dir: state_dir.clone(),
+            ssh: None,
+            requests_per_minute: 240,
+            admin: None,
+            protected_paths: vec![protected_b.clone()],
+            shell: Default::default(),
+            exec_limits: Default::default(),
+            durability: Default::default(),
+            js_engine: Default::default(),
+            default_max_output_tokens: None,
+        };
+        let make_principal = |roots: Vec<PathBuf>| crate::auth::Principal {
+            credential_id: "cred1".into(),
+            id: "agent".into(),
+            scopes: vec!["read".into()],
+            roots,
+        };
+
+        let p = make_principal(vec![root_a.clone(), root_b.clone()]);
+
+        // config.default_cwd matches second root -> prefer config.default_cwd over roots[0].
+        let cfg = make_cfg(root_b.clone());
+        let base = BasePolicy::new(&cfg).unwrap();
+        assert_eq!(base.effective_default_cwd(&cfg, &p), root_b);
+
+        // config.default_cwd is a subdirectory of second root -> still preferred.
+        let cfg = make_cfg(sub_b.clone());
+        assert_eq!(base.effective_default_cwd(&cfg, &p), sub_b);
+
+        // config.default_cwd is inside a root but denied by protected_paths -> fall back to roots[0].
+        let cfg = make_cfg(protected_b.clone());
+        assert_eq!(base.effective_default_cwd(&cfg, &p), root_a);
+
+        // config.default_cwd inside root_b but nonexistent -> fall back to roots[0].
+        let missing_b = root_b.join("does-not-exist");
+        let cfg = make_cfg(missing_b);
+        assert_eq!(base.effective_default_cwd(&cfg, &p), root_a);
+
+        // config.default_cwd outside all roots -> fall back to roots[0].
+        let cfg = make_cfg(outside.clone());
+        assert_eq!(base.effective_default_cwd(&cfg, &p), root_a);
+
+        // Empty roots -> use config.default_cwd directly.
+        let p_empty = make_principal(vec![]);
+        assert_eq!(base.effective_default_cwd(&cfg, &p_empty), outside);
     }
 }

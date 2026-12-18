@@ -1,8 +1,5 @@
 use super::*;
-use crate::{
-    Config, ShellKind,
-    auth::{Profile, Store},
-};
+use crate::{Config, ShellKind, auth::Store};
 use base64::Engine;
 
 struct TestEnv {
@@ -43,14 +40,13 @@ impl TestEnv {
         }
     }
 
-    fn issue(&self, id: &str, scopes: &[&str], profile: Profile) -> Principal {
+    fn issue(&self, id: &str, scopes: &[&str]) -> Principal {
         let mut store = Store::load(&self.auth_file).unwrap();
         let (cred_id, _) = store
             .issue(
                 id,
                 id,
                 scopes.iter().map(|s| (*s).into()).collect(),
-                profile,
                 Some(3600),
             )
             .unwrap();
@@ -60,13 +56,12 @@ impl TestEnv {
             id: id.into(),
             scopes: scopes.iter().map(|s| (*s).into()).collect(),
             roots: vec![],
-            profile,
         }
     }
 }
 
 #[test]
-fn pragma_parsing_bom_and_profile_aliases() {
+fn pragma_parsing_and_bom() {
     let p = parse_exec_source(
         "\u{feff}// @exec: {\"yield_time_ms\": 2500, \"max_output_tokens\": 512}\r\ntext('hi');",
         None,
@@ -90,20 +85,6 @@ fn pragma_parsing_bom_and_profile_aliases() {
     assert!(parse_exec_source("// @exec: {\"unknown\": 1}\ntext(1);", None, None).is_err());
     assert!(parse_exec_source("// @exec: {\"yield_time_ms\": 100}\n", None, None).is_err());
 
-    // Legacy v0.5.0 profile names deserialize cleanly to Profile::Code.
-    assert_eq!(
-        serde_json::from_str::<Profile>("\"balanced\"").unwrap(),
-        Profile::Code
-    );
-    assert_eq!(
-        serde_json::from_str::<Profile>("\"compact\"").unwrap(),
-        Profile::Code
-    );
-    assert_eq!(
-        serde_json::from_str::<Profile>("\"code_only\"").unwrap(),
-        Profile::CodeOnly
-    );
-
     // Optional args rendered with `args?:` and nested Recover versions not collapsed to `any`.
     let specs = schema::build_specs(&catalog::tools());
     let tasks = specs.iter().find(|s| s.js_name == "tasks").unwrap();
@@ -123,9 +104,9 @@ fn pragma_parsing_bom_and_profile_aliases() {
 #[tokio::test]
 async fn text_console_store_load_and_principal_isolation() {
     let env = TestEnv::new();
-    let alice = env.issue("alice", &["*"], Profile::Code);
-    let alice_ro = env.issue("alice", &["read"], Profile::Code);
-    let bob = env.issue("bob", &["*"], Profile::Code);
+    let alice = env.issue("alice", &["*"]);
+    let alice_ro = env.issue("alice", &["read"]);
+    let bob = env.issue("bob", &["*"]);
 
     let out = env
         .hand
@@ -235,7 +216,7 @@ async fn concurrent_tools_as_settled_readonly_and_failed_mutation_rejects() {
     let env = TestEnv::new();
     std::fs::write(env.dir.path().join("a.txt"), "alpha\n").unwrap();
     std::fs::write(env.dir.path().join("b.txt"), "beta\n").unwrap();
-    let p = env.issue("dev", &["*"], Profile::Code);
+    let p = env.issue("dev", &["*"]);
 
     let out = env
         .hand
@@ -344,8 +325,8 @@ async fn concurrent_tools_as_settled_readonly_and_failed_mutation_rejects() {
 #[tokio::test]
 async fn yield_wait_uniform_error_and_exit_preserve_store() {
     let env = TestEnv::new();
-    let p = env.issue("dev", &["read"], Profile::Code);
-    let other = env.issue("other", &["read"], Profile::Code);
+    let p = env.issue("dev", &["read"]);
+    let other = env.issue("other", &["read"]);
 
     let first = env
         .hand
@@ -375,15 +356,7 @@ async fn yield_wait_uniform_error_and_exit_preserve_store() {
     let err_other = env
         .hand
         .code_mode
-        .wait(
-            &other,
-            WaitArgs {
-                cell_id: first.cell_id.clone(),
-                yield_time_ms: Some(100),
-                max_tokens: None,
-                terminate: true,
-            },
-        )
+        .cancel_cell(&other, &first.cell_id)
         .await
         .unwrap_err();
     let err_missing = env
@@ -395,7 +368,6 @@ async fn yield_wait_uniform_error_and_exit_preserve_store() {
                 cell_id: "cell-doesnotexist".into(),
                 yield_time_ms: Some(100),
                 max_tokens: None,
-                terminate: false,
             },
         )
         .await
@@ -412,7 +384,6 @@ async fn yield_wait_uniform_error_and_exit_preserve_store() {
                 cell_id: first.cell_id,
                 yield_time_ms: Some(5000),
                 max_tokens: None,
-                terminate: false,
             },
         )
         .await
@@ -470,7 +441,7 @@ async fn yield_wait_uniform_error_and_exit_preserve_store() {
 #[tokio::test]
 async fn limits_termination_shell_cancel_revocation_and_image_validation() {
     let env = TestEnv::new();
-    let p = env.issue("dev", &["read", "exec", "tasks"], Profile::Code);
+    let p = env.issue("dev", &["read", "exec", "tasks"]);
 
     // Infinite loop yields and terminates cleanly.
     let yielded = env
@@ -493,15 +464,7 @@ async fn limits_termination_shell_cancel_revocation_and_image_validation() {
     let stopped = env
         .hand
         .code_mode
-        .wait(
-            &p,
-            WaitArgs {
-                cell_id: yielded.cell_id,
-                yield_time_ms: None,
-                max_tokens: None,
-                terminate: true,
-            },
-        )
+        .cancel_cell(&p, &yielded.cell_id)
         .await
         .unwrap();
     assert_eq!(stopped.status, CellStatus::Terminated);
@@ -632,7 +595,7 @@ async fn limits_termination_shell_cancel_revocation_and_image_validation() {
     }
 
     // Live revocation stops subsequent nested tools.* inside an already-running cell.
-    let rev_p = env.issue("rev", &["read"], Profile::Code);
+    let rev_p = env.issue("rev", &["read"]);
     let running = env
         .hand
         .code_mode
@@ -671,7 +634,6 @@ async fn limits_termination_shell_cancel_revocation_and_image_validation() {
                 cell_id: running.cell_id,
                 yield_time_ms: Some(3000),
                 max_tokens: None,
-                terminate: false,
             },
         )
         .await
@@ -708,15 +670,7 @@ async fn limits_termination_shell_cancel_revocation_and_image_validation() {
     let _ = env
         .hand
         .code_mode
-        .wait(
-            &p,
-            WaitArgs {
-                cell_id: sh_cell.cell_id,
-                yield_time_ms: None,
-                max_tokens: None,
-                terminate: true,
-            },
-        )
+        .cancel_cell(&p, &sh_cell.cell_id)
         .await
         .unwrap();
     for _ in 0..120 {
@@ -735,7 +689,7 @@ async fn limits_termination_shell_cancel_revocation_and_image_validation() {
 #[tokio::test]
 async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
     let env = TestEnv::new();
-    let p = env.issue("dev", &["read", "exec", "tasks"], Profile::Code);
+    let p = env.issue("dev", &["read", "exec", "tasks"]);
 
     #[cfg(windows)]
     let sleep_cmd = "Start-Sleep -Seconds 30";
@@ -765,15 +719,7 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
     let _ = env
         .hand
         .code_mode
-        .wait(
-            &p,
-            WaitArgs {
-                cell_id: null_op_cell.cell_id,
-                yield_time_ms: None,
-                max_tokens: None,
-                terminate: true,
-            },
-        )
+        .cancel_cell(&p, &null_op_cell.cell_id)
         .await
         .unwrap();
     for _ in 0..120 {
@@ -869,7 +815,6 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
                 cell_id: faf.cell_id,
                 yield_time_ms: Some(1000),
                 max_tokens: None,
-                terminate: false,
             },
         )
         .await
@@ -962,7 +907,7 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
 #[tokio::test]
 async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
     let env = TestEnv::new();
-    let p = env.issue("dev", &["read", "write", "exec", "tasks"], Profile::Code);
+    let p = env.issue("dev", &["read", "write", "exec", "tasks"]);
 
     #[cfg(windows)]
     let sleep_cmd = "Start-Sleep -Seconds 30";
@@ -1193,15 +1138,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
     let _ = env
         .hand
         .code_mode
-        .wait(
-            &p,
-            WaitArgs {
-                cell_id: hog.cell_id,
-                yield_time_ms: None,
-                max_tokens: None,
-                terminate: true,
-            },
-        )
+        .cancel_cell(&p, &hog.cell_id)
         .await
         .unwrap();
     for _ in 0..40 {
@@ -1247,15 +1184,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
     let _ = env
         .hand
         .code_mode
-        .wait(
-            &p,
-            WaitArgs {
-                cell_id: queued.cell_id,
-                yield_time_ms: None,
-                max_tokens: None,
-                terminate: true,
-            },
-        )
+        .cancel_cell(&p, &queued.cell_id)
         .await
         .unwrap();
     for _ in 0..40 {
@@ -1270,7 +1199,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
     );
 
     // F19: Pre-cancelled TerminalOpen fails without creating a terminal session.
-    let term_p = env.issue("term_dev", &["terminal"], Profile::Code);
+    let term_p = env.issue("term_dev", &["terminal"]);
     let Err(term_err) = env
         .hand
         .execute_for_cancellable(
@@ -1289,7 +1218,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
     assert!(env.hand.terminals.list("term_dev").is_empty());
 
     // F4: Denied (revoked) nested tool calls write audit rows with ok=false.
-    let rev = env.issue("audit_rev", &["read"], Profile::Code);
+    let rev = env.issue("audit_rev", &["read"]);
     let rev_cell = env
         .hand
         .code_mode
@@ -1327,7 +1256,6 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
                 cell_id: rev_cell.cell_id,
                 yield_time_ms: Some(5000),
                 max_tokens: None,
-                terminate: false,
             },
         )
         .await
@@ -1353,7 +1281,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
         .hand
         .code_mode
         .set_cell_lifetime_for_test(Duration::from_millis(150));
-    let sp = short_env.issue("short", &["read"], Profile::Code);
+    let sp = short_env.issue("short", &["read"]);
     let expired = short_env
         .hand
         .code_mode
@@ -1509,7 +1437,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
 #[tokio::test]
 async fn inputs_global_is_frozen_null_proto_validated_and_guides_match_scope() {
     let env = TestEnv::new();
-    let p = env.issue("dev", &["read", "write"], Profile::Code);
+    let p = env.issue("dev", &["read", "write"]);
 
     let tricky = "C:\\Users\\app\\config\r\n`backticks` ${not_interp} \"quotes\" 'single' 中文";
     let inputs = vec![
@@ -1757,7 +1685,7 @@ async fn inputs_global_is_frozen_null_proto_validated_and_guides_match_scope() {
     assert!(no_term_guide.contains("Shell requires `exec`"));
     assert!(!no_term_guide.contains("sandboxed V8 isolate"));
     assert!(no_term_guide.contains("INPUTS"));
-    let with_term = env.issue("term", &["read", "exec", "terminal"], Profile::Code);
+    let with_term = env.issue("term", &["read", "exec", "terminal"]);
     assert!(
         catalog::guide(&with_term, env.dir.path(), ShellKind::Auto)
             .contains("persistent terminals are separate resources")
@@ -1789,7 +1717,7 @@ async fn inputs_global_is_frozen_null_proto_validated_and_guides_match_scope() {
             spec.ts_signature
         );
     }
-    let full = env.issue("full", &["read", "write", "exec", "tasks"], Profile::Code);
+    let full = env.issue("full", &["read", "write", "exec", "tasks"]);
     let full_desc = render_tool_description(
         "Exec",
         &env.hand.code_mode.enabled_specs(&full, false),
@@ -1802,8 +1730,8 @@ async fn inputs_global_is_frozen_null_proto_validated_and_guides_match_scope() {
 #[tokio::test]
 async fn v070_cell_cwd_metadata_only_delete_rename_and_error_dedup() {
     let env = TestEnv::new();
-    let p = env.issue("dev", &["read", "write", "exec", "tasks"], Profile::Code);
-    let ro = env.issue("ro", &["read"], Profile::Code);
+    let p = env.issue("dev", &["read", "write", "exec", "tasks"]);
+    let ro = env.issue("ro", &["read"]);
 
     // 1. Error prefix deduplication.
     let err1 = env
@@ -2040,7 +1968,7 @@ async fn dual_engine_parity_and_v072_ergonomics() {
 
     // Schema declarations include array bounds and `js_engine` in Info.
     let env0 = TestEnv::with_engine(engines[0]);
-    let rw0 = env0.issue("schema", &["read", "write"], Profile::Code);
+    let rw0 = env0.issue("schema", &["read", "write"]);
     let mut specs_with_term = env0.hand.code_mode.enabled_specs(&rw0, false);
     if !specs_with_term.iter().any(|s| s.op_name == "Terminals") {
         specs_with_term.push(crate::code_mode::ToolSpecEntry {
@@ -2063,7 +1991,7 @@ async fn dual_engine_parity_and_v072_ergonomics() {
 
     for engine in engines {
         let env = TestEnv::with_engine(engine);
-        let p = env.issue("parity", &["read", "write"], Profile::Code);
+        let p = env.issue("parity", &["read", "write"]);
 
         // Cell 1: variadic text(), performance.now(), store/store_keys, structured err.code/recovery, info().js_engine.
         let c1 = env
@@ -2180,7 +2108,7 @@ async fn dual_engine_parity_and_v072_ergonomics() {
     #[cfg(feature = "js-quickjs")]
     {
         let env = TestEnv::with_engine(crate::JsEngine::QuickJs);
-        let p = env.issue("oom", &["read"], Profile::Code);
+        let p = env.issue("oom", &["read"]);
         let oom = env
             .hand
             .code_mode
@@ -2246,7 +2174,7 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
         crate::catalog::CODE_MODE_RUNTIME
     );
     let env0 = TestEnv::with_engine(engines[0]);
-    let rw0 = env0.issue("schema-v072", &["*"], Profile::Code);
+    let rw0 = env0.issue("schema-v072", &["*"]);
     let mut specs_with_term = env0.hand.code_mode.enabled_specs(&rw0, false);
     if !specs_with_term.iter().any(|s| s.op_name == "Terminals") {
         specs_with_term.push(crate::code_mode::ToolSpecEntry {
@@ -2270,7 +2198,7 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
     // 1. Infinite recursion fails cleanly without crashing the host, and next cell still runs.
     for engine in engines {
         let env = TestEnv::with_engine(engine);
-        let p = env.issue("rec", &["read", "write"], Profile::Code);
+        let p = env.issue("rec", &["read", "write"]);
         let rec = env
             .hand
             .code_mode
@@ -2310,7 +2238,7 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
     #[cfg(feature = "js-quickjs")]
     {
         let env = TestEnv::with_engine(crate::JsEngine::QuickJs);
-        let p = env.issue("qjs-exc", &["read"], Profile::Code);
+        let p = env.issue("qjs-exc", &["read"]);
         let cases = [
             "const o = { toString() { throw o; } }; throw o;",
             "globalThis.String = 42; throw { toString() { return 'x'; } };",
@@ -2357,7 +2285,7 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
     // 3. store(k, undefined) OOM/tombstone fix, 64 deletes + fresh write, and yield_control() coalescing.
     for engine in engines {
         let env = TestEnv::with_engine(engine);
-        let p = env.issue("store-yield", &["read", "write"], Profile::Code);
+        let p = env.issue("store-yield", &["read", "write"]);
 
         // 3a. Delete 1000 non-existent keys then write "keep" -> "keep" persists.
         let c1 = env
@@ -2487,7 +2415,6 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
                         cell_id: final_cy.cell_id,
                         yield_time_ms: Some(10_000),
                         max_tokens: None,
-                        terminate: false,
                     },
                 )
                 .await
@@ -2504,8 +2431,8 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
     // 4. Multi-credential isolation (same principal.id, distinct credential_id) + revoked store write.
     for engine in engines {
         let env = TestEnv::with_engine(engine);
-        let cred_a = env.issue("shared-user", &["read", "write"], Profile::Code);
-        let cred_b = env.issue("shared-user", &["read", "write"], Profile::Code);
+        let cred_a = env.issue("shared-user", &["read", "write"]);
+        let cred_b = env.issue("shared-user", &["read", "write"]);
         assert_eq!(cred_a.id, cred_b.id);
         assert_ne!(cred_a.credential_id, cred_b.credential_id);
 
@@ -2570,15 +2497,7 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
         let cross_wait = env
             .hand
             .code_mode
-            .wait(
-                &cred_b,
-                WaitArgs {
-                    cell_id: yielded_a.cell_id.clone(),
-                    yield_time_ms: Some(500),
-                    max_tokens: None,
-                    terminate: true,
-                },
-            )
+            .cancel_cell(&cred_b, &yielded_a.cell_id)
             .await;
         assert!(
             cross_wait.is_err(),
@@ -2587,15 +2506,7 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
         let _ = env
             .hand
             .code_mode
-            .wait(
-                &cred_a,
-                WaitArgs {
-                    cell_id: yielded_a.cell_id,
-                    yield_time_ms: Some(2_000),
-                    max_tokens: None,
-                    terminate: true,
-                },
-            )
+            .cancel_cell(&cred_a, &yielded_a.cell_id)
             .await;
 
         // Revoking credential mid-cell prevents store() writes from persisting via merge_store.
@@ -2638,7 +2549,6 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
                     cell_id: rev_cell.cell_id,
                     yield_time_ms: Some(2_000),
                     max_tokens: None,
-                    terminate: false,
                 },
             )
             .await;
@@ -2677,7 +2587,7 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
     //    uncatchable exit(), resolve_tool prototype pollution, text()/console.log() alignment).
     for engine in engines {
         let env = TestEnv::with_engine(engine);
-        let p = env.issue("parity2", &["read", "write"], Profile::Code);
+        let p = env.issue("parity2", &["read", "write"]);
 
         // 5a. Hanging top-level await fails immediately instead of waiting for the 10-minute cap.
         let t0 = std::time::Instant::now();
@@ -2870,7 +2780,7 @@ async fn phase2_shell_wait_inheritance_background_footnote_and_config_default_to
     let p_tok = {
         let mut store = Store::load(&auth_file).unwrap();
         let (cred_id, _) = store
-            .issue("tok", "tok", vec!["*".into()], Profile::Code, Some(3600))
+            .issue("tok", "tok", vec!["*".into()], Some(3600))
             .unwrap();
         store.save(&auth_file).unwrap();
         Principal {
@@ -2878,7 +2788,6 @@ async fn phase2_shell_wait_inheritance_background_footnote_and_config_default_to
             id: "tok".into(),
             scopes: vec!["*".into()],
             roots: vec![],
-            profile: Profile::Code,
         }
     };
     let out_default = hand
@@ -2919,7 +2828,7 @@ async fn phase2_shell_wait_inheritance_background_footnote_and_config_default_to
 
     // 2. Shell wait_seconds inheritance from yield_time_ms + background footnote
     let env = TestEnv::new();
-    let p = env.issue("shell_p2", &["*"], Profile::Code);
+    let p = env.issue("shell_p2", &["*"]);
 
     #[cfg(unix)]
     let sleep_2s = r#"await tools.shell({ argv: ["sh", "-c", "sleep 2; echo done_ok"] })"#;
@@ -2980,7 +2889,7 @@ async fn phase2_shell_wait_inheritance_background_footnote_and_config_default_to
     assert!(
         rendered_bg.contains("[note: Shell task ")
             && rendered_bg
-                .contains("is still running in background; inspect via tools.poll({ task_id: \""),
+                .contains("is still running in background; inspect via Tasks({ task_id: \""),
         "expected background shell footnote: {rendered_bg}"
     );
 
@@ -3061,7 +2970,7 @@ async fn phase2_shell_wait_inheritance_background_footnote_and_config_default_to
     assert_eq!(finished_bg.status, CellStatus::Completed);
     let (rendered_fin, _) = finished_bg.render();
     assert!(
-        rendered_fin.contains("finished in background; inspect via tools.poll("),
+        rendered_fin.contains("finished in background; inspect via Tasks({ task_id: \""),
         "expected accurate finished-in-background footnote: {rendered_fin}"
     );
 }

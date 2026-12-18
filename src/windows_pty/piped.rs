@@ -398,3 +398,108 @@ fn spawn_piped_in_job_inner(
         stderr: stderr_read,
     })
 }
+
+pub struct DetachedProcess {
+    process: OwnedHandle,
+    pid: u32,
+}
+
+impl DetachedProcess {
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Non-blocking exit check: returns `Ok(None)` while running, or `Ok(Some(exit_code))` once exited.
+    pub fn try_wait(&self) -> io::Result<Option<u32>> {
+        match unsafe { WaitForSingleObject(self.process.as_raw_handle() as _, 0) } {
+            WAIT_TIMEOUT => Ok(None),
+            WAIT_OBJECT_0 => {
+                let mut code = 0u32;
+                if unsafe { GetExitCodeProcess(self.process.as_raw_handle() as _, &mut code) } == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(Some(code))
+            }
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+}
+
+/// Spawn a detached background daemon on Windows using `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`
+/// so ONLY `[NUL, stdout_file, stderr_file]` are inherited by the child process.
+/// Parent stdio pipe handles (e.g. `2>&1` or `subprocess.Popen(..., stdout=PIPE, stderr=STDOUT)`)
+/// are never leaked into the daemon, and the daemon is NOT attached to a parent Job Object.
+pub fn spawn_detached_with_stdio<S: AsRef<OsStr>>(
+    exe: &Path,
+    args: &[S],
+    stdout_file: File,
+    stderr_file: File,
+) -> Result<DetachedProcess> {
+    let exe_wide = wide(exe.as_os_str())?;
+    let mut command_line = Vec::new();
+    quote(exe.as_os_str(), &mut command_line)?;
+    for arg in args {
+        command_line.push(b' ' as u16);
+        quote(arg.as_ref(), &mut command_line)?;
+    }
+    command_line.push(0);
+    ensure!(
+        command_line.len() <= 32767,
+        "Windows command line exceeds 32767 UTF-16 code units"
+    );
+
+    let stdin_child = open_nul_read()?;
+    set_inheritable(&stdin_child)?;
+    set_inheritable(&stdout_file)?;
+    set_inheritable(&stderr_file)?;
+
+    let inherited: [HANDLE; 3] = [
+        stdin_child.as_raw_handle() as HANDLE,
+        stdout_file.as_raw_handle() as HANDLE,
+        stderr_file.as_raw_handle() as HANDLE,
+    ];
+    let mut attrs = Attributes::new(1)?;
+    attrs.set(
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+        inherited.as_ptr() as _,
+        mem::size_of_val(&inherited),
+    )?;
+
+    let mut startup: STARTUPINFOEXW = unsafe { mem::zeroed() };
+    startup.StartupInfo.cb = mem::size_of_val(&startup) as _;
+    startup.lpAttributeList = attrs.list;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = inherited[0];
+    startup.StartupInfo.hStdOutput = inherited[1];
+    startup.StartupInfo.hStdError = inherited[2];
+
+    let mut info: PROCESS_INFORMATION = unsafe { mem::zeroed() };
+    let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | EXTENDED_STARTUPINFO_PRESENT;
+    let spawned = unsafe {
+        CreateProcessW(
+            exe_wide.as_ptr(),
+            command_line.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            1,
+            flags,
+            ptr::null(),
+            ptr::null(),
+            &startup.StartupInfo,
+            &mut info,
+        )
+    };
+    if spawned == 0 {
+        anyhow::bail!("CreateProcessW: {}", io::Error::last_os_error());
+    }
+    drop(stdin_child);
+    drop(stdout_file);
+    drop(stderr_file);
+    let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess as _) };
+    let _thread = unsafe { OwnedHandle::from_raw_handle(info.hThread as _) };
+    Ok(DetachedProcess {
+        process,
+        pid: info.dwProcessId,
+    })
+}

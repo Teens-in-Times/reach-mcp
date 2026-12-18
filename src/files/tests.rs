@@ -529,7 +529,6 @@ fn v072_search_read_edit_cache_and_batch_fixes() {
         id: "alice".into(),
         scopes: vec!["read".into()],
         roots: vec![d.path().to_path_buf()],
-        profile: crate::auth::Profile::Code,
     };
     let restricted = Policy::new(&cfg, &principal).unwrap();
     let dir_args: ReadArgs =

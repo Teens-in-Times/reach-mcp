@@ -26,6 +26,8 @@ pub(crate) mod util;
 #[cfg(windows)]
 mod windows_pty;
 pub use config::{Config, Durability, JsEngine, ShellKind, SshConfig};
+#[cfg(windows)]
+pub use windows_pty::{DetachedProcess, spawn_detached_with_stdio};
 #[cfg(test)]
 mod admin_tests;
 #[cfg(test)]

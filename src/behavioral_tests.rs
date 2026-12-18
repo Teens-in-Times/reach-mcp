@@ -7,7 +7,7 @@
 
 use crate::{
     Config, ShellKind,
-    auth::{Principal, Profile, Store},
+    auth::{Principal, Store},
     catalog,
     code_mode::{CellStatus, ExecArgs, InputEntry, OutputItem, WaitArgs, schema},
     engine::Hand,
@@ -56,14 +56,13 @@ impl Harness {
         }
     }
 
-    fn issue(&self, id: &str, scopes: &[&str], profile: Profile, roots: Vec<PathBuf>) -> Principal {
+    fn issue(&self, id: &str, scopes: &[&str], roots: Vec<PathBuf>) -> Principal {
         let mut store = Store::load(&self.auth_file).expect("load auth");
         let (cred_id, _) = store
             .issue(
                 id,
                 id,
                 scopes.iter().map(|s| (*s).into()).collect(),
-                profile,
                 Some(3600),
             )
             .expect("issue credential");
@@ -76,7 +75,6 @@ impl Harness {
             id: id.into(),
             scopes: scopes.iter().map(|s| (*s).into()).collect(),
             roots,
-            profile,
         }
     }
 
@@ -186,7 +184,7 @@ async fn read_raw_rel_path_and_metadata_only_contracts() {
         batch_paths.push(rel);
     }
 
-    let p = h.issue("reader", &["read"], Profile::Code, vec![h.root.clone()]);
+    let p = h.issue("reader", &["read"], vec![h.root.clone()]);
 
     // 1. Default numbered vs raw: true (forward, JSON.parse, offset/limit, tail, >2000-char line).
     let numbered = reply_json(
@@ -406,12 +404,7 @@ async fn read_raw_rel_path_and_metadata_only_contracts() {
 #[tokio::test]
 async fn delete_rename_empty_dir_and_recover_contracts() {
     let h = Harness::new();
-    let p = h.issue(
-        "writer",
-        &["read", "write", "tasks"],
-        Profile::Code,
-        vec![h.root.clone()],
-    );
+    let p = h.issue("writer", &["read", "write", "tasks"], vec![h.root.clone()]);
 
     let bom_crlf = b"\xEF\xBB\xBFalpha\r\nbeta\r\n";
     let target = h.root.join("doc.txt");
@@ -785,12 +778,7 @@ async fn code_mode_cwd_isolation_inputs_proxy_and_tasks_limit_contracts() {
     std::fs::write(dir_a.join("who.txt"), "from-a\n").unwrap();
     std::fs::write(dir_b.join("who.txt"), "from-b\n").unwrap();
 
-    let p = h.issue(
-        "coder",
-        &["read", "tasks"],
-        Profile::Code,
-        vec![h.root.clone()],
-    );
+    let p = h.issue("coder", &["read", "tasks"], vec![h.root.clone()]);
 
     // 1. Concurrent Exec cells with different cwds stay isolated; per-call cwd override works.
     let (res_a, res_b) = tokio::join!(
@@ -847,12 +835,7 @@ async fn code_mode_cwd_isolation_inputs_proxy_and_tasks_limit_contracts() {
     assert_eq!(h.hand.code_mode.active_count(), 0);
 
     // 3. Live principal.roots revocation blocks subsequent nested calls inside cell cwd.
-    let p_live = h.issue(
-        "live",
-        &["read"],
-        Profile::Code,
-        vec![dir_a.clone(), dir_keep.clone()],
-    );
+    let p_live = h.issue("live", &["read"], vec![dir_a.clone(), dir_keep.clone()]);
     let keep_json = serde_json::to_string(dir_keep.to_str().unwrap()).unwrap();
     let yielded = h
         .hand
@@ -910,7 +893,6 @@ async fn code_mode_cwd_isolation_inputs_proxy_and_tasks_limit_contracts() {
                 cell_id: yielded.cell_id,
                 yield_time_ms: Some(5000),
                 max_tokens: None,
-                terminate: false,
             },
         )
         .await
@@ -1076,19 +1058,9 @@ async fn authorization_roots_and_recovery_ownership_contracts() {
     std::fs::create_dir_all(&outside_dir).unwrap();
     std::fs::write(h.root.join("inside.txt"), "hello\n").unwrap();
 
-    let ro = h.issue("ro", &["read"], Profile::Code, vec![h.root.clone()]);
-    let alice = h.issue(
-        "alice",
-        &["read", "write", "tasks"],
-        Profile::Code,
-        vec![h.root.clone()],
-    );
-    let bob = h.issue(
-        "bob",
-        &["read", "write", "tasks"],
-        Profile::Code,
-        vec![h.root.clone()],
-    );
+    let ro = h.issue("ro", &["read"], vec![h.root.clone()]);
+    let alice = h.issue("alice", &["read", "write", "tasks"], vec![h.root.clone()]);
+    let bob = h.issue("bob", &["read", "write", "tasks"], vec![h.root.clone()]);
 
     // 1. Read-only principal denied on all mutating/exec operations.
     let denied_calls = [
@@ -1205,7 +1177,6 @@ async fn schema_and_chained_sha_invariants() {
     let full = h.issue(
         "full",
         &["read", "write", "exec", "tasks"],
-        Profile::Code,
         vec![h.root.clone()],
     );
 
@@ -1359,8 +1330,8 @@ async fn schema_and_chained_sha_invariants() {
 #[tokio::test]
 async fn phase2_grep_snippet_context_bounds_and_edit_diagnostics() {
     let h = Harness::new();
-    let full = h.issue("p2", &["*"], Profile::Code, vec![]);
-    let write_only = h.issue("wo", &["write"], Profile::Code, vec![]);
+    let full = h.issue("p2", &["*"], vec![]);
+    let write_only = h.issue("wo", &["write"], vec![]);
 
     // 1. Grep snippet & context 0..=25 & out-of-range got N
     let lines: Vec<String> = (1..=30).map(|i| format!("line_{i:02}_content")).collect();

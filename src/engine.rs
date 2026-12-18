@@ -226,6 +226,7 @@ impl Hand {
     }
     fn resolve_cwd_blocking(
         config: &Config,
+        base_policy: &BasePolicy,
         requested: Option<&Path>,
         default_cwd: Option<&Path>,
         p: &Principal,
@@ -237,7 +238,10 @@ impl Hand {
         if let Some(req) = requested {
             Self::validate_cwd_component_form(req)?;
         }
-        let root_base = p.roots.first().unwrap_or(&config.default_cwd);
+        let root_base = match policy {
+            Some(pol) => pol.effective_default_cwd(config, p),
+            None => base_policy.effective_default_cwd(config, p),
+        };
         let base = match default_cwd {
             Some(d) if d.is_absolute() => d.to_path_buf(),
             Some(d) => root_base.join(d),
@@ -294,6 +298,7 @@ impl Hand {
             };
             Self::resolve_cwd_blocking(
                 &config,
+                &base_policy,
                 requested.as_deref(),
                 default_cwd.as_deref(),
                 &principal,
@@ -408,6 +413,7 @@ impl Hand {
                 let policy = Policy::with_base(&base_policy, &config, &principal)?;
                 let cwd = Self::resolve_cwd_blocking(
                     &config,
+                    &base_policy,
                     req_cwd.as_deref(),
                     default_cwd.as_deref(),
                     &principal,
@@ -463,6 +469,7 @@ impl Hand {
             };
             let cwd = Self::resolve_cwd_blocking(
                 &config,
+                &base_policy,
                 req_cwd.as_deref(),
                 default_cwd.as_deref(),
                 &principal,
@@ -572,10 +579,15 @@ impl Context<'_> {
                 .map(|r| crate::policy::clean_path(r))
                 .collect()
         };
-        let default_cwd = roots
-            .first()
-            .cloned()
-            .unwrap_or_else(|| crate::policy::clean_path(&self.hand.config.default_cwd));
+        let base_policy = self.hand.base_policy.clone();
+        let cfg = self.hand.config.clone();
+        let p_for_cwd = self.principal.clone();
+        let default_cwd = blocking(move || {
+            Ok(crate::policy::clean_path(
+                &base_policy.effective_default_cwd(&cfg, &p_for_cwd),
+            ))
+        })
+        .await?;
         let shell = self.hand.config.shell.resolve().as_str();
         let available_shells = crate::config::detected_shells().names();
         Ok(results::Info {
@@ -588,7 +600,6 @@ impl Context<'_> {
             roots,
             principal: self.principal.id.clone(),
             scopes: self.principal.scopes.clone(),
-            profile: self.principal.profile,
             js_engine: self.hand.code_mode.engine_name(),
             stateless_http: true,
             pty: true,
@@ -605,6 +616,7 @@ impl Context<'_> {
             let policy = Policy::with_base(&base_policy, &config, &principal)?;
             let cwd = Hand::resolve_cwd_blocking(
                 &config,
+                &base_policy,
                 a.cwd.as_deref(),
                 default_cwd.as_deref(),
                 &principal,
@@ -623,6 +635,7 @@ impl Context<'_> {
             let policy = Policy::with_base(&base_policy, &config, &principal)?;
             let cwd = Hand::resolve_cwd_blocking(
                 &config,
+                &base_policy,
                 a.cwd.as_deref(),
                 default_cwd.as_deref(),
                 &principal,
@@ -641,6 +654,7 @@ impl Context<'_> {
             let policy = Policy::with_base(&base_policy, &config, &principal)?;
             let cwd = Hand::resolve_cwd_blocking(
                 &config,
+                &base_policy,
                 a.cwd.as_deref(),
                 default_cwd.as_deref(),
                 &principal,
@@ -659,6 +673,7 @@ impl Context<'_> {
             let policy = Policy::with_base(&base_policy, &config, &principal)?;
             let cwd = Hand::resolve_cwd_blocking(
                 &config,
+                &base_policy,
                 a.cwd.as_deref(),
                 default_cwd.as_deref(),
                 &principal,
@@ -717,6 +732,7 @@ impl Context<'_> {
             let policy = Policy::with_base(&base_policy, &config, &principal)?;
             let cwd = Hand::resolve_cwd_blocking(
                 &config,
+                &base_policy,
                 a.cwd.as_deref(),
                 default_cwd.as_deref(),
                 &principal,
