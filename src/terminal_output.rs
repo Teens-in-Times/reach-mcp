@@ -191,6 +191,38 @@ impl Output {
             has_more: next < self.end,
         })
     }
+    fn collect_scrollback(&mut self, rows: u16, cols: u16, scrollback_lines: u16) -> Vec<String> {
+        let mut scrollback = Vec::new();
+        let mut sb_budget = 24000usize;
+        self.parser
+            .screen_mut()
+            .set_scrollback(scrollback_lines as usize);
+        let total = self.parser.screen().scrollback();
+        let height = rows as usize;
+        let mut collected = 0usize;
+        while collected < total {
+            let step = (total - collected).min(height);
+            let offset = collected + step;
+            self.parser.screen_mut().set_scrollback(offset);
+            let chunk: Vec<String> = self.parser.screen().rows(0, cols).take(step).collect();
+            let mut exhausted = false;
+            for line in chunk.into_iter().rev() {
+                if line.len() > sb_budget {
+                    exhausted = true;
+                    break;
+                }
+                sb_budget -= line.len();
+                scrollback.push(line);
+            }
+            if exhausted {
+                break;
+            }
+            collected += step;
+        }
+        self.parser.screen_mut().set_scrollback(0);
+        scrollback.reverse();
+        scrollback
+    }
     pub fn screen(
         &mut self,
         since: Option<&str>,
@@ -232,37 +264,11 @@ impl Output {
             lines.push(line);
             next += 1;
         }
-        let mut scrollback = Vec::new();
-        if scrollback_lines > 0 && !alternate_screen {
-            let mut sb_budget = 24000usize;
-            self.parser
-                .screen_mut()
-                .set_scrollback(scrollback_lines as usize);
-            let total = self.parser.screen().scrollback();
-            let height = rows as usize;
-            let mut collected = 0usize;
-            while collected < total {
-                let step = (total - collected).min(height);
-                let offset = collected + step;
-                self.parser.screen_mut().set_scrollback(offset);
-                let chunk: Vec<String> = self.parser.screen().rows(0, cols).take(step).collect();
-                let mut exhausted = false;
-                for line in chunk.into_iter().rev() {
-                    if line.len() > sb_budget {
-                        exhausted = true;
-                        break;
-                    }
-                    sb_budget -= line.len();
-                    scrollback.push(line);
-                }
-                if exhausted {
-                    break;
-                }
-                collected += step;
-            }
-            self.parser.screen_mut().set_scrollback(0);
-            scrollback.reverse();
-        }
+        let scrollback = if scrollback_lines > 0 && !alternate_screen {
+            self.collect_scrollback(rows, cols, scrollback_lines)
+        } else {
+            Vec::new()
+        };
         Ok(Some(Screen {
             version,
             rows,

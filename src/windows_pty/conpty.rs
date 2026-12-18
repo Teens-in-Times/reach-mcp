@@ -1,6 +1,6 @@
 use super::{
-    Attributes, Job, build_batch_command_line, create_restricted_primary_token, is_batch_file,
-    pipe, process_cwd, quote, resolve_executable, wide,
+    Attributes, Job, build_batch_command_line, create_process_ex, is_batch_file, pipe, process_cwd,
+    quote, resolve_executable, resume_or_terminate, startup_info_ex, try_wait_handle, wide,
 };
 use anyhow::{Context, Result, ensure};
 use portable_pty::{
@@ -13,7 +13,7 @@ use std::{
     io, mem,
     os::windows::{
         ffi::OsStrExt,
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        io::{AsRawHandle, OwnedHandle},
     },
     path::{Path, PathBuf},
     ptr,
@@ -240,47 +240,55 @@ fn executable(cmd: &CommandBuilder) -> Result<PathBuf> {
         .unwrap_or(std::env::current_dir()?);
     resolve_executable(program, &cwd, cmd.get_env("PATH"))
 }
+fn build_conpty_command_line(resolved: &Path, argv: &[OsString]) -> Result<(PathBuf, Vec<u16>)> {
+    let (exe_path, mut command_line) = if is_batch_file(resolved) {
+        build_batch_command_line(resolved, &argv[1..])?
+    } else {
+        let mut cl = Vec::new();
+        quote(resolved.as_os_str(), &mut cl)?;
+        for a in argv.iter().skip(1) {
+            cl.push(32);
+            quote(a, &mut cl)?;
+        }
+        (resolved.to_path_buf(), cl)
+    };
+    command_line.push(0);
+    ensure!(
+        command_line.len() <= 32767,
+        "Terminal command line exceeds Windows limit"
+    );
+    Ok((exe_path, command_line))
+}
+fn build_conpty_env_block(cmd: &CommandBuilder) -> Result<Vec<u16>> {
+    let mut env: Vec<_> = cmd.iter_full_env_as_str().collect();
+    env.sort_by_key(|(k, _)| k.to_uppercase());
+    let mut block = Vec::new();
+    if env.is_empty() {
+        block.push(0);
+    } else {
+        for (k, v) in env {
+            ensure!(
+                !k.is_empty() && !k.contains(['=', '\0']) && !v.contains('\0'),
+                "Invalid environment variable"
+            );
+            block.extend(OsString::from(format!("{k}={v}")).encode_wide());
+            block.push(0);
+        }
+    }
+    block.push(0);
+    Ok(block)
+}
 impl SlavePty for Slave {
     fn spawn_command(&self, cmd: CommandBuilder) -> Result<Box<dyn Child + Send + Sync>> {
         let inner = self.0.lock().expect("ConPTY");
         let resolved = executable(&cmd)?;
-        let (exe_path, mut command_line) = if is_batch_file(&resolved) {
-            build_batch_command_line(&resolved, &cmd.get_argv()[1..])?
-        } else {
-            let mut cl = Vec::new();
-            quote(resolved.as_os_str(), &mut cl)?;
-            for a in cmd.get_argv().iter().skip(1) {
-                cl.push(32);
-                quote(a, &mut cl)?;
-            }
-            (resolved, cl)
-        };
-        command_line.push(0);
-        ensure!(
-            command_line.len() <= 32767,
-            "Terminal command line exceeds Windows limit"
-        );
+        let (exe_path, mut command_line) = build_conpty_command_line(&resolved, cmd.get_argv())?;
         let exe = wide(exe_path.as_os_str())?;
         let cwd = cmd
             .get_cwd()
             .map(|p| wide(process_cwd(Path::new(p)).as_os_str()))
             .transpose()?;
-        let mut env: Vec<_> = cmd.iter_full_env_as_str().collect();
-        env.sort_by_key(|(k, _)| k.to_uppercase());
-        let mut block = Vec::new();
-        if env.is_empty() {
-            block.push(0);
-        } else {
-            for (k, v) in env {
-                ensure!(
-                    !k.is_empty() && !k.contains(['=', '\0']) && !v.contains('\0'),
-                    "Invalid environment variable"
-                );
-                block.extend(OsString::from(format!("{k}={v}")).encode_wide());
-                block.push(0);
-            }
-        }
-        block.push(0);
+        let block = build_conpty_env_block(&cmd)?;
         // Declare `jobs` before `attrs` so `jobs` outlives `DeleteProcThreadAttributeList`.
         let jobs = [inner.job.handle()];
         let mut attrs = Attributes::new(2)?;
@@ -294,60 +302,20 @@ impl SlavePty for Slave {
             jobs.as_ptr() as _,
             mem::size_of_val(&jobs),
         )?;
-        let mut startup: STARTUPINFOEXW = unsafe { mem::zeroed() };
-        startup.StartupInfo.cb = mem::size_of_val(&startup) as _;
-        startup.lpAttributeList = attrs.list;
-        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        startup.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
-        startup.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
-        startup.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
-        let mut info: PROCESS_INFORMATION = unsafe { mem::zeroed() };
-        let create_err = if inner.restricted_token {
-            let token = create_restricted_primary_token()?;
-            let created = unsafe {
-                CreateProcessAsUserW(
-                    token.as_raw_handle() as _,
-                    exe.as_ptr(),
-                    command_line.as_mut_ptr(),
-                    ptr::null(),
-                    ptr::null(),
-                    0,
-                    EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
-                    block.as_ptr() as _,
-                    cwd.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
-                    &startup.StartupInfo,
-                    &mut info,
-                )
-            };
-            (created == 0).then(io::Error::last_os_error)
-        } else {
-            let created = unsafe {
-                CreateProcessW(
-                    exe.as_ptr(),
-                    command_line.as_mut_ptr(),
-                    ptr::null(),
-                    ptr::null(),
-                    0,
-                    EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
-                    block.as_ptr() as _,
-                    cwd.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
-                    &startup.StartupInfo,
-                    &mut info,
-                )
-            };
-            (created == 0).then(io::Error::last_os_error)
+        let startup = startup_info_ex(&attrs, [INVALID_HANDLE_VALUE; 3]);
+        let info = unsafe {
+            create_process_ex(
+                inner.restricted_token,
+                exe.as_ptr(),
+                command_line.as_mut_ptr(),
+                false,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
+                block.as_ptr(),
+                cwd.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+                &startup,
+            )?
         };
-        if let Some(err) = create_err {
-            anyhow::bail!("CreateProcess: {err}");
-        }
-        let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess as _) };
-        let thread = unsafe { OwnedHandle::from_raw_handle(info.hThread as _) };
-        // Job assignment was performed by CreateProcess. Only now release the main thread.
-        if unsafe { ResumeThread(thread.as_raw_handle() as _) } == u32::MAX {
-            let err = io::Error::last_os_error();
-            let _ = inner.job.terminate();
-            return Err(err.into());
-        }
+        let process = unsafe { resume_or_terminate(info, &inner.job)? };
         Ok(Box::new(Process {
             handle: Arc::new(process),
             job: inner.job.clone(),
@@ -371,17 +339,7 @@ impl ChildKiller for Process {
 }
 impl Child for Process {
     fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        match unsafe { WaitForSingleObject(self.handle.as_raw_handle() as _, 0) } {
-            WAIT_TIMEOUT => Ok(None),
-            WAIT_OBJECT_0 => {
-                let mut code = 0;
-                if unsafe { GetExitCodeProcess(self.handle.as_raw_handle() as _, &mut code) } == 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(Some(ExitStatus::with_exit_code(code)))
-            }
-            _ => Err(io::Error::last_os_error()),
-        }
+        try_wait_handle(&self.handle).map(|opt| opt.map(ExitStatus::with_exit_code))
     }
     fn wait(&mut self) -> io::Result<ExitStatus> {
         if unsafe { WaitForSingleObject(self.handle.as_raw_handle() as _, INFINITE) }

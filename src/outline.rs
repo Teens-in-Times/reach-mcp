@@ -65,48 +65,28 @@ pub fn extract(path: &Path, source: &str) -> Result<ParsedOutline> {
     }
     #[cfg(feature = "ast")]
     {
-        match ext.as_str() {
-            "rs" => {
-                return outline_ts(
-                    "rust",
-                    tree_sitter_rust::LANGUAGE.into(),
-                    source,
-                    Lang::Rust,
-                );
-            }
-            "py" | "pyi" => {
-                return outline_ts(
-                    "python",
-                    tree_sitter_python::LANGUAGE.into(),
-                    source,
-                    Lang::Python,
-                );
-            }
-            "ts" | "mts" | "cts" => {
-                return outline_ts(
-                    "typescript",
-                    tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-                    source,
-                    Lang::TsJs,
-                );
-            }
-            "tsx" => {
-                return outline_ts(
-                    "tsx",
-                    tree_sitter_typescript::LANGUAGE_TSX.into(),
-                    source,
-                    Lang::TsJs,
-                );
-            }
-            "js" | "mjs" | "cjs" | "jsx" => {
-                return outline_ts(
-                    "javascript",
-                    tree_sitter_javascript::LANGUAGE.into(),
-                    source,
-                    Lang::TsJs,
-                );
-            }
-            _ => {}
+        let ts_spec: Option<(&'static str, tree_sitter::Language, Lang)> = match ext.as_str() {
+            "rs" => Some(("rust", tree_sitter_rust::LANGUAGE.into(), Lang::Rust)),
+            "py" | "pyi" => Some(("python", tree_sitter_python::LANGUAGE.into(), Lang::Python)),
+            "ts" | "mts" | "cts" => Some((
+                "typescript",
+                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+                Lang::TsJs,
+            )),
+            "tsx" => Some((
+                "tsx",
+                tree_sitter_typescript::LANGUAGE_TSX.into(),
+                Lang::TsJs,
+            )),
+            "js" | "mjs" | "cjs" | "jsx" => Some((
+                "javascript",
+                tree_sitter_javascript::LANGUAGE.into(),
+                Lang::TsJs,
+            )),
+            _ => None,
+        };
+        if let Some((name, ts_lang, lang)) = ts_spec {
+            return outline_ts(name, ts_lang, source, lang);
         }
     }
     Err(Failure::invalid(format!(
@@ -178,32 +158,27 @@ pub fn resolve_symbol_in(
             .collect();
         if defs.len() == 1 { defs } else { list }
     };
-    let candidates = prefer_def({
-        let m = match_indices(&|i| parsed.qualified[i].replace('.', "::") == q_norm);
-        if !m.is_empty() {
-            m
-        } else {
-            let m = match_indices(&|i| parsed.symbols[i].name == q);
-            if !m.is_empty() {
-                m
-            } else {
-                let m = match_indices(&|i| {
-                    parsed.qualified[i].replace('.', "::").to_ascii_lowercase() == q_lower
-                        || parsed.symbols[i].name.to_ascii_lowercase() == q_lower
-                });
-                if !m.is_empty() {
-                    m
-                } else {
-                    match_indices(&|i| {
-                        parsed.qualified[i]
-                            .replace('.', "::")
-                            .to_ascii_lowercase()
-                            .contains(&q_lower)
-                    })
-                }
-            }
-        }
-    });
+    let tiers: [&dyn Fn(usize) -> bool; 4] = [
+        &|i| parsed.qualified[i].replace('.', "::") == q_norm,
+        &|i| parsed.symbols[i].name == q,
+        &|i| {
+            parsed.qualified[i].replace('.', "::").to_ascii_lowercase() == q_lower
+                || parsed.symbols[i].name.to_ascii_lowercase() == q_lower
+        },
+        &|i| {
+            parsed.qualified[i]
+                .replace('.', "::")
+                .to_ascii_lowercase()
+                .contains(&q_lower)
+        },
+    ];
+    let candidates = prefer_def(
+        tiers
+            .into_iter()
+            .map(match_indices)
+            .find(|m| !m.is_empty())
+            .unwrap_or_default(),
+    );
 
     match candidates.as_slice() {
         [] => Err(Failure::new(
@@ -519,10 +494,73 @@ enum Lang {
 }
 
 #[cfg(feature = "ast")]
-struct WalkOut {
+impl Lang {
+    fn sep(self) -> &'static str {
+        match self {
+            Self::Rust => "::",
+            Self::Python | Self::TsJs => ".",
+        }
+    }
+}
+
+#[cfg(feature = "ast")]
+struct WalkCtx<'a> {
+    src: &'a [u8],
+    lang: Lang,
     symbols: Vec<OutlineSymbol>,
     qualified: Vec<String>,
     truncated: bool,
+}
+
+#[cfg(feature = "ast")]
+impl<'a> WalkCtx<'a> {
+    fn new(src: &'a [u8], lang: Lang) -> Self {
+        Self {
+            src,
+            lang,
+            symbols: Vec::new(),
+            qualified: Vec::new(),
+            truncated: false,
+        }
+    }
+
+    fn text(&self, node: tree_sitter::Node<'_>) -> &'a str {
+        node_text(node, self.src)
+    }
+
+    fn child_name(&self, node: tree_sitter::Node<'_>) -> String {
+        child_name(node, self.src)
+    }
+
+    fn push_symbol(
+        &mut self,
+        parent: Option<&str>,
+        depth: usize,
+        kind: &str,
+        name: String,
+        (start_line, end_line): (usize, usize),
+        signature: String,
+    ) -> bool {
+        if self.symbols.len() >= MAX_EXTRACTED_SYMBOLS {
+            self.truncated = true;
+            return false;
+        }
+        let sep = self.lang.sep();
+        let qname = match parent {
+            Some(p) if !p.is_empty() && !name.is_empty() => format!("{p}{sep}{name}"),
+            _ => name.clone(),
+        };
+        self.symbols.push(OutlineSymbol {
+            kind: kind.to_owned(),
+            name,
+            start_line,
+            end_line,
+            signature,
+            depth,
+        });
+        self.qualified.push(qname);
+        true
+    }
 }
 
 #[cfg(feature = "ast")]
@@ -575,18 +613,13 @@ fn outline_ts(
             }
         }
     })?;
-    let mut out = WalkOut {
-        symbols: Vec::new(),
-        qualified: Vec::new(),
-        truncated: false,
-    };
-    let src = source.as_bytes();
-    walk_node(tree.root_node(), src, lang, None, 0, &mut out);
+    let mut ctx = WalkCtx::new(source.as_bytes(), lang);
+    walk_node(tree.root_node(), None, 0, &mut ctx);
     Ok(ParsedOutline {
         language: language_name,
-        symbols: out.symbols,
-        qualified: out.qualified,
-        truncated: out.truncated,
+        symbols: ctx.symbols,
+        qualified: ctx.qualified,
+        truncated: ctx.truncated,
     })
 }
 
@@ -613,83 +646,86 @@ fn child_name(node: tree_sitter::Node<'_>, src: &[u8]) -> String {
 }
 
 #[cfg(feature = "ast")]
-#[allow(clippy::too_many_arguments)]
-fn push_symbol(
-    out: &mut WalkOut,
-    parent: Option<&str>,
-    sep: &str,
-    kind: &str,
-    name: String,
-    start_line: usize,
-    end_line: usize,
-    signature: String,
-    depth: usize,
-) -> bool {
-    if out.symbols.len() >= MAX_EXTRACTED_SYMBOLS {
-        out.truncated = true;
-        return false;
-    }
-    let qname = match parent {
-        Some(p) if !p.is_empty() && !name.is_empty() => format!("{p}{sep}{name}"),
-        _ => name.clone(),
-    };
-    out.symbols.push(OutlineSymbol {
-        kind: kind.to_owned(),
-        name,
-        start_line,
-        end_line,
-        signature,
-        depth,
-    });
-    out.qualified.push(qname);
-    true
+fn field_unqualified_type(node: tree_sitter::Node<'_>, field: &str, src: &[u8]) -> Option<String> {
+    node.child_by_field_name(field)
+        .map(|n| {
+            let text = node_text(n, src).trim();
+            text.split('<').next().unwrap_or(text).trim().to_owned()
+        })
+        .filter(|t| !t.is_empty())
 }
 
 #[cfg(feature = "ast")]
 fn walk_node(
     node: tree_sitter::Node<'_>,
-    src: &[u8],
-    lang: Lang,
     parent: Option<&str>,
     depth: usize,
-    out: &mut WalkOut,
+    ctx: &mut WalkCtx<'_>,
 ) {
     if depth >= MAX_AST_DEPTH {
-        out.truncated = true;
+        ctx.truncated = true;
         return;
     }
-    if out.symbols.len() >= MAX_EXTRACTED_SYMBOLS {
-        out.truncated = true;
+    if ctx.symbols.len() >= MAX_EXTRACTED_SYMBOLS {
+        ctx.truncated = true;
         return;
     }
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        if out.symbols.len() >= MAX_EXTRACTED_SYMBOLS {
-            out.truncated = true;
+        if ctx.symbols.len() >= MAX_EXTRACTED_SYMBOLS {
+            ctx.truncated = true;
             break;
         }
-        match lang {
-            Lang::Rust => visit_rust(child, src, parent, depth, out),
-            Lang::Python => visit_python(child, src, parent, depth, out),
-            Lang::TsJs => visit_tsjs(child, src, parent, depth, out, None),
+        match ctx.lang {
+            Lang::Rust => visit_rust(child, parent, depth, ctx),
+            Lang::Python => visit_python(child, parent, depth, ctx),
+            Lang::TsJs => visit_tsjs(child, parent, depth, ctx, None),
         }
+    }
+}
+
+#[cfg(feature = "ast")]
+fn visit_rust_impl(
+    node: tree_sitter::Node<'_>,
+    parent: Option<&str>,
+    depth: usize,
+    lines: (usize, usize),
+    ctx: &mut WalkCtx<'_>,
+) {
+    let short_target = field_unqualified_type(node, "type", ctx.src).unwrap_or_default();
+    let trait_name = field_unqualified_type(node, "trait", ctx.src);
+    let impl_label = match trait_name {
+        Some(tr) if !short_target.is_empty() => format!("impl {tr} for {short_target}"),
+        _ if !short_target.is_empty() => format!("impl {short_target}"),
+        _ => "impl".to_owned(),
+    };
+    let sig = clean_sig(ctx.text(node));
+    let next_parent = match parent {
+        Some(p) if !p.is_empty() && !short_target.is_empty() => {
+            format!("{p}::{short_target}")
+        }
+        _ => short_target.clone(),
+    };
+    if !ctx.push_symbol(parent, depth, "impl", impl_label, lines, sig) {
+        return;
+    }
+    if let Some(body) = node.child_by_field_name("body") {
+        walk_node(body, Some(&next_parent), depth + 1, ctx);
     }
 }
 
 #[cfg(feature = "ast")]
 fn visit_rust(
     node: tree_sitter::Node<'_>,
-    src: &[u8],
     parent: Option<&str>,
     depth: usize,
-    out: &mut WalkOut,
+    ctx: &mut WalkCtx<'_>,
 ) {
     if depth >= MAX_AST_DEPTH {
-        out.truncated = true;
+        ctx.truncated = true;
         return;
     }
-    let start = node.start_position().row + 1;
-    let end = node.end_position().row + 1;
+    let lines = (node.start_position().row + 1, node.end_position().row + 1);
     match node.kind() {
         "struct_item" | "enum_item" | "union_item" | "type_item" | "const_item" | "static_item"
         | "macro_definition" => {
@@ -697,67 +733,31 @@ fn visit_rust(
                 .kind()
                 .trim_end_matches("_item")
                 .trim_end_matches("_definition");
-            let name = child_name(node, src);
-            let sig = clean_sig(node_text(node, src));
-            push_symbol(out, parent, "::", kind, name, start, end, sig, depth);
+            let name = ctx.child_name(node);
+            let sig = clean_sig(ctx.text(node));
+            ctx.push_symbol(parent, depth, kind, name, lines, sig);
         }
         "function_item" | "function_signature_item" => {
-            let name = child_name(node, src);
-            let sig = clean_sig(node_text(node, src));
-            push_symbol(out, parent, "::", "fn", name, start, end, sig, depth);
+            let name = ctx.child_name(node);
+            let sig = clean_sig(ctx.text(node));
+            ctx.push_symbol(parent, depth, "fn", name, lines, sig);
         }
         "trait_item" | "mod_item" => {
             let kind = node.kind().trim_end_matches("_item");
-            let name = child_name(node, src);
-            let sig = clean_sig(node_text(node, src));
+            let name = ctx.child_name(node);
+            let sig = clean_sig(ctx.text(node));
             let next_parent = match parent {
                 Some(p) if !p.is_empty() => format!("{p}::{name}"),
                 _ => name.clone(),
             };
-            if !push_symbol(out, parent, "::", kind, name, start, end, sig, depth) {
+            if !ctx.push_symbol(parent, depth, kind, name, lines, sig) {
                 return;
             }
             if let Some(body) = node.child_by_field_name("body") {
-                walk_node(body, src, Lang::Rust, Some(&next_parent), depth + 1, out);
+                walk_node(body, Some(&next_parent), depth + 1, ctx);
             }
         }
-        "impl_item" => {
-            let target_type = node
-                .child_by_field_name("type")
-                .map(|n| node_text(n, src).trim().to_owned())
-                .unwrap_or_default();
-            let short_target = target_type
-                .split('<')
-                .next()
-                .unwrap_or(&target_type)
-                .trim()
-                .to_owned();
-            let trait_name = node
-                .child_by_field_name("trait")
-                .map(|n| node_text(n, src).trim().to_owned())
-                .map(|t| t.split('<').next().unwrap_or(&t).trim().to_owned())
-                .filter(|t| !t.is_empty());
-            let impl_label = match trait_name {
-                Some(tr) if !short_target.is_empty() => format!("impl {tr} for {short_target}"),
-                _ if !short_target.is_empty() => format!("impl {short_target}"),
-                _ => "impl".to_owned(),
-            };
-            let sig = clean_sig(node_text(node, src));
-            let next_parent = match parent {
-                Some(p) if !p.is_empty() && !short_target.is_empty() => {
-                    format!("{p}::{short_target}")
-                }
-                _ => short_target.clone(),
-            };
-            if !push_symbol(
-                out, parent, "::", "impl", impl_label, start, end, sig, depth,
-            ) {
-                return;
-            }
-            if let Some(body) = node.child_by_field_name("body") {
-                walk_node(body, src, Lang::Rust, Some(&next_parent), depth + 1, out);
-            }
-        }
+        "impl_item" => visit_rust_impl(node, parent, depth, lines, ctx),
         _ => {}
     }
 }
@@ -765,13 +765,12 @@ fn visit_rust(
 #[cfg(feature = "ast")]
 fn visit_python(
     node: tree_sitter::Node<'_>,
-    src: &[u8],
     parent: Option<&str>,
     depth: usize,
-    out: &mut WalkOut,
+    ctx: &mut WalkCtx<'_>,
 ) {
     if depth >= MAX_AST_DEPTH {
-        out.truncated = true;
+        ctx.truncated = true;
         return;
     }
     let outer_start = node.start_position().row + 1;
@@ -783,86 +782,99 @@ fn visit_python(
     } else {
         node
     };
-    let end = target.end_position().row + 1;
+    let lines = (outer_start, target.end_position().row + 1);
     match target.kind() {
         "class_definition" => {
-            let name = child_name(target, src);
-            let sig = clean_sig(node_text(target, src));
+            let name = ctx.child_name(target);
+            let sig = clean_sig(ctx.text(target));
             let next_parent = match parent {
                 Some(p) if !p.is_empty() => format!("{p}.{name}"),
                 _ => name.clone(),
             };
-            if !push_symbol(
-                out,
-                parent,
-                ".",
-                "class",
-                name,
-                outer_start,
-                end,
-                sig,
-                depth,
-            ) {
+            if !ctx.push_symbol(parent, depth, "class", name, lines, sig) {
                 return;
             }
             if let Some(body) = target.child_by_field_name("body") {
-                walk_node(body, src, Lang::Python, Some(&next_parent), depth + 1, out);
+                walk_node(body, Some(&next_parent), depth + 1, ctx);
             }
         }
         "function_definition" => {
-            let name = child_name(target, src);
-            let sig = clean_sig(node_text(target, src));
-            push_symbol(
-                out,
-                parent,
-                ".",
-                if parent.is_some() { "method" } else { "def" },
-                name,
-                outer_start,
-                end,
-                sig,
-                depth,
-            );
+            let name = ctx.child_name(target);
+            let sig = clean_sig(ctx.text(target));
+            let kind = if parent.is_some() { "method" } else { "def" };
+            ctx.push_symbol(parent, depth, kind, name, lines, sig);
         }
         _ => {}
     }
 }
 
 #[cfg(feature = "ast")]
-fn visit_tsjs(
+fn visit_tsjs_var_decl(
     node: tree_sitter::Node<'_>,
-    src: &[u8],
     parent: Option<&str>,
     depth: usize,
-    out: &mut WalkOut,
+    lines: (usize, usize),
+    ctx: &mut WalkCtx<'_>,
+) {
+    let mut cursor = node.walk();
+    for decl in node.named_children(&mut cursor) {
+        if decl.kind() != "variable_declarator" {
+            continue;
+        }
+        let Some(val) = decl.child_by_field_name("value") else {
+            continue;
+        };
+        if !matches!(
+            val.kind(),
+            "arrow_function" | "function_expression" | "function"
+        ) {
+            continue;
+        }
+        let name = ctx.child_name(decl);
+        if name.is_empty() {
+            continue;
+        }
+        let sig = clean_sig(ctx.text(node));
+        if !ctx.push_symbol(parent, depth, "fn", name, lines, sig) {
+            break;
+        }
+    }
+}
+
+#[cfg(feature = "ast")]
+fn visit_tsjs(
+    node: tree_sitter::Node<'_>,
+    parent: Option<&str>,
+    depth: usize,
+    ctx: &mut WalkCtx<'_>,
     override_start: Option<usize>,
 ) {
     if depth >= MAX_AST_DEPTH {
-        out.truncated = true;
+        ctx.truncated = true;
         return;
     }
     let start = override_start.unwrap_or_else(|| node.start_position().row + 1);
-    let end = node.end_position().row + 1;
+    let lines = (start, node.end_position().row + 1);
     match node.kind() {
         "export_statement" => {
             if let Some(decl) = node.child_by_field_name("declaration")
                 && decl.kind() != "export_statement"
             {
-                visit_tsjs(decl, src, parent, depth, out, Some(start));
+                visit_tsjs(decl, parent, depth, ctx, Some(start));
             }
         }
         "class_declaration" | "abstract_class_declaration" => {
-            let name = child_name(node, src);
-            let sig = clean_sig(node_text(node, src));
+            let name = ctx.child_name(node);
+            let sig = clean_sig(ctx.text(node));
             let next_parent = match parent {
                 Some(p) if !p.is_empty() => format!("{p}.{name}"),
                 _ => name.clone(),
             };
-            if !push_symbol(out, parent, ".", "class", name, start, end, sig, depth) {
+            if !ctx.push_symbol(parent, depth, "class", name, lines, sig) {
                 return;
             }
             if let Some(body) = node.child_by_field_name("body") {
-                walk_node(body, src, Lang::TsJs, Some(&next_parent), depth + 1, out);
+                walk_node(body, Some(&next_parent), depth + 1, ctx);
             }
         }
         "interface_declaration" | "type_alias_declaration" | "enum_declaration" => {
@@ -870,42 +882,22 @@ fn visit_tsjs(
                 .kind()
                 .trim_end_matches("_declaration")
                 .trim_end_matches("_alias");
-            let name = child_name(node, src);
-            let sig = clean_sig(node_text(node, src));
-            push_symbol(out, parent, ".", kind, name, start, end, sig, depth);
+            let name = ctx.child_name(node);
+            let sig = clean_sig(ctx.text(node));
+            ctx.push_symbol(parent, depth, kind, name, lines, sig);
         }
         "function_declaration" | "generator_function_declaration" | "method_definition" => {
-            let name = child_name(node, src);
-            let sig = clean_sig(node_text(node, src));
+            let name = ctx.child_name(node);
+            let sig = clean_sig(ctx.text(node));
             let kind = if node.kind() == "method_definition" {
                 "method"
             } else {
                 "function"
             };
-            push_symbol(out, parent, ".", kind, name, start, end, sig, depth);
+            ctx.push_symbol(parent, depth, kind, name, lines, sig);
         }
         "lexical_declaration" | "variable_declaration" => {
-            let mut cursor = node.walk();
-            for decl in node.named_children(&mut cursor) {
-                if decl.kind() != "variable_declarator" {
-                    continue;
-                }
-                let Some(val) = decl.child_by_field_name("value") else {
-                    continue;
-                };
-                if matches!(
-                    val.kind(),
-                    "arrow_function" | "function_expression" | "function"
-                ) {
-                    let name = child_name(decl, src);
-                    if !name.is_empty() {
-                        let sig = clean_sig(node_text(node, src));
-                        if !push_symbol(out, parent, ".", "fn", name, start, end, sig, depth) {
-                            break;
-                        }
-                    }
-                }
-            }
+            visit_tsjs_var_decl(node, parent, depth, lines, ctx);
         }
         _ => {}
     }

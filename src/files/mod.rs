@@ -363,12 +363,64 @@ struct SnapshotEntry {
     snap: Arc<CachedSnapshot>,
     stamp: Option<FileStamp>,
 }
+struct BoundedLru<K, V, const MAX_ENTRIES: usize, const MAX_BYTES: usize> {
+    items: std::collections::VecDeque<(K, V)>,
+    total_bytes: usize,
+}
+impl<K, V, const MAX_ENTRIES: usize, const MAX_BYTES: usize> Default
+    for BoundedLru<K, V, MAX_ENTRIES, MAX_BYTES>
+{
+    fn default() -> Self {
+        Self {
+            items: std::collections::VecDeque::new(),
+            total_bytes: 0,
+        }
+    }
+}
+impl<K, V, const MAX_ENTRIES: usize, const MAX_BYTES: usize>
+    BoundedLru<K, V, MAX_ENTRIES, MAX_BYTES>
+{
+    fn upsert(
+        &mut self,
+        matches_key: impl Fn(&K) -> bool,
+        make_key: impl FnOnce() -> K,
+        value: V,
+        cost_of: impl Fn(&V) -> usize,
+    ) {
+        let cost = cost_of(&value);
+        if let Some(pos) = self.items.iter().position(|(k, _)| matches_key(k)) {
+            if let Some((k, old)) = self.items.remove(pos) {
+                self.total_bytes = self.total_bytes.saturating_sub(cost_of(&old));
+                self.total_bytes += cost;
+                self.items.push_back((k, value));
+            }
+            return;
+        }
+        while self.items.len() >= MAX_ENTRIES
+            || (self.total_bytes + cost > MAX_BYTES && !self.items.is_empty())
+        {
+            if let Some((_, evicted)) = self.items.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(cost_of(&evicted));
+            }
+        }
+        self.total_bytes += cost;
+        self.items.push_back((make_key(), value));
+    }
+}
 #[derive(Default)]
 struct SnapshotState {
-    entries: std::collections::VecDeque<(SnapshotKey, SnapshotEntry)>,
-    total_bytes: usize,
-    outlines: std::collections::VecDeque<((PathBuf, String, String), Arc<ParsedOutline>)>,
-    outline_bytes: usize,
+    entries: BoundedLru<
+        SnapshotKey,
+        SnapshotEntry,
+        { SnapshotCache::MAX_ENTRIES },
+        { SnapshotCache::MAX_TOTAL_BYTES },
+    >,
+    outlines: BoundedLru<
+        (PathBuf, String, String),
+        Arc<ParsedOutline>,
+        { SnapshotCache::MAX_OUTLINES },
+        { SnapshotCache::MAX_OUTLINE_BYTES },
+    >,
 }
 impl SnapshotCache {
     const MAX_ENTRIES: usize = 64;
@@ -446,48 +498,30 @@ impl SnapshotCache {
         if snap.bytes.len() > Self::MAX_SINGLE_FILE {
             return;
         }
-        let cost = snap.mem_bytes();
         let stamp = snap.stamp;
+        let sha256 = snap.sha256.clone();
         let key_path = normalize_cache_path(canon_path);
         let mut st = self.inner.lock().expect("snapshot cache");
         // Clear freshness stamps on older versions of this path across ALL owners while preserving their bytes for diffs.
         // On macOS, match case-insensitively on invalidation ONLY so case-insensitive APFS aliases
         // are invalidated without poisoning case-sensitive APFS lookup keys.
-        for (k, entry) in &mut st.entries {
+        for (k, entry) in &mut st.entries.items {
             if paths_match_for_invalidation(&k.path, &key_path)
-                && (k.path != key_path || k.sha256 != snap.sha256)
+                && (k.path != key_path || k.sha256 != sha256)
             {
                 entry.stamp = None;
             }
         }
-        if let Some(pos) = st
-            .entries
-            .iter()
-            .position(|(k, _)| k.owner == owner && k.path == key_path && k.sha256 == snap.sha256)
-        {
-            if let Some((k, old)) = st.entries.remove(pos) {
-                st.total_bytes = st.total_bytes.saturating_sub(old.snap.mem_bytes());
-                st.total_bytes += cost;
-                st.entries.push_back((k, SnapshotEntry { snap, stamp }));
-            }
-            return;
-        }
-        while st.entries.len() >= Self::MAX_ENTRIES
-            || (st.total_bytes + cost > Self::MAX_TOTAL_BYTES && !st.entries.is_empty())
-        {
-            if let Some((_, evicted)) = st.entries.pop_front() {
-                st.total_bytes = st.total_bytes.saturating_sub(evicted.snap.mem_bytes());
-            }
-        }
-        st.total_bytes += cost;
-        st.entries.push_back((
-            SnapshotKey {
+        st.entries.upsert(
+            |k| k.owner == owner && k.path == key_path && k.sha256 == sha256,
+            || SnapshotKey {
                 owner: owner.to_owned(),
-                path: key_path,
-                sha256: snap.sha256.clone(),
+                path: key_path.clone(),
+                sha256: sha256.clone(),
             },
             SnapshotEntry { snap, stamp },
-        ));
+            |entry| entry.snap.mem_bytes(),
+        );
     }
 
     /// Clear freshness stamps for `path` across all owners after a file deletion or mutation
@@ -504,7 +538,7 @@ impl SnapshotCache {
         });
         let key_path = normalize_cache_path(&canon);
         let mut st = self.inner.lock().expect("snapshot cache");
-        for (k, entry) in &mut st.entries {
+        for (k, entry) in &mut st.entries.items {
             if paths_match_for_invalidation(&k.path, &key_path) {
                 entry.stamp = None;
             }
@@ -526,6 +560,7 @@ impl SnapshotCache {
         let st = self.inner.lock().expect("snapshot cache");
         let (_, entry) = st
             .entries
+            .items
             .iter()
             .rev()
             .find(|(k, _)| k.owner == owner && k.path == key_path)?;
@@ -560,6 +595,7 @@ impl SnapshotCache {
         let key_path = normalize_cache_path(canon_path);
         let st = self.inner.lock().expect("snapshot cache");
         st.entries
+            .items
             .iter()
             .rev()
             .find(|(k, _)| k.owner == owner && k.path == key_path && k.sha256.starts_with(&needle))
@@ -575,6 +611,7 @@ impl SnapshotCache {
         let key_path = normalize_cache_path(canon_path);
         let st = self.inner.lock().expect("snapshot cache");
         st.outlines
+            .items
             .iter()
             .rev()
             .find(|((p, h, l), _)| p == &key_path && h == sha256 && l == lang_key)
@@ -588,34 +625,17 @@ impl SnapshotCache {
         lang_key: &str,
         outline: Arc<ParsedOutline>,
     ) {
-        let cost = outline.mem_bytes();
-        if cost > Self::MAX_OUTLINE_SINGLE_BYTES {
+        if outline.mem_bytes() > Self::MAX_OUTLINE_SINGLE_BYTES {
             return;
         }
         let key_path = normalize_cache_path(canon_path);
         let mut st = self.inner.lock().expect("snapshot cache");
-        if let Some(pos) = st
-            .outlines
-            .iter()
-            .position(|((p, h, l), _)| p == &key_path && h == sha256 && l == lang_key)
-        {
-            if let Some((k, old)) = st.outlines.remove(pos) {
-                st.outline_bytes = st.outline_bytes.saturating_sub(old.mem_bytes());
-                st.outline_bytes += cost;
-                st.outlines.push_back((k, outline));
-            }
-            return;
-        }
-        while st.outlines.len() >= Self::MAX_OUTLINES
-            || (st.outline_bytes + cost > Self::MAX_OUTLINE_BYTES && !st.outlines.is_empty())
-        {
-            if let Some((_, evicted)) = st.outlines.pop_front() {
-                st.outline_bytes = st.outline_bytes.saturating_sub(evicted.mem_bytes());
-            }
-        }
-        st.outline_bytes += cost;
-        st.outlines
-            .push_back(((key_path, sha256.to_owned(), lang_key.to_owned()), outline));
+        st.outlines.upsert(
+            |(p, h, l)| p == &key_path && h == sha256 && l == lang_key,
+            || (key_path.clone(), sha256.to_owned(), lang_key.to_owned()),
+            outline,
+            |o| o.mem_bytes(),
+        );
     }
 }
 #[cfg(windows)]
@@ -755,6 +775,27 @@ fn rel_posix_lex(base: &LexicalPath, target: &LexicalPath) -> Option<String> {
     }
 }
 
+/// Walk up `path` to canonicalize its longest existing ancestor (e.g. a deleted leaf under a symlink).
+fn canonicalize_longest_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut cur: &Path = path;
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    while let Some(name) = cur.file_name() {
+        let parent = cur.parent()?;
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        tail.push(name);
+        if let Ok(mut canon_ancestor) = std::fs::canonicalize(parent) {
+            for seg in tail.iter().rev() {
+                canon_ancestor.push(seg);
+            }
+            return Some(canon_ancestor);
+        }
+        cur = parent;
+    }
+    None
+}
+
 pub(crate) fn rel_posix_pre(cwd: &WireCwd, path: &Path) -> Option<String> {
     if let Some(canon_cwd) = &cwd.canon
         && let Ok(canon_path) = std::fs::canonicalize(path)
@@ -769,35 +810,13 @@ pub(crate) fn rel_posix_pre(cwd: &WireCwd, path: &Path) -> Option<String> {
     if let Some(rel) = rel_posix_lex(&cwd.orig, &orig_target) {
         return Some(rel);
     }
-    if let Some(canon_cwd) = &cwd.canon {
-        if let Some(rel) = rel_posix_lex(canon_cwd, &orig_target) {
-            return Some(rel);
-        }
-        // Walk up to canonicalize the longest existing ancestor (e.g. deleted leaf under a symlink).
-        let mut cur: &Path = &cleaned_path;
-        let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
-        while let Some(name) = cur.file_name() {
-            let Some(parent) = cur.parent() else {
-                break;
-            };
-            if parent.as_os_str().is_empty() {
-                break;
-            }
-            tail.push(name);
-            if let Ok(mut canon_ancestor) = std::fs::canonicalize(parent) {
-                for seg in tail.iter().rev() {
-                    canon_ancestor.push(seg);
-                }
-                let ancestor_target = split_lexical(&crate::policy::clean_path(&canon_ancestor));
-                if let Some(rel) = rel_posix_lex(canon_cwd, &ancestor_target) {
-                    return Some(rel);
-                }
-                break;
-            }
-            cur = parent;
-        }
+    let canon_cwd = cwd.canon.as_ref()?;
+    if let Some(rel) = rel_posix_lex(canon_cwd, &orig_target) {
+        return Some(rel);
     }
-    None
+    let canon_ancestor = canonicalize_longest_ancestor(&cleaned_path)?;
+    let ancestor_target = split_lexical(&crate::policy::clean_path(&canon_ancestor));
+    rel_posix_lex(canon_cwd, &ancestor_target)
 }
 
 /// Format `path` for wire output: POSIX relative path (with `/` separators) when inside `cwd`,

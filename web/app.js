@@ -66,6 +66,30 @@ const tunnelStateText = {
   stopped: 'SSH 已停止',
 };
 
+const ACCESS_SCOPES = {
+  full: ['read', 'write', 'exec', 'terminal', 'tasks'],
+  exec: ['read', 'write', 'exec', 'tasks'],
+  write: ['read', 'write', 'tasks'],
+  read: ['read'],
+};
+
+function parseRoots(value) {
+  return value
+    .split(/\r?\n/)
+    .map(x => x.trim())
+    .filter(Boolean);
+}
+
+function formatAccessLabel(scopes) {
+  const hasExec = scopes.includes('exec') || scopes.includes('*');
+  const hasTerm = scopes.includes('terminal') || scopes.includes('*');
+  if (hasExec && hasTerm) return '全权限+终端';
+  if (hasExec) return '完整执行';
+  if (hasTerm) return '仅终端';
+  if (scopes.includes('write')) return '项目读写';
+  return '项目只读';
+}
+
 function node(tag, className, text) {
   const el = document.createElement(tag);
   if (className) el.className = className;
@@ -81,6 +105,17 @@ function toast(text) {
   toastTimer = setTimeout(() => {
     el.hidden = true;
   }, 3500);
+}
+
+async function withButtonLock(button, fn) {
+  button.disabled = true;
+  try {
+    await fn();
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function initTheme() {
@@ -175,19 +210,12 @@ function ask(title, text, action) {
   $('confirm-title').textContent = title;
   $('confirm-body').textContent = text;
   $('confirm-dialog').showModal();
-  $('confirm-accept').onclick = async () => {
-    const btn = $('confirm-accept');
-    btn.disabled = true;
-    try {
+  $('confirm-accept').onclick = () =>
+    withButtonLock($('confirm-accept'), async () => {
       await action();
       $('confirm-dialog').close();
       await refresh();
-    } catch (err) {
-      toast(err.message);
-    } finally {
-      btn.disabled = false;
-    }
-  };
+    });
 }
 
 function showSecret(data) {
@@ -261,18 +289,8 @@ function renderClients(s, now) {
     const tags = node('div', 'tags');
     const hasExec = c.scopes.includes('exec') || c.scopes.includes('*');
     const hasTerm = c.scopes.includes('terminal') || c.scopes.includes('*');
-    const accessLabel =
-      hasExec && hasTerm
-        ? '全权限+终端'
-        : hasExec
-          ? '完整执行'
-          : hasTerm
-            ? '仅终端'
-            : c.scopes.includes('write')
-              ? '项目读写'
-              : '项目只读';
     tags.append(
-      node('span', `tag${hasExec || hasTerm ? ' exec' : ''}`, accessLabel)
+      node('span', `tag${hasExec || hasTerm ? ' exec' : ''}`, formatAccessLabel(c.scopes))
     );
     if (c.revoked) {
       tags.append(node('span', 'tag revoked', '已撤销'));
@@ -297,6 +315,36 @@ function renderClients(s, now) {
   }
 }
 
+function buildTaskRow({
+  tool,
+  cwd,
+  ownerLabel,
+  statusClass,
+  statusLabel,
+  action,
+  id,
+  canAct,
+  actLabel,
+}) {
+  const row = node('div', 'task');
+  row.append(node('span', 'task-tool', tool));
+
+  const place = node('div');
+  place.append(
+    node('div', 'task-place', cwd),
+    node('div', 'task-owner', ownerLabel)
+  );
+  row.append(place, node('span', `status ${statusClass}`, statusLabel));
+
+  const btn = node('button', 'stop', canAct ? actLabel : '');
+  btn.type = 'button';
+  btn.disabled = !canAct;
+  btn.dataset.action = action;
+  btn.dataset.id = id;
+  row.append(btn);
+  return row;
+}
+
 function renderTerminals(s) {
   const container = $('terminals');
   container.replaceChildren();
@@ -307,29 +355,21 @@ function renderTerminals(s) {
   }
 
   for (const t of list) {
-    const row = node('div', 'task');
-    row.append(node('span', 'task-tool', `${t.program} ${t.rows}x${t.cols}`));
-
-    const place = node('div');
     const owner = s.clients.find(c => c.principal === t.owner);
-    place.append(
-      node('div', 'task-place', t.cwd),
-      node('div', 'task-owner', `${owner?.label || t.owner} · ${t.terminal_id.slice(0, 8)}`)
-    );
-
     const active = ['starting', 'running', 'closing'].includes(t.state);
-    row.append(
-      place,
-      node('span', `status ${active ? 'running' : t.state}`, termStateText[t.state] || t.state)
+    container.append(
+      buildTaskRow({
+        tool: `${t.program} ${t.rows}x${t.cols}`,
+        cwd: t.cwd,
+        ownerLabel: `${owner?.label || t.owner} · ${t.terminal_id.slice(0, 8)}`,
+        statusClass: active ? 'running' : t.state,
+        statusLabel: termStateText[t.state] || t.state,
+        action: 'close-terminal',
+        id: t.terminal_id,
+        canAct: active,
+        actLabel: '关闭',
+      })
     );
-
-    const btn = node('button', 'stop', active ? '关闭' : '');
-    btn.type = 'button';
-    btn.disabled = !active;
-    btn.dataset.action = 'close-terminal';
-    btn.dataset.id = t.terminal_id;
-    row.append(btn);
-    container.append(row);
   }
 }
 
@@ -344,25 +384,21 @@ function renderTasks(s) {
   }
 
   for (const t of s.tasks) {
-    const row = node('div', 'task');
-    row.append(node('span', 'task-tool', t.tool));
-
-    const place = node('div');
     const owner = s.clients.find(c => c.principal === t.owner);
-    place.append(
-      node('div', 'task-place', t.cwd),
-      node('div', 'task-owner', owner?.label || t.owner)
-    );
-    row.append(place, node('span', `status ${t.status}`, statusText[t.status] || t.status));
-
     const canStop = t.status === 'queued' || (t.status === 'running' && t.tool === 'Shell');
-    const btn = node('button', 'stop', canStop ? '停止' : '');
-    btn.type = 'button';
-    btn.disabled = !canStop;
-    btn.dataset.action = 'stop';
-    btn.dataset.id = t.task_id;
-    row.append(btn);
-    container.append(row);
+    container.append(
+      buildTaskRow({
+        tool: t.tool,
+        cwd: t.cwd,
+        ownerLabel: owner?.label || t.owner,
+        statusClass: t.status,
+        statusLabel: statusText[t.status] || t.status,
+        action: 'stop',
+        id: t.task_id,
+        canAct: canStop,
+        actLabel: '停止',
+      })
+    );
   }
 }
 
@@ -417,6 +453,72 @@ async function refresh() {
   }
 }
 
+function handleCreateClient(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const access = form.elements.access.value;
+  const scopes = ACCESS_SCOPES[access] || ACCESS_SCOPES.read;
+  return withButtonLock($('issue-button'), async () => {
+    const payload = {
+      label: form.elements.label.value,
+      scopes,
+      roots: parseRoots(form.elements.roots.value),
+      ttl_hours: Number(form.elements.days.value) * 24,
+      remote: form.elements.target.value === 'remote',
+    };
+    const principal = form.elements.principal?.value.trim();
+    if (principal) payload.principal = principal;
+    const data = await api('/api/credentials', payload);
+    $('create-dialog').close();
+    showSecret(data);
+    await refresh();
+  });
+}
+
+function handleSaveRoots(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  return withButtonLock($('roots-save'), async () => {
+    const roots = parseRoots(form.elements.roots.value);
+    await api(`/api/credentials/${encodeURIComponent(editingRootsId)}/roots`, { roots });
+    $('roots-dialog').close();
+    toast('工作目录已热更新');
+    await refresh();
+  });
+}
+
+function handleClientAction(event) {
+  const btn = event.target.closest('button[data-action]');
+  if (!btn || btn.disabled) return;
+  const client = snapshot.clients.find(c => c.id === btn.dataset.id);
+  if (!client) return;
+  if (btn.dataset.action === 'roots') {
+    editingRootsId = client.id;
+    $('roots-title').textContent = `更新「${client.label}」的工作目录`;
+    $('roots-form').elements.roots.value = (
+      client.roots?.length ? client.roots : [snapshot.default_cwd]
+    ).join('\n');
+    $('roots-dialog').showModal();
+  } else if (btn.dataset.action === 'revoke') {
+    ask(
+      `撤销「${client.label}」？`,
+      '该钥匙将立即无法提交新调用。已经运行的任务不会自动取消，其他客户端不受影响。',
+      () => api(`/api/credentials/${encodeURIComponent(client.id)}/revoke`, {})
+    );
+  } else {
+    ask(
+      `轮换「${client.label}」的钥匙？`,
+      '保留原来的任务归属和权限，立即撤销旧钥匙。生成后请更新 agent 的连接配置。',
+      async () =>
+        showSecret(
+          await api(`/api/credentials/${encodeURIComponent(client.id)}/rotate`, {
+            remote: !!snapshot.ssh_mcp,
+          })
+        )
+    );
+  }
+}
+
 function bindEvents() {
   for (const btn of document.querySelectorAll('[data-close]')) {
     btn.addEventListener('click', () => $(btn.dataset.close).close());
@@ -438,95 +540,9 @@ function bindEvents() {
     $('create-dialog').showModal();
   };
 
-  $('client-form').onsubmit = async event => {
-    event.preventDefault();
-    const form = event.currentTarget;
-    const access = form.elements.access.value;
-    const scopes =
-      access === 'full'
-        ? ['read', 'write', 'exec', 'terminal', 'tasks']
-        : access === 'exec'
-          ? ['read', 'write', 'exec', 'tasks']
-          : access === 'write'
-            ? ['read', 'write', 'tasks']
-            : ['read'];
-    const button = $('issue-button');
-    button.disabled = true;
-    try {
-      const payload = {
-        label: form.elements.label.value,
-        scopes,
-        roots: form.elements.roots.value
-          .split(/\r?\n/)
-          .map(x => x.trim())
-          .filter(Boolean),
-        ttl_hours: Number(form.elements.days.value) * 24,
-        remote: form.elements.target.value === 'remote',
-      };
-      const principal = form.elements.principal?.value.trim();
-      if (principal) payload.principal = principal;
-      const data = await api('/api/credentials', payload);
-      $('create-dialog').close();
-      showSecret(data);
-      await refresh();
-    } catch (err) {
-      toast(err.message);
-    } finally {
-      button.disabled = false;
-    }
-  };
-
-  $('roots-form').onsubmit = async event => {
-    event.preventDefault();
-    const button = $('roots-save');
-    button.disabled = true;
-    try {
-      const roots = event.currentTarget.elements.roots.value
-        .split(/\r?\n/)
-        .map(x => x.trim())
-        .filter(Boolean);
-      await api(`/api/credentials/${encodeURIComponent(editingRootsId)}/roots`, { roots });
-      $('roots-dialog').close();
-      toast('工作目录已热更新');
-      await refresh();
-    } catch (err) {
-      toast(err.message);
-    } finally {
-      button.disabled = false;
-    }
-  };
-
-  $('clients').addEventListener('click', event => {
-    const btn = event.target.closest('button[data-action]');
-    if (!btn || btn.disabled) return;
-    const client = snapshot.clients.find(c => c.id === btn.dataset.id);
-    if (!client) return;
-    if (btn.dataset.action === 'roots') {
-      editingRootsId = client.id;
-      $('roots-title').textContent = `更新「${client.label}」的工作目录`;
-      $('roots-form').elements.roots.value = (
-        client.roots?.length ? client.roots : [snapshot.default_cwd]
-      ).join('\n');
-      $('roots-dialog').showModal();
-    } else if (btn.dataset.action === 'revoke') {
-      ask(
-        `撤销「${client.label}」？`,
-        '该钥匙将立即无法提交新调用。已经运行的任务不会自动取消，其他客户端不受影响。',
-        () => api(`/api/credentials/${encodeURIComponent(client.id)}/revoke`, {})
-      );
-    } else {
-      ask(
-        `轮换「${client.label}」的钥匙？`,
-        '保留原来的任务归属和权限，立即撤销旧钥匙。生成后请更新 agent 的连接配置。',
-        async () =>
-          showSecret(
-            await api(`/api/credentials/${encodeURIComponent(client.id)}/rotate`, {
-              remote: !!snapshot.ssh_mcp,
-            })
-          )
-      );
-    }
-  });
+  $('client-form').onsubmit = handleCreateClient;
+  $('roots-form').onsubmit = handleSaveRoots;
+  $('clients').addEventListener('click', handleClientAction);
 
   $('terminals').addEventListener('click', event => {
     const btn = event.target.closest('button[data-action="close-terminal"]');

@@ -100,11 +100,16 @@ pub(crate) fn disk_usage_for(root: &Path, id: Uuid) -> Result<u64> {
     }
     disk_usage(&root.join(id.to_string()))
 }
-fn persist_manifest_dir(root: &Path, m: &Manifest, strict: bool) -> Result<u64> {
-    let dir = root.join(m.task_id.to_string());
-    let mut bytes = serde_json::to_vec(m)
+fn encode_json_line(value: &impl Serialize) -> Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(value)
         .map_err(|e| Failure::new(Code::Internal, e.to_string(), "Inspect recovery storage."))?;
     bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn persist_manifest_dir(root: &Path, m: &Manifest, strict: bool) -> Result<u64> {
+    let dir = root.join(m.task_id.to_string());
+    let bytes = encode_json_line(m)?;
     let len = bytes.len() as u64;
     let (tmp, mut f) = changes::create_temp_file(&dir)?;
     let write_res = f
@@ -139,36 +144,100 @@ struct PreparedJournal {
     manifest_len: u64,
 }
 
-fn open_create_new_ensuring_dir(dir: &Path, path: &Path) -> std::io::Result<File> {
-    match OpenOptions::new().write(true).create_new(true).open(path) {
-        Ok(f) => Ok(f),
+type HashPair = (Option<String>, Option<String>);
+
+fn ensure_dir_on_not_found<T>(
+    dir: &Path,
+    mut op: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    match op() {
+        Ok(val) => Ok(val),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             fs::create_dir_all(dir)?;
-            OpenOptions::new().write(true).create_new(true).open(path)
+            op()
         }
         Err(e) => Err(e),
     }
 }
 
-fn create_temp_file_ensuring_dir(dir: &Path) -> std::io::Result<(PathBuf, File)> {
-    match changes::create_temp_file(dir) {
-        Ok(res) => Ok(res),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir_all(dir)?;
-            changes::create_temp_file(dir)
+fn build_entry_and_hashes(change: &Change, inline_before: bool) -> Result<(Entry, HashPair)> {
+    let b_hash = change.before.as_deref().map(hash);
+    let a_hash = change.after.as_deref().map(hash);
+    let before_inline = if inline_before {
+        match change.before.as_deref() {
+            Some(b) => Some(changes::text(b)?.to_owned()),
+            None => None,
         }
-        Err(e) => Err(e),
+    } else {
+        None
+    };
+    let before = b_hash
+        .as_ref()
+        .map_or(Version::Absent, |s| Version::Present { sha256: s.clone() });
+    let proposed = a_hash
+        .as_ref()
+        .map_or(Version::Absent, |s| Version::Present { sha256: s.clone() });
+    Ok((
+        Entry {
+            path: change.path.clone(),
+            before,
+            proposed,
+            before_inline,
+        },
+        (b_hash, a_hash),
+    ))
+}
+
+fn write_flat_manifest(root: &Path, id: Uuid, line: &[u8], strict: bool) -> Result<File> {
+    struct CleanupGuard(Option<PathBuf>);
+    impl Drop for CleanupGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.0.take() {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+    let path = flat_path(root, id);
+    if strict {
+        let (tmp, mut tmp_file) =
+            ensure_dir_on_not_found(root, || changes::create_temp_file(root))?;
+        let mut tmp_guard = CleanupGuard(Some(tmp.clone()));
+        let write_res = tmp_file.write_all(line).and_then(|()| tmp_file.sync_all());
+        drop(tmp_file);
+        write_res?;
+        #[cfg(windows)]
+        changes::atomic_replace_existing(&path, &tmp, true)?;
+        #[cfg(not(windows))]
+        fs::rename(&tmp, &path)?;
+        tmp_guard.0 = None;
+        let mut path_guard = CleanupGuard(Some(path.clone()));
+        #[cfg(not(windows))]
+        File::open(root)?.sync_all()?;
+        let append_handle = OpenOptions::new().append(true).open(&path)?;
+        path_guard.0 = None;
+        Ok(append_handle)
+    } else {
+        let mut f = ensure_dir_on_not_found(root, || {
+            OpenOptions::new().write(true).create_new(true).open(&path)
+        })?;
+        let mut guard = CleanupGuard(Some(path));
+        if let Err(e) = f.write_all(line) {
+            drop(f);
+            drop(guard);
+            return Err(e.into());
+        }
+        guard.0 = None;
+        Ok(f)
     }
 }
 
-fn prepare_inner(
+fn try_prepare_flat(
     root: &Path,
     id: Uuid,
     owner: &str,
     changes: &[Change],
-    durability: Durability,
-) -> Result<PreparedJournal> {
-    let strict = durability.is_strict();
+    strict: bool,
+) -> Result<Option<PreparedJournal>> {
     let total_before: usize = changes
         .iter()
         .map(|c| c.before.as_ref().map_or(0, Vec::len))
@@ -179,97 +248,48 @@ fn prepare_inner(
                 .as_ref()
                 .is_none_or(|b| b.len() <= INLINE_BEFORE_FILE_LIMIT)
         });
+    if !can_inline {
+        return Ok(None);
+    }
 
     let mut files = Vec::with_capacity(changes.len());
     let mut hashes = Vec::with_capacity(changes.len());
-
-    if can_inline {
-        for c in changes {
-            let b_hash = c.before.as_deref().map(hash);
-            let a_hash = c.after.as_deref().map(hash);
-            let before_inline = match c.before.as_deref() {
-                Some(b) => Some(changes::text(b)?.to_owned()),
-                None => None,
-            };
-            let before_ver = b_hash
-                .as_ref()
-                .map_or(Version::Absent, |s| Version::Present { sha256: s.clone() });
-            let proposed_ver = a_hash
-                .as_ref()
-                .map_or(Version::Absent, |s| Version::Present { sha256: s.clone() });
-            hashes.push((b_hash, a_hash));
-            files.push(Entry {
-                path: c.path.clone(),
-                before: before_ver,
-                proposed: proposed_ver,
-                before_inline,
-            });
-        }
-        let m = Manifest {
-            version: 3,
-            task_id: id,
-            owner: owner.into(),
-            files,
-            phase: Phase::Prepared,
-        };
-        let mut line = serde_json::to_vec(&m).map_err(|e| {
-            Failure::new(Code::Internal, e.to_string(), "Inspect recovery storage.")
-        })?;
-        line.push(b'\n');
-        // Fall back to directory-backed `{id}/{i}.before` when JSON escaping inflates the
-        // manifest past half the reader cap, preventing unreadable >2 MiB flat manifests.
-        if line.len() <= MAX_MANIFEST_BYTES / 2 {
-            struct CleanupGuard(Option<PathBuf>);
-            impl Drop for CleanupGuard {
-                fn drop(&mut self) {
-                    if let Some(p) = self.0.take() {
-                        let _ = fs::remove_file(p);
-                    }
-                }
-            }
-            let path = flat_path(root, id);
-            let f = if strict {
-                let (tmp, mut tmp_file) = create_temp_file_ensuring_dir(root)?;
-                let mut tmp_guard = CleanupGuard(Some(tmp.clone()));
-                let write_res = tmp_file.write_all(&line).and_then(|()| tmp_file.sync_all());
-                drop(tmp_file);
-                write_res?;
-                #[cfg(windows)]
-                changes::atomic_replace_existing(&path, &tmp, true)?;
-                #[cfg(not(windows))]
-                fs::rename(&tmp, &path)?;
-                tmp_guard.0 = None;
-                let mut path_guard = CleanupGuard(Some(path.clone()));
-                #[cfg(not(windows))]
-                File::open(root)?.sync_all()?;
-                let append_handle = OpenOptions::new().append(true).open(&path)?;
-                path_guard.0 = None;
-                append_handle
-            } else {
-                let mut f = open_create_new_ensuring_dir(root, &path)?;
-                let mut guard = CleanupGuard(Some(path));
-                if let Err(e) = f.write_all(&line) {
-                    drop(f);
-                    drop(guard);
-                    return Err(e.into());
-                }
-                guard.0 = None;
-                f
-            };
-            let len = line.len() as u64;
-            return Ok(PreparedJournal {
-                manifest: m,
-                hashes,
-                handle: Some(f),
-                disk_bytes: len,
-                manifest_len: len,
-            });
-        }
-        // Reset before falling through to directory-backed storage.
-        files = Vec::with_capacity(changes.len());
-        hashes.clear();
+    for c in changes {
+        let (entry, pair) = build_entry_and_hashes(c, true)?;
+        hashes.push(pair);
+        files.push(entry);
     }
+    let m = Manifest {
+        version: 3,
+        task_id: id,
+        owner: owner.into(),
+        files,
+        phase: Phase::Prepared,
+    };
+    let line = encode_json_line(&m)?;
+    // Fall back to directory-backed `{id}/{i}.before` when JSON escaping inflates the
+    // manifest past half the reader cap, preventing unreadable >2 MiB flat manifests.
+    if line.len() > MAX_MANIFEST_BYTES / 2 {
+        return Ok(None);
+    }
+    let f = write_flat_manifest(root, id, &line, strict)?;
+    let len = line.len() as u64;
+    Ok(Some(PreparedJournal {
+        manifest: m,
+        hashes,
+        handle: Some(f),
+        disk_bytes: len,
+        manifest_len: len,
+    }))
+}
 
+fn prepare_directory(
+    root: &Path,
+    id: Uuid,
+    owner: &str,
+    changes: &[Change],
+    strict: bool,
+) -> Result<PreparedJournal> {
     struct DirCleanupGuard(Option<PathBuf>);
     impl Drop for DirCleanupGuard {
         fn drop(&mut self) {
@@ -279,15 +299,10 @@ fn prepare_inner(
         }
     }
     let directory = root.join(id.to_string());
-    if let Err(e) = fs::create_dir(&directory) {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            fs::create_dir_all(root)?;
-            fs::create_dir(&directory)?;
-        } else {
-            return Err(e.into());
-        }
-    }
+    ensure_dir_on_not_found(root, || fs::create_dir(&directory))?;
     let mut dir_guard = DirCleanupGuard(Some(directory.clone()));
+    let mut files = Vec::with_capacity(changes.len());
+    let mut hashes = Vec::with_capacity(changes.len());
     let mut disk_bytes = 0u64;
     for (i, c) in changes.iter().enumerate() {
         if let Some(b) = &c.before {
@@ -301,21 +316,9 @@ fn prepare_inner(
             }
             disk_bytes += b.len() as u64;
         }
-        let b_hash = c.before.as_deref().map(hash);
-        let a_hash = c.after.as_deref().map(hash);
-        let before_ver = b_hash
-            .as_ref()
-            .map_or(Version::Absent, |s| Version::Present { sha256: s.clone() });
-        let proposed_ver = a_hash
-            .as_ref()
-            .map_or(Version::Absent, |s| Version::Present { sha256: s.clone() });
-        hashes.push((b_hash, a_hash));
-        files.push(Entry {
-            path: c.path.clone(),
-            before: before_ver,
-            proposed: proposed_ver,
-            before_inline: None,
-        });
+        let (entry, pair) = build_entry_and_hashes(c, false)?;
+        hashes.push(pair);
+        files.push(entry);
     }
     let m = Manifest {
         version: 3,
@@ -334,6 +337,20 @@ fn prepare_inner(
         disk_bytes,
         manifest_len,
     })
+}
+
+fn prepare_inner(
+    root: &Path,
+    id: Uuid,
+    owner: &str,
+    changes: &[Change],
+    durability: Durability,
+) -> Result<PreparedJournal> {
+    let strict = durability.is_strict();
+    if let Some(prepared) = try_prepare_flat(root, id, owner, changes, strict)? {
+        return Ok(prepared);
+    }
+    prepare_directory(root, id, owner, changes, strict)
 }
 
 #[cfg(test)]
@@ -395,13 +412,9 @@ fn finish_commit(
     let strict = durability.is_strict();
     let rec_res: Result<u64> = (|| -> Result<u64> {
         if let Some(mut handle) = prepared.handle.take() {
-            let mut line = serde_json::to_vec(&FinishDelta {
+            let line = encode_json_line(&FinishDelta {
                 finished: receipt.clone(),
-            })
-            .map_err(|e| {
-                Failure::new(Code::Internal, e.to_string(), "Inspect recovery storage.")
             })?;
-            line.push(b'\n');
             handle.write_all(&line)?;
             if strict {
                 handle.sync_all()?;
@@ -643,68 +656,49 @@ pub fn disk_usage(path: &Path) -> Result<u64> {
     }
     Ok(bytes)
 }
-pub fn remove(root: &Path, id: Uuid) -> Result<()> {
-    let mut first_err: Option<Failure> = None;
-    let flat = flat_path(root, id);
-    match fs::symlink_metadata(&flat) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => first_err = Some(e.into()),
-        Ok(m) if m.file_type().is_symlink() => {
-            first_err = Some(Failure::new(
-                Code::InvalidState,
-                "Recovery file is a link",
-                "Inspect private storage before cleanup.",
-            ));
-        }
-        Ok(_) => {
-            if let Err(e) = fs::remove_file(&flat)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                first_err = Some(e.into());
-            }
-        }
-    }
-    let path = root.join(id.to_string());
-    match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            if first_err.is_none() {
-                first_err = Some(e.into());
-            }
-        }
-        Ok(m) if m.file_type().is_symlink() => {
-            if first_err.is_none() {
-                first_err = Some(Failure::new(
-                    Code::InvalidState,
-                    "Recovery directory is a link",
-                    "Inspect private storage before cleanup.",
-                ));
-            }
-        }
-        Ok(_) => {
-            if let Err(e) = fs::remove_dir_all(&path)
-                && e.kind() != std::io::ErrorKind::NotFound
-                && first_err.is_none()
-            {
-                first_err = Some(e.into());
-            }
-        }
-    }
-    if let Some(err) = first_err {
-        Err(err)
-    } else {
-        Ok(())
+fn remove_non_symlink(
+    path: &Path,
+    link_msg: &'static str,
+    remove_fn: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+        Ok(m) if m.file_type().is_symlink() => Err(Failure::new(
+            Code::InvalidState,
+            link_msg,
+            "Inspect private storage before cleanup.",
+        )),
+        Ok(_) => match remove_fn(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        },
     }
 }
 
-fn sweep_temp_files_in_dir(dir: &Path) {
-    let Ok(dir_meta) = fs::symlink_metadata(dir) else {
-        return;
-    };
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-        return;
+pub fn remove(root: &Path, id: Uuid) -> Result<()> {
+    let flat_res = remove_non_symlink(&flat_path(root, id), "Recovery file is a link", |p| {
+        fs::remove_file(p)
+    });
+    let dir_res = remove_non_symlink(
+        &root.join(id.to_string()),
+        "Recovery directory is a link",
+        |p| fs::remove_dir_all(p),
+    );
+    flat_res.and(dir_res)
+}
+
+fn read_non_symlink_dir(dir: &Path) -> Option<fs::ReadDir> {
+    let meta = fs::symlink_metadata(dir).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
     }
-    let Ok(entries) = fs::read_dir(dir) else {
+    fs::read_dir(dir).ok()
+}
+
+fn sweep_temp_files_in_dir(dir: &Path) {
+    let Some(entries) = read_non_symlink_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
@@ -735,13 +729,7 @@ pub(crate) fn sweep_orphans(
 ) {
     sweep_temp_files_in_dir(tasks_dir);
 
-    let Ok(root_meta) = fs::symlink_metadata(recovery_root) else {
-        return;
-    };
-    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(recovery_root) else {
+    let Some(entries) = read_non_symlink_dir(recovery_root) else {
         return;
     };
     for entry in entries.flatten() {

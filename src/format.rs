@@ -3,9 +3,12 @@
 use crate::{
     changes::{FileReceipt, Outcome, Receipt},
     error::{Code, Failure},
-    files::{Encoding, LineEndingKind, ReadBatch, ReadEntry, SearchResult},
+    files::{
+        Directory, Encoding, LineEndingKind, MetadataFile, OutlineFile, ReadBatch, ReadEntry,
+        SearchMatch, SearchResult, TextFile,
+    },
     image::Image,
-    jobs::{Data, Page, Phase, PollReport, Report},
+    jobs::{Data, LivePreview, Page, Phase, PollReport, Report},
     journal::{Inspection, Version},
     operation::Reply,
     results::{
@@ -13,8 +16,9 @@ use crate::{
         TerminalList,
     },
     terminal::{Delivery, ReadReceipt, Record as TerminalRecord, State as TermState},
+    terminal_output::{Screen, Stream},
 };
-use std::{borrow::Cow, fmt::Write, path::Path};
+use std::{borrow::Cow, collections::BTreeMap, fmt::Write, path::Path};
 
 pub fn display_path(path: &Path) -> Cow<'_, str> {
     let cleaned = crate::policy::clean_path(path);
@@ -37,6 +41,32 @@ fn human_bytes(n: u64) -> String {
         format!("{:.1}KB", n as f64 / 1024.0)
     } else {
         format!("{:.1}MB", n as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn push_nonempty_block(out: &mut String, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    out.push_str(text);
+    if !text.ends_with('\n') {
+        out.push('\n');
+    }
+}
+
+fn push_text_format_meta(
+    meta: &mut Vec<String>,
+    encoding: Encoding,
+    line_endings: Option<LineEndingKind>,
+) {
+    if matches!(encoding, Encoding::Utf8Bom) {
+        meta.push("utf8_bom".into());
+    }
+    match line_endings {
+        Some(LineEndingKind::Mixed) => meta.push("mixed".into()),
+        Some(LineEndingKind::Crlf) => meta.push("crlf".into()),
+        Some(LineEndingKind::LoneCr) => meta.push("lone_cr".into()),
+        None => {}
     }
 }
 
@@ -142,31 +172,87 @@ fn render_read(batch: &ReadBatch) -> String {
     out.trim_end_matches('\n').to_owned()
 }
 
+fn render_read_metadata(out: &mut String, m: &MetadataFile) {
+    let mut meta = vec![
+        "metadata".to_string(),
+        format!("{} lines", m.total_lines),
+        human_bytes(m.bytes as u64),
+    ];
+    push_text_format_meta(&mut meta, m.encoding, m.line_endings);
+    meta.push(format!("v={}", crate::changes::short_hash(&m.sha256)));
+    let _ = writeln!(
+        out,
+        "=== {} ({}) ===",
+        display_path(&m.path),
+        meta.join(", ")
+    );
+}
+
+fn render_read_outline(out: &mut String, o: &OutlineFile) {
+    let trunc = if o.truncated { ", truncated" } else { "" };
+    let _ = writeln!(
+        out,
+        "=== {} (outline {}, {} lines, {} symbols{}, v={}) ===",
+        display_path(&o.path),
+        o.language,
+        o.total_lines,
+        o.symbols.len(),
+        trunc,
+        crate::changes::short_hash(&o.sha256)
+    );
+    for sym in &o.symbols {
+        let indent = "  ".repeat(sym.depth);
+        let label = if sym.signature.is_empty() {
+            format!("{} {}", sym.kind, sym.name)
+        } else {
+            sym.signature.clone()
+        };
+        let _ = writeln!(out, "L{}-{}  {indent}{label}", sym.start_line, sym.end_line);
+    }
+}
+
+fn render_read_text(out: &mut String, f: &TextFile) {
+    let mut meta = vec![format!("{} lines", f.total_lines)];
+    if let Some(next) = f.next_offset {
+        meta.push(format!("next_offset={next}"));
+    }
+    push_text_format_meta(&mut meta, f.encoding, f.line_endings);
+    if f.long_lines_truncated {
+        meta.push("long_lines_truncated".into());
+    }
+    meta.push(format!("v={}", crate::changes::short_hash(&f.sha256)));
+    let _ = writeln!(
+        out,
+        "=== {} ({}) ===",
+        display_path(&f.path),
+        meta.join(", ")
+    );
+    push_nonempty_block(out, &f.text);
+}
+
+fn render_read_directory(out: &mut String, d: &Directory) {
+    let trunc = if d.truncated { ", truncated" } else { "" };
+    let _ = writeln!(
+        out,
+        "=== {}/ ({} entries{}) ===",
+        display_path(&d.path),
+        d.entries.len(),
+        trunc
+    );
+    for e in &d.entries {
+        if e.directory {
+            let _ = writeln!(out, "{}/", e.name);
+        } else if let Some(bytes) = e.bytes {
+            let _ = writeln!(out, "{} ({})", e.name, human_bytes(bytes));
+        } else {
+            let _ = writeln!(out, "{}", e.name);
+        }
+    }
+}
+
 fn render_read_entry(out: &mut String, entry: &ReadEntry) {
     match entry {
-        ReadEntry::Metadata(m) => {
-            let mut meta = vec![
-                "metadata".to_string(),
-                format!("{} lines", m.total_lines),
-                human_bytes(m.bytes as u64),
-            ];
-            if matches!(m.encoding, Encoding::Utf8Bom) {
-                meta.push("utf8_bom".into());
-            }
-            match m.line_endings {
-                Some(LineEndingKind::Mixed) => meta.push("mixed".into()),
-                Some(LineEndingKind::Crlf) => meta.push("crlf".into()),
-                Some(LineEndingKind::LoneCr) => meta.push("lone_cr".into()),
-                None => {}
-            }
-            meta.push(format!("v={}", crate::changes::short_hash(&m.sha256)));
-            let _ = writeln!(
-                out,
-                "=== {} ({}) ===",
-                display_path(&m.path),
-                meta.join(", ")
-            );
-        }
+        ReadEntry::Metadata(m) => render_read_metadata(out, m),
         ReadEntry::Unchanged(u) => {
             let _ = writeln!(
                 out,
@@ -187,82 +273,11 @@ fn render_read_entry(out: &mut String, entry: &ReadEntry) {
                 d.removed_lines,
                 d.total_lines
             );
-            out.push_str(&d.diff);
-            if !d.diff.is_empty() && !d.diff.ends_with('\n') {
-                out.push('\n');
-            }
+            push_nonempty_block(out, &d.diff);
         }
-        ReadEntry::Outline(o) => {
-            let trunc = if o.truncated { ", truncated" } else { "" };
-            let _ = writeln!(
-                out,
-                "=== {} (outline {}, {} lines, {} symbols{}, v={}) ===",
-                display_path(&o.path),
-                o.language,
-                o.total_lines,
-                o.symbols.len(),
-                trunc,
-                crate::changes::short_hash(&o.sha256)
-            );
-            for sym in &o.symbols {
-                let indent = "  ".repeat(sym.depth);
-                let label = if sym.signature.is_empty() {
-                    format!("{} {}", sym.kind, sym.name)
-                } else {
-                    sym.signature.clone()
-                };
-                let _ = writeln!(out, "L{}-{}  {indent}{label}", sym.start_line, sym.end_line);
-            }
-        }
-        ReadEntry::Text(f) => {
-            let mut meta = Vec::new();
-            meta.push(format!("{} lines", f.total_lines));
-            if let Some(next) = f.next_offset {
-                meta.push(format!("next_offset={next}"));
-            }
-            if matches!(f.encoding, Encoding::Utf8Bom) {
-                meta.push("utf8_bom".into());
-            }
-            match f.line_endings {
-                Some(LineEndingKind::Mixed) => meta.push("mixed".into()),
-                Some(LineEndingKind::Crlf) => meta.push("crlf".into()),
-                Some(LineEndingKind::LoneCr) => meta.push("lone_cr".into()),
-                None => {}
-            }
-            if f.long_lines_truncated {
-                meta.push("long_lines_truncated".into());
-            }
-            meta.push(format!("v={}", crate::changes::short_hash(&f.sha256)));
-            let _ = writeln!(
-                out,
-                "=== {} ({}) ===",
-                display_path(&f.path),
-                meta.join(", ")
-            );
-            out.push_str(&f.text);
-            if !f.text.is_empty() && !f.text.ends_with('\n') {
-                out.push('\n');
-            }
-        }
-        ReadEntry::Directory(d) => {
-            let trunc = if d.truncated { ", truncated" } else { "" };
-            let _ = writeln!(
-                out,
-                "=== {}/ ({} entries{}) ===",
-                display_path(&d.path),
-                d.entries.len(),
-                trunc
-            );
-            for e in &d.entries {
-                if e.directory {
-                    let _ = writeln!(out, "{}/", e.name);
-                } else if let Some(bytes) = e.bytes {
-                    let _ = writeln!(out, "{} ({})", e.name, human_bytes(bytes));
-                } else {
-                    let _ = writeln!(out, "{}", e.name);
-                }
-            }
-        }
+        ReadEntry::Outline(o) => render_read_outline(out, o),
+        ReadEntry::Text(f) => render_read_text(out, f),
+        ReadEntry::Directory(d) => render_read_directory(out, d),
         ReadEntry::Image(i) => {
             let _ = writeln!(out, "{}", render_image(i));
         }
@@ -281,11 +296,10 @@ fn render_read_entry(out: &mut String, entry: &ReadEntry) {
     }
 }
 
-fn render_glob(r: &SearchResult) -> String {
-    let mut out = String::new();
+fn push_search_header(out: &mut String, kind: &str, unit: &str, r: &SearchResult) {
     let _ = write!(
         out,
-        "# Glob {} ({} files",
+        "# {kind} {} ({} {unit}",
         display_path(&r.root),
         r.matches.len()
     );
@@ -296,133 +310,144 @@ fn render_glob(r: &SearchResult) -> String {
         let _ = write!(out, ", skipped={}", r.skipped);
     }
     out.push_str(")\n");
+}
+
+fn render_glob(r: &SearchResult) -> String {
+    let mut out = String::new();
+    push_search_header(&mut out, "Glob", "files", r);
     for m in &r.matches {
         let _ = writeln!(out, "{}", rel_slash(&m.path));
     }
     out.trim_end_matches('\n').to_owned()
 }
 
+fn render_grep_match_line(
+    out: &mut String,
+    path: &str,
+    m: &SearchMatch,
+    file_hashes: &BTreeMap<String, String>,
+) {
+    if let Some(snippet) = m.snippet.as_deref() {
+        let _ = writeln!(out, "{snippet}");
+        return;
+    }
+    match (m.line, m.text.as_deref()) {
+        (Some(line), Some(text)) => {
+            let trunc = if m.line_truncated == Some(true) {
+                " [truncated]"
+            } else {
+                ""
+            };
+            let _ = writeln!(out, "{path}:{line}: {text}{trunc}");
+        }
+        _ => {
+            if let Some(h) = file_hashes.get(path) {
+                let _ = writeln!(out, "{path} (v={h})");
+            } else {
+                let _ = writeln!(out, "{path}");
+            }
+        }
+    }
+}
+
 fn render_grep(r: &SearchResult) -> String {
     let mut out = String::new();
-    let _ = write!(
-        out,
-        "# Grep {} ({} matches",
-        display_path(&r.root),
-        r.matches.len()
-    );
-    if r.truncated {
-        out.push_str(", truncated");
-    }
-    if r.skipped > 0 {
-        let _ = write!(out, ", skipped={}", r.skipped);
-    }
-    out.push_str(")\n");
+    push_search_header(&mut out, "Grep", "matches", r);
     let has_context = r.matches.iter().any(|m| m.snippet.is_some());
-    let mut last_path: Option<&std::path::Path> = None;
+    let mut last_path: Option<&Path> = None;
     for (idx, m) in r.matches.iter().enumerate() {
         let same_file = last_path == Some(m.path.as_path());
         if has_context && idx > 0 && same_file {
             out.push_str("--\n");
         }
+        let path = rel_slash(&m.path);
         if !same_file && m.line.is_some() {
-            let key = rel_slash(&m.path);
-            if let Some(h) = r.file_hashes.get(key.as_ref()) {
-                let _ = writeln!(out, "=== {key} (v={h}) ===");
+            if let Some(h) = r.file_hashes.get(path.as_ref()) {
+                let _ = writeln!(out, "=== {path} (v={h}) ===");
             } else if m.snippet.is_some() {
-                let _ = writeln!(out, "=== {key} ===");
+                let _ = writeln!(out, "=== {path} ===");
             }
         }
         last_path = Some(m.path.as_path());
-        let path = rel_slash(&m.path);
-        if let Some(snippet) = m.snippet.as_deref() {
-            let _ = writeln!(out, "{snippet}");
-        } else {
-            match (m.line, m.text.as_deref()) {
-                (Some(line), Some(text)) => {
-                    let trunc = if m.line_truncated == Some(true) {
-                        " [truncated]"
-                    } else {
-                        ""
-                    };
-                    let _ = writeln!(out, "{path}:{line}: {text}{trunc}");
-                }
-                _ => {
-                    if let Some(h) = r.file_hashes.get(path.as_ref()) {
-                        let _ = writeln!(out, "{path} (v={h})");
-                    } else {
-                        let _ = writeln!(out, "{path}");
-                    }
-                }
-            }
-        }
+        render_grep_match_line(&mut out, path.as_ref(), m, &r.file_hashes);
     }
     out.trim_end_matches('\n').to_owned()
 }
 
+struct CommandStream<'a> {
+    label: &'static str,
+    unit: &'static str,
+    middle_hint: &'static str,
+    show_header: bool,
+    text: &'a str,
+    tail: Option<&'a str>,
+    total_bytes: u64,
+    next_offset: u64,
+}
+
+fn render_command_stream(out: &mut String, task_id: uuid::Uuid, s: CommandStream<'_>) {
+    let has_more = s.total_bytes > s.next_offset;
+    if s.text.is_empty() && s.tail.is_none() && !has_more {
+        return;
+    }
+    if s.show_header {
+        let _ = writeln!(out, "--- {} ---", s.label);
+    }
+    push_nonempty_block(out, s.text);
+    if let Some(tail) = s.tail {
+        let omitted = s
+            .total_bytes
+            .saturating_sub(s.next_offset)
+            .saturating_sub(tail.len() as u64);
+        let _ = writeln!(
+            out,
+            "... [{omitted} {} omitted; Tasks(task_id={task_id}, {}_offset={}){}] ...",
+            s.unit, s.label, s.next_offset, s.middle_hint
+        );
+        out.push_str(tail);
+        if !tail.ends_with('\n') {
+            out.push('\n');
+        }
+    } else if has_more {
+        let omitted = s.total_bytes.saturating_sub(s.next_offset);
+        let _ = writeln!(
+            out,
+            "... [{omitted} {} truncated; Tasks(task_id={task_id}, {}_offset={})] ...",
+            s.unit, s.label, s.next_offset
+        );
+    }
+}
+
 fn render_command(out: &mut String, task_id: uuid::Uuid, c: &CommandOutput) {
     let both = !c.stdout.is_empty() && !c.stderr.is_empty();
-    let stdout_has_more = c.stdout_bytes > c.stdout_next_offset;
-    if !c.stdout.is_empty() || c.stdout_tail.is_some() || stdout_has_more {
-        if both {
-            out.push_str("--- stdout ---\n");
-        }
-        out.push_str(&c.stdout);
-        if !c.stdout.is_empty() && !c.stdout.ends_with('\n') {
-            out.push('\n');
-        }
-        if let Some(tail) = &c.stdout_tail {
-            let omitted = c
-                .stdout_bytes
-                .saturating_sub(c.stdout_next_offset)
-                .saturating_sub(tail.len() as u64);
-            let _ = writeln!(
-                out,
-                "... [{omitted} bytes omitted; Tasks(task_id={task_id}, stdout_offset={}) for middle] ...",
-                c.stdout_next_offset
-            );
-            out.push_str(tail);
-            if !tail.ends_with('\n') {
-                out.push('\n');
-            }
-        } else if stdout_has_more {
-            let omitted = c.stdout_bytes.saturating_sub(c.stdout_next_offset);
-            let _ = writeln!(
-                out,
-                "... [{omitted} bytes truncated; Tasks(task_id={task_id}, stdout_offset={})] ...",
-                c.stdout_next_offset
-            );
-        }
-    }
-    let stderr_has_more = c.stderr_bytes > c.stderr_next_offset;
-    if !c.stderr.is_empty() || c.stderr_tail.is_some() || stderr_has_more {
-        out.push_str("--- stderr ---\n");
-        out.push_str(&c.stderr);
-        if !c.stderr.is_empty() && !c.stderr.ends_with('\n') {
-            out.push('\n');
-        }
-        if let Some(tail) = &c.stderr_tail {
-            let omitted = c
-                .stderr_bytes
-                .saturating_sub(c.stderr_next_offset)
-                .saturating_sub(tail.len() as u64);
-            let _ = writeln!(
-                out,
-                "... [{omitted} stderr bytes omitted; Tasks(task_id={task_id}, stderr_offset={})] ...",
-                c.stderr_next_offset
-            );
-            out.push_str(tail);
-            if !tail.ends_with('\n') {
-                out.push('\n');
-            }
-        } else if stderr_has_more {
-            let omitted = c.stderr_bytes.saturating_sub(c.stderr_next_offset);
-            let _ = writeln!(
-                out,
-                "... [{omitted} stderr bytes truncated; Tasks(task_id={task_id}, stderr_offset={})] ...",
-                c.stderr_next_offset
-            );
-        }
-    }
+    render_command_stream(
+        out,
+        task_id,
+        CommandStream {
+            label: "stdout",
+            unit: "bytes",
+            middle_hint: " for middle",
+            show_header: both,
+            text: &c.stdout,
+            tail: c.stdout_tail.as_deref(),
+            total_bytes: c.stdout_bytes,
+            next_offset: c.stdout_next_offset,
+        },
+    );
+    render_command_stream(
+        out,
+        task_id,
+        CommandStream {
+            label: "stderr",
+            unit: "stderr bytes",
+            middle_hint: "",
+            show_header: true,
+            text: &c.stderr,
+            tail: c.stderr_tail.as_deref(),
+            total_bytes: c.stderr_bytes,
+            next_offset: c.stderr_next_offset,
+        },
+    );
     let mut notes = Vec::new();
     if c.stdout_encoding_errors {
         notes.push("stdout_encoding_errors (use Tasks encoding=base64)");
@@ -476,10 +501,7 @@ fn render_file_receipt(out: &mut String, f: &FileReceipt) {
     }
     out.push('\n');
     if !f.diff.is_empty() {
-        out.push_str(&f.diff);
-        if !f.diff.ends_with('\n') {
-            out.push('\n');
-        }
+        push_nonempty_block(out, &f.diff);
         if f.diff_truncated {
             out.push_str("[diff truncated]\n");
         }
@@ -492,6 +514,43 @@ fn render_receipt(out: &mut String, r: &Receipt) {
     }
     if let Some(err) = &r.error {
         let _ = writeln!(out, "{}", failure(err));
+    }
+}
+
+fn render_task_output(out: &mut String, task_id: uuid::Uuid, res: &TaskOutput) {
+    match res {
+        TaskOutput::Command(c) => render_command(out, task_id, c),
+        TaskOutput::Files(rc) => render_receipt(out, rc),
+    }
+}
+
+fn render_live_phase(
+    out: &mut String,
+    status: &str,
+    task_id: uuid::Uuid,
+    live: Option<&LivePreview>,
+) {
+    if let Some(live) = live {
+        let _ = writeln!(
+            out,
+            "Still {status} ({:.1}s, stdout={}, stderr={}); call Tasks(task_id={task_id}, wait_seconds=30).",
+            live.elapsed_ms as f64 / 1000.0,
+            human_bytes(live.stdout_bytes),
+            human_bytes(live.stderr_bytes),
+        );
+        if !live.stdout_tail.is_empty() {
+            out.push_str("--- stdout (live tail) ---\n");
+            push_nonempty_block(out, &live.stdout_tail);
+        }
+        if !live.stderr_tail.is_empty() {
+            out.push_str("--- stderr (live tail) ---\n");
+            push_nonempty_block(out, &live.stderr_tail);
+        }
+    } else {
+        let _ = writeln!(
+            out,
+            "Still {status}; call Tasks(task_id={task_id}, wait_seconds=10)."
+        );
     }
 }
 
@@ -509,51 +568,16 @@ fn render_report(r: &Report) -> String {
     out.push_str("]\n");
     match &r.phase {
         Phase::Queued | Phase::Running => {
-            if let Some(live) = &r.live {
-                let _ = writeln!(
-                    out,
-                    "Still {status} ({:.1}s, stdout={}, stderr={}); call Tasks(task_id={}, wait_seconds=30).",
-                    live.elapsed_ms as f64 / 1000.0,
-                    human_bytes(live.stdout_bytes),
-                    human_bytes(live.stderr_bytes),
-                    r.task_id
-                );
-                if !live.stdout_tail.is_empty() {
-                    out.push_str("--- stdout (live tail) ---\n");
-                    out.push_str(&live.stdout_tail);
-                    if !live.stdout_tail.ends_with('\n') {
-                        out.push('\n');
-                    }
-                }
-                if !live.stderr_tail.is_empty() {
-                    out.push_str("--- stderr (live tail) ---\n");
-                    out.push_str(&live.stderr_tail);
-                    if !live.stderr_tail.ends_with('\n') {
-                        out.push('\n');
-                    }
-                }
-            } else {
-                let _ = writeln!(
-                    out,
-                    "Still {status}; call Tasks(task_id={}, wait_seconds=10).",
-                    r.task_id
-                );
-            }
+            render_live_phase(&mut out, status, r.task_id, r.live.as_deref());
         }
-        Phase::Completed { result } => match result {
-            TaskOutput::Command(c) => render_command(&mut out, r.task_id, c),
-            TaskOutput::Files(rc) => render_receipt(&mut out, rc),
-        },
+        Phase::Completed { result } => render_task_output(&mut out, r.task_id, result),
         Phase::Failed { error, result } | Phase::Unknown { error, result } => {
             let receipt_has_error = matches!(
                 result,
                 Some(TaskOutput::Files(rc)) if rc.error.is_some()
             );
             if let Some(res) = result {
-                match res {
-                    TaskOutput::Command(c) => render_command(&mut out, r.task_id, c),
-                    TaskOutput::Files(rc) => render_receipt(&mut out, rc),
-                }
+                render_task_output(&mut out, r.task_id, res);
             }
             if !receipt_has_error {
                 let _ = writeln!(out, "{}", failure(error));
@@ -632,12 +656,7 @@ fn render_page(out: &mut String, label: &str, p: &Page) {
     }
     out.push_str(") ---\n");
     match &p.data {
-        Data::Text { text, .. } => {
-            out.push_str(text);
-            if !text.is_empty() && !text.ends_with('\n') {
-                out.push('\n');
-            }
-        }
+        Data::Text { text, .. } => push_nonempty_block(out, text),
         Data::Base64 { data_base64 } => {
             let _ = writeln!(out, "base64:{data_base64}");
         }
@@ -657,14 +676,11 @@ fn render_poll(p: &PollReport) -> String {
     if let Some(c) = p.task.phase.command() {
         render_error_context(&mut out, &c.error_context);
     }
-    match &p.task.phase {
-        Phase::Failed { error, .. } | Phase::Unknown { error, .. } => {
-            let _ = writeln!(out, "{}", failure(error));
-        }
-        Phase::Interrupted { error } => {
-            let _ = writeln!(out, "{}", failure(error));
-        }
-        _ => {}
+    if let Phase::Failed { error, .. }
+    | Phase::Unknown { error, .. }
+    | Phase::Interrupted { error } = &p.task.phase
+    {
+        let _ = writeln!(out, "{}", failure(error));
     }
     out.trim_end_matches('\n').to_owned()
 }
@@ -762,6 +778,45 @@ fn render_terminals(l: &TerminalList) -> String {
     out.trim_end_matches('\n').to_owned()
 }
 
+fn render_terminal_screen(out: &mut String, s: &Screen) {
+    if !s.scrollback.is_empty() {
+        let _ = writeln!(out, "--- scrollback ({} lines) ---", s.scrollback.len());
+        for line in &s.scrollback {
+            let _ = writeln!(out, "{line}");
+        }
+        out.push_str("--- screen ---\n");
+    }
+    // Trim trailing empty rows from plain-text screen view to save tokens;
+    // full rows remain in structuredContent.
+    let last_non_empty = s
+        .lines
+        .iter()
+        .rposition(|l| !l.trim_end().is_empty())
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    for line in &s.lines[..last_non_empty] {
+        let _ = writeln!(out, "{line}");
+    }
+    if let Some(next) = s.next_row {
+        let _ = writeln!(out, "[next_row={next} expected_screen={}]", s.version);
+    }
+}
+
+fn render_terminal_stream(out: &mut String, st: &Stream) {
+    let _ = write!(
+        out,
+        "--- stream (next={} oldest={} end={}",
+        st.next_cursor, st.oldest_cursor, st.end_cursor
+    );
+    if let Some(g) = &st.gap {
+        let _ = write!(out, " gap={}..{}", g.from, g.to);
+    }
+    if st.has_more {
+        out.push_str(" has_more");
+    }
+    let _ = writeln!(out, ") ---\n{}", st.data_base64);
+}
+
 fn render_terminal_read(r: &ReadReceipt) -> String {
     let mut out = String::new();
     let _ = write!(
@@ -789,41 +844,10 @@ fn render_terminal_read(r: &ReadReceipt) -> String {
     }
     out.push_str("]\n");
     if let Some(s) = &r.screen {
-        if !s.scrollback.is_empty() {
-            let _ = writeln!(out, "--- scrollback ({} lines) ---", s.scrollback.len());
-            for line in &s.scrollback {
-                let _ = writeln!(out, "{line}");
-            }
-            out.push_str("--- screen ---\n");
-        }
-        // Trim trailing empty rows from plain-text screen view to save tokens;
-        // full rows remain in structuredContent.
-        let last_non_empty = s
-            .lines
-            .iter()
-            .rposition(|l| !l.trim_end().is_empty())
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        for line in &s.lines[..last_non_empty] {
-            let _ = writeln!(out, "{line}");
-        }
-        if let Some(next) = s.next_row {
-            let _ = writeln!(out, "[next_row={next} expected_screen={}]", s.version);
-        }
+        render_terminal_screen(&mut out, s);
     }
     if let Some(st) = &r.stream {
-        let _ = write!(
-            out,
-            "--- stream (next={} oldest={} end={}",
-            st.next_cursor, st.oldest_cursor, st.end_cursor
-        );
-        if let Some(g) = &st.gap {
-            let _ = write!(out, " gap={}..{}", g.from, g.to);
-        }
-        if st.has_more {
-            out.push_str(" has_more");
-        }
-        let _ = writeln!(out, ") ---\n{}", st.data_base64);
+        render_terminal_stream(&mut out, st);
     }
     if let Some(err) = &r.terminal.error {
         let _ = writeln!(out, "{}", failure(err));

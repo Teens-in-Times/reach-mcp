@@ -125,11 +125,7 @@ pub fn validate(changes: &[Change]) -> Result<()> {
             )));
         }
         if fs::symlink_metadata(&c.path).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err(Failure::new(
-                Code::PermissionDenied,
-                "Mutation target is a symbolic link",
-                "Use its explicit workspace target path; link deletion/replacement requires an explicit filesystem command.",
-            ));
+            return Err(mutation_symlink_denied());
         }
         if c.before.as_ref().is_some_and(|b| b.len() > MAX_FILE)
             || c.after.as_ref().is_some_and(|b| b.len() > MAX_FILE)
@@ -196,22 +192,69 @@ pub fn text(bytes: &[u8]) -> Result<&str> {
     }
     Ok(s)
 }
+fn mutation_symlink_denied() -> Failure {
+    Failure::new(
+        Code::PermissionDenied,
+        "Mutation target is a symbolic link",
+        "Use its explicit workspace target path; link deletion/replacement requires an explicit filesystem command.",
+    )
+}
+
+fn read_bounded(file: &mut File) -> Result<Vec<u8>> {
+    let cap = file
+        .metadata()
+        .ok()
+        .map_or(0, |m| (m.len() as usize).min(MAX_FILE + 1));
+    let mut b = Vec::with_capacity(cap);
+    Read::by_ref(file)
+        .take(MAX_FILE as u64 + 1)
+        .read_to_end(&mut b)?;
+    if b.len() > MAX_FILE {
+        return Err(Failure::invalid("File exceeds 16 MiB"));
+    }
+    Ok(b)
+}
+
+#[cfg(windows)]
+fn reject_reparse_point(file: &File, message: &'static str, recovery: &'static str) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+    };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(Failure::new(Code::PermissionDenied, message, recovery));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn set_delete_disposition(file: &File, delete: bool) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: delete };
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle() as _,
+            FileDispositionInfo,
+            &info as *const _ as _,
+            std::mem::size_of_val(&info) as _,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
 pub fn bytes(path: &Path) -> Result<Option<Vec<u8>>> {
     match File::open(path) {
-        Ok(mut f) => {
-            let cap = f
-                .metadata()
-                .ok()
-                .map_or(0, |m| (m.len() as usize).min(MAX_FILE + 1));
-            let mut b = Vec::with_capacity(cap);
-            std::io::Read::by_ref(&mut f)
-                .take(MAX_FILE as u64 + 1)
-                .read_to_end(&mut b)?;
-            if b.len() > MAX_FILE {
-                return Err(Failure::invalid("File exceeds 16 MiB"));
-            }
-            Ok(Some(b))
-        }
+        Ok(mut f) => Ok(Some(read_bounded(&mut f)?)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) if exclusive(&e) => Err(exclusively_held()),
         Err(e) => Err(e.into()),
@@ -253,35 +296,12 @@ pub(crate) fn bytes_no_follow_leaf(path: &Path) -> Result<Option<Vec<u8>>> {
         Err(e) => return Err(e.into()),
     };
     #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{
-            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
-        };
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        if unsafe { GetFileInformationByHandle(f.as_raw_handle() as _, &mut info) } == 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return Err(Failure::new(
-                Code::PermissionDenied,
-                "Target path is a symbolic link or reparse point",
-                "Use its explicit workspace target path instead of a symbolic link.",
-            ));
-        }
-    }
-    let cap = f
-        .metadata()
-        .ok()
-        .map_or(0, |m| (m.len() as usize).min(MAX_FILE + 1));
-    let mut b = Vec::with_capacity(cap);
-    std::io::Read::by_ref(&mut f)
-        .take(MAX_FILE as u64 + 1)
-        .read_to_end(&mut b)?;
-    if b.len() > MAX_FILE {
-        return Err(Failure::invalid("File exceeds 16 MiB"));
-    }
-    Ok(Some(b))
+    reject_reparse_point(
+        &f,
+        "Target path is a symbolic link or reparse point",
+        "Use its explicit workspace target path instead of a symbolic link.",
+    )?;
+    Ok(Some(read_bounded(&mut f)?))
 }
 /// Windows sharing/lock violations mean another handle (typically a Reach commit's
 /// exclusive handle) currently owns the file. Unix errno 32/33 are unrelated errors.
@@ -498,6 +518,34 @@ fn sync_parent_dir(path: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
+fn verify_same_inode(
+    path: &Path,
+    file: &File,
+    removed_msg: &str,
+    replaced_msg: &str,
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let link_meta = fs::symlink_metadata(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            Failure::conflict(format!("{removed_msg}: {}", path.display()))
+        } else {
+            e.into()
+        }
+    })?;
+    let file_meta = file.metadata()?;
+    if link_meta.file_type().is_symlink()
+        || link_meta.dev() != file_meta.dev()
+        || link_meta.ino() != file_meta.ino()
+    {
+        return Err(Failure::conflict(format!(
+            "{replaced_msg}: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn is_hard_link_unsupported(e: &std::io::Error) -> bool {
     if e.kind() == std::io::ErrorKind::Unsupported {
         return true;
@@ -588,11 +636,7 @@ impl Locked {
             if is_eloop(&e)
                 || fs::symlink_metadata(&change.path).is_ok_and(|m| m.file_type().is_symlink())
             {
-                return Failure::new(
-                    Code::PermissionDenied,
-                    "Mutation target is a symbolic link",
-                    "Use its explicit workspace target path; link deletion/replacement requires an explicit filesystem command.",
-                );
+                return mutation_symlink_denied();
             }
             if exclusive(&e) || e.kind() == std::io::ErrorKind::AlreadyExists {
                 Failure::conflict(format!(
@@ -607,24 +651,11 @@ impl Locked {
             create_guard = Some(TempPathGuard::new(change.path.clone()));
         }
         #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::Storage::FileSystem::{
-                BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
-                GetFileInformationByHandle,
-            };
-            let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-            if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                return Err(Failure::new(
-                    Code::PermissionDenied,
-                    "Mutation target is a symbolic link or reparse point",
-                    "Use its explicit workspace target path; link deletion/replacement requires an explicit filesystem command.",
-                ));
-            }
-        }
+        reject_reparse_point(
+            &file,
+            "Mutation target is a symbolic link or reparse point",
+            "Use its explicit workspace target path; link deletion/replacement requires an explicit filesystem command.",
+        )?;
         #[cfg(not(windows))]
         lock_exclusive(&file, &change.path)?;
         #[cfg(not(windows))]
@@ -667,53 +698,25 @@ impl Locked {
         }
         Ok(())
     }
+    fn discard_created(&mut self, strict: bool) -> Result<()> {
+        let _ = self.file.set_len(0);
+        self.delete(strict)
+    }
     fn delete(&mut self, strict: bool) -> Result<()> {
         #[cfg(windows)]
         {
             let _ = strict;
-            use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::Storage::FileSystem::{
-                FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
-            };
-            let info = FILE_DISPOSITION_INFO { DeleteFile: true };
-            if unsafe {
-                SetFileInformationByHandle(
-                    self.file.as_raw_handle() as _,
-                    FileDispositionInfo,
-                    &info as *const _ as _,
-                    std::mem::size_of_val(&info) as _,
-                )
-            } == 0
-            {
-                return Err(std::io::Error::last_os_error().into());
-            }
+            set_delete_disposition(&self.file, true)?;
         }
         #[cfg(not(windows))]
         {
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                let link_meta = fs::symlink_metadata(&self.path).map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::NotFound {
-                        Failure::conflict(format!(
-                            "File was already removed before delete: {}",
-                            self.path.display()
-                        ))
-                    } else {
-                        e.into()
-                    }
-                })?;
-                let file_meta = self.file.metadata()?;
-                if link_meta.file_type().is_symlink()
-                    || link_meta.dev() != file_meta.dev()
-                    || link_meta.ino() != file_meta.ino()
-                {
-                    return Err(Failure::conflict(format!(
-                        "File was replaced before delete: {}",
-                        self.path.display()
-                    )));
-                }
-            }
+            verify_same_inode(
+                &self.path,
+                &self.file,
+                "File was already removed before delete",
+                "File was replaced before delete",
+            )?;
             fs::remove_file(&self.path)?;
             self.deleted = true;
             if strict {
@@ -726,22 +729,7 @@ impl Locked {
         #[cfg(windows)]
         {
             let _ = strict;
-            use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::Storage::FileSystem::{
-                FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
-            };
-            let info = FILE_DISPOSITION_INFO { DeleteFile: false };
-            if unsafe {
-                SetFileInformationByHandle(
-                    self.file.as_raw_handle() as _,
-                    FileDispositionInfo,
-                    &info as *const _ as _,
-                    std::mem::size_of_val(&info) as _,
-                )
-            } == 0
-            {
-                return Err(std::io::Error::last_os_error().into());
-            }
+            set_delete_disposition(&self.file, false)?;
         }
         #[cfg(not(windows))]
         {
@@ -809,6 +797,29 @@ pub(crate) fn atomic_replace_existing(
     }
 }
 
+fn write_sibling_temp(
+    parent: &Path,
+    bytes: &[u8],
+    perms: Option<fs::Permissions>,
+    strict: bool,
+) -> Result<(PathBuf, TempPathGuard)> {
+    let (temp_path, mut temp_file) = create_temp_file(parent)?;
+    let guard = TempPathGuard::new(temp_path.clone());
+    let res = (|| -> std::io::Result<()> {
+        if let Some(perms) = perms {
+            temp_file.set_permissions(perms)?;
+        }
+        temp_file.write_all(bytes)?;
+        if strict {
+            temp_file.sync_all()?;
+        }
+        Ok(())
+    })();
+    drop(temp_file);
+    res?;
+    Ok((temp_path, guard))
+}
+
 fn try_atomic_single_update(
     change: &Change,
     after: &[u8],
@@ -820,18 +831,14 @@ fn try_atomic_single_update(
         .path
         .parent()
         .ok_or_else(|| Failure::invalid("Missing parent"))?;
-    let (temp_path, mut temp_file) = create_temp_file(parent)?;
-    let mut guard = TempPathGuard::new(temp_path.clone());
     #[cfg(not(windows))]
-    if let Some(l) = locked.as_ref() {
-        let perms = l.file.metadata()?.permissions();
-        temp_file.set_permissions(perms)?;
-    }
-    temp_file.write_all(after)?;
-    if strict {
-        temp_file.sync_all()?;
-    }
-    drop(temp_file);
+    let perms = match locked.as_ref() {
+        Some(l) => Some(l.file.metadata()?.permissions()),
+        None => None,
+    };
+    #[cfg(windows)]
+    let perms = None;
+    let (temp_path, mut guard) = write_sibling_temp(parent, after, perms, strict)?;
     #[cfg(windows)]
     {
         // Release exclusive target handle so NTFS atomic rename can swap.
@@ -857,27 +864,12 @@ fn try_atomic_single_update(
     {
         #[cfg(unix)]
         if let Some(l) = locked.as_ref() {
-            use std::os::unix::fs::MetadataExt;
-            let link_meta = fs::symlink_metadata(&change.path).map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    Failure::conflict(format!(
-                        "File was removed before commit: {}",
-                        change.path.display()
-                    ))
-                } else {
-                    e.into()
-                }
-            })?;
-            let file_meta = l.file.metadata()?;
-            if link_meta.file_type().is_symlink()
-                || link_meta.dev() != file_meta.dev()
-                || link_meta.ino() != file_meta.ino()
-            {
-                return Err(Failure::conflict(format!(
-                    "File was replaced before commit: {}",
-                    change.path.display()
-                )));
-            }
+            verify_same_inode(
+                &change.path,
+                &l.file,
+                "File was removed before commit",
+                "File was replaced before commit",
+            )?;
         }
         fs::rename(&temp_path, &change.path)?;
         *mutated = true;
@@ -907,24 +899,14 @@ fn try_atomic_single_create(
     fs::create_dir_all(parent)?;
     if let Ok(m) = fs::symlink_metadata(&change.path) {
         if m.file_type().is_symlink() {
-            return Err(Failure::new(
-                Code::PermissionDenied,
-                "Mutation target is a symbolic link",
-                "Use its explicit workspace target path; link deletion/replacement requires an explicit filesystem command.",
-            ));
+            return Err(mutation_symlink_denied());
         }
         return Err(Failure::conflict(format!(
             "File already exists: {}",
             change.path.display()
         )));
     }
-    let (temp_path, mut temp_file) = create_temp_file(parent)?;
-    let mut guard = TempPathGuard::new(temp_path.clone());
-    temp_file.write_all(after)?;
-    if strict {
-        temp_file.sync_all()?;
-    }
-    drop(temp_file);
+    let (temp_path, mut guard) = write_sibling_temp(parent, after, None, strict)?;
     match fs::hard_link(&temp_path, &change.path) {
         Ok(()) => {
             *mutated = true;
@@ -987,6 +969,189 @@ pub(crate) fn execute_with(
         before_write,
     )
 }
+fn apply_diff_budget(files: &mut [FileReceipt]) {
+    let mut diff_budget = 32000usize;
+    for file in files {
+        if file.diff.len() > diff_budget {
+            let mut end = diff_budget;
+            while !file.diff.is_char_boundary(end) {
+                end -= 1;
+            }
+            file.diff.truncate(end);
+            file.diff_truncated = true;
+        }
+        diff_budget = diff_budget.saturating_sub(file.diff.len());
+    }
+}
+
+fn record_failure(receipt: &mut Receipt, idx: usize, err: Failure) {
+    receipt.success = false;
+    receipt.error = Some(err.clone());
+    receipt.files[idx].error = Some(err);
+}
+
+fn record_rollback_outcome(file: &mut FileReceipt, rb: Result<()>) {
+    file.outcome = match rb {
+        Ok(()) => Outcome::RolledBack,
+        Err(re) => {
+            file.error = Some(re);
+            Outcome::RollbackFailed
+        }
+    };
+}
+
+fn execute_single_update(
+    change: &Change,
+    before: &[u8],
+    after: &[u8],
+    strict: bool,
+    receipt: &mut Receipt,
+    before_write: &mut impl FnMut(Point) -> Result<()>,
+) {
+    let mut handle = match Locked::open(change) {
+        Ok(f) => Some(f),
+        Err(e) => {
+            record_failure(receipt, 0, e);
+            receipt.files[0].outcome = Outcome::Failed;
+            return;
+        }
+    };
+    let mut mutated = false;
+    let step = before_write(Point::Apply(0))
+        .and_then(|()| try_atomic_single_update(change, after, &mut handle, strict, &mut mutated))
+        .and_then(|atomic| {
+            receipt.crash_atomic = atomic;
+            before_write(Point::AfterApply(0))
+        });
+    match step {
+        Ok(()) => {
+            receipt.files[0].outcome = Outcome::Applied;
+        }
+        Err(e) => {
+            record_failure(receipt, 0, e);
+            if mutated {
+                let rb = before_write(Point::Rollback(0)).and_then(|()| {
+                    if let Some(h) = handle.as_mut() {
+                        h.store(before, strict)
+                    } else {
+                        let revert = Change {
+                            path: change.path.clone(),
+                            before: Some(after.to_vec()),
+                            after: Some(before.to_vec()),
+                        };
+                        let mut h = Some(Locked::open(&revert)?);
+                        let mut _m = false;
+                        try_atomic_single_update(&revert, before, &mut h, strict, &mut _m)
+                            .map(|_| ())
+                    }
+                });
+                record_rollback_outcome(&mut receipt.files[0], rb);
+            } else {
+                receipt.files[0].outcome = Outcome::Failed;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn execute_single_create(
+    change: &Change,
+    after: &[u8],
+    strict: bool,
+    receipt: &mut Receipt,
+    before_write: &mut impl FnMut(Point) -> Result<()>,
+) {
+    let mut handle: Option<Locked> = None;
+    let mut mutated = false;
+    let step = before_write(Point::Apply(0))
+        .and_then(|()| try_atomic_single_create(change, after, &mut handle, strict, &mut mutated))
+        .and_then(|atomic| {
+            receipt.crash_atomic = atomic;
+            before_write(Point::AfterApply(0))
+        });
+    match step {
+        Ok(()) => {
+            receipt.files[0].outcome = Outcome::Applied;
+        }
+        Err(e) => {
+            record_failure(receipt, 0, e);
+            if mutated {
+                let rb = before_write(Point::Rollback(0)).and_then(|()| {
+                    if let Some(h) = handle.as_mut() {
+                        h.discard_created(strict)
+                    } else {
+                        let revert = Change {
+                            path: change.path.clone(),
+                            before: Some(after.to_vec()),
+                            after: None,
+                        };
+                        let mut h = Locked::open(&revert)?;
+                        h.discard_created(strict)
+                    }
+                });
+                record_rollback_outcome(&mut receipt.files[0], rb);
+            } else {
+                receipt.files[0].outcome = Outcome::Failed;
+            }
+        }
+    }
+}
+
+fn rollback_multi(
+    changes: &[Change],
+    locked: &mut [Locked],
+    order: &[usize],
+    failed_step: usize,
+    strict: bool,
+    receipt: &mut Receipt,
+    before_write: &mut impl FnMut(Point) -> Result<()>,
+) {
+    let attempted = &order[..=failed_step];
+    // Phase 1: free space by truncating and deleting newly created files first.
+    for &j in attempted.iter().rev() {
+        if changes[j].before.is_none() {
+            let result =
+                before_write(Point::Rollback(j)).and_then(|()| locked[j].discard_created(strict));
+            record_rollback_outcome(&mut receipt.files[j], result);
+        }
+    }
+    // Reservations for not-yet-attempted new files also need removal.
+    for &j in &order[failed_step + 1..] {
+        if locked[j].created
+            && let Err(e) = locked[j].discard_created(strict)
+        {
+            receipt.files[j].outcome = Outcome::RollbackFailed;
+            receipt.files[j].error = Some(e);
+        }
+    }
+    // Phase 2: restore modified and deleted existing files.
+    for &j in attempted.iter().rev() {
+        if let Some(b) = &changes[j].before {
+            let result = before_write(Point::Rollback(j)).and_then(|()| {
+                if changes[j].after.is_none() {
+                    #[cfg(windows)]
+                    {
+                        locked[j].undelete(strict)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        if locked[j].deleted {
+                            locked[j]
+                                .undelete(strict)
+                                .and_then(|()| locked[j].store(b, strict))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                } else {
+                    locked[j].store(b, strict)
+                }
+            });
+            record_rollback_outcome(&mut receipt.files[j], result);
+        }
+    }
+}
+
 fn execute_inner(
     changes: &[Change],
     preview: bool,
@@ -1011,18 +1176,7 @@ fn execute_inner(
         error: None,
         cwd: None,
     };
-    let mut diff_budget = 32000usize;
-    for file in &mut receipt.files {
-        if file.diff.len() > diff_budget {
-            let mut end = diff_budget;
-            while !file.diff.is_char_boundary(end) {
-                end -= 1;
-            }
-            file.diff.truncate(end);
-            file.diff_truncated = true;
-        }
-        diff_budget = diff_budget.saturating_sub(file.diff.len());
-    }
+    apply_diff_budget(&mut receipt.files);
     if preview {
         return Ok(receipt);
     }
@@ -1033,63 +1187,15 @@ fn execute_inner(
     if changes.len() == 1
         && let (Some(before), Some(after)) = (&changes[0].before, &changes[0].after)
     {
-        let mut handle = match Locked::open(&changes[0]) {
-            Ok(f) => Some(f),
-            Err(e) => {
-                receipt.success = false;
-                receipt.error = Some(e.clone());
-                receipt.files[0].error = Some(e);
-                receipt.files[0].outcome = Outcome::Failed;
-                return Ok(receipt);
-            }
-        };
-        let mut mutated = false;
-        let step = before_write(Point::Apply(0))
-            .and_then(|()| {
-                try_atomic_single_update(&changes[0], after, &mut handle, strict, &mut mutated)
-            })
-            .and_then(|atomic| {
-                receipt.crash_atomic = atomic;
-                before_write(Point::AfterApply(0))
-            });
-        match step {
-            Ok(()) => {
-                receipt.files[0].outcome = Outcome::Applied;
-                return Ok(receipt);
-            }
-            Err(e) => {
-                receipt.success = false;
-                receipt.error = Some(e.clone());
-                receipt.files[0].error = Some(e);
-                if mutated {
-                    let rb = before_write(Point::Rollback(0)).and_then(|()| {
-                        if let Some(h) = handle.as_mut() {
-                            h.store(before, strict)
-                        } else {
-                            let revert = Change {
-                                path: changes[0].path.clone(),
-                                before: Some(after.clone()),
-                                after: Some(before.clone()),
-                            };
-                            let mut h = Some(Locked::open(&revert)?);
-                            let mut _m = false;
-                            try_atomic_single_update(&revert, before, &mut h, strict, &mut _m)
-                                .map(|_| ())
-                        }
-                    });
-                    receipt.files[0].outcome = match rb {
-                        Ok(()) => Outcome::RolledBack,
-                        Err(re) => {
-                            receipt.files[0].error = Some(re);
-                            Outcome::RollbackFailed
-                        }
-                    };
-                } else {
-                    receipt.files[0].outcome = Outcome::Failed;
-                }
-                return Ok(receipt);
-            }
-        }
+        execute_single_update(
+            &changes[0],
+            before,
+            after,
+            strict,
+            &mut receipt,
+            &mut before_write,
+        );
+        return Ok(receipt);
     }
     // Crash-atomic single-file create on Unix via sibling temp + hard_link (never rename).
     #[cfg(unix)]
@@ -1097,67 +1203,18 @@ fn execute_inner(
         && changes[0].before.is_none()
         && let Some(after) = &changes[0].after
     {
-        let mut handle: Option<Locked> = None;
-        let mut mutated = false;
-        let step = before_write(Point::Apply(0))
-            .and_then(|()| {
-                try_atomic_single_create(&changes[0], after, &mut handle, strict, &mut mutated)
-            })
-            .and_then(|atomic| {
-                receipt.crash_atomic = atomic;
-                before_write(Point::AfterApply(0))
-            });
-        match step {
-            Ok(()) => {
-                receipt.files[0].outcome = Outcome::Applied;
-                return Ok(receipt);
-            }
-            Err(e) => {
-                receipt.success = false;
-                receipt.error = Some(e.clone());
-                receipt.files[0].error = Some(e);
-                if mutated {
-                    let rb = before_write(Point::Rollback(0)).and_then(|()| {
-                        if let Some(h) = handle.as_mut() {
-                            let _ = h.file.set_len(0);
-                            h.delete(strict)
-                        } else {
-                            let revert = Change {
-                                path: changes[0].path.clone(),
-                                before: Some(after.clone()),
-                                after: None,
-                            };
-                            let mut h = Locked::open(&revert)?;
-                            let _ = h.file.set_len(0);
-                            h.delete(strict)
-                        }
-                    });
-                    receipt.files[0].outcome = match rb {
-                        Ok(()) => Outcome::RolledBack,
-                        Err(re) => {
-                            receipt.files[0].error = Some(re);
-                            Outcome::RollbackFailed
-                        }
-                    };
-                } else {
-                    receipt.files[0].outcome = Outcome::Failed;
-                }
-                return Ok(receipt);
-            }
-        }
+        execute_single_create(&changes[0], after, strict, &mut receipt, &mut before_write);
+        return Ok(receipt);
     }
     let mut locked: Vec<Locked> = Vec::with_capacity(changes.len());
     for (i, c) in changes.iter().enumerate() {
         match Locked::open(c) {
             Ok(f) => locked.push(f),
             Err(e) => {
-                receipt.success = false;
-                receipt.error = Some(e.clone());
-                receipt.files[i].error = Some(e);
+                record_failure(&mut receipt, i, e);
                 receipt.files[i].outcome = Outcome::Failed;
                 for (j, f) in locked.iter_mut().enumerate().filter(|(_, f)| f.created) {
-                    let _ = f.file.set_len(0);
-                    if let Err(e) = f.delete(strict) {
+                    if let Err(e) = f.discard_created(strict) {
                         receipt.files[j].outcome = Outcome::RollbackFailed;
                         receipt.files[j].error = Some(e);
                     }
@@ -1186,68 +1243,16 @@ fn execute_inner(
             })
             .and_then(|()| before_write(Point::AfterApply(i)));
         if let Err(e) = result {
-            receipt.success = false;
-            receipt.error = Some(e.clone());
-            receipt.files[i].error = Some(e);
-            let attempted = &order[..=step_idx];
-            // Phase 1: free space by truncating and deleting newly created files first.
-            for &j in attempted.iter().rev() {
-                if changes[j].before.is_none() {
-                    let result = before_write(Point::Rollback(j)).and_then(|()| {
-                        let _ = locked[j].file.set_len(0);
-                        locked[j].delete(strict)
-                    });
-                    receipt.files[j].outcome = match result {
-                        Ok(()) => Outcome::RolledBack,
-                        Err(e) => {
-                            receipt.files[j].error = Some(e);
-                            Outcome::RollbackFailed
-                        }
-                    };
-                }
-            }
-            // Reservations for not-yet-attempted new files also need removal.
-            for &j in &order[step_idx + 1..] {
-                if locked[j].created {
-                    let _ = locked[j].file.set_len(0);
-                    if let Err(e) = locked[j].delete(strict) {
-                        receipt.files[j].outcome = Outcome::RollbackFailed;
-                        receipt.files[j].error = Some(e);
-                    }
-                }
-            }
-            // Phase 2: restore modified and deleted existing files.
-            for &j in attempted.iter().rev() {
-                if let Some(b) = &changes[j].before {
-                    let result = before_write(Point::Rollback(j)).and_then(|()| {
-                        if changes[j].after.is_none() {
-                            #[cfg(windows)]
-                            {
-                                locked[j].undelete(strict)
-                            }
-                            #[cfg(not(windows))]
-                            {
-                                if locked[j].deleted {
-                                    locked[j]
-                                        .undelete(strict)
-                                        .and_then(|()| locked[j].store(b, strict))
-                                } else {
-                                    Ok(())
-                                }
-                            }
-                        } else {
-                            locked[j].store(b, strict)
-                        }
-                    });
-                    receipt.files[j].outcome = match result {
-                        Ok(()) => Outcome::RolledBack,
-                        Err(e) => {
-                            receipt.files[j].error = Some(e);
-                            Outcome::RollbackFailed
-                        }
-                    };
-                }
-            }
+            record_failure(&mut receipt, i, e);
+            rollback_multi(
+                changes,
+                &mut locked,
+                &order,
+                step_idx,
+                strict,
+                &mut receipt,
+                &mut before_write,
+            );
             return Ok(receipt);
         }
         receipt.files[i].outcome = Outcome::Applied;

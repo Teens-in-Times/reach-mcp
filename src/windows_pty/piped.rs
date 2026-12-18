@@ -1,6 +1,7 @@
 use super::{
-    Attributes, Job, build_batch_command_line, create_restricted_primary_token, is_batch_file,
-    pipe, process_cwd, quote, quote_bat_arg, resolve_executable, resolve_system_cmd_exe, wide,
+    Attributes, Job, build_batch_command_line, create_process_ex, is_batch_file, pipe, process_cwd,
+    quote, quote_bat_arg, resolve_executable, resolve_system_cmd_exe, resume_or_terminate,
+    startup_info_ex, try_wait_handle, wide,
 };
 use anyhow::{Result, ensure};
 use std::{
@@ -11,7 +12,7 @@ use std::{
         ffi::OsStrExt,
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
-    path::Path,
+    path::{Path, PathBuf},
     ptr,
     sync::{Arc, LazyLock},
 };
@@ -45,19 +46,19 @@ impl PipedProcess {
         keep_stdin: bool,
         limits: &crate::config::ExecLimits,
     ) -> Result<Self> {
-        spawn_piped_in_job_inner(
+        spawn_piped_in_job_inner(SpawnOptions {
             program,
             args,
             cwd,
             extra_env,
             keep_stdin,
             limits,
-            true,
-            true,
-            false,
-            true,
-            &[],
-        )
+            inherit_env: true,
+            inject_python_utf8: true,
+            detached: false,
+            null_stdout: true,
+            extra_handles: &[],
+        })
     }
 }
 pub(crate) fn is_process_alive(process: &OwnedHandle) -> bool {
@@ -73,30 +74,12 @@ pub(crate) fn wait_process(process: &OwnedHandle) -> io::Result<Option<i32>> {
     }
     Ok(Some(code as i32))
 }
-fn open_nul_read() -> io::Result<File> {
+fn open_nul(access: u32) -> io::Result<File> {
     let nul: Vec<u16> = "\\\\.\\NUL\0".encode_utf16().collect();
     let handle = unsafe {
         CreateFileW(
             nul.as_ptr(),
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            ptr::null(),
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { File::from_raw_handle(handle as _) })
-}
-fn open_nul_write() -> io::Result<File> {
-    let nul: Vec<u16> = "\\\\.\\NUL\0".encode_utf16().collect();
-    let handle = unsafe {
-        CreateFileW(
-            nul.as_ptr(),
-            GENERIC_WRITE,
+            access,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             ptr::null(),
             OPEN_EXISTING,
@@ -123,6 +106,22 @@ pub(crate) fn set_inheritable(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+fn encode_env_block(merged: std::collections::BTreeMap<String, (OsString, OsString)>) -> Vec<u16> {
+    let mut block = Vec::with_capacity(if merged.is_empty() { 2 } else { 4096 });
+    if merged.is_empty() {
+        block.push(0);
+    } else {
+        for (_, (k, v)) in merged {
+            block.extend(k.encode_wide());
+            block.push(b'=' as u16);
+            block.extend(v.encode_wide());
+            block.push(0);
+        }
+    }
+    block.push(0);
+    block
+}
+
 /// Cached UTF-16 Windows environment block with default `PYTHONUTF8=1` and `PYTHONIOENCODING=utf-8`
 /// injected on top of the current process environment (avoids rebuilding on every default Shell call).
 static DEFAULT_UTF8_ENV_BLOCK: LazyLock<Vec<u16>> = LazyLock::new(|| {
@@ -137,116 +136,80 @@ static DEFAULT_UTF8_ENV_BLOCK: LazyLock<Vec<u16>> = LazyLock::new(|| {
     merged
         .entry("PYTHONIOENCODING".into())
         .or_insert_with(|| (OsString::from("PYTHONIOENCODING"), OsString::from("utf-8")));
-    let mut block = Vec::with_capacity(4096);
-    for (_, (k, v)) in merged {
-        block.extend(k.encode_wide());
-        block.push(b'=' as u16);
-        block.extend(v.encode_wide());
-        block.push(0);
-    }
-    block.push(0);
-    block
+    encode_env_block(merged)
 });
 
-/// Spawn a hidden child process attached to a kill-on-close Job Object BEFORE its main
-/// thread resumes, inheriting strictly the three stdio handles. No stdin handshake needed.
-pub(crate) fn spawn_piped_in_job(
-    program: &str,
-    args: CommandLine<'_>,
-    cwd: &Path,
-    extra_env: &std::collections::BTreeMap<String, String>,
-    keep_stdin: bool,
-    limits: &crate::config::ExecLimits,
-) -> Result<PipedProcess> {
-    spawn_piped_in_job_inner(
-        program,
-        args,
-        cwd,
-        extra_env,
-        keep_stdin,
-        limits,
-        true,
-        true,
-        false,
-        false,
-        &[],
-    )
+enum EnvBlock {
+    Inherit,
+    Static(&'static [u16]),
+    Owned(Vec<u16>),
 }
 
-/// Like `spawn_piped_in_job`, plus explicit extra inheritable handles (e.g. warm `pwsh` control pipes).
-pub(crate) fn spawn_piped_in_job_extra(
-    program: &str,
-    args: CommandLine<'_>,
-    cwd: &Path,
-    extra_env: &std::collections::BTreeMap<String, String>,
-    keep_stdin: bool,
-    limits: &crate::config::ExecLimits,
-    extra_handles: &[HANDLE],
-) -> Result<PipedProcess> {
-    spawn_piped_in_job_inner(
-        program,
-        args,
-        cwd,
-        extra_env,
-        keep_stdin,
-        limits,
-        true,
-        true,
-        false,
-        false,
-        extra_handles,
-    )
+impl EnvBlock {
+    fn build(
+        inherit_env: bool,
+        inject_python_utf8: bool,
+        extra_env: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Self> {
+        if inherit_env && extra_env.is_empty() {
+            return Ok(if inject_python_utf8 {
+                Self::Static(DEFAULT_UTF8_ENV_BLOCK.as_slice())
+            } else {
+                Self::Inherit
+            });
+        }
+        let mut merged: std::collections::BTreeMap<String, (OsString, OsString)> =
+            std::collections::BTreeMap::new();
+        if inherit_env {
+            for (k, v) in std::env::vars_os() {
+                merged.insert(k.to_string_lossy().to_uppercase(), (k, v));
+            }
+            if inject_python_utf8 {
+                merged
+                    .entry("PYTHONUTF8".into())
+                    .or_insert_with(|| (OsString::from("PYTHONUTF8"), OsString::from("1")));
+                merged.entry("PYTHONIOENCODING".into()).or_insert_with(|| {
+                    (OsString::from("PYTHONIOENCODING"), OsString::from("utf-8"))
+                });
+            }
+        }
+        for (k, v) in extra_env {
+            ensure!(
+                !k.is_empty() && !k.contains(['=', '\0']) && !v.contains('\0'),
+                "Invalid environment variable"
+            );
+            merged.insert(k.to_uppercase(), (OsString::from(k), OsString::from(v)));
+        }
+        Ok(Self::Owned(encode_env_block(merged)))
+    }
+
+    fn as_ptr(&self) -> *const u16 {
+        match self {
+            Self::Inherit => ptr::null(),
+            Self::Static(slice) => slice.as_ptr(),
+            Self::Owned(vec) => vec.as_ptr(),
+        }
+    }
 }
 
-/// Like `spawn_piped_in_job`, but starts with a clean environment containing only `env` and
-/// `DETACHED_PROCESS` (no hidden `conhost.exe` attached to non-console pipe-only workers).
-#[cfg(feature = "js-v8")]
-pub(crate) fn spawn_piped_in_job_clean(
-    program: &str,
-    args: CommandLine<'_>,
-    cwd: &Path,
-    env: &std::collections::BTreeMap<String, String>,
+struct SpawnOptions<'a> {
+    program: &'a str,
+    args: CommandLine<'a>,
+    cwd: &'a Path,
+    extra_env: &'a std::collections::BTreeMap<String, String>,
     keep_stdin: bool,
-    limits: &crate::config::ExecLimits,
-) -> Result<PipedProcess> {
-    spawn_piped_in_job_inner(
-        program,
-        args,
-        cwd,
-        env,
-        keep_stdin,
-        limits,
-        false,
-        false,
-        true,
-        false,
-        &[],
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn spawn_piped_in_job_inner(
-    program: &str,
-    args: CommandLine<'_>,
-    cwd: &Path,
-    extra_env: &std::collections::BTreeMap<String, String>,
-    keep_stdin: bool,
-    limits: &crate::config::ExecLimits,
+    limits: &'a crate::config::ExecLimits,
     inherit_env: bool,
     inject_python_utf8: bool,
     detached: bool,
     null_stdout: bool,
-    extra_handles: &[HANDLE],
-) -> Result<PipedProcess> {
-    // Match final child PATH semantics (BTreeMap iteration overwrites earlier case-variants).
-    let custom_path = extra_env
-        .iter()
-        .rfind(|(k, _)| k.eq_ignore_ascii_case("PATH"))
-        .map(|(_, v)| OsStr::new(v.as_str()));
-    let resolved = resolve_executable(Path::new(program), cwd, custom_path)?;
-    let (exe_path, mut command_line) = if is_batch_file(&resolved) {
+    extra_handles: &'a [HANDLE],
+}
+
+fn build_piped_command_line(resolved: &Path, args: CommandLine<'_>) -> Result<(PathBuf, Vec<u16>)> {
+    let (exe_path, mut command_line) = if is_batch_file(resolved) {
         match args {
-            CommandLine::Args(items) => build_batch_command_line(&resolved, items)?,
+            CommandLine::Args(items) => build_batch_command_line(resolved, items)?,
             CommandLine::Raw(raw) => {
                 let w: Vec<u16> = OsStr::new(raw).encode_wide().collect();
                 ensure!(
@@ -255,7 +218,7 @@ fn spawn_piped_in_job_inner(
                     "NUL, CR, or LF in batch arguments"
                 );
                 let cmd_exe = resolve_system_cmd_exe()?;
-                let clean_batch = process_cwd(&resolved);
+                let clean_batch = process_cwd(resolved);
                 let mut cl = Vec::new();
                 quote(cmd_exe.as_os_str(), &mut cl)?;
                 cl.extend(" /d /s /c \"".encode_utf16());
@@ -283,71 +246,114 @@ fn spawn_piped_in_job_inner(
                 cl.extend(w);
             }
         }
-        (resolved, cl)
+        (resolved.to_path_buf(), cl)
     };
     command_line.push(0);
     ensure!(
         command_line.len() <= 32767,
         "Command line exceeds Windows 32767-character limit"
     );
+    Ok((exe_path, command_line))
+}
+
+/// Spawn a hidden child process attached to a kill-on-close Job Object BEFORE its main
+/// thread resumes, inheriting strictly the three stdio handles. No stdin handshake needed.
+pub(crate) fn spawn_piped_in_job(
+    program: &str,
+    args: CommandLine<'_>,
+    cwd: &Path,
+    extra_env: &std::collections::BTreeMap<String, String>,
+    keep_stdin: bool,
+    limits: &crate::config::ExecLimits,
+) -> Result<PipedProcess> {
+    spawn_piped_in_job_inner(SpawnOptions {
+        program,
+        args,
+        cwd,
+        extra_env,
+        keep_stdin,
+        limits,
+        inherit_env: true,
+        inject_python_utf8: true,
+        detached: false,
+        null_stdout: false,
+        extra_handles: &[],
+    })
+}
+
+/// Like `spawn_piped_in_job`, plus explicit extra inheritable handles (e.g. warm `pwsh` control pipes).
+pub(crate) fn spawn_piped_in_job_extra(
+    program: &str,
+    args: CommandLine<'_>,
+    cwd: &Path,
+    extra_env: &std::collections::BTreeMap<String, String>,
+    keep_stdin: bool,
+    limits: &crate::config::ExecLimits,
+    extra_handles: &[HANDLE],
+) -> Result<PipedProcess> {
+    spawn_piped_in_job_inner(SpawnOptions {
+        program,
+        args,
+        cwd,
+        extra_env,
+        keep_stdin,
+        limits,
+        inherit_env: true,
+        inject_python_utf8: true,
+        detached: false,
+        null_stdout: false,
+        extra_handles,
+    })
+}
+
+/// Like `spawn_piped_in_job`, but starts with a clean environment containing only `env` and
+/// `DETACHED_PROCESS` (no hidden `conhost.exe` attached to non-console pipe-only workers).
+#[cfg(feature = "js-v8")]
+pub(crate) fn spawn_piped_in_job_clean(
+    program: &str,
+    args: CommandLine<'_>,
+    cwd: &Path,
+    env: &std::collections::BTreeMap<String, String>,
+    keep_stdin: bool,
+    limits: &crate::config::ExecLimits,
+) -> Result<PipedProcess> {
+    spawn_piped_in_job_inner(SpawnOptions {
+        program,
+        args,
+        cwd,
+        extra_env: env,
+        keep_stdin,
+        limits,
+        inherit_env: false,
+        inject_python_utf8: false,
+        detached: true,
+        null_stdout: false,
+        extra_handles: &[],
+    })
+}
+
+fn spawn_piped_in_job_inner(opts: SpawnOptions<'_>) -> Result<PipedProcess> {
+    // Match final child PATH semantics (BTreeMap iteration overwrites earlier case-variants).
+    let custom_path = opts
+        .extra_env
+        .iter()
+        .rfind(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| OsStr::new(v.as_str()));
+    let resolved = resolve_executable(Path::new(opts.program), opts.cwd, custom_path)?;
+    let (exe_path, mut command_line) = build_piped_command_line(&resolved, opts.args)?;
     let exe_wide = wide(exe_path.as_os_str())?;
-    let clean_cwd = process_cwd(cwd);
+    let clean_cwd = process_cwd(opts.cwd);
     let cwd_wide = wide(clean_cwd.as_os_str())?;
-    let owned_env_block: Option<Vec<u16>>;
-    let env_ptr: *const u16 = if inherit_env && extra_env.is_empty() {
-        owned_env_block = None;
-        if inject_python_utf8 {
-            DEFAULT_UTF8_ENV_BLOCK.as_ptr()
-        } else {
-            ptr::null()
-        }
-    } else {
-        let mut merged: std::collections::BTreeMap<String, (OsString, OsString)> =
-            std::collections::BTreeMap::new();
-        if inherit_env {
-            for (k, v) in std::env::vars_os() {
-                merged.insert(k.to_string_lossy().to_uppercase(), (k, v));
-            }
-            if inject_python_utf8 {
-                merged
-                    .entry("PYTHONUTF8".into())
-                    .or_insert_with(|| (OsString::from("PYTHONUTF8"), OsString::from("1")));
-                merged.entry("PYTHONIOENCODING".into()).or_insert_with(|| {
-                    (OsString::from("PYTHONIOENCODING"), OsString::from("utf-8"))
-                });
-            }
-        }
-        for (k, v) in extra_env {
-            ensure!(
-                !k.is_empty() && !k.contains(['=', '\0']) && !v.contains('\0'),
-                "Invalid environment variable"
-            );
-            merged.insert(k.to_uppercase(), (OsString::from(k), OsString::from(v)));
-        }
-        let mut block = Vec::new();
-        if merged.is_empty() {
-            block.push(0);
-        } else {
-            for (_, (k, v)) in merged {
-                block.extend(k.encode_wide());
-                block.push(b'=' as u16);
-                block.extend(v.encode_wide());
-                block.push(0);
-            }
-        }
-        block.push(0);
-        let p = block.as_ptr();
-        owned_env_block = Some(block);
-        p
-    };
-    let (stdin_child, stdin_parent) = if keep_stdin {
+    let env_block = EnvBlock::build(opts.inherit_env, opts.inject_python_utf8, opts.extra_env)?;
+    let env_ptr = env_block.as_ptr();
+    let (stdin_child, stdin_parent) = if opts.keep_stdin {
         let (r, w) = pipe()?;
         (r, Some(w))
     } else {
-        (open_nul_read()?, None)
+        (open_nul(GENERIC_READ)?, None)
     };
-    let (stdout_read, stdout_write) = if null_stdout {
-        (open_nul_read()?, open_nul_write()?)
+    let (stdout_read, stdout_write) = if opts.null_stdout {
+        (open_nul(GENERIC_READ)?, open_nul(GENERIC_WRITE)?)
     } else {
         pipe()?
     };
@@ -355,13 +361,14 @@ fn spawn_piped_in_job_inner(
     set_inheritable(&stdin_child)?;
     set_inheritable(&stdout_write)?;
     set_inheritable(&stderr_write)?;
-    let job = Job::with_limits(limits)?;
+    let job = Job::with_limits(opts.limits)?;
+    // Declare `jobs` and `inherited` before `attrs` so both outlive `DeleteProcThreadAttributeList`.
     let jobs = [job.handle()];
-    let mut inherited = Vec::with_capacity(3 + extra_handles.len());
+    let mut inherited = Vec::with_capacity(3 + opts.extra_handles.len());
     inherited.push(stdin_child.as_raw_handle() as HANDLE);
     inherited.push(stdout_write.as_raw_handle() as HANDLE);
     inherited.push(stderr_write.as_raw_handle() as HANDLE);
-    inherited.extend_from_slice(extra_handles);
+    inherited.extend_from_slice(opts.extra_handles);
     let mut attrs = Attributes::new(2)?;
     attrs.set(
         PROC_THREAD_ATTRIBUTE_JOB_LIST,
@@ -373,17 +380,10 @@ fn spawn_piped_in_job_inner(
         inherited.as_ptr() as _,
         inherited.len() * mem::size_of::<HANDLE>(),
     )?;
-    let mut startup: STARTUPINFOEXW = unsafe { mem::zeroed() };
-    startup.StartupInfo.cb = mem::size_of_val(&startup) as _;
-    startup.lpAttributeList = attrs.list;
-    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = inherited[0];
-    startup.StartupInfo.hStdOutput = inherited[1];
-    startup.StartupInfo.hStdError = inherited[2];
-    let mut info: PROCESS_INFORMATION = unsafe { mem::zeroed() };
+    let startup = startup_info_ex(&attrs, [inherited[0], inherited[1], inherited[2]]);
     // DETACHED_PROCESS and CREATE_NO_WINDOW are mutually exclusive on Win32; use DETACHED_PROCESS
     // for pure-pipe worker processes so Windows does not spawn a hidden conhost.exe per worker.
-    let console_flag = if detached {
+    let console_flag = if opts.detached {
         DETACHED_PROCESS
     } else {
         CREATE_NO_WINDOW
@@ -392,55 +392,23 @@ fn spawn_piped_in_job_inner(
     if !env_ptr.is_null() {
         flags |= CREATE_UNICODE_ENVIRONMENT;
     }
-    let create_err = if limits.restricted_token {
-        let token = create_restricted_primary_token()?;
-        let spawned = unsafe {
-            CreateProcessAsUserW(
-                token.as_raw_handle() as _,
-                exe_wide.as_ptr(),
-                command_line.as_mut_ptr(),
-                ptr::null(),
-                ptr::null(),
-                1,
-                flags,
-                env_ptr as _,
-                cwd_wide.as_ptr(),
-                &startup.StartupInfo,
-                &mut info,
-            )
-        };
-        (spawned == 0).then(io::Error::last_os_error)
-    } else {
-        let spawned = unsafe {
-            CreateProcessW(
-                exe_wide.as_ptr(),
-                command_line.as_mut_ptr(),
-                ptr::null(),
-                ptr::null(),
-                1,
-                flags,
-                env_ptr as _,
-                cwd_wide.as_ptr(),
-                &startup.StartupInfo,
-                &mut info,
-            )
-        };
-        (spawned == 0).then(io::Error::last_os_error)
+    let info = unsafe {
+        create_process_ex(
+            opts.limits.restricted_token,
+            exe_wide.as_ptr(),
+            command_line.as_mut_ptr(),
+            true,
+            flags,
+            env_ptr,
+            cwd_wide.as_ptr(),
+            &startup,
+        )?
     };
-    let _ = owned_env_block;
-    if let Some(err) = create_err {
-        anyhow::bail!("CreateProcess: {err}");
-    }
+    let _ = env_block;
     drop(stdin_child);
     drop(stdout_write);
     drop(stderr_write);
-    let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess as _) };
-    let thread = unsafe { OwnedHandle::from_raw_handle(info.hThread as _) };
-    if unsafe { ResumeThread(thread.as_raw_handle() as _) } == u32::MAX {
-        let err = io::Error::last_os_error();
-        let _ = job.terminate();
-        return Err(err.into());
-    }
+    let process = unsafe { resume_or_terminate(info, &job)? };
     Ok(PipedProcess {
         process,
         job,
@@ -463,18 +431,7 @@ impl DetachedProcess {
 
     /// Non-blocking exit check: returns `Ok(None)` while running, or `Ok(Some(exit_code))` once exited.
     pub fn try_wait(&self) -> io::Result<Option<u32>> {
-        match unsafe { WaitForSingleObject(self.process.as_raw_handle() as _, 0) } {
-            WAIT_TIMEOUT => Ok(None),
-            WAIT_OBJECT_0 => {
-                let mut code = 0u32;
-                if unsafe { GetExitCodeProcess(self.process.as_raw_handle() as _, &mut code) } == 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(Some(code))
-            }
-            _ => Err(io::Error::last_os_error()),
-        }
+        try_wait_handle(&self.process)
     }
 }
 
@@ -501,7 +458,7 @@ pub fn spawn_detached_with_stdio<S: AsRef<OsStr>>(
         "Windows command line exceeds 32767 UTF-16 code units"
     );
 
-    let stdin_child = open_nul_read()?;
+    let stdin_child = open_nul(GENERIC_READ)?;
     set_inheritable(&stdin_child)?;
     set_inheritable(&stdout_file)?;
     set_inheritable(&stderr_file)?;
@@ -518,13 +475,7 @@ pub fn spawn_detached_with_stdio<S: AsRef<OsStr>>(
         mem::size_of_val(&inherited),
     )?;
 
-    let mut startup: STARTUPINFOEXW = unsafe { mem::zeroed() };
-    startup.StartupInfo.cb = mem::size_of_val(&startup) as _;
-    startup.lpAttributeList = attrs.list;
-    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = inherited[0];
-    startup.StartupInfo.hStdOutput = inherited[1];
-    startup.StartupInfo.hStdError = inherited[2];
+    let startup = startup_info_ex(&attrs, inherited);
 
     let mut info: PROCESS_INFORMATION = unsafe { mem::zeroed() };
     let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | EXTENDED_STARTUPINFO_PRESENT;

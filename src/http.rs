@@ -57,6 +57,166 @@ async fn resolve_effective_default_cwd(
     .map_err(|_| ErrorData::internal_error("Failed to resolve default working directory", None))
 }
 
+enum OuterOp {
+    Exec {
+        read_only: bool,
+        args: crate::code_mode::ExecArgs,
+    },
+    Wait(crate::code_mode::WaitArgs),
+    CancelCell(String),
+    InspectTask {
+        task_id: uuid::Uuid,
+        wait_seconds: u64,
+    },
+    Operation(Operation),
+}
+
+fn attach_signature(mut err: crate::error::Failure, name: &str) -> crate::error::Failure {
+    if let Some(sig) = catalog::signature(name) {
+        err.recovery = format!("Signature: {sig}");
+    }
+    err
+}
+
+/// Emit SSE progress keepalives ONLY when the client supplied a progressToken AND
+/// the operation runs > 2s, preserving fast application/json for quick calls.
+fn spawn_progress_keepalive(
+    ctx: &RequestContext<RoleServer>,
+    op_label: String,
+) -> (CancellationToken, Option<tokio::task::JoinHandle<()>>) {
+    let stop = CancellationToken::new();
+    let handle = ctx.meta.get_progress_token().map(|token| {
+        let stop_inner = stop.clone();
+        let ct_inner = ctx.ct.clone();
+        let peer_inner = ctx.peer.clone();
+        tokio::spawn(async move {
+            let started_at = Instant::now();
+            tokio::select! {
+                _ = stop_inner.cancelled() => return,
+                _ = ct_inner.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
+            let mut interval = tokio::time::interval(Duration::from_secs(3));
+            loop {
+                tokio::select! {
+                    _ = stop_inner.cancelled() => break,
+                    _ = ct_inner.cancelled() => break,
+                    _ = interval.tick() => {
+                        let elapsed = started_at.elapsed().as_secs();
+                        let param =
+                            ProgressNotificationParam::new(token.clone(), elapsed as f64)
+                                .with_message(format!("{op_label} running ({elapsed}s)"));
+                        if peer_inner.notify_progress(param).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    });
+    (stop, handle)
+}
+
+fn render_cell_outcome(
+    cell: crate::code_mode::CellOutput,
+) -> (String, Value, bool, Vec<ContentBlock>) {
+    let (text, raw_images) = cell.render();
+    let images: Vec<ContentBlock> = raw_images
+        .into_iter()
+        .map(|(data, mime_type)| ContentBlock::image(data, mime_type))
+        .collect();
+    let is_err = cell.is_error();
+    let value = serde_json::to_value(cell.structured_meta()).expect("cell meta");
+    (text, value, is_err, images)
+}
+
+fn render_reply_outcome(
+    reply: crate::operation::Reply,
+) -> (String, Value, bool, Vec<ContentBlock>) {
+    let images: Vec<ContentBlock> = reply
+        .images()
+        .into_iter()
+        .map(|i| ContentBlock::image(i.data.clone(), i.mime_type.clone()))
+        .collect();
+    let text = crate::format::reply(&reply);
+    let value = operation_structured_meta(&reply);
+    (text, value, reply.execution_failed(), images)
+}
+
+impl Hand {
+    fn decode_outer_op(
+        &self,
+        p: &Principal,
+        name: &str,
+        arguments: Value,
+    ) -> crate::error::Result<OuterOp> {
+        let decode_outer = |err: serde_json::Error| {
+            attach_signature(crate::error::Failure::invalid(err.to_string()), name)
+        };
+        match name {
+            "Explore" | "Exec" => {
+                let args: crate::code_mode::ExecArgs =
+                    serde_json::from_value(arguments).map_err(decode_outer)?;
+                Ok(OuterOp::Exec {
+                    read_only: name == "Explore",
+                    args,
+                })
+            }
+            "Wait" => {
+                let args: crate::code_mode::WaitArgs =
+                    serde_json::from_value(arguments).map_err(decode_outer)?;
+                Ok(OuterOp::Wait(args))
+            }
+            "Tasks" => {
+                let args: OuterTasksArgs =
+                    serde_json::from_value(arguments).map_err(decode_outer)?;
+                let is_non_shell_inspect = args.task_id.is_some_and(|tid| {
+                    args.stdout_offset.is_none()
+                        && args.stderr_offset.is_none()
+                        && !args.tail
+                        && args.encoding.is_none()
+                        && args.limit.is_none()
+                        && args.cwd.is_none()
+                        && self
+                            .jobs
+                            .owned_tool(&p.id, tid)
+                            .is_some_and(|k| k != crate::operation::Kind::Shell)
+                });
+                if is_non_shell_inspect {
+                    Ok(OuterOp::InspectTask {
+                        task_id: args.task_id.expect("checked is_some_and"),
+                        wait_seconds: args.wait_seconds.map(|n| n.get()).unwrap_or(0),
+                    })
+                } else {
+                    let op = args
+                        .into_operation()
+                        .map_err(|err| attach_signature(err, name))?;
+                    Ok(OuterOp::Operation(op))
+                }
+            }
+            "Cancel" => {
+                let args: OuterCancelArgs =
+                    serde_json::from_value(arguments).map_err(decode_outer)?;
+                match (args.cell_id, args.task_id) {
+                    (Some(cell_id), None) if !cell_id.trim().is_empty() => {
+                        Ok(OuterOp::CancelCell(cell_id))
+                    }
+                    (None, Some(task_id)) => {
+                        Ok(OuterOp::Operation(Operation::Cancel(TaskId { task_id })))
+                    }
+                    _ => Err(attach_signature(
+                        crate::error::Failure::invalid(
+                            "Provide exactly one of `cell_id` or `task_id`",
+                        ),
+                        name,
+                    )),
+                }
+            }
+            _ => Err(crate::error::Failure::invalid("Unknown tool")),
+        }
+    }
+}
+
 impl ServerHandler for Hand {
     fn get_info(&self) -> ServerConfig {
         let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
@@ -116,239 +276,51 @@ impl ServerHandler for Hand {
             ));
         }
         let audit_operation = name.clone();
-        let progress_token = ctx.meta.get_progress_token();
-        let peer = ctx.peer.clone();
         let request_ct = ctx.ct.clone();
         let outcome: crate::error::Result<(String, Value, bool, Vec<ContentBlock>)> = async {
-            // Emit SSE progress keepalives ONLY when the client supplied a progressToken AND
-            // the operation runs > 2s, preserving fast application/json for quick calls.
-            let spawn_progress = |op_label: String| {
-                let stop = CancellationToken::new();
-                let handle = progress_token.clone().map(|token| {
-                    let stop_inner = stop.clone();
-                    let ct_inner = request_ct.clone();
-                    let peer_inner = peer.clone();
-                    tokio::spawn(async move {
-                        let started_at = Instant::now();
-                        tokio::select! {
-                            _ = stop_inner.cancelled() => return,
-                            _ = ct_inner.cancelled() => return,
-                            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                        }
-                        let mut interval = tokio::time::interval(Duration::from_secs(3));
-                        loop {
-                            tokio::select! {
-                                _ = stop_inner.cancelled() => break,
-                                _ = ct_inner.cancelled() => break,
-                                _ = interval.tick() => {
-                                    let elapsed = started_at.elapsed().as_secs();
-                                    let param =
-                                        ProgressNotificationParam::new(token.clone(), elapsed as f64)
-                                            .with_message(format!("{op_label} running ({elapsed}s)"));
-                                    if peer_inner.notify_progress(param).await.is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    })
-                });
-                (stop, handle)
-            };
-
-            enum OuterOp {
-                Exec {
-                    read_only: bool,
-                    args: crate::code_mode::ExecArgs,
-                },
-                Wait(crate::code_mode::WaitArgs),
-                CancelCell(String),
-                InspectTask {
-                    task_id: uuid::Uuid,
-                    wait_seconds: u64,
-                },
-                Operation(Operation),
-            }
-            let decode_outer = |err: serde_json::Error| {
-                let mut f = crate::error::Failure::invalid(err.to_string());
-                if let Some(sig) = catalog::signature(&name) {
-                    f.recovery = format!("Signature: {sig}");
-                }
-                f
-            };
-            let outer_op = match name.as_str() {
-                "Explore" | "Exec" => {
-                    let args: crate::code_mode::ExecArgs =
-                        serde_json::from_value(arguments).map_err(decode_outer)?;
-                    OuterOp::Exec {
-                        read_only: name == "Explore",
-                        args,
-                    }
-                }
-                "Wait" => {
-                    let args: crate::code_mode::WaitArgs =
-                        serde_json::from_value(arguments).map_err(decode_outer)?;
-                    OuterOp::Wait(args)
-                }
-                "Tasks" => {
-                    let args: OuterTasksArgs =
-                        serde_json::from_value(arguments).map_err(decode_outer)?;
-                    let is_non_shell_inspect = args.task_id.is_some_and(|tid| {
-                        args.stdout_offset.is_none()
-                            && args.stderr_offset.is_none()
-                            && !args.tail
-                            && args.encoding.is_none()
-                            && args.limit.is_none()
-                            && args.cwd.is_none()
-                            && self
-                                .jobs
-                                .owned_tool(&p.id, tid)
-                                .is_some_and(|k| k != crate::operation::Kind::Shell)
-                    });
-                    if is_non_shell_inspect {
-                        OuterOp::InspectTask {
-                            task_id: args.task_id.expect("checked is_some_and"),
-                            wait_seconds: args.wait_seconds.map(|n| n.get()).unwrap_or(0),
-                        }
-                    } else {
-                        let op = args.into_operation().map_err(|mut err| {
-                            if let Some(sig) = catalog::signature(&name) {
-                                err.recovery = format!("Signature: {sig}");
-                            }
-                            err
-                        })?;
-                        OuterOp::Operation(op)
-                    }
-                }
-                "Cancel" => {
-                    let args: OuterCancelArgs =
-                        serde_json::from_value(arguments).map_err(decode_outer)?;
-                    match (args.cell_id, args.task_id) {
-                        (Some(cell_id), None) if !cell_id.trim().is_empty() => {
-                            OuterOp::CancelCell(cell_id)
-                        }
-                        (None, Some(task_id)) => {
-                            OuterOp::Operation(Operation::Cancel(TaskId { task_id }))
-                        }
-                        _ => {
-                            let mut err = crate::error::Failure::invalid(
-                                "Provide exactly one of `cell_id` or `task_id`",
-                            );
-                            if let Some(sig) = catalog::signature(&name) {
-                                err.recovery = format!("Signature: {sig}");
-                            }
-                            return Err(err);
-                        }
-                    }
-                }
-                _ => return Err(crate::error::Failure::invalid("Unknown tool")),
-            };
-
-            let (progress_stop, progress_task) = spawn_progress(audit_operation.clone());
+            let outer_op = self.decode_outer_op(&p, &name, arguments)?;
+            let (progress_stop, progress_task) =
+                spawn_progress_keepalive(&ctx, audit_operation.clone());
             let _progress_guard = progress_stop.clone().drop_guard();
-            match outer_op {
-                OuterOp::Exec { read_only, args } => {
-                    let cell_res = tokio::select! {
-                        res = self.code_mode.execute(self.clone(), p.clone(), read_only, args) => res,
-                        _ = request_ct.cancelled() => Err(crate::error::Failure::new(
-                            crate::error::Code::Interrupted,
-                            "Request cancelled by client",
-                            "Use Wait or Tasks if the started operation is still running.",
-                        )),
-                    };
-                    progress_stop.cancel();
-                    if let Some(handle) = progress_task {
-                        let _ = handle.await;
-                    }
-                    let cell = cell_res?;
-                    let (text, raw_images) = cell.render();
-                    let images: Vec<ContentBlock> = raw_images
-                        .into_iter()
-                        .map(|(data, mime_type)| ContentBlock::image(data, mime_type))
-                        .collect();
-                    let is_err = cell.is_error();
-                    let value = serde_json::to_value(cell.structured_meta()).expect("cell meta");
-                    Ok((text, value, is_err, images))
-                }
-                OuterOp::Wait(args) => {
-                    let cell_res = tokio::select! {
-                        res = self.code_mode.wait(&p, args) => res,
-                        _ = request_ct.cancelled() => Err(crate::error::Failure::new(
-                            crate::error::Code::Interrupted,
-                            "Request cancelled by client",
-                            "Retry Wait if you still need the cell output.",
-                        )),
-                    };
-                    progress_stop.cancel();
-                    if let Some(handle) = progress_task {
-                        let _ = handle.await;
-                    }
-                    let cell = cell_res?;
-                    let (text, raw_images) = cell.render();
-                    let images: Vec<ContentBlock> = raw_images
-                        .into_iter()
-                        .map(|(data, mime_type)| ContentBlock::image(data, mime_type))
-                        .collect();
-                    let is_err = cell.is_error();
-                    let value = serde_json::to_value(cell.structured_meta()).expect("cell meta");
-                    Ok((text, value, is_err, images))
-                }
-                OuterOp::CancelCell(cell_id) => {
-                    let cell_res = self.code_mode.cancel_cell(&p, &cell_id).await;
-                    progress_stop.cancel();
-                    if let Some(handle) = progress_task {
-                        let _ = handle.await;
-                    }
-                    let cell = cell_res?;
-                    let (text, raw_images) = cell.render();
-                    let images: Vec<ContentBlock> = raw_images
-                        .into_iter()
-                        .map(|(data, mime_type)| ContentBlock::image(data, mime_type))
-                        .collect();
-                    let is_err = cell.is_error();
-                    let value = serde_json::to_value(cell.structured_meta()).expect("cell meta");
-                    Ok((text, value, is_err, images))
-                }
+            let exec_outcome = match outer_op {
+                OuterOp::Exec { read_only, args } => tokio::select! {
+                    res = self.code_mode.execute(self.clone(), p.clone(), read_only, args) => res.map(render_cell_outcome),
+                    _ = request_ct.cancelled() => Err(crate::error::Failure::new(
+                        crate::error::Code::Interrupted,
+                        "Request cancelled by client",
+                        "Use Wait or Tasks if the started operation is still running.",
+                    )),
+                },
+                OuterOp::Wait(args) => tokio::select! {
+                    res = self.code_mode.wait(&p, args) => res.map(render_cell_outcome),
+                    _ = request_ct.cancelled() => Err(crate::error::Failure::new(
+                        crate::error::Code::Interrupted,
+                        "Request cancelled by client",
+                        "Retry Wait if you still need the cell output.",
+                    )),
+                },
+                OuterOp::CancelCell(cell_id) => self
+                    .code_mode
+                    .cancel_cell(&p, &cell_id)
+                    .await
+                    .map(render_cell_outcome),
                 OuterOp::InspectTask {
                     task_id,
                     wait_seconds,
-                } => {
-                    let exec_result = self
-                        .inspect_task_with_ct(&p, task_id, wait_seconds, Some(request_ct.clone()))
-                        .await;
-                    progress_stop.cancel();
-                    if let Some(handle) = progress_task {
-                        let _ = handle.await;
-                    }
-                    let reply = exec_result?;
-                    let images: Vec<ContentBlock> = reply
-                        .images()
-                        .into_iter()
-                        .map(|i| ContentBlock::image(i.data.clone(), i.mime_type.clone()))
-                        .collect();
-                    let text = crate::format::reply(&reply);
-                    let value = operation_structured_meta(&reply);
-                    Ok((text, value, reply.execution_failed(), images))
-                }
-                OuterOp::Operation(op) => {
-                    let exec_result = self
-                        .execute_operation_with_ct(&p, op, Some(request_ct.clone()))
-                        .await;
-                    progress_stop.cancel();
-                    if let Some(handle) = progress_task {
-                        let _ = handle.await;
-                    }
-                    let reply = exec_result?;
-                    let images: Vec<ContentBlock> = reply
-                        .images()
-                        .into_iter()
-                        .map(|i| ContentBlock::image(i.data.clone(), i.mime_type.clone()))
-                        .collect();
-                    let text = crate::format::reply(&reply);
-                    let value = operation_structured_meta(&reply);
-                    Ok((text, value, reply.execution_failed(), images))
-                }
+                } => self
+                    .inspect_task_with_ct(&p, task_id, wait_seconds, Some(request_ct.clone()))
+                    .await
+                    .map(render_reply_outcome),
+                OuterOp::Operation(op) => self
+                    .execute_operation_with_ct(&p, op, Some(request_ct.clone()))
+                    .await
+                    .map(render_reply_outcome),
+            };
+            progress_stop.cancel();
+            if let Some(handle) = progress_task {
+                let _ = handle.await;
             }
+            exec_outcome
         }
         .await;
         let (text, value, error, images) = match outcome {
@@ -370,8 +342,16 @@ impl ServerHandler for Hand {
         Ok(result.into())
     }
 }
-fn report_structured_meta(r: &crate::jobs::Report) -> serde_json::Value {
-    let mut obj = serde_json::Map::new();
+fn phase_error(phase: &crate::jobs::Phase) -> Option<&crate::error::Failure> {
+    match phase {
+        crate::jobs::Phase::Failed { error, .. }
+        | crate::jobs::Phase::Interrupted { error }
+        | crate::jobs::Phase::Unknown { error, .. } => Some(error),
+        _ => None,
+    }
+}
+
+fn insert_report_base(obj: &mut serde_json::Map<String, Value>, r: &crate::jobs::Report) {
     obj.insert("task_id".into(), json!(r.task_id));
     obj.insert("tool".into(), json!(r.tool));
     obj.insert(
@@ -381,6 +361,11 @@ fn report_structured_meta(r: &crate::jobs::Report) -> serde_json::Value {
     if let Some(code) = r.phase.command().and_then(|c| c.exit_code) {
         obj.insert("exit_code".into(), json!(code));
     }
+}
+
+fn report_structured_meta(r: &crate::jobs::Report) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    insert_report_base(&mut obj, r);
     if r.recovery_available {
         obj.insert("recovery_available".into(), json!(true));
     }
@@ -393,10 +378,7 @@ fn report_structured_meta(r: &crate::jobs::Report) -> serde_json::Value {
     ) {
         obj.insert("not_started".into(), json!(true));
     }
-    if let crate::jobs::Phase::Failed { error, .. }
-    | crate::jobs::Phase::Interrupted { error }
-    | crate::jobs::Phase::Unknown { error, .. } = &r.phase
-    {
+    if let Some(error) = phase_error(&r.phase) {
         obj.insert("error".into(), json!(error));
     }
     serde_json::Value::Object(obj)
@@ -419,15 +401,7 @@ fn operation_structured_meta(reply: &crate::operation::Reply) -> serde_json::Val
         crate::operation::Reply::Cancel(r) => report_structured_meta(&r.0),
         crate::operation::Reply::Poll(p) => {
             let mut obj = serde_json::Map::new();
-            obj.insert("task_id".into(), json!(p.task.task_id));
-            obj.insert("tool".into(), json!(p.task.tool));
-            obj.insert(
-                "status".into(),
-                json!(crate::jobs::wire_status(p.task.tool, p.task.phase.status())),
-            );
-            if let Some(code) = p.task.phase.command().and_then(|c| c.exit_code) {
-                obj.insert("exit_code".into(), json!(code));
-            }
+            insert_report_base(&mut obj, &p.task);
             obj.insert(
                 "stdout_next_offset".into(),
                 json!(p.output.stdout.next_offset),
@@ -442,10 +416,7 @@ fn operation_structured_meta(reply: &crate::operation::Reply) -> serde_json::Val
                 "error_context_count".into(),
                 json!(p.task.phase.command().map_or(0, |c| c.error_context.len())),
             );
-            if let crate::jobs::Phase::Failed { error, .. }
-            | crate::jobs::Phase::Interrupted { error }
-            | crate::jobs::Phase::Unknown { error, .. } = &p.task.phase
-            {
+            if let Some(error) = phase_error(&p.task.phase) {
                 obj.insert("error".into(), json!(error));
             }
             serde_json::Value::Object(obj)
@@ -462,17 +433,16 @@ struct Guard {
     unauth_limits: Arc<Mutex<VecDeque<Instant>>>,
 }
 
-fn check_unauth_rate_limit(guard: &Guard) -> Option<u64> {
-    let now = Instant::now();
-    let window = Duration::from_secs(60);
-    let limit = guard.config.requests_per_minute.clamp(1, 60) as usize;
-    let mut bucket = guard.unauth_limits.lock().expect("unauth rate lock");
+fn prune_window(bucket: &mut VecDeque<Instant>, now: Instant, window: Duration) {
     while bucket
         .front()
         .is_some_and(|t| now.saturating_duration_since(*t) >= window)
     {
         bucket.pop_front();
     }
+}
+
+fn check_window_slot(bucket: &mut VecDeque<Instant>, now: Instant, limit: usize) -> Option<u64> {
     if bucket.len() >= limit {
         let retry_after = bucket
             .front()
@@ -484,6 +454,28 @@ fn check_unauth_rate_limit(guard: &Guard) -> Option<u64> {
     bucket.push_back(now);
     None
 }
+
+fn check_unauth_rate_limit(guard: &Guard) -> Option<u64> {
+    let now = Instant::now();
+    let window = Duration::from_secs(60);
+    let limit = guard.config.requests_per_minute.clamp(1, 60) as usize;
+    let mut bucket = guard.unauth_limits.lock().expect("unauth rate lock");
+    prune_window(&mut bucket, now, window);
+    check_window_slot(&mut bucket, now, limit)
+}
+
+fn check_auth_rate_limit(guard: &Guard, credential_id: &str) -> Option<u64> {
+    let now = Instant::now();
+    let window = Duration::from_secs(60);
+    let mut limits = guard.limits.lock().expect("rate lock");
+    limits.retain(|_, q| {
+        prune_window(q, now, window);
+        !q.is_empty()
+    });
+    let bucket = limits.entry(credential_id.to_owned()).or_default();
+    check_window_slot(bucket, now, guard.config.requests_per_minute as usize)
+}
+
 fn reject(status: StatusCode, message: &str, retry_after: Option<u64>) -> Response {
     let mut response = (status, axum::Json(json!({"error":message}))).into_response();
     if status == StatusCode::UNAUTHORIZED {
@@ -499,6 +491,18 @@ fn reject(status: StatusCode, message: &str, retry_after: Option<u64>) -> Respon
     }
     response
 }
+
+fn reject_unauthorized(guard: &Guard) -> Response {
+    if let Some(retry_after) = check_unauth_rate_limit(guard) {
+        return reject(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many unauthorized requests",
+            Some(retry_after),
+        );
+    }
+    reject(StatusCode::UNAUTHORIZED, "Unauthorized", None)
+}
+
 async fn authenticate(State(guard): State<Guard>, mut request: Request, next: Next) -> Response {
     if request.headers().contains_key(header::ORIGIN) {
         return reject(
@@ -526,14 +530,7 @@ async fn authenticate(State(guard): State<Guard>, mut request: Request, next: Ne
         .and_then(bearer_token)
         .filter(|t| crate::auth::is_valid_token_format(t));
     let Some(token) = token else {
-        if let Some(retry_after) = check_unauth_rate_limit(&guard) {
-            return reject(
-                StatusCode::TOO_MANY_REQUESTS,
-                "Too many unauthorized requests",
-                Some(retry_after),
-            );
-        }
-        return reject(StatusCode::UNAUTHORIZED, "Unauthorized", None);
+        return reject_unauthorized(&guard);
     };
     let store = match guard.auth.load().await {
         Ok(s) => s,
@@ -546,44 +543,14 @@ async fn authenticate(State(guard): State<Guard>, mut request: Request, next: Ne
         }
     };
     let Some(p) = store.authenticate(token) else {
-        if let Some(retry_after) = check_unauth_rate_limit(&guard) {
-            return reject(
-                StatusCode::TOO_MANY_REQUESTS,
-                "Too many unauthorized requests",
-                Some(retry_after),
-            );
-        }
-        return reject(StatusCode::UNAUTHORIZED, "Unauthorized", None);
+        return reject_unauthorized(&guard);
     };
-    {
-        let now = Instant::now();
-        let window = Duration::from_secs(60);
-        let mut limits = guard.limits.lock().expect("rate lock");
-        limits.retain(|_, q| {
-            while q
-                .front()
-                .is_some_and(|t| now.saturating_duration_since(*t) >= window)
-            {
-                q.pop_front();
-            }
-            !q.is_empty()
-        });
-        let bucket = limits.entry(p.credential_id.clone()).or_default();
-        if bucket.len() >= guard.config.requests_per_minute as usize {
-            let retry_after = bucket
-                .front()
-                .map(|oldest| {
-                    60u64.saturating_sub(now.saturating_duration_since(*oldest).as_secs())
-                })
-                .unwrap_or(1)
-                .max(1);
-            return reject(
-                StatusCode::TOO_MANY_REQUESTS,
-                "Request rate exceeded",
-                Some(retry_after),
-            );
-        }
-        bucket.push_back(now);
+    if let Some(retry_after) = check_auth_rate_limit(&guard, &p.credential_id) {
+        return reject(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Request rate exceeded",
+            Some(retry_after),
+        );
     }
     request.extensions_mut().insert(p);
     next.run(request).await
@@ -608,6 +575,15 @@ fn accepts_gzip(headers: &axum::http::HeaderMap) -> bool {
                     || p == "q=0.000"
             })
         })
+}
+
+fn gzip_bytes(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut encoder = flate2::write::GzEncoder::new(
+        Vec::with_capacity((raw.len() / 2).max(256)),
+        flate2::Compression::fast(),
+    );
+    std::io::Write::write_all(&mut encoder, raw).ok()?;
+    encoder.finish().ok()
 }
 
 /// Transparently gzip-compress JSON responses > 1 KiB when the client sends `Accept-Encoding: gzip`.
@@ -650,32 +626,20 @@ async fn compress_json_response(request: Request, next: Next) -> Response {
             None,
         );
     };
-    if bytes.len() <= 1024 {
-        return Response::from_parts(parts, axum::body::Body::from(bytes));
-    }
-    let compress = |raw: &[u8]| -> Option<Vec<u8>> {
-        let mut encoder = flate2::write::GzEncoder::new(
-            Vec::with_capacity((raw.len() / 2).max(256)),
-            flate2::Compression::fast(),
-        );
-        std::io::Write::write_all(&mut encoder, raw).ok()?;
-        encoder.finish().ok()
-    };
-    let compressed = if bytes.len() > 64 * 1024 {
+    let compressed = if bytes.len() <= 1024 {
+        None
+    } else if bytes.len() > 64 * 1024 {
         let raw = bytes.clone();
-        match tokio::task::spawn_blocking(move || compress(&raw)).await {
-            Ok(Some(c)) => c,
-            _ => return Response::from_parts(parts, axum::body::Body::from(bytes)),
-        }
+        tokio::task::spawn_blocking(move || gzip_bytes(&raw))
+            .await
+            .ok()
+            .flatten()
     } else {
-        match compress(&bytes) {
-            Some(c) => c,
-            None => return Response::from_parts(parts, axum::body::Body::from(bytes)),
-        }
+        gzip_bytes(&bytes)
     };
-    if compressed.len() >= bytes.len() {
+    let Some(compressed) = compressed.filter(|c| c.len() < bytes.len()) else {
         return Response::from_parts(parts, axum::body::Body::from(bytes));
-    }
+    };
     parts.headers.insert(
         header::CONTENT_ENCODING,
         header::HeaderValue::from_static("gzip"),

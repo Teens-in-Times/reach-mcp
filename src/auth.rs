@@ -75,27 +75,27 @@ pub(crate) fn is_valid_token_format(token: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn create_owner_only_file_windows(
-    path: &Path,
-    desired_access: u32,
-    share_mode: u32,
-) -> std::io::Result<fs::File> {
-    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+fn win32_bool(ok: i32) -> std::io::Result<()> {
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+struct UserSidBuf {
+    _buf: Vec<u64>,
+    sid: windows_sys::Win32::Security::PSID,
+}
+
+#[cfg(windows)]
+fn current_user_sid_buf() -> std::io::Result<UserSidBuf> {
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
-        Security::{
-            ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, CreateWellKnownSid,
-            EqualSid, GetLengthSid, GetTokenInformation, InitializeAcl,
-            InitializeSecurityDescriptor, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
-            SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE,
-            SetSecurityDescriptorControl, SetSecurityDescriptorDacl, TOKEN_QUERY, TOKEN_USER,
-            TokenUser, WinLocalSystemSid,
-        },
-        Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL},
+        Foundation::{CloseHandle, HANDLE},
+        Security::{GetTokenInformation, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser},
         System::Threading::{GetCurrentProcess, OpenProcessToken},
     };
-
-    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
 
     struct HandleGuard(HANDLE);
     impl Drop for HandleGuard {
@@ -107,9 +107,7 @@ fn create_owner_only_file_windows(
     }
 
     let mut token: HANDLE = std::ptr::null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
+    win32_bool(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) })?;
     let _token_guard = HandleGuard(token);
 
     let mut needed: u32 = 0;
@@ -122,7 +120,7 @@ fn create_owner_only_file_windows(
         ));
     }
     let mut token_buf = vec![0u64; (needed as usize).div_ceil(std::mem::size_of::<u64>())];
-    if unsafe {
+    win32_bool(unsafe {
         GetTokenInformation(
             token,
             TokenUser,
@@ -130,30 +128,41 @@ fn create_owner_only_file_windows(
             needed,
             &mut needed,
         )
-    } == 0
-    {
-        return Err(std::io::Error::last_os_error());
-    }
+    })?;
     let user = unsafe { &*(token_buf.as_ptr().cast::<TOKEN_USER>()) };
-    let user_sid: PSID = user.User.Sid;
-    if user_sid.is_null() {
+    let sid: PSID = user.User.Sid;
+    if sid.is_null() {
         return Err(std::io::Error::other("TokenUser SID was null"));
     }
+    Ok(UserSidBuf {
+        _buf: token_buf,
+        sid,
+    })
+}
+
+#[cfg(windows)]
+fn build_owner_and_system_acl(
+    user_sid: windows_sys::Win32::Security::PSID,
+) -> std::io::Result<Vec<u32>> {
+    use windows_sys::Win32::{
+        Security::{
+            ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, CreateWellKnownSid,
+            EqualSid, GetLengthSid, InitializeAcl, PSID, SECURITY_MAX_SID_SIZE, WinLocalSystemSid,
+        },
+        Storage::FileSystem::FILE_ALL_ACCESS,
+    };
 
     let mut sys_sid_buf = [0u64; (SECURITY_MAX_SID_SIZE as usize).div_ceil(8)];
     let mut sys_sid_len = SECURITY_MAX_SID_SIZE;
     let sys_sid: PSID = sys_sid_buf.as_mut_ptr().cast();
-    if unsafe {
+    win32_bool(unsafe {
         CreateWellKnownSid(
             WinLocalSystemSid,
             std::ptr::null_mut(),
             sys_sid,
             &mut sys_sid_len,
         )
-    } == 0
-    {
-        return Err(std::io::Error::last_os_error());
-    }
+    })?;
 
     let user_sid_len = unsafe { GetLengthSid(user_sid) } as usize;
     let same_sid = unsafe { EqualSid(user_sid, sys_sid) } != 0;
@@ -168,29 +177,46 @@ fn create_owner_only_file_windows(
         };
     let mut acl_buf = vec![0u32; acl_bytes.div_ceil(4)];
     let acl_ptr = acl_buf.as_mut_ptr().cast::<ACL>();
-    if unsafe { InitializeAcl(acl_ptr, (acl_buf.len() * 4) as u32, ACL_REVISION) } == 0 {
-        return Err(std::io::Error::last_os_error());
+    win32_bool(unsafe { InitializeAcl(acl_ptr, (acl_buf.len() * 4) as u32, ACL_REVISION) })?;
+    win32_bool(unsafe { AddAccessAllowedAce(acl_ptr, ACL_REVISION, FILE_ALL_ACCESS, user_sid) })?;
+    if !same_sid {
+        win32_bool(unsafe {
+            AddAccessAllowedAce(acl_ptr, ACL_REVISION, FILE_ALL_ACCESS, sys_sid)
+        })?;
     }
-    if unsafe { AddAccessAllowedAce(acl_ptr, ACL_REVISION, FILE_ALL_ACCESS, user_sid) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    if !same_sid
-        && unsafe { AddAccessAllowedAce(acl_ptr, ACL_REVISION, FILE_ALL_ACCESS, sys_sid) } == 0
-    {
-        return Err(std::io::Error::last_os_error());
-    }
+    Ok(acl_buf)
+}
+
+#[cfg(windows)]
+fn create_owner_only_file_windows(
+    path: &Path,
+    desired_access: u32,
+    share_mode: u32,
+) -> std::io::Result<fs::File> {
+    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        Security::{
+            ACL, InitializeSecurityDescriptor, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+            SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
+            SetSecurityDescriptorDacl,
+        },
+        Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL},
+    };
+
+    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+
+    let user_sid = current_user_sid_buf()?;
+    let mut acl_buf = build_owner_and_system_acl(user_sid.sid)?;
+    let acl_ptr = acl_buf.as_mut_ptr().cast::<ACL>();
 
     let mut sd: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
     let sd_ptr: PSECURITY_DESCRIPTOR = (&mut sd as *mut SECURITY_DESCRIPTOR).cast();
-    if unsafe { InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    if unsafe { SetSecurityDescriptorDacl(sd_ptr, 1, acl_ptr, 0) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    if unsafe { SetSecurityDescriptorControl(sd_ptr, SE_DACL_PROTECTED, SE_DACL_PROTECTED) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
+    win32_bool(unsafe { InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) })?;
+    win32_bool(unsafe { SetSecurityDescriptorDacl(sd_ptr, 1, acl_ptr, 0) })?;
+    win32_bool(unsafe {
+        SetSecurityDescriptorControl(sd_ptr, SE_DACL_PROTECTED, SE_DACL_PROTECTED)
+    })?;
 
     let sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -299,6 +325,20 @@ pub struct Credential {
     pub revoked: bool,
 }
 
+impl Credential {
+    fn is_active(&self) -> bool {
+        !self.revoked && !self.expires_at.is_some_and(|t| t <= now())
+    }
+    fn to_principal(&self, credential_id: &str) -> Principal {
+        Principal {
+            credential_id: credential_id.into(),
+            id: self.principal.clone(),
+            scopes: self.scopes.clone(),
+            roots: self.roots.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Store {
@@ -404,29 +444,19 @@ impl Store {
         // with revoked/expiration status so timing does not leak credential state.
         let digest = crate::files::hash(token.as_bytes());
         let hash_ok = bool::from(digest.as_bytes().ct_eq(c.sha256.as_bytes()));
-        let active = !c.revoked && !c.expires_at.is_some_and(|t| t <= now());
+        let active = c.is_active();
         if !(hash_ok & active) {
             return None;
         }
-        Some(Principal {
-            credential_id: id.into(),
-            id: c.principal.clone(),
-            scopes: c.scopes.clone(),
-            roots: c.roots.clone(),
-        })
+        Some(c.to_principal(id))
     }
     /// Re-validate an existing credential ID (for long-running Code Mode cells) without needing the raw token.
     pub fn refresh_principal(&self, credential_id: &str) -> Option<Principal> {
         let c = self.credentials.get(credential_id)?;
-        if c.revoked || c.expires_at.is_some_and(|t| t <= now()) {
+        if !c.is_active() {
             return None;
         }
-        Some(Principal {
-            credential_id: credential_id.into(),
-            id: c.principal.clone(),
-            scopes: c.scopes.clone(),
-            roots: c.roots.clone(),
-        })
+        Some(c.to_principal(credential_id))
     }
 }
 
@@ -555,21 +585,25 @@ impl CachedStore {
     pub fn invalidate(&self) {
         *self.cache.write().expect("auth cache") = None;
     }
+    fn get_if_fresh(&self) -> Result<Option<Arc<Store>>> {
+        let stamp = FileStamp::from_path(&self.path)?;
+        Ok(self
+            .cache
+            .read()
+            .expect("auth cache")
+            .as_ref()
+            .filter(|cached| cached.stamp == stamp)
+            .map(|cached| cached.store.clone()))
+    }
     pub async fn load(&self) -> Result<Arc<Store>> {
         // Lightweight local identity check avoids a `spawn_blocking` hop on every HTTP request
         // and nested Code Mode tool call while preserving 0 ms hot-reload / revocation visibility.
-        let stamp = FileStamp::from_path(&self.path)?;
-        if let Some(cached) = self.cache.read().expect("auth cache").as_ref()
-            && cached.stamp == stamp
-        {
-            return Ok(cached.store.clone());
+        if let Some(store) = self.get_if_fresh()? {
+            return Ok(store);
         }
         let _guard = self.reload_lock.lock().await;
-        let stamp_now = FileStamp::from_path(&self.path)?;
-        if let Some(cached) = self.cache.read().expect("auth cache").as_ref()
-            && cached.stamp == stamp_now
-        {
-            return Ok(cached.store.clone());
+        if let Some(store) = self.get_if_fresh()? {
+            return Ok(store);
         }
         let path = self.path.clone();
         let (new_stamp, store) =

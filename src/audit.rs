@@ -44,6 +44,13 @@ enum AuditMsg {
 const ROTATE_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 const DROP_WARN_INTERVAL: Duration = Duration::from_secs(10);
 
+fn encode_jsonl_row<T: Serialize>(row: &T) -> Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(192);
+    serde_json::to_writer(&mut buf, row)?;
+    buf.push(b'\n');
+    Ok(buf)
+}
+
 struct Writer {
     path: PathBuf,
     file: Option<BufWriter<File>>,
@@ -53,6 +60,18 @@ struct Writer {
 }
 
 impl Writer {
+    fn open(path: PathBuf, limit: u64) -> Result<Self> {
+        let mut writer = Self {
+            path,
+            file: None,
+            bytes: 0,
+            limit,
+            rotate_backoff_until: None,
+        };
+        writer.reopen_append()?;
+        Ok(writer)
+    }
+
     fn reopen_append(&mut self) -> Result<()> {
         let file = OpenOptions::new()
             .create(true)
@@ -63,6 +82,42 @@ impl Writer {
         Ok(())
     }
 
+    fn rotate(&mut self, now: Instant) -> Result<()> {
+        // Windows cannot rename a file that is still open: flush, close, archive, reopen.
+        let Some(mut old) = self.file.take() else {
+            return Ok(());
+        };
+        if let Err(e) = old.flush() {
+            eprintln!("Audit pre-rotation flush failed: {e}");
+            self.rotate_backoff_until = Some(now + ROTATE_RETRY_BACKOFF);
+            self.file = Some(old);
+            return Ok(());
+        }
+        drop(old);
+        let rotated = self.path.with_extension("jsonl.1");
+        let backup = self.path.with_extension("jsonl.1.bak");
+        let had_backup = if rotated.exists() {
+            let _ = std::fs::remove_file(&backup);
+            std::fs::rename(&rotated, &backup).is_ok()
+        } else {
+            false
+        };
+        if let Err(e) = std::fs::rename(&self.path, &rotated) {
+            if had_backup {
+                let _ = std::fs::rename(&backup, &rotated);
+            }
+            eprintln!("Audit rotation failed: {e}");
+            self.rotate_backoff_until = Some(now + ROTATE_RETRY_BACKOFF);
+        } else {
+            if had_backup {
+                let _ = std::fs::remove_file(&backup);
+            }
+            self.rotate_backoff_until = None;
+        }
+        // Always reopen in append mode so the current record is not dropped.
+        self.reopen_append()
+    }
+
     fn write_line(&mut self, line: &[u8]) -> Result<()> {
         let now = Instant::now();
         let should_rotate = self.file.is_some()
@@ -71,38 +126,7 @@ impl Writer {
             && self.rotate_backoff_until.is_none_or(|until| now >= until);
 
         if should_rotate {
-            // Windows cannot rename a file that is still open: flush, close, archive, reopen.
-            if let Some(mut old) = self.file.take() {
-                if let Err(e) = old.flush() {
-                    eprintln!("Audit pre-rotation flush failed: {e}");
-                    self.rotate_backoff_until = Some(now + ROTATE_RETRY_BACKOFF);
-                    self.file = Some(old);
-                } else {
-                    drop(old);
-                    let rotated = self.path.with_extension("jsonl.1");
-                    let backup = self.path.with_extension("jsonl.1.bak");
-                    let had_backup = if rotated.exists() {
-                        let _ = std::fs::remove_file(&backup);
-                        std::fs::rename(&rotated, &backup).is_ok()
-                    } else {
-                        false
-                    };
-                    if let Err(e) = std::fs::rename(&self.path, &rotated) {
-                        if had_backup {
-                            let _ = std::fs::rename(&backup, &rotated);
-                        }
-                        eprintln!("Audit rotation failed: {e}");
-                        self.rotate_backoff_until = Some(now + ROTATE_RETRY_BACKOFF);
-                    } else {
-                        if had_backup {
-                            let _ = std::fs::remove_file(&backup);
-                        }
-                        self.rotate_backoff_until = None;
-                    }
-                    // Always reopen in append mode so the current record is not dropped.
-                    self.reopen_append()?;
-                }
-            }
+            self.rotate(now)?;
         } else if self.file.is_none() {
             self.reopen_append()?;
         }
@@ -135,16 +159,7 @@ impl Audit {
     }
     pub(crate) fn open_with_limit(state: &Path, limit: u64) -> Result<Self> {
         std::fs::create_dir_all(state)?;
-        let path = state.join("audit.jsonl");
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
-        let bytes = file.metadata()?.len();
-        let mut writer = Writer {
-            path,
-            file: Some(BufWriter::with_capacity(16 * 1024, file)),
-            bytes,
-            limit,
-            rotate_backoff_until: None,
-        };
+        let mut writer = Writer::open(state.join("audit.jsonl"), limit)?;
         let (tx, rx) = mpsc::sync_channel::<AuditMsg>(AUDIT_CHANNEL_CAPACITY);
         let worker = std::thread::Builder::new()
             .name("reach-audit".into())
@@ -177,34 +192,23 @@ impl Audit {
         })
     }
     pub fn event(&self, action: &str, target: &str) -> Result<()> {
-        let mut buf = Vec::with_capacity(192);
-        serde_json::to_writer(
-            &mut buf,
-            &EventRow {
-                at: crate::auth::now(),
-                principal: "local-admin",
-                action,
-                target,
-            },
-        )?;
-        buf.push(b'\n');
+        let buf = encode_jsonl_row(&EventRow {
+            at: crate::auth::now(),
+            principal: "local-admin",
+            action,
+            target,
+        })?;
         self.enqueue(buf)
     }
     fn format_call_row(p: &Principal, tool: &str, started: Instant, ok: bool) -> Result<Vec<u8>> {
-        let mut buf = Vec::with_capacity(192);
-        serde_json::to_writer(
-            &mut buf,
-            &CallRow {
-                at: crate::auth::now(),
-                principal: &p.id,
-                credential_id: &p.credential_id,
-                tool,
-                ok,
-                duration_ms: started.elapsed().as_millis(),
-            },
-        )?;
-        buf.push(b'\n');
-        Ok(buf)
+        encode_jsonl_row(&CallRow {
+            at: crate::auth::now(),
+            principal: &p.id,
+            credential_id: &p.credential_id,
+            tool,
+            ok,
+            duration_ms: started.elapsed().as_millis(),
+        })
     }
     pub fn record(&self, p: &Principal, tool: &str, started: Instant, ok: bool) -> Result<()> {
         let buf = Self::format_call_row(p, tool, started, ok)?;

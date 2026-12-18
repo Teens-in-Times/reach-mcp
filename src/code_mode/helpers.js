@@ -18,6 +18,18 @@
   const defineProperty = Object.defineProperty;
   const setPrototypeOf = Object.setPrototypeOf;
   const freeze = Object.freeze;
+  function assertMaxBytes(bytes) {
+    if (bytes > MAX_AB_BYTES) {
+      throw new NativeRangeError("Array buffer allocation failed");
+    }
+  }
+  function defineLocked(obj, prop, value) {
+    defineProperty(obj, prop, {
+      value,
+      writable: false,
+      configurable: false,
+    });
+  }
   const GuardedArrayBuffer = new Proxy(
     NativeArrayBuffer,
     setPrototypeOf(
@@ -37,9 +49,7 @@
           let fwd = [];
           if (args.length > 0 && args[0] !== undefined) {
             const len = +args[0];
-            if (len > MAX_AB_BYTES) {
-              throw new NativeRangeError("Array buffer allocation failed");
-            }
+            assertMaxBytes(len);
             fwd = [len];
           }
           return construct(target, fwd, newTarget === GuardedArrayBuffer ? target : newTarget);
@@ -48,48 +58,64 @@
       null,
     ),
   );
-  defineProperty(NativeArrayBuffer.prototype, "constructor", {
-    value: GuardedArrayBuffer,
-    writable: false,
-    configurable: false,
-  });
+  defineLocked(NativeArrayBuffer.prototype, "constructor", GuardedArrayBuffer);
   if (typeof NativeArrayBuffer.prototype.resize === "function") {
-    defineProperty(NativeArrayBuffer.prototype, "resize", {
-      value: function resize() {
-        throw new NativeRangeError("Resizable ArrayBuffers are disabled in Code Mode");
-      },
-      writable: false,
-      configurable: false,
+    defineLocked(NativeArrayBuffer.prototype, "resize", function resize() {
+      throw new NativeRangeError("Resizable ArrayBuffers are disabled in Code Mode");
     });
   }
   for (const methodName of ["transfer", "transferToFixedLength"]) {
     const nativeMethod = NativeArrayBuffer.prototype[methodName];
     if (typeof nativeMethod === "function") {
-      defineProperty(NativeArrayBuffer.prototype, methodName, {
-        value: function (newByteLength) {
-          if (arguments.length === 0 || newByteLength === undefined) {
-            return apply(nativeMethod, this, []);
-          }
-          const len = +newByteLength;
-          if (len > MAX_AB_BYTES) {
-            throw new NativeRangeError("Array buffer allocation failed");
-          }
-          return apply(nativeMethod, this, [len]);
-        },
-        writable: false,
-        configurable: false,
+      defineLocked(NativeArrayBuffer.prototype, methodName, function (newByteLength) {
+        if (arguments.length === 0 || newByteLength === undefined) {
+          return apply(nativeMethod, this, []);
+        }
+        const len = +newByteLength;
+        assertMaxBytes(len);
+        return apply(nativeMethod, this, [len]);
       });
     }
   }
-  defineProperty(globalThis, "ArrayBuffer", {
-    value: GuardedArrayBuffer,
-    writable: false,
-    configurable: false,
-  });
+  defineLocked(globalThis, "ArrayBuffer", GuardedArrayBuffer);
 
   // Guard single-allocation TypedArrays (> 64 MiB) so QuickJS-NG surfaces a clean catchable
   // RangeError identical to V8's BoundedArrayBufferAllocator (cumulative allocations remain
   // enforced by the native C/V8 memory ceiling).
+  function guardTypedArray(taName) {
+    const NativeTA = globalThis[taName];
+    if (typeof NativeTA !== "function") return;
+    const bpe = NativeTA.BYTES_PER_ELEMENT || 1;
+    const GuardedTA = new Proxy(
+      NativeTA,
+      setPrototypeOf(
+        {
+          construct(target, args, newTarget) {
+            const resolvedTarget = newTarget === GuardedTA ? target : newTarget;
+            if (args.length === 0) {
+              return construct(target, args, resolvedTarget);
+            }
+            const first = args[0];
+            if (first !== null && typeof first === "object") {
+              if (!(first instanceof NativeArrayBuffer)) {
+                const rawLen = first.length;
+                if (rawLen !== undefined) {
+                  assertMaxBytes(NativeNumber(rawLen) * bpe);
+                }
+              }
+              return construct(target, args, resolvedTarget);
+            }
+            const len = first === undefined ? 0 : +first;
+            assertMaxBytes(len * bpe);
+            return construct(target, [len], resolvedTarget);
+          },
+        },
+        null,
+      ),
+    );
+    defineLocked(NativeTA.prototype, "constructor", GuardedTA);
+    defineLocked(globalThis, taName, GuardedTA);
+  }
   for (const taName of [
     "Int8Array",
     "Uint8Array",
@@ -104,50 +130,7 @@
     "BigInt64Array",
     "BigUint64Array",
   ]) {
-    const NativeTA = globalThis[taName];
-    if (typeof NativeTA !== "function") continue;
-    const bpe = NativeTA.BYTES_PER_ELEMENT || 1;
-    const GuardedTA = new Proxy(
-      NativeTA,
-      setPrototypeOf(
-        {
-          construct(target, args, newTarget) {
-            if (args.length > 0) {
-              const first = args[0];
-              if (first !== null && typeof first === "object") {
-                if (!(first instanceof NativeArrayBuffer)) {
-                  const rawLen = first.length;
-                  if (rawLen !== undefined) {
-                    const len = NativeNumber(rawLen);
-                    if (len * bpe > MAX_AB_BYTES) {
-                      throw new NativeRangeError("Array buffer allocation failed");
-                    }
-                  }
-                }
-                return construct(target, args, newTarget === GuardedTA ? target : newTarget);
-              }
-              const len = first === undefined ? 0 : +first;
-              if (len * bpe > MAX_AB_BYTES) {
-                throw new NativeRangeError("Array buffer allocation failed");
-              }
-              return construct(target, [len], newTarget === GuardedTA ? target : newTarget);
-            }
-            return construct(target, args, newTarget === GuardedTA ? target : newTarget);
-          },
-        },
-        null,
-      ),
-    );
-    defineProperty(NativeTA.prototype, "constructor", {
-      value: GuardedTA,
-      writable: false,
-      configurable: false,
-    });
-    defineProperty(globalThis, taName, {
-      value: GuardedTA,
-      writable: false,
-      configurable: false,
-    });
+    guardTypedArray(taName);
   }
 
   // Wrap the frozen null-prototype inputs map in a strict Proxy so missing keys fail fast with

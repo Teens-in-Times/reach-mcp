@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
+    fmt::Display,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -404,6 +405,8 @@ impl Default for Limits {
 /// Compact tombstone for expired caller-provided `operation_id` tasks.
 /// Avoids retaining per-task `CancellationToken`, `tokio::sync::Mutex`, `Notify`, and
 /// stream locks across up to 10,000 permanent retry-ledger entries.
+type ExpiredTaskBatch = (Vec<(Uuid, ExpiredTombstone)>, Vec<(Uuid, Arc<Task>)>);
+
 struct ExpiredTombstone {
     owner: String,
     tool: Kind,
@@ -520,6 +523,35 @@ fn not_found() -> Failure {
         "Use Tasks to recover owned work; do not blindly repeat a lost submission.",
     )
 }
+fn verify_operation_dedup(
+    record_owner: &str,
+    record_fingerprint: &str,
+    owner: &str,
+    fingerprint: &str,
+) -> Result<()> {
+    if record_owner != owner {
+        return Err(not_found());
+    }
+    if record_fingerprint != fingerprint {
+        return Err(Failure::conflict(
+            "operation_id belongs to different arguments; nothing was executed",
+        ));
+    }
+    Ok(())
+}
+fn remove_file_if_exists(path: &Path) -> Result<()> {
+    if let Err(e) = fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e.into());
+    }
+    Ok(())
+}
+fn log_files_bytes(root: &Path, id: Uuid) -> u64 {
+    let out = root.join(format!("{id}.stdout.log"));
+    let err = root.join(format!("{id}.stderr.log"));
+    fs::metadata(&out).map_or(0, |m| m.len()) + fs::metadata(&err).map_or(0, |m| m.len())
+}
 fn task(record: Record) -> Arc<Task> {
     let is_shell = record.tool == Kind::Shell;
     let streams = record
@@ -551,6 +583,17 @@ fn task(record: Record) -> Arc<Task> {
         accounted: AtomicBool::new(false),
     })
 }
+
+const RECOVERY_HINT: &str = "Use a separate state namespace or repair the damaged record; tasks are never silently replayed.";
+
+fn corrupt_record_err(path: &Path, e: impl Display) -> Failure {
+    Failure::new(
+        Code::InvalidState,
+        format!("Cannot recover task {}: {e}", path.display()),
+        RECOVERY_HINT,
+    )
+}
+
 fn load_record(path: &Path) -> Result<Record> {
     let bytes = fs::read(path)?;
     let raw_lines: Vec<&[u8]> = bytes
@@ -562,23 +605,12 @@ fn load_record(path: &Path) -> Result<Record> {
         return Err(Failure::new(
             Code::InvalidState,
             format!("Cannot recover empty task {}", path.display()),
-            "Use a separate state namespace or repair the damaged record; tasks are never silently replayed.",
+            RECOVERY_HINT,
         ));
     };
-    let first = std::str::from_utf8(first_bytes).map_err(|e| {
-        Failure::new(
-            Code::InvalidState,
-            format!("Cannot recover task {}: {e}", path.display()),
-            "Use a separate state namespace or repair the damaged record; tasks are never silently replayed.",
-        )
-    })?;
-    let mut record: Record = serde_json::from_str(first).map_err(|e| {
-        Failure::new(
-            Code::InvalidState,
-            format!("Cannot recover task {}: {e}", path.display()),
-            "Use a separate state namespace or repair the damaged record; tasks are never silently replayed.",
-        )
-    })?;
+    let first = std::str::from_utf8(first_bytes).map_err(|e| corrupt_record_err(path, e))?;
+    let mut record: Record =
+        serde_json::from_str(first).map_err(|e| corrupt_record_err(path, e))?;
     for (idx, line_bytes) in rest.iter().enumerate() {
         let is_last = idx + 1 == rest.len();
         let line = match std::str::from_utf8(line_bytes) {
@@ -587,13 +619,7 @@ fn load_record(path: &Path) -> Result<Record> {
                 // Ignore a truncated trailing UTF-8 sequence from an abrupt crash.
                 break;
             }
-            Err(e) => {
-                return Err(Failure::new(
-                    Code::InvalidState,
-                    format!("Cannot recover task {}: {e}", path.display()),
-                    "Use a separate state namespace or repair the damaged record; tasks are never silently replayed.",
-                ));
-            }
+            Err(e) => return Err(corrupt_record_err(path, e)),
         };
         match serde_json::from_str::<RecordDelta>(line) {
             Ok(delta) => {
@@ -604,17 +630,42 @@ fn load_record(path: &Path) -> Result<Record> {
                 // Ignore a truncated trailing delta line from an abrupt crash.
                 break;
             }
-            Err(e) => {
-                return Err(Failure::new(
-                    Code::InvalidState,
-                    format!("Cannot recover task {}: {e}", path.display()),
-                    "Use a separate state namespace or repair the damaged record; tasks are never silently replayed.",
-                ));
-            }
+            Err(e) => return Err(corrupt_record_err(path, e)),
         }
     }
     Ok(record)
 }
+
+fn load_validated_record(path: &Path, root: &Path, durability: Durability) -> Result<Record> {
+    if fs::metadata(path)?.len() > 2 * 1024 * 1024 {
+        return Err(Failure::new(
+            Code::InvalidState,
+            "Oversized task record",
+            "Inspect state storage before starting.",
+        ));
+    }
+    let mut record = load_record(path)?;
+    if record.version != 3 {
+        return Err(Failure::new(
+            Code::InvalidState,
+            "Unsupported task storage version",
+            "Use the matching executor or a fresh state directory.",
+        ));
+    }
+    if !record.phase.is_terminal() {
+        record.phase = Phase::Interrupted {
+            error: Failure::new(
+                Code::Interrupted,
+                "Executor stopped before a durable outcome was recorded",
+                "Inspect logs and Recover before deciding whether to retry; this operation will not replay.",
+            ),
+        };
+        record.finished_ms = Some(now());
+        Jobs::persist_rewrite(root, &record, durability)?;
+    }
+    Ok(record)
+}
+
 impl Jobs {
     pub fn open(state: &Path) -> Result<Self> {
         Self::with_limits_and_durability(state, Limits::default(), Durability::Balanced)
@@ -652,32 +703,7 @@ impl Jobs {
                     "Archive this state namespace before accepting new work.",
                 ));
             }
-            if fs::metadata(&path)?.len() > 2 * 1024 * 1024 {
-                return Err(Failure::new(
-                    Code::InvalidState,
-                    "Oversized task record",
-                    "Inspect state storage before starting.",
-                ));
-            }
-            let mut record = load_record(&path)?;
-            if record.version != 3 {
-                return Err(Failure::new(
-                    Code::InvalidState,
-                    "Unsupported task storage version",
-                    "Use the matching executor or a fresh state directory.",
-                ));
-            }
-            if !record.phase.is_terminal() {
-                record.phase = Phase::Interrupted {
-                    error: Failure::new(
-                        Code::Interrupted,
-                        "Executor stopped before a durable outcome was recorded",
-                        "Inspect logs and Recover before deciding whether to retry; this operation will not replay.",
-                    ),
-                };
-                record.finished_ms = Some(now());
-                Self::persist_rewrite(&root, &record, durability)?;
-            }
+            let record = load_validated_record(&path, &root, durability)?;
             let id = record.task_id;
             let is_expired = matches!(record.phase, Phase::Expired { .. });
             if is_expired && record.caller_id {
@@ -700,10 +726,7 @@ impl Jobs {
                 };
                 t.recovery_bytes.store(rec_bytes, Ordering::Release);
                 let log_bytes = if is_shell {
-                    let out = root.join(format!("{id}.stdout.log"));
-                    let err = root.join(format!("{id}.stderr.log"));
-                    fs::metadata(&out).map_or(0, |m| m.len())
-                        + fs::metadata(&err).map_or(0, |m| m.len())
+                    log_files_bytes(&root, id)
                 } else {
                     0
                 };
@@ -849,6 +872,24 @@ impl Jobs {
     ) -> Result<(Arc<Task>, bool)> {
         self.start_owned_with_phase_internal(owner, tool, cwd, args, id, None, start_running)
     }
+    fn has_reclaimable_entries(&self, reg: &Registry) -> bool {
+        let retention_ms = self.limits.retention.as_millis() as u64;
+        let now_ms = now();
+        self.cleanup_running.load(Ordering::Acquire)
+            || !self
+                .cleanup_pending
+                .lock()
+                .expect("cleanup queue")
+                .is_empty()
+            || reg.retained_count > self.limits.retained
+            || reg.retained_log_bytes > self.limits.log_bytes
+            || reg.retained_recovery_bytes > self.limits.recovery_bytes
+            || now_ms.saturating_sub(reg.retained_oldest_ms) > retention_ms
+            || reg.tasks.values().any(|t| {
+                let r = t.record.lock().expect("task");
+                !r.caller_id && matches!(r.phase, Phase::Expired { .. })
+            })
+    }
     /// Like `start_owned_with_phase`, allowing an internal tracking `internal_id` when the caller
     /// did not supply an explicit `operation_id` so the task remains ephemeral (`caller_id = false`)
     /// and can be reclaimed after expiry instead of consuming permanent retry-ledger quota.
@@ -886,25 +927,11 @@ impl Jobs {
             }
             if let Some(t) = reg.tasks.get(&id) {
                 let r = t.record.lock().expect("task");
-                if r.owner != owner {
-                    return Err(not_found());
-                }
-                if r.fingerprint != fingerprint {
-                    return Err(Failure::conflict(
-                        "operation_id belongs to different arguments; nothing was executed",
-                    ));
-                }
+                verify_operation_dedup(&r.owner, &r.fingerprint, owner, &fingerprint)?;
                 return Ok((t.clone(), false));
             }
             if let Some(tomb) = reg.tombstones.get(&id) {
-                if tomb.owner != owner {
-                    return Err(not_found());
-                }
-                if tomb.fingerprint != fingerprint {
-                    return Err(Failure::conflict(
-                        "operation_id belongs to different arguments; nothing was executed",
-                    ));
-                }
+                verify_operation_dedup(&tomb.owner, &tomb.fingerprint, owner, &fingerprint)?;
                 return Ok((task(tomb.to_record(id)), false));
             }
             let owned = reg.active_by_owner.get(owner).copied().unwrap_or(0);
@@ -912,29 +939,12 @@ impl Jobs {
                 && reg.active_total < self.limits.active
                 && owned < self.limits.per_owner
                 && !retried_cleanup
+                && self.has_reclaimable_entries(&reg)
             {
-                let retention_ms = self.limits.retention.as_millis() as u64;
-                let now_ms = now();
-                let has_reclaimable = self.cleanup_running.load(Ordering::Acquire)
-                    || !self
-                        .cleanup_pending
-                        .lock()
-                        .expect("cleanup queue")
-                        .is_empty()
-                    || reg.retained_count > self.limits.retained
-                    || reg.retained_log_bytes > self.limits.log_bytes
-                    || reg.retained_recovery_bytes > self.limits.recovery_bytes
-                    || now_ms.saturating_sub(reg.retained_oldest_ms) > retention_ms
-                    || reg.tasks.values().any(|t| {
-                        let r = t.record.lock().expect("task");
-                        !r.caller_id && matches!(r.phase, Phase::Expired { .. })
-                    });
-                if has_reclaimable {
-                    retried_cleanup = true;
-                    drop(reg);
-                    let _ = self.cleanup_sync();
-                    continue;
-                }
+                retried_cleanup = true;
+                drop(reg);
+                let _ = self.cleanup_sync();
+                continue;
             }
             if reg.ledger_len() >= self.limits.ledger
                 || reg.active_total >= self.limits.active
@@ -1269,6 +1279,41 @@ impl Jobs {
         self.poll_cancellable(t, wait, out, err, limit, tail, encoding, None)
             .await
     }
+    async fn wait_for_poll_ready(
+        t: &Task,
+        watch_out: Option<u64>,
+        watch_err: Option<u64>,
+        wait: u64,
+        ct: Option<&CancellationToken>,
+    ) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(wait);
+        loop {
+            let notified = t.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let done = t.record.lock().expect("task").phase.is_terminal();
+            let ready = {
+                let s = t.streams.lock().expect("streams");
+                watch_out.is_some_and(|w| s[0].is_some_and(|st| st.stored > w))
+                    || watch_err.is_some_and(|w| s[1].is_some_and(|st| st.stored > w))
+            };
+            if done
+                || ready
+                || tokio::time::Instant::now() >= deadline
+                || ct.is_some_and(CancellationToken::is_cancelled)
+            {
+                break;
+            }
+            if let Some(ct) = ct {
+                tokio::select! {
+                    _ = tokio::time::timeout_at(deadline, notified) => {}
+                    _ = ct.cancelled() => break,
+                }
+            } else {
+                let _ = tokio::time::timeout_at(deadline, notified).await;
+            }
+        }
+    }
     #[allow(clippy::too_many_arguments)]
     pub async fn poll_cancellable(
         &self,
@@ -1304,33 +1349,7 @@ impl Jobs {
             }
             (None, None) => (Some(0), Some(0)),
         };
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(wait);
-        loop {
-            let notified = t.changed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            let done = t.record.lock().expect("task").phase.is_terminal();
-            let ready = {
-                let s = t.streams.lock().expect("streams");
-                watch_out.is_some_and(|w| s[0].is_some_and(|st| st.stored > w))
-                    || watch_err.is_some_and(|w| s[1].is_some_and(|st| st.stored > w))
-            };
-            if done
-                || ready
-                || tokio::time::Instant::now() >= deadline
-                || ct.is_some_and(CancellationToken::is_cancelled)
-            {
-                break;
-            }
-            if let Some(ct) = ct {
-                tokio::select! {
-                    _ = tokio::time::timeout_at(deadline, notified) => {}
-                    _ = ct.cancelled() => break,
-                }
-            } else {
-                let _ = tokio::time::timeout_at(deadline, notified).await;
-            }
-        }
+        Self::wait_for_poll_ready(t, watch_out, watch_err, wait, ct).await;
         if ct.is_some_and(CancellationToken::is_cancelled) {
             return Err(Failure::new(
                 Code::Interrupted,
@@ -1409,45 +1428,13 @@ impl Jobs {
             self.limits.ledger,
         )
     }
-    /// Expire payloads before deleting data. Retry fingerprints remain durable tombstones.
-    /// Serialized via `cleanup_lock` + `cleanup_dirty` so concurrent callers coalesce with zero lost wakeups.
-    pub fn cleanup(&self) -> Result<()> {
+    fn drain_cleanup_under_lock(&self) -> Result<()> {
         struct ResetRunning<'a>(&'a AtomicBool);
         impl Drop for ResetRunning<'_> {
             fn drop(&mut self) {
                 self.0.store(false, Ordering::Release);
             }
         }
-        self.cleanup_dirty.store(true, Ordering::Release);
-        loop {
-            let Ok(_guard) = self.cleanup_lock.try_lock() else {
-                return Ok(());
-            };
-            self.cleanup_running.store(true, Ordering::Release);
-            let _reset = ResetRunning(&self.cleanup_running);
-            let mut res = Ok(());
-            while self.cleanup_dirty.swap(false, Ordering::AcqRel) {
-                if let Err(e) = self.cleanup_pass() {
-                    res = Err(e);
-                    break;
-                }
-            }
-            drop(_reset);
-            drop(_guard);
-            if res.is_err() || !self.cleanup_dirty.load(Ordering::Acquire) {
-                return res;
-            }
-        }
-    }
-    fn cleanup_sync(&self) -> Result<()> {
-        struct ResetRunning<'a>(&'a AtomicBool);
-        impl Drop for ResetRunning<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
-        }
-        self.cleanup_dirty.store(true, Ordering::Release);
-        let _guard = self.cleanup_lock.lock().expect("cleanup lock");
         self.cleanup_running.store(true, Ordering::Release);
         let _reset = ResetRunning(&self.cleanup_running);
         let mut res = Ok(());
@@ -1459,6 +1446,26 @@ impl Jobs {
         }
         res
     }
+    /// Expire payloads before deleting data. Retry fingerprints remain durable tombstones.
+    /// Serialized via `cleanup_lock` + `cleanup_dirty` so concurrent callers coalesce with zero lost wakeups.
+    pub fn cleanup(&self) -> Result<()> {
+        self.cleanup_dirty.store(true, Ordering::Release);
+        loop {
+            let Ok(_guard) = self.cleanup_lock.try_lock() else {
+                return Ok(());
+            };
+            let res = self.drain_cleanup_under_lock();
+            drop(_guard);
+            if res.is_err() || !self.cleanup_dirty.load(Ordering::Acquire) {
+                return res;
+            }
+        }
+    }
+    fn cleanup_sync(&self) -> Result<()> {
+        self.cleanup_dirty.store(true, Ordering::Release);
+        let _guard = self.cleanup_lock.lock().expect("cleanup lock");
+        self.drain_cleanup_under_lock()
+    }
     fn remove_task_artifacts(
         &self,
         id: Uuid,
@@ -1468,17 +1475,183 @@ impl Jobs {
         if remove_logs {
             let paths = self.logs(id);
             for p in [paths.0, paths.1] {
-                if let Err(e) = fs::remove_file(p)
-                    && e.kind() != std::io::ErrorKind::NotFound
-                {
-                    return Err(e.into());
-                }
+                remove_file_if_exists(&p)?;
             }
         }
         if remove_recovery {
             crate::journal::remove(&self.recovery_root, id)?;
         }
         Ok(())
+    }
+    fn expire_excess_tasks(
+        &self,
+        ended: Vec<(u64, Uuid, Arc<Task>)>,
+        now_ms: u64,
+        retention_ms: u64,
+        first_err: &mut Option<Failure>,
+    ) -> ExpiredTaskBatch {
+        let mut logs = 0u64;
+        let mut recovery = 0u64;
+        let mut retained = 0usize;
+        let mut expired_tombstones = Vec::new();
+        let mut ephemeral_evict = Vec::new();
+
+        for (when, id, t) in ended {
+            let log_size = if t.log_sizes_known.load(Ordering::Acquire) {
+                t.log_bytes.load(Ordering::Acquire)
+            } else {
+                let sz = log_files_bytes(&self.root, id);
+                t.log_bytes.store(sz, Ordering::Release);
+                t.log_sizes_known.store(true, Ordering::Release);
+                sz
+            };
+            let had_recovery = t.recovery.load(Ordering::Acquire);
+            let recovery_size = if had_recovery {
+                t.recovery_bytes.load(Ordering::Acquire)
+            } else {
+                0
+            };
+            if retained >= self.limits.retained
+                || logs + log_size > self.limits.log_bytes
+                || recovery + recovery_size > self.limits.recovery_bytes
+                || now_ms.saturating_sub(when) > retention_ms
+            {
+                // Clone and drop `t.record.lock()` BEFORE `persist_rewrite` so readers/waiters
+                // never block on disk I/O, and never early-return on error.
+                let expired_candidate = {
+                    let r = t.record.lock().expect("task");
+                    if r.caller_id {
+                        let mut expired_record = r.clone();
+                        expired_record.phase = Phase::Expired {};
+                        Some(expired_record)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(expired_record) = expired_candidate {
+                    if let Err(e) =
+                        Self::persist_rewrite(&self.root, &expired_record, self.durability)
+                    {
+                        first_err.get_or_insert(e);
+                        continue;
+                    }
+                    let tomb = ExpiredTombstone::from_record(&expired_record);
+                    {
+                        let mut r = t.record.lock().expect("task");
+                        *r = expired_record;
+                    }
+                    t.recovery.store(false, Ordering::Release);
+                    expired_tombstones.push((id, tomb));
+                    t.changed.notify_waiters();
+                } else {
+                    ephemeral_evict.push((id, t.clone()));
+                }
+            } else {
+                logs += log_size;
+                recovery += recovery_size;
+                retained += 1;
+            }
+        }
+        (expired_tombstones, ephemeral_evict)
+    }
+    fn evict_ephemeral_tasks(
+        &self,
+        ephemeral_evict: Vec<(Uuid, Arc<Task>)>,
+        first_err: &mut Option<Failure>,
+    ) -> HashSet<Uuid> {
+        // Directly reclaim ephemeral tasks: enqueue `cleanup_pending` and mark `Expired` /
+        // `recovery = false` BEFORE deleting from disk, then evict from memory on success.
+        let mut just_failed = HashSet::new();
+        for (id, t) in ephemeral_evict {
+            self.cleanup_pending
+                .lock()
+                .expect("cleanup queue")
+                .insert(id);
+            {
+                let mut r = t.record.lock().expect("task");
+                r.phase = Phase::Expired {};
+            }
+            t.recovery.store(false, Ordering::Release);
+            t.changed.notify_waiters();
+            let res = (|| -> Result<()> {
+                self.remove_task_artifacts(id, true, true)?;
+                let record_path = self.root.join(format!("{id}.json"));
+                remove_file_if_exists(&record_path)
+            })();
+            match res {
+                Ok(()) => {
+                    self.cleanup_pending
+                        .lock()
+                        .expect("cleanup queue")
+                        .remove(&id);
+                    self.registry
+                        .lock()
+                        .expect("task registry")
+                        .tasks
+                        .remove(&id);
+                }
+                Err(e) => {
+                    just_failed.insert(id);
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        just_failed
+    }
+    fn drain_pending_cleanup(
+        &self,
+        expired_ids: Vec<Uuid>,
+        just_failed: &HashSet<Uuid>,
+        first_err: &mut Option<Failure>,
+    ) {
+        let pending_ids: Vec<Uuid> = {
+            let mut pending = self.cleanup_pending.lock().expect("cleanup queue");
+            pending.extend(expired_ids);
+            pending
+                .iter()
+                .copied()
+                .filter(|id| !just_failed.contains(id))
+                .collect()
+        };
+        for id in pending_ids {
+            let res = (|| -> Result<()> {
+                self.remove_task_artifacts(id, true, true)?;
+                let is_ephemeral = self
+                    .registry
+                    .lock()
+                    .expect("task registry")
+                    .tasks
+                    .get(&id)
+                    .is_some_and(|t| !t.record.lock().expect("task").caller_id);
+                if is_ephemeral {
+                    let record_path = self.root.join(format!("{id}.json"));
+                    remove_file_if_exists(&record_path)?;
+                    if let Some(t) = self
+                        .registry
+                        .lock()
+                        .expect("task registry")
+                        .tasks
+                        .remove(&id)
+                    {
+                        t.record.lock().expect("task").phase = Phase::Expired {};
+                        t.recovery.store(false, Ordering::Release);
+                        t.changed.notify_waiters();
+                    }
+                }
+                Ok(())
+            })();
+            match res {
+                Ok(()) => {
+                    self.cleanup_pending
+                        .lock()
+                        .expect("cleanup queue")
+                        .remove(&id);
+                }
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
     }
     /// Registry access happens in one short snapshot; size accounting uses cached per-task byte
     /// totals (avoiding O(N) disk stats on every finish), ephemeral evictions delete files BEFORE
@@ -1524,72 +1697,8 @@ impl Jobs {
         };
 
         let mut first_err: Option<Failure> = None;
-        let mut logs = 0u64;
-        let mut recovery = 0u64;
-        let mut retained = 0usize;
-        let mut expired_tombstones: Vec<(Uuid, ExpiredTombstone)> = Vec::new();
-        let mut ephemeral_evict: Vec<(Uuid, Arc<Task>)> = Vec::new();
-
-        for (when, id, t) in ended {
-            let log_size = if t.log_sizes_known.load(Ordering::Acquire) {
-                t.log_bytes.load(Ordering::Acquire)
-            } else {
-                let paths = self.logs(id);
-                let sz = fs::metadata(&paths.0).map_or(0, |m| m.len())
-                    + fs::metadata(&paths.1).map_or(0, |m| m.len());
-                t.log_bytes.store(sz, Ordering::Release);
-                t.log_sizes_known.store(true, Ordering::Release);
-                sz
-            };
-            let had_recovery = t.recovery.load(Ordering::Acquire);
-            let recovery_size = if had_recovery {
-                t.recovery_bytes.load(Ordering::Acquire)
-            } else {
-                0
-            };
-            if retained >= self.limits.retained
-                || logs + log_size > self.limits.log_bytes
-                || recovery + recovery_size > self.limits.recovery_bytes
-                || now_ms.saturating_sub(when) > retention_ms
-            {
-                // Clone and drop `t.record.lock()` BEFORE `persist_rewrite` so readers/waiters
-                // never block on disk I/O, and never early-return on error.
-                let expired_candidate = {
-                    let r = t.record.lock().expect("task");
-                    if r.caller_id {
-                        let mut expired_record = r.clone();
-                        expired_record.phase = Phase::Expired {};
-                        Some(expired_record)
-                    } else {
-                        None
-                    }
-                };
-                if let Some(expired_record) = expired_candidate {
-                    if let Err(e) =
-                        Self::persist_rewrite(&self.root, &expired_record, self.durability)
-                    {
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
-                        continue;
-                    }
-                    let tomb = ExpiredTombstone::from_record(&expired_record);
-                    {
-                        let mut r = t.record.lock().expect("task");
-                        *r = expired_record;
-                    }
-                    t.recovery.store(false, Ordering::Release);
-                    expired_tombstones.push((id, tomb));
-                    t.changed.notify_waiters();
-                } else {
-                    ephemeral_evict.push((id, t.clone()));
-                }
-            } else {
-                logs += log_size;
-                recovery += recovery_size;
-                retained += 1;
-            }
-        }
+        let (expired_tombstones, ephemeral_evict) =
+            self.expire_excess_tasks(ended, now_ms, retention_ms, &mut first_err);
 
         // Convert expired caller-ID tasks into lightweight tombstones immediately.
         let mut expired_ids = Vec::with_capacity(expired_tombstones.len());
@@ -1602,107 +1711,11 @@ impl Jobs {
             }
         }
 
-        // Directly reclaim ephemeral tasks: enqueue `cleanup_pending` and mark `Expired` /
-        // `recovery = false` BEFORE deleting from disk, then evict from memory on success.
-        let mut just_failed = HashSet::new();
-        for (id, t) in ephemeral_evict {
-            self.cleanup_pending
-                .lock()
-                .expect("cleanup queue")
-                .insert(id);
-            {
-                let mut r = t.record.lock().expect("task");
-                r.phase = Phase::Expired {};
-            }
-            t.recovery.store(false, Ordering::Release);
-            t.changed.notify_waiters();
-            let res = (|| -> Result<()> {
-                self.remove_task_artifacts(id, true, true)?;
-                let record_path = self.root.join(format!("{id}.json"));
-                if let Err(e) = fs::remove_file(&record_path)
-                    && e.kind() != std::io::ErrorKind::NotFound
-                {
-                    return Err(e.into());
-                }
-                Ok(())
-            })();
-            match res {
-                Ok(()) => {
-                    self.cleanup_pending
-                        .lock()
-                        .expect("cleanup queue")
-                        .remove(&id);
-                    self.registry
-                        .lock()
-                        .expect("task registry")
-                        .tasks
-                        .remove(&id);
-                }
-                Err(e) => {
-                    just_failed.insert(id);
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-            }
-        }
+        let just_failed = self.evict_ephemeral_tasks(ephemeral_evict, &mut first_err);
 
         // Finish deletions for caller-ID tombstones and any pending/failed tasks.
         if !expired_ids.is_empty() || has_pending {
-            let pending_ids: Vec<Uuid> = {
-                let mut pending = self.cleanup_pending.lock().expect("cleanup queue");
-                pending.extend(expired_ids);
-                pending
-                    .iter()
-                    .copied()
-                    .filter(|id| !just_failed.contains(id))
-                    .collect()
-            };
-            for id in pending_ids {
-                let res = (|| -> Result<()> {
-                    self.remove_task_artifacts(id, true, true)?;
-                    let is_ephemeral = self
-                        .registry
-                        .lock()
-                        .expect("task registry")
-                        .tasks
-                        .get(&id)
-                        .is_some_and(|t| !t.record.lock().expect("task").caller_id);
-                    if is_ephemeral {
-                        let record_path = self.root.join(format!("{id}.json"));
-                        if let Err(e) = fs::remove_file(&record_path)
-                            && e.kind() != std::io::ErrorKind::NotFound
-                        {
-                            return Err(e.into());
-                        }
-                        if let Some(t) = self
-                            .registry
-                            .lock()
-                            .expect("task registry")
-                            .tasks
-                            .remove(&id)
-                        {
-                            t.record.lock().expect("task").phase = Phase::Expired {};
-                            t.recovery.store(false, Ordering::Release);
-                            t.changed.notify_waiters();
-                        }
-                    }
-                    Ok(())
-                })();
-                match res {
-                    Ok(()) => {
-                        self.cleanup_pending
-                            .lock()
-                            .expect("cleanup queue")
-                            .remove(&id);
-                    }
-                    Err(e) => {
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
-                    }
-                }
-            }
+            self.drain_pending_cleanup(expired_ids, &just_failed, &mut first_err);
         }
 
         // Recount retained stats under lock from live `reg.tasks` (which excludes tombstones)

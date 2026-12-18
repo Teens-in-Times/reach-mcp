@@ -223,22 +223,30 @@ fn format_signature(
     }
 }
 
-fn extract_param_docs(schema: &Value) -> Vec<(String, String)> {
+fn sorted_object_props<'a>(
+    schema: &'a Value,
+    omit_fields: &[&str],
+) -> Vec<(&'a String, &'a Value, bool)> {
     let required = schema.get("required").and_then(Value::as_array);
     let Some(props) = schema.get("properties").and_then(Value::as_object) else {
         return Vec::new();
     };
-    let mut ordered: Vec<(&String, &Value, bool)> = props
+    let mut entries: Vec<(&String, &Value, bool)> = props
         .iter()
+        .filter(|(name, _)| !omit_fields.contains(&name.as_str()))
         .map(|(name, prop_schema)| {
             let is_req = required.is_some_and(|r| r.iter().any(|v| v == name));
             (name, prop_schema, is_req)
         })
         .collect();
-    ordered.sort_by(|(a, _, a_req), (b, _, b_req)| {
+    entries.sort_by(|(a, _, a_req), (b, _, b_req)| {
         field_sort_key(a, *a_req).cmp(&field_sort_key(b, *b_req))
     });
-    ordered
+    entries
+}
+
+fn extract_param_docs(schema: &Value) -> Vec<(String, String)> {
+    sorted_object_props(schema, &[])
         .into_iter()
         .filter_map(|(name, prop_schema, _)| {
             let desc = prop_schema
@@ -455,6 +463,55 @@ pub fn render_tool_description(
     render_tool_description_with_env(tool_name, specs, read_only, None, crate::ShellKind::Auto)
 }
 
+fn capability_tips(specs: &[ToolSpecEntry], allow_rw: bool) -> (String, bool) {
+    if !allow_rw {
+        return (String::new(), false);
+    }
+    let has_shell = specs.iter().any(|s| s.js_name == "shell");
+    let has_mut = specs
+        .iter()
+        .any(|s| matches!(s.js_name.as_str(), "write" | "edit" | "apply_patch"));
+    let has_patch = specs.iter().any(|s| s.js_name == "apply_patch");
+    let mut tips = String::new();
+    if has_shell {
+        tips.push_str(SHELL_TIP);
+    }
+    if has_mut {
+        tips.push_str(MUTATION_TIP);
+    }
+    if has_patch {
+        tips.push_str(APPLY_PATCH_TIP);
+    }
+    (tips, has_mut)
+}
+
+fn render_tools_ts_tail(
+    out: &mut String,
+    specs: &[ToolSpecEntry],
+    has_mut: bool,
+    declare_inputs: bool,
+    already_emitted: Option<&AliasNeeds>,
+) {
+    let needs = AliasNeeds::for_specs(specs);
+    needs.emit_into(out, already_emitted);
+    let hoist_comment = if has_mut {
+        "// All tools accept optional cwd; file mutations also accept preview, operation_id.\n"
+    } else {
+        "// All tools accept optional cwd.\n"
+    };
+    out.push_str(hoist_comment);
+    if declare_inputs {
+        out.push_str("declare const INPUTS: Readonly<Record<string, string>>;\n");
+    }
+    if specs.iter().any(|s| !s.cold) {
+        out.push_str("declare const tools: {\n");
+        render_specs_block(out, specs);
+        out.push_str("};\n");
+    }
+    render_cold_index(out, specs);
+    out.push_str("```");
+}
+
 pub fn render_tool_description_with_env(
     _tool_name: &str,
     specs: &[ToolSpecEntry],
@@ -480,12 +537,6 @@ pub fn render_tool_description_with_env(
     let has_read = specs.iter().any(|s| s.js_name == "read");
     let has_read_many = specs.iter().any(|s| s.js_name == "read_many");
     let has_grep = specs.iter().any(|s| s.js_name == "grep");
-    let has_shell = !read_only && specs.iter().any(|s| s.js_name == "shell");
-    let has_mut = !read_only
-        && specs
-            .iter()
-            .any(|s| matches!(s.js_name.as_str(), "write" | "edit" | "apply_patch"));
-    let has_patch = !read_only && specs.iter().any(|s| s.js_name == "apply_patch");
 
     let mut read_tips = String::new();
     if has_read || has_read_many || has_grep {
@@ -503,40 +554,21 @@ pub fn render_tool_description_with_env(
         }
         let _ = writeln!(read_tips, "- {}.", parts.join("; "));
     }
-    let shell_tip = if has_shell { SHELL_TIP } else { "" };
-    let mut_tip = if has_mut { MUTATION_TIP } else { "" };
-    let patch_tip = if has_patch { APPLY_PATCH_TIP } else { "" };
+    let (rw_tips, has_mut) = capability_tips(specs, !read_only);
 
     let mut out = format!(
         concat!(
             "{env_line}{scope_line} Call tools.*; cwd is stateless & must exist. Rejects Error(.code,.recovery).\n",
             "- Helpers: INPUTS (frozen strict Record<string,string>, missing throws ReferenceError, max 64/256B keys/8MiB, use for multi-line code/edits/patches); store(k,v)/load(k)/store_keys() shared across Explore & Exec; text(...args)/console.log; image({{data,mime_type}}|data: URI); help(name?).\n",
-            "{read_tips}{shell_tip}{mut_tip}{patch_tip}\n",
+            "{read_tips}{rw_tips}\n",
             "```ts\n",
         ),
         env_line = env_line,
         scope_line = scope_line,
         read_tips = read_tips,
-        shell_tip = shell_tip,
-        mut_tip = mut_tip,
-        patch_tip = patch_tip,
+        rw_tips = rw_tips,
     );
-    let needs = AliasNeeds::for_specs(specs);
-    needs.emit_into(&mut out, None);
-    let hoist_comment = if !read_only && has_mut {
-        "// All tools accept optional cwd; file mutations also accept preview, operation_id.\n"
-    } else {
-        "// All tools accept optional cwd.\n"
-    };
-    out.push_str(hoist_comment);
-    out.push_str("declare const INPUTS: Readonly<Record<string, string>>;\n");
-    if specs.iter().any(|s| !s.cold) {
-        out.push_str("declare const tools: {\n");
-        render_specs_block(&mut out, specs);
-        out.push_str("};\n");
-    }
-    render_cold_index(&mut out, specs);
-    out.push_str("```");
+    render_tools_ts_tail(&mut out, specs, has_mut, true, None);
     out
 }
 
@@ -551,37 +583,14 @@ pub fn render_exec_incremental_description(
         .map(|s| s.js_name.as_str())
         .collect::<Vec<_>>()
         .join(", ");
-    let has_shell = rw_only_specs.iter().any(|s| s.js_name == "shell");
-    let has_mut = rw_only_specs
-        .iter()
-        .any(|s| matches!(s.js_name.as_str(), "write" | "edit" | "apply_patch"));
-    let has_patch = rw_only_specs.iter().any(|s| s.js_name == "apply_patch");
-    let shell_tip = if has_shell { SHELL_TIP } else { "" };
-    let mut_tip = if has_mut { MUTATION_TIP } else { "" };
-    let patch_tip = if has_patch { APPLY_PATCH_TIP } else { "" };
+    let (rw_tips, has_mut) = capability_tips(rw_only_specs, true);
     let mut out = format!(
         "Write/exec/terminal JS sandbox; shares helpers, INPUTS, store/load, and read-only tools.* declared in Explore ({ro_names}).\n\
-{shell_tip}\
-{mut_tip}\
-{patch_tip}\n\
+{rw_tips}\n\
 ```ts\n"
     );
     let ro_needs = AliasNeeds::for_specs(ro_specs);
-    let rw_needs = AliasNeeds::for_specs(rw_only_specs);
-    rw_needs.emit_into(&mut out, Some(&ro_needs));
-    let hoist_comment = if has_mut {
-        "// All tools accept optional cwd; file mutations also accept preview, operation_id.\n"
-    } else {
-        "// All tools accept optional cwd.\n"
-    };
-    out.push_str(hoist_comment);
-    if rw_only_specs.iter().any(|s| !s.cold) {
-        out.push_str("declare const tools: {\n");
-        render_specs_block(&mut out, rw_only_specs);
-        out.push_str("};\n");
-    }
-    render_cold_index(&mut out, rw_only_specs);
-    out.push_str("```");
+    render_tools_ts_tail(&mut out, rw_only_specs, has_mut, false, Some(&ro_needs));
     out
 }
 
@@ -633,22 +642,12 @@ fn render_ts_object(
     omit_fields: &[&str],
     use_aliases: bool,
 ) -> String {
-    let required = schema.get("required").and_then(Value::as_array);
-    let props = schema.get("properties").and_then(Value::as_object);
-    if let Some(props) = props
-        && !props.is_empty()
+    if schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .is_some_and(|props| !props.is_empty())
     {
-        let mut entries: Vec<(&String, &Value, bool)> = props
-            .iter()
-            .filter(|(name, _)| !omit_fields.contains(&name.as_str()))
-            .map(|(name, prop_schema)| {
-                let is_req = required.is_some_and(|r| r.iter().any(|v| v == name));
-                (name, prop_schema, is_req)
-            })
-            .collect();
-        entries.sort_by(|(a, _, a_req), (b, _, b_req)| {
-            field_sort_key(a, *a_req).cmp(&field_sort_key(b, *b_req))
-        });
+        let entries = sorted_object_props(schema, omit_fields);
         if entries.is_empty() {
             return "{}".to_string();
         }

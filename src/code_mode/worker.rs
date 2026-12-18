@@ -56,6 +56,8 @@ const MAX_WORKER_REUSE_CELLS: usize = 32;
 const MAX_WORKER_REUSE_AGE: Duration = Duration::from_secs(300);
 const OUTPUT_BATCH_MAX_ITEMS: usize = 64;
 const OUTPUT_BATCH_MAX_BYTES: usize = 32 * 1024;
+const STATUS_BREAKPOINT: i32 = 0x8000_0003u32 as i32;
+const STATUS_NO_MEMORY: i32 = 0xC000_0017u32 as i32;
 #[cfg(windows)]
 const WORKER_MEMORY_LIMIT_MB: u64 = 384;
 
@@ -77,6 +79,17 @@ fn resolve_exe(override_exe: Option<&Path>) -> Result<PathBuf> {
 
 fn temp_dir_cached() -> &'static Path {
     CACHED_TEMP_DIR.get_or_init(std::env::temp_dir).as_path()
+}
+
+fn is_compatible_protocol(protocol: u32, version: &str) -> bool {
+    protocol == PROTOCOL_VERSION && version == env!("CARGO_PKG_VERSION")
+}
+
+fn maybe_shrink_ipc_buf(buf: &mut Vec<u8>) {
+    if buf.capacity() > 256 * 1024 {
+        buf.clear();
+        buf.shrink_to(4096);
+    }
 }
 
 #[derive(Serialize)]
@@ -254,6 +267,27 @@ struct PoolState {
     last_acquire: Option<Instant>,
 }
 
+impl PoolState {
+    fn apply_idle_decay(&mut self, trim_excess: bool) -> bool {
+        if let Some(last) = self.last_acquire {
+            let idle_for = last.elapsed();
+            if idle_for >= WORKER_IDLE_TTL {
+                self.target_idle = 0;
+                self.idle.clear();
+                return true;
+            } else if idle_for >= POOL_BURST_DECAY {
+                self.target_idle = self.target_idle.min(1);
+                if trim_excess {
+                    while self.idle.len() > self.target_idle {
+                        self.idle.pop_back();
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
 const MAX_CONCURRENT_WARM_SPAWNS: usize = 2;
 
 pub(crate) struct WorkerPool {
@@ -288,18 +322,7 @@ impl WorkerPool {
         let mut st = self.state.lock().expect("v8 pool");
         st.idle
             .retain(|w| w.is_healthy() && w.idle_since.elapsed() < WORKER_IDLE_TTL);
-        if let Some(last) = st.last_acquire {
-            let idle_for = last.elapsed();
-            if idle_for >= WORKER_IDLE_TTL {
-                st.target_idle = 0;
-                st.idle.clear();
-            } else if idle_for >= POOL_BURST_DECAY {
-                st.target_idle = st.target_idle.min(1);
-                while st.idle.len() > st.target_idle {
-                    st.idle.pop_back();
-                }
-            }
-        }
+        st.apply_idle_decay(true);
     }
 
     pub(crate) fn shutdown(&self) {
@@ -331,15 +354,8 @@ impl WorkerPool {
             if st.closed || st.target_idle == 0 {
                 return;
             }
-            if let Some(last) = st.last_acquire {
-                let elapsed = last.elapsed();
-                if elapsed >= WORKER_IDLE_TTL {
-                    st.target_idle = 0;
-                    st.idle.clear();
-                    return;
-                } else if elapsed >= POOL_BURST_DECAY && st.target_idle > 1 {
-                    st.target_idle = 1;
-                }
+            if st.apply_idle_decay(false) {
+                return;
             }
             st.idle.retain(WarmWorker::is_healthy);
             let total = st.idle.len() + st.in_flight;
@@ -506,20 +522,11 @@ pub(crate) async fn spawn_worker(
     )
 }
 
-fn spawn_and_warm_worker(exe: &Path, pool_weak: Weak<WorkerPool>) -> Result<WarmWorker> {
-    let spawned = spawn_worker_process(exe)?;
-    let SpawnedWorker {
-        mut stdin,
-        stdout,
-        stderr,
-        stopper,
-        is_alive,
-        waiter,
-    } = spawned;
-
-    let created_at = Instant::now();
-    let (cmd_tx, mut cmd_rx) = tokio_mpsc::channel::<WriterCmd>(WORKER_CMD_QUEUE_CAP);
-    let writer_stopper = Arc::clone(&stopper);
+fn spawn_writer_thread(
+    mut stdin: std::fs::File,
+    mut cmd_rx: tokio_mpsc::Receiver<WriterCmd>,
+    writer_stopper: Arc<dyn Fn() + Send + Sync>,
+) -> Result<()> {
     thread::Builder::new()
         .name("reach-cm-w".to_string())
         .spawn(move || {
@@ -537,10 +544,7 @@ fn spawn_and_warm_worker(exe: &Path, pool_weak: Weak<WorkerPool>) -> Result<Warm
                         let ok = encode_frame_into(&mut frame_buf, &msg, MAX_IPC_FRAME_BYTES)
                             .and_then(|()| stdin.write_all(&frame_buf))
                             .is_ok();
-                        if frame_buf.capacity() > 256 * 1024 {
-                            frame_buf.clear();
-                            frame_buf.shrink_to(4096);
-                        }
+                        maybe_shrink_ipc_buf(&mut frame_buf);
                         if !ok || is_term {
                             break;
                         }
@@ -549,6 +553,398 @@ fn spawn_and_warm_worker(exe: &Path, pool_weak: Weak<WorkerPool>) -> Result<Warm
             }
         })
         .context("spawn worker writer thread")?;
+    Ok(())
+}
+
+fn await_initial_ready(
+    stdout: &mut BufReader<std::fs::File>,
+    read_buf: &mut Vec<u8>,
+    ready_tx: &std_mpsc::SyncSender<std::result::Result<(), String>>,
+    reader_stopper: &Arc<dyn Fn() + Send + Sync>,
+    waiter: Box<dyn FnOnce() -> Option<i32> + Send>,
+    stderr_handle: thread::JoinHandle<Vec<u8>>,
+) -> Option<(
+    Box<dyn FnOnce() -> Option<i32> + Send>,
+    thread::JoinHandle<Vec<u8>>,
+)> {
+    let fail_msg = match read_frame_with_buf::<_, WorkerMsg>(stdout, read_buf, MAX_IPC_FRAME_BYTES)
+    {
+        Ok(Some((WorkerMsg::Ready { protocol, version }, _))) => {
+            if !is_compatible_protocol(protocol, &version) {
+                Some(format!(
+                    "V8 worker version mismatch (got protocol {protocol}/{version}, expected {PROTOCOL_VERSION}/{})",
+                    env!("CARGO_PKG_VERSION")
+                ))
+            } else if ready_tx.send(Ok(())).is_err() {
+                None
+            } else {
+                return Some((waiter, stderr_handle));
+            }
+        }
+        Ok(Some((WorkerMsg::Fatal { message }, _))) => Some(sanitize_worker_error(&message)),
+        Ok(Some(_)) => Some("V8 worker sent unexpected handshake frame".to_string()),
+        Ok(None) => {
+            let exit_code = waiter();
+            let stderr_bytes = stderr_handle.join().unwrap_or_default();
+            let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+            let _ = ready_tx.send(Err(classify_worker_exit(exit_code, &stderr_text, None)));
+            return None;
+        }
+        Err(err) => {
+            reader_stopper();
+            let exit_code = waiter();
+            let stderr_bytes = stderr_handle.join().unwrap_or_default();
+            let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+            let _ = ready_tx.send(Err(classify_worker_exit(
+                exit_code,
+                &stderr_text,
+                Some(&err.to_string()),
+            )));
+            return None;
+        }
+    };
+    if let Some(msg) = fail_msg {
+        let _ = ready_tx.send(Err(msg));
+    }
+    reader_stopper();
+    let _ = waiter();
+    let _ = stderr_handle.join();
+    None
+}
+
+struct CellFrameOutcome {
+    saw_terminal: bool,
+    protocol_err: Option<String>,
+    want_reuse: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_cell_frames(
+    stdout: &mut BufReader<std::fs::File>,
+    read_buf: &mut Vec<u8>,
+    event_tx: &tokio_mpsc::UnboundedSender<RuntimeEvent>,
+    reader_terminated: &Arc<AtomicBool>,
+    yield_queued: &Arc<AtomicBool>,
+    cell_active: &Arc<AtomicBool>,
+    reader_stopper: &Arc<dyn Fn() + Send + Sync>,
+    reuse_cmd_tx: &tokio_mpsc::Sender<WriterCmd>,
+    pool_weak: &Weak<WorkerPool>,
+    created_at: Instant,
+    cells_used: &mut usize,
+) -> CellFrameOutcome {
+    let mut saw_terminal = false;
+    let mut protocol_err: Option<String> = None;
+    let mut want_reuse = false;
+
+    loop {
+        match read_frame_with_buf::<_, WorkerMsg>(stdout, read_buf, MAX_IPC_FRAME_BYTES) {
+            Ok(Some((msg, frame_len))) => match msg {
+                WorkerMsg::Ready { .. } => {
+                    let _ = event_tx.send(RuntimeEvent::WorkerFailed(
+                        "V8 worker sent unexpected Ready frame during cell execution".to_string(),
+                    ));
+                    saw_terminal = true;
+                    reader_stopper();
+                    break;
+                }
+                WorkerMsg::Fatal { message } => {
+                    let safe = sanitize_worker_error(&message);
+                    let _ = event_tx.send(RuntimeEvent::WorkerFailed(safe));
+                    saw_terminal = true;
+                    reader_stopper();
+                    break;
+                }
+                WorkerMsg::OutputBatch { items } => {
+                    let mut broken = false;
+                    for item in items {
+                        if event_tx.send(RuntimeEvent::Output(item)).is_err() {
+                            broken = true;
+                            break;
+                        }
+                    }
+                    if broken {
+                        break;
+                    }
+                }
+                WorkerMsg::OutputText { text } => {
+                    if event_tx
+                        .send(RuntimeEvent::Output(OutputItem::Text { text }))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                WorkerMsg::OutputImage {
+                    data,
+                    mime_type,
+                    bytes,
+                } => {
+                    if event_tx
+                        .send(RuntimeEvent::Output(OutputItem::Image {
+                            data,
+                            mime_type,
+                            bytes,
+                        }))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                WorkerMsg::OutputTruncated => {
+                    let _ = event_tx.send(RuntimeEvent::OutputTruncated);
+                }
+                WorkerMsg::YieldRequested => {
+                    if !yield_queued.swap(true, Ordering::AcqRel) {
+                        let _ = event_tx.send(RuntimeEvent::YieldRequested);
+                    }
+                }
+                WorkerMsg::ToolCall { id, op_name, input } => {
+                    // Charge actual IPC frame size so a faulty worker cannot under-report.
+                    if event_tx
+                        .send(RuntimeEvent::ToolCall {
+                            id,
+                            op_name,
+                            input,
+                            input_bytes: frame_len,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                WorkerMsg::ToolAck { id } => {
+                    let _ = event_tx.send(RuntimeEvent::ToolAck { id });
+                }
+                WorkerMsg::Result {
+                    stored_writes,
+                    error_text,
+                } => {
+                    saw_terminal = true;
+                    *cells_used += 1;
+                    let clean_result =
+                        error_text.is_none() && !reader_terminated.load(Ordering::Acquire);
+                    if clean_result {
+                        // Disarm cell's stopper before returning to pool so old cell Drop cannot kill us.
+                        cell_active.store(false, Ordering::Release);
+                    }
+                    let writes: Vec<StoredWrite> = stored_writes
+                        .into_iter()
+                        .map(|(k, opt)| (k, opt.map(|(v, bytes)| (Arc::new(v), bytes))))
+                        .collect();
+                    let _ = event_tx.send(RuntimeEvent::Result {
+                        stored_writes: writes,
+                        error_text,
+                    });
+                    want_reuse = clean_result
+                        && *cells_used < MAX_WORKER_REUSE_CELLS
+                        && created_at.elapsed() < MAX_WORKER_REUSE_AGE
+                        && !reuse_cmd_tx.is_closed()
+                        && pool_weak.upgrade().is_some_and(|p| !p.is_closed());
+                    break;
+                }
+                WorkerMsg::ThreadPanicked => {
+                    saw_terminal = true;
+                    let _ = event_tx.send(RuntimeEvent::ThreadPanicked);
+                    break;
+                }
+            },
+            Ok(None) => break,
+            Err(err) => {
+                if !reader_terminated.load(Ordering::Acquire) {
+                    protocol_err = Some(err.to_string());
+                }
+                reader_stopper();
+                break;
+            }
+        }
+    }
+
+    CellFrameOutcome {
+        saw_terminal,
+        protocol_err,
+        want_reuse,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn await_reuse_ready(
+    stdout: &mut BufReader<std::fs::File>,
+    read_buf: &mut Vec<u8>,
+    pool_weak: &Weak<WorkerPool>,
+    reuse_cmd_tx: &tokio_mpsc::Sender<WriterCmd>,
+    reuse_attach_tx: &std_mpsc::SyncSender<Option<AttachPayload>>,
+    reader_stopper: &Arc<dyn Fn() + Send + Sync>,
+    reuse_is_alive: &Arc<dyn Fn() -> bool + Send + Sync>,
+    owner: String,
+    cells_used: usize,
+    created_at: Instant,
+) -> bool {
+    let next_ready = read_frame_with_buf::<_, WorkerMsg>(stdout, read_buf, MAX_IPC_FRAME_BYTES);
+    match next_ready {
+        Ok(Some((WorkerMsg::Ready { protocol, version }, _)))
+            if is_compatible_protocol(protocol, &version) =>
+        {
+            if let Some(pool) = pool_weak.upgrade() {
+                let reused = WarmWorker {
+                    cmd_tx: reuse_cmd_tx.clone(),
+                    attach_tx: Some(reuse_attach_tx.clone()),
+                    stopper: Arc::clone(reader_stopper),
+                    is_alive: Arc::clone(reuse_is_alive),
+                    owner: Some(owner),
+                    cells_used,
+                    created_at,
+                    idle_since: Instant::now(),
+                    armed: true,
+                };
+                if pool.return_reusable(reused) {
+                    return true;
+                }
+            }
+            reader_stopper();
+            false
+        }
+        _ => {
+            reader_stopper();
+            false
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_reader_thread(
+    stdout: std::fs::File,
+    ready_tx: std_mpsc::SyncSender<std::result::Result<(), String>>,
+    attach_rx: std_mpsc::Receiver<Option<AttachPayload>>,
+    reuse_attach_tx: std_mpsc::SyncSender<Option<AttachPayload>>,
+    reuse_cmd_tx: tokio_mpsc::Sender<WriterCmd>,
+    reader_stopper: Arc<dyn Fn() + Send + Sync>,
+    reuse_is_alive: Arc<dyn Fn() -> bool + Send + Sync>,
+    waiter: Box<dyn FnOnce() -> Option<i32> + Send>,
+    stderr_handle: thread::JoinHandle<Vec<u8>>,
+    pool_weak: Weak<WorkerPool>,
+    created_at: Instant,
+) {
+    let mut stdout = BufReader::with_capacity(PIPE_BUF_CAP, stdout);
+    let mut read_buf = Vec::with_capacity(4096);
+
+    // Phase 1: Wait for initial WorkerMsg::Ready before entering the pool.
+    let Some((waiter, stderr_handle)) = await_initial_ready(
+        &mut stdout,
+        &mut read_buf,
+        &ready_tx,
+        &reader_stopper,
+        waiter,
+        stderr_handle,
+    ) else {
+        return;
+    };
+
+    let mut cells_used = 0usize;
+    let mut last_event_tx: Option<tokio_mpsc::UnboundedSender<RuntimeEvent>> = None;
+    let mut last_terminated: Option<Arc<AtomicBool>> = None;
+    let mut last_saw_terminal = true;
+    let mut last_protocol_err: Option<String> = None;
+
+    // Reuse loop: execute cells serially for the same principal (each with a brand-new Isolate).
+    loop {
+        let payload = match attach_rx.recv() {
+            Ok(Some(p)) => p,
+            _ => {
+                reader_stopper();
+                break;
+            }
+        };
+        let AttachPayload {
+            owner,
+            event_tx,
+            terminated_flag: reader_terminated,
+            yield_queued,
+            cell_active,
+        } = payload;
+
+        let outcome = drive_cell_frames(
+            &mut stdout,
+            &mut read_buf,
+            &event_tx,
+            &reader_terminated,
+            &yield_queued,
+            &cell_active,
+            &reader_stopper,
+            &reuse_cmd_tx,
+            &pool_weak,
+            created_at,
+            &mut cells_used,
+        );
+
+        last_event_tx = Some(event_tx);
+        last_terminated = Some(reader_terminated);
+        last_saw_terminal = outcome.saw_terminal;
+        last_protocol_err = outcome.protocol_err;
+
+        if !outcome.want_reuse {
+            if !outcome.saw_terminal
+                || reuse_cmd_tx
+                    .try_send(WriterCmd::Msg(ParentMsg::Terminate))
+                    .is_err()
+            {
+                reader_stopper();
+            }
+            break;
+        }
+
+        // Wait for the child to spin up its fresh Isolate and emit the next Ready frame.
+        if !await_reuse_ready(
+            &mut stdout,
+            &mut read_buf,
+            &pool_weak,
+            &reuse_cmd_tx,
+            &reuse_attach_tx,
+            &reader_stopper,
+            &reuse_is_alive,
+            owner,
+            cells_used,
+            created_at,
+        ) {
+            break;
+        }
+    }
+
+    drop(reuse_cmd_tx);
+    drop(reuse_attach_tx);
+    let exit_code = waiter();
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    let was_terminated = last_terminated
+        .as_ref()
+        .is_some_and(|f| f.load(Ordering::Acquire));
+    if !last_saw_terminal && !was_terminated {
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+        if !stderr_text.trim().is_empty() || last_protocol_err.is_some() {
+            eprintln!(
+                "reach v8-worker exited unexpectedly (code={exit_code:?}, proto={last_protocol_err:?}): {}",
+                stderr_text.trim()
+            );
+        }
+        let msg = classify_worker_exit(exit_code, &stderr_text, last_protocol_err.as_deref());
+        if let Some(tx) = last_event_tx {
+            let _ = tx.send(RuntimeEvent::WorkerFailed(msg));
+        }
+    }
+}
+
+fn spawn_and_warm_worker(exe: &Path, pool_weak: Weak<WorkerPool>) -> Result<WarmWorker> {
+    let spawned = spawn_worker_process(exe)?;
+    let SpawnedWorker {
+        stdin,
+        stdout,
+        stderr,
+        stopper,
+        is_alive,
+        waiter,
+    } = spawned;
+
+    let created_at = Instant::now();
+    let (cmd_tx, cmd_rx) = tokio_mpsc::channel::<WriterCmd>(WORKER_CMD_QUEUE_CAP);
+    spawn_writer_thread(stdin, cmd_rx, Arc::clone(&stopper))?;
 
     let stderr_handle = thread::Builder::new()
         .name("reach-cm-e".to_string())
@@ -565,294 +961,19 @@ fn spawn_and_warm_worker(exe: &Path, pool_weak: Weak<WorkerPool>) -> Result<Warm
     thread::Builder::new()
         .name("reach-cm-r".to_string())
         .spawn(move || {
-            let mut stdout = BufReader::with_capacity(PIPE_BUF_CAP, stdout);
-            let mut read_buf = Vec::with_capacity(4096);
-
-            // Phase 1: Wait for initial WorkerMsg::Ready before entering the pool.
-            match read_frame_with_buf::<_, WorkerMsg>(&mut stdout, &mut read_buf, MAX_IPC_FRAME_BYTES) {
-                Ok(Some((WorkerMsg::Ready { protocol, version }, _))) => {
-                    if protocol != PROTOCOL_VERSION || version != env!("CARGO_PKG_VERSION") {
-                        let _ = ready_tx.send(Err(format!(
-                            "V8 worker version mismatch (got protocol {protocol}/{version}, expected {PROTOCOL_VERSION}/{})",
-                            env!("CARGO_PKG_VERSION")
-                        )));
-                        reader_stopper();
-                        let _ = waiter();
-                        let _ = stderr_handle.join();
-                        return;
-                    }
-                    if ready_tx.send(Ok(())).is_err() {
-                        reader_stopper();
-                        let _ = waiter();
-                        let _ = stderr_handle.join();
-                        return;
-                    }
-                }
-                Ok(Some((WorkerMsg::Fatal { message }, _))) => {
-                    let _ = ready_tx.send(Err(sanitize_worker_error(&message)));
-                    reader_stopper();
-                    let _ = waiter();
-                    let _ = stderr_handle.join();
-                    return;
-                }
-                Ok(Some(_)) => {
-                    let _ = ready_tx.send(Err("V8 worker sent unexpected handshake frame".to_string()));
-                    reader_stopper();
-                    let _ = waiter();
-                    let _ = stderr_handle.join();
-                    return;
-                }
-                Ok(None) => {
-                    let exit_code = waiter();
-                    let stderr_bytes = stderr_handle.join().unwrap_or_default();
-                    let stderr_text = String::from_utf8_lossy(&stderr_bytes);
-                    let _ = ready_tx.send(Err(classify_worker_exit(exit_code, &stderr_text, None)));
-                    return;
-                }
-                Err(err) => {
-                    reader_stopper();
-                    let exit_code = waiter();
-                    let stderr_bytes = stderr_handle.join().unwrap_or_default();
-                    let stderr_text = String::from_utf8_lossy(&stderr_bytes);
-                    let _ = ready_tx.send(Err(classify_worker_exit(
-                        exit_code,
-                        &stderr_text,
-                        Some(&err.to_string()),
-                    )));
-                    return;
-                }
-            }
-
-            let mut cells_used = 0usize;
-            let mut last_event_tx: Option<tokio_mpsc::UnboundedSender<RuntimeEvent>> = None;
-            let mut last_terminated: Option<Arc<AtomicBool>> = None;
-            let mut last_saw_terminal = true;
-            let mut last_protocol_err: Option<String> = None;
-
-            // Reuse loop: execute cells serially for the same principal (each with a brand-new Isolate).
-            loop {
-                let payload = match attach_rx.recv() {
-                    Ok(Some(p)) => p,
-                    _ => {
-                        reader_stopper();
-                        break;
-                    }
-                };
-                let AttachPayload {
-                    owner,
-                    event_tx,
-                    terminated_flag: reader_terminated,
-                    yield_queued,
-                    cell_active,
-                } = payload;
-
-                let mut saw_terminal = false;
-                let mut protocol_err: Option<String> = None;
-                let mut want_reuse = false;
-
-                loop {
-                    match read_frame_with_buf::<_, WorkerMsg>(
-                        &mut stdout,
-                        &mut read_buf,
-                        MAX_IPC_FRAME_BYTES,
-                    ) {
-                        Ok(Some((msg, frame_len))) => match msg {
-                            WorkerMsg::Ready { .. } => {
-                                let _ = event_tx.send(RuntimeEvent::WorkerFailed(
-                                    "V8 worker sent unexpected Ready frame during cell execution"
-                                        .to_string(),
-                                ));
-                                saw_terminal = true;
-                                reader_stopper();
-                                break;
-                            }
-                            WorkerMsg::Fatal { message } => {
-                                let safe = sanitize_worker_error(&message);
-                                let _ = event_tx.send(RuntimeEvent::WorkerFailed(safe));
-                                saw_terminal = true;
-                                reader_stopper();
-                                break;
-                            }
-                            WorkerMsg::OutputBatch { items } => {
-                                let mut broken = false;
-                                for item in items {
-                                    if event_tx.send(RuntimeEvent::Output(item)).is_err() {
-                                        broken = true;
-                                        break;
-                                    }
-                                }
-                                if broken {
-                                    break;
-                                }
-                            }
-                            WorkerMsg::OutputText { text } => {
-                                if event_tx
-                                    .send(RuntimeEvent::Output(OutputItem::Text { text }))
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            WorkerMsg::OutputImage {
-                                data,
-                                mime_type,
-                                bytes,
-                            } => {
-                                if event_tx
-                                    .send(RuntimeEvent::Output(OutputItem::Image {
-                                        data,
-                                        mime_type,
-                                        bytes,
-                                    }))
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            WorkerMsg::OutputTruncated => {
-                                let _ = event_tx.send(RuntimeEvent::OutputTruncated);
-                            }
-                            WorkerMsg::YieldRequested => {
-                                if !yield_queued.swap(true, Ordering::AcqRel) {
-                                    let _ = event_tx.send(RuntimeEvent::YieldRequested);
-                                }
-                            }
-                            WorkerMsg::ToolCall { id, op_name, input } => {
-                                // Charge actual IPC frame size so a faulty worker cannot under-report.
-                                if event_tx
-                                    .send(RuntimeEvent::ToolCall {
-                                        id,
-                                        op_name,
-                                        input,
-                                        input_bytes: frame_len,
-                                    })
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            WorkerMsg::ToolAck { id } => {
-                                let _ = event_tx.send(RuntimeEvent::ToolAck { id });
-                            }
-                            WorkerMsg::Result {
-                                stored_writes,
-                                error_text,
-                            } => {
-                                saw_terminal = true;
-                                cells_used += 1;
-                                let clean_result = error_text.is_none()
-                                    && !reader_terminated.load(Ordering::Acquire);
-                                if clean_result {
-                                    // Disarm cell's stopper before returning to pool so old cell Drop cannot kill us.
-                                    cell_active.store(false, Ordering::Release);
-                                }
-                                let writes: Vec<StoredWrite> = stored_writes
-                                    .into_iter()
-                                    .map(|(k, opt)| {
-                                        (k, opt.map(|(v, bytes)| (Arc::new(v), bytes)))
-                                    })
-                                    .collect();
-                                let _ = event_tx.send(RuntimeEvent::Result {
-                                    stored_writes: writes,
-                                    error_text,
-                                });
-                                want_reuse = clean_result
-                                    && cells_used < MAX_WORKER_REUSE_CELLS
-                                    && created_at.elapsed() < MAX_WORKER_REUSE_AGE
-                                    && !reuse_cmd_tx.is_closed()
-                                    && pool_weak.upgrade().is_some_and(|p| !p.is_closed());
-                                break;
-                            }
-                            WorkerMsg::ThreadPanicked => {
-                                saw_terminal = true;
-                                let _ = event_tx.send(RuntimeEvent::ThreadPanicked);
-                                break;
-                            }
-                        },
-                        Ok(None) => break,
-                        Err(err) => {
-                            if !reader_terminated.load(Ordering::Acquire) {
-                                protocol_err = Some(err.to_string());
-                            }
-                            reader_stopper();
-                            break;
-                        }
-                    }
-                }
-
-                last_event_tx = Some(event_tx);
-                last_terminated = Some(reader_terminated);
-                last_saw_terminal = saw_terminal;
-                last_protocol_err = protocol_err;
-
-                if !want_reuse {
-                    if !saw_terminal
-                        || reuse_cmd_tx
-                            .try_send(WriterCmd::Msg(ParentMsg::Terminate))
-                            .is_err()
-                    {
-                        reader_stopper();
-                    }
-                    break;
-                }
-
-                // Wait for the child to spin up its fresh Isolate and emit the next Ready frame.
-                let next_ready = read_frame_with_buf::<_, WorkerMsg>(
-                    &mut stdout,
-                    &mut read_buf,
-                    MAX_IPC_FRAME_BYTES,
-                );
-                match next_ready {
-                    Ok(Some((WorkerMsg::Ready { protocol, version }, _)))
-                        if protocol == PROTOCOL_VERSION
-                            && version == env!("CARGO_PKG_VERSION") =>
-                    {
-                        if let Some(pool) = pool_weak.upgrade() {
-                            let reused = WarmWorker {
-                                cmd_tx: reuse_cmd_tx.clone(),
-                                attach_tx: Some(reuse_attach_tx.clone()),
-                                stopper: Arc::clone(&reader_stopper),
-                                is_alive: Arc::clone(&reuse_is_alive),
-                                owner: Some(owner),
-                                cells_used,
-                                created_at,
-                                idle_since: Instant::now(),
-                                armed: true,
-                            };
-                            if pool.return_reusable(reused) {
-                                continue;
-                            }
-                        }
-                        reader_stopper();
-                        break;
-                    }
-                    _ => {
-                        reader_stopper();
-                        break;
-                    }
-                }
-            }
-
-            drop(reuse_cmd_tx);
-            drop(reuse_attach_tx);
-            let exit_code = waiter();
-            let stderr_bytes = stderr_handle.join().unwrap_or_default();
-            let was_terminated = last_terminated
-                .as_ref()
-                .is_some_and(|f| f.load(Ordering::Acquire));
-            if !last_saw_terminal && !was_terminated {
-                let stderr_text = String::from_utf8_lossy(&stderr_bytes);
-                if !stderr_text.trim().is_empty() || last_protocol_err.is_some() {
-                    eprintln!(
-                        "reach v8-worker exited unexpectedly (code={exit_code:?}, proto={last_protocol_err:?}): {}",
-                        stderr_text.trim()
-                    );
-                }
-                let msg = classify_worker_exit(exit_code, &stderr_text, last_protocol_err.as_deref());
-                if let Some(tx) = last_event_tx {
-                    let _ = tx.send(RuntimeEvent::WorkerFailed(msg));
-                }
-            }
+            run_reader_thread(
+                stdout,
+                ready_tx,
+                attach_rx,
+                reuse_attach_tx,
+                reuse_cmd_tx,
+                reader_stopper,
+                reuse_is_alive,
+                waiter,
+                stderr_handle,
+                pool_weak,
+                created_at,
+            );
         })
         .context("spawn worker reader thread")?;
 
@@ -1032,13 +1153,18 @@ fn suppress_windows_crash_dialogs() {
 /// Entry point for the hidden `reach __v8-worker` child process.
 /// Creates a fresh `v8::Isolate` + `Context` + `helpers.js` BEFORE signaling `Ready` for each cell
 /// (reusable serially by the same principal up to `MAX_WORKER_REUSE_CELLS`, always fresh Isolate).
-pub fn run_worker() -> Result<()> {
-    #[cfg(windows)]
-    suppress_windows_crash_dialogs();
-    let ctrl = Arc::new(Mutex::new(ActiveCellCtrl::default()));
-    let (init_tx, init_rx) = std_mpsc::sync_channel::<ParentMsg>(1);
+fn dispatch_if_active_cell(ctrl: &Mutex<ActiveCellCtrl>, cell_seq: u64, cmd: RuntimeCommand) {
+    if let Some((active_seq, tx)) = ctrl.lock().expect("ctrl").command_tx.as_ref()
+        && *active_seq == cell_seq
+    {
+        let _ = tx.send(cmd);
+    }
+}
 
-    let in_ctrl = Arc::clone(&ctrl);
+fn spawn_worker_stdin_thread(
+    in_ctrl: Arc<Mutex<ActiveCellCtrl>>,
+    init_tx: std_mpsc::SyncSender<ParentMsg>,
+) {
     let _ = thread::Builder::new()
         .name("reach-cm-in".to_string())
         .spawn(move || {
@@ -1063,12 +1189,11 @@ pub fn run_worker() -> Result<()> {
                         },
                         _,
                     ))) => {
-                        if let Some((active_seq, tx)) =
-                            in_ctrl.lock().expect("ctrl").command_tx.as_ref()
-                            && *active_seq == cell_seq
-                        {
-                            let _ = tx.send(RuntimeCommand::ToolResponse { id, value });
-                        }
+                        dispatch_if_active_cell(
+                            &in_ctrl,
+                            cell_seq,
+                            RuntimeCommand::ToolResponse { id, value },
+                        );
                     }
                     Ok(Some((
                         ParentMsg::ToolError {
@@ -1080,17 +1205,16 @@ pub fn run_worker() -> Result<()> {
                         },
                         _,
                     ))) => {
-                        if let Some((active_seq, tx)) =
-                            in_ctrl.lock().expect("ctrl").command_tx.as_ref()
-                            && *active_seq == cell_seq
-                        {
-                            let _ = tx.send(RuntimeCommand::ToolError {
+                        dispatch_if_active_cell(
+                            &in_ctrl,
+                            cell_seq,
+                            RuntimeCommand::ToolError {
                                 id,
                                 error_text,
                                 code,
                                 recovery,
-                            });
-                        }
+                            },
+                        );
                     }
                     Ok(Some((ParentMsg::Terminate, _))) | Ok(None) | Err(_) => {
                         let mut c = in_ctrl.lock().expect("ctrl");
@@ -1110,6 +1234,207 @@ pub fn run_worker() -> Result<()> {
             }
             drop(init_tx);
         });
+}
+
+struct WorkerOutputBatcher {
+    items: Vec<OutputItem>,
+    bytes: usize,
+    buf: Vec<u8>,
+}
+
+impl WorkerOutputBatcher {
+    fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            bytes: 0,
+            buf: Vec::with_capacity(4096),
+        }
+    }
+
+    fn flush(&mut self, w: &mut io::StdoutLock<'_>) {
+        if !self.items.is_empty() {
+            let items = std::mem::take(&mut self.items);
+            self.bytes = 0;
+            if write_frame_buf(w, &mut self.buf, &WorkerMsg::OutputBatch { items }).is_err() {
+                std::process::exit(1);
+            }
+        }
+    }
+
+    fn push_text(&mut self, w: &mut io::StdoutLock<'_>, text: String) {
+        self.bytes += text.len();
+        self.items.push(OutputItem::Text { text });
+        if self.items.len() >= OUTPUT_BATCH_MAX_ITEMS || self.bytes >= OUTPUT_BATCH_MAX_BYTES {
+            self.flush(w);
+        }
+    }
+}
+
+fn runtime_event_to_worker_msg(ev: RuntimeEvent) -> WorkerMsg {
+    match ev {
+        RuntimeEvent::Output(OutputItem::Text { .. }) => unreachable!(),
+        RuntimeEvent::Output(OutputItem::Image {
+            data,
+            mime_type,
+            bytes,
+        }) => WorkerMsg::OutputImage {
+            data,
+            mime_type,
+            bytes,
+        },
+        RuntimeEvent::OutputTruncated => WorkerMsg::OutputTruncated,
+        RuntimeEvent::YieldRequested => WorkerMsg::YieldRequested,
+        RuntimeEvent::ToolCall {
+            id, op_name, input, ..
+        } => WorkerMsg::ToolCall { id, op_name, input },
+        RuntimeEvent::ToolAck { id } => WorkerMsg::ToolAck { id },
+        RuntimeEvent::Result {
+            stored_writes,
+            error_text,
+        } => WorkerMsg::Result {
+            stored_writes: stored_writes
+                .into_iter()
+                .map(|(k, opt)| {
+                    (
+                        k,
+                        opt.map(|(v, bytes)| {
+                            (
+                                Arc::try_unwrap(v).unwrap_or_else(|a| (**a).to_owned()),
+                                bytes,
+                            )
+                        }),
+                    )
+                })
+                .collect(),
+            error_text,
+        },
+        RuntimeEvent::ThreadPanicked => WorkerMsg::ThreadPanicked,
+        RuntimeEvent::WorkerFailed(message) => WorkerMsg::Fatal { message },
+    }
+}
+
+fn make_worker_event_sink() -> EventSink {
+    let mut batcher = WorkerOutputBatcher::new();
+    let cell_sink_out = io::stdout();
+    EventSink::Callback(Box::new(move |ev: Option<RuntimeEvent>| {
+        let mut w = cell_sink_out.lock();
+        let Some(ev) = ev else {
+            batcher.flush(&mut w);
+            return;
+        };
+        if let RuntimeEvent::Output(OutputItem::Text { text }) = ev {
+            batcher.push_text(&mut w, text);
+            return;
+        }
+        batcher.flush(&mut w);
+        let msg = runtime_event_to_worker_msg(ev);
+        if write_frame_buf(&mut w, &mut batcher.buf, &msg).is_err() {
+            std::process::exit(1);
+        }
+        maybe_shrink_ipc_buf(&mut batcher.buf);
+    }))
+}
+
+fn await_cell_init(
+    ctrl: &Mutex<ActiveCellCtrl>,
+    term_for_cell: Arc<AtomicBool>,
+    isolate_handle: v8::IsolateHandle,
+    init_rx: &std_mpsc::Receiver<ParentMsg>,
+    command_tx: std_mpsc::Sender<RuntimeCommand>,
+) -> std::result::Result<Option<RuntimeSpec>, String> {
+    {
+        let mut c = ctrl.lock().expect("ctrl");
+        if c.shutdown {
+            return Ok(None);
+        }
+        c.isolate_handle = Some(isolate_handle);
+        c.terminated = Some(term_for_cell);
+    }
+    // Signal Ready once the fresh V8 Isolate + Context + helpers.js are hot.
+    let mut stdout = io::stdout();
+    let mut ready_buf = Vec::with_capacity(128);
+    if write_frame_buf(
+        &mut stdout,
+        &mut ready_buf,
+        &WorkerMsg::Ready {
+            protocol: PROTOCOL_VERSION,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        },
+    )
+    .is_err()
+    {
+        return Ok(None);
+    }
+
+    // Block waiting for Init frame (or EOF/Terminate if evicted).
+    let first = match init_rx.recv() {
+        Ok(msg) => msg,
+        Err(_) => return Ok(None),
+    };
+    let (protocol, version, cell_seq, source, enabled_tools, stored_values, inputs) = match first {
+        ParentMsg::Init {
+            protocol,
+            version,
+            cell_seq,
+            source,
+            enabled_tools,
+            stored_values,
+            inputs,
+        } => (
+            protocol,
+            version,
+            cell_seq,
+            source,
+            enabled_tools,
+            stored_values,
+            inputs,
+        ),
+        ParentMsg::Terminate => return Ok(None),
+        _ => return Err("expected Init frame".to_string()),
+    };
+
+    if !is_compatible_protocol(protocol, &version) {
+        return Err(format!(
+            "protocol mismatch (got {protocol} {version}, expected {PROTOCOL_VERSION} {})",
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
+    if enabled_tools.len() > MAX_WORKER_TOOLS {
+        return Err("too many enabled tools in Init frame".to_string());
+    }
+    if source.len() > MAX_INPUT_TOTAL_BYTES {
+        return Err(format!("code exceeds {MAX_INPUT_TOTAL_BYTES}-byte limit"));
+    }
+    validate_inputs(inputs.iter().map(|(k, v)| (k.as_str(), v.as_str())))?;
+
+    {
+        let mut c = ctrl.lock().expect("ctrl");
+        if c.shutdown {
+            return Ok(None);
+        }
+        c.command_tx = Some((cell_seq, command_tx));
+    }
+
+    let stored_map: HashMap<String, (SharedRawJson, usize)> = stored_values
+        .into_iter()
+        .map(|(k, v, bytes)| (k, (Arc::new(v), bytes)))
+        .collect();
+
+    Ok(Some(RuntimeSpec {
+        source,
+        enabled_tools: Arc::new(enabled_tools),
+        stored_values: stored_map,
+        inputs,
+    }))
+}
+
+pub fn run_worker() -> Result<()> {
+    #[cfg(windows)]
+    suppress_windows_crash_dialogs();
+    let ctrl = Arc::new(Mutex::new(ActiveCellCtrl::default()));
+    let (init_tx, init_rx) = std_mpsc::sync_channel::<ParentMsg>(1);
+
+    spawn_worker_stdin_thread(Arc::clone(&ctrl), init_tx);
 
     let mut out_sink = io::stdout();
     let mut out_buf = Vec::with_capacity(4096);
@@ -1117,104 +1442,7 @@ pub fn run_worker() -> Result<()> {
     for cell_idx in 0..MAX_WORKER_REUSE_CELLS {
         let terminated_flag = Arc::new(AtomicBool::new(false));
         let (command_tx, command_rx) = std_mpsc::channel::<RuntimeCommand>();
-
-        let mut pending_batch: Vec<OutputItem> = Vec::new();
-        let mut pending_batch_bytes = 0usize;
-        let cell_sink_out = io::stdout();
-        let mut cell_out_buf = Vec::with_capacity(4096);
-        let event_sink = EventSink::Callback(Box::new(move |ev: Option<RuntimeEvent>| {
-            let mut w = cell_sink_out.lock();
-            let flush_batch = |w: &mut io::StdoutLock<'_>,
-                               buf: &mut Vec<u8>,
-                               batch: &mut Vec<OutputItem>,
-                               bytes: &mut usize| {
-                if !batch.is_empty() {
-                    let items = std::mem::take(batch);
-                    *bytes = 0;
-                    if write_frame_buf(w, buf, &WorkerMsg::OutputBatch { items }).is_err() {
-                        std::process::exit(1);
-                    }
-                }
-            };
-            let Some(ev) = ev else {
-                flush_batch(
-                    &mut w,
-                    &mut cell_out_buf,
-                    &mut pending_batch,
-                    &mut pending_batch_bytes,
-                );
-                return;
-            };
-            if let RuntimeEvent::Output(OutputItem::Text { text }) = ev {
-                let len = text.len();
-                pending_batch_bytes += len;
-                pending_batch.push(OutputItem::Text { text });
-                if pending_batch.len() >= OUTPUT_BATCH_MAX_ITEMS
-                    || pending_batch_bytes >= OUTPUT_BATCH_MAX_BYTES
-                {
-                    flush_batch(
-                        &mut w,
-                        &mut cell_out_buf,
-                        &mut pending_batch,
-                        &mut pending_batch_bytes,
-                    );
-                }
-                return;
-            }
-            flush_batch(
-                &mut w,
-                &mut cell_out_buf,
-                &mut pending_batch,
-                &mut pending_batch_bytes,
-            );
-            let msg = match ev {
-                RuntimeEvent::Output(OutputItem::Text { .. }) => unreachable!(),
-                RuntimeEvent::Output(OutputItem::Image {
-                    data,
-                    mime_type,
-                    bytes,
-                }) => WorkerMsg::OutputImage {
-                    data,
-                    mime_type,
-                    bytes,
-                },
-                RuntimeEvent::OutputTruncated => WorkerMsg::OutputTruncated,
-                RuntimeEvent::YieldRequested => WorkerMsg::YieldRequested,
-                RuntimeEvent::ToolCall {
-                    id, op_name, input, ..
-                } => WorkerMsg::ToolCall { id, op_name, input },
-                RuntimeEvent::ToolAck { id } => WorkerMsg::ToolAck { id },
-                RuntimeEvent::Result {
-                    stored_writes,
-                    error_text,
-                } => WorkerMsg::Result {
-                    stored_writes: stored_writes
-                        .into_iter()
-                        .map(|(k, opt)| {
-                            (
-                                k,
-                                opt.map(|(v, bytes)| {
-                                    (
-                                        Arc::try_unwrap(v).unwrap_or_else(|a| (**a).to_owned()),
-                                        bytes,
-                                    )
-                                }),
-                            )
-                        })
-                        .collect(),
-                    error_text,
-                },
-                RuntimeEvent::ThreadPanicked => WorkerMsg::ThreadPanicked,
-                RuntimeEvent::WorkerFailed(message) => WorkerMsg::Fatal { message },
-            };
-            if write_frame_buf(&mut w, &mut cell_out_buf, &msg).is_err() {
-                std::process::exit(1);
-            }
-            if cell_out_buf.capacity() > 256 * 1024 {
-                cell_out_buf.clear();
-                cell_out_buf.shrink_to(4096);
-            }
-        }));
+        let event_sink = make_worker_event_sink();
 
         let ctrl_for_cell = Arc::clone(&ctrl);
         let term_for_cell = Arc::clone(&terminated_flag);
@@ -1226,91 +1454,13 @@ pub fn run_worker() -> Result<()> {
                 None,
                 command_rx,
                 move |isolate_handle| {
-                    {
-                        let mut c = ctrl_for_cell.lock().expect("ctrl");
-                        if c.shutdown {
-                            return Ok(None);
-                        }
-                        c.isolate_handle = Some(isolate_handle);
-                        c.terminated = Some(term_for_cell);
-                    }
-                    // Signal Ready once the fresh V8 Isolate + Context + helpers.js are hot.
-                    let mut stdout = io::stdout();
-                    let mut ready_buf = Vec::with_capacity(128);
-                    if write_frame_buf(
-                        &mut stdout,
-                        &mut ready_buf,
-                        &WorkerMsg::Ready {
-                            protocol: PROTOCOL_VERSION,
-                            version: env!("CARGO_PKG_VERSION").to_string(),
-                        },
+                    await_cell_init(
+                        &ctrl_for_cell,
+                        term_for_cell,
+                        isolate_handle,
+                        init_rx_ref,
+                        command_tx,
                     )
-                    .is_err()
-                    {
-                        return Ok(None);
-                    }
-
-                    // Block waiting for Init frame (or EOF/Terminate if evicted).
-                    let first = match init_rx_ref.recv() {
-                        Ok(msg) => msg,
-                        Err(_) => return Ok(None),
-                    };
-                    let (protocol, version, cell_seq, source, enabled_tools, stored_values, inputs) =
-                        match first {
-                            ParentMsg::Init {
-                                protocol,
-                                version,
-                                cell_seq,
-                                source,
-                                enabled_tools,
-                                stored_values,
-                                inputs,
-                            } => (
-                                protocol,
-                                version,
-                                cell_seq,
-                                source,
-                                enabled_tools,
-                                stored_values,
-                                inputs,
-                            ),
-                            ParentMsg::Terminate => return Ok(None),
-                            _ => return Err("expected Init frame".to_string()),
-                        };
-
-                    if protocol != PROTOCOL_VERSION || version != env!("CARGO_PKG_VERSION") {
-                        return Err(format!(
-                            "protocol mismatch (got {protocol} {version}, expected {PROTOCOL_VERSION} {})",
-                            env!("CARGO_PKG_VERSION")
-                        ));
-                    }
-                    if enabled_tools.len() > MAX_WORKER_TOOLS {
-                        return Err("too many enabled tools in Init frame".to_string());
-                    }
-                    if source.len() > MAX_INPUT_TOTAL_BYTES {
-                        return Err(format!("code exceeds {MAX_INPUT_TOTAL_BYTES}-byte limit"));
-                    }
-                    validate_inputs(inputs.iter().map(|(k, v)| (k.as_str(), v.as_str())))?;
-
-                    {
-                        let mut c = ctrl_for_cell.lock().expect("ctrl");
-                        if c.shutdown {
-                            return Ok(None);
-                        }
-                        c.command_tx = Some((cell_seq, command_tx));
-                    }
-
-                    let stored_map: HashMap<String, (SharedRawJson, usize)> = stored_values
-                        .into_iter()
-                        .map(|(k, v, bytes)| (k, (Arc::new(v), bytes)))
-                        .collect();
-
-                    Ok(Some(RuntimeSpec {
-                        source,
-                        enabled_tools: Arc::new(enabled_tools),
-                        stored_values: stored_map,
-                        inputs,
-                    }))
                 },
                 event_sink,
             )
@@ -1434,10 +1584,7 @@ fn read_frame_with_buf<R: Read, T: DeserializeOwned>(
     let parsed = serde_json::from_slice(payload)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     // Release unusually large scratch buffers after handling oversized frames.
-    if payload.capacity() > 256 * 1024 {
-        payload.clear();
-        payload.shrink_to(4096);
-    }
+    maybe_shrink_ipc_buf(payload);
     Ok(Some((parsed, len)))
 }
 
@@ -1470,8 +1617,6 @@ fn sanitize_worker_error(raw: &str) -> String {
 }
 
 fn classify_worker_exit(exit_code: Option<i32>, stderr: &str, proto_err: Option<&str>) -> String {
-    const STATUS_BREAKPOINT: i32 = 0x8000_0003u32 as i32;
-    const STATUS_NO_MEMORY: i32 = 0xC000_0017u32 as i32;
     if matches!(exit_code, Some(STATUS_BREAKPOINT) | Some(STATUS_NO_MEMORY))
         || stderr.contains("FatalProcessOutOfMemory")
         || stderr.contains("heap limit")
@@ -1492,13 +1637,10 @@ fn classify_worker_exit(exit_code: Option<i32>, stderr: &str, proto_err: Option<
 
 #[cfg(test)]
 mod tests {
-    use super::classify_worker_exit;
+    use super::{STATUS_BREAKPOINT, STATUS_NO_MEMORY, classify_worker_exit};
 
     #[test]
     fn classify_worker_exit_prioritizes_oom_over_ipc_protocol_error() {
-        const STATUS_BREAKPOINT: i32 = 0x8000_0003u32 as i32;
-        const STATUS_NO_MEMORY: i32 = 0xC000_0017u32 as i32;
-
         let msg_bp = classify_worker_exit(Some(STATUS_BREAKPOINT), "", Some("truncated frame"));
         assert!(msg_bp.contains("memory limit"), "{msg_bp}");
 

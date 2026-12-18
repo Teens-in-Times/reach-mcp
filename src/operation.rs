@@ -377,6 +377,28 @@ macro_rules! path_hint {
         None
     };
 }
+
+fn fmt_decode_err<E: std::fmt::Display>(err: serde_path_to_error::Error<E>) -> Failure {
+    let path = err.path().to_string();
+    let inner = err.into_inner();
+    if path.is_empty() || path == "." {
+        Failure::invalid(inner.to_string())
+    } else {
+        Failure::invalid(format!("{path}: {inner}"))
+    }
+}
+
+fn decode_value<T: serde::de::DeserializeOwned>(args: Value) -> Result<T> {
+    serde_path_to_error::deserialize(args).map_err(fmt_decode_err)
+}
+
+fn decode_json_str<T: serde::de::DeserializeOwned>(args: &str) -> Result<T> {
+    let mut de = serde_json::Deserializer::from_str(args);
+    let parsed = serde_path_to_error::deserialize(&mut de).map_err(fmt_decode_err)?;
+    de.end().map_err(|e| Failure::invalid(e.to_string()))?;
+    Ok(parsed)
+}
+
 macro_rules! operations {
     (direct {$( $name:ident($args:ty)->$output:ty => $handler:ident, $scope:literal, $read_only:literal, $description:literal $(,error=$failure:path)?; )+}
      mutations {$( $mutation:ident($margs:ty) => $planner:path, $mdescription:literal $(,path=$field:ident)?; )+})=>{
@@ -390,31 +412,7 @@ macro_rules! operations {
             pub fn kind(&self)->Kind {match self {$(Self::$mutation(_)=>Kind::$mutation),+}}
             pub fn options(&mut self)->(Option<PathBuf>,Option<Uuid>,bool) {match self {$(Self::$mutation(a)=>(a.cwd.take(),a.operation_id.take(),a.preview)),+}}
             pub fn target(&self)->Option<&str> {match self {$(Self::$mutation(a)=>{let _=a;path_hint!(a $(,$field)?) }),+}}
-            pub fn targets(&self) -> Vec<&str> {
-                match self {
-                    Self::Rename(a) => vec![a.from.as_str(), a.to.as_str()],
-                    other => other.target().into_iter().collect(),
-                }
-            }
             pub fn plan(&self,cwd:&std::path::Path,policy:&crate::policy::Policy)->Result<Vec<crate::changes::Change>> {match self {$(Self::$mutation(a)=>$planner(cwd,a,policy)),+}}
-        }
-        fn fmt_decode_err<E: std::fmt::Display>(err: serde_path_to_error::Error<E>) -> Failure {
-            let path = err.path().to_string();
-            let inner = err.into_inner();
-            if path.is_empty() || path == "." {
-                Failure::invalid(inner.to_string())
-            } else {
-                Failure::invalid(format!("{path}: {inner}"))
-            }
-        }
-        fn decode_value<T: serde::de::DeserializeOwned>(args: Value) -> Result<T> {
-            serde_path_to_error::deserialize(args).map_err(fmt_decode_err)
-        }
-        fn decode_json_str<T: serde::de::DeserializeOwned>(args: &str) -> Result<T> {
-            let mut de = serde_json::Deserializer::from_str(args);
-            let parsed = serde_path_to_error::deserialize(&mut de).map_err(fmt_decode_err)?;
-            de.end().map_err(|e| Failure::invalid(e.to_string()))?;
-            Ok(parsed)
         }
         impl Operation {
             pub fn decode(name:&str,args:Value)->Result<Self> {match name {
@@ -444,20 +442,6 @@ macro_rules! operations {
                 $(Self::$name(r)=>{let _=r;false $(||$failure(r))?},)+
                 $(Self::$mutation(r)=>r.failed()),+
             }}
-            pub fn images(&self) -> Vec<&crate::image::Image> {
-                match self {
-                    Self::Read(crate::files::ReadEntry::Image(i)) => vec![i],
-                    Self::ReadMany(batch) => batch
-                        .files
-                        .iter()
-                        .filter_map(|e| match e {
-                            crate::files::ReadEntry::Image(i) => Some(i),
-                            _ => None,
-                        })
-                        .collect(),
-                    _ => Vec::new(),
-                }
-            }
         }
     }
 }
@@ -487,6 +471,32 @@ operations! {
         ApplyPatch(PatchArgs) => crate::patch::plan, "Preview or apply a multi-file patch (`*** Begin Patch` / `*** Add|Update|Delete File: <rel> [@<8+hex>]` / `@@ [anchor]` / `*** End Patch`, or unified diff `--- a/<rel>` / `+++ b/<rel>`) with per-file version guards.";
         Delete(DeleteArgs) => crate::files::plan_delete, "Delete one regular UTF-8 file (up to 16 MiB; optional SHA-256 guard, backed up for Recover), or one empty subdirectory with `empty_dir: true` (never deletes non-empty dirs, symlinks, or workspace roots).",path=path;
         Rename(RenameArgs) => crate::files::plan_rename, "Rename or move one regular UTF-8 file (up to 16 MiB; creates missing parent dirs, refuses overwriting existing files; optional SHA-256 guard, backed up for Recover).",path=from;
+    }
+}
+
+impl Mutation {
+    pub fn targets(&self) -> Vec<&str> {
+        match self {
+            Self::Rename(a) => vec![a.from.as_str(), a.to.as_str()],
+            other => other.target().into_iter().collect(),
+        }
+    }
+}
+
+impl Reply {
+    pub fn images(&self) -> Vec<&crate::image::Image> {
+        match self {
+            Self::Read(crate::files::ReadEntry::Image(i)) => vec![i],
+            Self::ReadMany(batch) => batch
+                .files
+                .iter()
+                .filter_map(|e| match e {
+                    crate::files::ReadEntry::Image(i) => Some(i),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 }
 

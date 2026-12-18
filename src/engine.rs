@@ -186,6 +186,44 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
         )
     })?
 }
+fn ensure_allowed(p: &Principal, op: &str) -> Result<()> {
+    if !p.allows(op) {
+        return Err(Failure::new(
+            Code::PermissionDenied,
+            "Operation is not permitted",
+            "Inspect your token scopes or `ALL_TOOLS` in Code Mode.",
+        ));
+    }
+    Ok(())
+}
+fn is_cancel_set(cancel: &Option<Arc<AtomicBool>>) -> bool {
+    cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst))
+}
+fn validate_mutation_targets(work: &Work, cwd: &Path, policy: &Policy) -> Result<()> {
+    if let Work::Mutation(m) = work {
+        for path in m.targets() {
+            policy.check_canonical_no_follow_leaf(&files::resolve(cwd, path))?;
+        }
+    }
+    Ok(())
+}
+fn plan_work_checked(
+    work: &Work,
+    cwd: &Path,
+    policy: &Policy,
+    jobs: &Jobs,
+    owner: &str,
+    snapshots: &files::SnapshotCache,
+    can_read: bool,
+) -> Result<Vec<changes::Change>> {
+    work.plan(cwd, policy, jobs, owner).map_err(|err| {
+        if can_read {
+            enrich_conflict_for(err, work, cwd, policy, owner, snapshots)
+        } else {
+            scrub_write_only_error(err, work)
+        }
+    })
+}
 fn ended_task(jobs: &Jobs, owner: &str, id: Uuid) -> Result<()> {
     let t = jobs.get_owned(owner, id)?;
     let r = t.record.lock().expect("task");
@@ -388,13 +426,7 @@ impl Hand {
         wait_seconds: u64,
         request_ct: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<Reply> {
-        if !p.allows("Tasks") {
-            return Err(Failure::new(
-                Code::PermissionDenied,
-                "Operation is not permitted",
-                "Inspect your token scopes or `ALL_TOOLS` in Code Mode.",
-            ));
-        }
+        ensure_allowed(p, "Tasks")?;
         let t = self.jobs.get_owned(&p.id, task_id)?;
         Ok(Reply::Tasks(results::TasksReply::Task(Box::new(
             self.jobs
@@ -433,13 +465,7 @@ impl Hand {
         default_cwd: Option<&Path>,
         default_shell_wait_secs: Option<u64>,
     ) -> Result<Reply> {
-        if !p.allows(operation.name()) {
-            return Err(Failure::new(
-                Code::PermissionDenied,
-                "Operation is not permitted",
-                "Inspect your token scopes or `ALL_TOOLS` in Code Mode.",
-            ));
-        }
+        ensure_allowed(p, operation.name())?;
         operation
             .dispatch(Context {
                 hand: self,
@@ -472,6 +498,48 @@ impl Hand {
         )
         .await
     }
+    async fn preview_work(
+        &self,
+        principal: Principal,
+        work: Work,
+        req_cwd: Option<PathBuf>,
+        default_cwd: Option<PathBuf>,
+    ) -> Result<MutationReply> {
+        let config = self.config.clone();
+        let base_policy = self.base_policy.clone();
+        let jobs = self.jobs.clone();
+        let snapshots = self.snapshots.clone();
+        blocking(move || {
+            let policy = Policy::with_base(&base_policy, &config, &principal)?;
+            let cwd = Self::resolve_cwd_blocking(
+                &config,
+                &base_policy,
+                req_cwd.as_deref(),
+                default_cwd.as_deref(),
+                &principal,
+                Some(&policy),
+            )?;
+            validate_mutation_targets(&work, &cwd, &policy)?;
+            let can_read = principal.allows("Read");
+            let plan = plan_work_checked(
+                &work,
+                &cwd,
+                &policy,
+                &jobs,
+                &principal.id,
+                &snapshots,
+                can_read,
+            )?;
+            let mut receipt = changes::execute(&plan, true)?;
+            receipt.cwd = Some(cwd);
+            if !can_read {
+                scrub_write_only_receipt(&mut receipt, true);
+            }
+            Ok(receipt)
+        })
+        .await
+        .map(MutationReply::Preview)
+    }
     #[allow(clippy::too_many_arguments)]
     async fn submit_with_cancel_ct(
         &self,
@@ -484,6 +552,11 @@ impl Hand {
         default_shell_wait_secs: Option<u64>,
     ) -> Result<MutationReply> {
         let (req_cwd, id, preview, wait) = work.options(default_shell_wait_secs);
+        if preview {
+            return self
+                .preview_work(p.clone(), work, req_cwd, default_cwd)
+                .await;
+        }
         let config = self.config.clone();
         let base_policy = self.base_policy.clone();
         let principal = p.clone();
@@ -493,40 +566,6 @@ impl Hand {
         let exec_limits = self.config.exec_limits.clone();
         let snapshots = self.snapshots.clone();
         let pwsh_pool = self.pwsh_pool.clone();
-        if preview {
-            return blocking(move || {
-                let policy = Policy::with_base(&base_policy, &config, &principal)?;
-                let cwd = Self::resolve_cwd_blocking(
-                    &config,
-                    &base_policy,
-                    req_cwd.as_deref(),
-                    default_cwd.as_deref(),
-                    &principal,
-                    Some(&policy),
-                )?;
-                if let Work::Mutation(m) = &work {
-                    for path in m.targets() {
-                        policy.check_canonical_no_follow_leaf(&files::resolve(&cwd, path))?;
-                    }
-                }
-                let can_read = principal.allows("Read");
-                let plan = work.plan(&cwd, &policy, &jobs, &owner).map_err(|err| {
-                    if can_read {
-                        enrich_conflict(err, &work, &cwd, &policy, &principal, &snapshots)
-                    } else {
-                        scrub_write_only_error(err, &work)
-                    }
-                })?;
-                let mut receipt = changes::execute(&plan, true)?;
-                receipt.cwd = Some(cwd);
-                if !can_read {
-                    scrub_write_only_receipt(&mut receipt, true);
-                }
-                Ok(receipt)
-            })
-            .await
-            .map(MutationReply::Preview);
-        }
         // Reservation and worker dispatch share a non-cancellable blocking section. A disconnected
         // HTTP caller cannot leave a durable queued task with no worker to service it.
         // When a worker slot (and mutation gate if needed) is immediately free:
@@ -538,7 +577,7 @@ impl Hand {
             Pending(Arc<crate::jobs::Task>),
         }
         let outcome = blocking(move || {
-            let is_cancelled = || cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst));
+            let is_cancelled = || is_cancel_set(&cancel);
             if is_cancelled() {
                 return Err(cancelled_failure());
             }
@@ -563,11 +602,8 @@ impl Hand {
             )?;
             if !is_shell {
                 let pol = policy.as_ref().expect("file mutation policy");
-                if let Work::Mutation(m) = &work {
-                    for path in m.targets() {
-                        pol.check_canonical_no_follow_leaf(&files::resolve(&cwd, path))?;
-                    }
-                } else if let Work::Recover(a) = &work {
+                validate_mutation_targets(&work, &cwd, pol)?;
+                if let Work::Recover(a) = &work {
                     ended_task(&jobs, &owner, a.source_task_id)?;
                 }
             }
@@ -601,13 +637,7 @@ impl Hand {
                 let _gate = fast_gate;
                 let _active_guard = crate::jobs::ActiveTaskGuard::new(jobs.clone(), task.clone());
                 if is_cancelled() || task.cancel.is_cancelled() {
-                    let report = jobs.finish_and_snapshot(
-                        &task,
-                        Completion::Cancelled {
-                            result: None,
-                            not_started: true,
-                        },
-                    );
+                    let report = jobs.finish_and_snapshot(&task, cancelled_not_started());
                     return Ok(SubmitOutcome::Done(Box::new(report)));
                 }
                 let policy = policy.expect("file mutation policy");
@@ -624,9 +654,9 @@ impl Hand {
             if is_cancelled() {
                 task.cancel.cancel();
             }
-            tokio::spawn(run_work(
-                jobs.clone(),
-                task.clone(),
+            tokio::spawn(run_work(WorkerArgs {
+                jobs: jobs.clone(),
+                task: task.clone(),
                 owner,
                 work,
                 cwd,
@@ -638,7 +668,7 @@ impl Hand {
                 can_read,
                 fast_permit,
                 fast_gate,
-            ));
+            }));
             Ok(SubmitOutcome::Pending(task))
         })
         .await?;
@@ -658,6 +688,29 @@ impl Context<'_> {
         self.hand
             .resolve_cwd(cwd, self.default_cwd.map(Path::to_path_buf), self.principal)
             .await
+    }
+    async fn with_policy_cwd<T: Send + 'static>(
+        self,
+        req_cwd: Option<PathBuf>,
+        f: impl FnOnce(&Path, &Policy, &Principal) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let config = self.hand.config.clone();
+        let base_policy = self.hand.base_policy.clone();
+        let principal = self.principal.clone();
+        let default_cwd = self.default_cwd.map(Path::to_path_buf);
+        blocking(move || {
+            let policy = Policy::with_base(&base_policy, &config, &principal)?;
+            let cwd = Hand::resolve_cwd_blocking(
+                &config,
+                &base_policy,
+                req_cwd.as_deref(),
+                default_cwd.as_deref(),
+                &principal,
+                Some(&policy),
+            )?;
+            f(&cwd, &policy, &principal)
+        })
+        .await
     }
     pub(crate) async fn info(self, _: Empty) -> Result<results::Info> {
         let roots: Vec<PathBuf> = if self.principal.roots.is_empty() {
@@ -697,80 +750,32 @@ impl Context<'_> {
         })
     }
     pub(crate) async fn read(self, a: ReadArgs) -> Result<files::ReadEntry> {
-        let config = self.hand.config.clone();
-        let base_policy = self.hand.base_policy.clone();
         let snapshots = self.hand.snapshots.clone();
-        let principal = self.principal.clone();
-        let default_cwd = self.default_cwd.map(Path::to_path_buf);
-        blocking(move || {
-            let policy = Policy::with_base(&base_policy, &config, &principal)?;
-            let cwd = Hand::resolve_cwd_blocking(
-                &config,
-                &base_policy,
-                a.cwd.as_deref(),
-                default_cwd.as_deref(),
-                &principal,
-                Some(&policy),
-            )?;
-            files::read_one_with_cache(&cwd, &a, &policy, &principal.id, Some(&snapshots))
+        let req_cwd = a.cwd.clone();
+        self.with_policy_cwd(req_cwd, move |cwd, policy, principal| {
+            files::read_one_with_cache(cwd, &a, policy, &principal.id, Some(&snapshots))
         })
         .await
     }
     pub(crate) async fn read_many(self, a: ReadManyArgs) -> Result<files::ReadBatch> {
-        let config = self.hand.config.clone();
-        let base_policy = self.hand.base_policy.clone();
         let snapshots = self.hand.snapshots.clone();
-        let principal = self.principal.clone();
-        let default_cwd = self.default_cwd.map(Path::to_path_buf);
-        blocking(move || {
-            let policy = Policy::with_base(&base_policy, &config, &principal)?;
-            let cwd = Hand::resolve_cwd_blocking(
-                &config,
-                &base_policy,
-                a.cwd.as_deref(),
-                default_cwd.as_deref(),
-                &principal,
-                Some(&policy),
-            )?;
-            files::read_many_with_cache(&cwd, &a, &policy, &principal.id, Some(&snapshots))
+        let req_cwd = a.cwd.clone();
+        self.with_policy_cwd(req_cwd, move |cwd, policy, principal| {
+            files::read_many_with_cache(cwd, &a, policy, &principal.id, Some(&snapshots))
         })
         .await
     }
     pub(crate) async fn glob(self, a: GlobArgs) -> Result<files::SearchResult> {
-        let config = self.hand.config.clone();
-        let base_policy = self.hand.base_policy.clone();
-        let principal = self.principal.clone();
-        let default_cwd = self.default_cwd.map(Path::to_path_buf);
-        blocking(move || {
-            let policy = Policy::with_base(&base_policy, &config, &principal)?;
-            let cwd = Hand::resolve_cwd_blocking(
-                &config,
-                &base_policy,
-                a.cwd.as_deref(),
-                default_cwd.as_deref(),
-                &principal,
-                Some(&policy),
-            )?;
-            files::search(&cwd, files::Search::Glob(&a), &policy)
+        let req_cwd = a.cwd.clone();
+        self.with_policy_cwd(req_cwd, move |cwd, policy, _| {
+            files::search(cwd, files::Search::Glob(&a), policy)
         })
         .await
     }
     pub(crate) async fn grep(self, a: GrepArgs) -> Result<files::SearchResult> {
-        let config = self.hand.config.clone();
-        let base_policy = self.hand.base_policy.clone();
-        let principal = self.principal.clone();
-        let default_cwd = self.default_cwd.map(Path::to_path_buf);
-        blocking(move || {
-            let policy = Policy::with_base(&base_policy, &config, &principal)?;
-            let cwd = Hand::resolve_cwd_blocking(
-                &config,
-                &base_policy,
-                a.cwd.as_deref(),
-                default_cwd.as_deref(),
-                &principal,
-                Some(&policy),
-            )?;
-            files::search(&cwd, files::Search::Grep(&a), &policy)
+        let req_cwd = a.cwd.clone();
+        self.with_policy_cwd(req_cwd, move |cwd, policy, _| {
+            files::search(cwd, files::Search::Grep(&a), policy)
         })
         .await
     }
@@ -818,161 +823,15 @@ impl Context<'_> {
         let cancel = self.cancel.clone();
         blocking(move || {
             let _gate = gate;
-            if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+            if is_cancel_set(&cancel) {
                 return Err(cancelled_failure());
             }
-            let policy = Policy::with_base(&base_policy, &config, &principal)?;
-            let cwd = Hand::resolve_cwd_blocking(
-                &config,
-                &base_policy,
-                a.cwd.as_deref(),
-                default_cwd.as_deref(),
-                &principal,
-                Some(&policy),
-            )?;
-            let raw_path = strip_trailing_dir_seps(&files::resolve(&cwd, &a.path));
-            let path = policy.check_canonical_no_follow_leaf(&raw_path)?;
-            if policy.is_root(&path)? {
-                return Err(Failure::new(
-                    Code::PermissionDenied,
-                    "Refusing to delete a granted workspace root directory",
-                    "Only empty subdirectories inside a workspace root may be deleted.",
-                ));
-            }
-            let meta = match std::fs::symlink_metadata(&path) {
-                Ok(m) => m,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(Failure::new(
-                        Code::NotFound,
-                        "Directory not found",
-                        "Check the path or list its parent directory.",
-                    ));
-                }
-                Err(e) => return Err(e.into()),
-            };
-            #[cfg(windows)]
-            let is_reparse_dir = {
-                use std::os::windows::fs::MetadataExt;
-                meta.is_dir() && (meta.file_attributes() & 0x0400 != 0)
-            };
-            #[cfg(not(windows))]
-            let is_reparse_dir = false;
-            if meta.file_type().is_symlink() || is_reparse_dir {
-                return Err(Failure::new(
-                    Code::PermissionDenied,
-                    "Delete target is a symbolic link or directory junction",
-                    "Remove links/junctions with an explicit filesystem command.",
-                ));
-            }
-            if !meta.is_dir() {
-                return Err(Failure::invalid(
-                    "`empty_dir: true` requires a directory; omit it to delete a regular file",
-                ));
-            }
-            if std::fs::read_dir(&path)?.next().transpose()?.is_some() {
-                return Err(Failure::new(
-                    Code::Conflict,
-                    "Directory is not empty",
-                    "Remove or relocate files inside the directory first; Delete never deletes recursively.",
-                ));
-            }
-            if !a.preview {
-                std::fs::remove_dir(&path).map_err(|e| {
-                    let not_empty = e.kind() == std::io::ErrorKind::DirectoryNotEmpty
-                        || (cfg!(windows) && e.raw_os_error() == Some(145));
-                    if not_empty {
-                        Failure::new(
-                            Code::Conflict,
-                            "Directory is not empty",
-                            "Remove or relocate files inside the directory first; Delete never deletes recursively.",
-                        )
-                    } else {
-                        e.into()
-                    }
-                })?;
-            }
-            let outcome = if a.preview {
-                changes::Outcome::Planned
-            } else {
-                changes::Outcome::Applied
-            };
-            Ok(MutationReply::Preview(changes::Receipt {
-                preview: a.preview,
-                success: true,
-                crash_atomic: false,
-                files: vec![changes::FileReceipt {
-                    path: crate::policy::clean_path(&path),
-                    before_sha256: None,
-                    sha256: None,
-                    outcome,
-                    error: None,
-                    diff: String::new(),
-                    diff_truncated: false,
-                    added_lines: 0,
-                    removed_lines: 0,
-                }],
-                error: None,
-                cwd: Some(cwd),
-            }))
+            delete_empty_dir_blocking(&config, &base_policy, &principal, default_cwd.as_deref(), a)
         })
         .await
     }
     pub(crate) async fn shell(self, a: ShellArgs) -> Result<results::ShellReply> {
-        let has_cmd = a.command.as_deref().is_some_and(|s| !s.trim().is_empty());
-        let has_argv = a.argv.is_some();
-        match (has_cmd, has_argv) {
-            (true, true) => {
-                return Err(Failure::invalid(
-                    "Provide either `command` or `argv`, not both",
-                ));
-            }
-            (false, false) => {
-                return Err(Failure::invalid(
-                    "Provide either a non-blank `command` or `argv`",
-                ));
-            }
-            (false, true) => {
-                if a.argv.as_ref().is_some_and(|v| v[0].trim().is_empty()) {
-                    return Err(Failure::invalid("argv[0] executable must not be blank"));
-                }
-                if a.shell.is_some() {
-                    return Err(Failure::invalid(
-                        "`shell` override cannot be combined with direct `argv` execution",
-                    ));
-                }
-            }
-            (true, false) => {}
-        }
-        if a.env.len() > 128
-            || a.env.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() > 16384
-            || a.env
-                .iter()
-                .any(|(k, v)| k.is_empty() || k.contains(['=', '\0']) || v.contains('\0'))
-        {
-            return Err(Failure::invalid(
-                "Invalid shell environment variables (max 128 entries / 16 KiB)",
-            ));
-        }
-        if let Some(cmd) = &a.command {
-            if cmd.contains('\0') {
-                return Err(Failure::invalid("Shell command must not contain NUL bytes"));
-            }
-            if cmd.len() > 256 * 1024 {
-                return Err(Failure::invalid("Shell command exceeds 256 KiB"));
-            }
-        }
-        if let Some(argv) = &a.argv {
-            let total: usize = argv.iter().map(String::len).sum();
-            if argv.iter().any(|arg| arg.contains('\0')) {
-                return Err(Failure::invalid("Shell argv must not contain NUL bytes"));
-            }
-            if total > 256 * 1024 {
-                return Err(Failure::invalid("Shell argv exceeds 256 KiB"));
-            }
-        }
-        if a.stdin.as_ref().is_some_and(|s| s.len() > 256 * 1024) {
-            return Err(Failure::invalid("Shell stdin exceeds 256 KiB"));
-        }
+        validate_shell_args(&a)?;
         let MutationReply::Task(r) = self
             .hand
             .submit_with_cancel_ct(
@@ -1084,9 +943,25 @@ impl Context<'_> {
         })
     }
     fn is_cancelled(&self) -> bool {
-        self.cancel
-            .as_ref()
-            .is_some_and(|c| c.load(Ordering::SeqCst))
+        is_cancel_set(&self.cancel)
+    }
+    async fn run_terminal_cancellable<T: Send + 'static>(
+        self,
+        f: impl FnOnce(&crate::terminal::Terminals, &str) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        if self.is_cancelled() {
+            return Err(cancelled_failure());
+        }
+        let m = self.hand.terminals.clone();
+        let owner = self.principal.id.clone();
+        let cancel = self.cancel.clone();
+        blocking(move || {
+            if is_cancel_set(&cancel) {
+                return Err(cancelled_failure());
+            }
+            f(&m, &owner)
+        })
+        .await
     }
     pub(crate) async fn terminal_open(
         self,
@@ -1123,37 +998,15 @@ impl Context<'_> {
         self,
         a: crate::terminal::ResizeArgs,
     ) -> Result<crate::terminal::Record> {
-        if self.is_cancelled() {
-            return Err(cancelled_failure());
-        }
-        let m = self.hand.terminals.clone();
-        let owner = self.principal.id.clone();
-        let cancel = self.cancel.clone();
-        blocking(move || {
-            if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
-                return Err(cancelled_failure());
-            }
-            m.resize(&owner, a)
-        })
-        .await
+        self.run_terminal_cancellable(move |m, owner| m.resize(owner, a))
+            .await
     }
     pub(crate) async fn terminal_close(
         self,
         a: crate::terminal::Id,
     ) -> Result<crate::terminal::Record> {
-        if self.is_cancelled() {
-            return Err(cancelled_failure());
-        }
-        let m = self.hand.terminals.clone();
-        let owner = self.principal.id.clone();
-        let cancel = self.cancel.clone();
-        blocking(move || {
-            if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
-                return Err(cancelled_failure());
-            }
-            m.close(&owner, a.terminal_id)
-        })
-        .await
+        self.run_terminal_cancellable(move |m, owner| m.close(owner, a.terminal_id))
+            .await
     }
     pub(crate) async fn terminals(self, _: Empty) -> Result<results::TerminalList> {
         let m = self.hand.terminals.clone();
@@ -1162,6 +1015,164 @@ impl Context<'_> {
             terminals: blocking(move || Ok(m.list(&owner))).await?,
         })
     }
+}
+fn validate_shell_args(a: &ShellArgs) -> Result<()> {
+    let has_cmd = a.command.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let has_argv = a.argv.is_some();
+    match (has_cmd, has_argv) {
+        (true, true) => {
+            return Err(Failure::invalid(
+                "Provide either `command` or `argv`, not both",
+            ));
+        }
+        (false, false) => {
+            return Err(Failure::invalid(
+                "Provide either a non-blank `command` or `argv`",
+            ));
+        }
+        (false, true) => {
+            if a.argv.as_ref().is_some_and(|v| v[0].trim().is_empty()) {
+                return Err(Failure::invalid("argv[0] executable must not be blank"));
+            }
+            if a.shell.is_some() {
+                return Err(Failure::invalid(
+                    "`shell` override cannot be combined with direct `argv` execution",
+                ));
+            }
+        }
+        (true, false) => {}
+    }
+    if a.env.len() > 128
+        || a.env.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() > 16384
+        || a.env
+            .iter()
+            .any(|(k, v)| k.is_empty() || k.contains(['=', '\0']) || v.contains('\0'))
+    {
+        return Err(Failure::invalid(
+            "Invalid shell environment variables (max 128 entries / 16 KiB)",
+        ));
+    }
+    if let Some(cmd) = &a.command {
+        if cmd.contains('\0') {
+            return Err(Failure::invalid("Shell command must not contain NUL bytes"));
+        }
+        if cmd.len() > 256 * 1024 {
+            return Err(Failure::invalid("Shell command exceeds 256 KiB"));
+        }
+    }
+    if let Some(argv) = &a.argv {
+        let total: usize = argv.iter().map(String::len).sum();
+        if argv.iter().any(|arg| arg.contains('\0')) {
+            return Err(Failure::invalid("Shell argv must not contain NUL bytes"));
+        }
+        if total > 256 * 1024 {
+            return Err(Failure::invalid("Shell argv exceeds 256 KiB"));
+        }
+    }
+    if a.stdin.as_ref().is_some_and(|s| s.len() > 256 * 1024) {
+        return Err(Failure::invalid("Shell stdin exceeds 256 KiB"));
+    }
+    Ok(())
+}
+fn dir_not_empty_failure() -> Failure {
+    Failure::new(
+        Code::Conflict,
+        "Directory is not empty",
+        "Remove or relocate files inside the directory first; Delete never deletes recursively.",
+    )
+}
+fn delete_empty_dir_blocking(
+    config: &Config,
+    base_policy: &BasePolicy,
+    principal: &Principal,
+    default_cwd: Option<&Path>,
+    a: DeleteArgs,
+) -> Result<MutationReply> {
+    let policy = Policy::with_base(base_policy, config, principal)?;
+    let cwd = Hand::resolve_cwd_blocking(
+        config,
+        base_policy,
+        a.cwd.as_deref(),
+        default_cwd,
+        principal,
+        Some(&policy),
+    )?;
+    let raw_path = strip_trailing_dir_seps(&files::resolve(&cwd, &a.path));
+    let path = policy.check_canonical_no_follow_leaf(&raw_path)?;
+    if policy.is_root(&path)? {
+        return Err(Failure::new(
+            Code::PermissionDenied,
+            "Refusing to delete a granted workspace root directory",
+            "Only empty subdirectories inside a workspace root may be deleted.",
+        ));
+    }
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Failure::new(
+                Code::NotFound,
+                "Directory not found",
+                "Check the path or list its parent directory.",
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    #[cfg(windows)]
+    let is_reparse_dir = {
+        use std::os::windows::fs::MetadataExt;
+        meta.is_dir() && (meta.file_attributes() & 0x0400 != 0)
+    };
+    #[cfg(not(windows))]
+    let is_reparse_dir = false;
+    if meta.file_type().is_symlink() || is_reparse_dir {
+        return Err(Failure::new(
+            Code::PermissionDenied,
+            "Delete target is a symbolic link or directory junction",
+            "Remove links/junctions with an explicit filesystem command.",
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(Failure::invalid(
+            "`empty_dir: true` requires a directory; omit it to delete a regular file",
+        ));
+    }
+    if std::fs::read_dir(&path)?.next().transpose()?.is_some() {
+        return Err(dir_not_empty_failure());
+    }
+    if !a.preview {
+        std::fs::remove_dir(&path).map_err(|e| {
+            let not_empty = e.kind() == std::io::ErrorKind::DirectoryNotEmpty
+                || (cfg!(windows) && e.raw_os_error() == Some(145));
+            if not_empty {
+                dir_not_empty_failure()
+            } else {
+                e.into()
+            }
+        })?;
+    }
+    let outcome = if a.preview {
+        changes::Outcome::Planned
+    } else {
+        changes::Outcome::Applied
+    };
+    Ok(MutationReply::Preview(changes::Receipt {
+        preview: a.preview,
+        success: true,
+        crash_atomic: false,
+        files: vec![changes::FileReceipt {
+            path: crate::policy::clean_path(&path),
+            before_sha256: None,
+            sha256: None,
+            outcome,
+            error: None,
+            diff: String::new(),
+            diff_truncated: false,
+            added_lines: 0,
+            removed_lines: 0,
+        }],
+        error: None,
+        cwd: Some(cwd),
+    }))
 }
 fn strip_trailing_dir_seps(path: &Path) -> PathBuf {
     use std::path::Component;
@@ -1200,20 +1211,12 @@ fn cancelled_failure() -> Failure {
         "Start a new call if the action is still needed.",
     )
 }
-fn enrich_conflict(
-    err: Failure,
-    work: &Work,
-    cwd: &Path,
-    policy: &Policy,
-    principal: &Principal,
-    snapshots: &files::SnapshotCache,
-) -> Failure {
-    if !principal.allows("Read") {
-        return err;
+fn cancelled_not_started() -> Completion {
+    Completion::Cancelled {
+        result: None,
+        not_started: true,
     }
-    enrich_conflict_for(err, work, cwd, policy, &principal.id, snapshots)
 }
-
 fn enrich_conflict_for(
     mut err: Failure,
     work: &Work,
@@ -1264,8 +1267,7 @@ async fn finish_blocking(jobs: &Arc<Jobs>, task: &Arc<crate::jobs::Task>, comple
     let task = task.clone();
     let _ = tokio::task::spawn_blocking(move || jobs.finish(&task, completion)).await;
 }
-#[allow(clippy::too_many_arguments)]
-async fn run_work(
+struct WorkerArgs {
     jobs: Arc<Jobs>,
     task: Arc<crate::jobs::Task>,
     owner: String,
@@ -1279,14 +1281,94 @@ async fn run_work(
     can_read: bool,
     fast_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     fast_gate: Option<tokio::sync::OwnedMutexGuard<()>>,
-) {
+}
+#[allow(clippy::too_many_arguments)]
+async fn run_shell_work(
+    jobs: Arc<Jobs>,
+    task: Arc<crate::jobs::Task>,
+    args: ShellArgs,
+    cwd: PathBuf,
+    policy: Option<Policy>,
+    shell_kind: crate::ShellKind,
+    exec_limits: crate::config::ExecLimits,
+    pwsh_pool: Arc<crate::process::PwshPool>,
+    can_read: bool,
+) -> Result<Completion> {
+    let mut res = crate::process::shell(jobs, task, args, shell_kind, exec_limits, pwsh_pool)
+        .await
+        .map_err(Failure::from);
+    if can_read
+        && let Some(policy) = policy
+        && let Ok(ref mut comp) = res
+        && !matches!(comp, Completion::Cancelled { .. })
+        && let Some(cmd) = comp.command_mut()
+        && cmd.exit_code.is_some_and(|c| c != 0)
+        && cmd.error_context.is_empty()
+    {
+        let stdout = cmd.stdout.clone();
+        let stderr = cmd.stderr.clone();
+        let stdout_tail = cmd.stdout_tail.clone();
+        let stderr_tail = cmd.stderr_tail.clone();
+        if let Ok(snippets) = blocking(move || {
+            Ok(crate::context::extract_error_context(
+                &cwd,
+                &policy,
+                &stdout,
+                &stderr,
+                stdout_tail.as_deref(),
+                stderr_tail.as_deref(),
+            ))
+        })
+        .await
+        {
+            cmd.error_context = snippets;
+        }
+    }
+    res
+}
+async fn run_work(args: WorkerArgs) {
+    let WorkerArgs {
+        jobs,
+        task,
+        owner,
+        work,
+        cwd,
+        policy,
+        shell_kind,
+        exec_limits,
+        snapshots,
+        pwsh_pool,
+        can_read,
+        fast_permit,
+        fast_gate,
+    } = args;
     let _active_guard = crate::jobs::ActiveTaskGuard::new(jobs.clone(), task.clone());
     let already_running = fast_permit.is_some();
     let _permit = match fast_permit {
         Some(p) => p,
         None => tokio::select! {
-            permit=jobs.slots.clone().acquire_owned()=>match permit{Ok(p)=>p,Err(_)=>{finish_blocking(&jobs,&task,Completion::Interrupted{error:Failure::new(Code::Interrupted,"Executor is shutting down","Inspect Tasks after reconnecting.")}).await;return;}},
-            _=task.cancel.cancelled()=>{finish_blocking(&jobs,&task,Completion::Cancelled{result:None,not_started:true}).await;return;}
+            permit = jobs.slots.clone().acquire_owned() => match permit {
+                Ok(p) => p,
+                Err(_) => {
+                    finish_blocking(
+                        &jobs,
+                        &task,
+                        Completion::Interrupted {
+                            error: Failure::new(
+                                Code::Interrupted,
+                                "Executor is shutting down",
+                                "Inspect Tasks after reconnecting.",
+                            ),
+                        },
+                    )
+                    .await;
+                    return;
+                }
+            },
+            _ = task.cancel.cancelled() => {
+                finish_blocking(&jobs, &task, cancelled_not_started()).await;
+                return;
+            }
         },
     };
     let _gate = if matches!(&work, Work::Shell(_)) {
@@ -1294,35 +1376,21 @@ async fn run_work(
     } else if let Some(g) = fast_gate {
         Some(g)
     } else {
-        Some(
-            tokio::select! {gate=jobs.mutation_gate.clone().lock_owned()=>gate,_=task.cancel.cancelled()=>{finish_blocking(&jobs,&task,Completion::Cancelled{result:None,not_started:true}).await;return;}},
-        )
+        Some(tokio::select! {
+            gate = jobs.mutation_gate.clone().lock_owned() => gate,
+            _ = task.cancel.cancelled() => {
+                finish_blocking(&jobs, &task, cancelled_not_started()).await;
+                return;
+            }
+        })
     };
     if !already_running {
         let j = jobs.clone();
         let t = task.clone();
-        let started = tokio::task::spawn_blocking(move || j.running(&t))
-            .await
-            .map_err(|e| {
-                Failure::new(
-                    Code::Internal,
-                    e.to_string(),
-                    "Inspect task state before repeating mutating work.",
-                )
-            })
-            .and_then(|r| r);
-        match started {
+        match blocking(move || j.running(&t)).await {
             Ok(true) => {}
             Ok(false) => {
-                finish_blocking(
-                    &jobs,
-                    &task,
-                    Completion::Cancelled {
-                        result: None,
-                        not_started: true,
-                    },
-                )
-                .await;
+                finish_blocking(&jobs, &task, cancelled_not_started()).await;
                 return;
             }
             Err(error) => {
@@ -1342,57 +1410,22 @@ async fn run_work(
     // On the fast path (already reserved as Running), no OS process or journal commit has started
     // yet, so a pre-execution cancel still aborts cleanly for both Shell and file mutations.
     if already_running && task.cancel.is_cancelled() {
-        finish_blocking(
-            &jobs,
-            &task,
-            Completion::Cancelled {
-                result: None,
-                not_started: true,
-            },
-        )
-        .await;
+        finish_blocking(&jobs, &task, cancelled_not_started()).await;
         return;
     }
     let completion = if let Work::Shell(a) = work {
-        let mut res = crate::process::shell(
+        run_shell_work(
             jobs.clone(),
             task.clone(),
             a,
+            cwd,
+            policy,
             shell_kind,
             exec_limits,
             pwsh_pool,
+            can_read,
         )
         .await
-        .map_err(Failure::from);
-        if can_read
-            && let Some(policy) = policy
-            && let Ok(ref mut comp) = res
-            && !matches!(comp, Completion::Cancelled { .. })
-            && let Some(cmd) = comp.command_mut()
-            && cmd.exit_code.is_some_and(|c| c != 0)
-            && cmd.error_context.is_empty()
-        {
-            let stdout = cmd.stdout.clone();
-            let stderr = cmd.stderr.clone();
-            let stdout_tail = cmd.stdout_tail.clone();
-            let stderr_tail = cmd.stderr_tail.clone();
-            let task_cwd = cwd.clone();
-            if let Ok(snippets) = blocking(move || {
-                Ok(crate::context::extract_error_context(
-                    &task_cwd,
-                    &policy,
-                    &stdout,
-                    &stderr,
-                    stdout_tail.as_deref(),
-                    stderr_tail.as_deref(),
-                ))
-            })
-            .await
-            {
-                cmd.error_context = snippets;
-            }
-        }
-        res
     } else {
         let j = jobs.clone();
         let tracked = task.clone();
@@ -1455,6 +1488,38 @@ fn scrub_write_only_receipt(receipt: &mut crate::changes::Receipt, is_preview: b
     }
 }
 
+fn sync_snapshots_after_commit(
+    snapshots: &files::SnapshotCache,
+    owner: &str,
+    changes: &[changes::Change],
+    receipt: &changes::Receipt,
+) {
+    if receipt.success {
+        for (change, file_rec) in changes.iter().zip(receipt.files.iter()) {
+            if file_rec.outcome == changes::Outcome::Applied {
+                if let (Some(after), Some(sha)) = (&change.after, &file_rec.sha256)
+                    && after.len() <= files::SnapshotCache::MAX_SINGLE_FILE
+                {
+                    snapshots.insert_with_stamp(owner, &change.path, sha, after.clone(), None);
+                } else {
+                    snapshots.invalidate_fresh(owner, &change.path);
+                }
+            }
+        }
+    } else {
+        for (change, file_rec) in changes.iter().zip(receipt.files.iter()) {
+            if matches!(
+                file_rec.outcome,
+                changes::Outcome::Applied
+                    | changes::Outcome::RolledBack
+                    | changes::Outcome::RollbackFailed
+            ) {
+                snapshots.invalidate_fresh(owner, &change.path);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_mutation_blocking(
     jobs: &Jobs,
@@ -1467,13 +1532,7 @@ fn execute_mutation_blocking(
     can_read: bool,
 ) -> Result<Completion> {
     let id = tracked.record.lock().expect("task").task_id;
-    let changes = work.plan(cwd, policy, jobs, owner).map_err(|err| {
-        if can_read {
-            enrich_conflict_for(err, work, cwd, policy, owner, snapshots)
-        } else {
-            scrub_write_only_error(err, work)
-        }
-    })?;
+    let changes = plan_work_checked(work, cwd, policy, jobs, owner, snapshots, can_read)?;
     let committed = crate::journal::commit_with_durability(
         &jobs.recovery_root(),
         id,
@@ -1491,30 +1550,7 @@ fn execute_mutation_blocking(
         scrub_write_only_receipt(&mut out_receipt, false);
     }
     let output = TaskOutput::Files(out_receipt);
-    if committed.receipt.success {
-        for (change, file_rec) in changes.iter().zip(committed.receipt.files.iter()) {
-            if file_rec.outcome == changes::Outcome::Applied {
-                if let (Some(after), Some(sha)) = (&change.after, &file_rec.sha256)
-                    && after.len() <= files::SnapshotCache::MAX_SINGLE_FILE
-                {
-                    snapshots.insert_with_stamp(owner, &change.path, sha, after.clone(), None);
-                } else {
-                    snapshots.invalidate_fresh(owner, &change.path);
-                }
-            }
-        }
-    } else {
-        for (change, file_rec) in changes.iter().zip(committed.receipt.files.iter()) {
-            if matches!(
-                file_rec.outcome,
-                changes::Outcome::Applied
-                    | changes::Outcome::RolledBack
-                    | changes::Outcome::RollbackFailed
-            ) {
-                snapshots.invalidate_fresh(owner, &change.path);
-            }
-        }
-    }
+    sync_snapshots_after_commit(snapshots, owner, &changes, &committed.receipt);
     if let Some(error) = committed.recording_error {
         Ok(Completion::Unknown {
             error,

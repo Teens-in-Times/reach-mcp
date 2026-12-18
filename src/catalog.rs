@@ -18,14 +18,16 @@ use std::{
     sync::LazyLock,
 };
 
+fn def_ref_name(map: &Map<String, Value>) -> Option<&str> {
+    map.get("$ref")
+        .and_then(Value::as_str)
+        .and_then(|r| r.strip_prefix("#/$defs/"))
+}
+
 fn count_def_refs(node: &Value, counts: &mut BTreeMap<String, usize>) {
     match node {
         Value::Object(map) => {
-            if let Some(def_name) = map
-                .get("$ref")
-                .and_then(Value::as_str)
-                .and_then(|r| r.strip_prefix("#/$defs/"))
-            {
+            if let Some(def_name) = def_ref_name(map) {
                 *counts.entry(def_name.to_owned()).or_insert(0) += 1;
             }
             for v in map.values() {
@@ -41,55 +43,101 @@ fn count_def_refs(node: &Value, counts: &mut BTreeMap<String, usize>) {
     }
 }
 
-fn inline_defs(
-    node: &mut Value,
-    defs: &Map<String, Value>,
-    ref_counts: &BTreeMap<String, usize>,
-    visiting: &mut BTreeSet<String>,
-    kept_refs: &mut BTreeSet<String>,
-) {
-    match node {
-        Value::Object(map) => {
-            if let Some(def_name) = map
-                .get("$ref")
-                .and_then(Value::as_str)
-                .and_then(|r| r.strip_prefix("#/$defs/"))
-                .map(str::to_owned)
-                && let Some(target) = defs.get(&def_name)
-            {
-                let single_use = ref_counts.get(&def_name).copied().unwrap_or(0) <= 1;
-                if single_use && visiting.insert(def_name.clone()) {
-                    let mut resolved = target.clone();
-                    inline_defs(&mut resolved, defs, ref_counts, visiting, kept_refs);
-                    visiting.remove(&def_name);
-                    if let Value::Object(mut resolved_map) = resolved {
-                        map.remove("$ref");
-                        for (k, mut v) in std::mem::take(map) {
-                            inline_defs(&mut v, defs, ref_counts, visiting, kept_refs);
-                            resolved_map.insert(k, v);
-                        }
-                        *map = resolved_map;
-                        return;
-                    } else {
-                        *node = resolved;
-                        return;
+struct DefInliner<'a> {
+    defs: &'a Map<String, Value>,
+    ref_counts: BTreeMap<String, usize>,
+    visiting: BTreeSet<String>,
+    kept_refs: BTreeSet<String>,
+}
+
+impl<'a> DefInliner<'a> {
+    fn try_inline_ref(&mut self, node: &mut Value) -> bool {
+        let Some(def_name) = node.as_object().and_then(def_ref_name).map(str::to_owned) else {
+            return false;
+        };
+        let Some(target) = self.defs.get(&def_name) else {
+            return false;
+        };
+        let single_use = self.ref_counts.get(&def_name).copied().unwrap_or(0) <= 1;
+        if single_use && self.visiting.insert(def_name.clone()) {
+            let mut resolved = target.clone();
+            self.inline(&mut resolved);
+            self.visiting.remove(&def_name);
+            match (node, resolved) {
+                (Value::Object(map), Value::Object(mut resolved_map)) => {
+                    map.remove("$ref");
+                    for (k, mut v) in std::mem::take(map) {
+                        self.inline(&mut v);
+                        resolved_map.insert(k, v);
                     }
-                } else {
-                    kept_refs.insert(def_name);
+                    *map = resolved_map;
+                }
+                (slot, resolved) => *slot = resolved,
+            }
+            true
+        } else {
+            self.kept_refs.insert(def_name);
+            false
+        }
+    }
+
+    fn inline(&mut self, node: &mut Value) {
+        match node {
+            Value::Object(_) => {
+                if self.try_inline_ref(node) {
+                    return;
+                }
+                if let Value::Object(map) = node {
+                    for v in map.values_mut() {
+                        self.inline(v);
+                    }
                 }
             }
-            if let Value::Object(map) = node {
-                for v in map.values_mut() {
-                    inline_defs(v, defs, ref_counts, visiting, kept_refs);
+            Value::Array(arr) => {
+                for v in arr {
+                    self.inline(v);
                 }
             }
+            _ => {}
         }
-        Value::Array(arr) => {
-            for v in arr {
-                inline_defs(v, defs, ref_counts, visiting, kept_refs);
-            }
+    }
+}
+
+fn inline_and_prune_defs(root: &mut Map<String, Value>, defs: Map<String, Value>) {
+    let mut ref_counts = BTreeMap::new();
+    for v in root.values() {
+        count_def_refs(v, &mut ref_counts);
+    }
+    for v in defs.values() {
+        count_def_refs(v, &mut ref_counts);
+    }
+    let mut inliner = DefInliner {
+        defs: &defs,
+        ref_counts,
+        visiting: BTreeSet::new(),
+        kept_refs: BTreeSet::new(),
+    };
+    for v in root.values_mut() {
+        inliner.inline(v);
+    }
+    let mut remaining = Map::new();
+    let mut processed = BTreeSet::new();
+    while let Some(name) = inliner
+        .kept_refs
+        .iter()
+        .find(|k| !processed.contains(*k))
+        .cloned()
+    {
+        processed.insert(name.clone());
+        if let Some(mut def_val) = defs.get(&name).cloned() {
+            inliner.visiting.insert(name.clone());
+            inliner.inline(&mut def_val);
+            inliner.visiting.remove(&name);
+            remaining.insert(name, def_val);
         }
-        _ => {}
+    }
+    if !remaining.is_empty() {
+        root.insert("$defs".to_string(), Value::Object(remaining));
     }
 }
 
@@ -187,38 +235,7 @@ fn clean_schema(schema: &mut Value) {
         root.remove("$schema");
         root.remove("title");
         if let Some(Value::Object(defs)) = root.remove("$defs") {
-            let mut ref_counts = BTreeMap::new();
-            for v in root.values() {
-                count_def_refs(v, &mut ref_counts);
-            }
-            for v in defs.values() {
-                count_def_refs(v, &mut ref_counts);
-            }
-            let mut visiting = BTreeSet::new();
-            let mut kept_refs = BTreeSet::new();
-            for v in root.values_mut() {
-                inline_defs(v, &defs, &ref_counts, &mut visiting, &mut kept_refs);
-            }
-            let mut remaining = Map::new();
-            let mut processed = BTreeSet::new();
-            while let Some(name) = kept_refs.iter().find(|k| !processed.contains(*k)).cloned() {
-                processed.insert(name.clone());
-                if let Some(mut def_val) = defs.get(&name).cloned() {
-                    visiting.insert(name.clone());
-                    inline_defs(
-                        &mut def_val,
-                        &defs,
-                        &ref_counts,
-                        &mut visiting,
-                        &mut kept_refs,
-                    );
-                    visiting.remove(&name);
-                    remaining.insert(name, def_val);
-                }
-            }
-            if !remaining.is_empty() {
-                root.insert("$defs".to_string(), Value::Object(remaining));
-            }
+            inline_and_prune_defs(root, defs);
         }
     }
     strip_redundant_schema_fields(schema);
@@ -532,26 +549,25 @@ fn syntax(s: &Value, root: &Value, depth: usize) -> String {
 mod tests {
     use super::*;
 
+    fn test_principal(scopes: &[&str]) -> Principal {
+        Principal {
+            credential_id: "t".into(),
+            id: "t".into(),
+            scopes: scopes.iter().map(|s| (*s).to_string()).collect(),
+            roots: vec![],
+        }
+    }
+
     #[test]
     fn exposes_matches_materialized_catalog_for_all_scope_combinations() {
         for scopes in [
-            vec!["*".to_string()],
-            vec!["read".to_string()],
-            vec!["write".to_string()],
-            vec!["read".to_string(), "tasks".to_string()],
-            vec![
-                "read".to_string(),
-                "write".to_string(),
-                "exec".to_string(),
-                "tasks".to_string(),
-            ],
+            &["*"][..],
+            &["read"][..],
+            &["write"][..],
+            &["read", "tasks"][..],
+            &["read", "write", "exec", "tasks"][..],
         ] {
-            let p = Principal {
-                credential_id: "t".into(),
-                id: "t".into(),
-                scopes: scopes.clone(),
-                roots: vec![],
-            };
+            let p = test_principal(scopes);
             let materialized = exposed(&p);
             let names: Vec<&str> = materialized.iter().map(|t| &*t.name).collect();
             for tool in tools().into_iter().chain(code_mode_placeholders()) {
@@ -577,12 +593,7 @@ mod tests {
 
     #[test]
     fn five_tool_surface_splits_read_only_and_sets_annotations() {
-        let rw = Principal {
-            credential_id: "c".into(),
-            id: "c".into(),
-            scopes: vec!["read".into(), "write".into(), "exec".into(), "tasks".into()],
-            roots: vec![],
-        };
+        let rw = test_principal(&["read", "write", "exec", "tasks"]);
         let list = exposed(&rw);
         let names: Vec<&str> = list.iter().map(|t| &*t.name).collect();
         assert_eq!(names, vec!["Explore", "Exec", "Wait", "Tasks", "Cancel"]);
@@ -611,10 +622,7 @@ mod tests {
         );
         assert!(!exec_desc.contains("terminal_open("));
 
-        let ro = Principal {
-            scopes: vec!["read".into()],
-            ..rw
-        };
+        let ro = test_principal(&["read"]);
         let ro_names: Vec<String> = exposed(&ro)
             .into_iter()
             .map(|t| t.name.to_string())
@@ -642,21 +650,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn phase2_static_dedup_invariants_and_code_budget() {
-        let full = Principal {
-            credential_id: "c".into(),
-            id: "c".into(),
-            scopes: vec!["*".into()],
-            roots: vec![],
-        };
-        let list = exposed(&full);
-        let names: Vec<&str> = list.iter().map(|t| &*t.name).collect();
-        assert_eq!(names, vec!["Explore", "Exec", "Wait", "Tasks", "Cancel"]);
-        let explore_desc = list[0].description.as_deref().unwrap();
-        let exec_desc = list[1].description.as_deref().unwrap();
-        let wait_desc = list[2].description.as_deref().unwrap();
-
+    fn assert_incremental_dedup_descriptions(explore_desc: &str, exec_desc: &str, wait_desc: &str) {
         // Incremental Exec references Explore and all authorized read-only methods without redeclaring read(
         assert!(exec_desc.contains("Explore"), "{exec_desc}");
         for ro_method in [
@@ -706,12 +700,11 @@ mod tests {
             wait_desc.contains("Cancel"),
             "Wait.description should point callers to Cancel: {wait_desc}"
         );
+    }
 
+    fn assert_write_only_and_env_anchor(full: &Principal) {
         // Write-only principal still exposes Explore (for `info`), Exec, Wait, Cancel (no Tasks).
-        let wo = Principal {
-            scopes: vec!["write".into()],
-            ..full.clone()
-        };
+        let wo = test_principal(&["write"]);
         let wo_list = exposed(&wo);
         let wo_names: Vec<String> = wo_list.iter().map(|t| t.name.to_string()).collect();
         assert_eq!(wo_names, vec!["Explore", "Exec", "Wait", "Cancel"]);
@@ -720,7 +713,7 @@ mod tests {
 
         // Dynamic env anchor on Explore line 1 uses effective_default_cwd.
         let with_env = exposed_with_env(
-            &full,
+            full,
             Some(std::path::Path::new("/workspace/demo")),
             crate::ShellKind::Bash,
         );
@@ -737,7 +730,9 @@ mod tests {
                 && env_first_line.contains("cwd=/workspace/demo"),
             "expected compact env anchor on Explore line 1, got: {env_first_line}"
         );
+    }
 
+    fn assert_static_ts_wire_alignment(explore_desc: &str, exec_desc: &str) {
         // 1-to-1 static TS == dynamic wire JSON alignment assertions.
         assert!(
             !explore_desc.contains("result?:any"),
@@ -784,10 +779,12 @@ mod tests {
                 && exec_standalone.contains("cwd=/workspace/demo"),
             "standalone Exec must emit Env anchor: {exec_standalone}"
         );
+    }
 
+    fn assert_byte_budget_and_patch_hint(full: &Principal, list: &[Tool], exec_desc: &str) {
         // Total 5-tool (*) tools/list + instructions size must stay under 10,800 B.
-        let instructions = guide(&full, std::path::Path::new("/tmp"), crate::ShellKind::Auto);
-        let tools_json = serde_json::to_string(&list).unwrap();
+        let instructions = guide(full, std::path::Path::new("/tmp"), crate::ShellKind::Auto);
+        let tools_json = serde_json::to_string(list).unwrap();
         let total_bytes = instructions.len() + tools_json.len();
         eprintln!(
             "=== BYTE BUDGET (*) ===\ninstructions: {} B\nExplore: {} B\nExec: {} B\nWait: {} B\nTasks: {} B\nCancel: {} B\ntools/list: {} B\nTotal (instructions + tools/list): {} B",
@@ -810,34 +807,37 @@ mod tests {
         // ApplyPatch format hint lives in Exec description (not duplicated in instructions).
         assert!(exec_desc.contains("*** Begin Patch"), "{exec_desc}");
         assert!(exec_desc.contains("@<8+hex>"), "{exec_desc}");
+    }
 
-        // Schema cleanliness: no `"default": null`, no non-standard uint formats, and Tasks has no `$defs`.
-        fn assert_clean_schema(tool_name: &str, v: &Value) {
-            match v {
-                Value::Object(map) => {
+    fn assert_clean_schema(tool_name: &str, v: &Value) {
+        match v {
+            Value::Object(map) => {
+                assert!(
+                    !map.get("default").is_some_and(Value::is_null),
+                    "{tool_name} schema must not contain default: null: {v}"
+                );
+                if let Some(fmt) = map.get("format").and_then(Value::as_str) {
                     assert!(
-                        !map.get("default").is_some_and(Value::is_null),
-                        "{tool_name} schema must not contain default: null: {v}"
+                        !matches!(fmt, "uint" | "uint64" | "uint32" | "uint16" | "uint8"),
+                        "{tool_name} schema must not contain uint format '{fmt}': {v}"
                     );
-                    if let Some(fmt) = map.get("format").and_then(Value::as_str) {
-                        assert!(
-                            !matches!(fmt, "uint" | "uint64" | "uint32" | "uint16" | "uint8"),
-                            "{tool_name} schema must not contain uint format '{fmt}': {v}"
-                        );
-                    }
-                    for val in map.values() {
-                        assert_clean_schema(tool_name, val);
-                    }
                 }
-                Value::Array(arr) => {
-                    for val in arr {
-                        assert_clean_schema(tool_name, val);
-                    }
+                for val in map.values() {
+                    assert_clean_schema(tool_name, val);
                 }
-                _ => {}
             }
+            Value::Array(arr) => {
+                for val in arr {
+                    assert_clean_schema(tool_name, val);
+                }
+            }
+            _ => {}
         }
-        for tool in &list {
+    }
+
+    fn assert_schema_cleanliness_and_def_inlining(list: &[Tool]) {
+        // Schema cleanliness: no `"default": null`, no non-standard uint formats, and Tasks has no `$defs`.
+        for tool in list {
             let schema_val = Value::Object((*tool.input_schema).clone());
             assert_clean_schema(&tool.name, &schema_val);
             if tool.name == "Tasks" {
@@ -871,5 +871,22 @@ mod tests {
                 .get("format")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn phase2_static_dedup_invariants_and_code_budget() {
+        let full = test_principal(&["*"]);
+        let list = exposed(&full);
+        let names: Vec<&str> = list.iter().map(|t| &*t.name).collect();
+        assert_eq!(names, vec!["Explore", "Exec", "Wait", "Tasks", "Cancel"]);
+        let explore_desc = list[0].description.as_deref().unwrap();
+        let exec_desc = list[1].description.as_deref().unwrap();
+        let wait_desc = list[2].description.as_deref().unwrap();
+
+        assert_incremental_dedup_descriptions(explore_desc, exec_desc, wait_desc);
+        assert_write_only_and_env_anchor(&full);
+        assert_static_ts_wire_alignment(explore_desc, exec_desc);
+        assert_byte_budget_and_patch_hint(&full, &list, exec_desc);
+        assert_schema_cleanliness_and_def_inlining(&list);
     }
 }

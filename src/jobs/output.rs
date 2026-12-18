@@ -92,6 +92,18 @@ impl Serialize for PollReport {
         .serialize(serializer)
     }
 }
+
+fn strip_leading_utf8_continuations(buf: &mut Vec<u8>) -> usize {
+    let mut lead = 0usize;
+    while lead < buf.len().min(3) && (buf[lead] & 0xC0) == 0x80 {
+        lead += 1;
+    }
+    if lead > 0 {
+        buf.drain(..lead);
+    }
+    lead
+}
+
 /// Trim up to 3 trailing bytes if they form an incomplete UTF-8 sequence split
 /// across a chunk boundary, even when earlier bytes contain invalid UTF-8 (e.g. OEM output).
 pub(crate) fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
@@ -179,14 +191,7 @@ pub(super) fn page(
     }
     data.truncate(n);
     if from_tail && offset > 0 && matches!(encoding, OutputEncoding::Text) {
-        let mut lead = 0usize;
-        while lead < data.len().min(3) && (data[lead] & 0xC0) == 0x80 {
-            lead += 1;
-        }
-        if lead > 0 {
-            data.drain(..lead);
-            offset += lead as u64;
-        }
+        offset += strip_leading_utf8_continuations(&mut data) as u64;
     }
     if matches!(encoding, OutputEncoding::Text) && (offset + (data.len() as u64) < len || running) {
         let trimmed = trim_incomplete_utf8_tail(&data).len();
@@ -282,96 +287,83 @@ fn decode_windows_codepage(bytes: &[u8]) -> Option<String> {
     None
 }
 
-/// Strip ANSI CSI/OSC escape sequences and collapse bare `\r` carriage-return progress-bar
-/// overwrites (preserving normal `\r\n` newlines) for clean LLM text output; raw log bytes
-/// remain untouched for `Poll(encoding="base64")`.
-pub fn clean_terminal_noise(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let has_esc = memchr::memchr(0x1B, bytes).is_some();
-    let has_bare_cr =
-        memchr::memchr_iter(b'\r', bytes).any(|idx| bytes.get(idx + 1) != Some(&b'\n'));
-    if !has_esc && !has_bare_cr {
-        return input.to_owned();
-    }
-    // Pass 1: strip ANSI CSI / OSC / short ESC sequences using SIMD jump between ESC bytes.
-    let stripped: std::borrow::Cow<'_, str> = if has_esc {
-        let mut out = String::with_capacity(input.len());
-        let mut i = 0;
-        while i < bytes.len() {
-            let Some(rel) = memchr::memchr(0x1B, &bytes[i..]) else {
-                out.push_str(&input[i..]);
-                break;
-            };
-            if rel > 0 {
-                out.push_str(&input[i..i + rel]);
-            }
-            i += rel;
-            if i + 1 < bytes.len() {
-                match bytes[i + 1] {
-                    b'[' => {
-                        // CSI: ESC [ <params/interm 0x20..=0x3F>* <final 0x40..=0x7E>?
-                        // Never swallow newlines or UTF-8 bytes on malformed/unterminated sequences.
-                        i += 2;
-                        while i < bytes.len() && (0x20..=0x3F).contains(&bytes[i]) {
-                            i += 1;
-                        }
-                        if i < bytes.len() && (0x40..=0x7E).contains(&bytes[i]) {
-                            i += 1;
-                        }
-                        continue;
-                    }
-                    b']' => {
-                        // OSC: ESC ] ... (BEL | ESC \), bounded to 1024 bytes and aborting on CR/LF.
-                        let start = i + 2;
-                        let limit = (start + 1024).min(bytes.len());
-                        let mut j = start;
-                        let mut terminated = false;
-                        while j < limit {
-                            if bytes[j] == 0x07 {
-                                j += 1;
-                                terminated = true;
-                                break;
-                            }
-                            if bytes[j] == 0x1B && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
-                                j += 2;
-                                terminated = true;
-                                break;
-                            }
-                            if bytes[j] == b'\n' || bytes[j] == b'\r' {
-                                break;
-                            }
-                            j += 1;
-                        }
-                        i = if terminated { j } else { start };
-                        continue;
-                    }
-                    b'(' | b')' | b'*' | b'+' => {
-                        // 3-byte character set designation sequences such as `ESC ( B`.
-                        if i + 2 < bytes.len() && bytes[i + 2].is_ascii() {
-                            i += 3;
-                        } else {
-                            i += 2;
-                        }
-                        continue;
-                    }
-                    0x40..=0x5F => {
-                        i += 2;
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            i += 1;
+#[inline]
+fn has_bare_cr(bytes: &[u8]) -> bool {
+    memchr::memchr_iter(b'\r', bytes).any(|idx| bytes.get(idx + 1) != Some(&b'\n'))
+}
+
+fn skip_osc_sequence(bytes: &[u8], start: usize) -> usize {
+    // OSC: ESC ] ... (BEL | ESC \), bounded to 1024 bytes and aborting on CR/LF.
+    let limit = (start + 1024).min(bytes.len());
+    let mut j = start;
+    while j < limit {
+        if bytes[j] == 0x07 {
+            return j + 1;
         }
-        std::borrow::Cow::Owned(out)
-    } else {
-        std::borrow::Cow::Borrowed(input)
-    };
-    let sbytes = stripped.as_bytes();
-    if !memchr::memchr_iter(b'\r', sbytes).any(|idx| sbytes.get(idx + 1) != Some(&b'\n')) {
-        return stripped.into_owned();
+        if bytes[j] == 0x1B && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
+            return j + 2;
+        }
+        if bytes[j] == b'\n' || bytes[j] == b'\r' {
+            break;
+        }
+        j += 1;
     }
-    // Pass 2: collapse bare `\r` progress overwrites while preserving ordinary `\r\n`.
+    start
+}
+
+fn strip_ansi_escapes(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(rel) = memchr::memchr(0x1B, &bytes[i..]) else {
+            out.push_str(&input[i..]);
+            break;
+        };
+        if rel > 0 {
+            out.push_str(&input[i..i + rel]);
+        }
+        i += rel;
+        if i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'[' => {
+                    // CSI: ESC [ <params/interm 0x20..=0x3F>* <final 0x40..=0x7E>?
+                    // Never swallow newlines or UTF-8 bytes on malformed/unterminated sequences.
+                    i += 2;
+                    while i < bytes.len() && (0x20..=0x3F).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() && (0x40..=0x7E).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    continue;
+                }
+                b']' => {
+                    i = skip_osc_sequence(bytes, i + 2);
+                    continue;
+                }
+                b'(' | b')' | b'*' | b'+' => {
+                    // 3-byte character set designation sequences such as `ESC ( B`.
+                    if i + 2 < bytes.len() && bytes[i + 2].is_ascii() {
+                        i += 3;
+                    } else {
+                        i += 2;
+                    }
+                    continue;
+                }
+                0x40..=0x5F => {
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn collapse_bare_cr(stripped: &str) -> String {
     let mut out = String::with_capacity(stripped.len());
     for segment in stripped.split_inclusive('\n') {
         let (body, ending) = if let Some(b) = segment.strip_suffix("\r\n") {
@@ -395,6 +387,29 @@ pub fn clean_terminal_noise(input: &str) -> String {
     out
 }
 
+/// Strip ANSI CSI/OSC escape sequences and collapse bare `\r` carriage-return progress-bar
+/// overwrites (preserving normal `\r\n` newlines) for clean LLM text output; raw log bytes
+/// remain untouched for `Poll(encoding="base64")`.
+pub fn clean_terminal_noise(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let has_esc = memchr::memchr(0x1B, bytes).is_some();
+    let bare_cr = has_bare_cr(bytes);
+    if !has_esc && !bare_cr {
+        return input.to_owned();
+    }
+    // Pass 1: strip ANSI CSI / OSC / short ESC sequences using SIMD jump between ESC bytes.
+    let stripped: std::borrow::Cow<'_, str> = if has_esc {
+        std::borrow::Cow::Owned(strip_ansi_escapes(input))
+    } else {
+        std::borrow::Cow::Borrowed(input)
+    };
+    if !has_bare_cr(stripped.as_bytes()) {
+        return stripped.into_owned();
+    }
+    // Pass 2: collapse bare `\r` progress overwrites while preserving ordinary `\r\n`.
+    collapse_bare_cr(&stripped)
+}
+
 fn read_tail_snippet(path: &Path, max_bytes: usize) -> String {
     let Ok(mut f) = fs::File::open(path) else {
         return String::new();
@@ -416,13 +431,7 @@ fn read_tail_snippet(path: &Path, max_bytes: usize) -> String {
     };
     buf.truncate(n);
     if start > 0 {
-        let mut lead = 0usize;
-        while lead < buf.len().min(3) && (buf[lead] & 0xC0) == 0x80 {
-            lead += 1;
-        }
-        if lead > 0 {
-            buf.drain(..lead);
-        }
+        strip_leading_utf8_continuations(&mut buf);
     }
     let trimmed = trim_incomplete_utf8_tail(&buf);
     let slice = if trimmed.is_empty() { &buf } else { trimmed };

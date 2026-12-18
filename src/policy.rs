@@ -33,18 +33,27 @@ pub struct Policy {
     denied: Arc<Vec<Prefix>>,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn has_trailing_dot_or_space(seg: &str) -> bool {
+    seg.ends_with(' ') || (seg.ends_with('.') && seg != "." && seg != "..")
+}
+
+#[cfg(windows)]
+fn is_verbatim_path(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(p)) if p.kind().is_verbatim()
+    )
+}
+
 /// Strip Windows verbatim path prefixes (`\\?\` and `\\?\UNC\`) for clean wire/display paths
 /// while preserving long paths (>= 248 chars) or paths with trailing spaces/dots verbatim.
 pub fn clean_path(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let s = path.to_string_lossy();
-        let has_trailing_dot_or_space = |p: &str| {
-            p.split('\\')
-                .any(|seg| seg.ends_with(' ') || (seg.ends_with('.') && seg != "." && seg != ".."))
-        };
         if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
-            if unc.len() + 2 < 248 && !has_trailing_dot_or_space(unc) {
+            if unc.len() + 2 < 248 && !unc.split('\\').any(has_trailing_dot_or_space) {
                 return PathBuf::from(format!(r"\\{unc}"));
             }
             return path.to_path_buf();
@@ -52,7 +61,7 @@ pub fn clean_path(path: &Path) -> PathBuf {
         if let Some(rest) = s.strip_prefix(r"\\?\")
             && rest.len() < 248
             && rest.as_bytes().get(1) == Some(&b':')
-            && !has_trailing_dot_or_space(rest)
+            && !rest.split('\\').any(has_trailing_dot_or_space)
         {
             return PathBuf::from(rest);
         }
@@ -102,8 +111,7 @@ fn validate_windows_component(name: &str, is_verbatim: bool) -> Result<()> {
             "Path component must not contain ':' (NTFS alternate data streams are forbidden)",
         ));
     }
-    if !is_verbatim && (name.ends_with(' ') || (name.ends_with('.') && name != "." && name != ".."))
-    {
+    if !is_verbatim && has_trailing_dot_or_space(name) {
         return Err(Failure::invalid(
             "Path component must not end with a trailing dot or space",
         ));
@@ -116,15 +124,80 @@ fn validate_windows_component(name: &str, is_verbatim: bool) -> Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+struct NormalizeState {
+    resolved: PathBuf,
+    canonicalized: bool,
+    in_missing_suffix: bool,
+}
+
+impl NormalizeState {
+    fn ensure_canonical(&mut self) -> Result<()> {
+        if !self.canonicalized {
+            self.resolved = std::fs::canonicalize(&self.resolved)?;
+            self.canonicalized = true;
+        }
+        Ok(())
+    }
+
+    fn step_parent_dir(&mut self) -> Result<()> {
+        if self.in_missing_suffix {
+            return Err(Failure::invalid(
+                "Parent directory traversal (`..`) is not allowed in non-existent path suffix",
+            ));
+        }
+        self.ensure_canonical()?;
+        if !std::fs::metadata(&self.resolved)?.is_dir() {
+            return Err(Failure::invalid(
+                "Parent directory traversal through non-directory component",
+            ));
+        }
+        if !self.resolved.pop() {
+            return Err(Failure::invalid("Path escapes its root"));
+        }
+        self.resolved = std::fs::canonicalize(&self.resolved)?;
+        Ok(())
+    }
+
+    fn step_normal(&mut self, name: &std::ffi::OsStr) -> Result<()> {
+        if self.in_missing_suffix {
+            self.resolved.push(name);
+            return Ok(());
+        }
+        let candidate = self.resolved.join(name);
+        let err = match std::fs::canonicalize(&candidate) {
+            Ok(canon) => {
+                self.resolved = canon;
+                self.canonicalized = true;
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => e,
+            Err(e) => return Err(e.into()),
+        };
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) if is_symlink_or_reparse(&meta) => Err(Failure::new(
+                Code::PermissionDenied,
+                "Refusing to traverse dangling symlink or reparse point",
+                "Use a direct path inside a granted workspace rather than a dangling symlink.",
+            )),
+            Ok(_) => Err(err.into()),
+            Err(sm_err) if sm_err.kind() == std::io::ErrorKind::NotFound => {
+                self.ensure_canonical()?;
+                self.resolved.push(name);
+                self.in_missing_suffix = true;
+                Ok(())
+            }
+            Err(sm_err) => Err(sm_err.into()),
+        }
+    }
+}
+
 fn normalize(path: &Path) -> Result<PathBuf> {
     if !path.is_absolute() {
         return Err(Failure::invalid("Filesystem path must be absolute"));
     }
     #[cfg(windows)]
-    let is_verbatim = matches!(
-        path.components().next(),
-        Some(Component::Prefix(p)) if p.kind().is_verbatim()
-    );
+    let is_verbatim = is_verbatim_path(path);
 
     let mut has_parent_dir = false;
     for part in path.components() {
@@ -145,86 +218,18 @@ fn normalize(path: &Path) -> Result<PathBuf> {
         }
     }
 
-    let mut resolved = PathBuf::new();
-    let mut canonicalized = false;
-    let mut in_missing_suffix = false;
-
+    let mut state = NormalizeState::default();
     for part in path.components() {
         match part {
-            Component::Prefix(p) => {
-                resolved.push(p.as_os_str());
-            }
-            Component::RootDir => {
-                resolved.push(part.as_os_str());
-            }
+            Component::Prefix(p) => state.resolved.push(p.as_os_str()),
+            Component::RootDir => state.resolved.push(part.as_os_str()),
             Component::CurDir => {}
-            Component::ParentDir => {
-                if in_missing_suffix {
-                    return Err(Failure::invalid(
-                        "Parent directory traversal (`..`) is not allowed in non-existent path suffix",
-                    ));
-                }
-                if !canonicalized {
-                    resolved = std::fs::canonicalize(&resolved)?;
-                    canonicalized = true;
-                }
-                let meta = std::fs::metadata(&resolved)?;
-                if !meta.is_dir() {
-                    return Err(Failure::invalid(
-                        "Parent directory traversal through non-directory component",
-                    ));
-                }
-                if !resolved.pop() {
-                    return Err(Failure::invalid("Path escapes its root"));
-                }
-                resolved = std::fs::canonicalize(&resolved)?;
-            }
-            Component::Normal(name) => {
-                #[cfg(windows)]
-                validate_windows_component(&name.to_string_lossy(), is_verbatim)?;
-
-                if in_missing_suffix {
-                    resolved.push(name);
-                    continue;
-                }
-
-                let candidate = resolved.join(name);
-                match std::fs::canonicalize(&candidate) {
-                    Ok(canon) => {
-                        resolved = canon;
-                        canonicalized = true;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        match std::fs::symlink_metadata(&candidate) {
-                            Ok(meta) if is_symlink_or_reparse(&meta) => {
-                                return Err(Failure::new(
-                                    Code::PermissionDenied,
-                                    "Refusing to traverse dangling symlink or reparse point",
-                                    "Use a direct path inside a granted workspace rather than a dangling symlink.",
-                                ));
-                            }
-                            Ok(_) => return Err(e.into()),
-                            Err(sm_err) if sm_err.kind() == std::io::ErrorKind::NotFound => {
-                                if !canonicalized {
-                                    resolved = std::fs::canonicalize(&resolved)?;
-                                    canonicalized = true;
-                                }
-                                resolved.push(name);
-                                in_missing_suffix = true;
-                            }
-                            Err(sm_err) => return Err(sm_err.into()),
-                        }
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-            }
+            Component::ParentDir => state.step_parent_dir()?,
+            Component::Normal(name) => state.step_normal(name)?,
         }
     }
-
-    if !canonicalized {
-        resolved = std::fs::canonicalize(&resolved)?;
-    }
-    Ok(resolved)
+    state.ensure_canonical()?;
+    Ok(state.resolved)
 }
 
 fn path_key(path: &Path) -> String {
@@ -303,15 +308,17 @@ pub fn dedupe_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
     out
 }
 
-static CURRENT_EXE_PATHS: LazyLock<Option<Vec<PathBuf>>> = LazyLock::new(|| {
-    let exe = std::env::current_exe().ok()?;
+fn exe_denied_paths(exe: PathBuf) -> Vec<PathBuf> {
     let mut list = vec![exe.clone()];
     if let Some(dir) = exe.parent() {
         list.push(dir.join("conpty.dll"));
         list.push(dir.join("x64").join("OpenConsole.exe"));
     }
-    Some(list)
-});
+    list
+}
+
+static CURRENT_EXE_PATHS: LazyLock<Option<Vec<PathBuf>>> =
+    LazyLock::new(|| std::env::current_exe().ok().map(exe_denied_paths));
 
 type CachedRoots = (Arc<Vec<Prefix>>, Arc<Vec<PathBuf>>);
 
@@ -331,12 +338,7 @@ impl BasePolicy {
         if let Some(exe_paths) = CURRENT_EXE_PATHS.as_ref() {
             denied.extend(exe_paths.iter().cloned());
         } else {
-            let exe = std::env::current_exe()?;
-            if let Some(dir) = exe.parent() {
-                denied.push(dir.join("conpty.dll"));
-                denied.push(dir.join("x64").join("OpenConsole.exe"));
-            }
-            denied.push(exe);
+            denied.extend(exe_denied_paths(std::env::current_exe()?));
         }
         denied.extend(config.protected_paths.iter().cloned());
         if let Some(admin) = &config.admin {
@@ -481,12 +483,8 @@ impl Policy {
         let key = path_key(&actual);
         Ok(self.roots.iter().any(|root| root.exact == key))
     }
-    pub fn check(&self, path: &Path) -> Result<()> {
-        self.check_canonical(path).map(|_| ())
-    }
-    pub fn check_canonical(&self, path: &Path) -> Result<PathBuf> {
-        let actual = normalize(path)?;
-        let key = path_key(&actual);
+    fn check_normalized_access(&self, path: &Path) -> Result<()> {
+        let key = path_key(path);
         if self.denied.iter().any(|denied| denied.contains(&key)) {
             return Err(Failure::new(
                 Code::PermissionDenied,
@@ -509,6 +507,14 @@ impl Policy {
                 ),
             ));
         }
+        Ok(())
+    }
+    pub fn check(&self, path: &Path) -> Result<()> {
+        self.check_canonical(path).map(|_| ())
+    }
+    pub fn check_canonical(&self, path: &Path) -> Result<PathBuf> {
+        let actual = normalize(path)?;
+        self.check_normalized_access(&actual)?;
         Ok(actual)
     }
     /// Canonicalize and check `path`'s parent directory against granted roots and denied paths,
@@ -526,13 +532,7 @@ impl Policy {
             .parent()
             .ok_or_else(|| Failure::invalid("Path must include a parent directory"))?;
         #[cfg(windows)]
-        {
-            let is_verbatim = matches!(
-                path.components().next(),
-                Some(Component::Prefix(p)) if p.kind().is_verbatim()
-            );
-            validate_windows_component(&leaf.to_string_lossy(), is_verbatim)?;
-        }
+        validate_windows_component(&leaf.to_string_lossy(), is_verbatim_path(path))?;
         let canon_parent = self.check_canonical(parent)?;
         let candidate = canon_parent.join(leaf);
         match std::fs::symlink_metadata(&candidate) {
@@ -548,29 +548,7 @@ impl Policy {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        let key = path_key(&candidate);
-        if self.denied.iter().any(|denied| denied.contains(&key)) {
-            return Err(Failure::new(
-                Code::PermissionDenied,
-                "Path is outside granted workspaces or belongs to protected executor data",
-                "Choose a granted workspace path outside protected executor data.",
-            ));
-        }
-        if !self.roots.iter().any(|root| root.contains(&key)) {
-            let granted = self
-                .display_roots
-                .iter()
-                .map(|r| r.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(Failure::new(
-                Code::PermissionDenied,
-                "Path is outside granted workspaces or belongs to protected executor data",
-                format!(
-                    "Granted roots: [{granted}]. Use a path inside a granted root, or add a root via Web UI / `reach token roots`."
-                ),
-            ));
-        }
+        self.check_normalized_access(&candidate)?;
         Ok(candidate)
     }
     /// True if any denied path lies strictly inside `canon_dir` (which has already passed `check_canonical`).
@@ -580,9 +558,7 @@ impl Policy {
             return false;
         }
         let dir = Prefix::from_path(canon_dir);
-        self.denied
-            .iter()
-            .any(|d| d.exact == dir.exact || d.exact.starts_with(&dir.dir))
+        self.denied.iter().any(|d| dir.contains(&d.exact))
     }
     pub fn allows_walk(&self, path: &Path) -> bool {
         let key = path_key(path);
@@ -595,8 +571,8 @@ impl Policy {
 mod tests {
     use super::*;
 
-    fn test_policy(project: &Path, state: &Path, auth: &Path) -> Policy {
-        let c = crate::Config {
+    fn test_config(project: &Path, state: &Path, auth: &Path) -> crate::Config {
+        crate::Config {
             listen: "127.0.0.1:1".parse().unwrap(),
             auth_file: auth.to_path_buf(),
             default_cwd: project.to_path_buf(),
@@ -610,8 +586,15 @@ mod tests {
             durability: Default::default(),
             js_engine: Default::default(),
             default_max_output_tokens: None,
-        };
-        Policy::new(&c, &crate::auth::Principal::full("a")).unwrap()
+        }
+    }
+
+    fn test_policy(project: &Path, state: &Path, auth: &Path) -> Policy {
+        Policy::new(
+            &test_config(project, state, auth),
+            &crate::auth::Principal::full("a"),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -706,21 +689,7 @@ mod tests {
         // Denied leaf is refused.
         let denied_dir = project.join("denied_sub");
         std::fs::create_dir_all(&denied_dir).unwrap();
-        let mut c = crate::Config {
-            listen: "127.0.0.1:1".parse().unwrap(),
-            auth_file: auth,
-            default_cwd: project.clone(),
-            state_dir: state,
-            ssh: None,
-            requests_per_minute: 240,
-            admin: None,
-            protected_paths: vec![denied_dir.clone()],
-            shell: Default::default(),
-            exec_limits: Default::default(),
-            durability: Default::default(),
-            js_engine: Default::default(),
-            default_max_output_tokens: None,
-        };
+        let mut c = test_config(&project, &state, &auth);
         c.protected_paths.push(denied_dir.clone());
         let p2 = Policy::new(&c, &crate::auth::Principal::full("a")).unwrap();
         let err = p2.check_canonical_no_follow_leaf(&denied_dir).unwrap_err();
@@ -783,20 +752,11 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::create_dir_all(&state_dir).unwrap();
 
-        let make_cfg = |default_cwd: PathBuf| crate::Config {
-            listen: "127.0.0.1:1".parse().unwrap(),
-            auth_file: state_dir.join("credentials.json"),
-            default_cwd,
-            state_dir: state_dir.clone(),
-            ssh: None,
-            requests_per_minute: 240,
-            admin: None,
-            protected_paths: vec![protected_b.clone()],
-            shell: Default::default(),
-            exec_limits: Default::default(),
-            durability: Default::default(),
-            js_engine: Default::default(),
-            default_max_output_tokens: None,
+        let auth_file = state_dir.join("credentials.json");
+        let make_cfg = |default_cwd: PathBuf| {
+            let mut c = test_config(&default_cwd, &state_dir, &auth_file);
+            c.protected_paths = vec![protected_b.clone()];
+            c
         };
         let make_principal = |roots: Vec<PathBuf>| crate::auth::Principal {
             credential_id: "cred1".into(),
@@ -846,24 +806,11 @@ mod tests {
         std::fs::write(&auth_file, b"{}").unwrap();
         std::fs::write(&tickets_file, b"{}").unwrap();
 
-        let cfg = crate::Config {
-            listen: "127.0.0.1:1".parse().unwrap(),
-            auth_file: auth_file.clone(),
-            default_cwd: workspace.clone(),
-            state_dir,
-            ssh: None,
-            requests_per_minute: 240,
-            admin: Some(crate::config::AdminConfig {
-                listen: "127.0.0.1:2".parse().unwrap(),
-                tickets_file: tickets_file.clone(),
-            }),
-            protected_paths: vec![],
-            shell: Default::default(),
-            exec_limits: Default::default(),
-            durability: Default::default(),
-            js_engine: Default::default(),
-            default_max_output_tokens: None,
-        };
+        let mut cfg = test_config(&workspace, &state_dir, &auth_file);
+        cfg.admin = Some(crate::config::AdminConfig {
+            listen: "127.0.0.1:2".parse().unwrap(),
+            tickets_file: tickets_file.clone(),
+        });
         let pol = Policy::new(&cfg, &crate::auth::Principal::full("a")).unwrap();
         assert_eq!(
             pol.check(&crate::auth::lock_path_for(&auth_file))
@@ -892,21 +839,9 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::create_dir_all(&state_dir).unwrap();
 
-        let cfg = crate::Config {
-            listen: "127.0.0.1:1".parse().unwrap(),
-            auth_file: state_dir.join("credentials.json"),
-            default_cwd: outside,
-            state_dir,
-            ssh: None,
-            requests_per_minute: 240,
-            admin: None,
-            protected_paths: vec![denied_root.clone()],
-            shell: Default::default(),
-            exec_limits: Default::default(),
-            durability: Default::default(),
-            js_engine: Default::default(),
-            default_max_output_tokens: None,
-        };
+        let auth_file = state_dir.join("credentials.json");
+        let mut cfg = test_config(&outside, &state_dir, &auth_file);
+        cfg.protected_paths = vec![denied_root.clone()];
         let base = BasePolicy::new(&cfg).unwrap();
 
         // roots[0] is denied, roots[1] is missing, roots[2] is a valid permitted directory.

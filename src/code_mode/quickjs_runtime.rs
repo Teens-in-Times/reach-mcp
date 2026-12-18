@@ -36,6 +36,7 @@ use tokio::sync::mpsc as tokio_mpsc;
 
 const QUICKJS_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const QUICKJS_MAX_STACK_BYTES: usize = 512 * 1024;
+const OOM_ERROR_TEXT: &str = "JavaScript heap memory limit exceeded";
 
 struct DenyResolver;
 impl Resolver for DenyResolver {
@@ -104,6 +105,31 @@ impl<'js> QjsState<'js> {
         self.pending_timeouts.clear();
     }
 
+    fn prune_cancelled_timers(&mut self) {
+        while let Some(&Reverse((_, id))) = self.timer_heap.peek() {
+            if self.pending_timeouts.contains_key(&id) {
+                break;
+            }
+            self.timer_heap.pop();
+        }
+    }
+
+    fn pop_due_timeout(&mut self, now: Instant) -> Option<Function<'js>> {
+        self.prune_cancelled_timers();
+        if let Some(&Reverse((when, id))) = self.timer_heap.peek()
+            && when <= now
+        {
+            self.timer_heap.pop();
+            return self.pending_timeouts.remove(&id);
+        }
+        None
+    }
+
+    fn next_timeout_deadline(&mut self) -> Option<Instant> {
+        self.prune_cancelled_timers();
+        self.timer_heap.peek().map(|&Reverse((when, _))| when)
+    }
+
     fn mark_truncated(&mut self) {
         if self.exit_requested {
             return;
@@ -121,6 +147,16 @@ impl<'js> QjsState<'js> {
             MAX_CELL_TEXT_BYTES
                 .saturating_sub(self.emitted_text_bytes)
                 .min(MAX_SINGLE_TEXT_BYTES)
+        }
+    }
+
+    fn take_text_budget(&mut self) -> Option<usize> {
+        let r = self.remaining_text_budget();
+        if r == 0 {
+            self.mark_truncated();
+            None
+        } else {
+            Some(r)
         }
     }
 
@@ -458,53 +494,71 @@ fn value_to_js_string<'js>(
     }
 }
 
+#[inline]
+fn is_oom_message(msg: &str) -> bool {
+    msg.to_ascii_lowercase().contains("out of memory")
+}
+
+#[inline]
+fn finalize_error_text(text: &str) -> String {
+    if is_oom_message(text) {
+        OOM_ERROR_TEXT.to_string()
+    } else {
+        truncate_utf8(text, MAX_ERROR_TEXT_BYTES).0
+    }
+}
+
+fn format_js_exception<'js>(ctx: &Ctx<'js>, exc: &Exception<'js>) -> String {
+    let name: String = match exc.as_object().get::<_, Value<'js>>("name") {
+        Ok(nv) => {
+            if nv.is_undefined() {
+                "Error".to_string()
+            } else {
+                value_to_js_string(ctx, &nv, 256)
+                    .map(|(s, _)| s)
+                    .unwrap_or_else(|| "Error".to_string())
+            }
+        }
+        Err(_) => {
+            let _ = ctx.catch();
+            "Error".to_string()
+        }
+    };
+    let msg = exc.message().unwrap_or_default();
+    let _ = ctx.catch();
+    if is_oom_message(&msg) {
+        return OOM_ERROR_TEXT.to_string();
+    }
+    if name == "InternalError" && msg.contains("interrupted") {
+        return "JavaScript execution terminated".to_string();
+    }
+    let header = if msg.is_empty() {
+        if name == "AggregateError" {
+            "AggregateError: All promises were rejected".to_string()
+        } else {
+            name
+        }
+    } else {
+        format!("{name}: {msg}")
+    };
+    let stack_opt = exc.stack();
+    let _ = ctx.catch();
+    let full = match stack_opt {
+        Some(stack) if !stack.trim().is_empty() => {
+            if stack.starts_with(&header) {
+                stack
+            } else {
+                format!("{header}\n{}", stack.trim_end())
+            }
+        }
+        _ => header,
+    };
+    truncate_utf8(&full, MAX_ERROR_TEXT_BYTES).0
+}
+
 fn format_exception_value<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> String {
     if let Some(exc) = val.as_exception() {
-        let name: String = match exc.as_object().get::<_, Value<'js>>("name") {
-            Ok(nv) => {
-                if nv.is_undefined() {
-                    "Error".to_string()
-                } else {
-                    value_to_js_string(ctx, &nv, 256)
-                        .map(|(s, _)| s)
-                        .unwrap_or_else(|| "Error".to_string())
-                }
-            }
-            Err(_) => {
-                let _ = ctx.catch();
-                "Error".to_string()
-            }
-        };
-        let msg = exc.message().unwrap_or_default();
-        let _ = ctx.catch();
-        if msg.to_ascii_lowercase().contains("out of memory") {
-            return "JavaScript heap memory limit exceeded".to_string();
-        }
-        if name == "InternalError" && msg.contains("interrupted") {
-            return "JavaScript execution terminated".to_string();
-        }
-        let header = if msg.is_empty() {
-            if name == "AggregateError" {
-                "AggregateError: All promises were rejected".to_string()
-            } else {
-                name
-            }
-        } else {
-            format!("{name}: {msg}")
-        };
-        let stack_opt = exc.stack();
-        let _ = ctx.catch();
-        let full = match stack_opt {
-            Some(stack) if !stack.trim().is_empty() => {
-                if stack.starts_with(&header) {
-                    stack
-                } else {
-                    format!("{header}\n{}", stack.trim_end())
-                }
-            }
-            _ => header,
-        };
-        return truncate_utf8(&full, MAX_ERROR_TEXT_BYTES).0;
+        return format_js_exception(ctx, exc);
     }
     if let Some(obj) = val.as_object() {
         match obj.get::<_, Value<'js>>("stack") {
@@ -522,10 +576,7 @@ fn format_exception_value<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> String {
                     } else {
                         stack
                     };
-                    if full.to_ascii_lowercase().contains("out of memory") {
-                        return "JavaScript heap memory limit exceeded".to_string();
-                    }
-                    return truncate_utf8(&full, MAX_ERROR_TEXT_BYTES).0;
+                    return finalize_error_text(&full);
                 }
                 let _ = ctx.catch();
             }
@@ -537,27 +588,17 @@ fn format_exception_value<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> String {
     let raw = value_to_js_string(ctx, &val, MAX_ERROR_TEXT_BYTES)
         .map(|(s, _)| s)
         .unwrap_or_else(|| "JavaScript error".to_string());
-    if raw.to_ascii_lowercase().contains("out of memory") {
-        return "JavaScript heap memory limit exceeded".to_string();
-    }
-    truncate_utf8(&raw, MAX_ERROR_TEXT_BYTES).0
+    finalize_error_text(&raw)
 }
 
 fn format_qjs_err<'js>(ctx: &Ctx<'js>, err: QjsError) -> String {
     match err {
-        QjsError::Allocation => "JavaScript heap memory limit exceeded".to_string(),
+        QjsError::Allocation => OOM_ERROR_TEXT.to_string(),
         QjsError::Exception => {
             let val = ctx.catch();
             format_exception_value(ctx, val)
         }
-        other => {
-            let s = other.to_string();
-            if s.to_ascii_lowercase().contains("out of memory") {
-                "JavaScript heap memory limit exceeded".to_string()
-            } else {
-                truncate_utf8(&s, MAX_ERROR_TEXT_BYTES).0
-            }
-        }
+        other => finalize_error_text(&other.to_string()),
     }
 }
 
@@ -638,30 +679,19 @@ fn parse_qjs_image_object<'js>(ctx: &Ctx<'js>, obj: &Object<'js>) -> Result<Outp
     validate_image_item(&mime, &data).map_err(|e| Exception::throw_type(ctx, &e))
 }
 
-fn install_globals<'js>(
+fn install_output_globals<'js>(
     ctx: &Ctx<'js>,
+    global: &Object<'js>,
     state: &Rc<RefCell<QjsState<'js>>>,
-    inputs: &[(String, String)],
-) -> Result<(), String> {
-    let global = ctx.globals();
-    for forbidden in ["console", "Atomics", "SharedArrayBuffer", "WebAssembly"] {
-        let _ = global.remove(forbidden);
-    }
-
+) -> rquickjs::Result<()> {
     // text(value) — helpers.js wraps variadic text(...args) over this fast-path native emitter.
     {
         let st = Rc::clone(state);
         let f = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
-                let remain = {
-                    let mut s = st.borrow_mut();
-                    let r = s.remaining_text_budget();
-                    if r == 0 {
-                        s.mark_truncated();
-                        return Ok(());
-                    }
-                    r
+                let Some(remain) = st.borrow_mut().take_text_budget() else {
+                    return Ok(());
                 };
                 let val = args
                     .0
@@ -711,9 +741,8 @@ fn install_globals<'js>(
                     Err(e) => Err(e),
                 }
             },
-        )
-        .map_err(|e| format_qjs_err(ctx, e))?;
-        global.set("text", f).map_err(|e| format_qjs_err(ctx, e))?;
+        )?;
+        global.set("text", f)?;
     }
 
     // content(block) — helpers.js handles iterables and invokes this per block.
@@ -740,14 +769,8 @@ fn install_globals<'js>(
                 let kind = get_qjs_string_prop(&ctx, &obj, "type", 64)?.unwrap_or_default();
                 match kind.as_str() {
                     "text" => {
-                        let remain = {
-                            let mut s = st.borrow_mut();
-                            let r = s.remaining_text_budget();
-                            if r == 0 {
-                                s.mark_truncated();
-                                return Ok(());
-                            }
-                            r
+                        let Some(remain) = st.borrow_mut().take_text_budget() else {
+                            return Ok(());
                         };
                         let tv: Value<'js> = obj.get("text")?;
                         let Some(s) = tv.as_string() else {
@@ -771,11 +794,8 @@ fn install_globals<'js>(
                     )),
                 }
             },
-        )
-        .map_err(|e| format_qjs_err(ctx, e))?;
-        global
-            .set("content", f)
-            .map_err(|e| format_qjs_err(ctx, e))?;
+        )?;
+        global.set("content", f)?;
     }
 
     // image(item)
@@ -810,85 +830,98 @@ fn install_globals<'js>(
                 st.borrow_mut().emit_image(item);
                 Ok(())
             },
-        )
-        .map_err(|e| format_qjs_err(ctx, e))?;
-        global.set("image", f).map_err(|e| format_qjs_err(ctx, e))?;
+        )?;
+        global.set("image", f)?;
     }
 
+    Ok(())
+}
+
+fn install_store_globals<'js>(
+    ctx: &Ctx<'js>,
+    global: &Object<'js>,
+    state: &Rc<RefCell<QjsState<'js>>>,
+) -> rquickjs::Result<()> {
     // store(key, value) — undefined deletes key
     {
         let st = Rc::clone(state);
-        let f = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
-            let mut it = args.0.into_iter();
-            let key_val = it.next().unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-            let key_str = Coerced::<rquickjs::String<'js>>::from_js(&ctx, key_val)?.0;
-            let key = qjs_string_bounded(
-                &ctx,
-                &key_str,
-                MAX_STORE_KEY_BYTES,
-                &format!("store() key exceeds {MAX_STORE_KEY_BYTES} bytes"),
-            )?;
-            let val = it.next().unwrap_or_else(|| Value::new_undefined(ctx.clone()));
-            if val.is_undefined() {
-                let mut s = st.borrow_mut();
-                if !s.exit_requested {
-                    if let Some((_, prev_b)) = s.stored_values.remove(&key) {
-                        s.stored_total_bytes =
-                            s.stored_total_bytes.saturating_sub(key.len() + prev_b);
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
+                let mut it = args.0.into_iter();
+                let key_val = it
+                    .next()
+                    .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+                let key_str = Coerced::<rquickjs::String<'js>>::from_js(&ctx, key_val)?.0;
+                let key = qjs_string_bounded(
+                    &ctx,
+                    &key_str,
+                    MAX_STORE_KEY_BYTES,
+                    &format!("store() key exceeds {MAX_STORE_KEY_BYTES} bytes"),
+                )?;
+                let val = it
+                    .next()
+                    .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
+                if val.is_undefined() {
+                    let mut s = st.borrow_mut();
+                    if !s.exit_requested {
+                        if let Some((_, prev_b)) = s.stored_values.remove(&key) {
+                            s.stored_total_bytes =
+                                s.stored_total_bytes.saturating_sub(key.len() + prev_b);
+                        }
+                        if s.initial_store_keys.contains(&key) {
+                            s.stored_write_seq += 1;
+                            let seq = s.stored_write_seq;
+                            s.stored_writes.insert(key, (None, seq));
+                        } else {
+                            s.stored_writes.remove(&key);
+                        }
                     }
-                    if s.initial_store_keys.contains(&key) {
-                        s.stored_write_seq += 1;
-                        let seq = s.stored_write_seq;
-                        s.stored_writes.insert(key, (None, seq));
-                    } else {
-                        s.stored_writes.remove(&key);
-                    }
+                    return Ok(());
                 }
-                return Ok(());
-            }
-            let Some((raw_val, val_bytes)) = qjs_to_raw_json(&ctx, val, MAX_STORED_VALUE_BYTES)?
-            else {
-                return Err(Exception::throw_type(
-                    &ctx,
-                    &format!(
-                        "Unable to store {key:?}: only plain JSON-serializable values can be stored"
-                    ),
-                ));
-            };
-            let mut s = st.borrow_mut();
-            if s.exit_requested {
-                return Ok(());
-            }
-            let prev_bytes = s
-                .stored_values
-                .get(&key)
-                .map_or(0, |(_, b)| key.len() + *b);
-            let next_bytes =
-                s.stored_total_bytes.saturating_sub(prev_bytes) + key.len() + val_bytes;
-            let is_new = !s.stored_values.contains_key(&key);
-            if is_new && s.stored_values.len() >= MAX_STORE_KEYS_PER_PRINCIPAL {
-                return Err(Exception::throw_type(
-                    &ctx,
-                    &format!("store() key limit exceeded ({MAX_STORE_KEYS_PER_PRINCIPAL} keys)"),
-                ));
-            }
-            if next_bytes > MAX_STORE_BYTES_PER_PRINCIPAL {
-                return Err(Exception::throw_type(
-                    &ctx,
-                    "store() total memory limit exceeded (4 MiB)",
-                ));
-            }
-            s.stored_total_bytes = next_bytes;
-            s.stored_write_seq += 1;
-            let seq = s.stored_write_seq;
-            let val = Arc::new(raw_val);
-            s.stored_values
-                .insert(key.clone(), (Arc::clone(&val), val_bytes));
-            s.stored_writes.insert(key, (Some((val, val_bytes)), seq));
-            Ok(())
-        })
-        .map_err(|e| format_qjs_err(ctx, e))?;
-        global.set("store", f).map_err(|e| format_qjs_err(ctx, e))?;
+                let Some((raw_val, val_bytes)) =
+                    qjs_to_raw_json(&ctx, val, MAX_STORED_VALUE_BYTES)?
+                else {
+                    return Err(Exception::throw_type(
+                        &ctx,
+                        &format!(
+                            "Unable to store {key:?}: only plain JSON-serializable values can be stored"
+                        ),
+                    ));
+                };
+                let mut s = st.borrow_mut();
+                if s.exit_requested {
+                    return Ok(());
+                }
+                let prev_bytes = s.stored_values.get(&key).map_or(0, |(_, b)| key.len() + *b);
+                let next_bytes =
+                    s.stored_total_bytes.saturating_sub(prev_bytes) + key.len() + val_bytes;
+                let is_new = !s.stored_values.contains_key(&key);
+                if is_new && s.stored_values.len() >= MAX_STORE_KEYS_PER_PRINCIPAL {
+                    return Err(Exception::throw_type(
+                        &ctx,
+                        &format!(
+                            "store() key limit exceeded ({MAX_STORE_KEYS_PER_PRINCIPAL} keys)"
+                        ),
+                    ));
+                }
+                if next_bytes > MAX_STORE_BYTES_PER_PRINCIPAL {
+                    return Err(Exception::throw_type(
+                        &ctx,
+                        "store() total memory limit exceeded (4 MiB)",
+                    ));
+                }
+                s.stored_total_bytes = next_bytes;
+                s.stored_write_seq += 1;
+                let seq = s.stored_write_seq;
+                let val = Arc::new(raw_val);
+                s.stored_values
+                    .insert(key.clone(), (Arc::clone(&val), val_bytes));
+                s.stored_writes.insert(key, (Some((val, val_bytes)), seq));
+                Ok(())
+            },
+        )?;
+        global.set("store", f)?;
     }
 
     // load(key)
@@ -919,9 +952,8 @@ fn install_globals<'js>(
                     None => Ok(Value::new_undefined(ctx)),
                 }
             },
-        )
-        .map_err(|e| format_qjs_err(ctx, e))?;
-        global.set("load", f).map_err(|e| format_qjs_err(ctx, e))?;
+        )?;
+        global.set("load", f)?;
     }
 
     // store_keys()
@@ -938,13 +970,18 @@ fn install_globals<'js>(
                 }
                 Ok(arr)
             },
-        )
-        .map_err(|e| format_qjs_err(ctx, e))?;
-        global
-            .set("store_keys", f)
-            .map_err(|e| format_qjs_err(ctx, e))?;
+        )?;
+        global.set("store_keys", f)?;
     }
 
+    Ok(())
+}
+
+fn install_control_and_timer_globals<'js>(
+    ctx: &Ctx<'js>,
+    global: &Object<'js>,
+    state: &Rc<RefCell<QjsState<'js>>>,
+) -> rquickjs::Result<()> {
     // yield_control()
     {
         let st = Rc::clone(state);
@@ -956,11 +993,8 @@ fn install_globals<'js>(
                     s.event_sink.send(RuntimeEvent::YieldRequested);
                 }
             }
-        })
-        .map_err(|e| format_qjs_err(ctx, e))?;
-        global
-            .set("yield_control", f)
-            .map_err(|e| format_qjs_err(ctx, e))?;
+        })?;
+        global.set("yield_control", f)?;
     }
 
     // exit()
@@ -981,65 +1015,64 @@ fn install_globals<'js>(
             } else {
                 Err(Exception::throw_internal(&ctx, "exit"))
             }
-        })
-        .map_err(|e| format_qjs_err(ctx, e))?;
-        global.set("exit", f).map_err(|e| format_qjs_err(ctx, e))?;
+        })?;
+        global.set("exit", f)?;
     }
 
     // setTimeout(cb, ms?)
     {
         let st = Rc::clone(state);
-        let f = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<f64> {
-            let mut it = args.0.into_iter();
-            let Some(cb_val) = it.next() else {
-                return Err(Exception::throw_type(
-                    &ctx,
-                    "setTimeout expects a function callback",
-                ));
-            };
-            let Some(cb) = cb_val.into_function() else {
-                return Err(Exception::throw_type(
-                    &ctx,
-                    "setTimeout expects a function callback",
-                ));
-            };
-            let delay_ms = match it.next() {
-                Some(v) if !v.is_undefined() => {
-                    let n = Coerced::<f64>::from_js(&ctx, v)?.0;
-                    if n.is_finite() && n > 0.0 {
-                        n.trunc().min(600_000.0) as u64
-                    } else {
-                        0
+        let f = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<f64> {
+                let mut it = args.0.into_iter();
+                let Some(cb_val) = it.next() else {
+                    return Err(Exception::throw_type(
+                        &ctx,
+                        "setTimeout expects a function callback",
+                    ));
+                };
+                let Some(cb) = cb_val.into_function() else {
+                    return Err(Exception::throw_type(
+                        &ctx,
+                        "setTimeout expects a function callback",
+                    ));
+                };
+                let delay_ms = match it.next() {
+                    Some(v) if !v.is_undefined() => {
+                        let n = Coerced::<f64>::from_js(&ctx, v)?.0;
+                        if n.is_finite() && n > 0.0 {
+                            n.trunc().min(600_000.0) as u64
+                        } else {
+                            0
+                        }
                     }
+                    _ => 0,
+                };
+                let mut s = st.borrow_mut();
+                if s.exit_requested {
+                    return Ok(0.0);
                 }
-                _ => 0,
-            };
-            let mut s = st.borrow_mut();
-            if s.exit_requested {
-                return Ok(0.0);
-            }
-            if s.pending_timeouts.len() >= MAX_PENDING_TIMEOUTS
-                || s.total_timeouts >= MAX_TOTAL_TIMEOUTS
-            {
-                return Err(Exception::throw_type(
-                    &ctx,
-                    &format!(
-                        "setTimeout limit exceeded (max {MAX_PENDING_TIMEOUTS} pending / {MAX_TOTAL_TIMEOUTS} total)"
-                    ),
-                ));
-            }
-            let id = s.next_timeout_id;
-            s.next_timeout_id += 1;
-            s.total_timeouts += 1;
-            let fire_at = Instant::now() + Duration::from_millis(delay_ms);
-            s.pending_timeouts.insert(id, cb);
-            s.timer_heap.push(Reverse((fire_at, id)));
-            Ok(id as f64)
-        })
-        .map_err(|e| format_qjs_err(ctx, e))?;
-        global
-            .set("setTimeout", f)
-            .map_err(|e| format_qjs_err(ctx, e))?;
+                if s.pending_timeouts.len() >= MAX_PENDING_TIMEOUTS
+                    || s.total_timeouts >= MAX_TOTAL_TIMEOUTS
+                {
+                    return Err(Exception::throw_type(
+                        &ctx,
+                        &format!(
+                            "setTimeout limit exceeded (max {MAX_PENDING_TIMEOUTS} pending / {MAX_TOTAL_TIMEOUTS} total)"
+                        ),
+                    ));
+                }
+                let id = s.next_timeout_id;
+                s.next_timeout_id += 1;
+                s.total_timeouts += 1;
+                let fire_at = Instant::now() + Duration::from_millis(delay_ms);
+                s.pending_timeouts.insert(id, cb);
+                s.timer_heap.push(Reverse((fire_at, id)));
+                Ok(id as f64)
+            },
+        )?;
+        global.set("setTimeout", f)?;
     }
 
     // clearTimeout(id?)
@@ -1060,147 +1093,166 @@ fn install_globals<'js>(
                 }
                 Ok(())
             },
-        )
-        .map_err(|e| format_qjs_err(ctx, e))?;
-        global
-            .set("clearTimeout", f)
-            .map_err(|e| format_qjs_err(ctx, e))?;
+        )?;
+        global.set("clearTimeout", f)?;
     }
 
     // performance.now()
     {
         let st = Rc::clone(state);
-        let perf = Object::new(ctx.clone()).map_err(|e| format_qjs_err(ctx, e))?;
+        let perf = Object::new(ctx.clone())?;
         let now_fn = Function::new(ctx.clone(), move || -> f64 {
             st.borrow().started_at.elapsed().as_secs_f64() * 1000.0
-        })
-        .map_err(|e| format_qjs_err(ctx, e))?;
-        perf.set("now", now_fn)
-            .map_err(|e| format_qjs_err(ctx, e))?;
-        let freeze: Function<'js> = ctx
-            .eval("Object.freeze")
-            .map_err(|e| format_qjs_err(ctx, e))?;
-        let frozen_perf: Value<'js> = freeze.call((perf,)).map_err(|e| format_qjs_err(ctx, e))?;
-        global
-            .set("performance", frozen_perf)
-            .map_err(|e| format_qjs_err(ctx, e))?;
+        })?;
+        perf.set("now", now_fn)?;
+        let freeze: Function<'js> = ctx.eval("Object.freeze")?;
+        let frozen_perf: Value<'js> = freeze.call((perf,))?;
+        global.set("performance", frozen_perf)?;
     }
-
-    // tools object & ALL_TOOLS metadata
-    {
-        let enabled = Arc::clone(&state.borrow().enabled_tools);
-        let tools_obj = Object::new(ctx.clone()).map_err(|e| format_qjs_err(ctx, e))?;
-        for (idx, spec) in enabled.iter().enumerate() {
-            let st = Rc::clone(state);
-            let tool_fn = Function::new(
-                ctx.clone(),
-                move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<Value<'js>> {
-                    let (input, input_bytes) = match args.0.into_iter().next() {
-                        Some(v) if !v.is_undefined() => {
-                            match qjs_to_raw_json(&ctx, v, MAX_TOOL_INPUT_BYTES)? {
-                                Some(pair) => pair,
-                                None => (empty_raw_object(), 2),
-                            }
-                        }
-                        _ => (empty_raw_object(), 2),
-                    };
-                    let (promise, resolve, reject) = ctx.promise()?;
-                    let mut s = st.borrow_mut();
-                    if s.exit_requested {
-                        return promise.into_js(&ctx);
-                    }
-                    if s.total_tool_calls >= MAX_NESTED_TOOL_CALLS {
-                        return Err(Exception::throw_type(
-                            &ctx,
-                            &format!("nested tool call limit exceeded ({MAX_NESTED_TOOL_CALLS})"),
-                        ));
-                    }
-                    if s.pending_tool_input_bytes.saturating_add(input_bytes)
-                        > MAX_PENDING_HOST_BYTES_PER_CELL
-                    {
-                        return Err(Exception::throw_type(
-                            &ctx,
-                            &format!(
-                                "pending nested tool input buffer exceeded ({MAX_PENDING_HOST_BYTES_PER_CELL} bytes); await existing calls first"
-                            ),
-                        ));
-                    }
-                    let Some(spec) = s.enabled_tools.get(idx) else {
-                        return Err(Exception::throw_type(&ctx, "tool index out of range"));
-                    };
-                    let op_name = spec.op_name.clone();
-                    let id = format!("t-{}", s.next_tool_call_id);
-                    s.next_tool_call_id += 1;
-                    s.total_tool_calls += 1;
-                    s.pending_tool_input_bytes =
-                        s.pending_tool_input_bytes.saturating_add(input_bytes);
-                    s.pending_tool_calls
-                        .insert(id.clone(), (resolve, reject, input_bytes));
-                    s.event_sink.send(RuntimeEvent::ToolCall {
-                        id,
-                        op_name,
-                        input,
-                        input_bytes,
-                    });
-                    promise.into_js(&ctx)
-                },
-            )
-            .map_err(|e| format_qjs_err(ctx, e))?;
-            tools_obj
-                .set(spec.js_name.as_str(), tool_fn)
-                .map_err(|e| format_qjs_err(ctx, e))?;
-        }
-        global
-            .set("tools", tools_obj)
-            .map_err(|e| format_qjs_err(ctx, e))?;
-
-        #[derive(Serialize)]
-        struct AllToolEntry<'a> {
-            name: &'a str,
-            description: &'a str,
-            signature: &'a str,
-            read_only: bool,
-            cold: bool,
-            #[serde(skip_serializing_if = "Vec::is_empty")]
-            params: &'a Vec<(String, String)>,
-        }
-        let arr: Vec<AllToolEntry<'_>> = enabled
-            .iter()
-            .map(|t| AllToolEntry {
-                name: &t.js_name,
-                description: &t.description,
-                signature: if t.full_ts_signature.is_empty() {
-                    &t.ts_signature
-                } else {
-                    &t.full_ts_signature
-                },
-                read_only: t.read_only,
-                cold: t.cold,
-                params: &t.params,
-            })
-            .collect();
-        let json = serde_json::to_string(&arr).map_err(|e| e.to_string())?;
-        let js_arr = ctx.json_parse(json).map_err(|e| format_qjs_err(ctx, e))?;
-        global
-            .set("ALL_TOOLS", js_arr)
-            .map_err(|e| format_qjs_err(ctx, e))?;
-    }
-
-    // Run shared helpers.js and install frozen strict INPUTS proxy.
-    let installer: Function<'js> = ctx
-        .eval(include_str!("helpers.js"))
-        .map_err(|e| format_qjs_err(ctx, e))?;
-    let raw_inputs = Object::new_proto(ctx.clone(), None).map_err(|e| format_qjs_err(ctx, e))?;
-    for (k, v) in inputs {
-        raw_inputs
-            .set(k.as_str(), v.as_str())
-            .map_err(|e| format_qjs_err(ctx, e))?;
-    }
-    installer
-        .call::<_, ()>((raw_inputs,))
-        .map_err(|e| format_qjs_err(ctx, e))?;
 
     Ok(())
+}
+
+fn serialize_all_tools(enabled: &[ToolSpecEntry]) -> Result<String, String> {
+    #[derive(Serialize)]
+    struct AllToolEntry<'a> {
+        name: &'a str,
+        description: &'a str,
+        signature: &'a str,
+        read_only: bool,
+        cold: bool,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        params: &'a Vec<(String, String)>,
+    }
+    let arr: Vec<AllToolEntry<'_>> = enabled
+        .iter()
+        .map(|t| AllToolEntry {
+            name: &t.js_name,
+            description: &t.description,
+            signature: if t.full_ts_signature.is_empty() {
+                &t.ts_signature
+            } else {
+                &t.full_ts_signature
+            },
+            read_only: t.read_only,
+            cold: t.cold,
+            params: &t.params,
+        })
+        .collect();
+    serde_json::to_string(&arr).map_err(|e| e.to_string())
+}
+
+fn install_tools_globals<'js>(
+    ctx: &Ctx<'js>,
+    global: &Object<'js>,
+    state: &Rc<RefCell<QjsState<'js>>>,
+    enabled: &Arc<Vec<ToolSpecEntry>>,
+    all_tools_json: &str,
+) -> rquickjs::Result<()> {
+    let tools_obj = Object::new(ctx.clone())?;
+    for (idx, spec) in enabled.iter().enumerate() {
+        let st = Rc::clone(state);
+        let tool_fn = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+                let (input, input_bytes) = match args.0.into_iter().next() {
+                    Some(v) if !v.is_undefined() => {
+                        match qjs_to_raw_json(&ctx, v, MAX_TOOL_INPUT_BYTES)? {
+                            Some(pair) => pair,
+                            None => (empty_raw_object(), 2),
+                        }
+                    }
+                    _ => (empty_raw_object(), 2),
+                };
+                let (promise, resolve, reject) = ctx.promise()?;
+                let mut s = st.borrow_mut();
+                if s.exit_requested {
+                    return promise.into_js(&ctx);
+                }
+                if s.total_tool_calls >= MAX_NESTED_TOOL_CALLS {
+                    return Err(Exception::throw_type(
+                        &ctx,
+                        &format!("nested tool call limit exceeded ({MAX_NESTED_TOOL_CALLS})"),
+                    ));
+                }
+                if s.pending_tool_input_bytes.saturating_add(input_bytes)
+                    > MAX_PENDING_HOST_BYTES_PER_CELL
+                {
+                    return Err(Exception::throw_type(
+                        &ctx,
+                        &format!(
+                            "pending nested tool input buffer exceeded ({MAX_PENDING_HOST_BYTES_PER_CELL} bytes); await existing calls first"
+                        ),
+                    ));
+                }
+                let Some(spec) = s.enabled_tools.get(idx) else {
+                    return Err(Exception::throw_type(&ctx, "tool index out of range"));
+                };
+                let op_name = spec.op_name.clone();
+                let id = format!("t-{}", s.next_tool_call_id);
+                s.next_tool_call_id += 1;
+                s.total_tool_calls += 1;
+                s.pending_tool_input_bytes = s.pending_tool_input_bytes.saturating_add(input_bytes);
+                s.pending_tool_calls
+                    .insert(id.clone(), (resolve, reject, input_bytes));
+                s.event_sink.send(RuntimeEvent::ToolCall {
+                    id,
+                    op_name,
+                    input,
+                    input_bytes,
+                });
+                promise.into_js(&ctx)
+            },
+        )?;
+        tools_obj.set(spec.js_name.as_str(), tool_fn)?;
+    }
+    global.set("tools", tools_obj)?;
+
+    let js_arr = ctx.json_parse(all_tools_json)?;
+    global.set("ALL_TOOLS", js_arr)?;
+    Ok(())
+}
+
+fn install_globals<'js>(
+    ctx: &Ctx<'js>,
+    state: &Rc<RefCell<QjsState<'js>>>,
+    inputs: &[(String, String)],
+) -> Result<(), String> {
+    let global = ctx.globals();
+    for forbidden in ["console", "Atomics", "SharedArrayBuffer", "WebAssembly"] {
+        let _ = global.remove(forbidden);
+    }
+
+    let enabled = Arc::clone(&state.borrow().enabled_tools);
+    let all_tools_json = serialize_all_tools(&enabled)?;
+
+    (move || -> rquickjs::Result<()> {
+        install_output_globals(ctx, &global, state)?;
+        install_store_globals(ctx, &global, state)?;
+        install_control_and_timer_globals(ctx, &global, state)?;
+        install_tools_globals(ctx, &global, state, &enabled, &all_tools_json)?;
+
+        // Run shared helpers.js and install frozen strict INPUTS proxy.
+        let installer: Function<'js> = ctx.eval(include_str!("helpers.js"))?;
+        let raw_inputs = Object::new_proto(ctx.clone(), None)?;
+        for (k, v) in inputs {
+            raw_inputs.set(k.as_str(), v.as_str())?;
+        }
+        installer.call::<_, ()>((raw_inputs,))?;
+        Ok(())
+    })()
+    .map_err(|e| format_qjs_err(ctx, e))
+}
+
+fn check_stopped(state: &Rc<RefCell<QjsState<'_>>>) -> Option<Option<String>> {
+    let s = state.borrow();
+    if s.exit_requested {
+        return Some(None);
+    }
+    if s.terminated_flag.load(Ordering::Acquire) {
+        return Some(Some("JavaScript execution terminated".to_string()));
+    }
+    None
 }
 
 fn check_module_done<'js>(
@@ -1208,37 +1260,20 @@ fn check_module_done<'js>(
     state: &Rc<RefCell<QjsState<'js>>>,
     module_promise: &rquickjs::Promise<'js>,
 ) -> Option<Option<String>> {
-    {
-        let s = state.borrow();
-        if s.exit_requested {
-            return Some(None);
-        }
-        if s.terminated_flag.load(Ordering::Acquire) {
-            return Some(Some("JavaScript execution terminated".to_string()));
-        }
+    if let Some(res) = check_stopped(state) {
+        return Some(res);
     }
     if let Err(job_err) = ctx.drain_jobs() {
-        let s = state.borrow();
-        if s.exit_requested {
-            return Some(None);
+        if let Some(res) = check_stopped(state) {
+            return Some(res);
         }
-        if s.terminated_flag.load(Ordering::Acquire) {
-            return Some(Some("JavaScript execution terminated".to_string()));
-        }
-        drop(s);
         return Some(Some(match job_err.into_value(ctx) {
             Ok(exc) => format_exception_value(ctx, exc),
             Err(e) => format_qjs_err(ctx, e),
         }));
     }
-    {
-        let s = state.borrow();
-        if s.exit_requested {
-            return Some(None);
-        }
-        if s.terminated_flag.load(Ordering::Acquire) {
-            return Some(Some("JavaScript execution terminated".to_string()));
-        }
+    if let Some(res) = check_stopped(state) {
+        return Some(res);
     }
     match module_promise.state() {
         PromiseState::Pending => None,
@@ -1313,6 +1348,15 @@ fn resolve_tool<'js>(
     Ok(())
 }
 
+fn finish_with_qjs_err<'js>(ctx: &Ctx<'js>, state: &Rc<RefCell<QjsState<'js>>>, err: QjsError) {
+    let err_text = if state.borrow().exit_requested {
+        None
+    } else {
+        Some(format_qjs_err(ctx, err))
+    };
+    state.borrow_mut().send_result(err_text);
+}
+
 fn drive_quickjs<'js>(
     ctx: &Ctx<'js>,
     state: &Rc<RefCell<QjsState<'js>>>,
@@ -1322,12 +1366,7 @@ fn drive_quickjs<'js>(
     let module_promise = match Module::evaluate(ctx.clone(), "exec_main.mjs", source.as_bytes()) {
         Ok(p) => p,
         Err(err) => {
-            let err_text = if state.borrow().exit_requested {
-                None
-            } else {
-                Some(format_qjs_err(ctx, err))
-            };
-            state.borrow_mut().send_result(err_text);
+            finish_with_qjs_err(ctx, state, err);
             return;
         }
     };
@@ -1340,36 +1379,15 @@ fn drive_quickjs<'js>(
     loop {
         // 1. Fire all due timers.
         loop {
-            let due_cb = {
-                let mut s = state.borrow_mut();
-                let now = Instant::now();
-                let mut found = None;
-                while let Some(&Reverse((when, id))) = s.timer_heap.peek() {
-                    if !s.pending_timeouts.contains_key(&id) {
-                        s.timer_heap.pop();
-                        continue;
-                    }
-                    if when <= now {
-                        s.timer_heap.pop();
-                        found = s.pending_timeouts.remove(&id);
-                        break;
-                    }
-                    break;
-                }
-                found
+            let Some(cb) = state.borrow_mut().pop_due_timeout(Instant::now()) else {
+                break;
             };
-            let Some(cb) = due_cb else { break };
             if state.borrow().terminated_flag.load(Ordering::Acquire) {
                 return;
             }
             state.borrow_mut().yield_sent_this_turn = false;
             if let Err(err) = cb.call::<_, ()>(()) {
-                let err_text = if state.borrow().exit_requested {
-                    None
-                } else {
-                    Some(format_qjs_err(ctx, err))
-                };
-                state.borrow_mut().send_result(err_text);
+                finish_with_qjs_err(ctx, state, err);
                 return;
             }
             if let Some(err_opt) = check_module_done(ctx, state, &module_promise) {
@@ -1382,18 +1400,7 @@ fn drive_quickjs<'js>(
         }
 
         // 2. Wait for next host command or earliest scheduled timer.
-        let next_deadline = {
-            let mut s = state.borrow_mut();
-            let mut out = None;
-            while let Some(&Reverse((when, id))) = s.timer_heap.peek() {
-                if s.pending_timeouts.contains_key(&id) {
-                    out = Some(when);
-                    break;
-                }
-                s.timer_heap.pop();
-            }
-            out
-        };
+        let next_deadline = state.borrow_mut().next_timeout_deadline();
         if next_deadline.is_none() && state.borrow().pending_tool_calls.is_empty() {
             state.borrow_mut().send_result(Some(
                 "Top-level await never settled (no pending tool calls or timers)".to_string(),

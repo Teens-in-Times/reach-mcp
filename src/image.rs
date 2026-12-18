@@ -51,6 +51,15 @@ impl Default for Options {
         }
     }
 }
+impl Options {
+    fn read_cap(self) -> usize {
+        if self.original {
+            MAX_WIRE_BYTES
+        } else {
+            MAX_SOURCE_BYTES
+        }
+    }
+}
 
 fn is_animated_webp(bytes: &[u8]) -> bool {
     if bytes.len() < 12 || !bytes.starts_with(b"RIFF") || &bytes[8..12] != b"WEBP" {
@@ -79,56 +88,17 @@ fn is_animated_webp(bytes: &[u8]) -> bool {
     false
 }
 
-pub fn load_open(path: PathBuf, file: std::fs::File) -> Result<Image> {
-    load_open_with_options(path, file, Options::default())
+fn decode_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    limits
 }
 
-pub fn load_open_with_options(path: PathBuf, file: std::fs::File, opts: Options) -> Result<Image> {
-    let read_cap = if opts.original {
-        MAX_WIRE_BYTES
-    } else {
-        MAX_SOURCE_BYTES
-    };
-    let cap = file
-        .metadata()
-        .ok()
-        .map_or(0, |m| (m.len() as usize).min(read_cap + 1));
-    let mut raw = Vec::with_capacity(cap);
-    file.take(read_cap as u64 + 1).read_to_end(&mut raw)?;
-    load_bytes_with_options(path, raw, opts)
-}
-
-pub fn load_bytes_with_options(path: PathBuf, raw: Vec<u8>, opts: Options) -> Result<Image> {
-    let read_cap = if opts.original {
-        MAX_WIRE_BYTES
-    } else {
-        MAX_SOURCE_BYTES
-    };
-    if raw.len() > read_cap {
-        return Err(Failure::invalid(if opts.original {
-            "Image exceeds 8 MiB (omit `original_image` to auto-resize)"
-        } else {
-            "Image exceeds 32 MiB"
-        }));
-    }
-    let orig_mime = detect_mime(&raw).ok_or_else(|| {
-        Failure::invalid("Unsupported image signature; use PNG, JPEG, GIF or WebP")
-    })?;
-    let sha256 = crate::files::hash(&raw);
-
-    let mut out_bytes = raw;
-    let mut out_mime = orig_mime.to_owned();
-
-    let decode_limits = || {
-        let mut limits = Limits::default();
-        limits.max_image_width = Some(MAX_IMAGE_DIM);
-        limits.max_image_height = Some(MAX_IMAGE_DIM);
-        limits.max_alloc = Some(MAX_DECODE_ALLOC);
-        limits
-    };
-
-    // Fast header-only dimension probe: reject invalid/zero headers and decompression bombs pre-decode.
-    let header_dims = image::ImageReader::new(Cursor::new(&out_bytes))
+// Fast header-only dimension probe: reject invalid/zero headers and decompression bombs pre-decode.
+fn probe_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
+    let header_dims = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()
         .and_then(|mut r| {
@@ -148,6 +118,95 @@ pub fn load_bytes_with_options(path: PathBuf, raw: Vec<u8>, opts: Options) -> Re
             "Image dimensions {ow}x{oh} exceed maximum allowed ({MAX_IMAGE_DIM}px per side, {MAX_IMAGE_PIXELS} pixels)"
         )));
     }
+    Ok((ow, oh))
+}
+
+fn decode_and_resize(
+    bytes: &[u8],
+    opts: Options,
+) -> std::result::Result<(DynamicImage, bool), String> {
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("Failed to read image format: {e}"))?;
+    reader.limits(decode_limits());
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| format!("Failed to initialize image decoder: {e}"))?;
+    let total_bytes = decoder.total_bytes();
+    if total_bytes > MAX_DECODE_ALLOC {
+        return Err(format!(
+            "Decoded image buffer ({total_bytes} bytes) exceeds maximum allowed ({MAX_DECODE_ALLOC} bytes)"
+        ));
+    }
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let decoded =
+        DynamicImage::from_decoder(decoder).map_err(|e| format!("Failed to decode image: {e}"))?;
+    let (dw, dh) = decoded.dimensions();
+    let did_resize = !opts.original && (dw > opts.max_dim || dh > opts.max_dim);
+    // Resize before applying EXIF orientation so 90/270-degree rotation operates on the
+    // smaller resized buffer instead of duplicating a full-size decoded image.
+    let mut processed = if did_resize {
+        decoded.resize(opts.max_dim, opts.max_dim, FilterType::Triangle)
+    } else {
+        decoded
+    };
+    processed.apply_orientation(orientation);
+    Ok((processed, did_resize))
+}
+
+fn reencode_image(processed: DynamicImage) -> Option<(Vec<u8>, &'static str)> {
+    let has_alpha = processed.color().has_alpha()
+        && match processed.as_rgba8() {
+            Some(rgba) => rgba.pixels().any(|p| p[3] < 255),
+            None => processed.to_rgba8().pixels().any(|p| p[3] < 255),
+        };
+    let mut encoded = Vec::new();
+    let mime = if has_alpha {
+        processed
+            .write_to(&mut Cursor::new(&mut encoded), ImageFormat::Png)
+            .ok()?;
+        "image/png"
+    } else {
+        let rgb = processed.into_rgb8();
+        let mut enc = JpegEncoder::new_with_quality(&mut encoded, 88);
+        enc.encode_image(&rgb).ok()?;
+        "image/jpeg"
+    };
+    Some((encoded, mime))
+}
+
+pub fn load_open(path: PathBuf, file: std::fs::File) -> Result<Image> {
+    load_open_with_options(path, file, Options::default())
+}
+
+pub fn load_open_with_options(path: PathBuf, file: std::fs::File, opts: Options) -> Result<Image> {
+    let read_cap = opts.read_cap();
+    let cap = file
+        .metadata()
+        .ok()
+        .map_or(0, |m| (m.len() as usize).min(read_cap + 1));
+    let mut raw = Vec::with_capacity(cap);
+    file.take(read_cap as u64 + 1).read_to_end(&mut raw)?;
+    load_bytes_with_options(path, raw, opts)
+}
+
+pub fn load_bytes_with_options(path: PathBuf, raw: Vec<u8>, opts: Options) -> Result<Image> {
+    if raw.len() > opts.read_cap() {
+        return Err(Failure::invalid(if opts.original {
+            "Image exceeds 8 MiB (omit `original_image` to auto-resize)"
+        } else {
+            "Image exceeds 32 MiB"
+        }));
+    }
+    let orig_mime = detect_mime(&raw).ok_or_else(|| {
+        Failure::invalid("Unsupported image signature; use PNG, JPEG, GIF or WebP")
+    })?;
+    let sha256 = crate::files::hash(&raw);
+
+    let mut out_bytes = raw;
+    let mut out_mime = orig_mime.to_owned();
+
+    let (ow, oh) = probe_dimensions(&out_bytes)?;
 
     let mut width = Some(ow);
     let mut height = Some(oh);
@@ -164,64 +223,11 @@ pub fn load_bytes_with_options(path: PathBuf, raw: Vec<u8>, opts: Options) -> Re
         !opts.original && !skip_reencode_animated && out_bytes.len() > TRANSCODE_THRESHOLD_BYTES;
 
     if must_reencode || need_shrink {
-        let decode_res = (|| -> std::result::Result<(DynamicImage, bool), String> {
-            let mut reader = image::ImageReader::new(Cursor::new(&out_bytes))
-                .with_guessed_format()
-                .map_err(|e| format!("Failed to read image format: {e}"))?;
-            reader.limits(decode_limits());
-            let mut decoder = reader
-                .into_decoder()
-                .map_err(|e| format!("Failed to initialize image decoder: {e}"))?;
-            let total_bytes = decoder.total_bytes();
-            if total_bytes > MAX_DECODE_ALLOC {
-                return Err(format!(
-                    "Decoded image buffer ({total_bytes} bytes) exceeds maximum allowed ({MAX_DECODE_ALLOC} bytes)"
-                ));
-            }
-            let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-            let decoded = DynamicImage::from_decoder(decoder)
-                .map_err(|e| format!("Failed to decode image: {e}"))?;
-            let (dw, dh) = decoded.dimensions();
-            let did_resize = !opts.original && (dw > opts.max_dim || dh > opts.max_dim);
-            // Resize before applying EXIF orientation so 90/270-degree rotation operates on the
-            // smaller resized buffer instead of duplicating a full-size decoded image.
-            let mut processed = if did_resize {
-                decoded.resize(opts.max_dim, opts.max_dim, FilterType::Triangle)
-            } else {
-                decoded
-            };
-            processed.apply_orientation(orientation);
-            Ok((processed, did_resize))
-        })();
-        match decode_res {
+        match decode_and_resize(&out_bytes, opts) {
             Ok((processed, need_resize_after_orient)) => {
                 let (nw, nh) = processed.dimensions();
-                let has_alpha = processed.color().has_alpha()
-                    && match processed.as_rgba8() {
-                        Some(rgba) => rgba.pixels().any(|p| p[3] < 255),
-                        None => processed.to_rgba8().pixels().any(|p| p[3] < 255),
-                    };
-                let mut encoded = Vec::new();
-                let candidate_mime = if has_alpha {
-                    if processed
-                        .write_to(&mut Cursor::new(&mut encoded), ImageFormat::Png)
-                        .is_ok()
-                    {
-                        Some("image/png")
-                    } else {
-                        None
-                    }
-                } else {
-                    let rgb = processed.into_rgb8();
-                    let mut enc = JpegEncoder::new_with_quality(&mut encoded, 88);
-                    if enc.encode_image(&rgb).is_ok() {
-                        Some("image/jpeg")
-                    } else {
-                        None
-                    }
-                };
-                match candidate_mime {
-                    Some(cmime)
+                match reencode_image(processed) {
+                    Some((encoded, cmime))
                         if need_resize
                             || need_resize_after_orient
                             || out_bytes.len() > MAX_WIRE_BYTES

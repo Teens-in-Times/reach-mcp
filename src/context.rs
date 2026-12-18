@@ -57,17 +57,12 @@ static PATTERNS: LazyLock<[Regex; 7]> = LazyLock::new(|| {
     ]
 });
 
-/// Extract up to 3 bounded, policy-checked source snippets referenced by a failed command's
-/// stderr/stdout. Strictly enforces `policy.check` (granted roots & protected paths) and caps
-/// per-file reads to 2 MiB.
-pub fn extract_error_context(
-    cwd: &Path,
-    policy: &Policy,
+fn collect_candidate_locations(
     stdout: &str,
     stderr: &str,
     stdout_tail: Option<&str>,
     stderr_tail: Option<&str>,
-) -> Vec<ErrorSnippet> {
+) -> Vec<(String, usize)> {
     let mut locations: Vec<(String, usize)> = Vec::new();
     let mut seen_raw: HashSet<(String, usize)> = HashSet::new();
 
@@ -107,6 +102,52 @@ pub fn extract_error_context(
             }
         }
     }
+    locations
+}
+
+fn load_snippet_source(canon: &Path) -> Option<(String, String)> {
+    let meta = std::fs::metadata(canon).ok()?;
+    if !meta.is_file() || meta.len() > MAX_SNIPPET_FILE_BYTES {
+        return None;
+    }
+    let bytes = changes::bytes(canon).ok()??;
+    let text = changes::text(&bytes).ok()?;
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text).to_owned();
+    let full_hash = files::hash(&bytes);
+    let short = changes::wire_hash(&full_hash).to_owned();
+    Some((body, short))
+}
+
+fn format_snippet_window(body: &str, line: usize) -> Option<(usize, String)> {
+    let lines: Vec<&str> = body.lines().collect();
+    if lines.is_empty() || line > lines.len() {
+        return None;
+    }
+    let start = line.saturating_sub(CONTEXT_RADIUS + 1);
+    let end = (line + CONTEXT_RADIUS).min(lines.len());
+    let mut snippet = String::new();
+    for (idx, content) in lines[start..end].iter().enumerate() {
+        let lineno = start + idx + 1;
+        let marker = if lineno == line { '>' } else { ' ' };
+        let (shown, trunc) = crate::util::truncate_chars(content, MAX_LINE_CHARS);
+        let suffix = if trunc { "..." } else { "" };
+        let _ = writeln!(snippet, "{marker} {lineno:>4} | {shown}{suffix}");
+    }
+    Some((start + 1, snippet.trim_end_matches('\n').to_string()))
+}
+
+/// Extract up to 3 bounded, policy-checked source snippets referenced by a failed command's
+/// stderr/stdout. Strictly enforces `policy.check` (granted roots & protected paths) and caps
+/// per-file reads to 2 MiB.
+pub fn extract_error_context(
+    cwd: &Path,
+    policy: &Policy,
+    stdout: &str,
+    stderr: &str,
+    stdout_tail: Option<&str>,
+    stderr_tail: Option<&str>,
+) -> Vec<ErrorSnippet> {
+    let locations = collect_candidate_locations(stdout, stderr, stdout_tail, stderr_tail);
 
     let mut out = Vec::new();
     let mut seen_canon: HashSet<(PathBuf, usize)> = HashSet::new();
@@ -125,36 +166,15 @@ pub fn extract_error_context(
         if !seen_canon.insert((canon.clone(), line)) {
             continue;
         }
-        let cached = file_cache.entry(canon.clone()).or_insert_with(|| {
-            let meta = std::fs::metadata(&canon).ok()?;
-            if !meta.is_file() || meta.len() > MAX_SNIPPET_FILE_BYTES {
-                return None;
-            }
-            let bytes = changes::bytes(&canon).ok()??;
-            let text = changes::text(&bytes).ok()?;
-            let body = text.strip_prefix('\u{feff}').unwrap_or(text).to_owned();
-            let full_hash = files::hash(&bytes);
-            let short = changes::wire_hash(&full_hash).to_owned();
-            Some((body, short))
-        });
+        let cached = file_cache
+            .entry(canon.clone())
+            .or_insert_with(|| load_snippet_source(&canon));
         let Some((body, short)) = cached.as_ref() else {
             continue;
         };
-        let lines: Vec<&str> = body.lines().collect();
-        if lines.is_empty() || line > lines.len() {
+        let Some((start_line, mut snippet)) = format_snippet_window(body, line) else {
             continue;
-        }
-        let start = line.saturating_sub(CONTEXT_RADIUS + 1);
-        let end = (line + CONTEXT_RADIUS).min(lines.len());
-        let mut snippet = String::new();
-        for (idx, content) in lines[start..end].iter().enumerate() {
-            let lineno = start + idx + 1;
-            let marker = if lineno == line { '>' } else { ' ' };
-            let (shown, trunc) = crate::util::truncate_chars(content, MAX_LINE_CHARS);
-            let suffix = if trunc { "..." } else { "" };
-            let _ = writeln!(snippet, "{marker} {lineno:>4} | {shown}{suffix}");
-        }
-        let mut snippet = snippet.trim_end_matches('\n').to_string();
+        };
         const ENTRY_OVERHEAD: usize = 64;
         if out.is_empty() && snippet.len() + ENTRY_OVERHEAD > MAX_TOTAL_BYTES {
             let cap = MAX_TOTAL_BYTES.saturating_sub(ENTRY_OVERHEAD);
@@ -169,11 +189,19 @@ pub fn extract_error_context(
             path: files::wire_path(&canon_cwd, &canon),
             sha256: short.clone(),
             line,
-            start_line: start + 1,
+            start_line,
             snippet,
         });
     }
     out
+}
+
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    let mut end = max_bytes.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
 }
 
 fn truncate_bytes_with_ellipsis(s: &str, max_bytes: usize) -> String {
@@ -181,10 +209,7 @@ fn truncate_bytes_with_ellipsis(s: &str, max_bytes: usize) -> String {
         return s.to_owned();
     }
     const ELLIPSIS: &str = "...";
-    let mut end = max_bytes.saturating_sub(ELLIPSIS.len()).min(s.len());
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = floor_char_boundary(s, max_bytes.saturating_sub(ELLIPSIS.len()));
     let mut out = String::with_capacity(end + ELLIPSIS.len());
     out.push_str(&s[..end]);
     out.push_str(ELLIPSIS);
@@ -206,10 +231,7 @@ impl Write for BoundedWriter {
             self.buf.push_str(s);
             Ok(())
         } else {
-            let mut end = remain.min(s.len());
-            while end > 0 && !s.is_char_boundary(end) {
-                end -= 1;
-            }
+            let end = floor_char_boundary(s, remain);
             if end > 0 {
                 self.buf.push_str(&s[..end]);
             }
@@ -271,6 +293,26 @@ mod tests {
     use super::*;
     use crate::{Config, auth::Principal, policy::BasePolicy};
 
+    fn test_policy(dir: &Path) -> Policy {
+        let cfg = Config {
+            listen: "127.0.0.1:42373".parse().unwrap(),
+            auth_file: dir.join("auth.json"),
+            default_cwd: dir.to_path_buf(),
+            state_dir: dir.join("state"),
+            ssh: None,
+            requests_per_minute: 240,
+            admin: None,
+            protected_paths: vec![],
+            shell: crate::ShellKind::Auto,
+            exec_limits: crate::config::ExecLimits::default(),
+            durability: Default::default(),
+            js_engine: Default::default(),
+            default_max_output_tokens: None,
+        };
+        let base = BasePolicy::new(&cfg).unwrap();
+        Policy::with_base(&base, &cfg, &Principal::full("t")).unwrap()
+    }
+
     #[test]
     fn extracts_rust_python_msvc_error_snippets_and_blocks_outside_root() {
         let dir = tempfile::tempdir().unwrap();
@@ -285,23 +327,7 @@ mod tests {
         let secret = outside.path().join("secret.rs");
         std::fs::write(&secret, "const SECRET: &str = \"nope\";\n").unwrap();
 
-        let cfg = Config {
-            listen: "127.0.0.1:42373".parse().unwrap(),
-            auth_file: dir.path().join("auth.json"),
-            default_cwd: dir.path().to_path_buf(),
-            state_dir: dir.path().join("state"),
-            ssh: None,
-            requests_per_minute: 240,
-            admin: None,
-            protected_paths: vec![],
-            shell: crate::ShellKind::Auto,
-            exec_limits: crate::config::ExecLimits::default(),
-            durability: Default::default(),
-            js_engine: Default::default(),
-            default_max_output_tokens: None,
-        };
-        let base = BasePolicy::new(&cfg).unwrap();
-        let policy = Policy::with_base(&base, &cfg, &Principal::full("t")).unwrap();
+        let policy = test_policy(dir.path());
 
         let stderr = format!(
             "error[E0425]: cannot find value\n --> \"src/main.rs:4:13\"\nFile \"app.py\", line 2\n{}:1:1\n",
@@ -353,23 +379,7 @@ mod tests {
             .join("\n");
         std::fs::write(dir.path().join("wide.rs"), &body).unwrap();
 
-        let cfg = Config {
-            listen: "127.0.0.1:42373".parse().unwrap(),
-            auth_file: dir.path().join("auth.json"),
-            default_cwd: dir.path().to_path_buf(),
-            state_dir: dir.path().join("state"),
-            ssh: None,
-            requests_per_minute: 240,
-            admin: None,
-            protected_paths: vec![],
-            shell: crate::ShellKind::Auto,
-            exec_limits: crate::config::ExecLimits::default(),
-            durability: Default::default(),
-            js_engine: Default::default(),
-            default_max_output_tokens: None,
-        };
-        let base = BasePolicy::new(&cfg).unwrap();
-        let policy = Policy::with_base(&base, &cfg, &Principal::full("t")).unwrap();
+        let policy = test_policy(dir.path());
         let snippets =
             extract_error_context(dir.path(), &policy, "", " --> wide.rs:5:1\n", None, None);
         assert_eq!(snippets.len(), 1);
@@ -418,23 +428,7 @@ mod tests {
         )
         .unwrap();
 
-        let cfg = Config {
-            listen: "127.0.0.1:42373".parse().unwrap(),
-            auth_file: dir.path().join("auth.json"),
-            default_cwd: dir.path().to_path_buf(),
-            state_dir: dir.path().join("state"),
-            ssh: None,
-            requests_per_minute: 240,
-            admin: None,
-            protected_paths: vec![],
-            shell: crate::ShellKind::Auto,
-            exec_limits: crate::config::ExecLimits::default(),
-            durability: Default::default(),
-            js_engine: Default::default(),
-            default_max_output_tokens: None,
-        };
-        let base = BasePolicy::new(&cfg).unwrap();
-        let policy = Policy::with_base(&base, &cfg, &Principal::full("t")).unwrap();
+        let policy = test_policy(dir.path());
 
         let stderr = "error[E0425]: fail\n --> my dir/main.rs:3:5\nmy dir/my file.cpp(2,14): error C2065\nbuild failed at src/plain.rs:2:5\n";
         let snippets = extract_error_context(dir.path(), &policy, "", stderr, None, None);

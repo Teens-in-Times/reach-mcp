@@ -11,6 +11,69 @@ use crate::{
 use serde::{Deserialize, Serialize, Serializer};
 use std::path::PathBuf;
 
+fn phase_error(phase: &Phase) -> Option<Failure> {
+    match phase {
+        Phase::Failed { error, .. }
+        | Phase::Interrupted { error }
+        | Phase::Unknown { error, .. } => Some(error.clone()),
+        _ => None,
+    }
+}
+
+fn phase_files_receipt(phase: &Phase) -> Option<&Receipt> {
+    match phase {
+        Phase::Completed {
+            result: TaskOutput::Files(rec),
+        }
+        | Phase::Failed {
+            result: Some(TaskOutput::Files(rec)),
+            ..
+        }
+        | Phase::Unknown {
+            result: Some(TaskOutput::Files(rec)),
+            ..
+        } => Some(rec),
+        _ => None,
+    }
+}
+
+fn phase_not_started(phase: &Phase) -> bool {
+    matches!(
+        phase,
+        Phase::Cancelled {
+            not_started: true,
+            ..
+        }
+    )
+}
+
+fn running_live(r: &Report) -> Option<LivePreview> {
+    if matches!(r.phase, Phase::Running) {
+        r.live.as_deref().cloned()
+    } else {
+        None
+    }
+}
+
+fn non_empty(s: &str) -> Option<String> {
+    (!s.is_empty()).then(|| s.to_owned())
+}
+
+fn project_wire_files(
+    files: &[FileReceipt],
+    cwd: Option<&std::path::Path>,
+) -> (Vec<WireFileReceipt>, Option<String>) {
+    let wire_cwd = cwd.map(WireCwd::new);
+    let projected: Vec<WireFileReceipt> = files
+        .iter()
+        .map(|f| WireFileReceipt::from_internal(f, wire_cwd.as_ref()))
+        .collect();
+    let sha256 = (projected.len() == 1)
+        .then(|| projected[0].sha256.clone())
+        .flatten();
+    (projected, sha256)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,81 +179,53 @@ impl MutationReply {
 
     pub fn to_wire(&self) -> WireMutationReply {
         match self {
-            Self::Preview(rec) => {
-                let wire_cwd = rec.cwd.as_deref().map(WireCwd::new);
-                let files: Vec<WireFileReceipt> = rec
-                    .files
-                    .iter()
-                    .map(|f| WireFileReceipt::from_internal(f, wire_cwd.as_ref()))
-                    .collect();
-                let sha256 = if files.len() == 1 {
-                    files[0].sha256.clone()
-                } else {
-                    None
-                };
-                let status = if rec.preview {
-                    "preview"
-                } else if rec.success {
-                    "completed"
-                } else {
-                    "failed"
-                };
-                WireMutationReply {
-                    status,
-                    task_id: None,
-                    success: Some(rec.success),
-                    sha256,
-                    recovery_available: false,
-                    files: Some(files),
-                    error: rec.error.clone(),
-                }
+            Self::Preview(rec) => Self::preview_to_wire(rec),
+            Self::Task(report) => Self::task_to_wire(report),
+        }
+    }
+
+    fn preview_to_wire(rec: &Receipt) -> WireMutationReply {
+        let (files, sha256) = project_wire_files(&rec.files, rec.cwd.as_deref());
+        let status = if rec.preview {
+            "preview"
+        } else if rec.success {
+            "completed"
+        } else {
+            "failed"
+        };
+        WireMutationReply {
+            status,
+            task_id: None,
+            success: Some(rec.success),
+            sha256,
+            recovery_available: false,
+            files: Some(files),
+            error: rec.error.clone(),
+        }
+    }
+
+    fn task_to_wire(report: &Report) -> WireMutationReply {
+        let status = crate::jobs::wire_status(report.tool, report.phase.status());
+        let success = match &report.phase {
+            Phase::Queued | Phase::Running => None,
+            Phase::Completed { .. } => Some(true),
+            _ => Some(false),
+        };
+        let (files, sha256) = match phase_files_receipt(&report.phase) {
+            Some(rec) => {
+                let (files, sha256) = project_wire_files(&rec.files, Some(report.cwd.as_path()));
+                (Some(files), sha256)
             }
-            Self::Task(report) => {
-                let status = crate::jobs::wire_status(report.tool, report.phase.status());
-                let success = match &report.phase {
-                    Phase::Queued | Phase::Running => None,
-                    Phase::Completed { .. } => Some(true),
-                    _ => Some(false),
-                };
-                let rec_files = match &report.phase {
-                    Phase::Completed {
-                        result: TaskOutput::Files(rec),
-                    }
-                    | Phase::Failed {
-                        result: Some(TaskOutput::Files(rec)),
-                        ..
-                    }
-                    | Phase::Unknown {
-                        result: Some(TaskOutput::Files(rec)),
-                        ..
-                    } => Some(&rec.files),
-                    _ => None,
-                };
-                let files = rec_files.map(|fs| {
-                    let wire_cwd = WireCwd::new(report.cwd.as_path());
-                    fs.iter()
-                        .map(|f| WireFileReceipt::from_internal(f, Some(&wire_cwd)))
-                        .collect::<Vec<_>>()
-                });
-                let sha256 = files
-                    .as_ref()
-                    .and_then(|fs| (fs.len() == 1).then(|| fs[0].sha256.clone()).flatten());
-                let error = match &report.phase {
-                    Phase::Failed { error, .. }
-                    | Phase::Interrupted { error }
-                    | Phase::Unknown { error, .. } => Some(error.clone()),
-                    _ => None,
-                };
-                WireMutationReply {
-                    status,
-                    task_id: Some(report.task_id),
-                    success,
-                    sha256,
-                    recovery_available: report.recovery_available,
-                    files,
-                    error,
-                }
-            }
+            None => (None, None),
+        };
+        WireMutationReply {
+            status,
+            task_id: Some(report.task_id),
+            success,
+            sha256,
+            recovery_available: report.recovery_available,
+            files,
+            error: phase_error(&report.phase),
         }
     }
 }
@@ -236,24 +271,15 @@ impl ShellReply {
     pub fn to_wire(&self) -> WireShellReply {
         let r = &self.0;
         let status = crate::jobs::wire_status(Kind::Shell, r.phase.status());
-        let live = if matches!(r.phase, Phase::Running) {
-            r.live.as_deref().cloned()
-        } else {
-            None
-        };
-        let error = match &r.phase {
-            Phase::Failed { error, .. }
-            | Phase::Interrupted { error }
-            | Phase::Unknown { error, .. } => Some(error.clone()),
-            _ => None,
-        };
+        let live = running_live(r);
+        let error = phase_error(&r.phase);
         if let Some(c) = r.phase.command() {
             WireShellReply {
                 task_id: r.task_id,
                 status,
                 exit_code: c.exit_code,
-                stdout: (!c.stdout.is_empty()).then(|| c.stdout.clone()),
-                stderr: (!c.stderr.is_empty()).then(|| c.stderr.clone()),
+                stdout: non_empty(&c.stdout),
+                stderr: non_empty(&c.stderr),
                 stdout_tail: c.stdout_tail.clone(),
                 stderr_tail: c.stderr_tail.clone(),
                 stdout_bytes: c.stdout_bytes,
@@ -339,31 +365,38 @@ pub struct WireTaskReport {
 }
 
 impl WireTaskReport {
+    fn base(r: &Report) -> Self {
+        Self {
+            task_id: r.task_id,
+            tool: r.tool,
+            status: crate::jobs::wire_status(r.tool, r.phase.status()),
+            not_started: phase_not_started(&r.phase),
+            recovery_available: r.recovery_available,
+            exit_code: None,
+            stdout: None,
+            stderr: None,
+            stdout_tail: None,
+            stderr_tail: None,
+            stdout_bytes: None,
+            stderr_bytes: None,
+            stdout_next_offset: None,
+            stderr_next_offset: None,
+            output_truncated: false,
+            error_context: Vec::new(),
+            live: None,
+            success: None,
+            sha256: None,
+            files: None,
+            error: phase_error(&r.phase),
+        }
+    }
+
     pub fn from_report(r: &Report) -> Self {
-        let status = crate::jobs::wire_status(r.tool, r.phase.status());
-        let not_started = matches!(
-            r.phase,
-            Phase::Cancelled {
-                not_started: true,
-                ..
-            }
-        );
-        let error = match &r.phase {
-            Phase::Failed { error, .. }
-            | Phase::Interrupted { error }
-            | Phase::Unknown { error, .. } => Some(error.clone()),
-            _ => None,
-        };
         if let Some(c) = r.phase.command() {
             return Self {
-                task_id: r.task_id,
-                tool: r.tool,
-                status,
-                not_started,
-                recovery_available: r.recovery_available,
                 exit_code: c.exit_code,
-                stdout: (!c.stdout.is_empty()).then(|| c.stdout.clone()),
-                stderr: (!c.stderr.is_empty()).then(|| c.stderr.clone()),
+                stdout: non_empty(&c.stdout),
+                stderr: non_empty(&c.stderr),
                 stdout_tail: c.stdout_tail.clone(),
                 stderr_tail: c.stderr_tail.clone(),
                 stdout_bytes: Some(c.stdout_bytes),
@@ -372,90 +405,26 @@ impl WireTaskReport {
                 stderr_next_offset: Some(c.stderr_next_offset),
                 output_truncated: c.output_truncated,
                 error_context: c.error_context.clone(),
-                live: None,
-                success: None,
-                sha256: None,
-                files: None,
-                error,
+                ..Self::base(r)
             };
         }
-        let rec_files = match &r.phase {
-            Phase::Completed {
-                result: TaskOutput::Files(rec),
-            }
-            | Phase::Failed {
-                result: Some(TaskOutput::Files(rec)),
-                ..
-            }
-            | Phase::Unknown {
-                result: Some(TaskOutput::Files(rec)),
-                ..
-            } => Some(rec),
-            _ => None,
-        };
-        if let Some(rec) = rec_files {
-            let wire_cwd = WireCwd::new(r.cwd.as_path());
-            let files: Vec<WireFileReceipt> = rec
-                .files
-                .iter()
-                .map(|f| WireFileReceipt::from_internal(f, Some(&wire_cwd)))
-                .collect();
-            let sha256 = (files.len() == 1)
-                .then(|| files[0].sha256.clone())
-                .flatten();
+        if let Some(rec) = phase_files_receipt(&r.phase) {
+            let (files, sha256) = project_wire_files(&rec.files, Some(r.cwd.as_path()));
             return Self {
-                task_id: r.task_id,
-                tool: r.tool,
-                status,
-                not_started,
-                recovery_available: r.recovery_available,
-                exit_code: None,
-                stdout: None,
-                stderr: None,
-                stdout_tail: None,
-                stderr_tail: None,
-                stdout_bytes: None,
-                stderr_bytes: None,
-                stdout_next_offset: None,
-                stderr_next_offset: None,
-                output_truncated: false,
-                error_context: Vec::new(),
-                live: None,
                 success: Some(rec.success),
                 sha256,
                 files: Some(files),
-                error,
+                ..Self::base(r)
             };
         }
-        let live = if matches!(r.phase, Phase::Running) {
-            r.live.as_deref().cloned()
-        } else {
-            None
-        };
+        let live = running_live(r);
         let stdout_bytes = live.as_ref().map(|l| l.stdout_bytes);
         let stderr_bytes = live.as_ref().map(|l| l.stderr_bytes);
         Self {
-            task_id: r.task_id,
-            tool: r.tool,
-            status,
-            not_started,
-            recovery_available: r.recovery_available,
-            exit_code: None,
-            stdout: None,
-            stderr: None,
-            stdout_tail: None,
-            stderr_tail: None,
             stdout_bytes,
             stderr_bytes,
-            stdout_next_offset: None,
-            stderr_next_offset: None,
-            output_truncated: false,
-            error_context: Vec::new(),
             live,
-            success: None,
-            sha256: None,
-            files: None,
-            error,
+            ..Self::base(r)
         }
     }
 }
@@ -480,20 +449,9 @@ impl CancelReply {
     pub fn to_wire(&self) -> WireCancelReply {
         let r = &self.0;
         let status = crate::jobs::wire_status(r.tool, r.phase.status());
-        let not_started = matches!(
-            r.phase,
-            Phase::Cancelled {
-                not_started: true,
-                ..
-            }
-        );
+        let not_started = phase_not_started(&r.phase);
         let exit_code = r.phase.command().and_then(|c| c.exit_code);
-        let error = match &r.phase {
-            Phase::Failed { error, .. }
-            | Phase::Interrupted { error }
-            | Phase::Unknown { error, .. } => Some(error.clone()),
-            _ => None,
-        };
+        let error = phase_error(&r.phase);
         WireCancelReply {
             task_id: r.task_id,
             tool: r.tool,

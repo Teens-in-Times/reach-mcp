@@ -97,15 +97,71 @@ fn is_jump_safe(pattern: &str, fixed_strings: bool) -> bool {
     !UNSAFE_SUBSTRINGS.iter().any(|s| pattern.contains(s))
 }
 
+struct GrepSpec {
+    glob: Option<globset::GlobMatcher>,
+    regex: regex::bytes::Regex,
+    literal: Option<memmem::Finder<'static>>,
+    jump_safe: bool,
+    skip_prefilter: bool,
+    max: usize,
+    files_only: bool,
+    include_ignored: bool,
+    context: usize,
+    max_per_file: Option<usize>,
+}
+
+fn compile_grep_spec(
+    a: &GrepArgs,
+    glob: Option<globset::GlobMatcher>,
+    max: usize,
+) -> Result<GrepSpec> {
+    let pattern = &a.pattern;
+    let effective_pattern = if a.fixed_strings {
+        regex::escape(pattern)
+    } else {
+        pattern.clone()
+    };
+    // Multi-line + CRLF mode ensures line-anchored patterns (`^...`, `...$`) match on
+    // every line (both LF and CRLF) during the whole-file fast pre-filter.
+    let regex = RegexBuilder::new(&effective_pattern)
+        .multi_line(true)
+        .crlf(true)
+        .case_insensitive(a.case_insensitive)
+        .size_limit(2 * 1024 * 1024)
+        .build()
+        .map_err(|e| Failure::invalid(e.to_string()))?;
+    let jump_safe = is_jump_safe(pattern, a.fixed_strings)
+        && (a.fixed_strings
+            || (!regex.is_match(b"") && !regex.is_match(b"\n") && !regex.is_match(b"\r")));
+    let skip_prefilter = !a.fixed_strings
+        && (pattern.contains("\\A") || pattern.contains("\\z") || pattern.contains("\\Z"));
+    let literal = if a.fixed_strings && !a.case_insensitive && jump_safe {
+        Some(memmem::Finder::new(pattern.as_bytes()).into_owned())
+    } else {
+        None
+    };
+    Ok(GrepSpec {
+        glob,
+        regex,
+        literal,
+        jump_safe,
+        skip_prefilter,
+        max,
+        files_only: a.files_only,
+        include_ignored: a.include_ignored,
+        context: a.context.map(|n| n.get() as usize).unwrap_or(0),
+        max_per_file: a.max_per_file.map(|n| n.get() as usize),
+    })
+}
+
 pub fn search(cwd: &Path, query: Search<'_>, policy: &Policy) -> Result<SearchResult> {
-    let (pattern, path, filter, max, grep, files_only) = match query {
+    let (pattern, path, filter, max, grep) = match query {
         Search::Glob(a) => (
             &a.pattern,
             a.path.as_deref(),
             Some(a.pattern.as_str()),
             a.limit.map(|n| n.get() as usize).unwrap_or(200),
             None,
-            false,
         ),
         Search::Grep(a) => (
             &a.pattern,
@@ -113,7 +169,6 @@ pub fn search(cwd: &Path, query: Search<'_>, policy: &Policy) -> Result<SearchRe
             a.glob.as_deref(),
             a.limit.map(|n| n.get() as usize).unwrap_or(200),
             Some(a),
-            a.files_only,
         ),
     };
     if pattern.len() > 16384 {
@@ -132,45 +187,8 @@ pub fn search(cwd: &Path, query: Search<'_>, policy: &Policy) -> Result<SearchRe
             search_glob(&root, glob, max, include_ignored, policy, no_denied)
         }
         Some(a) => {
-            let effective_pattern = if a.fixed_strings {
-                regex::escape(pattern)
-            } else {
-                pattern.clone()
-            };
-            // Multi-line + CRLF mode ensures line-anchored patterns (`^...`, `...$`) match on
-            // every line (both LF and CRLF) during the whole-file fast pre-filter.
-            let regex = RegexBuilder::new(&effective_pattern)
-                .multi_line(true)
-                .crlf(true)
-                .case_insensitive(a.case_insensitive)
-                .size_limit(2 * 1024 * 1024)
-                .build()
-                .map_err(|e| Failure::invalid(e.to_string()))?;
-            let jump_safe = is_jump_safe(pattern, a.fixed_strings)
-                && (a.fixed_strings
-                    || (!regex.is_match(b"") && !regex.is_match(b"\n") && !regex.is_match(b"\r")));
-            let skip_prefilter = !a.fixed_strings
-                && (pattern.contains("\\A") || pattern.contains("\\z") || pattern.contains("\\Z"));
-            let literal = if a.fixed_strings && !a.case_insensitive && jump_safe {
-                Some(memmem::Finder::new(pattern.as_bytes()).into_owned())
-            } else {
-                None
-            };
-            search_grep(
-                &root,
-                glob,
-                regex,
-                literal,
-                jump_safe,
-                skip_prefilter,
-                max,
-                files_only,
-                a.include_ignored,
-                a.context.map(|n| n.get() as usize).unwrap_or(0),
-                a.max_per_file.map(|n| n.get() as usize),
-                policy,
-                no_denied,
-            )
+            let spec = compile_grep_spec(a, glob, max)?;
+            search_grep(&root, spec, policy, no_denied)
         }
     }
 }
@@ -247,7 +265,7 @@ fn choose_walk_threads(root: &Path, include_ignored: bool, is_grep: bool) -> usi
     }
 }
 
-struct GlobJob {
+struct WalkCommon {
     root: PathBuf,
     policy: Policy,
     no_denied: bool,
@@ -260,9 +278,73 @@ struct GlobJob {
     overflow: AtomicBool,
     matches: Mutex<Vec<SearchMatch>>,
 }
+
+fn relative_path<'a>(root: &Path, entry_path: &'a Path) -> &'a Path {
+    let relative = entry_path.strip_prefix(root).unwrap_or(entry_path);
+    if relative.as_os_str().is_empty() {
+        entry_path.file_name().map(Path::new).unwrap_or(relative)
+    } else {
+        relative
+    }
+}
+
+// Short-lived stack return value on the hot walk loop; avoid per-entry heap boxing.
+#[allow(clippy::large_enum_variant)]
+enum PreparedEntry {
+    File(DirEntry),
+    Control(WalkState),
+    LimitHit,
+}
+
+fn prepare_file_entry(
+    common: &WalkCommon,
+    local_visited: &mut usize,
+    entry: std::result::Result<DirEntry, ignore::Error>,
+) -> PreparedEntry {
+    let e = match entry {
+        Ok(e) => e,
+        Err(_) => {
+            common.skipped.fetch_add(1, Ordering::Relaxed);
+            return PreparedEntry::Control(WalkState::Continue);
+        }
+    };
+    if !common.no_denied && !common.policy.allows_walk(e.path()) {
+        return PreparedEntry::Control(WalkState::Skip);
+    }
+    let ft = e.file_type();
+    if !common.include_ignored
+        && e.depth() > 0
+        && ft.is_some_and(|t| t.is_dir())
+        && is_pruned_dir(e.file_name().to_str().unwrap_or(""))
+    {
+        return PreparedEntry::Control(WalkState::Skip);
+    }
+    *local_visited += 1;
+    if *local_visited >= VISIT_BATCH {
+        let batch = *local_visited;
+        *local_visited = 0;
+        if common.visited.fetch_add(batch, Ordering::Relaxed) + batch >= MAX_VISITED
+            || Instant::now() > common.deadline
+        {
+            return PreparedEntry::LimitHit;
+        }
+    }
+    if !ft.is_some_and(|t| t.is_file()) {
+        return PreparedEntry::Control(WalkState::Continue);
+    }
+    let relative = relative_path(&common.root, e.path());
+    if common.glob.as_ref().is_some_and(|g| !g.is_match(relative)) {
+        return PreparedEntry::Control(WalkState::Continue);
+    }
+    PreparedEntry::File(e)
+}
+
+struct GlobJob {
+    common: WalkCommon,
+}
 impl GlobJob {
     fn stop(&self) -> WalkState {
-        self.overflow.store(true, Ordering::Relaxed);
+        self.common.overflow.store(true, Ordering::Relaxed);
         WalkState::Quit
     }
 }
@@ -275,6 +357,7 @@ impl Drop for GlobThread<'_> {
     fn drop(&mut self) {
         if !self.local.is_empty() {
             self.job
+                .common
                 .matches
                 .lock()
                 .expect("glob merge")
@@ -285,49 +368,15 @@ impl Drop for GlobThread<'_> {
 impl GlobThread<'_> {
     fn visit_entry(&mut self, entry: std::result::Result<DirEntry, ignore::Error>) -> WalkState {
         let job = self.job;
-        let e = match entry {
-            Ok(e) => e,
-            Err(_) => {
-                job.skipped.fetch_add(1, Ordering::Relaxed);
-                return WalkState::Continue;
-            }
+        let e = match prepare_file_entry(&job.common, &mut self.local_visited, entry) {
+            PreparedEntry::File(e) => e,
+            PreparedEntry::Control(state) => return state,
+            PreparedEntry::LimitHit => return job.stop(),
         };
-        if !job.no_denied && !job.policy.allows_walk(e.path()) {
-            return WalkState::Skip;
-        }
-        let ft = e.file_type();
-        if !job.include_ignored
-            && e.depth() > 0
-            && ft.is_some_and(|t| t.is_dir())
-            && is_pruned_dir(e.file_name().to_str().unwrap_or(""))
-        {
-            return WalkState::Skip;
-        }
-        self.local_visited += 1;
-        if self.local_visited >= VISIT_BATCH {
-            let batch = self.local_visited;
-            self.local_visited = 0;
-            if job.visited.fetch_add(batch, Ordering::Relaxed) + batch >= MAX_VISITED
-                || Instant::now() > job.deadline
-            {
-                return job.stop();
-            }
-        }
-        if !ft.is_some_and(|t| t.is_file()) {
-            return WalkState::Continue;
-        }
-        let relative = e.path().strip_prefix(&job.root).unwrap_or(e.path());
-        let relative = if relative.as_os_str().is_empty() {
-            e.path().file_name().map(Path::new).unwrap_or(relative)
-        } else {
-            relative
-        };
-        if job.glob.as_ref().is_some_and(|g| !g.is_match(relative)) {
-            return WalkState::Continue;
-        }
-        if self.local.len() >= job.max {
+        if self.local.len() >= job.common.max {
             return job.stop();
         }
+        let relative = relative_path(&job.common.root, e.path());
         self.local.push(SearchMatch {
             path: posix_rel_path(relative),
             line: None,
@@ -362,17 +411,19 @@ fn search_glob(
     no_denied: bool,
 ) -> Result<SearchResult> {
     let job = GlobJob {
-        root: root.to_owned(),
-        policy: policy.clone(),
-        no_denied,
-        glob,
-        max,
-        include_ignored,
-        deadline: Instant::now() + WALK_DEADLINE,
-        visited: AtomicUsize::new(0),
-        skipped: AtomicUsize::new(0),
-        overflow: AtomicBool::new(false),
-        matches: Mutex::new(Vec::new()),
+        common: WalkCommon {
+            root: root.to_owned(),
+            policy: policy.clone(),
+            no_denied,
+            glob,
+            max,
+            include_ignored,
+            deadline: Instant::now() + WALK_DEADLINE,
+            visited: AtomicUsize::new(0),
+            skipped: AtomicUsize::new(0),
+            overflow: AtomicBool::new(false),
+            matches: Mutex::new(Vec::new()),
+        },
     };
     let threads = choose_walk_threads(root, include_ignored, false);
     let mut wb = configure_walker(root, include_ignored, policy, no_denied);
@@ -392,9 +443,9 @@ fn search_glob(
         wb.threads(threads);
         wb.build_parallel().visit(&mut GlobBuilder(&job));
     }
-    let mut matches = job.matches.into_inner().expect("glob merge");
+    let mut matches = job.common.matches.into_inner().expect("glob merge");
     matches.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    let mut truncated = job.overflow.load(Ordering::Relaxed);
+    let mut truncated = job.common.overflow.load(Ordering::Relaxed);
     // Scale output byte budget with caller's explicit `limit` (capped at 256 KiB) so
     // `limit: 2000` is not artificially truncated at ~240 paths.
     let mut budget = WALK_BUDGET_BASE
@@ -415,39 +466,29 @@ fn search_glob(
         matches: kept,
         file_hashes: BTreeMap::new(),
         truncated,
-        skipped: job.skipped.load(Ordering::Relaxed),
+        skipped: job.common.skipped.load(Ordering::Relaxed),
     })
 }
 
 /// Shared, immutable inputs plus the atomic tallies every walk thread updates.
 struct GrepJob {
-    root: PathBuf,
-    policy: Policy,
-    no_denied: bool,
-    glob: Option<globset::GlobMatcher>,
+    common: WalkCommon,
     regex: regex::bytes::Regex,
     literal: Option<memmem::Finder<'static>>,
     jump_safe: bool,
     skip_prefilter: bool,
     files_only: bool,
-    include_ignored: bool,
     context: usize,
     max_per_file: Option<usize>,
-    max: usize,
     thread_byte_budget: usize,
     global_byte_budget: usize,
-    deadline: Instant,
-    visited: AtomicUsize,
-    skipped: AtomicUsize,
     shared_bytes: AtomicUsize,
     shared_matches: AtomicUsize,
-    overflow: AtomicBool,
     stop_walk: AtomicBool,
-    matches: Mutex<Vec<SearchMatch>>,
 }
 impl GrepJob {
     fn stop(&self) -> WalkState {
-        self.overflow.store(true, Ordering::Relaxed);
+        self.common.overflow.store(true, Ordering::Relaxed);
         self.stop_walk.store(true, Ordering::Relaxed);
         WalkState::Quit
     }
@@ -456,6 +497,73 @@ impl GrepJob {
 fn match_byte_cost(m: &SearchMatch) -> usize {
     let ctx_bytes = m.snippet.as_ref().map_or(0, String::len);
     m.path.as_os_str().len() + m.text.as_ref().map_or(0, String::len) + ctx_bytes + 48
+}
+
+/// Read from `file` into `buf` starting at `buf.len()` until `target` bytes are in `buf`
+/// or EOF / `hint_len` is reached. Returns `Some(hit_eof)` on success, `None` on I/O error.
+fn read_into_buf(
+    file: &mut File,
+    buf: &mut Vec<u8>,
+    target: usize,
+    hint_len: Option<u64>,
+) -> Option<bool> {
+    let mut total = buf.len();
+    if target <= total {
+        return Some(false);
+    }
+    buf.resize(target, 0);
+    let mut hit_eof = false;
+    while total < target {
+        match file.read(&mut buf[total..target]) {
+            Ok(0) => {
+                hit_eof = true;
+                break;
+            }
+            Ok(n) => {
+                total += n;
+                if hint_len.is_some_and(|h| total == h as usize && total < target) {
+                    hit_eof = true;
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    buf.truncate(total);
+    Some(hit_eof)
+}
+
+fn format_context_snippet(
+    all_lines: &[&str],
+    match_idx: usize,
+    shown: &str,
+    context: usize,
+) -> String {
+    let b_start = match_idx.saturating_sub(context);
+    let a_end = (match_idx + 1 + context).min(all_lines.len());
+    let max_ln = a_end;
+    let width = max_ln.to_string().len();
+    let mut buf = String::new();
+    for (off, raw_l) in all_lines[b_start..match_idx].iter().enumerate() {
+        let l = truncate_chars(raw_l, 500).0;
+        let ln = b_start + off + 1;
+        let _ = std::fmt::Write::write_fmt(&mut buf, format_args!(" {ln:>width$}: {l}\n"));
+    }
+    let match_ln = match_idx + 1;
+    let _ = std::fmt::Write::write_fmt(&mut buf, format_args!(">{match_ln:>width$}: {shown}"));
+    for (off, raw_l) in all_lines[(match_idx + 1)..a_end].iter().enumerate() {
+        let l = truncate_chars(raw_l, 500).0;
+        let ln = match_ln + off + 1;
+        let _ = std::fmt::Write::write_fmt(&mut buf, format_args!("\n {ln:>width$}: {l}"));
+    }
+    buf
+}
+
+enum HitAction {
+    Continue,
+    FileCapReached,
+    StopWalk,
 }
 
 struct GrepThread<'job> {
@@ -485,27 +593,9 @@ impl GrepThread<'_> {
             })
             .max(1);
         self.scratch.clear();
-        self.scratch.resize(probe_target, 0);
-        let mut total = 0usize;
-        let mut hit_eof = false;
-        while total < probe_target {
-            match f.read(&mut self.scratch[total..probe_target]) {
-                Ok(0) => {
-                    hit_eof = true;
-                    break;
-                }
-                Ok(n) => {
-                    total += n;
-                    if hint_len.is_some_and(|h| total == h as usize && total < probe_target) {
-                        hit_eof = true;
-                        break;
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return false,
-            }
-        }
-        self.scratch.truncate(total);
+        let Some(hit_eof) = read_into_buf(&mut f, &mut self.scratch, probe_target, hint_len) else {
+            return false;
+        };
         if memchr::memchr(0, &self.scratch).is_some() {
             return false;
         }
@@ -518,37 +608,20 @@ impl GrepThread<'_> {
             return false;
         }
         if hit_eof {
-            return (total as u64) <= MAX_GREP_FILE_BYTES;
+            return (self.scratch.len() as u64) <= MAX_GREP_FILE_BYTES;
         }
 
         // File is larger than 8 KiB and passed the text probe; read the remainder up to 4 MiB.
-        let probe_len = total;
+        let probe_len = self.scratch.len();
         let full_target = hint_len
             .map(|l| (l as usize).saturating_add(1))
             .unwrap_or(64 * 1024)
             .min(MAX_GREP_FILE_BYTES as usize + 1);
-        if full_target > self.scratch.len() {
-            self.scratch.resize(full_target, 0);
-            while total < full_target {
-                match f.read(&mut self.scratch[total..full_target]) {
-                    Ok(0) => {
-                        self.scratch.truncate(total);
-                        break;
-                    }
-                    Ok(n) => {
-                        total += n;
-                        if hint_len.is_some_and(|h| total == h as usize && total < full_target) {
-                            self.scratch.truncate(total);
-                            break;
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => return false,
-                }
-            }
+        if read_into_buf(&mut f, &mut self.scratch, full_target, hint_len).is_none() {
+            return false;
         }
-        if total == full_target
-            && f.take((MAX_GREP_FILE_BYTES + 1).saturating_sub(total as u64))
+        if self.scratch.len() == full_target
+            && f.take((MAX_GREP_FILE_BYTES + 1).saturating_sub(self.scratch.len() as u64))
                 .read_to_end(&mut self.scratch)
                 .is_err()
         {
@@ -588,16 +661,19 @@ impl GrepThread<'_> {
         }
     }
 
-    fn record_match(
-        job: &GrepJob,
-        local: &mut Vec<SearchMatch>,
-        local_bytes: &mut usize,
-        m: SearchMatch,
-    ) -> bool {
+    #[inline]
+    fn should_abort_scan(&self, counter: usize) -> bool {
+        counter & 1023 == 0
+            && (self.job.stop_walk.load(Ordering::Relaxed)
+                || Instant::now() > self.job.common.deadline)
+    }
+
+    fn record_match(&mut self, m: SearchMatch) -> bool {
+        let job = self.job;
         let cost = match_byte_cost(&m);
-        let first_match = local.is_empty() && job.shared_matches.load(Ordering::Relaxed) == 0;
+        let first_match = self.local.is_empty() && job.shared_matches.load(Ordering::Relaxed) == 0;
         if !first_match {
-            if local_bytes.saturating_add(cost) > job.thread_byte_budget {
+            if self.local_bytes.saturating_add(cost) > job.thread_byte_budget {
                 return false;
             }
             let prev = job.shared_bytes.fetch_add(cost, Ordering::Relaxed);
@@ -608,10 +684,140 @@ impl GrepThread<'_> {
         } else {
             job.shared_bytes.fetch_add(cost, Ordering::Relaxed);
         }
-        *local_bytes = local_bytes.saturating_add(cost);
+        self.local_bytes = self.local_bytes.saturating_add(cost);
         job.shared_matches.fetch_add(1, Ordering::Relaxed);
-        local.push(m);
+        self.local.push(m);
         true
+    }
+
+    fn record_line_hit(
+        &mut self,
+        rel_path: &Path,
+        line_no: usize,
+        line: &str,
+        file_hits: &mut usize,
+        context_lines: Option<(&[&str], usize)>,
+    ) -> HitAction {
+        if self.job.max_per_file.is_some_and(|cap| *file_hits >= cap) {
+            self.job.common.overflow.store(true, Ordering::Relaxed);
+            return HitAction::FileCapReached;
+        }
+        if self.local.len() >= self.job.common.max {
+            return HitAction::StopWalk;
+        }
+        *file_hits += 1;
+        let (shown, line_truncated) = truncate_chars(line, 1500);
+        let snippet = context_lines.map(|(all_lines, idx)| {
+            format_context_snippet(all_lines, idx, &shown, self.job.context)
+        });
+        if !self.record_match(SearchMatch {
+            path: rel_path.to_path_buf(),
+            line: Some(line_no),
+            text: Some(shown),
+            line_truncated: line_truncated.then_some(true),
+            snippet,
+        }) {
+            return HitAction::StopWalk;
+        }
+        HitAction::Continue
+    }
+
+    fn match_files_only(&mut self, body: &str, rel_path: PathBuf) -> WalkState {
+        if !self.job.jump_safe && !body.lines().any(|line| self.is_line_match(line.as_bytes())) {
+            return WalkState::Continue;
+        }
+        if self.local.len() >= self.job.common.max {
+            return self.job.stop();
+        }
+        if !self.record_match(SearchMatch {
+            path: rel_path,
+            line: None,
+            text: None,
+            line_truncated: None,
+            snippet: None,
+        }) {
+            return self.job.stop();
+        }
+        WalkState::Continue
+    }
+
+    fn scan_with_context(&mut self, body: &str, rel_path: &Path) -> bool {
+        let all_lines: Vec<&str> = body.lines().collect();
+        let mut file_hits = 0usize;
+        for (i, line) in all_lines.iter().enumerate() {
+            if self.should_abort_scan(i) {
+                return true;
+            }
+            if !self.is_line_match(line.as_bytes()) {
+                continue;
+            }
+            match self.record_line_hit(rel_path, i + 1, line, &mut file_hits, Some((&all_lines, i)))
+            {
+                HitAction::Continue => {}
+                HitAction::FileCapReached => break,
+                HitAction::StopWalk => return true,
+            }
+        }
+        false
+    }
+
+    fn scan_jump_safe(&mut self, body: &str, first_start: usize, rel_path: &Path) -> bool {
+        // Fast SIMD jump directly from match to match, counting newlines only between hits.
+        let b = body.as_bytes();
+        let mut cursor_byte = 0usize;
+        let mut cursor_line = 1usize;
+        let mut cur_pos = Some(first_start);
+        let mut checks = 0usize;
+        let mut file_hits = 0usize;
+        while let Some(m_start) = cur_pos {
+            checks += 1;
+            if self.should_abort_scan(checks) {
+                return true;
+            }
+            let line_start = memchr::memrchr(b'\n', &b[cursor_byte..m_start])
+                .map_or(cursor_byte, |rel| cursor_byte + rel + 1);
+            cursor_line += memchr::memchr_iter(b'\n', &b[cursor_byte..line_start]).count();
+            let line_end_nl =
+                memchr::memchr(b'\n', &b[m_start..]).map_or(b.len(), |rel| m_start + rel);
+            let line_end =
+                if line_end_nl < b.len() && line_end_nl > line_start && b[line_end_nl - 1] == b'\r'
+                {
+                    line_end_nl - 1
+                } else {
+                    line_end_nl
+                };
+            let line_str = &body[line_start..line_end];
+            match self.record_line_hit(rel_path, cursor_line, line_str, &mut file_hits, None) {
+                HitAction::Continue => {}
+                HitAction::FileCapReached => break,
+                HitAction::StopWalk => return true,
+            }
+            if line_end_nl + 1 >= b.len() {
+                break;
+            }
+            cursor_byte = line_end_nl + 1;
+            cursor_line += 1;
+            cur_pos = self.find_from(b, cursor_byte);
+        }
+        false
+    }
+
+    fn scan_line_by_line(&mut self, body: &str, rel_path: &Path) -> bool {
+        let mut file_hits = 0usize;
+        for (i, line) in body.lines().enumerate() {
+            if self.should_abort_scan(i) {
+                return true;
+            }
+            if !self.is_line_match(line.as_bytes()) {
+                continue;
+            }
+            match self.record_line_hit(rel_path, i + 1, line, &mut file_hits, None) {
+                HitAction::Continue => {}
+                HitAction::FileCapReached => break,
+                HitAction::StopWalk => return true,
+            }
+        }
+        false
     }
 
     fn visit_entry(&mut self, entry: std::result::Result<DirEntry, ignore::Error>) -> WalkState {
@@ -619,48 +825,13 @@ impl GrepThread<'_> {
         if job.stop_walk.load(Ordering::Relaxed) {
             return WalkState::Quit;
         }
-        let e = match entry {
-            Ok(e) => e,
-            Err(_) => {
-                job.skipped.fetch_add(1, Ordering::Relaxed);
-                return WalkState::Continue;
-            }
+        let e = match prepare_file_entry(&job.common, &mut self.local_visited, entry) {
+            PreparedEntry::File(e) => e,
+            PreparedEntry::Control(state) => return state,
+            PreparedEntry::LimitHit => return job.stop(),
         };
-        if !job.no_denied && !job.policy.allows_walk(e.path()) {
-            return WalkState::Skip;
-        }
-        let ft = e.file_type();
-        if !job.include_ignored
-            && e.depth() > 0
-            && ft.is_some_and(|t| t.is_dir())
-            && is_pruned_dir(e.file_name().to_str().unwrap_or(""))
-        {
-            return WalkState::Skip;
-        }
-        self.local_visited += 1;
-        if self.local_visited >= VISIT_BATCH {
-            let batch = self.local_visited;
-            self.local_visited = 0;
-            if job.visited.fetch_add(batch, Ordering::Relaxed) + batch >= MAX_VISITED
-                || Instant::now() > job.deadline
-            {
-                return job.stop();
-            }
-        }
-        if !ft.is_some_and(|t| t.is_file()) {
-            return WalkState::Continue;
-        }
-        let relative = e.path().strip_prefix(&job.root).unwrap_or(e.path());
-        let relative = if relative.as_os_str().is_empty() {
-            e.path().file_name().map(Path::new).unwrap_or(relative)
-        } else {
-            relative
-        };
-        if job.glob.as_ref().is_some_and(|g| !g.is_match(relative)) {
-            return WalkState::Continue;
-        }
         if !self.read_file_into_scratch(&e) {
-            job.skipped.fetch_add(1, Ordering::Relaxed);
+            job.common.skipped.fetch_add(1, Ordering::Relaxed);
             return WalkState::Continue;
         }
         let body_bytes = self
@@ -678,213 +849,41 @@ impl GrepThread<'_> {
             };
             pos
         };
+        let relative = relative_path(&job.common.root, e.path());
         // Validate full UTF-8 only on files that actually matched (or >8 KiB remainder).
-        let text = match std::str::from_utf8(&self.scratch) {
-            Ok(t) => t,
-            Err(_) => {
-                job.skipped.fetch_add(1, Ordering::Relaxed);
-                return WalkState::Continue;
-            }
-        };
-        let body = text.strip_prefix('\u{feff}').unwrap_or(text);
-        let rel_path = posix_rel_path(relative);
-
-        if job.files_only {
-            if !job.jump_safe && !body.lines().any(|line| self.is_line_match(line.as_bytes())) {
-                return WalkState::Continue;
-            }
-            if self.local.len() >= job.max {
-                return job.stop();
-            }
-            if !Self::record_match(
-                job,
-                &mut self.local,
-                &mut self.local_bytes,
-                SearchMatch {
-                    path: rel_path,
-                    line: None,
-                    text: None,
-                    line_truncated: None,
-                    snippet: None,
-                },
-            ) {
-                return job.stop();
-            }
-            return WalkState::Continue;
-        }
-
-        let mut file_hits = 0usize;
-        let mut stopped = false;
-        if job.context > 0 {
-            let all_lines: Vec<&str> = body.lines().collect();
-            for (i, line) in all_lines.iter().enumerate() {
-                if i & 1023 == 0
-                    && (job.stop_walk.load(Ordering::Relaxed) || Instant::now() > job.deadline)
-                {
-                    stopped = true;
-                    break;
-                }
-                if !self.is_line_match(line.as_bytes()) {
-                    continue;
-                }
-                if job.max_per_file.is_some_and(|cap| file_hits >= cap) {
-                    job.overflow.store(true, Ordering::Relaxed);
-                    break;
-                }
-                if self.local.len() >= job.max {
-                    stopped = true;
-                    break;
-                }
-                file_hits += 1;
-                let (shown, line_truncated) = truncate_chars(line, 1500);
-                let b_start = i.saturating_sub(job.context);
-                let a_end = (i + 1 + job.context).min(all_lines.len());
-                let max_ln = a_end;
-                let width = max_ln.to_string().len();
-                let mut buf = String::new();
-                for (off, raw_l) in all_lines[b_start..i].iter().enumerate() {
-                    let l = truncate_chars(raw_l, 500).0;
-                    let ln = b_start + off + 1;
-                    let _ =
-                        std::fmt::Write::write_fmt(&mut buf, format_args!(" {ln:>width$}: {l}\n"));
-                }
-                let match_ln = i + 1;
-                let _ = std::fmt::Write::write_fmt(
-                    &mut buf,
-                    format_args!(">{match_ln:>width$}: {shown}"),
-                );
-                for (off, raw_l) in all_lines[(i + 1)..a_end].iter().enumerate() {
-                    let l = truncate_chars(raw_l, 500).0;
-                    let ln = match_ln + off + 1;
-                    let _ =
-                        std::fmt::Write::write_fmt(&mut buf, format_args!("\n {ln:>width$}: {l}"));
-                }
-                if !Self::record_match(
-                    job,
-                    &mut self.local,
-                    &mut self.local_bytes,
-                    SearchMatch {
-                        path: rel_path.clone(),
-                        line: Some(i + 1),
-                        text: Some(shown),
-                        line_truncated: line_truncated.then_some(true),
-                        snippet: Some(buf),
-                    },
-                ) {
-                    stopped = true;
-                    break;
-                }
-            }
-        } else if job.jump_safe {
-            // Fast SIMD jump directly from match to match, counting newlines only between hits.
-            let b = body.as_bytes();
-            let mut cursor_byte = 0usize;
-            let mut cursor_line = 1usize;
-            let mut cur_pos = Some(first_start);
-            let mut checks = 0usize;
-            while let Some(m_start) = cur_pos {
-                checks += 1;
-                if checks & 1023 == 0
-                    && (job.stop_walk.load(Ordering::Relaxed) || Instant::now() > job.deadline)
-                {
-                    stopped = true;
-                    break;
-                }
-                let line_start = memchr::memrchr(b'\n', &b[cursor_byte..m_start])
-                    .map_or(cursor_byte, |rel| cursor_byte + rel + 1);
-                cursor_line += memchr::memchr_iter(b'\n', &b[cursor_byte..line_start]).count();
-                let line_end_nl =
-                    memchr::memchr(b'\n', &b[m_start..]).map_or(b.len(), |rel| m_start + rel);
-                let line_end = if line_end_nl < b.len()
-                    && line_end_nl > line_start
-                    && b[line_end_nl - 1] == b'\r'
-                {
-                    line_end_nl - 1
+        let scratch = std::mem::take(&mut self.scratch);
+        let state = if let Ok(text) = std::str::from_utf8(&scratch) {
+            let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+            let rel_path = posix_rel_path(relative);
+            if job.files_only {
+                self.match_files_only(body, rel_path)
+            } else {
+                let stopped = if job.context > 0 {
+                    self.scan_with_context(body, &rel_path)
+                } else if job.jump_safe {
+                    self.scan_jump_safe(body, first_start, &rel_path)
                 } else {
-                    line_end_nl
+                    self.scan_line_by_line(body, &rel_path)
                 };
-                if job.max_per_file.is_some_and(|cap| file_hits >= cap) {
-                    job.overflow.store(true, Ordering::Relaxed);
-                    break;
-                }
-                if self.local.len() >= job.max {
-                    stopped = true;
-                    break;
-                }
-                file_hits += 1;
-                let line_str = &body[line_start..line_end];
-                let (shown, line_truncated) = truncate_chars(line_str, 1500);
-                if !Self::record_match(
-                    job,
-                    &mut self.local,
-                    &mut self.local_bytes,
-                    SearchMatch {
-                        path: rel_path.clone(),
-                        line: Some(cursor_line),
-                        text: Some(shown),
-                        line_truncated: line_truncated.then_some(true),
-                        snippet: None,
-                    },
-                ) {
-                    stopped = true;
-                    break;
-                }
-                if line_end_nl + 1 >= b.len() {
-                    break;
-                }
-                cursor_byte = line_end_nl + 1;
-                cursor_line += 1;
-                cur_pos = self.find_from(b, cursor_byte);
-            }
-        } else {
-            for (i, line) in body.lines().enumerate() {
-                if i & 1023 == 0
-                    && (job.stop_walk.load(Ordering::Relaxed) || Instant::now() > job.deadline)
-                {
-                    stopped = true;
-                    break;
-                }
-                if !self.is_line_match(line.as_bytes()) {
-                    continue;
-                }
-                if job.max_per_file.is_some_and(|cap| file_hits >= cap) {
-                    job.overflow.store(true, Ordering::Relaxed);
-                    break;
-                }
-                if self.local.len() >= job.max {
-                    stopped = true;
-                    break;
-                }
-                file_hits += 1;
-                let (shown, line_truncated) = truncate_chars(line, 1500);
-                if !Self::record_match(
-                    job,
-                    &mut self.local,
-                    &mut self.local_bytes,
-                    SearchMatch {
-                        path: rel_path.clone(),
-                        line: Some(i + 1),
-                        text: Some(shown),
-                        line_truncated: line_truncated.then_some(true),
-                        snippet: None,
-                    },
-                ) {
-                    stopped = true;
-                    break;
+                if stopped {
+                    job.stop()
+                } else {
+                    WalkState::Continue
                 }
             }
-        }
-        if stopped {
-            job.stop()
         } else {
+            job.common.skipped.fetch_add(1, Ordering::Relaxed);
             WalkState::Continue
-        }
+        };
+        self.scratch = scratch;
+        state
     }
 }
 impl Drop for GrepThread<'_> {
     fn drop(&mut self) {
         if !self.local.is_empty() {
             self.job
+                .common
                 .matches
                 .lock()
                 .expect("grep merge")
@@ -910,50 +909,70 @@ impl<'s> ParallelVisitorBuilder<'s> for GrepBuilder<'s> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn compute_file_hashes(root: &Path, kept: &[SearchMatch]) -> BTreeMap<String, String> {
+    // Lazy SHA-256: compute short hashes ONLY for the final kept unique files (<= 32)
+    // rather than hashing hundreds of discarded matches across parallel worker threads.
+    let root_is_file = root.is_file();
+    let mut file_hashes = BTreeMap::new();
+    for m in kept {
+        if file_hashes.len() >= MAX_FILE_HASHES {
+            break;
+        }
+        let key = m.path.to_string_lossy().replace('\\', "/");
+        if file_hashes.contains_key(&key) {
+            continue;
+        }
+        let disk_path = if root_is_file {
+            root.to_path_buf()
+        } else {
+            root.join(&m.path)
+        };
+        if let Ok(Some(bytes)) = changes::bytes(&disk_path) {
+            let full = super::hash(&bytes);
+            file_hashes.insert(key, changes::short_hash(&full).to_owned());
+        }
+    }
+    file_hashes
+}
+
 fn search_grep(
     root: &Path,
-    glob: Option<globset::GlobMatcher>,
-    regex: regex::bytes::Regex,
-    literal: Option<memmem::Finder<'static>>,
-    jump_safe: bool,
-    skip_prefilter: bool,
-    max: usize,
-    files_only: bool,
-    include_ignored: bool,
-    context: usize,
-    max_per_file: Option<usize>,
+    spec: GrepSpec,
     policy: &Policy,
     no_denied: bool,
 ) -> Result<SearchResult> {
+    let max = spec.max;
+    let include_ignored = spec.include_ignored;
     let final_budget = WALK_BUDGET_BASE
         .max(max.saturating_mul(256))
         .min(WALK_BUDGET_MAX);
     let global_byte_budget = final_budget.saturating_mul(4).min(WALK_GLOBAL_BYTE_CAP);
     let job = GrepJob {
-        root: root.to_owned(),
-        policy: policy.clone(),
-        no_denied,
-        glob,
-        regex,
-        literal,
-        jump_safe,
-        skip_prefilter,
-        files_only,
-        include_ignored,
-        context,
-        max_per_file,
-        max,
+        common: WalkCommon {
+            root: root.to_owned(),
+            policy: policy.clone(),
+            no_denied,
+            glob: spec.glob,
+            max,
+            include_ignored,
+            deadline: Instant::now() + WALK_DEADLINE,
+            visited: AtomicUsize::new(0),
+            skipped: AtomicUsize::new(0),
+            overflow: AtomicBool::new(false),
+            matches: Mutex::new(Vec::new()),
+        },
+        regex: spec.regex,
+        literal: spec.literal,
+        jump_safe: spec.jump_safe,
+        skip_prefilter: spec.skip_prefilter,
+        files_only: spec.files_only,
+        context: spec.context,
+        max_per_file: spec.max_per_file,
         thread_byte_budget: final_budget,
         global_byte_budget,
-        deadline: Instant::now() + WALK_DEADLINE,
-        visited: AtomicUsize::new(0),
-        skipped: AtomicUsize::new(0),
         shared_bytes: AtomicUsize::new(0),
         shared_matches: AtomicUsize::new(0),
-        overflow: AtomicBool::new(false),
         stop_walk: AtomicBool::new(false),
-        matches: Mutex::new(Vec::new()),
     };
     let threads = choose_walk_threads(root, include_ignored, true);
     let mut wb = configure_walker(root, include_ignored, policy, no_denied);
@@ -975,11 +994,11 @@ fn search_grep(
         wb.threads(threads);
         wb.build_parallel().visit(&mut GrepBuilder(&job));
     }
-    let mut matches = job.matches.into_inner().expect("grep merge");
+    let mut matches = job.common.matches.into_inner().expect("grep merge");
     // Parallel collection replaces sequential walk order with a deterministic one:
     // sort, then apply the global cap and byte budget exactly once.
     matches.sort_unstable_by(|a, b| a.path.cmp(&b.path).then(a.line.cmp(&b.line)));
-    let mut truncated = job.overflow.load(Ordering::Relaxed);
+    let mut truncated = job.common.overflow.load(Ordering::Relaxed);
     let mut budget = final_budget;
     let mut kept = Vec::with_capacity(matches.len().min(max));
     for m in matches {
@@ -991,33 +1010,12 @@ fn search_grep(
         budget = budget.saturating_sub(size);
         kept.push(m);
     }
-    // Lazy SHA-256: compute short hashes ONLY for the final kept unique files (<= 32)
-    // rather than hashing hundreds of discarded matches across parallel worker threads.
-    let root_is_file = root.is_file();
-    let mut file_hashes = BTreeMap::new();
-    for m in &kept {
-        if file_hashes.len() >= MAX_FILE_HASHES {
-            break;
-        }
-        let key = m.path.to_string_lossy().replace('\\', "/");
-        if file_hashes.contains_key(&key) {
-            continue;
-        }
-        let disk_path = if root_is_file {
-            root.to_path_buf()
-        } else {
-            root.join(&m.path)
-        };
-        if let Ok(Some(bytes)) = changes::bytes(&disk_path) {
-            let full = super::hash(&bytes);
-            file_hashes.insert(key, changes::short_hash(&full).to_owned());
-        }
-    }
+    let file_hashes = compute_file_hashes(root, &kept);
     Ok(SearchResult {
         root: crate::policy::clean_path(root),
         matches: kept,
         file_hashes,
         truncated,
-        skipped: job.skipped.load(Ordering::Relaxed),
+        skipped: job.common.skipped.load(Ordering::Relaxed),
     })
 }

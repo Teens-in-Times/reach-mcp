@@ -56,6 +56,7 @@ fn hide(command: &mut Command) {
 
 const PREVIEW_HEAD: usize = 12_000;
 const PREVIEW_TAIL: usize = 4_096;
+const MAX_LOG_BYTES: u64 = 16 * 1024 * 1024;
 
 struct Capture {
     preview: Vec<u8>,
@@ -82,6 +83,23 @@ impl Capture {
             self.tail.extend(chunk);
         }
     }
+    fn record_chunk(&mut self, chunk: &[u8]) -> usize {
+        let n = chunk.len();
+        self.total += n as u64;
+        let preview = (PREVIEW_HEAD.saturating_sub(self.preview.len())).min(n);
+        self.preview.extend_from_slice(&chunk[..preview]);
+        if self.total > PREVIEW_HEAD as u64 {
+            self.push_tail(&chunk[preview..]);
+        }
+        MAX_LOG_BYTES.saturating_sub(self.stored).min(n as u64) as usize
+    }
+    fn publish_stats(&self, task: &Task, stream: usize) {
+        task.streams.lock().expect("streams")[stream] = Some(StreamStats {
+            total: self.total,
+            stored: self.stored,
+        });
+        task.changed.notify_waiters();
+    }
 }
 
 #[cfg(windows)]
@@ -106,15 +124,7 @@ fn capture_blocking(
                 break;
             }
         };
-        result.total += n as u64;
-        let preview = (PREVIEW_HEAD.saturating_sub(result.preview.len())).min(n);
-        result.preview.extend_from_slice(&buffer[..preview]);
-        if result.total > PREVIEW_HEAD as u64 {
-            result.push_tail(&buffer[preview..n]);
-        }
-        let store = (16 * 1024 * 1024u64)
-            .saturating_sub(result.stored)
-            .min(n as u64) as usize;
+        let store = result.record_chunk(&buffer[..n]);
         if store > 0 {
             let f = match file.as_mut() {
                 Some(f) => f,
@@ -132,11 +142,7 @@ fn capture_blocking(
             }
             result.stored += store as u64;
         }
-        task.streams.lock().expect("streams")[stream] = Some(StreamStats {
-            total: result.total,
-            stored: result.stored,
-        });
-        task.changed.notify_waiters();
+        result.publish_stats(&task, stream);
     }
     if let Some(mut f) = file
         && let Err(e) = f.flush()
@@ -168,15 +174,7 @@ async fn capture_async(
                 break;
             }
         };
-        result.total += n as u64;
-        let preview = (PREVIEW_HEAD.saturating_sub(result.preview.len())).min(n);
-        result.preview.extend_from_slice(&buffer[..preview]);
-        if result.total > PREVIEW_HEAD as u64 {
-            result.push_tail(&buffer[preview..n]);
-        }
-        let store = (16 * 1024 * 1024u64)
-            .saturating_sub(result.stored)
-            .min(n as u64) as usize;
+        let store = result.record_chunk(&buffer[..n]);
         if store > 0 {
             let f = match file.as_mut() {
                 Some(f) => f,
@@ -198,11 +196,7 @@ async fn capture_async(
             }
             result.stored += store as u64;
         }
-        task.streams.lock().expect("streams")[stream] = Some(StreamStats {
-            total: result.total,
-            stored: result.stored,
-        });
-        task.changed.notify_waiters();
+        result.publish_stats(&task, stream);
     }
     if let Some(mut f) = file
         && let Err(e) = f.flush().await
@@ -211,6 +205,44 @@ async fn capture_async(
         io_err = Some(e.into());
     }
     (result, io_err)
+}
+
+#[cfg(windows)]
+fn spawn_capture(
+    input: std::fs::File,
+    path: PathBuf,
+    task: &Arc<Task>,
+    stream: usize,
+    failure: &CancellationToken,
+) -> tokio::task::JoinHandle<(Capture, Option<anyhow::Error>)> {
+    let task = task.clone();
+    let failure = failure.clone();
+    tokio::task::spawn_blocking(move || {
+        let result = capture_blocking(input, path, task, stream);
+        if result.1.is_some() {
+            failure.cancel();
+        }
+        result
+    })
+}
+
+#[cfg(not(windows))]
+fn spawn_capture(
+    input: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+    path: PathBuf,
+    task: &Arc<Task>,
+    stream: usize,
+    failure: &CancellationToken,
+) -> tokio::task::JoinHandle<(Capture, Option<anyhow::Error>)> {
+    let task = task.clone();
+    let failure = failure.clone();
+    tokio::spawn(async move {
+        let result = capture_async(input, path, task, stream).await;
+        if result.1.is_some() {
+            failure.cancel();
+        }
+        result
+    })
 }
 
 #[cfg(windows)]
@@ -554,6 +586,15 @@ impl PwshPool {
     pub(crate) fn shutdown(&self) {}
 }
 
+#[cfg(windows)]
+fn resolve_program<'a>(
+    path: Option<&'a std::path::Path>,
+    fallback: &'a str,
+) -> std::borrow::Cow<'a, str> {
+    path.map(|p| p.to_string_lossy())
+        .unwrap_or(std::borrow::Cow::Borrowed(fallback))
+}
+
 /// Spawn a Windows shell directly inside a kill-on-close Job Object (via CREATE_SUSPENDED
 /// + PROC_THREAD_ATTRIBUTE_JOB_LIST). No stdin launch gate is required.
 #[cfg(windows)]
@@ -577,18 +618,10 @@ fn spawn_windows_shell(
             {
                 return Ok(warm);
             }
-            let program_cow: std::borrow::Cow<'_, str> = if resolved == ShellKind::Pwsh {
-                detected
-                    .pwsh_path
-                    .as_deref()
-                    .map(|p| p.to_string_lossy())
-                    .unwrap_or(std::borrow::Cow::Borrowed("pwsh.exe"))
+            let program_cow = if resolved == ShellKind::Pwsh {
+                resolve_program(detected.pwsh_path.as_deref(), "pwsh.exe")
             } else {
-                detected
-                    .powershell_path
-                    .as_deref()
-                    .map(|p| p.to_string_lossy())
-                    .unwrap_or(std::borrow::Cow::Borrowed("powershell.exe"))
+                resolve_program(detected.powershell_path.as_deref(), "powershell.exe")
             };
             // Propagate native command exit codes ($LASTEXITCODE) and PowerShell errors ($?)
             // faithfully, suppress CLIXML progress noise, and enforce UTF-8 stdio.
@@ -603,25 +636,17 @@ fn spawn_windows_shell(
             argv.extend(["-OutputFormat", "Text"]);
             if encoded.len() <= 31_000 {
                 argv.extend(["-EncodedCommand", &encoded]);
-                spawn_piped_in_job(
-                    &program_cow,
-                    CommandLine::Args(&argv),
-                    cwd,
-                    extra_env,
-                    keep_stdin,
-                    exec_limits,
-                )
             } else {
                 argv.extend(["-Command", &script]);
-                spawn_piped_in_job(
-                    &program_cow,
-                    CommandLine::Args(&argv),
-                    cwd,
-                    extra_env,
-                    keep_stdin,
-                    exec_limits,
-                )
             }
+            spawn_piped_in_job(
+                &program_cow,
+                CommandLine::Args(&argv),
+                cwd,
+                extra_env,
+                keep_stdin,
+                exec_limits,
+            )
         }
         ShellKind::Cmd => {
             anyhow::ensure!(
@@ -633,11 +658,7 @@ fn spawn_windows_shell(
             // and unmatched `)` behave normally. Avoid spawning `chcp.com` because it cannot
             // alter piped stdout encoding under CREATE_NO_WINDOW anyway.
             let raw = format!("/d /s /c \"{command}\"");
-            let program_cow = detected
-                .cmd_path
-                .as_deref()
-                .map(|p| p.to_string_lossy())
-                .unwrap_or(std::borrow::Cow::Borrowed("cmd.exe"));
+            let program_cow = resolve_program(detected.cmd_path.as_deref(), "cmd.exe");
             spawn_piped_in_job(
                 &program_cow,
                 CommandLine::Raw(&raw),
@@ -682,6 +703,38 @@ impl Drop for AbortOnDrop {
             h.abort();
         }
     }
+}
+
+async fn attach_stdin(
+    task: &Arc<Task>,
+    initial_stdin: Option<String>,
+    pipe: Option<crate::jobs::Stdin>,
+    keep_stdin: bool,
+) -> AbortOnDrop {
+    let writer = match (initial_stdin, pipe) {
+        (Some(payload), Some(pipe)) if keep_stdin => {
+            let mut guard = task.stdin.clone().lock_owned().await;
+            *guard = Some(pipe);
+            Some(tokio::spawn(async move {
+                if let Some(f) = guard.as_mut() {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                    let _ = crate::jobs::write_stdin_with_deadline(f, payload.as_bytes(), deadline)
+                        .await;
+                }
+            }))
+        }
+        (Some(payload), Some(mut pipe)) => Some(tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let _ = crate::jobs::write_stdin_with_deadline(&mut pipe, payload.as_bytes(), deadline)
+                .await;
+        })),
+        (None, Some(pipe)) if keep_stdin => {
+            *task.stdin.lock().await = Some(pipe);
+            None
+        }
+        _ => None,
+    };
+    AbortOnDrop(writer)
 }
 
 #[cfg(not(windows))]
@@ -741,84 +794,34 @@ pub(crate) async fn shell(
     .await??;
     let pid = Some(spawned.pid);
     let job = spawned.job.clone();
-    let stdin_writer = match (initial_stdin, spawned.stdin) {
-        (Some(payload), Some(pipe)) if keep_stdin => {
-            let mut guard = task.stdin.clone().lock_owned().await;
-            *guard = Some(crate::jobs::Stdin::from_std(pipe));
-            Some(tokio::spawn(async move {
-                if let Some(f) = guard.as_mut() {
-                    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-                    let _ = crate::jobs::write_stdin_with_deadline(f, payload.as_bytes(), deadline)
-                        .await;
-                }
-            }))
-        }
-        (Some(payload), Some(pipe)) => Some(tokio::spawn(async move {
-            let mut f = crate::jobs::Stdin::from_std(pipe);
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            let _ =
-                crate::jobs::write_stdin_with_deadline(&mut f, payload.as_bytes(), deadline).await;
-        })),
-        (None, Some(pipe)) if keep_stdin => {
-            *task.stdin.lock().await = Some(crate::jobs::Stdin::from_std(pipe));
-            None
-        }
-        _ => None,
-    };
-    let mut stdin_guard = AbortOnDrop(stdin_writer);
+    let mut stdin_guard = attach_stdin(
+        &task,
+        initial_stdin,
+        spawned.stdin.map(crate::jobs::Stdin::from_std),
+        keep_stdin,
+    )
+    .await;
     let (out_path, err_path) = jobs.logs(id);
     let failure = CancellationToken::new();
-    let out_task = task.clone();
-    let out_failure = failure.clone();
-    let stdout = spawned.stdout;
-    let out = tokio::task::spawn_blocking(move || {
-        let result = capture_blocking(stdout, out_path, out_task, 0);
-        if result.1.is_some() {
-            out_failure.cancel();
-        }
-        result
-    });
-    let err_task = task.clone();
-    let err_failure = failure.clone();
-    let stderr = spawned.stderr;
-    let err = tokio::task::spawn_blocking(move || {
-        let result = capture_blocking(stderr, err_path, err_task, 1);
-        if result.1.is_some() {
-            err_failure.cancel();
-        }
-        result
-    });
+    let out = spawn_capture(spawned.stdout, out_path, &task, 0, &failure);
+    let err = spawn_capture(spawned.stderr, err_path, &task, 1, &failure);
     let process = spawned.process;
     let mut waiter =
         tokio::task::spawn_blocking(move || crate::windows_pty::wait_process(&process));
     let (state, code) = tokio::select! {
-        res = &mut waiter => (Reason::Exit, res??),
-        _ = failure.cancelled() => {
-            let _ = job.terminate();
-            stdin_guard.stop().await;
-            task.stdin.lock().await.take();
-            let code = waiter.await??;
-            return collect(&task, Reason::Io, code, pid, out, err).await;
-        },
-        _ = task.cancel.cancelled() => {
-            let _ = job.terminate();
-            stdin_guard.stop().await;
-            task.stdin.lock().await.take();
-            let code = waiter.await??;
-            return collect(&task, Reason::Cancelled, code, pid, out, err).await;
-        },
-        _ = tokio::time::sleep(Duration::from_secs(timeout)) => {
-            let _ = job.terminate();
-            stdin_guard.stop().await;
-            task.stdin.lock().await.take();
-            let code = waiter.await??;
-            return collect(&task, Reason::Timeout, code, pid, out, err).await;
-        }
+        res = &mut waiter => (Reason::Exit, Some(res??)),
+        _ = failure.cancelled() => (Reason::Io, None),
+        _ = task.cancel.cancelled() => (Reason::Cancelled, None),
+        _ = tokio::time::sleep(Duration::from_secs(timeout)) => (Reason::Timeout, None),
     };
     // Terminate any lingering descendants still holding stdout/stderr pipes after the shell exits.
     let _ = job.terminate();
     stdin_guard.stop().await;
     task.stdin.lock().await.take();
+    let code = match code {
+        Some(code) => code,
+        None => waiter.await??,
+    };
     collect(&task, state, code, pid, out, err).await
 }
 
@@ -882,84 +885,60 @@ pub(crate) async fn shell(
         }
     };
     let pid = child.id();
-    let stdin = child.stdin.take();
-    let stdin_writer = match (initial_stdin, stdin) {
-        (Some(payload), Some(pipe)) if keep_stdin => {
-            let mut guard = task.stdin.clone().lock_owned().await;
-            *guard = Some(pipe);
-            Some(tokio::spawn(async move {
-                if let Some(f) = guard.as_mut() {
-                    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-                    let _ = crate::jobs::write_stdin_with_deadline(f, payload.as_bytes(), deadline)
-                        .await;
-                }
-            }))
-        }
-        (Some(payload), Some(mut pipe)) => Some(tokio::spawn(async move {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            let _ = crate::jobs::write_stdin_with_deadline(&mut pipe, payload.as_bytes(), deadline)
-                .await;
-        })),
-        (None, Some(pipe)) if keep_stdin => {
-            *task.stdin.lock().await = Some(pipe);
-            None
-        }
-        _ => None,
-    };
-    let mut stdin_guard = AbortOnDrop(stdin_writer);
+    let mut stdin_guard = attach_stdin(&task, initial_stdin, child.stdin.take(), keep_stdin).await;
     let (out_path, err_path) = jobs.logs(id);
     let failure = CancellationToken::new();
-    let out_task = task.clone();
-    let out_failure = failure.clone();
     let stdout = child.stdout.take().context("stdout")?;
-    let out = tokio::spawn(async move {
-        let result = capture_async(stdout, out_path, out_task, 0).await;
-        if result.1.is_some() {
-            out_failure.cancel();
-        }
-        result
-    });
-    let err_task = task.clone();
-    let err_failure = failure.clone();
+    let out = spawn_capture(stdout, out_path, &task, 0, &failure);
     let stderr = child.stderr.take().context("stderr")?;
-    let err = tokio::spawn(async move {
-        let result = capture_async(stderr, err_path, err_task, 1).await;
-        if result.1.is_some() {
-            err_failure.cancel();
-        }
-        result
-    });
+    let err = spawn_capture(stderr, err_path, &task, 1, &failure);
     let (state, status) = tokio::select! {
-        status=child.wait()=> (Reason::Exit,status?),
-        _=failure.cancelled()=> {
-            drop(owner);
-            let _=child.kill().await;
-            stdin_guard.stop().await;
-            task.stdin.lock().await.take();
-            let status=child.wait().await?;
-            return collect(&task,Reason::Io,status.code(),pid,out,err).await;
-        },
-        _=task.cancel.cancelled()=> {
-            drop(owner);
-            let _=child.kill().await;
-            stdin_guard.stop().await;
-            task.stdin.lock().await.take();
-            let status=child.wait().await?;
-            return collect(&task,Reason::Cancelled,status.code(),pid,out,err).await;
-        },
-        _=tokio::time::sleep(Duration::from_secs(timeout))=> {
-            drop(owner);
-            let _=child.kill().await;
-            stdin_guard.stop().await;
-            task.stdin.lock().await.take();
-            let status=child.wait().await?;
-            return collect(&task,Reason::Timeout,status.code(),pid,out,err).await;
-        }
+        status = child.wait() => (Reason::Exit, Some(status?)),
+        _ = failure.cancelled() => (Reason::Io, None),
+        _ = task.cancel.cancelled() => (Reason::Cancelled, None),
+        _ = tokio::time::sleep(Duration::from_secs(timeout)) => (Reason::Timeout, None),
     };
     drop(owner);
+    if status.is_none() {
+        let _ = child.kill().await;
+    }
     stdin_guard.stop().await;
     task.stdin.lock().await.take();
+    let status = match status {
+        Some(status) => status,
+        None => child.wait().await?,
+    };
     collect(&task, state, status.code(), pid, out, err).await
+}
+
+fn preview(bytes: &[u8], total: u64) -> (String, u64, bool) {
+    let bytes = if total > bytes.len() as u64 {
+        let trimmed = trim_incomplete_utf8_tail(bytes);
+        if trimmed.is_empty() { bytes } else { trimmed }
+    } else {
+        bytes
+    };
+    let (raw_text, encoding_errors) = crate::jobs::decode_text_bytes(bytes);
+    (
+        crate::jobs::clean_terminal_noise(&raw_text),
+        bytes.len() as u64,
+        encoding_errors,
+    )
+}
+
+fn tail_text(queue: &VecDeque<u8>) -> Option<String> {
+    if queue.is_empty() {
+        return None;
+    }
+    let raw: Vec<u8> = queue.iter().copied().collect();
+    // Skip up to 3 leading UTF-8 continuation bytes if the ring cut mid-character.
+    let mut start = 0usize;
+    while start < raw.len().min(3) && (raw[start] & 0xC0) == 0x80 {
+        start += 1;
+    }
+    let slice = &raw[start..];
+    (!slice.is_empty())
+        .then(|| crate::jobs::clean_terminal_noise(&crate::jobs::decode_text_bytes(slice).0))
 }
 
 enum Reason {
@@ -978,14 +957,8 @@ async fn collect(
 ) -> Result<Completion> {
     // Join both drains even when one failed, so no detached capture task survives a result.
     let (out_res, err_res) = tokio::join!(out, err);
-    let (out, out_err) = match out_res {
-        Ok(pair) => pair,
-        Err(join_err) => (Capture::new(), Some(join_err.into())),
-    };
-    let (err, err_err) = match err_res {
-        Ok(pair) => pair,
-        Err(join_err) => (Capture::new(), Some(join_err.into())),
-    };
+    let (out, out_err) = out_res.unwrap_or_else(|join_err| (Capture::new(), Some(join_err.into())));
+    let (err, err_err) = err_res.unwrap_or_else(|join_err| (Capture::new(), Some(join_err.into())));
     let first_io_err = out_err.or(err_err);
     task.log_bytes.store(
         out.stored.saturating_add(err.stored),
@@ -993,34 +966,6 @@ async fn collect(
     );
     task.log_sizes_known
         .store(true, std::sync::atomic::Ordering::Release);
-    fn preview(bytes: &[u8], total: u64) -> (String, u64, bool) {
-        let bytes = if total > bytes.len() as u64 {
-            let trimmed = trim_incomplete_utf8_tail(bytes);
-            if trimmed.is_empty() { bytes } else { trimmed }
-        } else {
-            bytes
-        };
-        let (raw_text, encoding_errors) = crate::jobs::decode_text_bytes(bytes);
-        (
-            crate::jobs::clean_terminal_noise(&raw_text),
-            bytes.len() as u64,
-            encoding_errors,
-        )
-    }
-    fn tail_text(queue: &VecDeque<u8>) -> Option<String> {
-        if queue.is_empty() {
-            return None;
-        }
-        let raw: Vec<u8> = queue.iter().copied().collect();
-        // Skip up to 3 leading UTF-8 continuation bytes if the ring cut mid-character.
-        let mut start = 0usize;
-        while start < raw.len().min(3) && (raw[start] & 0xC0) == 0x80 {
-            start += 1;
-        }
-        let slice = &raw[start..];
-        (!slice.is_empty())
-            .then(|| crate::jobs::clean_terminal_noise(&crate::jobs::decode_text_bytes(slice).0))
-    }
     let (stdout, stdout_next_offset, stdout_encoding_errors) = preview(&out.preview, out.total);
     let (stderr, stderr_next_offset, stderr_encoding_errors) = preview(&err.preview, err.total);
     let stdout_tail = (out.total > stdout_next_offset)
@@ -1146,6 +1091,164 @@ fn ssh_tunnel_args(config: &SshConfig, local_port: u16) -> Vec<String> {
     ]
 }
 
+fn record_tunnel_stderr_line(line: &str, last: &mut Option<String>, saw_forward_busy: &mut bool) {
+    let trimmed = line.trim();
+    if !trimmed.is_empty() {
+        if trimmed
+            .to_ascii_lowercase()
+            .contains("remote port forwarding failed")
+        {
+            *saw_forward_busy = true;
+        }
+        *last = Some(trimmed.chars().take(240).collect::<String>());
+    }
+}
+
+#[cfg(windows)]
+async fn run_tunnel_attempt(
+    ssh_args: &[String],
+    stop: &CancellationToken,
+    status: &TunnelStatus,
+) -> std::result::Result<Option<(String, bool)>, String> {
+    let args_clone = ssh_args.to_vec();
+    let proc = tokio::task::spawn_blocking(move || {
+        let refs: Vec<&str> = args_clone.iter().map(String::as_str).collect();
+        let cwd = std::env::temp_dir();
+        let empty_env = BTreeMap::new();
+        crate::windows_pty::PipedProcess::spawn_null_stdout(
+            "ssh.exe",
+            crate::windows_pty::CommandLine::Args(&refs),
+            &cwd,
+            &empty_env,
+            false,
+            &crate::config::ExecLimits::default(),
+        )
+    })
+    .await
+    .map_err(|e| format!("could not start ssh: {e}"))?
+    .map_err(|e| format!("could not start ssh: {e}"))?;
+
+    let job = proc.job.clone();
+    drop(proc.stdout);
+    let stderr_file = proc.stderr;
+    let stderr_task = tokio::task::spawn_blocking(move || {
+        use std::io::BufRead;
+        let reader = std::io::BufReader::new(stderr_file);
+        let mut last = None;
+        let mut saw_forward_busy = false;
+        for line in reader.lines().map_while(std::result::Result::ok) {
+            record_tunnel_stderr_line(&line, &mut last, &mut saw_forward_busy);
+        }
+        (last, saw_forward_busy)
+    });
+    let process = proc.process;
+    let mut waiter =
+        tokio::task::spawn_blocking(move || crate::windows_pty::wait_process(&process));
+    // Wait beyond ConnectTimeout (8s) before declaring connected; with
+    // ExitOnForwardFailure=yes, surviving past 9s means the tunnel is live
+    // even if the server printed a harmless banner on stderr.
+    let alive_mark = tokio::time::sleep(Duration::from_secs(9));
+    tokio::pin!(alive_mark);
+    let mut marked_connected = false;
+    let exited = loop {
+        tokio::select! {
+            result = &mut waiter => break Some(result),
+            _ = &mut alive_mark, if !marked_connected => {
+                marked_connected = true;
+                status.set("connected", None, false);
+            }
+            _ = stop.cancelled() => {
+                let _ = job.terminate();
+                let _ = tokio::time::timeout(Duration::from_secs(2), &mut waiter).await;
+                break None;
+            }
+        }
+    };
+    let _ = job.terminate();
+    let (last_err, forward_busy) =
+        match tokio::time::timeout(Duration::from_secs(2), stderr_task).await {
+            Ok(Ok(res)) => res,
+            _ => (None, false),
+        };
+    Ok(exited.map(|res| {
+        let msg = last_err.unwrap_or_else(|| format!("exit: {res:?}"));
+        (msg, forward_busy)
+    }))
+}
+
+#[cfg(not(windows))]
+async fn run_tunnel_attempt(
+    ssh_args: &[String],
+    stop: &CancellationToken,
+    status: &TunnelStatus,
+) -> std::result::Result<Option<(String, bool)>, String> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut command = Command::new("ssh");
+    command
+        .args(ssh_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("could not start ssh: {error}"))?;
+    let mut owner = match tree::attach(&child) {
+        Ok(owner) => owner,
+        Err(error) => {
+            let _ = child.kill().await;
+            return Err(format!("process ownership failed: {error}"));
+        }
+    };
+    let stderr_task = child.stderr.take().map(|err| {
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(err).lines();
+            let mut last = None;
+            let mut saw_forward_busy = false;
+            while let Ok(Some(line)) = reader.next_line().await {
+                record_tunnel_stderr_line(&line, &mut last, &mut saw_forward_busy);
+            }
+            (last, saw_forward_busy)
+        })
+    });
+    // Wait beyond ConnectTimeout (8s) before declaring connected; with
+    // ExitOnForwardFailure=yes, surviving past 9s means the tunnel is live
+    // even if the server printed a harmless banner on stderr.
+    let alive_mark = tokio::time::sleep(Duration::from_secs(9));
+    tokio::pin!(alive_mark);
+    let mut marked_connected = false;
+    let exited = loop {
+        tokio::select! {
+            result = child.wait() => break Some(result),
+            _ = &mut alive_mark, if !marked_connected => {
+                marked_connected = true;
+                status.set("connected", None, false);
+            }
+            _ = stop.cancelled() => {
+                owner.terminate();
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                break None;
+            }
+        }
+    };
+    drop(owner);
+    let (last_err, forward_busy) = if let Some(handle) = stderr_task {
+        match tokio::time::timeout(Duration::from_secs(2), handle).await {
+            Ok(Ok(res)) => res,
+            _ => (None, false),
+        }
+    } else {
+        (None, false)
+    };
+    Ok(exited.map(|res| {
+        let msg = last_err.unwrap_or_else(|| format!("exit: {res:?}"));
+        (msg, forward_busy)
+    }))
+}
+
 pub async fn tunnel(
     config: SshConfig,
     local_port: u16,
@@ -1159,165 +1262,7 @@ pub async fn tunnel(
     while !stop.is_cancelled() {
         status.set("connecting", None, true);
         let started = std::time::Instant::now();
-        #[cfg(windows)]
-        let outcome: std::result::Result<Option<(String, bool)>, String> = {
-            let args_clone = ssh_args.clone();
-            let spawned = tokio::task::spawn_blocking(move || {
-                let refs: Vec<&str> = args_clone.iter().map(String::as_str).collect();
-                let cwd = std::env::temp_dir();
-                let empty_env = BTreeMap::new();
-                crate::windows_pty::PipedProcess::spawn_null_stdout(
-                    "ssh.exe",
-                    crate::windows_pty::CommandLine::Args(&refs),
-                    &cwd,
-                    &empty_env,
-                    false,
-                    &crate::config::ExecLimits::default(),
-                )
-            })
-            .await
-            .map_err(|e| format!("could not start ssh: {e}"))
-            .and_then(|r| r.map_err(|e| format!("could not start ssh: {e}")));
-            match spawned {
-                Ok(proc) => {
-                    let job = proc.job.clone();
-                    drop(proc.stdout);
-                    let stderr_file = proc.stderr;
-                    let stderr_task = tokio::task::spawn_blocking(move || {
-                        use std::io::BufRead;
-                        let reader = std::io::BufReader::new(stderr_file);
-                        let mut last = None;
-                        let mut saw_forward_busy = false;
-                        for line in reader.lines().map_while(std::result::Result::ok) {
-                            let trimmed = line.trim();
-                            if !trimmed.is_empty() {
-                                if trimmed
-                                    .to_ascii_lowercase()
-                                    .contains("remote port forwarding failed")
-                                {
-                                    saw_forward_busy = true;
-                                }
-                                last = Some(trimmed.chars().take(240).collect::<String>());
-                            }
-                        }
-                        (last, saw_forward_busy)
-                    });
-                    let process = proc.process;
-                    let mut waiter = tokio::task::spawn_blocking(move || {
-                        crate::windows_pty::wait_process(&process)
-                    });
-                    // Wait beyond ConnectTimeout (8s) before declaring connected; with
-                    // ExitOnForwardFailure=yes, surviving past 9s means the tunnel is live
-                    // even if the server printed a harmless banner on stderr.
-                    let alive_mark = tokio::time::sleep(Duration::from_secs(9));
-                    tokio::pin!(alive_mark);
-                    let mut marked_connected = false;
-                    let exited = loop {
-                        tokio::select! {
-                            result = &mut waiter => break Some(result),
-                            _ = &mut alive_mark, if !marked_connected => {
-                                marked_connected = true;
-                                status.set("connected", None, false);
-                            }
-                            _ = stop.cancelled() => {
-                                let _ = job.terminate();
-                                let _ = tokio::time::timeout(Duration::from_secs(2), &mut waiter).await;
-                                break None;
-                            }
-                        }
-                    };
-                    let _ = job.terminate();
-                    let (last_err, forward_busy) =
-                        match tokio::time::timeout(Duration::from_secs(2), stderr_task).await {
-                            Ok(Ok(res)) => res,
-                            _ => (None, false),
-                        };
-                    Ok(exited.map(|res| {
-                        let msg = last_err.unwrap_or_else(|| format!("exit: {res:?}"));
-                        (msg, forward_busy)
-                    }))
-                }
-                Err(msg) => Err(msg),
-            }
-        };
-        #[cfg(not(windows))]
-        let outcome: std::result::Result<Option<(String, bool)>, String> = {
-            use tokio::io::{AsyncBufReadExt, BufReader};
-            let mut command = Command::new("ssh");
-            command
-                .args(&ssh_args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            #[cfg(unix)]
-            command.process_group(0);
-            match command.spawn() {
-                Ok(mut child) => match tree::attach(&child) {
-                    Ok(mut owner) => {
-                        let stderr_task = child.stderr.take().map(|err| {
-                            tokio::spawn(async move {
-                                let mut reader = BufReader::new(err).lines();
-                                let mut last = None;
-                                let mut saw_forward_busy = false;
-                                while let Ok(Some(line)) = reader.next_line().await {
-                                    let trimmed = line.trim();
-                                    if !trimmed.is_empty() {
-                                        if trimmed
-                                            .to_ascii_lowercase()
-                                            .contains("remote port forwarding failed")
-                                        {
-                                            saw_forward_busy = true;
-                                        }
-                                        last = Some(trimmed.chars().take(240).collect::<String>());
-                                    }
-                                }
-                                (last, saw_forward_busy)
-                            })
-                        });
-                        // Wait beyond ConnectTimeout (8s) before declaring connected; with
-                        // ExitOnForwardFailure=yes, surviving past 9s means the tunnel is live
-                        // even if the server printed a harmless banner on stderr.
-                        let alive_mark = tokio::time::sleep(Duration::from_secs(9));
-                        tokio::pin!(alive_mark);
-                        let mut marked_connected = false;
-                        let exited = loop {
-                            tokio::select! {
-                                result = child.wait() => break Some(result),
-                                _ = &mut alive_mark, if !marked_connected => {
-                                    marked_connected = true;
-                                    status.set("connected", None, false);
-                                }
-                                _ = stop.cancelled() => {
-                                    owner.terminate();
-                                    let _ = child.kill().await;
-                                    let _ = child.wait().await;
-                                    break None;
-                                }
-                            }
-                        };
-                        drop(owner);
-                        let (last_err, forward_busy) = if let Some(handle) = stderr_task {
-                            match tokio::time::timeout(Duration::from_secs(2), handle).await {
-                                Ok(Ok(res)) => res,
-                                _ => (None, false),
-                            }
-                        } else {
-                            (None, false)
-                        };
-                        Ok(exited.map(|res| {
-                            let msg = last_err.unwrap_or_else(|| format!("exit: {res:?}"));
-                            (msg, forward_busy)
-                        }))
-                    }
-                    Err(error) => {
-                        let _ = child.kill().await;
-                        Err(format!("process ownership failed: {error}"))
-                    }
-                },
-                Err(error) => Err(format!("could not start ssh: {error}")),
-            }
-        };
+        let outcome = run_tunnel_attempt(&ssh_args, &stop, &status).await;
         match outcome {
             Ok(Some((msg, forward_busy))) => {
                 eprintln!("SSH transport exited: {msg}");

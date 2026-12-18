@@ -766,10 +766,10 @@ impl CodeMode {
             reply: reply_tx,
         };
         let cell_lifetime = self.cell_lifetime();
-        tokio::spawn(run_cell_actor(
-            cell_id.clone(),
+        tokio::spawn(run_cell_actor(CellActorArgs {
+            cell_id: cell_id.clone(),
             hand,
-            principal,
+            initial_principal: principal,
             read_only,
             cell_cwd,
             store_key,
@@ -781,10 +781,10 @@ impl CodeMode {
             req_rx,
             initial_observer,
             cell_lifetime,
-            Arc::clone(&self.cells),
-            Arc::clone(&self.stores),
-            Arc::clone(&self.global_tool_slots),
-        ));
+            cells: Arc::clone(&self.cells),
+            stores: Arc::clone(&self.stores),
+            global_tool_slots: Arc::clone(&self.global_tool_slots),
+        }));
 
         reply_rx.await.map_err(|_| {
             Failure::new(
@@ -800,20 +800,13 @@ impl CodeMode {
         principal: &Principal,
         cell_id: &str,
     ) -> Result<tokio_mpsc::UnboundedSender<ActorRequest>> {
-        let missing = || {
-            Failure::new(
-                Code::NotFound,
-                format!("Unknown or already closed cell `{cell_id}`"),
-                CELL_MISSING_RECOVERY,
-            )
-        };
         let mut cells = self.cells.lock().expect("code_mode cells");
         cells.retain(|_, h| !h.req_tx.is_closed());
         let Some(handle) = cells.get(cell_id) else {
-            return Err(missing());
+            return Err(cell_missing(cell_id));
         };
         if handle.owner != principal.credential_id {
-            return Err(missing());
+            return Err(cell_missing(cell_id));
         }
         Ok(handle.req_tx.clone())
     }
@@ -821,13 +814,6 @@ impl CodeMode {
     /// Read-only wait on a yielded cell, strictly verifying principal ownership with a
     /// uniform error hint so callers cannot distinguish missing vs other-principal cell IDs.
     pub async fn wait(&self, principal: &Principal, args: WaitArgs) -> Result<CellOutput> {
-        let missing = || {
-            Failure::new(
-                Code::NotFound,
-                format!("Unknown or already closed cell `{}`", args.cell_id),
-                CELL_MISSING_RECOVERY,
-            )
-        };
         let req_tx = self.lookup_owned_cell(principal, &args.cell_id)?;
         let max_tokens = args
             .max_output_tokens
@@ -844,20 +830,13 @@ impl CodeMode {
                 max_tokens,
                 reply: reply_tx,
             })
-            .map_err(|_| missing())?;
-        reply_rx.await.map_err(|_| missing())
+            .map_err(|_| cell_missing(&args.cell_id))?;
+        reply_rx.await.map_err(|_| cell_missing(&args.cell_id))
     }
 
     /// Terminate an active yielded cell and cancel its pending nested tasks, strictly verifying
     /// principal ownership with a uniform error hint.
     pub async fn cancel_cell(&self, principal: &Principal, cell_id: &str) -> Result<CellOutput> {
-        let missing = || {
-            Failure::new(
-                Code::NotFound,
-                format!("Unknown or already closed cell `{cell_id}`"),
-                CELL_MISSING_RECOVERY,
-            )
-        };
         let req_tx = self.lookup_owned_cell(principal, cell_id)?;
         let (reply_tx, reply_rx) = oneshot::channel();
         req_tx
@@ -865,8 +844,8 @@ impl CodeMode {
                 max_tokens: self.default_max_output_tokens,
                 reply: Some(reply_tx),
             })
-            .map_err(|_| missing())?;
-        reply_rx.await.map_err(|_| missing())
+            .map_err(|_| cell_missing(cell_id))?;
+        reply_rx.await.map_err(|_| cell_missing(cell_id))
     }
 }
 
@@ -1009,8 +988,15 @@ impl Drop for ActorDropGuard {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_cell_actor(
+fn cell_missing(cell_id: &str) -> Failure {
+    Failure::new(
+        Code::NotFound,
+        format!("Unknown or already closed cell `{cell_id}`"),
+        CELL_MISSING_RECOVERY,
+    )
+}
+
+struct CellActorArgs {
     cell_id: String,
     hand: Hand,
     initial_principal: Principal,
@@ -1021,14 +1007,438 @@ async fn run_cell_actor(
     cmd_tx: common::RuntimeSender,
     terminated_flag: Arc<AtomicBool>,
     yield_queued: Arc<AtomicBool>,
-    mut event_rx: tokio_mpsc::UnboundedReceiver<common::RuntimeEvent>,
-    mut req_rx: tokio_mpsc::UnboundedReceiver<ActorRequest>,
+    event_rx: tokio_mpsc::UnboundedReceiver<common::RuntimeEvent>,
+    req_rx: tokio_mpsc::UnboundedReceiver<ActorRequest>,
     initial_observer: PendingObserver,
     cell_lifetime: Duration,
     cells: Arc<Mutex<HashMap<String, CellHandle>>>,
     stores: Arc<Mutex<StoreRegistry>>,
     global_tool_slots: Arc<Semaphore>,
-) {
+}
+
+#[derive(Default)]
+struct OutputBuffer {
+    buffer: VecDeque<OutputItem>,
+    emitted_items_total: usize,
+    emitted_text_total: usize,
+    emitted_images_total: usize,
+    emitted_image_bytes_total: usize,
+    cell_capped: bool,
+}
+
+impl OutputBuffer {
+    fn push(&mut self, item: OutputItem) {
+        if self.emitted_items_total >= MAX_CELL_OUTPUT_ITEMS {
+            self.cell_capped = true;
+            return;
+        }
+        match &item {
+            OutputItem::Text { text } => {
+                if self.emitted_text_total.saturating_add(text.len()) > MAX_CELL_OUTPUT_TEXT_BYTES {
+                    self.cell_capped = true;
+                    return;
+                }
+                self.emitted_text_total += text.len();
+            }
+            OutputItem::Image { data, .. } => {
+                if self.emitted_images_total >= common::MAX_CELL_IMAGES
+                    || self.emitted_image_bytes_total.saturating_add(data.len())
+                        > common::MAX_CELL_IMAGE_B64_BYTES
+                {
+                    self.cell_capped = true;
+                    return;
+                }
+                self.emitted_images_total += 1;
+                self.emitted_image_bytes_total += data.len();
+            }
+        }
+        self.emitted_items_total += 1;
+        self.buffer.push_back(item);
+    }
+
+    fn mark_truncated(&mut self) {
+        self.cell_capped = true;
+    }
+
+    fn drain(&mut self, max_tokens: usize) -> (Vec<OutputItem>, bool) {
+        drain_budgeted(&mut self.buffer, max_tokens, self.cell_capped)
+    }
+
+    fn restore_front(&mut self, items: Vec<OutputItem>) {
+        for item in items.into_iter().rev() {
+            self.buffer.push_front(item);
+        }
+    }
+}
+
+struct NestedToolCall {
+    id: String,
+    op_name: String,
+    input: Box<RawValue>,
+    audit_op: String,
+    started: Instant,
+    hand: Hand,
+    fallback_principal: Principal,
+    cred_id: String,
+    read_only: bool,
+    tx: common::RuntimeSender,
+    cell_sem: Arc<Semaphore>,
+    global_sem: Arc<Semaphore>,
+    reply_slots: Arc<Semaphore>,
+    reply_budget_kib: usize,
+    inflight_replies: Arc<Mutex<HashMap<String, usize>>>,
+    tasks: Arc<Mutex<TaskTracker>>,
+    cancelled: Arc<AtomicBool>,
+    default_cwd: Option<PathBuf>,
+    obs_deadline: Option<tokio::time::Instant>,
+    bg_shells: Arc<Mutex<Vec<String>>>,
+    is_durable_task: bool,
+}
+
+fn failure_code_and_recovery(f: &Failure) -> (Option<String>, Option<String>) {
+    let code = serde_json::to_value(f.code)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned));
+    let recovery = (!f.recovery.is_empty()).then(|| f.recovery.clone());
+    (code, recovery)
+}
+
+fn append_ts_signature(recovery: Option<String>, hand: &Hand, op_name: &str) -> Option<String> {
+    let Some(sig) = hand.code_mode.ts_signature_for_op(op_name) else {
+        return recovery;
+    };
+    let sig_hint = format!("Signature: tools.{sig}");
+    Some(match recovery {
+        Some(r) => format!("{r} {sig_hint}"),
+        None => sig_hint,
+    })
+}
+
+/// Track in-flight/queued durable tasks without mutating `input["operation_id"]`,
+/// so calls lacking an explicit `operation_id` stay ephemeral (`caller_id = false`)
+/// and are reclaimed after expiry instead of consuming permanent ledger tombstones.
+fn track_durable_task(tasks: &Mutex<TaskTracker>, raw_str: &str) -> Option<(Uuid, Option<Uuid>)> {
+    #[derive(Deserialize)]
+    struct OpIdOnly<'a> {
+        #[serde(default)]
+        operation_id: Option<&'a str>,
+    }
+    let explicit = if raw_str.contains("\"operation_id\"") {
+        serde_json::from_str::<OpIdOnly<'_>>(raw_str)
+            .ok()
+            .and_then(|o| o.operation_id)
+            .and_then(|s| Uuid::parse_str(s).ok())
+    } else {
+        None
+    };
+    let (tid, synth) = match explicit {
+        Some(id) => (id, None),
+        None => {
+            let id = Uuid::new_v4();
+            (id, Some(id))
+        }
+    };
+    let mut st = tasks.lock().expect("active tasks");
+    if st.terminated {
+        return None;
+    }
+    st.ids.push(tid);
+    Some((tid, synth))
+}
+
+async fn deliver_tool_reply(call: &NestedToolCall, reply: crate::operation::Reply) {
+    let encoded_json = if reply.images().is_empty() {
+        serde_json::to_string(&reply)
+    } else {
+        serde_json::to_value(&reply).and_then(|mut value| {
+            inject_reply_images(&reply, &mut value);
+            serde_json::to_string(&value)
+        })
+    };
+    let json_str = match encoded_json {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = call
+                .tx
+                .send_error(
+                    call.id.clone(),
+                    format!("Failed to serialize tool reply: {err}"),
+                    Some("internal".to_string()),
+                    None,
+                )
+                .await;
+            return;
+        }
+    };
+    let reply_bytes = json_str.len();
+    if reply_bytes > common::MAX_TOOL_REPLY_BYTES {
+        let _ = call
+            .tx
+            .send_error(
+                call.id.clone(),
+                format!(
+                    "Tool reply exceeds {}-byte Code Mode budget; narrow the request or read fewer/smaller images.",
+                    common::MAX_TOOL_REPLY_BYTES
+                ),
+                Some("capacity_exceeded".to_string()),
+                None,
+            )
+            .await;
+        return;
+    }
+    let raw_val = match RawValue::from_string(json_str) {
+        Ok(v) => v,
+        Err(err) => {
+            let _ = call
+                .tx
+                .send_error(
+                    call.id.clone(),
+                    format!("Failed to serialize tool reply: {err}"),
+                    Some("internal".to_string()),
+                    None,
+                )
+                .await;
+            return;
+        }
+    };
+    let kib = reply_bytes.div_ceil(1024).clamp(1, call.reply_budget_kib);
+    let permit = match tokio::time::timeout(
+        REPLY_BACKPRESSURE_TIMEOUT,
+        call.reply_slots.acquire_many(kib as u32),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) => return,
+        Err(_) => {
+            drop(raw_val);
+            let _ = call
+                .tx
+                .send_error(
+                    call.id.clone(),
+                    "Pending tool reply buffer is full; await previous calls without blocking the event loop.".to_string(),
+                    Some("capacity_exceeded".to_string()),
+                    None,
+                )
+                .await;
+            return;
+        }
+    };
+    call.inflight_replies
+        .lock()
+        .expect("inflight replies")
+        .insert(call.id.clone(), kib);
+    permit.forget();
+    if !call.tx.send_response(call.id.clone(), raw_val).await
+        && let Some(n) = call
+            .inflight_replies
+            .lock()
+            .expect("inflight replies")
+            .remove(&call.id)
+    {
+        call.reply_slots.add_permits(n);
+    }
+}
+
+async fn execute_nested_tool_call(call: NestedToolCall, input_reservation: ByteReservation) {
+    let _input_res = input_reservation;
+    // Re-validate credential on every nested call so revocation & live root updates apply immediately.
+    let refreshed = match call.hand.auth_cache.load().await {
+        Ok(store) => store.refresh_principal(&call.cred_id),
+        Err(_) => None,
+    };
+    let Some(p) = refreshed else {
+        AuditGuard::new(
+            call.hand.audit.clone(),
+            call.fallback_principal,
+            call.audit_op,
+            call.started,
+        )
+        .finish(false);
+        let _ = call
+            .tx
+            .send_error(
+                call.id,
+                "Credential revoked or expired".to_string(),
+                Some("permission_denied".to_string()),
+                None,
+            )
+            .await;
+        return;
+    };
+    if !p.allows(&call.op_name)
+        || (call.read_only && !call.hand.code_mode.is_read_only_op(&call.op_name))
+    {
+        AuditGuard::new(call.hand.audit.clone(), p, call.audit_op, call.started).finish(false);
+        let _ = call
+            .tx
+            .send_error(
+                call.id,
+                format!("Operation `{}` is not permitted", call.op_name),
+                Some("permission_denied".to_string()),
+                None,
+            )
+            .await;
+        return;
+    }
+    let audit_guard = AuditGuard::new(
+        call.hand.audit.clone(),
+        p.clone(),
+        call.audit_op.clone(),
+        call.started,
+    );
+    // Acquire per-cell permit BEFORE global permit so one cell can hold at
+    // most `MAX_INFLIGHT_TOOLS_PER_CELL` (8) of the 32 global slots.
+    let Ok(_c_permit) = call.cell_sem.clone().acquire_owned().await else {
+        return;
+    };
+    let Ok(_g_permit) = call.global_sem.clone().acquire_owned().await else {
+        return;
+    };
+    if call.cancelled.load(Ordering::Acquire) {
+        return;
+    }
+    let default_shell_wait_secs = call.obs_deadline.map(|deadline| {
+        deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .saturating_sub(Duration::from_millis(500))
+            .as_secs()
+            .clamp(1, 300)
+    });
+
+    let (tracked_task_id, internal_task_id) = if call.is_durable_task {
+        let Some((tid, synth)) = track_durable_task(&call.tasks, call.input.get()) else {
+            return;
+        };
+        (Some(tid), synth)
+    } else {
+        (None, None)
+    };
+
+    let res = call
+        .hand
+        .execute_for_cancellable_raw(
+            &p,
+            &call.op_name,
+            call.input.get(),
+            Arc::clone(&call.cancelled),
+            internal_task_id,
+            call.default_cwd.as_deref(),
+            default_shell_wait_secs,
+        )
+        .await;
+    drop(_input_res);
+    if let Some(tid) = tracked_task_id {
+        call.tasks
+            .lock()
+            .expect("active tasks")
+            .ids
+            .retain(|x| *x != tid);
+    }
+
+    let audit_ok = match &res {
+        Ok(reply) => !reply.execution_failed(),
+        Err(_) => false,
+    };
+    audit_guard.finish(audit_ok);
+
+    match res {
+        Ok(reply) if reply.execution_failed() => {
+            update_running_shell_tasks(&call.bg_shells, &reply);
+            let (code, mut recovery) = reply_failure_meta(&reply);
+            if code.as_deref() == Some("invalid_arguments") {
+                recovery = append_ts_signature(recovery, &call.hand, &call.op_name);
+            }
+            let _ = call
+                .tx
+                .send_error(call.id, crate::format::reply(&reply), code, recovery)
+                .await;
+        }
+        Ok(reply) => {
+            update_running_shell_tasks(&call.bg_shells, &reply);
+            deliver_tool_reply(&call, reply).await;
+        }
+        Err(err) => {
+            let (code, mut recovery) = failure_code_and_recovery(&err);
+            if err.code == Code::InvalidArguments {
+                recovery = append_ts_signature(recovery, &call.hand, &call.op_name);
+            }
+            let _ = call
+                .tx
+                .send_error(call.id, crate::format::failure(&err), code, recovery)
+                .await;
+        }
+    }
+}
+
+fn deliver_yielded(
+    cell_id: &str,
+    out: &mut OutputBuffer,
+    obs: PendingObserver,
+    cell_id_delivered: &mut bool,
+) -> bool {
+    if obs.reply.is_closed() {
+        return *cell_id_delivered;
+    }
+    let (items, truncated) = out.drain(obs.max_tokens);
+    match obs.reply.send(CellOutput {
+        cell_id: cell_id.to_owned(),
+        status: CellStatus::Yielded,
+        wall_time_ms: obs.started.elapsed().as_millis() as u64,
+        items,
+        error: None,
+        truncated,
+        background_shell_tasks: Vec::new(),
+    }) {
+        Ok(()) => {
+            *cell_id_delivered = true;
+            true
+        }
+        Err(unsent) => {
+            if !*cell_id_delivered {
+                // Caller disconnected before ever receiving `cell_id`; do not leak quota.
+                return false;
+            }
+            out.restore_front(unsent.items);
+            true
+        }
+    }
+}
+
+fn collect_terminal_bg_shells(
+    status: CellStatus,
+    hand: &Hand,
+    owner: &str,
+    running: &Mutex<Vec<String>>,
+) -> Vec<(String, bool)> {
+    if matches!(status, CellStatus::Completed | CellStatus::Failed) {
+        collect_background_shells(hand, owner, running)
+    } else {
+        Vec::new()
+    }
+}
+
+async fn run_cell_actor(args: CellActorArgs) {
+    let CellActorArgs {
+        cell_id,
+        hand,
+        initial_principal,
+        read_only,
+        cell_cwd,
+        store_key,
+        allowed_mask,
+        cmd_tx,
+        terminated_flag,
+        yield_queued,
+        mut event_rx,
+        mut req_rx,
+        initial_observer,
+        cell_lifetime,
+        cells,
+        stores,
+        global_tool_slots,
+    } = args;
+
     let active_tasks: Arc<Mutex<TaskTracker>> = Arc::new(Mutex::new(TaskTracker::default()));
     let tools_cancelled = Arc::new(AtomicBool::new(false));
     let guard = ActorDropGuard {
@@ -1051,12 +1461,7 @@ async fn run_cell_actor(
         Arc::new(Mutex::new(HashMap::new()));
     let running_shell_tasks: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
-    let mut buffer: VecDeque<OutputItem> = VecDeque::new();
-    let mut emitted_items_total = 0usize;
-    let mut emitted_text_total = 0usize;
-    let mut emitted_images_total = 0usize;
-    let mut emitted_image_bytes_total = 0usize;
-    let mut cell_capped = false;
+    let mut out = OutputBuffer::default();
     let mut observer: Option<PendingObserver> = Some(initial_observer);
     let mut terminal: Option<TerminalState> = None;
     let mut yield_pending = false;
@@ -1088,12 +1493,13 @@ async fn run_cell_actor(
                     break;
                 }
             } else {
-                let (items, truncated) = drain_budgeted(&mut buffer, obs.max_tokens, cell_capped);
-                let bg = if matches!(term.status, CellStatus::Completed | CellStatus::Failed) {
-                    collect_background_shells(&hand, &initial_principal.id, &running_shell_tasks)
-                } else {
-                    Vec::new()
-                };
+                let (items, truncated) = out.drain(obs.max_tokens);
+                let bg = collect_terminal_bg_shells(
+                    term.status,
+                    &hand,
+                    &initial_principal.id,
+                    &running_shell_tasks,
+                );
                 match obs.reply.send(CellOutput {
                     cell_id: cell_id.clone(),
                     status: term.status,
@@ -1108,9 +1514,7 @@ async fn run_cell_actor(
                         if !cell_id_delivered {
                             break;
                         }
-                        for item in unsent.items.into_iter().rev() {
-                            buffer.push_front(item);
-                        }
+                        out.restore_front(unsent.items);
                     }
                 }
             }
@@ -1130,7 +1534,7 @@ async fn run_cell_actor(
                 cancel_background_shells(&hand, &initial_principal.id, &running_shell_tasks);
             }
             if let Some(obs) = observer.take() {
-                let (items, truncated) = drain_budgeted(&mut buffer, obs.max_tokens, cell_capped);
+                let (items, truncated) = out.drain(obs.max_tokens);
                 let _ = obs.reply.send(CellOutput {
                     cell_id: cell_id.clone(),
                     status: CellStatus::Terminated,
@@ -1147,36 +1551,9 @@ async fn run_cell_actor(
         // 3. Flush observer if `yield_control()` was requested while observing.
         if yield_pending && let Some(obs) = observer.take() {
             yield_pending = false;
-            if obs.reply.is_closed() {
-                if !cell_id_delivered {
-                    abort_tools(&mut tool_tasks);
-                    break;
-                }
-            } else {
-                let (items, truncated) = drain_budgeted(&mut buffer, obs.max_tokens, cell_capped);
-                match obs.reply.send(CellOutput {
-                    cell_id: cell_id.clone(),
-                    status: CellStatus::Yielded,
-                    wall_time_ms: obs.started.elapsed().as_millis() as u64,
-                    items,
-                    error: None,
-                    truncated,
-                    background_shell_tasks: Vec::new(),
-                }) {
-                    Ok(()) => {
-                        cell_id_delivered = true;
-                    }
-                    Err(unsent) => {
-                        if !cell_id_delivered {
-                            // Caller disconnected before ever receiving `cell_id`; do not leak quota.
-                            abort_tools(&mut tool_tasks);
-                            break;
-                        }
-                        for item in unsent.items.into_iter().rev() {
-                            buffer.push_front(item);
-                        }
-                    }
-                }
+            if !deliver_yielded(&cell_id, &mut out, obs, &mut cell_id_delivered) {
+                abort_tools(&mut tool_tasks);
+                break;
             }
         }
 
@@ -1194,39 +1571,8 @@ async fn run_cell_actor(
             biased;
             event = event_rx.recv(), if terminal.is_none() => {
                 match event {
-                    Some(common::RuntimeEvent::Output(item)) => {
-                        if emitted_items_total >= MAX_CELL_OUTPUT_ITEMS {
-                            cell_capped = true;
-                            continue;
-                        }
-                        match &item {
-                            OutputItem::Text { text } => {
-                                if emitted_text_total.saturating_add(text.len())
-                                    > MAX_CELL_OUTPUT_TEXT_BYTES
-                                {
-                                    cell_capped = true;
-                                    continue;
-                                }
-                                emitted_text_total += text.len();
-                            }
-                            OutputItem::Image { data, .. } => {
-                                if emitted_images_total >= common::MAX_CELL_IMAGES
-                                    || emitted_image_bytes_total.saturating_add(data.len())
-                                        > common::MAX_CELL_IMAGE_B64_BYTES
-                                {
-                                    cell_capped = true;
-                                    continue;
-                                }
-                                emitted_images_total += 1;
-                                emitted_image_bytes_total += data.len();
-                            }
-                        }
-                        emitted_items_total += 1;
-                        buffer.push_back(item);
-                    }
-                    Some(common::RuntimeEvent::OutputTruncated) => {
-                        cell_capped = true;
-                    }
+                    Some(common::RuntimeEvent::Output(item)) => out.push(item),
+                    Some(common::RuntimeEvent::OutputTruncated) => out.mark_truncated(),
                     Some(common::RuntimeEvent::YieldRequested) => {
                         yield_queued.store(false, Ordering::Release);
                         // Ignore stale yield requests when nobody is currently observing.
@@ -1292,270 +1638,40 @@ async fn run_cell_actor(
                             );
                             continue;
                         };
-                        let h = hand.clone();
-                        let fallback_principal = initial_principal.clone();
-                        let cred_id = initial_principal.credential_id.clone();
-                        let tx = cmd_tx.clone();
-                        let cell_sem = Arc::clone(&cell_tool_slots);
-                        let global_sem = Arc::clone(&global_tool_slots);
-                        let reply_slots = Arc::clone(&reply_sem);
-                        let inflight_replies = Arc::clone(&inflight_reply_kib);
-                        let tasks = Arc::clone(&active_tasks);
-                        let cancelled = Arc::clone(&tools_cancelled);
-                        let default_cwd = cell_cwd.clone();
                         let obs_deadline = if op_name == "Shell" {
                             observer.as_ref().map(|obs| obs.deadline)
                         } else {
                             None
                         };
-                        let bg_shells = Arc::clone(&running_shell_tasks);
                         let is_durable_task = matches!(
                             op_name.as_str(),
                             "Shell" | "Edit" | "Write" | "ApplyPatch" | "Delete" | "Rename" | "Recover"
                         );
+                        let call = NestedToolCall {
+                            id,
+                            op_name,
+                            input,
+                            audit_op,
+                            started,
+                            hand: hand.clone(),
+                            fallback_principal: initial_principal.clone(),
+                            cred_id: initial_principal.credential_id.clone(),
+                            read_only,
+                            tx: cmd_tx.clone(),
+                            cell_sem: Arc::clone(&cell_tool_slots),
+                            global_sem: Arc::clone(&global_tool_slots),
+                            reply_slots: Arc::clone(&reply_sem),
+                            reply_budget_kib,
+                            inflight_replies: Arc::clone(&inflight_reply_kib),
+                            tasks: Arc::clone(&active_tasks),
+                            cancelled: Arc::clone(&tools_cancelled),
+                            default_cwd: cell_cwd.clone(),
+                            obs_deadline,
+                            bg_shells: Arc::clone(&running_shell_tasks),
+                            is_durable_task,
+                        };
                         tool_tasks.retain(|t| !t.is_finished());
-                        tool_tasks.push(tokio::spawn(async move {
-                            let _input_res = input_reservation;
-                            // Re-validate credential on every nested call so revocation & live root updates apply immediately.
-                            let refreshed = match h.auth_cache.load().await {
-                                Ok(store) => store.refresh_principal(&cred_id),
-                                Err(_) => None,
-                            };
-                            let Some(p) = refreshed else {
-                                AuditGuard::new(h.audit.clone(), fallback_principal, audit_op, started)
-                                    .finish(false);
-                                let _ = tx
-                                    .send_error(
-                                        id,
-                                        "Credential revoked or expired".to_string(),
-                                        Some("permission_denied".to_string()),
-                                        None,
-                                    )
-                                    .await;
-                                return;
-                            };
-                            if !p.allows(&op_name)
-                                || (read_only && !h.code_mode.is_read_only_op(&op_name))
-                            {
-                                AuditGuard::new(h.audit.clone(), p, audit_op, started)
-                                    .finish(false);
-                                let _ = tx
-                                    .send_error(
-                                        id,
-                                        format!("Operation `{op_name}` is not permitted"),
-                                        Some("permission_denied".to_string()),
-                                        None,
-                                    )
-                                    .await;
-                                return;
-                            }
-                            let audit_guard =
-                                AuditGuard::new(h.audit.clone(), p.clone(), audit_op, started);
-                            // Acquire per-cell permit BEFORE global permit so one cell can hold at
-                            // most `MAX_INFLIGHT_TOOLS_PER_CELL` (8) of the 32 global slots.
-                            let Ok(_c_permit) = cell_sem.acquire_owned().await else { return; };
-                            let Ok(_g_permit) = global_sem.acquire_owned().await else { return; };
-                            if cancelled.load(Ordering::Acquire) {
-                                return;
-                            }
-                            let default_shell_wait_secs = obs_deadline.map(|deadline| {
-                                deadline
-                                    .saturating_duration_since(tokio::time::Instant::now())
-                                    .saturating_sub(Duration::from_millis(500))
-                                    .as_secs()
-                                    .clamp(1, 300)
-                            });
-
-                            // Track in-flight/queued durable tasks without mutating `input["operation_id"]`,
-                            // so calls lacking an explicit `operation_id` stay ephemeral (`caller_id = false`)
-                            // and are reclaimed after expiry instead of consuming permanent ledger tombstones.
-                            let (tracked_task_id, internal_task_id) = if is_durable_task {
-                                #[derive(Deserialize)]
-                                struct OpIdOnly<'a> {
-                                    #[serde(default)]
-                                    operation_id: Option<&'a str>,
-                                }
-                                let raw_str = input.get();
-                                let explicit = if raw_str.contains("\"operation_id\"") {
-                                    serde_json::from_str::<OpIdOnly<'_>>(raw_str)
-                                        .ok()
-                                        .and_then(|o| o.operation_id)
-                                        .and_then(|s| Uuid::parse_str(s).ok())
-                                } else {
-                                    None
-                                };
-                                let (tid, synth) = match explicit {
-                                    Some(id) => (id, None),
-                                    None => {
-                                        let id = Uuid::new_v4();
-                                        (id, Some(id))
-                                    }
-                                };
-                                {
-                                    let mut st = tasks.lock().expect("active tasks");
-                                    if st.terminated {
-                                        return;
-                                    }
-                                    st.ids.push(tid);
-                                }
-                                (Some(tid), synth)
-                            } else {
-                                (None, None)
-                            };
-
-                            let res = h
-                                .execute_for_cancellable_raw(
-                                    &p,
-                                    &op_name,
-                                    input.get(),
-                                    cancelled,
-                                    internal_task_id,
-                                    default_cwd.as_deref(),
-                                    default_shell_wait_secs,
-                                )
-                                .await;
-                            drop(_input_res);
-                            if let Some(tid) = tracked_task_id {
-                                tasks
-                                    .lock()
-                                    .expect("active tasks")
-                                    .ids
-                                    .retain(|x| *x != tid);
-                            }
-
-                            let audit_ok = match &res {
-                                Ok(reply) => !reply.execution_failed(),
-                                Err(_) => false,
-                            };
-                            audit_guard.finish(audit_ok);
-
-                            match res {
-                                Ok(reply) if reply.execution_failed() => {
-                                    update_running_shell_tasks(&bg_shells, &reply);
-                                    let (code, mut recovery) = reply_failure_meta(&reply);
-                                    if code.as_deref() == Some("invalid_arguments")
-                                        && let Some(sig) = h.code_mode.ts_signature_for_op(&op_name)
-                                    {
-                                        let sig_hint = format!("Signature: tools.{sig}");
-                                        recovery = Some(match recovery {
-                                            Some(r) => format!("{r} {sig_hint}"),
-                                            None => sig_hint,
-                                        });
-                                    }
-                                    let _ = tx
-                                        .send_error(id, crate::format::reply(&reply), code, recovery)
-                                        .await;
-                                }
-                                Ok(reply) => {
-                                    update_running_shell_tasks(&bg_shells, &reply);
-                                    let encoded_json = if reply.images().is_empty() {
-                                        serde_json::to_string(&reply)
-                                    } else {
-                                        serde_json::to_value(&reply).and_then(|mut value| {
-                                            inject_reply_images(&reply, &mut value);
-                                            serde_json::to_string(&value)
-                                        })
-                                    };
-                                    match encoded_json {
-                                        Ok(json_str) => {
-                                            let reply_bytes = json_str.len();
-                                            if reply_bytes > common::MAX_TOOL_REPLY_BYTES {
-                                                let _ = tx
-                                                    .send_error(
-                                                        id,
-                                                        format!(
-                                                            "Tool reply exceeds {}-byte Code Mode budget; narrow the request or read fewer/smaller images.",
-                                                            common::MAX_TOOL_REPLY_BYTES
-                                                        ),
-                                                        Some("capacity_exceeded".to_string()),
-                                                        None,
-                                                    )
-                                                    .await;
-                                                return;
-                                            }
-                                            let raw_val = match RawValue::from_string(json_str) {
-                                                Ok(v) => v,
-                                                Err(err) => {
-                                                    let _ = tx
-                                                        .send_error(
-                                                            id,
-                                                            format!("Failed to serialize tool reply: {err}"),
-                                                            Some("internal".to_string()),
-                                                            None,
-                                                        )
-                                                        .await;
-                                                    return;
-                                                }
-                                            };
-                                            let kib =
-                                                reply_bytes.div_ceil(1024).clamp(1, reply_budget_kib);
-                                            match tokio::time::timeout(
-                                                REPLY_BACKPRESSURE_TIMEOUT,
-                                                reply_slots.acquire_many(kib as u32),
-                                            )
-                                            .await
-                                            {
-                                                Ok(Ok(permit)) => {
-                                                    inflight_replies
-                                                        .lock()
-                                                        .expect("inflight replies")
-                                                        .insert(id.clone(), kib);
-                                                    permit.forget();
-                                                    if !tx.send_response(id.clone(), raw_val).await
-                                                        && let Some(n) = inflight_replies
-                                                            .lock()
-                                                            .expect("inflight replies")
-                                                            .remove(&id)
-                                                    {
-                                                        reply_slots.add_permits(n);
-                                                    }
-                                                }
-                                                Ok(Err(_)) => {}
-                                                Err(_) => {
-                                                    drop(raw_val);
-                                                    let _ = tx
-                                                        .send_error(
-                                                            id,
-                                                            "Pending tool reply buffer is full; await previous calls without blocking the event loop.".to_string(),
-                                                            Some("capacity_exceeded".to_string()),
-                                                            None,
-                                                        )
-                                                        .await;
-                                                }
-                                            }
-                                        }
-                                        Err(err) => {
-                                            let _ = tx
-                                                .send_error(
-                                                    id,
-                                                    format!("Failed to serialize tool reply: {err}"),
-                                                    Some("internal".to_string()),
-                                                    None,
-                                                )
-                                                .await;
-                                        }
-                                    }
-                                }
-                                Err(mut err) => {
-                                    if err.code == Code::InvalidArguments
-                                        && let Some(sig) = h.code_mode.ts_signature_for_op(&op_name)
-                                    {
-                                        if !err.recovery.is_empty() {
-                                            err.recovery.push(' ');
-                                        }
-                                        err.recovery.push_str("Signature: tools.");
-                                        err.recovery.push_str(sig);
-                                    }
-                                    let code = serde_json::to_value(err.code)
-                                        .ok()
-                                        .and_then(|v| v.as_str().map(str::to_owned));
-                                    let recovery = (!err.recovery.is_empty()).then(|| err.recovery.clone());
-                                    let _ = tx
-                                        .send_error(id, crate::format::failure(&err), code, recovery)
-                                        .await;
-                                }
-                            }
-                        }));
+                        tool_tasks.push(tokio::spawn(execute_nested_tool_call(call, input_reservation)));
                     }
                     Some(common::RuntimeEvent::Result { stored_writes, error_text }) => {
                         if !stored_writes.is_empty() {
@@ -1581,30 +1697,22 @@ async fn run_cell_actor(
                             at: tokio::time::Instant::now(),
                         });
                     }
-                    Some(common::RuntimeEvent::ThreadPanicked) => {
-                        abort_tools(&mut tool_tasks);
-                        guard.stop_runtime_and_tasks();
-                        terminal = Some(TerminalState {
-                            status: CellStatus::Failed,
-                            error: Some("JS runtime worker thread panicked".to_string()),
-                            at: tokio::time::Instant::now(),
-                        });
-                    }
-                    Some(common::RuntimeEvent::WorkerFailed(msg)) => {
+                    ev @ (Some(common::RuntimeEvent::ThreadPanicked)
+                    | Some(common::RuntimeEvent::WorkerFailed(_))
+                    | None) => {
+                        let msg = match ev {
+                            Some(common::RuntimeEvent::ThreadPanicked) => {
+                                "JS runtime worker thread panicked".to_string()
+                            }
+                            Some(common::RuntimeEvent::WorkerFailed(msg)) => msg,
+                            None => "JS runtime ended without returning a result".to_string(),
+                            _ => unreachable!(),
+                        };
                         abort_tools(&mut tool_tasks);
                         guard.stop_runtime_and_tasks();
                         terminal = Some(TerminalState {
                             status: CellStatus::Failed,
                             error: Some(msg),
-                            at: tokio::time::Instant::now(),
-                        });
-                    }
-                    None => {
-                        abort_tools(&mut tool_tasks);
-                        guard.stop_runtime_and_tasks();
-                        terminal = Some(TerminalState {
-                            status: CellStatus::Failed,
-                            error: Some("JS runtime ended without returning a result".to_string()),
                             at: tokio::time::Instant::now(),
                         });
                     }
@@ -1616,20 +1724,13 @@ async fn run_cell_actor(
                         let started = tokio::time::Instant::now();
                         if let Some(ref term) = terminal {
                             if !reply.is_closed() {
-                                let (items, truncated) =
-                                    drain_budgeted(&mut buffer, max_tokens, cell_capped);
-                                let bg = if matches!(
+                                let (items, truncated) = out.drain(max_tokens);
+                                let bg = collect_terminal_bg_shells(
                                     term.status,
-                                    CellStatus::Completed | CellStatus::Failed
-                                ) {
-                                    collect_background_shells(
-                                        &hand,
-                                        &initial_principal.id,
-                                        &running_shell_tasks,
-                                    )
-                                } else {
-                                    Vec::new()
-                                };
+                                    &hand,
+                                    &initial_principal.id,
+                                    &running_shell_tasks,
+                                );
                                 match reply.send(CellOutput {
                                     cell_id: cell_id.clone(),
                                     status: term.status,
@@ -1640,11 +1741,7 @@ async fn run_cell_actor(
                                     background_shell_tasks: bg,
                                 }) {
                                     Ok(()) => break,
-                                    Err(unsent) => {
-                                        for item in unsent.items.into_iter().rev() {
-                                            buffer.push_front(item);
-                                        }
-                                    }
+                                    Err(unsent) => out.restore_front(unsent.items),
                                 }
                             }
                             continue;
@@ -1652,8 +1749,7 @@ async fn run_cell_actor(
                         if let Some(prev) = observer.take()
                             && !prev.reply.is_closed()
                         {
-                            let (items, truncated) =
-                                drain_budgeted(&mut buffer, prev.max_tokens, cell_capped);
+                            let (items, truncated) = out.drain(prev.max_tokens);
                             if let Err(unsent) = prev.reply.send(CellOutput {
                                 cell_id: cell_id.clone(),
                                 status: CellStatus::Yielded,
@@ -1663,9 +1759,7 @@ async fn run_cell_actor(
                                 truncated,
                                 background_shell_tasks: Vec::new(),
                             }) {
-                                for item in unsent.items.into_iter().rev() {
-                                    buffer.push_front(item);
-                                }
+                                out.restore_front(unsent.items);
                             }
                         }
                         yield_pending = false;
@@ -1702,20 +1796,13 @@ async fn run_cell_actor(
                             });
                         }
                         if let Some(reply) = reply {
-                            let (items, truncated) =
-                                drain_budgeted(&mut buffer, max_tokens, cell_capped);
-                            let bg = if matches!(
+                            let (items, truncated) = out.drain(max_tokens);
+                            let bg = collect_terminal_bg_shells(
                                 status,
-                                CellStatus::Completed | CellStatus::Failed
-                            ) {
-                                collect_background_shells(
-                                    &hand,
-                                    &initial_principal.id,
-                                    &running_shell_tasks,
-                                )
-                            } else {
-                                Vec::new()
-                            };
+                                &hand,
+                                &initial_principal.id,
+                                &running_shell_tasks,
+                            );
                             let _ = reply.send(CellOutput {
                                 cell_id: cell_id.clone(),
                                 status,
@@ -1755,36 +1842,9 @@ async fn run_cell_actor(
                 }
                 if let Some(obs) = observer.take() {
                     yield_pending = false;
-                    if obs.reply.is_closed() {
-                        if !cell_id_delivered {
-                            abort_tools(&mut tool_tasks);
-                            break;
-                        }
-                    } else {
-                        let (items, truncated) =
-                            drain_budgeted(&mut buffer, obs.max_tokens, cell_capped);
-                        match obs.reply.send(CellOutput {
-                            cell_id: cell_id.clone(),
-                            status: CellStatus::Yielded,
-                            wall_time_ms: obs.started.elapsed().as_millis() as u64,
-                            items,
-                            error: None,
-                            truncated,
-                            background_shell_tasks: Vec::new(),
-                        }) {
-                            Ok(()) => {
-                                cell_id_delivered = true;
-                            }
-                            Err(unsent) => {
-                                if !cell_id_delivered {
-                                    abort_tools(&mut tool_tasks);
-                                    break;
-                                }
-                                for item in unsent.items.into_iter().rev() {
-                                    buffer.push_front(item);
-                                }
-                            }
-                        }
+                    if !deliver_yielded(&cell_id, &mut out, obs, &mut cell_id_delivered) {
+                        abort_tools(&mut tool_tasks);
+                        break;
                     }
                 }
             }
@@ -1846,7 +1906,7 @@ fn cancel_background_shells(hand: &Hand, owner: &str, running: &Mutex<Vec<String
 }
 
 fn update_running_shell_tasks(running: &Mutex<Vec<String>>, reply: &crate::operation::Reply) {
-    match reply {
+    let report = match reply {
         crate::operation::Reply::Shell(shell_reply) => {
             let report = &shell_reply.0;
             let tid = report.task_id.to_string();
@@ -1858,35 +1918,11 @@ fn update_running_shell_tasks(running: &Mutex<Vec<String>>, reply: &crate::opera
             } else {
                 list.retain(|x| x != &tid);
             }
+            return;
         }
-        crate::operation::Reply::Poll(poll) => {
-            if poll.task.phase.is_terminal() {
-                let tid = poll.task.task_id.to_string();
-                running
-                    .lock()
-                    .expect("running shell tasks")
-                    .retain(|x| x != &tid);
-            }
-        }
-        crate::operation::Reply::Cancel(cancel_reply) => {
-            let report = &cancel_reply.0;
-            if report.phase.is_terminal() {
-                let tid = report.task_id.to_string();
-                running
-                    .lock()
-                    .expect("running shell tasks")
-                    .retain(|x| x != &tid);
-            }
-        }
-        crate::operation::Reply::Tasks(crate::results::TasksReply::Task(report)) => {
-            if report.phase.is_terminal() {
-                let tid = report.task_id.to_string();
-                running
-                    .lock()
-                    .expect("running shell tasks")
-                    .retain(|x| x != &tid);
-            }
-        }
+        crate::operation::Reply::Poll(poll) => &poll.task,
+        crate::operation::Reply::Cancel(cancel_reply) => &cancel_reply.0,
+        crate::operation::Reply::Tasks(crate::results::TasksReply::Task(report)) => report.as_ref(),
         crate::operation::Reply::Tasks(crate::results::TasksReply::List(list_reply)) => {
             let mut list = running.lock().expect("running shell tasks");
             if list.is_empty() {
@@ -1901,8 +1937,16 @@ fn update_running_shell_tasks(running: &Mutex<Vec<String>>, reply: &crate::opera
                     list.retain(|x| x != &tid);
                 }
             }
+            return;
         }
-        _ => {}
+        _ => return,
+    };
+    if report.phase.is_terminal() {
+        let tid = report.task_id.to_string();
+        running
+            .lock()
+            .expect("running shell tasks")
+            .retain(|x| x != &tid);
     }
 }
 
@@ -1924,13 +1968,7 @@ fn inject_image_fields(
 }
 
 fn reply_failure_meta(reply: &crate::operation::Reply) -> (Option<String>, Option<String>) {
-    let extract_failure = |f: &Failure| {
-        let code = serde_json::to_value(f.code)
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_owned));
-        let recovery = (!f.recovery.is_empty()).then(|| f.recovery.clone());
-        (code, recovery)
-    };
+    let extract_failure = failure_code_and_recovery;
     let from_report = |r: &crate::jobs::Report| match &r.phase {
         crate::jobs::Phase::Failed { error, .. }
         | crate::jobs::Phase::Interrupted { error }

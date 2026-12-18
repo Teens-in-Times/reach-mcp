@@ -155,10 +155,20 @@ pub(crate) enum RuntimeSender {
 }
 
 impl RuntimeSender {
-    pub(crate) async fn send_response(&self, id: String, value: Box<RawValue>) -> bool {
+    #[cfg(any(feature = "js-quickjs", all(test, feature = "js-v8")))]
+    fn sync_tx(&self) -> &std_mpsc::Sender<RuntimeCommand> {
         match self {
             #[cfg(feature = "js-quickjs")]
-            Self::QuickJs { tx, .. } => tx.send(RuntimeCommand::ToolResponse { id, value }).is_ok(),
+            Self::QuickJs { tx, .. } => tx,
+            #[cfg(all(test, feature = "js-v8"))]
+            Self::V8InProcess { tx, .. } => tx,
+            #[cfg(feature = "js-v8")]
+            Self::V8Worker { .. } => unreachable!("V8Worker handled by caller"),
+        }
+    }
+
+    pub(crate) async fn send_response(&self, id: String, value: Box<RawValue>) -> bool {
+        match self {
             #[cfg(feature = "js-v8")]
             Self::V8Worker {
                 tx,
@@ -179,10 +189,11 @@ impl RuntimeSender {
                 .await
                 .is_ok()
             }
-            #[cfg(all(test, feature = "js-v8"))]
-            Self::V8InProcess { tx, .. } => {
-                tx.send(RuntimeCommand::ToolResponse { id, value }).is_ok()
-            }
+            #[cfg(any(feature = "js-quickjs", all(test, feature = "js-v8")))]
+            other => other
+                .sync_tx()
+                .send(RuntimeCommand::ToolResponse { id, value })
+                .is_ok(),
         }
     }
 
@@ -194,15 +205,6 @@ impl RuntimeSender {
         recovery: Option<String>,
     ) -> bool {
         match self {
-            #[cfg(feature = "js-quickjs")]
-            Self::QuickJs { tx, .. } => tx
-                .send(RuntimeCommand::ToolError {
-                    id,
-                    error_text,
-                    code,
-                    recovery,
-                })
-                .is_ok(),
             #[cfg(feature = "js-v8")]
             Self::V8Worker {
                 tx,
@@ -225,8 +227,9 @@ impl RuntimeSender {
                 .await
                 .is_ok()
             }
-            #[cfg(all(test, feature = "js-v8"))]
-            Self::V8InProcess { tx, .. } => tx
+            #[cfg(any(feature = "js-quickjs", all(test, feature = "js-v8")))]
+            other => other
+                .sync_tx()
                 .send(RuntimeCommand::ToolError {
                     id,
                     error_text,
@@ -246,15 +249,6 @@ impl RuntimeSender {
         recovery: Option<String>,
     ) {
         match self {
-            #[cfg(feature = "js-quickjs")]
-            Self::QuickJs { tx, .. } => {
-                let _ = tx.send(RuntimeCommand::ToolError {
-                    id,
-                    error_text,
-                    code,
-                    recovery,
-                });
-            }
             #[cfg(feature = "js-v8")]
             Self::V8Worker {
                 tx,
@@ -282,9 +276,9 @@ impl RuntimeSender {
                     });
                 }
             }
-            #[cfg(all(test, feature = "js-v8"))]
-            Self::V8InProcess { tx, .. } => {
-                let _ = tx.send(RuntimeCommand::ToolError {
+            #[cfg(any(feature = "js-quickjs", all(test, feature = "js-v8")))]
+            other => {
+                let _ = other.sync_tx().send(RuntimeCommand::ToolError {
                     id,
                     error_text,
                     code,

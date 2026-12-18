@@ -179,6 +179,100 @@ impl Drop for Attributes {
     }
 }
 
+pub(super) fn startup_info_ex(attrs: &Attributes, stdio: [HANDLE; 3]) -> STARTUPINFOEXW {
+    let mut startup: STARTUPINFOEXW = unsafe { mem::zeroed() };
+    startup.StartupInfo.cb = mem::size_of_val(&startup) as _;
+    startup.lpAttributeList = attrs.list;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = stdio[0];
+    startup.StartupInfo.hStdOutput = stdio[1];
+    startup.StartupInfo.hStdError = stdio[2];
+    startup
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn create_process_ex(
+    restricted_token: bool,
+    exe: *const u16,
+    command_line: *mut u16,
+    inherit_handles: bool,
+    flags: u32,
+    env_ptr: *const u16,
+    cwd: *const u16,
+    startup: &STARTUPINFOEXW,
+) -> Result<PROCESS_INFORMATION> {
+    let mut info: PROCESS_INFORMATION = unsafe { mem::zeroed() };
+    let inherit = i32::from(inherit_handles);
+    let create_err = if restricted_token {
+        let token = create_restricted_primary_token()?;
+        let created = unsafe {
+            CreateProcessAsUserW(
+                token.as_raw_handle() as _,
+                exe,
+                command_line,
+                ptr::null(),
+                ptr::null(),
+                inherit,
+                flags,
+                env_ptr as _,
+                cwd,
+                &startup.StartupInfo,
+                &mut info,
+            )
+        };
+        (created == 0).then(io::Error::last_os_error)
+    } else {
+        let created = unsafe {
+            CreateProcessW(
+                exe,
+                command_line,
+                ptr::null(),
+                ptr::null(),
+                inherit,
+                flags,
+                env_ptr as _,
+                cwd,
+                &startup.StartupInfo,
+                &mut info,
+            )
+        };
+        (created == 0).then(io::Error::last_os_error)
+    };
+    if let Some(err) = create_err {
+        anyhow::bail!("CreateProcess: {err}");
+    }
+    Ok(info)
+}
+
+pub(super) unsafe fn resume_or_terminate(
+    info: PROCESS_INFORMATION,
+    job: &Job,
+) -> Result<OwnedHandle> {
+    let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess as _) };
+    let thread = unsafe { OwnedHandle::from_raw_handle(info.hThread as _) };
+    // Job assignment was performed by CreateProcess. Only now release the main thread.
+    if unsafe { ResumeThread(thread.as_raw_handle() as _) } == u32::MAX {
+        let err = io::Error::last_os_error();
+        let _ = job.terminate();
+        return Err(err.into());
+    }
+    Ok(process)
+}
+
+pub(super) fn try_wait_handle(handle: &OwnedHandle) -> io::Result<Option<u32>> {
+    match unsafe { WaitForSingleObject(handle.as_raw_handle() as _, 0) } {
+        WAIT_TIMEOUT => Ok(None),
+        WAIT_OBJECT_0 => {
+            let mut code = 0u32;
+            if unsafe { GetExitCodeProcess(handle.as_raw_handle() as _, &mut code) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Some(code))
+        }
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 pub(crate) fn process_cwd(cwd: &Path) -> PathBuf {
     let s = cwd.to_string_lossy();
     if let Some(rest) = s.strip_prefix(r"\\?\")

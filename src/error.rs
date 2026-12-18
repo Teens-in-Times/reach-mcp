@@ -56,16 +56,18 @@ impl fmt::Display for Failure {
     }
 }
 impl std::error::Error for Failure {}
+fn code_from_io_error(e: &std::io::Error) -> Code {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => Code::NotFound,
+        std::io::ErrorKind::PermissionDenied => Code::PermissionDenied,
+        std::io::ErrorKind::AlreadyExists => Code::Conflict,
+        _ => Code::Io,
+    }
+}
 impl From<std::io::Error> for Failure {
     fn from(e: std::io::Error) -> Self {
-        let code = match e.kind() {
-            std::io::ErrorKind::NotFound => Code::NotFound,
-            std::io::ErrorKind::PermissionDenied => Code::PermissionDenied,
-            std::io::ErrorKind::AlreadyExists => Code::Conflict,
-            _ => Code::Io,
-        };
         Self::new(
-            code,
+            code_from_io_error(&e),
             e.to_string(),
             "Inspect the path and OS permissions before retrying.",
         )
@@ -78,12 +80,7 @@ impl From<anyhow::Error> for Failure {
         }
         let code = e
             .downcast_ref::<std::io::Error>()
-            .map_or(Code::Internal, |io| match io.kind() {
-                std::io::ErrorKind::NotFound => Code::NotFound,
-                std::io::ErrorKind::PermissionDenied => Code::PermissionDenied,
-                std::io::ErrorKind::AlreadyExists => Code::Conflict,
-                _ => Code::Io,
-            });
+            .map_or(Code::Internal, code_from_io_error);
         Self::new(
             code,
             format!("{e:#}"),

@@ -88,6 +88,11 @@ fn is_wsl_bash_stub(path: &std::path::Path) -> bool {
 }
 
 #[cfg(windows)]
+fn find_existing_relative(base: &std::path::Path, rels: &[&str]) -> Option<PathBuf> {
+    rels.iter().map(|rel| base.join(rel)).find(|p| p.is_file())
+}
+
+#[cfg(windows)]
 fn detect_windows_bash() -> Option<PathBuf> {
     let search = std::env::var_os("PATH").unwrap_or_default();
     // 1. Prefer an explicit non-WSL bash.exe on PATH (e.g. Git Bash / MSYS2).
@@ -99,16 +104,12 @@ fn detect_windows_bash() -> Option<PathBuf> {
     }
     // 2. Derive Git Bash from git.exe on PATH (e.g. Git/cmd/git.exe -> Git/bin/bash.exe).
     for dir in std::env::split_paths(&search).filter(|d| !d.as_os_str().is_empty()) {
-        let git = dir.join("git.exe");
-        if git.is_file()
+        if dir.join("git.exe").is_file()
             && let Some(parent) = dir.parent()
+            && let Some(found) =
+                find_existing_relative(parent, &["bin\\bash.exe", "usr\\bin\\bash.exe"])
         {
-            for rel in ["bin\\bash.exe", "usr\\bin\\bash.exe"] {
-                let candidate = parent.join(rel);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
+            return Some(found);
         }
     }
     // 3. Common standard Git for Windows installation paths.
@@ -120,11 +121,10 @@ fn detect_windows_bash() -> Option<PathBuf> {
     .into_iter()
     .flatten()
     {
-        for rel in ["Git\\bin\\bash.exe", "Git\\usr\\bin\\bash.exe"] {
-            let candidate = base.join(rel);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+        if let Some(found) =
+            find_existing_relative(&base, &["Git\\bin\\bash.exe", "Git\\usr\\bin\\bash.exe"])
+        {
+            return Some(found);
         }
     }
     None
@@ -309,6 +309,23 @@ pub struct AdminConfig {
     pub listen: SocketAddr,
     pub tickets_file: PathBuf,
 }
+impl AdminConfig {
+    fn validate(&self, main_listen: SocketAddr) -> Result<()> {
+        ensure!(
+            self.listen.port() > 0,
+            "Admin listener port must be positive"
+        );
+        ensure!(
+            self.listen.ip().is_loopback() && self.listen != main_listen,
+            "Admin must use a separate loopback listener"
+        );
+        ensure!(
+            self.tickets_file.is_absolute(),
+            "Admin tickets_file must be absolute"
+        );
+        Ok(())
+    }
+}
 fn rate() -> u32 {
     240
 }
@@ -319,6 +336,22 @@ pub struct SshConfig {
     pub hostname: String,
     pub host_key_alias: String,
     pub remote_port: u16,
+}
+impl SshConfig {
+    fn validate(&self) -> Result<()> {
+        ensure!(self.remote_port > 0, "ssh.remote_port must be positive");
+        for (field, value) in [
+            ("ssh.host", self.host.as_str()),
+            ("ssh.hostname", self.hostname.as_str()),
+            ("ssh.host_key_alias", self.host_key_alias.as_str()),
+        ] {
+            ensure!(
+                is_safe_ssh_token(value),
+                "{field} must be non-empty, without whitespace/control chars or leading '-'"
+            );
+        }
+        Ok(())
+    }
 }
 fn is_safe_ssh_token(value: &str) -> bool {
     !value.is_empty() && !value.starts_with('-') && value.bytes().all(|b| b > 0x20 && b != 0x7f)
@@ -332,18 +365,7 @@ impl Config {
     pub fn validate_with_options(&self, require_compiled_js_engine: bool) -> Result<()> {
         ensure!(self.listen.port() > 0, "Listener port must be positive");
         if let Some(admin) = &self.admin {
-            ensure!(
-                admin.listen.port() > 0,
-                "Admin listener port must be positive"
-            );
-            ensure!(
-                admin.listen.ip().is_loopback() && admin.listen != self.listen,
-                "Admin must use a separate loopback listener"
-            );
-            ensure!(
-                admin.tickets_file.is_absolute(),
-                "Admin tickets_file must be absolute"
-            );
+            admin.validate(self.listen)?;
         }
         ensure!(
             self.listen.ip().is_loopback(),
@@ -373,19 +395,7 @@ impl Config {
             );
         }
         if let Some(ssh) = &self.ssh {
-            ensure!(ssh.remote_port > 0, "ssh.remote_port must be positive");
-            ensure!(
-                is_safe_ssh_token(&ssh.host),
-                "ssh.host must be non-empty, without whitespace/control chars or leading '-'"
-            );
-            ensure!(
-                is_safe_ssh_token(&ssh.hostname),
-                "ssh.hostname must be non-empty, without whitespace/control chars or leading '-'"
-            );
-            ensure!(
-                is_safe_ssh_token(&ssh.host_key_alias),
-                "ssh.host_key_alias must be non-empty, without whitespace/control chars or leading '-'"
-            );
+            ssh.validate()?;
         }
         ensure!(
             self.requests_per_minute > 0,

@@ -6,7 +6,7 @@ use crate::{
     policy::Policy,
 };
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
     path::{Component, Path, PathBuf},
 };
@@ -103,92 +103,65 @@ fn unescape_git_path(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.starts_with('"') || trimmed.ends_with('"') {
-        let inner = trimmed
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))?;
-        let mut bytes = Vec::with_capacity(inner.len());
-        let src = inner.as_bytes();
-        let mut idx = 0;
-        while idx < src.len() {
-            if src[idx] == b'"' {
-                return None;
-            }
-            if src[idx] == b'\\' {
-                idx += 1;
-                if idx >= src.len() {
-                    return None;
-                }
-                match src[idx] {
-                    b'\\' => {
-                        bytes.push(b'\\');
-                        idx += 1;
-                    }
-                    b'"' => {
-                        bytes.push(b'"');
-                        idx += 1;
-                    }
-                    b'a' => {
-                        bytes.push(0x07);
-                        idx += 1;
-                    }
-                    b'b' => {
-                        bytes.push(0x08);
-                        idx += 1;
-                    }
-                    b'f' => {
-                        bytes.push(0x0c);
-                        idx += 1;
-                    }
-                    b'n' => {
-                        bytes.push(b'\n');
-                        idx += 1;
-                    }
-                    b'r' => {
-                        bytes.push(b'\r');
-                        idx += 1;
-                    }
-                    b't' => {
-                        bytes.push(b'\t');
-                        idx += 1;
-                    }
-                    b'v' => {
-                        bytes.push(0x0b);
-                        idx += 1;
-                    }
-                    b'0'..=b'7' => {
-                        if idx + 2 >= src.len()
-                            || !(b'0'..=b'7').contains(&src[idx + 1])
-                            || !(b'0'..=b'7').contains(&src[idx + 2])
-                        {
-                            return None;
-                        }
-                        let val = ((src[idx] - b'0') as u16) * 64
-                            + ((src[idx + 1] - b'0') as u16) * 8
-                            + ((src[idx + 2] - b'0') as u16);
-                        if val > 255 {
-                            return None;
-                        }
-                        bytes.push(val as u8);
-                        idx += 3;
-                    }
-                    _ => return None,
-                }
-            } else {
-                bytes.push(src[idx]);
-                idx += 1;
-            }
-        }
-        let s = String::from_utf8(bytes).ok()?;
-        if s.is_empty() || s.contains(['\n', '\r', '\0']) {
+    if !trimmed.starts_with('"') && !trimmed.ends_with('"') {
+        return (!trimmed.contains(['\n', '\r', '\0'])).then(|| trimmed.to_owned());
+    }
+    let inner = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))?;
+    let mut bytes = Vec::with_capacity(inner.len());
+    let src = inner.as_bytes();
+    let mut idx = 0;
+    while idx < src.len() {
+        if src[idx] == b'"' {
             return None;
         }
-        Some(s)
-    } else if trimmed.contains(['\n', '\r', '\0']) {
-        None
-    } else {
-        Some(trimmed.to_owned())
+        if src[idx] != b'\\' {
+            bytes.push(src[idx]);
+            idx += 1;
+            continue;
+        }
+        idx += 1;
+        if idx >= src.len() {
+            return None;
+        }
+        if (b'0'..=b'7').contains(&src[idx]) {
+            if idx + 2 >= src.len()
+                || !(b'0'..=b'7').contains(&src[idx + 1])
+                || !(b'0'..=b'7').contains(&src[idx + 2])
+            {
+                return None;
+            }
+            let val = ((src[idx] - b'0') as u16) * 64
+                + ((src[idx + 1] - b'0') as u16) * 8
+                + ((src[idx + 2] - b'0') as u16);
+            if val > 255 {
+                return None;
+            }
+            bytes.push(val as u8);
+            idx += 3;
+            continue;
+        }
+        let escaped: u8 = match src[idx] {
+            b'\\' => b'\\',
+            b'"' => b'"',
+            b'a' => 0x07,
+            b'b' => 0x08,
+            b'f' => 0x0c,
+            b'n' => b'\n',
+            b'r' => b'\r',
+            b't' => b'\t',
+            b'v' => 0x0b,
+            _ => return None,
+        };
+        bytes.push(escaped);
+        idx += 1;
     }
+    let s = String::from_utf8(bytes).ok()?;
+    if s.is_empty() || s.contains(['\n', '\r', '\0']) {
+        return None;
+    }
+    Some(s)
 }
 
 fn parse_unified_path(line: &str, prefix: &str) -> Option<String> {
@@ -228,15 +201,6 @@ fn parse_git_diff_token(s: &str) -> Option<(String, &str)> {
 
 fn parse_diff_git_paths(line: &str) -> Option<(String, String)> {
     let rest = line.strip_prefix("diff --git ")?.trim();
-    if rest.starts_with('"') {
-        let (raw_a, rem) = parse_git_diff_token(rest)?;
-        let (raw_b, rem2) = parse_git_diff_token(rem)?;
-        if !rem2.trim().is_empty() {
-            return None;
-        }
-        let (a, b) = strip_paired_git_prefixes(&raw_a, &raw_b);
-        return Some((a.to_owned(), b.to_owned()));
-    }
     // Unquoted paths may contain spaces; if `" b/"` splits into matching `a/<p>` and `b/<p>`, prefer it.
     if let Some(a_stripped) = rest.strip_prefix("a/") {
         for (pos, _) in a_stripped.match_indices(" b/") {
@@ -367,6 +331,289 @@ fn flush_pending_git_header(
     ))
 }
 
+fn is_binary_diff_marker(line: &str) -> bool {
+    (line.starts_with("Binary files ") && line.ends_with(" differ")) || line == "GIT binary patch"
+}
+
+fn is_next_unified_file_header(lines: &[&str], idx: usize) -> bool {
+    lines[idx].starts_with("diff --git ")
+        || (lines[idx].starts_with("--- ")
+            && lines
+                .get(idx + 1)
+                .is_some_and(|next| next.starts_with("+++ ")))
+}
+
+fn try_consume_git_header_line(
+    line: &str,
+    pending: &mut PendingGitHeader,
+    out: &mut String,
+    blocks: &mut usize,
+) -> Result<bool> {
+    if line.starts_with("diff --git ") {
+        flush_pending_git_header(pending, out, blocks)?;
+        pending.active = true;
+        pending.diff_paths = parse_diff_git_paths(line);
+        return Ok(true);
+    }
+    if is_binary_diff_marker(line) {
+        return Err(Failure::invalid(
+            "Binary diffs are not supported by ApplyPatch",
+        ));
+    }
+    if let Some(rest) = line.strip_prefix("rename from ") {
+        pending.active = true;
+        pending.rename_from =
+            Some(unescape_git_path(rest).ok_or_else(|| {
+                Failure::invalid(format!("Invalid git rename from path: {rest}"))
+            })?);
+        return Ok(true);
+    }
+    if let Some(rest) = line.strip_prefix("rename to ") {
+        pending.active = true;
+        pending.rename_to = Some(
+            unescape_git_path(rest)
+                .ok_or_else(|| Failure::invalid(format!("Invalid git rename to path: {rest}")))?,
+        );
+        return Ok(true);
+    }
+    if let Some(rest) = line.strip_prefix("copy from ") {
+        pending.active = true;
+        pending.copy_from = Some(rest.trim().to_owned());
+        return Ok(true);
+    }
+    if let Some(rest) = line.strip_prefix("copy to ") {
+        pending.active = true;
+        pending.copy_to = Some(rest.trim().to_owned());
+        return Ok(true);
+    }
+    if line.starts_with("new file mode ") {
+        pending.active = true;
+        pending.new_file_mode = true;
+        return Ok(true);
+    }
+    if line.starts_with("deleted file mode ") {
+        pending.active = true;
+        pending.deleted_file_mode = true;
+        return Ok(true);
+    }
+    if line.starts_with("old mode ") || line.starts_with("new mode ") {
+        pending.active = true;
+        pending.mode_change = true;
+        return Ok(true);
+    }
+    Ok(line.starts_with("index ")
+        || line.starts_with("similarity index ")
+        || line.starts_with("dissimilarity index ")
+        || line.is_empty())
+}
+
+fn convert_unified_add(
+    lines: &[&str],
+    i: &mut usize,
+    new_path: &str,
+    out: &mut String,
+) -> Result<bool> {
+    out.push_str(&format!("*** Add File: {new_path}\n"));
+    let mut rem_new: Option<usize> = None;
+    while *i < lines.len() {
+        let l = lines[*i];
+        if let Some(rem) = rem_new {
+            if rem == 0 {
+                rem_new = None;
+                if l.starts_with("\\ No newline") {
+                    out.push_str(l);
+                    out.push('\n');
+                    *i += 1;
+                    continue;
+                }
+                continue;
+            }
+            if l.starts_with("\\ No newline") {
+                out.push_str(l);
+                out.push('\n');
+                *i += 1;
+                continue;
+            }
+            if l.starts_with('+') {
+                out.push_str(l);
+                out.push('\n');
+                rem_new = Some(rem - 1);
+                *i += 1;
+                continue;
+            }
+            return Ok(false);
+        }
+        if is_next_unified_file_header(lines, *i) {
+            break;
+        }
+        if is_binary_diff_marker(l) {
+            return Err(Failure::invalid(
+                "Binary diffs are not supported by ApplyPatch",
+            ));
+        }
+        if l.starts_with("@@") {
+            if let Some((old_c, new_c)) = parse_hunk_counts(l) {
+                if old_c != 0 {
+                    return Ok(false);
+                }
+                rem_new = Some(new_c);
+            }
+            *i += 1;
+            continue;
+        }
+        if l.starts_with("\\ No newline") {
+            out.push_str(l);
+            out.push('\n');
+            *i += 1;
+            continue;
+        }
+        if l.is_empty() {
+            *i += 1;
+            continue;
+        }
+        if l.starts_with('+') {
+            out.push_str(l);
+            out.push('\n');
+            *i += 1;
+            continue;
+        }
+        return Ok(false);
+    }
+    Ok(!rem_new.is_some_and(|r| r > 0))
+}
+
+fn convert_unified_delete(lines: &[&str], i: &mut usize, old_path: &str, out: &mut String) -> bool {
+    out.push_str(&format!("*** Delete File: {old_path}\n"));
+    let mut rem_old: Option<usize> = None;
+    while *i < lines.len() {
+        let l = lines[*i];
+        if let Some(rem) = rem_old {
+            if rem == 0 {
+                rem_old = None;
+                if l.starts_with("\\ No newline") {
+                    *i += 1;
+                    continue;
+                }
+                continue;
+            }
+            if l.starts_with("\\ No newline") {
+                *i += 1;
+                continue;
+            }
+            if l.starts_with('-') {
+                rem_old = Some(rem - 1);
+                *i += 1;
+                continue;
+            }
+            return false;
+        }
+        if is_next_unified_file_header(lines, *i) {
+            break;
+        }
+        if l.starts_with("@@") {
+            if let Some((old_c, _)) = parse_hunk_counts(l) {
+                rem_old = Some(old_c);
+            }
+            *i += 1;
+            continue;
+        }
+        *i += 1;
+    }
+    true
+}
+
+fn convert_unified_update(
+    lines: &[&str],
+    i: &mut usize,
+    old_path: &str,
+    new_path: &str,
+    out: &mut String,
+) -> bool {
+    out.push_str(&format!("*** Update File: {old_path}\n"));
+    if old_path != new_path {
+        out.push_str(&format!("*** Move to: {new_path}\n"));
+    }
+    let mut remaining: Option<(usize, usize)> = None;
+    while *i < lines.len() {
+        let l = lines[*i];
+        if let Some((rem_old, rem_new)) = remaining {
+            if rem_old == 0 && rem_new == 0 {
+                remaining = None;
+                if l.starts_with("\\ No newline") {
+                    out.push_str(l);
+                    out.push('\n');
+                    *i += 1;
+                    continue;
+                }
+                continue;
+            }
+            if l.starts_with("\\ No newline") {
+                out.push_str(l);
+                out.push('\n');
+                *i += 1;
+                continue;
+            }
+            if l.starts_with(' ') && rem_old > 0 && rem_new > 0 {
+                out.push_str(l);
+                out.push('\n');
+                remaining = Some((rem_old - 1, rem_new - 1));
+                *i += 1;
+                continue;
+            }
+            if l.starts_with('-') && rem_old > 0 {
+                out.push_str(l);
+                out.push('\n');
+                remaining = Some((rem_old - 1, rem_new));
+                *i += 1;
+                continue;
+            }
+            if l.starts_with('+') && rem_new > 0 {
+                out.push_str(l);
+                out.push('\n');
+                remaining = Some((rem_old, rem_new - 1));
+                *i += 1;
+                continue;
+            }
+            if l.is_empty() && rem_old > 0 && rem_new > 0 {
+                // Some LLMs emit blank context lines inside a hunk without a leading space.
+                out.push_str(" \n");
+                remaining = Some((rem_old - 1, rem_new - 1));
+                *i += 1;
+                continue;
+            }
+            return false;
+        }
+        if is_next_unified_file_header(lines, *i) {
+            break;
+        }
+        if l.starts_with("@@") {
+            remaining = parse_hunk_counts(l);
+            out.push_str(l);
+            out.push('\n');
+            *i += 1;
+            continue;
+        }
+        if l.starts_with("\\ No newline") {
+            out.push_str(l);
+            out.push('\n');
+            *i += 1;
+            continue;
+        }
+        if l.is_empty() {
+            *i += 1;
+            continue;
+        }
+        if l.starts_with(' ') || l.starts_with('+') || l.starts_with('-') {
+            out.push_str(l);
+            out.push('\n');
+            *i += 1;
+            continue;
+        }
+        break;
+    }
+    !remaining.is_some_and(|(o, n)| o > 0 || n > 0)
+}
+
 /// Translate standard Unified Diff (`--- a/path` / `+++ b/path` / `@@ ... @@`) into
 /// Reach's strict `*** Begin Patch` format so both patch dialects pass through the
 /// exact same path safety, version guard, and contextual matching pipeline.
@@ -378,72 +625,7 @@ fn convert_unified_diff(raw: &str) -> Result<Option<String>> {
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
-        if line.starts_with("diff --git ") {
-            flush_pending_git_header(&mut pending, &mut out, &mut blocks)?;
-            pending.active = true;
-            pending.diff_paths = parse_diff_git_paths(line);
-            i += 1;
-            continue;
-        }
-        if line.starts_with("Binary files ") && line.ends_with(" differ")
-            || line == "GIT binary patch"
-        {
-            return Err(Failure::invalid(
-                "Binary diffs are not supported by ApplyPatch",
-            ));
-        }
-        if let Some(rest) = line.strip_prefix("rename from ") {
-            pending.active = true;
-            pending.rename_from = Some(unescape_git_path(rest).ok_or_else(|| {
-                Failure::invalid(format!("Invalid git rename from path: {rest}"))
-            })?);
-            i += 1;
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("rename to ") {
-            pending.active = true;
-            pending.rename_to =
-                Some(unescape_git_path(rest).ok_or_else(|| {
-                    Failure::invalid(format!("Invalid git rename to path: {rest}"))
-                })?);
-            i += 1;
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("copy from ") {
-            pending.active = true;
-            pending.copy_from = Some(rest.trim().to_owned());
-            i += 1;
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("copy to ") {
-            pending.active = true;
-            pending.copy_to = Some(rest.trim().to_owned());
-            i += 1;
-            continue;
-        }
-        if line.starts_with("new file mode ") {
-            pending.active = true;
-            pending.new_file_mode = true;
-            i += 1;
-            continue;
-        }
-        if line.starts_with("deleted file mode ") {
-            pending.active = true;
-            pending.deleted_file_mode = true;
-            i += 1;
-            continue;
-        }
-        if line.starts_with("old mode ") || line.starts_with("new mode ") {
-            pending.active = true;
-            pending.mode_change = true;
-            i += 1;
-            continue;
-        }
-        if line.starts_with("index ")
-            || line.starts_with("similarity index ")
-            || line.starts_with("dissimilarity index ")
-            || line.is_empty()
-        {
+        if try_consume_git_header_line(line, &mut pending, &mut out, &mut blocks)? {
             i += 1;
             continue;
         }
@@ -467,208 +649,16 @@ fn convert_unified_diff(raw: &str) -> Result<Option<String>> {
         let new_path = new_path.to_owned();
         i += 2;
         blocks += 1;
-        let is_next_file_header = |idx: usize| -> bool {
-            lines[idx].starts_with("diff --git ")
-                || (lines[idx].starts_with("--- ")
-                    && lines
-                        .get(idx + 1)
-                        .is_some_and(|next| next.starts_with("+++ ")))
-        };
         if old_path == "/dev/null" && new_path != "/dev/null" {
-            out.push_str(&format!("*** Add File: {new_path}\n"));
-            let mut rem_new: Option<usize> = None;
-            while i < lines.len() {
-                let l = lines[i];
-                if let Some(rem) = rem_new {
-                    if rem == 0 {
-                        rem_new = None;
-                        if l.starts_with("\\ No newline") {
-                            out.push_str(l);
-                            out.push('\n');
-                            i += 1;
-                            continue;
-                        }
-                        continue;
-                    }
-                    if l.starts_with("\\ No newline") {
-                        out.push_str(l);
-                        out.push('\n');
-                        i += 1;
-                        continue;
-                    }
-                    if l.starts_with('+') {
-                        out.push_str(l);
-                        out.push('\n');
-                        rem_new = Some(rem - 1);
-                        i += 1;
-                        continue;
-                    }
-                    return Ok(None);
-                }
-                if is_next_file_header(i) {
-                    break;
-                }
-                if (l.starts_with("Binary files ") && l.ends_with(" differ"))
-                    || l == "GIT binary patch"
-                {
-                    return Err(Failure::invalid(
-                        "Binary diffs are not supported by ApplyPatch",
-                    ));
-                }
-                if l.starts_with("@@") {
-                    if let Some((old_c, new_c)) = parse_hunk_counts(l) {
-                        if old_c != 0 {
-                            return Ok(None);
-                        }
-                        rem_new = Some(new_c);
-                    }
-                    i += 1;
-                    continue;
-                }
-                if l.starts_with("\\ No newline") {
-                    out.push_str(l);
-                    out.push('\n');
-                    i += 1;
-                    continue;
-                }
-                if l.is_empty() {
-                    i += 1;
-                    continue;
-                }
-                if l.starts_with('+') {
-                    out.push_str(l);
-                    out.push('\n');
-                    i += 1;
-                    continue;
-                }
-                return Ok(None);
-            }
-            if rem_new.is_some_and(|r| r > 0) {
+            if !convert_unified_add(&lines, &mut i, &new_path, &mut out)? {
                 return Ok(None);
             }
         } else if new_path == "/dev/null" && old_path != "/dev/null" {
-            out.push_str(&format!("*** Delete File: {old_path}\n"));
-            let mut rem_old: Option<usize> = None;
-            while i < lines.len() {
-                let l = lines[i];
-                if let Some(rem) = rem_old {
-                    if rem == 0 {
-                        rem_old = None;
-                        if l.starts_with("\\ No newline") {
-                            i += 1;
-                            continue;
-                        }
-                        continue;
-                    }
-                    if l.starts_with("\\ No newline") {
-                        i += 1;
-                        continue;
-                    }
-                    if l.starts_with('-') {
-                        rem_old = Some(rem - 1);
-                        i += 1;
-                        continue;
-                    }
-                    return Ok(None);
-                }
-                if is_next_file_header(i) {
-                    break;
-                }
-                if l.starts_with("@@") {
-                    if let Some((old_c, _)) = parse_hunk_counts(l) {
-                        rem_old = Some(old_c);
-                    }
-                    i += 1;
-                    continue;
-                }
-                i += 1;
-            }
-        } else {
-            out.push_str(&format!("*** Update File: {old_path}\n"));
-            if old_path != new_path {
-                out.push_str(&format!("*** Move to: {new_path}\n"));
-            }
-            let mut remaining: Option<(usize, usize)> = None;
-            while i < lines.len() {
-                let l = lines[i];
-                if let Some((rem_old, rem_new)) = remaining {
-                    if rem_old == 0 && rem_new == 0 {
-                        remaining = None;
-                        if l.starts_with("\\ No newline") {
-                            out.push_str(l);
-                            out.push('\n');
-                            i += 1;
-                            continue;
-                        }
-                        continue;
-                    }
-                    if l.starts_with("\\ No newline") {
-                        out.push_str(l);
-                        out.push('\n');
-                        i += 1;
-                        continue;
-                    }
-                    if l.starts_with(' ') && rem_old > 0 && rem_new > 0 {
-                        out.push_str(l);
-                        out.push('\n');
-                        remaining = Some((rem_old - 1, rem_new - 1));
-                        i += 1;
-                        continue;
-                    }
-                    if l.starts_with('-') && rem_old > 0 {
-                        out.push_str(l);
-                        out.push('\n');
-                        remaining = Some((rem_old - 1, rem_new));
-                        i += 1;
-                        continue;
-                    }
-                    if l.starts_with('+') && rem_new > 0 {
-                        out.push_str(l);
-                        out.push('\n');
-                        remaining = Some((rem_old, rem_new - 1));
-                        i += 1;
-                        continue;
-                    }
-                    if l.is_empty() && rem_old > 0 && rem_new > 0 {
-                        // Some LLMs emit blank context lines inside a hunk without a leading space.
-                        out.push_str(" \n");
-                        remaining = Some((rem_old - 1, rem_new - 1));
-                        i += 1;
-                        continue;
-                    }
-                    return Ok(None);
-                }
-                if is_next_file_header(i) {
-                    break;
-                }
-                if l.starts_with("@@") {
-                    remaining = parse_hunk_counts(l);
-                    out.push_str(l);
-                    out.push('\n');
-                    i += 1;
-                    continue;
-                }
-                if l.starts_with("\\ No newline") {
-                    out.push_str(l);
-                    out.push('\n');
-                    i += 1;
-                    continue;
-                }
-                if l.is_empty() {
-                    i += 1;
-                    continue;
-                }
-                if l.starts_with(' ') || l.starts_with('+') || l.starts_with('-') {
-                    out.push_str(l);
-                    out.push('\n');
-                    i += 1;
-                    continue;
-                }
-                break;
-            }
-            if remaining.is_some_and(|(o, n)| o > 0 || n > 0) {
+            if !convert_unified_delete(&lines, &mut i, &old_path, &mut out) {
                 return Ok(None);
             }
+        } else if !convert_unified_update(&lines, &mut i, &old_path, &new_path, &mut out) {
+            return Ok(None);
         }
     }
     flush_pending_git_header(&mut pending, &mut out, &mut blocks)?;
@@ -769,7 +759,7 @@ fn extract_anchor(header: &str) -> &str {
     rest
 }
 fn lookup_expected<'a>(
-    normalized: &'a std::collections::HashMap<String, &'a str>,
+    normalized: &'a HashMap<String, &'a str>,
     cwd: &Path,
     canonical_cwd: &Path,
     name: &str,
@@ -803,14 +793,18 @@ fn split_inline_hash(raw: &str) -> (&str, Option<&str>) {
     }
     (raw, None)
 }
-pub fn plan(cwd: &Path, args: &PatchArgs, policy: &Policy) -> Result<Vec<Change>> {
-    if args.patch.len() > 1024 * 1024 {
-        return Err(Failure::invalid("Patch exceeds 1 MiB"));
-    }
-    let canonical_cwd = fs::canonicalize(cwd)?;
-    let mut expected_map: std::collections::HashMap<String, &str> =
-        std::collections::HashMap::with_capacity(args.expected_sha256.len());
-    for (k, v) in &args.expected_sha256 {
+
+struct PlanCtx<'a> {
+    cwd: &'a Path,
+    canonical_cwd: &'a Path,
+    policy: &'a Policy,
+}
+
+fn build_expected_hash_map(
+    expected_sha256: &BTreeMap<String, String>,
+) -> Result<HashMap<String, &str>> {
+    let mut expected_map = HashMap::with_capacity(expected_sha256.len());
+    for (k, v) in expected_sha256 {
         let nk = normalize_hash_key(k);
         if let Some(prev) = expected_map.insert(nk, v.as_str())
             && prev != v.as_str()
@@ -820,6 +814,397 @@ pub fn plan(cwd: &Path, args: &PatchArgs, policy: &Policy) -> Result<Vec<Change>
             )));
         }
     }
+    Ok(expected_map)
+}
+
+fn verify_target_hash(
+    kind: Kind,
+    name: &str,
+    before: Option<&[u8]>,
+    inline_hash: Option<&str>,
+    map_hash: Option<&str>,
+    provided_hashes: &BTreeMap<String, String>,
+) -> Result<()> {
+    let expected_hash = match (inline_hash, map_hash) {
+        (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b) => {
+            return Err(Failure::invalid(format!(
+                "Conflicting inline @{a} and expected_sha256 for {name}"
+            )));
+        }
+        (Some(h), _) | (None, Some(h)) => Some(h),
+        (None, None) => None,
+    };
+    if kind == Kind::Add {
+        if before.is_some() {
+            return Err(Failure::conflict(format!(
+                "Add target already exists: {name}"
+            )));
+        }
+        if expected_hash.is_some() {
+            return Err(Failure::invalid("New file must not have expected_sha256"));
+        }
+    } else {
+        let b = before.ok_or_else(|| {
+            Failure::new(
+                Code::NotFound,
+                format!("Patch source not found: {name}"),
+                "Read the source before preparing a patch.",
+            )
+        })?;
+        changes::verify(
+            expected_hash.ok_or_else(|| {
+                let hint = if provided_hashes.is_empty() {
+                    String::new()
+                } else {
+                    let keys: Vec<&str> = provided_hashes.keys().map(String::as_str).collect();
+                    format!(" (provided keys: {keys:?})")
+                };
+                Failure::invalid(format!(
+                    "Missing expected_sha256 for {name}{hint}; pass it in expected_sha256 or inline as `*** Update File: {name} @<8+hex>`"
+                ))
+            })?,
+            b,
+        )?;
+    }
+    Ok(())
+}
+
+fn plan_add_file(
+    patch: &[&str],
+    i: &mut usize,
+    path: PathBuf,
+    before: Option<Vec<u8>>,
+) -> Result<Change> {
+    let mut text = String::new();
+    let mut no_trailing_nl = false;
+    while *i + 1 < patch.len() && !patch[*i].starts_with("*** ") {
+        if patch[*i].starts_with("\\ No newline") {
+            no_trailing_nl = true;
+            *i += 1;
+            continue;
+        }
+        no_trailing_nl = false;
+        text.push_str(
+            patch[*i]
+                .strip_prefix('+')
+                .ok_or_else(|| Failure::invalid("Added lines must begin with +"))?,
+        );
+        text.push('\n');
+        *i += 1;
+    }
+    if no_trailing_nl {
+        text.pop();
+    }
+    Ok(Change {
+        path,
+        before,
+        after: Some(text.into_bytes()),
+    })
+}
+
+struct UpdateHunk<'a> {
+    anchor: &'a str,
+    old_start: Option<usize>,
+    old: Vec<&'a str>,
+    new: Vec<(&'a str, Option<usize>)>,
+    eof: bool,
+    old_no_newline: bool,
+    new_no_newline: bool,
+}
+
+fn parse_update_hunk<'a>(patch: &[&'a str], i: &mut usize) -> Result<UpdateHunk<'a>> {
+    let hunk_header = patch[*i];
+    let anchor = extract_anchor(hunk_header);
+    let old_start = parse_hunk_old_start(hunk_header);
+    *i += 1;
+    let mut old: Vec<&'a str> = Vec::new();
+    let mut new: Vec<(&'a str, Option<usize>)> = Vec::new();
+    let mut removed = VecDeque::new();
+    let mut last_prefix: Option<&str> = None;
+    let mut old_no_newline = false;
+    let mut new_no_newline = false;
+    while *i + 1 < patch.len() && !patch[*i].starts_with("@@") && !patch[*i].starts_with("*** ") {
+        let line = patch[*i];
+        *i += 1;
+        if line.starts_with("\\ No newline") {
+            match last_prefix {
+                Some("-") => old_no_newline = true,
+                Some("+") => new_no_newline = true,
+                Some(" ") => {
+                    old_no_newline = true;
+                    new_no_newline = true;
+                }
+                _ => {
+                    return Err(Failure::invalid(
+                        "Unexpected `\\ No newline` marker without preceding hunk line",
+                    ));
+                }
+            }
+            continue;
+        }
+        let (prefix, text) = line
+            .split_at_checked(1)
+            .ok_or_else(|| Failure::invalid("Patch lines require a prefix"))?;
+        match prefix {
+            " " => {
+                removed.clear();
+                new.push((text, Some(old.len())));
+                old.push(text);
+                last_prefix = Some(" ");
+            }
+            "-" => {
+                removed.push_back(old.len());
+                old.push(text);
+                last_prefix = Some("-");
+            }
+            "+" => {
+                new.push((
+                    text,
+                    removed.pop_front().or_else(|| old.len().checked_sub(1)),
+                ));
+                last_prefix = Some("+");
+            }
+            _ => return Err(Failure::invalid("Hunk lines require space, + or -")),
+        }
+    }
+    let eof = patch.get(*i) == Some(&"*** End of File");
+    if eof {
+        *i += 1;
+    }
+    if old.is_empty() {
+        return Err(Failure::invalid(
+            "Update requires nonempty context; use Write to replace an empty file",
+        ));
+    }
+    Ok(UpdateHunk {
+        anchor,
+        old_start,
+        old,
+        new,
+        eof,
+        old_no_newline,
+        new_no_newline,
+    })
+}
+
+fn locate_hunk_match(
+    content: &[Line],
+    cursor: usize,
+    hunk: &UpdateHunk<'_>,
+    expected_pos: Option<usize>,
+    name: &str,
+) -> Result<usize> {
+    let anchor_pos = if !hunk.anchor.is_empty() {
+        let exact: Vec<usize> = (cursor..content.len())
+            .filter(|&pos| content[pos].body.trim() == hunk.anchor)
+            .collect();
+        let anchors = if !exact.is_empty() {
+            exact
+        } else {
+            (cursor..content.len())
+                .filter(|&pos| content[pos].body.contains(hunk.anchor))
+                .collect()
+        };
+        (anchors.len() == 1).then(|| anchors[0])
+    } else {
+        None
+    };
+    let find_in = |start: usize, end: usize| -> Vec<usize> {
+        content
+            .windows(hunk.old.len())
+            .enumerate()
+            .filter(|(pos, w)| {
+                *pos >= start
+                    && pos + hunk.old.len() <= end
+                    && w.iter()
+                        .map(|l| l.body.as_str())
+                        .eq(hunk.old.iter().copied())
+                    && ((!hunk.eof && !hunk.old_no_newline)
+                        || pos + hunk.old.len() == content.len())
+            })
+            .map(|(p, _)| p)
+            .collect()
+    };
+    let scope_by_anchor = |ap: usize, fallback_all: Option<Vec<usize>>| -> Vec<usize> {
+        let scope_end = anchor_block_end(content, ap);
+        let scoped = find_in(ap, scope_end);
+        if !scoped.is_empty() {
+            return scoped;
+        }
+        let from_anchor = find_in(ap, content.len());
+        if !from_anchor.is_empty() {
+            return from_anchor;
+        }
+        if let Some(all) = fallback_all {
+            all
+        } else if ap > cursor {
+            find_in(cursor, content.len())
+        } else {
+            Vec::new()
+        }
+    };
+    let found = if let Some(exp) = expected_pos {
+        let all = find_in(cursor, content.len());
+        if all.len() == 1 {
+            all
+        } else if all.len() > 1 && all.contains(&exp) {
+            vec![exp]
+        } else if let Some(ap) = anchor_pos {
+            scope_by_anchor(ap, Some(all))
+        } else {
+            all
+        }
+    } else if let Some(ap) = anchor_pos {
+        scope_by_anchor(ap, None)
+    } else {
+        find_in(cursor, content.len())
+    };
+    if found.is_empty() {
+        return Err(Failure::conflict(format!(
+            "Patch context missing in {name}"
+        )));
+    }
+    if found.len() != 1 {
+        return Err(Failure::new(
+            Code::AmbiguousMatch,
+            format!("Patch context matches {} times in {name}", found.len()),
+            "Read again and provide unique context or an explicit End of File marker.",
+        ));
+    }
+    Ok(found[0])
+}
+
+fn plan_update_file(
+    ctx: &PlanCtx<'_>,
+    patch: &[&str],
+    i: &mut usize,
+    name: &str,
+    path: PathBuf,
+    before: Option<Vec<u8>>,
+    seen: &mut HashSet<String>,
+) -> Result<Vec<Change>> {
+    let original = changes::text(before.as_deref().expect("validated source"))?;
+    let (original, bom) = if let Some(s) = original.strip_prefix('\u{feff}') {
+        (s, true)
+    } else {
+        (original, false)
+    };
+    let mut trailing = original.ends_with('\n');
+    let mut content = lines(original);
+    let default_ending = content
+        .iter()
+        .find(|l| !l.ending.is_empty())
+        .map(|l| l.ending)
+        .unwrap_or("\n");
+    let destination =
+        if let Some(dest_name) = patch.get(*i).and_then(|l| l.strip_prefix("*** Move to: ")) {
+            *i += 1;
+            let p = target(ctx.cwd, ctx.canonical_cwd, dest_name, ctx.policy)?;
+            if !seen.insert(key(&p)) || changes::bytes(&p)?.is_some() {
+                return Err(Failure::conflict("Move target exists or is duplicated"));
+            }
+            Some(p)
+        } else {
+            None
+        };
+    let mut cursor = 0;
+    let mut hunks = 0;
+    let mut line_delta: isize = 0;
+    while *i + 1 < patch.len() && patch[*i].starts_with("@@") {
+        let hunk = parse_update_hunk(patch, i)?;
+        let expected_pos = hunk
+            .old_start
+            .and_then(|s| s.checked_add_signed(line_delta));
+        hunks += 1;
+        let pos = locate_hunk_match(&content, cursor, &hunk, expected_pos, name)?;
+        let touches_eof = pos + hunk.old.len() == content.len();
+        if (hunk.old_no_newline || hunk.new_no_newline) && !touches_eof {
+            return Err(Failure::invalid(format!(
+                "No-newline-at-EOF marker only applies at the end of {name}"
+            )));
+        }
+        let ending = content[pos..pos + hunk.old.len()]
+            .iter()
+            .find(|l| !l.ending.is_empty())
+            .map(|l| l.ending)
+            .unwrap_or(default_ending);
+        let updated = hunk
+            .new
+            .iter()
+            .map(|(body, source)| Line {
+                body: (*body).into(),
+                ending: source
+                    .map(|n| content[pos + n].ending)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(ending),
+            })
+            .collect::<Vec<_>>();
+        if touches_eof {
+            if hunk.new_no_newline {
+                trailing = false;
+            } else if hunk.old_no_newline {
+                trailing = true;
+            }
+        }
+        line_delta += updated.len() as isize - hunk.old.len() as isize;
+        cursor = pos + updated.len();
+        content.splice(pos..pos + hunk.old.len(), updated);
+    }
+    if hunks == 0 && destination.is_none() {
+        return Err(Failure::invalid(
+            "Update requires an @@ hunk or a move destination",
+        ));
+    }
+    if let Some(last) = content.last_mut() {
+        if !trailing {
+            last.ending = "";
+        } else if last.ending.is_empty() {
+            last.ending = default_ending;
+        }
+    }
+    let mut updated = if bom {
+        "\u{feff}".to_owned()
+    } else {
+        String::new()
+    };
+    for line in content {
+        updated.push_str(&line.body);
+        updated.push_str(line.ending);
+    }
+    let after = Some(updated.into_bytes());
+    if let Some(to) = destination {
+        Ok(vec![
+            Change {
+                path,
+                before,
+                after: None,
+            },
+            Change {
+                path: to,
+                before: None,
+                after,
+            },
+        ])
+    } else {
+        Ok(vec![Change {
+            path,
+            before,
+            after,
+        }])
+    }
+}
+
+pub fn plan(cwd: &Path, args: &PatchArgs, policy: &Policy) -> Result<Vec<Change>> {
+    if args.patch.len() > 1024 * 1024 {
+        return Err(Failure::invalid("Patch exceeds 1 MiB"));
+    }
+    let canonical_cwd = fs::canonicalize(cwd)?;
+    let ctx = PlanCtx {
+        cwd,
+        canonical_cwd: &canonical_cwd,
+        policy,
+    };
+    let expected_map = build_expected_hash_map(&args.expected_sha256)?;
     let trimmed_patch = args.patch.trim_matches(['\r', '\n']);
     let owned_patch;
     let effective_patch = if trimmed_patch.starts_with("*** Begin Patch") {
@@ -858,335 +1243,30 @@ pub fn plan(cwd: &Path, args: &PatchArgs, policy: &Policy) -> Result<Vec<Change>
         } else {
             split_inline_hash(raw_name)
         };
-        let path = target(cwd, &canonical_cwd, name, policy)?;
+        let path = target(ctx.cwd, ctx.canonical_cwd, name, ctx.policy)?;
         if !seen.insert(key(&path)) {
             return Err(Failure::invalid("Duplicate patch target"));
         }
         let before = changes::bytes(&path)?;
-        let map_hash = lookup_expected(&expected_map, cwd, &canonical_cwd, name, &path);
-        let expected_hash = match (inline_hash, map_hash) {
-            (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b) => {
-                return Err(Failure::invalid(format!(
-                    "Conflicting inline @{a} and expected_sha256 for {name}"
-                )));
-            }
-            (Some(h), _) | (None, Some(h)) => Some(h),
-            (None, None) => None,
-        };
-        if kind == Kind::Add {
-            if before.is_some() {
-                return Err(Failure::conflict(format!(
-                    "Add target already exists: {name}"
-                )));
-            }
-            if expected_hash.is_some() {
-                return Err(Failure::invalid("New file must not have expected_sha256"));
-            }
-        } else {
-            let b = before.as_deref().ok_or_else(|| {
-                Failure::new(
-                    Code::NotFound,
-                    format!("Patch source not found: {name}"),
-                    "Read the source before preparing a patch.",
-                )
-            })?;
-            changes::verify(
-                expected_hash.ok_or_else(|| {
-                    let hint = if args.expected_sha256.is_empty() {
-                        String::new()
-                    } else {
-                        let keys: Vec<&str> =
-                            args.expected_sha256.keys().map(String::as_str).collect();
-                        format!(" (provided keys: {keys:?})")
-                    };
-                    Failure::invalid(format!(
-                        "Missing expected_sha256 for {name}{hint}; pass it in expected_sha256 or inline as `*** Update File: {name} @<8+hex>`"
-                    ))
-                })?,
-                b,
-            )?;
-        }
+        let map_hash = lookup_expected(&expected_map, ctx.cwd, ctx.canonical_cwd, name, &path);
+        verify_target_hash(
+            kind,
+            name,
+            before.as_deref(),
+            inline_hash,
+            map_hash,
+            &args.expected_sha256,
+        )?;
         match kind {
-            Kind::Add => {
-                let mut text = String::new();
-                let mut no_trailing_nl = false;
-                while i + 1 < patch.len() && !patch[i].starts_with("*** ") {
-                    if patch[i].starts_with("\\ No newline") {
-                        no_trailing_nl = true;
-                        i += 1;
-                        continue;
-                    }
-                    no_trailing_nl = false;
-                    text.push_str(
-                        patch[i]
-                            .strip_prefix('+')
-                            .ok_or_else(|| Failure::invalid("Added lines must begin with +"))?,
-                    );
-                    text.push('\n');
-                    i += 1;
-                }
-                if no_trailing_nl {
-                    text.pop();
-                }
-                changes.push(Change {
-                    path,
-                    before,
-                    after: Some(text.into_bytes()),
-                });
-            }
+            Kind::Add => changes.push(plan_add_file(&patch, &mut i, path, before)?),
             Kind::Delete => changes.push(Change {
                 path,
                 before,
                 after: None,
             }),
-            Kind::Update => {
-                let original = changes::text(before.as_deref().expect("validated source"))?;
-                let (original, bom) = if let Some(s) = original.strip_prefix('\u{feff}') {
-                    (s, true)
-                } else {
-                    (original, false)
-                };
-                let mut trailing = original.ends_with('\n');
-                let mut content = lines(original);
-                let default_ending = content
-                    .iter()
-                    .find(|l| !l.ending.is_empty())
-                    .map(|l| l.ending)
-                    .unwrap_or("\n");
-                let destination = if let Some(name) =
-                    patch.get(i).and_then(|l| l.strip_prefix("*** Move to: "))
-                {
-                    i += 1;
-                    let p = target(cwd, &canonical_cwd, name, policy)?;
-                    if !seen.insert(key(&p)) || changes::bytes(&p)?.is_some() {
-                        return Err(Failure::conflict("Move target exists or is duplicated"));
-                    }
-                    Some(p)
-                } else {
-                    None
-                };
-                let mut cursor = 0;
-                let mut hunks = 0;
-                let mut line_delta: isize = 0;
-                while i + 1 < patch.len() && patch[i].starts_with("@@") {
-                    let hunk_header = patch[i];
-                    let anchor = extract_anchor(hunk_header);
-                    let expected_pos = parse_hunk_old_start(hunk_header)
-                        .and_then(|s| s.checked_add_signed(line_delta));
-                    hunks += 1;
-                    i += 1;
-                    let mut old: Vec<&str> = Vec::new();
-                    let mut new: Vec<(&str, Option<usize>)> = Vec::new();
-                    let mut removed = VecDeque::new();
-                    let mut last_prefix: Option<&str> = None;
-                    let mut old_no_newline = false;
-                    let mut new_no_newline = false;
-                    while i + 1 < patch.len()
-                        && !patch[i].starts_with("@@")
-                        && !patch[i].starts_with("*** ")
-                    {
-                        let line = patch[i];
-                        i += 1;
-                        if line.starts_with("\\ No newline") {
-                            match last_prefix {
-                                Some("-") => old_no_newline = true,
-                                Some("+") => new_no_newline = true,
-                                Some(" ") => {
-                                    old_no_newline = true;
-                                    new_no_newline = true;
-                                }
-                                _ => {
-                                    return Err(Failure::invalid(
-                                        "Unexpected `\\ No newline` marker without preceding hunk line",
-                                    ));
-                                }
-                            }
-                            continue;
-                        }
-                        let (prefix, text) = line
-                            .split_at_checked(1)
-                            .ok_or_else(|| Failure::invalid("Patch lines require a prefix"))?;
-                        match prefix {
-                            " " => {
-                                removed.clear();
-                                new.push((text, Some(old.len())));
-                                old.push(text);
-                                last_prefix = Some(" ");
-                            }
-                            "-" => {
-                                removed.push_back(old.len());
-                                old.push(text);
-                                last_prefix = Some("-");
-                            }
-                            "+" => {
-                                new.push((
-                                    text,
-                                    removed.pop_front().or_else(|| old.len().checked_sub(1)),
-                                ));
-                                last_prefix = Some("+");
-                            }
-                            _ => return Err(Failure::invalid("Hunk lines require space, + or -")),
-                        }
-                    }
-                    let eof = patch.get(i) == Some(&"*** End of File");
-                    if eof {
-                        i += 1;
-                    }
-                    if old.is_empty() {
-                        return Err(Failure::invalid(
-                            "Update requires nonempty context; use Write to replace an empty file",
-                        ));
-                    }
-                    let anchor_pos = if !anchor.is_empty() {
-                        let exact: Vec<usize> = (cursor..content.len())
-                            .filter(|&pos| content[pos].body.trim() == anchor)
-                            .collect();
-                        let anchors = if !exact.is_empty() {
-                            exact
-                        } else {
-                            (cursor..content.len())
-                                .filter(|&pos| content[pos].body.contains(anchor))
-                                .collect()
-                        };
-                        (anchors.len() == 1).then(|| anchors[0])
-                    } else {
-                        None
-                    };
-                    let find_in = |start: usize, end: usize| -> Vec<usize> {
-                        content
-                            .windows(old.len())
-                            .enumerate()
-                            .filter(|(pos, w)| {
-                                *pos >= start
-                                    && pos + old.len() <= end
-                                    && w.iter().map(|l| l.body.as_str()).eq(old.iter().copied())
-                                    && ((!eof && !old_no_newline)
-                                        || pos + old.len() == content.len())
-                            })
-                            .map(|(p, _)| p)
-                            .collect()
-                    };
-                    let scope_by_anchor =
-                        |ap: usize, fallback_all: Option<Vec<usize>>| -> Vec<usize> {
-                            let scope_end = anchor_block_end(&content, ap);
-                            let scoped = find_in(ap, scope_end);
-                            if !scoped.is_empty() {
-                                return scoped;
-                            }
-                            let from_anchor = find_in(ap, content.len());
-                            if !from_anchor.is_empty() {
-                                return from_anchor;
-                            }
-                            if let Some(all) = fallback_all {
-                                all
-                            } else if ap > cursor {
-                                find_in(cursor, content.len())
-                            } else {
-                                Vec::new()
-                            }
-                        };
-                    let found = if let Some(exp) = expected_pos {
-                        let all = find_in(cursor, content.len());
-                        if all.len() == 1 {
-                            all
-                        } else if all.len() > 1 && all.contains(&exp) {
-                            vec![exp]
-                        } else if let Some(ap) = anchor_pos {
-                            scope_by_anchor(ap, Some(all))
-                        } else {
-                            all
-                        }
-                    } else if let Some(ap) = anchor_pos {
-                        scope_by_anchor(ap, None)
-                    } else {
-                        find_in(cursor, content.len())
-                    };
-                    if found.is_empty() {
-                        return Err(Failure::conflict(format!(
-                            "Patch context missing in {name}"
-                        )));
-                    }
-                    if found.len() != 1 {
-                        return Err(Failure::new(
-                            Code::AmbiguousMatch,
-                            format!("Patch context matches {} times in {name}", found.len()),
-                            "Read again and provide unique context or an explicit End of File marker.",
-                        ));
-                    }
-                    let pos = found[0];
-                    let touches_eof = pos + old.len() == content.len();
-                    if (old_no_newline || new_no_newline) && !touches_eof {
-                        return Err(Failure::invalid(format!(
-                            "No-newline-at-EOF marker only applies at the end of {name}"
-                        )));
-                    }
-                    let ending = content[pos..pos + old.len()]
-                        .iter()
-                        .find(|l| !l.ending.is_empty())
-                        .map(|l| l.ending)
-                        .unwrap_or(default_ending);
-                    let updated = new
-                        .iter()
-                        .map(|(body, source)| Line {
-                            body: (*body).into(),
-                            ending: source
-                                .map(|n| content[pos + n].ending)
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or(ending),
-                        })
-                        .collect::<Vec<_>>();
-                    if touches_eof {
-                        if new_no_newline {
-                            trailing = false;
-                        } else if old_no_newline {
-                            trailing = true;
-                        }
-                    }
-                    line_delta += updated.len() as isize - old.len() as isize;
-                    cursor = pos + updated.len();
-                    content.splice(pos..pos + old.len(), updated);
-                }
-                if hunks == 0 && destination.is_none() {
-                    return Err(Failure::invalid(
-                        "Update requires an @@ hunk or a move destination",
-                    ));
-                }
-                if let Some(last) = content.last_mut() {
-                    if !trailing {
-                        last.ending = "";
-                    } else if last.ending.is_empty() {
-                        last.ending = default_ending;
-                    }
-                }
-                let mut updated = if bom {
-                    "\u{feff}".to_owned()
-                } else {
-                    String::new()
-                };
-                for line in content {
-                    updated.push_str(&line.body);
-                    updated.push_str(line.ending);
-                }
-                let after = Some(updated.into_bytes());
-                if let Some(to) = destination {
-                    changes.push(Change {
-                        path,
-                        before,
-                        after: None,
-                    });
-                    changes.push(Change {
-                        path: to,
-                        before: None,
-                        after,
-                    });
-                } else {
-                    changes.push(Change {
-                        path,
-                        before,
-                        after,
-                    });
-                }
-            }
+            Kind::Update => changes.extend(plan_update_file(
+                &ctx, &patch, &mut i, name, path, before, &mut seen,
+            )?),
         }
         if changes.len() > 100
             || changes
