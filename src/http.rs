@@ -191,30 +191,24 @@ fn spawn_progress_keepalive(
     (stop, handle)
 }
 
-fn render_cell_outcome(
-    cell: crate::code_mode::CellOutput,
-) -> (String, Value, bool, Vec<ContentBlock>) {
+fn render_cell_outcome(cell: crate::code_mode::CellOutput) -> (String, bool, Vec<ContentBlock>) {
     let (text, raw_images) = cell.render();
     let images: Vec<ContentBlock> = raw_images
         .into_iter()
         .map(|(data, mime_type)| ContentBlock::image(data, mime_type))
         .collect();
     let is_err = cell.is_error();
-    let value = serde_json::to_value(cell.structured_meta()).expect("cell meta");
-    (text, value, is_err, images)
+    (text, is_err, images)
 }
 
-fn render_reply_outcome(
-    reply: crate::operation::Reply,
-) -> (String, Value, bool, Vec<ContentBlock>) {
+fn render_reply_outcome(reply: crate::operation::Reply) -> (String, bool, Vec<ContentBlock>) {
     let images: Vec<ContentBlock> = reply
         .images()
         .into_iter()
         .map(|i| ContentBlock::image(i.data.clone(), i.mime_type.clone()))
         .collect();
     let text = crate::format::reply(&reply);
-    let value = operation_structured_meta(&reply);
-    (text, value, reply.execution_failed(), images)
+    (text, reply.execution_failed(), images)
 }
 
 impl Hand {
@@ -373,7 +367,7 @@ impl ServerHandler for Hand {
         }
         let audit_operation = name.clone();
         let request_ct = ctx.ct.clone();
-        let outcome: crate::error::Result<(String, Value, bool, Vec<ContentBlock>)> = async {
+        let outcome: crate::error::Result<(String, bool, Vec<ContentBlock>)> = async {
             let outer_op = self.decode_outer_op(&p, &name, arguments)?;
             let (progress_stop, progress_task) =
                 spawn_progress_keepalive(&ctx, audit_operation.clone());
@@ -419,105 +413,17 @@ impl ServerHandler for Hand {
             exec_outcome
         }
         .await;
-        let (text, value, error, images) = match outcome {
+        let (text, error, images) = match outcome {
             Ok(r) => r,
-            Err(error) => (
-                crate::format::failure(&error),
-                json!({"kind":"rejected","code":error.code}),
-                true,
-                Vec::new(),
-            ),
+            Err(error) => (crate::format::failure(&error), true, Vec::new()),
         };
         self.audit.try_record(&p, &audit_operation, started, !error);
         let mut blocks: Vec<ContentBlock> = Vec::with_capacity(1 + images.len());
         blocks.push(ContentBlock::text(text));
         blocks.extend(images);
         let mut result = CallToolResult::success(blocks);
-        result.structured_content = Some(value);
         result.is_error = Some(error);
         Ok(result.into())
-    }
-}
-fn phase_error(phase: &crate::jobs::Phase) -> Option<&crate::error::Failure> {
-    match phase {
-        crate::jobs::Phase::Failed { error, .. }
-        | crate::jobs::Phase::Interrupted { error }
-        | crate::jobs::Phase::Unknown { error, .. } => Some(error),
-        _ => None,
-    }
-}
-
-fn insert_report_base(obj: &mut serde_json::Map<String, Value>, r: &crate::jobs::Report) {
-    obj.insert("task_id".into(), json!(r.task_id));
-    obj.insert("tool".into(), json!(r.tool));
-    obj.insert(
-        "status".into(),
-        json!(crate::jobs::wire_status(r.tool, r.phase.status())),
-    );
-    if let Some(code) = r.phase.command().and_then(|c| c.exit_code) {
-        obj.insert("exit_code".into(), json!(code));
-    }
-}
-
-fn report_structured_meta(r: &crate::jobs::Report) -> serde_json::Value {
-    let mut obj = serde_json::Map::new();
-    insert_report_base(&mut obj, r);
-    if r.recovery_available {
-        obj.insert("recovery_available".into(), json!(true));
-    }
-    if matches!(
-        r.phase,
-        crate::jobs::Phase::Cancelled {
-            not_started: true,
-            ..
-        }
-    ) {
-        obj.insert("not_started".into(), json!(true));
-    }
-    if let Some(error) = phase_error(&r.phase) {
-        obj.insert("error".into(), json!(error));
-    }
-    serde_json::Value::Object(obj)
-}
-
-fn operation_structured_meta(reply: &crate::operation::Reply) -> serde_json::Value {
-    match reply {
-        crate::operation::Reply::Tasks(crate::results::TasksReply::List(l)) => {
-            let mut obj = serde_json::Map::new();
-            obj.insert("total".into(), json!(l.total));
-            obj.insert("shown".into(), json!(l.tasks.len()));
-            if let Some(cwd) = &l.cwd {
-                obj.insert("cwd".into(), json!(cwd));
-            }
-            serde_json::Value::Object(obj)
-        }
-        crate::operation::Reply::Tasks(crate::results::TasksReply::Task(r)) => {
-            report_structured_meta(r)
-        }
-        crate::operation::Reply::Cancel(r) => report_structured_meta(&r.0),
-        crate::operation::Reply::Poll(p) => {
-            let mut obj = serde_json::Map::new();
-            insert_report_base(&mut obj, &p.task);
-            obj.insert(
-                "stdout_next_offset".into(),
-                json!(p.output.stdout.next_offset),
-            );
-            obj.insert(
-                "stderr_next_offset".into(),
-                json!(p.output.stderr.next_offset),
-            );
-            obj.insert("stdout_has_more".into(), json!(p.output.stdout.has_more));
-            obj.insert("stderr_has_more".into(), json!(p.output.stderr.has_more));
-            obj.insert(
-                "error_context_count".into(),
-                json!(p.task.phase.command().map_or(0, |c| c.error_context.len())),
-            );
-            if let Some(error) = phase_error(&p.task.phase) {
-                obj.insert("error".into(), json!(error));
-            }
-            serde_json::Value::Object(obj)
-        }
-        other => serde_json::to_value(other).expect("typed reply"),
     }
 }
 

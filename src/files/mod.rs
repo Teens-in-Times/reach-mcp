@@ -985,6 +985,22 @@ pub(crate) fn wire_path_pre(cwd: &WireCwd, path: &Path) -> PathBuf {
     }
 }
 
+/// Zero-syscall variant of [`wire_path_pre`] for paths that are already canonicalized
+/// (e.g. walk entries under a `policy.check_canonical` root with `follow_links(false)`).
+pub(crate) fn wire_path_canonical_pre(cwd: &WireCwd, canonical_path: &Path) -> PathBuf {
+    let cleaned = crate::policy::clean_path(canonical_path);
+    let target = split_lexical(&cleaned);
+    if let Some(canon_cwd) = &cwd.canon
+        && let Some(rel) = rel_posix_lex(canon_cwd, &target)
+    {
+        return PathBuf::from(rel);
+    }
+    if let Some(rel) = rel_posix_lex(&cwd.orig, &target) {
+        return PathBuf::from(rel);
+    }
+    cleaned
+}
+
 /// Format `path` for wire output relative to `cwd` (POSIX `/` separators inside `cwd`, absolute outside).
 pub fn wire_path(cwd: &Path, path: &Path) -> PathBuf {
     let wire_cwd = WireCwd::new(cwd);

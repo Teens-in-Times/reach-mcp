@@ -1,4 +1,4 @@
-use super::{is_pruned_dir, resolve};
+use super::{WireCwd, is_pruned_dir, resolve, wire_path_canonical_pre};
 use crate::{
     changes,
     error::{Failure, Result},
@@ -68,7 +68,7 @@ const MAX_FILE_HASHES: usize = 32;
 #[cfg(windows)]
 fn posix_rel_path(path: &Path) -> PathBuf {
     let s = path.to_string_lossy();
-    if s.contains('\\') {
+    if s.contains('\\') && !s.starts_with(r"\\?\") {
         PathBuf::from(s.replace('\\', "/"))
     } else {
         path.to_owned()
@@ -184,11 +184,11 @@ pub fn search(cwd: &Path, query: Search<'_>, policy: &Policy) -> Result<SearchRe
     match grep {
         None => {
             let include_ignored = matches!(query, Search::Glob(a) if a.include_ignored);
-            search_glob(&root, glob, max, include_ignored, policy, no_denied)
+            search_glob(cwd, &root, glob, max, include_ignored, policy, no_denied)
         }
         Some(a) => {
             let spec = compile_grep_spec(a, glob, max)?;
-            search_grep(&root, spec, policy, no_denied)
+            search_grep(cwd, &root, spec, policy, no_denied)
         }
     }
 }
@@ -267,6 +267,7 @@ fn choose_walk_threads(root: &Path, include_ignored: bool, is_grep: bool) -> usi
 
 struct WalkCommon {
     root: PathBuf,
+    wire_cwd: WireCwd,
     policy: Policy,
     no_denied: bool,
     glob: Option<globset::GlobMatcher>,
@@ -376,9 +377,9 @@ impl GlobThread<'_> {
         if self.local.len() >= job.common.max {
             return job.stop();
         }
-        let relative = relative_path(&job.common.root, e.path());
+        let out_path = posix_rel_path(&wire_path_canonical_pre(&job.common.wire_cwd, e.path()));
         self.local.push(SearchMatch {
-            path: posix_rel_path(relative),
+            path: out_path,
             line: None,
             text: None,
             line_truncated: None,
@@ -403,6 +404,7 @@ impl<'s> ParallelVisitorBuilder<'s> for GlobBuilder<'s> {
     }
 }
 fn search_glob(
+    cwd: &Path,
     root: &Path,
     glob: Option<globset::GlobMatcher>,
     max: usize,
@@ -413,6 +415,7 @@ fn search_glob(
     let job = GlobJob {
         common: WalkCommon {
             root: root.to_owned(),
+            wire_cwd: WireCwd::new(cwd),
             policy: policy.clone(),
             no_denied,
             glob,
@@ -849,12 +852,11 @@ impl GrepThread<'_> {
             };
             pos
         };
-        let relative = relative_path(&job.common.root, e.path());
         // Validate full UTF-8 only on files that actually matched (or >8 KiB remainder).
         let scratch = std::mem::take(&mut self.scratch);
         let state = if let Ok(text) = std::str::from_utf8(&scratch) {
             let body = text.strip_prefix('\u{feff}').unwrap_or(text);
-            let rel_path = posix_rel_path(relative);
+            let rel_path = posix_rel_path(&wire_path_canonical_pre(&job.common.wire_cwd, e.path()));
             if job.files_only {
                 self.match_files_only(body, rel_path)
             } else {
@@ -909,7 +911,17 @@ impl<'s> ParallelVisitorBuilder<'s> for GrepBuilder<'s> {
     }
 }
 
-fn compute_file_hashes(root: &Path, kept: &[SearchMatch]) -> BTreeMap<String, String> {
+fn join_relative(base: &Path, rel: &Path) -> PathBuf {
+    // Push component-by-component so POSIX `/` in `rel` becomes native `\` on Windows,
+    // which is required when `base` carries a verbatim `\\?\` prefix.
+    let mut out = base.to_path_buf();
+    for c in rel.components() {
+        out.push(c);
+    }
+    out
+}
+
+fn compute_file_hashes(cwd: &Path, root: &Path, kept: &[SearchMatch]) -> BTreeMap<String, String> {
     // Lazy SHA-256: compute short hashes ONLY for the final kept unique files (<= 32)
     // rather than hashing hundreds of discarded matches across parallel worker threads.
     let root_is_file = root.is_file();
@@ -918,14 +930,21 @@ fn compute_file_hashes(root: &Path, kept: &[SearchMatch]) -> BTreeMap<String, St
         if file_hashes.len() >= MAX_FILE_HASHES {
             break;
         }
-        let key = m.path.to_string_lossy().replace('\\', "/");
+        let raw_key = m.path.to_string_lossy();
+        let key = if raw_key.starts_with(r"\\?\") {
+            raw_key.into_owned()
+        } else {
+            raw_key.replace('\\', "/")
+        };
         if file_hashes.contains_key(&key) {
             continue;
         }
         let disk_path = if root_is_file {
             root.to_path_buf()
+        } else if m.path.is_absolute() {
+            m.path.clone()
         } else {
-            root.join(&m.path)
+            join_relative(cwd, &m.path)
         };
         if let Ok(Some(bytes)) = changes::bytes(&disk_path) {
             let full = super::hash(&bytes);
@@ -936,6 +955,7 @@ fn compute_file_hashes(root: &Path, kept: &[SearchMatch]) -> BTreeMap<String, St
 }
 
 fn search_grep(
+    cwd: &Path,
     root: &Path,
     spec: GrepSpec,
     policy: &Policy,
@@ -950,6 +970,7 @@ fn search_grep(
     let job = GrepJob {
         common: WalkCommon {
             root: root.to_owned(),
+            wire_cwd: WireCwd::new(cwd),
             policy: policy.clone(),
             no_denied,
             glob: spec.glob,
@@ -1010,7 +1031,7 @@ fn search_grep(
         budget = budget.saturating_sub(size);
         kept.push(m);
     }
-    let file_hashes = compute_file_hashes(root, &kept);
+    let file_hashes = compute_file_hashes(cwd, root, &kept);
     Ok(SearchResult {
         root: crate::policy::clean_path(root),
         matches: kept,

@@ -204,49 +204,6 @@ impl CellOutput {
     pub fn is_error(&self) -> bool {
         matches!(self.status, CellStatus::Failed) || self.error.is_some()
     }
-
-    /// Compact metadata-only projection for MCP `structuredContent` so full text payloads are not
-    /// duplicated alongside `content[0].text`.
-    pub fn structured_meta(&self) -> CellMeta<'_> {
-        let mut text_bytes = 0usize;
-        let mut image_count = 0usize;
-        let mut pending_implicit_nl = false;
-        for item in &self.items {
-            match item {
-                OutputItem::Text { text } => {
-                    if pending_implicit_nl {
-                        text_bytes = text_bytes.saturating_add(1);
-                    }
-                    text_bytes = text_bytes.saturating_add(text.len());
-                    pending_implicit_nl = !text.ends_with('\n');
-                }
-                OutputItem::Image { .. } => image_count += 1,
-            }
-        }
-        CellMeta {
-            cell_id: &self.cell_id,
-            status: self.status,
-            wall_time_ms: self.wall_time_ms,
-            truncated: self.truncated,
-            text_bytes,
-            image_count,
-            error: self.error.as_deref(),
-        }
-    }
-}
-
-#[derive(Serialize)]
-pub struct CellMeta<'a> {
-    pub cell_id: &'a str,
-    pub status: CellStatus,
-    pub wall_time_ms: u64,
-    #[serde(skip_serializing_if = "crate::util::is_false")]
-    pub truncated: bool,
-    pub text_bytes: usize,
-    #[serde(skip_serializing_if = "crate::util::is_zero")]
-    pub image_count: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<&'a str>,
 }
 
 fn has_js_error_prefix(err: &str) -> bool {

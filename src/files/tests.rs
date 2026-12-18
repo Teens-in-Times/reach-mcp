@@ -1499,3 +1499,395 @@ fn edit_not_found_recovery_snippet_bounded_with_sha_and_line_prefix_guard() {
         pref_err.recovery
     );
 }
+
+#[test]
+fn glob_subdir_paths_relative_to_cwd_and_feed_read_many() {
+    let d = tempfile::tempdir().unwrap();
+    let policy = Policy::unrestricted_for_test(d.path());
+    fs::create_dir_all(d.path().join("src/sub")).unwrap();
+    fs::write(d.path().join("src/admin.rs"), "pub fn admin() {}\n").unwrap();
+    fs::write(d.path().join("src/sub/deep.rs"), "pub fn deep() {}\n").unwrap();
+    fs::write(d.path().join("src/notes.txt"), "notes\n").unwrap();
+    fs::write(d.path().join("other.rs"), "pub fn other() {}\n").unwrap();
+
+    // 1. Recursive glob under subdir returns cwd-relative POSIX paths.
+    let glob_args: GlobArgs = serde_json::from_value(serde_json::json!({
+        "pattern": "**/*.rs",
+        "path": "src",
+        "limit": 2000,
+        "include_ignored": true
+    }))
+    .unwrap();
+    let res = search(d.path(), Search::Glob(&glob_args), &policy).unwrap();
+    let paths: Vec<String> = res
+        .matches
+        .iter()
+        .map(|m| m.path.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(paths, vec!["src/admin.rs", "src/sub/deep.rs"]);
+
+    // Feeding glob matches directly to read_many and read_one hits 100% without prefixing.
+    let rm_args: ReadManyArgs = serde_json::from_value(serde_json::json!({
+        "paths": paths,
+        "metadata_only": true
+    }))
+    .unwrap();
+    let batch = read_many(d.path(), &rm_args, &policy).unwrap();
+    assert_eq!(batch.files.len(), 2);
+    for (entry, expected) in batch.files.iter().zip(["src/admin.rs", "src/sub/deep.rs"]) {
+        match entry {
+            ReadEntry::Metadata(m) => {
+                assert_eq!(m.path.to_string_lossy(), expected);
+            }
+            other => panic!("expected metadata entry for {expected}, got {other:?}"),
+        }
+    }
+    for p in ["src/admin.rs", "src/sub/deep.rs"] {
+        let r_args: crate::operation::ReadArgs =
+            serde_json::from_value(serde_json::json!({ "path": p })).unwrap();
+        let entry = read_one(d.path(), &r_args, &policy).unwrap();
+        assert!(matches!(entry, ReadEntry::Text(_)), "expected text for {p}");
+    }
+
+    // 2. Glob pattern matching itself remains relative to `root` (`src`), not `cwd`.
+    let sub_args: GlobArgs = serde_json::from_value(serde_json::json!({
+        "pattern": "sub/*.rs",
+        "path": "src"
+    }))
+    .unwrap();
+    let sub = search(d.path(), Search::Glob(&sub_args), &policy).unwrap();
+    let sub_paths: Vec<String> = sub
+        .matches
+        .iter()
+        .map(|m| m.path.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(sub_paths, vec!["src/sub/deep.rs"]);
+
+    // 3. Formatted output does not duplicate the `src/` prefix.
+    let rendered = crate::format::reply(&crate::operation::Reply::Glob(res));
+    assert!(rendered.contains("\nsrc/admin.rs\n"), "{rendered}");
+    assert!(!rendered.contains("src/src/"), "{rendered}");
+}
+
+#[test]
+fn grep_subdir_paths_and_file_hashes_feed_edit_directly() {
+    let d = tempfile::tempdir().unwrap();
+    let canon_cwd = fs::canonicalize(d.path()).unwrap();
+    let policy = Policy::unrestricted_for_test(&canon_cwd);
+    fs::create_dir_all(canon_cwd.join("src/sub")).unwrap();
+    fs::write(
+        canon_cwd.join("src/admin.rs"),
+        "const TAG: &str = \"needle_a\";\n",
+    )
+    .unwrap();
+    fs::write(
+        canon_cwd.join("src/sub/foo.rs"),
+        "const TAG: &str = \"needle_b\";\n",
+    )
+    .unwrap();
+    fs::write(
+        canon_cwd.join("root_only.rs"),
+        "const TAG: &str = \"needle_root\";\n",
+    )
+    .unwrap();
+
+    // Pass canonicalized cwd (which carries `\\?\` on Windows) to exercise verbatim-cwd joins.
+    let grep_args: GrepArgs = serde_json::from_value(serde_json::json!({
+        "pattern": "needle_",
+        "path": "src"
+    }))
+    .unwrap();
+    let res = search(&canon_cwd, Search::Grep(&grep_args), &policy).unwrap();
+    let rendered = crate::format::reply(&crate::operation::Reply::Grep(res.clone()));
+    assert!(rendered.contains("=== src/admin.rs (v="), "{rendered}");
+    assert!(!rendered.contains("src/src/"), "{rendered}");
+    let paths: Vec<String> = res
+        .matches
+        .iter()
+        .map(|m| m.path.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(paths, vec!["src/admin.rs", "src/sub/foo.rs"]);
+
+    for p in &paths {
+        let h = res
+            .file_hashes
+            .get(p)
+            .unwrap_or_else(|| panic!("missing file_hashes entry for {p}: {:?}", res.file_hashes));
+        assert_eq!(h.len(), changes::SHORT_HASH_LEN);
+
+        let r_args: crate::operation::ReadArgs =
+            serde_json::from_value(serde_json::json!({ "path": p })).unwrap();
+        let ReadEntry::Text(tf) = read_one(d.path(), &r_args, &policy).unwrap() else {
+            panic!("expected text for {p}");
+        };
+        assert_eq!(tf.sha256.len(), changes::WIRE_HASH_LEN);
+        assert!(
+            tf.sha256.starts_with(h.as_str()),
+            "grep short hash {h} must be prefix of read wire hash {}",
+            tf.sha256
+        );
+
+        let edit_args: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+            "path": p,
+            "old_string": "needle_",
+            "new_string": "patched_",
+            "expected_sha256": h
+        }))
+        .unwrap();
+        let planned = plan_edit(d.path(), &edit_args, &policy).unwrap();
+        let receipt = changes::execute(&planned, false).unwrap();
+        assert_eq!(receipt.files.len(), 1);
+    }
+
+    // Grep's `glob` filter stays relative to `root` (`src`), while output paths stay relative to `cwd`.
+    let sub_grep: GrepArgs = serde_json::from_value(serde_json::json!({
+        "pattern": "patched_",
+        "glob": "sub/*.rs",
+        "path": "src"
+    }))
+    .unwrap();
+    let sub = search(d.path(), Search::Grep(&sub_grep), &policy).unwrap();
+    let sub_paths: Vec<String> = sub
+        .matches
+        .iter()
+        .map(|m| m.path.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(sub_paths, vec!["src/sub/foo.rs"]);
+    assert!(sub.file_hashes.contains_key("src/sub/foo.rs"));
+
+    // files_only and context modes both preserve cwd-relative paths and matching file_hashes.
+    let fo_args: GrepArgs = serde_json::from_value(serde_json::json!({
+        "pattern": "patched_",
+        "path": "src",
+        "files_only": true
+    }))
+    .unwrap();
+    let fo = search(&canon_cwd, Search::Grep(&fo_args), &policy).unwrap();
+    let fo_paths: Vec<String> = fo
+        .matches
+        .iter()
+        .map(|m| m.path.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(fo_paths, vec!["src/admin.rs", "src/sub/foo.rs"]);
+    assert!(fo.file_hashes.contains_key("src/admin.rs"));
+    assert!(fo.file_hashes.contains_key("src/sub/foo.rs"));
+
+    let ctx_args: GrepArgs = serde_json::from_value(serde_json::json!({
+        "pattern": "patched_",
+        "path": "src",
+        "context": 1
+    }))
+    .unwrap();
+    let ctx = search(&canon_cwd, Search::Grep(&ctx_args), &policy).unwrap();
+    assert_eq!(ctx.matches.len(), 2);
+    assert!(ctx.matches.iter().all(|m| m.snippet.is_some()));
+    assert!(ctx.file_hashes.contains_key("src/admin.rs"));
+}
+
+#[test]
+fn grep_single_file_path_relative_to_cwd_and_hashes() {
+    let d = tempfile::tempdir().unwrap();
+    let policy = Policy::unrestricted_for_test(d.path());
+    fs::create_dir_all(d.path().join("src/sub")).unwrap();
+    fs::write(d.path().join("src/sub/foo.rs"), "fn target_fn() {}\n").unwrap();
+
+    let grep_args: GrepArgs = serde_json::from_value(serde_json::json!({
+        "pattern": "target_fn",
+        "path": "src/sub/foo.rs"
+    }))
+    .unwrap();
+    let res = search(d.path(), Search::Grep(&grep_args), &policy).unwrap();
+    assert_eq!(res.matches.len(), 1);
+    assert_eq!(res.matches[0].path.to_string_lossy(), "src/sub/foo.rs");
+    let h = res
+        .file_hashes
+        .get("src/sub/foo.rs")
+        .expect("file_hashes entry for single-file grep");
+    let full = hash(b"fn target_fn() {}\n");
+    assert_eq!(h.as_str(), changes::short_hash(&full));
+
+    // Single-file grep with `glob: "*.rs"` still matches against filename relative to `root`.
+    let glob_filtered: GrepArgs = serde_json::from_value(serde_json::json!({
+        "pattern": "target_fn",
+        "glob": "*.rs",
+        "path": "src/sub/foo.rs"
+    }))
+    .unwrap();
+    let res2 = search(d.path(), Search::Grep(&glob_filtered), &policy).unwrap();
+    assert_eq!(res2.matches.len(), 1);
+    assert_eq!(res2.matches[0].path.to_string_lossy(), "src/sub/foo.rs");
+}
+
+#[test]
+fn search_outside_cwd_sibling_dir_and_file_feed_read_and_hashes() {
+    let parent = tempfile::tempdir().unwrap();
+    let cwd = parent.path().join("ws");
+    let sibling = parent.path().join("sibling");
+    fs::create_dir_all(&cwd).unwrap();
+    fs::create_dir_all(sibling.join("nested")).unwrap();
+    fs::write(sibling.join("a.rs"), "const S: &str = \"sibling_hit_a\";\n").unwrap();
+    fs::write(
+        sibling.join("nested/b.rs"),
+        "const S: &str = \"sibling_hit_b\";\n",
+    )
+    .unwrap();
+
+    let policy = Policy::unrestricted_for_test(parent.path());
+
+    // 1. Glob in sibling dir outside cwd returns usable paths for read_many.
+    let glob_args: GlobArgs = serde_json::from_value(serde_json::json!({
+        "pattern": "**/*.rs",
+        "path": "../sibling"
+    }))
+    .unwrap();
+    let g_res = search(&cwd, Search::Glob(&glob_args), &policy).unwrap();
+    assert_eq!(g_res.matches.len(), 2);
+    let glob_paths: Vec<String> = g_res
+        .matches
+        .iter()
+        .map(|m| m.path.to_string_lossy().into_owned())
+        .collect();
+    for p in &glob_paths {
+        assert!(
+            !p.starts_with(r"\\?\"),
+            "must not leak verbatim prefix: {p}"
+        );
+        assert!(
+            Path::new(p).is_absolute(),
+            "outside-cwd path must be absolute: {p}"
+        );
+    }
+    let rm_args: ReadManyArgs = serde_json::from_value(serde_json::json!({
+        "paths": glob_paths,
+        "metadata_only": true
+    }))
+    .unwrap();
+    let batch = read_many(&cwd, &rm_args, &policy).unwrap();
+    assert_eq!(batch.files.len(), 2);
+    assert!(
+        batch
+            .files
+            .iter()
+            .all(|e| matches!(e, ReadEntry::Metadata(_))),
+        "all sibling glob paths must be readable: {:?}",
+        batch.files
+    );
+
+    // 2. Grep in sibling dir populates file_hashes and feeds read_one + plan_edit.
+    let grep_args: GrepArgs = serde_json::from_value(serde_json::json!({
+        "pattern": "sibling_hit_",
+        "path": "../sibling"
+    }))
+    .unwrap();
+    let gr = search(&cwd, Search::Grep(&grep_args), &policy).unwrap();
+    assert_eq!(gr.matches.len(), 2);
+    assert_eq!(gr.file_hashes.len(), 2);
+    for m in &gr.matches {
+        let key = m.path.to_string_lossy();
+        assert!(
+            !key.contains('\\') || key.starts_with(r"\\?\"),
+            "m.path must be normalized consistently: {key}"
+        );
+        let h = gr
+            .file_hashes
+            .get(key.as_ref())
+            .unwrap_or_else(|| panic!("missing sibling file_hash for {key}: {:?}", gr.file_hashes));
+        let r_args: crate::operation::ReadArgs =
+            serde_json::from_value(serde_json::json!({ "path": key.as_ref() })).unwrap();
+        let ReadEntry::Text(tf) = read_one(&cwd, &r_args, &policy).unwrap() else {
+            panic!("expected text for {key}");
+        };
+        assert!(tf.sha256.starts_with(h.as_str()));
+
+        let edit_args: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+            "path": key.as_ref(),
+            "old_string": "sibling_hit_",
+            "new_string": "sibling_ok_",
+            "expected_sha256": h
+        }))
+        .unwrap();
+        let planned = plan_edit(&cwd, &edit_args, &policy).unwrap();
+        let preview = changes::execute(&planned, true).unwrap();
+        assert_eq!(preview.files.len(), 1);
+    }
+
+    // 3. Single-file grep outside cwd also populates file_hashes.
+    let single_args: GrepArgs = serde_json::from_value(serde_json::json!({
+        "pattern": "sibling_hit_b",
+        "path": "../sibling/nested/b.rs"
+    }))
+    .unwrap();
+    let sr = search(&cwd, Search::Grep(&single_args), &policy).unwrap();
+    assert_eq!(sr.matches.len(), 1);
+    let skey = sr.matches[0].path.to_string_lossy();
+    assert!(Path::new(skey.as_ref()).is_absolute(), "{skey}");
+    assert!(!skey.contains('\\') || skey.starts_with(r"\\?\"), "{skey}");
+    assert!(
+        sr.file_hashes.contains_key(skey.as_ref()),
+        "{:?}",
+        sr.file_hashes
+    );
+}
+
+#[test]
+fn search_default_path_omitted_preserves_cwd_relative_behavior() {
+    let d = tempfile::tempdir().unwrap();
+    let policy = Policy::unrestricted_for_test(d.path());
+    fs::create_dir_all(d.path().join("src")).unwrap();
+    fs::write(d.path().join("top.rs"), "fn mark() {}\n").unwrap();
+    fs::write(d.path().join("src/inner.rs"), "fn mark() {}\n").unwrap();
+
+    let glob_args: GlobArgs =
+        serde_json::from_value(serde_json::json!({ "pattern": "**/*.rs" })).unwrap();
+    let g_res = search(d.path(), Search::Glob(&glob_args), &policy).unwrap();
+    let g_paths: Vec<String> = g_res
+        .matches
+        .iter()
+        .map(|m| m.path.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(g_paths, vec!["src/inner.rs", "top.rs"]);
+
+    let grep_args: GrepArgs =
+        serde_json::from_value(serde_json::json!({ "pattern": "mark" })).unwrap();
+    let gr = search(d.path(), Search::Grep(&grep_args), &policy).unwrap();
+    let gr_paths: Vec<String> = gr
+        .matches
+        .iter()
+        .map(|m| m.path.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(gr_paths, vec!["src/inner.rs", "top.rs"]);
+    assert!(gr.file_hashes.contains_key("src/inner.rs"));
+    assert!(gr.file_hashes.contains_key("top.rs"));
+}
+
+#[cfg(unix)]
+#[test]
+fn search_symlinked_cwd_returns_cwd_relative_paths_and_hashes() {
+    let parent = tempfile::tempdir().unwrap();
+    let real_ws = parent.path().join("real_ws");
+    fs::create_dir_all(real_ws.join("src")).unwrap();
+    fs::write(real_ws.join("src/mod.rs"), "pub fn sym_hit() {}\n").unwrap();
+
+    let sym_ws = parent.path().join("sym_ws");
+    std::os::unix::fs::symlink(&real_ws, &sym_ws).unwrap();
+    let policy = Policy::unrestricted_for_test(parent.path());
+
+    let glob_args: GlobArgs = serde_json::from_value(serde_json::json!({
+        "pattern": "**/*.rs",
+        "path": "src"
+    }))
+    .unwrap();
+    let g_res = search(&sym_ws, Search::Glob(&glob_args), &policy).unwrap();
+    assert_eq!(g_res.matches.len(), 1);
+    assert_eq!(g_res.matches[0].path.to_string_lossy(), "src/mod.rs");
+
+    let grep_args: GrepArgs = serde_json::from_value(serde_json::json!({
+        "pattern": "sym_hit",
+        "path": "src"
+    }))
+    .unwrap();
+    let gr = search(&sym_ws, Search::Grep(&grep_args), &policy).unwrap();
+    assert_eq!(gr.matches.len(), 1);
+    assert_eq!(gr.matches[0].path.to_string_lossy(), "src/mod.rs");
+    assert!(gr.file_hashes.contains_key("src/mod.rs"));
+}

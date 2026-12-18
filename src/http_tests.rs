@@ -98,11 +98,28 @@ async fn tool(f: &Fixture, token: &str, name: &str, args: Value) -> Value {
     assert_eq!(status, StatusCode::OK);
     body
 }
+/// Helper: extract `result.content[0].text` from a `tools/call` JSON-RPC response.
+fn result_text(resp: &Value) -> &str {
+    resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("content[0].text")
+}
+
+/// Helper: extract `cell_id` from a yielded Code Mode cell response text.
+fn yielded_cell_id(resp: &Value) -> String {
+    let txt = result_text(resp);
+    let rest = txt
+        .strip_prefix("Script running with cell ID ")
+        .unwrap_or_else(|| panic!("expected yielded cell header, got: {txt}"));
+    rest.split('.')
+        .next()
+        .expect("cell_id before period")
+        .to_string()
+}
+
 /// Helper: extract the JSON value emitted via `text(JSON.stringify(...))` from a completed cell.
 fn cell_json(resp: &Value) -> Value {
-    let txt = resp["result"]["content"][0]["text"]
-        .as_str()
-        .expect("cell text");
+    let txt = result_text(resp);
     let (_, body) = txt.split_once("Output:\n").expect("Output: section");
     let first = body.lines().next().unwrap_or("").trim();
     serde_json::from_str(first).unwrap_or_else(|e| panic!("invalid cell json ({e}): {body}"))
@@ -200,20 +217,14 @@ async fn stateless_discovery_five_tool_surface_annotations_and_scope_enforcement
     .await;
     assert_eq!(info["result"]["isError"], false, "{info}");
     assert!(
-        info["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("cm")
+        info["result"].get("structuredContent").is_none(),
+        "must not emit structuredContent without outputSchema: {info}"
     );
-    // Code Mode structuredContent emits compact metadata only (no duplicated `items` text payload).
-    let meta = &info["result"]["structuredContent"];
-    assert_eq!(meta["status"], "completed", "{meta}");
-    assert_eq!(meta["text_bytes"], 2, "{meta}");
-    assert!(meta["wall_time_ms"].is_u64(), "{meta}");
-    assert!(meta["cell_id"].is_string(), "{meta}");
+    let info_text = result_text(&info);
     assert!(
-        meta.get("items").is_none(),
-        "must not duplicate items: {meta}"
+        info_text.starts_with("Script succeeded\nWall time ")
+            && info_text.contains("\nOutput:\ncm"),
+        "{info_text}"
     );
 
     // Read-only credential cannot call Exec, Tasks, or Shell
@@ -261,11 +272,12 @@ async fn wait_rejects_terminate_and_cancel_handles_cells_and_tasks() {
     )
     .await;
     assert_eq!(started["result"]["isError"], false, "{started}");
-    assert_eq!(started["result"]["structuredContent"]["status"], "yielded");
-    let cell_id = started["result"]["structuredContent"]["cell_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    assert!(
+        started["result"].get("structuredContent").is_none(),
+        "{started}"
+    );
+    let cell_id = yielded_cell_id(&started);
+    assert!(result_text(&started).contains("step1"), "{started}");
 
     // 2. Wait MUST reject `terminate` as an unknown field.
     let bad_wait = tool(
@@ -276,9 +288,13 @@ async fn wait_rejects_terminate_and_cancel_handles_cells_and_tasks() {
     )
     .await;
     assert_eq!(bad_wait["result"]["isError"], true, "{bad_wait}");
-    assert_eq!(
-        bad_wait["result"]["structuredContent"]["code"],
-        "invalid_arguments"
+    assert!(
+        bad_wait["result"].get("structuredContent").is_none(),
+        "{bad_wait}"
+    );
+    assert!(
+        result_text(&bad_wait).contains("[Error: invalid_arguments]"),
+        "{bad_wait}"
     );
 
     // 3. Wait read-only observe works without terminating.
@@ -290,14 +306,24 @@ async fn wait_rejects_terminate_and_cancel_handles_cells_and_tasks() {
     )
     .await;
     assert_eq!(waited["result"]["isError"], false, "{waited}");
-    assert_eq!(waited["result"]["structuredContent"]["status"], "yielded");
+    assert!(
+        waited["result"].get("structuredContent").is_none(),
+        "{waited}"
+    );
+    assert!(
+        result_text(&waited).contains(&format!("Script running with cell ID {cell_id}")),
+        "{waited}"
+    );
 
     // 4. Cancel validates mutually exclusive cell_id / task_id.
     let cancel_neither = tool(&f, &f.a, "Cancel", json!({})).await;
-    assert_eq!(cancel_neither["result"]["isError"], true);
     assert_eq!(
-        cancel_neither["result"]["structuredContent"]["code"],
-        "invalid_arguments"
+        cancel_neither["result"]["isError"], true,
+        "{cancel_neither}"
+    );
+    assert!(
+        result_text(&cancel_neither).contains("[Error: invalid_arguments]"),
+        "{cancel_neither}"
     );
     let cancel_both = tool(
         &f,
@@ -306,18 +332,18 @@ async fn wait_rejects_terminate_and_cancel_handles_cells_and_tasks() {
         json!({"cell_id": cell_id, "task_id": uuid::Uuid::new_v4()}),
     )
     .await;
-    assert_eq!(cancel_both["result"]["isError"], true);
-    assert_eq!(
-        cancel_both["result"]["structuredContent"]["code"],
-        "invalid_arguments"
+    assert_eq!(cancel_both["result"]["isError"], true, "{cancel_both}");
+    assert!(
+        result_text(&cancel_both).contains("[Error: invalid_arguments]"),
+        "{cancel_both}"
     );
 
     // 5. Cross-principal Cancel({ cell_id }) is denied with not_found.
     let other_cancel = tool(&f, &f.b, "Cancel", json!({"cell_id": cell_id})).await;
     assert_eq!(other_cancel["result"]["isError"], true, "{other_cancel}");
-    assert_eq!(
-        other_cancel["result"]["structuredContent"]["code"],
-        "not_found"
+    assert!(
+        result_text(&other_cancel).contains("[Error: not_found]"),
+        "{other_cancel}"
     );
 
     // 6. Owner Cancel({ cell_id }) terminates the cell cleanly.
@@ -326,9 +352,9 @@ async fn wait_rejects_terminate_and_cancel_handles_cells_and_tasks() {
         cancelled_cell["result"]["isError"], false,
         "{cancelled_cell}"
     );
-    assert_eq!(
-        cancelled_cell["result"]["structuredContent"]["status"],
-        "terminated"
+    assert!(
+        result_text(&cancelled_cell).starts_with("Script terminated\n"),
+        "{cancelled_cell}"
     );
 
     // 7. Tasks tool: rejects poll-only args when task_id is omitted.
@@ -340,9 +366,9 @@ async fn wait_rejects_terminate_and_cancel_handles_cells_and_tasks() {
     ] {
         let resp = tool(&f, &f.a, "Tasks", bad_args.clone()).await;
         assert_eq!(resp["result"]["isError"], true, "{bad_args}: {resp}");
-        assert_eq!(
-            resp["result"]["structuredContent"]["code"],
-            "invalid_arguments"
+        assert!(
+            result_text(&resp).contains("[Error: invalid_arguments]"),
+            "{bad_args}: {resp}"
         );
     }
 
@@ -372,32 +398,30 @@ async fn wait_rejects_terminate_and_cancel_handles_cells_and_tasks() {
     // Tasks without task_id lists owned tasks.
     let listed = tool(&f, &f.a, "Tasks", json!({})).await;
     assert_eq!(listed["result"]["isError"], false, "{listed}");
-    let list_sc = &listed["result"]["structuredContent"];
-    assert!(list_sc["total"].as_u64().unwrap() >= 1, "{list_sc}");
-    assert!(list_sc["shown"].as_u64().unwrap() >= 1, "{list_sc}");
     assert!(
-        list_sc.get("tasks").is_none(),
-        "Tasks list structuredContent must not duplicate tasks array: {list_sc}"
+        listed["result"].get("structuredContent").is_none(),
+        "{listed}"
+    );
+    let list_text = result_text(&listed);
+    assert!(
+        list_text.starts_with("# Tasks (") && list_text.contains(&fail_tid),
+        "{list_text}"
     );
 
     // Tasks with task_id polls status, logs, and auto-attached error_context.
     let polled = tool(&f, &f.a, "Tasks", json!({"task_id": fail_tid, "cursor": 0})).await;
     assert_eq!(polled["result"]["isError"], false, "{polled}");
-    let polled_text = polled["result"]["content"][0]["text"].as_str().unwrap();
     assert!(
-        polled_text.contains("Error Context (auto-attached)")
+        polled["result"].get("structuredContent").is_none(),
+        "{polled}"
+    );
+    let polled_text = result_text(&polled);
+    assert!(
+        polled_text.contains(&format!("[Poll exited exit=1 task={fail_tid}]"))
+            && polled_text.contains("--- stderr (next=")
+            && polled_text.contains("Error Context (auto-attached)")
             && polled_text.contains("let x = bad;"),
         "{polled_text}"
-    );
-    let poll_sc = &polled["result"]["structuredContent"];
-    assert_eq!(poll_sc["error_context_count"], 1, "{poll_sc}");
-    assert!(poll_sc["stdout_next_offset"].is_u64(), "{poll_sc}");
-    assert!(poll_sc["stderr_next_offset"].is_u64(), "{poll_sc}");
-    assert!(poll_sc["stdout_has_more"].is_boolean(), "{poll_sc}");
-    assert!(poll_sc["stderr_has_more"].is_boolean(), "{poll_sc}");
-    assert!(
-        poll_sc.get("output").is_none() && poll_sc.get("result").is_none(),
-        "Tasks poll structuredContent must be lightweight metadata: {poll_sc}"
     );
 
     // 9. Start a long background Shell task and cancel it via outer Cancel({ task_id }).
@@ -423,22 +447,30 @@ async fn wait_rejects_terminate_and_cancel_handles_cells_and_tasks() {
     // Read-only credential cannot cancel tasks (PermissionDenied).
     let ro_cancel = tool(&f, &f.read, "Cancel", json!({"task_id": bg_tid})).await;
     assert_eq!(ro_cancel["result"]["isError"], true, "{ro_cancel}");
-    assert_eq!(
-        ro_cancel["result"]["structuredContent"]["code"],
-        "permission_denied"
+    assert!(
+        result_text(&ro_cancel).contains("[Error: permission_denied]"),
+        "{ro_cancel}"
     );
 
     // Other principal cannot cancel `a`'s task (NotFound).
     let b_cancel = tool(&f, &f.b, "Cancel", json!({"task_id": bg_tid})).await;
     assert_eq!(b_cancel["result"]["isError"], true, "{b_cancel}");
-    assert_eq!(b_cancel["result"]["structuredContent"]["code"], "not_found");
+    assert!(
+        result_text(&b_cancel).contains("[Error: not_found]"),
+        "{b_cancel}"
+    );
 
     // Owner cancels the running task cleanly.
     let a_cancel = tool(&f, &f.a, "Cancel", json!({"task_id": bg_tid})).await;
     assert_eq!(a_cancel["result"]["isError"], false, "{a_cancel}");
-    assert_eq!(
-        a_cancel["result"]["structuredContent"]["status"],
-        "cancelled"
+    assert!(
+        a_cancel["result"].get("structuredContent").is_none(),
+        "{a_cancel}"
+    );
+    assert!(
+        result_text(&a_cancel).starts_with("[Shell cancelled ")
+            && result_text(&a_cancel).contains(&bg_tid),
+        "{a_cancel}"
     );
 }
 
@@ -475,7 +507,8 @@ async fn ownership_retry_rotation_and_revocation_use_authenticated_identity() {
     .await;
     assert_eq!(retry["result"]["isError"], true);
     let list = tool(&f, &f.b, "Tasks", json!({})).await;
-    assert_eq!(list["result"]["structuredContent"]["total"], 0);
+    assert_eq!(list["result"]["isError"], false, "{list}");
+    assert_eq!(result_text(&list), "# Tasks (0/0)", "{list}");
     let mut store = Store::load(&f.auth).unwrap();
     let (key, new) = store
         .issue("a", "rotated", vec!["tasks".into()], Some(600))
@@ -492,8 +525,10 @@ async fn ownership_retry_rotation_and_revocation_use_authenticated_identity() {
     let (status, _, _) = rpc(&f, Some(&f.a), "tools/list", json!({})).await;
     assert_eq!(status, 401);
     let owned = tool(&f, &new, "Tasks", json!({"task_id":id})).await;
-    assert_eq!(
-        owned["result"]["structuredContent"]["status"], "completed",
+    assert_eq!(owned["result"]["isError"], false, "{owned}");
+    assert!(
+        result_text(&owned).contains(" completed ")
+            && result_text(&owned).contains(id.as_str().unwrap()),
         "{owned}"
     );
     store.credentials.get_mut(&key).unwrap().expires_at = Some(crate::auth::now());
@@ -542,9 +577,8 @@ async fn origin_host_rate_and_native_image_contract() {
     assert_eq!(image["result"]["content"][1]["type"], "image");
     assert_eq!(image["result"]["content"][1]["mimeType"], "image/png");
     assert!(
-        image["result"]["structuredContent"]
-            .get("image_base64")
-            .is_none()
+        image["result"].get("structuredContent").is_none(),
+        "image response must not emit structuredContent: {image}"
     );
     let f = fixture(1);
     assert_eq!(rpc(&f, Some(&f.a), "tools/list", json!({})).await.0, 200);
@@ -1299,8 +1333,8 @@ async fn restricted_credential_cwd_outside_root_and_protected_is_denied_over_htt
     )
     .await;
     assert_eq!(r_out["result"]["isError"], true, "{r_out}");
-    assert_eq!(
-        r_out["result"]["structuredContent"]["code"], "permission_denied",
+    assert!(
+        result_text(&r_out).contains("[Error: permission_denied]"),
         "{r_out}"
     );
 
@@ -1313,8 +1347,8 @@ async fn restricted_credential_cwd_outside_root_and_protected_is_denied_over_htt
     )
     .await;
     assert_eq!(r_prot["result"]["isError"], true, "{r_prot}");
-    assert_eq!(
-        r_prot["result"]["structuredContent"]["code"], "permission_denied",
+    assert!(
+        result_text(&r_prot).contains("[Error: permission_denied]"),
         "{r_prot}"
     );
 
@@ -1327,8 +1361,8 @@ async fn restricted_credential_cwd_outside_root_and_protected_is_denied_over_htt
     )
     .await;
     assert_eq!(t_out["result"]["isError"], true, "{t_out}");
-    assert_eq!(
-        t_out["result"]["structuredContent"]["code"], "permission_denied",
+    assert!(
+        result_text(&t_out).contains("[Error: permission_denied]"),
         "{t_out}"
     );
 
@@ -1399,15 +1433,12 @@ async fn outer_cancel_and_tasks_enforce_empty_cell_readonly_cancel_and_limit_bou
     )
     .await;
     assert_ne!(started["result"]["isError"], true, "{started}");
-    let cell_id = started["result"]["structuredContent"]["cell_id"]
-        .as_str()
-        .expect("running Explore cell_id")
-        .to_string();
+    let cell_id = yielded_cell_id(&started);
     let cancelled = tool(&f, &f.read, "Cancel", json!({"cell_id": cell_id})).await;
     assert_ne!(cancelled["result"]["isError"], true, "{cancelled}");
-    assert_eq!(
-        cancelled["result"]["structuredContent"]["status"],
-        "terminated"
+    assert!(
+        result_text(&cancelled).starts_with("Script terminated\n"),
+        "{cancelled}"
     );
 
     // Tasks rejects poll-only encoding without task_id and out-of-range limit bounds.
@@ -1729,9 +1760,10 @@ async fn outer_tasks_inspects_file_mutation_task_and_rejects_poll_only_args() {
     // Pure status inspection via outer Tasks({ task_id }) succeeds for non-shell tasks.
     let inspected = tool(&f, &f.a, "Tasks", json!({"task_id": task_id})).await;
     assert_ne!(inspected["result"]["isError"], true, "{inspected}");
-    assert_eq!(
-        inspected["result"]["structuredContent"]["status"],
-        "completed"
+    assert!(
+        result_text(&inspected).contains(" completed ")
+            && result_text(&inspected).contains(&task_id),
+        "{inspected}"
     );
 
     // Passing poll-only output cursor args on a non-shell task returns a clear Tasks-oriented error.
@@ -2408,5 +2440,221 @@ async fn http_implicit_occ_cross_principal_strict_isolation() {
     assert_eq!(
         std::fs::read_to_string(&shared).unwrap(),
         "v3_by_a\ncommon\n"
+    );
+}
+
+#[tokio::test]
+async fn p0_tool_responses_omit_structured_content_across_all_outer_tools() {
+    let f = fixture(240);
+
+    let assert_no_sc = |label: &str, resp: &Value, expected_error: bool| -> String {
+        assert!(
+            resp["result"].get("structuredContent").is_none(),
+            "{label}: wire response must omit structuredContent: {resp}"
+        );
+        assert_eq!(
+            resp["result"]["isError"], expected_error,
+            "{label}: unexpected isError: {resp}"
+        );
+        result_text(resp).to_string()
+    };
+
+    // 1. Explore: success + runtime error + invalid_arguments
+    let explore_ok = tool(
+        &f,
+        &f.a,
+        "Explore",
+        json!({"code": "text('p0-explore-ok');"}),
+    )
+    .await;
+    let txt = assert_no_sc("Explore ok", &explore_ok, false);
+    assert!(
+        txt.starts_with("Script succeeded\n") && txt.contains("p0-explore-ok"),
+        "{txt}"
+    );
+
+    let explore_err = tool(
+        &f,
+        &f.a,
+        "Explore",
+        json!({"code": "throw new Error('boom-explore');"}),
+    )
+    .await;
+    let txt = assert_no_sc("Explore runtime err", &explore_err, true);
+    assert!(
+        txt.starts_with("Script failed\n") && txt.contains("boom-explore"),
+        "{txt}"
+    );
+
+    let explore_bad = tool(&f, &f.a, "Explore", json!({})).await;
+    let txt = assert_no_sc("Explore invalid args", &explore_bad, true);
+    assert!(
+        txt.contains("[Error: invalid_arguments]") && txt.contains("Hint: Signature:"),
+        "{txt}"
+    );
+
+    // 2. Exec: completed + yielded + invalid_arguments
+    let exec_ok = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({
+            "code": r#"const r = await tools.write({ path: "p0.txt", mode: "create", content: "ok" }); text(JSON.stringify({ task_id: r.task_id }));"#
+        }),
+    )
+    .await;
+    let txt = assert_no_sc("Exec ok", &exec_ok, false);
+    assert!(txt.starts_with("Script succeeded\n"), "{txt}");
+    let write_tid = cell_json(&exec_ok)["task_id"].as_str().unwrap().to_string();
+
+    let exec_yield = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({
+            "code": "text('p0-yielded'); await new Promise(r => setTimeout(r, 15000));",
+            "yield_time_ms": 100
+        }),
+    )
+    .await;
+    let txt = assert_no_sc("Exec yielded", &exec_yield, false);
+    assert!(
+        txt.contains("Script running with cell ID ")
+            && txt.contains("Call Wait({ cell_id }) or Cancel({ cell_id }).")
+            && txt.contains("p0-yielded"),
+        "{txt}"
+    );
+    let cell_id = yielded_cell_id(&exec_yield);
+
+    let exec_bad = tool(&f, &f.a, "Exec", json!({"unknown_field": 1})).await;
+    let txt = assert_no_sc("Exec invalid args", &exec_bad, true);
+    assert!(
+        txt.contains("[Error: invalid_arguments]") && txt.contains("Hint: Signature:"),
+        "{txt}"
+    );
+
+    // 3. Wait: success (still yielded) + error (not_found + invalid_arguments)
+    let wait_ok = tool(
+        &f,
+        &f.a,
+        "Wait",
+        json!({"cell_id": cell_id, "yield_time_ms": 50}),
+    )
+    .await;
+    let txt = assert_no_sc("Wait ok", &wait_ok, false);
+    assert!(
+        txt.contains(&format!("Script running with cell ID {cell_id}")),
+        "{txt}"
+    );
+
+    let wait_missing = tool(&f, &f.a, "Wait", json!({"cell_id": "nonexistent-cell"})).await;
+    let txt = assert_no_sc("Wait not_found", &wait_missing, true);
+    assert!(
+        txt.contains("[Error: not_found]") && txt.contains("Hint:"),
+        "{txt}"
+    );
+
+    let wait_bad = tool(&f, &f.a, "Wait", json!({})).await;
+    let txt = assert_no_sc("Wait invalid args", &wait_bad, true);
+    assert!(
+        txt.contains("[Error: invalid_arguments]") && txt.contains("Hint: Signature:"),
+        "{txt}"
+    );
+
+    // 4. Tasks: list + inspect non-shell task + poll shell task + error (invalid_arguments & not_found)
+    #[cfg(windows)]
+    let sleep_cmd = "Start-Sleep -Seconds 30";
+    #[cfg(not(windows))]
+    let sleep_cmd = "sleep 30";
+    let shell_bg = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({
+            "code": format!(
+                "const r = await tools.shell({{ command: {}, wait_seconds: 0 }}); text(JSON.stringify({{ task_id: r.task_id }}));",
+                serde_json::to_string(sleep_cmd).unwrap()
+            )
+        }),
+    )
+    .await;
+    assert_no_sc("Exec spawn shell", &shell_bg, false);
+    let shell_tid = cell_json(&shell_bg)["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let tasks_list = tool(&f, &f.a, "Tasks", json!({})).await;
+    let txt = assert_no_sc("Tasks list", &tasks_list, false);
+    assert!(
+        txt.starts_with("# Tasks (") && txt.contains(&write_tid) && txt.contains(&shell_tid),
+        "{txt}"
+    );
+
+    let tasks_inspect = tool(&f, &f.a, "Tasks", json!({"task_id": write_tid})).await;
+    let txt = assert_no_sc("Tasks inspect", &tasks_inspect, false);
+    assert!(
+        txt.contains(" completed ") && txt.contains(&write_tid),
+        "{txt}"
+    );
+
+    let tasks_poll = tool(&f, &f.a, "Tasks", json!({"task_id": shell_tid})).await;
+    let txt = assert_no_sc("Tasks poll", &tasks_poll, false);
+    assert!(
+        txt.starts_with("[Poll ") && txt.contains(&shell_tid),
+        "{txt}"
+    );
+
+    let tasks_bad = tool(&f, &f.a, "Tasks", json!({"tail": true})).await;
+    let txt = assert_no_sc("Tasks invalid args", &tasks_bad, true);
+    assert!(
+        txt.contains("[Error: invalid_arguments]") && txt.contains("Hint: Signature:"),
+        "{txt}"
+    );
+
+    let tasks_missing = tool(
+        &f,
+        &f.a,
+        "Tasks",
+        json!({"task_id": uuid::Uuid::new_v4().to_string()}),
+    )
+    .await;
+    let txt = assert_no_sc("Tasks not_found", &tasks_missing, true);
+    assert!(
+        txt.contains("[Error: not_found]") && txt.contains("Hint:"),
+        "{txt}"
+    );
+
+    // 5. Cancel: error (invalid_arguments, not_found, permission_denied) + success (cell & task)
+    let cancel_bad = tool(&f, &f.a, "Cancel", json!({})).await;
+    let txt = assert_no_sc("Cancel invalid args", &cancel_bad, true);
+    assert!(
+        txt.contains("[Error: invalid_arguments]") && txt.contains("Hint: Signature:"),
+        "{txt}"
+    );
+
+    let cancel_ro = tool(&f, &f.read, "Cancel", json!({"task_id": shell_tid})).await;
+    let txt = assert_no_sc("Cancel permission_denied", &cancel_ro, true);
+    assert!(
+        txt.contains("[Error: permission_denied]") && txt.contains("Hint:"),
+        "{txt}"
+    );
+
+    let cancel_missing = tool(&f, &f.b, "Cancel", json!({"cell_id": cell_id})).await;
+    let txt = assert_no_sc("Cancel not_found", &cancel_missing, true);
+    assert!(
+        txt.contains("[Error: not_found]") && txt.contains("Hint:"),
+        "{txt}"
+    );
+
+    let cancel_cell = tool(&f, &f.a, "Cancel", json!({"cell_id": cell_id})).await;
+    let txt = assert_no_sc("Cancel cell ok", &cancel_cell, false);
+    assert!(txt.starts_with("Script terminated\n"), "{txt}");
+
+    let cancel_task = tool(&f, &f.a, "Cancel", json!({"task_id": shell_tid})).await;
+    let txt = assert_no_sc("Cancel task ok", &cancel_task, false);
+    assert!(
+        txt.starts_with("[Shell cancelled ") && txt.contains(&shell_tid),
+        "{txt}"
     );
 }

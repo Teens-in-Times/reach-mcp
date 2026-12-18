@@ -45,7 +45,7 @@ pub enum OutputItem {
         text: String,
     },
     Image {
-        /// Omitted when serialized into `structuredContent` so base64 payloads are not duplicated
+        /// Omitted when serialized into JSON so base64 payloads are not duplicated
         /// alongside native MCP `ContentBlock::image` blocks.
         #[serde(default, skip_serializing)]
         data: String,

@@ -1,5 +1,4 @@
 //! LLM-native compact plain-text rendering for MCP `content[0].text`.
-//! Programmatic clients still receive typed JSON via `structuredContent`.
 use crate::{
     changes::{FileReceipt, Outcome, Receipt},
     error::{Code, Failure},
@@ -27,7 +26,7 @@ pub fn display_path(path: &Path) -> Cow<'_, str> {
 
 fn rel_slash(path: &Path) -> Cow<'_, str> {
     let s = path.to_string_lossy();
-    if s.contains('\\') {
+    if s.contains('\\') && !s.starts_with(r"\\?\") {
         Cow::Owned(s.replace('\\', "/"))
     } else {
         s
@@ -792,8 +791,7 @@ fn render_terminal_screen(out: &mut String, s: &Screen) {
         }
         out.push_str("--- screen ---\n");
     }
-    // Trim trailing empty rows from plain-text screen view to save tokens;
-    // full rows remain in structuredContent.
+    // Trim trailing empty rows from plain-text screen view to save tokens.
     let last_non_empty = s
         .lines
         .iter()

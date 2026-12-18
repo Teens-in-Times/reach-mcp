@@ -546,7 +546,7 @@ async fn limits_termination_shell_cancel_revocation_and_image_validation() {
         "{st_txt}"
     );
 
-    // image() validates MIME allowlist & base64, and does NOT serialize `data` into structuredContent.
+    // image() validates MIME allowlist & base64, and does NOT serialize `data` into JSON.
     let b64 = base64::engine::general_purpose::STANDARD.encode(b"pngbytes");
     let img_ok = env
         .hand
@@ -3448,7 +3448,11 @@ fn p1_14_drain_budgeted_implicit_newlines_and_blank_lines() {
         error: None,
         background_shell_tasks: Vec::new(),
     };
-    assert!(out.structured_meta().text_bytes <= 512);
+    let (rendered_empty, _) = out.render();
+    assert!(
+        rendered_empty.contains("[no output;") && rendered_empty.len() <= 512,
+        "{rendered_empty}"
+    );
 
     // 2. 10,000 empty text("") calls followed by non-empty tail must truncate within 512 B.
     let mut buf2 = VecDeque::new();
@@ -3496,7 +3500,7 @@ fn p1_14_drain_budgeted_implicit_newlines_and_blank_lines() {
         "expected preserved blank line in over-budget join, got: {joined:?}"
     );
 
-    // 4. structured_meta() accounts for implicit '\n' on items not ending with '\n'.
+    // 4. render() accounts for implicit '\n' on items not ending with '\n'.
     let meta_out = CellOutput {
         cell_id: "c2".into(),
         status: CellStatus::Completed,
@@ -3512,7 +3516,11 @@ fn p1_14_drain_budgeted_implicit_newlines_and_blank_lines() {
         error: None,
         background_shell_tasks: Vec::new(),
     };
-    assert_eq!(meta_out.structured_meta().text_bytes, 4 + 1 + 2);
+    let (rendered_meta, _) = meta_out.render();
+    assert!(
+        rendered_meta.ends_with("Output:\nabc\n\nz"),
+        "expected implicit newlines in rendered output, got: {rendered_meta:?}"
+    );
 }
 
 #[tokio::test]
@@ -4384,5 +4392,82 @@ async fn wave3_fixer1_sandbox_and_wrapper_regressions() {
     assert!(
         rendered_content_recover.contains("iter_recovered"),
         "caught content() iterator error must not swallow return value: {rendered_content_recover}"
+    );
+}
+
+#[tokio::test]
+async fn explore_glob_subdir_pipes_directly_into_read_many() {
+    let env = TestEnv::new();
+    std::fs::create_dir_all(env.dir.path().join("src/sub")).unwrap();
+    std::fs::write(
+        env.dir.path().join("src/admin.rs"),
+        "pub fn export_marker_a() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        env.dir.path().join("src/sub/deep.rs"),
+        "pub fn export_marker_b() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        env.dir.path().join("other.rs"),
+        "pub fn export_marker_other() {}\n",
+    )
+    .unwrap();
+
+    let p = env.issue("explore-glob-pipe", &["read"]);
+    let out = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p,
+            true,
+            ExecArgs {
+                code: r#"
+const rsGlob = await tools.glob({ pattern: "**/*.rs", path: "src", limit: 2000, include_ignored: true });
+const rsPaths = rsGlob.matches.map(m => m.path);
+const res = await tools.read_many({ paths: rsPaths, metadata_only: true });
+const grepRes = await tools.grep({ pattern: "export_marker_", path: "src" });
+return {
+  rsPaths,
+  okCount: res.files.filter(f => !f.error).length,
+  errCount: res.files.filter(f => f.error).length,
+  readPaths: res.files.map(f => f.path),
+  grepPaths: grepRes.matches.map(m => m.path),
+  grepHashKeys: Object.keys(grepRes.file_hashes || {}).sort(),
+};
+"#
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.status, CellStatus::Completed, "{out:?}");
+    let (rendered, _) = out.render();
+    let json_payload = rendered
+        .split_once("Output:\n")
+        .map(|(_, body)| body.trim())
+        .unwrap_or_else(|| panic!("missing Output section: {rendered}"));
+    let parsed: serde_json::Value =
+        serde_json::from_str(json_payload).unwrap_or_else(|e| panic!("{e}: {rendered}"));
+    assert_eq!(
+        parsed["rsPaths"],
+        serde_json::json!(["src/admin.rs", "src/sub/deep.rs"])
+    );
+    assert_eq!(parsed["okCount"], 2);
+    assert_eq!(parsed["errCount"], 0);
+    assert_eq!(
+        parsed["readPaths"],
+        serde_json::json!(["src/admin.rs", "src/sub/deep.rs"])
+    );
+    assert_eq!(
+        parsed["grepPaths"],
+        serde_json::json!(["src/admin.rs", "src/sub/deep.rs"])
+    );
+    assert_eq!(
+        parsed["grepHashKeys"],
+        serde_json::json!(["src/admin.rs", "src/sub/deep.rs"])
     );
 }
