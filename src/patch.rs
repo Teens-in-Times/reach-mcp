@@ -393,7 +393,7 @@ fn lookup_expected<'a>(
 }
 fn split_inline_hash(raw: &str) -> (&str, Option<&str>) {
     if let Some((path, hash)) = raw.rsplit_once(" @")
-        && (12..=64).contains(&hash.len())
+        && (crate::changes::SHORT_HASH_LEN..=64).contains(&hash.len())
         && hash.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return (path.trim_end(), Some(hash));
@@ -497,7 +497,7 @@ pub fn plan(cwd: &Path, args: &PatchArgs, policy: &Policy) -> Result<Vec<Change>
                         format!(" (provided keys: {keys:?})")
                     };
                     Failure::invalid(format!(
-                        "Missing expected_sha256 for {name}{hint}; pass it in expected_sha256 or inline as `*** Update File: {name} @<12+hex>`"
+                        "Missing expected_sha256 for {name}{hint}; pass it in expected_sha256 or inline as `*** Update File: {name} @<8+hex>`"
                     ))
                 })?,
                 b,

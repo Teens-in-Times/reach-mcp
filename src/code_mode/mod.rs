@@ -68,27 +68,27 @@ const CELL_MISSING_RECOVERY: &str =
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct InputEntry {
-    /// Unique key (e.g. a relative path like `src/app.py` or a label like `patch_1`; <= 256 bytes).
+    /// Unique key (<= 256 B).
     pub key: String,
-    /// Raw string value exposed at `INPUTS[key]` without extra JS string escaping.
+    /// Raw string exposed at `INPUTS[key]`.
     pub value: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExecArgs {
-    /// Raw ES module JavaScript source (top-level `await`, `tools.*`, `INPUTS`). Optional first-line pragma: `// @exec: {"yield_time_ms": 10000, "max_output_tokens": 10000}`.
+    /// ES module JS source (`await`, `tools.*`, `INPUTS`).
     pub code: String,
-    /// Raw `{ key, value }` strings exposed as frozen `INPUTS` (max 64 entries, unique keys <= 256 bytes, 8 MiB total). Prefer over inline JS strings for file contents, patches, or regexes.
+    /// Raw `{ key, value }` pairs for frozen `INPUTS`.
     #[serde(default)]
     pub inputs: Vec<InputEntry>,
-    /// Optional existing default working directory inherited by `tools.*` calls unless overridden per call (stateless per call).
+    /// Default existing working directory for `tools.*` calls.
     #[serde(default)]
     pub cwd: Option<PathBuf>,
-    /// Wait budget in ms before yielding a running `cell_id` (default 10000, max 300000; overrides pragma).
+    /// Yield timeout in ms (default 10000, max 300000).
     #[serde(default)]
     pub yield_time_ms: Option<u64>,
-    /// Output token budget for this response (default 10000, ~4 bytes/token; overrides pragma).
+    /// Output token budget (default 10000, ~4 B/token).
     #[serde(default)]
     pub max_output_tokens: Option<usize>,
 }
@@ -96,12 +96,12 @@ pub struct ExecArgs {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WaitArgs {
-    /// Identifier of a running `Explore`/`Exec` cell returned in `Script running with cell ID ...`.
+    /// Running `Explore`/`Exec` cell ID.
     pub cell_id: String,
-    /// How long to wait for more output before yielding again in ms (default 10000, max 300000).
+    /// Wait timeout in ms (default 10000, max 300000).
     #[serde(default)]
     pub yield_time_ms: Option<u64>,
-    /// Output token budget for this wait response (default 10000).
+    /// Output token budget (default 10000).
     #[serde(default)]
     pub max_tokens: Option<usize>,
 }
@@ -1949,45 +1949,93 @@ fn inject_reply_images(reply: &crate::operation::Reply, value: &mut JsonValue) {
     }
 }
 
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+/// Truncate `s` to strictly `<= max_bytes` by keeping ~60% head and ~40% tail
+/// (preferring newline boundaries and strictly respecting UTF-8 char boundaries).
+fn truncate_head_tail(s: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let max_marker_len = format!(
+        "\n... [{} bytes omitted to fit output token budget] ...\n",
+        s.len()
+    )
+    .len();
+    if max_bytes < max_marker_len + 2 {
+        let end = floor_char_boundary(s, max_bytes);
+        return s[..end].to_owned();
+    }
+    let content_budget = max_bytes - max_marker_len;
+    let head_budget = (content_budget * 3) / 5;
+    let tail_budget = content_budget - head_budget;
+
+    let raw_head_end = floor_char_boundary(s, head_budget);
+    let head_end = match s[..raw_head_end].rfind('\n') {
+        Some(nl) if nl >= raw_head_end / 2 => nl,
+        _ => raw_head_end,
+    };
+
+    let min_tail_start = s.len().saturating_sub(tail_budget).max(head_end);
+    let raw_tail_start = ceil_char_boundary(s, min_tail_start);
+    let tail_start = match s[raw_tail_start..].find('\n') {
+        Some(rel) => {
+            let candidate = raw_tail_start + rel + 1;
+            let raw_tail_len = s.len().saturating_sub(raw_tail_start);
+            if s.len().saturating_sub(candidate) >= raw_tail_len / 2 {
+                candidate
+            } else {
+                raw_tail_start
+            }
+        }
+        None => raw_tail_start,
+    };
+    let tail_start = tail_start.max(head_end);
+    let omitted = tail_start - head_end;
+    let marker = format!("\n... [{omitted} bytes omitted to fit output token budget] ...\n");
+    let mut out = String::with_capacity(head_end + marker.len() + (s.len() - tail_start));
+    out.push_str(&s[..head_end]);
+    out.push_str(&marker);
+    out.push_str(&s[tail_start..]);
+    out
+}
+
 /// Drain the current observation's buffer within `max_tokens` (text) and `MAX_IMAGES_PER_RESPONSE`
-/// (images) independently so overflowing images never discard text. Excess items for this
-/// observation are discarded cleanly and `truncated` is set to true.
+/// (images) independently so overflowing images never discard text. When text exceeds `max_bytes`,
+/// keeps ~60% head and ~40% tail so trailing build/test summaries are preserved.
 fn drain_budgeted(
     buffer: &mut VecDeque<OutputItem>,
     max_tokens: usize,
     runtime_truncated: bool,
 ) -> (Vec<OutputItem>, bool) {
     let max_bytes = max_tokens.saturating_mul(BYTES_PER_TOKEN);
-    let mut used_bytes = 0usize;
+    let mut total_text_bytes = 0usize;
     let mut images = 0usize;
-    let mut items = Vec::new();
-    let mut text_truncated = false;
     let mut images_truncated = false;
+    let mut kept = Vec::with_capacity(buffer.len());
 
     while let Some(item) = buffer.pop_front() {
         match item {
             OutputItem::Text { text } => {
-                if text_truncated {
-                    continue;
-                }
-                if used_bytes + text.len() <= max_bytes {
-                    used_bytes += text.len();
-                    items.push(OutputItem::Text { text });
-                } else {
-                    let remain = max_bytes.saturating_sub(used_bytes);
-                    if remain > 0 {
-                        let mut end = remain.min(text.len());
-                        while end > 0 && !text.is_char_boundary(end) {
-                            end -= 1;
-                        }
-                        if end > 0 {
-                            items.push(OutputItem::Text {
-                                text: text[..end].to_string(),
-                            });
-                        }
-                    }
-                    text_truncated = true;
-                }
+                total_text_bytes = total_text_bytes.saturating_add(text.len());
+                kept.push(OutputItem::Text { text });
             }
             OutputItem::Image {
                 data,
@@ -1996,7 +2044,7 @@ fn drain_budgeted(
             } => {
                 if images < MAX_IMAGES_PER_RESPONSE {
                     images += 1;
-                    items.push(OutputItem::Image {
+                    kept.push(OutputItem::Image {
                         data,
                         mime_type,
                         bytes,
@@ -2007,10 +2055,34 @@ fn drain_budgeted(
             }
         }
     }
-    (
-        items,
-        runtime_truncated || text_truncated || images_truncated,
-    )
+
+    if total_text_bytes <= max_bytes {
+        return (kept, runtime_truncated || images_truncated);
+    }
+
+    let mut combined = String::with_capacity(total_text_bytes);
+    let mut kept_images = Vec::with_capacity(images);
+    for item in kept {
+        match item {
+            OutputItem::Text { text } => {
+                if !combined.is_empty() && !combined.ends_with('\n') {
+                    combined.push('\n');
+                }
+                combined.push_str(&text);
+            }
+            img @ OutputItem::Image { .. } => kept_images.push(img),
+        }
+    }
+
+    let truncated_text = truncate_head_tail(&combined, max_bytes);
+    let mut items = Vec::with_capacity(1 + kept_images.len());
+    if !truncated_text.is_empty() {
+        items.push(OutputItem::Text {
+            text: truncated_text,
+        });
+    }
+    items.extend(kept_images);
+    (items, true)
 }
 
 fn merge_store(stores: &Arc<Mutex<StoreRegistry>>, key: &str, writes: Vec<common::StoredWrite>) {
@@ -2115,3 +2187,83 @@ fn merge_store(stores: &Arc<Mutex<StoreRegistry>>, key: &str, writes: Vec<common
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+
+    #[test]
+    fn drain_budgeted_preserves_head_and_tail_with_utf8_and_tiny_budgets() {
+        // 1. Over-budget multi-line output keeps both head and tail + marker, strictly <= max_bytes.
+        let mut buf = VecDeque::new();
+        buf.push_back(OutputItem::Text {
+            text: "HEAD_MARKER_START\n".to_string(),
+        });
+        for i in 0..80 {
+            buf.push_back(OutputItem::Text {
+                text: format!("middle_line_{i:03}_payload_abcdefghij\n"),
+            });
+        }
+        buf.push_back(OutputItem::Text {
+            text: "TAIL_SUMMARY_ERROR: 2 failed".to_string(),
+        });
+        let max_tokens = 80; // 320 bytes
+        let max_bytes = max_tokens * BYTES_PER_TOKEN;
+        let (items, truncated) = drain_budgeted(&mut buf, max_tokens, false);
+        assert!(truncated);
+        assert_eq!(items.len(), 1);
+        let OutputItem::Text { text } = &items[0] else {
+            panic!("expected text");
+        };
+        assert!(text.len() <= max_bytes, "len={} > {max_bytes}", text.len());
+        assert!(text.contains("HEAD_MARKER_START"), "{text}");
+        assert!(text.contains("TAIL_SUMMARY_ERROR: 2 failed"), "{text}");
+        assert!(
+            text.contains("bytes omitted to fit output token budget"),
+            "{text}"
+        );
+
+        // 2. Multi-byte UTF-8 (Chinese + emoji) and tiny budgets never panic and stay <= max_bytes.
+        let utf8_body = format!(
+            "开头日志🚀\n{}结尾错误🔥",
+            "中文测试行🎯这是一段较长的多字节输出内容\n".repeat(40)
+        );
+        for tiny_tokens in [0usize, 1, 2, 5, 16, 40, 100] {
+            let mut b = VecDeque::new();
+            b.push_back(OutputItem::Text {
+                text: utf8_body.clone(),
+            });
+            let cap = tiny_tokens * BYTES_PER_TOKEN;
+            let (out, trunc) = drain_budgeted(&mut b, tiny_tokens, false);
+            assert!(trunc);
+            let total: usize = out
+                .iter()
+                .map(|it| match it {
+                    OutputItem::Text { text } => text.len(),
+                    _ => 0,
+                })
+                .sum();
+            assert!(total <= cap, "tiny_tokens={tiny_tokens}: {total} > {cap}");
+        }
+
+        // 3. Image quota remains independent even when text is truncated.
+        let mut b = VecDeque::new();
+        b.push_back(OutputItem::Text {
+            text: "x".repeat(2000),
+        });
+        for i in 0..(MAX_IMAGES_PER_RESPONSE + 2) {
+            b.push_back(OutputItem::Image {
+                data: format!("img{i}"),
+                mime_type: "image/png".into(),
+                bytes: 4,
+            });
+        }
+        let (out, trunc) = drain_budgeted(&mut b, 50, false);
+        assert!(trunc);
+        let img_count = out
+            .iter()
+            .filter(|it| matches!(it, OutputItem::Image { .. }))
+            .count();
+        assert_eq!(img_count, MAX_IMAGES_PER_RESPONSE);
+    }
+}

@@ -1354,8 +1354,25 @@ async fn phase2_grep_snippet_context_bounds_and_edit_diagnostics() {
     assert!(snippet.contains(">15: line_15_content"), "{snippet}");
     assert!(snippet.contains(" 16: line_16_content"), "{snippet}");
     assert!(snippet.contains(" 17: line_17_content"), "{snippet}");
-    assert_eq!(m2["before"].as_array().unwrap().len(), 2);
-    assert_eq!(m2["after"].as_array().unwrap().len(), 2);
+    assert!(m2.get("before").is_none(), "before must be omitted: {m2}");
+    assert!(m2.get("after").is_none(), "after must be omitted: {m2}");
+
+    // Single-line file with context > 0 still populates snippet without before/after.
+    std::fs::write(h.root.join("single.txt"), "only_single_line_hit").unwrap();
+    let g_single = reply_json(
+        &h.hand
+            .execute_for(
+                &full,
+                "Grep",
+                json!({ "pattern": "only_single_line_hit", "path": "single.txt", "context": 2 }),
+            )
+            .await
+            .unwrap(),
+    );
+    let ms = &g_single["matches"][0];
+    assert_eq!(ms["snippet"].as_str(), Some(">1: only_single_line_hit"));
+    assert!(ms.get("before").is_none(), "{ms}");
+    assert!(ms.get("after").is_none(), "{ms}");
 
     let g0 = reply_json(
         &h.hand
@@ -1372,6 +1389,8 @@ async fn phase2_grep_snippet_context_bounds_and_edit_diagnostics() {
         "context=0 must omit snippet: {}",
         g0["matches"][0]
     );
+    assert!(g0["matches"][0].get("before").is_none());
+    assert!(g0["matches"][0].get("after").is_none());
 
     let g25 = h
         .hand

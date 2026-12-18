@@ -1684,11 +1684,10 @@ async fn inputs_global_is_frozen_null_proto_validated_and_guides_match_scope() {
     let no_term_guide = catalog::guide(&p, env.dir.path(), ShellKind::Auto);
     assert!(no_term_guide.contains("Shell requires `exec`"));
     assert!(!no_term_guide.contains("sandboxed V8 isolate"));
-    assert!(no_term_guide.contains("INPUTS"));
+    assert!(!no_term_guide.contains("`Tasks`"), "{no_term_guide}");
     let with_term = env.issue("term", &["read", "exec", "terminal"]);
     assert!(
-        catalog::guide(&with_term, env.dir.path(), ShellKind::Auto)
-            .contains("persistent terminals are separate resources")
+        catalog::guide(&with_term, env.dir.path(), ShellKind::Auto).contains("terminals persist")
     );
     let exec_desc =
         render_tool_description("Exec", &env.hand.code_mode.enabled_specs(&p, false), false);
@@ -2167,14 +2166,14 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
     ];
     assert!(!engines.is_empty());
 
-    // Schema & catalog updates: engine-neutral runtime doc + new fields.
-    assert!(
-        !crate::catalog::CODE_MODE_RUNTIME.contains("V8 worker"),
-        "CODE_MODE_RUNTIME should be engine-neutral: {}",
-        crate::catalog::CODE_MODE_RUNTIME
-    );
+    // Schema & catalog updates: engine-neutral runtime guide + new fields.
     let env0 = TestEnv::with_engine(engines[0]);
     let rw0 = env0.issue("schema-v072", &["*"]);
+    let rw0_guide = crate::catalog::guide(&rw0, env0.dir.path(), ShellKind::Auto);
+    assert!(
+        !rw0_guide.contains("V8 worker") && !rw0_guide.contains("QuickJS"),
+        "guide should be engine-neutral: {rw0_guide}"
+    );
     let mut specs_with_term = env0.hand.code_mode.enabled_specs(&rw0, false);
     if !specs_with_term.iter().any(|s| s.op_name == "Terminals") {
         specs_with_term.push(crate::code_mode::ToolSpecEntry {

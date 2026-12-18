@@ -244,7 +244,7 @@ impl Write for BoundedWriter {
 }
 
 /// Render a bounded, timed unified diff between a principal+path-scoped cached snapshot matching
-/// `expected_prefix` (12..=64 hex) and `current_bytes`.
+/// `expected_prefix` (8..=64 hex) and `current_bytes`.
 pub fn conflict_diff(
     cache: &files::SnapshotCache,
     owner: &str,
@@ -334,7 +334,7 @@ mod tests {
         let snippets = extract_error_context(dir.path(), &policy, "", &stderr, None, None);
         assert_eq!(snippets.len(), 2, "{snippets:?}");
         assert!(snippets[0].snippet.contains(">    4 |     let y = oops;"));
-        assert_eq!(snippets[0].sha256.len(), 12);
+        assert_eq!(snippets[0].sha256.len(), 8);
         assert!(snippets[1].snippet.contains(">    2 | y = boom()"));
     }
 

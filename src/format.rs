@@ -324,10 +324,7 @@ fn render_grep(r: &SearchResult) -> String {
         let _ = write!(out, ", skipped={}", r.skipped);
     }
     out.push_str(")\n");
-    let has_context = r
-        .matches
-        .iter()
-        .any(|m| !m.before.is_empty() || !m.after.is_empty());
+    let has_context = r.matches.iter().any(|m| m.snippet.is_some());
     let mut last_path: Option<&std::path::Path> = None;
     for (idx, m) in r.matches.iter().enumerate() {
         let same_file = last_path == Some(m.path.as_path());
@@ -338,31 +335,30 @@ fn render_grep(r: &SearchResult) -> String {
             let key = rel_slash(&m.path);
             if let Some(h) = r.file_hashes.get(key.as_ref()) {
                 let _ = writeln!(out, "=== {key} (v={h}) ===");
+            } else if m.snippet.is_some() {
+                let _ = writeln!(out, "=== {key} ===");
             }
         }
         last_path = Some(m.path.as_path());
         let path = rel_slash(&m.path);
-        match (m.line, m.text.as_deref()) {
-            (Some(line), Some(text)) => {
-                let start = line.saturating_sub(m.before.len());
-                for (i, ctx) in m.before.iter().enumerate() {
-                    let _ = writeln!(out, "{path}-{}- {ctx}", start + i);
+        if let Some(snippet) = m.snippet.as_deref() {
+            let _ = writeln!(out, "{snippet}");
+        } else {
+            match (m.line, m.text.as_deref()) {
+                (Some(line), Some(text)) => {
+                    let trunc = if m.line_truncated == Some(true) {
+                        " [truncated]"
+                    } else {
+                        ""
+                    };
+                    let _ = writeln!(out, "{path}:{line}: {text}{trunc}");
                 }
-                let trunc = if m.line_truncated == Some(true) {
-                    " [truncated]"
-                } else {
-                    ""
-                };
-                let _ = writeln!(out, "{path}:{line}: {text}{trunc}");
-                for (i, ctx) in m.after.iter().enumerate() {
-                    let _ = writeln!(out, "{path}-{}- {ctx}", line + 1 + i);
-                }
-            }
-            _ => {
-                if let Some(h) = r.file_hashes.get(path.as_ref()) {
-                    let _ = writeln!(out, "{path} (v={h})");
-                } else {
-                    let _ = writeln!(out, "{path}");
+                _ => {
+                    if let Some(h) = r.file_hashes.get(path.as_ref()) {
+                        let _ = writeln!(out, "{path} (v={h})");
+                    } else {
+                        let _ = writeln!(out, "{path}");
+                    }
                 }
             }
         }

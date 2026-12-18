@@ -98,7 +98,7 @@ args!(ReadArgs {
     #[serde(default)] pub tail: bool,
     /// Directory listing depth (1 = immediate children; 2..=4 = compact recursive tree skipping .git/node_modules/target).
     #[serde(default)] pub depth: Option<Number<1, 4>>,
-    /// Conditional diff-read: pass a previously seen 12+ hex SHA-256 prefix; returns 1-line `unchanged` if identical, or a compact unified diff if changed and cached.
+    /// Conditional diff-read: pass a previously seen 8+ hex SHA-256 prefix; returns 1-line `unchanged` if identical, or a compact unified diff if changed and cached.
     #[serde(default)] pub since_sha256: Option<String>,
     /// Return a compact AST/structural symbol outline with line ranges (Rust/Python/TS/JS/Markdown/TOML) instead of full file contents.
     #[serde(default)] pub outline: bool,
@@ -138,7 +138,7 @@ args!(WriteArgs {
 args!(DeleteArgs {
     /// Path to a single existing UTF-8 text file (up to 16 MiB) to delete, or an empty directory when `empty_dir: true`. Symlinks and non-empty directories are rejected.
     pub path: String,
-    /// Optional SHA-256 guard (12+ hex prefix or full 64-char) for regular files. Cannot be combined with `empty_dir: true`.
+    /// Optional SHA-256 guard (8+ hex prefix or full 64-char) for regular files. Cannot be combined with `empty_dir: true`.
     #[serde(default)] pub expected_sha256: Option<String>,
     /// When true, delete a single empty subdirectory inside a workspace root (refuses regular files, non-empty directories, symlinks/junctions, and workspace roots; non-journaled, not tracked by Recover).
     #[serde(default)] pub empty_dir: bool,
@@ -150,7 +150,7 @@ args!(RenameArgs {
     pub from: String,
     /// Destination file path (must not already exist; missing parent directories are created automatically).
     pub to: String,
-    /// Optional SHA-256 guard (12+ hex prefix or full 64-char) for `from`.
+    /// Optional SHA-256 guard (8+ hex prefix or full 64-char) for `from`.
     #[serde(default)] pub expected_sha256: Option<String>,
     #[serde(default)] pub preview: bool,
     pub cwd: Option<PathBuf>, pub operation_id: Option<Uuid>,
@@ -229,7 +229,7 @@ args!(TaskId { pub task_id: Uuid });
 args!(PatchArgs {
     /// Multi-file patch: either `*** Begin Patch` ... `*** End Patch` (supporting `*** Add/Update/Delete File: <rel> [@<hash>]`, `@@ [anchor]`) OR standard Unified Diff (`--- a/<rel>`, `+++ b/<rel>`, `@@ ... @@`).
     pub patch: String,
-    /// Required SHA-256 (12+ hex prefix or full 64-char) for every existing source file unless given inline via `@<hash>`. New paths must not exist.
+    /// Required SHA-256 (8+ hex prefix or full 64-char) for every existing source file unless given inline via `@<hash>`. New paths must not exist.
     #[serde(default)] pub expected_sha256: BTreeMap<String, String>,
     #[serde(default)] pub preview: bool,
     pub cwd: Option<PathBuf>, pub operation_id: Option<Uuid>,
@@ -253,28 +253,28 @@ args!(ImageArgs {
 });
 args!(Empty {});
 args!(OuterTasksArgs {
-    /// Task ID to poll; omit to list recent tasks.
+    /// Task ID to poll; omit to list.
     #[serde(default)]
     pub task_id: Option<Uuid>,
-    /// Working directory filter when listing (requires omitting `task_id`).
+    /// Cwd filter when listing (omit `task_id`).
     #[serde(default)]
     pub cwd: Option<PathBuf>,
-    /// Max tasks when listing (1..=200, default 5) or max bytes/stream when polling (4..=12000).
+    /// Max tasks (1..=200, default 5) or bytes/stream (4..=12000).
     #[serde(default)]
     pub limit: Option<Number<1, 12000>>,
-    /// Stdout byte cursor (requires `task_id`).
+    /// Stdout byte cursor (`task_id` only).
     #[serde(default, alias = "cursor")]
     pub stdout_offset: Option<u64>,
-    /// Stderr byte cursor (requires `task_id`).
+    /// Stderr byte cursor (`task_id` only).
     #[serde(default)]
     pub stderr_offset: Option<u64>,
-    /// Read trailing `limit` bytes when offset omitted (requires `task_id`).
+    /// Read trailing bytes when offset omitted (`task_id` only).
     #[serde(default)]
     pub tail: bool,
-    /// Seconds to wait for progress/output (0..=300; requires `task_id`).
+    /// Wait seconds for output (0..=300; `task_id` only).
     #[serde(default)]
     pub wait_seconds: Option<Wait>,
-    /// Output encoding when polling (requires `task_id`).
+    /// Output encoding (`task_id` only).
     #[serde(default)]
     pub encoding: Option<crate::jobs::OutputEncoding>,
 });
@@ -339,10 +339,10 @@ impl OuterTasksArgs {
     }
 }
 args!(OuterCancelArgs {
-    /// Running `Explore`/`Exec` cell ID to terminate (mutually exclusive with `task_id`).
+    /// Running cell ID (exclusive with `task_id`).
     #[serde(default)]
     pub cell_id: Option<String>,
-    /// Owned durable task ID to cancel (mutually exclusive with `cell_id`).
+    /// Owned durable task ID (exclusive with `cell_id`).
     #[serde(default)]
     pub task_id: Option<Uuid>,
 });
@@ -477,7 +477,7 @@ operations! {
     mutations {
         Write(WriteArgs) => crate::files::plan_write, "Create, replace, or append a UTF-8 file. Creates missing parent directories automatically; existing files require `expected_sha256`.",path=path;
         Edit(EditArgs) => crate::files::plan_edit, "Replace exact text or line ranges (single or batch `edits`) with mandatory `expected_sha256` and CRLF preservation.",path=path;
-        ApplyPatch(PatchArgs) => crate::patch::plan, "Preview or apply a multi-file patch (`*** Begin Patch` or unified diff, with `@@` anchors) and per-file version guards.";
+        ApplyPatch(PatchArgs) => crate::patch::plan, "Preview or apply a multi-file patch (`*** Begin Patch` / `*** Add|Update|Delete File: <rel> [@<8+hex>]` / `@@ [anchor]` / `*** End Patch`, or unified diff `--- a/<rel>` / `+++ b/<rel>`) with per-file version guards.";
         Delete(DeleteArgs) => crate::files::plan_delete, "Delete one regular UTF-8 file (up to 16 MiB; optional SHA-256 guard, backed up for Recover), or one empty subdirectory with `empty_dir: true` (never deletes non-empty dirs, symlinks, or workspace roots).",path=path;
         Rename(RenameArgs) => crate::files::plan_rename, "Rename or move one regular UTF-8 file (up to 16 MiB; creates missing parent dirs, refuses overwriting existing files; optional SHA-256 guard, backed up for Recover).",path=from;
     }

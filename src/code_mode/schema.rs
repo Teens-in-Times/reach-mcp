@@ -140,7 +140,7 @@ fn return_ts_type(op_name: &str) -> &'static str {
             "{ root: string; matches: Array<{ path: string }>; truncated?: boolean; skipped: number }"
         }
         "Grep" => {
-            "{ root: string; matches: Array<{ path: string; line?: number; text?: string; line_truncated?: boolean; before?: string[]; after?: string[]; snippet?: string /* formatted context when context > 0 */ }>; file_hashes?: Record<string, string>; truncated?: boolean; skipped: number }"
+            "{ root: string; matches: Array<{ path: string; line?: number; text?: string; line_truncated?: boolean; snippet?: string /* formatted context when context > 0 */ }>; file_hashes?: Record<string, string>; truncated?: boolean; skipped: number }"
         }
         "Shell" => "TaskRes",
         "Cancel" => "JobBase & { not_started?: boolean; result?: any }",
@@ -292,10 +292,10 @@ fn render_specs_block(out: &mut String, specs: &[ToolSpecEntry]) {
     }
 }
 
-const SHELL_TIP: &str = "- For `tools.shell`, prefer `argv` over `command` when no shell syntax is needed, and batch with `Promise.all`. Omitting `wait_seconds` inherits the cell's remaining `yield_time_ms`. Non-zero exits resolve normally — check `res.result?.exit_code !== 0` and `res.result?.error_context`; if `res.status === \"running\"`, print `res.task_id` and `res.live?.stdout_tail`.\n";
+const SHELL_TIP: &str = "- `tools.shell`: prefer `argv` over `command`, batch with `Promise.all`. Omitting `wait_seconds` inherits remaining `yield_time_ms`. Non-zero exits resolve normally — check `res.result?.exit_code !== 0` and `res.result?.error_context`; when `res.status === \"running\"`, print `res.task_id` and `res.live?.stdout_tail`.\n";
 
 pub fn render_tool_description(
-    tool_name: &str,
+    _tool_name: &str,
     specs: &[ToolSpecEntry],
     read_only: bool,
 ) -> String {
@@ -310,11 +310,11 @@ pub fn render_tool_description(
     let has_write = !read_only && specs.iter().any(|s| s.js_name == "write");
     let has_edit = !read_only && specs.iter().any(|s| s.js_name == "edit");
     let inputs_hint = if read_only {
-        "  - `INPUTS`: frozen strict `Record<string, string>` from the optional `inputs` array (`[{ key, value }]`); unknown keys throw `ReferenceError` listing available keys. Use it for multi-line text, regexes, or quotes to avoid JS escaping (max 64 entries, unique keys <= 256 bytes, 8 MiB total)."
+        "  - `INPUTS`: frozen strict `Record<string, string>` from `inputs` (`[{ key, value }]`, unknown keys throw `ReferenceError`; max 64 entries, keys <= 256 B, 8 MiB total). Prefer for multi-line text, regexes, or quotes."
     } else if has_write || has_edit {
-        "  - `INPUTS`: frozen strict `Record<string, string>` from the optional `inputs` array (`[{ key, value }]`); unknown keys throw `ReferenceError` listing available keys. Prefer `inputs` for file contents, `edit`/`apply_patch` snippets, and strings with backslashes/quotes/backticks (any key such as `\"src/app.py\"` is safe; e.g. `Object.entries(INPUTS)` with `tools.write`, or `old_string: INPUTS.old` / `new_string: INPUTS.new`; max 64 entries, unique keys <= 256 bytes, 8 MiB total)."
+        "  - `INPUTS`: frozen strict `Record<string, string>` from `inputs` (`[{ key, value }]`, unknown keys throw `ReferenceError`; max 64 entries, keys <= 256 B, 8 MiB total). Prefer for file contents, `edit`/`apply_patch` snippets, or escaped strings."
     } else {
-        "  - `INPUTS`: frozen strict `Record<string, string>` from the optional `inputs` array (`[{ key, value }]`); unknown keys throw `ReferenceError` listing available keys. Prefer `inputs` for multi-line text or strings with backslashes/quotes/backticks (max 64 entries, unique keys <= 256 bytes, 8 MiB total)."
+        "  - `INPUTS`: frozen strict `Record<string, string>` from `inputs` (`[{ key, value }]`, unknown keys throw `ReferenceError`; max 64 entries, keys <= 256 B, 8 MiB total). Prefer for multi-line or escaped strings."
     };
     let err_tail = if has_read {
         "; `read` reports per-file errors in `files[i].error`."
@@ -323,39 +323,38 @@ pub fn render_tool_description(
     };
     let read_tip = match (has_read, has_grep) {
         (true, true) => {
-            "- Prefer `outline: true` or `path#Symbol` (e.g. `src/engine.rs#run_work`) to locate symbols, batch reads via `paths` or `Promise.all`, print `v=${f.sha256.slice(0, 12)}` for files you plan to edit (skips extra `metadata_only` calls), and print `m.snippet` for `grep` with `context`.\n"
+            "- Prefer `outline: true` or `path#Symbol` to locate symbols, batch reads via `paths`/`Promise.all`, print `v=${f.sha256.slice(0, 8)}` for files to edit, and print `m.snippet` for `grep` with `context`.\n"
         }
         (true, false) => {
-            "- Prefer `outline: true` or `path#Symbol` (e.g. `src/engine.rs#run_work`) to locate symbols, batch reads via `paths` or `Promise.all`, and print `v=${f.sha256.slice(0, 12)}` for files you plan to edit.\n"
+            "- Prefer `outline: true` or `path#Symbol` to locate symbols, batch reads via `paths`/`Promise.all`, and print `v=${f.sha256.slice(0, 8)}` for files to edit.\n"
         }
         (false, true) => "- For `grep` with `context`, print `m.snippet`.\n",
         (false, false) => "",
     };
     let shell_tip = if has_shell { SHELL_TIP } else { "" };
     let sha_tip = if has_write || has_edit {
-        "- `write`/`edit`/`apply_patch`/`delete`/`rename` accept 12-char `sha256` prefixes and return new hashes at `res.result?.files[i]?.proposed_sha256`.\n"
+        "- `write`/`edit`/`apply_patch`/`delete`/`rename` accept 8+ char `sha256` prefixes and return new hashes at `res.result?.files[i]?.proposed_sha256`.\n"
     } else {
         ""
     };
     let mut out = format!(
         concat!(
             "{scope_line}\n",
-            "- Runs raw ES module JS in a fresh isolated sandbox with top-level `await` and `Promise.all` (no Node, filesystem, network, or `import`).\n",
-            "- Permitted tools are async methods on `tools` (e.g. `await tools.read({{ path: \"Cargo.toml\" }})`). Pass top-level `cwd` once instead of repeating it per call (must already exist; stateless per call).\n",
-            "- Tool calls resolve to structured JSON and reject with `Error` (`.code`, `.recovery`) on failure{err_tail}\n",
+            "- Runs raw ES module JS in a fresh isolated sandbox with top-level `await` and `Promise.all` (no Node, fs, network, or `import`).\n",
+            "- Call permitted tools via `tools.*`. Pass top-level `cwd` once (must exist; stateless per call).\n",
+            "- Calls resolve to JSON and reject with `Error` (`.code`, `.recovery`) on failure{err_tail}\n",
             "{read_tip}",
             "{shell_tip}",
             "{sha_tip}",
-            "- Optional first-line pragma: `// @exec: {{\"yield_time_ms\": 10000, \"max_output_tokens\": 10000}}` (or pass the matching fields).\n",
-            "- Global helpers:\n",
+            "- Optional first-line pragma: `// @exec: {{\"yield_time_ms\": 10000, \"max_output_tokens\": 10000}}` (explicit args override).\n",
+            "- Helpers:\n",
             "{inputs_hint}\n",
-            "  - `text(...args)` (and `console.log`): emit text output; objects are JSON-stringified and multiple args are space-joined.\n",
-            "  - `image(item)` / `content(blockOrIterable)`: emit MCP text/image ContentBlock(s) (`data:` URI, `{{ image_url }}`, or `{{\"data\",\"mimeType\"}}` from `tools.read` item / `tools.image`).\n",
-            "  - `store(key, value)` / `load(key)` / `store_keys()`: persist JSON values across calls (pass `undefined` to delete).\n",
-            "  - `performance.now()`: monotonic elapsed milliseconds within this cell.\n",
-            "  - `yield_control()` / `exit()` / `setTimeout(cb, ms?)` / `clearTimeout(id?)`: async flow control and timers (`yield_control()` flushes output and asks `{tool_name}` to return `cell_id`).\n",
-            "  - `as_settled(promises)` / `stream_settled(promises, fn)` / `ALL_TOOLS`: concurrency combinators and enabled tool metadata.\n",
-            "- When `{tool_name}` returns `Script running with cell ID <id>`, call `Wait` with that `cell_id` (or `Cancel({{ cell_id }})` to stop it).\n\n",
+            "  - `text(...args)` / `console.log`: emit text (objects JSON-stringified, space-joined).\n",
+            "  - `image(item)` / `content(blockOrIterable)`: emit MCP text/image blocks (`data:` URI, `{{ image_url }}`, or `{{ data, mimeType }}`).\n",
+            "  - `store(k, v)` / `load(k)` / `store_keys()`: cross-call JSON store (`undefined` deletes).\n",
+            "  - `yield_control()` / `exit()` / `performance.now()` / `setTimeout` / `clearTimeout`: flow control & timers (`yield_control()` flushes and yields `cell_id`).\n",
+            "  - `as_settled(ps)` / `stream_settled(ps, fn)` / `ALL_TOOLS`: concurrency helpers & tool metadata.\n",
+            "- On `Script running with cell ID <id>`, call `Wait` (or `Cancel({{ cell_id }})`).\n\n",
             "```ts\n",
         ),
         scope_line = scope_line,
@@ -364,7 +363,6 @@ pub fn render_tool_description(
         shell_tip = shell_tip,
         sha_tip = sha_tip,
         inputs_hint = inputs_hint,
-        tool_name = tool_name,
     );
     let needs = AliasNeeds::for_specs(specs);
     needs.emit_into(&mut out, None);
@@ -392,7 +390,7 @@ pub fn render_exec_incremental_description(
     let has_edit = rw_only_specs.iter().any(|s| s.js_name == "edit");
     let shell_tip = if has_shell { SHELL_TIP } else { "" };
     let sha_tip = if has_write || has_edit {
-        "- `write`/`edit`/`apply_patch`/`delete`/`rename` accept 12-char `sha256` prefixes and return new hashes at `res.result?.files[i]?.proposed_sha256`. Prefer `inputs` (`INPUTS`) for file contents and edit/patch snippets.\n"
+        "- `write`/`edit`/`apply_patch`/`delete`/`rename` accept 8+ char `sha256` prefixes and return new hashes at `res.result?.files[i]?.proposed_sha256`. Prefer `inputs` (`INPUTS`) for file contents and edit/patch snippets.\n"
     } else {
         ""
     };

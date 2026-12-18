@@ -229,15 +229,17 @@ pub(crate) fn exclusively_held() -> Failure {
         "Retry after the commit finishes; inspect Tasks for the owning task.",
     )
 }
+pub const SHORT_HASH_LEN: usize = 8;
+
 pub fn short_hash(full: &str) -> &str {
-    &full[..full.len().min(12)]
+    &full[..full.len().min(SHORT_HASH_LEN)]
 }
 /// Verify optimistic-concurrency version guard. Accepts either a full 64-char SHA-256
-/// or a short 12+ hex character prefix (48+ bits of entropy).
+/// or a short 8+ hex character prefix (32+ bits of entropy).
 pub fn verify(expected: &str, bytes: &[u8]) -> Result<()> {
     let actual = hash(bytes);
     let expected = expected.trim();
-    let matches = (12..=64).contains(&expected.len())
+    let matches = (SHORT_HASH_LEN..=64).contains(&expected.len())
         && expected.bytes().all(|b| b.is_ascii_hexdigit())
         && actual.starts_with(&expected.to_ascii_lowercase());
     if !matches {

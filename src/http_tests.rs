@@ -132,7 +132,10 @@ async fn stateless_discovery_five_tool_surface_annotations_and_scope_enforcement
     assert_eq!(status, 200);
     assert!(!headers.contains_key("Mcp-Session-Id"));
     let instr = body["result"]["instructions"].as_str().unwrap();
-    assert!(instr.contains("Code Mode") && instr.contains("ApplyPatch"));
+    assert!(
+        instr.contains("Code Mode") && instr.contains("default cwd="),
+        "{instr}"
+    );
 
     // Full scope exposes ONLY the 5-tool Code Mode surface with exact readOnlyHint annotations.
     let (_, listed, _) = rpc(&f, Some(&code_full), "tools/list", json!({})).await;
@@ -367,11 +370,12 @@ async fn wait_rejects_terminate_and_cancel_handles_cells_and_tasks() {
     // Tasks without task_id lists owned tasks.
     let listed = tool(&f, &f.a, "Tasks", json!({})).await;
     assert_eq!(listed["result"]["isError"], false, "{listed}");
+    let list_sc = &listed["result"]["structuredContent"];
+    assert!(list_sc["total"].as_u64().unwrap() >= 1, "{list_sc}");
+    assert!(list_sc["shown"].as_u64().unwrap() >= 1, "{list_sc}");
     assert!(
-        listed["result"]["structuredContent"]["total"]
-            .as_u64()
-            .unwrap()
-            >= 1
+        list_sc.get("tasks").is_none(),
+        "Tasks list structuredContent must not duplicate tasks array: {list_sc}"
     );
 
     // Tasks with task_id polls status, logs, and auto-attached error_context.
@@ -383,12 +387,15 @@ async fn wait_rejects_terminate_and_cancel_handles_cells_and_tasks() {
             && polled_text.contains("let x = bad;"),
         "{polled_text}"
     );
-    assert_eq!(
-        polled["result"]["structuredContent"]["result"]["error_context"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
+    let poll_sc = &polled["result"]["structuredContent"];
+    assert_eq!(poll_sc["error_context_count"], 1, "{poll_sc}");
+    assert!(poll_sc["stdout_next_offset"].is_u64(), "{poll_sc}");
+    assert!(poll_sc["stderr_next_offset"].is_u64(), "{poll_sc}");
+    assert!(poll_sc["stdout_has_more"].is_boolean(), "{poll_sc}");
+    assert!(poll_sc["stderr_has_more"].is_boolean(), "{poll_sc}");
+    assert!(
+        poll_sc.get("output").is_none() && poll_sc.get("result").is_none(),
+        "Tasks poll structuredContent must be lightweight metadata: {poll_sc}"
     );
 
     // 9. Start a long background Shell task and cancel it via outer Cancel({ task_id }).
@@ -748,7 +755,7 @@ async fn v060_code_mode_orchestration_and_piggyback_context_over_http() {
     assert!(
         out_txt.contains("\"atomic\":true")
             && out_txt.contains("\"matches\":1")
-            && out_txt.contains("\"hash_len\":12"),
+            && out_txt.contains("\"hash_len\":8"),
         "{out_txt}"
     );
 

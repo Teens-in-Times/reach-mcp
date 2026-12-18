@@ -1,7 +1,5 @@
 //! Approval-friendly 5-tool Code Mode MCP catalog (`Explore`, `Exec`, `Wait`, `Tasks`, `Cancel`).
 
-pub(crate) const CODE_MODE_RUNTIME: &str = "in a fresh isolated JS sandbox with top-level `await`, `Promise.all`, `INPUTS`, optional top-level `cwd`, and `tools.*` (use `Wait` to read output from a yielded `cell_id`, `Cancel` to stop a cell or task, and `Tasks` to list or poll durable tasks).";
-
 const TASKS_DESCRIPTION: &str = "Read-only durable task observer. Omit `task_id` to list recent tasks; pass `task_id` to poll status, paginated stdout/stderr, and `error_context` without re-running.";
 const CANCEL_DESCRIPTION: &str = "Stop a running `Explore`/`Exec` JS cell (`cell_id`) or cancel an owned durable task (`task_id`). Provide exactly one of `cell_id` or `task_id`.";
 
@@ -12,8 +10,155 @@ use crate::{
 };
 use rmcp::model::Tool;
 use schemars::JsonSchema;
-use serde_json::{Value, json};
-use std::{fmt::Write, sync::LazyLock};
+use serde_json::{Map, Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+    sync::LazyLock,
+};
+
+fn count_def_refs(node: &Value, counts: &mut BTreeMap<String, usize>) {
+    match node {
+        Value::Object(map) => {
+            if let Some(def_name) = map
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(|r| r.strip_prefix("#/$defs/"))
+            {
+                *counts.entry(def_name.to_owned()).or_insert(0) += 1;
+            }
+            for v in map.values() {
+                count_def_refs(v, counts);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                count_def_refs(v, counts);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn inline_defs(
+    node: &mut Value,
+    defs: &Map<String, Value>,
+    ref_counts: &BTreeMap<String, usize>,
+    visiting: &mut BTreeSet<String>,
+    kept_refs: &mut BTreeSet<String>,
+) {
+    match node {
+        Value::Object(map) => {
+            if let Some(def_name) = map
+                .get("$ref")
+                .and_then(Value::as_str)
+                .and_then(|r| r.strip_prefix("#/$defs/"))
+                .map(str::to_owned)
+                && let Some(target) = defs.get(&def_name)
+            {
+                let single_use = ref_counts.get(&def_name).copied().unwrap_or(0) <= 1;
+                if single_use && visiting.insert(def_name.clone()) {
+                    let mut resolved = target.clone();
+                    inline_defs(&mut resolved, defs, ref_counts, visiting, kept_refs);
+                    visiting.remove(&def_name);
+                    if let Value::Object(mut resolved_map) = resolved {
+                        map.remove("$ref");
+                        for (k, mut v) in std::mem::take(map) {
+                            inline_defs(&mut v, defs, ref_counts, visiting, kept_refs);
+                            resolved_map.insert(k, v);
+                        }
+                        *map = resolved_map;
+                        return;
+                    } else {
+                        *node = resolved;
+                        return;
+                    }
+                } else {
+                    kept_refs.insert(def_name);
+                }
+            }
+            if let Value::Object(map) = node {
+                for v in map.values_mut() {
+                    inline_defs(v, defs, ref_counts, visiting, kept_refs);
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                inline_defs(v, defs, ref_counts, visiting, kept_refs);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn strip_redundant_schema_fields(node: &mut Value) {
+    match node {
+        Value::Object(map) => {
+            if map.get("default").is_some_and(Value::is_null) {
+                map.remove("default");
+            }
+            if map
+                .get("format")
+                .and_then(Value::as_str)
+                .is_some_and(|f| matches!(f, "uint" | "uint64" | "uint32" | "uint16" | "uint8"))
+            {
+                map.remove("format");
+            }
+            for v in map.values_mut() {
+                strip_redundant_schema_fields(v);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                strip_redundant_schema_fields(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn clean_schema(schema: &mut Value) {
+    if let Some(root) = schema.as_object_mut() {
+        root.remove("$schema");
+        root.remove("title");
+        if let Some(Value::Object(defs)) = root.remove("$defs") {
+            let mut ref_counts = BTreeMap::new();
+            for v in root.values() {
+                count_def_refs(v, &mut ref_counts);
+            }
+            for v in defs.values() {
+                count_def_refs(v, &mut ref_counts);
+            }
+            let mut visiting = BTreeSet::new();
+            let mut kept_refs = BTreeSet::new();
+            for v in root.values_mut() {
+                inline_defs(v, &defs, &ref_counts, &mut visiting, &mut kept_refs);
+            }
+            let mut remaining = Map::new();
+            let mut processed = BTreeSet::new();
+            while let Some(name) = kept_refs.iter().find(|k| !processed.contains(*k)).cloned() {
+                processed.insert(name.clone());
+                if let Some(mut def_val) = defs.get(&name).cloned() {
+                    visiting.insert(name.clone());
+                    inline_defs(
+                        &mut def_val,
+                        &defs,
+                        &ref_counts,
+                        &mut visiting,
+                        &mut kept_refs,
+                    );
+                    visiting.remove(&name);
+                    remaining.insert(name, def_val);
+                }
+            }
+            if !remaining.is_empty() {
+                root.insert("$defs".to_string(), Value::Object(remaining));
+            }
+        }
+    }
+    strip_redundant_schema_fields(schema);
+}
 
 pub fn typed_tool<T: JsonSchema>(
     name: &str,
@@ -22,8 +167,7 @@ pub fn typed_tool<T: JsonSchema>(
     open_world: bool,
 ) -> Tool {
     let mut schema = serde_json::to_value(schemars::schema_for!(T)).expect("generated schema");
-    schema.as_object_mut().unwrap().remove("$schema");
-    schema.as_object_mut().unwrap().remove("title");
+    clean_schema(&mut schema);
     serde_json::from_value(json!({
         "name": name,
         "description": description,
@@ -179,7 +323,7 @@ pub fn guide(p: &Principal, cwd: &std::path::Path, shell: crate::ShellKind) -> S
         String::new()
     };
     let mut out = format!(
-        "Reach {}: user's local {}, shell={}{}, default cwd={}, identity={}.\n",
+        "Reach {}: local {}, shell={}{}, default cwd={}, identity={}.\n",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         resolved.as_str(),
@@ -187,55 +331,29 @@ pub fn guide(p: &Principal, cwd: &std::path::Path, shell: crate::ShellKind) -> S
         cwd.display(),
         p.id
     );
+    let has_exec = exposes(p, "Exec");
+    let has_tasks = exposes(p, "Tasks");
     let has_shell = p.allows("Shell");
     let has_terminal = p.allows("TerminalOpen");
-    let exec_note = match (has_shell, has_terminal) {
+    let entry = match (has_exec, has_tasks) {
         (true, true) => {
-            "commands and terminals have the OS account's execution rights. cwd is per call. Shell is a fresh process with separate stdout/stderr; persistent terminals are separate resources."
+            "Code Mode: use `Explore` (read-only), `Exec` (writes/commands), `Wait`, `Tasks`, `Cancel`."
         }
         (true, false) => {
-            "commands have the OS account's execution rights. cwd is per call. Shell is a fresh process with separate stdout/stderr (persistent terminals require the `terminal` scope)."
+            "Code Mode: use `Explore` (read-only), `Exec` (writes/commands), `Wait`, `Cancel`."
         }
-        (false, true) => {
-            "terminals have the OS account's execution rights. cwd is per call. Persistent terminals are separate resources (one-shot Shell requires the `exec` scope)."
-        }
-        (false, false) => {
-            "cwd is per call (Shell requires `exec` and persistent terminals require `terminal`)."
-        }
+        (false, true) => "Code Mode (read-only): use `Explore`, `Wait`, `Tasks`, `Cancel`.",
+        (false, false) => "Code Mode (read-only): use `Explore`, `Wait`, `Cancel`.",
     };
-    let _ = writeln!(
-        out,
-        "The client owns approval. Accepted calls execute directly. Files enforce workspace roots; {exec_note}"
-    );
-    if exposes(p, "Exec") {
-        let _ = writeln!(
-            out,
-            "Code Mode: use `Explore` for read-only JavaScript orchestration (auto-approvable) and `Exec` when editing files or running commands. Both run ES module JS {CODE_MODE_RUNTIME} Combine multiple searches/reads/edits/checks into a single script to minimize round-trips."
-        );
-    } else {
-        let _ = writeln!(
-            out,
-            "Code Mode (read-only): use `Explore` for read-only JavaScript orchestration (auto-approvable). It runs ES module JS {CODE_MODE_RUNTIME} Combine multiple searches and reads into a single script to minimize round-trips."
-        );
-    }
-    let has_write = has_mutating_scope(p) && (p.allows("Write") || p.allows("Edit"));
-    let mut notes = Vec::new();
-    if p.allows("ApplyPatch") {
-        notes.push("ApplyPatch accepts `*** Begin Patch` (`*** Add/Update/Delete File: <rel> [@<12+hex>]`, `@@ [anchor]`, `*** End Patch`) or unified diff (`--- a/<rel>` / `+++ b/<rel>` / `@@ ... @@`).");
-    }
-    if has_write || p.allows("Read") {
-        notes.push("Version guards accept the 12-char `v=...` prefix from Read/Grep/Edit or full 64-char SHA-256.");
-    }
-    if has_shell {
-        notes.push("Non-zero Shell exits auto-attach `error_context` source snippets with short hashes when readable.");
-    }
-    if has_write {
-        notes.push("Version conflicts attach a unified diff when the prior snapshot is cached.");
-    }
-    if !notes.is_empty() {
-        out.push_str(&notes.join(" "));
-        out.push('\n');
-    }
+    let exec_note = match (has_shell, has_terminal) {
+        (true, true) => "OS account execution rights; Shell is one-shot, terminals persist.",
+        (true, false) => {
+            "OS account execution rights; Shell is one-shot (terminals require `terminal`)."
+        }
+        (false, true) => "OS account execution rights; terminals persist (Shell requires `exec`).",
+        (false, false) => "Shell requires `exec`; terminals require `terminal`.",
+    };
+    let _ = writeln!(out, "{entry} {exec_note}");
     out
 }
 
@@ -499,15 +617,80 @@ mod tests {
         let wo_exec = wo_list[1].description.as_deref().unwrap();
         assert!(wo_exec.contains("declared in Explore (info)"), "{wo_exec}");
 
-        // Total 5-tool (*) tools/list + instructions size must stay under 24 KB.
+        // Total 5-tool (*) tools/list + instructions size must stay under 19 KB.
         let instructions = guide(&full, std::path::Path::new("/tmp"), crate::ShellKind::Auto);
         let tools_json = serde_json::to_string(&list).unwrap();
         let total_bytes = instructions.len() + tools_json.len();
         assert!(
-            total_bytes < 24_000,
-            "code (*) total size {total_bytes} B (instructions={} B, tools/list={} B) must be < 24,000 B",
+            total_bytes < 19_000,
+            "code (*) total size {total_bytes} B (instructions={} B, tools/list={} B) must be < 19,000 B",
             instructions.len(),
             tools_json.len()
+        );
+
+        // ApplyPatch format hint lives in Exec description (not duplicated in instructions).
+        assert!(exec_desc.contains("*** Begin Patch"), "{exec_desc}");
+        assert!(exec_desc.contains("@<8+hex>"), "{exec_desc}");
+
+        // Schema cleanliness: no `"default": null`, no non-standard uint formats, and Tasks has no `$defs`.
+        fn assert_clean_schema(tool_name: &str, v: &Value) {
+            match v {
+                Value::Object(map) => {
+                    assert!(
+                        !map.get("default").is_some_and(Value::is_null),
+                        "{tool_name} schema must not contain default: null: {v}"
+                    );
+                    if let Some(fmt) = map.get("format").and_then(Value::as_str) {
+                        assert!(
+                            !matches!(fmt, "uint" | "uint64" | "uint32" | "uint16" | "uint8"),
+                            "{tool_name} schema must not contain uint format '{fmt}': {v}"
+                        );
+                    }
+                    for val in map.values() {
+                        assert_clean_schema(tool_name, val);
+                    }
+                }
+                Value::Array(arr) => {
+                    for val in arr {
+                        assert_clean_schema(tool_name, val);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for tool in &list {
+            let schema_val = Value::Object((*tool.input_schema).clone());
+            assert_clean_schema(&tool.name, &schema_val);
+            if tool.name == "Tasks" {
+                assert!(
+                    schema_val.get("$defs").is_none(),
+                    "Tasks schema must inline $defs: {schema_val}"
+                );
+            }
+        }
+
+        // Single-use $defs are inlined while multi-referenced $defs stay factored.
+        let mut synthetic = json!({
+            "type": "object",
+            "$defs": {
+                "Once": { "type": "string", "enum": ["a", "b"] },
+                "Shared": { "type": "object", "properties": { "x": { "type": "integer", "format": "uint64" } } }
+            },
+            "properties": {
+                "one": { "$ref": "#/$defs/Once" },
+                "first": { "$ref": "#/$defs/Shared" },
+                "second": { "$ref": "#/$defs/Shared" }
+            }
+        });
+        clean_schema(&mut synthetic);
+        assert!(synthetic["$defs"].get("Once").is_none(), "{synthetic}");
+        assert!(synthetic["$defs"].get("Shared").is_some(), "{synthetic}");
+        assert_eq!(synthetic["properties"]["one"]["enum"], json!(["a", "b"]));
+        assert_eq!(synthetic["properties"]["first"]["$ref"], "#/$defs/Shared");
+        assert!(
+            synthetic["$defs"]["Shared"]["properties"]["x"]
+                .get("format")
+                .is_none()
         );
     }
 }

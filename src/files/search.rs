@@ -32,10 +32,6 @@ pub struct SearchMatch {
     pub text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_truncated: Option<bool>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub before: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub after: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snippet: Option<String>,
 }
@@ -336,8 +332,6 @@ impl GlobThread<'_> {
             line: None,
             text: None,
             line_truncated: None,
-            before: Vec::new(),
-            after: Vec::new(),
             snippet: None,
         });
         WalkState::Continue
@@ -665,8 +659,6 @@ impl GrepThread<'_> {
                 line: None,
                 text: None,
                 line_truncated: None,
-                before: Vec::new(),
-                after: Vec::new(),
                 snippet: None,
             });
             return WalkState::Continue;
@@ -696,49 +688,32 @@ impl GrepThread<'_> {
                 let (shown, line_truncated) = truncate_chars(line, 1500);
                 let b_start = i.saturating_sub(job.context);
                 let a_end = (i + 1 + job.context).min(all_lines.len());
-                let before: Vec<String> = all_lines[b_start..i]
-                    .iter()
-                    .map(|l| truncate_chars(l, 500).0)
-                    .collect();
-                let after: Vec<String> = all_lines[(i + 1)..a_end]
-                    .iter()
-                    .map(|l| truncate_chars(l, 500).0)
-                    .collect();
-                let snippet = if !before.is_empty() || !after.is_empty() {
-                    let max_ln = a_end;
-                    let width = max_ln.to_string().len();
-                    let mut buf = String::new();
-                    for (off, l) in before.iter().enumerate() {
-                        let ln = b_start + off + 1;
-                        let _ = std::fmt::Write::write_fmt(
-                            &mut buf,
-                            format_args!(" {ln:>width$}: {l}\n"),
-                        );
-                    }
-                    let match_ln = i + 1;
-                    let _ = std::fmt::Write::write_fmt(
-                        &mut buf,
-                        format_args!(">{match_ln:>width$}: {shown}"),
-                    );
-                    for (off, l) in after.iter().enumerate() {
-                        let ln = match_ln + off + 1;
-                        let _ = std::fmt::Write::write_fmt(
-                            &mut buf,
-                            format_args!("\n {ln:>width$}: {l}"),
-                        );
-                    }
-                    Some(buf)
-                } else {
-                    None
-                };
+                let max_ln = a_end;
+                let width = max_ln.to_string().len();
+                let mut buf = String::new();
+                for (off, raw_l) in all_lines[b_start..i].iter().enumerate() {
+                    let l = truncate_chars(raw_l, 500).0;
+                    let ln = b_start + off + 1;
+                    let _ =
+                        std::fmt::Write::write_fmt(&mut buf, format_args!(" {ln:>width$}: {l}\n"));
+                }
+                let match_ln = i + 1;
+                let _ = std::fmt::Write::write_fmt(
+                    &mut buf,
+                    format_args!(">{match_ln:>width$}: {shown}"),
+                );
+                for (off, raw_l) in all_lines[(i + 1)..a_end].iter().enumerate() {
+                    let l = truncate_chars(raw_l, 500).0;
+                    let ln = match_ln + off + 1;
+                    let _ =
+                        std::fmt::Write::write_fmt(&mut buf, format_args!("\n {ln:>width$}: {l}"));
+                }
                 self.local.push(SearchMatch {
                     path: rel_path.clone(),
                     line: Some(i + 1),
                     text: Some(shown),
                     line_truncated: line_truncated.then_some(true),
-                    before,
-                    after,
-                    snippet,
+                    snippet: Some(buf),
                 });
             }
         } else if job.jump_safe {
@@ -783,8 +758,6 @@ impl GrepThread<'_> {
                     line: Some(cursor_line),
                     text: Some(shown),
                     line_truncated: line_truncated.then_some(true),
-                    before: Vec::new(),
-                    after: Vec::new(),
                     snippet: None,
                 });
                 if line_end_nl + 1 >= b.len() {
@@ -818,8 +791,6 @@ impl GrepThread<'_> {
                     line: Some(i + 1),
                     text: Some(shown),
                     line_truncated: line_truncated.then_some(true),
-                    before: Vec::new(),
-                    after: Vec::new(),
                     snippet: None,
                 });
             }
@@ -924,12 +895,7 @@ fn search_grep(
         .min(WALK_BUDGET_MAX);
     let mut kept = Vec::with_capacity(matches.len().min(max));
     for m in matches {
-        let ctx_bytes: usize = m
-            .before
-            .iter()
-            .chain(m.after.iter())
-            .map(|s| s.len() + 8)
-            .sum();
+        let ctx_bytes: usize = m.snippet.as_ref().map_or(0, String::len);
         let size =
             m.path.as_os_str().len() + m.text.as_ref().map_or(0, String::len) + ctx_bytes + 48;
         if kept.len() >= max || (size > budget && !kept.is_empty()) {

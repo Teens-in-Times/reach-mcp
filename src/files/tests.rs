@@ -203,8 +203,10 @@ fn read_inline_ranges_batch_edit_and_grep_context_work() {
         .find(|m| m.path == Path::new("src.txt"))
         .unwrap();
     assert_eq!(src_hit.line, Some(3));
-    assert_eq!(src_hit.before, vec!["L2"]);
-    assert_eq!(src_hit.after, vec!["line4"]);
+    let src_snip = src_hit.snippet.as_deref().expect("snippet with context=1");
+    assert!(src_snip.contains(" 2: L2"), "{src_snip}");
+    assert!(src_snip.contains(">3: needle_a"), "{src_snip}");
+    assert!(src_snip.contains(" 4: line4"), "{src_snip}");
     // Read tail mode + short 12-char SHA-256 OCC
     let tail_args: ReadArgs =
         serde_json::from_value(serde_json::json!({"paths":["src.txt"],"tail":true,"limit":2}))
@@ -798,4 +800,145 @@ fn grep_text_anchors_match_non_first_lines_and_metadata_only_rejects_conflicts()
             "expected InvalidArguments for {bad}"
         );
     }
+}
+
+#[test]
+fn short_hash_8_char_prefix_and_full_64_char_semantics() {
+    let d = tempfile::tempdir().unwrap();
+    let policy = Policy::unrestricted_for_test(d.path());
+    let fpath = d.path().join("ver.txt");
+    std::fs::write(&fpath, "hello world\n").unwrap();
+
+    // #Symbol read also accepts 8-char since_sha256 prefix.
+    let rs_path = d.path().join("lib.rs");
+    std::fs::write(&rs_path, "fn alpha() -> i32 { 1 }\n").unwrap();
+    let rs_read: ReadArgs = serde_json::from_value(serde_json::json!({"path": "lib.rs"})).unwrap();
+    let ReadEntry::Text(rs_tf) = &read(d.path(), &rs_read, &policy).unwrap().files[0] else {
+        panic!("expected text");
+    };
+    let sym_since: ReadArgs = serde_json::from_value(serde_json::json!({
+        "path": "lib.rs#alpha",
+        "since_sha256": &rs_tf.sha256[..8]
+    }))
+    .unwrap();
+    let sym_res = read(d.path(), &sym_since, &policy).unwrap();
+    assert!(matches!(sym_res.files[0], ReadEntry::Unchanged(_)));
+
+    // Read returns full 64-char sha256; Grep.file_hashes returns 8-char short hash.
+    let r_args: ReadArgs = serde_json::from_value(serde_json::json!({"path": "ver.txt"})).unwrap();
+    let r_batch = read(d.path(), &r_args, &policy).unwrap();
+    let ReadEntry::Text(tf) = &r_batch.files[0] else {
+        panic!("expected text");
+    };
+    assert_eq!(tf.sha256.len(), 64);
+
+    let g_args: GrepArgs = serde_json::from_value(serde_json::json!({"pattern": "hello"})).unwrap();
+    let g_res = search(d.path(), Search::Grep(&g_args), &policy).unwrap();
+    let gh = g_res.file_hashes.get("ver.txt").expect("file_hashes entry");
+    assert_eq!(gh.len(), 8);
+    assert_eq!(gh.as_str(), &tf.sha256[..8]);
+
+    // 7-char prefix is rejected by Edit, Write, ApplyPatch, and since_sha256.
+    let bad7 = &tf.sha256[..7];
+    let bad_edit: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+        "path": "ver.txt",
+        "old_string": "hello",
+        "new_string": "hi",
+        "expected_sha256": bad7
+    }))
+    .unwrap();
+    let err = plan_edit(d.path(), &bad_edit, &policy)
+        .err()
+        .expect("expected conflict");
+    assert!(
+        err.message.contains(&format!("v={}", &tf.sha256[..8])),
+        "conflict error must include 8-char v=...: {}",
+        err.message
+    );
+
+    let bad_since: ReadArgs = serde_json::from_value(serde_json::json!({
+        "path": "ver.txt",
+        "since_sha256": bad7
+    }))
+    .unwrap();
+    let err_since = read(d.path(), &bad_since, &policy).unwrap_err();
+    assert!(
+        err_since.message.contains("8-64"),
+        "expected 8-64 error: {}",
+        err_since.message
+    );
+
+    // 8-char, 12-char, and 64-char prefixes are all accepted by since_sha256, Edit, Write, ApplyPatch.
+    for len in [8usize, 12, 64] {
+        let prefix = &tf.sha256[..len];
+        let ok_since: ReadArgs = serde_json::from_value(serde_json::json!({
+            "path": "ver.txt",
+            "since_sha256": prefix
+        }))
+        .unwrap();
+        let rb = read(d.path(), &ok_since, &policy).unwrap();
+        assert!(matches!(rb.files[0], ReadEntry::Unchanged(_)));
+
+        let ok_edit: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+            "path": "ver.txt",
+            "old_string": "hello",
+            "new_string": "hi",
+            "expected_sha256": prefix
+        }))
+        .unwrap();
+        let planned = plan_edit(d.path(), &ok_edit, &policy).unwrap();
+        let preview = crate::changes::execute(&planned, true).unwrap();
+        assert_eq!(
+            preview.files[0].before_sha256.as_deref().map(str::len),
+            Some(64)
+        );
+        assert_eq!(
+            preview.files[0].proposed_sha256.as_deref().map(str::len),
+            Some(64)
+        );
+
+        let ok_write: crate::operation::WriteArgs = serde_json::from_value(serde_json::json!({
+            "path": "ver.txt",
+            "update": { "mode": "replace", "content": "replaced\n", "expected_sha256": prefix }
+        }))
+        .unwrap();
+        assert!(plan_write(d.path(), &ok_write, &policy).is_ok());
+
+        let ok_patch: crate::operation::PatchArgs = serde_json::from_value(serde_json::json!({
+            "patch": format!(
+                "*** Begin Patch\n*** Update File: ver.txt @{prefix}\n@@\n-hello world\n+hello reach\n*** End Patch"
+            )
+        }))
+        .unwrap();
+        assert!(crate::patch::plan(d.path(), &ok_patch, &policy).is_ok());
+    }
+
+    // ApplyPatch rejects inline 7-char hash (not recognized as valid @<8+hex>) and 7-char expected_sha256.
+    let bad_inline_patch: crate::operation::PatchArgs = serde_json::from_value(serde_json::json!({
+        "patch": format!(
+            "*** Begin Patch\n*** Update File: ver.txt @{bad7}\n@@\n-hello world\n+hello reach\n*** End Patch"
+        )
+    }))
+    .unwrap();
+    assert!(crate::patch::plan(d.path(), &bad_inline_patch, &policy).is_err());
+
+    let bad_map_patch: crate::operation::PatchArgs = serde_json::from_value(serde_json::json!({
+        "patch": "*** Begin Patch\n*** Update File: ver.txt\n@@\n-hello world\n+hello reach\n*** End Patch",
+        "expected_sha256": { "ver.txt": bad7 }
+    }))
+    .unwrap();
+    assert!(crate::patch::plan(d.path(), &bad_map_patch, &policy).is_err());
+
+    let missing_hash_patch: crate::operation::PatchArgs = serde_json::from_value(serde_json::json!({
+        "patch": "*** Begin Patch\n*** Update File: ver.txt\n@@\n-hello world\n+hello reach\n*** End Patch"
+    }))
+    .unwrap();
+    let patch_err = crate::patch::plan(d.path(), &missing_hash_patch, &policy)
+        .err()
+        .expect("expected error");
+    assert!(
+        patch_err.message.contains("@<8+hex>"),
+        "expected @<8+hex> hint: {}",
+        patch_err.message
+    );
 }

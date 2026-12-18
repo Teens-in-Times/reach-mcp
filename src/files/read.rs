@@ -548,7 +548,7 @@ fn read_file_streaming(
         && !SnapshotCache::is_valid_prefix(prefix)
     {
         return Err(Failure::invalid(
-            "since_sha256 must be 12-64 hexadecimal characters",
+            "since_sha256 must be 8-64 hexadecimal characters",
         ));
     }
 
@@ -1040,15 +1040,12 @@ fn read_single(
             return read_file_outline(&path, &canon_path, default_limit, owner, cache, budget);
         }
         if let Some(sym) = requested_symbol {
-            if let Some(prefix) = a.since_sha256.as_deref() {
-                let trimmed = prefix.trim();
-                if !(12..=64).contains(&trimmed.len())
-                    || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
-                {
-                    return Err(Failure::invalid(
-                        "since_sha256 must be 12-64 hexadecimal characters",
-                    ));
-                }
+            if let Some(prefix) = a.since_sha256.as_deref()
+                && !SnapshotCache::is_valid_prefix(prefix)
+            {
+                return Err(Failure::invalid(
+                    "since_sha256 must be 8-64 hexadecimal characters",
+                ));
             }
             let (snap, from_cache) = load_cached_or_read_text(&canon_path, owner, cache)?;
             let text = changes::text(&snap.bytes)?;
@@ -1196,7 +1193,7 @@ pub fn read_with_cache(
         && !SnapshotCache::is_valid_prefix(prefix)
     {
         return Err(Failure::invalid(
-            "since_sha256 must be 12-64 hexadecimal characters",
+            "since_sha256 must be 8-64 hexadecimal characters",
         ));
     }
     let default_offset = a.offset.map(|n| n.get() as usize).unwrap_or(1);

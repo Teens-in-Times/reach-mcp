@@ -298,7 +298,7 @@ impl ServerHandler for Hand {
                         .map(|i| ContentBlock::image(i.data.clone(), i.mime_type.clone()))
                         .collect();
                     let text = crate::format::reply(&reply);
-                    let value = serde_json::to_value(&reply).expect("typed reply");
+                    let value = operation_structured_meta(&reply);
                     Ok((text, value, reply.execution_failed(), images))
                 }
             }
@@ -323,6 +323,82 @@ impl ServerHandler for Hand {
         Ok(result.into())
     }
 }
+fn report_structured_meta(r: &crate::jobs::Report) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("task_id".into(), json!(r.task_id));
+    obj.insert("tool".into(), json!(r.tool));
+    obj.insert("status".into(), json!(r.phase.status()));
+    if let Some(code) = r.phase.command().and_then(|c| c.exit_code) {
+        obj.insert("exit_code".into(), json!(code));
+    }
+    if r.recovery_available {
+        obj.insert("recovery_available".into(), json!(true));
+    }
+    if matches!(
+        r.phase,
+        crate::jobs::Phase::Cancelled {
+            not_started: true,
+            ..
+        }
+    ) {
+        obj.insert("not_started".into(), json!(true));
+    }
+    if let crate::jobs::Phase::Failed { error, .. }
+    | crate::jobs::Phase::Interrupted { error }
+    | crate::jobs::Phase::Unknown { error, .. } = &r.phase
+    {
+        obj.insert("error".into(), json!(error));
+    }
+    serde_json::Value::Object(obj)
+}
+
+fn operation_structured_meta(reply: &crate::operation::Reply) -> serde_json::Value {
+    match reply {
+        crate::operation::Reply::Tasks(crate::results::TasksReply::List(l)) => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("total".into(), json!(l.total));
+            obj.insert("shown".into(), json!(l.tasks.len()));
+            if let Some(cwd) = &l.cwd {
+                obj.insert("cwd".into(), json!(cwd));
+            }
+            serde_json::Value::Object(obj)
+        }
+        crate::operation::Reply::Tasks(crate::results::TasksReply::Task(r))
+        | crate::operation::Reply::Cancel(r) => report_structured_meta(r),
+        crate::operation::Reply::Poll(p) => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("task_id".into(), json!(p.task.task_id));
+            obj.insert("tool".into(), json!(p.task.tool));
+            obj.insert("status".into(), json!(p.task.phase.status()));
+            if let Some(code) = p.task.phase.command().and_then(|c| c.exit_code) {
+                obj.insert("exit_code".into(), json!(code));
+            }
+            obj.insert(
+                "stdout_next_offset".into(),
+                json!(p.output.stdout.next_offset),
+            );
+            obj.insert(
+                "stderr_next_offset".into(),
+                json!(p.output.stderr.next_offset),
+            );
+            obj.insert("stdout_has_more".into(), json!(p.output.stdout.has_more));
+            obj.insert("stderr_has_more".into(), json!(p.output.stderr.has_more));
+            obj.insert(
+                "error_context_count".into(),
+                json!(p.task.phase.command().map_or(0, |c| c.error_context.len())),
+            );
+            if let crate::jobs::Phase::Failed { error, .. }
+            | crate::jobs::Phase::Interrupted { error }
+            | crate::jobs::Phase::Unknown { error, .. } = &p.task.phase
+            {
+                obj.insert("error".into(), json!(error));
+            }
+            serde_json::Value::Object(obj)
+        }
+        other => serde_json::to_value(other).expect("typed reply"),
+    }
+}
+
 #[derive(Clone)]
 struct Guard {
     config: Arc<crate::Config>,

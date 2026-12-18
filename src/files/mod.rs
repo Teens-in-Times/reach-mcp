@@ -330,7 +330,8 @@ impl SnapshotCache {
 
     pub fn is_valid_prefix(prefix: &str) -> bool {
         let t = prefix.trim();
-        (12..=64).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_hexdigit())
+        (crate::changes::SHORT_HASH_LEN..=64).contains(&t.len())
+            && t.bytes().all(|b| b.is_ascii_hexdigit())
     }
 
     pub(crate) fn is_non_racy_at(

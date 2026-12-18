@@ -22,10 +22,10 @@ Reach 不嵌套第二个 Agent，也不依赖外部 Python 或 Node.js 运行时
 
 - **Code Mode 压缩往返**：`Explore` / `Exec` 在隔离的 ES 模块 JS 环境中运行，支持顶层 `await` 与 `Promise.all`，把多轮「搜 → 读 → 改 → 验」合并成一次 MCP 请求。
 - **按需附带上下文**：
-  - `Grep` 带 `context`（`0..=25`）时直接返回带行号与 `>` 标记的 `snippet`，并对最终保留的最多 32 个命中文件惰性计算 12 位短 `file_hashes`。
+  - `Grep` 带 `context`（`0..=25`）时直接返回带行号与 `>` 标记的 `snippet`，并对最终保留的最多 32 个命中文件惰性计算 8 位短 `file_hashes`。
   - `Shell` 非零退出时自动提取前 3 个授权目录内的报错位置与源码片段（硬上限 1,500 字节；在 `Shell` 即时响应与 `Tasks` / `Poll` 详情中输出）。
   - `Edit` / `Write` 发生版本冲突且缓存命中时，自动附上统一 Diff 与最新版本号；`Edit` 失败时附带文件路径、`edits[i]` 索引、最多 11 行邻近代码，以及 `AmbiguousMatch` 前 8 处行号。
-- **受保护的文件编辑与恢复**：支持单趟流式读、`since_sha256` 条件差分读、`tree-sitter` AST 大纲与 `path#Symbol` 直达、图片缩放；写/改强制校验 12–64 位 SHA-256 乐观锁，支持行区间编辑、`*** Begin Patch` 与 Unified Diff；Windows 单文件替换优先走 `MoveFileExW`，并提供 `Recover` 显式回滚。
+- **受保护的文件编辑与恢复**：支持单趟流式读、`since_sha256` 条件差分读、`tree-sitter` AST 大纲与 `path#Symbol` 直达、图片缩放；写/改强制校验 8–64 位 SHA-256 乐观锁，支持行区间编辑、`*** Begin Patch` 与 Unified Diff；Windows 单文件替换优先走 `MoveFileExW`，并提供 `Recover` 显式回滚。
 - **Shell 与 ConPTY 终端**：自动探测 `pwsh` / `powershell` / `cmd` / Git `bash`，支持免 Shell 的 `argv` 直启、Windows `pwsh` 热池、一次性 `stdin` 与 SSE 保活；授予 `terminal` scope 后可使用微软签名 ConPTY 持久终端。
 - **默认收紧的安全边界**：MCP 与管理台均仅允许监听回环地址且校验 `Host` 头；Web 管理台采用一次性票据登录、端口级 `HttpOnly` Cookie + `X-Reach-Session` 双因子会话与 CSRF 校验。
 
