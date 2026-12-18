@@ -546,6 +546,7 @@ async fn durability_lost_preserves_command_output_for_timed_out_and_cancelled() 
         output_truncated: false,
         logs_truncated: false,
         error_context: vec![],
+        hint: None,
     });
     jobs.finish(&t, Completion::TimedOut { result: cmd_out });
     let rep = jobs.report(&t, 0).await;

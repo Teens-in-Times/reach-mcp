@@ -6,6 +6,11 @@ use crate::{
     util::truncate_chars,
 };
 use std::{borrow::Cow, path::Path};
+
+const MAX_RECOVERY_SNIPPET_BYTES: usize = 1500;
+const EXACT_AMBIGUOUS_LINE_CAP: usize = 8;
+const TRIMMED_AMBIGUOUS_LINE_CAP: usize = 5;
+
 pub fn plan_write(
     cwd: &Path,
     args: &crate::operation::WriteArgs,
@@ -176,6 +181,7 @@ pub fn plan_rename(
         },
     ])
 }
+
 fn parse_line_number_prefix(
     line: &str,
     allow_indent: bool,
@@ -216,10 +222,49 @@ fn has_line_number_prefix(s: &str) -> bool {
     false
 }
 
-fn closest_match_diagnostic(text: &str, old_string: &str) -> String {
+struct ClosestSegment {
+    best_line: usize,
+    start_line: usize,
+    end_line: usize,
+    snippet: String,
+}
+
+fn push_utf8_bounded(buf: &mut String, s: &str, max_bytes: usize) {
+    let remaining = max_bytes.saturating_sub(buf.len());
+    if s.len() <= remaining {
+        buf.push_str(s);
+        return;
+    }
+    let mut cut = remaining;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    buf.push_str(&s[..cut]);
+}
+
+fn extract_ascii_tokens<'a>(lines: &[&'a str], min_len: usize, limit: usize) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    for line in lines {
+        for tok in line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+            if tok.len() >= min_len && !out.contains(&tok) {
+                out.push(tok);
+                if out.len() >= limit {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn find_closest_segment(
+    text: &str,
+    old_string: &str,
+    max_snippet_bytes: usize,
+) -> Option<ClosestSegment> {
     let file_lines: Vec<&str> = text.lines().collect();
     if file_lines.is_empty() {
-        return "old_string was not found (file is empty)".into();
+        return None;
     }
     let needle_lines: Vec<&str> = old_string
         .lines()
@@ -228,20 +273,19 @@ fn closest_match_diagnostic(text: &str, old_string: &str) -> String {
         .take(16)
         .collect();
     if needle_lines.is_empty() {
-        return "old_string was not found".into();
+        return None;
     }
-    let first_tokens: Vec<&str> = needle_lines[0]
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|w| w.len() >= 3)
-        .take(12)
-        .collect();
+    let first_tokens = extract_ascii_tokens(&needle_lines[..1], 2, 12);
+    let all_tokens = extract_ascii_tokens(&needle_lines, 3, 32);
     let window = needle_lines.len().clamp(1, 12);
     let mut best_line = 0usize;
     let mut best_score = 0usize;
+
     for i in 0..file_lines.len() {
         let mut score = 0usize;
         let end = (i + window).min(file_lines.len());
-        for fl in &file_lines[i..end] {
+        let slice = &file_lines[i..end];
+        for fl in slice {
             let t = fl.trim();
             if t.is_empty() {
                 continue;
@@ -259,8 +303,18 @@ fn closest_match_diagnostic(text: &str, old_string: &str) -> String {
             score += 6;
         } else if !first_tokens.is_empty() {
             let hits = first_tokens.iter().filter(|w| anchor.contains(**w)).count();
-            if hits * 2 >= first_tokens.len() {
-                score += hits;
+            if hits > 0 && hits * 2 >= first_tokens.len() {
+                score += hits * 2;
+            }
+        }
+        if !all_tokens.is_empty() {
+            let tok_hits = all_tokens
+                .iter()
+                .filter(|tok| slice.iter().any(|fl| fl.contains(**tok)))
+                .count();
+            if tok_hits >= 2 || (tok_hits == 1 && all_tokens.len() == 1 && all_tokens[0].len() >= 4)
+            {
+                score += tok_hits;
             }
         }
         if score > best_score {
@@ -268,20 +322,41 @@ fn closest_match_diagnostic(text: &str, old_string: &str) -> String {
             best_line = i;
         }
     }
-    if best_score == 0 {
-        return "old_string was not found".into();
+
+    if best_score < 2 {
+        return None;
     }
+
     let start = best_line.saturating_sub(4);
     let end = (best_line + 7).min(file_lines.len());
     let mut snippet = String::new();
+    let mut last_line_no = start + 1;
     for (idx, line) in file_lines[start..end].iter().enumerate() {
+        let line_no = start + idx + 1;
         let (shown, _) = truncate_chars(line.trim_end_matches('\r'), 160);
-        snippet.push_str(&format!("\n{}: {shown}", start + idx + 1));
+        let entry = if snippet.is_empty() {
+            format!("{line_no}: {shown}")
+        } else {
+            format!("\n{line_no}: {shown}")
+        };
+        if snippet.len().saturating_add(entry.len()) <= max_snippet_bytes {
+            snippet.push_str(&entry);
+            last_line_no = line_no;
+        } else {
+            if snippet.is_empty() {
+                push_utf8_bounded(&mut snippet, &entry, max_snippet_bytes);
+                last_line_no = line_no;
+            }
+            break;
+        }
     }
-    format!(
-        "old_string was not found. Closest lines near L{}:{snippet}",
-        best_line + 1
-    )
+
+    Some(ClosestSegment {
+        best_line,
+        start_line: start + 1,
+        end_line: last_line_no,
+        snippet,
+    })
 }
 
 fn push_bounded(out: &mut String, chunk: &str) -> Result<()> {
@@ -300,15 +375,21 @@ fn adapt_crlf(s: &str, to_crlf: bool) -> Cow<'_, str> {
     }
 }
 
-fn format_ambiguous_message(lines: &[usize], total: usize, suffix: &str) -> String {
-    let shown: Vec<String> = lines.iter().take(8).map(usize::to_string).collect();
-    let more = if total > 8 { ", ..." } else { "" };
+fn format_ambiguous_message(lines: &[usize], total: usize, cap: usize, suffix: &str) -> String {
+    let shown: Vec<String> = lines.iter().take(cap).map(usize::to_string).collect();
+    let more = if total > cap { ", ..." } else { "" };
     format!(
         "old_string occurs {total} times (lines {}{more}){suffix}",
         shown.join(", ")
     )
 }
 
+/// Trailing-whitespace-normalized fallback matching (ignoring trailing ASCII spaces and tabs only,
+/// preserving leading indentation and newline semantics).
+///
+/// Red-line rule: ONLY applies when there is a single unique match across the entire file
+/// (`hits.len() == 1`). Any `hits.len() > 1` is rejected with `Code::AmbiguousMatch` (even when
+/// `replace_all` is true), listing up to 5 1-based line numbers.
 fn try_trimmed_line_edit(
     text: &str,
     old_string: &str,
@@ -344,7 +425,11 @@ fn try_trimmed_line_edit(
         .unwrap_or(old_string);
     let old_lines: Vec<&str> = old_body
         .split('\n')
-        .map(|l| l.trim_end_matches(['\r', ' ', '\t']))
+        .map(|l| {
+            l.strip_suffix('\r')
+                .unwrap_or(l)
+                .trim_end_matches([' ', '\t'])
+        })
         .collect();
     if old_lines.is_empty()
         || old_lines.len() > lines.len()
@@ -357,47 +442,54 @@ fn try_trimmed_line_edit(
     let k = old_lines.len();
     let mut hits: Vec<(usize, usize)> = Vec::new();
     let mut hit_lines: Vec<usize> = Vec::new();
-    let mut i = 0;
-    while i + k <= lines.len() {
+    for i in 0..=(lines.len() - k) {
+        let last = &lines[i + k - 1];
+        if old_ends_nl && last.end == last.body_end {
+            continue;
+        }
         let ok = (0..k).all(|j| lines[i + j].body.trim_end_matches([' ', '\t']) == old_lines[j]);
         if ok {
             let span_start = lines[i].start;
-            let last = &lines[i + k - 1];
             let span_end = if old_ends_nl { last.end } else { last.body_end };
             hits.push((span_start, span_end));
-            if hit_lines.len() < 8 {
+            if hit_lines.len() < TRIMMED_AMBIGUOUS_LINE_CAP {
                 hit_lines.push(i + 1);
             }
-            i += if replace_all { k } else { 1 };
-        } else {
-            i += 1;
         }
     }
     if hits.is_empty() {
         return None;
     }
-    if hits.len() > 1 && !replace_all {
+    if hits.len() > 1 {
+        let recovery = if replace_all {
+            "Trailing-whitespace normalization only permits a unique match (count == 1). Provide exact text for replace_all: true, or add surrounding context."
+        } else {
+            "Include more surrounding context for a unique match, or provide exact text with replace_all: true."
+        };
         return Some(Err(Failure::new(
             Code::AmbiguousMatch,
-            format_ambiguous_message(&hit_lines, hits.len(), " (ignoring trailing whitespace)"),
-            "Include unique context, or explicitly choose replace_all.",
+            format_ambiguous_message(
+                &hit_lines,
+                hits.len(),
+                TRIMMED_AMBIGUOUS_LINE_CAP,
+                " (ignoring trailing whitespace)",
+            ),
+            recovery,
         )));
     }
+    let (s, e) = hits[0];
     let replacement = adapt_crlf(new_string, file_crlf);
-    let mut out = String::with_capacity(text.len().min(changes::MAX_FILE));
-    let mut cursor = 0usize;
-    for (s, e) in hits {
-        if let Err(err) = push_bounded(&mut out, &text[cursor..s]) {
-            return Some(Err(err));
-        }
-        if let Err(err) = push_bounded(&mut out, replacement.as_ref()) {
-            return Some(Err(err));
-        }
-        cursor = e;
+    let result_len = text
+        .len()
+        .saturating_sub(e - s)
+        .saturating_add(replacement.len());
+    if result_len > changes::MAX_FILE {
+        return Some(Err(Failure::invalid("Result exceeds 16 MiB")));
     }
-    if let Err(err) = push_bounded(&mut out, &text[cursor..]) {
-        return Some(Err(err));
-    }
+    let mut out = String::with_capacity(result_len);
+    out.push_str(&text[..s]);
+    out.push_str(replacement.as_ref());
+    out.push_str(&text[e..]);
     Some(Ok(out))
 }
 
@@ -441,7 +533,7 @@ fn replace_unique_exact(text: &str, target: &str, replacement: &str) -> Option<R
         while let Some(rel) = text[pos..].find(target) {
             let hit = pos + rel;
             count += 1;
-            if lines.len() < 8 {
+            if lines.len() < EXACT_AMBIGUOUS_LINE_CAP {
                 line_num += memchr::memchr_iter(b'\n', &bytes[last_byte..hit]).count();
                 last_byte = hit;
                 lines.push(line_num);
@@ -453,7 +545,7 @@ fn replace_unique_exact(text: &str, target: &str, replacement: &str) -> Option<R
         }
         return Some(Err(Failure::new(
             Code::AmbiguousMatch,
-            format_ambiguous_message(&lines, count, ""),
+            format_ambiguous_message(&lines, count, EXACT_AMBIGUOUS_LINE_CAP, ""),
             "Include unique context, or explicitly choose replace_all.",
         )));
     }
@@ -503,6 +595,7 @@ fn apply_single_edit(
     old_string: &str,
     new_string: &str,
     replace_all: bool,
+    before_bytes: &[u8],
 ) -> Result<String> {
     if old_string.is_empty() {
         return Err(Failure::invalid("old_string must not be empty"));
@@ -532,16 +625,38 @@ fn apply_single_edit(
     if let Some(res) = try_trimmed_line_edit(text, old_string, new_string, replace_all) {
         return res;
     }
-    let recovery = if has_line_number_prefix(old_string) {
-        "old_string appears to include \"N: \" line-number prefixes from read(); strip them or pass raw: true."
+
+    let full_sha = super::hash(before_bytes);
+    let wire_sha = changes::wire_hash(&full_sha);
+    let snippet_budget = MAX_RECOVERY_SNIPPET_BYTES.saturating_sub(96);
+    let closest = find_closest_segment(text, old_string, snippet_budget);
+    let message = if text.is_empty() {
+        "old_string was not found (file is empty)".to_owned()
+    } else if let Some(ref seg) = closest {
+        format!(
+            "old_string was not found (closest lines near L{}: lines {}-{})",
+            seg.best_line + 1,
+            seg.start_line,
+            seg.end_line
+        )
     } else {
-        "Compare against the closest lines above (or read path:START-END) and retry; file SHA-256 matched."
+        "old_string was not found".to_owned()
     };
-    Err(Failure::new(
-        Code::Conflict,
-        closest_match_diagnostic(text, old_string),
-        recovery,
-    ))
+    let recovery = if has_line_number_prefix(old_string) {
+        "old_string appears to include \"N: \" line-number prefixes from read(); strip them or pass raw: true.".to_owned()
+    } else if let Some(seg) = closest {
+        let mut rec = format!(
+            "SHA-256 matched (sha256: {wire_sha}). Closest context (lines {}-{}):\n",
+            seg.start_line, seg.end_line
+        );
+        push_utf8_bounded(&mut rec, &seg.snippet, MAX_RECOVERY_SNIPPET_BYTES);
+        rec
+    } else {
+        format!(
+            "No close match found; SHA-256 matched (sha256: {wire_sha}). Read the target file and retry with exact text."
+        )
+    };
+    Err(Failure::new(Code::Conflict, message, recovery))
 }
 
 fn apply_line_range_edit(
@@ -670,6 +785,7 @@ fn apply_batch_mixed_edits(
     edits: &[crate::operation::EditOp],
     default_replace_all: bool,
     display_label: &str,
+    before_bytes: &[u8],
 ) -> Result<String> {
     let mut current = body_str.to_owned();
     for (idx, op) in edits.iter().enumerate() {
@@ -680,6 +796,7 @@ fn apply_batch_mixed_edits(
                 old,
                 &op.new_string,
                 op.replace_all || default_replace_all,
+                before_bytes,
             )
             .map_err(|err| tag_err(display_label, err, Some(idx)))?,
             (None, true) => {
@@ -732,8 +849,12 @@ pub fn plan_edit(
             None,
         )
     })?;
-    changes::verify(&args.expected_sha256, &before)
-        .map_err(|err| tag_err(&display_label, err, None))?;
+    let expected_sha256 = args.expected_sha256.as_deref().ok_or_else(|| {
+        Failure::invalid(
+            "expected_sha256 is required for Edit (or read the file first in this session)",
+        )
+    })?;
+    changes::verify(expected_sha256, &before).map_err(|err| tag_err(&display_label, err, None))?;
     let before_str = changes::text(&before).map_err(|err| tag_err(&display_label, err, None))?;
     let (body_str, has_bom) = match before_str.strip_prefix('\u{feff}') {
         Some(stripped) => (stripped, true),
@@ -753,11 +874,11 @@ pub fn plan_edit(
             if all_ranges {
                 apply_batch_line_range_edits(body_str, edits, &display_label)?
             } else {
-                apply_batch_mixed_edits(body_str, edits, args.replace_all, &display_label)?
+                apply_batch_mixed_edits(body_str, edits, args.replace_all, &display_label, &before)?
             }
         }
         (None, Some(old_string), false, Some(new_string)) => {
-            apply_single_edit(body_str, old_string, new_string, args.replace_all)
+            apply_single_edit(body_str, old_string, new_string, args.replace_all, &before)
                 .map_err(|err| tag_err(&display_label, err, None))?
         }
         (None, None, true, Some(new_string)) => {
@@ -816,7 +937,11 @@ pub fn plan_edit(
 
 #[cfg(test)]
 mod line_prefix_tests {
-    use super::has_line_number_prefix;
+    use super::{
+        MAX_RECOVERY_SNIPPET_BYTES, apply_single_edit, has_line_number_prefix,
+        try_trimmed_line_edit,
+    };
+    use crate::error::Code;
 
     #[test]
     fn avoids_indented_yaml_false_positives_and_catches_read_prefixes() {
@@ -829,5 +954,75 @@ mod line_prefix_tests {
         assert!(has_line_number_prefix("10: fn foo() {\n11:     bar();"));
         assert!(has_line_number_prefix("  10: fn foo() {\n  11:     bar();"));
         assert!(has_line_number_prefix("10: let x = 1;\n11:"));
+    }
+
+    #[test]
+    fn trimmed_line_edit_rejects_multiple_hits_even_with_replace_all_and_caps_at_five_lines() {
+        let body = (1..=7)
+            .map(|_| "    let dup = 1;   ")
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        for replace_all in [false, true] {
+            let err =
+                try_trimmed_line_edit(&body, "    let dup = 1;", "    let dup = 2;", replace_all)
+                    .expect("should match via trailing-whitespace normalization")
+                    .unwrap_err();
+            assert_eq!(err.code, Code::AmbiguousMatch);
+            assert!(
+                err.message.contains("7 times (lines 1, 2, 3, 4, 5, ...)"),
+                "{}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn trimmed_line_edit_preserves_indentation_and_newline_semantics() {
+        let body = "    let x = 1;  \n";
+        assert!(try_trimmed_line_edit(body, "let x = 1;", "let x = 2;", false).is_none());
+
+        let no_nl = "let x = 1;  ";
+        assert!(try_trimmed_line_edit(no_nl, "let x = 1;\n", "let x = 2;\n", false).is_none());
+        let ok = try_trimmed_line_edit(no_nl, "let x = 1;", "let x = 2;", false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok, "let x = 2;");
+    }
+
+    #[test]
+    fn not_found_recovery_includes_bounded_snippet_and_wire_sha256() {
+        let long_line = format!("fn target_fn() {{ let msg = \"{}\"; }}", "中".repeat(120));
+        let mut content = String::new();
+        for i in 1..=25 {
+            if i == 15 {
+                content.push_str(&long_line);
+            } else {
+                content.push_str(&format!("fn filler_{i:02}() {{ let v = {i}; }}"));
+            }
+            content.push('\n');
+        }
+        let err = apply_single_edit(
+            &content,
+            "fn target_fn() { let msg = \"wrong\"; }",
+            "fn target_fn() {}",
+            false,
+            content.as_bytes(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, Code::Conflict);
+        let full_hash = crate::files::hash(content.as_bytes());
+        let expected_sha = crate::changes::wire_hash(&full_hash);
+        assert!(
+            err.recovery.contains(&format!("sha256: {expected_sha}")),
+            "{}",
+            err.recovery
+        );
+        assert!(err.recovery.contains("lines 11-"), "{}", err.recovery);
+        assert!(
+            err.recovery.len() <= MAX_RECOVERY_SNIPPET_BYTES,
+            "recovery exceeded 1500 bytes: {}",
+            err.recovery.len()
+        );
     }
 }

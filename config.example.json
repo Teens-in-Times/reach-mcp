@@ -10,6 +10,7 @@
     "remote_port": 18080
   },
   "requests_per_minute": 240,
+  "mode": "auto",
   "shell": "auto",
   "exec_limits": {
     "max_processes": 256,

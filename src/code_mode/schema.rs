@@ -126,7 +126,7 @@ fn return_ts_type(op_name: &str) -> &'static str {
             "{tasks:{task_id:string;tool:string;cwd:string;status:string}[];total:number;cwd?:string}"
         }
         "Poll" => {
-            "{task_id:string;tool:string;status:string;exit_code?:number;output:{stdout:Page;stderr:Page};error_context?:ErrCtx[];error?:Err}"
+            "{task_id:string;tool:string;status:string;exit_code?:number;output:{stdout:Page;stderr:Page};error_context?:ErrCtx[];hint?:string;error?:Err}"
         }
         "Input" => "{task_id:string;accepted_bytes:number;stdin_closed:boolean}",
         "Info" => {
@@ -416,7 +416,7 @@ impl AliasNeeds {
             out.push_str("type LivePreview={elapsed_ms:number;stdout_bytes:number;stderr_bytes:number;stdout_tail?:string;stderr_tail?:string};\n");
         }
         if self.shell_res && !skip.shell_res {
-            out.push_str("type ShellRes={task_id:string;status:\"queued\"|\"running\"|\"exited\";exit_code?:number;stdout?:string;stderr?:string;stdout_tail?:string;stderr_tail?:string;stdout_bytes:number;stderr_bytes:number;stdout_next_offset:number;stderr_next_offset:number;output_truncated?:boolean;error_context?:ErrCtx[];live?:LivePreview;error?:Err};\n");
+            out.push_str("type ShellRes={task_id:string;status:\"queued\"|\"running\"|\"exited\";exit_code?:number;stdout?:string;stderr?:string;stdout_tail?:string;stderr_tail?:string;stdout_bytes:number;stderr_bytes:number;stdout_next_offset:number;stderr_next_offset:number;output_truncated?:boolean;error_context?:ErrCtx[];hint?:string;live?:LivePreview;error?:Err};\n");
         }
         if self.mut_res && !skip.mut_res {
             out.push_str("type MutRes={status:\"preview\"|\"queued\"|\"running\"|\"completed\";task_id?:string;success?:boolean;sha256?:string/*16-hex*/;recovery_available?:boolean;files?:FileRes[];error?:Err};\n");

@@ -207,6 +207,62 @@ fn validate_mutation_targets(work: &Work, cwd: &Path, policy: &Policy) -> Result
     }
     Ok(())
 }
+fn lookup_implicit_occ(
+    raw_path: &str,
+    cwd: &Path,
+    policy: &Policy,
+    owner: &str,
+    snapshots: &files::SnapshotCache,
+) -> Option<String> {
+    let resolved = files::resolve(cwd, raw_path);
+    let canon = policy.check_canonical_no_follow_leaf(&resolved).ok()?;
+    snapshots.latest_sha256_canonical(owner, &canon)
+}
+
+fn with_implicit_occ<'a>(
+    work: &'a Work,
+    cwd: &Path,
+    policy: &Policy,
+    owner: &str,
+    snapshots: &files::SnapshotCache,
+) -> std::borrow::Cow<'a, Work> {
+    match work {
+        Work::Mutation(Mutation::Edit(a)) if a.expected_sha256.is_none() => {
+            if let Some(sha) = lookup_implicit_occ(&a.path, cwd, policy, owner, snapshots) {
+                let mut cloned = a.clone();
+                cloned.expected_sha256 = Some(sha);
+                return std::borrow::Cow::Owned(Work::Mutation(Mutation::Edit(cloned)));
+            }
+        }
+        Work::Mutation(Mutation::Write(a))
+            if a.expected_sha256.is_none()
+                && matches!(a.mode, Some(WriteMode::Replace | WriteMode::Append)) =>
+        {
+            if let Some(sha) = lookup_implicit_occ(&a.path, cwd, policy, owner, snapshots) {
+                let mut cloned = a.clone();
+                cloned.expected_sha256 = Some(sha);
+                return std::borrow::Cow::Owned(Work::Mutation(Mutation::Write(cloned)));
+            }
+        }
+        Work::Mutation(Mutation::Delete(a)) if !a.empty_dir && a.expected_sha256.is_none() => {
+            if let Some(sha) = lookup_implicit_occ(&a.path, cwd, policy, owner, snapshots) {
+                let mut cloned = a.clone();
+                cloned.expected_sha256 = Some(sha);
+                return std::borrow::Cow::Owned(Work::Mutation(Mutation::Delete(cloned)));
+            }
+        }
+        Work::Mutation(Mutation::Rename(a)) if a.expected_sha256.is_none() => {
+            if let Some(sha) = lookup_implicit_occ(&a.from, cwd, policy, owner, snapshots) {
+                let mut cloned = a.clone();
+                cloned.expected_sha256 = Some(sha);
+                return std::borrow::Cow::Owned(Work::Mutation(Mutation::Rename(cloned)));
+            }
+        }
+        _ => {}
+    }
+    std::borrow::Cow::Borrowed(work)
+}
+
 fn plan_work_checked(
     work: &Work,
     cwd: &Path,
@@ -216,11 +272,12 @@ fn plan_work_checked(
     snapshots: &files::SnapshotCache,
     can_read: bool,
 ) -> Result<Vec<changes::Change>> {
-    work.plan(cwd, policy, jobs, owner).map_err(|err| {
+    let effective = with_implicit_occ(work, cwd, policy, owner, snapshots);
+    effective.plan(cwd, policy, jobs, owner).map_err(|err| {
         if can_read {
-            enrich_conflict_for(err, work, cwd, policy, owner, snapshots)
+            enrich_conflict_for(err, &effective, cwd, policy, owner, snapshots)
         } else {
-            scrub_write_only_error(err, work)
+            scrub_write_only_error(err, &effective)
         }
     })
 }
@@ -1265,9 +1322,7 @@ fn enrich_conflict_for(
         return err;
     }
     let (target_path, expected) = match work {
-        Work::Mutation(Mutation::Edit(a)) => {
-            (Some(a.path.as_str()), Some(a.expected_sha256.as_str()))
-        }
+        Work::Mutation(Mutation::Edit(a)) => (Some(a.path.as_str()), a.expected_sha256.as_deref()),
         Work::Mutation(Mutation::Write(a)) => (Some(a.path.as_str()), a.expected_sha256.as_deref()),
         Work::Mutation(Mutation::Delete(a)) => {
             (Some(a.path.as_str()), a.expected_sha256.as_deref())
@@ -1330,9 +1385,31 @@ async fn run_shell_work(
     pwsh_pool: Arc<crate::process::PwshPool>,
     can_read: bool,
 ) -> Result<Completion> {
+    let effective_shell = args
+        .command
+        .as_ref()
+        .map(|_| args.shell.unwrap_or(shell_kind).resolve());
+    let cmd_text = args.command.clone();
     let mut res = crate::process::shell(jobs, task, args, shell_kind, exec_limits, pwsh_pool)
         .await
         .map_err(Failure::from);
+    if let Ok(ref mut comp) = res
+        && !matches!(comp, Completion::Cancelled { .. })
+        && let Some(cmd) = comp.command_mut()
+        && cmd.exit_code.is_some_and(|c| c != 0)
+        && cmd.hint.is_none()
+    {
+        let diag_stderr = match cmd.stderr_tail.as_deref() {
+            Some(tail) if !tail.is_empty() => format!("{}\n{tail}", cmd.stderr),
+            _ => cmd.stderr.clone(),
+        };
+        cmd.hint = crate::context::diagnose_shell_error(
+            effective_shell,
+            cmd_text.as_deref(),
+            cmd.exit_code,
+            &diag_stderr,
+        );
+    }
     if can_read
         && let Some(policy) = policy
         && let Ok(ref mut comp) = res
@@ -1533,24 +1610,31 @@ fn sync_snapshots_after_commit(
     if receipt.success {
         for (change, file_rec) in changes.iter().zip(receipt.files.iter()) {
             if file_rec.outcome == changes::Outcome::Applied {
-                if let (Some(after), Some(sha)) = (&change.after, &file_rec.sha256)
-                    && after.len() <= files::SnapshotCache::MAX_SINGLE_FILE
-                {
-                    snapshots.insert_with_stamp(owner, &change.path, sha, after.clone(), None);
-                } else {
-                    snapshots.invalidate_fresh(owner, &change.path);
+                match (&change.after, &file_rec.sha256) {
+                    (Some(after), Some(sha))
+                        if after.len() <= files::SnapshotCache::MAX_SINGLE_FILE =>
+                    {
+                        snapshots.record_written(owner, &change.path, sha, after.clone());
+                    }
+                    (Some(_), Some(sha)) => {
+                        snapshots.record_written_sha256(owner, &change.path, sha);
+                    }
+                    _ => {
+                        snapshots.invalidate_owner_path(owner, &change.path);
+                    }
                 }
             }
         }
     } else {
         for (change, file_rec) in changes.iter().zip(receipt.files.iter()) {
-            if matches!(
-                file_rec.outcome,
-                changes::Outcome::Applied
-                    | changes::Outcome::RolledBack
-                    | changes::Outcome::RollbackFailed
-            ) {
-                snapshots.invalidate_fresh(owner, &change.path);
+            match file_rec.outcome {
+                changes::Outcome::Applied | changes::Outcome::RollbackFailed => {
+                    snapshots.invalidate_owner_path(owner, &change.path);
+                }
+                changes::Outcome::RolledBack => {
+                    snapshots.invalidate_fresh(owner, &change.path);
+                }
+                _ => {}
             }
         }
     }

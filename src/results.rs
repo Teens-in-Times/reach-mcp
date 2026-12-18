@@ -107,6 +107,9 @@ pub struct CommandOutput {
     /// Auto-attached bounded source snippets referenced by a non-zero exit (with 16-hex SHA-256).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub error_context: Vec<crate::context::ErrorSnippet>,
+    /// Concise deterministic diagnostic hint for cross-shell syntax misuse or missing POSIX tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -259,6 +262,8 @@ pub struct WireShellReply {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub error_context: Vec<crate::context::ErrorSnippet>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub live: Option<LivePreview>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<Failure>,
@@ -288,6 +293,7 @@ impl ShellReply {
                 stderr_next_offset: c.stderr_next_offset,
                 output_truncated: c.output_truncated,
                 error_context: c.error_context.clone(),
+                hint: c.hint.clone(),
                 live: None,
                 error,
             }
@@ -308,6 +314,7 @@ impl ShellReply {
                 stderr_next_offset: 0,
                 output_truncated: false,
                 error_context: Vec::new(),
+                hint: None,
                 live,
                 error,
             }
@@ -353,6 +360,8 @@ pub struct WireTaskReport {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub error_context: Vec<crate::context::ErrorSnippet>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub live: Option<LivePreview>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub success: Option<bool>,
@@ -383,6 +392,7 @@ impl WireTaskReport {
             stderr_next_offset: None,
             output_truncated: false,
             error_context: Vec::new(),
+            hint: None,
             live: None,
             success: None,
             sha256: None,
@@ -405,6 +415,7 @@ impl WireTaskReport {
                 stderr_next_offset: Some(c.stderr_next_offset),
                 output_truncated: c.output_truncated,
                 error_context: c.error_context.clone(),
+                hint: c.hint.clone(),
                 ..Self::base(r)
             };
         }
@@ -632,6 +643,7 @@ mod stage1_tests {
             output_truncated: false,
             logs_truncated: false,
             error_context: vec![],
+            hint: None,
         };
         let exited = ShellReply(Report {
             task_id: tid,
@@ -758,6 +770,7 @@ mod stage1_tests {
             output_truncated: false,
             logs_truncated: false,
             error_context: vec![],
+            hint: None,
         };
         let shell_task = TasksReply::Task(Box::new(Report {
             task_id: tid_shell,
@@ -921,6 +934,60 @@ mod stage1_tests {
         assert!(
             explore_desc.contains("/*wait if since_screen matches/cursor at end*/"),
             "terminal_read.wait_seconds hint missing: {explore_desc}"
+        );
+        assert!(
+            exec_desc.contains("error_context?:ErrCtx[];hint?:string;"),
+            "ShellRes missing hint?:string;: {exec_desc}"
+        );
+    }
+
+    #[test]
+    fn shell_and_task_wire_projection_includes_hint_when_present() {
+        let tid = Uuid::new_v4();
+        let cmd = CommandOutput {
+            exit_code: Some(1),
+            pid: None,
+            stdout: String::new(),
+            stderr: "The token '&&' is not a valid statement separator in this version.\n".into(),
+            stdout_tail: None,
+            stderr_tail: None,
+            stdout_bytes: 0,
+            stderr_bytes: 66,
+            stdout_next_offset: 0,
+            stderr_next_offset: 66,
+            stdout_stored: 0,
+            stderr_stored: 66,
+            stdout_encoding_errors: false,
+            stderr_encoding_errors: false,
+            output_truncated: false,
+            logs_truncated: false,
+            error_context: vec![],
+            hint: Some(
+                "PowerShell 5.1 does not support '&&'; use ';' or set shell: \"pwsh\" / \"bash\"."
+                    .into(),
+            ),
+        };
+        let report = Report {
+            task_id: tid,
+            tool: Kind::Shell,
+            cwd: PathBuf::from("/tmp"),
+            submitted_ms: 100,
+            finished_ms: Some(200),
+            phase: Phase::Completed {
+                result: TaskOutput::Command(Box::new(cmd)),
+            },
+            live: None,
+            recovery_available: false,
+        };
+        let sv = serde_json::to_value(ShellReply(report.clone())).unwrap();
+        assert_eq!(
+            sv["hint"],
+            "PowerShell 5.1 does not support '&&'; use ';' or set shell: \"pwsh\" / \"bash\"."
+        );
+        let tv = serde_json::to_value(TasksReply::Task(Box::new(report))).unwrap();
+        assert_eq!(
+            tv["hint"],
+            "PowerShell 5.1 does not support '&&'; use ';' or set shell: \"pwsh\" / \"bash\"."
         );
     }
 }

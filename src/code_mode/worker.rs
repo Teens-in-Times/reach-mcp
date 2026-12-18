@@ -556,6 +556,11 @@ fn spawn_writer_thread(
     Ok(())
 }
 
+type WorkerWaitHandles = (
+    Box<dyn FnOnce() -> Option<i32> + Send>,
+    thread::JoinHandle<Vec<u8>>,
+);
+
 fn await_initial_ready(
     stdout: &mut BufReader<std::fs::File>,
     read_buf: &mut Vec<u8>,
@@ -563,10 +568,7 @@ fn await_initial_ready(
     reader_stopper: &Arc<dyn Fn() + Send + Sync>,
     waiter: Box<dyn FnOnce() -> Option<i32> + Send>,
     stderr_handle: thread::JoinHandle<Vec<u8>>,
-) -> Option<(
-    Box<dyn FnOnce() -> Option<i32> + Send>,
-    thread::JoinHandle<Vec<u8>>,
-)> {
+) -> Option<WorkerWaitHandles> {
     let fail_msg = match read_frame_with_buf::<_, WorkerMsg>(stdout, read_buf, MAX_IPC_FRAME_BYTES)
     {
         Ok(Some((WorkerMsg::Ready { protocol, version }, _))) => {

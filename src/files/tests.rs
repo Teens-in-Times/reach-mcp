@@ -299,11 +299,11 @@ fn v041_read_singular_path_dir_tree_depth_and_edit_tolerance_and_diagnostics() {
     };
     assert_eq!(err.code, Code::Conflict);
     assert!(
-        err.message.contains("Closest lines near L1:"),
+        err.message.contains("closest lines near L1:"),
         "{}",
         err.message
     );
-    assert!(err.message.contains("let x = 42;"), "{}", err.message);
+    assert!(err.recovery.contains("let x = 42;"), "{}", err.recovery);
 }
 
 #[test]
@@ -1343,4 +1343,159 @@ fn read_many_short_circuits_large_image_when_image_budget_is_zero() {
         }
         other => panic!("expected CapacityExceeded error for img2, got {other:?}"),
     }
+}
+
+#[test]
+fn edit_trailing_whitespace_unique_match_preserves_lf_and_crlf() {
+    let d = tempfile::tempdir().unwrap();
+    let policy = Policy::unrestricted_for_test(d.path());
+
+    // LF file with trailing spaces and tabs on matched lines.
+    let lf_initial = b"alpha  \nbeta\t \ngamma\n";
+    fs::write(d.path().join("lf.txt"), lf_initial).unwrap();
+    let lf_args: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+        "path": "lf.txt",
+        "old_string": "alpha\nbeta",
+        "new_string": "ALPHA\nBETA",
+        "expected_sha256": hash(lf_initial)
+    }))
+    .unwrap();
+    changes::execute(&plan_edit(d.path(), &lf_args, &policy).unwrap(), false).unwrap();
+    assert_eq!(
+        fs::read(d.path().join("lf.txt")).unwrap(),
+        b"ALPHA\nBETA\ngamma\n"
+    );
+
+    // CRLF file with trailing spaces and tabs on matched lines.
+    let crlf_initial = b"alpha  \r\nbeta\t\r\ngamma\r\n";
+    fs::write(d.path().join("crlf.txt"), crlf_initial).unwrap();
+    let crlf_args: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+        "path": "crlf.txt",
+        "old_string": "alpha\nbeta",
+        "new_string": "ALPHA\nBETA",
+        "expected_sha256": hash(crlf_initial)
+    }))
+    .unwrap();
+    changes::execute(&plan_edit(d.path(), &crlf_args, &policy).unwrap(), false).unwrap();
+    assert_eq!(
+        fs::read(d.path().join("crlf.txt")).unwrap(),
+        b"ALPHA\r\nBETA\r\ngamma\r\n"
+    );
+}
+
+#[test]
+fn edit_trailing_whitespace_multiple_matches_rejected_even_with_replace_all() {
+    let d = tempfile::tempdir().unwrap();
+    let policy = Policy::unrestricted_for_test(d.path());
+    let body = (1..=7)
+        .map(|_| "    let dup = 1;  ")
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(d.path().join("dups.rs"), &body).unwrap();
+    let sha = hash(body.as_bytes());
+
+    for replace_all in [false, true] {
+        let args: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+            "path": "dups.rs",
+            "old_string": "    let dup = 1;\n",
+            "new_string": "    let dup = 2;\n",
+            "replace_all": replace_all,
+            "expected_sha256": sha
+        }))
+        .unwrap();
+        let err = plan_edit(d.path(), &args, &policy)
+            .err()
+            .expect("multi-hit trailing-whitespace match must be rejected");
+        assert_eq!(
+            err.code,
+            Code::AmbiguousMatch,
+            "replace_all={replace_all}: {err:?}"
+        );
+        assert!(
+            err.message.contains("7 times (lines 1, 2, 3, 4, 5, ...)"),
+            "expected first 5 1-based lines for replace_all={replace_all}: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("ignoring trailing whitespace"),
+            "{}",
+            err.message
+        );
+    }
+}
+
+#[test]
+fn edit_not_found_recovery_snippet_bounded_with_sha_and_line_prefix_guard() {
+    let d = tempfile::tempdir().unwrap();
+    let policy = Policy::unrestricted_for_test(d.path());
+    let long_line = format!(
+        "fn handle_request() {{ let payload = \"{}\"; }}",
+        "中".repeat(120)
+    );
+    let mut content = String::new();
+    for i in 1..=25 {
+        if i == 15 {
+            content.push_str(&long_line);
+        } else {
+            content.push_str(&format!("fn filler_{i:02}() {{ let v = {i}; }}"));
+        }
+        content.push('\n');
+    }
+    fs::write(d.path().join("target.rs"), &content).unwrap();
+    let full_sha = hash(content.as_bytes());
+    let wire_sha = changes::wire_hash(&full_sha);
+    assert_eq!(wire_sha.len(), 16);
+
+    // 1. Non-prefixed miss includes closest 1-based line range, bounded <= 1500 B snippet, and 16-hex sha256.
+    let miss_args: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+        "path": "target.rs",
+        "old_string": "fn handle_request() { let payload = \"wrong\"; }",
+        "new_string": "fn handle_request() {}",
+        "expected_sha256": full_sha
+    }))
+    .unwrap();
+    let err = plan_edit(d.path(), &miss_args, &policy)
+        .err()
+        .expect("missing old_string must fail");
+    assert_eq!(err.code, Code::Conflict);
+    assert!(
+        err.recovery.contains(&format!("sha256: {wire_sha}")),
+        "recovery missing 16-hex sha256: {}",
+        err.recovery
+    );
+    assert!(
+        err.recovery.contains("lines 11-"),
+        "recovery missing 1-based line range: {}",
+        err.recovery
+    );
+    assert!(
+        err.recovery.contains("15: fn handle_request()"),
+        "recovery missing closest line excerpt: {}",
+        err.recovery
+    );
+    assert!(
+        err.recovery.len() <= 1500,
+        "recovery exceeded 1500-byte cap: {}",
+        err.recovery.len()
+    );
+
+    // 2. Line-number-prefixed miss still triggers the dedicated prefix warning.
+    let prefixed_args: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+        "path": "target.rs",
+        "old_string": "14: fn filler_14() { let v = 14; }\n15: fn handle_request() {}",
+        "new_string": "fn handle_request() {}",
+        "expected_sha256": full_sha
+    }))
+    .unwrap();
+    let pref_err = plan_edit(d.path(), &prefixed_args, &policy)
+        .err()
+        .expect("line-number-prefixed old_string must fail");
+    assert_eq!(pref_err.code, Code::Conflict);
+    assert!(
+        pref_err.recovery.contains("line-number prefixes")
+            && pref_err.recovery.contains("raw: true"),
+        "expected line-number prefix guidance: {}",
+        pref_err.recovery
+    );
 }

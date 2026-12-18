@@ -68,6 +68,8 @@ impl Serialize for PollReport {
             #[serde(skip_serializing_if = "Option::is_none")]
             error_context: Option<&'a [crate::context::ErrorSnippet]>,
             #[serde(skip_serializing_if = "Option::is_none")]
+            hint: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             error: Option<&'a Failure>,
         }
         let cmd = self.task.phase.command();
@@ -87,6 +89,7 @@ impl Serialize for PollReport {
             exit_code: cmd.and_then(|c| c.exit_code),
             output: &self.output,
             error_context,
+            hint: cmd.and_then(|c| c.hint.as_deref()),
             error,
         }
         .serialize(serializer)

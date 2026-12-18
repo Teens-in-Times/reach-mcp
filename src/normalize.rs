@@ -1,0 +1,734 @@
+//! Deterministic argument normalization, upper-bound clamping, path pre-cleaning,
+//! and unknown-field recovery hints for `Operation::decode` / `Operation::decode_str`.
+use crate::error::{Failure, Result};
+use serde_json::{Map, Value};
+use std::borrow::Cow;
+
+/// Normalize raw JSON arguments for a known operation before strict serde deserialization.
+///
+/// Order of operations:
+/// 1. Unambiguous alias renaming (with immediate conflict rejection and `Shell.timeout > 300` guard).
+/// 2. Upper-bound clamping of valid positive integers on read/wait parameters.
+/// 3. Deterministic path pre-cleaning (trim, `file://` URI stripping, `~` expansion).
+pub fn normalize_args(op_name: &str, mut args: Value) -> Result<Value> {
+    let Some(map) = args.as_object_mut() else {
+        return Ok(args);
+    };
+
+    normalize_aliases(op_name, map)?;
+    clamp_upper_bounds(op_name, map);
+    clean_paths(op_name, map);
+
+    Ok(args)
+}
+
+fn normalize_aliases(op_name: &str, map: &mut Map<String, Value>) -> Result<()> {
+    match op_name {
+        "Read" => apply_aliases(
+            map,
+            &[
+                ("path", &["file_path", "file"]),
+                ("offset", &["start_line"]),
+                ("limit", &["max_lines", "lines"]),
+            ],
+            None,
+        )?,
+        "ReadMany" => apply_aliases(
+            map,
+            &[
+                ("paths", &["files"]),
+                ("offset", &["start_line"]),
+                ("limit", &["max_lines", "lines"]),
+            ],
+            None,
+        )?,
+        "Glob" => apply_aliases(map, &[("pattern", &["glob"]), ("cwd", &["dir"])], None)?,
+        "Grep" => apply_aliases(
+            map,
+            &[
+                ("pattern", &["query", "regex"]),
+                ("cwd", &["dir"]),
+                ("glob", &["include"]),
+            ],
+            None,
+        )?,
+        "Shell" => {
+            if map.contains_key("timeout") && map.contains_key("wait_seconds") {
+                return Err(Failure::invalid(
+                    "Conflicting arguments: both `wait_seconds` and its alias `timeout` were provided",
+                ));
+            }
+            if map.get("timeout").is_some_and(is_number_gt_300) {
+                return Err(Failure::invalid(
+                    "`wait_seconds` (and its `timeout` alias) is in seconds with a maximum of 300 (not milliseconds). For a longer command execution timeout, use `timeout_seconds`.",
+                ));
+            }
+            apply_aliases(
+                map,
+                &[("command", &["cmd"]), ("wait_seconds", &["timeout"])],
+                None,
+            )?;
+        }
+        "Edit" => {
+            apply_aliases(
+                map,
+                &[
+                    ("path", &["file_path", "file"]),
+                    ("old_string", &["old_text", "old"]),
+                    ("new_string", &["new_text", "new"]),
+                    ("expected_sha256", &["sha256"]),
+                ],
+                None,
+            )?;
+            if let Some(Value::Array(edits)) = map.get_mut("edits") {
+                for (idx, item) in edits.iter_mut().enumerate() {
+                    let Some(obj) = item.as_object_mut() else {
+                        continue;
+                    };
+                    let ctx = format!("edits[{idx}]");
+                    apply_aliases(
+                        obj,
+                        &[
+                            ("old_string", &["old_text", "old"]),
+                            ("new_string", &["new_text", "new"]),
+                        ],
+                        Some(&ctx),
+                    )?;
+                }
+            }
+        }
+        "Write" => apply_aliases(
+            map,
+            &[
+                ("path", &["file_path", "file"]),
+                ("content", &["text"]),
+                ("expected_sha256", &["sha256"]),
+            ],
+            None,
+        )?,
+        "Delete" => apply_aliases(
+            map,
+            &[
+                ("path", &["file_path", "file"]),
+                ("expected_sha256", &["sha256"]),
+            ],
+            None,
+        )?,
+        "Rename" => apply_aliases(
+            map,
+            &[
+                ("from", &["src", "source", "old_path"]),
+                ("to", &["dst", "dest", "destination", "new_path"]),
+                ("expected_sha256", &["sha256"]),
+            ],
+            None,
+        )?,
+        _ => {}
+    }
+    Ok(())
+}
+
+fn apply_aliases(
+    map: &mut Map<String, Value>,
+    groups: &[(&str, &[&str])],
+    context: Option<&str>,
+) -> Result<()> {
+    for &(canonical, aliases) in groups {
+        let has_canonical = map.contains_key(canonical);
+        let present: Vec<&str> = aliases
+            .iter()
+            .copied()
+            .filter(|alias| map.contains_key(*alias))
+            .collect();
+
+        if present.is_empty() {
+            continue;
+        }
+        if has_canonical {
+            let prefix = context.map_or_else(String::new, |c| format!("{c}: "));
+            return Err(Failure::invalid(format!(
+                "{prefix}Conflicting arguments: both `{canonical}` and its alias `{}` were provided",
+                present[0]
+            )));
+        }
+        if present.len() > 1 {
+            let prefix = context.map_or_else(String::new, |c| format!("{c}: "));
+            return Err(Failure::invalid(format!(
+                "{prefix}Conflicting arguments: multiple aliases for `{canonical}` were provided (`{}` and `{}`)",
+                present[0], present[1]
+            )));
+        }
+
+        let alias = present[0];
+        if let Some(val) = map.remove(alias) {
+            map.insert(canonical.to_string(), val);
+        }
+    }
+    Ok(())
+}
+
+fn is_number_gt_300(v: &Value) -> bool {
+    match v {
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                u > 300
+            } else if let Some(i) = n.as_i64() {
+                i > 300
+            } else if let Some(f) = n.as_f64() {
+                f > 300.0
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn clamp_upper_bounds(op_name: &str, map: &mut Map<String, Value>) {
+    match op_name {
+        "Read" | "ReadMany" => {
+            clamp_upper_positive_u64(map, "limit", 2000);
+            clamp_upper_positive_u64(map, "depth", 4);
+        }
+        "Grep" => {
+            clamp_upper_positive_u64(map, "context", 25);
+        }
+        "Shell" | "Poll" | "TerminalRead" => {
+            clamp_upper_positive_u64(map, "wait_seconds", 300);
+        }
+        _ => {}
+    }
+}
+
+fn clamp_upper_positive_u64(map: &mut Map<String, Value>, key: &str, max: u64) {
+    let Some(val) = map.get_mut(key) else {
+        return;
+    };
+    if val.as_u64().is_some_and(|n| n > max) {
+        *val = Value::from(max);
+    }
+}
+
+fn clean_paths(op_name: &str, map: &mut Map<String, Value>) {
+    match op_name {
+        "Read" | "Glob" | "Grep" | "Write" | "Edit" | "Delete" => {
+            clean_path_field(map, "path");
+            clean_path_field(map, "cwd");
+        }
+        "ReadMany" => {
+            clean_path_array_field(map, "paths");
+            clean_path_field(map, "cwd");
+        }
+        "Rename" => {
+            clean_path_field(map, "from");
+            clean_path_field(map, "to");
+            clean_path_field(map, "cwd");
+        }
+        "ApplyPatch" | "Shell" | "Tasks" | "TerminalOpen" | "Recover" => {
+            clean_path_field(map, "cwd");
+        }
+        _ => {}
+    }
+}
+
+fn clean_path_field(map: &mut Map<String, Value>, key: &str) {
+    if let Some(Value::String(s)) = map.get_mut(key) {
+        let cleaned = clean_path(s);
+        if cleaned != *s {
+            *s = cleaned;
+        }
+    }
+}
+
+fn clean_path_array_field(map: &mut Map<String, Value>, key: &str) {
+    if let Some(Value::Array(items)) = map.get_mut(key) {
+        for item in items.iter_mut() {
+            if let Value::String(s) = item {
+                let cleaned = clean_path(s);
+                if cleaned != *s {
+                    *s = cleaned;
+                }
+            }
+        }
+    }
+}
+
+/// Deterministically pre-clean a user-supplied path string while preserving `:LINE`,
+/// `:START-END`, and `#Symbol` suffixes:
+/// - Trim leading/trailing whitespace
+/// - Strip `file://` / `file:///` URI prefixes (with safe UTF-8 percent-decoding,
+///   Windows drive-letter normalization, and UNC `//server/share` preservation)
+/// - Expand leading `~`, `~/`, or `~\` to the current OS user's home directory
+pub fn clean_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let after_uri: Cow<'_, str> = if let Some(rest) = strip_file_scheme(trimmed) {
+        decode_file_uri_body(rest)
+    } else {
+        Cow::Borrowed(trimmed)
+    };
+
+    expand_tilde(&after_uri)
+}
+
+fn strip_file_scheme(s: &str) -> Option<&str> {
+    if s.as_bytes()
+        .get(..7)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"file://"))
+    {
+        Some(&s[7..])
+    } else {
+        None
+    }
+}
+
+fn decode_file_uri_body(rest: &str) -> Cow<'_, str> {
+    // Handle `file://localhost/...` identically to `file:///...`.
+    let rest = if rest
+        .as_bytes()
+        .get(..10)
+        .is_some_and(|b| b[..9].eq_ignore_ascii_case(b"localhost") && b[9] == b'/')
+    {
+        &rest[9..]
+    } else {
+        rest
+    };
+
+    if rest.starts_with('/') {
+        let decoded = percent_decode_utf8(rest);
+        match decoded {
+            Cow::Borrowed(b) => Cow::Borrowed(strip_leading_slash_before_drive(b)),
+            Cow::Owned(o) => {
+                let stripped = strip_leading_slash_before_drive(&o);
+                if stripped.len() == o.len() {
+                    Cow::Owned(o)
+                } else {
+                    Cow::Owned(stripped.to_string())
+                }
+            }
+        }
+    } else {
+        let decoded = percent_decode_utf8(rest);
+        if starts_with_windows_drive(&decoded) {
+            decoded
+        } else {
+            // Preserve UNC path structure (`file://server/share` -> `//server/share`).
+            Cow::Owned(format!("//{decoded}"))
+        }
+    }
+}
+
+fn starts_with_windows_drive(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b.len() == 2 || b[2] == b'/' || b[2] == b'\\')
+}
+
+fn strip_leading_slash_before_drive(s: &str) -> &str {
+    match s.strip_prefix('/') {
+        Some(after_slash) if starts_with_windows_drive(after_slash) => after_slash,
+        _ => s,
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> Cow<'_, str> {
+    if !input.contains('%') {
+        return Cow::Borrowed(input);
+    }
+
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let decoded = hex_val(bytes[i + 1]).zip(hex_val(bytes[i + 2]));
+            if let Some((hi, lo)) = decoded {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+
+    match String::from_utf8(out) {
+        Ok(decoded) => Cow::Owned(decoded),
+        Err(_) => Cow::Borrowed(input),
+    }
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn expand_tilde(s: &str) -> String {
+    if s == "~" {
+        return home_dir().unwrap_or_else(|| "~".to_string());
+    }
+    let (sep, rest) = if let Some(rest) = s.strip_prefix("~/") {
+        ('/', rest)
+    } else if let Some(rest) = s.strip_prefix("~\\") {
+        ('\\', rest)
+    } else {
+        return s.to_string();
+    };
+    let Some(home) = home_dir() else {
+        return s.to_string();
+    };
+    let base = home.trim_end_matches(['/', '\\']);
+    format!("{base}{sep}{rest}")
+}
+
+fn non_empty_env(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name).filter(|s| !s.is_empty())
+}
+
+fn home_dir() -> Option<String> {
+    #[cfg(windows)]
+    {
+        non_empty_env("USERPROFILE")
+            .or_else(|| non_empty_env("HOME"))
+            .or_else(|| {
+                let mut combined = non_empty_env("HOMEDRIVE")?;
+                let path = non_empty_env("HOMEPATH")?;
+                combined.push(path);
+                Some(combined)
+            })
+            .map(|s| s.to_string_lossy().into_owned())
+    }
+    #[cfg(not(windows))]
+    {
+        non_empty_env("HOME")
+            .or_else(|| non_empty_env("USERPROFILE"))
+            .map(|s| s.to_string_lossy().into_owned())
+    }
+}
+
+/// Enrich a serde `unknown field` decode failure with a deterministic `Did you mean '<nearest>'?`
+/// suggestion (Levenshtein distance <= 2) and the operation's full TypeScript signature.
+/// Only computes schemas/signatures on the cold error path.
+pub fn enrich_decode_failure(op_name: &str, mut failure: Failure) -> Failure {
+    let Some((bad, candidates)) = parse_unknown_field(&failure.message) else {
+        return failure;
+    };
+
+    let bad_lower = bad.to_ascii_lowercase();
+    let best = candidates
+        .into_iter()
+        .map(|cand| (cand, levenshtein(&bad_lower, &cand.to_ascii_lowercase())))
+        .filter(|&(_, dist)| dist <= 2)
+        .min_by_key(|&(_, dist)| dist);
+
+    if let Some((nearest, _)) = best {
+        if let Some(sig) = lookup_full_ts_signature(op_name) {
+            failure.recovery = format!("Did you mean '{nearest}'? Signature: {sig}");
+        } else {
+            failure.recovery = format!("Did you mean '{nearest}'?");
+        }
+    }
+
+    failure
+}
+
+fn parse_unknown_field(msg: &str) -> Option<(&str, Vec<&str>)> {
+    const MARKER: &str = "unknown field `";
+    let start = msg.find(MARKER)? + MARKER.len();
+    let rest = &msg[start..];
+    let end = rest.find('`')?;
+    let bad = &rest[..end];
+    let after = &rest[end + 1..];
+
+    let mut candidates = Vec::new();
+    let mut cursor = after;
+    while let Some(open) = cursor.find('`') {
+        let inner = &cursor[open + 1..];
+        let Some(close) = inner.find('`') else {
+            break;
+        };
+        candidates.push(&inner[..close]);
+        cursor = &inner[close + 1..];
+    }
+
+    Some((bad, candidates))
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    if a.is_empty() {
+        return b.len();
+    }
+    if b.is_empty() {
+        return a.len();
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+fn lookup_full_ts_signature(op_name: &str) -> Option<String> {
+    let tool = crate::operation::Operation::definitions()
+        .into_iter()
+        .find(|t| t.name == op_name)?;
+    crate::code_mode::schema::build_specs(&[tool])
+        .into_iter()
+        .next()
+        .map(|spec| spec.full_ts_signature)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::Code;
+    use crate::operation::Operation;
+    use serde_json::json;
+
+    #[test]
+    fn read_and_read_many_aliases_and_clamps() {
+        let op = Operation::decode(
+            "Read",
+            json!({ "file_path": "  src/lib.rs:10-20  ", "start_line": 5, "max_lines": 9999, "depth": 9 }),
+        )
+        .unwrap();
+        let Operation::Read(a) = op else {
+            panic!("expected Read");
+        };
+        assert_eq!(a.path, "src/lib.rs:10-20");
+        assert_eq!(a.offset.unwrap().get(), 5);
+        assert_eq!(a.limit.unwrap().get(), 2000);
+        assert_eq!(a.depth.unwrap().get(), 4);
+
+        let op2 = Operation::decode(
+            "ReadMany",
+            json!({ "files": [" file:///home/user/a%20b.rs#Sym "], "lines": 5000, "depth": 12 }),
+        )
+        .unwrap();
+        let Operation::ReadMany(a2) = op2 else {
+            panic!("expected ReadMany");
+        };
+        assert_eq!(a2.paths.as_ref(), &["/home/user/a b.rs#Sym".to_string()]);
+        assert_eq!(a2.limit.unwrap().get(), 2000);
+        assert_eq!(a2.depth.unwrap().get(), 4);
+    }
+
+    #[test]
+    fn glob_and_grep_preserve_path_and_map_aliases() {
+        let op = Operation::decode(
+            "Glob",
+            json!({ "glob": "*.rs", "path": "src", "dir": " /tmp/work " }),
+        )
+        .unwrap();
+        let Operation::Glob(g) = op else {
+            panic!("expected Glob");
+        };
+        assert_eq!(g.pattern, "*.rs");
+        assert_eq!(g.path.as_deref(), Some("src"));
+        assert_eq!(g.cwd.as_deref(), Some(std::path::Path::new("/tmp/work")));
+
+        let err = Operation::decode(
+            "Glob",
+            json!({ "pattern": "*.rs", "dir": "/a", "cwd": "/b" }),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, Code::InvalidArguments);
+
+        let op2 = Operation::decode(
+            "Grep",
+            json!({ "query": "fn main", "path": "src", "dir": "/repo", "include": "*.rs", "context": 100 }),
+        )
+        .unwrap();
+        let Operation::Grep(gr) = op2 else {
+            panic!("expected Grep");
+        };
+        assert_eq!(gr.pattern, "fn main");
+        assert_eq!(gr.path.as_deref(), Some("src"));
+        assert_eq!(gr.cwd.as_deref(), Some(std::path::Path::new("/repo")));
+        assert_eq!(gr.glob.as_deref(), Some("*.rs"));
+        assert_eq!(gr.context.unwrap().get(), 25);
+    }
+
+    #[test]
+    fn shell_timeout_red_line_and_wait_seconds_clamp() {
+        let err_int =
+            Operation::decode("Shell", json!({ "cmd": "echo hi", "timeout": 5000 })).unwrap_err();
+        assert_eq!(err_int.code, Code::InvalidArguments);
+        assert!(err_int.message.contains("timeout_seconds"));
+
+        let err_float =
+            Operation::decode("Shell", json!({ "cmd": "echo hi", "timeout": 300.5 })).unwrap_err();
+        assert_eq!(err_float.code, Code::InvalidArguments);
+        assert!(err_float.message.contains("timeout_seconds"));
+
+        let ok_alias =
+            Operation::decode("Shell", json!({ "cmd": "echo hi", "timeout": 300 })).unwrap();
+        let Operation::Shell(s1) = ok_alias else {
+            panic!("expected Shell");
+        };
+        assert_eq!(s1.command.as_deref(), Some("echo hi"));
+        assert_eq!(s1.wait_seconds.unwrap().get(), 300);
+
+        let ok_clamp = Operation::decode(
+            "Shell",
+            json!({ "command": "echo hi", "wait_seconds": 900 }),
+        )
+        .unwrap();
+        let Operation::Shell(s2) = ok_clamp else {
+            panic!("expected Shell");
+        };
+        assert_eq!(s2.wait_seconds.unwrap().get(), 300);
+    }
+
+    #[test]
+    fn edit_write_delete_rename_aliases_and_optional_sha() {
+        let edit = Operation::decode(
+            "Edit",
+            json!({
+                "file": "a.rs",
+                "edits": [{ "old": "foo", "new_text": "bar" }]
+            }),
+        )
+        .unwrap();
+        let Operation::Edit(e) = edit else {
+            panic!("expected Edit");
+        };
+        assert_eq!(e.path, "a.rs");
+        assert!(e.expected_sha256.is_none());
+        let ops = e.edits.unwrap();
+        assert_eq!(ops[0].old_string.as_deref(), Some("foo"));
+        assert_eq!(ops[0].new_string, "bar");
+
+        let edit_conflict = Operation::decode(
+            "Edit",
+            json!({
+                "path": "a.rs",
+                "edits": [{ "old": "a", "old_text": "b", "new": "c" }]
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(edit_conflict.code, Code::InvalidArguments);
+
+        let write = Operation::decode(
+            "Write",
+            json!({ "file_path": "b.rs", "text": "hi", "sha256": "deadbeef" }),
+        )
+        .unwrap();
+        let Operation::Write(w) = write else {
+            panic!("expected Write");
+        };
+        assert_eq!(w.path, "b.rs");
+        assert_eq!(w.content, "hi");
+        assert_eq!(w.expected_sha256.as_deref(), Some("deadbeef"));
+
+        let del =
+            Operation::decode("Delete", json!({ "file": "c.rs", "sha256": "12345678" })).unwrap();
+        let Operation::Delete(d) = del else {
+            panic!("expected Delete");
+        };
+        assert_eq!(d.path, "c.rs");
+        assert_eq!(d.expected_sha256.as_deref(), Some("12345678"));
+
+        let ren = Operation::decode(
+            "Rename",
+            json!({ "src": "file:///tmp/old.rs", "dest": "file:///tmp/new.rs", "sha256": "abcdef01" }),
+        )
+        .unwrap();
+        let Operation::Rename(r) = ren else {
+            panic!("expected Rename");
+        };
+        assert_eq!(r.from, "/tmp/old.rs");
+        assert_eq!(r.to, "/tmp/new.rs");
+        assert_eq!(r.expected_sha256.as_deref(), Some("abcdef01"));
+    }
+
+    #[test]
+    fn lower_bound_and_type_errors_are_not_silently_fixed() {
+        assert!(Operation::decode("Read", json!({ "path": "a.rs", "limit": 0 })).is_err());
+        assert!(Operation::decode("Read", json!({ "path": "a.rs", "depth": 0 })).is_err());
+        assert!(Operation::decode("Read", json!({ "path": "a.rs", "limit": -5 })).is_err());
+        assert!(Operation::decode("Read", json!({ "path": "a.rs", "limit": 2500.5 })).is_err());
+    }
+
+    #[test]
+    fn clean_path_handles_uris_windows_unc_and_suffixes() {
+        assert_eq!(clean_path("  file:///C:/foo/bar.rs  "), "C:/foo/bar.rs");
+        assert_eq!(
+            clean_path("file:///C%3A/foo/bar.rs:10-20"),
+            "C:/foo/bar.rs:10-20"
+        );
+        assert_eq!(
+            clean_path("file:///home/user/a%20b.rs"),
+            "/home/user/a b.rs"
+        );
+        assert_eq!(
+            clean_path("file:///home/user/a%20b.rs#MySym"),
+            "/home/user/a b.rs#MySym"
+        );
+        assert_eq!(
+            clean_path("file://server/share/a.txt"),
+            "//server/share/a.txt"
+        );
+        // Invalid UTF-8 percent sequence stays intact safely.
+        assert_eq!(clean_path("file:///tmp/%FF%FE.txt"), "/tmp/%FF%FE.txt");
+    }
+
+    #[test]
+    fn unknown_field_suggests_nearest_and_full_signature() {
+        let err = Operation::decode("Read", json!({ "path": "a.rs", "limti": 10 })).unwrap_err();
+        assert_eq!(err.code, Code::InvalidArguments);
+        assert!(
+            err.recovery.contains("Did you mean 'limit'?"),
+            "unexpected recovery: {}",
+            err.recovery
+        );
+        assert!(
+            err.recovery.contains("read("),
+            "expected full TS signature in recovery: {}",
+            err.recovery
+        );
+
+        let upper = Operation::decode("Read", json!({ "path": "a.rs", "LIMIT": 10 })).unwrap_err();
+        assert_eq!(upper.code, Code::InvalidArguments);
+        assert!(
+            upper.recovery.contains("Did you mean 'limit'?"),
+            "unexpected recovery for uppercase field: {}",
+            upper.recovery
+        );
+
+        let far = Operation::decode("Read", json!({ "path": "a.rs", "totally_bogus_xyz": 1 }))
+            .unwrap_err();
+        assert!(!far.recovery.contains("Did you mean"));
+    }
+
+    #[test]
+    fn decode_str_normalizes_and_preserves_syntax_errors() {
+        let op =
+            Operation::decode_str("Read", r#"{"file": " src/lib.rs ", "lines": 5000}"#).unwrap();
+        let Operation::Read(a) = op else {
+            panic!("expected Read");
+        };
+        assert_eq!(a.path, "src/lib.rs");
+        assert_eq!(a.limit.unwrap().get(), 2000);
+
+        let syntax_err = Operation::decode_str("Read", r#"{"path": }"#).unwrap_err();
+        assert_eq!(syntax_err.code, Code::InvalidArguments);
+    }
+}

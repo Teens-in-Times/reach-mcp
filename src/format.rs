@@ -461,6 +461,9 @@ fn render_command(out: &mut String, task_id: uuid::Uuid, c: &CommandOutput) {
     if !notes.is_empty() {
         let _ = writeln!(out, "[notes: {}]", notes.join("; "));
     }
+    if let Some(h) = c.hint.as_deref() {
+        let _ = writeln!(out, "hint: {h}");
+    }
     render_error_context(out, &c.error_context);
 }
 
@@ -674,6 +677,9 @@ fn render_poll(p: &PollReport) -> String {
     render_page(&mut out, "stdout", &p.output.stdout);
     render_page(&mut out, "stderr", &p.output.stderr);
     if let Some(c) = p.task.phase.command() {
+        if let Some(h) = c.hint.as_deref() {
+            let _ = writeln!(out, "hint: {h}");
+        }
         render_error_context(&mut out, &c.error_context);
     }
     if let Phase::Failed { error, .. }
@@ -942,6 +948,7 @@ mod tests {
                 start_line: 2,
                 snippet: ">    4 |     let y = oops;\n".to_string(),
             }],
+            hint: None,
         };
         let empty_page = Page {
             data: Data::Text {
@@ -1027,5 +1034,40 @@ mod tests {
         let rendered = render_tasks(&list);
         assert!(rendered.contains("Shell exited "), "{rendered}");
         assert!(rendered.contains("Edit completed "), "{rendered}");
+    }
+
+    #[test]
+    fn render_command_includes_diagnostic_hint() {
+        let cmd = CommandOutput {
+            exit_code: Some(1),
+            pid: None,
+            stdout: String::new(),
+            stderr: "The '<' operator is reserved for future use.\n".to_string(),
+            stdout_tail: None,
+            stderr_tail: None,
+            stdout_bytes: 0,
+            stderr_bytes: 45,
+            stdout_stored: 0,
+            stderr_stored: 45,
+            stdout_next_offset: 0,
+            stderr_next_offset: 45,
+            stdout_encoding_errors: false,
+            stderr_encoding_errors: false,
+            output_truncated: false,
+            logs_truncated: false,
+            error_context: vec![],
+            hint: Some(
+                "PowerShell reserves '<'/'<<' redirection; pass stdin: \"...\" or set shell: \"bash\"."
+                    .to_string(),
+            ),
+        };
+        let mut out = String::new();
+        render_command(&mut out, Uuid::nil(), &cmd);
+        assert!(
+            out.contains(
+                "hint: PowerShell reserves '<'/'<<' redirection; pass stdin: \"...\" or set shell: \"bash\".\n"
+            ),
+            "{out}"
+        );
     }
 }

@@ -200,7 +200,7 @@ args!(EditArgs {
     #[serde(default)] pub new_string: Option<String>,
     /// Multiple ordered replacements applied to the same file in one version-guarded step (non-overlapping line-range edits apply cleanly bottom-to-top using original line numbers).
     #[serde(default)] pub edits: Option<Sequence<EditOp, 1, 50>>,
-    pub expected_sha256: String,
+    #[serde(default)] pub expected_sha256: Option<String>,
     #[serde(default)] pub replace_all: bool,
     #[serde(default)] pub preview: bool,
     pub cwd: Option<PathBuf>, pub operation_id: Option<Uuid>,
@@ -378,25 +378,30 @@ macro_rules! path_hint {
     };
 }
 
-fn fmt_decode_err<E: std::fmt::Display>(err: serde_path_to_error::Error<E>) -> Failure {
+fn fmt_decode_err<E: std::fmt::Display>(
+    op_name: &str,
+    err: serde_path_to_error::Error<E>,
+) -> Failure {
     let path = err.path().to_string();
     let inner = err.into_inner();
-    if path.is_empty() || path == "." {
+    let failure = if path.is_empty() || path == "." {
         Failure::invalid(inner.to_string())
     } else {
         Failure::invalid(format!("{path}: {inner}"))
-    }
+    };
+    crate::normalize::enrich_decode_failure(op_name, failure)
 }
 
-fn decode_value<T: serde::de::DeserializeOwned>(args: Value) -> Result<T> {
-    serde_path_to_error::deserialize(args).map_err(fmt_decode_err)
+fn decode_value<T: serde::de::DeserializeOwned>(op_name: &str, args: Value) -> Result<T> {
+    let args = crate::normalize::normalize_args(op_name, args)?;
+    serde_path_to_error::deserialize(args).map_err(|e| fmt_decode_err(op_name, e))
 }
 
-fn decode_json_str<T: serde::de::DeserializeOwned>(args: &str) -> Result<T> {
+fn decode_json_str<T: serde::de::DeserializeOwned>(op_name: &str, args: &str) -> Result<T> {
     let mut de = serde_json::Deserializer::from_str(args);
-    let parsed = serde_path_to_error::deserialize(&mut de).map_err(fmt_decode_err)?;
+    let value = Value::deserialize(&mut de).map_err(|e| Failure::invalid(e.to_string()))?;
     de.end().map_err(|e| Failure::invalid(e.to_string()))?;
-    Ok(parsed)
+    decode_value(op_name, value)
 }
 
 macro_rules! operations {
@@ -416,13 +421,13 @@ macro_rules! operations {
         }
         impl Operation {
             pub fn decode(name:&str,args:Value)->Result<Self> {match name {
-                $(stringify!($name)=>decode_value(args).map(Self::$name),)+
-                $(stringify!($mutation)=>decode_value(args).map(Self::$mutation),)+
+                $(stringify!($name)=>decode_value(name,args).map(Self::$name),)+
+                $(stringify!($mutation)=>decode_value(name,args).map(Self::$mutation),)+
                 _=>Err(Failure::invalid("Unknown operation")),
             }}
             pub fn decode_str(name:&str,args:&str)->Result<Self> {match name {
-                $(stringify!($name)=>decode_json_str(args).map(Self::$name),)+
-                $(stringify!($mutation)=>decode_json_str(args).map(Self::$mutation),)+
+                $(stringify!($name)=>decode_json_str(name,args).map(Self::$name),)+
+                $(stringify!($mutation)=>decode_json_str(name,args).map(Self::$mutation),)+
                 _=>Err(Failure::invalid("Unknown operation")),
             }}
             pub fn kind(&self)->Kind {match self {$(Self::$name(_)=>Kind::$name,)+$(Self::$mutation(_)=>Kind::$mutation),+}}
@@ -467,7 +472,7 @@ operations! {
     }
     mutations {
         Write(WriteArgs) => crate::files::plan_write, "Create, replace, or append a UTF-8 file. Creates missing parent directories automatically; existing files require `expected_sha256`.",path=path;
-        Edit(EditArgs) => crate::files::plan_edit, "Replace exact text or line ranges (single or batch `edits`) with mandatory `expected_sha256` and CRLF preservation.",path=path;
+        Edit(EditArgs) => crate::files::plan_edit, "Replace exact text or line ranges (single or batch `edits`) with optional `expected_sha256` and CRLF preservation.",path=path;
         ApplyPatch(PatchArgs) => crate::patch::plan, "Preview or apply a multi-file patch (`*** Begin Patch` / `*** Add|Update|Delete File: <rel> [@<8+hex>]` / `@@ [anchor]` / `*** End Patch`, or unified diff `--- a/<rel>` / `+++ b/<rel>`) with per-file version guards.";
         Delete(DeleteArgs) => crate::files::plan_delete, "Delete one regular UTF-8 file (up to 16 MiB; optional SHA-256 guard, backed up for Recover), or one empty subdirectory with `empty_dir: true` (never deletes non-empty dirs, symlinks, or workspace roots).",path=path;
         Rename(RenameArgs) => crate::files::plan_rename, "Rename or move one regular UTF-8 file (up to 16 MiB; creates missing parent dirs, refuses overwriting existing files; optional SHA-256 guard, backed up for Recover).",path=from;

@@ -3865,3 +3865,524 @@ fn p2_17_ts_schema_alignment_for_recover_info_shell_mut() {
         );
     }
 }
+
+#[tokio::test]
+async fn wave2_a1_auto_capture_return_value_and_explicit_output_precedence() {
+    let env = TestEnv::new();
+    let p = env.issue("wave2-a1", &["read"]);
+
+    // 1. Top-level return string, object, Promise, and bare single expression are auto-captured.
+    let cases = [
+        (r#"return "hello";"#, "hello"),
+        (r#"return { a: 1 };"#, r#"{"a":1}"#),
+        (r#"return Promise.resolve(42);"#, "42"),
+        (r#"1 + 2"#, "3"),
+    ];
+    for (code, expected) in cases {
+        let out = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                p.clone(),
+                true,
+                ExecArgs {
+                    code: code.into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.status, CellStatus::Completed, "code={code}: {out:?}");
+        let (rendered, _) = out.render();
+        assert!(
+            rendered.contains(expected),
+            "code={code}: expected `{expected}` in `{rendered}`"
+        );
+    }
+
+    // 2. Explicit empty text("") suppresses return-value capture.
+    let empty_explicit = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: r#"text(""); return "MUST_NOT_APPEAR";"#.into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_explicit.status, CellStatus::Completed);
+    let (r_empty, _) = empty_explicit.render();
+    assert!(
+        !r_empty.contains("MUST_NOT_APPEAR"),
+        "explicit empty text(\"\") must suppress auto-capture: {r_empty}"
+    );
+
+    // 3. Explicit console.log("x") suppresses return-value capture.
+    let log_explicit = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p,
+            true,
+            ExecArgs {
+                code: r#"console.log("x"); return "MUST_NOT_OVERRIDE";"#.into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(log_explicit.status, CellStatus::Completed);
+    let (r_log, _) = log_explicit.render();
+    assert!(r_log.contains("x"), "{r_log}");
+    assert!(
+        !r_log.contains("MUST_NOT_OVERRIDE"),
+        "explicit console.log must suppress auto-capture: {r_log}"
+    );
+}
+
+#[tokio::test]
+async fn wave2_a2_single_arg_shortcuts_and_read_many_guard() {
+    let env = TestEnv::new();
+    let p = env.issue("wave2-a2", &["*"]);
+    std::fs::write(env.dir.path().join("a.txt"), "alpha\n").unwrap();
+    std::fs::write(env.dir.path().join("b.txt"), "beta\n").unwrap();
+    std::fs::write(env.dir.path().join("tmp.txt"), "temp\n").unwrap();
+
+    let out = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p,
+            false,
+            ExecArgs {
+                code: r#"
+                    const r1 = await tools.read("a.txt");
+                    const rm = await tools.read(["a.txt", "b.txt"]);
+                    let emptyErr = "";
+                    try {
+                        await tools.read([]);
+                    } catch (e) {
+                        emptyErr = e.code || e.message;
+                    }
+                    const gl = await tools.glob("*.txt");
+                    const sh = await tools.shell("echo shortcut_ok");
+                    await tools.delete("tmp.txt");
+                    await tools.rename("a.txt", "renamed.txt");
+                    return {
+                        r1: r1.text,
+                        rmCount: rm.files.length,
+                        rm0: rm.files[0].text,
+                        rm1: rm.files[1].text,
+                        emptyErr,
+                        globCount: gl.matches.length,
+                        shellOut: sh.stdout.trim(),
+                    };
+                "#
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.status, CellStatus::Completed, "{out:?}");
+    let (rendered, _) = out.render();
+    assert!(rendered.contains("alpha"), "{rendered}");
+    assert!(rendered.contains("beta"), "{rendered}");
+    assert!(rendered.contains("\"rmCount\":2"), "{rendered}");
+    assert!(
+        rendered.contains("\"emptyErr\":\"invalid_arguments\""),
+        "{rendered}"
+    );
+    assert!(rendered.contains("\"globCount\":3"), "{rendered}");
+    assert!(rendered.contains("shortcut_ok"), "{rendered}");
+    assert!(!env.dir.path().join("tmp.txt").exists());
+    assert!(!env.dir.path().join("a.txt").exists());
+    assert!(env.dir.path().join("renamed.txt").exists());
+
+    // When `read_many` is absent from enabled_tools, `tools.read(["a.txt", "b.txt"])` throws TypeError.
+    let only_read: Vec<schema::ToolSpecEntry> = schema::build_specs(&catalog::tools())
+        .into_iter()
+        .filter(|s| s.js_name == "read")
+        .collect();
+    assert_eq!(only_read.len(), 1);
+    let enabled_raw =
+        serde_json::value::RawValue::from_string(serde_json::to_string(&only_read).unwrap())
+            .unwrap();
+    let backend = RuntimeBackend::for_engine(JsEngine::default());
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _sender = backend
+        .spawn(
+            "wave2-a2-no-read-many".into(),
+            common::RuntimeSpec {
+                source: r#"await tools.read(["a.txt", "b.txt"]);"#.into(),
+                enabled_tools: Arc::new(only_read),
+                stored_values: std::collections::HashMap::new(),
+                inputs: vec![],
+            },
+            &enabled_raw,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            event_tx,
+        )
+        .await
+        .unwrap();
+
+    let mut result_err = None;
+    while let Some(ev) = event_rx.recv().await {
+        if let common::RuntimeEvent::Result { error_text, .. } = ev {
+            result_err = error_text;
+            break;
+        }
+    }
+    backend.shutdown();
+    let err_msg = result_err.expect("tools.read(string[]) without read_many must fail");
+    assert!(
+        err_msg.contains("TypeError") && err_msg.contains("requires tools.read_many"),
+        "unexpected error message: {err_msg}"
+    );
+}
+
+#[tokio::test]
+async fn wave2_a3_tools_proxy_unknown_tool_guidance() {
+    let env = TestEnv::new();
+    let p = env.issue("wave2-a3", &["*"]);
+
+    let out = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p,
+            false,
+            ExecArgs {
+                code: r#"
+                    const probes = ["cat", "rg", "bash", "rm", "mv", "ls", "unknown_xyz"];
+                    const results = {};
+                    for (const name of probes) {
+                        try {
+                            const _ = tools[name];
+                            results[name] = { ok: true };
+                        } catch (e) {
+                            results[name] = {
+                                isTypeError: e instanceof TypeError,
+                                message: String(e.message),
+                            };
+                        }
+                    }
+                    return results;
+                "#
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.status, CellStatus::Completed, "{out:?}");
+    let (rendered, _) = out.render();
+    let (_, body) = rendered.split_once("Output:\n").expect("Output section");
+    let v: serde_json::Value = serde_json::from_str(body.trim()).expect("valid JSON output");
+
+    for (alias, expected_hint) in [
+        ("cat", "tools.read"),
+        ("rg", "tools.grep"),
+        ("bash", "tools.shell"),
+        ("rm", "tools.delete"),
+        ("mv", "tools.rename"),
+        ("unknown_xyz", "Available tools:"),
+    ] {
+        assert_eq!(v[alias]["isTypeError"], true, "{alias}: {}", v[alias]);
+        let msg = v[alias]["message"].as_str().unwrap_or("");
+        assert!(
+            msg.contains(expected_hint),
+            "tools.{alias} expected hint `{expected_hint}`, got `{msg}`"
+        );
+    }
+    let ls_msg = v["ls"]["message"].as_str().unwrap_or("");
+    assert_eq!(v["ls"]["isTypeError"], true);
+    assert!(
+        ls_msg.contains("tools.read") && ls_msg.contains("tools.glob"),
+        "tools.ls expected read + glob hints, got `{ls_msg}`"
+    );
+}
+
+#[tokio::test]
+async fn wave2_a4_in_dir_nesting_cwd_concurrency_and_immutability() {
+    let env = TestEnv::new();
+    let p = env.issue("wave2-a4", &["read"]);
+
+    std::fs::create_dir_all(env.dir.path().join("sub")).unwrap();
+    std::fs::create_dir_all(env.dir.path().join("a/b")).unwrap();
+    std::fs::create_dir_all(env.dir.path().join("b")).unwrap();
+    let abs_other = env.dir.path().join("abs_other");
+    std::fs::create_dir_all(&abs_other).unwrap();
+
+    std::fs::write(env.dir.path().join("sub/f.txt"), "sub-content\n").unwrap();
+    std::fs::write(env.dir.path().join("a/who.txt"), "from-a\n").unwrap();
+    std::fs::write(env.dir.path().join("a/b/deep.txt"), "deep-content\n").unwrap();
+    std::fs::write(env.dir.path().join("b/who.txt"), "from-b\n").unwrap();
+    std::fs::write(abs_other.join("other.txt"), "abs-content\n").unwrap();
+
+    let code = format!(
+        r#"
+            const single = await inDir("sub").read("f.txt");
+            const nested = await inDir("a").inDir("b").read("deep.txt");
+
+            const relArg = {{ path: "deep.txt", cwd: "b" }};
+            const joined = await inDir("a").read(relArg);
+
+            const plainArg = {{ path: "f.txt" }};
+            await inDir("sub").read(plainArg);
+
+            const absDir = {abs_dir};
+            const overridden = await inDir("a").read({{ path: "other.txt", cwd: absDir }});
+
+            const [ca, cb] = await Promise.all([
+                inDir("a").read("who.txt"),
+                inDir("b").read("who.txt"),
+            ]);
+
+            return {{
+                single: single.text,
+                nested: nested.text,
+                joined: joined.text,
+                overridden: overridden.text,
+                ca: ca.text,
+                cb: cb.text,
+                relArgCwdUnchanged: relArg.cwd === "b",
+                plainArgHasNoCwd: !("cwd" in plainArg),
+            }};
+        "#,
+        abs_dir = serde_json::to_string(&abs_other).unwrap(),
+    );
+
+    let out = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p,
+            true,
+            ExecArgs {
+                code,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.status, CellStatus::Completed, "{out:?}");
+    let (rendered, _) = out.render();
+    let (_, body) = rendered.split_once("Output:\n").expect("Output section");
+    let v: serde_json::Value = serde_json::from_str(body.trim()).expect("valid JSON output");
+
+    assert!(v["single"].as_str().unwrap().contains("sub-content"), "{v}");
+    assert!(
+        v["nested"].as_str().unwrap().contains("deep-content"),
+        "{v}"
+    );
+    assert!(
+        v["joined"].as_str().unwrap().contains("deep-content"),
+        "{v}"
+    );
+    assert!(
+        v["overridden"].as_str().unwrap().contains("abs-content"),
+        "{v}"
+    );
+    assert!(v["ca"].as_str().unwrap().contains("from-a"), "{v}");
+    assert!(v["cb"].as_str().unwrap().contains("from-b"), "{v}");
+    assert_eq!(v["relArgCwdUnchanged"], true, "{v}");
+    assert_eq!(v["plainArgHasNoCwd"], true, "{v}");
+}
+
+#[tokio::test]
+async fn wave3_fixer1_sandbox_and_wrapper_regressions() {
+    let env = TestEnv::new();
+    let p = env.issue("wave3-fixer1", &["read"]);
+
+    std::fs::create_dir_all(env.dir.path().join("sub/nested")).unwrap();
+    std::fs::write(env.dir.path().join("a.txt"), "root-alpha\n").unwrap();
+    std::fs::write(env.dir.path().join("sub/a.txt"), "sub-alpha\n").unwrap();
+    std::fs::write(
+        env.dir.path().join("sub/nested/hit.txt"),
+        "needle-inside-nested\n",
+    )
+    .unwrap();
+
+    // 1. inDir("sub").info() must NOT inject `cwd` (no unknown-field error);
+    //    inDir("sub").glob({ pattern, dir }) and grep({ pattern, dir }) join `dir` into `cwd`
+    //    without mutating caller object, while simultaneous `cwd` + `dir` preserves backend conflict;
+    //    whitespace-only `cwd` falls back to `scopedDir`.
+    let out_indir = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: r#"
+                    const info = await inDir("sub").info();
+                    const globArg = { pattern: "*.txt", dir: "nested" };
+                    const globRes = await inDir("sub").glob(globArg);
+                    const grepRes = await inDir("sub").grep({ pattern: "needle-inside-nested", dir: "nested" });
+                    const blankCwdRead = await inDir("sub").read({ path: "a.txt", cwd: "   " });
+
+                    let conflictErr = "";
+                    try {
+                        await inDir("sub").glob({ pattern: "*.txt", dir: "nested", cwd: "other" });
+                    } catch (e) {
+                        conflictErr = String(e.code || e.message);
+                    }
+
+                    return {
+                        infoOk: Boolean(info && typeof info === "object"),
+                        globPaths: globRes.matches.map((m) => m.path || m),
+                        globArgDirUnchanged: globArg.dir === "nested" && !("cwd" in globArg),
+                        grepMatchCount: grepRes.matches.length,
+                        blankCwdText: blankCwdRead.text,
+                        conflictErr,
+                    };
+                "#
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out_indir.status, CellStatus::Completed, "{out_indir:?}");
+    let (rendered_indir, _) = out_indir.render();
+    let (_, body_indir) = rendered_indir
+        .split_once("Output:\n")
+        .expect("Output section");
+    let v: serde_json::Value = serde_json::from_str(body_indir.trim()).expect("valid JSON output");
+    assert_eq!(v["infoOk"], true, "{v}");
+    assert_eq!(v["globArgDirUnchanged"], true, "{v}");
+    let glob_paths = v["globPaths"].as_array().expect("globPaths array");
+    assert!(
+        glob_paths
+            .iter()
+            .any(|p| p.as_str().unwrap_or("").ends_with("hit.txt")),
+        "expected hit.txt in {v}"
+    );
+    assert!(
+        v["grepMatchCount"].as_u64().unwrap_or(0) >= 1,
+        "expected grep match in sub/nested: {v}"
+    );
+    assert!(
+        v["blankCwdText"]
+            .as_str()
+            .unwrap_or("")
+            .contains("sub-alpha"),
+        "whitespace-only cwd should fall back to scopedDir: {v}"
+    );
+    assert!(
+        !v["conflictErr"].as_str().unwrap_or("").is_empty(),
+        "simultaneous cwd + dir must be rejected by backend: {v}"
+    );
+
+    // 2. Trailing comment after semicolon still wraps as expression and captures return value.
+    let out_trailing = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: r#"await tools.read("a.txt"); // trailing comment"#.into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out_trailing.status,
+        CellStatus::Completed,
+        "{out_trailing:?}"
+    );
+    let (rendered_trailing, _) = out_trailing.render();
+    assert!(
+        rendered_trailing.contains("root-alpha"),
+        "expected trailing-comment expression to capture return value: {rendered_trailing}"
+    );
+
+    // 3. Leading comment before function declaration must NOT wrap as expression or output function source.
+    let out_fn_decl = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: "// comment\nfunction f() { return 1; }".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out_fn_decl.status, CellStatus::Completed, "{out_fn_decl:?}");
+    let (rendered_fn, _) = out_fn_decl.render();
+    assert!(
+        !rendered_fn.contains("function f"),
+        "leading-comment function declaration must not leak function source: {rendered_fn}"
+    );
+
+    // 4. Failed image() or content() inside try/catch must NOT suppress return-value auto-capture.
+    let out_img_recover = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: r#"try { image("not-valid"); } catch { return "recovered"; }"#.into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out_img_recover.status,
+        CellStatus::Completed,
+        "{out_img_recover:?}"
+    );
+    let (rendered_img_recover, _) = out_img_recover.render();
+    assert!(
+        rendered_img_recover.contains("recovered"),
+        "caught image() error must not swallow return value: {rendered_img_recover}"
+    );
+
+    let out_content_recover = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p,
+            true,
+            ExecArgs {
+                code: r#"try { content({ [Symbol.iterator]() { throw new Error("bad"); } }); } catch { return "iter_recovered"; }"#.into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out_content_recover.status,
+        CellStatus::Completed,
+        "{out_content_recover:?}"
+    );
+    let (rendered_content_recover, _) = out_content_recover.render();
+    assert!(
+        rendered_content_recover.contains("iter_recovered"),
+        "caught content() iterator error must not swallow return value: {rendered_content_recover}"
+    );
+}

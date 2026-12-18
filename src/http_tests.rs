@@ -2160,3 +2160,253 @@ async fn http_path_mode_all_deny_and_self_protection_enforcement() {
         "{rtxt}"
     );
 }
+
+#[tokio::test]
+async fn http_cleaned_path_uri_tilde_whitespace_still_enforces_policy() {
+    let outer = tempfile::tempdir().unwrap();
+    let workspace = outer.path().join("workspace");
+    let outside = outer.path().join("outside");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let allowed_file = workspace.join("allowed.txt");
+    let outside_file = outside.join("secret.txt");
+    std::fs::write(&allowed_file, "INSIDE_OK\n").unwrap();
+    std::fs::write(&outside_file, "OUTSIDE_SECRET\n").unwrap();
+
+    let auth = outer.path().join("credentials.json");
+    let mut store = Store::default();
+    let (allow_id, tok_allow) = store
+        .issue("scoped", "Scoped", vec!["*".into()], Some(600))
+        .unwrap();
+    {
+        let c = store.credentials.get_mut(&allow_id).unwrap();
+        c.path_mode = Some(crate::auth::PathMode::Allow);
+        c.roots = vec![workspace.clone()];
+    }
+    store.save(&auth).unwrap();
+
+    let config = Config {
+        listen: "127.0.0.1:1".parse().unwrap(),
+        auth_file: auth.clone(),
+        default_cwd: workspace.clone(),
+        state_dir: outer.path().join("state"),
+        ssh: None,
+        requests_per_minute: 240,
+        admin: None,
+        protected_paths: vec![],
+        shell: Default::default(),
+        exec_limits: Default::default(),
+        durability: Default::default(),
+        js_engine: Default::default(),
+        default_max_output_tokens: None,
+        mode: Default::default(),
+        host_label: None,
+    };
+    let hand = Hand::open(config).unwrap();
+    let f = Fixture {
+        app: crate::http::router(hand, CancellationToken::new()),
+        root: outer,
+        a: tok_allow.clone(),
+        b: tok_allow.clone(),
+        read: tok_allow.clone(),
+        auth,
+    };
+
+    let to_file_url = |p: &std::path::Path| {
+        let canon = crate::policy::clean_path(&std::fs::canonicalize(p).unwrap());
+        let s = canon
+            .to_string_lossy()
+            .replace('\\', "/")
+            .replace(' ', "%20");
+        if s.starts_with('/') {
+            format!("file://{s}")
+        } else {
+            format!("file:///{s}")
+        }
+    };
+    let allowed_uri = format!("  {}  ", to_file_url(&allowed_file));
+    let outside_uri = format!("  {}  ", to_file_url(&outside_file));
+
+    // 1. Read probes via Explore: valid workspace file:// URI succeeds; escaped file:///etc/passwd,
+    //    outside workspace file:// URI, and ~/... are 100% rejected by Policy.
+    let probe = tool(
+        &f,
+        &tok_allow,
+        "Explore",
+        json!({
+            "code": format!(
+                r#"
+                const ok = await tools.read({{ path: {allowed_uri} }});
+                let etcErr = "", outErr = "", tildeErr = "";
+                try {{ await tools.read({{ path: "  file:///etc/passwd  " }}); }} catch (e) {{ etcErr = e.code; }}
+                try {{ await tools.read({{ path: {outside_uri} }}); }} catch (e) {{ outErr = e.code; }}
+                try {{ await tools.read({{ path: "  ~/reach_outside_probe.txt  " }}); }} catch (e) {{ tildeErr = e.code; }}
+                text(JSON.stringify({{ text: ok.text, etcErr, outErr, tildeErr }}));
+                "#,
+                allowed_uri = serde_json::to_string(&allowed_uri).unwrap(),
+                outside_uri = serde_json::to_string(&outside_uri).unwrap(),
+            )
+        }),
+    )
+    .await;
+    assert_eq!(probe["result"]["isError"], false, "{probe}");
+    let v = cell_json(&probe);
+    assert!(v["text"].as_str().unwrap().contains("INSIDE_OK"), "{v}");
+    assert_eq!(v["etcErr"], "permission_denied", "{v}");
+    assert_eq!(v["outErr"], "permission_denied", "{v}");
+    assert_eq!(v["tildeErr"], "permission_denied", "{v}");
+
+    // 2. Mutation probe via Exec using alias `file_path` + cleaned outside URI is also rejected by Policy.
+    let write_probe = tool(
+        &f,
+        &tok_allow,
+        "Exec",
+        json!({
+            "code": format!(
+                r#"
+                let writeErr = "";
+                try {{
+                    await tools.write({{ file_path: {outside_uri}, mode: "replace", text: "pwned\n" }});
+                }} catch (e) {{
+                    writeErr = e.code;
+                }}
+                text(JSON.stringify({{ writeErr }}));
+                "#,
+                outside_uri = serde_json::to_string(&outside_uri).unwrap(),
+            )
+        }),
+    )
+    .await;
+    assert_eq!(write_probe["result"]["isError"], false, "{write_probe}");
+    let wv = cell_json(&write_probe);
+    assert_eq!(wv["writeErr"], "permission_denied", "{wv}");
+    assert_eq!(
+        std::fs::read_to_string(&outside_file).unwrap(),
+        "OUTSIDE_SECRET\n"
+    );
+}
+
+#[tokio::test]
+async fn http_implicit_occ_cross_principal_strict_isolation() {
+    let f = fixture(240);
+    let shared = f.root.path().join("shared.txt");
+    std::fs::write(&shared, "v1\ncommon\n").unwrap();
+
+    // 1. Principal A reads shared.txt; Principal B has NOT read it and MUST NOT piggyback on A's cache.
+    let a_read = tool(
+        &f,
+        &f.a,
+        "Explore",
+        json!({ "code": r#"const r = await tools.read("shared.txt"); text(JSON.stringify({ ok: r.text.includes("v1") }));"# }),
+    )
+    .await;
+    assert_eq!(cell_json(&a_read)["ok"], true, "{a_read}");
+
+    let b_no_read_edit = tool(
+        &f,
+        &f.b,
+        "Exec",
+        json!({
+            "code": r#"
+                try {
+                    await tools.edit({ path: "shared.txt", old_string: "v1", new_string: "from_b" });
+                    text(JSON.stringify({ ok: true }));
+                } catch (e) {
+                    text(JSON.stringify({ ok: false, code: e.code, msg: e.message }));
+                }
+            "#
+        }),
+    )
+    .await;
+    let b_no_read = cell_json(&b_no_read_edit);
+    assert_eq!(b_no_read["ok"], false, "{b_no_read}");
+    assert_eq!(b_no_read["code"], "invalid_arguments", "{b_no_read}");
+    assert!(
+        b_no_read["msg"]
+            .as_str()
+            .unwrap_or("")
+            .contains("expected_sha256 is required"),
+        "{b_no_read}"
+    );
+    assert_eq!(std::fs::read_to_string(&shared).unwrap(), "v1\ncommon\n");
+
+    // 2. Principal B reads v1; Principal A then edits v1 -> v2 without SHA (updates A's cache only).
+    let b_read = tool(
+        &f,
+        &f.b,
+        "Explore",
+        json!({ "code": r#"const r = await tools.read("shared.txt"); text(JSON.stringify({ ok: r.text.includes("v1") }));"# }),
+    )
+    .await;
+    assert_eq!(cell_json(&b_read)["ok"], true, "{b_read}");
+
+    let a_edit1 = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({
+            "code": r#"
+                const res = await tools.edit({ path: "shared.txt", old_string: "v1", new_string: "v2_by_a" });
+                text(JSON.stringify({ status: res.status }));
+            "#
+        }),
+    )
+    .await;
+    assert_eq!(cell_json(&a_edit1)["status"], "completed", "{a_edit1}");
+    assert_eq!(
+        std::fs::read_to_string(&shared).unwrap(),
+        "v2_by_a\ncommon\n"
+    );
+
+    // 3. Principal B's cache still holds v1 (NOT synced by A's write), so B's SHA-less Edit detects Conflict + diff.
+    let b_stale_edit = tool(
+        &f,
+        &f.b,
+        "Exec",
+        json!({
+            "code": r#"
+                try {
+                    await tools.edit({ path: "shared.txt", old_string: "v2_by_a", new_string: "v3_by_b" });
+                    text(JSON.stringify({ ok: true }));
+                } catch (e) {
+                    text(JSON.stringify({ ok: false, code: e.code, recovery: e.recovery || "" }));
+                }
+            "#
+        }),
+    )
+    .await;
+    let b_stale = cell_json(&b_stale_edit);
+    assert_eq!(b_stale["ok"], false, "{b_stale}");
+    assert_eq!(b_stale["code"], "conflict", "{b_stale}");
+    assert!(
+        b_stale["recovery"]
+            .as_str()
+            .unwrap_or("")
+            .contains("+v2_by_a"),
+        "expected conflict diff for B: {b_stale}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&shared).unwrap(),
+        "v2_by_a\ncommon\n"
+    );
+
+    // 4. Principal A's own cache WAS synced to v2, so A's consecutive SHA-less Edit succeeds.
+    let a_edit2 = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({
+            "code": r#"
+                const res = await tools.edit({ path: "shared.txt", old_string: "v2_by_a", new_string: "v3_by_a" });
+                text(JSON.stringify({ status: res.status }));
+            "#
+        }),
+    )
+    .await;
+    assert_eq!(cell_json(&a_edit2)["status"], "completed", "{a_edit2}");
+    assert_eq!(
+        std::fs::read_to_string(&shared).unwrap(),
+        "v3_by_a\ncommon\n"
+    );
+}

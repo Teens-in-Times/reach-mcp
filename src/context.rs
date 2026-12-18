@@ -32,30 +32,247 @@ pub struct ErrorSnippet {
     pub snippet: String,
 }
 
-static PATTERNS: LazyLock<[Regex; 7]> = LazyLock::new(|| {
+static PATTERNS: LazyLock<[Regex; 8]> = LazyLock::new(|| {
     [
         // Python tracebacks: File "path/to/file.py", line 42
         Regex::new(r#"File "([^"\r\n]+)", line (\d+)"#).expect("python error regex"),
-        // MSVC / MSBuild: path/to/file.cpp(42) or file.cpp(42,10)
+        // Node.js / ESM file:// URLs: `at file:///abs/path/file.mjs:12:5` or `at fn (file:///C:/path/file.mjs:12:5)`
+        Regex::new(r#"(?m)(?:^|[\s(>\["'])(file://(?:localhost)?/(?:[A-Za-z]:)?[^\s"':()<>|?*\[\]]+\.[A-Za-z0-9_]+):(\d+)(?::\d+)?"#)
+            .expect("file url error regex"),
+        // MSVC / MSBuild / TypeScript (`tsc`): path/to/file.ts(42,10) or file.cpp(42)
         Regex::new(r#"(?m)(?:^|[\s(>\["'])((?:[A-Za-z]:[\\/])?[^\s"':()<>|?*\[\]]+\.[A-Za-z0-9_]+)\((\d+)(?:,\d+)?\)"#)
             .expect("msvc error regex"),
-        // Rust / Go / TS / JS / gcc / clang / ESLint: `--> path:42:10` or `path:42`
+        // Rust / Go / TS (`tsc --pretty`) / JS / pytest / gcc / clang / ESLint: `--> path:42:10` or `path:42`
         Regex::new(r#"(?m)(?:^|[\s(>\["']|-->\s*)((?:[A-Za-z]:[\\/])?[^\s"':()<>|?*\[\]]+\.[A-Za-z0-9_]+):(\d+)(?::\d+)?"#)
             .expect("colon error regex"),
-        // MSVC / MSBuild absolute paths with single-space segments
+        // MSVC / MSBuild / TS absolute paths with single-space segments
         Regex::new(r#"(?m)(?:^|[\s(>\["'])((?:[A-Za-z]:[\\/]|/)[^\s"':()<>|?*\[\]]+(?: [^\s"':()<>|?*\[\]]+)+\.[A-Za-z0-9_]+)\((\d+)(?:,\d+)?\)"#)
             .expect("msvc abs spaced error regex"),
-        // MSVC / MSBuild relative paths with single-space segments (anchored)
+        // MSVC / MSBuild / TS relative paths with single-space segments (anchored)
         Regex::new(r#"(?m)(?:^[ \t]*|[:(\["'][ \t]*)([^\s"':()<>|?*\[\]]+(?: [^\s"':()<>|?*\[\]]+)+\.[A-Za-z0-9_]+)\((\d+)(?:,\d+)?\)"#)
             .expect("msvc rel spaced error regex"),
         // Colon absolute paths with single-space segments
         Regex::new(r#"(?m)(?:^|[\s(>\["']|-->[ \t]*)((?:[A-Za-z]:[\\/]|/)[^\s"':()<>|?*\[\]]+(?: [^\s"':()<>|?*\[\]]+)+\.[A-Za-z0-9_]+):(\d+)(?::\d+)?"#)
             .expect("colon abs spaced error regex"),
-        // Colon relative paths with single-space segments (anchored)
-        Regex::new(r#"(?m)(?:^[ \t]*|-->[ \t]*|[:(\["'][ \t]*)([^\s"':()<>|?*\[\]]+(?: [^\s"':()<>|?*\[\]]+)+\.[A-Za-z0-9_]+):(\d+)(?::\d+)?"#)
+        // Colon relative paths with single-space segments (anchored, including Node.js `at <path>:line:col`)
+        Regex::new(r#"(?m)(?:^[ \t]*|-->[ \t]*|[:(\["'][ \t]*|\bat[ \t]+)([^\s"':()<>|?*\[\]]+(?: [^\s"':()<>|?*\[\]]+)+\.[A-Za-z0-9_]+):(\d+)(?::\d+)?"#)
             .expect("colon rel spaced error regex"),
     ]
 });
+
+const POSIX_TOOLS: &[&str] = &[
+    "rg", "fd", "jq", "grep", "sed", "awk", "find", "cat", "head", "tail", "wc", "cut", "sort",
+    "uniq", "xargs", "tr", "tee", "diff", "patch", "which",
+];
+
+static ENV_ASSIGN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^[A-Za-z_][A-Za-z0-9_]*="#).expect("env assign regex"));
+
+static PS_TERM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)the term '([^'\r\n]+)' is not recognized"#).expect("ps term regex")
+});
+
+static CMD_NOT_RECOGNIZED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)['"]([^'"\r\n]+)['"] is not recognized as an internal or external command"#)
+        .expect("cmd not recognized regex")
+});
+
+static POSIX_CMD_NOT_FOUND_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?im)(?:^|:\s*)([A-Za-z0-9_./\\-]+):\s*command not found\b"#)
+        .expect("posix command not found regex")
+});
+
+static POSIX_BARE_NOT_FOUND_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?im)^(?:(?:[A-Za-z]:)?[A-Za-z0-9_./\\-]*[/\\])?(?:sh|dash|ash|zsh|bash)(?:\.exe)?:(?:[^\r\n:]*:)*\s*([A-Za-z0-9_./\\-]+):\s*not found\b"#)
+        .expect("posix bare not found regex")
+});
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_path(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_owned();
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_owned())
+}
+
+fn normalize_raw_path(raw: &str) -> String {
+    if let Some(rest) = raw
+        .strip_prefix("file://localhost/")
+        .or_else(|| raw.strip_prefix("file:///"))
+    {
+        let decoded = percent_decode_path(rest);
+        let bytes = decoded.as_bytes();
+        // Windows drive URL: `file:///C:/path/file.mjs` -> `C:/path/file.mjs`
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            decoded
+        } else {
+            format!("/{decoded}")
+        }
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn find_posix_tool(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'');
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let base = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".EXE"))
+        .unwrap_or(base);
+    POSIX_TOOLS
+        .iter()
+        .copied()
+        .find(|&tool| tool.eq_ignore_ascii_case(base))
+}
+
+fn first_command_token(command: &str) -> Option<&str> {
+    let trimmed = command.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next()
+    } else if let Some(rest) = trimmed.strip_prefix('\'') {
+        rest.split('\'').next()
+    } else {
+        trimmed
+            .split(|c: char| c.is_whitespace() || matches!(c, '|' | ';' | '&'))
+            .next()
+    }
+}
+
+/// Deterministically diagnose high-confidence cross-shell syntax misuse or missing POSIX tools.
+/// Returns `None` on zero/missing exit codes or whenever confidence is not high.
+pub fn diagnose_shell_error(
+    shell: Option<crate::ShellKind>,
+    command: Option<&str>,
+    exit_code: Option<i32>,
+    stderr: &str,
+) -> Option<String> {
+    let code = exit_code?;
+    if code == 0 || stderr.trim().is_empty() {
+        return None;
+    }
+    let stderr_lower = stderr.to_ascii_lowercase();
+
+    // 1. PowerShell 5.1 does not support `&&` / `||` statement separators.
+    if stderr_lower.contains("the token '&&' is not a valid statement separator")
+        || stderr_lower.contains("the token '||' is not a valid statement separator")
+        || stderr_lower.contains("is not a valid statement separator in this version")
+    {
+        let token = if stderr_lower.contains("'||'") && !stderr_lower.contains("'&&'") {
+            "||"
+        } else {
+            "&&"
+        };
+        return Some(format!(
+            "PowerShell 5.1 does not support '{token}'; use ';' or set shell: \"pwsh\" / \"bash\"."
+        ));
+    }
+
+    // 2. PowerShell reserves `<` and `<<` input redirection operators.
+    if stderr_lower.contains("the '<' operator is reserved for future use")
+        || stderr_lower.contains("the '<<' operator is reserved for future use")
+    {
+        return Some(
+            "PowerShell reserves '<'/'<<' redirection; pass stdin: \"...\" or set shell: \"bash\"."
+                .to_owned(),
+        );
+    }
+
+    // 3. PowerShell does not support POSIX leading `VAR=val cmd` environment assignment.
+    let ps_not_found = stderr_lower.contains("is not recognized as the name of a cmdlet")
+        || stderr.contains("CommandNotFoundException");
+    let is_ps_shell = matches!(
+        shell,
+        Some(crate::ShellKind::Powershell | crate::ShellKind::Pwsh)
+    );
+    if !matches!(shell, Some(crate::ShellKind::Bash | crate::ShellKind::Cmd))
+        && (ps_not_found || (is_ps_shell && stderr_lower.contains("is not recognized")))
+    {
+        let term_is_env_assign = PS_TERM_RE
+            .captures(stderr)
+            .and_then(|c| c.get(1))
+            .is_some_and(|m| ENV_ASSIGN_RE.is_match(m.as_str().trim()));
+        let cmd_starts_env_assign = command.is_some_and(|c| ENV_ASSIGN_RE.is_match(c.trim_start()));
+        if term_is_env_assign || cmd_starts_env_assign {
+            return Some(
+                "PowerShell does not support POSIX 'VAR=val cmd' syntax; pass env: { ... } or set shell: \"bash\"."
+                    .to_owned(),
+            );
+        }
+    }
+
+    // 4. Missing common POSIX CLI tools (`CommandNotFound`).
+    let has_not_found_marker = stderr_lower.contains("is not recognized")
+        || stderr.contains("CommandNotFoundException")
+        || stderr_lower.contains("not found");
+    if has_not_found_marker {
+        let find_in_regex = |re: &Regex| {
+            re.captures_iter(stderr)
+                .filter_map(|c| c.get(1))
+                .find_map(|m| find_posix_tool(m.as_str()))
+        };
+        let is_single_command = |cmd: &str| {
+            !cmd.contains('|') && !cmd.contains("&&") && !cmd.contains("||") && !cmd.contains(';')
+        };
+        let found_cmd = find_in_regex(&PS_TERM_RE)
+            .or_else(|| find_in_regex(&CMD_NOT_RECOGNIZED_RE))
+            .or_else(|| find_in_regex(&POSIX_CMD_NOT_FOUND_RE))
+            .or_else(|| find_in_regex(&POSIX_BARE_NOT_FOUND_RE))
+            .or_else(|| {
+                if stderr_lower.contains("is not recognized")
+                    || stderr.contains("CommandNotFoundException")
+                    || stderr_lower.contains("command not found")
+                {
+                    command
+                        .filter(|c| is_single_command(c))
+                        .and_then(first_command_token)
+                        .and_then(find_posix_tool)
+                } else {
+                    None
+                }
+            });
+
+        if let Some(cmd) = found_cmd {
+            return Some(if matches!(shell, Some(crate::ShellKind::Bash)) {
+                format!(
+                    "'{cmd}' was not found; consider built-in tools.grep/tools.glob or JS processing."
+                )
+            } else {
+                format!(
+                    "'{cmd}' was not found; consider built-in tools.grep/tools.glob, JS processing, or shell: \"bash\"."
+                )
+            });
+        }
+    }
+
+    None
+}
 
 fn collect_candidate_locations(
     stdout: &str,
@@ -81,14 +298,14 @@ fn collect_candidate_locations(
         for re in PATTERNS.iter() {
             for cap in re.captures_iter(text) {
                 let Some(m) = cap.get(0) else { continue };
-                let raw_path = cap[1].trim();
+                let raw_path = normalize_raw_path(cap[1].trim());
                 let Ok(line) = cap[2].parse::<usize>() else {
                     continue;
                 };
                 if line == 0 || raw_path.is_empty() || raw_path.len() > 260 {
                     continue;
                 }
-                found.push((m.start(), raw_path.to_owned(), line));
+                found.push((m.start(), raw_path, line));
             }
         }
         found.sort_by_key(|(pos, _, _)| *pos);
@@ -457,6 +674,277 @@ mod tests {
             abs_snippets[0]
                 .snippet
                 .contains(">    3 |     let bad = 1;")
+        );
+    }
+
+    #[test]
+    fn extracts_ts_node_file_url_go_panic_and_pytest_snippets() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("pkg")).unwrap();
+        std::fs::create_dir_all(dir.path().join("tests")).unwrap();
+        std::fs::create_dir_all(dir.path().join("my dir")).unwrap();
+
+        std::fs::write(
+            dir.path().join("src/index.ts"),
+            "const a = 1;\nconst b: number = 'oops';\nexport { a, b };\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/app.mjs"),
+            "export function run() {\n  throw new Error('boom');\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("my dir/esm.mjs"),
+            "const ok = 1;\nthrow new Error('spaced');\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("pkg/server.go"),
+            "package pkg\nfunc Serve() {\n\tpanic(\"boom\")\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("tests/test_foo.py"),
+            "def test_x():\n    assert 1 == 2\n",
+        )
+        .unwrap();
+        let secret_mjs = outside.path().join("secret.mjs");
+        std::fs::write(&secret_mjs, "const SECRET = 1;\n").unwrap();
+
+        let policy = test_policy(dir.path());
+
+        // TypeScript (tsc paren + pretty colon)
+        let ts_err = "src/index.ts(2,7): error TS2322: Type 'string' is not assignable to type 'number'.\nsrc/index.ts:2:7 - error TS2322: duplicate\n";
+        let ts_snips = extract_error_context(dir.path(), &policy, "", ts_err, None, None);
+        assert_eq!(ts_snips.len(), 1, "{ts_snips:?}");
+        assert!(
+            ts_snips[0]
+                .snippet
+                .contains(">    2 | const b: number = 'oops';")
+        );
+
+        // Node.js stack trace with file:/// URL, percent-encoded space, and outside-root block
+        let canon_app = std::fs::canonicalize(dir.path().join("src/app.mjs")).unwrap();
+        let canon_spaced = std::fs::canonicalize(dir.path().join("my dir/esm.mjs")).unwrap();
+        let canon_secret = std::fs::canonicalize(&secret_mjs).unwrap();
+        let to_file_url = |p: &Path| {
+            let clean = crate::policy::clean_path(p);
+            let s = clean
+                .to_string_lossy()
+                .replace('\\', "/")
+                .replace(' ', "%20");
+            if s.starts_with('/') {
+                format!("file://{s}")
+            } else {
+                format!("file:///{s}")
+            }
+        };
+        let node_err = format!(
+            "Error: boom\n    at run ({}:2:9)\n    at {}:2:1\n    at {}:1:1\n",
+            to_file_url(&canon_app),
+            to_file_url(&canon_spaced),
+            to_file_url(&canon_secret),
+        );
+        let node_snips = extract_error_context(dir.path(), &policy, "", &node_err, None, None);
+        assert_eq!(node_snips.len(), 2, "{node_snips:?}");
+        assert!(
+            node_snips[0]
+                .snippet
+                .contains(">    2 |   throw new Error('boom');")
+        );
+        assert!(
+            node_snips[1]
+                .snippet
+                .contains(">    2 | throw new Error('spaced');")
+        );
+
+        // Go panic (`path/file.go:line +0x1a`) & compiler (`path/file.go:line:col:`)
+        let go_err =
+            "panic: boom\n\ngoroutine 1 [running]:\npkg.Serve()\n\tpkg/server.go:3 +0x1a\n";
+        let go_snips = extract_error_context(dir.path(), &policy, "", go_err, None, None);
+        assert_eq!(go_snips.len(), 1, "{go_snips:?}");
+        assert!(go_snips[0].snippet.contains(">    3 | \tpanic(\"boom\")"));
+
+        // pytest
+        let pytest_err = "FAILED tests/test_foo.py::test_x\ntests/test_foo.py:2: AssertionError\n";
+        let py_snips = extract_error_context(dir.path(), &policy, "", pytest_err, None, None);
+        assert_eq!(py_snips.len(), 1, "{py_snips:?}");
+        assert!(py_snips[0].snippet.contains(">    2 |     assert 1 == 2"));
+    }
+
+    #[test]
+    fn diagnose_shell_error_matches_high_confidence_patterns_without_false_positives() {
+        // 1. PowerShell 5.1 `&&`
+        let h1 = diagnose_shell_error(
+            Some(crate::ShellKind::Powershell),
+            Some("echo a && echo b"),
+            Some(1),
+            "The token '&&' is not a valid statement separator in this version.",
+        );
+        assert_eq!(
+            h1.as_deref(),
+            Some(
+                "PowerShell 5.1 does not support '&&'; use ';' or set shell: \"pwsh\" / \"bash\"."
+            )
+        );
+
+        // 2. PowerShell POSIX `VAR=val cmd`
+        let h2 = diagnose_shell_error(
+            Some(crate::ShellKind::Pwsh),
+            Some("FOO=1 cargo test"),
+            Some(1),
+            "FOO=1 : The term 'FOO=1' is not recognized as the name of a cmdlet, function, script file, or operable program.",
+        );
+        assert_eq!(
+            h2.as_deref(),
+            Some(
+                "PowerShell does not support POSIX 'VAR=val cmd' syntax; pass env: { ... } or set shell: \"bash\"."
+            )
+        );
+
+        // 3. PowerShell `<` / `<<`
+        let h3 = diagnose_shell_error(
+            Some(crate::ShellKind::Powershell),
+            Some("cat < in.txt"),
+            Some(1),
+            "The '<' operator is reserved for future use.",
+        );
+        assert_eq!(
+            h3.as_deref(),
+            Some(
+                "PowerShell reserves '<'/'<<' redirection; pass stdin: \"...\" or set shell: \"bash\"."
+            )
+        );
+
+        // 4. Missing POSIX tool (PowerShell, cmd, bash)
+        let h4_ps = diagnose_shell_error(
+            Some(crate::ShellKind::Powershell),
+            Some("rg foo src/"),
+            Some(1),
+            "rg : The term 'rg' is not recognized as the name of a cmdlet.",
+        );
+        assert_eq!(
+            h4_ps.as_deref(),
+            Some(
+                "'rg' was not found; consider built-in tools.grep/tools.glob, JS processing, or shell: \"bash\"."
+            )
+        );
+
+        let h4_bash = diagnose_shell_error(
+            Some(crate::ShellKind::Bash),
+            Some("jq '.a' data.json"),
+            Some(127),
+            "bash: line 1: jq: command not found",
+        );
+        assert_eq!(
+            h4_bash.as_deref(),
+            Some("'jq' was not found; consider built-in tools.grep/tools.glob or JS processing.")
+        );
+
+        // Negative cases: exit 0, None exit, non-POSIX tool, file not found
+        assert!(
+            diagnose_shell_error(
+                Some(crate::ShellKind::Powershell),
+                Some("echo a && echo b"),
+                Some(0),
+                "The token '&&' is not a valid statement separator in this version.",
+            )
+            .is_none()
+        );
+        assert!(
+            diagnose_shell_error(
+                Some(crate::ShellKind::Powershell),
+                Some("echo a && echo b"),
+                None,
+                "The token '&&' is not a valid statement separator in this version.",
+            )
+            .is_none()
+        );
+        assert!(
+            diagnose_shell_error(
+                Some(crate::ShellKind::Bash),
+                Some("cat missing.txt"),
+                Some(1),
+                "cat: missing.txt: not found",
+            )
+            .is_none()
+        );
+        assert!(
+            diagnose_shell_error(
+                Some(crate::ShellKind::Bash),
+                Some("custom_tool --version"),
+                Some(127),
+                "bash: custom_tool: command not found",
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn diagnose_shell_error_regression_multiline_pipes_and_false_positives() {
+        // PowerShell 5.1 `||` separator reports `||` rather than `&&`.
+        let h_or = diagnose_shell_error(
+            Some(crate::ShellKind::Powershell),
+            Some("echo a || echo b"),
+            Some(1),
+            "The token '||' is not a valid statement separator in this version.",
+        );
+        assert_eq!(
+            h_or.as_deref(),
+            Some(
+                "PowerShell 5.1 does not support '||'; use ';' or set shell: \"pwsh\" / \"bash\"."
+            )
+        );
+
+        // Plain log/test lines like `diff: not found` or `sort: not found` must NOT false-positive.
+        assert!(
+            diagnose_shell_error(
+                Some(crate::ShellKind::Bash),
+                Some("cargo test"),
+                Some(1),
+                "test failed\ndiff: not found\nsort: not found",
+            )
+            .is_none()
+        );
+
+        // Shell-prefixed bare `not found` (e.g. dash/sh) still matches.
+        let h_sh = diagnose_shell_error(
+            Some(crate::ShellKind::Auto),
+            Some("rg foo src/"),
+            Some(127),
+            "sh: 1: rg: not found",
+        );
+        assert_eq!(
+            h_sh.as_deref(),
+            Some(
+                "'rg' was not found; consider built-in tools.grep/tools.glob, JS processing, or shell: \"bash\"."
+            )
+        );
+
+        // Multi-line stderr: unrelated first line must not mask line 2 `bash: jq: command not found`.
+        let h_multi = diagnose_shell_error(
+            Some(crate::ShellKind::Bash),
+            Some("foo && jq '.a' data.json"),
+            Some(127),
+            "foo: not found\nbash: jq: command not found",
+        );
+        assert_eq!(
+            h_multi.as_deref(),
+            Some("'jq' was not found; consider built-in tools.grep/tools.glob or JS processing.")
+        );
+
+        // Pipeline `cat a.txt | missing_cmd` must NOT fall back to `cat`.
+        assert!(
+            diagnose_shell_error(
+                Some(crate::ShellKind::Bash),
+                Some("cat a.txt | missing_cmd"),
+                Some(127),
+                "bash: missing_cmd: command not found",
+            )
+            .is_none()
         );
     }
 }

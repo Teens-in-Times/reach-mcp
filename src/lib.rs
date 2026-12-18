@@ -14,6 +14,7 @@ pub mod http;
 pub mod image;
 pub mod jobs;
 pub mod journal;
+pub mod normalize;
 pub mod operation;
 pub mod outline;
 pub mod patch;

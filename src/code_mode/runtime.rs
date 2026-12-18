@@ -351,7 +351,8 @@ pub(crate) fn run_warm_isolate(
         let context = v8::Context::new(scope, Default::default());
         let scope = &mut v8::ContextScope::new(scope, context);
 
-        let install_inputs_fn = install_base_globals(scope)?;
+        let hooks = install_base_globals(scope)?;
+        let emit_return_fn = v8::Global::new(scope, hooks.emit_return_value);
 
         let spec = match on_ready(isolate_handle)? {
             Some(s) => s,
@@ -400,11 +401,13 @@ pub(crate) fn run_warm_isolate(
             unhandled_rejections: UnhandledRejections::default(),
         });
 
-        if let Err(err) = install_inputs(scope, install_inputs_fn, &inputs) {
+        if let Err(err) =
+            install_cell_wrappers(scope, hooks.wrap_tools, hooks.install_inputs, &inputs)
+        {
             send_result(scope, Some(err));
             false
         } else {
-            drive_isolate(scope, &source, &command_rx);
+            drive_isolate(scope, &source, &emit_return_fn, &command_rx);
             scope
                 .get_slot::<RuntimeState>()
                 .is_some_and(|s| !s.had_error && !s.oom_flag.load(Ordering::Acquire))
@@ -425,6 +428,7 @@ fn is_terminated(scope: &v8::PinScope<'_, '_>) -> bool {
 fn drain_microtasks_and_check(
     scope: &mut v8::PinScope<'_, '_>,
     pending_promise: &mut Option<v8::Global<v8::Promise>>,
+    emit_return_fn: &v8::Global<v8::Function>,
 ) -> bool {
     {
         let tc = std::pin::pin!(v8::TryCatch::new(scope));
@@ -436,7 +440,7 @@ fn drain_microtasks_and_check(
         }
     }
     if let CompletionState::Completed { error_text } =
-        completion_state(scope, pending_promise.as_ref())
+        completion_state(scope, pending_promise.as_ref(), emit_return_fn)
     {
         send_result(scope, error_text);
         return false;
@@ -452,6 +456,7 @@ fn drain_microtasks_and_check(
 fn fire_due_timers(
     scope: &mut v8::PinScope<'_, '_>,
     pending_promise: &mut Option<v8::Global<v8::Promise>>,
+    emit_return_fn: &v8::Global<v8::Function>,
 ) -> bool {
     loop {
         let due_id = scope
@@ -469,7 +474,7 @@ fn fire_due_timers(
             send_result(iter_scope, Some(err));
             return false;
         }
-        if !drain_microtasks_and_check(iter_scope, pending_promise) {
+        if !drain_microtasks_and_check(iter_scope, pending_promise, emit_return_fn) {
             return false;
         }
     }
@@ -480,6 +485,7 @@ fn handle_command(
     scope: &mut v8::PinScope<'_, '_>,
     command: RuntimeCommand,
     pending_promise: &mut Option<v8::Global<v8::Promise>>,
+    emit_return_fn: &v8::Global<v8::Function>,
 ) -> bool {
     if let Some(s) = scope.get_slot_mut::<RuntimeState>() {
         s.yield_sent_this_turn = false;
@@ -508,15 +514,16 @@ fn handle_command(
             }
         }
     }
-    drain_microtasks_and_check(iter_scope, pending_promise)
+    drain_microtasks_and_check(iter_scope, pending_promise, emit_return_fn)
 }
 
 fn drive_isolate(
     scope: &mut v8::PinScope<'_, '_>,
     source: &str,
+    emit_return_fn: &v8::Global<v8::Function>,
     command_rx: &std_mpsc::Receiver<RuntimeCommand>,
 ) {
-    let mut pending_promise = match evaluate_main_module(scope, source) {
+    let mut pending_promise = match evaluate_main_script(scope, source) {
         Ok(p) => p,
         Err(err) => {
             send_result(scope, Some(err));
@@ -525,7 +532,7 @@ fn drive_isolate(
     };
 
     if let CompletionState::Completed { error_text } =
-        completion_state(scope, pending_promise.as_ref())
+        completion_state(scope, pending_promise.as_ref(), emit_return_fn)
     {
         send_result(scope, error_text);
         return;
@@ -533,7 +540,7 @@ fn drive_isolate(
 
     loop {
         // 1. Fire all due timers without needing a Tokio runtime inside the worker.
-        if !fire_due_timers(scope, &mut pending_promise) {
+        if !fire_due_timers(scope, &mut pending_promise, emit_return_fn) {
             return;
         }
 
@@ -571,7 +578,7 @@ fn drive_isolate(
         if is_terminated(scope) {
             break;
         }
-        if !handle_command(scope, command, &mut pending_promise) {
+        if !handle_command(scope, command, &mut pending_promise, emit_return_fn) {
             return;
         }
     }
@@ -603,11 +610,40 @@ fn send_result(scope: &mut v8::PinScope<'_, '_>, error_text: Option<String>) {
     }
 }
 
-fn install_inputs<'s>(
+struct HelperHooks<'s> {
+    install_inputs: v8::Local<'s, v8::Function>,
+    wrap_tools: v8::Local<'s, v8::Function>,
+    emit_return_value: v8::Local<'s, v8::Function>,
+}
+
+fn get_helper_hook<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    hooks_obj: v8::Local<'s, v8::Object>,
+    name: &str,
+) -> Result<v8::Local<'s, v8::Function>, String> {
+    let key = v8::String::new(scope, name).ok_or_else(|| format!("alloc hook key `{name}`"))?;
+    let val = hooks_obj
+        .get(scope, key.into())
+        .ok_or_else(|| format!("missing helper hook `{name}`"))?;
+    v8::Local::<v8::Function>::try_from(val)
+        .map_err(|_| format!("helper hook `{name}` is not a function"))
+}
+
+fn install_cell_wrappers<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    installer: v8::Local<'s, v8::Function>,
+    wrap_tools: v8::Local<'s, v8::Function>,
+    install_inputs: v8::Local<'s, v8::Function>,
     inputs: &[(String, String)],
 ) -> Result<(), String> {
+    {
+        let tc = std::pin::pin!(v8::TryCatch::new(scope));
+        let mut tc = tc.init();
+        tc.set_verbose(false);
+        let recv = v8::undefined(&tc).into();
+        wrap_tools
+            .call(&tc, recv, &[])
+            .ok_or_else(|| "wrap `tools` proxy".to_string())?;
+    }
     let null = v8::null(scope);
     let obj = v8::Object::with_prototype_and_properties(scope, null.into(), &[], &[]);
     for (k, v) in inputs {
@@ -624,15 +660,13 @@ fn install_inputs<'s>(
     let mut tc = tc.init();
     tc.set_verbose(false);
     let recv = v8::undefined(&tc).into();
-    installer
+    install_inputs
         .call(&tc, recv, &[obj.into()])
         .ok_or_else(|| "install `INPUTS` proxy".to_string())?;
     Ok(())
 }
 
-fn install_base_globals<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-) -> Result<v8::Local<'s, v8::Function>, String> {
+fn install_base_globals<'s>(scope: &mut v8::PinScope<'s, '_>) -> Result<HelperHooks<'s>, String> {
     let global = scope.get_current_context().global(scope);
     for forbidden in ["console", "Atomics", "SharedArrayBuffer", "WebAssembly"] {
         if let Some(k) = v8::String::new(scope, forbidden) {
@@ -672,8 +706,13 @@ fn install_base_globals<'s>(
     let src = v8::String::new(&tc, include_str!("helpers.js")).ok_or("alloc helpers.js")?;
     let script = v8::Script::compile(&tc, src, None).ok_or("compile helpers.js")?;
     let ret = script.run(&tc).ok_or("run helpers.js")?;
-    v8::Local::<v8::Function>::try_from(ret)
-        .map_err(|_| "helpers.js did not return installer".to_string())
+    let hooks_obj = v8::Local::<v8::Object>::try_from(ret)
+        .map_err(|_| "helpers.js did not return hooks object".to_string())?;
+    Ok(HelperHooks {
+        install_inputs: get_helper_hook(&tc, hooks_obj, "installInputs")?,
+        wrap_tools: get_helper_hook(&tc, hooks_obj, "wrapTools")?,
+        emit_return_value: get_helper_hook(&tc, hooks_obj, "emitReturnValue")?,
+    })
 }
 
 fn bind_fn<'s, F: v8::MapFnTo<v8::FunctionCallback>>(
@@ -774,16 +813,10 @@ macro_rules! extract_catch {
     }};
 }
 
-fn evaluate_main_module(
-    scope: &mut v8::PinScope<'_, '_>,
-    source_text: &str,
-) -> Result<Option<v8::Global<v8::Promise>>, String> {
-    let tc = std::pin::pin!(v8::TryCatch::new(scope));
-    let mut tc = tc.init();
-    let src = v8::String::new(&tc, source_text).ok_or("failed to allocate script source")?;
-    let name = v8::String::new(&tc, "exec_main.mjs").ok_or("alloc origin")?;
-    let origin = v8::ScriptOrigin::new(
-        &tc,
+fn make_cell_origin<'s>(scope: &v8::PinScope<'s, '_>) -> Result<v8::ScriptOrigin<'s>, String> {
+    let name = v8::String::new(scope, "exec_main.mjs").ok_or("alloc origin")?;
+    Ok(v8::ScriptOrigin::new(
+        scope,
         name.into(),
         0,
         0,
@@ -792,16 +825,47 @@ fn evaluate_main_module(
         None,
         true,
         false,
-        true,
+        false,
         None,
-    );
-    let mut source = v8::script_compiler::Source::new(src, Some(&origin));
-    let module =
-        v8::script_compiler::compile_module(&tc, &mut source).ok_or_else(|| extract_catch!(tc))?;
-    module
-        .instantiate_module(&tc, resolve_module_callback)
-        .ok_or_else(|| extract_catch!(tc))?;
-    let result = module.evaluate(&tc).ok_or_else(|| extract_catch!(tc))?;
+    ))
+}
+
+fn compile_cell_script<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    source_text: &str,
+) -> Result<v8::Local<'s, v8::Script>, String> {
+    if let Some(expr_fn) = wrap_cell_expression_fn(source_text) {
+        let expr_call = format!("{expr_fn}()");
+        let tc = std::pin::pin!(v8::TryCatch::new(scope));
+        let tc = tc.init();
+        if let Some(src) = v8::String::new(&tc, &expr_call) {
+            let origin = make_cell_origin(&tc)?;
+            if let Some(script) = v8::Script::compile(&tc, src, Some(&origin)) {
+                return Ok(script);
+            }
+        }
+        if tc.has_terminated() || !tc.can_continue() {
+            return Err("JavaScript execution terminated".to_string());
+        }
+        // Discard expression-mode SyntaxError and fall back to statement mode.
+    }
+
+    let stmt_call = format!("{}()", wrap_cell_statement_fn(source_text));
+    let tc = std::pin::pin!(v8::TryCatch::new(scope));
+    let mut tc = tc.init();
+    let src = v8::String::new(&tc, &stmt_call).ok_or("failed to allocate script source")?;
+    let origin = make_cell_origin(&tc)?;
+    v8::Script::compile(&tc, src, Some(&origin)).ok_or_else(|| extract_catch!(tc))
+}
+
+fn evaluate_main_script(
+    scope: &mut v8::PinScope<'_, '_>,
+    source_text: &str,
+) -> Result<Option<v8::Global<v8::Promise>>, String> {
+    let script = compile_cell_script(scope, source_text)?;
+    let tc = std::pin::pin!(v8::TryCatch::new(scope));
+    let mut tc = tc.init();
+    let result = script.run(&tc).ok_or_else(|| extract_catch!(tc))?;
     tc.perform_microtask_checkpoint();
     if tc.has_terminated() || !tc.can_continue() {
         return Err("JavaScript execution terminated".to_string());
@@ -819,6 +883,7 @@ fn evaluate_main_module(
 fn completion_state(
     scope: &mut v8::PinScope<'_, '_>,
     pending_promise: Option<&v8::Global<v8::Promise>>,
+    emit_return_fn: &v8::Global<v8::Function>,
 ) -> CompletionState {
     if let Some(state) = scope.get_slot::<RuntimeState>() {
         if state.exit_requested {
@@ -848,7 +913,34 @@ fn completion_state(
             let error_text = scope
                 .get_slot_mut::<RuntimeState>()
                 .and_then(|s| s.unhandled_rejections.take_error());
-            CompletionState::Completed { error_text }
+            if error_text.is_some() {
+                return CompletionState::Completed { error_text };
+            }
+            let val = promise.result(scope);
+            if !val.is_undefined() {
+                let tc = std::pin::pin!(v8::TryCatch::new(scope));
+                let mut tc = tc.init();
+                let emit_fn = v8::Local::new(&tc, emit_return_fn);
+                let recv = v8::undefined(&tc).into();
+                let _ = emit_fn.call(&tc, recv, &[val]);
+                if tc.has_terminated() || !tc.can_continue() {
+                    if tc
+                        .get_slot::<RuntimeState>()
+                        .is_some_and(|s| s.exit_requested)
+                    {
+                        return CompletionState::Completed { error_text: None };
+                    }
+                    return CompletionState::Completed {
+                        error_text: Some("JavaScript execution terminated".to_string()),
+                    };
+                }
+                if tc.has_caught() {
+                    return CompletionState::Completed {
+                        error_text: Some(extract_catch!(tc)),
+                    };
+                }
+            }
+            CompletionState::Completed { error_text: None }
         }
         v8::PromiseState::Rejected => {
             let err = promise.result(scope);
@@ -1619,18 +1711,6 @@ extern "C" fn promise_reject_callback(msg: v8::PromiseRejectMessage) {
         }
         _ => {}
     }
-}
-
-fn resolve_module_callback<'s>(
-    context: v8::Local<'s, v8::Context>,
-    specifier: v8::Local<'s, v8::String>,
-    _attrs: v8::Local<'s, v8::FixedArray>,
-    _referrer: v8::Local<'s, v8::Module>,
-) -> Option<v8::Local<'s, v8::Module>> {
-    v8::callback_scope!(unsafe scope, context);
-    let spec = specifier.to_rust_string_lossy(scope);
-    throw_error(scope, &format!("Unsupported import in exec: {spec}"));
-    None
 }
 
 fn dynamic_import_callback<'s>(

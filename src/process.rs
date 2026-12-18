@@ -992,6 +992,7 @@ async fn collect(
         output_truncated: out.total > stdout_next_offset || err.total > stderr_next_offset,
         logs_truncated: out.total > out.stored || err.total > err.stored,
         error_context: Vec::new(),
+        hint: None,
     };
     let effective_reason = match reason {
         Reason::Exit if first_io_err.is_some() => Reason::Io,

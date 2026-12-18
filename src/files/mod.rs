@@ -386,7 +386,8 @@ impl<K, V, const MAX_ENTRIES: usize, const MAX_BYTES: usize>
         make_key: impl FnOnce() -> K,
         value: V,
         cost_of: impl Fn(&V) -> usize,
-    ) {
+    ) -> Vec<K> {
+        let mut evicted_keys = Vec::new();
         let cost = cost_of(&value);
         if let Some(pos) = self.items.iter().position(|(k, _)| matches_key(k)) {
             if let Some((k, old)) = self.items.remove(pos) {
@@ -394,17 +395,19 @@ impl<K, V, const MAX_ENTRIES: usize, const MAX_BYTES: usize>
                 self.total_bytes += cost;
                 self.items.push_back((k, value));
             }
-            return;
+            return evicted_keys;
         }
         while self.items.len() >= MAX_ENTRIES
             || (self.total_bytes + cost > MAX_BYTES && !self.items.is_empty())
         {
-            if let Some((_, evicted)) = self.items.pop_front() {
+            if let Some((evicted_key, evicted)) = self.items.pop_front() {
                 self.total_bytes = self.total_bytes.saturating_sub(cost_of(&evicted));
+                evicted_keys.push(evicted_key);
             }
         }
         self.total_bytes += cost;
         self.items.push_back((make_key(), value));
+        evicted_keys
     }
 }
 #[derive(Default)]
@@ -415,6 +418,9 @@ struct SnapshotState {
         { SnapshotCache::MAX_ENTRIES },
         { SnapshotCache::MAX_TOTAL_BYTES },
     >,
+    /// Most-recent 64-hex SHA-256 read or written per `owner -> normalized_canon_path`.
+    /// Strictly isolated by `owner` (`principal.id`) for automatic implicit OCC protection.
+    latest: std::collections::HashMap<String, std::collections::HashMap<PathBuf, String>>,
     outlines: BoundedLru<
         (PathBuf, String, String),
         Arc<ParsedOutline>,
@@ -422,8 +428,83 @@ struct SnapshotState {
         { SnapshotCache::MAX_OUTLINE_BYTES },
     >,
 }
+impl SnapshotState {
+    fn invalidate_fresh_locked(&mut self, key_path: &Path) {
+        for (k, entry) in &mut self.entries.items {
+            if paths_match_for_invalidation(&k.path, key_path) {
+                entry.stamp = None;
+            }
+        }
+    }
+
+    fn set_latest_locked(&mut self, owner: &str, key_path: PathBuf, sha256: String) {
+        let owner_map = self.latest.entry(owner.to_owned()).or_default();
+        if owner_map.len() >= SnapshotCache::MAX_LATEST_PER_OWNER
+            && !owner_map.contains_key(&key_path)
+        {
+            // Evict any hash-only entries no longer backed by `entries` to keep the index bounded.
+            let live_paths: std::collections::HashSet<&Path> = self
+                .entries
+                .items
+                .iter()
+                .filter(|(k, _)| k.owner == owner)
+                .map(|(k, _)| k.path.as_path())
+                .collect();
+            owner_map.retain(|p, _| live_paths.contains(p.as_path()));
+        }
+        owner_map.insert(key_path, sha256);
+    }
+
+    fn remove_owner_latest_locked(&mut self, owner: &str, key_path: &Path) {
+        let remove_owner = if let Some(owner_map) = self.latest.get_mut(owner) {
+            owner_map.retain(|p, _| !paths_match_for_invalidation(p, key_path));
+            owner_map.is_empty()
+        } else {
+            false
+        };
+        if remove_owner {
+            self.latest.remove(owner);
+        }
+    }
+
+    fn reconcile_evicted_locked(&mut self, evicted: Vec<SnapshotKey>) {
+        for ev in evicted {
+            let is_current_latest = self
+                .latest
+                .get(&ev.owner)
+                .and_then(|m| m.get(&ev.path))
+                .is_some_and(|cur| cur == &ev.sha256);
+            if !is_current_latest {
+                continue;
+            }
+            let replacement = self
+                .entries
+                .items
+                .iter()
+                .rev()
+                .find(|(k, _)| k.owner == ev.owner && k.path == ev.path)
+                .map(|(k, _)| k.sha256.clone());
+            if let Some(next_sha) = replacement {
+                if let Some(owner_map) = self.latest.get_mut(&ev.owner) {
+                    owner_map.insert(ev.path, next_sha);
+                }
+            } else {
+                let remove_owner = if let Some(owner_map) = self.latest.get_mut(&ev.owner) {
+                    owner_map.remove(&ev.path);
+                    owner_map.is_empty()
+                } else {
+                    false
+                };
+                if remove_owner {
+                    self.latest.remove(&ev.owner);
+                }
+            }
+        }
+    }
+}
 impl SnapshotCache {
     const MAX_ENTRIES: usize = 64;
+    const MAX_LATEST_PER_OWNER: usize = 256;
     const MAX_OUTLINES: usize = 64;
     const MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
     const MAX_OUTLINE_SINGLE_BYTES: usize = 512 * 1024;
@@ -512,7 +593,7 @@ impl SnapshotCache {
                 entry.stamp = None;
             }
         }
-        st.entries.upsert(
+        let evicted = st.entries.upsert(
             |k| k.owner == owner && k.path == key_path && k.sha256 == sha256,
             || SnapshotKey {
                 owner: owner.to_owned(),
@@ -522,27 +603,91 @@ impl SnapshotCache {
             SnapshotEntry { snap, stamp },
             |entry| entry.snap.mem_bytes(),
         );
+        st.reconcile_evicted_locked(evicted);
+        st.set_latest_locked(owner, key_path, sha256);
+    }
+
+    /// Return the most-recent full 64-hex SHA-256 read or written by `owner` for `canon_path`.
+    /// Strictly isolated by `owner` (`principal.id`); never returns another principal's snapshot.
+    pub fn latest_sha256_canonical(&self, owner: &str, canon_path: &Path) -> Option<String> {
+        let key_path = normalize_cache_path(canon_path);
+        let st = self.inner.lock().expect("snapshot cache");
+        st.latest.get(owner)?.get(&key_path).cloned()
+    }
+
+    /// Remove `owner`'s latest SHA-256 record for `canon_path` (e.g. after deletion or failed
+    /// rollback) while clearing global freshness stamps across all owners. Never touches other
+    /// owners' latest records so concurrent principals still detect external modifications.
+    pub fn invalidate_owner_path(&self, owner: &str, canon_path: &Path) {
+        let canon = canonicalize_best_effort(canon_path);
+        let key_path = normalize_cache_path(&canon);
+        let mut st = self.inner.lock().expect("snapshot cache");
+        st.remove_owner_latest_locked(owner, &key_path);
+        st.invalidate_fresh_locked(&key_path);
+    }
+
+    /// Record a committed write by `owner` at `canon_path`: updates `owner`'s cached snapshot and
+    /// latest SHA-256 so sequential edits by the same principal do not self-conflict, clears
+    /// global freshness stamps across all owners, and leaves other owners' latest records intact.
+    pub fn record_written_canonical(
+        &self,
+        owner: &str,
+        canon_path: &Path,
+        sha256: &str,
+        bytes: Vec<u8>,
+    ) {
+        let key_path = normalize_cache_path(canon_path);
+        if bytes.len() <= Self::MAX_SINGLE_FILE {
+            let snap = Arc::new(CachedSnapshot::from_raw_bytes(
+                bytes,
+                sha256.to_owned(),
+                None,
+            ));
+            let sha = snap.sha256.clone();
+            let mut st = self.inner.lock().expect("snapshot cache");
+            st.invalidate_fresh_locked(&key_path);
+            let evicted = st.entries.upsert(
+                |k| k.owner == owner && k.path == key_path && k.sha256 == sha,
+                || SnapshotKey {
+                    owner: owner.to_owned(),
+                    path: key_path.clone(),
+                    sha256: sha.clone(),
+                },
+                SnapshotEntry { snap, stamp: None },
+                |entry| entry.snap.mem_bytes(),
+            );
+            st.reconcile_evicted_locked(evicted);
+            st.set_latest_locked(owner, key_path, sha);
+        } else {
+            let mut st = self.inner.lock().expect("snapshot cache");
+            st.invalidate_fresh_locked(&key_path);
+            st.set_latest_locked(owner, key_path, sha256.to_owned());
+        }
+    }
+
+    /// Record a committed write by `owner` at `path` (canonicalizing best-effort).
+    pub fn record_written(&self, owner: &str, path: &Path, sha256: &str, bytes: Vec<u8>) {
+        let canon = canonicalize_best_effort(path);
+        self.record_written_canonical(owner, &canon, sha256, bytes);
+    }
+
+    /// Record only the new SHA-256 for a large (`> MAX_SINGLE_FILE`) committed write by `owner`
+    /// without cloning large file bytes into `entries`, while invalidating global freshness stamps.
+    pub fn record_written_sha256(&self, owner: &str, path: &Path, sha256: &str) {
+        let canon = canonicalize_best_effort(path);
+        let key_path = normalize_cache_path(&canon);
+        let mut st = self.inner.lock().expect("snapshot cache");
+        st.invalidate_fresh_locked(&key_path);
+        st.set_latest_locked(owner, key_path, sha256.to_owned());
     }
 
     /// Clear freshness stamps for `path` across all owners after a file deletion or mutation
     /// so subsequent reads never serve stale cached contents while retaining older bytes for diffs.
     pub fn invalidate_fresh(&self, _owner: &str, path: &Path) {
-        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| {
-            if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-                && let Ok(canon_parent) = std::fs::canonicalize(parent)
-            {
-                canon_parent.join(name)
-            } else {
-                path.to_path_buf()
-            }
-        });
+        let canon = canonicalize_best_effort(path);
         let key_path = normalize_cache_path(&canon);
         let mut st = self.inner.lock().expect("snapshot cache");
-        for (k, entry) in &mut st.entries.items {
-            if paths_match_for_invalidation(&k.path, &key_path) {
-                entry.stamp = None;
-            }
-        }
+        st.invalidate_fresh_locked(&key_path);
     }
 
     /// Return the most-recent cached snapshot for `(owner, canon_path)` if its `FileStamp`
@@ -638,6 +783,18 @@ impl SnapshotCache {
         );
     }
 }
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| {
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+            && let Ok(canon_parent) = std::fs::canonicalize(parent)
+        {
+            canon_parent.join(name)
+        } else {
+            path.to_path_buf()
+        }
+    })
+}
+
 #[cfg(windows)]
 fn normalize_cache_path(p: &Path) -> PathBuf {
     PathBuf::from(

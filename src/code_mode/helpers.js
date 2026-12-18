@@ -3,6 +3,7 @@
 (() => {
   const emitBlock = globalThis.content;
   const emitText = globalThis.text;
+  const emitImage = globalThis.image;
   const iteratorKey = Symbol.iterator;
   const apply = Reflect.apply;
   const construct = Reflect.construct;
@@ -12,12 +13,15 @@
   const MAX_AB_BYTES = 64 * 1024 * 1024;
   const NativeArrayBuffer = globalThis.ArrayBuffer;
   const NativeRangeError = globalThis.RangeError;
+  const NativeTypeError = globalThis.TypeError;
   const NativeNumber = globalThis.Number;
   const NativeString = globalThis.String;
+  const isArray = Array.isArray;
   const objectToString = Object.prototype.toString;
   const defineProperty = Object.defineProperty;
   const setPrototypeOf = Object.setPrototypeOf;
   const freeze = Object.freeze;
+  const objectAssign = Object.assign;
   function assertMaxBytes(bytes) {
     if (bytes > MAX_AB_BYTES) {
       throw new NativeRangeError("Array buffer allocation failed");
@@ -197,16 +201,32 @@
     });
   }
 
+  // Track whether the cell explicitly invoked any output function (`text`, `print`, `console.*`,
+  // `image`, `content`). Even an empty `text("")` or `content([])` counts as explicit output and
+  // suppresses automatic return-value capture at cell completion.
+  let explicitOutputCalled = false;
+
   globalThis.content = function content(value) {
     const iterate =
       typeof value === "string" || value == null ? undefined : value[iteratorKey];
     if (typeof iterate !== "function") {
-      return emitBlock(value);
+      const res = emitBlock(value);
+      explicitOutputCalled = true;
+      return res;
     }
-    const blocks = { [iteratorKey]: () => apply(iterate, value, []) };
+    const iter = apply(iterate, value, []);
+    const blocks = { [iteratorKey]: () => iter };
     for (const block of blocks) {
       emitBlock(block);
+      explicitOutputCalled = true;
     }
+    explicitOutputCalled = true;
+  };
+
+  globalThis.image = function image(...args) {
+    const res = apply(emitImage, undefined, args);
+    explicitOutputCalled = true;
+    return res;
   };
 
   function formatArg(v) {
@@ -234,25 +254,29 @@
     return out;
   }
 
+  function emitSingleValue(v) {
+    if (
+      v === null ||
+      v === undefined ||
+      typeof v === "string" ||
+      typeof v === "boolean" ||
+      typeof v === "number" ||
+      typeof v === "bigint"
+    ) {
+      return emitText(v);
+    }
+    return emitText(formatArg(v));
+  }
+
   // Variadic text(...args): single-arg primitive keeps direct zero-overcopy native fast path;
   // objects/symbols/multi-arg use formatArg so text() and console.log() stay aligned.
   globalThis.text = function text(...args) {
+    explicitOutputCalled = true;
     if (args.length === 0) {
       return emitText(undefined);
     }
     if (args.length === 1) {
-      const v = args[0];
-      if (
-        v === null ||
-        v === undefined ||
-        typeof v === "string" ||
-        typeof v === "boolean" ||
-        typeof v === "number" ||
-        typeof v === "bigint"
-      ) {
-        return emitText(v);
-      }
-      return emitText(formatArg(v));
+      return emitSingleValue(args[0]);
     }
     return emitText(formatArgs(args));
   };
@@ -262,20 +286,364 @@
 
   // Route console methods to text() instead of host stdout.
   globalThis.console = freeze({
-    log: (...args) => emitText(formatArgs(args)),
-    info: (...args) => emitText(formatArgs(args)),
-    warn: (...args) => emitText(formatArgs(args)),
-    error: (...args) => emitText(formatArgs(args)),
-    debug: (...args) => emitText(formatArgs(args)),
+    log: (...args) => {
+      explicitOutputCalled = true;
+      return emitText(formatArgs(args));
+    },
+    info: (...args) => {
+      explicitOutputCalled = true;
+      return emitText(formatArgs(args));
+    },
+    warn: (...args) => {
+      explicitOutputCalled = true;
+      return emitText(formatArgs(args));
+    },
+    error: (...args) => {
+      explicitOutputCalled = true;
+      return emitText(formatArgs(args));
+    },
+    debug: (...args) => {
+      explicitOutputCalled = true;
+      return emitText(formatArgs(args));
+    },
   });
+
+  function emitReturnValue(value) {
+    if (explicitOutputCalled || value === undefined) {
+      return;
+    }
+    return emitSingleValue(value);
+  }
+
+  // Deterministic `tools` Proxy (single-arg shortcuts + unknown-tool guidance) and `inDir(dir)`.
+  const WINDOWS_ABS_RE = /^[A-Za-z]:[\\/]/;
+  const FILE_URI_RE = /^file:\/\//i;
+  const CWD_TOOLS = new Set([
+    "read",
+    "read_many",
+    "glob",
+    "grep",
+    "write",
+    "edit",
+    "apply_patch",
+    "delete",
+    "rename",
+    "shell",
+    "tasks",
+    "recover",
+    "terminal_open",
+  ]);
+  const TOOL_ALIASES = setPrototypeOf(
+    {
+      ls: ["read", "glob"],
+      dir: ["read", "glob"],
+      list: ["read", "glob"],
+      readdir: ["read", "glob"],
+      cat: ["read"],
+      open: ["read"],
+      read_file: ["read"],
+      readfile: ["read"],
+      view: ["read"],
+      rg: ["grep"],
+      search: ["grep"],
+      grep_files: ["grep"],
+      grepfiles: ["grep"],
+      ripgrep: ["grep"],
+      find: ["glob"],
+      find_files: ["glob"],
+      findfiles: ["glob"],
+      glob_files: ["glob"],
+      globfiles: ["glob"],
+      bash: ["shell"],
+      sh: ["shell"],
+      exec: ["shell"],
+      run: ["shell"],
+      cmd: ["shell"],
+      command: ["shell"],
+      pwsh: ["shell"],
+      powershell: ["shell"],
+      rm: ["delete"],
+      remove: ["delete"],
+      unlink: ["delete"],
+      del: ["delete"],
+      mv: ["rename"],
+      move: ["rename"],
+      patch: ["apply_patch"],
+      write_file: ["write"],
+      writefile: ["write"],
+      save: ["write"],
+      edit_file: ["edit"],
+      editfile: ["edit"],
+      replace: ["edit"],
+    },
+    null,
+  );
+  const DIR_LIST_ALIASES = new Set(["ls", "dir", "list", "readdir"]);
+
+  function isAbsPath(p) {
+    return (
+      p.startsWith("/") ||
+      p.startsWith("\\") ||
+      WINDOWS_ABS_RE.test(p) ||
+      p === "~" ||
+      p.startsWith("~/") ||
+      p.startsWith("~\\") ||
+      FILE_URI_RE.test(p)
+    );
+  }
+
+  function joinDir(base, sub) {
+    if (isAbsPath(sub)) {
+      return sub;
+    }
+    let s = sub;
+    while (s.startsWith("./") || s.startsWith(".\\")) {
+      s = s.slice(2);
+    }
+    if (s === ".") {
+      s = "";
+    }
+    s = s.replace(/\/{2,}/g, "/");
+    if (base === "." || base === "./" || base === ".\\") {
+      return s || ".";
+    }
+    if (!s) {
+      return base;
+    }
+    let b = base;
+    while (
+      b.length > 1 &&
+      (b.endsWith("/") || b.endsWith("\\")) &&
+      !(b.length === 3 && WINDOWS_ABS_RE.test(b))
+    ) {
+      b = b.slice(0, -1);
+    }
+    const sep = b.endsWith("/") || b.endsWith("\\") ? "" : "/";
+    return `${b}${sep}${s}`;
+  }
+
+  function validateDirArg(dir) {
+    if (typeof dir !== "string" || dir.trim().length === 0) {
+      throw new NativeTypeError("inDir(dir) requires a non-empty string path");
+    }
+    return dir;
+  }
+
+  function wrapTools() {
+    const rawTools = globalThis.tools;
+    const rawMap = setPrototypeOf({}, null);
+    if (rawTools && typeof rawTools === "object") {
+      for (const name of objectKeys(rawTools)) {
+        const fn = rawTools[name];
+        if (typeof fn === "function") {
+          rawMap[name] = fn;
+        }
+      }
+      freeze(rawTools);
+    }
+    freeze(rawMap);
+
+    const availNames = objectKeys(rawMap);
+    const availSummary = availNames.length > 0 ? availNames.join(", ") : "(none)";
+
+    let sigByName = null;
+    function getSigByName() {
+      if (sigByName === null) {
+        sigByName = setPrototypeOf({}, null);
+        const allToolsList = isArray(globalThis.ALL_TOOLS) ? globalThis.ALL_TOOLS : [];
+        for (const t of allToolsList) {
+          if (t && typeof t.name === "string" && typeof t.signature === "string" && t.signature) {
+            sigByName[t.name] = t.signature;
+          }
+        }
+      }
+      return sigByName;
+    }
+
+    function formatSuggestedTool(name) {
+      const sig = getSigByName()[name];
+      return sig ? `tools.${sig}` : `tools.${name}`;
+    }
+
+    function unknownToolError(prop) {
+      const propStr = NativeString(prop);
+      const lower = propStr.toLowerCase();
+      const targets = TOOL_ALIASES[lower];
+      if (targets) {
+        const available = [];
+        for (const name of targets) {
+          if (apply(hasOwn, rawMap, [name])) {
+            available.push(name);
+          }
+        }
+        if (available.length > 0) {
+          if (
+            apply(setHas, DIR_LIST_ALIASES, [lower]) &&
+            available.length === 2 &&
+            available[0] === "read" &&
+            available[1] === "glob"
+          ) {
+            return new NativeTypeError(
+              `Unknown tool tools.${propStr}. Use ${formatSuggestedTool("read")} (for directory listing) or ${formatSuggestedTool("glob")}.`,
+            );
+          }
+          const formatted = available.map(formatSuggestedTool).join(" or ");
+          return new NativeTypeError(`Unknown tool tools.${propStr}. Use ${formatted}.`);
+        }
+        const targetList = targets.map((n) => `tools.${n}`).join(" / ");
+        return new NativeTypeError(
+          `Unknown tool tools.${propStr}. ${targetList} is not available in this cell. Available tools: ${availSummary}`,
+        );
+      }
+      return new NativeTypeError(
+        `Unknown tool tools.${propStr}. Available tools: ${availSummary}`,
+      );
+    }
+
+    function invokeTool(toolName, args, scopedDir) {
+      let targetName = toolName;
+      let payload = args.length > 0 ? args[0] : undefined;
+
+      if (toolName === "read") {
+        if (typeof payload === "string") {
+          payload = { path: payload };
+        } else if (isArray(payload)) {
+          if (!apply(hasOwn, rawMap, ["read_many"])) {
+            throw new NativeTypeError(
+              "tools.read(string[]) requires tools.read_many, which is unavailable or not permitted in this cell",
+            );
+          }
+          targetName = "read_many";
+          payload = { paths: payload };
+        }
+      } else if (toolName === "glob" && typeof payload === "string") {
+        payload = { pattern: payload };
+      } else if (toolName === "shell" && typeof payload === "string") {
+        payload = { command: payload };
+      } else if (toolName === "delete" && typeof payload === "string") {
+        payload = { path: payload };
+      } else if (
+        toolName === "rename" &&
+        args.length >= 2 &&
+        typeof args[0] === "string" &&
+        typeof args[1] === "string"
+      ) {
+        payload = { from: args[0], to: args[1] };
+      }
+
+      if (scopedDir !== null && apply(setHas, CWD_TOOLS, [targetName])) {
+        if (payload === undefined || payload === null) {
+          payload = { cwd: scopedDir };
+        } else if (typeof payload === "object" && !isArray(payload)) {
+          const existingCwd = payload.cwd;
+          if (
+            (targetName === "glob" || targetName === "grep") &&
+            typeof payload.dir === "string"
+          ) {
+            const cwdEmpty =
+              existingCwd === undefined ||
+              (typeof existingCwd === "string" && existingCwd.trim() === "");
+            if (cwdEmpty) {
+              const trimmedDir = payload.dir.trim();
+              const copy = objectAssign({}, payload, {
+                cwd: trimmedDir === "" ? scopedDir : joinDir(scopedDir, trimmedDir),
+              });
+              delete copy.dir;
+              payload = copy;
+            }
+          } else if (existingCwd === undefined || existingCwd === null) {
+            payload = objectAssign({}, payload, { cwd: scopedDir });
+          } else if (typeof existingCwd === "string") {
+            const trimmedCwd = existingCwd.trim();
+            payload = objectAssign({}, payload, {
+              cwd: trimmedCwd === "" ? scopedDir : joinDir(scopedDir, trimmedCwd),
+            });
+          }
+        }
+      }
+
+      return apply(rawMap[targetName], undefined, payload === undefined ? [] : [payload]);
+    }
+
+    function createToolsView(scopedDir) {
+      const wrappedTarget = {};
+      for (const name of availNames) {
+        wrappedTarget[name] = function (...args) {
+          return invokeTool(name, args, scopedDir);
+        };
+      }
+      freeze(wrappedTarget);
+
+      const nestedInDir =
+        scopedDir === null
+          ? undefined
+          : function inDir(sub) {
+              return createToolsView(joinDir(scopedDir, validateDirArg(sub)));
+            };
+
+      return new Proxy(
+        wrappedTarget,
+        setPrototypeOf(
+          {
+            get(target, prop) {
+              if (typeof prop === "symbol" || apply(hasOwn, target, [prop])) {
+                return reflectGet(target, prop, target);
+              }
+              if (scopedDir !== null && prop === "inDir") {
+                return nestedInDir;
+              }
+              if (
+                prop === "then" ||
+                prop === "toJSON" ||
+                prop === "inspect" ||
+                prop === "$$typeof"
+              ) {
+                return undefined;
+              }
+              if (prop === "valueOf" || prop === "toString" || prop === "constructor") {
+                return reflectGet(target, prop, target);
+              }
+              throw unknownToolError(prop);
+            },
+            set() {
+              return false;
+            },
+            defineProperty() {
+              return false;
+            },
+            deleteProperty() {
+              return false;
+            },
+          },
+          null,
+        ),
+      );
+    }
+
+    const rootTools = createToolsView(null);
+    defineProperty(globalThis, "tools", {
+      value: rootTools,
+      writable: false,
+      enumerable: true,
+      configurable: false,
+    });
+    defineProperty(globalThis, "inDir", {
+      value: function inDir(dir) {
+        return createToolsView(validateDirArg(dir));
+      },
+      writable: false,
+      enumerable: true,
+      configurable: false,
+    });
+  }
 
   // Synchronous on-demand tool documentation helper backed by `ALL_TOOLS`.
   function formatToolDoc(t) {
     let out = `tools.${t.signature}\n  ${t.description}`;
-    if (Array.isArray(t.params) && t.params.length > 0) {
+    if (isArray(t.params) && t.params.length > 0) {
       out += "\n  Params:";
       for (const p of t.params) {
-        if (Array.isArray(p) && p.length >= 2) {
+        if (isArray(p) && p.length >= 2) {
           out += `\n    - ${p[0]}: ${p[1]}`;
         }
       }
@@ -284,7 +652,7 @@
   }
 
   globalThis.help = function help(nameOrPrefix) {
-    const list = Array.isArray(globalThis.ALL_TOOLS) ? globalThis.ALL_TOOLS : [];
+    const list = isArray(globalThis.ALL_TOOLS) ? globalThis.ALL_TOOLS : [];
     const raw = nameOrPrefix === undefined || nameOrPrefix === null ? "" : NativeString(nameOrPrefix).trim();
     if (!raw) {
       const hot = [];
@@ -369,13 +737,13 @@
 
   async function stream_settled(promises, emit) {
     if (typeof emit !== "function") {
-      throw new TypeError("stream_settled requires a callback");
+      throw new NativeTypeError("stream_settled requires a callback");
     }
     for await (const result of as_settled(promises)) {
       await emit(result);
     }
   }
 
-  Object.assign(globalThis, { as_settled, stream_settled });
-  return installInputs;
+  objectAssign(globalThis, { as_settled, stream_settled });
+  return { installInputs, wrapTools, emitReturnValue };
 })();

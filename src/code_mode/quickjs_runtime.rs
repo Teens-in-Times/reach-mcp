@@ -389,12 +389,15 @@ fn run_quickjs_cell(
             state: &state,
         };
 
-        if let Err(err) = install_globals(&ctx, &state, &spec.inputs) {
-            state.borrow_mut().send_result(Some(err));
-            return;
-        }
+        let emit_return_fn = match install_globals(&ctx, &state, &spec.inputs) {
+            Ok(f) => f,
+            Err(err) => {
+                state.borrow_mut().send_result(Some(err));
+                return;
+            }
+        };
 
-        drive_quickjs(&ctx, &state, &spec.source, &command_rx);
+        drive_quickjs(&ctx, &state, &spec.source, &emit_return_fn, &command_rx);
     });
     rt.set_host_promise_rejection_tracker(None);
 }
@@ -1217,7 +1220,7 @@ fn install_globals<'js>(
     ctx: &Ctx<'js>,
     state: &Rc<RefCell<QjsState<'js>>>,
     inputs: &[(String, String)],
-) -> Result<(), String> {
+) -> Result<Function<'js>, String> {
     let global = ctx.globals();
     for forbidden in ["console", "Atomics", "SharedArrayBuffer", "WebAssembly"] {
         let _ = global.remove(forbidden);
@@ -1226,20 +1229,26 @@ fn install_globals<'js>(
     let enabled = Arc::clone(&state.borrow().enabled_tools);
     let all_tools_json = serialize_all_tools(&enabled)?;
 
-    (move || -> rquickjs::Result<()> {
+    (move || -> rquickjs::Result<Function<'js>> {
         install_output_globals(ctx, &global, state)?;
         install_store_globals(ctx, &global, state)?;
         install_control_and_timer_globals(ctx, &global, state)?;
         install_tools_globals(ctx, &global, state, &enabled, &all_tools_json)?;
 
-        // Run shared helpers.js and install frozen strict INPUTS proxy.
-        let installer: Function<'js> = ctx.eval(include_str!("helpers.js"))?;
+        // Run shared helpers.js, wrap tools with Proxy/shortcuts/inDir, and install strict INPUTS proxy.
+        let hooks: Object<'js> = ctx.eval(include_str!("helpers.js"))?;
+        let install_inputs_fn: Function<'js> = hooks.get("installInputs")?;
+        let wrap_tools_fn: Function<'js> = hooks.get("wrapTools")?;
+        let emit_return_fn: Function<'js> = hooks.get("emitReturnValue")?;
+
+        wrap_tools_fn.call::<_, ()>(())?;
+
         let raw_inputs = Object::new_proto(ctx.clone(), None)?;
         for (k, v) in inputs {
             raw_inputs.set(k.as_str(), v.as_str())?;
         }
-        installer.call::<_, ()>((raw_inputs,))?;
-        Ok(())
+        install_inputs_fn.call::<_, ()>((raw_inputs,))?;
+        Ok(emit_return_fn)
     })()
     .map_err(|e| format_qjs_err(ctx, e))
 }
@@ -1259,6 +1268,7 @@ fn check_module_done<'js>(
     ctx: &Ctx<'js>,
     state: &Rc<RefCell<QjsState<'js>>>,
     module_promise: &rquickjs::Promise<'js>,
+    emit_return_fn: &Function<'js>,
 ) -> Option<Option<String>> {
     if let Some(res) = check_stopped(state) {
         return Some(res);
@@ -1284,7 +1294,23 @@ fn check_module_done<'js>(
                 .try_borrow_mut()
                 .ok()
                 .and_then(|mut ur| ur.take_error());
-            Some(err)
+            if err.is_some() {
+                return Some(err);
+            }
+            if let Some(Ok(val)) = module_promise.result::<Value<'js>>()
+                && !val.is_undefined()
+            {
+                if let Err(call_err) = emit_return_fn.call::<_, ()>((val,)) {
+                    if let Some(res) = check_stopped(state) {
+                        return Some(res);
+                    }
+                    return Some(Some(format_qjs_err(ctx, call_err)));
+                }
+                if let Some(res) = check_stopped(state) {
+                    return Some(res);
+                }
+            }
+            Some(None)
         }
         PromiseState::Rejected => {
             if let Some(Err(QjsError::Exception)) = module_promise.result::<Value<'js>>() {
@@ -1357,13 +1383,45 @@ fn finish_with_qjs_err<'js>(ctx: &Ctx<'js>, state: &Rc<RefCell<QjsState<'js>>>, 
     state.borrow_mut().send_result(err_text);
 }
 
+fn evaluate_cell_script<'js>(
+    ctx: &Ctx<'js>,
+    state: &Rc<RefCell<QjsState<'js>>>,
+    source: &str,
+) -> rquickjs::Result<rquickjs::Promise<'js>> {
+    let mut compiled: Option<Function<'js>> = None;
+    if let Some(expr_src) = wrap_cell_expression_fn(source) {
+        match ctx.eval::<Function<'js>, _>(expr_src) {
+            Ok(func) => compiled = Some(func),
+            Err(QjsError::Allocation) => return Err(QjsError::Allocation),
+            Err(err) => {
+                if state.borrow().exit_requested
+                    || state.borrow().terminated_flag.load(Ordering::Acquire)
+                {
+                    return Err(err);
+                }
+                // Discard expression-mode SyntaxError and fall back to statement mode.
+                let _ = ctx.catch();
+            }
+        }
+    }
+    let func = match compiled {
+        Some(f) => f,
+        None => {
+            let stmt_src = wrap_cell_statement_fn(source);
+            ctx.eval::<Function<'js>, _>(stmt_src)?
+        }
+    };
+    func.call(())
+}
+
 fn drive_quickjs<'js>(
     ctx: &Ctx<'js>,
     state: &Rc<RefCell<QjsState<'js>>>,
     source: &str,
+    emit_return_fn: &Function<'js>,
     command_rx: &std_mpsc::Receiver<RuntimeCommand>,
 ) {
-    let module_promise = match Module::evaluate(ctx.clone(), "exec_main.mjs", source.as_bytes()) {
+    let module_promise = match evaluate_cell_script(ctx, state, source) {
         Ok(p) => p,
         Err(err) => {
             finish_with_qjs_err(ctx, state, err);
@@ -1371,7 +1429,7 @@ fn drive_quickjs<'js>(
         }
     };
 
-    if let Some(err_opt) = check_module_done(ctx, state, &module_promise) {
+    if let Some(err_opt) = check_module_done(ctx, state, &module_promise, emit_return_fn) {
         state.borrow_mut().send_result(err_opt);
         return;
     }
@@ -1390,7 +1448,7 @@ fn drive_quickjs<'js>(
                 finish_with_qjs_err(ctx, state, err);
                 return;
             }
-            if let Some(err_opt) = check_module_done(ctx, state, &module_promise) {
+            if let Some(err_opt) = check_module_done(ctx, state, &module_promise, emit_return_fn) {
                 state.borrow_mut().send_result(err_opt);
                 return;
             }
@@ -1449,7 +1507,7 @@ fn drive_quickjs<'js>(
                 }
             }
         }
-        if let Some(err_opt) = check_module_done(ctx, state, &module_promise) {
+        if let Some(err_opt) = check_module_done(ctx, state, &module_promise, emit_return_fn) {
             state.borrow_mut().send_result(err_opt);
             return;
         }

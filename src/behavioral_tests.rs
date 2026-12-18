@@ -1392,28 +1392,57 @@ async fn phase2_grep_snippet_context_bounds_and_edit_diagnostics() {
     assert!(g0["matches"][0].get("before").is_none());
     assert!(g0["matches"][0].get("after").is_none());
 
-    let g25 = h
-        .hand
-        .execute_for(
-            &full,
-            "Grep",
-            json!({ "pattern": "line_15_content", "path": "sample.txt", "context": 25 }),
-        )
-        .await;
-    assert!(g25.is_ok(), "context=25 should be accepted");
+    let g25 = reply_json(
+        &h.hand
+            .execute_for(
+                &full,
+                "Grep",
+                json!({ "pattern": "line_15_content", "path": "sample.txt", "context": 25 }),
+            )
+            .await
+            .expect("context=25 should be accepted"),
+    );
 
-    let g26 = h
+    // Upper bound > 25 is deterministically clamped to 25 (matching context=25 output).
+    let g26 = reply_json(
+        &h.hand
+            .execute_for(
+                &full,
+                "Grep",
+                json!({ "pattern": "line_15_content", "path": "sample.txt", "context": 26 }),
+            )
+            .await
+            .expect("context=26 should clamp to 25 and succeed"),
+    );
+    assert_eq!(
+        g26["matches"][0]["snippet"], g25["matches"][0]["snippet"],
+        "context=26 must execute clamped to 25"
+    );
+
+    // Negative and non-integer context values are still rejected.
+    let g_neg = h
         .hand
         .execute_for(
             &full,
             "Grep",
-            json!({ "pattern": "line_15_content", "path": "sample.txt", "context": 26 }),
+            json!({ "pattern": "line_15_content", "path": "sample.txt", "context": -1 }),
         )
         .await
         .err()
-        .expect("context=26 must fail");
-    assert_eq!(g26.code, crate::error::Code::InvalidArguments);
-    assert!(g26.message.contains("got 26"), "{}", g26.message);
+        .expect("context=-1 must fail");
+    assert_eq!(g_neg.code, crate::error::Code::InvalidArguments);
+
+    let g_float = h
+        .hand
+        .execute_for(
+            &full,
+            "Grep",
+            json!({ "pattern": "line_15_content", "path": "sample.txt", "context": 2.5 }),
+        )
+        .await
+        .err()
+        .expect("non-integer context must fail");
+    assert_eq!(g_float.code, crate::error::Code::InvalidArguments);
 
     // Sequence out-of-range includes `got N`
     let empty_paths = h
@@ -1462,8 +1491,8 @@ async fn phase2_grep_snippet_context_bounds_and_edit_diagnostics() {
     assert!(err_msg.contains("batch.rs"), "{err_msg}");
     assert!(err_msg.contains("edits[1]"), "{err_msg}");
     assert!(
-        err_msg.contains("6: fn item_06()") && err_msg.contains("16: fn item_16()"),
-        "expected 11-line diagnostic window (lines 6..=16): {err_msg}"
+        err_rec.contains("6: fn item_06()") && err_rec.contains("16: fn item_16()"),
+        "expected 11-line diagnostic window (lines 6..=16) in recovery: {err_rec}"
     );
     assert!(
         err_rec.contains("SHA-256 matched"),
@@ -1488,9 +1517,13 @@ async fn phase2_grep_snippet_context_bounds_and_edit_diagnostics() {
     let wj = reply_json(&wo_reply);
     assert_eq!(wj["status"], "failed", "{wj}");
     let wo_msg = wj["error"]["message"].as_str().unwrap();
+    let wo_rec = wj["error"]["recovery"].as_str().unwrap();
     assert!(
-        !wo_msg.contains("fn item_10()") && !wo_msg.contains("value_06"),
-        "write-only credential must not leak file lines: {wo_msg}"
+        !wo_msg.contains("fn item_10()")
+            && !wo_msg.contains("value_06")
+            && !wo_rec.contains("fn item_10()")
+            && !wo_rec.contains("value_06"),
+        "write-only credential must not leak file lines: msg={wo_msg} rec={wo_rec}"
     );
 
     // 4. AmbiguousMatch lists up to 8 1-based line numbers (+ `, ...` when > 8)
@@ -1613,5 +1646,657 @@ async fn phase2_grep_snippet_context_bounds_and_edit_diagnostics() {
         wo_create_err.message.contains("existing file"),
         "Write(Create) conflict should not be overwritten as Edit: {}",
         wo_create_err.message
+    );
+}
+
+#[tokio::test]
+async fn wave2_b_normalization_aliases_conflicts_clamps_and_did_you_mean() {
+    let h = Harness::new();
+    let full = h.issue("wave2-b", &["*"], vec![]);
+
+    std::fs::create_dir_all(h.root.join("sub")).unwrap();
+    let body_70 = (1..=70)
+        .map(|i| format!("row_{i:02}_body"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(h.root.join("sub/lines.txt"), &body_70).unwrap();
+    std::fs::write(h.root.join("sub/other.txt"), "hello world\n").unwrap();
+    std::fs::write(h.root.join("sub/del.txt"), "bye\n").unwrap();
+    std::fs::write(h.root.join("sub/old.txt"), "move me\n").unwrap();
+
+    // 1. High-frequency aliases across Read, ReadMany, Glob, Grep, Shell, Edit (single & edits[]), Write, Delete, Rename.
+    let r = reply_json(
+        &h.hand
+            .execute_for(
+                &full,
+                "Read",
+                json!({ "file_path": "  sub/lines.txt  ", "start_line": 3, "max_lines": 2 }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert!(
+        r["text"].as_str().unwrap().contains("3: row_03_body"),
+        "{r}"
+    );
+    assert!(
+        r["text"].as_str().unwrap().contains("4: row_04_body"),
+        "{r}"
+    );
+
+    let rm = reply_json(
+        &h.hand
+            .execute_for(
+                &full,
+                "ReadMany",
+                json!({ "files": ["sub/lines.txt", "sub/other.txt"], "lines": 5000, "depth": 10 }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(rm["files"].as_array().unwrap().len(), 2, "{rm}");
+
+    let gl = reply_json(
+        &h.hand
+            .execute_for(&full, "Glob", json!({ "glob": "*.txt", "dir": "sub" }))
+            .await
+            .unwrap(),
+    );
+    assert!(gl["matches"].as_array().unwrap().len() >= 4, "{gl}");
+
+    let gr = reply_json(
+        &h.hand
+            .execute_for(
+                &full,
+                "Grep",
+                json!({ "query": "row_35_body", "dir": "sub", "include": "*.txt", "context": 99 }),
+            )
+            .await
+            .unwrap(),
+    );
+    let snip = gr["matches"][0]["snippet"].as_str().unwrap();
+    assert!(
+        snip.contains(" 10: row_10_body"),
+        "clamped 25 lines before 35 should include L10: {snip}"
+    );
+    assert!(
+        snip.contains(" 60: row_60_body"),
+        "clamped 25 lines after 35 should include L60: {snip}"
+    );
+    assert!(
+        !snip.contains("  9: row_09_body"),
+        "context=99 must clamp to 25 (no L9): {snip}"
+    );
+    assert!(
+        !snip.contains(" 61: row_61_body"),
+        "context=99 must clamp to 25 (no L61): {snip}"
+    );
+
+    let sh = reply_json(
+        &h.hand
+            .execute_for(
+                &full,
+                "Shell",
+                json!({ "cmd": "echo alias_shell_ok", "timeout": 10 }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert!(
+        sh["stdout"].as_str().unwrap().contains("alias_shell_ok"),
+        "{sh}"
+    );
+
+    let other_sha = crate::files::hash(b"hello world\n");
+    let ed_batch = reply_json(
+        &h.hand
+            .execute_for(
+                &full,
+                "Edit",
+                json!({
+                    "file": "sub/other.txt",
+                    "sha256": &other_sha[..16],
+                    "edits": [{ "old_text": "hello", "new_text": "HELLO" }]
+                }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(ed_batch["status"], "completed", "{ed_batch}");
+    assert_eq!(
+        std::fs::read_to_string(h.root.join("sub/other.txt")).unwrap(),
+        "HELLO world\n"
+    );
+
+    let wr = reply_json(
+        &h.hand
+            .execute_for(
+                &full,
+                "Write",
+                json!({ "file_path": "sub/created.txt", "mode": "create", "text": "created_via_alias\n" }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(wr["status"], "completed", "{wr}");
+    assert_eq!(
+        std::fs::read_to_string(h.root.join("sub/created.txt")).unwrap(),
+        "created_via_alias\n"
+    );
+
+    let del_sha = crate::files::hash(b"bye\n");
+    let del = reply_json(
+        &h.hand
+            .execute_for(
+                &full,
+                "Delete",
+                json!({ "file": "sub/del.txt", "sha256": &del_sha[..16] }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(del["status"], "completed", "{del}");
+    assert!(!h.root.join("sub/del.txt").exists());
+
+    let old_sha = crate::files::hash(b"move me\n");
+    let ren = reply_json(
+        &h.hand
+            .execute_for(
+                &full,
+                "Rename",
+                json!({ "src": "sub/old.txt", "dest": "sub/new.txt", "sha256": &old_sha[..16] }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(ren["status"], "completed", "{ren}");
+    assert!(!h.root.join("sub/old.txt").exists());
+    assert!(h.root.join("sub/new.txt").exists());
+
+    // 2. Conflict rejection when canonical and alias (or two aliases) are passed together.
+    for (op, args) in [
+        (
+            "Read",
+            json!({ "path": "sub/lines.txt", "file_path": "sub/other.txt" }),
+        ),
+        ("Shell", json!({ "command": "echo a", "cmd": "echo b" })),
+        (
+            "Edit",
+            json!({ "path": "sub/other.txt", "old_string": "a", "old_text": "b", "new_string": "c" }),
+        ),
+        (
+            "Edit",
+            json!({ "path": "sub/other.txt", "edits": [{ "old": "a", "old_text": "b", "new": "c" }] }),
+        ),
+    ] {
+        let err = h.call_err(&full, op, args).await;
+        assert_eq!(err.code, Code::InvalidArguments, "{op}: {err:?}");
+        assert!(
+            err.message.contains("Conflicting arguments"),
+            "{op}: {}",
+            err.message
+        );
+    }
+
+    // 3. Shell `timeout > 300` red-line error vs `wait_seconds: 999` clamp to 300.
+    let timeout_err = h
+        .call_err(&full, "Shell", json!({ "cmd": "echo hi", "timeout": 5000 }))
+        .await;
+    assert_eq!(timeout_err.code, Code::InvalidArguments);
+    assert!(
+        timeout_err.message.contains("seconds")
+            && timeout_err.message.contains("300")
+            && timeout_err.message.contains("timeout_seconds"),
+        "{}",
+        timeout_err.message
+    );
+
+    let decoded_wait = crate::operation::Operation::decode(
+        "Shell",
+        json!({ "command": "echo clamped_wait", "wait_seconds": 999 }),
+    )
+    .unwrap();
+    let crate::operation::Operation::Shell(shell_args) = decoded_wait else {
+        panic!("expected Shell");
+    };
+    assert_eq!(shell_args.wait_seconds.unwrap().get(), 300);
+
+    let clamped_shell = reply_json(
+        &h.hand
+            .execute_for(
+                &full,
+                "Shell",
+                json!({ "command": "echo clamped_wait", "wait_seconds": 999 }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert!(
+        clamped_shell["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("clamped_wait"),
+        "{clamped_shell}"
+    );
+
+    // 4. Unknown field `Did you mean` + full TS signature in Failure.recovery.
+    let pat_err = h
+        .call_err(&full, "Read", json!({ "pat": "sub/lines.txt" }))
+        .await;
+    assert_eq!(pat_err.code, Code::InvalidArguments);
+    assert!(
+        pat_err.recovery.contains("Did you mean 'path'?") && pat_err.recovery.contains("read("),
+        "unexpected recovery for `pat`: {}",
+        pat_err.recovery
+    );
+
+    let old_err = h
+        .call_err(
+            &full,
+            "Edit",
+            json!({ "path": "sub/other.txt", "old_strng": "HELLO", "new_string": "hi" }),
+        )
+        .await;
+    assert_eq!(old_err.code, Code::InvalidArguments);
+    assert!(
+        old_err.recovery.contains("Did you mean 'old_string'?")
+            && old_err.recovery.contains("edit("),
+        "unexpected recovery for `old_strng`: {}",
+        old_err.recovery
+    );
+
+    // 5. Upper-bound clamps succeed (`limit=5000`, `depth=10`) while lower-bound illegals fail (`limit=0`, `depth=0`, `context=-1`).
+    let clamped_read = h
+        .hand
+        .execute_for(
+            &full,
+            "Read",
+            json!({ "path": "sub", "limit": 5000, "depth": 10 }),
+        )
+        .await;
+    assert!(
+        clamped_read.is_ok(),
+        "limit=5000/depth=10 must clamp and succeed"
+    );
+
+    for (op, args) in [
+        ("Read", json!({ "path": "sub/lines.txt", "limit": 0 })),
+        ("Read", json!({ "path": "sub", "depth": 0 })),
+        (
+            "Grep",
+            json!({ "pattern": "row", "path": "sub/lines.txt", "context": -1 }),
+        ),
+    ] {
+        let err = h.call_err(&full, op, args).await;
+        assert_eq!(err.code, Code::InvalidArguments, "{op}: {err:?}");
+    }
+}
+
+#[tokio::test]
+async fn wave2_d_implicit_occ_same_principal_external_conflict_and_preview() {
+    let h = Harness::new();
+    let alice = h.issue("alice-occ", &["*"], vec![]);
+
+    // 1. Same principal: Read -> consecutive Edits without expected_sha256 both succeed.
+    let target = h.root.join("doc.txt");
+    std::fs::write(&target, "v1\nline2\n").unwrap();
+    h.hand
+        .execute_for(&alice, "Read", json!({ "path": "doc.txt" }))
+        .await
+        .unwrap();
+
+    let e1 = reply_json(
+        &h.hand
+            .execute_for(
+                &alice,
+                "Edit",
+                json!({ "path": "doc.txt", "old_string": "v1", "new_string": "v2" }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(e1["status"], "completed", "{e1}");
+
+    let e2 = reply_json(
+        &h.hand
+            .execute_for(
+                &alice,
+                "Edit",
+                json!({ "path": "doc.txt", "old_string": "v2", "new_string": "v3" }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(e2["status"], "completed", "{e2}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "v3\nline2\n");
+
+    // 2. preview: true must NOT pollute snapshot cache.
+    let prev_edit = reply_json(
+        &h.hand
+            .execute_for(
+                &alice,
+                "Edit",
+                json!({ "path": "doc.txt", "old_string": "v3", "new_string": "v_preview", "preview": true }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(prev_edit["status"], "preview", "{prev_edit}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "v3\nline2\n");
+
+    let prev_write = reply_json(
+        &h.hand
+            .execute_for(
+                &alice,
+                "Write",
+                json!({ "path": "doc.txt", "mode": "replace", "content": "preview_body\n", "preview": true }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(prev_write["status"], "preview", "{prev_write}");
+
+    // Real Edit after previews still matches v3 without conflict.
+    let after_prev = reply_json(
+        &h.hand
+            .execute_for(
+                &alice,
+                "Edit",
+                json!({ "path": "doc.txt", "old_string": "v3", "new_string": "v4" }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(after_prev["status"], "completed", "{after_prev}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "v4\nline2\n");
+
+    // 3. Same principal: Write(replace), Rename, Delete without expected_sha256 after Read.
+    let w_rep = reply_json(
+        &h.hand
+            .execute_for(
+                &alice,
+                "Write",
+                json!({ "path": "doc.txt", "mode": "replace", "content": "replaced_ok\n" }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(w_rep["status"], "completed", "{w_rep}");
+
+    let ren = reply_json(
+        &h.hand
+            .execute_for(
+                &alice,
+                "Rename",
+                json!({ "from": "doc.txt", "to": "doc2.txt" }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(ren["status"], "completed", "{ren}");
+    assert!(h.root.join("doc2.txt").exists());
+
+    h.hand
+        .execute_for(&alice, "Read", json!({ "path": "doc2.txt" }))
+        .await
+        .unwrap();
+    let del = reply_json(
+        &h.hand
+            .execute_for(&alice, "Delete", json!({ "path": "doc2.txt" }))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(del["status"], "completed", "{del}");
+    assert!(!h.root.join("doc2.txt").exists());
+
+    // 4. External modification after Read triggers Conflict (with conflict diff on Edit) across Edit/Write/Delete/Rename.
+    let raced = h.root.join("raced.txt");
+    std::fs::write(&raced, "orig_line\nkeep_line\n").unwrap();
+    h.hand
+        .execute_for(&alice, "Read", json!({ "path": "raced.txt" }))
+        .await
+        .unwrap();
+    std::fs::write(&raced, "external_change\nkeep_line\n").unwrap();
+
+    let edit_conflict = h
+        .call_err(
+            &alice,
+            "Edit",
+            json!({ "path": "raced.txt", "old_string": "orig_line", "new_string": "mine" }),
+        )
+        .await;
+    assert_eq!(edit_conflict.code, Code::Conflict, "{edit_conflict:?}");
+    assert!(
+        edit_conflict
+            .recovery
+            .contains("Changes since your expected version")
+            && edit_conflict.recovery.contains("-orig_line")
+            && edit_conflict.recovery.contains("+external_change"),
+        "expected unified conflict diff in recovery: {}",
+        edit_conflict.recovery
+    );
+
+    let write_conflict = h
+        .call_err(
+            &alice,
+            "Write",
+            json!({ "path": "raced.txt", "mode": "replace", "content": "overwrite\n" }),
+        )
+        .await;
+    assert_eq!(write_conflict.code, Code::Conflict, "{write_conflict:?}");
+
+    let del_conflict = h
+        .call_err(&alice, "Delete", json!({ "path": "raced.txt" }))
+        .await;
+    assert_eq!(del_conflict.code, Code::Conflict, "{del_conflict:?}");
+
+    let ren_conflict = h
+        .call_err(
+            &alice,
+            "Rename",
+            json!({ "from": "raced.txt", "to": "raced_moved.txt" }),
+        )
+        .await;
+    assert_eq!(ren_conflict.code, Code::Conflict, "{ren_conflict:?}");
+}
+
+#[tokio::test]
+async fn wave2_e_shell_diagnostics_hint_and_extended_error_context() {
+    let h = Harness::new();
+    let scoped = h.issue("wave2-e", &["*"], vec![h.root.clone()]);
+
+    std::fs::create_dir_all(h.root.join("src")).unwrap();
+    std::fs::create_dir_all(h.root.join("pkg")).unwrap();
+    std::fs::create_dir_all(h.root.join("tests")).unwrap();
+    std::fs::write(
+        h.root.join("src/app.ts"),
+        "const ok = 1;\nconst bad: number = 'oops';\nexport { ok, bad };\n",
+    )
+    .unwrap();
+    std::fs::write(
+        h.root.join("src/run.mjs"),
+        "export function go() {\n  throw new Error('node_boom');\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        h.root.join("pkg/main.go"),
+        "package pkg\nfunc Run() {\n\tpanic(\"go_boom\")\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        h.root.join("tests/test_sample.py"),
+        "def test_fail():\n    assert 1 == 2\n",
+    )
+    .unwrap();
+
+    // Outside-root secret file that MUST NEVER leak into error_context.
+    let outside_dir = tempfile::tempdir().unwrap();
+    let secret_file = outside_dir.path().join("secret.mjs");
+    std::fs::write(&secret_file, "const TOP_SECRET_LEAK = 'forbidden';\n").unwrap();
+
+    let to_file_url = |p: &Path| {
+        let canon = crate::policy::clean_path(&std::fs::canonicalize(p).unwrap());
+        let s = canon
+            .to_string_lossy()
+            .replace('\\', "/")
+            .replace(' ', "%20");
+        if s.starts_with('/') {
+            format!("file://{s}")
+        } else {
+            format!("file:///{s}")
+        }
+    };
+    let run_url = to_file_url(&h.root.join("src/run.mjs"));
+    let secret_url = to_file_url(&secret_file);
+
+    // 1. TypeScript + Node.js file:/// URLs + outside-root leak guard through real Shell execution.
+    #[cfg(windows)]
+    let ts_node_cmd = format!(
+        "[Console]::Error.WriteLine(\"src/app.ts(2,7): error TS2322: bad\"); [Console]::Error.WriteLine(\"    at go ({run_url}:2:3)\"); [Console]::Error.WriteLine(\"    at leak ({secret_url}:1:1)\"); exit 1"
+    );
+    #[cfg(not(windows))]
+    let ts_node_cmd = format!(
+        "printf '%s\\n' \"src/app.ts(2,7): error TS2322: bad\" \"    at go ({run_url}:2:3)\" \"    at leak ({secret_url}:1:1)\" >&2; exit 1"
+    );
+    let ts_node_reply = h
+        .hand
+        .execute_for(
+            &scoped,
+            "Shell",
+            json!({ "command": ts_node_cmd, "wait_seconds": 10 }),
+        )
+        .await
+        .unwrap();
+    let ts_node_json = reply_json(&ts_node_reply);
+    let snips1 = ts_node_json["error_context"]
+        .as_array()
+        .expect("error_context array");
+    assert_eq!(
+        snips1.len(),
+        2,
+        "expected TS + Node snippets only (outside blocked): {snips1:?}"
+    );
+    let joined1 = serde_json::to_string(snips1).unwrap();
+    assert!(joined1.contains("const bad: number = 'oops';"), "{joined1}");
+    assert!(
+        joined1.contains("throw new Error('node_boom');"),
+        "{joined1}"
+    );
+    assert!(
+        !joined1.contains("TOP_SECRET_LEAK") && !joined1.contains("secret.mjs"),
+        "outside-root file leaked into error_context: {joined1}"
+    );
+
+    // 2. Go panic + pytest stack traces through real Shell execution.
+    #[cfg(windows)]
+    let go_py_cmd = "[Console]::Error.WriteLine(\"\tpkg/main.go:3 +0x1a\"); [Console]::Error.WriteLine(\"tests/test_sample.py:2: AssertionError\"); exit 1";
+    #[cfg(not(windows))]
+    let go_py_cmd = "printf '%s\\n' '\tpkg/main.go:3 +0x1a' 'tests/test_sample.py:2: AssertionError' >&2; exit 1";
+    let go_py_reply = h
+        .hand
+        .execute_for(
+            &scoped,
+            "Shell",
+            json!({ "command": go_py_cmd, "wait_seconds": 10 }),
+        )
+        .await
+        .unwrap();
+    let go_py_json = reply_json(&go_py_reply);
+    let snips2 = go_py_json["error_context"]
+        .as_array()
+        .expect("error_context array");
+    assert_eq!(snips2.len(), 2, "{snips2:?}");
+    let joined2 = serde_json::to_string(snips2).unwrap();
+    assert!(joined2.contains("go_boom"), "{joined2}");
+    assert!(joined2.contains("assert 1 == 2"), "{joined2}");
+
+    // 3. Diagnostic `hint` rendered on non-zero exit and omitted on exit 0.
+    #[cfg(windows)]
+    let hint_fail_cmd = "[Console]::Error.WriteLine(\"The token '&&' is not a valid statement separator in this version.\"); exit 1";
+    #[cfg(not(windows))]
+    let hint_fail_cmd = "printf '%s\\n' \"The token '&&' is not a valid statement separator in this version.\" >&2; exit 1";
+    let hint_fail_reply = h
+        .hand
+        .execute_for(
+            &scoped,
+            "Shell",
+            json!({ "command": hint_fail_cmd, "wait_seconds": 10 }),
+        )
+        .await
+        .unwrap();
+    let hint_fail_json = reply_json(&hint_fail_reply);
+    assert!(
+        hint_fail_json["hint"]
+            .as_str()
+            .is_some_and(|s| s.contains("PowerShell 5.1 does not support '&&'")),
+        "expected hint on non-zero exit: {hint_fail_json}"
+    );
+    let rendered_fail = format::reply(&hint_fail_reply);
+    assert!(
+        rendered_fail.contains("hint: PowerShell 5.1 does not support '&&'"),
+        "expected rendered hint line: {rendered_fail}"
+    );
+
+    #[cfg(windows)]
+    let hint_ok_cmd = "[Console]::Error.WriteLine(\"The token '&&' is not a valid statement separator in this version.\"); exit 0";
+    #[cfg(not(windows))]
+    let hint_ok_cmd = "printf '%s\\n' \"The token '&&' is not a valid statement separator in this version.\" >&2; exit 0";
+    let hint_ok_reply = h
+        .hand
+        .execute_for(
+            &scoped,
+            "Shell",
+            json!({ "command": hint_ok_cmd, "wait_seconds": 10 }),
+        )
+        .await
+        .unwrap();
+    let hint_ok_json = reply_json(&hint_ok_reply);
+    assert!(
+        hint_ok_json.get("hint").is_none(),
+        "hint must be omitted on exit 0: {hint_ok_json}"
+    );
+    let rendered_ok = format::reply(&hint_ok_reply);
+    assert!(
+        !rendered_ok.contains("hint:"),
+        "rendered reply must omit hint on exit 0: {rendered_ok}"
+    );
+
+    // 4. Direct diagnostic coverage for POSIX env prefix, `<` redirection, missing POSIX tool, and non-match.
+    assert!(
+        crate::context::diagnose_shell_error(
+            Some(ShellKind::Pwsh),
+            Some("FOO=1 cargo test"),
+            Some(1),
+            "The term 'FOO=1' is not recognized as the name of a cmdlet.",
+        )
+        .is_some_and(|h| h.contains("env:"))
+    );
+    assert!(
+        crate::context::diagnose_shell_error(
+            Some(ShellKind::Powershell),
+            Some("cat < in.txt"),
+            Some(1),
+            "The '<' operator is reserved for future use.",
+        )
+        .is_some_and(|h| h.contains("stdin:"))
+    );
+    assert!(
+        crate::context::diagnose_shell_error(
+            Some(ShellKind::Bash),
+            Some("rg foo src/"),
+            Some(127),
+            "bash: line 1: rg: command not found",
+        )
+        .is_some_and(|h| h.contains("'rg'") && h.contains("tools.grep"))
+    );
+    assert!(
+        crate::context::diagnose_shell_error(
+            Some(ShellKind::Bash),
+            Some("rg foo src/"),
+            Some(0),
+            "bash: line 1: rg: command not found",
+        )
+        .is_none()
     );
 }
