@@ -363,10 +363,28 @@ impl BasePolicy {
         self.root_cache.lock().expect("policy root cache").clear();
     }
 
+    /// Return `true` when `config.default_cwd` resolves to an existing directory permitted by
+    /// `Policy::with_base` (and outside denied/protected paths) for `p`.
+    pub fn default_cwd_is_allowed(
+        &self,
+        config: &crate::Config,
+        p: &crate::auth::Principal,
+    ) -> bool {
+        Policy::with_base(self, config, p).is_ok_and(|pol| {
+            pol.check_canonical(&config.default_cwd)
+                .is_ok_and(|canon| canon.is_dir())
+        })
+    }
+
     /// Pick the principal's effective default working directory:
-    /// prefer `config.default_cwd` whenever it is an existing directory permitted by
-    /// `Policy::with_base` (and outside denied/protected paths); in `Allow` mode fall back
-    /// to scanning `p.roots` for the first permitted existing directory before `p.roots[0]`.
+    /// - In `Allow` mode (with non-empty `p.roots`), prefer `config.default_cwd` when it resolves
+    ///   to an existing permitted directory; otherwise fall back to scanning `p.roots` for the
+    ///   first permitted existing directory before `p.roots[0]`.
+    /// - In `Deny` (or `All`) mode, keep returning `config.default_cwd` for signature
+    ///   compatibility without scanning `p.roots`; this does not bypass `denied_paths`, because
+    ///   tool execution still validates `cwd` via `check_canonical` (fail-closed). Callers that
+    ///   need to avoid exposing or assuming a denied default should use
+    ///   [`Self::default_cwd_is_allowed`] or [`Policy::effective_default_cwd_if_allowed`].
     pub fn effective_default_cwd(
         &self,
         config: &crate::Config,
@@ -393,9 +411,40 @@ impl BasePolicy {
 }
 
 impl Policy {
+    /// Return the effective default working directory only if it resolves to an existing
+    /// directory permitted by this `Policy`.
+    /// - Prefer `config.default_cwd` when permitted by `check_canonical`.
+    /// - Only in `Allow` mode fall back to scanning `p.roots` for the first permitted directory.
+    /// - In `Deny` (or `All`) mode, return `None` when `config.default_cwd` is denied or missing.
+    pub fn effective_default_cwd_if_allowed(
+        &self,
+        config: &crate::Config,
+        p: &crate::auth::Principal,
+    ) -> Option<PathBuf> {
+        if self
+            .check_canonical(&config.default_cwd)
+            .is_ok_and(|canon| canon.is_dir())
+        {
+            return Some(config.default_cwd.clone());
+        }
+        if p.path_mode == crate::auth::PathMode::Allow {
+            return p
+                .roots
+                .iter()
+                .find(|r| self.check_canonical(r).is_ok_and(|canon| canon.is_dir()))
+                .cloned();
+        }
+        None
+    }
+
     /// Pick the principal's effective default working directory using this already-constructed
-    /// `Policy`: prefer `config.default_cwd` when it resolves to an existing permitted directory;
-    /// in `Allow` mode fall back to scanning `p.roots` before `p.roots[0]`.
+    /// `Policy`:
+    /// - In `Allow` mode (with non-empty `p.roots`), prefer `config.default_cwd` when it resolves
+    ///   to an existing permitted directory; otherwise fall back to scanning `p.roots` before
+    ///   `p.roots[0]`.
+    /// - In `Deny` (or `All`) mode, keep returning `config.default_cwd` for signature
+    ///   compatibility without scanning `p.roots`; this does not bypass `denied_paths`, because
+    ///   tool execution still validates `cwd` via `check_canonical` (fail-closed).
     pub fn effective_default_cwd(
         &self,
         config: &crate::Config,
@@ -404,16 +453,7 @@ impl Policy {
         if p.path_mode != crate::auth::PathMode::Allow || p.roots.is_empty() {
             return config.default_cwd.clone();
         }
-        let permitted = self
-            .check_canonical(&config.default_cwd)
-            .is_ok_and(|canon| canon.is_dir());
-        if permitted {
-            return config.default_cwd.clone();
-        }
-        p.roots
-            .iter()
-            .find(|r| self.check_canonical(r).is_ok_and(|canon| canon.is_dir()))
-            .cloned()
+        self.effective_default_cwd_if_allowed(config, p)
             .unwrap_or_else(|| p.roots[0].clone())
     }
 
@@ -448,8 +488,10 @@ impl Policy {
             crate::auth::PathMode::All | crate::auth::PathMode::Deny => &[],
         };
         let raw_denied: &[PathBuf] = match path_mode {
-            crate::auth::PathMode::Deny => p.denied_paths.as_slice(),
-            crate::auth::PathMode::All | crate::auth::PathMode::Allow => &[],
+            // Defense-in-depth: merge `p.denied_paths` in `Allow` mode too so malformed
+            // credentials carrying both `roots` and `denied_paths` still fail closed.
+            crate::auth::PathMode::Deny | crate::auth::PathMode::Allow => p.denied_paths.as_slice(),
+            crate::auth::PathMode::All => &[],
         };
         let cache_key = (path_mode, raw_roots.to_vec(), raw_denied.to_vec());
         if let Some((roots, display_roots, denied)) = base
@@ -810,6 +852,7 @@ mod tests {
             roots,
             denied_paths: vec![],
             prompt_mode: None,
+            request_prompt_mode: None,
         };
 
         let p = make_principal(vec![root_a.clone(), root_b.clone()]);
@@ -900,6 +943,7 @@ mod tests {
             roots: vec![denied_root.clone(), missing_root.clone(), good_root.clone()],
             denied_paths: vec![],
             prompt_mode: None,
+            request_prompt_mode: None,
         };
         assert_eq!(base.effective_default_cwd(&cfg, &p1), good_root);
 
@@ -918,6 +962,7 @@ mod tests {
             ],
             denied_paths: vec![],
             prompt_mode: None,
+            request_prompt_mode: None,
         };
         assert!(Policy::with_base(&base, &cfg, &p2).is_err());
         assert_eq!(base.effective_default_cwd(&cfg, &p2), good_root);
@@ -931,6 +976,7 @@ mod tests {
             roots: vec![missing_root.clone(), denied_root],
             denied_paths: vec![],
             prompt_mode: None,
+            request_prompt_mode: None,
         };
         assert_eq!(base.effective_default_cwd(&cfg, &p3), missing_root);
     }

@@ -274,7 +274,7 @@ fn parse_cli_path_mode(raw: &str) -> Result<reach_mcp::auth::PathMode> {
 
 fn parse_cli_prompt_mode(raw: &str) -> Result<Option<reach_mcp::config::PromptMode>> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+    if trimmed.eq_ignore_ascii_case("auto") {
         return Ok(None);
     }
     reach_mcp::config::PromptMode::parse(trimmed)
@@ -417,6 +417,7 @@ fn cmd_catalog() -> Result<()> {
         roots: vec![],
         denied_paths: vec![],
         prompt_mode: None,
+        request_prompt_mode: None,
     };
     println!(
         "{}",
@@ -522,6 +523,8 @@ fn cmd_token(config: &Config, command: TokenCommand) -> Result<()> {
             cred.roots = final_roots;
             cred.denied_paths = final_denied;
             cred.mode = parsed_mode;
+            let scopes_summary = cred.scopes.join(",");
+            let mode_summary = parsed_mode.map_or("auto", |m| m.as_str());
             if let Some(file) = token_file {
                 anyhow::ensure!(file.is_absolute(), "Token file must be absolute");
                 let mut output = reach_mcp::auth::create_owner_only_file(&file)?;
@@ -547,6 +550,10 @@ fn cmd_token(config: &Config, command: TokenCommand) -> Result<()> {
                 store.save(&config.auth_file)?;
                 println!("{token}");
             }
+            eprintln!(
+                "Issued credential {id}: path_mode={}, scopes={scopes_summary}, mode={mode_summary}",
+                resolved_path_mode.as_str()
+            );
         }
         TokenCommand::List => {
             let rows: Vec<_> = store
@@ -611,10 +618,25 @@ fn cmd_token(config: &Config, command: TokenCommand) -> Result<()> {
                 return Ok(());
             }
             if has_path_change {
+                let current_mode = cred.effective_path_mode();
                 let target_mode = match path_mode.as_deref() {
                     Some(raw) => parse_cli_path_mode(raw)?,
-                    None if !denied_paths.is_empty() => reach_mcp::auth::PathMode::Deny,
-                    None => reach_mcp::auth::PathMode::Allow,
+                    None if !denied_paths.is_empty() => {
+                        anyhow::ensure!(
+                            current_mode == reach_mcp::auth::PathMode::Deny,
+                            "Credential is currently in path_mode={}; pass --path-mode deny explicitly to switch modes",
+                            current_mode.as_str()
+                        );
+                        reach_mcp::auth::PathMode::Deny
+                    }
+                    None => {
+                        anyhow::ensure!(
+                            current_mode == reach_mcp::auth::PathMode::Allow,
+                            "Credential is currently in path_mode={}; pass --path-mode allow explicitly to switch modes (this clears any denied_paths)",
+                            current_mode.as_str()
+                        );
+                        reach_mcp::auth::PathMode::Allow
+                    }
                 };
                 match target_mode {
                     reach_mcp::auth::PathMode::All => {
@@ -631,6 +653,10 @@ fn cmd_token(config: &Config, command: TokenCommand) -> Result<()> {
                     }
                     reach_mcp::auth::PathMode::Deny => {
                         anyhow::ensure!(
+                            roots.is_empty() && add.is_empty() && remove.is_empty(),
+                            "--path-mode deny cannot be combined with --root, --add, or --remove"
+                        );
+                        anyhow::ensure!(
                             !denied_paths.is_empty(),
                             "--path-mode deny requires at least one --deny-path"
                         );
@@ -640,6 +666,10 @@ fn cmd_token(config: &Config, command: TokenCommand) -> Result<()> {
                         cred.denied_paths = dedupe_roots(denied_paths);
                     }
                     reach_mcp::auth::PathMode::Allow => {
+                        anyhow::ensure!(
+                            denied_paths.is_empty(),
+                            "--path-mode allow cannot be combined with --deny-path"
+                        );
                         let updated = if !roots.is_empty() {
                             ensure_existing_abs_dirs(
                                 &roots,

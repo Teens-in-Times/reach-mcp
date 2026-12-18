@@ -531,6 +531,7 @@ fn v072_search_read_edit_cache_and_batch_fixes() {
         roots: vec![d.path().to_path_buf()],
         denied_paths: vec![],
         prompt_mode: None,
+        request_prompt_mode: None,
     };
     let restricted = Policy::new(&cfg, &principal).unwrap();
     let dir_args: ReadManyArgs =
@@ -1111,6 +1112,7 @@ fn windows_ntfs_junction_does_not_escape_root_or_protected_in_glob_grep_and_read
         roots: vec![workspace.clone()],
         denied_paths: vec![],
         prompt_mode: None,
+        request_prompt_mode: None,
     };
     let policy = Policy::new(&cfg, &principal).unwrap();
 

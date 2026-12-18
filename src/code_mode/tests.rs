@@ -52,6 +52,7 @@ impl TestEnv {
                 Some(3600),
             )
             .unwrap();
+        store.credentials.get_mut(&cred_id).unwrap().path_mode = Some(crate::auth::PathMode::All);
         store.save(&self.auth_file).unwrap();
         Principal {
             credential_id: cred_id,
@@ -61,6 +62,7 @@ impl TestEnv {
             roots: vec![],
             denied_paths: vec![],
             prompt_mode: None,
+            request_prompt_mode: None,
         }
     }
 }
@@ -2808,6 +2810,7 @@ async fn phase2_shell_wait_inheritance_background_footnote_and_config_default_to
             roots: vec![],
             denied_paths: vec![],
             prompt_mode: None,
+            request_prompt_mode: None,
         }
     };
     let out_default = hand

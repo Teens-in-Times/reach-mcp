@@ -2008,7 +2008,7 @@ async fn http_per_client_prompt_mode_routing_precedence_and_validation() {
         info_txt.contains("\"host_label\":\"lab-win\""),
         "{info_txt}"
     );
-    assert!(info_txt.contains("\"path_mode\":\"all\""), "{info_txt}");
+    assert!(info_txt.contains("\"path_mode\":\"allow\""), "{info_txt}");
 
     // 5. Invalid mode returns 400 AFTER auth, while unauth with invalid mode returns 401.
     let (s, _) = call_mcp(&app, "/mcp?mode=bogus", None, None, "tools/list", json!({})).await;
@@ -2054,9 +2054,10 @@ async fn http_path_mode_all_deny_and_self_protection_enforcement() {
 
     let auth = protected_dir.join("credentials.json");
     let mut store = Store::default();
-    let (_, tok_all) = store
+    let (all_id, tok_all) = store
         .issue("yolo", "YOLO", vec!["*".into()], Some(600))
         .unwrap();
+    store.credentials.get_mut(&all_id).unwrap().path_mode = Some(crate::auth::PathMode::All);
     let (deny_id, tok_deny) = store
         .issue("denier", "Denier", vec!["*".into()], Some(600))
         .unwrap();

@@ -540,13 +540,7 @@ pub fn render_tool_description_with_env_and_mode(
     host_label: Option<&str>,
 ) -> String {
     let resolved_shell = shell.resolve().as_str();
-    let mode_tag = match mode {
-        crate::config::PromptMode::Code => "local Code Mode".to_owned(),
-        crate::config::PromptMode::Remote => match host_label {
-            Some(label) if !label.is_empty() => format!("remote host `{label}`, NOT client"),
-            _ => "remote host, NOT client".to_owned(),
-        },
-    };
+    let mode_tag = crate::catalog::format_mode_tag(mode, host_label, "NOT client");
     let env_line = match default_cwd {
         Some(cwd) => format!(
             "Env ({mode_tag}): {}, shell={}, cwd={}.\n",

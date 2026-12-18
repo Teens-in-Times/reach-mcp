@@ -497,7 +497,7 @@ fn parse_optional_prompt_mode(
     let Some(raw) = raw.map(str::trim) else {
         return Ok(None);
     };
-    if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
+    if raw.eq_ignore_ascii_case("auto") {
         return Ok(None);
     }
     crate::config::PromptMode::parse(raw)
@@ -505,7 +505,7 @@ fn parse_optional_prompt_mode(
         .ok_or_else(|| {
             fail(
                 StatusCode::BAD_REQUEST,
-                "Invalid prompt mode (use auto, code, or remote)",
+                "Invalid prompt mode (use auto, code/local, or remote)",
             )
         })
 }
@@ -522,10 +522,34 @@ fn endpoint(admin: &Admin, remote: bool) -> String {
         format!("http://{}/mcp", admin.hand.config.listen)
     }
 }
-fn issued(id: String, token: String, url: String) -> Json<Value> {
-    Json(
-        json!({"id":id,"token":token,"config":{"mcpServers":{"reach":{"type":"http","url":url,"headers":{"Authorization":format!("Bearer {token}")}}}}}),
-    )
+struct IssuedPolicy {
+    scopes: Vec<String>,
+    path_mode: auth::PathMode,
+    roots: Vec<PathBuf>,
+    denied_paths: Vec<PathBuf>,
+    mode: Option<crate::config::PromptMode>,
+}
+fn issued(id: String, token: String, url: String, policy: IssuedPolicy) -> Json<Value> {
+    Json(json!({
+        "id": id,
+        "token": token,
+        "scopes": policy.scopes,
+        "path_mode": policy.path_mode,
+        "roots": policy.roots,
+        "denied_paths": policy.denied_paths,
+        "mode": policy.mode,
+        "config": {
+            "mcpServers": {
+                "reach": {
+                    "type": "http",
+                    "url": url,
+                    "headers": {
+                        "Authorization": format!("Bearer {token}")
+                    }
+                }
+            }
+        }
+    }))
 }
 fn validate_roots(roots: Vec<PathBuf>) -> std::result::Result<Vec<PathBuf>, ApiError> {
     for root in &roots {
@@ -639,8 +663,8 @@ async fn issue(State(admin): State<Admin>, Json(input): Json<Issue>) -> ApiResul
     let prompt_mode = parse_optional_prompt_mode(input.mode.as_deref())?;
     let auth_file = admin.hand.config.auth_file.clone();
     let auth_cache = admin.hand.auth_cache.clone();
-    let (id, token) = tokio::task::spawn_blocking(
-        move || -> std::result::Result<(String, String), ApiError> {
+    let (id, token, policy) = tokio::task::spawn_blocking(
+        move || -> std::result::Result<(String, String, IssuedPolicy), ApiError> {
             let (path_mode, roots, denied_paths) =
                 resolve_path_policy(input.path_mode, input.roots, input.denied_paths)?;
             mutate_credential_store(&auth_file, &auth_cache, |store| {
@@ -672,14 +696,21 @@ async fn issue(State(admin): State<Admin>, Json(input): Json<Issue>) -> ApiResul
                 cred.roots = roots;
                 cred.denied_paths = denied_paths;
                 cred.mode = prompt_mode;
-                Ok((id, token))
+                let policy = IssuedPolicy {
+                    scopes: cred.scopes.clone(),
+                    path_mode: cred.effective_path_mode(),
+                    roots: cred.roots.clone(),
+                    denied_paths: cred.denied_paths.clone(),
+                    mode: cred.mode,
+                };
+                Ok((id, token, policy))
             })
         },
     )
     .await
     .map_err(internal)??;
     audit(&admin, "credential.issue", &id).await;
-    Ok(issued(id, token, endpoint(&admin, input.remote)))
+    Ok(issued(id, token, endpoint(&admin, input.remote), policy))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -694,10 +725,11 @@ async fn rotate(
 ) -> ApiResult {
     let auth_file = admin.hand.config.auth_file.clone();
     let auth_cache = admin.hand.auth_cache.clone();
+    let base_policy = admin.hand.base_policy.clone();
     let target_id = id.clone();
-    let (new, token) =
-        tokio::task::spawn_blocking(move || -> std::result::Result<(String, String), ApiError> {
-            mutate_credential_store(&auth_file, &auth_cache, |store| {
+    let (new, token, policy) = tokio::task::spawn_blocking(
+        move || -> std::result::Result<(String, String, IssuedPolicy), ApiError> {
+            let out = mutate_credential_store(&auth_file, &auth_cache, |store| {
                 let now = auth::now();
                 let old = store
                     .credentials
@@ -730,18 +762,37 @@ async fn rotate(
                 new_cred.roots = old.roots;
                 new_cred.denied_paths = old.denied_paths;
                 new_cred.mode = old.mode;
+                let policy = IssuedPolicy {
+                    scopes: new_cred.scopes.clone(),
+                    path_mode: new_cred.effective_path_mode(),
+                    roots: new_cred.roots.clone(),
+                    denied_paths: new_cred.denied_paths.clone(),
+                    mode: new_cred.mode,
+                };
                 store
                     .credentials
                     .get_mut(&target_id)
                     .expect("old credential")
                     .revoked = true;
-                Ok((new, token))
-            })
-        })
-        .await
-        .map_err(internal)??;
+                Ok((new, token, policy))
+            })?;
+            base_policy.invalidate_roots();
+            Ok(out)
+        },
+    )
+    .await
+    .map_err(internal)??;
     audit(&admin, "credential.rotate", &id).await;
-    Ok(issued(new, token, endpoint(&admin, input.remote)))
+    Ok(issued(new, token, endpoint(&admin, input.remote), policy))
+}
+fn deserialize_double_option<'de, T, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -752,8 +803,8 @@ struct UpdateRoots {
     roots: Option<Vec<PathBuf>>,
     #[serde(default)]
     denied_paths: Option<Vec<PathBuf>>,
-    #[serde(default)]
-    mode: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    mode: Option<Option<String>>,
 }
 struct UpdatedPolicy {
     path_mode: auth::PathMode,
@@ -766,9 +817,19 @@ async fn update_roots(
     Path(id): Path<String>,
     Json(input): Json<UpdateRoots>,
 ) -> ApiResult {
-    let mode_update = match input.mode.as_deref() {
-        Some(raw) => Some(parse_optional_prompt_mode(Some(raw))?),
+    let mode_update = match input.mode {
         None => None,
+        Some(None) => Some(None),
+        Some(Some(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid prompt mode (use auto, null, code/local, or remote)",
+                ));
+            }
+            Some(parse_optional_prompt_mode(Some(trimmed))?)
+        }
     };
     let has_path_update =
         input.path_mode.is_some() || input.roots.is_some() || input.denied_paths.is_some();
@@ -802,6 +863,7 @@ async fn update_roots(
             } else {
                 None
             };
+            let explicit_path_mode = input.path_mode.is_some();
             let out = mutate_credential_store(&auth_file, &auth_cache, |store| {
                 let cred = store
                     .credentials
@@ -814,6 +876,13 @@ async fn update_roots(
                         )
                     })?;
                 if let Some((pm, r, d)) = resolved_policy {
+                    let current_mode = cred.effective_path_mode();
+                    if !explicit_path_mode && pm != current_mode {
+                        return Err(fail(
+                            StatusCode::BAD_REQUEST,
+                            "Changing path_mode requires passing 'path_mode' explicitly",
+                        ));
+                    }
                     cred.path_mode = Some(pm);
                     cred.roots = r;
                     cred.denied_paths = d;

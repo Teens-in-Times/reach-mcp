@@ -164,7 +164,7 @@
       </label>
 
       <p class="permission-note" id="create-permission-note">
-        默认全目录放行（仍强制保护 Reach 自身凭证、状态目录、可执行文件与服务端受保护路径）；也可按需切换为白名单或黑名单。客户端亦可在 MCP 配置中用 <code>X-Reach-Mode</code> 请求头或 <code>?mode=code|remote</code> 按连接覆盖提示词模式。
+        默认全目录放行（仍强制保护 Reach 自身凭证、状态目录、可执行文件与服务端受保护路径）；也可按需切换为白名单或黑名单。开启 <code>exec</code> / <code>terminal</code> / <code>*</code> 后，agent 拥有当前系统用户的完整进程执行权限；路径策略与受保护路径仅作用于工具参数与 CWD 校验，不是 OS 级沙箱隔离。客户端亦可在 MCP 配置中用 <code>X-Reach-Mode</code> 请求头或 <code>?mode=code|remote</code> 按连接覆盖提示词模式。
       </p>
 
       <div class="form-row">
@@ -223,6 +223,7 @@
           </select>
         </label>
       </div>
+      <p class="help">路径策略保存后即时生效；提示词模式需客户端重新连接或刷新工具列表后生效。</p>
       <label id="roots-paths-field" hidden>
         <span id="roots-paths-label">授权目录</span>
         <textarea name="roots" rows="4" spellcheck="false"></textarea>

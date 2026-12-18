@@ -86,6 +86,7 @@ impl Harness {
             roots,
             denied_paths: vec![],
             prompt_mode: None,
+            request_prompt_mode: None,
         }
     }
 

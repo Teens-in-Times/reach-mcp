@@ -377,7 +377,7 @@ impl Credential {
         } else if !self.denied_paths.is_empty() {
             PathMode::Deny
         } else {
-            PathMode::All
+            PathMode::Allow
         }
     }
     fn is_active(&self) -> bool {
@@ -392,6 +392,7 @@ impl Credential {
             roots: self.roots.clone(),
             denied_paths: self.denied_paths.clone(),
             prompt_mode: self.mode,
+            request_prompt_mode: None,
         }
     }
 }
@@ -411,6 +412,7 @@ pub struct Principal {
     pub roots: Vec<std::path::PathBuf>,
     pub denied_paths: Vec<std::path::PathBuf>,
     pub prompt_mode: Option<crate::config::PromptMode>,
+    pub request_prompt_mode: Option<crate::config::PromptMode>,
 }
 
 impl Principal {
@@ -433,13 +435,64 @@ impl Principal {
             roots: vec![],
             denied_paths: vec![],
             prompt_mode: None,
+            request_prompt_mode: None,
         }
     }
 }
 
 impl Store {
     pub fn load(path: &Path) -> Result<Self> {
-        Ok(serde_json::from_slice(&fs::read(path)?)?)
+        let store: Self = serde_json::from_slice(&fs::read(path)?)?;
+        store.validate()?;
+        Ok(store)
+    }
+    pub fn validate(&self) -> Result<()> {
+        for (id, cred) in &self.credentials {
+            if cred.revoked {
+                continue;
+            }
+            for p in &cred.roots {
+                ensure!(
+                    p.is_absolute(),
+                    "Credential '{id}' roots entry must be absolute: {}",
+                    p.display()
+                );
+            }
+            for p in &cred.denied_paths {
+                ensure!(
+                    p.is_absolute(),
+                    "Credential '{id}' denied_paths entry must be absolute: {}",
+                    p.display()
+                );
+            }
+            match cred.path_mode {
+                Some(PathMode::All) => {
+                    ensure!(
+                        cred.roots.is_empty() && cred.denied_paths.is_empty(),
+                        "Credential '{id}' with path_mode 'all' must have empty roots and denied_paths"
+                    );
+                }
+                Some(PathMode::Deny) => {
+                    ensure!(
+                        cred.roots.is_empty() && !cred.denied_paths.is_empty(),
+                        "Credential '{id}' with path_mode 'deny' must have empty roots and non-empty denied_paths"
+                    );
+                }
+                Some(PathMode::Allow) => {
+                    ensure!(
+                        cred.denied_paths.is_empty(),
+                        "Credential '{id}' with path_mode 'allow' must have empty denied_paths"
+                    );
+                }
+                None => {
+                    anyhow::ensure!(
+                        cred.roots.is_empty() || cred.denied_paths.is_empty(),
+                        "Credential {id} omits path_mode but sets both roots and denied_paths"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
     pub fn save(&self, path: &Path) -> Result<()> {
         let parent = path
@@ -488,7 +541,7 @@ impl Store {
                 label: label.into(),
                 sha256: crate::files::hash(token.as_bytes()),
                 scopes,
-                path_mode: None,
+                path_mode: Some(PathMode::Allow),
                 roots: vec![],
                 denied_paths: vec![],
                 mode: None,
@@ -890,11 +943,19 @@ mod tests {
     fn path_mode_defaults_and_legacy_json_compatibility() {
         let mut store = Store::default();
         let (id, tok) = store
-            .issue("yolo", "YOLO", vec!["*".into()], Some(600))
+            .issue("default-cred", "Default", vec!["*".into()], Some(600))
             .unwrap();
-        assert_eq!(store.credentials[&id].effective_path_mode(), PathMode::All);
+        assert_eq!(
+            store.credentials[&id].path_mode,
+            Some(PathMode::Allow),
+            "Store::issue must explicitly default to fail-closed PathMode::Allow"
+        );
+        assert_eq!(
+            store.credentials[&id].effective_path_mode(),
+            PathMode::Allow
+        );
         let p = store.authenticate(&tok).unwrap();
-        assert_eq!(p.path_mode, PathMode::All);
+        assert_eq!(p.path_mode, PathMode::Allow);
         assert!(p.roots.is_empty());
         assert!(p.denied_paths.is_empty());
 
@@ -912,10 +973,10 @@ mod tests {
         .unwrap();
         assert_eq!(legacy_allow.effective_path_mode(), PathMode::Allow);
 
-        // Legacy credentials.json without `path_mode` and empty `roots` -> All.
-        let legacy_all: Credential = serde_json::from_value(serde_json::json!({
-            "principal": "legacy-all",
-            "label": "Legacy All",
+        // Legacy credentials.json without `path_mode` and empty `roots`/`denied_paths` -> Allow (fail-closed).
+        let legacy_empty: Credential = serde_json::from_value(serde_json::json!({
+            "principal": "legacy-empty",
+            "label": "Legacy Empty",
             "sha256": "0".repeat(64),
             "scopes": ["*"],
             "roots": [],
@@ -924,7 +985,22 @@ mod tests {
             "revoked": false
         }))
         .unwrap();
-        assert_eq!(legacy_all.effective_path_mode(), PathMode::All);
+        assert_eq!(legacy_empty.effective_path_mode(), PathMode::Allow);
+
+        // Explicit `all` mode resolves to PathMode::All.
+        let explicit_all: Credential = serde_json::from_value(serde_json::json!({
+            "principal": "yolo",
+            "label": "YOLO",
+            "sha256": "0".repeat(64),
+            "scopes": ["*"],
+            "path_mode": "all",
+            "roots": [],
+            "created_at": 1,
+            "expires_at": null,
+            "revoked": false
+        }))
+        .unwrap();
+        assert_eq!(explicit_all.effective_path_mode(), PathMode::All);
 
         // Explicit deny mode with denied_paths and prompt mode override.
         let deny_cred: Credential = serde_json::from_value(serde_json::json!({
@@ -942,5 +1018,134 @@ mod tests {
         .unwrap();
         assert_eq!(deny_cred.effective_path_mode(), PathMode::Deny);
         assert_eq!(deny_cred.mode, Some(crate::config::PromptMode::Remote));
+    }
+
+    #[test]
+    fn store_validate_enforces_path_mode_invariants_and_absolute_paths() {
+        let abs = std::env::temp_dir().join("reach-abs");
+        let make_store = |cred: Credential| {
+            let mut s = Store::default();
+            s.credentials.insert("c1".into(), cred);
+            s
+        };
+        let base = |path_mode, roots, denied_paths, revoked| Credential {
+            principal: "p".into(),
+            label: "L".into(),
+            sha256: "0".repeat(64),
+            scopes: vec!["*".into()],
+            path_mode,
+            roots,
+            denied_paths,
+            mode: None,
+            _legacy_profile: None,
+            created_at: 1,
+            expires_at: None,
+            revoked,
+        };
+
+        // Valid states.
+        assert!(
+            make_store(base(Some(PathMode::All), vec![], vec![], false))
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            make_store(base(Some(PathMode::Allow), vec![], vec![], false))
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            make_store(base(
+                Some(PathMode::Allow),
+                vec![abs.clone()],
+                vec![],
+                false
+            ))
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            make_store(base(Some(PathMode::Deny), vec![], vec![abs.clone()], false))
+                .validate()
+                .is_ok()
+        );
+
+        // Revoked credentials are skipped during validation.
+        assert!(
+            make_store(base(
+                Some(PathMode::All),
+                vec![PathBuf::from("relative")],
+                vec![abs.clone()],
+                true
+            ))
+            .validate()
+            .is_ok()
+        );
+
+        // Invalid combinations.
+        assert!(
+            make_store(base(Some(PathMode::All), vec![abs.clone()], vec![], false))
+                .validate()
+                .is_err()
+        );
+        assert!(
+            make_store(base(Some(PathMode::All), vec![], vec![abs.clone()], false))
+                .validate()
+                .is_err()
+        );
+        assert!(
+            make_store(base(
+                Some(PathMode::Deny),
+                vec![abs.clone()],
+                vec![abs.clone()],
+                false
+            ))
+            .validate()
+            .is_err()
+        );
+        assert!(
+            make_store(base(Some(PathMode::Deny), vec![], vec![], false))
+                .validate()
+                .is_err()
+        );
+        assert!(
+            make_store(base(
+                Some(PathMode::Allow),
+                vec![],
+                vec![abs.clone()],
+                false
+            ))
+            .validate()
+            .is_err()
+        );
+
+        // Relative paths rejected.
+        assert!(
+            make_store(base(
+                Some(PathMode::Allow),
+                vec![PathBuf::from("rel/root")],
+                vec![],
+                false
+            ))
+            .validate()
+            .is_err()
+        );
+        assert!(
+            make_store(base(
+                Some(PathMode::Deny),
+                vec![],
+                vec![PathBuf::from("rel/deny")],
+                false
+            ))
+            .validate()
+            .is_err()
+        );
+
+        // Store::load() invokes validate().
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("credentials.json");
+        let bad = make_store(base(Some(PathMode::All), vec![abs], vec![], false));
+        bad.save(&path).unwrap();
+        assert!(Store::load(&path).is_err());
     }
 }

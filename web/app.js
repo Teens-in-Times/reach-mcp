@@ -66,6 +66,30 @@ const tunnelStateText = {
   stopped: 'SSH 已停止',
 };
 
+const promptModeText = {
+  code: 'Code Mode',
+  remote: 'Remote',
+};
+
+const pathDrafts = {
+  create: { all: '', allow: '', deny: '' },
+  roots: { all: '', allow: '', deny: '' },
+};
+
+function formatPromptModeLabel(mode) {
+  return Object.hasOwn(promptModeText, mode) ? promptModeText[mode] : mode;
+}
+
+function syncAutoPromptOption(form) {
+  const autoOption = form.elements.prompt_mode?.querySelector('option[value="auto"]');
+  if (!autoOption) return;
+  if (snapshot?.effective_mode) {
+    autoOption.textContent = `跟随服务端默认（当前: ${formatPromptModeLabel(snapshot.effective_mode)}）`;
+  } else {
+    autoOption.textContent = '跟随服务端默认';
+  }
+}
+
 const ACCESS_SCOPES = {
   yolo: ['*'],
   full: ['read', 'write', 'exec', 'terminal', 'tasks'],
@@ -92,13 +116,20 @@ function formatAccessLabel(scopes) {
   return '项目只读';
 }
 
-function syncPathModeUI(prefix, form) {
+function syncPathModeUI(prefix, form, { preserveDraft = false } = {}) {
   const mode = form.elements.path_mode?.value || 'all';
   const field = $(`${prefix}-paths-field`);
   const label = $(`${prefix}-paths-label`);
   const help = $(`${prefix}-paths-help`);
   const textarea = form.elements.roots;
   if (!field || !textarea) return;
+  const drafts = pathDrafts[prefix];
+  const prevMode = form.dataset.activePathMode;
+  if (drafts && preserveDraft && prevMode && prevMode !== mode) {
+    drafts[prevMode] = textarea.value;
+    textarea.value = drafts[mode] ?? '';
+  }
+  form.dataset.activePathMode = mode;
   if (mode === 'all') {
     field.hidden = true;
     textarea.required = false;
@@ -108,7 +139,7 @@ function syncPathModeUI(prefix, form) {
     if (label) label.textContent = '屏蔽目录/路径（黑名单）';
     if (help) {
       help.textContent =
-        '每行一个绝对路径（文件或目录）。除屏蔽路径与 Reach 自身受保护文件外，其余目录全部放行。';
+        '每行一个绝对路径（文件或目录）。除屏蔽路径与 Reach 自身受保护文件外，其余目录全部放行。注意：开启 exec / terminal / * 后，agent 拥有当前系统用户的完整进程执行权限；路径策略与受保护路径仅作用于工具参数与 CWD 校验，不是 OS 级沙箱隔离。';
     }
   } else {
     field.hidden = false;
@@ -116,7 +147,7 @@ function syncPathModeUI(prefix, form) {
     if (label) label.textContent = '授权目录（白名单）';
     if (help) {
       help.textContent =
-        '每行一个已存在的绝对目录，首个目录作为默认工作目录，仅允许访问所列目录。';
+        '每行一个已存在的绝对目录，优先使用服务端默认目录（若在授权范围内），否则使用首个有效授权目录，仅允许访问所列目录。';
     }
   }
 }
@@ -260,7 +291,7 @@ function renderDiagnostics(s) {
   box.replaceChildren();
   const pills = [];
   if (s.effective_mode) {
-    const modeLabel = s.effective_mode === 'remote' ? 'Remote' : 'Code Mode';
+    const modeLabel = formatPromptModeLabel(s.effective_mode);
     const hostSuffix = s.host_label ? ` · ${s.host_label}` : '';
     pills.push(`提示词: ${modeLabel}${hostSuffix}`);
   }
@@ -339,9 +370,8 @@ function renderClients(s, now) {
       node('span', `tag${hasExec || hasTerm ? ' exec' : ''}`, formatAccessLabel(c.scopes))
     );
     if (c.mode) {
-      tags.append(
-        node('span', 'tag mode', c.mode === 'remote' ? 'Remote 模式' : 'Code 模式')
-      );
+      const modeLabel = Object.hasOwn(promptModeText, c.mode) ? `${promptModeText[c.mode]} 模式` : c.mode;
+      tags.append(node('span', 'tag mode', modeLabel));
     }
     if (c.revoked) {
       tags.append(node('span', 'tag revoked', '已撤销'));
@@ -511,6 +541,12 @@ function handleCreateClient(event) {
   const scopes = ACCESS_SCOPES[access] || ACCESS_SCOPES.yolo;
   const pathMode = form.elements.path_mode?.value || 'all';
   const promptMode = form.elements.prompt_mode?.value || 'auto';
+  const parsedRoots = parseRoots(form.elements.roots.value);
+  if (pathMode !== 'all' && parsedRoots.length === 0) {
+    toast(pathMode === 'deny' ? '请至少填写一个要屏蔽的绝对路径' : '请至少填写一个要授权的绝对目录');
+    form.elements.roots?.focus();
+    return;
+  }
   return withButtonLock($('issue-button'), async () => {
     const payload = {
       label: form.elements.label.value,
@@ -520,9 +556,9 @@ function handleCreateClient(event) {
       remote: form.elements.target.value === 'remote',
     };
     if (pathMode === 'allow') {
-      payload.roots = parseRoots(form.elements.roots.value);
+      payload.roots = parsedRoots;
     } else if (pathMode === 'deny') {
-      payload.denied_paths = parseRoots(form.elements.roots.value);
+      payload.denied_paths = parsedRoots;
     }
     if (promptMode !== 'auto') {
       payload.mode = promptMode;
@@ -538,22 +574,32 @@ function handleCreateClient(event) {
 
 function handleSaveRoots(event) {
   event.preventDefault();
+  if (!editingRootsId) {
+    toast('未选中要更新的客户端，请重新打开策略弹窗');
+    return;
+  }
   const form = event.currentTarget;
   const pathMode = form.elements.path_mode?.value || 'all';
   const promptMode = form.elements.prompt_mode?.value || 'auto';
+  const parsedRoots = parseRoots(form.elements.roots.value);
+  if (pathMode !== 'all' && parsedRoots.length === 0) {
+    toast(pathMode === 'deny' ? '请至少填写一个要屏蔽的绝对路径' : '请至少填写一个要授权的绝对目录');
+    form.elements.roots?.focus();
+    return;
+  }
   return withButtonLock($('roots-save'), async () => {
     const payload = {
       path_mode: pathMode,
       mode: promptMode,
     };
     if (pathMode === 'allow') {
-      payload.roots = parseRoots(form.elements.roots.value);
+      payload.roots = parsedRoots;
     } else if (pathMode === 'deny') {
-      payload.denied_paths = parseRoots(form.elements.roots.value);
+      payload.denied_paths = parsedRoots;
     }
     await api(`/api/credentials/${encodeURIComponent(editingRootsId)}/roots`, payload);
     $('roots-dialog').close();
-    toast('访问策略已热更新');
+    toast('访问策略已更新（路径策略即时生效，提示词模式需客户端重连或刷新工具列表）');
     await refresh();
   });
 }
@@ -568,17 +614,16 @@ function handleClientAction(event) {
     const form = $('roots-form');
     const pathMode = client.path_mode || (client.roots?.length ? 'allow' : 'all');
     $('roots-title').textContent = `更新「${client.label}」的访问策略`;
+    syncAutoPromptOption(form);
     form.elements.path_mode.value = pathMode;
     form.elements.prompt_mode.value = client.mode || 'auto';
-    if (pathMode === 'deny') {
-      form.elements.roots.value = (client.denied_paths || []).join('\n');
-    } else if (pathMode === 'allow') {
-      form.elements.roots.value = (
-        client.roots?.length ? client.roots : [snapshot.default_cwd]
-      ).join('\n');
-    } else {
-      form.elements.roots.value = snapshot.default_cwd;
-    }
+    pathDrafts.roots = {
+      all: '',
+      allow: (client.roots?.length ? client.roots : [snapshot.default_cwd]).join('\n'),
+      deny: (client.denied_paths || []).join('\n'),
+    };
+    form.elements.roots.value = pathDrafts.roots[pathMode] || '';
+    form.dataset.activePathMode = pathMode;
     syncPathModeUI('roots', form);
     $('roots-dialog').showModal();
   } else if (btn.dataset.action === 'revoke') {
@@ -611,15 +656,24 @@ function bindEvents() {
     $('connection-config').value = '';
   });
 
+  $('roots-dialog').addEventListener('close', () => {
+    editingRootsId = '';
+    pathDrafts.roots = { all: '', allow: '', deny: '' };
+    delete $('roots-form').dataset.activePathMode;
+  });
+
   $('confirm-cancel').onclick = () => $('confirm-dialog').close();
 
   $('new-client').onclick = () => {
     const form = $('client-form');
     form.reset();
+    syncAutoPromptOption(form);
     form.elements.access.value = 'yolo';
     form.elements.path_mode.value = 'all';
     form.elements.prompt_mode.value = 'auto';
-    form.elements.roots.value = snapshot.default_cwd;
+    pathDrafts.create = { all: '', allow: snapshot.default_cwd || '', deny: '' };
+    form.elements.roots.value = '';
+    form.dataset.activePathMode = 'all';
     form.elements.target.value = snapshot.ssh_mcp ? 'remote' : 'local';
     $('target-label').hidden = !snapshot.ssh_mcp;
     syncPathModeUI('create', form);
@@ -627,10 +681,10 @@ function bindEvents() {
   };
 
   $('client-form').elements.path_mode.addEventListener('change', () => {
-    syncPathModeUI('create', $('client-form'));
+    syncPathModeUI('create', $('client-form'), { preserveDraft: true });
   });
   $('roots-form').elements.path_mode.addEventListener('change', () => {
-    syncPathModeUI('roots', $('roots-form'));
+    syncPathModeUI('roots', $('roots-form'), { preserveDraft: true });
   });
 
   $('client-form').onsubmit = handleCreateClient;

@@ -746,9 +746,21 @@ impl Context<'_> {
         let cfg = self.hand.config.clone();
         let p_for_cwd = self.principal.clone();
         let default_cwd = blocking(move || {
-            Ok(crate::policy::clean_path(
-                &base_policy.effective_default_cwd(&cfg, &p_for_cwd),
-            ))
+            // In `Deny` mode, `effective_default_cwd` does not scan `p.roots` and only keeps
+            // returning `config.default_cwd` for compatibility (tool execution still enforces
+            // `check_canonical` fail-closed). Prefer `effective_default_cwd_if_allowed` so a
+            // denied default cwd is not reported as active in `info()`.
+            let resolved = Policy::with_base(&base_policy, &cfg, &p_for_cwd)
+                .ok()
+                .and_then(|pol| pol.effective_default_cwd_if_allowed(&cfg, &p_for_cwd))
+                .unwrap_or_else(|| {
+                    if p_for_cwd.path_mode == crate::auth::PathMode::Deny {
+                        PathBuf::new()
+                    } else {
+                        base_policy.effective_default_cwd(&cfg, &p_for_cwd)
+                    }
+                });
+            Ok(crate::policy::clean_path(&resolved))
         })
         .await?;
         let shell = self.hand.config.shell.resolve().as_str();
@@ -1126,7 +1138,7 @@ fn delete_empty_dir_blocking(
     if policy.is_root(&path)? {
         return Err(Failure::new(
             Code::PermissionDenied,
-            "Refusing to delete a granted workspace root directory",
+            "Refusing to delete a filesystem root or granted workspace root directory",
             "Only empty subdirectories inside a workspace root may be deleted.",
         ));
     }

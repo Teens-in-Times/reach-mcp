@@ -429,6 +429,34 @@ pub fn signature(name: &str) -> Option<String> {
         .map(|t| signature_for_tool(&t))
 }
 
+pub(crate) fn sanitize_host_label(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clean: String = trimmed
+        .chars()
+        .filter(|c| !c.is_control() && *c != '`')
+        .take(64)
+        .collect();
+    let clean = clean.trim().to_owned();
+    (!clean.is_empty()).then_some(clean)
+}
+
+pub(crate) fn format_mode_tag(
+    mode: crate::config::PromptMode,
+    host_label: Option<&str>,
+    client_phrase: &str,
+) -> String {
+    match mode {
+        crate::config::PromptMode::Code => "local Code Mode".to_owned(),
+        crate::config::PromptMode::Remote => match host_label.and_then(sanitize_host_label) {
+            Some(label) => format!("remote host `{label}`, {client_phrase}"),
+            None => format!("remote host, {client_phrase}"),
+        },
+    }
+}
+
 pub fn guide(p: &Principal, cwd: &std::path::Path, shell: crate::ShellKind) -> String {
     guide_with_mode(p, cwd, shell, crate::config::PromptMode::Code, None)
 }
@@ -447,53 +475,47 @@ pub fn guide_with_mode(
     } else {
         String::new()
     };
-    let header_tag = match mode {
-        crate::config::PromptMode::Code => "local Code Mode".to_owned(),
-        crate::config::PromptMode::Remote => match host_label {
-            Some(label) if !label.is_empty() => {
-                format!("remote host `{label}`, NOT the client machine")
-            }
-            _ => "remote host, NOT the client machine".to_owned(),
-        },
+    let header_tag = format_mode_tag(mode, host_label, "NOT the client machine");
+    let cwd_note = if cwd.as_os_str().is_empty() {
+        String::new()
+    } else {
+        format!(", default cwd={}", cwd.display())
     };
     let mut out = format!(
-        "Reach {} ({header_tag}): {}, shell={}{}, default cwd={}, identity={}.\n",
+        "Reach {} ({header_tag}): {}, shell={}{}{}, identity={}.\n",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         resolved.as_str(),
         shells_note,
-        cwd.display(),
+        cwd_note,
         p.id
     );
     let has_exec = exposes(p, "Exec");
     let has_tasks = exposes(p, "Tasks");
     let has_shell = p.allows("Shell");
     let has_terminal = p.allows("TerminalOpen");
-    let entry = match (mode, has_exec, has_tasks) {
-        (crate::config::PromptMode::Code, true, true) => {
-            "Batch multi-step JS workflows via `Explore` (read-only), `Exec` (writes/commands), `Wait`, `Tasks`, `Cancel`."
+    let tasks_suffix = if has_tasks { ", `Tasks`" } else { "" };
+    let entry = match (mode, has_exec) {
+        (crate::config::PromptMode::Code, true) => format!(
+            "Batch multi-step JS workflows via `Explore` (read-only), `Exec` (writes/commands), `Wait`{tasks_suffix}, `Cancel`."
+        ),
+        (crate::config::PromptMode::Code, false) => {
+            format!("Batch read-only JS workflows via `Explore`, `Wait`{tasks_suffix}, `Cancel`.")
         }
-        (crate::config::PromptMode::Code, true, false) => {
-            "Batch multi-step JS workflows via `Explore` (read-only), `Exec` (writes/commands), `Wait`, `Cancel`."
+        (crate::config::PromptMode::Remote, true) => {
+            let remote_scope = match (has_shell, has_terminal) {
+                (true, true) => "paths/commands/PTYs",
+                (true, false) => "paths/commands",
+                (false, true) => "paths/PTYs",
+                (false, false) => "paths",
+            };
+            format!(
+                "Remote Host Operation + Code Mode: all {remote_scope} run on this remote host via `Explore` (read-only), `Exec` (writes/commands), `Wait`{tasks_suffix}, `Cancel`."
+            )
         }
-        (crate::config::PromptMode::Code, false, true) => {
-            "Batch read-only JS workflows via `Explore`, `Wait`, `Tasks`, `Cancel`."
-        }
-        (crate::config::PromptMode::Code, false, false) => {
-            "Batch read-only JS workflows via `Explore`, `Wait`, `Cancel`."
-        }
-        (crate::config::PromptMode::Remote, true, true) => {
-            "Remote Host Operation + Code Mode: all paths/commands/PTYs run on this remote host via `Explore` (read-only), `Exec` (writes/commands), `Wait`, `Tasks`, `Cancel`."
-        }
-        (crate::config::PromptMode::Remote, true, false) => {
-            "Remote Host Operation + Code Mode: all paths/commands/PTYs run on this remote host via `Explore` (read-only), `Exec` (writes/commands), `Wait`, `Cancel`."
-        }
-        (crate::config::PromptMode::Remote, false, true) => {
-            "Remote Host Operation + Code Mode (read-only): all reads run on this remote host via `Explore`, `Wait`, `Tasks`, `Cancel`."
-        }
-        (crate::config::PromptMode::Remote, false, false) => {
-            "Remote Host Operation + Code Mode (read-only): all reads run on this remote host via `Explore`, `Wait`, `Cancel`."
-        }
+        (crate::config::PromptMode::Remote, false) => format!(
+            "Remote Host Operation + Code Mode (read-only): all reads run on this remote host via `Explore`, `Wait`{tasks_suffix}, `Cancel`."
+        ),
     };
     let exec_note = match (has_shell, has_terminal) {
         (true, true) => "OS account execution rights; Shell is one-shot, terminals persist.",
@@ -607,6 +629,7 @@ mod tests {
             roots: vec![],
             denied_paths: vec![],
             prompt_mode: None,
+            request_prompt_mode: None,
         }
     }
 

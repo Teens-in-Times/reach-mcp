@@ -1268,7 +1268,8 @@ async fn execute_nested_tool_call(call: NestedToolCall, input_reservation: ByteR
         return;
     };
     // Preserve per-request HTTP prompt mode override (X-Reach-Mode / ?mode=) across nested tool calls.
-    if let Some(mode) = call.fallback_principal.prompt_mode {
+    if let Some(mode) = call.fallback_principal.request_prompt_mode {
+        p.request_prompt_mode = Some(mode);
         p.prompt_mode = Some(mode);
     }
     if !p.allows(&call.op_name)

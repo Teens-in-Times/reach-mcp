@@ -40,6 +40,7 @@ fn principal(ctx: &RequestContext<RoleServer>) -> Result<Principal, ErrorData> {
         .cloned()
         .ok_or_else(|| ErrorData::internal_error("Missing authenticated request identity", None))?;
     if let Some(req_mode) = request_prompt_mode(ctx) {
+        p.request_prompt_mode = Some(req_mode);
         p.prompt_mode = Some(req_mode);
     }
     Ok(p)
@@ -52,27 +53,52 @@ fn request_prompt_mode(ctx: &RequestContext<RoleServer>) -> Option<crate::config
         .and_then(|m| m.0)
 }
 
+fn parse_request_prompt_mode(
+    raw: &str,
+    err_msg: &'static str,
+) -> std::result::Result<Option<crate::config::PromptMode>, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(err_msg);
+    }
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    crate::config::PromptMode::parse(trimmed)
+        .map(Some)
+        .ok_or(err_msg)
+}
+
 fn extract_request_prompt_mode(
     headers: &axum::http::HeaderMap,
     uri: &axum::http::Uri,
 ) -> std::result::Result<Option<crate::config::PromptMode>, &'static str> {
-    if let Some(raw) = headers.get("x-reach-mode") {
-        let s = raw
-            .to_str()
-            .map_err(|_| "Invalid X-Reach-Mode header; expected 'code' (or 'local') or 'remote'")?;
-        return crate::config::PromptMode::parse(s)
-            .map(Some)
-            .ok_or("Invalid X-Reach-Mode header; expected 'code' (or 'local') or 'remote'");
+    const HEADER_ERR: &str =
+        "Invalid X-Reach-Mode header; expected 'auto', 'code' (or 'local'), or 'remote'";
+    const QUERY_ERR: &str =
+        "Invalid mode query parameter; expected 'auto', 'code' (or 'local'), or 'remote'";
+
+    let mut header_values = headers.get_all("x-reach-mode").iter();
+    if let Some(first) = header_values.next() {
+        if header_values.next().is_some() {
+            return Err("Duplicate X-Reach-Mode header; provide at most one value");
+        }
+        let s = first.to_str().map_err(|_| HEADER_ERR)?;
+        return parse_request_prompt_mode(s, HEADER_ERR);
     }
     if let Some(query) = uri.query() {
+        let mut mode_value: Option<&str> = None;
         for pair in query.split('&') {
-            if let Some((k, v)) = pair.split_once('=')
-                && k == "mode"
-            {
-                return crate::config::PromptMode::parse(v).map(Some).ok_or(
-                    "Invalid mode query parameter; expected 'code' (or 'local') or 'remote'",
-                );
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            if k == "mode" {
+                if mode_value.is_some() {
+                    return Err("Duplicate mode query parameter; provide at most one value");
+                }
+                mode_value = Some(v);
             }
+        }
+        if let Some(v) = mode_value {
+            return parse_request_prompt_mode(v, QUERY_ERR);
         }
     }
     Ok(None)
@@ -87,12 +113,19 @@ fn bearer_token(value: &str) -> Option<&str> {
 async fn resolve_effective_default_cwd(
     hand: &Hand,
     p: &Principal,
-) -> Result<std::path::PathBuf, ErrorData> {
+) -> Result<Option<std::path::PathBuf>, ErrorData> {
     let base_policy = hand.base_policy.clone();
     let cfg = hand.config.clone();
     let p_for_cwd = p.clone();
     tokio::task::spawn_blocking(move || {
-        crate::policy::clean_path(&base_policy.effective_default_cwd(&cfg, &p_for_cwd))
+        let resolved = crate::policy::Policy::with_base(&base_policy, &cfg, &p_for_cwd)
+            .ok()
+            .and_then(|pol| pol.effective_default_cwd_if_allowed(&cfg, &p_for_cwd))
+            .or_else(|| {
+                (p_for_cwd.path_mode != crate::auth::PathMode::Deny)
+                    .then(|| base_policy.effective_default_cwd(&cfg, &p_for_cwd))
+            });
+        resolved.map(|d| crate::policy::clean_path(&d))
     })
     .await
     .map_err(|_| ErrorData::internal_error("Failed to resolve default working directory", None))
@@ -288,7 +321,7 @@ impl ServerHandler for Hand {
             (mode == crate::config::PromptMode::Remote).then(|| self.config.effective_host_label());
         info.instructions = Some(catalog::guide_with_mode(
             &p,
-            &default_cwd,
+            default_cwd.as_deref().unwrap_or(std::path::Path::new("")),
             self.config.shell,
             mode,
             host_label.as_deref(),
@@ -310,7 +343,7 @@ impl ServerHandler for Hand {
         Ok(ListToolsResult {
             tools: catalog::exposed_with_env_and_mode(
                 &p,
-                Some(&default_cwd),
+                default_cwd.as_deref(),
                 self.config.shell,
                 mode,
                 host_label.as_deref(),

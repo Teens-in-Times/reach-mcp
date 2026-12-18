@@ -25,6 +25,8 @@ fn open_worker_hand() -> (tempfile::TempDir, Hand, Principal, Principal) {
     let (ro_id, _) = store
         .issue("reader", "reader", vec!["read".into()], Some(3600))
         .unwrap();
+    store.credentials.get_mut(&rw_id).unwrap().path_mode = Some(reach_mcp::auth::PathMode::All);
+    store.credentials.get_mut(&ro_id).unwrap().path_mode = Some(reach_mcp::auth::PathMode::All);
     store.save(&auth_file).unwrap();
 
     let cfg = Config {
@@ -54,6 +56,7 @@ fn open_worker_hand() -> (tempfile::TempDir, Hand, Principal, Principal) {
         roots: vec![],
         denied_paths: vec![],
         prompt_mode: None,
+        request_prompt_mode: None,
     };
     let ro = Principal {
         credential_id: ro_id,
@@ -63,6 +66,7 @@ fn open_worker_hand() -> (tempfile::TempDir, Hand, Principal, Principal) {
         roots: vec![],
         denied_paths: vec![],
         prompt_mode: None,
+        request_prompt_mode: None,
     };
     (dir, hand, rw, ro)
 }
@@ -395,6 +399,7 @@ async fn worker_preserves_inputs_order_flushes_before_yield_and_isolates_credent
         roots: vec![],
         denied_paths: vec![],
         prompt_mode: None,
+        request_prompt_mode: None,
     };
     let p2 = Principal {
         credential_id: cred2_id,
@@ -404,6 +409,7 @@ async fn worker_preserves_inputs_order_flushes_before_yield_and_isolates_credent
         roots: vec![],
         denied_paths: vec![],
         prompt_mode: None,
+        request_prompt_mode: None,
     };
 
     // 1. INPUTS preserves insertion order across worker IPC.
