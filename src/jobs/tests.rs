@@ -560,3 +560,130 @@ async fn durability_lost_preserves_command_output_for_timed_out_and_cancelled() 
         } if c.stdout == "partial"
     ));
 }
+
+#[tokio::test]
+async fn jobs_input_lock_acquisition_is_bounded_by_timeout() {
+    let d = tempfile::tempdir().unwrap();
+    let jobs = Arc::new(Jobs::open(d.path()).unwrap());
+    let (task, _) = jobs
+        .start_owned("alice", Kind::Shell, d.path(), &"stdin-lock", None)
+        .unwrap();
+    // Hold the stdin mutex guard to simulate a slow/wedged concurrent write.
+    let _held = task.stdin.clone().lock_owned().await;
+    let err = jobs
+        .input_with_timeout(&task, "hello", false, Duration::from_millis(80))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, Code::Io);
+}
+
+#[tokio::test]
+async fn jobs_shutdown_cancels_active_tasks_closes_slots_and_rejects_late_submissions() {
+    let d = tempfile::tempdir().unwrap();
+    let jobs = Jobs::open(d.path()).unwrap();
+    let (t1, created) = jobs
+        .start_owned("alice", Kind::Shell, d.path(), &"long-task", None)
+        .unwrap();
+    assert!(created);
+    assert!(!t1.cancel.is_cancelled());
+    assert!(!jobs.slots.is_closed());
+
+    jobs.shutdown();
+
+    assert!(t1.cancel.is_cancelled());
+    assert!(jobs.slots.is_closed());
+    let err = jobs
+        .start_owned("alice", Kind::Write, d.path(), &"late-task", None)
+        .err()
+        .unwrap();
+    assert_eq!(err.code, Code::InvalidState);
+}
+
+#[tokio::test]
+async fn cleanup_pass_and_recount_skip_unaccounted_tasks_between_finish_phases() {
+    let d = tempfile::tempdir().unwrap();
+    let limits = Limits {
+        retained: 1,
+        ledger: 10,
+        ..Default::default()
+    };
+    let jobs = Jobs::with_limits(d.path(), limits).unwrap();
+
+    // First task finishes normally -> accounted = true, retained_count = 1.
+    let (t1, _) = jobs
+        .start_owned("alice", Kind::Write, d.path(), &1, None)
+        .unwrap();
+    jobs.finish(&t1, success());
+    assert!(t1.accounted.load(Ordering::Acquire));
+
+    // Second task simulates the window between finish() Phase 1 (terminal on disk/record)
+    // and Phase 2 (accounted = true under registry lock).
+    let (t2, _) = jobs
+        .start_owned("alice", Kind::Write, d.path(), &2, None)
+        .unwrap();
+    let id2 = t2.record.lock().unwrap().task_id;
+    {
+        let mut r = t2.record.lock().unwrap();
+        r.phase = success().into();
+        r.finished_ms = Some(now());
+    }
+    assert!(!t2.accounted.load(Ordering::Acquire));
+
+    // cleanup_sync() must skip the unaccounted task and neither evict it nor count it.
+    jobs.cleanup_sync().unwrap();
+    {
+        let reg = jobs.registry.lock().unwrap();
+        assert!(reg.tasks.contains_key(&id2));
+        assert_eq!(reg.retained_count, 1);
+    }
+    assert!(matches!(
+        t2.record.lock().unwrap().phase,
+        Phase::Completed { .. }
+    ));
+}
+
+#[tokio::test]
+async fn report_and_poll_cancellable_exit_promptly_when_request_ct_cancelled() {
+    let d = tempfile::tempdir().unwrap();
+    let jobs = Arc::new(Jobs::open(d.path()).unwrap());
+    let (task, _) = jobs
+        .start_owned("alice", Kind::Shell, d.path(), &"long-poll", None)
+        .unwrap();
+    jobs.running(&task).unwrap();
+
+    // 1. report_cancellable exits promptly on ct.cancel()
+    let ct_report = CancellationToken::new();
+    let ct_trigger = ct_report.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        ct_trigger.cancel();
+    });
+    let started = std::time::Instant::now();
+    let rep = jobs.report_cancellable(&task, 300, Some(&ct_report)).await;
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert!(matches!(rep.phase, Phase::Running));
+
+    // 2. poll_cancellable exits promptly with Interrupted on ct.cancel()
+    let ct_poll = CancellationToken::new();
+    let ct_trigger2 = ct_poll.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        ct_trigger2.cancel();
+    });
+    let started2 = std::time::Instant::now();
+    let err = jobs
+        .poll_cancellable(
+            &task,
+            300,
+            Some(0),
+            Some(0),
+            1024,
+            false,
+            OutputEncoding::Text,
+            Some(&ct_poll),
+        )
+        .await
+        .unwrap_err();
+    assert!(started2.elapsed() < Duration::from_secs(2));
+    assert_eq!(err.code, Code::Interrupted);
+}

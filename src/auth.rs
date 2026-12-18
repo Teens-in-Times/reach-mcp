@@ -22,6 +22,264 @@ pub fn secret() -> Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Compute the lock file path for `path` by appending `.lock` via `OsString`
+/// (preserving extensions and non-UTF-8 bytes; e.g. `credentials.json` -> `credentials.json.lock`).
+pub fn lock_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+/// Acquire an exclusive advisory lock on `lock_path_for(path)` with bounded exponential backoff.
+pub fn acquire_file_lock(path: &Path, busy_context: &'static str) -> Result<fs::File> {
+    let lock_path = lock_path_for(path);
+    if let Some(parent) = lock_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut backoff = std::time::Duration::from_millis(10);
+    loop {
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => return Ok(file),
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(std::time::Duration::from_millis(100));
+            }
+            Err(e) => return Err(e).context(busy_context),
+        }
+    }
+}
+
+/// Validate exact bearer token syntax (`len == 103`, `reach_<32hex>.<64hex>`) without touching disk.
+pub(crate) fn is_valid_token_format(token: &str) -> bool {
+    if token.len() != 103 {
+        return false;
+    }
+    let Some((id, secret)) = token.strip_prefix("reach_").and_then(|s| s.split_once('.')) else {
+        return false;
+    };
+    id.len() == 32
+        && secret.len() == 64
+        && id
+            .bytes()
+            .chain(secret.bytes())
+            .all(|b| b.is_ascii_hexdigit())
+}
+
+#[cfg(windows)]
+fn create_owner_only_file_windows(
+    path: &Path,
+    desired_access: u32,
+    share_mode: u32,
+) -> std::io::Result<fs::File> {
+    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
+        Security::{
+            ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, CreateWellKnownSid,
+            EqualSid, GetLengthSid, GetTokenInformation, InitializeAcl,
+            InitializeSecurityDescriptor, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
+            SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE,
+            SetSecurityDescriptorControl, SetSecurityDescriptorDacl, TOKEN_QUERY, TOKEN_USER,
+            TokenUser, WinLocalSystemSid,
+        },
+        Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL},
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+
+    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let _token_guard = HandleGuard(token);
+
+    let mut needed: u32 = 0;
+    unsafe {
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+    }
+    if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+        return Err(std::io::Error::other(
+            "GetTokenInformation size query failed",
+        ));
+    }
+    let mut token_buf = vec![0u64; (needed as usize).div_ceil(std::mem::size_of::<u64>())];
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            token_buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let user = unsafe { &*(token_buf.as_ptr().cast::<TOKEN_USER>()) };
+    let user_sid: PSID = user.User.Sid;
+    if user_sid.is_null() {
+        return Err(std::io::Error::other("TokenUser SID was null"));
+    }
+
+    let mut sys_sid_buf = [0u64; (SECURITY_MAX_SID_SIZE as usize).div_ceil(8)];
+    let mut sys_sid_len = SECURITY_MAX_SID_SIZE;
+    let sys_sid: PSID = sys_sid_buf.as_mut_ptr().cast();
+    if unsafe {
+        CreateWellKnownSid(
+            WinLocalSystemSid,
+            std::ptr::null_mut(),
+            sys_sid,
+            &mut sys_sid_len,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let user_sid_len = unsafe { GetLengthSid(user_sid) } as usize;
+    let same_sid = unsafe { EqualSid(user_sid, sys_sid) } != 0;
+    let ace_overhead = std::mem::size_of::<ACCESS_ALLOWED_ACE>() - std::mem::size_of::<u32>();
+    let acl_bytes = std::mem::size_of::<ACL>()
+        + ace_overhead
+        + user_sid_len
+        + if same_sid {
+            0
+        } else {
+            ace_overhead + (sys_sid_len as usize)
+        };
+    let mut acl_buf = vec![0u32; acl_bytes.div_ceil(4)];
+    let acl_ptr = acl_buf.as_mut_ptr().cast::<ACL>();
+    if unsafe { InitializeAcl(acl_ptr, (acl_buf.len() * 4) as u32, ACL_REVISION) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { AddAccessAllowedAce(acl_ptr, ACL_REVISION, FILE_ALL_ACCESS, user_sid) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if !same_sid
+        && unsafe { AddAccessAllowedAce(acl_ptr, ACL_REVISION, FILE_ALL_ACCESS, sys_sid) } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let mut sd: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
+    let sd_ptr: PSECURITY_DESCRIPTOR = (&mut sd as *mut SECURITY_DESCRIPTOR).cast();
+    if unsafe { InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { SetSecurityDescriptorDacl(sd_ptr, 1, acl_ptr, 0) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { SetSecurityDescriptorControl(sd_ptr, SE_DACL_PROTECTED, SE_DACL_PROTECTED) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd_ptr,
+        bInheritHandle: 0,
+    };
+    let path_w: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            path_w.as_ptr(),
+            desired_access,
+            share_mode,
+            &sa,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { fs::File::from_raw_handle(handle) })
+}
+
+/// Atomically create a brand-new file restricted to the current user (Unix `0o600`;
+/// Windows protected DACL for current user + SYSTEM with `share_mode(0)`).
+pub fn create_owner_only_file(path: &Path) -> std::io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_WRITE, FILE_SHARE_NONE};
+        create_owner_only_file_windows(path, FILE_GENERIC_WRITE, FILE_SHARE_NONE)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+    }
+}
+
+/// Atomically create a `NamedTempFile` in `parent` with owner-only permissions before writing.
+pub(crate) fn create_owner_only_temp_file(
+    parent: &Path,
+) -> std::io::Result<tempfile::NamedTempFile> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        tempfile::Builder::new().make_in(parent, |path| {
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+        })
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_DELETE,
+        };
+        tempfile::Builder::new().make_in(parent, |path| {
+            create_owner_only_file_windows(
+                path,
+                FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                FILE_SHARE_DELETE,
+            )
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        tempfile::NamedTempFile::new_in(parent)
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Credential {
@@ -85,7 +343,7 @@ impl Store {
             .parent()
             .context("Credential file needs a parent directory")?;
         fs::create_dir_all(parent)?;
-        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        let mut file = create_owner_only_temp_file(parent)?;
         file.write_all(&serde_json::to_vec_pretty(self)?)?;
         file.as_file().sync_all()?;
         file.persist(path).map_err(|e| e.error)?;
@@ -137,19 +395,10 @@ impl Store {
         Ok((id, token))
     }
     pub fn authenticate(&self, token: &str) -> Option<Principal> {
-        if token.len() != 103 {
+        if !is_valid_token_format(token) {
             return None;
         }
-        let (id, secret) = token.strip_prefix("reach_")?.split_once('.')?;
-        if id.len() != 32
-            || secret.len() != 64
-            || !id
-                .bytes()
-                .chain(secret.bytes())
-                .all(|b| b.is_ascii_hexdigit())
-        {
-            return None;
-        }
+        let (id, _) = token.strip_prefix("reach_")?.split_once('.')?;
         let c = self.credentials.get(id)?;
         // Unconditionally compute SHA-256 and constant-time comparison before combining
         // with revoked/expiration status so timing does not leak credential state.
@@ -431,5 +680,109 @@ mod tests {
         bad["credentials"][&id]["bogus"] = serde_json::json!(true);
         fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
         assert!(Store::load(&path).is_err());
+    }
+
+    #[test]
+    fn lock_path_for_appends_lock_suffix_preserving_extension() {
+        assert_eq!(
+            lock_path_for(Path::new("/var/reach/credentials.json")),
+            PathBuf::from("/var/reach/credentials.json.lock")
+        );
+        assert_eq!(
+            lock_path_for(Path::new("/var/reach/credentials")),
+            PathBuf::from("/var/reach/credentials.lock")
+        );
+        assert_eq!(
+            lock_path_for(Path::new("/var/reach/login-tickets.json")),
+            PathBuf::from("/var/reach/login-tickets.json.lock")
+        );
+    }
+
+    #[test]
+    fn acquire_file_lock_waits_and_acquires_after_release() {
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("credentials.json");
+        let guard = acquire_file_lock(&target, "busy").unwrap();
+        assert!(lock_path_for(&target).exists());
+        let target_clone = target.clone();
+        let handle = std::thread::spawn(move || {
+            let _g = acquire_file_lock(&target_clone, "busy").unwrap();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        drop(guard);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn token_format_validation_accepts_only_exact_reach_hex_tokens() {
+        let valid = format!("reach_{}.{}", "a".repeat(32), "0".repeat(64));
+        assert!(is_valid_token_format(&valid));
+        assert!(!is_valid_token_format(""));
+        assert!(!is_valid_token_format("short"));
+        assert!(!is_valid_token_format(&format!(
+            "other_{}.{}",
+            "a".repeat(32),
+            "0".repeat(64)
+        )));
+        assert!(!is_valid_token_format(&format!(
+            "reach_{}.{}",
+            "g".repeat(32),
+            "0".repeat(64)
+        )));
+        assert!(!is_valid_token_format(&format!(
+            "reach_{}.{}",
+            "a".repeat(31),
+            "0".repeat(65)
+        )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_only_file_and_store_save_use_atomic_0o600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let d = tempfile::tempdir().unwrap();
+        let token_path = d.path().join("token.secret");
+        {
+            let mut f = create_owner_only_file(&token_path).unwrap();
+            f.write_all(b"secret").unwrap();
+        }
+        let mode = fs::metadata(&token_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "token file must be created atomically as 0o600"
+        );
+        // Re-creating an existing path fails with AlreadyExists and leaves original intact.
+        let err = create_owner_only_file(&token_path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&token_path).unwrap(), b"secret");
+
+        let creds_path = d.path().join("credentials.json");
+        Store::default().save(&creds_path).unwrap();
+        let creds_mode = fs::metadata(&creds_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(creds_mode, 0o600, "credentials.json must be saved as 0o600");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_owner_only_file_uses_share_none_and_store_save_succeeds() {
+        let d = tempfile::tempdir().unwrap();
+        let token_path = d.path().join("token.secret");
+        {
+            let mut f = create_owner_only_file(&token_path).unwrap();
+            // FILE_SHARE_NONE must reject any concurrent reader while open.
+            assert!(
+                fs::File::open(&token_path).is_err(),
+                "concurrent reader must be blocked while owner-only token file is open"
+            );
+            f.write_all(b"secret").unwrap();
+        }
+        assert_eq!(fs::read(&token_path).unwrap(), b"secret");
+        let err = create_owner_only_file(&token_path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+
+        let creds_path = d.path().join("credentials.json");
+        Store::default().save(&creds_path).unwrap();
+        assert!(Store::load(&creds_path).is_ok());
     }
 }

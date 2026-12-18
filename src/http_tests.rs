@@ -1744,3 +1744,55 @@ async fn outer_tasks_inspects_file_mutation_task_and_rejects_poll_only_args() {
         "expected Tasks hint in error: {err_text}"
     );
 }
+
+#[tokio::test]
+async fn unauth_malformed_tokens_short_circuit_before_store_load_and_use_isolated_bucket() {
+    // 1. Separate unauth bucket rate-limits failed/missing auth without affecting authenticated principals.
+    let f = fixture(2);
+    let fake_valid_fmt = format!("reach_{}.{}", "a".repeat(32), "0".repeat(64));
+
+    // Exhaust unauth bucket with 2 invalid requests (1 missing + 1 malformed).
+    assert_eq!(rpc(&f, None, "tools/list", json!({})).await.0, 401);
+    assert_eq!(
+        rpc(&f, Some("not-a-reach-token"), "tools/list", json!({}))
+            .await
+            .0,
+        401
+    );
+    // 3rd unauth request (malformed OR valid-format wrong token) is rate-limited with Retry-After.
+    let (status, _, headers) = rpc(&f, Some("still-malformed"), "tools/list", json!({})).await;
+    assert_eq!(status, 429);
+    assert!(headers.contains_key("retry-after"));
+    let (status, _, headers) = rpc(&f, Some(&fake_valid_fmt), "tools/list", json!({})).await;
+    assert_eq!(status, 429);
+    assert!(headers.contains_key("retry-after"));
+
+    // Legitimate authenticated principal still has its full independent bucket (2/min).
+    assert_eq!(rpc(&f, Some(&f.a), "tools/list", json!({})).await.0, 200);
+    assert_eq!(rpc(&f, Some(&f.a), "tools/list", json!({})).await.0, 200);
+    assert_eq!(rpc(&f, Some(&f.a), "tools/list", json!({})).await.0, 429);
+
+    // 2. Missing/malformed tokens MUST short-circuit BEFORE `guard.auth.load().await`:
+    // remove credentials.json so `load()` would fail with 503 if reached.
+    let f2 = fixture(10);
+    std::fs::remove_file(&f2.auth).unwrap();
+    assert_eq!(
+        rpc(&f2, None, "tools/list", json!({})).await.0,
+        401,
+        "missing Authorization must return 401 without calling auth.load()"
+    );
+    assert_eq!(
+        rpc(&f2, Some("bad_format_token"), "tools/list", json!({}))
+            .await
+            .0,
+        401,
+        "malformed Bearer token must return 401 without calling auth.load()"
+    );
+    // By contrast, a syntactically valid 103-char reach_<32hex>.<64hex> token reaches auth.load() -> 503.
+    assert_eq!(
+        rpc(&f2, Some(&fake_valid_fmt), "tools/list", json!({}))
+            .await
+            .0,
+        503
+    );
+}

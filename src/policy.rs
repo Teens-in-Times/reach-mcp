@@ -323,7 +323,11 @@ pub struct BasePolicy {
 }
 impl BasePolicy {
     pub fn new(config: &crate::Config) -> Result<Self> {
-        let mut denied = vec![config.auth_file.clone(), config.state_dir.clone()];
+        let mut denied = vec![
+            config.auth_file.clone(),
+            crate::auth::lock_path_for(&config.auth_file),
+            config.state_dir.clone(),
+        ];
         if let Some(exe_paths) = CURRENT_EXE_PATHS.as_ref() {
             denied.extend(exe_paths.iter().cloned());
         } else {
@@ -337,6 +341,7 @@ impl BasePolicy {
         denied.extend(config.protected_paths.iter().cloned());
         if let Some(admin) = &config.admin {
             denied.push(admin.tickets_file.clone());
+            denied.push(crate::auth::lock_path_for(&admin.tickets_file));
         }
         let prefixes = Arc::new(
             denied
@@ -357,7 +362,8 @@ impl BasePolicy {
     /// Pick the principal's effective default working directory:
     /// prefer `config.default_cwd` whenever it is an existing directory permitted by
     /// `Policy::with_base` (inside an authorized root and outside all denied/protected paths);
-    /// otherwise fall back to `p.roots[0]`.
+    /// otherwise scan `p.roots` for the first permitted existing directory before falling back
+    /// to `p.roots[0]`.
     pub fn effective_default_cwd(
         &self,
         config: &crate::Config,
@@ -368,7 +374,17 @@ impl BasePolicy {
         }
         match Policy::with_base(self, config, p) {
             Ok(pol) => pol.effective_default_cwd(config, p),
-            Err(_) => p.roots[0].clone(),
+            Err(_) => p
+                .roots
+                .iter()
+                .find(|r| {
+                    normalize(r).is_ok_and(|canon| {
+                        let key = path_key(&canon);
+                        !self.denied.iter().any(|d| d.contains(&key)) && canon.is_dir()
+                    })
+                })
+                .cloned()
+                .unwrap_or_else(|| p.roots[0].clone()),
         }
     }
 }
@@ -376,8 +392,8 @@ impl BasePolicy {
 impl Policy {
     /// Pick the principal's effective default working directory using this already-constructed
     /// `Policy`: prefer `config.default_cwd` only when it resolves to an existing directory
-    /// inside an authorized root and outside denied/protected paths; otherwise fall back to
-    /// `p.roots[0]`.
+    /// inside an authorized root and outside denied/protected paths; otherwise scan `p.roots`
+    /// for the first permitted existing directory before falling back to `p.roots[0]`.
     pub fn effective_default_cwd(
         &self,
         config: &crate::Config,
@@ -390,10 +406,13 @@ impl Policy {
             .check_canonical(&config.default_cwd)
             .is_ok_and(|canon| canon.is_dir());
         if permitted {
-            config.default_cwd.clone()
-        } else {
-            p.roots[0].clone()
+            return config.default_cwd.clone();
         }
+        p.roots
+            .iter()
+            .find(|r| self.check_canonical(r).is_ok_and(|canon| canon.is_dir()))
+            .cloned()
+            .unwrap_or_else(|| p.roots[0].clone())
     }
 
     #[cfg(test)]
@@ -813,5 +832,115 @@ mod tests {
         // Empty roots -> use config.default_cwd directly.
         let p_empty = make_principal(vec![]);
         assert_eq!(base.effective_default_cwd(&cfg, &p_empty), outside);
+    }
+
+    #[test]
+    fn base_policy_denies_auth_and_admin_ticket_lock_files() {
+        let d = tempfile::tempdir().unwrap();
+        let workspace = d.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let auth_file = workspace.join("credentials.json");
+        let tickets_file = workspace.join("login-tickets.json");
+        let state_dir = d.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(&auth_file, b"{}").unwrap();
+        std::fs::write(&tickets_file, b"{}").unwrap();
+
+        let cfg = crate::Config {
+            listen: "127.0.0.1:1".parse().unwrap(),
+            auth_file: auth_file.clone(),
+            default_cwd: workspace.clone(),
+            state_dir,
+            ssh: None,
+            requests_per_minute: 240,
+            admin: Some(crate::config::AdminConfig {
+                listen: "127.0.0.1:2".parse().unwrap(),
+                tickets_file: tickets_file.clone(),
+            }),
+            protected_paths: vec![],
+            shell: Default::default(),
+            exec_limits: Default::default(),
+            durability: Default::default(),
+            js_engine: Default::default(),
+            default_max_output_tokens: None,
+        };
+        let pol = Policy::new(&cfg, &crate::auth::Principal::full("a")).unwrap();
+        assert_eq!(
+            pol.check(&crate::auth::lock_path_for(&auth_file))
+                .unwrap_err()
+                .code,
+            Code::PermissionDenied
+        );
+        assert_eq!(
+            pol.check(&crate::auth::lock_path_for(&tickets_file))
+                .unwrap_err()
+                .code,
+            Code::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn effective_default_cwd_scans_roots_skipping_denied_missing_and_invalid_first_root() {
+        let d = tempfile::tempdir().unwrap();
+        let denied_root = d.path().join("denied_root");
+        let missing_root = d.path().join("missing_root");
+        let good_root = d.path().join("good_root");
+        let outside = d.path().join("outside");
+        let state_dir = d.path().join("state");
+        std::fs::create_dir_all(&denied_root).unwrap();
+        std::fs::create_dir_all(&good_root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let cfg = crate::Config {
+            listen: "127.0.0.1:1".parse().unwrap(),
+            auth_file: state_dir.join("credentials.json"),
+            default_cwd: outside,
+            state_dir,
+            ssh: None,
+            requests_per_minute: 240,
+            admin: None,
+            protected_paths: vec![denied_root.clone()],
+            shell: Default::default(),
+            exec_limits: Default::default(),
+            durability: Default::default(),
+            js_engine: Default::default(),
+            default_max_output_tokens: None,
+        };
+        let base = BasePolicy::new(&cfg).unwrap();
+
+        // roots[0] is denied, roots[1] is missing, roots[2] is a valid permitted directory.
+        let p1 = crate::auth::Principal {
+            credential_id: "c1".into(),
+            id: "agent".into(),
+            scopes: vec!["read".into()],
+            roots: vec![denied_root.clone(), missing_root.clone(), good_root.clone()],
+        };
+        assert_eq!(base.effective_default_cwd(&cfg, &p1), good_root);
+
+        // Policy::with_base fails when roots[0] is relative; BasePolicy fallback still scans
+        // and skips denied/missing roots to pick good_root.
+        let p2 = crate::auth::Principal {
+            credential_id: "c2".into(),
+            id: "agent".into(),
+            scopes: vec!["read".into()],
+            roots: vec![
+                PathBuf::from("relative/not_allowed"),
+                denied_root.clone(),
+                missing_root.clone(),
+                good_root.clone(),
+            ],
+        };
+        assert!(Policy::with_base(&base, &cfg, &p2).is_err());
+        assert_eq!(base.effective_default_cwd(&cfg, &p2), good_root);
+
+        // If every root is invalid/missing, still falls back infallibly to roots[0].
+        let p3 = crate::auth::Principal {
+            credential_id: "c3".into(),
+            id: "agent".into(),
+            scopes: vec!["read".into()],
+            roots: vec![missing_root.clone(), denied_root],
+        };
+        assert_eq!(base.effective_default_cwd(&cfg, &p3), missing_root);
     }
 }

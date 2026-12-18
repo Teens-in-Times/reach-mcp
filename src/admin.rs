@@ -28,6 +28,11 @@ use subtle::ConstantTimeEq;
 const DEFAULT_LOGIN_RATE_LIMIT: usize = 30;
 const LOGIN_RATE_WINDOW: Duration = Duration::from_secs(60);
 const MAX_SESSIONS: usize = 32;
+const MAX_COOKIE_CANDIDATES: usize = 16;
+
+fn is_hex_64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
 
 #[derive(Default, Serialize, Deserialize)]
 struct Tickets {
@@ -37,31 +42,6 @@ struct Tickets {
 struct Ticket {
     sha256: String,
     expires: u64,
-}
-fn ticket_lock(path: &std::path::Path) -> Result<std::fs::File> {
-    let file_name = path
-        .file_name()
-        .context("Lock target path missing file name")?
-        .to_string_lossy();
-    let lock_path = path.with_file_name(format!("{file_name}.lock"));
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(lock_path)?;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let mut backoff = Duration::from_millis(10);
-    loop {
-        match fs2::FileExt::try_lock_exclusive(&file) {
-            Ok(()) => return Ok(file),
-            Err(_) if Instant::now() < deadline => {
-                std::thread::sleep(backoff);
-                backoff = (backoff * 2).min(Duration::from_millis(100));
-            }
-            Err(e) => return Err(e).context("Login ticket store is busy"),
-        }
-    }
 }
 fn read_tickets(path: &std::path::Path) -> Result<Tickets> {
     match std::fs::read(path) {
@@ -75,14 +55,14 @@ pub fn prepare(path: &std::path::Path) -> Result<()> {
 }
 fn save_tickets(path: &std::path::Path, tickets: &Tickets) -> Result<()> {
     let mut temp =
-        tempfile::NamedTempFile::new_in(path.parent().context("Ticket parent missing")?)?;
+        auth::create_owner_only_temp_file(path.parent().context("Ticket parent missing")?)?;
     temp.write_all(&serde_json::to_vec(tickets)?)?;
     temp.as_file().sync_all()?;
     temp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
 pub fn login_url(admin: &AdminConfig) -> Result<String> {
-    let _lock = ticket_lock(&admin.tickets_file)?;
+    let _lock = auth::acquire_file_lock(&admin.tickets_file, "Login ticket store is busy")?;
     let mut tickets = read_tickets(&admin.tickets_file)?;
     tickets.tickets.retain(|t| t.expires > auth::now());
     ensure!(tickets.tickets.len() < 32, "Too many unused login tickets");
@@ -134,9 +114,12 @@ fn cookie_candidates<'a>(headers: &'a HeaderMap, name: &str) -> Vec<&'a str> {
                 let trimmed = part.trim();
                 if let Some(rest) = trimmed.strip_prefix(name)
                     && let Some(val) = rest.strip_prefix('=')
-                    && !val.is_empty()
+                    && is_hex_64(val)
                 {
                     out.push(val);
+                    if out.len() >= MAX_COOKIE_CANDIDATES {
+                        return out;
+                    }
                 }
             }
         }
@@ -224,7 +207,7 @@ async fn guard_inner(admin: Admin, mut request: Request, next: Next) -> Response
                 .headers()
                 .get("x-reach-session")
                 .and_then(|h| h.to_str().ok())
-                .filter(|s| !s.is_empty())
+                .filter(|s| is_hex_64(s))
             else {
                 return fail(
                     StatusCode::UNAUTHORIZED,
@@ -232,16 +215,26 @@ async fn guard_inner(admin: Admin, mut request: Request, next: Next) -> Response
                 )
                 .into_response();
             };
-            let session_digest = crate::files::hash(session_header.as_bytes());
             let cname = cookie_name(&admin);
             let candidates = cookie_candidates(request.headers(), &cname);
+            if candidates.is_empty() {
+                return fail(
+                    StatusCode::UNAUTHORIZED,
+                    "Run reach ui on this machine to sign in",
+                )
+                .into_response();
+            }
+            let session_digest = crate::files::hash(session_header.as_bytes());
+            let candidate_keys: Vec<String> = candidates
+                .into_iter()
+                .map(|cand| crate::files::hash(cand.as_bytes()))
+                .collect();
             let now = auth::now();
             let mut sessions = admin.sessions.lock().expect("admin sessions");
             sessions.retain(|_, s| s.expires > now && s.last + 1800 > now);
 
             let mut matched_key: Option<String> = None;
-            for cand in candidates {
-                let key = crate::files::hash(cand.as_bytes());
+            for key in candidate_keys {
                 if let Some(s) = sessions.get(&key)
                     && bool::from(session_digest.as_bytes().ct_eq(s.session_sha256.as_bytes()))
                 {
@@ -316,7 +309,7 @@ async fn login(
         }
         attempts.push_back(now_inst);
     }
-    if input.ticket.len() != 64 {
+    if !is_hex_64(&input.ticket) {
         return Err(fail(
             StatusCode::UNAUTHORIZED,
             "Login ticket expired or invalid",
@@ -337,7 +330,7 @@ async fn login(
     let tickets_file = admin.config.tickets_file.clone();
     let ticket = input.ticket;
     let valid = tokio::task::spawn_blocking(move || -> Result<bool> {
-        let _lock = ticket_lock(&tickets_file)?;
+        let _lock = auth::acquire_file_lock(&tickets_file, "Login ticket store is busy")?;
         let mut tickets = read_tickets(&tickets_file)?;
         let digest = crate::files::hash(ticket.as_bytes());
         let now = auth::now();
@@ -513,7 +506,7 @@ async fn issue(State(admin): State<Admin>, Json(input): Json<Issue>) -> ApiResul
                 }
             }
             let roots = crate::policy::dedupe_roots(roots);
-            let _lock = ticket_lock(&auth_file).map_err(internal)?;
+            let _lock = auth::acquire_file_lock(&auth_file, "Credential store is busy").map_err(internal)?;
             let mut store = Store::load(&auth_file).map_err(internal)?;
             let principal = input
                 .principal
@@ -566,7 +559,8 @@ async fn rotate(
     let target_id = id.clone();
     let (new, token) = tokio::task::spawn_blocking(
         move || -> std::result::Result<(String, String), (StatusCode, Json<Value>)> {
-            let _lock = ticket_lock(&auth_file).map_err(internal)?;
+            let _lock = auth::acquire_file_lock(&auth_file, "Credential store is busy")
+                .map_err(internal)?;
             let mut store = Store::load(&auth_file).map_err(internal)?;
             let now = auth::now();
             let old = store
@@ -646,7 +640,8 @@ async fn update_roots(
                 }
             }
             let roots = crate::policy::dedupe_roots(input.roots);
-            let _lock = ticket_lock(&auth_file).map_err(internal)?;
+            let _lock = auth::acquire_file_lock(&auth_file, "Credential store is busy")
+                .map_err(internal)?;
             let mut store = Store::load(&auth_file).map_err(internal)?;
             let cred = store
                 .credentials
@@ -676,7 +671,8 @@ async fn revoke(State(admin): State<Admin>, Path(id): Path<String>) -> ApiResult
     let target_id = id.clone();
     tokio::task::spawn_blocking(
         move || -> std::result::Result<(), (StatusCode, Json<Value>)> {
-            let _lock = ticket_lock(&auth_file).map_err(internal)?;
+            let _lock = auth::acquire_file_lock(&auth_file, "Credential store is busy")
+                .map_err(internal)?;
             let mut store = Store::load(&auth_file).map_err(internal)?;
             store
                 .credentials

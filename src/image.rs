@@ -119,11 +119,22 @@ pub fn load_bytes_with_options(path: PathBuf, raw: Vec<u8>, opts: Options) -> Re
     let mut out_bytes = raw;
     let mut out_mime = orig_mime.to_owned();
 
+    let decode_limits = || {
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(MAX_IMAGE_DIM);
+        limits.max_image_height = Some(MAX_IMAGE_DIM);
+        limits.max_alloc = Some(MAX_DECODE_ALLOC);
+        limits
+    };
+
     // Fast header-only dimension probe: reject invalid/zero headers and decompression bombs pre-decode.
     let header_dims = image::ImageReader::new(Cursor::new(&out_bytes))
         .with_guessed_format()
         .ok()
-        .and_then(|r| r.into_dimensions().ok());
+        .and_then(|mut r| {
+            r.limits(decode_limits());
+            r.into_dimensions().ok()
+        });
     let (ow, oh) = match header_dims {
         Some((w, h)) if w > 0 && h > 0 => (w, h),
         _ => {
@@ -153,34 +164,37 @@ pub fn load_bytes_with_options(path: PathBuf, raw: Vec<u8>, opts: Options) -> Re
         !opts.original && !skip_reencode_animated && out_bytes.len() > TRANSCODE_THRESHOLD_BYTES;
 
     if must_reencode || need_shrink {
-        let decode_res = (|| -> std::result::Result<DynamicImage, String> {
+        let decode_res = (|| -> std::result::Result<(DynamicImage, bool), String> {
             let mut reader = image::ImageReader::new(Cursor::new(&out_bytes))
                 .with_guessed_format()
                 .map_err(|e| format!("Failed to read image format: {e}"))?;
-            let mut limits = Limits::default();
-            limits.max_image_width = Some(MAX_IMAGE_DIM);
-            limits.max_image_height = Some(MAX_IMAGE_DIM);
-            limits.max_alloc = Some(MAX_DECODE_ALLOC);
-            reader.limits(limits);
+            reader.limits(decode_limits());
             let mut decoder = reader
                 .into_decoder()
                 .map_err(|e| format!("Failed to initialize image decoder: {e}"))?;
+            let total_bytes = decoder.total_bytes();
+            if total_bytes > MAX_DECODE_ALLOC {
+                return Err(format!(
+                    "Decoded image buffer ({total_bytes} bytes) exceeds maximum allowed ({MAX_DECODE_ALLOC} bytes)"
+                ));
+            }
             let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-            let mut decoded = DynamicImage::from_decoder(decoder)
+            let decoded = DynamicImage::from_decoder(decoder)
                 .map_err(|e| format!("Failed to decode image: {e}"))?;
-            decoded.apply_orientation(orientation);
-            Ok(decoded)
+            let (dw, dh) = decoded.dimensions();
+            let did_resize = !opts.original && (dw > opts.max_dim || dh > opts.max_dim);
+            // Resize before applying EXIF orientation so 90/270-degree rotation operates on the
+            // smaller resized buffer instead of duplicating a full-size decoded image.
+            let mut processed = if did_resize {
+                decoded.resize(opts.max_dim, opts.max_dim, FilterType::Triangle)
+            } else {
+                decoded
+            };
+            processed.apply_orientation(orientation);
+            Ok((processed, did_resize))
         })();
         match decode_res {
-            Ok(decoded) => {
-                let (dw, dh) = decoded.dimensions();
-                let need_resize_after_orient =
-                    !opts.original && (dw > opts.max_dim || dh > opts.max_dim);
-                let processed = if need_resize_after_orient {
-                    decoded.resize(opts.max_dim, opts.max_dim, FilterType::Triangle)
-                } else {
-                    decoded
-                };
+            Ok((processed, need_resize_after_orient)) => {
                 let (nw, nh) = processed.dimensions();
                 let has_alpha = processed.color().has_alpha()
                     && match processed.as_rgba8() {
@@ -342,5 +356,99 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, Code::InvalidArguments);
+    }
+
+    #[test]
+    fn rejects_rgba16_png_exceeding_max_decode_alloc() {
+        // Construct a valid-header 8000x8000 16-bit RGBA PNG (64M pixels <= MAX_IMAGE_PIXELS,
+        // but 8000 * 8000 * 8 = 512 MiB > MAX_DECODE_ALLOC = 128 MiB).
+        fn crc32(data: &[u8]) -> u32 {
+            let mut crc: u32 = 0xffff_ffff;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(payload);
+            let mut crc_input = Vec::with_capacity(4 + payload.len());
+            crc_input.extend_from_slice(kind);
+            crc_input.extend_from_slice(payload);
+            out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+        }
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&8000u32.to_be_bytes());
+        ihdr.extend_from_slice(&8000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[16, 6, 0, 0, 0]); // 16-bit RGBA
+        push_chunk(&mut png, b"IHDR", &ihdr);
+        push_chunk(
+            &mut png,
+            b"IDAT",
+            &[
+                0x78, 0x01, 0x01, 0x00, 0x00, 0xff, 0xff, 0x00, 0x00, 0x00, 0x01,
+            ],
+        );
+        push_chunk(&mut png, b"IEND", &[]);
+
+        let err =
+            load_bytes_with_options(PathBuf::from("rgba16_512m.png"), png, Options::default())
+                .unwrap_err();
+        assert_eq!(err.code, Code::InvalidArguments);
+        assert!(
+            err.message.contains("exceeds maximum allowed"),
+            "unexpected error: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn resizes_before_applying_exif_orientation() {
+        // Create a 2000x1000 JPEG and inject an APP1 EXIF segment with Orientation = 6 (Rotate90).
+        let buf = image::RgbImage::from_fn(2000, 1000, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+        });
+        let mut jpeg = Vec::new();
+        let mut enc = JpegEncoder::new_with_quality(&mut jpeg, 80);
+        enc.encode_image(&buf).unwrap();
+        assert_eq!(&jpeg[0..2], b"\xff\xd8");
+        // Build minimal big-endian TIFF EXIF APP1 payload with Orientation tag (0x0112) = 6.
+        let exif_body: Vec<u8> = vec![
+            b'E', b'x', b'i', b'f', 0, 0, // Exif\0\0
+            b'M', b'M', 0x00, 0x2a, // Big-endian TIFF header
+            0x00, 0x00, 0x00, 0x08, // IFD0 offset = 8
+            0x00, 0x01, // 1 entry
+            0x01, 0x12, // Tag: Orientation
+            0x00, 0x03, // Type: SHORT
+            0x00, 0x00, 0x00, 0x01, // Count: 1
+            0x00, 0x06, 0x00, 0x00, // Value: 6 (Rotate90)
+            0x00, 0x00, 0x00, 0x00, // Next IFD = 0
+        ];
+        let mut with_exif = Vec::with_capacity(jpeg.len() + exif_body.len() + 4);
+        with_exif.extend_from_slice(&jpeg[0..2]);
+        with_exif.extend_from_slice(b"\xff\xe1");
+        with_exif.extend_from_slice(&((exif_body.len() + 2) as u16).to_be_bytes());
+        with_exif.extend_from_slice(&exif_body);
+        with_exif.extend_from_slice(&jpeg[2..]);
+
+        let img = load_bytes_with_options(
+            PathBuf::from("oriented.jpg"),
+            with_exif,
+            Options {
+                max_dim: 400,
+                original: false,
+            },
+        )
+        .unwrap();
+        assert!(img.resized);
+        assert_eq!(img.width, Some(200));
+        assert_eq!(img.height, Some(400));
     }
 }

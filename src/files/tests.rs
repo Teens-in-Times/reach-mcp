@@ -737,7 +737,7 @@ fn read_gif_text_since_sha_validation_cache_cross_owner_and_grep_empty() {
         .unwrap();
     let canon = fs::canonicalize(&shared).unwrap();
     let meta = fs::metadata(&canon).unwrap();
-    let st = (meta.len(), meta.modified().unwrap());
+    let st = FileStamp::from_metadata(&meta).unwrap();
     cache.insert_with_stamp("alice", &canon, &hash(b"v1\n"), b"v1\n".to_vec(), Some(st));
     assert!(cache.get_fresh_canonical("alice", &canon, st).is_some());
     cache.invalidate_fresh("bob", &canon);
@@ -1050,4 +1050,285 @@ fn stage1_edit_line_number_prefix_recovery_hint() {
         err.recovery,
         "old_string appears to include \"N: \" line-number prefixes from read(); strip them or pass raw: true."
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_ntfs_junction_does_not_escape_root_or_protected_in_glob_grep_and_read() {
+    let d = tempfile::tempdir().unwrap();
+    let workspace = d.path().join("workspace");
+    let outside = d.path().join("outside");
+    let protected = workspace.join("protected");
+    let state_dir = d.path().join("state");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&protected).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+
+    fs::write(workspace.join("ok.txt"), "needle_ok\n").unwrap();
+    fs::write(outside.join("escape.txt"), "needle_escape\n").unwrap();
+    fs::write(protected.join("secret.txt"), "needle_secret\n").unwrap();
+
+    let j_outside = workspace.join("j_outside");
+    let j_protected = workspace.join("j_protected");
+    for (link, target) in [(&j_outside, &outside), (&j_protected, &protected)] {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .expect("spawn cmd mklink /J");
+        assert!(status.success(), "mklink /J failed for {}", link.display());
+    }
+
+    let cfg = crate::Config {
+        listen: "127.0.0.1:42373".parse().unwrap(),
+        auth_file: state_dir.join("credentials.json"),
+        default_cwd: workspace.clone(),
+        state_dir,
+        ssh: None,
+        requests_per_minute: 240,
+        admin: None,
+        protected_paths: vec![protected.clone()],
+        shell: crate::ShellKind::Auto,
+        exec_limits: Default::default(),
+        durability: Default::default(),
+        js_engine: Default::default(),
+        default_max_output_tokens: None,
+    };
+    let principal = crate::auth::Principal {
+        credential_id: "c1".into(),
+        id: "alice".into(),
+        scopes: vec!["read".into()],
+        roots: vec![workspace.clone()],
+    };
+    let policy = Policy::new(&cfg, &principal).unwrap();
+
+    // Glob must not traverse either junction.
+    let glob_args: GlobArgs =
+        serde_json::from_value(serde_json::json!({"pattern": "**/*"})).unwrap();
+    let globbed = search(&workspace, Search::Glob(&glob_args), &policy).unwrap();
+    let glob_paths: Vec<String> = globbed
+        .matches
+        .iter()
+        .map(|m| m.path.to_string_lossy().replace('\\', "/"))
+        .collect();
+    assert_eq!(glob_paths, ["ok.txt"]);
+
+    // Grep must not traverse either junction.
+    let grep_args: GrepArgs =
+        serde_json::from_value(serde_json::json!({"pattern": "needle"})).unwrap();
+    let grepped = search(&workspace, Search::Grep(&grep_args), &policy).unwrap();
+    let grep_paths: Vec<String> = grepped
+        .matches
+        .iter()
+        .map(|m| m.path.to_string_lossy().replace('\\', "/"))
+        .collect();
+    assert_eq!(grep_paths, ["ok.txt"]);
+
+    // Directory Read at depth=1 and depth>1 must not traverse into outside/protected targets.
+    for depth in [1u32, 3u32] {
+        let dir_args: ReadManyArgs =
+            serde_json::from_value(serde_json::json!({"paths": ["."], "depth": depth})).unwrap();
+        let batch = read_many(&workspace, &dir_args, &policy).unwrap();
+        let ReadEntry::Directory(listing) = &batch.files[0] else {
+            panic!("expected directory listing at depth={depth}");
+        };
+        let names: Vec<&str> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"ok.txt"), "depth={depth} names={names:?}");
+        assert!(
+            !names
+                .iter()
+                .any(|n| n.contains("escape.txt") || n.contains("secret.txt")),
+            "junction target leaked at depth={depth}: {names:?}"
+        );
+    }
+
+    // Direct Read through either junction is denied by Policy.
+    for rel in ["j_outside/escape.txt", "j_protected/secret.txt"] {
+        let args: ReadArgs = serde_json::from_value(serde_json::json!({"path": rel})).unwrap();
+        let err = read_one(&workspace, &args, &policy).err().unwrap();
+        assert_eq!(err.code, Code::PermissionDenied, "rel={rel}");
+    }
+
+    // Also verify default config with no protected_paths (no_denied == true) still blocks
+    // traversal through j_outside in Glob, Grep, and Read(depth=1 and depth>1).
+    let cfg_no_denied = crate::Config {
+        protected_paths: vec![],
+        ..cfg
+    };
+    let policy_no_denied = Policy::new(&cfg_no_denied, &principal).unwrap();
+    let globbed_nd = search(&workspace, Search::Glob(&glob_args), &policy_no_denied).unwrap();
+    let glob_paths_nd: Vec<String> = globbed_nd
+        .matches
+        .iter()
+        .map(|m| m.path.to_string_lossy().replace('\\', "/"))
+        .collect();
+    assert!(
+        !glob_paths_nd.iter().any(|p| p.contains("escape.txt")),
+        "no_denied glob leaked junction target: {glob_paths_nd:?}"
+    );
+    let grepped_nd = search(&workspace, Search::Grep(&grep_args), &policy_no_denied).unwrap();
+    let grep_paths_nd: Vec<String> = grepped_nd
+        .matches
+        .iter()
+        .map(|m| m.path.to_string_lossy().replace('\\', "/"))
+        .collect();
+    assert!(
+        !grep_paths_nd.iter().any(|p| p.contains("escape.txt")),
+        "no_denied grep leaked junction target: {grep_paths_nd:?}"
+    );
+    for depth in [1u32, 3u32] {
+        let dir_args: ReadManyArgs =
+            serde_json::from_value(serde_json::json!({"paths": ["."], "depth": depth})).unwrap();
+        let batch = read_many(&workspace, &dir_args, &policy_no_denied).unwrap();
+        let ReadEntry::Directory(listing) = &batch.files[0] else {
+            panic!("expected directory listing at depth={depth}");
+        };
+        let names: Vec<&str> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(
+            !names.iter().any(|n| n.contains("escape.txt")),
+            "no_denied junction target leaked at depth={depth}: {names:?}"
+        );
+    }
+
+    let _ = fs::remove_dir(&j_outside);
+    let _ = fs::remove_dir(&j_protected);
+}
+
+#[test]
+fn grep_enforces_byte_budget_and_preserves_at_least_one_oversized_match() {
+    let d = tempfile::tempdir().unwrap();
+    let policy = Policy::unrestricted_for_test(d.path());
+
+    // 1. Single match whose context snippet exceeds the 24 KiB base budget must still be returned.
+    let single_dir = d.path().join("single_big");
+    fs::create_dir_all(&single_dir).unwrap();
+    let pad = "x".repeat(480);
+    let mut big_content = String::new();
+    for i in 0..30 {
+        big_content.push_str(&format!("before_{i:02}_{pad}\n"));
+    }
+    big_content.push_str(&format!("NEEDLE_OVERSIZED_{pad}\n"));
+    for i in 0..30 {
+        big_content.push_str(&format!("after_{i:02}_{pad}\n"));
+    }
+    fs::write(single_dir.join("big.txt"), &big_content).unwrap();
+
+    let g_one: GrepArgs = serde_json::from_value(serde_json::json!({
+        "path": "single_big",
+        "pattern": "NEEDLE_OVERSIZED",
+        "context": 25,
+        "limit": 10
+    }))
+    .unwrap();
+    let res_one = search(d.path(), Search::Grep(&g_one), &policy).unwrap();
+    assert_eq!(res_one.matches.len(), 1);
+    assert!(
+        res_one.matches[0].snippet.as_ref().unwrap().len() > 24_000,
+        "expected single match snippet > 24 KiB"
+    );
+
+    // 2. Many files with dense matches hit the bounded byte budget and truncate early.
+    let multi_dir = d.path().join("many_matches");
+    fs::create_dir_all(&multi_dir).unwrap();
+    let line = format!("MATCH_BUDGET_TOKEN {}\n", "a".repeat(800));
+    let file_body = line.repeat(40);
+    for i in 0..40 {
+        fs::write(multi_dir.join(format!("f{i:02}.txt")), &file_body).unwrap();
+    }
+    let g_many: GrepArgs = serde_json::from_value(serde_json::json!({
+        "path": "many_matches",
+        "pattern": "MATCH_BUDGET_TOKEN",
+        "limit": 500
+    }))
+    .unwrap();
+    let res_many = search(d.path(), Search::Grep(&g_many), &policy).unwrap();
+    assert!(res_many.truncated);
+    assert!(!res_many.matches.is_empty());
+    assert!(res_many.matches.len() < 40 * 40);
+}
+
+#[cfg(unix)]
+#[test]
+fn snapshot_cache_stamp_detects_unix_inode_or_ctime_change() {
+    let d = tempfile::tempdir().unwrap();
+    let cache = SnapshotCache::default();
+    let file = d.path().join("swap.txt");
+    fs::write(&file, b"v1_same_len\n").unwrap();
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(past)
+        .unwrap();
+    let canon = fs::canonicalize(&file).unwrap();
+    let st1 = FileStamp::from_metadata(&fs::metadata(&canon).unwrap()).unwrap();
+    cache.insert_with_stamp(
+        "alice",
+        &canon,
+        &hash(b"v1_same_len\n"),
+        b"v1_same_len\n".to_vec(),
+        Some(st1),
+    );
+    assert!(cache.get_fresh_canonical("alice", &canon, st1).is_some());
+
+    // Atomically swap with a new inode that has the exact same length and mtime.
+    let tmp = d.path().join("swap.tmp");
+    fs::write(&tmp, b"v2_same_len\n").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp)
+        .unwrap()
+        .set_modified(past)
+        .unwrap();
+    fs::rename(&tmp, &file).unwrap();
+
+    let st2 = FileStamp::from_metadata(&fs::metadata(&canon).unwrap()).unwrap();
+    assert_eq!(st1.len, st2.len);
+    assert_eq!(st1.modified, st2.modified);
+    assert_ne!(st1, st2);
+    assert!(cache.get_fresh_canonical("alice", &canon, st2).is_none());
+}
+
+#[test]
+fn read_many_short_circuits_large_image_when_image_budget_is_zero() {
+    let d = tempfile::tempdir().unwrap();
+    let policy = Policy::unrestricted_for_test(d.path());
+
+    // Encode a valid 1x1 PNG and pad trailing bytes after IEND so img1 consumes the full 8 MiB
+    // batch budget with `original_image: true`, leaving `*image_budget == 0` for img2.
+    let tiny = image::RgbImage::from_pixel(1, 1, image::Rgb([10, 20, 30]));
+    let mut base_png = Vec::new();
+    tiny.write_to(
+        &mut std::io::Cursor::new(&mut base_png),
+        image::ImageFormat::Png,
+    )
+    .unwrap();
+
+    let mut img1 = base_png.clone();
+    img1.resize(8 * 1024 * 1024, 0);
+    fs::write(d.path().join("img1.png"), &img1).unwrap();
+
+    // Second image > 1 MiB so it enters `read_file_streaming` and hits the zero-budget short-circuit.
+    let mut img2 = base_png;
+    img2.resize(2 * 1024 * 1024, 0);
+    fs::write(d.path().join("img2.png"), &img2).unwrap();
+
+    let args: ReadManyArgs = serde_json::from_value(serde_json::json!({
+        "paths": ["img1.png", "img2.png"],
+        "original_image": true
+    }))
+    .unwrap();
+    let batch = read_many(d.path(), &args, &policy).unwrap();
+    assert_eq!(batch.files.len(), 2);
+    assert!(matches!(&batch.files[0], ReadEntry::Image(im) if im.bytes == 8 * 1024 * 1024));
+    match &batch.files[1] {
+        ReadEntry::Error(pf) => {
+            assert_eq!(pf.error.code, Code::CapacityExceeded);
+            assert!(pf.error.message.contains("reached"));
+        }
+        other => panic!("expected CapacityExceeded error for img2, got {other:?}"),
+    }
 }

@@ -263,9 +263,14 @@ fn run_quickjs_cell(
                         ur.mark_handled(key);
                     }
                 } else {
-                    let msg = format_exception_value(&ctx, reason);
-                    if let Ok(mut ur) = tracker_ref.try_borrow_mut() {
-                        ur.record(key, msg);
+                    let needs_message = tracker_ref
+                        .try_borrow_mut()
+                        .is_ok_and(|mut ur| ur.record_pending(key));
+                    if needs_message {
+                        let msg = format_exception_value(&ctx, reason);
+                        if let Ok(mut ur) = tracker_ref.try_borrow_mut() {
+                            ur.set_message(key, msg);
+                        }
                     }
                 }
             },
@@ -1357,6 +1362,7 @@ fn drive_quickjs<'js>(
             if state.borrow().terminated_flag.load(Ordering::Acquire) {
                 return;
             }
+            state.borrow_mut().yield_sent_this_turn = false;
             if let Err(err) = cb.call::<_, ()>(()) {
                 let err_text = if state.borrow().exit_requested {
                     None
@@ -1394,7 +1400,6 @@ fn drive_quickjs<'js>(
             ));
             return;
         }
-        state.borrow_mut().yield_sent_this_turn = false;
         let command = match next_deadline {
             Some(when) => {
                 let wait = when.saturating_duration_since(Instant::now());
@@ -1412,6 +1417,7 @@ fn drive_quickjs<'js>(
         if state.borrow().terminated_flag.load(Ordering::Acquire) {
             break;
         }
+        state.borrow_mut().yield_sent_this_turn = false;
         match command {
             RuntimeCommand::Terminate => break,
             RuntimeCommand::ToolResponse { id, value } => {

@@ -209,9 +209,16 @@ impl CellOutput {
     pub fn structured_meta(&self) -> CellMeta<'_> {
         let mut text_bytes = 0usize;
         let mut image_count = 0usize;
+        let mut pending_implicit_nl = false;
         for item in &self.items {
             match item {
-                OutputItem::Text { text } => text_bytes += text.len(),
+                OutputItem::Text { text } => {
+                    if pending_implicit_nl {
+                        text_bytes = text_bytes.saturating_add(1);
+                    }
+                    text_bytes = text_bytes.saturating_add(text.len());
+                    pending_implicit_nl = !text.ends_with('\n');
+                }
                 OutputItem::Image { .. } => image_count += 1,
             }
         }
@@ -350,6 +357,17 @@ impl RuntimeBackend {
         }
     }
 
+    fn engine(&self) -> JsEngine {
+        match self {
+            #[cfg(feature = "js-quickjs")]
+            Self::QuickJs => JsEngine::QuickJs,
+            #[cfg(feature = "js-v8")]
+            Self::V8Worker(_) => JsEngine::V8,
+            #[cfg(all(test, feature = "js-v8"))]
+            Self::V8InProcess => JsEngine::V8,
+        }
+    }
+
     fn evict_idle(&self) {
         match self {
             #[cfg(feature = "js-quickjs")]
@@ -456,7 +474,6 @@ pub struct CodeMode {
     all_specs: Vec<ToolSpecEntry>,
     specs_cache: Mutex<HashMap<(u8, bool), Arc<CachedSpecs>>>,
     backend: RuntimeBackend,
-    engine: JsEngine,
     default_max_output_tokens: usize,
     #[cfg(test)]
     cell_lifetime_override: Mutex<Option<Duration>>,
@@ -474,17 +491,17 @@ impl CodeMode {
     }
 
     pub fn new_with_engine(engine: JsEngine) -> Self {
-        Self::with_backend(RuntimeBackend::for_engine(engine), engine)
+        Self::with_backend(RuntimeBackend::for_engine(engine))
     }
 
     /// Construct a `CodeMode` service backed by an explicit `reach` worker executable path
     /// (useful for integration tests invoking `CARGO_BIN_EXE_reach`).
     #[cfg(feature = "js-v8")]
     pub fn with_worker_exe(exe: PathBuf) -> Self {
-        Self::with_backend(
-            RuntimeBackend::V8Worker(worker::WorkerPool::new(Some(exe), 2)),
-            JsEngine::V8,
-        )
+        Self::with_backend(RuntimeBackend::V8Worker(worker::WorkerPool::new(
+            Some(exe),
+            2,
+        )))
     }
 
     #[cfg(not(feature = "js-v8"))]
@@ -493,7 +510,7 @@ impl CodeMode {
     }
 
     pub fn engine_name(&self) -> &'static str {
-        self.engine.as_str()
+        self.backend.engine().as_str()
     }
 
     pub fn with_default_max_output_tokens(mut self, tokens: Option<usize>) -> Self {
@@ -508,7 +525,7 @@ impl CodeMode {
         self.backend.evict_idle();
     }
 
-    fn with_backend(backend: RuntimeBackend, engine: JsEngine) -> Self {
+    fn with_backend(backend: RuntimeBackend) -> Self {
         let all_specs = schema::build_specs(&catalog::tools());
         Self {
             cells: Arc::new(Mutex::new(HashMap::new())),
@@ -517,7 +534,6 @@ impl CodeMode {
             all_specs,
             specs_cache: Mutex::new(HashMap::new()),
             backend,
-            engine,
             default_max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             #[cfg(test)]
             cell_lifetime_override: Mutex::new(None),
@@ -1943,6 +1959,24 @@ fn reply_failure_meta(reply: &crate::operation::Reply) -> (Option<String>, Optio
         }
         crate::operation::Reply::Shell(s) => from_report(&s.0),
         crate::operation::Reply::Cancel(r) => from_report(&r.0),
+        crate::operation::Reply::TerminalOpen(r) | crate::operation::Reply::TerminalClose(r) => {
+            if let Some(err) = &r.error {
+                extract_failure(err)
+            } else if r.state == crate::terminal::State::Interrupted {
+                (Some("interrupted".to_string()), None)
+            } else {
+                (None, None)
+            }
+        }
+        crate::operation::Reply::TerminalInput(r) => {
+            if let Some(err) = &r.error {
+                extract_failure(err)
+            } else if matches!(r.delivery, crate::terminal::Delivery::Unknown) {
+                (Some("delivery_unknown".to_string()), None)
+            } else {
+                (None, None)
+            }
+        }
         _ => (None, None),
     }
 }
@@ -2069,7 +2103,9 @@ fn drain_budgeted(
     while let Some(item) = buffer.pop_front() {
         match item {
             OutputItem::Text { text } => {
-                total_text_bytes = total_text_bytes.saturating_add(text.len());
+                total_text_bytes = total_text_bytes
+                    .saturating_add(text.len())
+                    .saturating_add(usize::from(!text.ends_with('\n')));
                 kept.push(OutputItem::Text { text });
             }
             OutputItem::Image {
@@ -2100,24 +2136,31 @@ fn drain_budgeted(
     for item in kept {
         match item {
             OutputItem::Text { text } => {
-                if !combined.is_empty() && !combined.ends_with('\n') {
+                combined.push_str(&text);
+                if !text.ends_with('\n') {
                     combined.push('\n');
                 }
-                combined.push_str(&text);
             }
             img @ OutputItem::Image { .. } => kept_images.push(img),
         }
     }
 
-    let truncated_text = truncate_head_tail(&combined, max_bytes);
+    let trimmed = combined.trim_end_matches('\n');
+    let text_truncated = trimmed.len() > max_bytes;
+    let final_text = if text_truncated {
+        truncate_head_tail(trimmed, max_bytes)
+    } else {
+        trimmed.to_owned()
+    };
     let mut items = Vec::with_capacity(1 + kept_images.len());
-    if !truncated_text.is_empty() {
-        items.push(OutputItem::Text {
-            text: truncated_text,
-        });
+    if !final_text.is_empty() {
+        items.push(OutputItem::Text { text: final_text });
     }
     items.extend(kept_images);
-    (items, true)
+    (
+        items,
+        runtime_truncated || images_truncated || text_truncated,
+    )
 }
 
 fn merge_store(stores: &Arc<Mutex<StoreRegistry>>, key: &str, writes: Vec<common::StoredWrite>) {

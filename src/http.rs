@@ -118,6 +118,7 @@ impl ServerHandler for Hand {
         let audit_operation = name.clone();
         let progress_token = ctx.meta.get_progress_token();
         let peer = ctx.peer.clone();
+        let request_ct = ctx.ct.clone();
         let outcome: crate::error::Result<(String, Value, bool, Vec<ContentBlock>)> = async {
             // Emit SSE progress keepalives ONLY when the client supplied a progressToken AND
             // the operation runs > 2s, preserving fast application/json for quick calls.
@@ -125,17 +126,20 @@ impl ServerHandler for Hand {
                 let stop = CancellationToken::new();
                 let handle = progress_token.clone().map(|token| {
                     let stop_inner = stop.clone();
+                    let ct_inner = request_ct.clone();
                     let peer_inner = peer.clone();
                     tokio::spawn(async move {
                         let started_at = Instant::now();
                         tokio::select! {
                             _ = stop_inner.cancelled() => return,
+                            _ = ct_inner.cancelled() => return,
                             _ = tokio::time::sleep(Duration::from_secs(2)) => {}
                         }
                         let mut interval = tokio::time::interval(Duration::from_secs(3));
                         loop {
                             tokio::select! {
                                 _ = stop_inner.cancelled() => break,
+                                _ = ct_inner.cancelled() => break,
                                 _ = interval.tick() => {
                                     let elapsed = started_at.elapsed().as_secs();
                                     let param =
@@ -244,10 +248,14 @@ impl ServerHandler for Hand {
             let _progress_guard = progress_stop.clone().drop_guard();
             match outer_op {
                 OuterOp::Exec { read_only, args } => {
-                    let cell_res = self
-                        .code_mode
-                        .execute(self.clone(), p.clone(), read_only, args)
-                        .await;
+                    let cell_res = tokio::select! {
+                        res = self.code_mode.execute(self.clone(), p.clone(), read_only, args) => res,
+                        _ = request_ct.cancelled() => Err(crate::error::Failure::new(
+                            crate::error::Code::Interrupted,
+                            "Request cancelled by client",
+                            "Use Wait or Tasks if the started operation is still running.",
+                        )),
+                    };
                     progress_stop.cancel();
                     if let Some(handle) = progress_task {
                         let _ = handle.await;
@@ -263,7 +271,14 @@ impl ServerHandler for Hand {
                     Ok((text, value, is_err, images))
                 }
                 OuterOp::Wait(args) => {
-                    let cell_res = self.code_mode.wait(&p, args).await;
+                    let cell_res = tokio::select! {
+                        res = self.code_mode.wait(&p, args) => res,
+                        _ = request_ct.cancelled() => Err(crate::error::Failure::new(
+                            crate::error::Code::Interrupted,
+                            "Request cancelled by client",
+                            "Retry Wait if you still need the cell output.",
+                        )),
+                    };
                     progress_stop.cancel();
                     if let Some(handle) = progress_task {
                         let _ = handle.await;
@@ -298,7 +313,9 @@ impl ServerHandler for Hand {
                     task_id,
                     wait_seconds,
                 } => {
-                    let exec_result = self.inspect_task(&p, task_id, wait_seconds).await;
+                    let exec_result = self
+                        .inspect_task_with_ct(&p, task_id, wait_seconds, Some(request_ct.clone()))
+                        .await;
                     progress_stop.cancel();
                     if let Some(handle) = progress_task {
                         let _ = handle.await;
@@ -314,7 +331,9 @@ impl ServerHandler for Hand {
                     Ok((text, value, reply.execution_failed(), images))
                 }
                 OuterOp::Operation(op) => {
-                    let exec_result = self.execute_operation(&p, op).await;
+                    let exec_result = self
+                        .execute_operation_with_ct(&p, op, Some(request_ct.clone()))
+                        .await;
                     progress_stop.cancel();
                     if let Some(handle) = progress_task {
                         let _ = handle.await;
@@ -440,6 +459,30 @@ struct Guard {
     config: Arc<crate::Config>,
     auth: Arc<CachedStore>,
     limits: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
+    unauth_limits: Arc<Mutex<VecDeque<Instant>>>,
+}
+
+fn check_unauth_rate_limit(guard: &Guard) -> Option<u64> {
+    let now = Instant::now();
+    let window = Duration::from_secs(60);
+    let limit = guard.config.requests_per_minute.clamp(1, 60) as usize;
+    let mut bucket = guard.unauth_limits.lock().expect("unauth rate lock");
+    while bucket
+        .front()
+        .is_some_and(|t| now.saturating_duration_since(*t) >= window)
+    {
+        bucket.pop_front();
+    }
+    if bucket.len() >= limit {
+        let retry_after = bucket
+            .front()
+            .map(|oldest| 60u64.saturating_sub(now.saturating_duration_since(*oldest).as_secs()))
+            .unwrap_or(1)
+            .max(1);
+        return Some(retry_after);
+    }
+    bucket.push_back(now);
+    None
 }
 fn reject(status: StatusCode, message: &str, retry_after: Option<u64>) -> Response {
     let mut response = (status, axum::Json(json!({"error":message}))).into_response();
@@ -476,6 +519,22 @@ async fn authenticate(State(guard): State<Guard>, mut request: Request, next: Ne
     }) {
         return reject(StatusCode::FORBIDDEN, "Invalid local host", None);
     }
+    let token = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(bearer_token)
+        .filter(|t| crate::auth::is_valid_token_format(t));
+    let Some(token) = token else {
+        if let Some(retry_after) = check_unauth_rate_limit(&guard) {
+            return reject(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many unauthorized requests",
+                Some(retry_after),
+            );
+        }
+        return reject(StatusCode::UNAUTHORIZED, "Unauthorized", None);
+    };
     let store = match guard.auth.load().await {
         Ok(s) => s,
         Err(_) => {
@@ -486,14 +545,15 @@ async fn authenticate(State(guard): State<Guard>, mut request: Request, next: Ne
             );
         }
     };
-    let token = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(bearer_token);
-    let p = match token.and_then(|t| store.authenticate(t)) {
-        Some(p) => p,
-        None => return reject(StatusCode::UNAUTHORIZED, "Unauthorized", None),
+    let Some(p) = store.authenticate(token) else {
+        if let Some(retry_after) = check_unauth_rate_limit(&guard) {
+            return reject(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many unauthorized requests",
+                Some(retry_after),
+            );
+        }
+        return reject(StatusCode::UNAUTHORIZED, "Unauthorized", None);
     };
     {
         let now = Instant::now();
@@ -637,6 +697,7 @@ pub fn router(hand: Hand, stop: CancellationToken) -> Router {
         auth: hand.auth_cache.clone(),
         config: hand.config.clone(),
         limits: Arc::new(Mutex::new(HashMap::new())),
+        unauth_limits: Arc::new(Mutex::new(VecDeque::new())),
     };
     let service: StreamableHttpService<Hand, LocalSessionManager> = StreamableHttpService::new(
         move || Ok(hand.clone()),

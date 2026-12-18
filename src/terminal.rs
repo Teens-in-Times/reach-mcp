@@ -20,6 +20,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -473,14 +474,140 @@ fn input_channel() -> (InputSender, ResponseSender, InputReceiver) {
         InputReceiver(queue),
     )
 }
+#[cfg(not(windows))]
+mod unix_kill {
+    use std::{
+        ffi::c_int,
+        io,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicI32, Ordering},
+        },
+        time::Duration,
+    };
+
+    pub(super) const SIGHUP: c_int = 1;
+    pub(super) const SIGKILL: c_int = 9;
+    pub(super) const SIGTERM: c_int = 15;
+    const ESRCH: i32 = 3;
+    const ESCALATE_GRACE: Duration = Duration::from_millis(500);
+    const ESCALATE_POLL: Duration = Duration::from_millis(25);
+
+    unsafe extern "C" {
+        fn kill(pid: c_int, sig: c_int) -> c_int;
+    }
+
+    pub(super) fn send_pgid(pgid: c_int, sig: c_int) -> io::Result<()> {
+        if pgid <= 0 {
+            return Ok(());
+        }
+        if unsafe { kill(-pgid, sig) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(ESRCH) {
+            return Ok(());
+        }
+        Err(err)
+    }
+
+    #[derive(Debug)]
+    pub(super) struct UnixPtyKiller {
+        pgid: c_int,
+        fg_pgid: Arc<AtomicI32>,
+        exited: Arc<AtomicBool>,
+        escalating: Arc<AtomicBool>,
+        fallback: Box<dyn portable_pty::ChildKiller + Send + Sync>,
+    }
+
+    impl UnixPtyKiller {
+        pub(super) fn new(
+            pgid: c_int,
+            fg_pgid: Arc<AtomicI32>,
+            exited: Arc<AtomicBool>,
+            fallback: Box<dyn portable_pty::ChildKiller + Send + Sync>,
+        ) -> Self {
+            Self {
+                pgid,
+                fg_pgid,
+                exited,
+                escalating: Arc::new(AtomicBool::new(false)),
+                fallback,
+            }
+        }
+    }
+
+    impl portable_pty::ChildKiller for UnixPtyKiller {
+        fn kill(&mut self) -> io::Result<()> {
+            if self.exited.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if self.pgid <= 0 {
+                return match self.fallback.kill() {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.raw_os_error() == Some(ESRCH) => Ok(()),
+                    Err(e) => Err(e),
+                };
+            }
+            let fg = self.fg_pgid.load(Ordering::Acquire);
+            send_pgid(self.pgid, SIGHUP)?;
+            send_pgid(self.pgid, SIGTERM)?;
+            if fg > 0 && fg != self.pgid {
+                let _ = send_pgid(fg, SIGHUP);
+                let _ = send_pgid(fg, SIGTERM);
+            }
+            if !self.exited.load(Ordering::Acquire) && !self.escalating.swap(true, Ordering::AcqRel)
+            {
+                let pgid = self.pgid;
+                let fg_pgid = self.fg_pgid.clone();
+                let exited = self.exited.clone();
+                let _ = std::thread::Builder::new()
+                    .name("reach-pty-kill-escalate".into())
+                    .spawn(move || {
+                        let deadline = std::time::Instant::now() + ESCALATE_GRACE;
+                        while std::time::Instant::now() < deadline {
+                            if exited.load(Ordering::Acquire) {
+                                return;
+                            }
+                            std::thread::sleep(ESCALATE_POLL);
+                        }
+                        if !exited.load(Ordering::Acquire) {
+                            let _ = send_pgid(pgid, SIGKILL);
+                            let fg = fg_pgid.load(Ordering::Acquire);
+                            if fg > 0 && fg != pgid {
+                                let _ = send_pgid(fg, SIGKILL);
+                            }
+                        }
+                    });
+            }
+            Ok(())
+        }
+
+        fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+            Box::new(Self {
+                pgid: self.pgid,
+                fg_pgid: self.fg_pgid.clone(),
+                exited: self.exited.clone(),
+                escalating: self.escalating.clone(),
+                fallback: self.fallback.clone_killer(),
+            })
+        }
+    }
+}
+
+// Field order is load-bearing: `sender` MUST drop before `master` so the input worker
+// stops and closes its PTY writer before `master` (and ConPTY) is torn down.
 struct Controls {
-    master: Box<dyn MasterPty + Send>,
     sender: InputSender,
+    master: Box<dyn MasterPty + Send>,
     killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
+    #[cfg(not(windows))]
+    fg_pgid: Arc<std::sync::atomic::AtomicI32>,
 }
 struct Session {
     record: Mutex<Record>,
     save_lock: Mutex<()>,
+    reclaimed: AtomicBool,
     output: Mutex<Option<Output>>,
     controls: Mutex<Option<Controls>>,
     inputs: Mutex<HashMap<Uuid, Arc<Sent>>>,
@@ -516,6 +643,7 @@ impl Default for Limits {
 pub struct Terminals {
     root: PathBuf,
     sessions: Mutex<HashMap<Uuid, Arc<Session>>>,
+    sweep_lock: Mutex<()>,
     limits: Limits,
     stopped: AtomicBool,
 }
@@ -565,6 +693,9 @@ impl Session {
             r.clone()
         };
         self.changed.notify_waiters();
+        if self.reclaimed.load(Ordering::Acquire) {
+            return;
+        }
         if let Err(e) = save(&self.root, &snapshot) {
             self.record.lock().expect("terminal").error = Some(e);
         }
@@ -582,6 +713,10 @@ impl Session {
         });
         let controls = self.controls.lock().expect("controls").take();
         if let Some(mut c) = controls {
+            #[cfg(not(windows))]
+            if let Some(fg) = c.master.process_group_leader() {
+                c.fg_pgid.store(fg as std::ffi::c_int, Ordering::Release);
+            }
             if let Err(e) = c.killer.kill() {
                 self.update(|r| {
                     r.error = Some(Failure::new(
@@ -685,6 +820,7 @@ impl Terminals {
                 Arc::new(Session {
                     record: Mutex::new(r),
                     save_lock: Mutex::new(()),
+                    reclaimed: AtomicBool::new(false),
                     output: Mutex::new(None),
                     controls: Mutex::new(None),
                     inputs: Mutex::new(HashMap::new()),
@@ -697,6 +833,7 @@ impl Terminals {
         let manager = Arc::new(Self {
             root,
             sessions: Mutex::new(sessions),
+            sweep_lock: Mutex::new(()),
             limits,
             stopped: AtomicBool::new(false),
         });
@@ -710,7 +847,7 @@ impl Terminals {
                     if m.stopped.load(Ordering::SeqCst) {
                         break;
                     }
-                    m.sweep();
+                    m.try_sweep();
                 }
             })?;
         Ok(manager)
@@ -892,6 +1029,7 @@ impl Terminals {
         let s = Arc::new(Session {
             record: Mutex::new(record),
             save_lock: Mutex::new(()),
+            reclaimed: AtomicBool::new(false),
             output: Mutex::new(Some(Output::new(rows, cols, self.limits.output_bytes))),
             controls: Mutex::new(None),
             inputs: Mutex::new(HashMap::new()),
@@ -951,7 +1089,7 @@ impl Terminals {
         Ok(record)
     }
     pub fn list(&self, owner: &str) -> Vec<Record> {
-        self.sweep();
+        self.try_sweep();
         let sessions = self.sessions.lock().expect("terminals");
         let mut r: Vec<_> = sessions
             .values()
@@ -963,6 +1101,14 @@ impl Terminals {
         r
     }
     pub async fn read(&self, owner: &str, a: ReadArgs) -> Result<ReadReceipt> {
+        self.read_cancellable(owner, a, None).await
+    }
+    pub async fn read_cancellable(
+        &self,
+        owner: &str,
+        a: ReadArgs,
+        ct: Option<&CancellationToken>,
+    ) -> Result<ReadReceipt> {
         let s = self.get(owner, a.terminal_id)?;
         s.touch();
         let deadline = tokio::time::Instant::now()
@@ -1008,14 +1154,31 @@ impl Terminals {
                     screen.is_some() || (!matches!(view, View::Screen) && o.end() > cursor);
                 (screen, stream, changed)
             };
-            if changed || r.output_closed || tokio::time::Instant::now() >= deadline {
+            if changed
+                || r.output_closed
+                || tokio::time::Instant::now() >= deadline
+                || ct.is_some_and(CancellationToken::is_cancelled)
+            {
                 return Ok(ReadReceipt {
                     terminal: r,
                     screen,
                     stream,
                 });
             }
-            let _ = tokio::time::timeout_at(deadline, notified).await;
+            if let Some(ct) = ct {
+                tokio::select! {
+                    _ = tokio::time::timeout_at(deadline, notified) => {}
+                    _ = ct.cancelled() => {
+                        return Ok(ReadReceipt {
+                            terminal: r,
+                            screen,
+                            stream,
+                        });
+                    }
+                }
+            } else {
+                let _ = tokio::time::timeout_at(deadline, notified).await;
+            }
         }
     }
     pub async fn input(&self, owner: &str, a: InputArgs) -> Result<InputReceipt> {
@@ -1170,7 +1333,7 @@ impl Terminals {
         (self.sessions.lock().expect("terminals").len(), 10000)
     }
     pub fn all_summaries(&self, limit: usize) -> Vec<Record> {
-        self.sweep();
+        self.try_sweep();
         let mut rows: Vec<Record> = self
             .sessions
             .lock()
@@ -1188,6 +1351,16 @@ impl Terminals {
         rows
     }
     pub fn sweep(&self) {
+        let _guard = self.sweep_lock.lock().expect("terminal sweep");
+        self.sweep_inner();
+    }
+    fn try_sweep(&self) {
+        let Ok(_guard) = self.sweep_lock.try_lock() else {
+            return;
+        };
+        self.sweep_inner();
+    }
+    fn sweep_inner(&self) {
         let mut entries: Vec<(u64, Arc<Session>)> = self
             .sessions
             .lock()
@@ -1242,6 +1415,7 @@ impl Terminals {
             }
             for (id, s) in reclaim {
                 let _save = s.save_lock.lock().expect("terminal save");
+                s.reclaimed.store(true, Ordering::Release);
                 let _ = fs::remove_file(self.root.join(format!("{id}.json")));
             }
         }
@@ -1441,6 +1615,10 @@ fn spawn(
                             // Terminate the child here; the exit thread owns console teardown.
                             if let Some(c) = read_session.controls.lock().expect("controls").as_mut()
                             {
+                                #[cfg(not(windows))]
+                                if let Some(fg) = c.master.process_group_leader() {
+                                    c.fg_pgid.store(fg as std::ffi::c_int, Ordering::Release);
+                                }
                                 let _ = c.killer.kill();
                             }
                         }
@@ -1485,10 +1663,39 @@ fn spawn(
     let mut child = pair.slave.spawn_command(command).map_err(Failure::from)?;
     drop(pair.slave);
     let pid = child.process_id();
+    #[cfg(not(windows))]
+    let (pgid, fg_pgid, exited, killer): (
+        std::ffi::c_int,
+        Arc<std::sync::atomic::AtomicI32>,
+        Arc<AtomicBool>,
+        Box<dyn portable_pty::ChildKiller + Send + Sync>,
+    ) = {
+        let pgid = pid
+            .and_then(|id| std::ffi::c_int::try_from(id).ok())
+            .unwrap_or(0);
+        let fg_pgid = Arc::new(std::sync::atomic::AtomicI32::new(
+            pair.master
+                .process_group_leader()
+                .map_or(0, |fg| fg as std::ffi::c_int),
+        ));
+        let exited = Arc::new(AtomicBool::new(false));
+        let killer: Box<dyn portable_pty::ChildKiller + Send + Sync> =
+            Box::new(unix_kill::UnixPtyKiller::new(
+                pgid,
+                fg_pgid.clone(),
+                exited.clone(),
+                child.clone_killer(),
+            ));
+        (pgid, fg_pgid, exited, killer)
+    };
+    #[cfg(windows)]
+    let killer = child.clone_killer();
     *s.controls.lock().expect("controls") = Some(Controls {
-        master: pair.master,
         sender,
-        killer: child.clone_killer(),
+        master: pair.master,
+        killer,
+        #[cfg(not(windows))]
+        fg_pgid: fg_pgid.clone(),
     });
     let mut should_close = false;
     s.update(|r| {
@@ -1506,6 +1713,22 @@ fn spawn(
         .spawn(move || {
             let result = child.wait();
             let controls = exit_session.controls.lock().expect("controls").take();
+            #[cfg(not(windows))]
+            {
+                if let Some(ref c) = controls
+                    && let Some(fg) = c.master.process_group_leader()
+                {
+                    fg_pgid.store(fg as std::ffi::c_int, Ordering::Release);
+                }
+                exited.store(true, Ordering::Release);
+                if pgid > 0 {
+                    let _ = unix_kill::send_pgid(pgid, unix_kill::SIGKILL);
+                }
+                let fg = fg_pgid.load(Ordering::Acquire);
+                if fg > 0 && fg != pgid {
+                    let _ = unix_kill::send_pgid(fg, unix_kill::SIGKILL);
+                }
+            }
             drop(controls);
             exit_session.update(|r| {
                 if r.state.active() {
@@ -1536,6 +1759,7 @@ mod unit_tests {
         Arc::new(Session {
             record: Mutex::new(record),
             save_lock: Mutex::new(()),
+            reclaimed: AtomicBool::new(false),
             output: Mutex::new(Some(Output::new(24, 80, 4096))),
             controls: Mutex::new(None),
             inputs: Mutex::new(HashMap::new()),
@@ -1786,5 +2010,200 @@ mod unit_tests {
         assert_eq!(sessions.len(), MAX_EXPIRED_EPHEMERAL + 2);
         assert!(!sessions.contains_key(&eph_ids[0]));
         assert!(sessions.contains_key(eph_ids.last().unwrap()));
+    }
+
+    #[test]
+    fn reclaimed_session_update_never_resurrects_deleted_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = Terminals::with_limits(
+            dir.path(),
+            Limits {
+                retention: Duration::from_millis(1),
+                retained: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut victims = Vec::new();
+        for idx in 0..(MAX_EXPIRED_EPHEMERAL + 3) {
+            let id = Uuid::new_v4();
+            let rec = Record {
+                terminal_id: id,
+                owner: "a".into(),
+                cwd: dir.path().to_path_buf(),
+                program: "bash".into(),
+                pid: None,
+                state: State::Exited,
+                rows: 24,
+                cols: 80,
+                created_ms: 10 + idx as u64,
+                last_client_ms: 10 + idx as u64,
+                ended_ms: Some(10 + idx as u64),
+                exit_code: Some(0),
+                output_closed: true,
+                output_expired: true,
+                error: None,
+                fingerprint: format!("reclaim-{idx}"),
+                close_reason: None,
+                caller_id: false,
+            };
+            save(&m.root, &rec).unwrap();
+            let s = dummy_session(&m.root, rec);
+            victims.push((id, s.clone()));
+            m.sessions.lock().expect("terminals").insert(id, s);
+        }
+
+        m.sweep();
+        let (reclaimed_id, reclaimed_session) = &victims[0];
+        let json_path = m.root.join(format!("{reclaimed_id}.json"));
+        assert!(!json_path.exists(), "reclaimed json must be deleted");
+        assert!(reclaimed_session.reclaimed.load(Ordering::Acquire));
+
+        // Late background update on the reclaimed Session must NOT recreate the deleted json file.
+        reclaimed_session.update(|r| r.output_closed = true);
+        assert!(
+            !json_path.exists(),
+            "Session::update resurrected deleted json for reclaimed terminal"
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn unix_pty_kill_escalates_for_sighup_sigterm_ignoring_child_without_esrch_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = Terminals::open(dir.path()).unwrap();
+        let rec = m
+            .create(
+                "alice",
+                dir.path(),
+                OpenArgs {
+                    cwd: None,
+                    program: Some("bash".into()),
+                    args: vec!["-c".into(), "trap '' HUP TERM; echo READY; sleep 30".into()],
+                    env: BTreeMap::new(),
+                    rows: None,
+                    cols: None,
+                    operation_id: None,
+                },
+            )
+            .unwrap();
+        let id = rec.terminal_id;
+
+        // Wait until the trap is active and READY is printed.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let receipt = m
+                .read(
+                    "alice",
+                    serde_json::from_value(serde_json::json!({
+                        "terminal_id": id,
+                        "view": "screen",
+                        "wait_seconds": 1
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            if receipt
+                .screen
+                .as_ref()
+                .is_some_and(|sc| sc.lines.iter().any(|l| l.contains("READY")))
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for READY"
+            );
+        }
+
+        m.close("alice", id).unwrap();
+
+        // Child ignores HUP & TERM -> killer must escalate to SIGKILL after grace period
+        // and reach-pty-exit must finish cleanly with no ESRCH error.
+        let close_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let receipt = m
+                .read(
+                    "alice",
+                    serde_json::from_value(serde_json::json!({
+                        "terminal_id": id,
+                        "view": "screen",
+                        "wait_seconds": 1
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            if !receipt.terminal.state.active() {
+                assert_eq!(receipt.terminal.state, State::Closed);
+                assert!(
+                    receipt.terminal.error.is_none(),
+                    "unexpected error on closed PTY: {:?}",
+                    receipt.terminal.error
+                );
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < close_deadline,
+                "SIGHUP/SIGTERM-ignoring PTY child was not killed in time"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_read_cancellable_exits_promptly_on_ct_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = Terminals::open(dir.path()).unwrap();
+        let id = Uuid::new_v4();
+        let rec = Record {
+            terminal_id: id,
+            owner: "alice".into(),
+            cwd: dir.path().to_path_buf(),
+            program: "bash".into(),
+            pid: None,
+            state: State::Running,
+            rows: 24,
+            cols: 80,
+            created_ms: now(),
+            last_client_ms: now(),
+            ended_ms: None,
+            exit_code: None,
+            output_closed: false,
+            output_expired: false,
+            error: None,
+            fingerprint: "ct-read".into(),
+            close_reason: None,
+            caller_id: false,
+        };
+        m.sessions
+            .lock()
+            .expect("terminals")
+            .insert(id, dummy_session(&m.root, rec));
+
+        let ct = CancellationToken::new();
+        let trigger = ct.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            trigger.cancel();
+        });
+        let started = std::time::Instant::now();
+        let receipt = m
+            .read_cancellable(
+                "alice",
+                serde_json::from_value(serde_json::json!({
+                    "terminal_id": id,
+                    "cursor": 0,
+                    "view": "stream",
+                    "wait_seconds": 300
+                }))
+                .unwrap(),
+                Some(&ct),
+            )
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(receipt.terminal.terminal_id, id);
     }
 }

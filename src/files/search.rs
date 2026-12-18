@@ -56,6 +56,7 @@ pub enum Search<'a> {
 const MAX_VISITED: usize = 200_000;
 const WALK_BUDGET_BASE: usize = 24_000;
 const WALK_BUDGET_MAX: usize = 256 * 1024;
+const WALK_GLOBAL_BYTE_CAP: usize = 1024 * 1024;
 const WALK_DEADLINE: Duration = Duration::from_secs(5);
 const MAX_GREP_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const BINARY_PROBE_BYTES: usize = 8 * 1024;
@@ -433,22 +434,34 @@ struct GrepJob {
     context: usize,
     max_per_file: Option<usize>,
     max: usize,
+    thread_byte_budget: usize,
+    global_byte_budget: usize,
     deadline: Instant,
     visited: AtomicUsize,
     skipped: AtomicUsize,
+    shared_bytes: AtomicUsize,
+    shared_matches: AtomicUsize,
     overflow: AtomicBool,
+    stop_walk: AtomicBool,
     matches: Mutex<Vec<SearchMatch>>,
 }
 impl GrepJob {
     fn stop(&self) -> WalkState {
         self.overflow.store(true, Ordering::Relaxed);
+        self.stop_walk.store(true, Ordering::Relaxed);
         WalkState::Quit
     }
+}
+
+fn match_byte_cost(m: &SearchMatch) -> usize {
+    let ctx_bytes = m.snippet.as_ref().map_or(0, String::len);
+    m.path.as_os_str().len() + m.text.as_ref().map_or(0, String::len) + ctx_bytes + 48
 }
 
 struct GrepThread<'job> {
     job: &'job GrepJob,
     local: Vec<SearchMatch>,
+    local_bytes: usize,
     scratch: Vec<u8>,
     local_visited: usize,
 }
@@ -575,8 +588,37 @@ impl GrepThread<'_> {
         }
     }
 
+    fn record_match(
+        job: &GrepJob,
+        local: &mut Vec<SearchMatch>,
+        local_bytes: &mut usize,
+        m: SearchMatch,
+    ) -> bool {
+        let cost = match_byte_cost(&m);
+        let first_match = local.is_empty() && job.shared_matches.load(Ordering::Relaxed) == 0;
+        if !first_match {
+            if local_bytes.saturating_add(cost) > job.thread_byte_budget {
+                return false;
+            }
+            let prev = job.shared_bytes.fetch_add(cost, Ordering::Relaxed);
+            if prev.saturating_add(cost) > job.global_byte_budget {
+                job.shared_bytes.fetch_sub(cost, Ordering::Relaxed);
+                return false;
+            }
+        } else {
+            job.shared_bytes.fetch_add(cost, Ordering::Relaxed);
+        }
+        *local_bytes = local_bytes.saturating_add(cost);
+        job.shared_matches.fetch_add(1, Ordering::Relaxed);
+        local.push(m);
+        true
+    }
+
     fn visit_entry(&mut self, entry: std::result::Result<DirEntry, ignore::Error>) -> WalkState {
         let job = self.job;
+        if job.stop_walk.load(Ordering::Relaxed) {
+            return WalkState::Quit;
+        }
         let e = match entry {
             Ok(e) => e,
             Err(_) => {
@@ -654,13 +696,20 @@ impl GrepThread<'_> {
             if self.local.len() >= job.max {
                 return job.stop();
             }
-            self.local.push(SearchMatch {
-                path: rel_path,
-                line: None,
-                text: None,
-                line_truncated: None,
-                snippet: None,
-            });
+            if !Self::record_match(
+                job,
+                &mut self.local,
+                &mut self.local_bytes,
+                SearchMatch {
+                    path: rel_path,
+                    line: None,
+                    text: None,
+                    line_truncated: None,
+                    snippet: None,
+                },
+            ) {
+                return job.stop();
+            }
             return WalkState::Continue;
         }
 
@@ -669,7 +718,9 @@ impl GrepThread<'_> {
         if job.context > 0 {
             let all_lines: Vec<&str> = body.lines().collect();
             for (i, line) in all_lines.iter().enumerate() {
-                if i & 4095 == 0 && Instant::now() > job.deadline {
+                if i & 1023 == 0
+                    && (job.stop_walk.load(Ordering::Relaxed) || Instant::now() > job.deadline)
+                {
                     stopped = true;
                     break;
                 }
@@ -708,13 +759,21 @@ impl GrepThread<'_> {
                     let _ =
                         std::fmt::Write::write_fmt(&mut buf, format_args!("\n {ln:>width$}: {l}"));
                 }
-                self.local.push(SearchMatch {
-                    path: rel_path.clone(),
-                    line: Some(i + 1),
-                    text: Some(shown),
-                    line_truncated: line_truncated.then_some(true),
-                    snippet: Some(buf),
-                });
+                if !Self::record_match(
+                    job,
+                    &mut self.local,
+                    &mut self.local_bytes,
+                    SearchMatch {
+                        path: rel_path.clone(),
+                        line: Some(i + 1),
+                        text: Some(shown),
+                        line_truncated: line_truncated.then_some(true),
+                        snippet: Some(buf),
+                    },
+                ) {
+                    stopped = true;
+                    break;
+                }
             }
         } else if job.jump_safe {
             // Fast SIMD jump directly from match to match, counting newlines only between hits.
@@ -725,7 +784,9 @@ impl GrepThread<'_> {
             let mut checks = 0usize;
             while let Some(m_start) = cur_pos {
                 checks += 1;
-                if checks & 1023 == 0 && Instant::now() > job.deadline {
+                if checks & 1023 == 0
+                    && (job.stop_walk.load(Ordering::Relaxed) || Instant::now() > job.deadline)
+                {
                     stopped = true;
                     break;
                 }
@@ -753,13 +814,21 @@ impl GrepThread<'_> {
                 file_hits += 1;
                 let line_str = &body[line_start..line_end];
                 let (shown, line_truncated) = truncate_chars(line_str, 1500);
-                self.local.push(SearchMatch {
-                    path: rel_path.clone(),
-                    line: Some(cursor_line),
-                    text: Some(shown),
-                    line_truncated: line_truncated.then_some(true),
-                    snippet: None,
-                });
+                if !Self::record_match(
+                    job,
+                    &mut self.local,
+                    &mut self.local_bytes,
+                    SearchMatch {
+                        path: rel_path.clone(),
+                        line: Some(cursor_line),
+                        text: Some(shown),
+                        line_truncated: line_truncated.then_some(true),
+                        snippet: None,
+                    },
+                ) {
+                    stopped = true;
+                    break;
+                }
                 if line_end_nl + 1 >= b.len() {
                     break;
                 }
@@ -769,7 +838,9 @@ impl GrepThread<'_> {
             }
         } else {
             for (i, line) in body.lines().enumerate() {
-                if i & 4095 == 0 && Instant::now() > job.deadline {
+                if i & 1023 == 0
+                    && (job.stop_walk.load(Ordering::Relaxed) || Instant::now() > job.deadline)
+                {
                     stopped = true;
                     break;
                 }
@@ -786,13 +857,21 @@ impl GrepThread<'_> {
                 }
                 file_hits += 1;
                 let (shown, line_truncated) = truncate_chars(line, 1500);
-                self.local.push(SearchMatch {
-                    path: rel_path.clone(),
-                    line: Some(i + 1),
-                    text: Some(shown),
-                    line_truncated: line_truncated.then_some(true),
-                    snippet: None,
-                });
+                if !Self::record_match(
+                    job,
+                    &mut self.local,
+                    &mut self.local_bytes,
+                    SearchMatch {
+                        path: rel_path.clone(),
+                        line: Some(i + 1),
+                        text: Some(shown),
+                        line_truncated: line_truncated.then_some(true),
+                        snippet: None,
+                    },
+                ) {
+                    stopped = true;
+                    break;
+                }
             }
         }
         if stopped {
@@ -824,6 +903,7 @@ impl<'s> ParallelVisitorBuilder<'s> for GrepBuilder<'s> {
         Box::new(GrepThread {
             job: self.0,
             local: Vec::new(),
+            local_bytes: 0,
             scratch: Vec::with_capacity(64 * 1024),
             local_visited: 0,
         })
@@ -846,6 +926,10 @@ fn search_grep(
     policy: &Policy,
     no_denied: bool,
 ) -> Result<SearchResult> {
+    let final_budget = WALK_BUDGET_BASE
+        .max(max.saturating_mul(256))
+        .min(WALK_BUDGET_MAX);
+    let global_byte_budget = final_budget.saturating_mul(4).min(WALK_GLOBAL_BYTE_CAP);
     let job = GrepJob {
         root: root.to_owned(),
         policy: policy.clone(),
@@ -860,10 +944,15 @@ fn search_grep(
         context,
         max_per_file,
         max,
+        thread_byte_budget: final_budget,
+        global_byte_budget,
         deadline: Instant::now() + WALK_DEADLINE,
         visited: AtomicUsize::new(0),
         skipped: AtomicUsize::new(0),
+        shared_bytes: AtomicUsize::new(0),
+        shared_matches: AtomicUsize::new(0),
         overflow: AtomicBool::new(false),
+        stop_walk: AtomicBool::new(false),
         matches: Mutex::new(Vec::new()),
     };
     let threads = choose_walk_threads(root, include_ignored, true);
@@ -872,6 +961,7 @@ fn search_grep(
         let mut visitor = GrepThread {
             job: &job,
             local: Vec::new(),
+            local_bytes: 0,
             scratch: Vec::with_capacity(64 * 1024),
             local_visited: 0,
         };
@@ -890,14 +980,10 @@ fn search_grep(
     // sort, then apply the global cap and byte budget exactly once.
     matches.sort_unstable_by(|a, b| a.path.cmp(&b.path).then(a.line.cmp(&b.line)));
     let mut truncated = job.overflow.load(Ordering::Relaxed);
-    let mut budget = WALK_BUDGET_BASE
-        .max(max.saturating_mul(256))
-        .min(WALK_BUDGET_MAX);
+    let mut budget = final_budget;
     let mut kept = Vec::with_capacity(matches.len().min(max));
     for m in matches {
-        let ctx_bytes: usize = m.snippet.as_ref().map_or(0, String::len);
-        let size =
-            m.path.as_os_str().len() + m.text.as_ref().map_or(0, String::len) + ctx_bytes + 48;
+        let size = match_byte_cost(&m);
         if kept.len() >= max || (size > budget && !kept.is_empty()) {
             truncated = true;
             break;

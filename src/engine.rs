@@ -164,6 +164,7 @@ impl Work {
                     &jobs.recovery_root(),
                     a.source_task_id,
                     owner,
+                    cwd,
                     versions,
                     policy,
                 )
@@ -208,6 +209,7 @@ pub(crate) struct Context<'a> {
     hand: &'a Hand,
     principal: &'a Principal,
     cancel: Option<Arc<AtomicBool>>,
+    request_ct: Option<tokio_util::sync::CancellationToken>,
     internal_task_id: Option<Uuid>,
     default_cwd: Option<&'a Path>,
     default_shell_wait_secs: Option<u64>,
@@ -359,7 +361,15 @@ impl Hand {
         .await
     }
     pub async fn execute_operation(&self, p: &Principal, operation: Operation) -> Result<Reply> {
-        self.execute_operation_with_cancel(p, operation, None, None, None, None)
+        self.execute_operation_with_ct(p, operation, None).await
+    }
+    pub async fn execute_operation_with_ct(
+        &self,
+        p: &Principal,
+        operation: Operation,
+        request_ct: Option<tokio_util::sync::CancellationToken>,
+    ) -> Result<Reply> {
+        self.execute_operation_inner(p, operation, None, request_ct, None, None, None)
             .await
     }
     pub async fn inspect_task(
@@ -367,6 +377,16 @@ impl Hand {
         p: &Principal,
         task_id: Uuid,
         wait_seconds: u64,
+    ) -> Result<Reply> {
+        self.inspect_task_with_ct(p, task_id, wait_seconds, None)
+            .await
+    }
+    pub async fn inspect_task_with_ct(
+        &self,
+        p: &Principal,
+        task_id: Uuid,
+        wait_seconds: u64,
+        request_ct: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<Reply> {
         if !p.allows("Tasks") {
             return Err(Failure::new(
@@ -377,7 +397,9 @@ impl Hand {
         }
         let t = self.jobs.get_owned(&p.id, task_id)?;
         Ok(Reply::Tasks(results::TasksReply::Task(Box::new(
-            self.jobs.report(&t, wait_seconds).await,
+            self.jobs
+                .report_cancellable(&t, wait_seconds, request_ct.as_ref())
+                .await,
         ))))
     }
     async fn execute_operation_with_cancel(
@@ -385,6 +407,28 @@ impl Hand {
         p: &Principal,
         operation: Operation,
         cancel: Option<Arc<AtomicBool>>,
+        internal_task_id: Option<Uuid>,
+        default_cwd: Option<&Path>,
+        default_shell_wait_secs: Option<u64>,
+    ) -> Result<Reply> {
+        self.execute_operation_inner(
+            p,
+            operation,
+            cancel,
+            None,
+            internal_task_id,
+            default_cwd,
+            default_shell_wait_secs,
+        )
+        .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_operation_inner(
+        &self,
+        p: &Principal,
+        operation: Operation,
+        cancel: Option<Arc<AtomicBool>>,
+        request_ct: Option<tokio_util::sync::CancellationToken>,
         internal_task_id: Option<Uuid>,
         default_cwd: Option<&Path>,
         default_shell_wait_secs: Option<u64>,
@@ -401,6 +445,7 @@ impl Hand {
                 hand: self,
                 principal: p,
                 cancel,
+                request_ct,
                 internal_task_id,
                 default_cwd,
                 default_shell_wait_secs,
@@ -410,8 +455,30 @@ impl Hand {
     async fn submit_with_cancel(
         &self,
         p: &Principal,
+        work: Work,
+        cancel: Option<Arc<AtomicBool>>,
+        internal_task_id: Option<Uuid>,
+        default_cwd: Option<PathBuf>,
+        default_shell_wait_secs: Option<u64>,
+    ) -> Result<MutationReply> {
+        self.submit_with_cancel_ct(
+            p,
+            work,
+            cancel,
+            None,
+            internal_task_id,
+            default_cwd,
+            default_shell_wait_secs,
+        )
+        .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    async fn submit_with_cancel_ct(
+        &self,
+        p: &Principal,
         mut work: Work,
         cancel: Option<Arc<AtomicBool>>,
+        request_ct: Option<tokio_util::sync::CancellationToken>,
         internal_task_id: Option<Uuid>,
         default_cwd: Option<PathBuf>,
         default_shell_wait_secs: Option<u64>,
@@ -577,7 +644,11 @@ impl Hand {
         .await?;
         let report = match outcome {
             SubmitOutcome::Done(r) => *r,
-            SubmitOutcome::Pending(t) => self.jobs.report(&t, wait).await,
+            SubmitOutcome::Pending(t) => {
+                self.jobs
+                    .report_cancellable(&t, wait, request_ct.as_ref())
+                    .await
+            }
         };
         Ok(MutationReply::Task(report))
     }
@@ -710,10 +781,11 @@ impl Context<'_> {
             return self.delete_empty_dir(a.clone()).await;
         }
         self.hand
-            .submit_with_cancel(
+            .submit_with_cancel_ct(
                 self.principal,
                 Work::Mutation(m),
                 self.cancel.clone(),
+                self.request_ct.clone(),
                 self.internal_task_id,
                 self.default_cwd.map(Path::to_path_buf),
                 self.default_shell_wait_secs,
@@ -903,10 +975,11 @@ impl Context<'_> {
         }
         let MutationReply::Task(r) = self
             .hand
-            .submit_with_cancel(
+            .submit_with_cancel_ct(
                 self.principal,
                 Work::Shell(a),
                 self.cancel.clone(),
+                self.request_ct.clone(),
                 self.internal_task_id,
                 self.default_cwd.map(Path::to_path_buf),
                 self.default_shell_wait_secs,
@@ -975,13 +1048,18 @@ impl Context<'_> {
         }
         let t = self.hand.jobs.get_owned(&self.principal.id, a.task_id)?;
         self.hand.jobs.cancel(&t)?;
-        Ok(results::CancelReply(self.hand.jobs.report(&t, 10).await))
+        Ok(results::CancelReply(
+            self.hand
+                .jobs
+                .report_cancellable(&t, 10, self.request_ct.as_ref())
+                .await,
+        ))
     }
     pub(crate) async fn poll(self, a: PollArgs) -> Result<crate::jobs::PollReport> {
         let t = self.hand.jobs.get_owned(&self.principal.id, a.task_id)?;
         self.hand
             .jobs
-            .poll(
+            .poll_cancellable(
                 &t,
                 a.wait_seconds.map(|n| n.get()).unwrap_or(0),
                 a.stdout_offset,
@@ -989,6 +1067,7 @@ impl Context<'_> {
                 a.limit.map(|n| n.get()).unwrap_or(12000) as usize,
                 a.tail,
                 a.encoding,
+                self.request_ct.as_ref(),
             )
             .await
     }
@@ -1026,7 +1105,10 @@ impl Context<'_> {
         self,
         a: crate::terminal::ReadArgs,
     ) -> Result<crate::terminal::ReadReceipt> {
-        self.hand.terminals.read(&self.principal.id, a).await
+        self.hand
+            .terminals
+            .read_cancellable(&self.principal.id, a, self.request_ct.as_ref())
+            .await
     }
     pub(crate) async fn terminal_input(
         self,
@@ -1425,7 +1507,9 @@ fn execute_mutation_blocking(
         for (change, file_rec) in changes.iter().zip(committed.receipt.files.iter()) {
             if matches!(
                 file_rec.outcome,
-                changes::Outcome::Applied | changes::Outcome::RollbackFailed
+                changes::Outcome::Applied
+                    | changes::Outcome::RolledBack
+                    | changes::Outcome::RollbackFailed
             ) {
                 snapshots.invalidate_fresh(owner, &change.path);
             }

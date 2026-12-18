@@ -90,17 +90,21 @@ fn capture_blocking(
     path: PathBuf,
     task: Arc<Task>,
     stream: usize,
-) -> Result<Capture> {
+) -> (Capture, Option<anyhow::Error>) {
     use std::io::{Read, Write};
     let mut file: Option<std::fs::File> = None;
     let mut result = Capture::new();
+    let mut io_err: Option<anyhow::Error> = None;
     let mut buffer = [0u8; 16384];
     loop {
         let n = match input.read(&mut buffer) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => break,
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                io_err = Some(e.into());
+                break;
+            }
         };
         result.total += n as u64;
         let preview = (PREVIEW_HEAD.saturating_sub(result.preview.len())).min(n);
@@ -114,9 +118,18 @@ fn capture_blocking(
         if store > 0 {
             let f = match file.as_mut() {
                 Some(f) => f,
-                None => file.insert(std::fs::File::create(&path)?),
+                None => match std::fs::File::create(&path) {
+                    Ok(created) => file.insert(created),
+                    Err(e) => {
+                        io_err = Some(e.into());
+                        break;
+                    }
+                },
             };
-            f.write_all(&buffer[..store])?;
+            if let Err(e) = f.write_all(&buffer[..store]) {
+                io_err = Some(e.into());
+                break;
+            }
             result.stored += store as u64;
         }
         task.streams.lock().expect("streams")[stream] = Some(StreamStats {
@@ -125,10 +138,13 @@ fn capture_blocking(
         });
         task.changed.notify_waiters();
     }
-    if let Some(mut f) = file {
-        f.flush()?;
+    if let Some(mut f) = file
+        && let Err(e) = f.flush()
+        && io_err.is_none()
+    {
+        io_err = Some(e.into());
     }
-    Ok(result)
+    (result, io_err)
 }
 
 #[cfg(not(windows))]
@@ -137,16 +153,21 @@ async fn capture_async(
     path: PathBuf,
     task: Arc<Task>,
     stream: usize,
-) -> Result<Capture> {
+) -> (Capture, Option<anyhow::Error>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut file: Option<tokio::fs::File> = None;
     let mut result = Capture::new();
+    let mut io_err: Option<anyhow::Error> = None;
     let mut buffer = [0u8; 16384];
     loop {
-        let n = input.read(&mut buffer).await?;
-        if n == 0 {
-            break;
-        }
+        let n = match input.read(&mut buffer).await {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                io_err = Some(e.into());
+                break;
+            }
+        };
         result.total += n as u64;
         let preview = (PREVIEW_HEAD.saturating_sub(result.preview.len())).min(n);
         result.preview.extend_from_slice(&buffer[..preview]);
@@ -159,10 +180,22 @@ async fn capture_async(
         if store > 0 {
             let f = match file.as_mut() {
                 Some(f) => f,
-                None => file.insert(tokio::fs::File::create(&path).await?),
+                None => match tokio::fs::File::create(&path).await {
+                    Ok(created) => file.insert(created),
+                    Err(e) => {
+                        io_err = Some(e.into());
+                        break;
+                    }
+                },
             };
-            f.write_all(&buffer[..store]).await?;
-            f.flush().await?;
+            if let Err(e) = f.write_all(&buffer[..store]).await {
+                io_err = Some(e.into());
+                break;
+            }
+            if let Err(e) = f.flush().await {
+                io_err = Some(e.into());
+                break;
+            }
             result.stored += store as u64;
         }
         task.streams.lock().expect("streams")[stream] = Some(StreamStats {
@@ -171,10 +204,13 @@ async fn capture_async(
         });
         task.changed.notify_waiters();
     }
-    if let Some(mut f) = file {
-        f.flush().await?;
+    if let Some(mut f) = file
+        && let Err(e) = f.flush().await
+        && io_err.is_none()
+    {
+        io_err = Some(e.into());
     }
-    Ok(result)
+    (result, io_err)
 }
 
 #[cfg(windows)]
@@ -707,29 +743,24 @@ pub(crate) async fn shell(
     let job = spawned.job.clone();
     let stdin_writer = match (initial_stdin, spawned.stdin) {
         (Some(payload), Some(pipe)) if keep_stdin => {
-            *task.stdin.lock().await = Some(tokio::fs::File::from_std(pipe));
-            let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
-            let task_for_stdin = task.clone();
-            let handle = tokio::spawn(async move {
-                use tokio::io::AsyncWriteExt;
-                let mut guard = task_for_stdin.stdin.lock().await;
-                let _ = locked_tx.send(());
+            let mut guard = task.stdin.clone().lock_owned().await;
+            *guard = Some(crate::jobs::Stdin::from_std(pipe));
+            Some(tokio::spawn(async move {
                 if let Some(f) = guard.as_mut() {
-                    let _ = f.write_all(payload.as_bytes()).await;
-                    let _ = f.flush().await;
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                    let _ = crate::jobs::write_stdin_with_deadline(f, payload.as_bytes(), deadline)
+                        .await;
                 }
-            });
-            let _ = locked_rx.await;
-            Some(handle)
+            }))
         }
         (Some(payload), Some(pipe)) => Some(tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
-            let mut f = tokio::fs::File::from_std(pipe);
-            let _ = f.write_all(payload.as_bytes()).await;
-            let _ = f.flush().await;
+            let mut f = crate::jobs::Stdin::from_std(pipe);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let _ =
+                crate::jobs::write_stdin_with_deadline(&mut f, payload.as_bytes(), deadline).await;
         })),
         (None, Some(pipe)) if keep_stdin => {
-            *task.stdin.lock().await = Some(tokio::fs::File::from_std(pipe));
+            *task.stdin.lock().await = Some(crate::jobs::Stdin::from_std(pipe));
             None
         }
         _ => None,
@@ -742,7 +773,7 @@ pub(crate) async fn shell(
     let stdout = spawned.stdout;
     let out = tokio::task::spawn_blocking(move || {
         let result = capture_blocking(stdout, out_path, out_task, 0);
-        if result.is_err() {
+        if result.1.is_some() {
             out_failure.cancel();
         }
         result
@@ -752,7 +783,7 @@ pub(crate) async fn shell(
     let stderr = spawned.stderr;
     let err = tokio::task::spawn_blocking(move || {
         let result = capture_blocking(stderr, err_path, err_task, 1);
-        if result.is_err() {
+        if result.1.is_some() {
             err_failure.cancel();
         }
         result
@@ -763,31 +794,31 @@ pub(crate) async fn shell(
     let (state, code) = tokio::select! {
         res = &mut waiter => (Reason::Exit, res??),
         _ = failure.cancelled() => {
+            let _ = job.terminate();
             stdin_guard.stop().await;
             task.stdin.lock().await.take();
-            let _ = job.terminate();
             let code = waiter.await??;
             return collect(&task, Reason::Io, code, pid, out, err).await;
         },
         _ = task.cancel.cancelled() => {
+            let _ = job.terminate();
             stdin_guard.stop().await;
             task.stdin.lock().await.take();
-            let _ = job.terminate();
             let code = waiter.await??;
             return collect(&task, Reason::Cancelled, code, pid, out, err).await;
         },
         _ = tokio::time::sleep(Duration::from_secs(timeout)) => {
+            let _ = job.terminate();
             stdin_guard.stop().await;
             task.stdin.lock().await.take();
-            let _ = job.terminate();
             let code = waiter.await??;
             return collect(&task, Reason::Timeout, code, pid, out, err).await;
         }
     };
     // Terminate any lingering descendants still holding stdout/stderr pipes after the shell exits.
+    let _ = job.terminate();
     stdin_guard.stop().await;
     task.stdin.lock().await.take();
-    let _ = job.terminate();
     collect(&task, state, code, pid, out, err).await
 }
 
@@ -854,25 +885,20 @@ pub(crate) async fn shell(
     let stdin = child.stdin.take();
     let stdin_writer = match (initial_stdin, stdin) {
         (Some(payload), Some(pipe)) if keep_stdin => {
-            *task.stdin.lock().await = Some(pipe);
-            let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
-            let task_for_stdin = task.clone();
-            let handle = tokio::spawn(async move {
-                use tokio::io::AsyncWriteExt;
-                let mut guard = task_for_stdin.stdin.lock().await;
-                let _ = locked_tx.send(());
+            let mut guard = task.stdin.clone().lock_owned().await;
+            *guard = Some(pipe);
+            Some(tokio::spawn(async move {
                 if let Some(f) = guard.as_mut() {
-                    let _ = f.write_all(payload.as_bytes()).await;
-                    let _ = f.flush().await;
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                    let _ = crate::jobs::write_stdin_with_deadline(f, payload.as_bytes(), deadline)
+                        .await;
                 }
-            });
-            let _ = locked_rx.await;
-            Some(handle)
+            }))
         }
         (Some(payload), Some(mut pipe)) => Some(tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt;
-            let _ = pipe.write_all(payload.as_bytes()).await;
-            let _ = pipe.flush().await;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let _ = crate::jobs::write_stdin_with_deadline(&mut pipe, payload.as_bytes(), deadline)
+                .await;
         })),
         (None, Some(pipe)) if keep_stdin => {
             *task.stdin.lock().await = Some(pipe);
@@ -888,7 +914,7 @@ pub(crate) async fn shell(
     let stdout = child.stdout.take().context("stdout")?;
     let out = tokio::spawn(async move {
         let result = capture_async(stdout, out_path, out_task, 0).await;
-        if result.is_err() {
+        if result.1.is_some() {
             out_failure.cancel();
         }
         result
@@ -898,7 +924,7 @@ pub(crate) async fn shell(
     let stderr = child.stderr.take().context("stderr")?;
     let err = tokio::spawn(async move {
         let result = capture_async(stderr, err_path, err_task, 1).await;
-        if result.is_err() {
+        if result.1.is_some() {
             err_failure.cancel();
         }
         result
@@ -906,33 +932,33 @@ pub(crate) async fn shell(
     let (state, status) = tokio::select! {
         status=child.wait()=> (Reason::Exit,status?),
         _=failure.cancelled()=> {
-            stdin_guard.stop().await;
-            task.stdin.lock().await.take();
             drop(owner);
             let _=child.kill().await;
+            stdin_guard.stop().await;
+            task.stdin.lock().await.take();
             let status=child.wait().await?;
             return collect(&task,Reason::Io,status.code(),pid,out,err).await;
         },
         _=task.cancel.cancelled()=> {
-            stdin_guard.stop().await;
-            task.stdin.lock().await.take();
             drop(owner);
             let _=child.kill().await;
+            stdin_guard.stop().await;
+            task.stdin.lock().await.take();
             let status=child.wait().await?;
             return collect(&task,Reason::Cancelled,status.code(),pid,out,err).await;
         },
         _=tokio::time::sleep(Duration::from_secs(timeout))=> {
-            stdin_guard.stop().await;
-            task.stdin.lock().await.take();
             drop(owner);
             let _=child.kill().await;
+            stdin_guard.stop().await;
+            task.stdin.lock().await.take();
             let status=child.wait().await?;
             return collect(&task,Reason::Timeout,status.code(),pid,out,err).await;
         }
     };
+    drop(owner);
     stdin_guard.stop().await;
     task.stdin.lock().await.take();
-    drop(owner);
     collect(&task, state, status.code(), pid, out, err).await
 }
 
@@ -947,13 +973,20 @@ async fn collect(
     reason: Reason,
     code: Option<i32>,
     pid: Option<u32>,
-    out: tokio::task::JoinHandle<Result<Capture>>,
-    err: tokio::task::JoinHandle<Result<Capture>>,
+    out: tokio::task::JoinHandle<(Capture, Option<anyhow::Error>)>,
+    err: tokio::task::JoinHandle<(Capture, Option<anyhow::Error>)>,
 ) -> Result<Completion> {
     // Join both drains even when one failed, so no detached capture task survives a result.
-    let (out, err) = tokio::join!(out, err);
-    let out = out??;
-    let err = err??;
+    let (out_res, err_res) = tokio::join!(out, err);
+    let (out, out_err) = match out_res {
+        Ok(pair) => pair,
+        Err(join_err) => (Capture::new(), Some(join_err.into())),
+    };
+    let (err, err_err) = match err_res {
+        Ok(pair) => pair,
+        Err(join_err) => (Capture::new(), Some(join_err.into())),
+    };
+    let first_io_err = out_err.or(err_err);
     task.log_bytes.store(
         out.stored.saturating_add(err.stored),
         std::sync::atomic::Ordering::Release,
@@ -1015,7 +1048,11 @@ async fn collect(
         logs_truncated: out.total > out.stored || err.total > err.stored,
         error_context: Vec::new(),
     };
-    Ok(match reason {
+    let effective_reason = match reason {
+        Reason::Exit if first_io_err.is_some() => Reason::Io,
+        other => other,
+    };
+    Ok(match effective_reason {
         Reason::Cancelled => Completion::Cancelled {
             result: Some(Box::new(output)),
             not_started: false,
@@ -1026,14 +1063,20 @@ async fn collect(
         Reason::Exit => Completion::Completed {
             result: TaskOutput::Command(Box::new(output)),
         },
-        Reason::Io => Completion::Failed {
-            error: crate::error::Failure::new(
-                crate::error::Code::ExecutionFailed,
-                "Command execution failed due to process I/O error",
-                "Inspect stdout/stderr and retry the command.",
-            ),
-            result: Some(TaskOutput::Command(Box::new(output))),
-        },
+        Reason::Io => {
+            let msg = match first_io_err {
+                Some(e) => format!("Command execution failed due to process I/O error: {e}"),
+                None => "Command execution failed due to process I/O error".into(),
+            };
+            Completion::Failed {
+                error: crate::error::Failure::new(
+                    crate::error::Code::ExecutionFailed,
+                    msg,
+                    "Inspect stdout/stderr and retry the command.",
+                ),
+                result: Some(TaskOutput::Command(Box::new(output))),
+            }
+        }
     })
 }
 
@@ -1123,7 +1166,7 @@ pub async fn tunnel(
                 let refs: Vec<&str> = args_clone.iter().map(String::as_str).collect();
                 let cwd = std::env::temp_dir();
                 let empty_env = BTreeMap::new();
-                crate::windows_pty::spawn_piped_in_job(
+                crate::windows_pty::PipedProcess::spawn_null_stdout(
                     "ssh.exe",
                     crate::windows_pty::CommandLine::Args(&refs),
                     &cwd,
@@ -1138,7 +1181,7 @@ pub async fn tunnel(
             match spawned {
                 Ok(proc) => {
                     let job = proc.job.clone();
-                    let _stdout = proc.stdout;
+                    drop(proc.stdout);
                     let stderr_file = proc.stderr;
                     let stderr_task = tokio::task::spawn_blocking(move || {
                         use std::io::BufRead;
@@ -1178,12 +1221,12 @@ pub async fn tunnel(
                             }
                             _ = stop.cancelled() => {
                                 let _ = job.terminate();
+                                let _ = tokio::time::timeout(Duration::from_secs(2), &mut waiter).await;
                                 break None;
                             }
                         }
                     };
                     let _ = job.terminate();
-                    drop(_stdout);
                     let (last_err, forward_busy) =
                         match tokio::time::timeout(Duration::from_secs(2), stderr_task).await {
                             Ok(Ok(res)) => res,
@@ -1385,5 +1428,139 @@ mod tests {
         assert!(
             bootstrap.contains("catch{[Console]::Error.WriteLine($_.Exception.Message);exit 1}")
         );
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn collect_reason_io_preserves_partial_capture_and_updates_log_accounting() {
+        use std::pin::Pin;
+        use std::sync::atomic::Ordering;
+        use std::task::{Context, Poll};
+
+        struct FaultyReader {
+            data: Option<Vec<u8>>,
+        }
+        impl tokio::io::AsyncRead for FaultyReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if let Some(bytes) = self.data.take() {
+                    buf.put_slice(&bytes);
+                    Poll::Ready(Ok(()))
+                } else {
+                    Poll::Ready(Err(std::io::Error::other("simulated read fault")))
+                }
+            }
+        }
+
+        let d = tempfile::tempdir().unwrap();
+        let jobs = Jobs::open(d.path()).unwrap();
+        let (task, _) = jobs
+            .start_owned(
+                "alice",
+                crate::operation::Kind::Shell,
+                d.path(),
+                &"io",
+                None,
+            )
+            .unwrap();
+        let id = task.record.lock().unwrap().task_id;
+        let (out_path, err_path) = jobs.logs(id);
+
+        let out = tokio::spawn(capture_async(
+            FaultyReader {
+                data: Some(b"partial-stdout".to_vec()),
+            },
+            out_path,
+            task.clone(),
+            0,
+        ));
+        let err = tokio::spawn(capture_async(tokio::io::empty(), err_path, task.clone(), 1));
+        let comp = collect(&task, Reason::Io, None, Some(123), out, err)
+            .await
+            .unwrap();
+        assert!(task.log_sizes_known.load(Ordering::Acquire));
+        assert_eq!(task.log_bytes.load(Ordering::Acquire), 14);
+        match comp {
+            Completion::Failed {
+                error,
+                result: Some(TaskOutput::Command(cmd)),
+            } => {
+                assert_eq!(cmd.stdout, "partial-stdout");
+                assert_eq!(cmd.stdout_stored, 14);
+                assert!(
+                    error.message.contains("simulated read fault"),
+                    "unexpected error message: {}",
+                    error.message
+                );
+            }
+            other => panic!("expected Failed with partial CommandOutput, got {other:?}"),
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn initial_stdin_orders_strictly_before_concurrent_jobs_input() {
+        let d = tempfile::tempdir().unwrap();
+        let jobs = Arc::new(Jobs::open(d.path()).unwrap());
+        let args: crate::operation::ShellArgs = serde_json::from_value(serde_json::json!({
+            "command": "cat",
+            "stdin": "FIRST\n",
+            "keep_stdin": true,
+            "timeout_seconds": 10
+        }))
+        .unwrap();
+        let (task, _) = jobs
+            .start_owned(
+                "alice",
+                crate::operation::Kind::Shell,
+                d.path(),
+                &args,
+                None,
+            )
+            .unwrap();
+        jobs.running(&task).unwrap();
+
+        let j = jobs.clone();
+        let t = task.clone();
+        let handle = tokio::spawn(async move {
+            shell(
+                j,
+                t,
+                args,
+                ShellKind::Auto,
+                crate::config::ExecLimits::default(),
+                Arc::new(PwshPool),
+            )
+            .await
+        });
+
+        // Poll until stdin pipe is installed, then immediately send SECOND + EOF.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match jobs.input(&task, "SECOND\n", true).await {
+                Ok(()) => break,
+                Err(e) if e.code == crate::error::Code::InvalidState => {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "stdin never became available"
+                    );
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(e) => panic!("unexpected input error: {e:?}"),
+            }
+        }
+
+        let comp = handle.await.unwrap().unwrap();
+        match comp {
+            Completion::Completed {
+                result: TaskOutput::Command(cmd),
+            } => {
+                assert_eq!(cmd.stdout, "FIRST\nSECOND\n");
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
     }
 }

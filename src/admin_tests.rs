@@ -923,3 +923,86 @@ async fn error_responses_carry_security_headers_charset_utf8_and_head_supported(
     assert_eq!(resp.status(), StatusCode::OK);
     assert_security_headers(resp.headers());
 }
+
+#[tokio::test]
+async fn admin_auth_filters_non_hex_cookies_before_cap_and_rejects_bad_session_format() {
+    let f = fixture();
+    let (cookie, session, _csrf) = login(&f).await;
+
+    // Non-64-hex x-reach-session is rejected immediately with 401.
+    let (s, _, _) = request(
+        &f,
+        "/api/state",
+        None,
+        Some(&cookie),
+        Some("not_64_hex_session"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, 401);
+
+    // 30 non-64-hex garbage cookies BEFORE the real cookie are filtered out first,
+    // so the real cookie is still accepted (cookie-tossing resilience).
+    let mut junk_prefix = String::new();
+    for i in 0..30 {
+        junk_prefix.push_str(&format!("reach_admin_42374=garbage_{i}; "));
+    }
+    let tossed = format!("{junk_prefix}{cookie}");
+    let (s, state, _) = request(
+        &f,
+        "/api/state",
+        None,
+        Some(&tossed),
+        Some(&session),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert_eq!(state["name"], "Reach");
+
+    // Only non-64-hex cookies -> empty filtered set -> 401 immediately.
+    let (s, _, _) = request(
+        &f,
+        "/api/state",
+        None,
+        Some("reach_admin_42374=not_hex_1; reach_admin_42374=not_hex_2"),
+        Some(&session),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, 401);
+
+    // 16 valid-format 64-hex forged cookies BEFORE the real cookie hit the 16-candidate cap -> 401.
+    let mut hex_prefix = String::new();
+    for i in 0..16u8 {
+        let fake = format!("{:064x}", i + 1);
+        hex_prefix.push_str(&format!("reach_admin_42374={fake}; "));
+    }
+    let capped = format!("{hex_prefix}{cookie}");
+    let (s, _, _) = request(
+        &f,
+        "/api/state",
+        None,
+        Some(&capped),
+        Some(&session),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, 401);
+}
+
+#[cfg(unix)]
+#[test]
+fn admin_prepare_creates_tickets_file_with_0o600_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = tempfile::tempdir().unwrap();
+    let tickets = d.path().join("login-tickets.json");
+    crate::admin::prepare(&tickets).unwrap();
+    let mode = std::fs::metadata(&tickets).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}

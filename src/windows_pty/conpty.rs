@@ -140,10 +140,12 @@ impl Drop for Console {
         unsafe { (self.1.close)(self.0) };
     }
 }
+// Field order is load-bearing: `reader` and `writer` MUST drop before `console`
+// (`ClosePseudoConsole`), otherwise closing the pseudo console can deadlock on live pipes.
 struct Inner {
-    console: Console,
     reader: File,
     writer: Option<File>,
+    console: Console,
     size: PtySize,
     job: Arc<Job>,
     restricted_token: bool,
@@ -181,9 +183,9 @@ impl PtySystem for System {
         drop(input);
         drop(output);
         let inner = Arc::new(Mutex::new(Inner {
-            console,
             reader,
             writer: Some(writer),
+            console,
             size,
             job,
             restricted_token: self.limits.restricted_token,

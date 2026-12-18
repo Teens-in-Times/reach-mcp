@@ -1565,12 +1565,17 @@ extern "C" fn promise_reject_callback(msg: v8::PromiseRejectMessage) {
     let key = msg.get_promise().get_identity_hash().get() as u32 as u64;
     match msg.get_event() {
         v8::PromiseRejectEvent::PromiseRejectWithNoHandler => {
-            let text = msg
-                .get_value()
-                .map(|v| value_to_error_text(scope, v))
-                .unwrap_or_else(|| "Promise rejected".to_string());
-            if let Some(state) = scope.get_slot_mut::<RuntimeState>() {
-                state.unhandled_rejections.record(key, text);
+            let needs_message = scope
+                .get_slot_mut::<RuntimeState>()
+                .is_some_and(|state| state.unhandled_rejections.record_pending(key));
+            if needs_message {
+                let text = msg
+                    .get_value()
+                    .map(|v| value_to_error_text(scope, v))
+                    .unwrap_or_else(|| "Promise rejected".to_string());
+                if let Some(state) = scope.get_slot_mut::<RuntimeState>() {
+                    state.unhandled_rejections.set_message(key, text);
+                }
             }
         }
         v8::PromiseRejectEvent::PromiseHandlerAddedAfterReject => {

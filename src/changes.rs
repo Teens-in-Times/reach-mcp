@@ -86,6 +86,8 @@ fn normalize_target_key(path: &Path) -> String {
             }
         }
         s.to_lowercase()
+    } else if cfg!(target_os = "macos") {
+        clean.to_string_lossy().to_lowercase()
     } else {
         clean.to_string_lossy().into_owned()
     }
@@ -214,6 +216,72 @@ pub fn bytes(path: &Path) -> Result<Option<Vec<u8>>> {
         Err(e) if exclusive(&e) => Err(exclusively_held()),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Read up to `MAX_FILE` bytes without following a leaf symbolic link or reparse point.
+pub(crate) fn bytes_no_follow_leaf(path: &Path) -> Result<Option<Vec<u8>>> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if O_NOFOLLOW != 0 {
+            opts.custom_flags(O_NOFOLLOW);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut f = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(e)
+            if is_eloop(&e)
+                || fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) =>
+        {
+            return Err(Failure::new(
+                Code::PermissionDenied,
+                "Target path is a symbolic link",
+                "Use its explicit workspace target path instead of a symbolic link.",
+            ));
+        }
+        Err(e) if exclusive(&e) => return Err(exclusively_held()),
+        Err(e) => return Err(e.into()),
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+        };
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(f.as_raw_handle() as _, &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(Failure::new(
+                Code::PermissionDenied,
+                "Target path is a symbolic link or reparse point",
+                "Use its explicit workspace target path instead of a symbolic link.",
+            ));
+        }
+    }
+    let cap = f
+        .metadata()
+        .ok()
+        .map_or(0, |m| (m.len() as usize).min(MAX_FILE + 1));
+    let mut b = Vec::with_capacity(cap);
+    std::io::Read::by_ref(&mut f)
+        .take(MAX_FILE as u64 + 1)
+        .read_to_end(&mut b)?;
+    if b.len() > MAX_FILE {
+        return Err(Failure::invalid("File exceeds 16 MiB"));
+    }
+    Ok(Some(b))
 }
 /// Windows sharing/lock violations mean another handle (typically a Reach commit's
 /// exclusive handle) currently owns the file. Unix errno 32/33 are unrelated errors.
@@ -407,6 +475,70 @@ fn is_eloop(e: &std::io::Error) -> bool {
     }
 }
 
+#[cfg(not(windows))]
+fn lock_exclusive(file: &File, path: &Path) -> Result<()> {
+    fs2::FileExt::try_lock_exclusive(file).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::WouldBlock {
+            Failure::conflict(format!(
+                "File is locked by another concurrent commit: {}",
+                path.display()
+            ))
+        } else {
+            e.into()
+        }
+    })
+}
+
+#[cfg(not(windows))]
+fn sync_parent_dir(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn is_hard_link_unsupported(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    let Some(code) = e.raw_os_error() else {
+        return false;
+    };
+    // EPERM (1), EXDEV (18), EMLINK (31) are identical across Linux/macOS/BSDs.
+    if matches!(code, 1 | 18 | 31) {
+        return true;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        code == 95
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        matches!(code, 45 | 102)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        false
+    }
+}
+
 struct Locked {
     file: File,
     path: PathBuf,
@@ -494,7 +626,7 @@ impl Locked {
             }
         }
         #[cfg(not(windows))]
-        fs2::FileExt::try_lock_exclusive(&file)?;
+        lock_exclusive(&file, &change.path)?;
         #[cfg(not(windows))]
         let orig_mode = if change.before.is_some() {
             use std::os::unix::fs::PermissionsExt;
@@ -535,9 +667,10 @@ impl Locked {
         }
         Ok(())
     }
-    fn delete(&mut self) -> Result<()> {
+    fn delete(&mut self, strict: bool) -> Result<()> {
         #[cfg(windows)]
         {
+            let _ = strict;
             use std::os::windows::io::AsRawHandle;
             use windows_sys::Win32::Storage::FileSystem::{
                 FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
@@ -557,14 +690,42 @@ impl Locked {
         }
         #[cfg(not(windows))]
         {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let link_meta = fs::symlink_metadata(&self.path).map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        Failure::conflict(format!(
+                            "File was already removed before delete: {}",
+                            self.path.display()
+                        ))
+                    } else {
+                        e.into()
+                    }
+                })?;
+                let file_meta = self.file.metadata()?;
+                if link_meta.file_type().is_symlink()
+                    || link_meta.dev() != file_meta.dev()
+                    || link_meta.ino() != file_meta.ino()
+                {
+                    return Err(Failure::conflict(format!(
+                        "File was replaced before delete: {}",
+                        self.path.display()
+                    )));
+                }
+            }
             fs::remove_file(&self.path)?;
             self.deleted = true;
+            if strict {
+                sync_parent_dir(&self.path)?;
+            }
         }
         Ok(())
     }
-    fn undelete(&mut self) -> Result<()> {
+    fn undelete(&mut self, strict: bool) -> Result<()> {
         #[cfg(windows)]
         {
+            let _ = strict;
             use std::os::windows::io::AsRawHandle;
             use windows_sys::Win32::Storage::FileSystem::{
                 FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
@@ -601,10 +762,13 @@ impl Locked {
             if let Some(mode) = self.orig_mode {
                 file.set_permissions(fs::Permissions::from_mode(mode))?;
             }
-            fs2::FileExt::try_lock_exclusive(&file)?;
+            lock_exclusive(&file, &self.path)?;
             guard.disarm();
             self.file = file;
             self.deleted = false;
+            if strict {
+                sync_parent_dir(&self.path)?;
+            }
         }
         Ok(())
     }
@@ -691,14 +855,102 @@ fn try_atomic_single_update(
     }
     #[cfg(not(windows))]
     {
-        drop(locked.take());
+        #[cfg(unix)]
+        if let Some(l) = locked.as_ref() {
+            use std::os::unix::fs::MetadataExt;
+            let link_meta = fs::symlink_metadata(&change.path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    Failure::conflict(format!(
+                        "File was removed before commit: {}",
+                        change.path.display()
+                    ))
+                } else {
+                    e.into()
+                }
+            })?;
+            let file_meta = l.file.metadata()?;
+            if link_meta.file_type().is_symlink()
+                || link_meta.dev() != file_meta.dev()
+                || link_meta.ino() != file_meta.ino()
+            {
+                return Err(Failure::conflict(format!(
+                    "File was replaced before commit: {}",
+                    change.path.display()
+                )));
+            }
+        }
         fs::rename(&temp_path, &change.path)?;
         *mutated = true;
         guard.disarm();
+        // Immediately release the flock on the unlinked old inode BEFORE parent.sync_all()
+        // and BEFORE Point::AfterApply so any rollback reopens the new target inode.
+        drop(locked.take());
         if strict {
             File::open(parent)?.sync_all()?;
         }
         Ok(true)
+    }
+}
+
+#[cfg(unix)]
+fn try_atomic_single_create(
+    change: &Change,
+    after: &[u8],
+    locked: &mut Option<Locked>,
+    strict: bool,
+    mutated: &mut bool,
+) -> Result<bool> {
+    let parent = change
+        .path
+        .parent()
+        .ok_or_else(|| Failure::invalid("Missing parent"))?;
+    fs::create_dir_all(parent)?;
+    if let Ok(m) = fs::symlink_metadata(&change.path) {
+        if m.file_type().is_symlink() {
+            return Err(Failure::new(
+                Code::PermissionDenied,
+                "Mutation target is a symbolic link",
+                "Use its explicit workspace target path; link deletion/replacement requires an explicit filesystem command.",
+            ));
+        }
+        return Err(Failure::conflict(format!(
+            "File already exists: {}",
+            change.path.display()
+        )));
+    }
+    let (temp_path, mut temp_file) = create_temp_file(parent)?;
+    let mut guard = TempPathGuard::new(temp_path.clone());
+    temp_file.write_all(after)?;
+    if strict {
+        temp_file.sync_all()?;
+    }
+    drop(temp_file);
+    match fs::hard_link(&temp_path, &change.path) {
+        Ok(()) => {
+            *mutated = true;
+            let _ = fs::remove_file(&temp_path);
+            guard.disarm();
+            if strict {
+                sync_parent_dir(&change.path)?;
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(Failure::conflict(format!(
+            "File already exists: {}",
+            change.path.display()
+        ))),
+        Err(e) if is_hard_link_unsupported(&e) => {
+            drop(guard);
+            let reopened = Locked::open(change)?;
+            *locked = Some(reopened);
+            *mutated = true;
+            locked.as_mut().expect("reopened").store(after, strict)?;
+            if strict {
+                sync_parent_dir(&change.path)?;
+            }
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -839,6 +1091,61 @@ fn execute_inner(
             }
         }
     }
+    // Crash-atomic single-file create on Unix via sibling temp + hard_link (never rename).
+    #[cfg(unix)]
+    if changes.len() == 1
+        && changes[0].before.is_none()
+        && let Some(after) = &changes[0].after
+    {
+        let mut handle: Option<Locked> = None;
+        let mut mutated = false;
+        let step = before_write(Point::Apply(0))
+            .and_then(|()| {
+                try_atomic_single_create(&changes[0], after, &mut handle, strict, &mut mutated)
+            })
+            .and_then(|atomic| {
+                receipt.crash_atomic = atomic;
+                before_write(Point::AfterApply(0))
+            });
+        match step {
+            Ok(()) => {
+                receipt.files[0].outcome = Outcome::Applied;
+                return Ok(receipt);
+            }
+            Err(e) => {
+                receipt.success = false;
+                receipt.error = Some(e.clone());
+                receipt.files[0].error = Some(e);
+                if mutated {
+                    let rb = before_write(Point::Rollback(0)).and_then(|()| {
+                        if let Some(h) = handle.as_mut() {
+                            let _ = h.file.set_len(0);
+                            h.delete(strict)
+                        } else {
+                            let revert = Change {
+                                path: changes[0].path.clone(),
+                                before: Some(after.clone()),
+                                after: None,
+                            };
+                            let mut h = Locked::open(&revert)?;
+                            let _ = h.file.set_len(0);
+                            h.delete(strict)
+                        }
+                    });
+                    receipt.files[0].outcome = match rb {
+                        Ok(()) => Outcome::RolledBack,
+                        Err(re) => {
+                            receipt.files[0].error = Some(re);
+                            Outcome::RollbackFailed
+                        }
+                    };
+                } else {
+                    receipt.files[0].outcome = Outcome::Failed;
+                }
+                return Ok(receipt);
+            }
+        }
+    }
     let mut locked: Vec<Locked> = Vec::with_capacity(changes.len());
     for (i, c) in changes.iter().enumerate() {
         match Locked::open(c) {
@@ -850,7 +1157,7 @@ fn execute_inner(
                 receipt.files[i].outcome = Outcome::Failed;
                 for (j, f) in locked.iter_mut().enumerate().filter(|(_, f)| f.created) {
                     let _ = f.file.set_len(0);
-                    if let Err(e) = f.delete() {
+                    if let Err(e) = f.delete(strict) {
                         receipt.files[j].outcome = Outcome::RollbackFailed;
                         receipt.files[j].error = Some(e);
                     }
@@ -867,8 +1174,15 @@ fn execute_inner(
         let c = &changes[i];
         let result = before_write(Point::Apply(i))
             .and_then(|()| match &c.after {
-                Some(b) => locked[i].store(b, strict),
-                None => locked[i].delete(),
+                Some(b) => {
+                    locked[i].store(b, strict)?;
+                    #[cfg(not(windows))]
+                    if locked[i].created && strict {
+                        sync_parent_dir(&c.path)?;
+                    }
+                    Ok(())
+                }
+                None => locked[i].delete(strict),
             })
             .and_then(|()| before_write(Point::AfterApply(i)));
         if let Err(e) = result {
@@ -881,7 +1195,7 @@ fn execute_inner(
                 if changes[j].before.is_none() {
                     let result = before_write(Point::Rollback(j)).and_then(|()| {
                         let _ = locked[j].file.set_len(0);
-                        locked[j].delete()
+                        locked[j].delete(strict)
                     });
                     receipt.files[j].outcome = match result {
                         Ok(()) => Outcome::RolledBack,
@@ -896,7 +1210,7 @@ fn execute_inner(
             for &j in &order[step_idx + 1..] {
                 if locked[j].created {
                     let _ = locked[j].file.set_len(0);
-                    if let Err(e) = locked[j].delete() {
+                    if let Err(e) = locked[j].delete(strict) {
                         receipt.files[j].outcome = Outcome::RollbackFailed;
                         receipt.files[j].error = Some(e);
                     }
@@ -909,13 +1223,13 @@ fn execute_inner(
                         if changes[j].after.is_none() {
                             #[cfg(windows)]
                             {
-                                locked[j].undelete()
+                                locked[j].undelete(strict)
                             }
                             #[cfg(not(windows))]
                             {
                                 if locked[j].deleted {
                                     locked[j]
-                                        .undelete()
+                                        .undelete(strict)
                                         .and_then(|()| locked[j].store(b, strict))
                                 } else {
                                     Ok(())
@@ -1227,5 +1541,89 @@ mod tests {
             fs::metadata(&a).unwrap().permissions().mode() & 0o777,
             0o750
         );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn unix_single_file_create_is_crash_atomic_and_conflicts_if_existing() {
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("created.txt");
+        let changes = vec![Change {
+            path: target.clone(),
+            before: None,
+            after: Some(b"hello world".to_vec()),
+        }];
+        let r =
+            execute_inner(&changes, false, None, Durability::Strict, false, |_| Ok(())).unwrap();
+        assert!(r.success);
+        assert!(r.crash_atomic);
+        assert_eq!(fs::read(&target).unwrap(), b"hello world");
+        // No leftover temp files.
+        let names: Vec<String> = fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["created.txt".to_string()]);
+
+        // Attempting to create the already-existing file must return Conflict without overwriting.
+        let r2 = execute(&changes, false).unwrap();
+        assert!(!r2.success);
+        assert_eq!(r2.error.as_ref().unwrap().code, Code::Conflict);
+        assert_eq!(fs::read(&target).unwrap(), b"hello world");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn unix_flock_would_block_maps_to_conflict() {
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("locked.txt");
+        fs::write(&a, b"old").unwrap();
+        let held = OpenOptions::new().read(true).write(true).open(&a).unwrap();
+        fs2::FileExt::try_lock_exclusive(&held).unwrap();
+        let changes = vec![Change {
+            path: a.clone(),
+            before: Some(b"old".to_vec()),
+            after: Some(b"new".to_vec()),
+        }];
+        let r = execute(&changes, false).unwrap();
+        assert!(!r.success);
+        assert_eq!(r.error.as_ref().unwrap().code, Code::Conflict);
+        drop(held);
+        assert_eq!(fs::read(&a).unwrap(), b"old");
+    }
+    #[cfg(unix)]
+    #[test]
+    fn unix_delete_rejects_replaced_inode_with_conflict() {
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("a.txt");
+        let b = d.path().join("b.txt");
+        fs::write(&a, b"old-a").unwrap();
+        fs::write(&b, b"old-b").unwrap();
+        let changes = vec![
+            Change {
+                path: a.clone(),
+                before: Some(b"old-a".to_vec()),
+                after: Some(b"new-a".to_vec()),
+            },
+            Change {
+                path: b.clone(),
+                before: Some(b"old-b".to_vec()),
+                after: None,
+            },
+        ];
+        let b_clone = b.clone();
+        let tmp = d.path().join("replacement.txt");
+        let r = execute_with(&changes, false, move |point| {
+            if point == Point::Apply(1) {
+                fs::write(&tmp, b"brand-new-inode").unwrap();
+                fs::rename(&tmp, &b_clone).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(!r.success);
+        assert_eq!(r.files[1].error.as_ref().unwrap().code, Code::Conflict);
+        // The externally replaced inode at b must NOT have been deleted.
+        assert_eq!(fs::read(&b).unwrap(), b"brand-new-inode");
+        // And file a was rolled back cleanly.
+        assert_eq!(fs::read(&a).unwrap(), b"old-a");
     }
 }

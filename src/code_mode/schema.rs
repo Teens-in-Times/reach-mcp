@@ -130,10 +130,12 @@ fn return_ts_type(op_name: &str) -> &'static str {
         }
         "Input" => "{task_id:string;accepted_bytes:number;stdin_closed:boolean}",
         "Info" => {
-            "{server:string;version:string;os:string;shell:string;available_shells:string[];default_cwd:string;roots:string[];principal:string;scopes:string[];js_engine:string;pty:boolean;terminal_backend:{available:boolean;implementation:string;error?:string}}"
+            "{server:string;version:string;os:string;shell:string;available_shells:string[];default_cwd:string;roots:string[];principal:string;scopes:string[];js_engine:string;stateless_http:boolean;pty:boolean;terminal_backend:{available:boolean;implementation:string;alternate_screen:boolean;process_tree_owned_before_start:boolean;error:string|null}}"
         }
         "Write" | "Edit" | "ApplyPatch" | "Delete" | "Rename" => "MutRes",
-        "Recover" => "MutRes&{source_task_id?:string;recorded_receipt?:any}",
+        "Recover" => {
+            "MutRes|{source_task_id:string;files:{path:string;before:any;proposed:any;current:any;matches_before:boolean;matches_proposed:boolean}[];recorded_receipt?:any}"
+        }
         "TerminalOpen" | "TerminalResize" | "TerminalClose" => "TermRec",
         "TerminalRead" => "{terminal:TermRec;screen?:any;stream?:any}",
         "TerminalInput" => {
@@ -406,10 +408,10 @@ impl AliasNeeds {
             out.push_str("type LivePreview={elapsed_ms:number;stdout_bytes:number;stderr_bytes:number;stdout_tail?:string;stderr_tail?:string};\n");
         }
         if self.shell_res && !skip.shell_res {
-            out.push_str("type ShellRes={task_id:string;status:\"queued\"|\"running\"|\"exited\"|\"timed_out\"|\"cancelled\"|\"failed\";exit_code?:number;stdout?:string;stderr?:string;stdout_tail?:string;stderr_tail?:string;stdout_bytes:number;stderr_bytes:number;stdout_next_offset:number;stderr_next_offset:number;output_truncated?:boolean;error_context?:ErrCtx[];live?:LivePreview;error?:Err};\n");
+            out.push_str("type ShellRes={task_id:string;status:\"queued\"|\"running\"|\"exited\";exit_code?:number;stdout?:string;stderr?:string;stdout_tail?:string;stderr_tail?:string;stdout_bytes:number;stderr_bytes:number;stdout_next_offset:number;stderr_next_offset:number;output_truncated?:boolean;error_context?:ErrCtx[];live?:LivePreview;error?:Err};\n");
         }
         if self.mut_res && !skip.mut_res {
-            out.push_str("type MutRes={status:\"preview\"|\"queued\"|\"running\"|\"completed\"|\"failed\"|\"cancelled\";task_id?:string;success?:boolean;sha256?:string/*16-hex*/;recovery_available?:boolean;files?:FileRes[];error?:Err};\n");
+            out.push_str("type MutRes={status:\"preview\"|\"queued\"|\"running\"|\"completed\";task_id?:string;success?:boolean;sha256?:string/*16-hex*/;recovery_available?:boolean;files?:FileRes[];error?:Err};\n");
         }
         if self.page && !skip.page {
             out.push_str("type Page={text?:string;data_base64?:string;next_offset:number;available_bytes:number;total_bytes?:number;has_more?:boolean;truncated?:boolean};\n");

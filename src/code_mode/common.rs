@@ -437,36 +437,75 @@ pub(crate) fn parse_data_uri(uri: &str) -> Result<OutputItem, String> {
 }
 
 pub(crate) const MAX_TRACKED_UNHANDLED_REJECTIONS: usize = 64;
+pub(crate) const MAX_OVERFLOW_UNHANDLED_KEYS: usize = 8192;
 
 #[derive(Default)]
 pub(crate) struct UnhandledRejections {
     entries: Vec<(u64, String)>,
-    overflow: usize,
+    overflow_keys: std::collections::HashMap<u64, usize>,
+    untracked_overflow: usize,
 }
 
 impl UnhandledRejections {
-    pub(crate) fn record(&mut self, key: u64, message: String) {
+    /// Record a rejected promise key before formatting any JS error string so re-entrant
+    /// `.catch()` handlers inside exception getters find and remove the key cleanly.
+    /// Returns `true` if a formatted message slot was reserved in `entries`.
+    pub(crate) fn record_pending(&mut self, key: u64) -> bool {
         if self.entries.len() < MAX_TRACKED_UNHANDLED_REJECTIONS {
-            self.entries.push((key, message));
+            self.entries.push((key, "Promise rejected".to_string()));
+            true
+        } else if let Some(count) = self.overflow_keys.get_mut(&key) {
+            *count = count.saturating_add(1);
+            false
+        } else if self.overflow_keys.len() < MAX_OVERFLOW_UNHANDLED_KEYS {
+            self.overflow_keys.insert(key, 1);
+            false
         } else {
-            self.overflow = self.overflow.saturating_add(1);
+            self.untracked_overflow = self.untracked_overflow.saturating_add(1);
+            false
+        }
+    }
+
+    pub(crate) fn set_message(&mut self, key: u64, message: String) {
+        if let Some((_, slot)) = self.entries.iter_mut().rev().find(|(k, _)| *k == key) {
+            *slot = message;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record(&mut self, key: u64, message: String) {
+        if self.record_pending(key) {
+            self.set_message(key, message);
         }
     }
 
     pub(crate) fn mark_handled(&mut self, key: u64) {
         if let Some(pos) = self.entries.iter().rposition(|(k, _)| *k == key) {
             self.entries.remove(pos);
+        } else if let Some(count) = self.overflow_keys.get_mut(&key) {
+            if *count <= 1 {
+                self.overflow_keys.remove(&key);
+            } else {
+                *count -= 1;
+            }
         }
     }
 
     pub(crate) fn take_error(&mut self) -> Option<String> {
-        let total = self.entries.len().saturating_add(self.overflow);
+        let overflow_total = self
+            .overflow_keys
+            .values()
+            .copied()
+            .fold(0usize, usize::saturating_add)
+            .saturating_add(self.untracked_overflow);
+        let total = self.entries.len().saturating_add(overflow_total);
         if total == 0 {
             return None;
         }
         let first = self.entries.first().map(|(_, m)| m.clone());
         self.entries.clear();
-        self.overflow = 0;
+        self.overflow_keys.clear();
+        self.untracked_overflow = 0;
         let msg = match first {
             Some(first) if total > 1 => format!(
                 "Unhandled promise rejection: {first} (+{} more unhandled rejection(s))",

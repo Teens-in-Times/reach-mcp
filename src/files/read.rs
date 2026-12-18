@@ -1,7 +1,7 @@
 use super::{
-    CachedSnapshot, DiffFile, Directory, DirectoryEntry, Encoding, LineEndings, MetadataFile,
-    OutlineFile, PathFailure, ReadBatch, ReadEntry, SnapshotCache, TextFile, UnchangedFile,
-    WireCwd, is_pruned_dir, resolve, wire_path_pre,
+    CachedSnapshot, DiffFile, Directory, DirectoryEntry, Encoding, FileStamp, LineEndings,
+    MetadataFile, OutlineFile, PathFailure, ReadBatch, ReadEntry, SnapshotCache, TextFile,
+    UnchangedFile, WireCwd, is_pruned_dir, resolve, wire_path_pre,
 };
 use crate::{
     changes,
@@ -121,18 +121,18 @@ fn split_path_spec(cwd: &Path, raw: &str, policy: &Policy) -> (PathBuf, PathSpec
     (direct, PathSpec::Plain)
 }
 
-fn meta_stamp(meta: &fs::Metadata) -> Option<(u64, SystemTime)> {
-    meta.modified().ok().map(|m| (meta.len(), m))
+fn meta_stamp(meta: &fs::Metadata) -> Option<FileStamp> {
+    FileStamp::from_metadata(meta)
 }
 
 fn verified_non_racy_stamp(
     read_start: SystemTime,
-    before: Option<(u64, SystemTime)>,
-    after: Option<(u64, SystemTime)>,
-) -> Option<(u64, SystemTime)> {
-    let (len, mtime) = before?;
-    if after == Some((len, mtime)) && SnapshotCache::is_non_racy_at(read_start, mtime) {
-        Some((len, mtime))
+    before: Option<FileStamp>,
+    after: Option<FileStamp>,
+) -> Option<FileStamp> {
+    let st = before?;
+    if after == Some(st) && SnapshotCache::is_non_racy_at(read_start, st.modified) {
+        Some(st)
     } else {
         None
     }
@@ -484,7 +484,7 @@ fn read_file_from_bytes(
     path: &Path,
     canon_path: &Path,
     bytes: Vec<u8>,
-    stamp: Option<(u64, SystemTime)>,
+    stamp: Option<FileStamp>,
     offset: usize,
     limit: usize,
     tail: bool,
@@ -625,6 +625,13 @@ fn read_file_streaming(
     if !metadata_only {
         let peek = reader.fill_buf()?;
         if is_likely_image(peek, false) {
+            if *image_budget == 0 {
+                return Err(Failure::new(
+                    Code::CapacityExceeded,
+                    "Batch image byte budget (8 MiB) reached",
+                    "Read remaining images in a separate call or lower max_image_dim.",
+                ));
+            }
             let read_cap = if image_opts.original {
                 8 * 1024 * 1024
             } else {

@@ -502,10 +502,10 @@ pub fn inspect(root: &Path, id: Uuid, owner: &str, policy: &Policy) -> Result<In
     let m = load(root, id, owner)?;
     let mut files = Vec::new();
     for f in m.files {
-        policy.check(&f.path)?;
-        let current = Version::of(changes::bytes(&f.path)?.as_deref());
+        let target = policy.check_canonical_no_follow_leaf(&f.path)?;
+        let current = Version::of(changes::bytes_no_follow_leaf(&target)?.as_deref());
         files.push(InspectedFile {
-            path: crate::policy::clean_path(&f.path),
+            path: crate::policy::clean_path(&target),
             matches_before: f.before == current,
             matches_proposed: f.proposed == current,
             before: f.before,
@@ -536,6 +536,8 @@ fn normalize_windows_version_key(raw: &str) -> String {
 fn normalize_version_key(path: &Path) -> String {
     if cfg!(windows) {
         normalize_windows_version_key(&path.to_string_lossy())
+    } else if cfg!(target_os = "macos") {
+        path.to_string_lossy().to_lowercase()
     } else {
         path.to_string_lossy().into_owned()
     }
@@ -544,32 +546,44 @@ pub fn restore_plan(
     root: &Path,
     id: Uuid,
     owner: &str,
+    cwd: &Path,
     versions: &BTreeMap<PathBuf, Version>,
     policy: &Policy,
 ) -> Result<Vec<Change>> {
     let m = load(root, id, owner)?;
-    if versions.len() != m.files.len() {
+    let mut normalized_versions: std::collections::HashMap<String, &Version> =
+        std::collections::HashMap::with_capacity(versions.len());
+    for (p, v) in versions {
+        let resolved = match p.to_str() {
+            Some(s) => crate::files::resolve(cwd, s),
+            None if p.is_absolute() => p.clone(),
+            None => cwd.join(p),
+        };
+        let canon = policy.check_canonical_no_follow_leaf(&resolved)?;
+        let key = normalize_version_key(&canon);
+        if normalized_versions.insert(key, v).is_some() {
+            return Err(Failure::invalid(format!(
+                "Duplicate recovery target path in versions: {}",
+                p.display()
+            )));
+        }
+    }
+    if normalized_versions.len() != m.files.len() {
         return Err(Failure::invalid(
             "Restore requires an explicit expected version for every journal path",
         ));
     }
-    let normalized_versions: std::collections::HashMap<String, &Version> = versions
-        .iter()
-        .map(|(p, v)| (normalize_version_key(p), v))
-        .collect();
     let mut changes = Vec::new();
     for (i, f) in m.files.into_iter().enumerate() {
-        policy.check(&f.path)?;
-        let before = changes::bytes(&f.path)?;
-        let expected = versions.get(&f.path).or_else(|| {
-            normalized_versions
-                .get(&normalize_version_key(&f.path))
-                .copied()
-        });
+        let target = policy.check_canonical_no_follow_leaf(&f.path)?;
+        let before = changes::bytes_no_follow_leaf(&target)?;
+        let expected = normalized_versions
+            .get(&normalize_version_key(&target))
+            .copied();
         if expected != Some(&Version::of(before.as_deref())) {
             return Err(Failure::conflict(format!(
                 "Recovery target changed: {}",
-                f.path.display()
+                target.display()
             )));
         }
         let after = match f.before {
@@ -592,7 +606,7 @@ pub fn restore_plan(
         };
         if before != after {
             changes.push(Change {
-                path: f.path,
+                path: target,
                 before,
                 after,
             });
@@ -683,6 +697,94 @@ pub fn remove(root: &Path, id: Uuid) -> Result<()> {
     }
 }
 
+fn sweep_temp_files_in_dir(dir: &Path) {
+    let Ok(dir_meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !name.starts_with(".reach-tmp-") {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let _ = fs::remove_file(&path);
+    }
+}
+
+/// Remove orphaned temporary files, incomplete journal directories missing `manifest.json`,
+/// and recovery journals whose task IDs are no longer in `known_live_ids`.
+/// Strictly uses `symlink_metadata` and never follows symbolic links.
+pub(crate) fn sweep_orphans(
+    tasks_dir: &Path,
+    recovery_root: &Path,
+    known_live_ids: &std::collections::HashSet<Uuid>,
+) {
+    sweep_temp_files_in_dir(tasks_dir);
+
+    let Ok(root_meta) = fs::symlink_metadata(recovery_root) else {
+        return;
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(recovery_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name.starts_with(".reach-tmp-") {
+            if meta.is_file() {
+                let _ = fs::remove_file(&path);
+            }
+            continue;
+        }
+        if meta.is_file() {
+            if let Some(stem) = name.strip_suffix(".json")
+                && let Ok(id) = Uuid::parse_str(stem)
+                && !known_live_ids.contains(&id)
+            {
+                let _ = fs::remove_file(&path);
+            }
+            continue;
+        }
+        if meta.is_dir()
+            && let Ok(id) = Uuid::parse_str(&name)
+        {
+            let manifest = path.join("manifest.json");
+            let has_manifest = fs::symlink_metadata(&manifest)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
+            if !known_live_ids.contains(&id) || !has_manifest {
+                let _ = fs::remove_dir_all(&path);
+            } else {
+                sweep_temp_files_in_dir(&path);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -708,12 +810,12 @@ mod tests {
         assert!(!inspected.files[0].matches_before);
         let mut versions = BTreeMap::new();
         versions.insert(file.clone(), Version::of(Some(b"partial")));
-        let plan = restore_plan(&root, id, "owner", &versions, &policy).unwrap();
+        let plan = restore_plan(&root, id, "owner", &workspace, &versions, &policy).unwrap();
         fs::write(&file, b"external").unwrap();
         assert!(!changes::execute(&plan, false).unwrap().success);
         assert_eq!(fs::read(&file).unwrap(), b"external");
         versions.insert(file.clone(), Version::of(Some(b"external")));
-        let plan = restore_plan(&root, id, "owner", &versions, &policy).unwrap();
+        let plan = restore_plan(&root, id, "owner", &workspace, &versions, &policy).unwrap();
         assert!(changes::execute(&plan, false).unwrap().success);
         assert_eq!(fs::read(&file).unwrap(), b"before\r\n");
         assert!(inspect(&root, id, "another", &policy).is_err());
@@ -845,6 +947,168 @@ mod tests {
         assert!(!flat_path(&root, id).exists());
         assert!(!dir.exists());
     }
+    #[test]
+    fn restore_plan_resolves_relative_keys_and_rejects_duplicate_normalized_keys() {
+        let d = tempfile::tempdir().unwrap();
+        let workspace = d.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let root = d.path().join("recovery");
+        let file = workspace.join("a.txt");
+        fs::write(&file, b"before").unwrap();
+        let id = Uuid::new_v4();
+        let changes = vec![Change {
+            path: file.clone(),
+            before: Some(b"before".to_vec()),
+            after: Some(b"after".to_vec()),
+        }];
+        prepare(&root, id, "owner", &changes).unwrap();
+        fs::write(&file, b"after").unwrap();
+        let policy = Policy::unrestricted_for_test(&workspace);
+
+        // Relative path resolved against cwd succeeds.
+        let mut rel_versions = BTreeMap::new();
+        rel_versions.insert(PathBuf::from("a.txt"), Version::of(Some(b"after")));
+        let plan = restore_plan(&root, id, "owner", &workspace, &rel_versions, &policy).unwrap();
+        assert_eq!(plan.len(), 1);
+
+        // Canonical absolute path returned by inspect also succeeds.
+        let inspected = inspect(&root, id, "owner", &policy).unwrap();
+        let abs_versions: BTreeMap<PathBuf, Version> = inspected
+            .files
+            .into_iter()
+            .map(|f| (f.path, f.current))
+            .collect();
+        assert_eq!(
+            restore_plan(&root, id, "owner", &workspace, &abs_versions, &policy)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Duplicate normalized keys (`a.txt` and `./a.txt`) must be rejected with InvalidArguments.
+        let mut dup_versions = BTreeMap::new();
+        dup_versions.insert(PathBuf::from("a.txt"), Version::of(Some(b"after")));
+        dup_versions.insert(PathBuf::from("./a.txt"), Version::of(Some(b"after")));
+        let err = restore_plan(&root, id, "owner", &workspace, &dup_versions, &policy)
+            .err()
+            .unwrap();
+        assert_eq!(err.code, Code::InvalidArguments);
+    }
+
+    #[test]
+    fn sweep_orphans_cleans_temps_incomplete_dirs_and_orphans_without_following_symlinks() {
+        let d = tempfile::tempdir().unwrap();
+        let tasks_dir = d.path().join("tasks");
+        let recovery_root = d.path().join("recovery");
+        let outside = d.path().join("outside");
+        fs::create_dir_all(&tasks_dir).unwrap();
+        fs::create_dir_all(&recovery_root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        // Tasks dir temp file vs real record.
+        let task_tmp = tasks_dir.join(".reach-tmp-1-deadbeef-1");
+        let task_rec = tasks_dir.join("tasks.json");
+        fs::write(&task_tmp, b"tmp").unwrap();
+        fs::write(&task_rec, b"{}").unwrap();
+
+        // Recovery temp file.
+        let rec_tmp = recovery_root.join(".reach-tmp-1-deadbeef-2");
+        fs::write(&rec_tmp, b"tmp").unwrap();
+
+        let live_flat = Uuid::new_v4();
+        let orphan_flat = Uuid::new_v4();
+        let live_dir = Uuid::new_v4();
+        let incomplete_dir = Uuid::new_v4();
+        let orphan_dir = Uuid::new_v4();
+
+        fs::write(flat_path(&recovery_root, live_flat), b"{}\n").unwrap();
+        fs::write(flat_path(&recovery_root, orphan_flat), b"{}\n").unwrap();
+
+        let live_dir_path = recovery_root.join(live_dir.to_string());
+        fs::create_dir_all(&live_dir_path).unwrap();
+        fs::write(live_dir_path.join("manifest.json"), b"{}\n").unwrap();
+        let inner_tmp = live_dir_path.join(".reach-tmp-1-deadbeef-3");
+        fs::write(&inner_tmp, b"tmp").unwrap();
+
+        let incomplete_dir_path = recovery_root.join(incomplete_dir.to_string());
+        fs::create_dir_all(&incomplete_dir_path).unwrap();
+        fs::write(incomplete_dir_path.join("0.before"), b"data").unwrap();
+
+        let orphan_dir_path = recovery_root.join(orphan_dir.to_string());
+        fs::create_dir_all(&orphan_dir_path).unwrap();
+        fs::write(orphan_dir_path.join("manifest.json"), b"{}\n").unwrap();
+
+        #[cfg(unix)]
+        let (outside_file, outside_dir_sentinel, sym_orphan_dir, sym_tmp) = {
+            let outside_file = outside.join("keep.txt");
+            fs::write(&outside_file, b"secret").unwrap();
+            let outside_sub = outside.join("sub");
+            fs::create_dir_all(&outside_sub).unwrap();
+            let outside_dir_sentinel = outside_sub.join("sentinel.txt");
+            fs::write(&outside_dir_sentinel, b"do-not-delete").unwrap();
+            let sym_orphan_dir = recovery_root.join(Uuid::new_v4().to_string());
+            std::os::unix::fs::symlink(&outside_sub, &sym_orphan_dir).unwrap();
+            let sym_tmp = recovery_root.join(".reach-tmp-symlink");
+            std::os::unix::fs::symlink(&outside_file, &sym_tmp).unwrap();
+            (outside_file, outside_dir_sentinel, sym_orphan_dir, sym_tmp)
+        };
+
+        let mut live = std::collections::HashSet::new();
+        live.insert(live_flat);
+        live.insert(live_dir);
+        live.insert(incomplete_dir);
+
+        sweep_orphans(&tasks_dir, &recovery_root, &live);
+
+        assert!(!task_tmp.exists());
+        assert!(task_rec.is_file());
+        assert!(!rec_tmp.exists());
+        assert!(flat_path(&recovery_root, live_flat).is_file());
+        assert!(!flat_path(&recovery_root, orphan_flat).exists());
+        assert!(live_dir_path.join("manifest.json").is_file());
+        assert!(!inner_tmp.exists());
+        assert!(!incomplete_dir_path.exists());
+        assert!(!orphan_dir_path.exists());
+
+        #[cfg(unix)]
+        {
+            assert!(outside_file.is_file());
+            assert!(outside_dir_sentinel.is_file());
+            assert!(fs::symlink_metadata(&sym_orphan_dir).is_ok());
+            assert!(fs::symlink_metadata(&sym_tmp).is_ok());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_and_restore_plan_refuse_leaf_symlink() {
+        let d = tempfile::tempdir().unwrap();
+        let workspace = d.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let root = d.path().join("recovery");
+        let file = workspace.join("a.txt");
+        let other = workspace.join("other.txt");
+        fs::write(&file, b"before").unwrap();
+        fs::write(&other, b"secret").unwrap();
+        let id = Uuid::new_v4();
+        let changes = vec![Change {
+            path: file.clone(),
+            before: Some(b"before".to_vec()),
+            after: Some(b"after".to_vec()),
+        }];
+        prepare(&root, id, "owner", &changes).unwrap();
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&other, &file).unwrap();
+        let policy = Policy::unrestricted_for_test(&workspace);
+        let err = inspect(&root, id, "owner", &policy).unwrap_err();
+        assert_eq!(err.code, Code::PermissionDenied);
+        let mut versions = BTreeMap::new();
+        versions.insert(PathBuf::from("a.txt"), Version::of(Some(b"secret")));
+        let err2 = restore_plan(&root, id, "owner", &workspace, &versions, &policy)
+            .err()
+            .unwrap();
+        assert_eq!(err2.code, Code::PermissionDenied);
+    }
     #[cfg(windows)]
     #[test]
     #[ignore = "Child fixture: parent passes an isolated directory and kills it mid-commit"]
@@ -926,8 +1190,15 @@ mod tests {
             .into_iter()
             .map(|f| (f.path, f.current))
             .collect();
-        let restored =
-            restore_plan(&d.path().join("recovery"), id, "test", &versions, &policy).unwrap();
+        let restored = restore_plan(
+            &d.path().join("recovery"),
+            id,
+            "test",
+            &workspace,
+            &versions,
+            &policy,
+        )
+        .unwrap();
         assert!(changes::execute(&restored, false).unwrap().success);
         assert_eq!(fs::read(workspace.join("a")).unwrap(), b"before-a");
         assert_eq!(fs::read(workspace.join("b")).unwrap(), b"before-b");

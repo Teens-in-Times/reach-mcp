@@ -211,13 +211,54 @@ pub enum ReadEntry {
     Error(PathFailure),
 }
 
+/// Metadata freshness stamp for `SnapshotCache`. Includes Unix `(dev, ino, ctime)` so
+/// in-place inode swaps or metadata-only updates cannot serve stale cached snapshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    pub len: u64,
+    pub modified: std::time::SystemTime,
+    #[cfg(unix)]
+    pub dev: u64,
+    #[cfg(unix)]
+    pub ino: u64,
+    #[cfg(unix)]
+    pub ctime: i64,
+    #[cfg(unix)]
+    pub ctime_nsec: i64,
+}
+
+impl FileStamp {
+    pub fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
+        let modified = meta.modified().ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                len: meta.len(),
+                modified,
+                dev: meta.dev(),
+                ino: meta.ino(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self {
+                len: meta.len(),
+                modified,
+            })
+        }
+    }
+}
+
 /// Pre-analyzed UTF-8 text snapshot shared zero-copy across warm reads, paginated slicing,
 /// conditional `since_sha256` diffs, and edit-conflict diffs.
 #[derive(Debug)]
 pub struct CachedSnapshot {
     pub bytes: Arc<[u8]>,
     pub sha256: String,
-    pub stamp: Option<(u64, std::time::SystemTime)>,
+    pub stamp: Option<FileStamp>,
     pub encoding: Encoding,
     pub line_endings: LineEndings,
     pub total_lines: usize,
@@ -230,7 +271,7 @@ impl CachedSnapshot {
     pub fn from_utf8_bytes(
         bytes: Vec<u8>,
         precomputed_sha: Option<String>,
-        stamp: Option<(u64, std::time::SystemTime)>,
+        stamp: Option<FileStamp>,
     ) -> Result<Self, Failure> {
         let full_text = crate::changes::text(&bytes)?;
         let (encoding, body_text) = if let Some(stripped) = full_text.strip_prefix('\u{feff}') {
@@ -281,11 +322,7 @@ impl CachedSnapshot {
         })
     }
 
-    fn from_raw_bytes(
-        bytes: Vec<u8>,
-        sha256: String,
-        stamp: Option<(u64, std::time::SystemTime)>,
-    ) -> Self {
+    fn from_raw_bytes(bytes: Vec<u8>, sha256: String, stamp: Option<FileStamp>) -> Self {
         if let Ok(snap) = Self::from_utf8_bytes(bytes.clone(), Some(sha256.clone()), stamp) {
             return snap;
         }
@@ -324,7 +361,7 @@ struct SnapshotKey {
 }
 struct SnapshotEntry {
     snap: Arc<CachedSnapshot>,
-    stamp: Option<(u64, std::time::SystemTime)>,
+    stamp: Option<FileStamp>,
 }
 #[derive(Default)]
 struct SnapshotState {
@@ -373,12 +410,12 @@ impl SnapshotCache {
         path: &Path,
         sha256: &str,
         bytes: Vec<u8>,
-        stamp: Option<(u64, std::time::SystemTime)>,
+        stamp: Option<FileStamp>,
     ) {
         if bytes.len() > Self::MAX_SINGLE_FILE {
             return;
         }
-        let stamp = stamp.filter(|(_, m)| Self::is_non_racy(*m));
+        let stamp = stamp.filter(|s| Self::is_non_racy(s.modified));
         let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let snap = Arc::new(CachedSnapshot::from_raw_bytes(
             bytes,
@@ -414,8 +451,12 @@ impl SnapshotCache {
         let key_path = normalize_cache_path(canon_path);
         let mut st = self.inner.lock().expect("snapshot cache");
         // Clear freshness stamps on older versions of this path across ALL owners while preserving their bytes for diffs.
+        // On macOS, match case-insensitively on invalidation ONLY so case-insensitive APFS aliases
+        // are invalidated without poisoning case-sensitive APFS lookup keys.
         for (k, entry) in &mut st.entries {
-            if k.path == key_path && k.sha256 != snap.sha256 {
+            if paths_match_for_invalidation(&k.path, &key_path)
+                && (k.path != key_path || k.sha256 != snap.sha256)
+            {
                 entry.stamp = None;
             }
         }
@@ -452,25 +493,33 @@ impl SnapshotCache {
     /// Clear freshness stamps for `path` across all owners after a file deletion or mutation
     /// so subsequent reads never serve stale cached contents while retaining older bytes for diffs.
     pub fn invalidate_fresh(&self, _owner: &str, path: &Path) {
-        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| {
+            if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+                && let Ok(canon_parent) = std::fs::canonicalize(parent)
+            {
+                canon_parent.join(name)
+            } else {
+                path.to_path_buf()
+            }
+        });
         let key_path = normalize_cache_path(&canon);
         let mut st = self.inner.lock().expect("snapshot cache");
         for (k, entry) in &mut st.entries {
-            if k.path == key_path {
+            if paths_match_for_invalidation(&k.path, &key_path) {
                 entry.stamp = None;
             }
         }
     }
 
-    /// Return the most-recent cached snapshot for `(owner, canon_path)` if its `(len, modified)`
-    /// stamp matches and is outside the racy-mtime window.
+    /// Return the most-recent cached snapshot for `(owner, canon_path)` if its `FileStamp`
+    /// matches and is outside the racy-mtime window.
     pub fn get_fresh_canonical(
         &self,
         owner: &str,
         canon_path: &Path,
-        stamp: (u64, std::time::SystemTime),
+        stamp: FileStamp,
     ) -> Option<Arc<CachedSnapshot>> {
-        if !Self::is_non_racy(stamp.1) {
+        if !Self::is_non_racy(stamp.modified) {
             return None;
         }
         let key_path = normalize_cache_path(canon_path);
@@ -582,6 +631,16 @@ fn normalize_cache_path(p: &Path) -> PathBuf {
 fn normalize_cache_path(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
+
+#[cfg(target_os = "macos")]
+fn paths_match_for_invalidation(a: &Path, b: &Path) -> bool {
+    a == b || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn paths_match_for_invalidation(a: &Path, b: &Path) -> bool {
+    a == b
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReadBatch {
     pub files: Vec<ReadEntry>,
@@ -643,7 +702,11 @@ pub(crate) fn split_lexical(path: &Path) -> LexicalPath {
             }
             Component::CurDir => {}
             Component::ParentDir => {
-                segs.pop();
+                if segs.last().is_some_and(|s| s != "..") {
+                    segs.pop();
+                } else if !rooted {
+                    segs.push("..".to_owned());
+                }
             }
             Component::Normal(s) => {
                 segs.push(s.to_string_lossy().into_owned());
@@ -701,12 +764,38 @@ pub(crate) fn rel_posix_pre(cwd: &WireCwd, path: &Path) -> Option<String> {
             return Some(rel);
         }
     }
-    let orig_target = split_lexical(&crate::policy::clean_path(path));
+    let cleaned_path = crate::policy::clean_path(path);
+    let orig_target = split_lexical(&cleaned_path);
     if let Some(rel) = rel_posix_lex(&cwd.orig, &orig_target) {
         return Some(rel);
     }
     if let Some(canon_cwd) = &cwd.canon {
-        return rel_posix_lex(canon_cwd, &orig_target);
+        if let Some(rel) = rel_posix_lex(canon_cwd, &orig_target) {
+            return Some(rel);
+        }
+        // Walk up to canonicalize the longest existing ancestor (e.g. deleted leaf under a symlink).
+        let mut cur: &Path = &cleaned_path;
+        let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+        while let Some(name) = cur.file_name() {
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            if parent.as_os_str().is_empty() {
+                break;
+            }
+            tail.push(name);
+            if let Ok(mut canon_ancestor) = std::fs::canonicalize(parent) {
+                for seg in tail.iter().rev() {
+                    canon_ancestor.push(seg);
+                }
+                let ancestor_target = split_lexical(&crate::policy::clean_path(&canon_ancestor));
+                if let Some(rel) = rel_posix_lex(canon_cwd, &ancestor_target) {
+                    return Some(rel);
+                }
+                break;
+            }
+            cur = parent;
+        }
     }
     None
 }
@@ -771,5 +860,28 @@ mod wire_path_tests {
             wire_path(&real_ws, &outside),
             crate::policy::clean_path(&outside)
         );
+
+        // Deleted / non-existent leaf under symlinked workspace still resolves relative to real_ws.
+        assert_eq!(
+            wire_path(&real_ws, &sym_ws.join("src/deleted.rs")),
+            PathBuf::from("src/deleted.rs")
+        );
+        assert_eq!(
+            wire_path(&real_ws, &sym_ws.join("missing_dir/nested/deleted.rs")),
+            PathBuf::from("missing_dir/nested/deleted.rs")
+        );
+    }
+
+    #[test]
+    fn split_lexical_preserves_leading_parent_dir_components() {
+        let lp = split_lexical(Path::new("../foo/bar"));
+        assert!(!lp.rooted);
+        assert_eq!(lp.segs, vec!["..", "foo", "bar"]);
+
+        let lp2 = split_lexical(Path::new("../../a/../b"));
+        assert_eq!(lp2.segs, vec!["..", "..", "b"]);
+
+        let cwd = Path::new("/tmp/ws");
+        assert_eq!(wire_path(cwd, Path::new("../foo")), PathBuf::from("../foo"));
     }
 }

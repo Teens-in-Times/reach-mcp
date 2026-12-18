@@ -3406,3 +3406,449 @@ async fn hot_tool_invalid_args_returns_full_signature_with_hoisted_params() {
         "expected full_ts_signature with hoisted cwd param in recovery, got: {rec}"
     );
 }
+
+#[test]
+fn p1_14_drain_budgeted_implicit_newlines_and_blank_lines() {
+    // 1. 10,000 empty text("") calls must not bypass 512 B budget or falsely set truncated.
+    let mut buf = VecDeque::new();
+    for _ in 0..10_000 {
+        buf.push_back(OutputItem::Text {
+            text: String::new(),
+        });
+    }
+    let (items, truncated) = drain_budgeted(&mut buf, 128, false);
+    assert!(
+        !truncated,
+        "trailing-only blank lines should not falsely set truncated"
+    );
+    assert!(
+        items.is_empty(),
+        "expected empty items, got {}",
+        items.len()
+    );
+    let out = CellOutput {
+        cell_id: "c1".into(),
+        status: CellStatus::Completed,
+        items,
+        truncated,
+        wall_time_ms: 1,
+        error: None,
+        background_shell_tasks: Vec::new(),
+    };
+    assert!(out.structured_meta().text_bytes <= 512);
+
+    // 2. 10,000 empty text("") calls followed by non-empty tail must truncate within 512 B.
+    let mut buf2 = VecDeque::new();
+    for _ in 0..10_000 {
+        buf2.push_back(OutputItem::Text {
+            text: String::new(),
+        });
+    }
+    buf2.push_back(OutputItem::Text {
+        text: "TAIL_END".into(),
+    });
+    let (items2, truncated2) = drain_budgeted(&mut buf2, 128, false);
+    assert!(
+        truncated2,
+        "expected truncation when total rendered text > 512 B"
+    );
+    assert_eq!(items2.len(), 1);
+    let OutputItem::Text { text } = &items2[0] else {
+        panic!("expected text item");
+    };
+    assert!(text.len() <= 512, "len={} > 512", text.len());
+    assert!(text.contains("TAIL_END"), "{text}");
+
+    // 3. Over-budget join preserves internal blank lines from text("") matching render().
+    let mut buf3 = VecDeque::new();
+    buf3.push_back(OutputItem::Text {
+        text: "alpha".into(),
+    });
+    buf3.push_back(OutputItem::Text {
+        text: String::new(),
+    });
+    buf3.push_back(OutputItem::Text {
+        text: "beta".into(),
+    });
+    buf3.push_back(OutputItem::Text {
+        text: "x".repeat(2000),
+    });
+    let (items3, truncated3) = drain_budgeted(&mut buf3, 128, false);
+    assert!(truncated3);
+    let OutputItem::Text { text: joined } = &items3[0] else {
+        panic!("expected text item");
+    };
+    assert!(
+        joined.starts_with("alpha\n\nbeta\n"),
+        "expected preserved blank line in over-budget join, got: {joined:?}"
+    );
+
+    // 4. structured_meta() accounts for implicit '\n' on items not ending with '\n'.
+    let meta_out = CellOutput {
+        cell_id: "c2".into(),
+        status: CellStatus::Completed,
+        items: vec![
+            OutputItem::Text { text: "abc".into() },
+            OutputItem::Text {
+                text: String::new(),
+            },
+            OutputItem::Text { text: "z\n".into() },
+        ],
+        truncated: false,
+        wall_time_ms: 1,
+        error: None,
+        background_shell_tasks: Vec::new(),
+    };
+    assert_eq!(meta_out.structured_meta().text_bytes, 4 + 1 + 2);
+}
+
+#[tokio::test]
+async fn p1_15_unhandled_rejections_overflow_and_reentrant_handling() {
+    // 1. Unit tests on UnhandledRejections overflow tracking & miss safety.
+    let mut ur = common::UnhandledRejections::default();
+    let total = common::MAX_TRACKED_UNHANDLED_REJECTIONS + 40;
+    for i in 0..total {
+        ur.record(i as u64, format!("err_{i}"));
+    }
+    // Bogus misses must never decrement tracked overflow keys.
+    for bogus in 10_000..10_200 {
+        ur.mark_handled(bogus);
+    }
+    // Handle all except the last one, plus duplicate mark_handled on an already-handled key.
+    for i in 0..(total - 1) {
+        ur.mark_handled(i as u64);
+    }
+    ur.mark_handled(0);
+    ur.mark_handled(1);
+    let err = ur
+        .take_error()
+        .expect("1 remaining unhandled overflow rejection must still report error");
+    assert!(err.contains("1 unhandled rejection(s)"), "{err}");
+
+    // When all >64 rejections are handled, take_error() must return None.
+    for i in 0..total {
+        ur.record(i as u64, format!("err_{i}"));
+    }
+    for i in 0..total {
+        ur.mark_handled(i as u64);
+    }
+    assert!(ur.take_error().is_none());
+
+    // 2. End-to-end JS tests on enabled engines: >64 parallel rejections all handled later succeed;
+    // leaving 1 unhandled still fails.
+    let engines = [
+        #[cfg(feature = "js-quickjs")]
+        JsEngine::QuickJs,
+        #[cfg(feature = "js-v8")]
+        JsEngine::V8,
+    ];
+    for engine in engines {
+        let env = TestEnv::with_engine(engine);
+        let p = env.issue("p1-15", &["read"]);
+
+        let ok = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                p.clone(),
+                true,
+                ExecArgs {
+                    code: r#"
+                        const ps = [];
+                        for (let i = 0; i < 80; i++) {
+                            ps.push(Promise.reject(new Error("boom_" + i)));
+                        }
+                        await new Promise(r => setTimeout(r, 15));
+                        for (const pr of ps) {
+                            pr.catch(() => {});
+                        }
+                        await new Promise(r => setTimeout(r, 15));
+                        text("all_handled");
+                    "#
+                    .into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            ok.status,
+            CellStatus::Completed,
+            "engine={engine:?} error={:?}",
+            ok.error
+        );
+        assert!(ok.error.is_none(), "engine={engine:?} error={:?}", ok.error);
+
+        let fail = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                p,
+                true,
+                ExecArgs {
+                    code: r#"
+                        const ps = [];
+                        for (let i = 0; i < 80; i++) {
+                            ps.push(Promise.reject(new Error("leak_" + i)));
+                        }
+                        await new Promise(r => setTimeout(r, 15));
+                        for (let i = 0; i < 79; i++) {
+                            ps[i].catch(() => {});
+                        }
+                        await new Promise(r => setTimeout(r, 15));
+                        text("one_leaked");
+                    "#
+                    .into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            fail.status,
+            CellStatus::Failed,
+            "engine={engine:?} expected failure on 1 unhandled overflow rejection"
+        );
+    }
+}
+
+#[test]
+fn p1_16_reply_failure_meta_terminal_replies_and_fallbacks() {
+    let make_record =
+        |state: crate::terminal::State, error: Option<Failure>| crate::terminal::Record {
+            terminal_id: uuid::Uuid::nil(),
+            owner: "test".into(),
+            cwd: PathBuf::from("/tmp"),
+            program: "sh".into(),
+            pid: None,
+            state,
+            rows: 24,
+            cols: 80,
+            created_ms: 0,
+            last_client_ms: 0,
+            ended_ms: None,
+            exit_code: None,
+            output_closed: true,
+            output_expired: false,
+            error,
+            fingerprint: String::new(),
+            close_reason: None,
+            caller_id: false,
+        };
+
+    let sample_err = Failure::new(Code::Internal, "no pty", "Install a PTY backend.");
+    assert_eq!(
+        reply_failure_meta(&crate::operation::Reply::TerminalOpen(make_record(
+            crate::terminal::State::Interrupted,
+            Some(sample_err.clone()),
+        ))),
+        (
+            Some("internal".to_string()),
+            Some("Install a PTY backend.".to_string())
+        )
+    );
+    assert_eq!(
+        reply_failure_meta(&crate::operation::Reply::TerminalClose(make_record(
+            crate::terminal::State::Interrupted,
+            Some(sample_err.clone()),
+        ))),
+        (
+            Some("internal".to_string()),
+            Some("Install a PTY backend.".to_string())
+        )
+    );
+    // Crash-recovered Interrupted terminal with error == None falls back to "interrupted".
+    assert_eq!(
+        reply_failure_meta(&crate::operation::Reply::TerminalOpen(make_record(
+            crate::terminal::State::Interrupted,
+            None,
+        ))),
+        (Some("interrupted".to_string()), None)
+    );
+    assert_eq!(
+        reply_failure_meta(&crate::operation::Reply::TerminalClose(make_record(
+            crate::terminal::State::Interrupted,
+            None,
+        ))),
+        (Some("interrupted".to_string()), None)
+    );
+    // TerminalInput with explicit error vs Delivery::Unknown fallback.
+    assert_eq!(
+        reply_failure_meta(&crate::operation::Reply::TerminalInput(
+            crate::terminal::InputReceipt {
+                terminal_id: uuid::Uuid::nil(),
+                input_id: uuid::Uuid::nil(),
+                delivery: crate::terminal::Delivery::Unknown,
+                error: Some(sample_err),
+            }
+        )),
+        (
+            Some("internal".to_string()),
+            Some("Install a PTY backend.".to_string())
+        )
+    );
+    assert_eq!(
+        reply_failure_meta(&crate::operation::Reply::TerminalInput(
+            crate::terminal::InputReceipt {
+                terminal_id: uuid::Uuid::nil(),
+                input_id: uuid::Uuid::nil(),
+                delivery: crate::terminal::Delivery::Unknown,
+                error: None,
+            }
+        )),
+        (Some("delivery_unknown".to_string()), None)
+    );
+}
+
+#[cfg(feature = "js-quickjs")]
+#[tokio::test]
+async fn p2_15_quickjs_yield_control_inside_timer_after_sync_yield() {
+    let env = TestEnv::with_engine(JsEngine::QuickJs);
+    let p = env.issue("p2-15", &["read"]);
+
+    let first = env
+        .hand
+        .code_mode
+        .execute(
+            env.hand.clone(),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: r#"
+                    text("sync_part");
+                    yield_control();
+                    await new Promise(resolve => {
+                        setTimeout(() => {
+                            text("timer_part");
+                            yield_control();
+                            setTimeout(() => {
+                                text("final_part");
+                                resolve();
+                            }, 200);
+                        }, 20);
+                    });
+                "#
+                .into(),
+                yield_time_ms: Some(2000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.status, CellStatus::Yielded, "{first:?}");
+    let (r1, _) = first.render();
+    assert!(r1.contains("sync_part"), "{r1}");
+
+    let second = env
+        .hand
+        .code_mode
+        .wait(
+            &p,
+            WaitArgs {
+                cell_id: first.cell_id.clone(),
+                yield_time_ms: Some(2000),
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        second.status,
+        CellStatus::Yielded,
+        "expected timer callback yield_control() to yield again: {second:?}"
+    );
+    let (r2, _) = second.render();
+    assert!(r2.contains("timer_part"), "{r2}");
+
+    let third = env
+        .hand
+        .code_mode
+        .wait(
+            &p,
+            WaitArgs {
+                cell_id: first.cell_id,
+                yield_time_ms: Some(2000),
+                max_output_tokens: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(third.status, CellStatus::Completed, "{third:?}");
+    let (r3, _) = third.render();
+    assert!(r3.contains("final_part"), "{r3}");
+}
+
+#[test]
+fn p2_16_engine_name_matches_active_backend() {
+    for requested in [JsEngine::QuickJs, JsEngine::V8] {
+        let cm = CodeMode::new_with_engine(requested);
+        let expected = RuntimeBackend::for_engine(requested).engine().as_str();
+        assert_eq!(cm.engine_name(), expected);
+    }
+}
+
+#[test]
+fn p2_17_ts_schema_alignment_for_recover_info_shell_mut() {
+    let specs = schema::build_specs(&crate::catalog::tools());
+    let recover = specs
+        .iter()
+        .find(|s| s.op_name == "Recover")
+        .expect("Recover spec");
+    assert!(
+        recover.ts_signature.contains(
+            "MutRes|{source_task_id:string;files:{path:string;before:any;proposed:any;current:any;matches_before:boolean;matches_proposed:boolean}[];recorded_receipt?:any}"
+        ),
+        "unexpected Recover TS: {}",
+        recover.ts_signature
+    );
+
+    let info = specs
+        .iter()
+        .find(|s| s.op_name == "Info")
+        .expect("Info spec");
+    for needle in [
+        "stateless_http:boolean",
+        "alternate_screen:boolean",
+        "process_tree_owned_before_start:boolean",
+        "error:string|null",
+    ] {
+        assert!(
+            info.ts_signature.contains(needle),
+            "Info TS missing `{needle}`: {}",
+            info.ts_signature
+        );
+    }
+
+    let exec_desc = render_tool_description("Exec", &specs, false);
+    let shell_line = exec_desc
+        .lines()
+        .find(|l| l.starts_with("type ShellRes="))
+        .expect("ShellRes line");
+    assert!(
+        shell_line.contains("status:\"queued\"|\"running\"|\"exited\";"),
+        "ShellRes status should be narrowed: {shell_line}"
+    );
+    for forbidden in ["\"timed_out\"", "\"cancelled\"", "\"failed\""] {
+        assert!(
+            !shell_line.contains(forbidden),
+            "ShellRes must not contain {forbidden}: {shell_line}"
+        );
+    }
+
+    let mut_line = exec_desc
+        .lines()
+        .find(|l| l.starts_with("type MutRes="))
+        .expect("MutRes line");
+    assert!(
+        mut_line.contains("status:\"preview\"|\"queued\"|\"running\"|\"completed\";"),
+        "MutRes status should be narrowed: {mut_line}"
+    );
+    for forbidden in ["\"failed\"", "\"cancelled\""] {
+        assert!(
+            !mut_line.contains(forbidden),
+            "MutRes must not contain {forbidden}: {mut_line}"
+        );
+    }
+}

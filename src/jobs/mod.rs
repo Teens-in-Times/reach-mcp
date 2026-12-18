@@ -245,14 +245,82 @@ pub struct StreamStats {
     pub stored: u64,
 }
 #[cfg(windows)]
-pub type Stdin = tokio::fs::File;
+pub struct Stdin {
+    file: tokio::fs::File,
+    raw_handle: usize,
+}
+#[cfg(windows)]
+impl Stdin {
+    pub(crate) fn from_std(pipe: std::fs::File) -> Self {
+        use std::os::windows::io::AsRawHandle;
+        let raw_handle = pipe.as_raw_handle() as usize;
+        Self {
+            file: tokio::fs::File::from_std(pipe),
+            raw_handle,
+        }
+    }
+    pub(crate) fn cancel_io(&self) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CancelIoEx(
+                hfile: windows_sys::Win32::Foundation::HANDLE,
+                lpoverlapped: *const std::ffi::c_void,
+            ) -> i32;
+        }
+        unsafe {
+            let _ = CancelIoEx(
+                self.raw_handle as windows_sys::Win32::Foundation::HANDLE,
+                std::ptr::null(),
+            );
+        }
+    }
+}
+#[cfg(windows)]
+impl Drop for Stdin {
+    fn drop(&mut self) {
+        self.cancel_io();
+    }
+}
 #[cfg(not(windows))]
 pub type Stdin = tokio::process::ChildStdin;
+
+pub(crate) async fn write_stdin_with_deadline(
+    stdin: &mut Stdin,
+    bytes: &[u8],
+    deadline: tokio::time::Instant,
+) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    #[cfg(windows)]
+    let write_res = tokio::time::timeout_at(deadline, async {
+        stdin.file.write_all(bytes).await?;
+        stdin.file.flush().await
+    })
+    .await;
+    #[cfg(not(windows))]
+    let write_res = tokio::time::timeout_at(deadline, async {
+        stdin.write_all(bytes).await?;
+        stdin.flush().await
+    })
+    .await;
+    match write_res {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => {
+            #[cfg(windows)]
+            stdin.cancel_io();
+            Err(Failure::new(
+                Code::Io,
+                "Pipe input timed out and may be partly delivered",
+                "Inspect output before sending more input; do not blindly resend.",
+            ))
+        }
+    }
+}
 
 pub struct Task {
     pub record: Mutex<Record>,
     pub cancel: CancellationToken,
-    pub stdin: tokio::sync::Mutex<Option<Stdin>>,
+    pub stdin: Arc<tokio::sync::Mutex<Option<Stdin>>>,
     pub changed: Notify,
     pub streams: Mutex<[Option<StreamStats>; 2]>,
     /// Seeded once at startup and set after a successful journal prepare, so reports
@@ -262,6 +330,10 @@ pub struct Task {
     pub log_bytes: AtomicU64,
     pub log_sizes_known: AtomicBool,
     pub recovery_bytes: AtomicU64,
+    /// True once `finish()` Phase 2 (or startup recovery) has accounted this terminal task
+    /// in `Registry`'s retained counters. Prevents `cleanup_pass()` / `recount_retained()`
+    /// from racing with `finish()` between Phase 1 (disk persist) and Phase 2 (registry update).
+    pub accounted: AtomicBool,
 }
 
 /// RAII guard that finishes an unfinished task with `Completion::Failed` on drop
@@ -399,6 +471,9 @@ impl Registry {
         let mut oldest = u64::MAX;
         let mut unknown = 0usize;
         for t in self.tasks.values() {
+            if !t.accounted.load(Ordering::Acquire) {
+                continue;
+            }
             let r = t.record.lock().expect("task");
             if !r.phase.is_terminal() || matches!(r.phase, Phase::Expired { .. }) {
                 continue;
@@ -430,6 +505,7 @@ pub struct Jobs {
     cleanup_lock: Mutex<()>,
     cleanup_running: AtomicBool,
     cleanup_dirty: AtomicBool,
+    stopped: AtomicBool,
     limits: Limits,
     pub mutation_gate: Arc<tokio::sync::Mutex<()>>,
     pub slots: Arc<tokio::sync::Semaphore>,
@@ -465,13 +541,14 @@ fn task(record: Record) -> Arc<Task> {
     Arc::new(Task {
         record: Mutex::new(record),
         cancel: CancellationToken::new(),
-        stdin: tokio::sync::Mutex::new(None),
+        stdin: Arc::new(tokio::sync::Mutex::new(None)),
         changed: Notify::new(),
         streams: Mutex::new(streams),
         recovery: AtomicBool::new(false),
         log_bytes: AtomicU64::new(0),
         log_sizes_known: AtomicBool::new(!is_shell),
         recovery_bytes: AtomicU64::new(0),
+        accounted: AtomicBool::new(false),
     })
 }
 fn load_record(path: &Path) -> Result<Record> {
@@ -632,6 +709,7 @@ impl Jobs {
                 };
                 t.log_bytes.store(log_bytes, Ordering::Release);
                 t.log_sizes_known.store(true, Ordering::Release);
+                t.accounted.store(true, Ordering::Release);
                 retained_count += 1;
                 retained_log_bytes += log_bytes;
                 retained_recovery_bytes += rec_bytes;
@@ -639,6 +717,14 @@ impl Jobs {
             }
             tasks.insert(id, t);
         }
+        let known_live_ids: std::collections::HashSet<Uuid> = tasks
+            .iter()
+            .filter_map(|(&id, t)| {
+                let expired = matches!(t.record.lock().expect("task").phase, Phase::Expired { .. });
+                (!expired).then_some(id)
+            })
+            .collect();
+        crate::journal::sweep_orphans(&root, &recovery_root, &known_live_ids);
         let jobs = Self {
             root,
             recovery_root,
@@ -658,6 +744,7 @@ impl Jobs {
             cleanup_lock: Mutex::new(()),
             cleanup_running: AtomicBool::new(false),
             cleanup_dirty: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
             slots: Arc::new(tokio::sync::Semaphore::new(limits.workers)),
             mutation_gate: Arc::new(tokio::sync::Mutex::new(())),
             limits,
@@ -790,6 +877,13 @@ impl Jobs {
         let mut retried_cleanup = false;
         loop {
             let mut reg = self.registry.lock().expect("task registry");
+            if self.stopped.load(Ordering::Acquire) {
+                return Err(Failure::new(
+                    Code::InvalidState,
+                    "Executor is shutting down",
+                    "Reconnect after the executor restarts.",
+                ));
+            }
             if let Some(t) = reg.tasks.get(&id) {
                 let r = t.record.lock().expect("task");
                 if r.owner != owner {
@@ -950,12 +1044,14 @@ impl Jobs {
                     reg.active_by_owner.remove(&owner);
                 }
             }
-            reg.retained_count += 1;
-            reg.retained_log_bytes += t.log_bytes.load(Ordering::Acquire);
-            reg.retained_recovery_bytes += t.recovery_bytes.load(Ordering::Acquire);
-            reg.retained_oldest_ms = reg.retained_oldest_ms.min(when);
-            if !t.log_sizes_known.load(Ordering::Acquire) {
-                reg.unknown_log_tasks += 1;
+            if !t.accounted.swap(true, Ordering::AcqRel) {
+                reg.retained_count += 1;
+                reg.retained_log_bytes += t.log_bytes.load(Ordering::Acquire);
+                reg.retained_recovery_bytes += t.recovery_bytes.load(Ordering::Acquire);
+                reg.retained_oldest_ms = reg.retained_oldest_ms.min(when);
+                if !t.log_sizes_known.load(Ordering::Acquire) {
+                    reg.unknown_log_tasks += 1;
+                }
             }
         }
         t.changed.notify_waiters();
@@ -1003,18 +1099,39 @@ impl Jobs {
         }
     }
     pub async fn report(&self, t: &Task, wait: u64) -> Report {
+        self.report_cancellable(t, wait, None).await
+    }
+    pub async fn report_cancellable(
+        &self,
+        t: &Task,
+        wait: u64,
+        ct: Option<&CancellationToken>,
+    ) -> Report {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(wait);
         let mut r = loop {
             let notified = t.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             let r = self.snapshot(t);
-            if r.phase.is_terminal() || tokio::time::Instant::now() >= deadline {
+            if r.phase.is_terminal()
+                || tokio::time::Instant::now() >= deadline
+                || ct.is_some_and(CancellationToken::is_cancelled)
+            {
                 break r;
             }
-            let _ = tokio::time::timeout_at(deadline, notified).await;
+            if let Some(ct) = ct {
+                tokio::select! {
+                    _ = tokio::time::timeout_at(deadline, notified) => {}
+                    _ = ct.cancelled() => break self.snapshot(t),
+                }
+            } else {
+                let _ = tokio::time::timeout_at(deadline, notified).await;
+            }
         };
-        if r.tool == Kind::Shell && matches!(r.phase, Phase::Running) {
+        if r.tool == Kind::Shell
+            && matches!(r.phase, Phase::Running)
+            && !ct.is_some_and(CancellationToken::is_cancelled)
+        {
             let paths = self.logs(r.task_id);
             let streams = *t.streams.lock().expect("streams");
             let submitted_ms = r.submitted_ms;
@@ -1100,11 +1217,29 @@ impl Jobs {
         self.durability
     }
     pub async fn input(&self, t: &Task, text: &str, eof: bool) -> Result<()> {
-        use tokio::io::AsyncWriteExt;
+        self.input_with_timeout(t, text, eof, Duration::from_secs(5))
+            .await
+    }
+    pub(crate) async fn input_with_timeout(
+        &self,
+        t: &Task,
+        text: &str,
+        eof: bool,
+        timeout: Duration,
+    ) -> Result<()> {
         if text.len() > 64 * 1024 {
             return Err(Failure::invalid("Pipe input exceeds 64 KiB"));
         }
-        let mut input = t.stdin.lock().await;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut input = tokio::time::timeout_at(deadline, t.stdin.lock())
+            .await
+            .map_err(|_| {
+                Failure::new(
+                    Code::Io,
+                    "Pipe input timed out waiting for stdin lock",
+                    "Inspect output before sending more input; a previous write may still be draining.",
+                )
+            })?;
         let stdin = input.as_mut().ok_or_else(|| {
             Failure::new(
                 Code::InvalidState,
@@ -1113,18 +1248,7 @@ impl Jobs {
             )
         })?;
         if !text.is_empty() {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                stdin.write_all(text.as_bytes()).await?;
-                stdin.flush().await
-            })
-            .await
-            .map_err(|_| {
-                Failure::new(
-                    Code::Io,
-                    "Pipe input timed out and may be partly delivered",
-                    "Inspect output before sending more input; do not blindly resend.",
-                )
-            })??;
+            write_stdin_with_deadline(stdin, text.as_bytes(), deadline).await?;
         }
         if eof {
             input.take();
@@ -1141,6 +1265,21 @@ impl Jobs {
         limit: usize,
         tail: bool,
         encoding: OutputEncoding,
+    ) -> Result<PollReport> {
+        self.poll_cancellable(t, wait, out, err, limit, tail, encoding, None)
+            .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub async fn poll_cancellable(
+        &self,
+        t: &Task,
+        wait: u64,
+        out: Option<u64>,
+        err: Option<u64>,
+        limit: usize,
+        tail: bool,
+        encoding: OutputEncoding,
+        ct: Option<&CancellationToken>,
     ) -> Result<PollReport> {
         let (id, tool) = {
             let r = t.record.lock().expect("task");
@@ -1176,10 +1315,28 @@ impl Jobs {
                 watch_out.is_some_and(|w| s[0].is_some_and(|st| st.stored > w))
                     || watch_err.is_some_and(|w| s[1].is_some_and(|st| st.stored > w))
             };
-            if done || ready || tokio::time::Instant::now() >= deadline {
+            if done
+                || ready
+                || tokio::time::Instant::now() >= deadline
+                || ct.is_some_and(CancellationToken::is_cancelled)
+            {
                 break;
             }
-            let _ = tokio::time::timeout_at(deadline, notified).await;
+            if let Some(ct) = ct {
+                tokio::select! {
+                    _ = tokio::time::timeout_at(deadline, notified) => {}
+                    _ = ct.cancelled() => break,
+                }
+            } else {
+                let _ = tokio::time::timeout_at(deadline, notified).await;
+            }
+        }
+        if ct.is_some_and(CancellationToken::is_cancelled) {
+            return Err(Failure::new(
+                Code::Interrupted,
+                "Request cancelled by client",
+                "Retry Poll if task output is still needed.",
+            ));
         }
         let mut report = self.snapshot(t);
         if matches!(report.phase, Phase::Expired { .. }) {
@@ -1232,6 +1389,14 @@ impl Jobs {
     }
     pub fn cancel_all(&self) {
         for t in self.registry.lock().expect("task registry").tasks.values() {
+            t.cancel.cancel();
+        }
+    }
+    pub fn shutdown(&self) {
+        let reg = self.registry.lock().expect("task registry");
+        self.stopped.store(true, Ordering::Release);
+        self.slots.close();
+        for t in reg.tasks.values() {
             t.cancel.cancel();
         }
     }
@@ -1342,6 +1507,9 @@ impl Jobs {
                 reg.tasks
                     .values()
                     .filter_map(|t| {
+                        if !t.accounted.load(Ordering::Acquire) {
+                            return None;
+                        }
                         let r = t.record.lock().expect("task");
                         (r.phase.is_terminal() && !matches!(r.phase, Phase::Expired { .. }))
                             .then_some((

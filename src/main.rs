@@ -196,31 +196,6 @@ fn secure_directory(path: &std::path::Path) -> Result<()> {
     }
     Ok(())
 }
-fn secure_file(path: &std::path::Path) -> Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let sid = current_user_sid_string()?;
-        let status = std::process::Command::new(windows_system32_exe("icacls.exe"))
-            .arg(path)
-            .args([
-                "/inheritance:r",
-                "/grant:r",
-                &format!("*{sid}:F"),
-                "*S-1-5-18:F",
-            ])
-            .creation_flags(0x08000000)
-            .stdout(std::process::Stdio::null())
-            .status()?;
-        anyhow::ensure!(status.success(), "Could not protect token file");
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
-}
 fn main() -> Result<()> {
     // Intercept the hidden V8 worker BEFORE initializing Tokio or parsing config/CLI
     // flags so worker processes never read credentials, touch state, or open sockets.
@@ -328,14 +303,10 @@ async fn async_main() -> Result<()> {
     config.validate_with_options(require_compiled_js)?;
     match command {
         Command::Token { command } => {
-            let lock = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(config.auth_file.with_extension("lock"))?;
-            fs2::FileExt::try_lock_exclusive(&lock)
-                .context("Another credential change is in progress")?;
+            let _lock = reach_mcp::auth::acquire_file_lock(
+                &config.auth_file,
+                "Another credential change is in progress",
+            )?;
             let mut store = Store::load(&config.auth_file)?;
             match command {
                 TokenCommand::Issue {
@@ -368,15 +339,18 @@ async fn async_main() -> Result<()> {
                         .roots = roots;
                     if let Some(file) = token_file {
                         anyhow::ensure!(file.is_absolute(), "Token file must be absolute");
-                        let mut output = std::fs::OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .open(&file)?;
-                        secure_file(&file)?;
-                        output.write_all(token.as_bytes())?;
-                        output.sync_all()?;
+                        let mut output = reach_mcp::auth::create_owner_only_file(&file)?;
+                        let write_result = (|| -> Result<()> {
+                            output.write_all(token.as_bytes())?;
+                            output.sync_all()?;
+                            Ok(())
+                        })();
+                        drop(output);
+                        if let Err(e) = write_result {
+                            let _ = std::fs::remove_file(&file);
+                            return Err(e);
+                        }
                         if let Err(e) = store.save(&config.auth_file) {
-                            drop(output);
                             let _ = std::fs::remove_file(&file);
                             return Err(e);
                         }
@@ -744,31 +718,49 @@ async fn async_main() -> Result<()> {
         ))
     });
     let server_stop = stop.clone();
-    let result = axum::serve(listener, reach_mcp::http::router(hand, stop.clone()))
-        .with_graceful_shutdown(async move {
-            #[cfg(unix)]
-            {
-                use tokio::signal::unix::{SignalKind, signal};
-                if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
-                    tokio::select! {
-                        _ = tokio::signal::ctrl_c() => {}
-                        _ = sigterm.recv() => {}
+    let result = {
+        use std::future::IntoFuture;
+        let mut serve_fut = std::pin::pin!(
+            axum::serve(listener, reach_mcp::http::router(hand, stop.clone()))
+                .with_graceful_shutdown(async move {
+                    #[cfg(unix)]
+                    {
+                        use tokio::signal::unix::{SignalKind, signal};
+                        if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+                            tokio::select! {
+                                _ = tokio::signal::ctrl_c() => {}
+                                _ = sigterm.recv() => {}
+                            }
+                        } else {
+                            let _ = tokio::signal::ctrl_c().await;
+                        }
                     }
-                } else {
-                    let _ = tokio::signal::ctrl_c().await;
-                }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = tokio::signal::ctrl_c().await;
+                    }
+                    server_stop.cancel();
+                })
+                .into_future()
+        );
+        tokio::select! {
+            res = &mut serve_fut => Some(res),
+            _ = stop.cancelled() => {
+                code_mode.shutdown();
+                shutdown_hand.shutdown_shell_pool();
+                jobs.shutdown();
+                let terms_for_drain = terminals.clone();
+                let _ = tokio::task::spawn_blocking(move || terms_for_drain.shutdown()).await;
+                tokio::time::timeout(std::time::Duration::from_secs(5), &mut serve_fut)
+                    .await
+                    .ok()
             }
-            #[cfg(not(unix))]
-            {
-                let _ = tokio::signal::ctrl_c().await;
-            }
-            server_stop.cancel();
-        })
-        .await;
+        }
+    };
     stop.cancel();
     code_mode.shutdown();
     shutdown_hand.shutdown_shell_pool();
-    jobs.cancel_all();
+    jobs.shutdown();
     maintenance.await?;
     tokio::task::spawn_blocking(move || terminals.shutdown()).await?;
     for _ in 0..100 {
@@ -778,12 +770,16 @@ async fn async_main() -> Result<()> {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     if let Some(tunnel) = tunnel {
-        let _ = tunnel.await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), tunnel).await;
     }
-    if let Some(admin) = admin_server {
-        admin.await??;
+    if let Some(admin) = admin_server
+        && let Ok(res) = tokio::time::timeout(std::time::Duration::from_secs(5), admin).await
+    {
+        res??;
     }
-    result?;
+    if let Some(res) = result {
+        res?;
+    }
     Ok(())
 }
 

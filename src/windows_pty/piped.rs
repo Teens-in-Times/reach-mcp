@@ -34,6 +34,32 @@ pub(crate) struct PipedProcess {
     pub(crate) stdout: File,
     pub(crate) stderr: File,
 }
+impl PipedProcess {
+    /// Like `spawn_piped_in_job`, but redirects child `hStdOutput` directly to `\\.\NUL`
+    /// so processes whose stdout is ignored (e.g. `ssh.exe -N`) never stall on an undrained pipe.
+    pub(crate) fn spawn_null_stdout(
+        program: &str,
+        args: CommandLine<'_>,
+        cwd: &Path,
+        extra_env: &std::collections::BTreeMap<String, String>,
+        keep_stdin: bool,
+        limits: &crate::config::ExecLimits,
+    ) -> Result<Self> {
+        spawn_piped_in_job_inner(
+            program,
+            args,
+            cwd,
+            extra_env,
+            keep_stdin,
+            limits,
+            true,
+            true,
+            false,
+            true,
+            &[],
+        )
+    }
+}
 pub(crate) fn is_process_alive(process: &OwnedHandle) -> bool {
     unsafe { WaitForSingleObject(process.as_raw_handle() as _, 0) == WAIT_TIMEOUT }
 }
@@ -53,6 +79,24 @@ fn open_nul_read() -> io::Result<File> {
         CreateFileW(
             nul.as_ptr(),
             GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_handle(handle as _) })
+}
+fn open_nul_write() -> io::Result<File> {
+    let nul: Vec<u16> = "\\\\.\\NUL\0".encode_utf16().collect();
+    let handle = unsafe {
+        CreateFileW(
+            nul.as_ptr(),
+            GENERIC_WRITE,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             ptr::null(),
             OPEN_EXISTING,
@@ -124,6 +168,7 @@ pub(crate) fn spawn_piped_in_job(
         true,
         true,
         false,
+        false,
         &[],
     )
 }
@@ -147,6 +192,7 @@ pub(crate) fn spawn_piped_in_job_extra(
         limits,
         true,
         true,
+        false,
         false,
         extra_handles,
     )
@@ -173,6 +219,7 @@ pub(crate) fn spawn_piped_in_job_clean(
         false,
         false,
         true,
+        false,
         &[],
     )
 }
@@ -188,6 +235,7 @@ fn spawn_piped_in_job_inner(
     inherit_env: bool,
     inject_python_utf8: bool,
     detached: bool,
+    null_stdout: bool,
     extra_handles: &[HANDLE],
 ) -> Result<PipedProcess> {
     // Match final child PATH semantics (BTreeMap iteration overwrites earlier case-variants).
@@ -298,7 +346,11 @@ fn spawn_piped_in_job_inner(
     } else {
         (open_nul_read()?, None)
     };
-    let (stdout_read, stdout_write) = pipe()?;
+    let (stdout_read, stdout_write) = if null_stdout {
+        (open_nul_read()?, open_nul_write()?)
+    } else {
+        pipe()?
+    };
     let (stderr_read, stderr_write) = pipe()?;
     set_inheritable(&stdin_child)?;
     set_inheritable(&stdout_write)?;
