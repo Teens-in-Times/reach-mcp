@@ -130,7 +130,7 @@ fn return_ts_type(op_name: &str) -> &'static str {
         }
         "Input" => "{task_id:string;accepted_bytes:number;stdin_closed:boolean}",
         "Info" => {
-            "{server:string;version:string;os:string;shell:string;available_shells:string[];default_cwd:string;roots:string[];principal:string;scopes:string[];js_engine:string;stateless_http:boolean;pty:boolean;terminal_backend:{available:boolean;implementation:string;alternate_screen:boolean;process_tree_owned_before_start:boolean;error:string|null}}"
+            "{server:string;version:string;os:string;shell:string;available_shells:string[];default_cwd:string;path_mode:\"all\"|\"allow\"|\"deny\";roots:string[];denied_paths?:string[];prompt_mode:\"code\"|\"remote\";host_label?:string;principal:string;scopes:string[];js_engine:string;stateless_http:boolean;pty:boolean;terminal_backend:{available:boolean;implementation:string;alternate_screen:boolean;process_tree_owned_before_start:boolean;error:string|null}}"
         }
         "Write" | "Edit" | "ApplyPatch" | "Delete" | "Rename" => "MutRes",
         "Recover" => {
@@ -451,7 +451,7 @@ fn render_cold_index(out: &mut String, specs: &[ToolSpecEntry]) {
     }
 }
 
-const SHELL_TIP: &str = "- shell: prefer argv; omit wait_seconds to inherit remaining yield_time_ms. Normal exits resolve status:\"exited\" — check r.exit_code!==0 & r.error_context; if r.status===\"running\", print r.task_id & r.live?.stdout_tail.\n";
+const SHELL_TIP: &str = "- shell: prefer argv; omit wait_seconds to inherit remaining yield_time_ms. Normal exits resolve status:\"exited\" — check r.exit_code!==0 & r.error_context; if r.status===\"running\", call text(r.task_id, r.live?.stdout_tail).\n";
 const MUTATION_TIP: &str = "- Mutations accept 8+ hex sha256 prefixes; return 16-hex at r.sha256 (single) & r.files[i].sha256. Use INPUTS for contents/edits/patches.\n";
 const APPLY_PATCH_TIP: &str = "- apply_patch: *** Begin Patch (*** Add|Update|Delete File: <rel> [@<8+hex>], @@ [anchor], *** End Patch) or Unified Diff (needs expected_sha256 map).\n";
 
@@ -513,21 +513,52 @@ fn render_tools_ts_tail(
 }
 
 pub fn render_tool_description_with_env(
-    _tool_name: &str,
+    tool_name: &str,
     specs: &[ToolSpecEntry],
     read_only: bool,
     default_cwd: Option<&Path>,
     shell: crate::ShellKind,
 ) -> String {
+    render_tool_description_with_env_and_mode(
+        tool_name,
+        specs,
+        read_only,
+        default_cwd,
+        shell,
+        crate::config::PromptMode::Code,
+        None,
+    )
+}
+
+pub fn render_tool_description_with_env_and_mode(
+    _tool_name: &str,
+    specs: &[ToolSpecEntry],
+    read_only: bool,
+    default_cwd: Option<&Path>,
+    shell: crate::ShellKind,
+    mode: crate::config::PromptMode,
+    host_label: Option<&str>,
+) -> String {
     let resolved_shell = shell.resolve().as_str();
+    let mode_tag = match mode {
+        crate::config::PromptMode::Code => "local Code Mode".to_owned(),
+        crate::config::PromptMode::Remote => match host_label {
+            Some(label) if !label.is_empty() => format!("remote host `{label}`, NOT client"),
+            _ => "remote host, NOT client".to_owned(),
+        },
+    };
     let env_line = match default_cwd {
         Some(cwd) => format!(
-            "Env: {}, shell={}, cwd={}.\n",
+            "Env ({mode_tag}): {}, shell={}, cwd={}.\n",
             std::env::consts::OS,
             resolved_shell,
             cwd.display()
         ),
-        None => format!("Env: {}, shell={}.\n", std::env::consts::OS, resolved_shell),
+        None => format!(
+            "Env ({mode_tag}): {}, shell={}.\n",
+            std::env::consts::OS,
+            resolved_shell
+        ),
     };
     let scope_line = if read_only {
         "Read-only ES module JS sandbox (top-level await, Promise.all; no Node/fs/net/import)."

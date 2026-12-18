@@ -67,6 +67,7 @@ const tunnelStateText = {
 };
 
 const ACCESS_SCOPES = {
+  yolo: ['*'],
   full: ['read', 'write', 'exec', 'terminal', 'tasks'],
   exec: ['read', 'write', 'exec', 'tasks'],
   write: ['read', 'write', 'tasks'],
@@ -81,13 +82,43 @@ function parseRoots(value) {
 }
 
 function formatAccessLabel(scopes) {
-  const hasExec = scopes.includes('exec') || scopes.includes('*');
-  const hasTerm = scopes.includes('terminal') || scopes.includes('*');
+  if (scopes.includes('*')) return 'YOLO 全权限';
+  const hasExec = scopes.includes('exec');
+  const hasTerm = scopes.includes('terminal');
   if (hasExec && hasTerm) return '全权限+终端';
   if (hasExec) return '完整执行';
   if (hasTerm) return '仅终端';
   if (scopes.includes('write')) return '项目读写';
   return '项目只读';
+}
+
+function syncPathModeUI(prefix, form) {
+  const mode = form.elements.path_mode?.value || 'all';
+  const field = $(`${prefix}-paths-field`);
+  const label = $(`${prefix}-paths-label`);
+  const help = $(`${prefix}-paths-help`);
+  const textarea = form.elements.roots;
+  if (!field || !textarea) return;
+  if (mode === 'all') {
+    field.hidden = true;
+    textarea.required = false;
+  } else if (mode === 'deny') {
+    field.hidden = false;
+    textarea.required = true;
+    if (label) label.textContent = '屏蔽目录/路径（黑名单）';
+    if (help) {
+      help.textContent =
+        '每行一个绝对路径（文件或目录）。除屏蔽路径与 Reach 自身受保护文件外，其余目录全部放行。';
+    }
+  } else {
+    field.hidden = false;
+    textarea.required = true;
+    if (label) label.textContent = '授权目录（白名单）';
+    if (help) {
+      help.textContent =
+        '每行一个已存在的绝对目录，首个目录作为默认工作目录，仅允许访问所列目录。';
+    }
+  }
 }
 
 function node(tag, className, text) {
@@ -228,6 +259,11 @@ function renderDiagnostics(s) {
   const box = $('diagnostics');
   box.replaceChildren();
   const pills = [];
+  if (s.effective_mode) {
+    const modeLabel = s.effective_mode === 'remote' ? 'Remote' : 'Code Mode';
+    const hostSuffix = s.host_label ? ` · ${s.host_label}` : '';
+    pills.push(`提示词: ${modeLabel}${hostSuffix}`);
+  }
   if (s.available_shells?.length) {
     pills.push(`Shell: ${s.available_shells.join(' / ')}`);
   }
@@ -278,10 +314,20 @@ function renderClients(s, now) {
       node('div', 'client-detail', `${c.id.slice(0, 8)} · ${c.principal} · ${stateLabel}`)
     );
 
-    const roots = c.roots?.length ? c.roots : [s.default_cwd];
+    const pathMode = c.path_mode || (c.roots?.length ? 'allow' : 'all');
     const rootsBox = node('div', 'roots-list');
-    for (const r of roots) {
-      rootsBox.append(node('span', 'root-chip', r));
+    if (pathMode === 'all') {
+      rootsBox.append(node('span', 'root-chip root-all', '全目录放行（保护 Reach 自身）'));
+    } else if (pathMode === 'deny') {
+      rootsBox.append(node('span', 'root-chip root-deny', '黑名单屏蔽'));
+      for (const d of c.denied_paths || []) {
+        rootsBox.append(node('span', 'root-chip root-deny', d));
+      }
+    } else {
+      const roots = c.roots?.length ? c.roots : [s.default_cwd];
+      for (const r of roots) {
+        rootsBox.append(node('span', 'root-chip', r));
+      }
     }
     info.append(rootsBox);
     row.append(info);
@@ -292,6 +338,11 @@ function renderClients(s, now) {
     tags.append(
       node('span', `tag${hasExec || hasTerm ? ' exec' : ''}`, formatAccessLabel(c.scopes))
     );
+    if (c.mode) {
+      tags.append(
+        node('span', 'tag mode', c.mode === 'remote' ? 'Remote 模式' : 'Code 模式')
+      );
+    }
     if (c.revoked) {
       tags.append(node('span', 'tag revoked', '已撤销'));
     }
@@ -299,7 +350,7 @@ function renderClients(s, now) {
 
     const actions = node('div', 'row-actions');
     for (const [action, label] of [
-      ['roots', '目录'],
+      ['roots', '策略'],
       ['rotate', '轮换'],
       ['revoke', '撤销'],
     ]) {
@@ -457,15 +508,25 @@ function handleCreateClient(event) {
   event.preventDefault();
   const form = event.currentTarget;
   const access = form.elements.access.value;
-  const scopes = ACCESS_SCOPES[access] || ACCESS_SCOPES.read;
+  const scopes = ACCESS_SCOPES[access] || ACCESS_SCOPES.yolo;
+  const pathMode = form.elements.path_mode?.value || 'all';
+  const promptMode = form.elements.prompt_mode?.value || 'auto';
   return withButtonLock($('issue-button'), async () => {
     const payload = {
       label: form.elements.label.value,
       scopes,
-      roots: parseRoots(form.elements.roots.value),
+      path_mode: pathMode,
       ttl_hours: Number(form.elements.days.value) * 24,
       remote: form.elements.target.value === 'remote',
     };
+    if (pathMode === 'allow') {
+      payload.roots = parseRoots(form.elements.roots.value);
+    } else if (pathMode === 'deny') {
+      payload.denied_paths = parseRoots(form.elements.roots.value);
+    }
+    if (promptMode !== 'auto') {
+      payload.mode = promptMode;
+    }
     const principal = form.elements.principal?.value.trim();
     if (principal) payload.principal = principal;
     const data = await api('/api/credentials', payload);
@@ -478,11 +539,21 @@ function handleCreateClient(event) {
 function handleSaveRoots(event) {
   event.preventDefault();
   const form = event.currentTarget;
+  const pathMode = form.elements.path_mode?.value || 'all';
+  const promptMode = form.elements.prompt_mode?.value || 'auto';
   return withButtonLock($('roots-save'), async () => {
-    const roots = parseRoots(form.elements.roots.value);
-    await api(`/api/credentials/${encodeURIComponent(editingRootsId)}/roots`, { roots });
+    const payload = {
+      path_mode: pathMode,
+      mode: promptMode,
+    };
+    if (pathMode === 'allow') {
+      payload.roots = parseRoots(form.elements.roots.value);
+    } else if (pathMode === 'deny') {
+      payload.denied_paths = parseRoots(form.elements.roots.value);
+    }
+    await api(`/api/credentials/${encodeURIComponent(editingRootsId)}/roots`, payload);
     $('roots-dialog').close();
-    toast('工作目录已热更新');
+    toast('访问策略已热更新');
     await refresh();
   });
 }
@@ -494,10 +565,21 @@ function handleClientAction(event) {
   if (!client) return;
   if (btn.dataset.action === 'roots') {
     editingRootsId = client.id;
-    $('roots-title').textContent = `更新「${client.label}」的工作目录`;
-    $('roots-form').elements.roots.value = (
-      client.roots?.length ? client.roots : [snapshot.default_cwd]
-    ).join('\n');
+    const form = $('roots-form');
+    const pathMode = client.path_mode || (client.roots?.length ? 'allow' : 'all');
+    $('roots-title').textContent = `更新「${client.label}」的访问策略`;
+    form.elements.path_mode.value = pathMode;
+    form.elements.prompt_mode.value = client.mode || 'auto';
+    if (pathMode === 'deny') {
+      form.elements.roots.value = (client.denied_paths || []).join('\n');
+    } else if (pathMode === 'allow') {
+      form.elements.roots.value = (
+        client.roots?.length ? client.roots : [snapshot.default_cwd]
+      ).join('\n');
+    } else {
+      form.elements.roots.value = snapshot.default_cwd;
+    }
+    syncPathModeUI('roots', form);
     $('roots-dialog').showModal();
   } else if (btn.dataset.action === 'revoke') {
     ask(
@@ -534,11 +616,22 @@ function bindEvents() {
   $('new-client').onclick = () => {
     const form = $('client-form');
     form.reset();
+    form.elements.access.value = 'yolo';
+    form.elements.path_mode.value = 'all';
+    form.elements.prompt_mode.value = 'auto';
     form.elements.roots.value = snapshot.default_cwd;
     form.elements.target.value = snapshot.ssh_mcp ? 'remote' : 'local';
     $('target-label').hidden = !snapshot.ssh_mcp;
+    syncPathModeUI('create', form);
     $('create-dialog').showModal();
   };
+
+  $('client-form').elements.path_mode.addEventListener('change', () => {
+    syncPathModeUI('create', $('client-form'));
+  });
+  $('roots-form').elements.path_mode.addEventListener('change', () => {
+    syncPathModeUI('roots', $('roots-form'));
+  });
 
   $('client-form').onsubmit = handleCreateClient;
   $('roots-form').onsubmit = handleSaveRoots;

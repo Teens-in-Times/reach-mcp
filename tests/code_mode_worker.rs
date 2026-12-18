@@ -41,6 +41,8 @@ fn open_worker_hand() -> (tempfile::TempDir, Hand, Principal, Principal) {
         durability: Default::default(),
         js_engine: Default::default(),
         default_max_output_tokens: None,
+        mode: Default::default(),
+        host_label: None,
     };
     let worker_exe = PathBuf::from(env!("CARGO_BIN_EXE_reach"));
     let hand = Hand::open_with_worker(cfg, worker_exe).unwrap();
@@ -48,13 +50,19 @@ fn open_worker_hand() -> (tempfile::TempDir, Hand, Principal, Principal) {
         credential_id: rw_id,
         id: "dev".into(),
         scopes: vec!["read".into(), "exec".into(), "tasks".into()],
+        path_mode: reach_mcp::auth::PathMode::All,
         roots: vec![],
+        denied_paths: vec![],
+        prompt_mode: None,
     };
     let ro = Principal {
         credential_id: ro_id,
         id: "reader".into(),
         scopes: vec!["read".into()],
+        path_mode: reach_mcp::auth::PathMode::All,
         roots: vec![],
+        denied_paths: vec![],
+        prompt_mode: None,
     };
     (dir, hand, rw, ro)
 }
@@ -373,6 +381,8 @@ async fn worker_preserves_inputs_order_flushes_before_yield_and_isolates_credent
         durability: Default::default(),
         js_engine: Default::default(),
         default_max_output_tokens: None,
+        mode: Default::default(),
+        host_label: None,
     };
     let worker_exe = PathBuf::from(env!("CARGO_BIN_EXE_reach"));
     let hand = Hand::open_with_worker(cfg, worker_exe).unwrap();
@@ -381,13 +391,19 @@ async fn worker_preserves_inputs_order_flushes_before_yield_and_isolates_credent
         credential_id: cred1_id,
         id: "same-user".into(),
         scopes: vec!["read".into(), "write".into()],
+        path_mode: reach_mcp::auth::PathMode::All,
         roots: vec![],
+        denied_paths: vec![],
+        prompt_mode: None,
     };
     let p2 = Principal {
         credential_id: cred2_id,
         id: "same-user".into(),
         scopes: vec!["read".into(), "write".into()],
+        path_mode: reach_mcp::auth::PathMode::All,
         roots: vec![],
+        denied_paths: vec![],
+        prompt_mode: None,
     };
 
     // 1. INPUTS preserves insertion order across worker IPC.

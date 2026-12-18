@@ -278,6 +278,71 @@ impl JsEngine {
     }
 }
 
+/// Effective prompt framing sent to an MCP client during `initialize` and `tools/list`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptMode {
+    /// Local Code Mode on the client's machine (batch multi-step JS workflows).
+    #[default]
+    #[serde(alias = "local")]
+    Code,
+    /// Remote Host Operation + Code Mode (host is NOT the client machine).
+    Remote,
+}
+
+impl PromptMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Code => "code",
+            Self::Remote => "remote",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "code" | "local" => Some(Self::Code),
+            "remote" => Some(Self::Remote),
+            _ => None,
+        }
+    }
+}
+
+/// Server-level default prompt mode (`config.json`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ServerMode {
+    /// `Remote` when `config.ssh` is configured, otherwise `Code`.
+    #[default]
+    Auto,
+    #[serde(alias = "local")]
+    Code,
+    Remote,
+}
+
+impl ServerMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Code => "code",
+            Self::Remote => "remote",
+        }
+    }
+
+    pub fn resolve(self, has_ssh: bool) -> PromptMode {
+        match self {
+            Self::Auto => {
+                if has_ssh {
+                    PromptMode::Remote
+                } else {
+                    PromptMode::Code
+                }
+            }
+            Self::Code => PromptMode::Code,
+            Self::Remote => PromptMode::Remote,
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -302,6 +367,10 @@ pub struct Config {
     pub js_engine: JsEngine,
     #[serde(default)]
     pub default_max_output_tokens: Option<usize>,
+    #[serde(default)]
+    pub mode: ServerMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_label: Option<String>,
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -357,7 +426,58 @@ fn is_safe_ssh_token(value: &str) -> bool {
     !value.is_empty() && !value.starts_with('-') && value.bytes().all(|b| b > 0x20 && b != 0x7f)
 }
 
+fn sanitize_host_label(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clean: String = trimmed
+        .chars()
+        .filter(|c| !c.is_control() && *c != '`')
+        .take(64)
+        .collect();
+    let clean = clean.trim().to_owned();
+    (!clean.is_empty()).then_some(clean)
+}
+
 impl Config {
+    /// Resolve effective prompt mode with 3-tier precedence:
+    /// per-request (`X-Reach-Mode` / `?mode=`) > per-credential (`Credential.mode`) > server `Config.mode`.
+    pub fn resolve_prompt_mode(
+        &self,
+        request_mode: Option<PromptMode>,
+        credential_mode: Option<PromptMode>,
+    ) -> PromptMode {
+        request_mode
+            .or(credential_mode)
+            .unwrap_or_else(|| self.mode.resolve(self.ssh.is_some()))
+    }
+
+    /// Human-readable host identifier displayed in `Remote` prompt mode.
+    pub fn effective_host_label(&self) -> String {
+        if let Some(label) = self.host_label.as_deref().and_then(sanitize_host_label) {
+            return label;
+        }
+        #[cfg(windows)]
+        if let Ok(name) = std::env::var("COMPUTERNAME")
+            && let Some(label) = sanitize_host_label(&name)
+        {
+            return label;
+        }
+        if let Ok(name) = std::env::var("HOSTNAME")
+            && let Some(label) = sanitize_host_label(&name)
+        {
+            return label;
+        }
+        #[cfg(unix)]
+        if let Ok(name) = std::fs::read_to_string("/etc/hostname")
+            && let Some(label) = sanitize_host_label(&name)
+        {
+            return label;
+        }
+        std::env::consts::OS.to_owned()
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.validate_with_options(true)
     }
@@ -392,6 +512,15 @@ impl Config {
             anyhow::ensure!(
                 (min..=max).contains(&tokens),
                 "default_max_output_tokens must be in {min}..={max}, got {tokens}"
+            );
+        }
+        if let Some(label) = &self.host_label {
+            let trimmed = label.trim();
+            ensure!(
+                !trimmed.is_empty()
+                    && trimmed.chars().count() <= 64
+                    && trimmed.chars().all(|c| !c.is_control() && c != '`'),
+                "host_label must be 1..=64 printable characters without backticks or control characters"
             );
         }
         if let Some(ssh) = &self.ssh {

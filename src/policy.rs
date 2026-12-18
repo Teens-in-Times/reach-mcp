@@ -28,6 +28,7 @@ impl Prefix {
 
 #[derive(Clone)]
 pub struct Policy {
+    path_mode: crate::auth::PathMode,
     roots: Arc<Vec<Prefix>>,
     display_roots: Arc<Vec<PathBuf>>,
     denied: Arc<Vec<Prefix>>,
@@ -320,13 +321,14 @@ fn exe_denied_paths(exe: PathBuf) -> Vec<PathBuf> {
 static CURRENT_EXE_PATHS: LazyLock<Option<Vec<PathBuf>>> =
     LazyLock::new(|| std::env::current_exe().ok().map(exe_denied_paths));
 
-type CachedRoots = (Arc<Vec<Prefix>>, Arc<Vec<PathBuf>>);
+type PolicyCacheKey = (crate::auth::PathMode, Vec<PathBuf>, Vec<PathBuf>);
+type CachedPolicy = (Arc<Vec<Prefix>>, Arc<Vec<PathBuf>>, Arc<Vec<Prefix>>);
 
-/// Pre-normalized, immutable denied-path set + bounded root-normalization cache owned by a `Hand`.
+/// Pre-normalized, immutable denied-path set + bounded per-credential policy cache owned by a `Hand`.
 #[derive(Clone)]
 pub struct BasePolicy {
     denied: Arc<Vec<Prefix>>,
-    root_cache: Arc<Mutex<HashMap<Vec<PathBuf>, CachedRoots>>>,
+    root_cache: Arc<Mutex<HashMap<PolicyCacheKey, CachedPolicy>>>,
 }
 impl BasePolicy {
     pub fn new(config: &crate::Config) -> Result<Self> {
@@ -363,15 +365,14 @@ impl BasePolicy {
 
     /// Pick the principal's effective default working directory:
     /// prefer `config.default_cwd` whenever it is an existing directory permitted by
-    /// `Policy::with_base` (inside an authorized root and outside all denied/protected paths);
-    /// otherwise scan `p.roots` for the first permitted existing directory before falling back
-    /// to `p.roots[0]`.
+    /// `Policy::with_base` (and outside denied/protected paths); in `Allow` mode fall back
+    /// to scanning `p.roots` for the first permitted existing directory before `p.roots[0]`.
     pub fn effective_default_cwd(
         &self,
         config: &crate::Config,
         p: &crate::auth::Principal,
     ) -> PathBuf {
-        if p.roots.is_empty() {
+        if p.path_mode != crate::auth::PathMode::Allow || p.roots.is_empty() {
             return config.default_cwd.clone();
         }
         match Policy::with_base(self, config, p) {
@@ -393,15 +394,14 @@ impl BasePolicy {
 
 impl Policy {
     /// Pick the principal's effective default working directory using this already-constructed
-    /// `Policy`: prefer `config.default_cwd` only when it resolves to an existing directory
-    /// inside an authorized root and outside denied/protected paths; otherwise scan `p.roots`
-    /// for the first permitted existing directory before falling back to `p.roots[0]`.
+    /// `Policy`: prefer `config.default_cwd` when it resolves to an existing permitted directory;
+    /// in `Allow` mode fall back to scanning `p.roots` before `p.roots[0]`.
     pub fn effective_default_cwd(
         &self,
         config: &crate::Config,
         p: &crate::auth::Principal,
     ) -> PathBuf {
-        if p.roots.is_empty() {
+        if p.path_mode != crate::auth::PathMode::Allow || p.roots.is_empty() {
             return config.default_cwd.clone();
         }
         let permitted = self
@@ -421,6 +421,7 @@ impl Policy {
     pub fn unrestricted_for_test(root: &Path) -> Self {
         let canon = std::fs::canonicalize(root).unwrap();
         Self {
+            path_mode: crate::auth::PathMode::Allow,
             display_roots: Arc::new(vec![clean_path(&canon)]),
             roots: Arc::new(vec![Prefix::from_path(&canon)]),
             denied: Arc::new(vec![]),
@@ -435,22 +436,34 @@ impl Policy {
         config: &crate::Config,
         p: &crate::auth::Principal,
     ) -> Result<Self> {
-        let raw_roots = if p.roots.is_empty() {
-            std::slice::from_ref(&config.default_cwd)
-        } else {
-            p.roots.as_slice()
+        let path_mode = p.path_mode;
+        let raw_roots: &[PathBuf] = match path_mode {
+            crate::auth::PathMode::Allow => {
+                if p.roots.is_empty() {
+                    std::slice::from_ref(&config.default_cwd)
+                } else {
+                    p.roots.as_slice()
+                }
+            }
+            crate::auth::PathMode::All | crate::auth::PathMode::Deny => &[],
         };
-        if let Some((roots, display_roots)) = base
+        let raw_denied: &[PathBuf] = match path_mode {
+            crate::auth::PathMode::Deny => p.denied_paths.as_slice(),
+            crate::auth::PathMode::All | crate::auth::PathMode::Allow => &[],
+        };
+        let cache_key = (path_mode, raw_roots.to_vec(), raw_denied.to_vec());
+        if let Some((roots, display_roots, denied)) = base
             .root_cache
             .lock()
             .expect("policy root cache")
-            .get(raw_roots)
+            .get(&cache_key)
             .cloned()
         {
             return Ok(Self {
+                path_mode,
                 roots,
                 display_roots,
-                denied: base.denied.clone(),
+                denied,
             });
         }
         let mut roots = Vec::with_capacity(raw_roots.len());
@@ -460,6 +473,17 @@ impl Policy {
             display_roots.push(clean_path(&norm));
             roots.push(Prefix::from_path(&norm));
         }
+        let denied = if raw_denied.is_empty() {
+            base.denied.clone()
+        } else {
+            let mut merged = Vec::with_capacity(base.denied.len() + raw_denied.len());
+            merged.extend(base.denied.iter().cloned());
+            for d in raw_denied {
+                let norm = normalize(d)?;
+                merged.push(Prefix::from_path(&norm));
+            }
+            Arc::new(merged)
+        };
         let roots = Arc::new(roots);
         let display_roots = Arc::new(display_roots);
         {
@@ -468,18 +492,29 @@ impl Policy {
                 cache.clear();
             }
             cache.insert(
-                raw_roots.to_vec(),
-                (Arc::clone(&roots), Arc::clone(&display_roots)),
+                cache_key,
+                (
+                    Arc::clone(&roots),
+                    Arc::clone(&display_roots),
+                    Arc::clone(&denied),
+                ),
             );
         }
         Ok(Self {
+            path_mode,
             roots,
             display_roots,
-            denied: base.denied.clone(),
+            denied,
         })
     }
     pub fn is_root(&self, path: &Path) -> Result<bool> {
         let actual = normalize(path)?;
+        if actual.parent().is_none() {
+            return Ok(true);
+        }
+        if self.path_mode != crate::auth::PathMode::Allow {
+            return Ok(false);
+        }
         let key = path_key(&actual);
         Ok(self.roots.iter().any(|root| root.exact == key))
     }
@@ -488,11 +523,13 @@ impl Policy {
         if self.denied.iter().any(|denied| denied.contains(&key)) {
             return Err(Failure::new(
                 Code::PermissionDenied,
-                "Path is outside granted workspaces or belongs to protected executor data",
-                "Choose a granted workspace path outside protected executor data.",
+                "Path belongs to a denied directory or protected executor data",
+                "Choose a path outside denied directories and protected executor data.",
             ));
         }
-        if !self.roots.iter().any(|root| root.contains(&key)) {
+        if self.path_mode == crate::auth::PathMode::Allow
+            && !self.roots.iter().any(|root| root.contains(&key))
+        {
             let granted = self
                 .display_roots
                 .iter()
@@ -503,7 +540,7 @@ impl Policy {
                 Code::PermissionDenied,
                 "Path is outside granted workspaces or belongs to protected executor data",
                 format!(
-                    "Granted roots: [{granted}]. Use a path inside a granted root, or add a root via Web UI / `reach token roots`."
+                    "Granted roots: [{granted}]. Use a path inside a granted root, or update path policy via Web UI / `reach token roots`."
                 ),
             ));
         }
@@ -562,14 +599,16 @@ impl Policy {
     }
     pub fn allows_walk(&self, path: &Path) -> bool {
         let key = path_key(path);
-        self.roots.iter().any(|root| root.contains(&key))
-            && !self.denied.iter().any(|denied| denied.contains(&key))
+        let in_roots = self.path_mode != crate::auth::PathMode::Allow
+            || self.roots.iter().any(|root| root.contains(&key));
+        in_roots && !self.denied.iter().any(|denied| denied.contains(&key))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::PathMode;
 
     fn test_config(project: &Path, state: &Path, auth: &Path) -> crate::Config {
         crate::Config {
@@ -586,15 +625,16 @@ mod tests {
             durability: Default::default(),
             js_engine: Default::default(),
             default_max_output_tokens: None,
+            mode: Default::default(),
+            host_label: None,
         }
     }
 
     fn test_policy(project: &Path, state: &Path, auth: &Path) -> Policy {
-        Policy::new(
-            &test_config(project, state, auth),
-            &crate::auth::Principal::full("a"),
-        )
-        .unwrap()
+        let mut p = crate::auth::Principal::full("a");
+        p.path_mode = PathMode::Allow;
+        p.roots = vec![project.to_path_buf()];
+        Policy::new(&test_config(project, state, auth), &p).unwrap()
     }
 
     #[test]
@@ -762,7 +802,14 @@ mod tests {
             credential_id: "cred1".into(),
             id: "agent".into(),
             scopes: vec!["read".into()],
+            path_mode: if roots.is_empty() {
+                PathMode::All
+            } else {
+                PathMode::Allow
+            },
             roots,
+            denied_paths: vec![],
+            prompt_mode: None,
         };
 
         let p = make_principal(vec![root_a.clone(), root_b.clone()]);
@@ -849,7 +896,10 @@ mod tests {
             credential_id: "c1".into(),
             id: "agent".into(),
             scopes: vec!["read".into()],
+            path_mode: PathMode::Allow,
             roots: vec![denied_root.clone(), missing_root.clone(), good_root.clone()],
+            denied_paths: vec![],
+            prompt_mode: None,
         };
         assert_eq!(base.effective_default_cwd(&cfg, &p1), good_root);
 
@@ -859,12 +909,15 @@ mod tests {
             credential_id: "c2".into(),
             id: "agent".into(),
             scopes: vec!["read".into()],
+            path_mode: PathMode::Allow,
             roots: vec![
                 PathBuf::from("relative/not_allowed"),
                 denied_root.clone(),
                 missing_root.clone(),
                 good_root.clone(),
             ],
+            denied_paths: vec![],
+            prompt_mode: None,
         };
         assert!(Policy::with_base(&base, &cfg, &p2).is_err());
         assert_eq!(base.effective_default_cwd(&cfg, &p2), good_root);
@@ -874,8 +927,121 @@ mod tests {
             credential_id: "c3".into(),
             id: "agent".into(),
             scopes: vec!["read".into()],
+            path_mode: PathMode::Allow,
             roots: vec![missing_root.clone(), denied_root],
+            denied_paths: vec![],
+            prompt_mode: None,
         };
         assert_eq!(base.effective_default_cwd(&cfg, &p3), missing_root);
+    }
+
+    #[test]
+    fn path_mode_all_allow_deny_self_protection_and_root_guard() {
+        let d = tempfile::tempdir().unwrap();
+        let workspace = d.path().join("ws");
+        let sibling = d.path().join("sibling");
+        let blocked = sibling.join("blocked");
+        let state_dir = d.path().join("state");
+        let protected = d.path().join("server-protected");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&protected).unwrap();
+        let auth_file = state_dir.join("credentials.json");
+        crate::auth::Store::default().save(&auth_file).unwrap();
+        let sibling_ok = sibling.join("ok.txt");
+        let blocked_file = blocked.join("nope.txt");
+        let protected_file = protected.join("secret.txt");
+        std::fs::write(&sibling_ok, b"ok").unwrap();
+        std::fs::write(&blocked_file, b"nope").unwrap();
+        std::fs::write(&protected_file, b"sec").unwrap();
+
+        let mut cfg = test_config(&workspace, &state_dir, &auth_file);
+        cfg.protected_paths = vec![protected.clone()];
+        let base = BasePolicy::new(&cfg).unwrap();
+
+        // 1. PathMode::All permits sibling outside default_cwd, still blocks Reach self/protected files & root delete.
+        let p_all = crate::auth::Principal::full("all");
+        let pol_all = Policy::with_base(&base, &cfg, &p_all).unwrap();
+        assert!(pol_all.check(&sibling_ok).is_ok());
+        assert!(pol_all.check(&blocked_file).is_ok());
+        assert_eq!(
+            pol_all.check(&auth_file).unwrap_err().code,
+            Code::PermissionDenied
+        );
+        assert_eq!(
+            pol_all.check(&protected_file).unwrap_err().code,
+            Code::PermissionDenied
+        );
+        assert_eq!(
+            pol_all.check(&state_dir.join("tasks")).unwrap_err().code,
+            Code::PermissionDenied
+        );
+        // Filesystem root guard must always trigger is_root even under PathMode::All.
+        let fs_root = workspace
+            .ancestors()
+            .last()
+            .expect("filesystem root")
+            .to_path_buf();
+        assert!(
+            pol_all.is_root(&fs_root).unwrap(),
+            "filesystem root {} must be protected by is_root",
+            fs_root.display()
+        );
+
+        // 2. PathMode::Deny permits sibling outside default_cwd, blocks denied subtree & walk, still blocks protected.
+        let mut p_deny = crate::auth::Principal::full("deny");
+        p_deny.path_mode = PathMode::Deny;
+        p_deny.denied_paths = vec![blocked.clone()];
+        let pol_deny = Policy::with_base(&base, &cfg, &p_deny).unwrap();
+        assert!(pol_deny.check(&sibling_ok).is_ok());
+        assert_eq!(
+            pol_deny.check(&blocked_file).unwrap_err().code,
+            Code::PermissionDenied
+        );
+        assert_eq!(
+            pol_deny.check(&protected_file).unwrap_err().code,
+            Code::PermissionDenied
+        );
+        let canon_sibling = std::fs::canonicalize(&sibling).unwrap();
+        let canon_blocked = std::fs::canonicalize(&blocked).unwrap();
+        assert!(pol_deny.allows_walk(&canon_sibling));
+        assert!(!pol_deny.allows_walk(&canon_blocked));
+        assert!(pol_deny.has_denied_descendant(&canon_sibling));
+
+        // 3. PathMode::Allow blocks sibling outside roots.
+        let mut p_allow = crate::auth::Principal::full("allow");
+        p_allow.path_mode = PathMode::Allow;
+        p_allow.roots = vec![workspace.clone()];
+        let pol_allow = Policy::with_base(&base, &cfg, &p_allow).unwrap();
+        assert!(pol_allow.check(&workspace.join("ok.txt")).is_ok());
+        assert_eq!(
+            pol_allow.check(&sibling_ok).unwrap_err().code,
+            Code::PermissionDenied
+        );
+
+        // 4. Config prompt mode precedence and host_label validation.
+        assert_eq!(
+            cfg.resolve_prompt_mode(None, None),
+            crate::config::PromptMode::Code
+        );
+        assert_eq!(
+            cfg.resolve_prompt_mode(None, Some(crate::config::PromptMode::Remote)),
+            crate::config::PromptMode::Remote
+        );
+        assert_eq!(
+            cfg.resolve_prompt_mode(
+                Some(crate::config::PromptMode::Code),
+                Some(crate::config::PromptMode::Remote)
+            ),
+            crate::config::PromptMode::Code
+        );
+        let mut bad_cfg = cfg.clone();
+        bad_cfg.host_label = Some("bad`label".into());
+        assert!(bad_cfg.validate_with_options(false).is_err());
+        bad_cfg.host_label = Some("line1\nline2".into());
+        assert!(bad_cfg.validate_with_options(false).is_err());
+        bad_cfg.host_label = Some("gpu-box_01.local".into());
+        assert!(bad_cfg.validate_with_options(false).is_ok());
     }
 }

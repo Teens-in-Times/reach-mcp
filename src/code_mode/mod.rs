@@ -44,7 +44,8 @@ pub use common::OutputItem;
 pub use schema::{
     DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_YIELD_TIME_MS, ToolSpecEntry, parse_exec_source,
     parse_exec_source_with_default, render_exec_incremental_description, render_tool_description,
-    render_tool_description_with_env, render_wait_description,
+    render_tool_description_with_env, render_tool_description_with_env_and_mode,
+    render_wait_description,
 };
 #[cfg(feature = "js-v8")]
 pub use worker::{WORKER_ARG, run_worker};
@@ -1247,7 +1248,7 @@ async fn execute_nested_tool_call(call: NestedToolCall, input_reservation: ByteR
         Ok(store) => store.refresh_principal(&call.cred_id),
         Err(_) => None,
     };
-    let Some(p) = refreshed else {
+    let Some(mut p) = refreshed else {
         AuditGuard::new(
             call.hand.audit.clone(),
             call.fallback_principal,
@@ -1266,6 +1267,10 @@ async fn execute_nested_tool_call(call: NestedToolCall, input_reservation: ByteR
             .await;
         return;
     };
+    // Preserve per-request HTTP prompt mode override (X-Reach-Mode / ?mode=) across nested tool calls.
+    if let Some(mode) = call.fallback_principal.prompt_mode {
+        p.prompt_mode = Some(mode);
+    }
     if !p.allows(&call.op_name)
         || (call.read_only && !call.hand.code_mode.is_read_only_op(&call.op_name))
     {

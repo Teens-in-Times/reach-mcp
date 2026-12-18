@@ -55,6 +55,8 @@ fn fixture_with_login_limit(login_limit: Option<usize>) -> Fixture {
         durability: Default::default(),
         js_engine: Default::default(),
         default_max_output_tokens: None,
+        mode: Default::default(),
+        host_label: None,
     };
     let hand = Hand::open(config.clone()).unwrap();
     let app = match login_limit {
@@ -1005,4 +1007,200 @@ fn admin_prepare_creates_tickets_file_with_0o600_permissions() {
     crate::admin::prepare(&tickets).unwrap();
     let mode = std::fs::metadata(&tickets).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
+}
+
+#[tokio::test]
+async fn admin_default_yolo_path_modes_prompt_mode_hot_update_and_rotate() {
+    let f = fixture();
+    let outside = f._root.path().join("outside-dir");
+    let blocked = outside.join("blocked-sub");
+    std::fs::create_dir_all(&blocked).unwrap();
+    let outside_ok = outside.join("ok.txt");
+    let blocked_file = blocked.join("nope.txt");
+    std::fs::write(&outside_ok, "OUTSIDE_OK").unwrap();
+    std::fs::write(&blocked_file, "BLOCKED_NOPE").unwrap();
+
+    let (cookie, session, csrf) = login(&f).await;
+
+    // 1. Minimal issue payload defaults to YOLO (`*`) + `path_mode: "all"` + `mode: None`.
+    let (s, created, _) = request(
+        &f,
+        "/api/credentials",
+        Some(json!({"label": "Default YOLO", "ttl_hours": 24})),
+        Some(&cookie),
+        Some(&session),
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200, "{created}");
+    let id = created["id"].as_str().unwrap();
+    let token = created["token"].as_str().unwrap();
+
+    let p = Store::load(&f.config.auth_file)
+        .unwrap()
+        .authenticate(token)
+        .unwrap();
+    assert_eq!(p.scopes, vec!["*"]);
+    assert_eq!(p.path_mode, auth::PathMode::All);
+    assert!(p.prompt_mode.is_none());
+
+    // Can read outside default_cwd under PathMode::All, still blocked on auth_file.
+    let ok_read = f
+        .hand
+        .execute_for(&p, "Read", json!({"path": &outside_ok}))
+        .await
+        .unwrap();
+    assert!(matches!(
+        ok_read,
+        crate::operation::Reply::Read(crate::files::ReadEntry::Text(t)) if t.text.contains("OUTSIDE_OK")
+    ));
+    let auth_err = f
+        .hand
+        .execute_for(&p, "Read", json!({"path": &f.config.auth_file}))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(auth_err.code, crate::error::Code::PermissionDenied);
+
+    // /api/state exposes server_mode, effective_mode, host_label, and per-client path_mode/denied_paths/mode.
+    let (s, state, _) = request(
+        &f,
+        "/api/state",
+        None,
+        Some(&cookie),
+        Some(&session),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert_eq!(state["server_mode"], "auto");
+    assert_eq!(state["effective_mode"], "code");
+    assert!(state["host_label"].as_str().is_some_and(|s| !s.is_empty()));
+    let client_row = state["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == id)
+        .unwrap();
+    assert_eq!(client_row["path_mode"], "all");
+
+    // 2. Reject invalid policy combinations.
+    for bad_payload in [
+        json!({"path_mode": "all", "roots": [&f.config.default_cwd]}),
+        json!({"path_mode": "deny", "denied_paths": ["relative/nope"]}),
+        json!({"roots": [&f.config.default_cwd], "denied_paths": [&blocked]}),
+        json!({"mode": "invalid-mode"}),
+    ] {
+        let (s, _, _) = request(
+            &f,
+            &format!("/api/credentials/{id}/roots"),
+            Some(bad_payload),
+            Some(&cookie),
+            Some(&session),
+            Some(&csrf),
+            None,
+        )
+        .await;
+        assert_eq!(s, 400);
+    }
+
+    // 3. Hot-switch to `deny` + `remote` prompt mode.
+    let (s, upd, _) = request(
+        &f,
+        &format!("/api/credentials/{id}/roots"),
+        Some(json!({"path_mode": "deny", "denied_paths": [&blocked], "mode": "remote"})),
+        Some(&cookie),
+        Some(&session),
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200, "{upd}");
+    assert_eq!(upd["path_mode"], "deny");
+    assert_eq!(upd["mode"], "remote");
+
+    let p_deny = Store::load(&f.config.auth_file)
+        .unwrap()
+        .authenticate(token)
+        .unwrap();
+    assert_eq!(p_deny.path_mode, auth::PathMode::Deny);
+    assert_eq!(p_deny.prompt_mode, Some(crate::PromptMode::Remote));
+    assert!(
+        f.hand
+            .execute_for(&p_deny, "Read", json!({"path": &outside_ok}))
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        f.hand
+            .execute_for(&p_deny, "Read", json!({"path": &blocked_file}))
+            .await
+            .err()
+            .unwrap()
+            .code,
+        crate::error::Code::PermissionDenied
+    );
+    let crate::operation::Reply::Info(info) = f
+        .hand
+        .execute_for(&p_deny, "Info", json!({}))
+        .await
+        .unwrap()
+    else {
+        panic!("expected Info");
+    };
+    assert_eq!(info.path_mode, auth::PathMode::Deny);
+    assert_eq!(info.prompt_mode, crate::PromptMode::Remote);
+    assert_eq!(info.denied_paths.len(), 1);
+
+    // 4. Rotate preserves `path_mode`, `denied_paths`, and `mode`.
+    let (s, rot, _) = request(
+        &f,
+        &format!("/api/credentials/{id}/rotate"),
+        Some(json!({})),
+        Some(&cookie),
+        Some(&session),
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200, "{rot}");
+    let rot_id = rot["id"].as_str().unwrap();
+    let rot_tok = rot["token"].as_str().unwrap();
+    let p_rot = Store::load(&f.config.auth_file)
+        .unwrap()
+        .authenticate(rot_tok)
+        .unwrap();
+    assert_eq!(p_rot.path_mode, auth::PathMode::Deny);
+    assert_eq!(p_rot.denied_paths, p_deny.denied_paths);
+    assert_eq!(p_rot.prompt_mode, Some(crate::PromptMode::Remote));
+
+    // 5. Hot-switch rotated credential back to `all` + `auto` prompt mode.
+    let (s, upd_all, _) = request(
+        &f,
+        &format!("/api/credentials/{rot_id}/roots"),
+        Some(json!({"path_mode": "all", "mode": "auto"})),
+        Some(&cookie),
+        Some(&session),
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200, "{upd_all}");
+    assert_eq!(upd_all["path_mode"], "all");
+    assert!(upd_all["mode"].is_null());
+    let p_all = Store::load(&f.config.auth_file)
+        .unwrap()
+        .authenticate(rot_tok)
+        .unwrap();
+    assert_eq!(p_all.path_mode, auth::PathMode::All);
+    assert!(p_all.denied_paths.is_empty());
+    assert!(p_all.prompt_mode.is_none());
+    assert!(
+        f.hand
+            .execute_for(&p_all, "Read", json!({"path": &blocked_file}))
+            .await
+            .is_ok()
+    );
 }

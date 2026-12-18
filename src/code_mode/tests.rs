@@ -31,6 +31,8 @@ impl TestEnv {
             durability: Default::default(),
             js_engine,
             default_max_output_tokens: None,
+            mode: Default::default(),
+            host_label: None,
         };
         let hand = Hand::open(cfg).unwrap();
         Self {
@@ -55,7 +57,10 @@ impl TestEnv {
             credential_id: cred_id,
             id: id.into(),
             scopes: scopes.iter().map(|s| (*s).into()).collect(),
+            path_mode: crate::auth::PathMode::All,
             roots: vec![],
+            denied_paths: vec![],
+            prompt_mode: None,
         }
     }
 }
@@ -2781,6 +2786,8 @@ async fn phase2_shell_wait_inheritance_background_footnote_and_config_default_to
         durability: Default::default(),
         js_engine: JsEngine::default(),
         default_max_output_tokens,
+        mode: Default::default(),
+        host_label: None,
     };
     assert!(make_cfg(Some(127)).validate().is_err());
     assert!(make_cfg(Some(50_001)).validate().is_err());
@@ -2797,7 +2804,10 @@ async fn phase2_shell_wait_inheritance_background_footnote_and_config_default_to
             credential_id: cred_id,
             id: "tok".into(),
             scopes: vec!["*".into()],
+            path_mode: crate::auth::PathMode::All,
             roots: vec![],
+            denied_paths: vec![],
+            prompt_mode: None,
         }
     };
     let out_default = hand

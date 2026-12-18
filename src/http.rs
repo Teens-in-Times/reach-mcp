@@ -29,12 +29,53 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[derive(Clone, Copy, Debug)]
+struct RequestPromptMode(Option<crate::config::PromptMode>);
+
 fn principal(ctx: &RequestContext<RoleServer>) -> Result<Principal, ErrorData> {
-    ctx.extensions
+    let mut p = ctx
+        .extensions
         .get::<axum::http::request::Parts>()
         .and_then(|p| p.extensions.get::<Principal>())
         .cloned()
-        .ok_or_else(|| ErrorData::internal_error("Missing authenticated request identity", None))
+        .ok_or_else(|| ErrorData::internal_error("Missing authenticated request identity", None))?;
+    if let Some(req_mode) = request_prompt_mode(ctx) {
+        p.prompt_mode = Some(req_mode);
+    }
+    Ok(p)
+}
+
+fn request_prompt_mode(ctx: &RequestContext<RoleServer>) -> Option<crate::config::PromptMode> {
+    ctx.extensions
+        .get::<axum::http::request::Parts>()
+        .and_then(|p| p.extensions.get::<RequestPromptMode>())
+        .and_then(|m| m.0)
+}
+
+fn extract_request_prompt_mode(
+    headers: &axum::http::HeaderMap,
+    uri: &axum::http::Uri,
+) -> std::result::Result<Option<crate::config::PromptMode>, &'static str> {
+    if let Some(raw) = headers.get("x-reach-mode") {
+        let s = raw
+            .to_str()
+            .map_err(|_| "Invalid X-Reach-Mode header; expected 'code' (or 'local') or 'remote'")?;
+        return crate::config::PromptMode::parse(s)
+            .map(Some)
+            .ok_or("Invalid X-Reach-Mode header; expected 'code' (or 'local') or 'remote'");
+    }
+    if let Some(query) = uri.query() {
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k == "mode"
+            {
+                return crate::config::PromptMode::parse(v).map(Some).ok_or(
+                    "Invalid mode query parameter; expected 'code' (or 'local') or 'remote'",
+                );
+            }
+        }
+    }
+    Ok(None)
 }
 /// RFC 7235 authentication schemes are case-insensitive.
 fn bearer_token(value: &str) -> Option<&str> {
@@ -240,7 +281,18 @@ impl ServerHandler for Hand {
         ctx.peer.set_peer_info(request.clone());
         let mut info = self.negotiate_initialize(&request)?;
         let default_cwd = resolve_effective_default_cwd(self, &p).await?;
-        info.instructions = Some(catalog::guide(&p, &default_cwd, self.config.shell));
+        let mode = self
+            .config
+            .resolve_prompt_mode(request_prompt_mode(&ctx), p.prompt_mode);
+        let host_label =
+            (mode == crate::config::PromptMode::Remote).then(|| self.config.effective_host_label());
+        info.instructions = Some(catalog::guide_with_mode(
+            &p,
+            &default_cwd,
+            self.config.shell,
+            mode,
+            host_label.as_deref(),
+        ));
         Ok(info)
     }
     async fn list_tools(
@@ -250,8 +302,19 @@ impl ServerHandler for Hand {
     ) -> Result<ListToolsResult, ErrorData> {
         let p = principal(&ctx)?;
         let default_cwd = resolve_effective_default_cwd(self, &p).await?;
+        let mode = self
+            .config
+            .resolve_prompt_mode(request_prompt_mode(&ctx), p.prompt_mode);
+        let host_label =
+            (mode == crate::config::PromptMode::Remote).then(|| self.config.effective_host_label());
         Ok(ListToolsResult {
-            tools: catalog::exposed_with_env(&p, Some(&default_cwd), self.config.shell),
+            tools: catalog::exposed_with_env_and_mode(
+                &p,
+                Some(&default_cwd),
+                self.config.shell,
+                mode,
+                host_label.as_deref(),
+            ),
             ..Default::default()
         })
     }
@@ -552,6 +615,11 @@ async fn authenticate(State(guard): State<Guard>, mut request: Request, next: Ne
             Some(retry_after),
         );
     }
+    let req_mode = match extract_request_prompt_mode(request.headers(), request.uri()) {
+        Ok(mode) => mode,
+        Err(msg) => return reject(StatusCode::BAD_REQUEST, msg, None),
+    };
+    request.extensions_mut().insert(RequestPromptMode(req_mode));
     request.extensions_mut().insert(p);
     next.run(request).await
 }

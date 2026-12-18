@@ -71,7 +71,7 @@
         <div class="section-heading">
           <div>
             <h2>客户端钥匙</h2>
-            <p class="muted small">一个 agent 或会话一把钥匙。支持热更新工作目录与随时撤销。</p>
+            <p class="muted small">一个 agent 或会话一把钥匙。默认 YOLO 全权限 + 全目录放行，支持热更新目录策略与提示词模式。</p>
           </div>
           <button id="new-client" class="primary" type="button"><span>＋</span> 添加客户端</button>
         </div>
@@ -130,21 +130,41 @@
       <label>
         工具权限
         <select name="access">
-          <option value="exec">编码助手（推荐 · 读写与命令）</option>
+          <option value="yolo" selected>YOLO 全权限（默认 · 全部工具含终端）</option>
+          <option value="exec">编码助手（读写与命令）</option>
           <option value="full">全权限（含持久终端）</option>
           <option value="write">项目读写</option>
           <option value="read">项目只读</option>
         </select>
       </label>
 
-      <label>
-        工作目录
-        <textarea name="roots" rows="2" required spellcheck="false"></textarea>
-        <span class="help">每行一个绝对目录。首个目录作为默认工作目录。</span>
+      <div class="form-row">
+        <label>
+          目录访问策略
+          <select name="path_mode">
+            <option value="all" selected>全目录放行（默认）</option>
+            <option value="allow">选中目录放行（白名单）</option>
+            <option value="deny">选中目录不放行（黑名单）</option>
+          </select>
+        </label>
+        <label>
+          提示词模式
+          <select name="prompt_mode">
+            <option value="auto" selected>跟随服务端默认</option>
+            <option value="code">Code Mode（本机编排）</option>
+            <option value="remote">Remote（远程主机 + Code Mode）</option>
+          </select>
+        </label>
+      </div>
+
+      <label id="create-paths-field" hidden>
+        <span id="create-paths-label">授权目录</span>
+        <textarea name="roots" rows="2" spellcheck="false"></textarea>
+        <span class="help" id="create-paths-help">每行一个绝对路径。</span>
       </label>
 
-      <p class="permission-note">
-        文件工具限制在授权目录内；开启命令执行后，agent 可使用当前系统用户的完整执行权限。
+      <p class="permission-note" id="create-permission-note">
+        默认全目录放行（仍强制保护 Reach 自身凭证、状态目录、可执行文件与服务端受保护路径）；也可按需切换为白名单或黑名单。客户端亦可在 MCP 配置中用 <code>X-Reach-Mode</code> 请求头或 <code>?mode=code|remote</code> 按连接覆盖提示词模式。
       </p>
 
       <div class="form-row">
@@ -180,19 +200,37 @@
     <form id="roots-form">
       <div class="dialog-heading">
         <div>
-          <span class="eyebrow">WORKSPACE ROOTS</span>
-          <h2 id="roots-title">更新工作目录</h2>
+          <span class="eyebrow">ACCESS POLICY</span>
+          <h2 id="roots-title">更新访问策略</h2>
         </div>
         <button class="close" type="button" data-close="roots-dialog" aria-label="关闭">×</button>
       </div>
-      <label>
-        授权目录
-        <textarea name="roots" rows="4" required spellcheck="false"></textarea>
-        <span class="help">每行一个已存在的绝对目录，保存后立即对下一次请求生效，无需重启服务或轮换密钥。</span>
+      <div class="form-row">
+        <label>
+          目录访问策略
+          <select name="path_mode">
+            <option value="all">全目录放行（默认）</option>
+            <option value="allow">选中目录放行（白名单）</option>
+            <option value="deny">选中目录不放行（黑名单）</option>
+          </select>
+        </label>
+        <label>
+          提示词模式
+          <select name="prompt_mode">
+            <option value="auto">跟随服务端默认</option>
+            <option value="code">Code Mode（本机编排）</option>
+            <option value="remote">Remote（远程主机 + Code Mode）</option>
+          </select>
+        </label>
+      </div>
+      <label id="roots-paths-field" hidden>
+        <span id="roots-paths-label">授权目录</span>
+        <textarea name="roots" rows="4" spellcheck="false"></textarea>
+        <span class="help" id="roots-paths-help">每行一个已存在的绝对目录，保存后立即对下一次请求生效，无需重启服务或轮换密钥。</span>
       </label>
       <div class="dialog-actions">
         <button type="button" class="secondary" data-close="roots-dialog">取消</button>
-        <button type="submit" class="primary" id="roots-save">保存目录</button>
+        <button type="submit" class="primary" id="roots-save">保存策略</button>
       </div>
     </form>
   </dialog>

@@ -534,6 +534,18 @@ p {
   overflow-wrap: anywhere;
 }
 
+.root-chip.root-all {
+  background: var(--pale);
+  border-color: var(--pale-border);
+  color: var(--green);
+}
+
+.root-chip.root-deny {
+  background: var(--danger-bg);
+  border-color: transparent;
+  color: var(--danger);
+}
+
 .tags {
   display: flex;
   gap: 6px;
@@ -555,6 +567,10 @@ p {
   color: var(--warm-ink);
 }
 
+.tag.mode {
+  background: var(--pale);
+  color: var(--green);
+}
 
 .tag.revoked {
   background: var(--danger-bg);

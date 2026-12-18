@@ -46,6 +46,8 @@ impl Harness {
             durability: Default::default(),
             js_engine: Default::default(),
             default_max_output_tokens: None,
+            mode: Default::default(),
+            host_label: None,
         };
         let hand = Hand::open(cfg).expect("open hand");
         Self {
@@ -66,7 +68,13 @@ impl Harness {
                 Some(3600),
             )
             .expect("issue credential");
+        let path_mode = if roots.is_empty() {
+            crate::auth::PathMode::All
+        } else {
+            crate::auth::PathMode::Allow
+        };
         if let Some(cred) = store.credentials.get_mut(&cred_id) {
+            cred.path_mode = Some(path_mode);
             cred.roots = roots.clone();
         }
         store.save(&self.auth_file).expect("save auth");
@@ -74,17 +82,25 @@ impl Harness {
             credential_id: cred_id,
             id: id.into(),
             scopes: scopes.iter().map(|s| (*s).into()).collect(),
+            path_mode,
             roots,
+            denied_paths: vec![],
+            prompt_mode: None,
         }
     }
 
     fn set_roots(&self, cred_id: &str, roots: Vec<PathBuf>) {
         let mut store = Store::load(&self.auth_file).expect("load auth");
-        store
+        let cred = store
             .credentials
             .get_mut(cred_id)
-            .expect("credential exists")
-            .roots = roots;
+            .expect("credential exists");
+        cred.path_mode = Some(if roots.is_empty() {
+            crate::auth::PathMode::All
+        } else {
+            crate::auth::PathMode::Allow
+        });
+        cred.roots = roots;
         store.save(&self.auth_file).expect("save auth");
     }
 

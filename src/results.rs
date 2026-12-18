@@ -497,7 +497,13 @@ pub struct Info {
     pub shell: &'static str,
     pub available_shells: Vec<&'static str>,
     pub default_cwd: PathBuf,
+    pub path_mode: crate::auth::PathMode,
     pub roots: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub denied_paths: Vec<PathBuf>,
+    pub prompt_mode: crate::config::PromptMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_label: Option<String>,
     pub principal: String,
     pub scopes: Vec<String>,
     pub js_engine: &'static str,

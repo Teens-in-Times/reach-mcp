@@ -713,15 +713,35 @@ impl Context<'_> {
         .await
     }
     pub(crate) async fn info(self, _: Empty) -> Result<results::Info> {
-        let roots: Vec<PathBuf> = if self.principal.roots.is_empty() {
-            vec![crate::policy::clean_path(&self.hand.config.default_cwd)]
-        } else {
-            self.principal
-                .roots
-                .iter()
-                .map(|r| crate::policy::clean_path(r))
-                .collect()
+        let roots: Vec<PathBuf> = match self.principal.path_mode {
+            crate::auth::PathMode::Allow => {
+                if self.principal.roots.is_empty() {
+                    vec![crate::policy::clean_path(&self.hand.config.default_cwd)]
+                } else {
+                    self.principal
+                        .roots
+                        .iter()
+                        .map(|r| crate::policy::clean_path(r))
+                        .collect()
+                }
+            }
+            crate::auth::PathMode::All | crate::auth::PathMode::Deny => Vec::new(),
         };
+        let denied_paths: Vec<PathBuf> = match self.principal.path_mode {
+            crate::auth::PathMode::Deny => self
+                .principal
+                .denied_paths
+                .iter()
+                .map(|p| crate::policy::clean_path(p))
+                .collect(),
+            crate::auth::PathMode::All | crate::auth::PathMode::Allow => Vec::new(),
+        };
+        let prompt_mode = self
+            .hand
+            .config
+            .resolve_prompt_mode(None, self.principal.prompt_mode);
+        let host_label = (prompt_mode == crate::config::PromptMode::Remote)
+            .then(|| self.hand.config.effective_host_label());
         let base_policy = self.hand.base_policy.clone();
         let cfg = self.hand.config.clone();
         let p_for_cwd = self.principal.clone();
@@ -740,7 +760,11 @@ impl Context<'_> {
             shell,
             available_shells,
             default_cwd,
+            path_mode: self.principal.path_mode,
             roots,
+            denied_paths,
+            prompt_mode,
+            host_label,
             principal: self.principal.id.clone(),
             scopes: self.principal.scopes.clone(),
             js_engine: self.hand.code_mode.engine_name(),

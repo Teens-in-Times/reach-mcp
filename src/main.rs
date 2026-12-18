@@ -74,14 +74,22 @@ enum TokenCommand {
         principal: String,
         #[arg(long, default_value = "MCP client")]
         label: String,
-        #[arg(long, value_delimiter = ',', default_value = "read,write,exec,tasks")]
+        #[arg(long, value_delimiter = ',', default_value = "*")]
         scopes: Vec<String>,
         #[arg(long, default_value_t = 720)]
         ttl_hours: u64,
         #[arg(long)]
         token_file: Option<PathBuf>,
+        /// Filesystem path policy: `all` (default), `allow`, or `deny`.
+        #[arg(long = "path-mode")]
+        path_mode: Option<String>,
         #[arg(long = "root")]
         roots: Vec<PathBuf>,
+        #[arg(long = "deny-path")]
+        denied_paths: Vec<PathBuf>,
+        /// Client prompt mode override: `auto` (default), `code` (alias `local`), or `remote`.
+        #[arg(long = "mode")]
+        mode: Option<String>,
     },
     List,
     Revoke {
@@ -89,12 +97,20 @@ enum TokenCommand {
     },
     Roots {
         id: String,
-        #[arg(long = "root", conflicts_with_all = ["add", "remove"])]
+        /// Switch path policy mode: `all`, `allow`, or `deny`.
+        #[arg(long = "path-mode")]
+        path_mode: Option<String>,
+        #[arg(long = "root", conflicts_with_all = ["add", "remove", "denied_paths"])]
         roots: Vec<PathBuf>,
-        #[arg(long = "add")]
+        #[arg(long = "add", conflicts_with = "denied_paths")]
         add: Vec<PathBuf>,
-        #[arg(long = "remove")]
+        #[arg(long = "remove", conflicts_with = "denied_paths")]
         remove: Vec<PathBuf>,
+        #[arg(long = "deny-path", conflicts_with_all = ["roots", "add", "remove"])]
+        denied_paths: Vec<PathBuf>,
+        /// Update client prompt mode override (`auto`, `code`, or `remote`).
+        #[arg(long = "mode")]
+        mode: Option<String>,
     },
 }
 
@@ -246,6 +262,26 @@ fn ensure_existing_abs_dirs(paths: &[PathBuf], msg: &str) -> Result<()> {
     Ok(())
 }
 
+fn ensure_abs_paths(paths: &[PathBuf], msg: &str) -> Result<()> {
+    anyhow::ensure!(paths.iter().all(|p| p.is_absolute()), "{msg}");
+    Ok(())
+}
+
+fn parse_cli_path_mode(raw: &str) -> Result<reach_mcp::auth::PathMode> {
+    reach_mcp::auth::PathMode::parse(raw)
+        .with_context(|| format!("Invalid --path-mode '{raw}' (expected all, allow, or deny)"))
+}
+
+fn parse_cli_prompt_mode(raw: &str) -> Result<Option<reach_mcp::config::PromptMode>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    reach_mcp::config::PromptMode::parse(trimmed)
+        .map(Some)
+        .with_context(|| format!("Invalid --mode '{raw}' (expected auto, code, local, or remote)"))
+}
+
 struct PidFileGuard {
     path: PathBuf,
     pid: u32,
@@ -357,6 +393,8 @@ fn cmd_init(
         durability: Default::default(),
         js_engine: Default::default(),
         default_max_output_tokens: None,
+        mode: Default::default(),
+        host_label: None,
     };
     if let Some(admin) = &c.admin {
         reach_mcp::admin::prepare(&admin.tickets_file)?;
@@ -375,7 +413,10 @@ fn cmd_catalog() -> Result<()> {
         credential_id: "catalog".into(),
         id: "catalog".into(),
         scopes: vec!["*".into()],
+        path_mode: reach_mcp::auth::PathMode::All,
         roots: vec![],
+        denied_paths: vec![],
+        prompt_mode: None,
     };
     println!(
         "{}",
@@ -418,21 +459,69 @@ fn cmd_token(config: &Config, command: TokenCommand) -> Result<()> {
             scopes,
             ttl_hours,
             token_file,
+            path_mode,
             roots,
+            denied_paths,
+            mode,
         } => {
+            anyhow::ensure!(
+                roots.is_empty() || denied_paths.is_empty(),
+                "Cannot combine --root and --deny-path on the same credential"
+            );
+            let parsed_mode = match mode.as_deref() {
+                Some(raw) => parse_cli_prompt_mode(raw)?,
+                None => None,
+            };
+            let resolved_path_mode = match path_mode.as_deref() {
+                Some(raw) => parse_cli_path_mode(raw)?,
+                None if !roots.is_empty() => reach_mcp::auth::PathMode::Allow,
+                None if !denied_paths.is_empty() => reach_mcp::auth::PathMode::Deny,
+                None => reach_mcp::auth::PathMode::All,
+            };
+            let (final_roots, final_denied) = match resolved_path_mode {
+                reach_mcp::auth::PathMode::All => {
+                    anyhow::ensure!(
+                        roots.is_empty() && denied_paths.is_empty(),
+                        "--path-mode all cannot be combined with --root or --deny-path"
+                    );
+                    (Vec::new(), Vec::new())
+                }
+                reach_mcp::auth::PathMode::Allow => {
+                    anyhow::ensure!(
+                        denied_paths.is_empty(),
+                        "--path-mode allow cannot be combined with --deny-path"
+                    );
+                    let roots = effective_roots(&roots, &config.default_cwd);
+                    ensure_existing_abs_dirs(
+                        &roots,
+                        "Roots must be existing absolute directories",
+                    )?;
+                    (dedupe_roots(roots), Vec::new())
+                }
+                reach_mcp::auth::PathMode::Deny => {
+                    anyhow::ensure!(
+                        roots.is_empty(),
+                        "--path-mode deny cannot be combined with --root"
+                    );
+                    anyhow::ensure!(
+                        !denied_paths.is_empty(),
+                        "--path-mode deny requires at least one --deny-path"
+                    );
+                    ensure_abs_paths(&denied_paths, "Denied paths must be absolute paths")?;
+                    (Vec::new(), dedupe_roots(denied_paths))
+                }
+            };
             let (id, token) = store.issue(
                 &principal,
                 &label,
                 scopes,
                 Some(ttl_hours.checked_mul(3600).context("TTL overflow")?),
             )?;
-            let roots = effective_roots(&roots, &config.default_cwd);
-            ensure_existing_abs_dirs(&roots, "Roots must be existing absolute directories")?;
-            store
-                .credentials
-                .get_mut(&id)
-                .expect("issued credential")
-                .roots = roots;
+            let cred = store.credentials.get_mut(&id).expect("issued credential");
+            cred.path_mode = Some(resolved_path_mode);
+            cred.roots = final_roots;
+            cred.denied_paths = final_denied;
+            cred.mode = parsed_mode;
             if let Some(file) = token_file {
                 anyhow::ensure!(file.is_absolute(), "Token file must be absolute");
                 let mut output = reach_mcp::auth::create_owner_only_file(&file)?;
@@ -469,7 +558,10 @@ fn cmd_token(config: &Config, command: TokenCommand) -> Result<()> {
                         "principal": c.principal,
                         "label": c.label,
                         "scopes": c.scopes,
+                        "path_mode": c.effective_path_mode(),
                         "roots": c.roots,
+                        "denied_paths": c.denied_paths,
+                        "mode": c.mode,
                         "created_at": c.created_at,
                         "expires_at": c.expires_at,
                         "revoked": c.revoked
@@ -489,47 +581,116 @@ fn cmd_token(config: &Config, command: TokenCommand) -> Result<()> {
         }
         TokenCommand::Roots {
             id,
+            path_mode,
             roots,
             add,
             remove,
+            denied_paths,
+            mode,
         } => {
             let cred = store
                 .credentials
                 .get_mut(&id)
                 .filter(|c| !c.revoked)
                 .context("Credential not found or already revoked")?;
-            if roots.is_empty() && add.is_empty() && remove.is_empty() {
-                let effective = effective_roots(&cred.roots, &config.default_cwd);
-                println!("{}", serde_json::to_string_pretty(&effective)?);
+            let has_path_change = path_mode.is_some()
+                || !roots.is_empty()
+                || !add.is_empty()
+                || !remove.is_empty()
+                || !denied_paths.is_empty();
+            if !has_path_change && mode.is_none() {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "path_mode": cred.effective_path_mode(),
+                        "roots": cred.roots,
+                        "denied_paths": cred.denied_paths,
+                        "mode": cred.mode,
+                    }))?
+                );
                 return Ok(());
             }
-            let updated = if !roots.is_empty() {
-                ensure_existing_abs_dirs(&roots, "Roots must be existing absolute directories")?;
-                dedupe_roots(roots)
-            } else {
-                ensure_existing_abs_dirs(
-                    &add,
-                    "Added roots must be existing absolute directories",
-                )?;
-                let mut current = effective_roots(&cred.roots, &config.default_cwd);
-                current.extend(add);
-                let remove_keys: std::collections::HashSet<String> =
-                    remove.iter().map(|p| root_key(p)).collect();
-                let filtered: Vec<PathBuf> = dedupe_roots(current)
-                    .into_iter()
-                    .filter(|p| !remove_keys.contains(&root_key(p)))
-                    .collect();
-                anyhow::ensure!(
-                    !filtered.is_empty(),
-                    "At least one workspace root must remain"
-                );
-                filtered
-            };
-            cred.roots = updated.clone();
+            if has_path_change {
+                let target_mode = match path_mode.as_deref() {
+                    Some(raw) => parse_cli_path_mode(raw)?,
+                    None if !denied_paths.is_empty() => reach_mcp::auth::PathMode::Deny,
+                    None => reach_mcp::auth::PathMode::Allow,
+                };
+                match target_mode {
+                    reach_mcp::auth::PathMode::All => {
+                        anyhow::ensure!(
+                            roots.is_empty()
+                                && add.is_empty()
+                                && remove.is_empty()
+                                && denied_paths.is_empty(),
+                            "--path-mode all cannot be combined with --root, --add, --remove, or --deny-path"
+                        );
+                        cred.path_mode = Some(reach_mcp::auth::PathMode::All);
+                        cred.roots.clear();
+                        cred.denied_paths.clear();
+                    }
+                    reach_mcp::auth::PathMode::Deny => {
+                        anyhow::ensure!(
+                            !denied_paths.is_empty(),
+                            "--path-mode deny requires at least one --deny-path"
+                        );
+                        ensure_abs_paths(&denied_paths, "Denied paths must be absolute paths")?;
+                        cred.path_mode = Some(reach_mcp::auth::PathMode::Deny);
+                        cred.roots.clear();
+                        cred.denied_paths = dedupe_roots(denied_paths);
+                    }
+                    reach_mcp::auth::PathMode::Allow => {
+                        let updated = if !roots.is_empty() {
+                            ensure_existing_abs_dirs(
+                                &roots,
+                                "Roots must be existing absolute directories",
+                            )?;
+                            dedupe_roots(roots)
+                        } else if !add.is_empty() || !remove.is_empty() {
+                            ensure_existing_abs_dirs(
+                                &add,
+                                "Added roots must be existing absolute directories",
+                            )?;
+                            let mut current = effective_roots(&cred.roots, &config.default_cwd);
+                            current.extend(add);
+                            let remove_keys: std::collections::HashSet<String> =
+                                remove.iter().map(|p| root_key(p)).collect();
+                            let filtered: Vec<PathBuf> = dedupe_roots(current)
+                                .into_iter()
+                                .filter(|p| !remove_keys.contains(&root_key(p)))
+                                .collect();
+                            anyhow::ensure!(
+                                !filtered.is_empty(),
+                                "At least one workspace root must remain"
+                            );
+                            filtered
+                        } else {
+                            let fallback = effective_roots(&cred.roots, &config.default_cwd);
+                            ensure_existing_abs_dirs(
+                                &fallback,
+                                "Roots must be existing absolute directories",
+                            )?;
+                            dedupe_roots(fallback)
+                        };
+                        cred.path_mode = Some(reach_mcp::auth::PathMode::Allow);
+                        cred.roots = updated;
+                        cred.denied_paths.clear();
+                    }
+                }
+            }
+            if let Some(raw_mode) = mode.as_deref() {
+                cred.mode = parse_cli_prompt_mode(raw_mode)?;
+            }
+            let summary = serde_json::json!({
+                "path_mode": cred.effective_path_mode(),
+                "roots": cred.roots,
+                "denied_paths": cred.denied_paths,
+                "mode": cred.mode,
+            });
             store.save(&config.auth_file)?;
             println!(
-                "Updated roots for {id}; takes effect on the next request:\n{}",
-                serde_json::to_string_pretty(&updated)?
+                "Updated access policy for {id}; takes effect on the next request:\n{}",
+                serde_json::to_string_pretty(&summary)?
             );
         }
     }
@@ -933,6 +1094,11 @@ fn print_status(config: &Config) -> Result<()> {
             "configured": config.shell.as_str(),
             "effective": config.shell.resolve().as_str(),
             "available": detected.names(),
+        },
+        "prompt_mode": {
+            "configured": config.mode.as_str(),
+            "effective": config.resolve_prompt_mode(None, None).as_str(),
+            "host_label": config.effective_host_label(),
         },
         "js_engine": config.js_engine.as_str(),
         "terminal_backend": backend,

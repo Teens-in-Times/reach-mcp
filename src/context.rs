@@ -308,9 +308,14 @@ mod tests {
             durability: Default::default(),
             js_engine: Default::default(),
             default_max_output_tokens: None,
+            mode: Default::default(),
+            host_label: None,
         };
         let base = BasePolicy::new(&cfg).unwrap();
-        Policy::with_base(&base, &cfg, &Principal::full("t")).unwrap()
+        let mut p = Principal::full("t");
+        p.path_mode = crate::auth::PathMode::Allow;
+        p.roots = vec![dir.to_path_buf()];
+        Policy::with_base(&base, &cfg, &p).unwrap()
     }
 
     #[test]

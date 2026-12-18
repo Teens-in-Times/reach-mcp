@@ -41,6 +41,8 @@ fn fixture(rate: u32) -> Fixture {
         durability: Default::default(),
         js_engine: Default::default(),
         default_max_output_tokens: None,
+        mode: Default::default(),
+        host_label: None,
     };
     let hand = Hand::open(config).unwrap();
     Fixture {
@@ -925,7 +927,7 @@ async fn v041_shell_exit_not_mcp_error_terminal_scope_relative_cwd_and_roots_hin
 
     // Default coding-agent scopes (without `terminal`) omit terminal_open from Exec description.
     let mut store = Store::load(&f.auth).unwrap();
-    let (_, coder_bal) = store
+    let (coder_id, coder_bal) = store
         .issue(
             "coder",
             "Coder",
@@ -933,6 +935,7 @@ async fn v041_shell_exit_not_mcp_error_terminal_scope_relative_cwd_and_roots_hin
             Some(600),
         )
         .unwrap();
+    store.credentials.get_mut(&coder_id).unwrap().roots = vec![f.root.path().to_path_buf()];
     store.save(&f.auth).unwrap();
 
     let (status, listed, _) = rpc(&f, Some(&coder_bal), "tools/list", json!({})).await;
@@ -1274,6 +1277,8 @@ async fn restricted_credential_cwd_outside_root_and_protected_is_denied_over_htt
         durability: Default::default(),
         js_engine: Default::default(),
         default_max_output_tokens: None,
+        mode: Default::default(),
+        host_label: None,
     };
     let hand = Hand::open(config).unwrap();
     let f = Fixture {
@@ -1477,6 +1482,8 @@ async fn default_cwd_preference_matches_initialize_info_and_relative_read() {
             durability: Default::default(),
             js_engine: Default::default(),
             default_max_output_tokens: None,
+            mode: Default::default(),
+            host_label: None,
         };
         let hand = Hand::open(config).unwrap();
         let app = crate::http::router(hand, CancellationToken::new());
@@ -1559,7 +1566,7 @@ async fn default_cwd_preference_matches_initialize_info_and_relative_read() {
             .unwrap();
         let explore_line1 = explore_desc.lines().next().unwrap_or("");
         assert!(
-            explore_line1.starts_with("Env: ")
+            explore_line1.starts_with("Env (local Code Mode): ")
                 && explore_line1.contains(&format!("cwd={expected_str}")),
             "expected Explore line-1 env anchor with cwd={expected_str}, got: {explore_line1}"
         );
@@ -1794,5 +1801,361 @@ async fn unauth_malformed_tokens_short_circuit_before_store_load_and_use_isolate
             .await
             .0,
         503
+    );
+}
+
+#[tokio::test]
+async fn http_per_client_prompt_mode_routing_precedence_and_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let auth = dir.path().join("credentials.json");
+    let mut store = Store::default();
+    let (_, tok_auto) = store
+        .issue("claude", "Claude", vec!["*".into()], Some(600))
+        .unwrap();
+    let (remote_id, tok_remote) = store
+        .issue("antigravity", "Antigravity", vec!["*".into()], Some(600))
+        .unwrap();
+    store.credentials.get_mut(&remote_id).unwrap().mode = Some(crate::PromptMode::Remote);
+    store.save(&auth).unwrap();
+
+    let config = Config {
+        listen: "127.0.0.1:1".parse().unwrap(),
+        auth_file: auth,
+        default_cwd: dir.path().to_path_buf(),
+        state_dir: dir.path().join("state"),
+        ssh: None,
+        requests_per_minute: 240,
+        admin: None,
+        protected_paths: vec![],
+        shell: Default::default(),
+        exec_limits: Default::default(),
+        durability: Default::default(),
+        js_engine: Default::default(),
+        default_max_output_tokens: None,
+        mode: crate::ServerMode::Auto,
+        host_label: Some("lab-win".into()),
+    };
+    let hand = Hand::open(config).unwrap();
+    let app = crate::http::router(hand, CancellationToken::new());
+
+    async fn call_mcp(
+        app: &Router,
+        uri: &str,
+        token: Option<&str>,
+        mode_header: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("host", "127.0.0.1")
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream");
+        if let Some(t) = token {
+            req = req.header("authorization", format!("Bearer {t}"));
+        }
+        if let Some(m) = mode_header {
+            req = req.header("x-reach-mode", m);
+        }
+        let res = app
+            .clone()
+            .oneshot(
+                req.body(Body::from(
+                    json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+                        .to_string(),
+                ))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    let init_params = json!({
+        "protocolVersion": "2025-11-25",
+        "capabilities": {},
+        "clientInfo": {"name": "test", "version": "1.0"}
+    });
+
+    // 1. Default (Auto, no SSH) -> Code Mode; X-Reach-Mode: remote on same process -> Remote Mode.
+    let (s, code_init) = call_mcp(
+        &app,
+        "/mcp",
+        Some(&tok_auto),
+        None,
+        "initialize",
+        init_params.clone(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let code_instr = code_init["result"]["instructions"].as_str().unwrap();
+    assert!(code_instr.contains("Code Mode"), "{code_instr}");
+    assert!(
+        !code_instr.contains("NOT the client machine"),
+        "{code_instr}"
+    );
+
+    let (s, remote_init) = call_mcp(
+        &app,
+        "/mcp",
+        Some(&tok_auto),
+        Some("remote"),
+        "initialize",
+        init_params.clone(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let remote_instr = remote_init["result"]["instructions"].as_str().unwrap();
+    assert!(
+        remote_instr.contains("remote host `lab-win`, NOT the client machine"),
+        "{remote_instr}"
+    );
+
+    // 2. tools/list Explore line-1 env anchor differs per client mode on the same server.
+    let (s, code_list) = call_mcp(
+        &app,
+        "/mcp",
+        Some(&tok_auto),
+        Some("code"),
+        "tools/list",
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let code_explore = code_list["result"]["tools"][0]["description"]
+        .as_str()
+        .unwrap();
+    assert!(
+        code_explore.starts_with("Env (local Code Mode): "),
+        "{code_explore}"
+    );
+
+    let (s, remote_list) = call_mcp(
+        &app,
+        "/mcp?mode=remote",
+        Some(&tok_auto),
+        None,
+        "tools/list",
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let remote_explore = remote_list["result"]["tools"][0]["description"]
+        .as_str()
+        .unwrap();
+    assert!(
+        remote_explore.starts_with("Env (remote host `lab-win`, NOT client): "),
+        "{remote_explore}"
+    );
+
+    // 3. Precedence: Header (`local` alias -> code) overrides query (`?mode=remote`) and credential mode (`remote`).
+    let (s, cred_remote_init) = call_mcp(
+        &app,
+        "/mcp",
+        Some(&tok_remote),
+        None,
+        "initialize",
+        init_params.clone(),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        cred_remote_init["result"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("remote host `lab-win`, NOT the client machine")
+    );
+    let (s, override_list) = call_mcp(
+        &app,
+        "/mcp?mode=remote",
+        Some(&tok_remote),
+        Some("local"),
+        "tools/list",
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        override_list["result"]["tools"][0]["description"]
+            .as_str()
+            .unwrap()
+            .starts_with("Env (local Code Mode): ")
+    );
+
+    // 4. tools.info() reflects effective prompt_mode & host_label.
+    let (s, info_res) = call_mcp(
+        &app,
+        "/mcp?mode=remote",
+        Some(&tok_auto),
+        None,
+        "tools/call",
+        json!({
+            "name": "Explore",
+            "arguments": {"code": "const i = await tools.info({}); text(JSON.stringify({ prompt_mode: i.prompt_mode, host_label: i.host_label, path_mode: i.path_mode }));"}
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let info_txt = info_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        info_txt.contains("\"prompt_mode\":\"remote\""),
+        "{info_txt}"
+    );
+    assert!(
+        info_txt.contains("\"host_label\":\"lab-win\""),
+        "{info_txt}"
+    );
+    assert!(info_txt.contains("\"path_mode\":\"all\""), "{info_txt}");
+
+    // 5. Invalid mode returns 400 AFTER auth, while unauth with invalid mode returns 401.
+    let (s, _) = call_mcp(&app, "/mcp?mode=bogus", None, None, "tools/list", json!({})).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _) = call_mcp(
+        &app,
+        "/mcp?mode=bogus",
+        Some(&tok_auto),
+        None,
+        "tools/list",
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = call_mcp(
+        &app,
+        "/mcp",
+        Some(&tok_auto),
+        Some("injected-prompt"),
+        "tools/list",
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn http_path_mode_all_deny_and_self_protection_enforcement() {
+    let outer = tempfile::tempdir().unwrap();
+    let workspace = outer.path().join("workspace");
+    let sibling = outer.path().join("sibling");
+    let denied_dir = sibling.join("secret-zone");
+    let protected_dir = outer.path().join("reach-private");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&denied_dir).unwrap();
+    std::fs::create_dir_all(&protected_dir).unwrap();
+    let sibling_file = sibling.join("hello.txt");
+    let denied_file = denied_dir.join("blocked.txt");
+    let protected_file = protected_dir.join("vault.txt");
+    std::fs::write(&sibling_file, "SIBLING_OK").unwrap();
+    std::fs::write(&denied_file, "DENIED_SECRET").unwrap();
+    std::fs::write(&protected_file, "PROTECTED_SECRET").unwrap();
+
+    let auth = protected_dir.join("credentials.json");
+    let mut store = Store::default();
+    let (_, tok_all) = store
+        .issue("yolo", "YOLO", vec!["*".into()], Some(600))
+        .unwrap();
+    let (deny_id, tok_deny) = store
+        .issue("denier", "Denier", vec!["*".into()], Some(600))
+        .unwrap();
+    {
+        let c = store.credentials.get_mut(&deny_id).unwrap();
+        c.path_mode = Some(crate::auth::PathMode::Deny);
+        c.denied_paths = vec![denied_dir.clone()];
+    }
+    store.save(&auth).unwrap();
+
+    let config = Config {
+        listen: "127.0.0.1:1".parse().unwrap(),
+        auth_file: auth.clone(),
+        default_cwd: workspace.clone(),
+        state_dir: protected_dir.join("state"),
+        ssh: None,
+        requests_per_minute: 240,
+        admin: None,
+        protected_paths: vec![protected_dir.clone()],
+        shell: Default::default(),
+        exec_limits: Default::default(),
+        durability: Default::default(),
+        js_engine: Default::default(),
+        default_max_output_tokens: None,
+        mode: Default::default(),
+        host_label: None,
+    };
+    let hand = Hand::open(config).unwrap();
+    let f = Fixture {
+        app: crate::http::router(hand, CancellationToken::new()),
+        root: outer,
+        a: tok_all.clone(),
+        b: tok_deny.clone(),
+        read: tok_deny.clone(),
+        auth: auth.clone(),
+    };
+
+    // 1. PathMode::All reads sibling outside default_cwd, still denies auth_file & protected_dir.
+    let all_read = tool(
+        &f,
+        &tok_all,
+        "Explore",
+        json!({
+            "code": format!(
+                "const ok = await tools.read({{ path: {} }}); let authErr = '', protErr = ''; try {{ await tools.read({{ path: {} }}); }} catch (e) {{ authErr = e.code; }} try {{ await tools.read({{ path: {} }}); }} catch (e) {{ protErr = e.code; }} text(JSON.stringify({{ text: ok.text, authErr, protErr }}));",
+                serde_json::to_string(&sibling_file).unwrap(),
+                serde_json::to_string(&auth).unwrap(),
+                serde_json::to_string(&protected_file).unwrap(),
+            )
+        }),
+    )
+    .await;
+    let txt = all_read["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(txt.contains("SIBLING_OK"), "{txt}");
+    assert!(txt.contains("\"authErr\":\"permission_denied\""), "{txt}");
+    assert!(txt.contains("\"protErr\":\"permission_denied\""), "{txt}");
+
+    // 2. PathMode::Deny reads sibling, blocks denied_dir in Read/Glob/Grep/Dir listing.
+    let deny_check = tool(
+        &f,
+        &tok_deny,
+        "Explore",
+        json!({
+            "code": format!(
+                "const ok = await tools.read({{ path: {} }}); let dErr = ''; try {{ await tools.read({{ path: {} }}); }} catch (e) {{ dErr = e.code; }} const gl = await tools.glob({{ cwd: {}, pattern: '**/*' }}); const gr = await tools.grep({{ cwd: {}, pattern: 'DENIED_SECRET' }}); const info = await tools.info({{}}); text(JSON.stringify({{ text: ok.text, dErr, glob: gl.matches.map(m => m.path), grepCount: gr.matches.length, pathMode: info.path_mode, deniedCount: (info.denied_paths || []).length }}));",
+                serde_json::to_string(&sibling_file).unwrap(),
+                serde_json::to_string(&denied_file).unwrap(),
+                serde_json::to_string(&sibling).unwrap(),
+                serde_json::to_string(&sibling).unwrap(),
+            )
+        }),
+    )
+    .await;
+    let dtxt = deny_check["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(dtxt.contains("SIBLING_OK"), "{dtxt}");
+    assert!(dtxt.contains("\"dErr\":\"permission_denied\""), "{dtxt}");
+    assert!(!dtxt.contains("blocked.txt"), "{dtxt}");
+    assert!(dtxt.contains("\"grepCount\":0"), "{dtxt}");
+    assert!(dtxt.contains("\"pathMode\":\"deny\""), "{dtxt}");
+    assert!(dtxt.contains("\"deniedCount\":1"), "{dtxt}");
+
+    // 3. Filesystem root deletion under PathMode::All is refused.
+    let fs_root = workspace.ancestors().last().expect("fs root").to_path_buf();
+    let root_del = tool(
+        &f,
+        &tok_all,
+        "Exec",
+        json!({
+            "code": format!(
+                "try {{ await tools.delete({{ path: {}, empty_dir: true }}); text('UNEXPECTED_OK'); }} catch (e) {{ text(e.code + ':' + e.message); }}",
+                serde_json::to_string(&fs_root).unwrap()
+            )
+        }),
+    )
+    .await;
+    let rtxt = root_del["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        (rtxt.contains("permission_denied") || rtxt.contains("invalid_arguments"))
+            && !rtxt.contains("UNEXPECTED_OK"),
+        "{rtxt}"
     );
 }

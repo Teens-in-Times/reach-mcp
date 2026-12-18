@@ -306,6 +306,42 @@ pub(crate) fn create_owner_only_temp_file(
     }
 }
 
+/// Per-credential filesystem path policy mode.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PathMode {
+    /// Full filesystem access (within OS account permissions), still blocking Reach internal
+    /// private files (`auth_file`, `state_dir`, `tickets_file`, `.lock`, binary/ConPTY) and
+    /// server `config.protected_paths`.
+    #[default]
+    All,
+    /// Allowlist: only paths inside `roots` are permitted.
+    Allow,
+    /// Denylist: full filesystem access EXCEPT `denied_paths` (plus Reach protected files).
+    Deny,
+}
+
+impl PathMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" => Some(Self::All),
+            "allow" => Some(Self::Allow),
+            "deny" => Some(Self::Deny),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Credential {
@@ -313,8 +349,14 @@ pub struct Credential {
     pub label: String,
     pub sha256: String,
     pub scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_mode: Option<PathMode>,
     #[serde(default)]
     pub roots: Vec<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denied_paths: Vec<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<crate::config::PromptMode>,
     /// Ignore legacy `profile` field from pre-1.0 `credentials.json` files while keeping
     /// `deny_unknown_fields` active for genuinely unknown keys; omitted on next save.
     #[serde(default, skip_serializing, rename = "profile")]
@@ -326,6 +368,18 @@ pub struct Credential {
 }
 
 impl Credential {
+    pub fn effective_path_mode(&self) -> PathMode {
+        if let Some(mode) = self.path_mode {
+            return mode;
+        }
+        if !self.roots.is_empty() {
+            PathMode::Allow
+        } else if !self.denied_paths.is_empty() {
+            PathMode::Deny
+        } else {
+            PathMode::All
+        }
+    }
     fn is_active(&self) -> bool {
         !self.revoked && !self.expires_at.is_some_and(|t| t <= now())
     }
@@ -334,7 +388,10 @@ impl Credential {
             credential_id: credential_id.into(),
             id: self.principal.clone(),
             scopes: self.scopes.clone(),
+            path_mode: self.effective_path_mode(),
             roots: self.roots.clone(),
+            denied_paths: self.denied_paths.clone(),
+            prompt_mode: self.mode,
         }
     }
 }
@@ -350,7 +407,10 @@ pub struct Principal {
     pub credential_id: String,
     pub id: String,
     pub scopes: Vec<String>,
+    pub path_mode: PathMode,
     pub roots: Vec<std::path::PathBuf>,
+    pub denied_paths: Vec<std::path::PathBuf>,
+    pub prompt_mode: Option<crate::config::PromptMode>,
 }
 
 impl Principal {
@@ -369,7 +429,10 @@ impl Principal {
             credential_id: id.into(),
             id: id.into(),
             scopes: vec!["*".into()],
+            path_mode: PathMode::All,
             roots: vec![],
+            denied_paths: vec![],
+            prompt_mode: None,
         }
     }
 }
@@ -425,7 +488,10 @@ impl Store {
                 label: label.into(),
                 sha256: crate::files::hash(token.as_bytes()),
                 scopes,
+                path_mode: None,
                 roots: vec![],
+                denied_paths: vec![],
+                mode: None,
                 _legacy_profile: None,
                 created_at: now(),
                 expires_at,
@@ -818,5 +884,63 @@ mod tests {
         let creds_path = d.path().join("credentials.json");
         Store::default().save(&creds_path).unwrap();
         assert!(Store::load(&creds_path).is_ok());
+    }
+
+    #[test]
+    fn path_mode_defaults_and_legacy_json_compatibility() {
+        let mut store = Store::default();
+        let (id, tok) = store
+            .issue("yolo", "YOLO", vec!["*".into()], Some(600))
+            .unwrap();
+        assert_eq!(store.credentials[&id].effective_path_mode(), PathMode::All);
+        let p = store.authenticate(&tok).unwrap();
+        assert_eq!(p.path_mode, PathMode::All);
+        assert!(p.roots.is_empty());
+        assert!(p.denied_paths.is_empty());
+
+        // Legacy credentials.json without `path_mode` and non-empty `roots` -> Allow.
+        let legacy_allow: Credential = serde_json::from_value(serde_json::json!({
+            "principal": "legacy",
+            "label": "Legacy",
+            "sha256": "0".repeat(64),
+            "scopes": ["read"],
+            "roots": ["/tmp/work"],
+            "created_at": 1,
+            "expires_at": null,
+            "revoked": false
+        }))
+        .unwrap();
+        assert_eq!(legacy_allow.effective_path_mode(), PathMode::Allow);
+
+        // Legacy credentials.json without `path_mode` and empty `roots` -> All.
+        let legacy_all: Credential = serde_json::from_value(serde_json::json!({
+            "principal": "legacy-all",
+            "label": "Legacy All",
+            "sha256": "0".repeat(64),
+            "scopes": ["*"],
+            "roots": [],
+            "created_at": 1,
+            "expires_at": null,
+            "revoked": false
+        }))
+        .unwrap();
+        assert_eq!(legacy_all.effective_path_mode(), PathMode::All);
+
+        // Explicit deny mode with denied_paths and prompt mode override.
+        let deny_cred: Credential = serde_json::from_value(serde_json::json!({
+            "principal": "denier",
+            "label": "Denier",
+            "sha256": "0".repeat(64),
+            "scopes": ["*"],
+            "path_mode": "deny",
+            "denied_paths": ["/tmp/secret"],
+            "mode": "remote",
+            "created_at": 1,
+            "expires_at": null,
+            "revoked": false
+        }))
+        .unwrap();
+        assert_eq!(deny_cred.effective_path_mode(), PathMode::Deny);
+        assert_eq!(deny_cred.mode, Some(crate::config::PromptMode::Remote));
     }
 }

@@ -423,7 +423,10 @@ async fn state(State(admin): State<Admin>, request: Request) -> ApiResult {
                 "principal": c.principal,
                 "label": c.label,
                 "scopes": c.scopes,
+                "path_mode": c.effective_path_mode(),
                 "roots": c.roots,
+                "denied_paths": c.denied_paths,
+                "mode": c.mode,
                 "created_at": c.created_at,
                 "expires_at": c.expires_at,
                 "revoked": c.revoked
@@ -444,6 +447,9 @@ async fn state(State(admin): State<Admin>, request: Request) -> ApiResult {
         "available_shells": crate::config::detected_shells().names(),
         "terminal_backend": crate::terminal::backend(),
         "default_cwd": admin.hand.config.default_cwd,
+        "server_mode": admin.hand.config.mode.as_str(),
+        "effective_mode": admin.hand.config.resolve_prompt_mode(None, None).as_str(),
+        "host_label": admin.hand.config.effective_host_label(),
         "local_mcp": format!("http://{}/mcp", admin.hand.config.listen),
         "ssh_mcp": admin.hand.config.ssh.as_ref().map(|s| format!("http://127.0.0.1:{}/mcp", s.remote_port)),
         "tunnel": admin.tunnel.snapshot(),
@@ -462,18 +468,46 @@ async fn state(State(admin): State<Admin>, request: Request) -> ApiResult {
         "csrf": request.extensions().get::<String>()
     })))
 }
+fn default_yolo_scopes() -> Vec<String> {
+    vec!["*".into()]
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Issue {
     label: String,
     #[serde(default)]
     principal: Option<String>,
+    #[serde(default = "default_yolo_scopes")]
     scopes: Vec<String>,
     #[serde(default)]
+    path_mode: Option<auth::PathMode>,
+    #[serde(default)]
     roots: Vec<PathBuf>,
+    #[serde(default)]
+    denied_paths: Vec<PathBuf>,
+    #[serde(default)]
+    mode: Option<String>,
     ttl_hours: u64,
     #[serde(default)]
     remote: bool,
+}
+fn parse_optional_prompt_mode(
+    raw: Option<&str>,
+) -> std::result::Result<Option<crate::config::PromptMode>, ApiError> {
+    let Some(raw) = raw.map(str::trim) else {
+        return Ok(None);
+    };
+    if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    crate::config::PromptMode::parse(raw)
+        .map(Some)
+        .ok_or_else(|| {
+            fail(
+                StatusCode::BAD_REQUEST,
+                "Invalid prompt mode (use auto, code, or remote)",
+            )
+        })
 }
 fn endpoint(admin: &Admin, remote: bool) -> String {
     if remote {
@@ -504,6 +538,81 @@ fn validate_roots(roots: Vec<PathBuf>) -> std::result::Result<Vec<PathBuf>, ApiE
     }
     Ok(crate::policy::dedupe_roots(roots))
 }
+fn validate_denied_paths(paths: Vec<PathBuf>) -> std::result::Result<Vec<PathBuf>, ApiError> {
+    for path in &paths {
+        if !path.is_absolute() {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                "Denied paths must be absolute paths",
+            ));
+        }
+    }
+    Ok(crate::policy::dedupe_roots(paths))
+}
+fn resolve_path_policy(
+    requested_mode: Option<auth::PathMode>,
+    roots: Vec<PathBuf>,
+    denied_paths: Vec<PathBuf>,
+) -> std::result::Result<(auth::PathMode, Vec<PathBuf>, Vec<PathBuf>), ApiError> {
+    if !roots.is_empty() && !denied_paths.is_empty() {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "Cannot combine allowed roots and denied paths on the same credential",
+        ));
+    }
+    let mode = requested_mode.unwrap_or(if !roots.is_empty() {
+        auth::PathMode::Allow
+    } else if !denied_paths.is_empty() {
+        auth::PathMode::Deny
+    } else {
+        auth::PathMode::All
+    });
+    match mode {
+        auth::PathMode::All => {
+            if !roots.is_empty() || !denied_paths.is_empty() {
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    "Path mode 'all' does not take allowed roots or denied paths",
+                ));
+            }
+            Ok((auth::PathMode::All, Vec::new(), Vec::new()))
+        }
+        auth::PathMode::Allow => {
+            if !denied_paths.is_empty() {
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    "Path mode 'allow' cannot include denied paths",
+                ));
+            }
+            if roots.is_empty() {
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    "Provide at least one existing absolute workspace directory",
+                ));
+            }
+            Ok((auth::PathMode::Allow, validate_roots(roots)?, Vec::new()))
+        }
+        auth::PathMode::Deny => {
+            if !roots.is_empty() {
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    "Path mode 'deny' cannot include allowed roots",
+                ));
+            }
+            if denied_paths.is_empty() {
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    "Provide at least one absolute path to deny",
+                ));
+            }
+            Ok((
+                auth::PathMode::Deny,
+                Vec::new(),
+                validate_denied_paths(denied_paths)?,
+            ))
+        }
+    }
+}
 fn mutate_credential_store<T>(
     auth_file: &std::path::Path,
     auth_cache: &auth::CachedStore,
@@ -527,17 +636,13 @@ async fn issue(State(admin): State<Admin>, Json(input): Json<Issue>) -> ApiResul
             "Use a name and a lifetime between 1 hour and 10 years",
         ));
     }
+    let prompt_mode = parse_optional_prompt_mode(input.mode.as_deref())?;
     let auth_file = admin.hand.config.auth_file.clone();
-    let default_cwd = admin.hand.config.default_cwd.clone();
     let auth_cache = admin.hand.auth_cache.clone();
     let (id, token) = tokio::task::spawn_blocking(
         move || -> std::result::Result<(String, String), ApiError> {
-            let roots = if input.roots.is_empty() {
-                vec![default_cwd]
-            } else {
-                input.roots
-            };
-            let roots = validate_roots(roots)?;
+            let (path_mode, roots, denied_paths) =
+                resolve_path_policy(input.path_mode, input.roots, input.denied_paths)?;
             mutate_credential_store(&auth_file, &auth_cache, |store| {
                 let principal = input
                     .principal
@@ -559,11 +664,14 @@ async fn issue(State(admin): State<Admin>, Json(input): Json<Issue>) -> ApiResul
                             "Invalid principal (ASCII letters/digits/-/_/. up to 64 chars) or permissions",
                         )
                     })?;
-                store
+                let cred = store
                     .credentials
                     .get_mut(&id)
-                    .expect("issued credential")
-                    .roots = roots;
+                    .expect("issued credential");
+                cred.path_mode = Some(path_mode);
+                cred.roots = roots;
+                cred.denied_paths = denied_paths;
+                cred.mode = prompt_mode;
                 Ok((id, token))
             })
         },
@@ -613,14 +721,15 @@ async fn rotate(
                         })
                     })
                     .transpose()?;
+                let old_path_mode = old.effective_path_mode();
                 let (new, token) = store
                     .issue(&old.principal, &old.label, old.scopes, ttl)
                     .map_err(internal)?;
-                store
-                    .credentials
-                    .get_mut(&new)
-                    .expect("new credential")
-                    .roots = old.roots;
+                let new_cred = store.credentials.get_mut(&new).expect("new credential");
+                new_cred.path_mode = Some(old_path_mode);
+                new_cred.roots = old.roots;
+                new_cred.denied_paths = old.denied_paths;
+                new_cred.mode = old.mode;
                 store
                     .credentials
                     .get_mut(&target_id)
@@ -637,27 +746,63 @@ async fn rotate(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UpdateRoots {
+    #[serde(default)]
+    path_mode: Option<auth::PathMode>,
+    #[serde(default)]
+    roots: Option<Vec<PathBuf>>,
+    #[serde(default)]
+    denied_paths: Option<Vec<PathBuf>>,
+    #[serde(default)]
+    mode: Option<String>,
+}
+struct UpdatedPolicy {
+    path_mode: auth::PathMode,
     roots: Vec<PathBuf>,
+    denied_paths: Vec<PathBuf>,
+    mode: Option<crate::config::PromptMode>,
 }
 async fn update_roots(
     State(admin): State<Admin>,
     Path(id): Path<String>,
     Json(input): Json<UpdateRoots>,
 ) -> ApiResult {
-    if input.roots.is_empty() {
+    let mode_update = match input.mode.as_deref() {
+        Some(raw) => Some(parse_optional_prompt_mode(Some(raw))?),
+        None => None,
+    };
+    let has_path_update =
+        input.path_mode.is_some() || input.roots.is_some() || input.denied_paths.is_some();
+    if !has_path_update && mode_update.is_none() {
         return Err(fail(
             StatusCode::BAD_REQUEST,
-            "Provide at least one existing absolute workspace directory",
+            "Provide a path policy or prompt mode update",
         ));
     }
     let auth_file = admin.hand.config.auth_file.clone();
     let auth_cache = admin.hand.auth_cache.clone();
     let base_policy = admin.hand.base_policy.clone();
     let target_id = id.clone();
-    let roots =
-        tokio::task::spawn_blocking(move || -> std::result::Result<Vec<PathBuf>, ApiError> {
-            let roots = validate_roots(input.roots)?;
-            mutate_credential_store(&auth_file, &auth_cache, |store| {
+    let updated =
+        tokio::task::spawn_blocking(move || -> std::result::Result<UpdatedPolicy, ApiError> {
+            let resolved_policy = if has_path_update {
+                let effective_requested = input.path_mode.or_else(|| {
+                    if input.denied_paths.is_some() && input.roots.is_none() {
+                        Some(auth::PathMode::Deny)
+                    } else if input.roots.is_some() {
+                        Some(auth::PathMode::Allow)
+                    } else {
+                        None
+                    }
+                });
+                Some(resolve_path_policy(
+                    effective_requested,
+                    input.roots.unwrap_or_default(),
+                    input.denied_paths.unwrap_or_default(),
+                )?)
+            } else {
+                None
+            };
+            let out = mutate_credential_store(&auth_file, &auth_cache, |store| {
                 let cred = store
                     .credentials
                     .get_mut(&target_id)
@@ -668,16 +813,35 @@ async fn update_roots(
                             "Credential not found or already revoked",
                         )
                     })?;
-                cred.roots = roots.clone();
-                Ok(())
+                if let Some((pm, r, d)) = resolved_policy {
+                    cred.path_mode = Some(pm);
+                    cred.roots = r;
+                    cred.denied_paths = d;
+                }
+                if let Some(m) = mode_update {
+                    cred.mode = m;
+                }
+                Ok(UpdatedPolicy {
+                    path_mode: cred.effective_path_mode(),
+                    roots: cred.roots.clone(),
+                    denied_paths: cred.denied_paths.clone(),
+                    mode: cred.mode,
+                })
             })?;
             base_policy.invalidate_roots();
-            Ok(roots)
+            Ok(out)
         })
         .await
         .map_err(internal)??;
     audit(&admin, "credential.roots", &id).await;
-    Ok(Json(json!({"ok": true, "id": id, "roots": roots})))
+    Ok(Json(json!({
+        "ok": true,
+        "id": id,
+        "path_mode": updated.path_mode,
+        "roots": updated.roots,
+        "denied_paths": updated.denied_paths,
+        "mode": updated.mode
+    })))
 }
 async fn revoke(State(admin): State<Admin>, Path(id): Path<String>) -> ApiResult {
     let auth_file = admin.hand.config.auth_file.clone();

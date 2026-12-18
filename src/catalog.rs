@@ -315,6 +315,16 @@ pub fn exposed_with_env(
     default_cwd: Option<&std::path::Path>,
     shell: crate::ShellKind,
 ) -> Vec<Tool> {
+    exposed_with_env_and_mode(p, default_cwd, shell, crate::config::PromptMode::Code, None)
+}
+
+pub fn exposed_with_env_and_mode(
+    p: &Principal,
+    default_cwd: Option<&std::path::Path>,
+    shell: crate::ShellKind,
+    mode: crate::config::PromptMode,
+    host_label: Option<&str>,
+) -> Vec<Tool> {
     let mut out = Vec::new();
     let ro_specs = specs_for(p, true);
     let has_explore = !ro_specs.is_empty();
@@ -324,12 +334,14 @@ pub fn exposed_with_env(
     if has_explore {
         out.push(typed_tool::<ExecArgs>(
             "Explore",
-            &code_mode::render_tool_description_with_env(
+            &code_mode::render_tool_description_with_env_and_mode(
                 "Explore",
                 &ro_specs,
                 true,
                 default_cwd,
                 shell,
+                mode,
+                host_label,
             ),
             true,
             false,
@@ -339,12 +351,14 @@ pub fn exposed_with_env(
         let rw_specs = specs_for(p, false);
         let open_world = p.allows("Shell") || p.allows("TerminalOpen");
         let exec_desc = if ro_specs.is_empty() {
-            code_mode::render_tool_description_with_env(
+            code_mode::render_tool_description_with_env_and_mode(
                 "Exec",
                 &rw_specs,
                 false,
                 default_cwd,
                 shell,
+                mode,
+                host_label,
             )
         } else {
             let rw_only: Vec<_> = rw_specs.into_iter().filter(|s| !s.read_only).collect();
@@ -416,6 +430,16 @@ pub fn signature(name: &str) -> Option<String> {
 }
 
 pub fn guide(p: &Principal, cwd: &std::path::Path, shell: crate::ShellKind) -> String {
+    guide_with_mode(p, cwd, shell, crate::config::PromptMode::Code, None)
+}
+
+pub fn guide_with_mode(
+    p: &Principal,
+    cwd: &std::path::Path,
+    shell: crate::ShellKind,
+    mode: crate::config::PromptMode,
+    host_label: Option<&str>,
+) -> String {
     let resolved = shell.resolve();
     let available = crate::config::detected_shells().names();
     let shells_note = if available.len() > 1 {
@@ -423,8 +447,17 @@ pub fn guide(p: &Principal, cwd: &std::path::Path, shell: crate::ShellKind) -> S
     } else {
         String::new()
     };
+    let header_tag = match mode {
+        crate::config::PromptMode::Code => "local Code Mode".to_owned(),
+        crate::config::PromptMode::Remote => match host_label {
+            Some(label) if !label.is_empty() => {
+                format!("remote host `{label}`, NOT the client machine")
+            }
+            _ => "remote host, NOT the client machine".to_owned(),
+        },
+    };
     let mut out = format!(
-        "Reach {}: local {}, shell={}{}, default cwd={}, identity={}.\n",
+        "Reach {} ({header_tag}): {}, shell={}{}, default cwd={}, identity={}.\n",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         resolved.as_str(),
@@ -436,15 +469,31 @@ pub fn guide(p: &Principal, cwd: &std::path::Path, shell: crate::ShellKind) -> S
     let has_tasks = exposes(p, "Tasks");
     let has_shell = p.allows("Shell");
     let has_terminal = p.allows("TerminalOpen");
-    let entry = match (has_exec, has_tasks) {
-        (true, true) => {
-            "Code Mode: use `Explore` (read-only), `Exec` (writes/commands), `Wait`, `Tasks`, `Cancel`."
+    let entry = match (mode, has_exec, has_tasks) {
+        (crate::config::PromptMode::Code, true, true) => {
+            "Batch multi-step JS workflows via `Explore` (read-only), `Exec` (writes/commands), `Wait`, `Tasks`, `Cancel`."
         }
-        (true, false) => {
-            "Code Mode: use `Explore` (read-only), `Exec` (writes/commands), `Wait`, `Cancel`."
+        (crate::config::PromptMode::Code, true, false) => {
+            "Batch multi-step JS workflows via `Explore` (read-only), `Exec` (writes/commands), `Wait`, `Cancel`."
         }
-        (false, true) => "Code Mode (read-only): use `Explore`, `Wait`, `Tasks`, `Cancel`.",
-        (false, false) => "Code Mode (read-only): use `Explore`, `Wait`, `Cancel`.",
+        (crate::config::PromptMode::Code, false, true) => {
+            "Batch read-only JS workflows via `Explore`, `Wait`, `Tasks`, `Cancel`."
+        }
+        (crate::config::PromptMode::Code, false, false) => {
+            "Batch read-only JS workflows via `Explore`, `Wait`, `Cancel`."
+        }
+        (crate::config::PromptMode::Remote, true, true) => {
+            "Remote Host Operation + Code Mode: all paths/commands/PTYs run on this remote host via `Explore` (read-only), `Exec` (writes/commands), `Wait`, `Tasks`, `Cancel`."
+        }
+        (crate::config::PromptMode::Remote, true, false) => {
+            "Remote Host Operation + Code Mode: all paths/commands/PTYs run on this remote host via `Explore` (read-only), `Exec` (writes/commands), `Wait`, `Cancel`."
+        }
+        (crate::config::PromptMode::Remote, false, true) => {
+            "Remote Host Operation + Code Mode (read-only): all reads run on this remote host via `Explore`, `Wait`, `Tasks`, `Cancel`."
+        }
+        (crate::config::PromptMode::Remote, false, false) => {
+            "Remote Host Operation + Code Mode (read-only): all reads run on this remote host via `Explore`, `Wait`, `Cancel`."
+        }
     };
     let exec_note = match (has_shell, has_terminal) {
         (true, true) => "OS account execution rights; Shell is one-shot, terminals persist.",
@@ -554,7 +603,10 @@ mod tests {
             credential_id: "t".into(),
             id: "t".into(),
             scopes: scopes.iter().map(|s| (*s).to_string()).collect(),
+            path_mode: crate::auth::PathMode::All,
             roots: vec![],
+            denied_paths: vec![],
+            prompt_mode: None,
         }
     }
 
@@ -711,7 +763,7 @@ mod tests {
         let wo_exec = wo_list[1].description.as_deref().unwrap();
         assert!(wo_exec.contains("declared in Explore (info)"), "{wo_exec}");
 
-        // Dynamic env anchor on Explore line 1 uses effective_default_cwd.
+        // Dynamic env anchor on Explore line 1 uses effective_default_cwd and prompt mode.
         let with_env = exposed_with_env(
             full,
             Some(std::path::Path::new("/workspace/demo")),
@@ -725,10 +777,31 @@ mod tests {
             .next()
             .unwrap();
         assert!(
-            env_first_line.starts_with("Env: ")
+            env_first_line.starts_with("Env (local Code Mode): ")
                 && env_first_line.contains("shell=bash")
                 && env_first_line.contains("cwd=/workspace/demo"),
-            "expected compact env anchor on Explore line 1, got: {env_first_line}"
+            "expected compact local Code Mode env anchor on Explore line 1, got: {env_first_line}"
+        );
+
+        let with_remote = exposed_with_env_and_mode(
+            full,
+            Some(std::path::Path::new("/workspace/demo")),
+            crate::ShellKind::Bash,
+            crate::PromptMode::Remote,
+            Some("gpu-box"),
+        );
+        let remote_first_line = with_remote[0]
+            .description
+            .as_deref()
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap();
+        assert!(
+            remote_first_line.starts_with("Env (remote host `gpu-box`, NOT client): ")
+                && remote_first_line.contains("shell=bash")
+                && remote_first_line.contains("cwd=/workspace/demo"),
+            "expected remote host env anchor on Explore line 1, got: {remote_first_line}"
         );
     }
 
@@ -774,7 +847,7 @@ mod tests {
             crate::ShellKind::Bash,
         );
         assert!(
-            exec_standalone.starts_with("Env: ")
+            exec_standalone.starts_with("Env (local Code Mode): ")
                 && exec_standalone.contains("shell=bash")
                 && exec_standalone.contains("cwd=/workspace/demo"),
             "standalone Exec must emit Env anchor: {exec_standalone}"
@@ -802,6 +875,44 @@ mod tests {
             "code (*) total size {total_bytes} B (instructions={} B, tools/list={} B) must be < 10,800 B",
             instructions.len(),
             tools_json.len()
+        );
+
+        // Remote mode framing must also stay under 10,800 B and clearly identify the remote host.
+        let remote_instructions = guide_with_mode(
+            full,
+            std::path::Path::new("/tmp"),
+            crate::ShellKind::Auto,
+            crate::PromptMode::Remote,
+            Some("gpu-box"),
+        );
+        assert!(
+            remote_instructions.contains("remote host `gpu-box`, NOT the client machine"),
+            "{remote_instructions}"
+        );
+        assert!(
+            !instructions.contains("NOT the client machine"),
+            "Code Mode instructions must not claim remote host: {instructions}"
+        );
+        let remote_list = exposed_with_env_and_mode(
+            full,
+            Some(std::path::Path::new("/tmp")),
+            crate::ShellKind::Auto,
+            crate::PromptMode::Remote,
+            Some("gpu-box"),
+        );
+        let remote_tools_json = serde_json::to_string(&remote_list).unwrap();
+        let remote_total = remote_instructions.len() + remote_tools_json.len();
+        eprintln!(
+            "=== BYTE BUDGET (remote *) ===\ninstructions: {} B\ntools/list: {} B\nTotal: {} B",
+            remote_instructions.len(),
+            remote_tools_json.len(),
+            remote_total
+        );
+        assert!(
+            remote_total < 10_800,
+            "remote (*) total size {remote_total} B (instructions={} B, tools/list={} B) must be < 10,800 B",
+            remote_instructions.len(),
+            remote_tools_json.len()
         );
 
         // ApplyPatch format hint lives in Exec description (not duplicated in instructions).
