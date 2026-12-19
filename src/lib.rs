@@ -27,7 +27,9 @@ pub mod types;
 pub(crate) mod util;
 #[cfg(windows)]
 mod windows_pty;
-pub use config::{Config, Durability, JsEngine, PromptMode, ServerMode, ShellKind, SshConfig};
+pub use config::{
+    Config, Durability, JsEngine, PromptMode, ServerMode, ShellKind, SshConfig, ToolSurface,
+};
 #[cfg(windows)]
 pub use windows_pty::{DetachedProcess, spawn_detached_with_stdio};
 #[cfg(test)]

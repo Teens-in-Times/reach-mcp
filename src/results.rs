@@ -471,6 +471,7 @@ pub struct Info {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub denied_paths: Vec<PathBuf>,
     pub prompt_mode: crate::config::PromptMode,
+    pub tool_surface: crate::types::ToolSurface,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_label: Option<String>,
     pub principal: String,

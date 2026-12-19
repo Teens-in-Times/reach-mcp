@@ -288,27 +288,30 @@ fn await_cell_init(
         Ok(msg) => msg,
         Err(_) => return Ok(None),
     };
-    let (protocol, version, cell_seq, source, enabled_tools, stored_values, inputs) = match first {
-        ParentMsg::Init {
-            protocol,
-            version,
-            cell_seq,
-            source,
-            enabled_tools,
-            stored_values,
-            inputs,
-        } => (
-            protocol,
-            version,
-            cell_seq,
-            source,
-            enabled_tools,
-            stored_values,
-            inputs,
-        ),
-        ParentMsg::Terminate => return Ok(None),
-        _ => return Err("expected Init frame".to_string()),
-    };
+    let (protocol, version, cell_seq, source, enabled_tools, stored_values, inputs, tool_surface) =
+        match first {
+            ParentMsg::Init {
+                protocol,
+                version,
+                cell_seq,
+                source,
+                enabled_tools,
+                stored_values,
+                inputs,
+                tool_surface,
+            } => (
+                protocol,
+                version,
+                cell_seq,
+                source,
+                enabled_tools,
+                stored_values,
+                inputs,
+                tool_surface,
+            ),
+            ParentMsg::Terminate => return Ok(None),
+            _ => return Err("expected Init frame".to_string()),
+        };
 
     if !is_compatible_protocol(protocol, &version) {
         return Err(format!(
@@ -342,6 +345,7 @@ fn await_cell_init(
         enabled_tools: Arc::new(enabled_tools),
         stored_values: stored_map,
         inputs,
+        tool_surface,
     }))
 }
 

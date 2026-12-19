@@ -472,6 +472,7 @@ pub(crate) async fn spawn_worker(
         enabled_tools: enabled_tools_raw,
         stored_values,
         inputs,
+        tool_surface: spec.tool_surface,
     };
     let mut init_bytes = Vec::with_capacity(
         256 + spec.source.len() + enabled_tools_raw.get().len() + spec.inputs.len() * 64,

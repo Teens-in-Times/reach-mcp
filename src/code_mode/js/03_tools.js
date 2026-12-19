@@ -114,6 +114,7 @@
   }
 
   function wrapTools(mutatingOrExecTools) {
+    const isUnifiedSurface = arguments[1] === "unified";
     const MUTATING_OR_EXEC_TOOLS = new NativeSet();
     if (isArray(mutatingOrExecTools)) {
       for (let i = 0; i < mutatingOrExecTools.length; i++) {
@@ -208,7 +209,9 @@
         }
         if (hasRestrictedTarget && isReadOnlyCell()) {
           return new NativeTypeError(
-            `Unknown tool tools.${propStr}. ${targetList} is not available in this read-only Explore cell; use the Exec tool if permitted. Available here: ${availSummary}`,
+            isUnifiedSurface
+              ? `Unknown tool tools.${propStr}. ${targetList} is not available in this read-only cell under current scopes. Available here: ${availSummary}`
+              : `Unknown tool tools.${propStr}. ${targetList} is not available in this read-only Explore cell; use the Exec tool if permitted. Available here: ${availSummary}`,
           );
         }
         return new NativeTypeError(
@@ -218,7 +221,9 @@
       if (apply(setHas, MUTATING_OR_EXEC_TOOLS, [lower])) {
         if (isReadOnlyCell()) {
           return new NativeTypeError(
-            `tools.${propStr} is not available in this read-only Explore cell; use the Exec tool if permitted. Available here: ${availSummary}`,
+            isUnifiedSurface
+              ? `tools.${propStr} is not available in this read-only cell under current scopes. Available here: ${availSummary}`
+              : `tools.${propStr} is not available in this read-only Explore cell; use the Exec tool if permitted. Available here: ${availSummary}`,
           );
         }
         return new NativeTypeError(

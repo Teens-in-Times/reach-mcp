@@ -35,6 +35,12 @@ pub(super) const CELL_MISSING_RECOVERY: &str =
 pub trait CodeModeHost: Send + Sync + 'static {
     fn audit(&self) -> &Arc<Audit>;
     fn code_mode(&self) -> &Arc<CodeMode>;
+    fn resolve_tool_surface(&self, principal: &Principal) -> crate::types::ToolSurface {
+        principal
+            .request_tool_surface
+            .or(principal.tool_surface)
+            .unwrap_or_default()
+    }
     fn resolve_cwd_checked<'a>(
         &'a self,
         requested: Option<PathBuf>,

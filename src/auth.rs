@@ -325,6 +325,8 @@ pub struct Credential {
     pub denied_paths: Vec<std::path::PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<crate::types::PromptMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<crate::types::ToolSurface>,
     /// Ignore legacy `profile` field from pre-1.0 `credentials.json` files while keeping
     /// `deny_unknown_fields` active for genuinely unknown keys; omitted on next save.
     #[serde(default, skip_serializing, rename = "profile")]
@@ -361,6 +363,8 @@ impl Credential {
             denied_paths: self.denied_paths.clone(),
             prompt_mode: self.mode,
             request_prompt_mode: None,
+            tool_surface: self.surface,
+            request_tool_surface: None,
         }
     }
 }
@@ -381,6 +385,8 @@ pub struct Principal {
     pub denied_paths: Vec<std::path::PathBuf>,
     pub prompt_mode: Option<crate::types::PromptMode>,
     pub request_prompt_mode: Option<crate::types::PromptMode>,
+    pub tool_surface: Option<crate::types::ToolSurface>,
+    pub request_tool_surface: Option<crate::types::ToolSurface>,
 }
 
 impl Principal {
@@ -404,6 +410,8 @@ impl Principal {
             denied_paths: vec![],
             prompt_mode: None,
             request_prompt_mode: None,
+            tool_surface: None,
+            request_tool_surface: None,
         }
     }
 }
@@ -522,6 +530,7 @@ impl Store {
                 roots: vec![],
                 denied_paths: vec![],
                 mode: None,
+                surface: None,
                 _legacy_profile: None,
                 created_at: now(),
                 expires_at,
@@ -1012,6 +1021,7 @@ mod tests {
             roots,
             denied_paths,
             mode: None,
+            surface: None,
             _legacy_profile: None,
             created_at: 1,
             expires_at: None,

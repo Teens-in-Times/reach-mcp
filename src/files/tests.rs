@@ -521,6 +521,7 @@ fn v072_search_read_edit_cache_and_batch_fixes() {
         js_engine: Default::default(),
         default_max_output_tokens: None,
         mode: Default::default(),
+        tool_surface: Default::default(),
         host_label: None,
     };
     let principal = crate::auth::Principal {
@@ -532,6 +533,8 @@ fn v072_search_read_edit_cache_and_batch_fixes() {
         denied_paths: vec![],
         prompt_mode: None,
         request_prompt_mode: None,
+        tool_surface: None,
+        request_tool_surface: None,
     };
     let restricted = Policy::new(&cfg, &principal).unwrap();
     let dir_args: ReadManyArgs =
@@ -1102,6 +1105,7 @@ fn windows_ntfs_junction_does_not_escape_root_or_protected_in_glob_grep_and_read
         js_engine: Default::default(),
         default_max_output_tokens: None,
         mode: Default::default(),
+        tool_surface: Default::default(),
         host_label: None,
     };
     let principal = crate::auth::Principal {
@@ -1113,6 +1117,8 @@ fn windows_ntfs_junction_does_not_escape_root_or_protected_in_glob_grep_and_read
         denied_paths: vec![],
         prompt_mode: None,
         request_prompt_mode: None,
+        tool_surface: None,
+        request_tool_surface: None,
     };
     let policy = Policy::new(&cfg, &principal).unwrap();
 

@@ -196,6 +196,36 @@ impl PromptMode {
     }
 }
 
+/// Exposed outer MCP tool surface (`split` 5-tool approval surface vs `unified` 4-tool YOLO surface).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolSurface {
+    /// 5-tool approval surface: Explore (read-only) + Exec + Wait + Tasks + Cancel.
+    #[default]
+    Split,
+    /// 4-tool unified surface (recommended for YOLO/auto-approve agents): Exec + Wait + Tasks + Cancel.
+    Unified,
+}
+
+impl ToolSurface {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Split => "split",
+            Self::Unified => "unified",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "split" => Some(Self::Split),
+            "unified" => Some(Self::Unified),
+            _ => None,
+        }
+    }
+}
+
 /// Per-credential filesystem path policy mode.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema,

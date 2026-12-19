@@ -131,6 +131,7 @@ pub(crate) struct RuntimeSpec {
     pub enabled_tools: Arc<Vec<ToolSpecEntry>>,
     pub stored_values: HashMap<String, (SharedRawJson, usize)>,
     pub inputs: Vec<(String, String)>,
+    pub tool_surface: crate::types::ToolSurface,
 }
 
 #[derive(Clone)]

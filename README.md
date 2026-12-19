@@ -2,7 +2,7 @@
 
 # Reach 1.0
 
-独立、AI-Native 的 Rust MCP 执行服务：以极简 5 工具审批面与 Code Mode，为本地或远程 AI Agent 提供本机文件、Shell、AST、恢复与 ConPTY 终端能力。
+独立、AI-Native 的 Rust MCP 执行服务：支持 `split`（5 工具审批面）与 `unified`（4 工具 YOLO 单入口）双工具面与 Code Mode，为本地或远程 AI Agent 提供本机文件、Shell、AST、恢复与 ConPTY 终端能力。
 
 [![Version](https://img.shields.io/badge/Version-1.0.0-24684f?style=flat-square)](Cargo.toml)
 [![Release](https://img.shields.io/github/v/release/Teens-in-Times/reach-mcp?style=flat-square&color=24684f)](https://github.com/Teens-in-Times/reach-mcp/releases)
@@ -41,8 +41,8 @@ Reach 不嵌套第二个 Agent，也不依赖外部 Python 或 Node.js 运行时
 
 ## Reach 1.0 核心亮点
 
-- **极简 5 工具审批面 + AI-Native 契约**：外层仅暴露 `Explore` / `Exec` / `Wait` / `Tasks` / `Cancel`，静态协议总开销压缩至 **~10.6 KB**；热区高频原语直接展开精简 TypeScript 签名，冷区原语（`recover` / `info` / `input` 等）通过 `help(nameOrPrefix?)` 按需渐进披露，并保持静态 TS 类型与动态 wire JSON 严格 1-to-1 对齐。
-- **单进程多客户端动态提示词路由（`code` / `remote`）**：同一个 `reach serve` 进程可同时服务不同定位的客户端（例如本机 Claude Code 走 `code` 模式，远端服务器上的 Antigravity 走 `remote` 模式），按 **HTTP Header `X-Reach-Mode` > URL `?mode=` > `Credential.mode` > `Config.mode`** 三级优先级实时路由（`initialize.instructions`、`Explore` 首行环境锚点与 `tools.info()` 同步切换）。
+- **双工具面（`split` 5-tool 审批面 vs `unified` 4-tool YOLO 单入口）+ AI-Native 契约**：默认 `split` 暴露 `Explore` / `Exec` / `Wait` / `Tasks` / `Cancel`（静态总开销 ~10.6 KB）；面向 YOLO/全自动 Agent 可切为 `unified` 隐藏 `Explore`，暴露自包含 4-tool 单入口（`Exec` / `Wait` / `Tasks` / `Cancel`），物理消除 `Explore` 误调并去除重复工具壳与前置声明（静态总开销 **~9.6 KB**，较 `split` 节省 ~1.1 KB）。按 **HTTP Header `X-Reach-Surface` > URL `?surface=` > `Credential.surface` > `Config.tool_surface`** 三级优先级独立路由，只读凭证在 `unified` 下自动标记 `readOnlyHint: true` 并强制只读沙箱。
+- **单进程多客户端动态提示词路由（`code` / `remote`）**：同一个 `reach serve` 进程可同时服务不同定位的客户端（例如本机 Claude Code 走 `code` 模式，远端服务器上的 Antigravity 走 `remote` 模式），按 **HTTP Header `X-Reach-Mode` > URL `?mode=` > `Credential.mode` > `Config.mode`** 三级优先级实时路由（`initialize.instructions`、首行环境锚点与 `tools.info()` 同步切换）。
 - **默认 YOLO + 三态 CWD 目录策略（`all` / `allow` / `deny`）**：
   - **`all`（新签默认）**：全目录放行（OS 账户权限内），**始终强制保留 Reach 自身保护**（`auth_file`、`state_dir`、`tickets_file`、`.lock`、可执行文件与 ConPTY DLL、`protected_paths`，以及禁止删除文件系统根目录）；
   - **`allow`（白名单）**：仅允许访问 `roots` 列表（对旧版 `credentials.json` 自动 fail-closed 兼容）；
@@ -68,7 +68,7 @@ flowchart LR
     subgraph Reach["Reach 1.0 (Rust)"]
         Http --> Guard["Host 校验 · Bearer 鉴权 · 限流 · Mode 路由 · 审计"]
         Admin --> Guard
-        Guard --> CM["Code Mode (QuickJS-NG / 可选 V8)<br/>Explore / Exec / Wait / Tasks / Cancel"]
+        Guard --> CM["Code Mode (QuickJS-NG / 可选 V8)<br/>split: Explore/Exec/Wait/Tasks/Cancel · unified: Exec/Wait/Tasks/Cancel"]
         CM -->|"Promise.all + inDir + Proxy"| Norm["确定性入参归一化 & 路径预清洗"]
         Norm --> Hand["Hand 统一执行核心 + 三态 Policy"]
         Hand --> Files["文件 / AST / 搜索 / 隐式 OCC / 补丁 / Recover"]
@@ -135,7 +135,8 @@ reach --config C:\Reach\local\config.json serve --background
       "url": "http://127.0.0.1:42373/mcp",
       "headers": {
         "Authorization": "Bearer reach_REPLACE_WITH_YOUR_KEY",
-        "X-Reach-Mode": "code"
+        "X-Reach-Mode": "code",
+        "X-Reach-Surface": "unified"
       }
     }
   }
@@ -191,14 +192,14 @@ Reach 拒绝直接绑定 `0.0.0.0`。要让云端或远端 VPS 上的 Agent 操�
 
 ---
 
-## 统一 5 工具接口与 Code Mode
+## 双工具暴露面与 Code Mode
 
-外层 MCP 接口按凭证 `scopes` 精确过滤，最多暴露 5 个审批友好的工具（底层 22 个原语均在 JS 沙箱中通过 `tools.*` 编排）：
+外层 MCP 接口按凭证 `scopes` 与 `ToolSurface`（`split` 默认 5 工具 / `unified` 4 工具单入口）精确过滤（底层 22 个原语均在 JS 沙箱中通过 `tools.*` 编排）：
 
 | 外层工具 | 审批属性 | 说明 |
 | :--- | :--- | :--- |
-| **`Explore`** | `readOnlyHint: true` | 只读 JS 编排沙箱（仅注入已授权只读 `tools.*`，客户端可放心自动放行） |
-| **`Exec`** | `readOnlyHint: false` | 全权限 JS 编排沙箱（增量复用 `Explore` 声明，仅追加写/执行/终端变更签名） |
+| **`Explore`** | `readOnlyHint: true` | 仅在 `split`（默认）模式暴露：只读 JS 编排沙箱（仅注入已授权只读 `tools.*`，客户端可放心自动放行） |
+| **`Exec`** | `readOnlyHint: false`（`unified` 只读凭证为 `true`） | JS 编排沙箱：`split` 下增量复用 `Explore` 声明；`unified` 下自包含暴露全部已授权 `tools.*`（可用 `config.tool_surface`、CLI `--surface unified`、`X-Reach-Surface: unified` 或 `?surface=unified` 启用） |
 | **`Wait`** | `readOnlyHint: true` | 纯只读续读已让出的 `Explore` / `Exec` Cell 输出（无终止能力） |
 | **`Tasks`** | `readOnlyHint: true` | 统一只读任务观测：无 `task_id` 列出近期任务；带 `task_id` 轮询状态、分页日志、`hint` 与 `error_context` |
 | **`Cancel`** | `readOnlyHint: false` | 统一终止入口：传 `cell_id` 强杀运行中的 JS Cell，或传 `task_id` 取消已归属的持久任务 |
@@ -238,7 +239,7 @@ return { updated: files.length, status: check.status, exit: check.exit_code, hin
 | `text(...args)` / `console.log(...)` / `return` | 显式输出文本；若整个脚本未调用任何输出函数而有非 `undefined` 返回值，自动格式化输出 |
 | `help(nameOrPrefix?)` / `ALL_TOOLS` | 同步按需查询完整 TS 签名与字段说明（覆盖冷区 `recover`/`info`/`input` 及前缀匹配） |
 | `image(item)` / `content(block)` | 输出原生 MCP 图片或 `ContentBlock`（支持 `data:` URI、`tools.read` 返回值；拒绝 `http(s)` 外链） |
-| `store(k, v)` / `load(k)` / `store_keys()` | 按 `credential_id` 隔离的跨轮 JSON 存储（同凭证内 `Explore` / `Exec` 共享；64 键 / 4 MiB） |
+| `store(k, v)` / `load(k)` / `store_keys()` | 按 `credential_id` 隔离的跨轮 JSON 存储（`split` 下 `Explore`/`Exec` 共享、`unified` 下跨 `Exec` cells 共享；64 键 / 4 MiB） |
 | `yield_control()` / `exit()` | 主动让出控制权返回 `cell_id`，或立即成功退出并保留 `store()` 写入 |
 | `setTimeout` / `clearTimeout` / `as_settled` / `stream_settled` / `performance.now()` | 异步定时、按完成顺序消费并发 Promise 与单调计时 |
 

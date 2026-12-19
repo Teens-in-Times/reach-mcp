@@ -962,6 +962,7 @@ async fn wave2_a2_single_arg_shortcuts_and_read_many_guard() {
                 enabled_tools: Arc::new(only_read),
                 stored_values: std::collections::HashMap::new(),
                 inputs: vec![],
+                tool_surface: crate::types::ToolSurface::Split,
             },
             &enabled_raw,
             Arc::new(std::sync::atomic::AtomicBool::new(false)),

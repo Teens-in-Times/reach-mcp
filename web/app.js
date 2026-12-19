@@ -71,6 +71,11 @@ const promptModeText = {
   remote: 'Remote',
 };
 
+const toolSurfaceText = {
+  split: '5-tool 拆分面',
+  unified: '4-tool 统一面',
+};
+
 const pathDrafts = {
   create: { all: '', allow: '', deny: '' },
   roots: { all: '', allow: '', deny: '' },
@@ -80,13 +85,26 @@ function formatPromptModeLabel(mode) {
   return Object.hasOwn(promptModeText, mode) ? promptModeText[mode] : mode;
 }
 
+function formatToolSurfaceLabel(surface) {
+  return Object.hasOwn(toolSurfaceText, surface) ? toolSurfaceText[surface] : surface;
+}
+
 function syncAutoPromptOption(form) {
   const autoOption = form.elements.prompt_mode?.querySelector('option[value="auto"]');
-  if (!autoOption) return;
-  if (snapshot?.effective_mode) {
-    autoOption.textContent = `跟随服务端默认（当前: ${formatPromptModeLabel(snapshot.effective_mode)}）`;
-  } else {
-    autoOption.textContent = '跟随服务端默认';
+  if (autoOption) {
+    if (snapshot?.effective_mode) {
+      autoOption.textContent = `跟随服务端默认（当前: ${formatPromptModeLabel(snapshot.effective_mode)}）`;
+    } else {
+      autoOption.textContent = '跟随服务端默认';
+    }
+  }
+  const autoSurfaceOption = form.elements.tool_surface?.querySelector('option[value="auto"]');
+  if (autoSurfaceOption) {
+    if (snapshot?.effective_surface) {
+      autoSurfaceOption.textContent = `跟随服务端默认（当前: ${formatToolSurfaceLabel(snapshot.effective_surface)}）`;
+    } else {
+      autoSurfaceOption.textContent = '跟随服务端默认';
+    }
   }
 }
 
@@ -321,6 +339,9 @@ function renderDiagnostics(s) {
     const hostSuffix = s.host_label ? ` · ${s.host_label}` : '';
     pills.push(`提示词: ${modeLabel}${hostSuffix}`);
   }
+  if (s.effective_surface) {
+    pills.push(`工具面: ${formatToolSurfaceLabel(s.effective_surface)}`);
+  }
   if (s.available_shells?.length) {
     pills.push(`Shell: ${s.available_shells.join(' / ')}`);
   }
@@ -398,6 +419,9 @@ function renderClients(s, now) {
     if (c.mode) {
       const modeLabel = Object.hasOwn(promptModeText, c.mode) ? `${promptModeText[c.mode]} 模式` : c.mode;
       tags.append(node('span', 'tag mode', modeLabel));
+    }
+    if (c.surface) {
+      tags.append(node('span', 'tag mode', formatToolSurfaceLabel(c.surface)));
     }
     if (c.revoked) {
       tags.append(node('span', 'tag revoked', '已撤销'));
@@ -568,6 +592,7 @@ function handleCreateClient(event) {
   const scopes = ACCESS_SCOPES[access] || ACCESS_SCOPES.yolo;
   const pathMode = form.elements.path_mode?.value || 'all';
   const promptMode = form.elements.prompt_mode?.value || 'auto';
+  const toolSurface = form.elements.tool_surface?.value || 'auto';
   const parsedRoots = parseRoots(form.elements.roots.value);
   if (pathMode !== 'all' && parsedRoots.length === 0) {
     setDialogError(
@@ -595,6 +620,9 @@ function handleCreateClient(event) {
       if (promptMode !== 'auto') {
         payload.mode = promptMode;
       }
+      if (toolSurface !== 'auto') {
+        payload.surface = toolSurface;
+      }
       const principal = form.elements.principal?.value.trim();
       if (principal) payload.principal = principal;
       const data = await api('/api/credentials', payload);
@@ -616,6 +644,7 @@ function handleSaveRoots(event) {
   const form = event.currentTarget;
   const pathMode = form.elements.path_mode?.value || 'all';
   const promptMode = form.elements.prompt_mode?.value || 'auto';
+  const toolSurface = form.elements.tool_surface?.value || 'auto';
   const parsedRoots = parseRoots(form.elements.roots.value);
   if (pathMode !== 'all' && parsedRoots.length === 0) {
     setDialogError(
@@ -631,6 +660,7 @@ function handleSaveRoots(event) {
       const payload = {
         path_mode: pathMode,
         mode: promptMode,
+        surface: toolSurface,
       };
       if (pathMode === 'allow') {
         payload.roots = parsedRoots;
@@ -639,7 +669,7 @@ function handleSaveRoots(event) {
       }
       await api(`/api/credentials/${encodeURIComponent(editingRootsId)}/roots`, payload);
       $('roots-dialog').close();
-      toast('访问策略已更新（路径策略即时生效，提示词模式需客户端重连或刷新工具列表）');
+      toast('访问策略已更新（路径策略即时生效，提示词模式与工具暴露面需客户端重连或刷新工具列表）');
       await refresh();
     },
     'roots-error'
@@ -661,6 +691,9 @@ function handleClientAction(event) {
     syncAutoPromptOption(form);
     form.elements.path_mode.value = pathMode;
     form.elements.prompt_mode.value = client.mode || 'auto';
+    if (form.elements.tool_surface) {
+      form.elements.tool_surface.value = client.surface || 'auto';
+    }
     const defaultRoots = snapshot.default_cwd ? [snapshot.default_cwd] : [];
     pathDrafts.roots = {
       all: '',
@@ -726,6 +759,9 @@ function bindEvents() {
     form.elements.access.value = 'yolo';
     form.elements.path_mode.value = 'all';
     form.elements.prompt_mode.value = 'auto';
+    if (form.elements.tool_surface) {
+      form.elements.tool_surface.value = 'auto';
+    }
     pathDrafts.create = { all: '', allow: snapshot?.default_cwd || '', deny: '' };
     form.elements.roots.value = '';
     form.dataset.activePathMode = 'all';

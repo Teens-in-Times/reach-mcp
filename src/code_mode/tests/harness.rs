@@ -31,6 +31,7 @@ impl TestEnv {
             js_engine,
             default_max_output_tokens: None,
             mode: Default::default(),
+            tool_surface: Default::default(),
             host_label: None,
         };
         let hand = Hand::open(cfg).unwrap();
@@ -62,6 +63,8 @@ impl TestEnv {
             denied_paths: vec![],
             prompt_mode: None,
             request_prompt_mode: None,
+            tool_surface: None,
+            request_tool_surface: None,
         }
     }
 }

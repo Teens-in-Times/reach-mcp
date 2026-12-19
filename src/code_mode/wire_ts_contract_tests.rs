@@ -495,6 +495,7 @@ fn wire_info_matches_ts_declaration() {
         roots: vec![PathBuf::from("/tmp")],
         denied_paths: vec![PathBuf::from("/etc")],
         prompt_mode: PromptMode::Code,
+        tool_surface: crate::types::ToolSurface::Split,
         host_label: Some("dev-box".into()),
         principal: "local".into(),
         scopes: vec!["read".into(), "write".into()],

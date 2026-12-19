@@ -216,6 +216,33 @@ test("wrapTools ignores Set.prototype pollution for mutatingOrExecTools", () => 
   );
 });
 
+test("wrapTools omits Explore/Exec advice in unified read-only cells", () => {
+  const { context, exports } = createSandbox({
+    tools: { read: () => "ok" },
+    allTools: [{ name: "read", signature: "read()", description: "read", read_only: true }],
+  });
+  exports.wrapTools(["shell", "write"], "unified");
+
+  assert.throws(
+    () => vm.runInContext("tools.shell", context),
+    (err) =>
+      err.name === "TypeError" &&
+      err.message.includes("read-only cell under current scopes") &&
+      !err.message.includes("Explore") &&
+      !err.message.includes("use the Exec tool"),
+  );
+
+  assert.throws(
+    () => vm.runInContext("tools.write_file", context),
+    (err) =>
+      err.name === "TypeError" &&
+      err.message.includes("tools.write") &&
+      err.message.includes("read-only cell under current scopes") &&
+      !err.message.includes("Explore") &&
+      !err.message.includes("use the Exec tool"),
+  );
+});
+
 test("as_settled, stream_settled, and emitReturnValue work as expected", async () => {
   const { context, exports, emittedText } = createSandbox();
 

@@ -232,9 +232,7 @@ pub(crate) fn run_warm_isolate(
             oom_flag: Arc::clone(&oom_flag),
             unhandled_rejections: UnhandledRejections::default(),
         });
-        if let Err(err) =
-            install_cell_wrappers(scope, hooks.wrap_tools, hooks.install_inputs, &spec.inputs)
-        {
+        if let Err(err) = install_cell_wrappers(scope, hooks, &spec.inputs, spec.tool_surface) {
             send_result(scope, Some(err));
             false
         } else {
@@ -431,9 +429,9 @@ fn get_helper_hook<'s>(
 }
 fn install_cell_wrappers<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    wrap_tools: v8::Local<'s, v8::Function>,
-    install_inputs: v8::Local<'s, v8::Function>,
+    hooks: HelperHooks<'s>,
     inputs: &[(String, String)],
+    tool_surface: crate::types::ToolSurface,
 ) -> Result<(), String> {
     {
         tc!(tc = scope);
@@ -444,9 +442,11 @@ fn install_cell_wrappers<'s>(
             let s = v8::String::new(&tc, name).ok_or("alloc mutating tool name")?;
             mutating_arr.set_index(&tc, i as u32, s.into());
         }
+        let surf = v8::String::new(&tc, tool_surface.as_str()).ok_or("alloc tool surface")?;
         let recv = v8::undefined(&tc).into();
-        wrap_tools
-            .call(&tc, recv, &[mutating_arr.into()])
+        hooks
+            .wrap_tools
+            .call(&tc, recv, &[mutating_arr.into(), surf.into()])
             .ok_or_else(|| "wrap `tools` proxy".to_string())?;
     }
     let null = v8::null(scope);
@@ -464,7 +464,8 @@ fn install_cell_wrappers<'s>(
     tc!(tc = scope);
     tc.set_verbose(false);
     let recv = v8::undefined(&tc).into();
-    install_inputs
+    hooks
+        .install_inputs
         .call(&tc, recv, &[obj.into()])
         .ok_or_else(|| "install `INPUTS` proxy".to_string())?;
     Ok(())

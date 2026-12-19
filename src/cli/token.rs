@@ -1,5 +1,7 @@
 //! Credential management subcommands (`token issue|list|revoke|roots`).
-use super::args::{TokenCommand, parse_cli_path_mode, parse_cli_prompt_mode};
+use super::args::{
+    TokenCommand, parse_cli_path_mode, parse_cli_prompt_mode, parse_cli_tool_surface,
+};
 use anyhow::{Context, Result};
 use reach_mcp::policy::{dedupe_roots, root_key};
 use reach_mcp::{Config, auth::Store};
@@ -43,6 +45,7 @@ pub(crate) fn cmd_token(config: &Config, command: TokenCommand) -> Result<()> {
             roots,
             denied_paths,
             mode,
+            surface,
         } => token_issue(
             config,
             &mut store,
@@ -56,6 +59,7 @@ pub(crate) fn cmd_token(config: &Config, command: TokenCommand) -> Result<()> {
                 roots,
                 denied_paths,
                 mode,
+                surface,
             },
         ),
         TokenCommand::List => token_list(&store),
@@ -68,6 +72,7 @@ pub(crate) fn cmd_token(config: &Config, command: TokenCommand) -> Result<()> {
             remove,
             denied_paths,
             mode,
+            surface,
         } => token_roots(
             config,
             &mut store,
@@ -79,6 +84,7 @@ pub(crate) fn cmd_token(config: &Config, command: TokenCommand) -> Result<()> {
                 remove,
                 denied_paths,
                 mode,
+                surface,
             },
         ),
     }
@@ -94,6 +100,7 @@ struct IssueParams {
     roots: Vec<PathBuf>,
     denied_paths: Vec<PathBuf>,
     mode: Option<String>,
+    surface: Option<String>,
 }
 
 struct RootsParams {
@@ -104,6 +111,7 @@ struct RootsParams {
     remove: Vec<PathBuf>,
     denied_paths: Vec<PathBuf>,
     mode: Option<String>,
+    surface: Option<String>,
 }
 
 fn resolve_issue_policy(
@@ -185,6 +193,10 @@ fn token_issue(config: &Config, store: &mut Store, params: IssueParams) -> Resul
         Some(raw) => parse_cli_prompt_mode(raw)?,
         None => None,
     };
+    let parsed_surface = match params.surface.as_deref() {
+        Some(raw) => parse_cli_tool_surface(raw)?,
+        None => None,
+    };
     let (resolved_path_mode, final_roots, final_denied) = resolve_issue_policy(
         &config.default_cwd,
         params.path_mode.as_deref(),
@@ -202,8 +214,10 @@ fn token_issue(config: &Config, store: &mut Store, params: IssueParams) -> Resul
     cred.roots = final_roots;
     cred.denied_paths = final_denied;
     cred.mode = parsed_mode;
+    cred.surface = parsed_surface;
     let scopes_summary = cred.scopes.join(",");
     let mode_summary = parsed_mode.map_or("auto", |m| m.as_str());
+    let surface_summary = parsed_surface.map_or("auto", |s| s.as_str());
     if let Some(file) = params.token_file {
         write_token_file_and_save(&file, &token, store, &config.auth_file)?;
         println!(
@@ -216,7 +230,7 @@ fn token_issue(config: &Config, store: &mut Store, params: IssueParams) -> Resul
         println!("{token}");
     }
     eprintln!(
-        "Issued credential {id}: path_mode={}, scopes={scopes_summary}, mode={mode_summary}",
+        "Issued credential {id}: path_mode={}, scopes={scopes_summary}, mode={mode_summary}, surface={surface_summary}",
         resolved_path_mode.as_str()
     );
     Ok(())
@@ -236,6 +250,7 @@ fn token_list(store: &Store) -> Result<()> {
                 "roots": c.roots,
                 "denied_paths": c.denied_paths,
                 "mode": c.mode,
+                "surface": c.surface,
                 "created_at": c.created_at,
                 "expires_at": c.expires_at,
                 "revoked": c.revoked
@@ -360,7 +375,7 @@ fn token_roots(config: &Config, store: &mut Store, params: RootsParams) -> Resul
         || !params.add.is_empty()
         || !params.remove.is_empty()
         || !params.denied_paths.is_empty();
-    if !has_path_change && params.mode.is_none() {
+    if !has_path_change && params.mode.is_none() && params.surface.is_none() {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
@@ -368,6 +383,7 @@ fn token_roots(config: &Config, store: &mut Store, params: RootsParams) -> Resul
                 "roots": cred.roots,
                 "denied_paths": cred.denied_paths,
                 "mode": cred.mode,
+                "surface": cred.surface,
             }))?
         );
         return Ok(());
@@ -386,11 +402,15 @@ fn token_roots(config: &Config, store: &mut Store, params: RootsParams) -> Resul
     if let Some(raw_mode) = params.mode.as_deref() {
         cred.mode = parse_cli_prompt_mode(raw_mode)?;
     }
+    if let Some(raw_surface) = params.surface.as_deref() {
+        cred.surface = parse_cli_tool_surface(raw_surface)?;
+    }
     let summary = serde_json::json!({
         "path_mode": cred.effective_path_mode(),
         "roots": cred.roots,
         "denied_paths": cred.denied_paths,
         "mode": cred.mode,
+        "surface": cred.surface,
     });
     store.save(&config.auth_file)?;
     println!(

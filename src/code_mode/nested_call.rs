@@ -293,6 +293,10 @@ pub(super) async fn execute_nested_tool_call(
         p.request_prompt_mode = Some(mode);
         p.prompt_mode = Some(mode);
     }
+    // Preserve per-request HTTP tool surface override (X-Reach-Surface / ?surface=) across nested tool calls.
+    if let Some(surface) = call.fallback_principal.request_tool_surface {
+        p.request_tool_surface = Some(surface);
+    }
     if !p.allows(&call.op_name)
         || (call.read_only && !call.hand.code_mode().is_read_only_op(&call.op_name))
     {

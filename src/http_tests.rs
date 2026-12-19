@@ -42,6 +42,7 @@ fn fixture(rate: u32) -> Fixture {
         js_engine: Default::default(),
         default_max_output_tokens: None,
         mode: Default::default(),
+        tool_surface: Default::default(),
         host_label: None,
     };
     let hand = Hand::open(config).unwrap();
@@ -1312,6 +1313,7 @@ async fn restricted_credential_cwd_outside_root_and_protected_is_denied_over_htt
         js_engine: Default::default(),
         default_max_output_tokens: None,
         mode: Default::default(),
+        tool_surface: Default::default(),
         host_label: None,
     };
     let hand = Hand::open(config).unwrap();
@@ -1514,6 +1516,7 @@ async fn default_cwd_preference_matches_initialize_info_and_relative_read() {
             js_engine: Default::default(),
             default_max_output_tokens: None,
             mode: Default::default(),
+            tool_surface: Default::default(),
             host_label: None,
         };
         let hand = Hand::open(config).unwrap();
@@ -1865,6 +1868,7 @@ async fn http_per_client_prompt_mode_routing_precedence_and_validation() {
         js_engine: Default::default(),
         default_max_output_tokens: None,
         mode: crate::ServerMode::Auto,
+        tool_surface: Default::default(),
         host_label: Some("lab-win".into()),
     };
     let hand = Hand::open(config).unwrap();
@@ -2116,6 +2120,7 @@ async fn http_path_mode_all_deny_and_self_protection_enforcement() {
         js_engine: Default::default(),
         default_max_output_tokens: None,
         mode: Default::default(),
+        tool_surface: Default::default(),
         host_label: None,
     };
     let hand = Hand::open(config).unwrap();
@@ -2234,6 +2239,7 @@ async fn http_cleaned_path_uri_tilde_whitespace_still_enforces_policy() {
         js_engine: Default::default(),
         default_max_output_tokens: None,
         mode: Default::default(),
+        tool_surface: Default::default(),
         host_label: None,
     };
     let hand = Hand::open(config).unwrap();
@@ -2657,5 +2663,350 @@ async fn p0_tool_responses_omit_structured_content_across_all_outer_tools() {
     assert!(
         txt.starts_with("[Shell cancelled ") && txt.contains(&shell_tid),
         "{txt}"
+    );
+}
+
+#[tokio::test]
+async fn http_tool_surface_precedence_isolation_and_readonly_sandbox_enforcement() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let state_dir = dir.path().join("state");
+    let auth_file = dir.path().join("credentials.json");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let sample_file = workspace.join("hello.txt");
+    std::fs::write(&sample_file, "hello unified\n").unwrap();
+
+    let mut store = Store::default();
+    let (_split_id, tok_split) = store
+        .issue("client-split", "Split", vec!["*".into()], None)
+        .unwrap();
+    let (unified_id, tok_unified) = store
+        .issue("client-unified", "Unified", vec!["*".into()], None)
+        .unwrap();
+    store.credentials.get_mut(&unified_id).unwrap().surface = Some(crate::ToolSurface::Unified);
+    let (ro_id, tok_ro_unified) = store
+        .issue("client-ro", "ReadOnly", vec!["read".into()], None)
+        .unwrap();
+    store.credentials.get_mut(&ro_id).unwrap().surface = Some(crate::ToolSurface::Unified);
+    store.save(&auth_file).unwrap();
+
+    let config = Config {
+        listen: "127.0.0.1:42373".parse().unwrap(),
+        auth_file,
+        default_cwd: workspace.clone(),
+        state_dir,
+        ssh: None,
+        requests_per_minute: 240,
+        admin: None,
+        protected_paths: vec![],
+        shell: crate::ShellKind::Auto,
+        exec_limits: Default::default(),
+        durability: Default::default(),
+        js_engine: Default::default(),
+        default_max_output_tokens: None,
+        mode: crate::ServerMode::Auto,
+        tool_surface: crate::ToolSurface::Split,
+        host_label: Some("lab-box".into()),
+    };
+    let hand = Hand::open(config).unwrap();
+    let app = crate::http::router(hand, CancellationToken::new());
+
+    async fn call_mcp_surface(
+        app: &axum::Router,
+        uri: &str,
+        token: Option<&str>,
+        surface_headers: &[&str],
+        method: &str,
+        params: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(axum::http::header::HOST, "127.0.0.1:42373")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .header(
+                axum::http::header::ACCEPT,
+                "application/json, text/event-stream",
+            );
+        if let Some(tok) = token {
+            req = req.header(axum::http::header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        for h in surface_headers {
+            req = req.header("x-reach-surface", *h);
+        }
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let resp = app
+            .clone()
+            .oneshot(req.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    let tool_names = |resp: &serde_json::Value| -> Vec<String> {
+        resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // 1. Same-process per-credential isolation: split sees 5 tools, unified sees 4 tools.
+    let (s, list_split) =
+        call_mcp_surface(&app, "/mcp", Some(&tok_split), &[], "tools/list", json!({})).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        tool_names(&list_split),
+        vec!["Explore", "Exec", "Wait", "Tasks", "Cancel"]
+    );
+
+    let (s, list_unified) = call_mcp_surface(
+        &app,
+        "/mcp",
+        Some(&tok_unified),
+        &[],
+        "tools/list",
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        tool_names(&list_unified),
+        vec!["Exec", "Wait", "Tasks", "Cancel"]
+    );
+
+    // 2. 3-tier precedence: X-Reach-Surface > ?surface= > Credential.surface > Config.tool_surface.
+    // Query overrides default split -> unified.
+    let (s, q_unified) = call_mcp_surface(
+        &app,
+        "/mcp?surface=unified",
+        Some(&tok_split),
+        &[],
+        "tools/list",
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        tool_names(&q_unified),
+        vec!["Exec", "Wait", "Tasks", "Cancel"]
+    );
+
+    // Header (`split`) overrides query (`unified`) and credential (`unified`).
+    let (s, h_split) = call_mcp_surface(
+        &app,
+        "/mcp?surface=unified",
+        Some(&tok_unified),
+        &["split"],
+        "tools/list",
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        tool_names(&h_split),
+        vec!["Explore", "Exec", "Wait", "Tasks", "Cancel"]
+    );
+
+    // Header `inherit` / `auto` falls through to credential (`unified`).
+    let (s, h_inherit) = call_mcp_surface(
+        &app,
+        "/mcp",
+        Some(&tok_unified),
+        &["inherit"],
+        "tools/list",
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        tool_names(&h_inherit),
+        vec!["Exec", "Wait", "Tasks", "Cancel"]
+    );
+
+    // 3. Invalid & duplicate headers/query return 400 after auth (401 before auth).
+    let (s, _) = call_mcp_surface(
+        &app,
+        "/mcp?surface=bogus",
+        None,
+        &[],
+        "tools/list",
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _) = call_mcp_surface(
+        &app,
+        "/mcp?surface=bogus",
+        Some(&tok_split),
+        &[],
+        "tools/list",
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = call_mcp_surface(
+        &app,
+        "/mcp",
+        Some(&tok_split),
+        &["bogus"],
+        "tools/list",
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = call_mcp_surface(
+        &app,
+        "/mcp",
+        Some(&tok_split),
+        &["split", "unified"],
+        "tools/list",
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = call_mcp_surface(
+        &app,
+        "/mcp?surface=split&surface=unified",
+        Some(&tok_split),
+        &[],
+        "tools/list",
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // 4. Unified rejects calling `Explore`.
+    let (s, explore_err) = call_mcp_surface(
+        &app,
+        "/mcp",
+        Some(&tok_unified),
+        &[],
+        "tools/call",
+        json!({"name": "Explore", "arguments": {"code": "return 1;"}}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        explore_err.get("error").is_some(),
+        "Unified Explore call must fail with JSON-RPC error: {explore_err}"
+    );
+
+    // 5. Unified `*` Exec runs both read + shell and reports `tool_surface: "unified"` in tools.info().
+    let (s, exec_res) = call_mcp_surface(
+        &app,
+        "/mcp",
+        Some(&tok_unified),
+        &[],
+        "tools/call",
+        json!({
+            "name": "Exec",
+            "arguments": {
+                "code": "const f = await tools.read({path: 'hello.txt', raw: true}); const sh = await tools.shell({command: 'echo ok-shell'}); const i = await tools.info({}); return {text: f.text.trim(), sh: sh.stdout.trim(), surface: i.tool_surface};"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let exec_txt = exec_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(exec_txt.contains("hello unified"), "{exec_txt}");
+    assert!(exec_txt.contains("ok-shell"), "{exec_txt}");
+    assert!(
+        exec_txt.contains("\"surface\":\"unified\"")
+            || exec_txt.contains("\"surface\": \"unified\""),
+        "{exec_txt}"
+    );
+
+    // Also verify per-request header override propagates to tools.info() on a split credential.
+    let (s, req_override_res) = call_mcp_surface(
+        &app,
+        "/mcp",
+        Some(&tok_split),
+        &["unified"],
+        "tools/call",
+        json!({
+            "name": "Exec",
+            "arguments": {
+                "code": "const i = await tools.info({}); text(JSON.stringify({ tool_surface: i.tool_surface }));"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let override_txt = req_override_res["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        override_txt.contains("\"tool_surface\":\"unified\""),
+        "{override_txt}"
+    );
+
+    // 6. Read-only credential in Unified: Exec has readOnlyHint=true, allows read, rejects shell/write.
+    let (s, ro_list) = call_mcp_surface(
+        &app,
+        "/mcp",
+        Some(&tok_ro_unified),
+        &[],
+        "tools/list",
+        json!({}),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(tool_names(&ro_list), vec!["Exec", "Wait", "Cancel"]);
+    assert_eq!(
+        ro_list["result"]["tools"][0]["annotations"]["readOnlyHint"],
+        json!(true)
+    );
+
+    let (s, ro_read) = call_mcp_surface(
+        &app,
+        "/mcp",
+        Some(&tok_ro_unified),
+        &[],
+        "tools/call",
+        json!({
+            "name": "Exec",
+            "arguments": {"code": "const f = await tools.read({path: 'hello.txt', raw: true}); return f.text.trim();"}
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_ne!(ro_read["result"]["isError"], json!(true), "{ro_read}");
+    assert!(
+        ro_read["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("hello unified"),
+        "{ro_read}"
+    );
+
+    let (s, ro_shell) = call_mcp_surface(
+        &app,
+        "/mcp",
+        Some(&tok_ro_unified),
+        &[],
+        "tools/call",
+        json!({
+            "name": "Exec",
+            "arguments": {"code": "return await tools.shell({command: 'echo forbidden'});"}
+        }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(ro_shell["result"]["isError"], json!(true), "{ro_shell}");
+    let ro_shell_txt = ro_shell["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        ro_shell_txt.contains("read-only cell under current scopes"),
+        "{ro_shell_txt}"
+    );
+    assert!(
+        !ro_shell_txt.contains("Explore") && !ro_shell_txt.contains("use the Exec tool"),
+        "Unified read-only error must not leak Explore/Exec advice: {ro_shell_txt}"
     );
 }

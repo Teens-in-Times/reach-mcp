@@ -150,7 +150,7 @@ fn return_ts_type(kind: OperationKind) -> &'static str {
         }
         OperationKind::Input => "{task_id:string;accepted_bytes:number;stdin_closed:boolean}",
         OperationKind::Info => {
-            "{server:string;version:string;os:string;shell:string;available_shells:string[];default_cwd:string;path_mode:\"all\"|\"allow\"|\"deny\";roots:string[];denied_paths?:string[];prompt_mode:\"code\"|\"remote\";host_label?:string;principal:string;scopes:string[];js_engine:string;stateless_http:boolean;pty:boolean;terminal_backend:{available:boolean;implementation:string;alternate_screen:boolean;process_tree_owned_before_start:boolean;error?:string}}"
+            "{server:string;version:string;os:string;shell:string;available_shells:string[];default_cwd:string;path_mode:\"all\"|\"allow\"|\"deny\";roots:string[];denied_paths?:string[];prompt_mode:\"code\"|\"remote\";tool_surface:\"split\"|\"unified\";host_label?:string;principal:string;scopes:string[];js_engine:string;stateless_http:boolean;pty:boolean;terminal_backend:{available:boolean;implementation:string;alternate_screen:boolean;process_tree_owned_before_start:boolean;error?:string}}"
         }
         OperationKind::Write
         | OperationKind::Edit
@@ -563,7 +563,7 @@ pub fn render_tool_description_with_env(
 }
 
 pub fn render_tool_description_with_env_and_mode(
-    _tool_name: &str,
+    tool_name: &str,
     specs: &[ToolSpecEntry],
     read_only: bool,
     default_cwd: Option<&Path>,
@@ -629,15 +629,21 @@ pub fn render_tool_description_with_env_and_mode(
     }
     let (rw_tips, has_mut) = capability_tips(specs, !read_only);
 
+    let store_scope = if tool_name == "Explore" {
+        "Explore/Exec"
+    } else {
+        "cells"
+    };
     let mut out = format!(
         concat!(
             "{env_line}{scope_line} Call tools.*; cwd is stateless & must exist. Rejects Error(.code,.recovery).\n",
-            "- Helpers: INPUTS (missing throws ReferenceError, max 64/256B/8MiB); store(k,v)/load(k)/store_keys() shared across Explore/Exec; text(...args)/console.log; image({{data,mime_type}}|data: URI); help(name?).\n",
+            "- Helpers: INPUTS (missing throws ReferenceError, max 64/256B/8MiB); store(k,v)/load(k)/store_keys() shared across {store_scope}; text(...args)/console.log; image({{data,mime_type}}|data: URI); help(name?).\n",
             "{read_tips}{rw_tips}\n",
             "```ts\n",
         ),
         env_line = env_line,
         scope_line = scope_line,
+        store_scope = store_scope,
         read_tips = read_tips,
         rw_tips = rw_tips,
     );
@@ -670,8 +676,14 @@ pub fn render_exec_incremental_description(
 }
 
 pub fn render_wait_description() -> String {
-    "Wait on a yielded `Explore`/`Exec` cell for new output or final result. Call `Cancel({ cell_id })` to stop."
-        .to_string()
+    render_wait_description_for_surface(crate::types::ToolSurface::Split)
+}
+
+pub fn render_wait_description_for_surface(surface: crate::types::ToolSurface) -> String {
+    match surface {
+        crate::types::ToolSurface::Split => "Wait on a yielded `Explore`/`Exec` cell for new output or final result. Call `Cancel({ cell_id })` to stop.".to_string(),
+        crate::types::ToolSurface::Unified => "Wait on a yielded `Exec` cell for new output or final result. Call `Cancel({ cell_id })` to stop.".to_string(),
+    }
 }
 
 fn semantic_field_type(

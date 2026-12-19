@@ -242,7 +242,7 @@ fn run_quickjs_cell(
             state: &state,
         };
 
-        let emit_return_fn = match install_globals(&ctx, &state, &spec.inputs) {
+        let emit_return_fn = match install_globals(&ctx, &state, &spec.inputs, spec.tool_surface) {
             Ok(f) => f,
             Err(err) => {
                 state.borrow_mut().send_result(Some(err));
@@ -930,6 +930,7 @@ fn install_globals<'js>(
     ctx: &Ctx<'js>,
     state: &Rc<RefCell<QjsState<'js>>>,
     inputs: &[(String, String)],
+    tool_surface: crate::types::ToolSurface,
 ) -> Result<Function<'js>, String> {
     let global = ctx.globals();
     for forbidden in FORBIDDEN_GLOBALS {
@@ -957,7 +958,7 @@ fn install_globals<'js>(
         {
             mutating_arr.set(i, name)?;
         }
-        wrap_tools_fn.call::<_, ()>((mutating_arr,))?;
+        wrap_tools_fn.call::<_, ()>((mutating_arr, tool_surface.as_str()))?;
 
         let raw_inputs = Object::new_proto(ctx.clone(), None)?;
         for (k, v) in inputs {

@@ -71,7 +71,7 @@
         <div class="section-heading">
           <div>
             <h2>客户端钥匙</h2>
-            <p class="muted small">一个 agent 或会话一把钥匙。默认 YOLO 全权限 + 全目录放行，支持热更新目录策略与提示词模式。</p>
+            <p class="muted small">一个 agent 或会话一把钥匙。默认 YOLO 全权限 + 全目录放行，支持热更新目录策略、提示词模式与工具暴露面。</p>
           </div>
           <button id="new-client" class="primary" type="button"><span>＋</span> 添加客户端</button>
         </div>
@@ -157,6 +157,15 @@
         </label>
       </div>
 
+      <label>
+        工具暴露面
+        <select name="tool_surface">
+          <option value="auto" selected>跟随服务端默认</option>
+          <option value="split">拆分 5-tool 审批面（Explore + Exec + Wait + Tasks + Cancel）</option>
+          <option value="unified">统一 4-tool YOLO 单入口（Exec + Wait + Tasks + Cancel）</option>
+        </select>
+      </label>
+
       <label id="create-paths-field" hidden>
         <span id="create-paths-label">授权目录</span>
         <textarea name="roots" rows="2" spellcheck="false"></textarea>
@@ -186,7 +195,7 @@
       </div>
 
       <p class="help">
-        统一采用审批友好的 5 工具 Code Mode 暴露面：只读免审批组 <code>Explore</code> / <code>Wait</code> / <code>Tasks</code>，变更审批组 <code>Exec</code> / <code>Cancel</code>；凭证权限 scope 自动控制 JS 运行时内可见的 <code>tools.*</code> 能力。
+        支持 <code>split</code>（默认 5 工具审批面：<code>Explore</code> / <code>Exec</code> / <code>Wait</code> / <code>Tasks</code> / <code>Cancel</code>）与 <code>unified</code>（4 工具 YOLO 单入口：隐藏 <code>Explore</code>，由 <code>Exec</code> 自包含暴露全部已授权工具）；客户端亦可按请求使用 <code>X-Reach-Surface</code> 请求头或 <code>?surface=split|unified</code> 覆盖。
       </p>
 
       <p id="create-error" class="dialog-error" role="alert" hidden></p>
@@ -225,7 +234,15 @@
           </select>
         </label>
       </div>
-      <p class="help">路径策略保存后即时生效；提示词模式需客户端重新连接或刷新工具列表后生效。</p>
+      <label>
+        工具暴露面
+        <select name="tool_surface">
+          <option value="auto">跟随服务端默认</option>
+          <option value="split">拆分 5-tool 审批面（Explore + Exec）</option>
+          <option value="unified">统一 4-tool YOLO 单入口（Exec）</option>
+        </select>
+      </label>
+      <p class="help">路径策略保存后即时生效；提示词模式与工具暴露面需客户端重新连接或刷新工具列表后生效。</p>
       <label id="roots-paths-field" hidden>
         <span id="roots-paths-label">授权目录</span>
         <textarea name="roots" rows="4" spellcheck="false"></textarea>

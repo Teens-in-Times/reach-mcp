@@ -48,7 +48,7 @@ pub use schema::{
     DEFAULT_MAX_OUTPUT_TOKENS, DEFAULT_YIELD_TIME_MS, ToolSpecEntry, parse_exec_source,
     parse_exec_source_with_default, render_exec_incremental_description, render_tool_description,
     render_tool_description_with_env, render_tool_description_with_env_and_mode,
-    render_wait_description,
+    render_wait_description, render_wait_description_for_surface,
 };
 pub use types::{CellOutput, CellStatus, CodeModeHost, ExecArgs, InputEntry, WaitArgs};
 #[cfg(feature = "js-v8")]
@@ -434,6 +434,7 @@ impl CodeMode {
 
         let initial_store = snapshot_store(&self.stores, &store_key);
 
+        let tool_surface = hand.resolve_tool_surface(&principal);
         let terminated_flag = Arc::new(AtomicBool::new(false));
         let yield_queued = Arc::new(AtomicBool::new(false));
         let (event_tx, event_rx) = tokio_mpsc::unbounded_channel();
@@ -446,6 +447,7 @@ impl CodeMode {
                     enabled_tools: specs,
                     stored_values: initial_store,
                     inputs,
+                    tool_surface,
                 },
                 cached.raw_json.as_ref(),
                 Arc::clone(&terminated_flag),

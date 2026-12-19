@@ -656,6 +656,7 @@ mod tests {
             js_engine: Default::default(),
             default_max_output_tokens: None,
             mode: Default::default(),
+            tool_surface: Default::default(),
             host_label: None,
         }
     }
@@ -845,6 +846,8 @@ mod tests {
             denied_paths: vec![],
             prompt_mode: None,
             request_prompt_mode: None,
+            tool_surface: None,
+            request_tool_surface: None,
         };
 
         let p = make_principal(vec![root_a.clone(), root_b.clone()]);
@@ -936,6 +939,8 @@ mod tests {
             denied_paths: vec![],
             prompt_mode: None,
             request_prompt_mode: None,
+            tool_surface: None,
+            request_tool_surface: None,
         };
         assert_eq!(base.effective_default_cwd(&cfg, &p1), good_root);
 
@@ -955,6 +960,8 @@ mod tests {
             denied_paths: vec![],
             prompt_mode: None,
             request_prompt_mode: None,
+            tool_surface: None,
+            request_tool_surface: None,
         };
         assert!(Policy::with_base(&base, &cfg, &p2).is_err());
         assert_eq!(base.effective_default_cwd(&cfg, &p2), good_root);
@@ -969,6 +976,8 @@ mod tests {
             denied_paths: vec![],
             prompt_mode: None,
             request_prompt_mode: None,
+            tool_surface: None,
+            request_tool_surface: None,
         };
         assert_eq!(base.effective_default_cwd(&cfg, &p3), missing_root);
     }

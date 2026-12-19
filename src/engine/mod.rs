@@ -131,6 +131,11 @@ impl crate::code_mode::CodeModeHost for Hand {
         &self.code_mode
     }
 
+    fn resolve_tool_surface(&self, principal: &Principal) -> crate::types::ToolSurface {
+        self.config
+            .resolve_tool_surface(principal.request_tool_surface, principal.tool_surface)
+    }
+
     fn resolve_cwd_checked<'a>(
         &'a self,
         requested: Option<PathBuf>,

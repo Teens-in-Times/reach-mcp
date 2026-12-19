@@ -3,7 +3,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::PathBuf, sync::LazyLock};
 
-pub use crate::types::{Durability, ExecLimits, JsEngine, PromptMode, ShellKind};
+pub use crate::types::{Durability, ExecLimits, JsEngine, PromptMode, ShellKind, ToolSurface};
 
 impl ShellKind {
     /// Resolve `Auto` to a concrete shell installed on this host.
@@ -227,6 +227,8 @@ pub struct Config {
     pub default_max_output_tokens: Option<usize>,
     #[serde(default)]
     pub mode: ServerMode,
+    #[serde(default)]
+    pub tool_surface: ToolSurface,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_label: Option<String>,
 }
@@ -300,6 +302,18 @@ impl Config {
         request_mode
             .or(credential_mode)
             .unwrap_or_else(|| self.mode.resolve(self.ssh.is_some()))
+    }
+
+    /// Resolve effective tool surface with 3-tier precedence:
+    /// per-request (`X-Reach-Surface` / `?surface=`) > per-credential (`Credential.surface`) > server `Config.tool_surface`.
+    pub fn resolve_tool_surface(
+        &self,
+        request_surface: Option<ToolSurface>,
+        credential_surface: Option<ToolSurface>,
+    ) -> ToolSurface {
+        request_surface
+            .or(credential_surface)
+            .unwrap_or(self.tool_surface)
     }
 
     /// Human-readable host identifier displayed in `Remote` prompt mode.

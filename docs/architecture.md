@@ -23,9 +23,16 @@ capacity and process-state preconditions are runtime checks, not model hints.
 The initialized guide resolves generated schema references, sums and optional
 fields; detailed schema remains discoverable without repetition in every result.
 
-Reach exposes a unified, approval-friendly 5-tool Code Mode MCP surface
-filtered by credential scopes: read-only `Explore`, `Wait`, and `Tasks`
-(`readOnlyHint: true`), plus mutating `Exec` and `Cancel` (`readOnlyHint: false`).
+Reach exposes a configurable Code Mode MCP surface (`ToolSurface`, resolved via
+3-tier precedence: per-request `X-Reach-Surface` / `?surface=` > per-credential
+`Credential.surface` > server `Config.tool_surface`), filtered by credential scopes:
+- `split` (default): approval-friendly 5-tool surface with read-only `Explore`,
+  `Wait`, and `Tasks` (`readOnlyHint: true`), plus mutating `Exec` and `Cancel`
+  (`readOnlyHint: false`).
+- `unified` (recommended for YOLO/auto-approve agents): 4-tool single-entry
+  surface (`Exec`, `Wait`, `Tasks`, `Cancel`) hiding `Explore` so `Exec` is
+  self-contained (with `readOnlyHint: true` and a read-only sandbox when the
+  credential only grants read scopes).
 Legacy per-operation Native tool exposure and credential profiles are removed;
 all inner `tools.*` primitives and outer `Tasks`/`Cancel` calls dispatch the
 same typed `Operation`.

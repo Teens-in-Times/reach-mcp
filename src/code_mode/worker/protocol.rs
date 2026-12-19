@@ -32,6 +32,8 @@ pub(super) enum ParentInitOut<'a> {
         stored_values: Vec<(&'a str, &'a RawValue, usize)>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         inputs: Vec<(&'a str, &'a str)>,
+        #[serde(default)]
+        tool_surface: crate::types::ToolSurface,
     },
 }
 
@@ -48,6 +50,8 @@ pub(crate) enum ParentMsg {
         stored_values: Vec<(String, Box<RawValue>, usize)>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         inputs: Vec<(String, String)>,
+        #[serde(default)]
+        tool_surface: crate::types::ToolSurface,
     },
     ToolResponse {
         cell_seq: u64,

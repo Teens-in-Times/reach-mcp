@@ -47,6 +47,7 @@ pub(crate) fn cmd_init(
         js_engine: Default::default(),
         default_max_output_tokens: None,
         mode: Default::default(),
+        tool_surface: Default::default(),
         host_label: None,
     };
     if let Some(admin) = &c.admin {
@@ -71,6 +72,8 @@ pub(crate) fn cmd_catalog() -> Result<()> {
         denied_paths: vec![],
         prompt_mode: None,
         request_prompt_mode: None,
+        tool_surface: None,
+        request_tool_surface: None,
     };
     println!(
         "{}",
@@ -182,6 +185,10 @@ pub(crate) fn print_status(config: &Config) -> Result<()> {
             "configured": config.mode.as_str(),
             "effective": config.resolve_prompt_mode(None, None).as_str(),
             "host_label": config.effective_host_label(),
+        },
+        "tool_surface": {
+            "configured": config.tool_surface.as_str(),
+            "effective": config.resolve_tool_surface(None, None).as_str(),
         },
         "js_engine": config.js_engine.as_str(),
         "terminal_backend": backend,

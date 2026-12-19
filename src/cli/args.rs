@@ -89,11 +89,15 @@ pub(crate) enum TokenCommand {
         /// Client prompt mode override: `auto` (default), `code` (alias `local`), or `remote`.
         #[arg(long = "mode")]
         mode: Option<String>,
+        /// Client tool surface override: `auto`/`inherit` (default), `split` (5-tool), or `unified` (4-tool).
+        #[arg(long = "surface")]
+        surface: Option<String>,
     },
     List,
     Revoke {
         id: String,
     },
+    #[command(visible_alias = "update")]
     Roots {
         id: String,
         /// Switch path policy mode: `all`, `allow`, or `deny`.
@@ -110,6 +114,9 @@ pub(crate) enum TokenCommand {
         /// Update client prompt mode override (`auto`, `code`, or `remote`).
         #[arg(long = "mode")]
         mode: Option<String>,
+        /// Update client tool surface override (`auto`, `inherit`, `split`, or `unified`).
+        #[arg(long = "surface")]
+        surface: Option<String>,
     },
 }
 
@@ -126,6 +133,18 @@ pub(crate) fn parse_cli_prompt_mode(raw: &str) -> Result<Option<reach_mcp::confi
     reach_mcp::config::PromptMode::parse(trimmed)
         .map(Some)
         .with_context(|| format!("Invalid --mode '{raw}' (expected auto, code, local, or remote)"))
+}
+
+pub(crate) fn parse_cli_tool_surface(raw: &str) -> Result<Option<reach_mcp::types::ToolSurface>> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("inherit") {
+        return Ok(None);
+    }
+    reach_mcp::types::ToolSurface::parse(trimmed)
+        .map(Some)
+        .with_context(|| {
+            format!("Invalid --surface '{raw}' (expected auto, inherit, split, or unified)")
+        })
 }
 
 pub(crate) fn load_and_validate_config(

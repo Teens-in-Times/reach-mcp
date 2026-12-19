@@ -11,6 +11,7 @@
   },
   "requests_per_minute": 240,
   "mode": "auto",
+  "tool_surface": "split",
   "shell": "auto",
   "exec_limits": {
     "max_processes": 256,

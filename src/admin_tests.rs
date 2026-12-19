@@ -56,6 +56,7 @@ fn fixture_with_login_limit(login_limit: Option<usize>) -> Fixture {
         js_engine: Default::default(),
         default_max_output_tokens: None,
         mode: Default::default(),
+        tool_surface: Default::default(),
         host_label: None,
     };
     let hand = Hand::open(config.clone()).unwrap();
@@ -1203,4 +1204,197 @@ async fn admin_default_yolo_path_modes_prompt_mode_hot_update_and_rotate() {
             .await
             .is_ok()
     );
+}
+
+#[tokio::test]
+async fn admin_tool_surface_issue_hot_update_and_rotate() {
+    let f = fixture();
+    let (cookie, session, csrf) = login(&f).await;
+
+    // 1. /api/state exposes server tool_surface and effective_surface.
+    let (s, state, _) = request(
+        &f,
+        "/api/state",
+        None,
+        Some(&cookie),
+        Some(&session),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert_eq!(state["tool_surface"], "split");
+    assert_eq!(state["effective_surface"], "split");
+
+    // 2. Issue a client with surface: "unified".
+    let (s, issued, _) = request(
+        &f,
+        "/api/credentials",
+        Some(json!({
+            "label": "YOLO Unified",
+            "surface": "unified",
+            "ttl_hours": 24
+        })),
+        Some(&cookie),
+        Some(&session),
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200, "{issued}");
+    assert_eq!(issued["surface"], "unified");
+    let id = issued["id"].as_str().unwrap();
+    let token = issued["token"].as_str().unwrap();
+
+    let p = Store::load(&f.config.auth_file)
+        .unwrap()
+        .authenticate(token)
+        .unwrap();
+    assert_eq!(p.tool_surface, Some(crate::ToolSurface::Unified));
+    let crate::results::Reply::Info(info) =
+        f.hand.execute_for(&p, "Info", json!({})).await.unwrap()
+    else {
+        panic!("expected Info");
+    };
+    assert_eq!(info.tool_surface, crate::ToolSurface::Unified);
+
+    // 3. Reject invalid surface values.
+    let (s, _, _) = request(
+        &f,
+        &format!("/api/credentials/{id}/roots"),
+        Some(json!({"surface": "bogus"})),
+        Some(&cookie),
+        Some(&session),
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(s, 400);
+
+    // 4. Hot-update surface to "split" without restart.
+    let (s, upd_split, _) = request(
+        &f,
+        &format!("/api/credentials/{id}/roots"),
+        Some(json!({"surface": "split"})),
+        Some(&cookie),
+        Some(&session),
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200, "{upd_split}");
+    assert_eq!(upd_split["surface"], "split");
+    let p_split = Store::load(&f.config.auth_file)
+        .unwrap()
+        .authenticate(token)
+        .unwrap();
+    assert_eq!(p_split.tool_surface, Some(crate::ToolSurface::Split));
+
+    // 5. Hot-update back to "unified", then rotate and verify preservation.
+    let (s, _, _) = request(
+        &f,
+        &format!("/api/credentials/{id}/roots"),
+        Some(json!({"surface": "unified"})),
+        Some(&cookie),
+        Some(&session),
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+
+    let (s, rot, _) = request(
+        &f,
+        &format!("/api/credentials/{id}/rotate"),
+        Some(json!({})),
+        Some(&cookie),
+        Some(&session),
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200, "{rot}");
+    assert_eq!(rot["surface"], "unified");
+    let rot_id = rot["id"].as_str().unwrap();
+    let rot_tok = rot["token"].as_str().unwrap();
+    let p_rot = Store::load(&f.config.auth_file)
+        .unwrap()
+        .authenticate(rot_tok)
+        .unwrap();
+    assert_eq!(p_rot.tool_surface, Some(crate::ToolSurface::Unified));
+
+    // 6. Updating unrelated fields with `surface` omitted preserves existing `surface`.
+    let (s, upd_omit, _) = request(
+        &f,
+        &format!("/api/credentials/{rot_id}/roots"),
+        Some(json!({"path_mode": "all"})),
+        Some(&cookie),
+        Some(&session),
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(s, 200, "{upd_omit}");
+    assert_eq!(upd_omit["surface"], "unified");
+
+    // 7. Reject empty/whitespace `surface` on both issue and roots update.
+    let (s, _, _) = request(
+        &f,
+        "/api/credentials",
+        Some(json!({
+            "label": "empty-surface",
+            "surface": "   ",
+            "ttl_hours": 24,
+        })),
+        Some(&cookie),
+        Some(&session),
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(s, 400);
+    let (s, _, _) = request(
+        &f,
+        &format!("/api/credentials/{rot_id}/roots"),
+        Some(json!({"surface": ""})),
+        Some(&cookie),
+        Some(&session),
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(s, 400);
+
+    // 8. Hot-update rotated credential back to "auto", "inherit", and null (all clear override -> None).
+    for clear_val in [json!("auto"), json!("inherit"), json!(null)] {
+        let (s, _, _) = request(
+            &f,
+            &format!("/api/credentials/{rot_id}/roots"),
+            Some(json!({"surface": "unified"})),
+            Some(&cookie),
+            Some(&session),
+            Some(&csrf),
+            None,
+        )
+        .await;
+        assert_eq!(s, 200);
+
+        let (s, upd_clear, _) = request(
+            &f,
+            &format!("/api/credentials/{rot_id}/roots"),
+            Some(json!({"surface": clear_val})),
+            Some(&cookie),
+            Some(&session),
+            Some(&csrf),
+            None,
+        )
+        .await;
+        assert_eq!(s, 200, "{upd_clear}");
+        assert!(upd_clear["surface"].is_null(), "{upd_clear}");
+        let p_clear = Store::load(&f.config.auth_file)
+            .unwrap()
+            .authenticate(rot_tok)
+            .unwrap();
+        assert!(p_clear.tool_surface.is_none());
+    }
 }

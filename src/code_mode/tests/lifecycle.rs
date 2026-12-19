@@ -362,6 +362,7 @@ async fn phase2_shell_wait_inheritance_background_footnote_and_config_default_to
         js_engine: JsEngine::default(),
         default_max_output_tokens,
         mode: Default::default(),
+        tool_surface: Default::default(),
         host_label: None,
     };
     assert!(make_cfg(Some(127)).validate().is_err());
@@ -384,6 +385,8 @@ async fn phase2_shell_wait_inheritance_background_footnote_and_config_default_to
             denied_paths: vec![],
             prompt_mode: None,
             request_prompt_mode: None,
+            tool_surface: None,
+            request_tool_surface: None,
         }
     };
     let out_default = hand

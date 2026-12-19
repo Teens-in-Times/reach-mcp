@@ -527,6 +527,7 @@ mod tests {
             js_engine: Default::default(),
             default_max_output_tokens: None,
             mode: Default::default(),
+            tool_surface: Default::default(),
             host_label: None,
         };
         let base = BasePolicy::new(&cfg).unwrap();

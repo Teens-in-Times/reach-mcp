@@ -32,6 +32,9 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone, Copy, Debug)]
 struct RequestPromptMode(Option<crate::config::PromptMode>);
 
+#[derive(Clone, Copy, Debug)]
+struct RequestToolSurface(Option<crate::types::ToolSurface>);
+
 fn principal(ctx: &RequestContext<RoleServer>) -> Result<Principal, ErrorData> {
     let mut p = ctx
         .extensions
@@ -43,6 +46,9 @@ fn principal(ctx: &RequestContext<RoleServer>) -> Result<Principal, ErrorData> {
         p.request_prompt_mode = Some(req_mode);
         p.prompt_mode = Some(req_mode);
     }
+    if let Some(req_surface) = request_tool_surface(ctx) {
+        p.request_tool_surface = Some(req_surface);
+    }
     Ok(p)
 }
 
@@ -51,6 +57,13 @@ fn request_prompt_mode(ctx: &RequestContext<RoleServer>) -> Option<crate::config
         .get::<axum::http::request::Parts>()
         .and_then(|p| p.extensions.get::<RequestPromptMode>())
         .and_then(|m| m.0)
+}
+
+fn request_tool_surface(ctx: &RequestContext<RoleServer>) -> Option<crate::types::ToolSurface> {
+    ctx.extensions
+        .get::<axum::http::request::Parts>()
+        .and_then(|p| p.extensions.get::<RequestToolSurface>())
+        .and_then(|s| s.0)
 }
 
 fn parse_request_prompt_mode(
@@ -99,6 +112,57 @@ fn extract_request_prompt_mode(
         }
         if let Some(v) = mode_value {
             return parse_request_prompt_mode(v, QUERY_ERR);
+        }
+    }
+    Ok(None)
+}
+
+fn parse_request_tool_surface(
+    raw: &str,
+    err_msg: &'static str,
+) -> std::result::Result<Option<crate::types::ToolSurface>, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(err_msg);
+    }
+    if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("inherit") {
+        return Ok(None);
+    }
+    crate::types::ToolSurface::parse(trimmed)
+        .map(Some)
+        .ok_or(err_msg)
+}
+
+fn extract_request_tool_surface(
+    headers: &axum::http::HeaderMap,
+    uri: &axum::http::Uri,
+) -> std::result::Result<Option<crate::types::ToolSurface>, &'static str> {
+    const HEADER_ERR: &str =
+        "Invalid X-Reach-Surface header; expected 'auto', 'inherit', 'split', or 'unified'";
+    const QUERY_ERR: &str =
+        "Invalid surface query parameter; expected 'auto', 'inherit', 'split', or 'unified'";
+
+    let mut header_values = headers.get_all("x-reach-surface").iter();
+    if let Some(first) = header_values.next() {
+        if header_values.next().is_some() {
+            return Err("Duplicate X-Reach-Surface header; provide at most one value");
+        }
+        let s = first.to_str().map_err(|_| HEADER_ERR)?;
+        return parse_request_tool_surface(s, HEADER_ERR);
+    }
+    if let Some(query) = uri.query() {
+        let mut surface_value: Option<&str> = None;
+        for pair in query.split('&') {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            if k == "surface" {
+                if surface_value.is_some() {
+                    return Err("Duplicate surface query parameter; provide at most one value");
+                }
+                surface_value = Some(v);
+            }
+        }
+        if let Some(v) = surface_value {
+            return parse_request_tool_surface(v, QUERY_ERR);
         }
     }
     Ok(None)
@@ -215,6 +279,7 @@ impl Hand {
     fn decode_outer_op(
         &self,
         p: &Principal,
+        surface: crate::types::ToolSurface,
         name: &str,
         arguments: Value,
     ) -> crate::error::Result<OuterOp> {
@@ -225,10 +290,14 @@ impl Hand {
             "Explore" | "Exec" => {
                 let args: crate::code_mode::ExecArgs =
                     serde_json::from_value(arguments).map_err(decode_outer)?;
-                Ok(OuterOp::Exec {
-                    read_only: name == "Explore",
-                    args,
-                })
+                let read_only = if name == "Explore" {
+                    true
+                } else if surface == crate::types::ToolSurface::Unified {
+                    !catalog::has_mutating_scope(p)
+                } else {
+                    false
+                };
+                Ok(OuterOp::Exec { read_only, args })
             }
             "Wait" => {
                 let args: crate::code_mode::WaitArgs =
@@ -311,14 +380,18 @@ impl ServerHandler for Hand {
         let mode = self
             .config
             .resolve_prompt_mode(request_prompt_mode(&ctx), p.prompt_mode);
+        let surface = self
+            .config
+            .resolve_tool_surface(request_tool_surface(&ctx), p.tool_surface);
         let host_label =
             (mode == crate::config::PromptMode::Remote).then(|| self.config.effective_host_label());
-        info.instructions = Some(catalog::guide_with_mode(
+        info.instructions = Some(catalog::guide_with_mode_and_surface(
             &p,
             default_cwd.as_deref().unwrap_or(std::path::Path::new("")),
             self.config.shell,
             mode,
             host_label.as_deref(),
+            surface,
         ));
         Ok(info)
     }
@@ -332,15 +405,19 @@ impl ServerHandler for Hand {
         let mode = self
             .config
             .resolve_prompt_mode(request_prompt_mode(&ctx), p.prompt_mode);
+        let surface = self
+            .config
+            .resolve_tool_surface(request_tool_surface(&ctx), p.tool_surface);
         let host_label =
             (mode == crate::config::PromptMode::Remote).then(|| self.config.effective_host_label());
         Ok(ListToolsResult {
-            tools: catalog::exposed_with_env_and_mode(
+            tools: catalog::exposed_with_env_mode_and_surface(
                 &p,
                 default_cwd.as_deref(),
                 self.config.shell,
                 mode,
                 host_label.as_deref(),
+                surface,
             ),
             ..Default::default()
         })
@@ -359,7 +436,10 @@ impl ServerHandler for Hand {
         let started = Instant::now();
         let name = request.name.to_string();
         let arguments = Value::Object(request.arguments.unwrap_or_default());
-        if !catalog::exposes(&p, &name) {
+        let surface = self
+            .config
+            .resolve_tool_surface(request_tool_surface(&ctx), p.tool_surface);
+        if !catalog::exposes_with_surface(&p, surface, &name) {
             return Err(ErrorData::invalid_params(
                 "Tool is not exposed for this credential",
                 None,
@@ -368,7 +448,7 @@ impl ServerHandler for Hand {
         let audit_operation = name.clone();
         let request_ct = ctx.ct.clone();
         let outcome: crate::error::Result<(String, bool, Vec<ContentBlock>)> = async {
-            let outer_op = self.decode_outer_op(&p, &name, arguments)?;
+            let outer_op = self.decode_outer_op(&p, surface, &name, arguments)?;
             let (progress_stop, progress_task) =
                 spawn_progress_keepalive(&ctx, audit_operation.clone());
             let _progress_guard = progress_stop.clone().drop_guard();
@@ -558,7 +638,14 @@ async fn authenticate(State(guard): State<Guard>, mut request: Request, next: Ne
         Ok(mode) => mode,
         Err(msg) => return reject(StatusCode::BAD_REQUEST, msg, None),
     };
+    let req_surface = match extract_request_tool_surface(request.headers(), request.uri()) {
+        Ok(surface) => surface,
+        Err(msg) => return reject(StatusCode::BAD_REQUEST, msg, None),
+    };
     request.extensions_mut().insert(RequestPromptMode(req_mode));
+    request
+        .extensions_mut()
+        .insert(RequestToolSurface(req_surface));
     request.extensions_mut().insert(p);
     next.run(request).await
 }

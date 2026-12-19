@@ -44,6 +44,7 @@ fn open_worker_hand() -> (tempfile::TempDir, Hand, Principal, Principal) {
         js_engine: Default::default(),
         default_max_output_tokens: None,
         mode: Default::default(),
+        tool_surface: Default::default(),
         host_label: None,
     };
     let worker_exe = PathBuf::from(env!("CARGO_BIN_EXE_reach"));
@@ -57,6 +58,8 @@ fn open_worker_hand() -> (tempfile::TempDir, Hand, Principal, Principal) {
         denied_paths: vec![],
         prompt_mode: None,
         request_prompt_mode: None,
+        tool_surface: None,
+        request_tool_surface: None,
     };
     let ro = Principal {
         credential_id: ro_id,
@@ -67,6 +70,8 @@ fn open_worker_hand() -> (tempfile::TempDir, Hand, Principal, Principal) {
         denied_paths: vec![],
         prompt_mode: None,
         request_prompt_mode: None,
+        tool_surface: None,
+        request_tool_surface: None,
     };
     (dir, hand, rw, ro)
 }
@@ -386,6 +391,7 @@ async fn worker_preserves_inputs_order_flushes_before_yield_and_isolates_credent
         js_engine: Default::default(),
         default_max_output_tokens: None,
         mode: Default::default(),
+        tool_surface: Default::default(),
         host_label: None,
     };
     let worker_exe = PathBuf::from(env!("CARGO_BIN_EXE_reach"));
@@ -400,6 +406,8 @@ async fn worker_preserves_inputs_order_flushes_before_yield_and_isolates_credent
         denied_paths: vec![],
         prompt_mode: None,
         request_prompt_mode: None,
+        tool_surface: None,
+        request_tool_surface: None,
     };
     let p2 = Principal {
         credential_id: cred2_id,
@@ -410,6 +418,8 @@ async fn worker_preserves_inputs_order_flushes_before_yield_and_isolates_credent
         denied_paths: vec![],
         prompt_mode: None,
         request_prompt_mode: None,
+        tool_surface: None,
+        request_tool_surface: None,
     };
 
     // 1. INPUTS preserves insertion order across worker IPC.

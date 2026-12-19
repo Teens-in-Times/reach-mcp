@@ -423,6 +423,7 @@ async fn state(State(admin): State<Admin>, request: Request) -> ApiResult {
                 "roots": c.roots,
                 "denied_paths": c.denied_paths,
                 "mode": c.mode,
+                "surface": c.surface,
                 "created_at": c.created_at,
                 "expires_at": c.expires_at,
                 "revoked": c.revoked
@@ -445,6 +446,8 @@ async fn state(State(admin): State<Admin>, request: Request) -> ApiResult {
         "default_cwd": admin.hand.config.default_cwd,
         "server_mode": admin.hand.config.mode.as_str(),
         "effective_mode": admin.hand.config.resolve_prompt_mode(None, None).as_str(),
+        "tool_surface": admin.hand.config.tool_surface.as_str(),
+        "effective_surface": admin.hand.config.resolve_tool_surface(None, None).as_str(),
         "host_label": admin.hand.config.effective_host_label(),
         "local_mcp": format!("http://{}/mcp", admin.hand.config.listen),
         "ssh_mcp": admin.hand.config.ssh.as_ref().map(|s| format!("http://127.0.0.1:{}/mcp", s.remote_port)),
@@ -483,6 +486,8 @@ struct Issue {
     denied_paths: Vec<PathBuf>,
     #[serde(default)]
     mode: Option<String>,
+    #[serde(default)]
+    surface: Option<String>,
     ttl_hours: u64,
     #[serde(default)]
     remote: bool,
@@ -505,6 +510,24 @@ fn parse_optional_prompt_mode(
             )
         })
 }
+fn parse_optional_tool_surface(
+    raw: Option<&str>,
+) -> std::result::Result<Option<crate::types::ToolSurface>, ApiError> {
+    let Some(raw) = raw.map(str::trim) else {
+        return Ok(None);
+    };
+    if raw.eq_ignore_ascii_case("auto") || raw.eq_ignore_ascii_case("inherit") {
+        return Ok(None);
+    }
+    crate::types::ToolSurface::parse(raw)
+        .map(Some)
+        .ok_or_else(|| {
+            fail(
+                StatusCode::BAD_REQUEST,
+                "Invalid tool surface (use auto, inherit, split, or unified)",
+            )
+        })
+}
 fn endpoint(admin: &Admin, remote: bool) -> String {
     if remote {
         admin
@@ -524,6 +547,7 @@ struct IssuedPolicy {
     roots: Vec<PathBuf>,
     denied_paths: Vec<PathBuf>,
     mode: Option<crate::config::PromptMode>,
+    surface: Option<crate::types::ToolSurface>,
 }
 fn issued(id: String, token: String, url: String, policy: IssuedPolicy) -> Json<Value> {
     Json(json!({
@@ -534,6 +558,7 @@ fn issued(id: String, token: String, url: String, policy: IssuedPolicy) -> Json<
         "roots": policy.roots,
         "denied_paths": policy.denied_paths,
         "mode": policy.mode,
+        "surface": policy.surface,
         "config": {
             "mcpServers": {
                 "reach": {
@@ -667,6 +692,7 @@ async fn issue(State(admin): State<Admin>, Json(input): Json<Issue>) -> ApiResul
         ));
     }
     let prompt_mode = parse_optional_prompt_mode(input.mode.as_deref())?;
+    let tool_surface = parse_optional_tool_surface(input.surface.as_deref())?;
     let auth_file = admin.hand.config.auth_file.clone();
     let auth_cache = admin.hand.auth_cache.clone();
     let (id, token, policy) = tokio::task::spawn_blocking(
@@ -702,12 +728,14 @@ async fn issue(State(admin): State<Admin>, Json(input): Json<Issue>) -> ApiResul
                 cred.roots = roots;
                 cred.denied_paths = denied_paths;
                 cred.mode = prompt_mode;
+                cred.surface = tool_surface;
                 let policy = IssuedPolicy {
                     scopes: cred.scopes.clone(),
                     path_mode: cred.effective_path_mode(),
                     roots: cred.roots.clone(),
                     denied_paths: cred.denied_paths.clone(),
                     mode: cred.mode,
+                    surface: cred.surface,
                 };
                 Ok((id, token, policy))
             })
@@ -768,12 +796,14 @@ async fn rotate(
                 new_cred.roots = old.roots;
                 new_cred.denied_paths = old.denied_paths;
                 new_cred.mode = old.mode;
+                new_cred.surface = old.surface;
                 let policy = IssuedPolicy {
                     scopes: new_cred.scopes.clone(),
                     path_mode: new_cred.effective_path_mode(),
                     roots: new_cred.roots.clone(),
                     denied_paths: new_cred.denied_paths.clone(),
                     mode: new_cred.mode,
+                    surface: new_cred.surface,
                 };
                 store
                     .credentials
@@ -811,12 +841,15 @@ struct UpdateRoots {
     denied_paths: Option<Vec<PathBuf>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     mode: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    surface: Option<Option<String>>,
 }
 struct UpdatedPolicy {
     path_mode: auth::PathMode,
     roots: Vec<PathBuf>,
     denied_paths: Vec<PathBuf>,
     mode: Option<crate::config::PromptMode>,
+    surface: Option<crate::types::ToolSurface>,
 }
 async fn update_roots(
     State(admin): State<Admin>,
@@ -837,12 +870,26 @@ async fn update_roots(
             Some(parse_optional_prompt_mode(Some(trimmed))?)
         }
     };
+    let surface_update = match input.surface {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(fail(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid tool surface (use auto, inherit, null, split, or unified)",
+                ));
+            }
+            Some(parse_optional_tool_surface(Some(trimmed))?)
+        }
+    };
     let has_path_update =
         input.path_mode.is_some() || input.roots.is_some() || input.denied_paths.is_some();
-    if !has_path_update && mode_update.is_none() {
+    if !has_path_update && mode_update.is_none() && surface_update.is_none() {
         return Err(fail(
             StatusCode::BAD_REQUEST,
-            "Provide a path policy or prompt mode update",
+            "Provide a path policy, prompt mode, or tool surface update",
         ));
     }
     let auth_file = admin.hand.config.auth_file.clone();
@@ -896,11 +943,15 @@ async fn update_roots(
                 if let Some(m) = mode_update {
                     cred.mode = m;
                 }
+                if let Some(s) = surface_update {
+                    cred.surface = s;
+                }
                 Ok(UpdatedPolicy {
                     path_mode: cred.effective_path_mode(),
                     roots: cred.roots.clone(),
                     denied_paths: cred.denied_paths.clone(),
                     mode: cred.mode,
+                    surface: cred.surface,
                 })
             })?;
             base_policy.invalidate_roots();
@@ -915,7 +966,8 @@ async fn update_roots(
         "path_mode": updated.path_mode,
         "roots": updated.roots,
         "denied_paths": updated.denied_paths,
-        "mode": updated.mode
+        "mode": updated.mode,
+        "surface": updated.surface
     })))
 }
 async fn revoke(State(admin): State<Admin>, Path(id): Path<String>) -> ApiResult {

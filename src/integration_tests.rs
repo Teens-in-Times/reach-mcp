@@ -18,6 +18,7 @@ fn setup_with(shell: crate::ShellKind) -> (tempfile::TempDir, engine::Hand) {
         js_engine: Default::default(),
         default_max_output_tokens: None,
         mode: Default::default(),
+        tool_surface: Default::default(),
         host_label: None,
         default_cwd: root.path().to_owned(),
         state_dir: root.path().join("state"),
@@ -402,6 +403,7 @@ async fn restricted_token_and_job_limits_execute_shell_cleanly() {
         js_engine: Default::default(),
         default_max_output_tokens: None,
         mode: Default::default(),
+        tool_surface: Default::default(),
         host_label: None,
     };
     let hand = engine::Hand::open(config).unwrap();

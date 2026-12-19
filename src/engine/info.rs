@@ -31,6 +31,10 @@ impl Context<'_> {
             .hand
             .config
             .resolve_prompt_mode(None, self.principal.prompt_mode);
+        let tool_surface = self.hand.config.resolve_tool_surface(
+            self.principal.request_tool_surface,
+            self.principal.tool_surface,
+        );
         let host_label = (prompt_mode == crate::config::PromptMode::Remote)
             .then(|| self.hand.config.effective_host_label());
         let base_policy = self.hand.base_policy.clone();
@@ -67,6 +71,7 @@ impl Context<'_> {
             roots,
             denied_paths,
             prompt_mode,
+            tool_surface,
             host_label,
             principal: self.principal.id.clone(),
             scopes: self.principal.scopes.clone(),
