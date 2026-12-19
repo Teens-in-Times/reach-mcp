@@ -191,7 +191,7 @@ fn ensure_allowed(p: &Principal, op: &str) -> Result<()> {
         return Err(Failure::new(
             Code::PermissionDenied,
             "Operation is not permitted",
-            "Inspect your token scopes or `ALL_TOOLS` in Code Mode.",
+            "Inspect your token scopes or call help() in Code Mode.",
         ));
     }
     Ok(())
@@ -235,8 +235,7 @@ fn with_implicit_occ<'a>(
             }
         }
         Work::Mutation(Mutation::Write(a))
-            if a.expected_sha256.is_none()
-                && matches!(a.mode, Some(WriteMode::Replace | WriteMode::Append)) =>
+            if a.expected_sha256.is_none() && !matches!(a.mode, Some(WriteMode::Create)) =>
         {
             if let Some(sha) = lookup_implicit_occ(&a.path, cwd, policy, owner, snapshots) {
                 let mut cloned = a.clone();

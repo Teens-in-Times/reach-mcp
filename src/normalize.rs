@@ -419,6 +419,10 @@ fn home_dir() -> Option<String> {
 /// suggestion (Levenshtein distance <= 2) and the operation's full TypeScript signature.
 /// Only computes schemas/signatures on the cold error path.
 pub fn enrich_decode_failure(op_name: &str, mut failure: Failure) -> Failure {
+    if op_name == "Info" {
+        failure.recovery = "tools.info() takes no arguments (returns runtime/env metadata). To inspect a tool's TypeScript signature, call help(\"<name>\") in JS (e.g. help(\"write\")).".to_string();
+        return failure;
+    }
     let Some((bad, candidates)) = parse_unknown_field(&failure.message) else {
         return failure;
     };
@@ -724,5 +728,21 @@ mod tests {
 
         let syntax_err = Operation::decode_str("Read", r#"{"path": }"#).unwrap_err();
         assert_eq!(syntax_err.code, Code::InvalidArguments);
+    }
+
+    #[test]
+    fn info_unexpected_arguments_points_to_help() {
+        let err = Operation::decode("Info", json!({ "tool": "write" })).unwrap_err();
+        assert_eq!(err.code, Code::InvalidArguments);
+        assert!(
+            err.recovery.contains("help(\"write\")")
+                && err.recovery.contains("tools.info() takes no arguments"),
+            "unexpected Info recovery: {}",
+            err.recovery
+        );
+
+        let err2 = Operation::decode("Info", json!({ "name": "edit" })).unwrap_err();
+        assert_eq!(err2.code, Code::InvalidArguments);
+        assert!(err2.recovery.contains("help(\"write\")"));
     }
 }

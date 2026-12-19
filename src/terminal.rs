@@ -1415,6 +1415,7 @@ pub struct Backend {
     pub available: bool,
     pub alternate_screen: bool,
     pub process_tree_owned_before_start: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 pub fn backend() -> Backend {

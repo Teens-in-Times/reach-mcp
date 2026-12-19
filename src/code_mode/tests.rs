@@ -3850,7 +3850,7 @@ fn p2_17_ts_schema_alignment_for_recover_info_shell_mut() {
         "stateless_http:boolean",
         "alternate_screen:boolean",
         "process_tree_owned_before_start:boolean",
-        "error:string|null",
+        "error?:string",
     ] {
         assert!(
             info.ts_signature.contains(needle),
@@ -4487,4 +4487,158 @@ return {
         parsed["grepHashKeys"],
         serde_json::json!(["src/admin.rs", "src/sub/deep.rs"])
     );
+}
+
+#[tokio::test]
+async fn dual_engine_v102_explore_exec_guidance_and_wire_ergonomics() {
+    let engines = [
+        #[cfg(feature = "js-quickjs")]
+        crate::JsEngine::QuickJs,
+        #[cfg(feature = "js-v8")]
+        crate::JsEngine::V8,
+    ];
+    for engine in engines {
+        let env = TestEnv::with_engine(engine);
+        let full = env.issue("v102-full", &["*"]);
+        let write_only = env.issue("v102-wo", &["write"]);
+
+        // 1. Explore cell calling tools.shell / tools.write / tools.bash directs caller to Exec.
+        let explore_res = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                full.clone(),
+                true,
+                ExecArgs {
+                    code: r#"
+                        const msgs = {};
+                        for (const k of ["shell", "write", "bash", "rm"]) {
+                            try { tools[k]; } catch (e) { msgs[k] = e.message; }
+                        }
+                        const info = await tools.info();
+                        let infoErr = null;
+                        try {
+                            await tools.info({ tool: "write" });
+                        } catch (e) {
+                            infoErr = { code: e.code, recovery: e.recovery };
+                        }
+                        text(JSON.stringify({
+                            msgs,
+                            hasBackendErrorKey: Object.prototype.hasOwnProperty.call(info.terminal_backend, "error"),
+                            infoErr,
+                        }));
+                    "#
+                    .into(),
+                    yield_time_ms: Some(10_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            explore_res.status,
+            CellStatus::Completed,
+            "{engine:?}: {explore_res:?}"
+        );
+        let v: serde_json::Value = match &explore_res.items[0] {
+            OutputItem::Text { text } => serde_json::from_str(text).unwrap(),
+            other => panic!("expected text, got {other:?}"),
+        };
+        for k in ["shell", "write", "bash", "rm"] {
+            let m = v["msgs"][k].as_str().unwrap();
+            assert!(
+                m.contains("read-only Explore") && m.contains("Exec"),
+                "{engine:?} {k}: expected Explore->Exec guidance, got: {m}"
+            );
+        }
+        assert_eq!(v["hasBackendErrorKey"], false, "{engine:?}: {v}");
+        assert_eq!(v["infoErr"]["code"], "invalid_arguments", "{engine:?}: {v}");
+        assert!(
+            v["infoErr"]["recovery"]
+                .as_str()
+                .unwrap()
+                .contains("help(\"write\")"),
+            "{engine:?}: {v}"
+        );
+
+        // 2. Write-only Exec cell calling tools.shell says "not available under current scopes" (never blames Explore).
+        let wo_res = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                write_only.clone(),
+                false,
+                ExecArgs {
+                    code: r#"
+                        let msg = "";
+                        try { tools.shell; } catch (e) { msg = e.message; }
+                        text(msg);
+                    "#
+                    .into(),
+                    yield_time_ms: Some(10_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            wo_res.status,
+            CellStatus::Completed,
+            "{engine:?}: {wo_res:?}"
+        );
+        let wo_msg = wo_res.render().0;
+        assert!(
+            wo_msg.contains("not available under current scopes") && !wo_msg.contains("Explore"),
+            "{engine:?}: unexpected write-only Exec error: {wo_msg}"
+        );
+
+        // 3. Exec cell: ShellRes.stdout/stderr always strings (no "undefined" concat, .slice() safe),
+        //    and single-file write hoists outcome + implicit OCC rewrite on omitted mode works.
+        let exec_res = env
+            .hand
+            .code_mode
+            .execute(
+                env.hand.clone(),
+                full.clone(),
+                false,
+                ExecArgs {
+                    code: r#"
+                        const sh = await tools.shell({ command: "echo ok_v102" });
+                        const combined = sh.stdout + sh.stderr;
+                        const w1 = await tools.write({ path: "demo.txt", content: "one\n" });
+                        const w2 = await tools.write({ path: "demo.txt", content: "two\n" });
+                        text(JSON.stringify({
+                            stdoutType: typeof sh.stdout,
+                            stderrType: typeof sh.stderr,
+                            stderrSlice: sh.stderr.slice(-10),
+                            hasUndefined: combined.includes("undefined"),
+                            w1Outcome: w1.outcome,
+                            w2Outcome: w2.outcome,
+                        }));
+                    "#
+                    .into(),
+                    yield_time_ms: Some(10_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            exec_res.status,
+            CellStatus::Completed,
+            "{engine:?}: {exec_res:?}"
+        );
+        let ev: serde_json::Value = match &exec_res.items[0] {
+            OutputItem::Text { text } => serde_json::from_str(text).unwrap(),
+            other => panic!("expected text, got {other:?}"),
+        };
+        assert_eq!(ev["stdoutType"], "string", "{engine:?}: {ev}");
+        assert_eq!(ev["stderrType"], "string", "{engine:?}: {ev}");
+        assert_eq!(ev["stderrSlice"], "", "{engine:?}: {ev}");
+        assert_eq!(ev["hasUndefined"], false, "{engine:?}: {ev}");
+        assert_eq!(ev["w1Outcome"], "applied", "{engine:?}: {ev}");
+        assert_eq!(ev["w2Outcome"], "applied", "{engine:?}: {ev}");
+    }
 }

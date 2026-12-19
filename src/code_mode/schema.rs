@@ -130,7 +130,7 @@ fn return_ts_type(op_name: &str) -> &'static str {
         }
         "Input" => "{task_id:string;accepted_bytes:number;stdin_closed:boolean}",
         "Info" => {
-            "{server:string;version:string;os:string;shell:string;available_shells:string[];default_cwd:string;path_mode:\"all\"|\"allow\"|\"deny\";roots:string[];denied_paths?:string[];prompt_mode:\"code\"|\"remote\";host_label?:string;principal:string;scopes:string[];js_engine:string;stateless_http:boolean;pty:boolean;terminal_backend:{available:boolean;implementation:string;alternate_screen:boolean;process_tree_owned_before_start:boolean;error:string|null}}"
+            "{server:string;version:string;os:string;shell:string;available_shells:string[];default_cwd:string;path_mode:\"all\"|\"allow\"|\"deny\";roots:string[];denied_paths?:string[];prompt_mode:\"code\"|\"remote\";host_label?:string;principal:string;scopes:string[];js_engine:string;stateless_http:boolean;pty:boolean;terminal_backend:{available:boolean;implementation:string;alternate_screen:boolean;process_tree_owned_before_start:boolean;error?:string}}"
         }
         "Write" | "Edit" | "ApplyPatch" | "Delete" | "Rename" => "MutRes",
         "Recover" => {
@@ -416,10 +416,10 @@ impl AliasNeeds {
             out.push_str("type LivePreview={elapsed_ms:number;stdout_bytes:number;stderr_bytes:number;stdout_tail?:string;stderr_tail?:string};\n");
         }
         if self.shell_res && !skip.shell_res {
-            out.push_str("type ShellRes={task_id:string;status:\"queued\"|\"running\"|\"exited\";exit_code?:number;stdout?:string;stderr?:string;stdout_tail?:string;stderr_tail?:string;stdout_bytes:number;stderr_bytes:number;stdout_next_offset:number;stderr_next_offset:number;output_truncated?:boolean;error_context?:ErrCtx[];hint?:string;live?:LivePreview;error?:Err};\n");
+            out.push_str("type ShellRes={task_id:string;status:\"queued\"|\"running\"|\"exited\";exit_code?:number;stdout:string;stderr:string;stdout_tail?:string;stderr_tail?:string;stdout_bytes:number;stderr_bytes:number;stdout_next_offset:number;stderr_next_offset:number;output_truncated?:boolean;error_context?:ErrCtx[];hint?:string;live?:LivePreview;error?:Err};\n");
         }
         if self.mut_res && !skip.mut_res {
-            out.push_str("type MutRes={status:\"preview\"|\"queued\"|\"running\"|\"completed\";task_id?:string;success?:boolean;sha256?:string/*16-hex*/;recovery_available?:boolean;files?:FileRes[];error?:Err};\n");
+            out.push_str("type MutRes={status:\"preview\"|\"queued\"|\"running\"|\"completed\";task_id?:string;success?:boolean;sha256?:string/*16-hex*/;outcome?:string;recovery_available?:boolean;files?:FileRes[];error?:Err};\n");
         }
         if self.page && !skip.page {
             out.push_str("type Page={text?:string;data_base64?:string;next_offset:number;available_bytes:number;total_bytes?:number;has_more?:boolean;truncated?:boolean};\n");
@@ -452,7 +452,7 @@ fn render_cold_index(out: &mut String, specs: &[ToolSpecEntry]) {
 }
 
 const SHELL_TIP: &str = "- shell: prefer argv; omit wait_seconds to inherit remaining yield_time_ms. Normal exits resolve status:\"exited\" — check r.exit_code!==0 & r.error_context; if r.status===\"running\", call text(r.task_id, r.live?.stdout_tail).\n";
-const MUTATION_TIP: &str = "- Mutations accept 8+ hex sha256 prefixes; return 16-hex at r.sha256 (single) & r.files[i].sha256. Use INPUTS for contents/edits/patches.\n";
+const MUTATION_TIP: &str = "- Mutations: 8+ hex sha256; return 16-hex r.sha256 & r.files[i].sha256. Put multi-line code/HTML in inputs (INPUTS.<k>) to avoid backtick/${} escaping; write/edit/delete reuse cached sha256 (incl. mode:\"append\").\n";
 const APPLY_PATCH_TIP: &str = "- apply_patch: *** Begin Patch (*** Add|Update|Delete File: <rel> [@<8+hex>], @@ [anchor], *** End Patch) or Unified Diff (needs expected_sha256 map).\n";
 
 pub fn render_tool_description(
@@ -541,24 +541,34 @@ pub fn render_tool_description_with_env_and_mode(
 ) -> String {
     let resolved_shell = shell.resolve().as_str();
     let mode_tag = crate::catalog::format_mode_tag(mode, host_label, "NOT client");
-    let env_line = match default_cwd {
-        Some(cwd) => format!(
-            "Env ({mode_tag}): {}, shell={}, cwd={}.\n",
-            std::env::consts::OS,
-            resolved_shell,
-            cwd.display()
-        ),
-        None => format!(
-            "Env ({mode_tag}): {}, shell={}.\n",
-            std::env::consts::OS,
-            resolved_shell
-        ),
-    };
-    let scope_line = if read_only {
-        "Read-only ES module JS sandbox (top-level await, Promise.all; no Node/fs/net/import)."
+    let env_line = if read_only {
+        match default_cwd {
+            Some(cwd) => format!(
+                "Read-only (no write/shell). Env ({mode_tag}): {}, cwd={}.\n",
+                std::env::consts::OS,
+                cwd.display()
+            ),
+            None => format!(
+                "Read-only (no write/shell). Env ({mode_tag}): {}.\n",
+                std::env::consts::OS,
+            ),
+        }
     } else {
-        "ES module JS sandbox (top-level await, Promise.all; no Node/fs/net/import)."
+        match default_cwd {
+            Some(cwd) => format!(
+                "Env ({mode_tag}): {}, shell={}, cwd={}.\n",
+                std::env::consts::OS,
+                resolved_shell,
+                cwd.display()
+            ),
+            None => format!(
+                "Env ({mode_tag}): {}, shell={}.\n",
+                std::env::consts::OS,
+                resolved_shell
+            ),
+        }
     };
+    let scope_line = "ES module JS sandbox (top-level await, Promise.all; no Node/fs/net/import).";
     let has_read = specs.iter().any(|s| s.js_name == "read");
     let has_read_many = specs.iter().any(|s| s.js_name == "read_many");
     let has_grep = specs.iter().any(|s| s.js_name == "grep");
@@ -584,7 +594,7 @@ pub fn render_tool_description_with_env_and_mode(
     let mut out = format!(
         concat!(
             "{env_line}{scope_line} Call tools.*; cwd is stateless & must exist. Rejects Error(.code,.recovery).\n",
-            "- Helpers: INPUTS (frozen strict Record<string,string>, missing throws ReferenceError, max 64/256B keys/8MiB, use for multi-line code/edits/patches); store(k,v)/load(k)/store_keys() shared across Explore & Exec; text(...args)/console.log; image({{data,mime_type}}|data: URI); help(name?).\n",
+            "- Helpers: INPUTS (missing throws ReferenceError, max 64/256B/8MiB); store(k,v)/load(k)/store_keys() shared across Explore/Exec; text(...args)/console.log; image({{data,mime_type}}|data: URI); help(name?).\n",
             "{read_tips}{rw_tips}\n",
             "```ts\n",
         ),
@@ -602,7 +612,9 @@ pub fn render_tool_description_with_env_and_mode(
 pub fn render_exec_incremental_description(
     rw_only_specs: &[ToolSpecEntry],
     ro_specs: &[ToolSpecEntry],
+    shell: crate::ShellKind,
 ) -> String {
+    let resolved_shell = shell.resolve().as_str();
     let ro_names = ro_specs
         .iter()
         .map(|s| s.js_name.as_str())
@@ -610,7 +622,7 @@ pub fn render_exec_incremental_description(
         .join(", ");
     let (rw_tips, has_mut) = capability_tips(rw_only_specs, true);
     let mut out = format!(
-        "Write/exec/terminal JS sandbox; shares helpers, INPUTS, store/load, and read-only tools.* declared in Explore ({ro_names}).\n\
+        "Write/exec/terminal JS sandbox (shell={resolved_shell}); shares helpers/INPUTS/store & read-only tools.* declared in Explore ({ro_names}).\n\
 {rw_tips}\n\
 ```ts\n"
     );
@@ -634,11 +646,14 @@ fn semantic_field_type(
         return "EditOp[]/*1..=50*/".to_string();
     }
     match (op_name, field_name) {
+        (Some("Shell"), "argv") => {
+            return format!("{base_ty}/*direct exec, no shell quoting*/");
+        }
         (Some("TerminalInput"), "key") => {
             return format!("{base_ty}/*enter|esc|shift+tab|up|f1..f12|ctrl+c|alt+b*/");
         }
         (Some("Write"), "mode") => {
-            return format!("{base_ty}/*default:create if no sha256 else replace;auto-mkdir*/");
+            return format!("{base_ty}/*default:create/replace;auto-mkdir*/");
         }
         (Some("TerminalRead"), "wait_seconds") => {
             return format!("{base_ty}/*wait if since_screen matches/cursor at end*/");

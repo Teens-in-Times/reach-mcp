@@ -87,7 +87,7 @@ pub struct ExecArgs {
     /// Default existing working dir.
     #[serde(default)]
     pub cwd: Option<PathBuf>,
-    /// Yield ms (10000, max 300000).
+    /// Wait ms before yield (10000, max 300000).
     #[serde(default)]
     pub yield_time_ms: Option<u64>,
     /// Max tokens (10000).
@@ -1539,7 +1539,7 @@ async fn run_cell_actor(args: CellActorArgs) {
                                 id,
                                 format!("Operation `{op_name}` is not permitted in this cell"),
                                 Some("permission_denied".to_string()),
-                                Some("Inspect your token scopes or `ALL_TOOLS`.".to_string()),
+                                Some("Inspect your token scopes or call help().".to_string()),
                             );
                             continue;
                         }

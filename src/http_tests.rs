@@ -1597,7 +1597,7 @@ async fn default_cwd_preference_matches_initialize_info_and_relative_read() {
             .unwrap();
         let explore_line1 = explore_desc.lines().next().unwrap_or("");
         assert!(
-            explore_line1.starts_with("Env (local Code Mode): ")
+            explore_line1.starts_with("Read-only (no write/shell). Env (local Code Mode): ")
                 && explore_line1.contains(&format!("cwd={expected_str}")),
             "expected Explore line-1 env anchor with cwd={expected_str}, got: {explore_line1}"
         );
@@ -1961,7 +1961,7 @@ async fn http_per_client_prompt_mode_routing_precedence_and_validation() {
         .as_str()
         .unwrap();
     assert!(
-        code_explore.starts_with("Env (local Code Mode): "),
+        code_explore.starts_with("Read-only (no write/shell). Env (local Code Mode): "),
         "{code_explore}"
     );
 
@@ -1979,7 +1979,8 @@ async fn http_per_client_prompt_mode_routing_precedence_and_validation() {
         .as_str()
         .unwrap();
     assert!(
-        remote_explore.starts_with("Env (remote host `lab-win`, NOT client): "),
+        remote_explore
+            .starts_with("Read-only (no write/shell). Env (remote host `lab-win`, NOT client): "),
         "{remote_explore}"
     );
 
@@ -2014,7 +2015,7 @@ async fn http_per_client_prompt_mode_routing_precedence_and_validation() {
         override_list["result"]["tools"][0]["description"]
             .as_str()
             .unwrap()
-            .starts_with("Env (local Code Mode): ")
+            .starts_with("Read-only (no write/shell). Env (local Code Mode): ")
     );
 
     // 4. tools.info() reflects effective prompt_mode & host_label.

@@ -55,14 +55,10 @@ fn running_live(r: &Report) -> Option<LivePreview> {
     }
 }
 
-fn non_empty(s: &str) -> Option<String> {
-    (!s.is_empty()).then(|| s.to_owned())
-}
-
 fn project_wire_files(
     files: &[FileReceipt],
     cwd: Option<&std::path::Path>,
-) -> (Vec<WireFileReceipt>, Option<String>) {
+) -> (Vec<WireFileReceipt>, Option<String>, Option<Outcome>) {
     let wire_cwd = cwd.map(WireCwd::new);
     let projected: Vec<WireFileReceipt> = files
         .iter()
@@ -71,7 +67,8 @@ fn project_wire_files(
     let sha256 = (projected.len() == 1)
         .then(|| projected[0].sha256.clone())
         .flatten();
-    (projected, sha256)
+    let outcome = (projected.len() == 1).then(|| projected[0].outcome);
+    (projected, sha256, outcome)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,6 +155,8 @@ pub struct WireMutationReply {
     pub success: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<Outcome>,
     #[serde(skip_serializing_if = "is_false")]
     pub recovery_available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -188,7 +187,7 @@ impl MutationReply {
     }
 
     fn preview_to_wire(rec: &Receipt) -> WireMutationReply {
-        let (files, sha256) = project_wire_files(&rec.files, rec.cwd.as_deref());
+        let (files, sha256, outcome) = project_wire_files(&rec.files, rec.cwd.as_deref());
         let status = if rec.preview {
             "preview"
         } else if rec.success {
@@ -201,6 +200,7 @@ impl MutationReply {
             task_id: None,
             success: Some(rec.success),
             sha256,
+            outcome,
             recovery_available: false,
             files: Some(files),
             error: rec.error.clone(),
@@ -214,18 +214,20 @@ impl MutationReply {
             Phase::Completed { .. } => Some(true),
             _ => Some(false),
         };
-        let (files, sha256) = match phase_files_receipt(&report.phase) {
+        let (files, sha256, outcome) = match phase_files_receipt(&report.phase) {
             Some(rec) => {
-                let (files, sha256) = project_wire_files(&rec.files, Some(report.cwd.as_path()));
-                (Some(files), sha256)
+                let (files, sha256, outcome) =
+                    project_wire_files(&rec.files, Some(report.cwd.as_path()));
+                (Some(files), sha256, outcome)
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         WireMutationReply {
             status,
             task_id: Some(report.task_id),
             success,
             sha256,
+            outcome,
             recovery_available: report.recovery_available,
             files,
             error: phase_error(&report.phase),
@@ -245,10 +247,8 @@ pub struct WireShellReply {
     pub status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stdout: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stderr: Option<String>,
+    pub stdout: String,
+    pub stderr: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stdout_tail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -283,8 +283,8 @@ impl ShellReply {
                 task_id: r.task_id,
                 status,
                 exit_code: c.exit_code,
-                stdout: non_empty(&c.stdout),
-                stderr: non_empty(&c.stderr),
+                stdout: c.stdout.clone(),
+                stderr: c.stderr.clone(),
                 stdout_tail: c.stdout_tail.clone(),
                 stderr_tail: c.stderr_tail.clone(),
                 stdout_bytes: c.stdout_bytes,
@@ -304,8 +304,8 @@ impl ShellReply {
                 task_id: r.task_id,
                 status,
                 exit_code: None,
-                stdout: None,
-                stderr: None,
+                stdout: String::new(),
+                stderr: String::new(),
                 stdout_tail: None,
                 stderr_tail: None,
                 stdout_bytes,
@@ -405,8 +405,8 @@ impl WireTaskReport {
         if let Some(c) = r.phase.command() {
             return Self {
                 exit_code: c.exit_code,
-                stdout: non_empty(&c.stdout),
-                stderr: non_empty(&c.stderr),
+                stdout: Some(c.stdout.clone()),
+                stderr: Some(c.stderr.clone()),
                 stdout_tail: c.stdout_tail.clone(),
                 stderr_tail: c.stderr_tail.clone(),
                 stdout_bytes: Some(c.stdout_bytes),
@@ -420,7 +420,7 @@ impl WireTaskReport {
             };
         }
         if let Some(rec) = phase_files_receipt(&r.phase) {
-            let (files, sha256) = project_wire_files(&rec.files, Some(r.cwd.as_path()));
+            let (files, sha256, _) = project_wire_files(&rec.files, Some(r.cwd.as_path()));
             return Self {
                 success: Some(rec.success),
                 sha256,
@@ -925,8 +925,12 @@ mod stage1_tests {
             "terminal_input field order/hint mismatch: {exec_desc}"
         );
         assert!(
-            exec_desc.contains("/*default:create if no sha256 else replace;auto-mkdir*/"),
+            exec_desc.contains("/*default:create/replace;auto-mkdir*/"),
             "write.mode hint missing: {exec_desc}"
+        );
+        assert!(
+            exec_desc.contains("argv?:string[]/*direct exec, no shell quoting*/"),
+            "shell.argv hint missing: {exec_desc}"
         );
         assert!(
             explore_desc.contains("/*wait if since_screen matches/cursor at end*/"),
@@ -986,5 +990,217 @@ mod stage1_tests {
             tv["hint"],
             "PowerShell 5.1 does not support '&&'; use ';' or set shell: \"pwsh\" / \"bash\"."
         );
+    }
+
+    #[test]
+    fn v102_shell_stdout_stderr_always_string_mut_outcome_and_backend_error() {
+        let d = tempfile::tempdir().unwrap();
+        let cwd = std::fs::canonicalize(d.path()).unwrap();
+        let tid = Uuid::new_v4();
+
+        // 1. ShellReply always serializes stdout & stderr as strings (even when empty or running/queued).
+        let empty_cmd = CommandOutput {
+            exit_code: Some(0),
+            pid: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            stdout_tail: None,
+            stderr_tail: None,
+            stdout_bytes: 0,
+            stderr_bytes: 0,
+            stdout_next_offset: 0,
+            stderr_next_offset: 0,
+            stdout_stored: 0,
+            stderr_stored: 0,
+            stdout_encoding_errors: false,
+            stderr_encoding_errors: false,
+            output_truncated: false,
+            logs_truncated: false,
+            error_context: vec![],
+            hint: None,
+        };
+        let exited = ShellReply(Report {
+            task_id: tid,
+            tool: Kind::Shell,
+            cwd: cwd.clone(),
+            submitted_ms: 1,
+            finished_ms: Some(2),
+            phase: Phase::Completed {
+                result: TaskOutput::Command(Box::new(empty_cmd.clone())),
+            },
+            live: None,
+            recovery_available: false,
+        });
+        let ev = serde_json::to_value(&exited).unwrap();
+        assert_eq!(ev["stdout"], "");
+        assert_eq!(ev["stderr"], "");
+
+        let running = ShellReply(Report {
+            task_id: tid,
+            tool: Kind::Shell,
+            cwd: cwd.clone(),
+            submitted_ms: 1,
+            finished_ms: None,
+            phase: Phase::Running,
+            live: None,
+            recovery_available: false,
+        });
+        let rv = serde_json::to_value(&running).unwrap();
+        assert_eq!(rv["stdout"], "");
+        assert_eq!(rv["stderr"], "");
+
+        // WireTaskReport keeps empty stdout/stderr as "" for shell commands, omits for non-shell tasks.
+        let shell_task = TasksReply::Task(Box::new(Report {
+            task_id: tid,
+            tool: Kind::Shell,
+            cwd: cwd.clone(),
+            submitted_ms: 1,
+            finished_ms: Some(2),
+            phase: Phase::Completed {
+                result: TaskOutput::Command(Box::new(empty_cmd)),
+            },
+            live: None,
+            recovery_available: false,
+        }));
+        let stv = serde_json::to_value(&shell_task).unwrap();
+        assert_eq!(stv["stdout"], "");
+        assert_eq!(stv["stderr"], "");
+
+        let file1 = FileReceipt {
+            path: cwd.join("a.txt"),
+            before_sha256: None,
+            sha256: Some("a".repeat(64)),
+            outcome: Outcome::Applied,
+            error: None,
+            diff: String::new(),
+            diff_truncated: false,
+            added_lines: 1,
+            removed_lines: 0,
+        };
+        let file2 = FileReceipt {
+            path: cwd.join("b.txt"),
+            before_sha256: None,
+            sha256: Some("b".repeat(64)),
+            outcome: Outcome::Applied,
+            error: None,
+            diff: String::new(),
+            diff_truncated: false,
+            added_lines: 1,
+            removed_lines: 0,
+        };
+        let file_task = TasksReply::Task(Box::new(Report {
+            task_id: tid,
+            tool: Kind::Write,
+            cwd: cwd.clone(),
+            submitted_ms: 1,
+            finished_ms: Some(2),
+            phase: Phase::Completed {
+                result: TaskOutput::Files(Receipt {
+                    preview: false,
+                    success: true,
+                    crash_atomic: true,
+                    files: vec![file1.clone()],
+                    error: None,
+                    cwd: Some(cwd.clone()),
+                }),
+            },
+            live: None,
+            recovery_available: true,
+        }));
+        let ftv = serde_json::to_value(&file_task).unwrap();
+        assert!(ftv.get("stdout").is_none());
+        assert!(ftv.get("stderr").is_none());
+
+        // 2. WireMutationReply hoists top-level outcome for single-file, omits for multi-file.
+        let single_preview = MutationReply::Preview(Receipt {
+            preview: true,
+            success: true,
+            crash_atomic: false,
+            files: vec![FileReceipt {
+                outcome: Outcome::Planned,
+                ..file1.clone()
+            }],
+            error: None,
+            cwd: Some(cwd.clone()),
+        });
+        let spv = serde_json::to_value(&single_preview).unwrap();
+        assert_eq!(spv["outcome"], "planned");
+
+        let single_applied = MutationReply::Task(Report {
+            task_id: tid,
+            tool: Kind::Write,
+            cwd: cwd.clone(),
+            submitted_ms: 1,
+            finished_ms: Some(2),
+            phase: Phase::Completed {
+                result: TaskOutput::Files(Receipt {
+                    preview: false,
+                    success: true,
+                    crash_atomic: true,
+                    files: vec![file1.clone()],
+                    error: None,
+                    cwd: Some(cwd.clone()),
+                }),
+            },
+            live: None,
+            recovery_available: true,
+        });
+        let sav = serde_json::to_value(&single_applied).unwrap();
+        assert_eq!(sav["outcome"], "applied");
+
+        let multi_applied = MutationReply::Task(Report {
+            task_id: tid,
+            tool: Kind::ApplyPatch,
+            cwd: cwd.clone(),
+            submitted_ms: 1,
+            finished_ms: Some(2),
+            phase: Phase::Completed {
+                result: TaskOutput::Files(Receipt {
+                    preview: false,
+                    success: true,
+                    crash_atomic: true,
+                    files: vec![file1, file2],
+                    error: None,
+                    cwd: Some(cwd),
+                }),
+            },
+            live: None,
+            recovery_available: true,
+        });
+        let mav = serde_json::to_value(&multi_applied).unwrap();
+        assert!(
+            mav.get("outcome").is_none(),
+            "multi-file must omit top-level outcome: {mav}"
+        );
+        assert!(
+            mav.get("sha256").is_none(),
+            "multi-file must omit top-level sha256: {mav}"
+        );
+        assert_eq!(mav["files"][0]["outcome"], "applied");
+        assert_eq!(mav["files"][1]["outcome"], "applied");
+
+        // 3. terminal::Backend omits error when None, includes when Some.
+        let ok_backend = terminal::Backend {
+            implementation: "unix_pty".into(),
+            available: true,
+            alternate_screen: true,
+            process_tree_owned_before_start: false,
+            error: None,
+        };
+        let bv = serde_json::to_value(&ok_backend).unwrap();
+        assert!(
+            bv.get("error").is_none(),
+            "Backend.error=None must be omitted: {bv}"
+        );
+
+        let err_backend = terminal::Backend {
+            implementation: "conpty".into(),
+            available: false,
+            alternate_screen: false,
+            process_tree_owned_before_start: false,
+            error: Some("unavailable".into()),
+        };
+        let ebv = serde_json::to_value(&err_backend).unwrap();
+        assert_eq!(ebv["error"], "unavailable");
     }
 }

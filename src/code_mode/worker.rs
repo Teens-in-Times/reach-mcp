@@ -1278,9 +1278,7 @@ fn spawn_worker_process(exe: &Path) -> Result<SpawnedWorker> {
         loop {
             {
                 let mut guard = lock_or_recover(&slot);
-                let Some(c) = guard.0.as_mut() else {
-                    return None;
-                };
+                let c = guard.0.as_mut()?;
                 match c.try_wait() {
                     Ok(Some(status)) => {
                         guard.0.take();

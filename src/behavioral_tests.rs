@@ -2300,3 +2300,214 @@ async fn wave2_e_shell_diagnostics_hint_and_extended_error_context() {
         .is_none()
     );
 }
+
+#[tokio::test]
+async fn v102_write_omitted_mode_implicit_occ_mut_outcome_and_info_cleanliness() {
+    let h = Harness::new();
+    let full = h.issue("v102-occ", &["*"], vec![]);
+
+    // (a) Unread existing file on disk + Write with omitted mode must still refuse (zero security regression).
+    std::fs::write(h.root.join("preexisting.txt"), "original\n").unwrap();
+    let unread_res = reply_json(
+        &h.hand
+            .execute_for(
+                &full,
+                "Write",
+                json!({ "path": "preexisting.txt", "content": "blind overwrite\n" }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(unread_res["status"], "failed", "{unread_res}");
+    assert_eq!(unread_res["error"]["code"], "conflict", "{unread_res}");
+    assert_eq!(
+        std::fs::read_to_string(h.root.join("preexisting.txt")).unwrap(),
+        "original\n"
+    );
+
+    // (b) Create a file via Write(omitted mode), then rewrite via Write(omitted mode) without sha256 -> succeeds via implicit OCC.
+    let created = reply_json(
+        &h.hand
+            .execute_for(
+                &full,
+                "Write",
+                json!({ "path": "owned.txt", "content": "v1\n" }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(created["outcome"], "applied", "{created}");
+    assert!(created["sha256"].is_string(), "{created}");
+
+    let rewritten = reply_json(
+        &h.hand
+            .execute_for(
+                &full,
+                "Write",
+                json!({ "path": "owned.txt", "content": "v2\n" }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(rewritten["outcome"], "applied", "{rewritten}");
+    assert_eq!(
+        std::fs::read_to_string(h.root.join("owned.txt")).unwrap(),
+        "v2\n"
+    );
+
+    // (c) External modification after session write -> omitted-mode Write must fail with Conflict.
+    std::fs::write(h.root.join("owned.txt"), "external_edit\n").unwrap();
+    let conflict_res = reply_json(
+        &h.hand
+            .execute_for(
+                &full,
+                "Write",
+                json!({ "path": "owned.txt", "content": "stale_rewrite\n" }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(conflict_res["status"], "failed", "{conflict_res}");
+    assert_eq!(conflict_res["error"]["code"], "conflict", "{conflict_res}");
+    assert_eq!(
+        std::fs::read_to_string(h.root.join("owned.txt")).unwrap(),
+        "external_edit\n"
+    );
+
+    // (d) Create via Write, then mode:"append" without expected_sha256 -> auto-succeeds via implicit OCC.
+    let app_created = reply_json(
+        &h.hand
+            .execute_for(
+                &full,
+                "Write",
+                json!({ "path": "log.txt", "content": "line1\n" }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(app_created["outcome"], "applied", "{app_created}");
+    let appended = reply_json(
+        &h.hand
+            .execute_for(
+                &full,
+                "Write",
+                json!({ "path": "log.txt", "mode": "append", "content": "line2\n" }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(appended["outcome"], "applied", "{appended}");
+    assert_eq!(
+        std::fs::read_to_string(h.root.join("log.txt")).unwrap(),
+        "line1\nline2\n"
+    );
+
+    // (e) Explicit mode:"create" on already-read existing file must still fail with Conflict.
+    let _read_pre = h
+        .hand
+        .execute_for(&full, "Read", json!({ "path": "preexisting.txt" }))
+        .await
+        .unwrap();
+    let explicit_create_res = reply_json(
+        &h.hand
+            .execute_for(
+                &full,
+                "Write",
+                json!({ "path": "preexisting.txt", "mode": "create", "content": "nope\n" }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        explicit_create_res["status"], "failed",
+        "{explicit_create_res}"
+    );
+    assert_eq!(
+        explicit_create_res["error"]["code"], "conflict",
+        "{explicit_create_res}"
+    );
+
+    // (f) mode:"replace" on unread file without expected_sha256 gives self-healing recovery hint.
+    std::fs::write(h.root.join("unread2.txt"), "hello\n").unwrap();
+    let replace_res = reply_json(
+        &h.hand
+            .execute_for(
+                &full,
+                "Write",
+                json!({ "path": "unread2.txt", "mode": "replace", "content": "x\n" }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(replace_res["status"], "failed", "{replace_res}");
+    assert_eq!(
+        replace_res["error"]["code"], "invalid_arguments",
+        "{replace_res}"
+    );
+    assert!(
+        replace_res["error"]["recovery"].as_str().unwrap().contains(
+            "Omit mode to auto-create/replace files already read or written in this session"
+        ),
+        "unexpected replace recovery: {replace_res}"
+    );
+
+    // (g) Single-file Edit / Delete hoist outcome:"applied"; multi-file Rename / ApplyPatch omit top-level outcome.
+    let edited = reply_json(
+        &h.hand
+            .execute_for(
+                &full,
+                "Edit",
+                json!({ "path": "log.txt", "old_string": "line2", "new_string": "line2_edited" }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(edited["outcome"], "applied", "{edited}");
+
+    let renamed = reply_json(
+        &h.hand
+            .execute_for(
+                &full,
+                "Rename",
+                json!({ "from": "log.txt", "to": "log2.txt" }),
+            )
+            .await
+            .unwrap(),
+    );
+    // Rename touches 2 FileReceipt entries (destination + source), so top-level outcome is omitted.
+    assert!(renamed.get("outcome").is_none(), "{renamed}");
+
+    let deleted = reply_json(
+        &h.hand
+            .execute_for(&full, "Delete", json!({ "path": "log2.txt" }))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(deleted["outcome"], "applied", "{deleted}");
+
+    let patched = reply_json(
+        &h.hand
+            .execute_for(
+                &full,
+                "ApplyPatch",
+                json!({
+                    "patch": "*** Begin Patch\n*** Add File: p1.txt\n+one\n*** Add File: p2.txt\n+two\n*** End Patch\n"
+                }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert!(
+        patched.get("outcome").is_none(),
+        "multi-file ApplyPatch must not hoist outcome: {patched}"
+    );
+    assert_eq!(patched["files"][0]["outcome"], "applied");
+    assert_eq!(patched["files"][1]["outcome"], "applied");
+
+    // (h) tools.info() omits terminal_backend.error when healthy.
+    let info = reply_json(&h.hand.execute_for(&full, "Info", json!({})).await.unwrap());
+    assert!(
+        info["terminal_backend"].get("error").is_none(),
+        "healthy Info must omit terminal_backend.error: {info}"
+    );
+}

@@ -370,7 +370,7 @@ pub fn exposed_with_env_and_mode(
             )
         } else {
             let rw_only: Vec<_> = rw_specs.into_iter().filter(|s| !s.read_only).collect();
-            code_mode::render_exec_incremental_description(&rw_only, &ro_specs)
+            code_mode::render_exec_incremental_description(&rw_only, &ro_specs, shell)
         };
         out.push(typed_tool::<ExecArgs>(
             "Exec", &exec_desc, false, open_world,
@@ -799,10 +799,21 @@ mod tests {
             .next()
             .unwrap();
         assert!(
-            env_first_line.starts_with("Env (local Code Mode): ")
-                && env_first_line.contains("shell=bash")
+            env_first_line.starts_with("Read-only (no write/shell). Env (local Code Mode): ")
+                && !env_first_line.contains("shell=")
                 && env_first_line.contains("cwd=/workspace/demo"),
             "expected compact local Code Mode env anchor on Explore line 1, got: {env_first_line}"
+        );
+        let exec_first_line = with_env[1]
+            .description
+            .as_deref()
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap();
+        assert!(
+            exec_first_line.contains("shell=bash"),
+            "expected shell=bash on Exec line 1, got: {exec_first_line}"
         );
 
         let with_remote = exposed_with_env_and_mode(
@@ -820,8 +831,9 @@ mod tests {
             .next()
             .unwrap();
         assert!(
-            remote_first_line.starts_with("Env (remote host `gpu-box`, NOT client): ")
-                && remote_first_line.contains("shell=bash")
+            remote_first_line.starts_with(
+                "Read-only (no write/shell). Env (remote host `gpu-box`, NOT client): "
+            ) && !remote_first_line.contains("shell=")
                 && remote_first_line.contains("cwd=/workspace/demo"),
             "expected remote host env anchor on Explore line 1, got: {remote_first_line}"
         );

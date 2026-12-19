@@ -30,8 +30,10 @@ pub fn plan_write(
             ));
         }
         (Some(WriteMode::Replace | WriteMode::Append), None) => {
-            return Err(Failure::invalid(
+            return Err(Failure::new(
+                Code::InvalidArguments,
                 "mode \"replace\" and mode \"append\" require expected_sha256",
+                "Omit mode to auto-create/replace files already read or written in this session, or pass expected_sha256 from tools.read.",
             ));
         }
     };

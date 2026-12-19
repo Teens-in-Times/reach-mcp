@@ -499,6 +499,21 @@
     null,
   );
   const DIR_LIST_ALIASES = new Set(["ls", "dir", "list", "readdir"]);
+  const MUTATING_OR_EXEC_TOOLS = new Set([
+    "shell",
+    "write",
+    "edit",
+    "apply_patch",
+    "delete",
+    "rename",
+    "input",
+    "cancel",
+    "recover",
+    "terminal_open",
+    "terminal_input",
+    "terminal_resize",
+    "terminal_close",
+  ]);
 
   function isAbsPath(p) {
     return (
@@ -586,6 +601,22 @@
       return sig ? `tools.${sig}` : `tools.${name}`;
     }
 
+    let readOnlyCell = null;
+    function isReadOnlyCell() {
+      if (readOnlyCell === null) {
+        readOnlyCell = true;
+        const allToolsList = isArray(globalThis.ALL_TOOLS) ? globalThis.ALL_TOOLS : [];
+        for (let i = 0; i < allToolsList.length; i++) {
+          const t = allToolsList[i];
+          if (t && t.read_only === false) {
+            readOnlyCell = false;
+            break;
+          }
+        }
+      }
+      return readOnlyCell;
+    }
+
     function unknownToolError(prop) {
       const propStr = NativeString(prop);
       const lower = apply(strToLowerCase, propStr, []);
@@ -613,8 +644,30 @@
           return new NativeTypeError(`Unknown tool tools.${propStr}. Use ${formatted}.`);
         }
         const targetList = apply(arrJoin, apply(arrMap, targets, [(n) => `tools.${n}`]), [" / "]);
+        let hasRestrictedTarget = false;
+        for (let i = 0; i < targets.length; i++) {
+          if (apply(setHas, MUTATING_OR_EXEC_TOOLS, [targets[i]])) {
+            hasRestrictedTarget = true;
+            break;
+          }
+        }
+        if (hasRestrictedTarget && isReadOnlyCell()) {
+          return new NativeTypeError(
+            `Unknown tool tools.${propStr}. ${targetList} is not available in this read-only Explore cell; use the Exec tool if permitted. Available here: ${availSummary}`,
+          );
+        }
         return new NativeTypeError(
           `Unknown tool tools.${propStr}. ${targetList} is not available in this cell. Available tools: ${availSummary}`,
+        );
+      }
+      if (apply(setHas, MUTATING_OR_EXEC_TOOLS, [lower])) {
+        if (isReadOnlyCell()) {
+          return new NativeTypeError(
+            `tools.${propStr} is not available in this read-only Explore cell; use the Exec tool if permitted. Available here: ${availSummary}`,
+          );
+        }
+        return new NativeTypeError(
+          `tools.${propStr} is not available under current scopes. Available here: ${availSummary}`,
         );
       }
       return new NativeTypeError(

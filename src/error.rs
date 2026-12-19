@@ -60,7 +60,7 @@ impl Failure {
         Self::new(
             Code::InvalidArguments,
             message,
-            "Correct arguments per the tool signature (or inspect `ALL_TOOLS` in Code Mode). If a task_id was returned, inspect that task before submitting different work.",
+            "Correct arguments per the tool signature (or call help(\"<name>\") in Code Mode). If a task_id was returned, inspect that task before submitting different work.",
         )
     }
     pub fn conflict(message: impl Into<String>) -> Self {
