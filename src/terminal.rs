@@ -93,29 +93,34 @@ pub enum Key {
     F12,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-enum NormalizedInput {
-    Text { text: String, paste: bool },
+enum KeyAction {
     Key(Key),
     Ctrl(u8),
     Alt(u8),
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct NormalizedInput {
+    text: Option<String>,
+    paste: bool,
+    key: Option<KeyAction>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InputArgs {
     pub terminal_id: Uuid,
-    /// Literal text to write to the PTY (mutually exclusive with `key`).
+    /// Literal text to write to the PTY. Can be combined with `key`; when both are provided, `text` is written first followed by `key` in a single write.
     #[serde(default)]
     pub text: Option<String>,
     /// Wrap `text` in bracketed paste when supported (only valid with `text`).
     #[serde(default)]
     pub paste: bool,
-    /// Named key or modifier combo (e.g. `enter`, `esc`, `tab`, `shift+tab`, `up`, `ctrl+c`, `alt+b`, `f1`..`f12`; mutually exclusive with `text`).
+    /// Named key or modifier combo (e.g. `enter`, `esc`, `tab`, `shift+tab`, `up`, `ctrl+c`, `alt+b`, `f1`..`f12`). Can be combined with `text`; when both are provided, `text` is written first followed by `key` in a single write.
     #[serde(default)]
     pub key: Option<String>,
     pub input_id: Option<Uuid>,
 }
 
-fn parse_key(raw: &str) -> Result<NormalizedInput> {
+fn parse_key(raw: &str) -> Result<KeyAction> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(Failure::invalid("key must not be empty"));
@@ -126,7 +131,7 @@ fn parse_key(raw: &str) -> Result<NormalizedInput> {
     {
         let bytes = &trimmed.as_bytes()[4..];
         if bytes.len() == 1 && bytes[0].is_ascii_graphic() {
-            return Ok(NormalizedInput::Alt(bytes[0]));
+            return Ok(KeyAction::Alt(bytes[0]));
         }
         return Err(Failure::invalid(
             "alt key must be a single printable ASCII character",
@@ -134,33 +139,33 @@ fn parse_key(raw: &str) -> Result<NormalizedInput> {
     }
     let s = trimmed.to_ascii_lowercase();
     let mapped = match s.as_str() {
-        "enter" | "return" | "cr" => Some(NormalizedInput::Key(Key::Enter)),
-        "tab" => Some(NormalizedInput::Key(Key::Tab)),
-        "shift+tab" | "shift_tab" | "backtab" => Some(NormalizedInput::Key(Key::ShiftTab)),
-        "space" => Some(NormalizedInput::Key(Key::Space)),
-        "backspace" | "bs" => Some(NormalizedInput::Key(Key::Backspace)),
-        "esc" | "escape" => Some(NormalizedInput::Key(Key::Escape)),
-        "up" => Some(NormalizedInput::Key(Key::Up)),
-        "down" => Some(NormalizedInput::Key(Key::Down)),
-        "left" => Some(NormalizedInput::Key(Key::Left)),
-        "right" => Some(NormalizedInput::Key(Key::Right)),
-        "home" => Some(NormalizedInput::Key(Key::Home)),
-        "end" => Some(NormalizedInput::Key(Key::End)),
-        "delete" | "del" => Some(NormalizedInput::Key(Key::Delete)),
-        "pageup" | "page_up" | "pgup" => Some(NormalizedInput::Key(Key::PageUp)),
-        "pagedown" | "page_down" | "pgdn" => Some(NormalizedInput::Key(Key::PageDown)),
-        "f1" => Some(NormalizedInput::Key(Key::F1)),
-        "f2" => Some(NormalizedInput::Key(Key::F2)),
-        "f3" => Some(NormalizedInput::Key(Key::F3)),
-        "f4" => Some(NormalizedInput::Key(Key::F4)),
-        "f5" => Some(NormalizedInput::Key(Key::F5)),
-        "f6" => Some(NormalizedInput::Key(Key::F6)),
-        "f7" => Some(NormalizedInput::Key(Key::F7)),
-        "f8" => Some(NormalizedInput::Key(Key::F8)),
-        "f9" => Some(NormalizedInput::Key(Key::F9)),
-        "f10" => Some(NormalizedInput::Key(Key::F10)),
-        "f11" => Some(NormalizedInput::Key(Key::F11)),
-        "f12" => Some(NormalizedInput::Key(Key::F12)),
+        "enter" | "return" | "cr" => Some(KeyAction::Key(Key::Enter)),
+        "tab" => Some(KeyAction::Key(Key::Tab)),
+        "shift+tab" | "shift_tab" | "backtab" => Some(KeyAction::Key(Key::ShiftTab)),
+        "space" => Some(KeyAction::Key(Key::Space)),
+        "backspace" | "bs" => Some(KeyAction::Key(Key::Backspace)),
+        "esc" | "escape" => Some(KeyAction::Key(Key::Escape)),
+        "up" => Some(KeyAction::Key(Key::Up)),
+        "down" => Some(KeyAction::Key(Key::Down)),
+        "left" => Some(KeyAction::Key(Key::Left)),
+        "right" => Some(KeyAction::Key(Key::Right)),
+        "home" => Some(KeyAction::Key(Key::Home)),
+        "end" => Some(KeyAction::Key(Key::End)),
+        "delete" | "del" => Some(KeyAction::Key(Key::Delete)),
+        "pageup" | "page_up" | "pgup" => Some(KeyAction::Key(Key::PageUp)),
+        "pagedown" | "page_down" | "pgdn" => Some(KeyAction::Key(Key::PageDown)),
+        "f1" => Some(KeyAction::Key(Key::F1)),
+        "f2" => Some(KeyAction::Key(Key::F2)),
+        "f3" => Some(KeyAction::Key(Key::F3)),
+        "f4" => Some(KeyAction::Key(Key::F4)),
+        "f5" => Some(KeyAction::Key(Key::F5)),
+        "f6" => Some(KeyAction::Key(Key::F6)),
+        "f7" => Some(KeyAction::Key(Key::F7)),
+        "f8" => Some(KeyAction::Key(Key::F8)),
+        "f9" => Some(KeyAction::Key(Key::F9)),
+        "f10" => Some(KeyAction::Key(Key::F10)),
+        "f11" => Some(KeyAction::Key(Key::F11)),
+        "f12" => Some(KeyAction::Key(Key::F12)),
         _ => None,
     };
     if let Some(hit) = mapped {
@@ -169,7 +174,7 @@ fn parse_key(raw: &str) -> Result<NormalizedInput> {
     if let Some(rest) = s.strip_prefix("ctrl+").or_else(|| s.strip_prefix("ctrl_")) {
         let bytes = rest.as_bytes();
         if bytes.len() == 1 && bytes[0].is_ascii_lowercase() {
-            return Ok(NormalizedInput::Ctrl(bytes[0]));
+            return Ok(KeyAction::Ctrl(bytes[0]));
         }
         return Err(Failure::invalid(
             "ctrl key must be a single ASCII letter (a-z)",
@@ -181,16 +186,15 @@ fn parse_key(raw: &str) -> Result<NormalizedInput> {
 impl InputArgs {
     fn normalize(&self) -> Result<NormalizedInput> {
         match (&self.text, &self.key) {
-            (Some(_), Some(_)) => Err(Failure::invalid("Provide either `text` or `key`, not both")),
             (None, None) => Err(Failure::invalid("Provide either `text` or `key`")),
             (None, Some(_)) if self.paste => Err(Failure::invalid(
                 "`paste: true` is only allowed with `text`",
             )),
-            (Some(text), None) => Ok(NormalizedInput::Text {
+            (text, key) => Ok(NormalizedInput {
                 text: text.clone(),
                 paste: self.paste,
+                key: key.as_deref().map(parse_key).transpose()?,
             }),
-            (None, Some(key)) => parse_key(key),
         }
     }
 }
@@ -1244,9 +1248,6 @@ impl Terminals {
             sent
         } else {
             let bytes = encode(&normalized, &s)?;
-            if bytes.len() > 8192 {
-                return Err(Failure::invalid("Terminal input exceeds 8 KiB"));
-            }
             resolve_or_enqueue_input(&s, explicit_id, fingerprint, bytes)?
         };
         s.touch();
@@ -1448,70 +1449,79 @@ pub struct ReadReceipt {
     pub stream: Option<Stream>,
 }
 fn encode(input: &NormalizedInput, s: &Session) -> Result<Vec<u8>> {
-    Ok(match input {
-        NormalizedInput::Text { text, paste } => {
-            if *paste && text.contains("\x1b[201~") {
-                return Err(Failure::invalid(
-                    "Bracketed paste text must not contain paste-end sequence",
-                ));
-            }
-            let bracketed = *paste
-                && lock_or_recover(&s.output)
-                    .as_ref()
-                    .is_some_and(|o| o.bracketed_paste());
-            if bracketed {
-                format!("\x1b[200~{text}\x1b[201~").into_bytes()
-            } else {
-                text.as_bytes().to_vec()
-            }
+    let mut out = Vec::new();
+    if let Some(text) = &input.text {
+        if input.paste && text.contains("\x1b[201~") {
+            return Err(Failure::invalid(
+                "Bracketed paste text must not contain paste-end sequence",
+            ));
         }
-        NormalizedInput::Ctrl(letter) => vec![(*letter - b'a') + 1],
-        NormalizedInput::Alt(ch) => vec![0x1b, *ch],
-        NormalizedInput::Key(key) => {
-            let application_cursor = matches!(
-                key,
-                Key::Up | Key::Down | Key::Right | Key::Left | Key::Home | Key::End
-            ) && lock_or_recover(&s.output)
+        let bracketed = input.paste
+            && lock_or_recover(&s.output)
                 .as_ref()
-                .is_some_and(|o| o.application_cursor());
-            match key {
-                Key::Up if application_cursor => b"\x1bOA" as &[u8],
-                Key::Down if application_cursor => b"\x1bOB",
-                Key::Right if application_cursor => b"\x1bOC",
-                Key::Left if application_cursor => b"\x1bOD",
-                Key::Home if application_cursor => b"\x1bOH",
-                Key::End if application_cursor => b"\x1bOF",
-                Key::Enter => b"\r" as &[u8],
-                Key::Tab => b"\t",
-                Key::ShiftTab => b"\x1b[Z",
-                Key::Space => b" ",
-                Key::Backspace => b"\x7f",
-                Key::Escape => b"\x1b",
-                Key::Up => b"\x1b[A",
-                Key::Down => b"\x1b[B",
-                Key::Right => b"\x1b[C",
-                Key::Left => b"\x1b[D",
-                Key::Home => b"\x1b[H",
-                Key::End => b"\x1b[F",
-                Key::Delete => b"\x1b[3~",
-                Key::PageUp => b"\x1b[5~",
-                Key::PageDown => b"\x1b[6~",
-                Key::F1 => b"\x1bOP",
-                Key::F2 => b"\x1bOQ",
-                Key::F3 => b"\x1bOR",
-                Key::F4 => b"\x1bOS",
-                Key::F5 => b"\x1b[15~",
-                Key::F6 => b"\x1b[17~",
-                Key::F7 => b"\x1b[18~",
-                Key::F8 => b"\x1b[19~",
-                Key::F9 => b"\x1b[20~",
-                Key::F10 => b"\x1b[21~",
-                Key::F11 => b"\x1b[23~",
-                Key::F12 => b"\x1b[24~",
-            }
-            .to_vec()
+                .is_some_and(|o| o.bracketed_paste());
+        if bracketed {
+            out.extend_from_slice(b"\x1b[200~");
+            out.extend_from_slice(text.as_bytes());
+            out.extend_from_slice(b"\x1b[201~");
+        } else {
+            out.extend_from_slice(text.as_bytes());
         }
-    })
+    }
+    if let Some(key) = &input.key {
+        match key {
+            KeyAction::Ctrl(letter) => out.push((*letter - b'a') + 1),
+            KeyAction::Alt(ch) => out.extend_from_slice(&[0x1b, *ch]),
+            KeyAction::Key(key) => {
+                let application_cursor = matches!(
+                    key,
+                    Key::Up | Key::Down | Key::Right | Key::Left | Key::Home | Key::End
+                ) && lock_or_recover(&s.output)
+                    .as_ref()
+                    .is_some_and(|o| o.application_cursor());
+                let bytes: &[u8] = match key {
+                    Key::Up if application_cursor => b"\x1bOA",
+                    Key::Down if application_cursor => b"\x1bOB",
+                    Key::Right if application_cursor => b"\x1bOC",
+                    Key::Left if application_cursor => b"\x1bOD",
+                    Key::Home if application_cursor => b"\x1bOH",
+                    Key::End if application_cursor => b"\x1bOF",
+                    Key::Enter => b"\r",
+                    Key::Tab => b"\t",
+                    Key::ShiftTab => b"\x1b[Z",
+                    Key::Space => b" ",
+                    Key::Backspace => b"\x7f",
+                    Key::Escape => b"\x1b",
+                    Key::Up => b"\x1b[A",
+                    Key::Down => b"\x1b[B",
+                    Key::Right => b"\x1b[C",
+                    Key::Left => b"\x1b[D",
+                    Key::Home => b"\x1b[H",
+                    Key::End => b"\x1b[F",
+                    Key::Delete => b"\x1b[3~",
+                    Key::PageUp => b"\x1b[5~",
+                    Key::PageDown => b"\x1b[6~",
+                    Key::F1 => b"\x1bOP",
+                    Key::F2 => b"\x1bOQ",
+                    Key::F3 => b"\x1bOR",
+                    Key::F4 => b"\x1bOS",
+                    Key::F5 => b"\x1b[15~",
+                    Key::F6 => b"\x1b[17~",
+                    Key::F7 => b"\x1b[18~",
+                    Key::F8 => b"\x1b[19~",
+                    Key::F9 => b"\x1b[20~",
+                    Key::F10 => b"\x1b[21~",
+                    Key::F11 => b"\x1b[23~",
+                    Key::F12 => b"\x1b[24~",
+                };
+                out.extend_from_slice(bytes);
+            }
+        }
+    }
+    if out.len() > 8192 {
+        return Err(Failure::invalid("Terminal input exceeds 8 KiB"));
+    }
+    Ok(out)
 }
 fn lookup_input(
     inputs: &HashMap<Uuid, Arc<Sent>>,
@@ -1902,7 +1912,14 @@ mod unit_tests {
         let na = a.normalize().unwrap();
         let nb = b.normalize().unwrap();
         assert_eq!(na, nb);
-        assert_eq!(na, NormalizedInput::Ctrl(b'c'));
+        assert_eq!(
+            na,
+            NormalizedInput {
+                text: None,
+                paste: false,
+                key: Some(KeyAction::Ctrl(b'c')),
+            }
+        );
         assert_eq!(
             serde_json::to_vec(&na).unwrap(),
             serde_json::to_vec(&nb).unwrap()
@@ -1932,13 +1949,41 @@ mod unit_tests {
                 "{lhs} vs {rhs}"
             );
         }
-        assert_eq!(parse_key("alt+X").unwrap(), NormalizedInput::Alt(b'X'));
-        assert_eq!(parse_key("alt+x").unwrap(), NormalizedInput::Alt(b'x'));
+        assert_eq!(parse_key("alt+X").unwrap(), KeyAction::Alt(b'X'));
+        assert_eq!(parse_key("alt+x").unwrap(), KeyAction::Alt(b'x'));
         assert_ne!(parse_key("alt+X").unwrap(), parse_key("alt+x").unwrap());
 
-        // Reject both text and key, neither, and paste: true with key
+        // Combined text + key normalizes identically across key aliases
+        let combo_a: InputArgs = serde_json::from_value(serde_json::json!({
+            "terminal_id": tid,
+            "text": "abc",
+            "key": "ctrl+c"
+        }))
+        .unwrap();
+        let combo_b: InputArgs = serde_json::from_value(serde_json::json!({
+            "terminal_id": tid,
+            "text": "abc",
+            "key": "ctrl_c"
+        }))
+        .unwrap();
+        let nca = combo_a.normalize().unwrap();
+        let ncb = combo_b.normalize().unwrap();
+        assert_eq!(nca, ncb);
+        assert_eq!(
+            nca,
+            NormalizedInput {
+                text: Some("abc".into()),
+                paste: false,
+                key: Some(KeyAction::Ctrl(b'c')),
+            }
+        );
+        assert_eq!(
+            serde_json::to_vec(&nca).unwrap(),
+            serde_json::to_vec(&ncb).unwrap()
+        );
+
+        // Reject neither text nor key, and paste: true with key only
         for bad in [
-            serde_json::json!({"terminal_id": tid, "text": "hi", "key": "enter"}),
             serde_json::json!({"terminal_id": tid}),
             serde_json::json!({"terminal_id": tid, "key": "enter", "paste": true}),
         ] {
@@ -1953,14 +1998,105 @@ mod unit_tests {
         let rec = dummy_record(Uuid::new_v4(), "a", dir.path(), State::Running, 1, "fp");
         let s = dummy_session(dir.path(), rec);
         let err = encode(
-            &NormalizedInput::Text {
-                text: "hello\x1b[201~evil".into(),
+            &NormalizedInput {
+                text: Some("hello\x1b[201~evil".into()),
                 paste: true,
+                key: None,
             },
             &s,
         )
         .unwrap_err();
         assert_eq!(err.code, Code::InvalidArguments);
+        let err_with_key = encode(
+            &NormalizedInput {
+                text: Some("hello\x1b[201~evil".into()),
+                paste: true,
+                key: Some(KeyAction::Key(Key::Enter)),
+            },
+            &s,
+        )
+        .unwrap_err();
+        assert_eq!(err_with_key.code, Code::InvalidArguments);
+    }
+
+    #[test]
+    fn combined_text_and_key_encoding_and_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = dummy_record(Uuid::new_v4(), "a", dir.path(), State::Running, 1, "fp");
+        let s = dummy_session(dir.path(), rec);
+        let tid = Uuid::new_v4();
+
+        let sql: InputArgs = serde_json::from_value(serde_json::json!({
+            "terminal_id": tid,
+            "text": "SELECT 1;",
+            "key": "enter"
+        }))
+        .unwrap();
+        assert_eq!(
+            encode(&sql.normalize().unwrap(), &s).unwrap(),
+            b"SELECT 1;\r"
+        );
+
+        // Enable bracketed paste mode on the session output VT screen.
+        if let Some(o) = lock_or_recover(&s.output).as_mut() {
+            o.push(b"\x1b[?2004h");
+        }
+        let pasted: InputArgs = serde_json::from_value(serde_json::json!({
+            "terminal_id": tid,
+            "text": "hello",
+            "paste": true,
+            "key": "enter"
+        }))
+        .unwrap();
+        assert_eq!(
+            encode(&pasted.normalize().unwrap(), &s).unwrap(),
+            b"\x1b[200~hello\x1b[201~\r"
+        );
+
+        // Exact 8 KiB passes; text + key exceeding 8 KiB is rejected.
+        let exact = NormalizedInput {
+            text: Some("a".repeat(8191)),
+            paste: false,
+            key: Some(KeyAction::Key(Key::Enter)),
+        };
+        assert_eq!(encode(&exact, &s).unwrap().len(), 8192);
+
+        let too_big = NormalizedInput {
+            text: Some("a".repeat(8192)),
+            paste: false,
+            key: Some(KeyAction::Key(Key::Enter)),
+        };
+        let err = encode(&too_big, &s).unwrap_err();
+        assert_eq!(err.code, Code::InvalidArguments);
+
+        // With bracketed paste enabled (\x1b[?2004h), the 12-byte wrapper
+        // (\x1b[200~ + \x1b[201~) counts toward the 8 KiB limit.
+        let pasted_exact = NormalizedInput {
+            text: Some("a".repeat(8179)),
+            paste: true,
+            key: Some(KeyAction::Key(Key::Enter)),
+        };
+        assert_eq!(encode(&pasted_exact, &s).unwrap().len(), 8192);
+
+        let pasted_too_big = NormalizedInput {
+            text: Some("a".repeat(8180)),
+            paste: true,
+            key: Some(KeyAction::Key(Key::Enter)),
+        };
+        let err = encode(&pasted_too_big, &s).unwrap_err();
+        assert_eq!(err.code, Code::InvalidArguments);
+
+        // Empty text combined with key is valid and encodes to the key sequence alone.
+        let empty_text_with_key: InputArgs = serde_json::from_value(serde_json::json!({
+            "terminal_id": tid,
+            "text": "",
+            "key": "enter"
+        }))
+        .unwrap();
+        assert_eq!(
+            encode(&empty_text_with_key.normalize().unwrap(), &s).unwrap(),
+            b"\r"
+        );
     }
 
     #[test]

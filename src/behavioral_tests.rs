@@ -2511,3 +2511,123 @@ async fn v102_write_omitted_mode_implicit_occ_mut_outcome_and_info_cleanliness()
         "healthy Info must omit terminal_backend.error: {info}"
     );
 }
+
+#[tokio::test]
+async fn v103_read_and_read_many_end_line_normalization() {
+    let h = Harness::new();
+    let full = h.issue("v103-end-line", &["*"], vec![]);
+
+    let body_30 = (1..=30)
+        .map(|i| format!("line_{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let body_other = (1..=12)
+        .map(|i| format!("other_{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(h.root.join("a.txt"), &body_30).unwrap();
+    std::fs::write(h.root.join("b.txt"), &body_other).unwrap();
+
+    // Read: start_line=10, end_line=25 -> lines 10..=25 (limit=16)
+    let r1 = reply_json(
+        &h.hand
+            .execute_for(
+                &full,
+                "Read",
+                json!({ "path": "a.txt", "start_line": 10, "end_line": 25 }),
+            )
+            .await
+            .unwrap(),
+    );
+    let t1 = r1["text"].as_str().unwrap();
+    assert!(t1.contains("10: line_10"), "{t1}");
+    assert!(t1.contains("25: line_25"), "{t1}");
+    assert!(!t1.contains("9: line_09"), "{t1}");
+    assert!(!t1.contains("26: line_26"), "{t1}");
+
+    // Read: end_line=20 without offset -> lines 1..=20
+    let r2 = reply_json(
+        &h.hand
+            .execute_for(&full, "Read", json!({ "path": "a.txt", "end_line": 20 }))
+            .await
+            .unwrap(),
+    );
+    let t2 = r2["text"].as_str().unwrap();
+    assert!(t2.contains("1: line_01"), "{t2}");
+    assert!(t2.contains("20: line_20"), "{t2}");
+    assert!(!t2.contains("21: line_21"), "{t2}");
+
+    // Read: offset=5, end_line=5 -> single line 5 (limit=1)
+    let r3 = reply_json(
+        &h.hand
+            .execute_for(
+                &full,
+                "Read",
+                json!({ "path": "a.txt", "offset": 5, "end_line": 5 }),
+            )
+            .await
+            .unwrap(),
+    );
+    let t3 = r3["text"].as_str().unwrap();
+    assert!(t3.contains("5: line_05"), "{t3}");
+    assert!(!t3.contains("4: line_04"), "{t3}");
+    assert!(!t3.contains("6: line_06"), "{t3}");
+
+    // ReadMany: offset=3, end_line=6 -> lines 3..=6 across both files
+    let rm = reply_json(
+        &h.hand
+            .execute_for(
+                &full,
+                "ReadMany",
+                json!({ "paths": ["a.txt", "b.txt"], "offset": 3, "end_line": 6 }),
+            )
+            .await
+            .unwrap(),
+    );
+    let a_text = rm["files"][0]["text"].as_str().unwrap();
+    let b_text = rm["files"][1]["text"].as_str().unwrap();
+    assert!(
+        a_text.contains("3: line_03") && a_text.contains("6: line_06"),
+        "{a_text}"
+    );
+    assert!(
+        !a_text.contains("2: line_02") && !a_text.contains("7: line_07"),
+        "{a_text}"
+    );
+    assert!(
+        b_text.contains("3: other_03") && b_text.contains("6: other_06"),
+        "{b_text}"
+    );
+    assert!(
+        !b_text.contains("2: other_02") && !b_text.contains("7: other_07"),
+        "{b_text}"
+    );
+
+    // Errors: conflict, end_line < start_line, end_line <= 0
+    let conflict = h
+        .call_err(
+            &full,
+            "Read",
+            json!({ "path": "a.txt", "max_lines": 5, "end_line": 10 }),
+        )
+        .await;
+    assert_eq!(conflict.code, Code::InvalidArguments);
+    assert!(conflict.message.contains("either limit or end_line"));
+
+    let range_err = h
+        .call_err(
+            &full,
+            "ReadMany",
+            json!({ "paths": ["a.txt"], "start_line": 10, "end_line": 5 }),
+        )
+        .await;
+    assert_eq!(range_err.code, Code::InvalidArguments);
+    assert!(range_err.message.contains("must be >= offset/start_line"));
+
+    let zero_err = h
+        .call_err(&full, "Read", json!({ "path": "a.txt", "end_line": 0 }))
+        .await;
+    assert_eq!(zero_err.code, Code::InvalidArguments);
+}

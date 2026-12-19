@@ -24,24 +24,30 @@ pub fn normalize_args(op_name: &str, mut args: Value) -> Result<Value> {
 
 fn normalize_aliases(op_name: &str, map: &mut Map<String, Value>) -> Result<()> {
     match op_name {
-        "Read" => apply_aliases(
-            map,
-            &[
-                ("path", &["file_path", "file"]),
-                ("offset", &["start_line"]),
-                ("limit", &["max_lines", "lines"]),
-            ],
-            None,
-        )?,
-        "ReadMany" => apply_aliases(
-            map,
-            &[
-                ("paths", &["files"]),
-                ("offset", &["start_line"]),
-                ("limit", &["max_lines", "lines"]),
-            ],
-            None,
-        )?,
+        "Read" => {
+            apply_aliases(
+                map,
+                &[
+                    ("path", &["file_path", "file"]),
+                    ("offset", &["start_line"]),
+                    ("limit", &["max_lines", "lines"]),
+                ],
+                None,
+            )?;
+            normalize_end_line(map)?;
+        }
+        "ReadMany" => {
+            apply_aliases(
+                map,
+                &[
+                    ("paths", &["files"]),
+                    ("offset", &["start_line"]),
+                    ("limit", &["max_lines", "lines"]),
+                ],
+                None,
+            )?;
+            normalize_end_line(map)?;
+        }
         "Glob" => apply_aliases(map, &[("pattern", &["glob"]), ("cwd", &["dir"])], None)?,
         "Grep" => apply_aliases(
             map,
@@ -164,6 +170,45 @@ fn apply_aliases(
             map.insert(canonical.to_string(), val);
         }
     }
+    Ok(())
+}
+
+/// Convert an optional `end_line` into `limit = end_line - start + 1` for `Read`/`ReadMany`.
+/// Must run after `apply_aliases` so `start_line` is already `offset` and `max_lines`/`lines`
+/// are already `limit`.
+fn normalize_end_line(map: &mut Map<String, Value>) -> Result<()> {
+    let Some(end_val) = map.get("end_line") else {
+        return Ok(());
+    };
+    if map.contains_key("limit") {
+        return Err(Failure::invalid(
+            "Conflicting arguments: provide either limit or end_line, not both",
+        ));
+    }
+    let Some(end_line) = end_val.as_u64().filter(|&n| n >= 1) else {
+        return Err(Failure::invalid(
+            "`end_line` must be a positive integer (>= 1)",
+        ));
+    };
+    let start = match map.get("offset") {
+        None => 1,
+        Some(v) => match v.as_u64().filter(|&n| n >= 1) {
+            Some(n) => n,
+            None => {
+                return Err(Failure::invalid(
+                    "`offset` must be a positive integer (>= 1) when used with `end_line`",
+                ));
+            }
+        },
+    };
+    if end_line < start {
+        return Err(Failure::invalid(format!(
+            "end_line ({end_line}) must be >= offset/start_line ({start})"
+        )));
+    }
+    map.remove("end_line");
+    let limit = end_line.saturating_sub(start).saturating_add(1);
+    map.insert("limit".to_string(), Value::from(limit));
     Ok(())
 }
 
@@ -744,5 +789,130 @@ mod tests {
         let err2 = Operation::decode("Info", json!({ "name": "edit" })).unwrap_err();
         assert_eq!(err2.code, Code::InvalidArguments);
         assert!(err2.recovery.contains("help(\"write\")"));
+    }
+
+    #[test]
+    fn read_and_read_many_end_line_normalization() {
+        // { path, start_line: 10, end_line: 25 } -> offset=10, limit=16
+        let op = Operation::decode(
+            "Read",
+            json!({ "path": "a.rs", "start_line": 10, "end_line": 25 }),
+        )
+        .unwrap();
+        let Operation::Read(r1) = op else {
+            panic!("expected Read");
+        };
+        assert_eq!(r1.offset.unwrap().get(), 10);
+        assert_eq!(r1.limit.unwrap().get(), 16);
+
+        // { path, end_line: 20 } -> offset=None (defaults to 1), limit=20
+        let op = Operation::decode("Read", json!({ "path": "a.rs", "end_line": 20 })).unwrap();
+        let Operation::Read(r2) = op else {
+            panic!("expected Read");
+        };
+        assert!(r2.offset.is_none());
+        assert_eq!(r2.limit.unwrap().get(), 20);
+
+        // { path, offset: 5, end_line: 5 } -> offset=5, limit=1
+        let op = Operation::decode(
+            "Read",
+            json!({ "path": "a.rs", "offset": 5, "end_line": 5 }),
+        )
+        .unwrap();
+        let Operation::Read(r3) = op else {
+            panic!("expected Read");
+        };
+        assert_eq!(r3.offset.unwrap().get(), 5);
+        assert_eq!(r3.limit.unwrap().get(), 1);
+
+        // Derived limit above 2000 is clamped by clamp_upper_bounds.
+        let op = Operation::decode(
+            "Read",
+            json!({ "path": "a.rs", "offset": 1, "end_line": 5000 }),
+        )
+        .unwrap();
+        let Operation::Read(r4) = op else {
+            panic!("expected Read");
+        };
+        assert_eq!(r4.limit.unwrap().get(), 2000);
+
+        // ReadMany works identically with top-level offset/start_line + end_line.
+        let op = Operation::decode(
+            "ReadMany",
+            json!({ "files": ["a.rs", "b.rs"], "start_line": 3, "end_line": 7 }),
+        )
+        .unwrap();
+        let Operation::ReadMany(rm) = op else {
+            panic!("expected ReadMany");
+        };
+        assert_eq!(rm.offset.unwrap().get(), 3);
+        assert_eq!(rm.limit.unwrap().get(), 5);
+
+        // end_line < offset/start_line
+        let err = Operation::decode(
+            "Read",
+            json!({ "path": "a.rs", "start_line": 10, "end_line": 9 }),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, Code::InvalidArguments);
+        assert_eq!(
+            err.message,
+            "end_line (9) must be >= offset/start_line (10)"
+        );
+
+        // Conflicts with limit, max_lines, lines
+        for limit_key in ["limit", "max_lines", "lines"] {
+            let mut body = json!({ "path": "a.rs", "end_line": 20 });
+            body[limit_key] = json!(10);
+            let err = Operation::decode("Read", body).unwrap_err();
+            assert_eq!(err.code, Code::InvalidArguments, "key={limit_key}");
+            assert_eq!(
+                err.message, "Conflicting arguments: provide either limit or end_line, not both",
+                "key={limit_key}"
+            );
+        }
+        let err = Operation::decode(
+            "ReadMany",
+            json!({ "paths": ["a.rs"], "lines": 10, "end_line": 20 }),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, Code::InvalidArguments);
+        assert_eq!(
+            err.message,
+            "Conflicting arguments: provide either limit or end_line, not both"
+        );
+
+        // Invalid end_line values (0, negative, float, string, null, bool)
+        for bad in [
+            json!(0),
+            json!(-5),
+            json!(10.0),
+            json!(10.5),
+            json!("10"),
+            json!(null),
+            json!(true),
+        ] {
+            let err =
+                Operation::decode("Read", json!({ "path": "a.rs", "end_line": bad })).unwrap_err();
+            assert_eq!(err.code, Code::InvalidArguments, "bad end_line={bad}");
+        }
+
+        // u64::MAX does not overflow or panic and is clamped to limit 2000.
+        let op =
+            Operation::decode("Read", json!({ "path": "a.rs", "end_line": u64::MAX })).unwrap();
+        let Operation::Read(r_max) = op else {
+            panic!("expected Read");
+        };
+        assert_eq!(r_max.limit.unwrap().get(), 2000);
+
+        // Invalid offset with end_line must error rather than silently defaulting to 1.
+        for bad in [json!(0), json!(-1), json!("5"), json!(2.5), json!(null)] {
+            let err = Operation::decode(
+                "Read",
+                json!({ "path": "a.rs", "offset": bad, "end_line": 10 }),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, Code::InvalidArguments, "bad offset={bad}");
+        }
     }
 }
