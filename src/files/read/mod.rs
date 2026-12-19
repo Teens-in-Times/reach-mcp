@@ -284,6 +284,57 @@ fn resolve_range(
     )
 }
 
+fn budget_overflow_with_cached_meta(
+    path: &Path,
+    canon_path: &Path,
+    prefetched: Option<&CachedSnapshot>,
+    defaults: ReadDefaults,
+    cache_ctx: CacheCtx<'_>,
+) -> Failure {
+    if let Some(snap) = prefetched {
+        if let Some(c) = cache_ctx.cache {
+            c.record_read_sha256_canonical(cache_ctx.owner, canon_path, &snap.sha256);
+        }
+        return Failure::new(
+            Code::CapacityExceeded,
+            format!(
+                "Batch output budget reached (sha256={}, {} lines; cached for edit)",
+                crate::changes::wire_hash(&snap.sha256),
+                snap.total_lines
+            ),
+            "Pass metadata_only: true for hashes/stats, or read this path separately.",
+        );
+    }
+    if !canon_path.is_dir() {
+        let mut local_budgets = ReadBudgets {
+            output: usize::MAX,
+            image: MAX_BATCH_IMAGE_BYTES,
+        };
+        if let Ok(ReadEntry::Metadata(m)) = read_file_streaming(
+            path,
+            canon_path,
+            FileSliceOpts::metadata(),
+            defaults.image_opts,
+            cache_ctx,
+            &mut local_budgets,
+        ) {
+            if let Some(c) = cache_ctx.cache {
+                c.record_read_sha256_canonical(cache_ctx.owner, canon_path, &m.sha256);
+            }
+            return Failure::new(
+                Code::CapacityExceeded,
+                format!(
+                    "Batch output budget reached (sha256={}, {} lines; cached for edit)",
+                    crate::changes::wire_hash(&m.sha256),
+                    m.total_lines
+                ),
+                "Pass metadata_only: true for hashes/stats, or read this path separately.",
+            );
+        }
+    }
+    batch_output_budget_reached()
+}
+
 fn read_single(
     cwd: &Path,
     name: &str,
@@ -305,7 +356,17 @@ fn read_single(
         let min_budget = if opts.metadata_only { 96 } else { 512 };
         if let Some((canon_path, snap, already_cached)) = prefetched {
             if budgets.output < min_budget {
-                return Err(batch_output_budget_reached());
+                return Err(if opts.metadata_only {
+                    batch_output_budget_reached()
+                } else {
+                    budget_overflow_with_cached_meta(
+                        &path,
+                        &canon_path,
+                        Some(snap.as_ref()),
+                        defaults,
+                        cache_ctx,
+                    )
+                });
             }
             let (offset, limit, tail) = resolve_range(inline_range, defaults, opts);
             let slice = FileSliceOpts {
@@ -328,7 +389,11 @@ fn read_single(
         }
         let canon_path = policy.check_canonical(&path)?;
         if budgets.output < min_budget {
-            return Err(batch_output_budget_reached());
+            return Err(if opts.metadata_only {
+                batch_output_budget_reached()
+            } else {
+                budget_overflow_with_cached_meta(&path, &canon_path, None, defaults, cache_ctx)
+            });
         }
         if canon_path.is_dir() {
             let (offset, limit, _) = resolve_range(inline_range, defaults, opts);
@@ -389,6 +454,16 @@ fn read_single(
             budgets,
         )
     })();
+    let entry = entry.map_err(|mut err| {
+        if err.code == Code::NotFound && err.message == "File not found" {
+            err.message = format!(
+                "File not found: {} (cwd={})",
+                crate::util::clean_path(&path).display(),
+                crate::util::clean_path(cwd).display()
+            );
+        }
+        err
+    });
     (path, entry)
 }
 

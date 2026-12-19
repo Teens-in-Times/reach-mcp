@@ -478,7 +478,7 @@ fn render_cold_index(out: &mut String, specs: &[ToolSpecEntry]) {
 }
 
 const SHELL_TIP: &str = "- shell: prefer argv; omit wait_seconds for yield_time_ms. status:\"exited\": check r.exit_code!==0 & r.error_context; \"running\": emit r.task_id & r.live?.stdout_tail. Child trees die on exit (use terminal_open for daemons).\n";
-const MUTATION_TIP: &str = "- Mutations: 8+ hex sha256; return 16-hex r.sha256 & r.files[i].sha256. Put multi-line code/HTML in inputs (INPUTS.<k>) to avoid backtick/${} escaping; write/edit/delete reuse cached sha256 (incl. mode:\"append\").\n";
+const MUTATION_TIP: &str = "- Mutations: 8+ hex sha256; return 16-hex r.sha256 & files[i].sha256. Pass multi-line text via outer inputs:[{key,value}] (INPUTS.<k>) to avoid backtick/${} escaping; write/edit/delete reuse cached sha256 (incl. append).\n";
 const APPLY_PATCH_TIP: &str = "- apply_patch: *** Begin Patch (*** Add|Update|Delete File: <rel> [@<8+hex>], @@ [anchor], *** End Patch) or Unified Diff (needs expected_sha256 map).\n";
 
 pub fn render_tool_description(

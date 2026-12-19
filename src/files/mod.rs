@@ -467,47 +467,10 @@ impl SnapshotState {
             self.latest.remove(owner);
         }
     }
-
-    fn reconcile_evicted_locked(&mut self, evicted: Vec<SnapshotKey>) {
-        for ev in evicted {
-            let is_current_latest = self
-                .latest
-                .get(&ev.owner)
-                .and_then(|m| m.get(&ev.path))
-                .is_some_and(|(cur, _)| cur == &ev.sha256);
-            if !is_current_latest {
-                continue;
-            }
-            let replacement = self
-                .entries
-                .items
-                .iter()
-                .rev()
-                .find(|(k, _)| k.owner == ev.owner && k.path == ev.path)
-                .map(|(k, _)| k.sha256.clone());
-            if let Some(next_sha) = replacement {
-                self.latest_seq = self.latest_seq.saturating_add(1);
-                let seq = self.latest_seq;
-                if let Some(owner_map) = self.latest.get_mut(&ev.owner) {
-                    owner_map.insert(ev.path, (next_sha, seq));
-                }
-            } else {
-                let remove_owner = if let Some(owner_map) = self.latest.get_mut(&ev.owner) {
-                    owner_map.remove(&ev.path);
-                    owner_map.is_empty()
-                } else {
-                    false
-                };
-                if remove_owner {
-                    self.latest.remove(&ev.owner);
-                }
-            }
-        }
-    }
 }
 impl SnapshotCache {
     const MAX_ENTRIES: usize = 64;
-    const MAX_LATEST_PER_OWNER: usize = 256;
+    const MAX_LATEST_PER_OWNER: usize = 512;
     const MAX_OUTLINES: usize = 64;
     const MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
     const MAX_OUTLINE_SINGLE_BYTES: usize = 512 * 1024;
@@ -599,7 +562,7 @@ impl SnapshotCache {
                 entry.stamp = None;
             }
         }
-        let evicted = st.entries.upsert(
+        let _ = st.entries.upsert(
             |k| k.owner == owner && k.path == key_path && k.sha256 == sha256,
             || SnapshotKey {
                 owner: owner.to_owned(),
@@ -609,7 +572,6 @@ impl SnapshotCache {
             SnapshotEntry { snap, stamp },
             |entry| entry.snap.mem_bytes(),
         );
-        st.reconcile_evicted_locked(evicted);
         st.set_latest_locked(owner, key_path, sha256);
     }
 
@@ -655,7 +617,7 @@ impl SnapshotCache {
             let sha = snap.sha256.clone();
             let mut st = crate::util::lock_reset_on_poison(&self.inner);
             st.invalidate_fresh_locked(&key_path);
-            let evicted = st.entries.upsert(
+            let _ = st.entries.upsert(
                 |k| k.owner == owner && k.path == key_path && k.sha256 == sha,
                 || SnapshotKey {
                     owner: owner.to_owned(),
@@ -665,7 +627,6 @@ impl SnapshotCache {
                 SnapshotEntry { snap, stamp: None },
                 |entry| entry.snap.mem_bytes(),
             );
-            st.reconcile_evicted_locked(evicted);
             st.set_latest_locked(owner, key_path, sha);
         } else {
             let mut st = crate::util::lock_reset_on_poison(&self.inner);
@@ -687,6 +648,15 @@ impl SnapshotCache {
         let key_path = normalize_cache_path(&canon);
         let mut st = crate::util::lock_reset_on_poison(&self.inner);
         st.invalidate_fresh_locked(&key_path);
+        st.set_latest_locked(owner, key_path, sha256.to_owned());
+    }
+
+    /// Record only the lightweight 64-byte SHA-256 observed on read (e.g. `read_many` budget
+    /// overflow fallback) without polluting the bounded full-bytes `entries` LRU or invalidating
+    /// freshness stamps.
+    pub fn record_read_sha256_canonical(&self, owner: &str, canon_path: &Path, sha256: &str) {
+        let key_path = normalize_cache_path(canon_path);
+        let mut st = crate::util::lock_reset_on_poison(&self.inner);
         st.set_latest_locked(owner, key_path, sha256.to_owned());
     }
 
@@ -1133,6 +1103,30 @@ mod snapshot_cache_tests {
         assert!(
             cache.latest_sha256_canonical(owner, &oldest).is_none(),
             "oldest inactive entry should be evicted first"
+        );
+    }
+
+    #[test]
+    fn latest_occ_baseline_survives_full_snapshot_lru_eviction() {
+        let cache = SnapshotCache::default();
+        let owner = "owner";
+        let first_path = PathBuf::from("/tmp/first_written.rs");
+        let first_sha = hash(b"fn main() {}\n");
+        cache.record_written_canonical(owner, &first_path, &first_sha, b"fn main() {}\n".to_vec());
+
+        // Evict `first_path` from the 64-slot full-bytes `entries` LRU by inserting > MAX_ENTRIES files.
+        for i in 0..(SnapshotCache::MAX_ENTRIES + 16) {
+            let p = PathBuf::from(format!("/tmp/other_{i}.rs"));
+            let body = format!("// file {i}\n").into_bytes();
+            let sha = hash(&body);
+            cache.insert_canonical(owner, &p, &sha, body);
+        }
+
+        // Full bytes were evicted, but the lightweight OCC SHA-256 baseline must remain intact.
+        assert_eq!(
+            cache.latest_sha256_canonical(owner, &first_path),
+            Some(first_sha),
+            "full-bytes LRU eviction must not wipe the per-owner OCC SHA-256 baseline"
         );
     }
 }

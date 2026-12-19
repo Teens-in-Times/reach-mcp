@@ -215,9 +215,9 @@ pub fn diagnose_shell_error(
         && (ps_not_found || (is_ps_shell && stderr_lower.contains("is not recognized")))
     {
         let term_is_env_assign = PS_TERM_RE
-            .captures(stderr)
-            .and_then(|c| c.get(1))
-            .is_some_and(|m| ENV_ASSIGN_RE.is_match(m.as_str().trim()));
+            .captures_iter(stderr)
+            .filter_map(|c| c.get(1))
+            .any(|m| ENV_ASSIGN_RE.is_match(m.as_str().trim()));
         let cmd_starts_env_assign = command.is_some_and(|c| ENV_ASSIGN_RE.is_match(c.trim_start()));
         if term_is_env_assign || cmd_starts_env_assign {
             return Some(
@@ -225,6 +225,22 @@ pub fn diagnose_shell_error(
                     .to_owned(),
             );
         }
+    }
+
+    // 3b. PowerShell aliases `rm` to `Remove-Item`, where POSIX `-f`/`-rf` fails parameter binding.
+    if !matches!(shell, Some(crate::ShellKind::Bash | crate::ShellKind::Cmd))
+        && (stderr_lower.contains("a parameter cannot be found that matches parameter name")
+            || (stderr_lower.contains("parameter name") && stderr_lower.contains("is ambiguous")))
+        && (stderr_lower.contains("remove-item")
+            || command.is_some_and(|c| {
+                c.split_whitespace()
+                    .any(|tok| tok.eq_ignore_ascii_case("rm"))
+            }))
+    {
+        return Some(
+            "PowerShell aliases 'rm' to Remove-Item (not POSIX rm); use tools.delete, argv, or shell: \"bash\"."
+                .to_owned(),
+        );
     }
 
     // 4. Missing common POSIX CLI tools (`CommandNotFound`).
@@ -947,6 +963,33 @@ mod tests {
                 "bash: missing_cmd: command not found",
             )
             .is_none()
+        );
+
+        // PowerShell `rm -f` parameter ambiguity hints Remove-Item alias.
+        let h_rm = diagnose_shell_error(
+            Some(crate::ShellKind::Pwsh),
+            Some("rm -f temp.log"),
+            Some(1),
+            "Remove-Item: Parameter cannot be processed because the parameter name 'f' is ambiguous.",
+        );
+        assert!(
+            h_rm.as_deref()
+                .is_some_and(|s| s.contains("Remove-Item") && s.contains("tools.delete")),
+            "got: {h_rm:?}"
+        );
+
+        // Mid-command POSIX assignment `code=$?` on line 2 of pwsh stderr is diagnosed.
+        let h_mid_assign = diagnose_shell_error(
+            Some(crate::ShellKind::Pwsh),
+            Some("node a.js; code=$?; echo $code"),
+            Some(1),
+            "some warning\ncode=True: The term 'code=True' is not recognized as the name of a cmdlet.",
+        );
+        assert!(
+            h_mid_assign
+                .as_deref()
+                .is_some_and(|s| s.contains("VAR=val")),
+            "got: {h_mid_assign:?}"
         );
     }
 }

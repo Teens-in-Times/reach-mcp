@@ -92,7 +92,10 @@ fn check_regular_source(op: &str, path: &Path, expected_sha256: Option<&str>) ->
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(Failure::new(
                 Code::NotFound,
-                "File not found",
+                format!(
+                    "File not found: {}",
+                    crate::util::clean_path(path).display()
+                ),
                 "Check the path or list its parent directory.",
             ));
         }
@@ -101,7 +104,10 @@ fn check_regular_source(op: &str, path: &Path, expected_sha256: Option<&str>) ->
     let old = changes::bytes_no_follow_leaf(path)?.ok_or_else(|| {
         Failure::new(
             Code::NotFound,
-            "File not found",
+            format!(
+                "File not found: {}",
+                crate::util::clean_path(path).display()
+            ),
             "Check the path or list its parent directory.",
         )
     })?;

@@ -407,10 +407,69 @@ async fn read_raw_rel_path_and_metadata_only_contracts() {
         .expect("expected budget overflow entry");
     assert_eq!(cap_err["error"]["code"], "capacity_exceeded");
     assert!(
+        cap_err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("sha256="),
+        "expected cached sha256 in overflow error: {cap_err}"
+    );
+    assert!(
         cap_err["error"]["recovery"]
             .as_str()
             .unwrap()
             .contains("metadata_only: true")
+    );
+    // Overflow entry cached its lightweight SHA-256 so a follow-up Edit without expected_sha256 succeeds.
+    let rw = h.issue("batch-editor", &["read", "write"], vec![h.root.clone()]);
+    let rw_batch = reply_json(
+        &h.hand
+            .execute_for(
+                &rw,
+                "ReadMany",
+                json!({ "cwd": work, "paths": batch_paths }),
+            )
+            .await
+            .unwrap(),
+    );
+    let rw_overflow = rw_batch["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f.get("error").is_some())
+        .expect("expected budget overflow entry for rw");
+    let overflow_path = rw_overflow["path"].as_str().unwrap();
+    let edit_after_overflow = reply_json(
+        &h.hand
+            .execute_for(
+                &rw,
+                "Edit",
+                json!({
+                    "cwd": work,
+                    "path": overflow_path,
+                    "start_line": 1,
+                    "end_line": 1,
+                    "new_string": "edited"
+                }),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(edit_after_overflow["outcome"], "applied");
+
+    // 4. NotFound includes resolved path and cwd for quick diagnosis.
+    let nf = h
+        .call_err(
+            &p,
+            "Read",
+            json!({ "cwd": work, "path": "no/such/file.rs" }),
+        )
+        .await;
+    assert_eq!(nf.code, Code::NotFound);
+    let nf_norm = nf.message.replace('\\', "/");
+    assert!(
+        nf_norm.contains("no/such/file.rs") && nf_norm.contains("cwd="),
+        "expected resolved path and cwd in NotFound: {}",
+        nf.message
     );
 }
 
