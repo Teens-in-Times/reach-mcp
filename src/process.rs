@@ -94,7 +94,7 @@ impl Capture {
         MAX_LOG_BYTES.saturating_sub(self.stored).min(n as u64) as usize
     }
     fn publish_stats(&self, task: &Task, stream: usize) {
-        task.streams.lock().expect("streams")[stream] = Some(StreamStats {
+        crate::util::lock_or_recover(&task.streams)[stream] = Some(StreamStats {
             total: self.total,
             stored: self.stored,
         });
@@ -159,6 +159,7 @@ async fn capture_async(
     path: PathBuf,
     task: Arc<Task>,
     stream: usize,
+    cancel: CancellationToken,
 ) -> (Capture, Option<anyhow::Error>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut file: Option<tokio::fs::File> = None;
@@ -166,7 +167,12 @@ async fn capture_async(
     let mut io_err: Option<anyhow::Error> = None;
     let mut buffer = [0u8; 16384];
     loop {
-        let n = match input.read(&mut buffer).await {
+        let read_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            r = input.read(&mut buffer) => r,
+        };
+        let n = match read_res {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) => {
@@ -233,11 +239,13 @@ fn spawn_capture(
     task: &Arc<Task>,
     stream: usize,
     failure: &CancellationToken,
+    cancel: &CancellationToken,
 ) -> tokio::task::JoinHandle<(Capture, Option<anyhow::Error>)> {
     let task = task.clone();
     let failure = failure.clone();
+    let cancel = cancel.clone();
     tokio::spawn(async move {
-        let result = capture_async(input, path, task, stream).await;
+        let result = capture_async(input, path, task, stream, cancel).await;
         if result.1.is_some() {
             failure.cancel();
         }
@@ -308,12 +316,12 @@ mod pwsh_pool {
 
         #[cfg(test)]
         pub(crate) fn has_standby(&self) -> bool {
-            self.state.lock().expect("pwsh pool").standby.is_some()
+            crate::util::lock_or_recover(&self.state).standby.is_some()
         }
 
         pub(crate) fn evict_idle(&self) {
             let stale = {
-                let mut s = self.state.lock().expect("pwsh pool");
+                let mut s = crate::util::lock_or_recover(&self.state);
                 if s.standby
                     .as_ref()
                     .is_some_and(|w| w.ready_at.elapsed() >= PWSH_IDLE_TTL)
@@ -330,7 +338,7 @@ mod pwsh_pool {
 
         pub(crate) fn shutdown(&self) {
             let (standby, in_flight) = {
-                let mut s = self.state.lock().expect("pwsh pool");
+                let mut s = crate::util::lock_or_recover(&self.state);
                 s.closed = true;
                 (s.standby.take(), s.in_flight_job.take())
             };
@@ -347,7 +355,7 @@ mod pwsh_pool {
                 return;
             }
             {
-                let mut s = self.state.lock().expect("pwsh pool");
+                let mut s = crate::util::lock_or_recover(&self.state);
                 if s.closed || s.spawning || s.standby.is_some() {
                     return;
                 }
@@ -361,7 +369,7 @@ mod pwsh_pool {
                     let warm = spawn_warm_pwsh(&limits, &state);
                     let mut discard: Option<WarmPwsh> = None;
                     {
-                        let mut s = state.lock().expect("pwsh pool");
+                        let mut s = crate::util::lock_or_recover(&state);
                         s.spawning = false;
                         s.in_flight_job = None;
                         if let Some(w) = warm {
@@ -377,7 +385,7 @@ mod pwsh_pool {
                     }
                 });
             if spawned.is_err() {
-                let mut s = self.state.lock().expect("pwsh pool");
+                let mut s = crate::util::lock_or_recover(&self.state);
                 s.spawning = false;
             }
         }
@@ -432,7 +440,7 @@ mod pwsh_pool {
                 return None;
             }
             let warm = {
-                let mut s = self.state.lock().expect("pwsh pool");
+                let mut s = crate::util::lock_or_recover(&self.state);
                 if s.closed {
                     return None;
                 }
@@ -548,7 +556,7 @@ mod pwsh_pool {
         drop(ctrl_read);
         drop(ready_write);
         {
-            let mut s = state.lock().expect("pwsh pool");
+            let mut s = crate::util::lock_or_recover(state);
             if s.closed {
                 drop(s);
                 let _ = proc.job.terminate();
@@ -556,8 +564,31 @@ mod pwsh_pool {
             }
             s.in_flight_job = Some(proc.job.clone());
         }
+        const PWSH_WARM_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watchdog_job = proc.job.clone();
+        let watchdog_timed_out = Arc::clone(&timed_out);
+        let Ok(watchdog_handle) = std::thread::Builder::new()
+            .name("reach-pwsh-warm-watchdog".into())
+            .spawn(move || {
+                if matches!(
+                    done_rx.recv_timeout(PWSH_WARM_HANDSHAKE_TIMEOUT),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    watchdog_timed_out.store(true, std::sync::atomic::Ordering::Release);
+                    let _ = watchdog_job.terminate();
+                }
+            })
+        else {
+            let _ = proc.job.terminate();
+            return None;
+        };
         let mut ready = [0u8; 1];
-        if ready_read.read(&mut ready).ok() != Some(1) || ready[0] != b'R' {
+        let handshake_ok = ready_read.read(&mut ready).ok() == Some(1) && ready[0] == b'R';
+        drop(done_tx);
+        let _ = watchdog_handle.join();
+        if !handshake_ok || timed_out.load(std::sync::atomic::Ordering::Acquire) {
             let _ = proc.job.terminate();
             return None;
         }
@@ -757,7 +788,7 @@ pub(crate) async fn shell(
     pwsh_pool: Arc<PwshPool>,
 ) -> Result<Completion> {
     let (id, cwd) = {
-        let record = task.record.lock().expect("task");
+        let record = crate::util::lock_or_recover(&task.record);
         (record.task_id, record.cwd.clone())
     };
     let command = args.command.clone();
@@ -822,7 +853,7 @@ pub(crate) async fn shell(
         Some(code) => code,
         None => waiter.await??,
     };
-    collect(&task, state, code, pid, out, err).await
+    collect(&task, state, code, pid, out, err, CancellationToken::new()).await
 }
 
 #[cfg(not(windows))]
@@ -836,7 +867,7 @@ pub(crate) async fn shell(
 ) -> Result<Completion> {
     use anyhow::Context;
     let (id, cwd) = {
-        let record = task.record.lock().expect("task");
+        let record = crate::util::lock_or_recover(&task.record);
         (record.task_id, record.cwd.clone())
     };
     let timeout = args.timeout_seconds.map(|n| n.get()).unwrap_or(600);
@@ -888,10 +919,11 @@ pub(crate) async fn shell(
     let mut stdin_guard = attach_stdin(&task, initial_stdin, child.stdin.take(), keep_stdin).await;
     let (out_path, err_path) = jobs.logs(id);
     let failure = CancellationToken::new();
+    let drain_cancel = CancellationToken::new();
     let stdout = child.stdout.take().context("stdout")?;
-    let out = spawn_capture(stdout, out_path, &task, 0, &failure);
+    let out = spawn_capture(stdout, out_path, &task, 0, &failure, &drain_cancel);
     let stderr = child.stderr.take().context("stderr")?;
-    let err = spawn_capture(stderr, err_path, &task, 1, &failure);
+    let err = spawn_capture(stderr, err_path, &task, 1, &failure, &drain_cancel);
     let (state, status) = tokio::select! {
         status = child.wait() => (Reason::Exit, Some(status?)),
         _ = failure.cancelled() => (Reason::Io, None),
@@ -908,7 +940,7 @@ pub(crate) async fn shell(
         Some(status) => status,
         None => child.wait().await?,
     };
-    collect(&task, state, status.code(), pid, out, err).await
+    collect(&task, state, status.code(), pid, out, err, drain_cancel).await
 }
 
 fn preview(bytes: &[u8], total: u64) -> (String, u64, bool) {
@@ -954,14 +986,81 @@ async fn collect(
     pid: Option<u32>,
     out: tokio::task::JoinHandle<(Capture, Option<anyhow::Error>)>,
     err: tokio::task::JoinHandle<(Capture, Option<anyhow::Error>)>,
+    drain_cancel: CancellationToken,
 ) -> Result<Completion> {
     // Join both drains even when one failed, so no detached capture task survives a result.
-    let (out_res, err_res) = tokio::join!(out, err);
-    let (out, out_err) = out_res.unwrap_or_else(|join_err| (Capture::new(), Some(join_err.into())));
-    let (err, err_err) = err_res.unwrap_or_else(|join_err| (Capture::new(), Some(join_err.into())));
+    // On timeout/cancellation, bound the drain grace period so escaped descendants cannot hold slots forever.
+    let mut drain_timed_out = false;
+    let (out_res, err_res) = if matches!(reason, Reason::Timeout | Reason::Cancelled) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        #[cfg(not(windows))]
+        let drain_one = |mut handle: tokio::task::JoinHandle<(Capture, Option<anyhow::Error>)>,
+                         cancel: CancellationToken| async move {
+            match tokio::time::timeout_at(deadline, &mut handle).await {
+                Ok(res) => (Some(res), false),
+                Err(_) => {
+                    // Cooperatively stop the async reader so it flushes and returns all captured
+                    // output and exact byte counts; only abort if it still fails to finish.
+                    cancel.cancel();
+                    match tokio::time::timeout(Duration::from_millis(250), &mut handle).await {
+                        Ok(res) => (Some(res), true),
+                        Err(_) => {
+                            handle.abort();
+                            let _ = handle.await;
+                            (None, true)
+                        }
+                    }
+                }
+            }
+        };
+        #[cfg(windows)]
+        let drain_one = |mut handle: tokio::task::JoinHandle<(Capture, Option<anyhow::Error>)>,
+                         _cancel: CancellationToken| async move {
+            match tokio::time::timeout_at(deadline, &mut handle).await {
+                Ok(res) => (Some(res), false),
+                Err(_) => {
+                    // `spawn_blocking` cannot be preempted mid-`ReadFile`; abandon waiting
+                    // after the grace period instead of awaiting forever.
+                    handle.abort();
+                    (None, true)
+                }
+            }
+        };
+        let ((o_res, o_to), (e_res, e_to)) = tokio::join!(
+            drain_one(out, drain_cancel.clone()),
+            drain_one(err, drain_cancel)
+        );
+        drain_timed_out = o_to || e_to;
+        (o_res, e_res)
+    } else {
+        let (o_res, e_res) = tokio::join!(out, err);
+        (Some(o_res), Some(e_res))
+    };
+    let unwrap_capture = |res: Option<
+        std::result::Result<(Capture, Option<anyhow::Error>), tokio::task::JoinError>,
+    >| match res {
+        Some(Ok(pair)) => pair,
+        Some(Err(join_err)) => (Capture::new(), Some(join_err.into())),
+        None => (Capture::new(), None),
+    };
+    let out_abandoned = out_res.is_none();
+    let err_abandoned = err_res.is_none();
+    let (mut out, out_err) = unwrap_capture(out_res);
+    let (mut err, err_err) = unwrap_capture(err_res);
     let first_io_err = out_err.or(err_err);
+    let published = *crate::util::lock_or_recover(&task.streams);
+    if out_abandoned && let Some(st) = published[0] {
+        out.total = out.total.max(st.total);
+        out.stored = out.stored.max(st.stored);
+    }
+    if err_abandoned && let Some(st) = published[1] {
+        err.total = err.total.max(st.total);
+        err.stored = err.stored.max(st.stored);
+    }
+    let out_log_bytes = out.stored.max(published[0].map_or(0, |s| s.stored));
+    let err_log_bytes = err.stored.max(published[1].map_or(0, |s| s.stored));
     task.log_bytes.store(
-        out.stored.saturating_add(err.stored),
+        out_log_bytes.saturating_add(err_log_bytes),
         std::sync::atomic::Ordering::Release,
     );
     task.log_sizes_known
@@ -989,8 +1088,10 @@ async fn collect(
         stderr_stored: err.stored,
         stdout_encoding_errors,
         stderr_encoding_errors,
-        output_truncated: out.total > stdout_next_offset || err.total > stderr_next_offset,
-        logs_truncated: out.total > out.stored || err.total > err.stored,
+        output_truncated: out.total > stdout_next_offset
+            || err.total > stderr_next_offset
+            || drain_timed_out,
+        logs_truncated: out.total > out.stored || err.total > err.stored || drain_timed_out,
         error_context: Vec::new(),
         hint: None,
     };
@@ -1046,10 +1147,10 @@ impl TunnelStatus {
         })))
     }
     pub fn snapshot(&self) -> TunnelSnapshot {
-        self.0.lock().expect("tunnel status").clone()
+        crate::util::lock_or_recover(&self.0).clone()
     }
     fn set(&self, state: &'static str, last_error: Option<String>, bump_attempt: bool) {
-        let mut s = self.0.lock().expect("tunnel status");
+        let mut s = crate::util::lock_or_recover(&self.0);
         s.state = state;
         if bump_attempt {
             s.attempts += 1;
@@ -1412,9 +1513,10 @@ mod tests {
                 None,
             )
             .unwrap();
-        let id = task.record.lock().unwrap().task_id;
+        let id = crate::util::lock_or_recover(&task.record).task_id;
         let (out_path, err_path) = jobs.logs(id);
 
+        let drain_cancel = CancellationToken::new();
         let out = tokio::spawn(capture_async(
             FaultyReader {
                 data: Some(b"partial-stdout".to_vec()),
@@ -1422,9 +1524,16 @@ mod tests {
             out_path,
             task.clone(),
             0,
+            drain_cancel.clone(),
         ));
-        let err = tokio::spawn(capture_async(tokio::io::empty(), err_path, task.clone(), 1));
-        let comp = collect(&task, Reason::Io, None, Some(123), out, err)
+        let err = tokio::spawn(capture_async(
+            tokio::io::empty(),
+            err_path,
+            task.clone(),
+            1,
+            drain_cancel.clone(),
+        ));
+        let comp = collect(&task, Reason::Io, None, Some(123), out, err, drain_cancel)
             .await
             .unwrap();
         assert!(task.log_sizes_known.load(Ordering::Acquire));
@@ -1507,6 +1616,51 @@ mod tests {
                 assert_eq!(cmd.stdout, "FIRST\nSECOND\n");
             }
             other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn collect_abandoned_drain_preserves_published_stream_stats() {
+        let d = tempfile::tempdir().unwrap();
+        let jobs = Jobs::open(d.path()).unwrap();
+        let (task, _) = jobs
+            .start_owned(
+                "alice",
+                crate::operation::Kind::Shell,
+                d.path(),
+                &"drain-timeout",
+                None,
+            )
+            .unwrap();
+        crate::util::lock_or_recover(&task.streams)[0] = Some(StreamStats {
+            total: 100,
+            stored: 42,
+        });
+        let out = tokio::spawn(std::future::pending::<(Capture, Option<anyhow::Error>)>());
+        let err = tokio::spawn(async { (Capture::new(), None) });
+        let comp = collect(
+            &task,
+            Reason::Timeout,
+            None,
+            Some(99),
+            out,
+            err,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            task.log_bytes.load(std::sync::atomic::Ordering::Acquire),
+            42
+        );
+        match comp {
+            Completion::TimedOut { result } => {
+                assert_eq!(result.stdout_bytes, 100);
+                assert_eq!(result.stdout_stored, 42);
+                assert!(result.output_truncated);
+                assert!(result.logs_truncated);
+            }
+            other => panic!("expected TimedOut, got {other:?}"),
         }
     }
 }

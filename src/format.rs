@@ -1,7 +1,7 @@
 //! LLM-native compact plain-text rendering for MCP `content[0].text`.
 use crate::{
     changes::{FileReceipt, Outcome, Receipt},
-    error::{Code, Failure},
+    error::Failure,
     files::{
         Directory, Encoding, LineEndingKind, MetadataFile, OutlineFile, ReadBatch, ReadEntry,
         SearchMatch, SearchResult, TextFile,
@@ -14,7 +14,7 @@ use crate::{
         CommandOutput, Info, InputReceipt, MutationReply, RecoveryReply, TaskOutput, TasksReply,
         TerminalList,
     },
-    terminal::{Delivery, ReadReceipt, Record as TerminalRecord, State as TermState},
+    terminal::{ReadReceipt, Record as TerminalRecord},
     terminal_output::{Screen, Stream},
 };
 use std::{borrow::Cow, collections::BTreeMap, fmt::Write, path::Path};
@@ -69,61 +69,10 @@ fn push_text_format_meta(
     }
 }
 
-fn code_name(c: Code) -> &'static str {
-    match c {
-        Code::InvalidArguments => "invalid_arguments",
-        Code::PermissionDenied => "permission_denied",
-        Code::NotFound => "not_found",
-        Code::Conflict => "conflict",
-        Code::AmbiguousMatch => "ambiguous_match",
-        Code::UnsupportedEncoding => "unsupported_encoding",
-        Code::CapacityExceeded => "capacity_exceeded",
-        Code::InvalidState => "invalid_state",
-        Code::CursorInvalid => "cursor_invalid",
-        Code::Io => "io",
-        Code::Internal => "internal",
-        Code::ExecutionFailed => "execution_failed",
-        Code::Interrupted => "interrupted",
-        Code::DurabilityLost => "durability_lost",
-        Code::OutputExpired => "output_expired",
-    }
-}
-
-fn term_state_name(s: TermState) -> &'static str {
-    match s {
-        TermState::Starting => "starting",
-        TermState::Running => "running",
-        TermState::Closing => "closing",
-        TermState::Exited => "exited",
-        TermState::Closed => "closed",
-        TermState::IdleExpired => "idle_expired",
-        TermState::Interrupted => "interrupted",
-    }
-}
-
-fn outcome_name(o: Outcome) -> &'static str {
-    match o {
-        Outcome::Planned => "planned",
-        Outcome::Applied => "applied",
-        Outcome::NotAttempted => "not_attempted",
-        Outcome::Failed => "failed",
-        Outcome::RolledBack => "rolled_back",
-        Outcome::RollbackFailed => "rollback_failed",
-    }
-}
-
-fn delivery_name(d: Delivery) -> &'static str {
-    match d {
-        Delivery::Queued => "queued",
-        Delivery::Written => "written",
-        Delivery::Unknown => "unknown",
-    }
-}
-
 pub fn failure(err: &Failure) -> String {
     format!(
         "[Error: {}] {}\nHint: {}",
-        code_name(err.code),
+        err.code.as_str(),
         err.message,
         err.recovery
     )
@@ -285,7 +234,7 @@ fn render_read_entry(out: &mut String, entry: &ReadEntry) {
                 out,
                 "=== {} [Error: {}] {} ===",
                 display_path(&e.path),
-                code_name(e.error.code),
+                e.error.code.as_str(),
                 e.error.message
             );
             if !e.error.recovery.is_empty() {
@@ -487,7 +436,7 @@ fn render_error_context(out: &mut String, snippets: &[crate::context::ErrorSnipp
 }
 
 fn render_file_receipt(out: &mut String, f: &FileReceipt) {
-    let _ = write!(out, "{} {}", outcome_name(f.outcome), display_path(&f.path));
+    let _ = write!(out, "{} {}", f.outcome.as_str(), display_path(&f.path));
     if matches!(f.outcome, Outcome::Planned | Outcome::Applied) {
         if let Some(sha) = &f.sha256 {
             let _ = write!(out, " v={}", crate::changes::short_hash(sha));
@@ -499,7 +448,7 @@ fn render_file_receipt(out: &mut String, f: &FileReceipt) {
         let _ = write!(out, " (+{}/-{})", f.added_lines, f.removed_lines);
     }
     if let Some(err) = &f.error {
-        let _ = write!(out, " [Error: {}] {}", code_name(err.code), err.message);
+        let _ = write!(out, " [Error: {}] {}", err.code.as_str(), err.message);
     }
     out.push('\n');
     if !f.diff.is_empty() {
@@ -757,7 +706,7 @@ fn render_terminal(r: &TerminalRecord) -> String {
     let mut out = format!(
         "[Terminal {} {} {}x{} {}",
         r.terminal_id,
-        term_state_name(r.state),
+        r.state.as_str(),
         r.rows,
         r.cols,
         r.program
@@ -827,7 +776,7 @@ fn render_terminal_read(r: &ReadReceipt) -> String {
         out,
         "[Terminal {} {} {}x{}",
         r.terminal.terminal_id,
-        term_state_name(r.terminal.state),
+        r.terminal.state.as_str(),
         r.terminal.rows,
         r.terminal.cols
     );
@@ -862,7 +811,7 @@ fn render_terminal_read(r: &ReadReceipt) -> String {
 fn render_terminal_input(r: &crate::terminal::InputReceipt) -> String {
     let mut out = format!(
         "[TerminalInput {} terminal={} input_id={}]",
-        delivery_name(r.delivery),
+        r.delivery.as_str(),
         r.terminal_id,
         r.input_id
     );
@@ -913,6 +862,7 @@ mod tests {
     use super::*;
     use crate::{
         context::ErrorSnippet,
+        error::Code,
         jobs::{Data, OutputPages, Page, Phase, PollReport, Report},
         operation::Kind,
         results::{CommandOutput, TaskOutput},

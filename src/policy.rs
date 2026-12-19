@@ -97,7 +97,7 @@ fn is_windows_reserved_device(name: &str) -> bool {
     if stem.len() == 4 {
         let (prefix, digit) = stem.split_at(3);
         if (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
-            && matches!(digit.as_bytes(), [b'1'..=b'9'])
+            && matches!(digit.as_bytes(), [b'0'..=b'9'])
         {
             return true;
         }
@@ -233,22 +233,21 @@ fn normalize(path: &Path) -> Result<PathBuf> {
     Ok(state.resolved)
 }
 
-fn path_key(path: &Path) -> String {
-    if cfg!(windows) {
-        let s = path.to_string_lossy();
-        if s.is_ascii() {
-            let mut out = Vec::with_capacity(s.len());
-            for &b in s.as_bytes() {
-                out.push(if b == b'/' {
-                    b'\\'
-                } else {
-                    b.to_ascii_lowercase()
-                });
-            }
-            return String::from_utf8(out).expect("ascii");
+#[cfg_attr(not(windows), allow(dead_code))]
+fn normalize_windows_path_key(raw: &str) -> String {
+    let lowered = if raw.is_ascii() {
+        let mut out = Vec::with_capacity(raw.len());
+        for &b in raw.as_bytes() {
+            out.push(if b == b'/' {
+                b'\\'
+            } else {
+                b.to_ascii_lowercase()
+            });
         }
-        let mut out = String::with_capacity(s.len());
-        for ch in s.chars() {
+        String::from_utf8(out).expect("ascii")
+    } else {
+        let mut out = String::with_capacity(raw.len());
+        for ch in raw.chars() {
             if ch == '/' {
                 out.push('\\');
             } else {
@@ -258,6 +257,19 @@ fn path_key(path: &Path) -> String {
             }
         }
         out
+    };
+    if let Some(unc) = lowered.strip_prefix(r"\\?\unc\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = lowered.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        lowered
+    }
+}
+
+fn path_key(path: &Path) -> String {
+    if cfg!(windows) {
+        normalize_windows_path_key(&path.to_string_lossy())
     } else if cfg!(target_os = "macos") {
         let s = path.to_string_lossy();
         if s.is_ascii() {
@@ -360,7 +372,7 @@ impl BasePolicy {
     }
 
     pub fn invalidate_roots(&self) {
-        self.root_cache.lock().expect("policy root cache").clear();
+        crate::util::lock_reset_on_poison(&self.root_cache).clear();
     }
 
     /// Return `true` when `config.default_cwd` resolves to an existing directory permitted by
@@ -494,12 +506,10 @@ impl Policy {
             crate::auth::PathMode::All => &[],
         };
         let cache_key = (path_mode, raw_roots.to_vec(), raw_denied.to_vec());
-        if let Some((roots, display_roots, denied)) = base
-            .root_cache
-            .lock()
-            .expect("policy root cache")
-            .get(&cache_key)
-            .cloned()
+        if let Some((roots, display_roots, denied)) =
+            crate::util::lock_reset_on_poison(&base.root_cache)
+                .get(&cache_key)
+                .cloned()
         {
             return Ok(Self {
                 path_mode,
@@ -529,7 +539,7 @@ impl Policy {
         let roots = Arc::new(roots);
         let display_roots = Arc::new(display_roots);
         {
-            let mut cache = base.root_cache.lock().expect("policy root cache");
+            let mut cache = crate::util::lock_reset_on_poison(&base.root_cache);
             if cache.len() >= 64 {
                 cache.clear();
             }
@@ -803,8 +813,12 @@ mod tests {
             "PRN",
             "AUX",
             "NUL",
+            "COM0",
+            "com0",
             "COM1",
             "com9",
+            "LPT0",
+            "lpt0",
             "LPT1",
             "lpt9",
             "CON.txt",

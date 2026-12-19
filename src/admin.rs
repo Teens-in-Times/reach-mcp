@@ -221,7 +221,7 @@ fn authenticate_api_request(
         .map(|cand| crate::files::hash(cand.as_bytes()))
         .collect();
     let now = auth::now();
-    let mut sessions = admin.sessions.lock().expect("admin sessions");
+    let mut sessions = crate::util::lock_or_recover(&admin.sessions);
     prune_sessions(&mut sessions, now);
 
     let mut matched_key: Option<String> = None;
@@ -300,7 +300,7 @@ async fn guard_inner(admin: Admin, mut request: Request, next: Next) -> Response
 }
 fn check_login_rate_limit(admin: &Admin) -> Option<Response> {
     let now_inst = Instant::now();
-    let mut attempts = admin.login_attempts.lock().expect("admin login attempts");
+    let mut attempts = crate::util::lock_or_recover(&admin.login_attempts);
     while attempts
         .front()
         .is_some_and(|t| now_inst.duration_since(*t) >= LOGIN_RATE_WINDOW)
@@ -365,7 +365,7 @@ async fn login(
     }
     // Prune expired sessions and verify capacity BEFORE consuming the on-disk ticket.
     {
-        let mut sessions = admin.sessions.lock().expect("admin sessions");
+        let mut sessions = crate::util::lock_or_recover(&admin.sessions);
         ensure_session_capacity(&mut sessions, auth::now())?;
     }
     let tickets_file = admin.config.tickets_file.clone();
@@ -385,7 +385,7 @@ async fn login(
     let session_token = auth::secret().map_err(internal)?;
     let csrf = auth::secret().map_err(internal)?;
     {
-        let mut sessions = admin.sessions.lock().expect("admin sessions");
+        let mut sessions = crate::util::lock_or_recover(&admin.sessions);
         ensure_session_capacity(&mut sessions, now)?;
         sessions.insert(
             crate::files::hash(cookie_secret.as_bytes()),
@@ -409,11 +409,7 @@ async fn login(
     Ok(response)
 }
 async fn state(State(admin): State<Admin>, request: Request) -> ApiResult {
-    let auth_file = admin.hand.config.auth_file.clone();
-    let store = tokio::task::spawn_blocking(move || Store::load(&auth_file))
-        .await
-        .map_err(internal)?
-        .map_err(internal)?;
+    let store = admin.hand.auth_cache.load().await.map_err(internal)?;
     let clients: Vec<_> = store
         .credentials
         .iter()
@@ -642,7 +638,17 @@ fn mutate_credential_store<T>(
     auth_cache: &auth::CachedStore,
     mutate: impl FnOnce(&mut Store) -> std::result::Result<T, ApiError>,
 ) -> std::result::Result<T, ApiError> {
-    let _lock = auth::acquire_file_lock(auth_file, "Credential store is busy").map_err(internal)?;
+    let _lock = auth::acquire_file_lock(auth_file, "Credential store is busy").map_err(|e| {
+        if e.to_string().contains("Credential store is busy") {
+            eprintln!("Management lock contended: {e:#}");
+            fail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Credential store is busy; retry shortly",
+            )
+        } else {
+            internal(e)
+        }
+    })?;
     let mut store = Store::load(auth_file).map_err(internal)?;
     let out = mutate(&mut store)?;
     store.save(auth_file).map_err(internal)?;
@@ -915,6 +921,7 @@ async fn update_roots(
 async fn revoke(State(admin): State<Admin>, Path(id): Path<String>) -> ApiResult {
     let auth_file = admin.hand.config.auth_file.clone();
     let auth_cache = admin.hand.auth_cache.clone();
+    let base_policy = admin.hand.base_policy.clone();
     let target_id = id.clone();
     tokio::task::spawn_blocking(move || -> std::result::Result<(), ApiError> {
         mutate_credential_store(&auth_file, &auth_cache, |store| {
@@ -924,7 +931,9 @@ async fn revoke(State(admin): State<Admin>, Path(id): Path<String>) -> ApiResult
                 .ok_or_else(|| fail(StatusCode::NOT_FOUND, "Credential not found"))?
                 .revoked = true;
             Ok(())
-        })
+        })?;
+        base_policy.invalidate_roots();
+        Ok(())
     })
     .await
     .map_err(internal)??;
@@ -961,11 +970,7 @@ async fn close_terminal(State(admin): State<Admin>, Path(id): Path<String>) -> A
 }
 async fn logout(State(admin): State<Admin>, request: Request) -> Response {
     if let Some(matched) = request.extensions().get::<MatchedSessionKey>() {
-        admin
-            .sessions
-            .lock()
-            .expect("admin sessions")
-            .remove(&matched.0);
+        crate::util::lock_or_recover(&admin.sessions).remove(&matched.0);
     }
     let cname = cookie_name(&admin);
     let mut response = Json(json!({"ok":true})).into_response();

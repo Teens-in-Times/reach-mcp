@@ -39,7 +39,7 @@ pub fn plan_write(
         return Err(Failure::invalid("Content exceeds 16 MiB"));
     }
     changes::text(content.as_bytes())?;
-    let before = changes::bytes(&path)?;
+    let before = changes::bytes_no_follow_leaf(&path)?;
     if let Some(expected) = expected {
         let old = before
             .as_ref()
@@ -96,7 +96,7 @@ fn check_regular_source(op: &str, path: &Path, expected_sha256: Option<&str>) ->
         }
         Err(e) => return Err(e.into()),
     }
-    let old = changes::bytes(path)?.ok_or_else(|| {
+    let old = changes::bytes_no_follow_leaf(path)?.ok_or_else(|| {
         Failure::new(
             Code::NotFound,
             "File not found",
@@ -698,7 +698,14 @@ fn apply_line_range_edit(
     if !replacement.is_empty() && span_had_nl && !replacement.ends_with('\n') {
         replacement.push_str(eol);
     }
-    let mut out = String::with_capacity(text.len() + replacement.len());
+    let result_len = text
+        .len()
+        .saturating_sub(span_end - span_start)
+        .saturating_add(replacement.len());
+    if result_len > changes::MAX_FILE {
+        return Err(Failure::invalid("Result exceeds 16 MiB"));
+    }
+    let mut out = String::with_capacity(result_len);
     out.push_str(&text[..span_start]);
     out.push_str(&replacement);
     out.push_str(&text[span_end..]);
@@ -740,7 +747,6 @@ fn apply_batch_line_range_edits(
     edits: &[crate::operation::EditOp],
     display_label: &str,
 ) -> Result<String> {
-    let mut current = body_str.to_owned();
     let mut ranges: Vec<(usize, usize, usize, &str)> = Vec::with_capacity(edits.len());
     for (idx, op) in edits.iter().enumerate() {
         let (s, e) = parse_op_line_range(op, display_label, idx)?;
@@ -766,18 +772,73 @@ fn apply_batch_line_range_edits(
             ));
         }
     }
-    for (s, e, idx, new_str) in ranges.into_iter().rev() {
-        current = apply_line_range_edit(&current, s, e, new_str)
-            .map_err(|err| tag_err(display_label, err, Some(idx)))?;
-        if current.len() > changes::MAX_FILE {
+    let mut line_spans: Vec<(usize, usize, bool)> = Vec::new();
+    let mut offset = 0usize;
+    let mut crlf_count = 0usize;
+    let mut lf_count = 0usize;
+    for raw in body_str.split_inclusive('\n') {
+        let end = offset + raw.len();
+        let has_nl = raw.ends_with('\n');
+        if raw.ends_with("\r\n") {
+            crlf_count += 1;
+        } else if has_nl {
+            lf_count += 1;
+        }
+        line_spans.push((offset, end, has_nl));
+        offset = end;
+    }
+    let total = line_spans.len();
+    let eol = if crlf_count > lf_count { "\r\n" } else { "\n" };
+    let to_crlf = eol == "\r\n";
+
+    let mut prepared: Vec<(usize, usize, String)> = Vec::with_capacity(ranges.len());
+    let mut result_len = 0usize;
+    let mut cursor = 0usize;
+    for (s, e, idx, new_str) in ranges {
+        if s == 0 || e > total {
+            return Err(tag_err(
+                display_label,
+                Failure::invalid(format!("Line range {s}..={e} exceeds {total} lines")),
+                Some(idx),
+            ));
+        }
+        let span_start = line_spans[s - 1].0;
+        let (_, span_end, span_had_nl) = line_spans[e - 1];
+        let mut replacement = adapt_crlf(new_str, to_crlf).into_owned();
+        if !replacement.is_empty() && span_had_nl && !replacement.ends_with('\n') {
+            replacement.push_str(eol);
+        }
+        result_len = result_len
+            .saturating_add(span_start - cursor)
+            .saturating_add(replacement.len());
+        if result_len > changes::MAX_FILE {
             return Err(tag_err(
                 display_label,
                 Failure::invalid("Result exceeds 16 MiB"),
                 Some(idx),
             ));
         }
+        prepared.push((span_start, span_end, replacement));
+        cursor = span_end;
     }
-    Ok(current)
+    result_len = result_len.saturating_add(body_str.len() - cursor);
+    if result_len > changes::MAX_FILE {
+        return Err(tag_err(
+            display_label,
+            Failure::invalid("Result exceeds 16 MiB"),
+            None,
+        ));
+    }
+
+    let mut out = String::with_capacity(result_len);
+    let mut pos = 0usize;
+    for (span_start, span_end, replacement) in prepared {
+        out.push_str(&body_str[pos..span_start]);
+        out.push_str(&replacement);
+        pos = span_end;
+    }
+    out.push_str(&body_str[pos..]);
+    Ok(out)
 }
 
 fn apply_batch_mixed_edits(
@@ -838,7 +899,7 @@ pub fn plan_edit(
     let path = policy.check_canonical_no_follow_leaf(&path)?;
     let display_path = crate::policy::clean_path(&path);
     let display_label = display_path.to_string_lossy();
-    let before = changes::bytes(&path)?.ok_or_else(|| {
+    let before = changes::bytes_no_follow_leaf(&path)?.ok_or_else(|| {
         tag_err(
             &display_label,
             Failure::new(

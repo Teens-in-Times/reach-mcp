@@ -105,6 +105,13 @@ function parseRoots(value) {
     .filter(Boolean);
 }
 
+function effectivePathMode(client) {
+  if (client?.path_mode) return client.path_mode;
+  if (client?.denied_paths?.length) return 'deny';
+  if (client?.roots?.length) return 'allow';
+  return 'allow';
+}
+
 function formatAccessLabel(scopes) {
   if (scopes.includes('*')) return 'YOLO 全权限';
   const hasExec = scopes.includes('exec');
@@ -169,12 +176,26 @@ function toast(text) {
   }, 3500);
 }
 
-async function withButtonLock(button, fn) {
+function setDialogError(id, message) {
+  const el = $(id);
+  if (!el) return;
+  if (message) {
+    el.textContent = message;
+    el.hidden = false;
+  } else {
+    el.textContent = '';
+    el.hidden = true;
+  }
+}
+
+async function withButtonLock(button, fn, errorId = '') {
+  if (errorId) setDialogError(errorId, '');
   button.disabled = true;
   try {
     await fn();
   } catch (err) {
-    toast(err.message);
+    if (errorId) setDialogError(errorId, err.message);
+    else toast(err.message);
   } finally {
     button.disabled = false;
   }
@@ -271,13 +292,18 @@ async function copy(text) {
 function ask(title, text, action) {
   $('confirm-title').textContent = title;
   $('confirm-body').textContent = text;
+  setDialogError('confirm-error', '');
   $('confirm-dialog').showModal();
   $('confirm-accept').onclick = () =>
-    withButtonLock($('confirm-accept'), async () => {
-      await action();
-      $('confirm-dialog').close();
-      await refresh();
-    });
+    withButtonLock(
+      $('confirm-accept'),
+      async () => {
+        await action();
+        $('confirm-dialog').close();
+        await refresh();
+      },
+      'confirm-error'
+    );
 }
 
 function showSecret(data) {
@@ -345,7 +371,7 @@ function renderClients(s, now) {
       node('div', 'client-detail', `${c.id.slice(0, 8)} · ${c.principal} · ${stateLabel}`)
     );
 
-    const pathMode = c.path_mode || (c.roots?.length ? 'allow' : 'all');
+    const pathMode = effectivePathMode(c);
     const rootsBox = node('div', 'roots-list');
     if (pathMode === 'all') {
       rootsBox.append(node('span', 'root-chip root-all', '全目录放行（保护 Reach 自身）'));
@@ -536,6 +562,7 @@ async function refresh() {
 
 function handleCreateClient(event) {
   event.preventDefault();
+  setDialogError('create-error', '');
   const form = event.currentTarget;
   const access = form.elements.access.value;
   const scopes = ACCESS_SCOPES[access] || ACCESS_SCOPES.yolo;
@@ -543,39 +570,47 @@ function handleCreateClient(event) {
   const promptMode = form.elements.prompt_mode?.value || 'auto';
   const parsedRoots = parseRoots(form.elements.roots.value);
   if (pathMode !== 'all' && parsedRoots.length === 0) {
-    toast(pathMode === 'deny' ? '请至少填写一个要屏蔽的绝对路径' : '请至少填写一个要授权的绝对目录');
+    setDialogError(
+      'create-error',
+      pathMode === 'deny' ? '请至少填写一个要屏蔽的绝对路径' : '请至少填写一个要授权的绝对目录'
+    );
     form.elements.roots?.focus();
     return;
   }
-  return withButtonLock($('issue-button'), async () => {
-    const payload = {
-      label: form.elements.label.value,
-      scopes,
-      path_mode: pathMode,
-      ttl_hours: Number(form.elements.days.value) * 24,
-      remote: form.elements.target.value === 'remote',
-    };
-    if (pathMode === 'allow') {
-      payload.roots = parsedRoots;
-    } else if (pathMode === 'deny') {
-      payload.denied_paths = parsedRoots;
-    }
-    if (promptMode !== 'auto') {
-      payload.mode = promptMode;
-    }
-    const principal = form.elements.principal?.value.trim();
-    if (principal) payload.principal = principal;
-    const data = await api('/api/credentials', payload);
-    $('create-dialog').close();
-    showSecret(data);
-    await refresh();
-  });
+  return withButtonLock(
+    $('issue-button'),
+    async () => {
+      const payload = {
+        label: form.elements.label.value,
+        scopes,
+        path_mode: pathMode,
+        ttl_hours: Number(form.elements.days.value) * 24,
+        remote: form.elements.target.value === 'remote',
+      };
+      if (pathMode === 'allow') {
+        payload.roots = parsedRoots;
+      } else if (pathMode === 'deny') {
+        payload.denied_paths = parsedRoots;
+      }
+      if (promptMode !== 'auto') {
+        payload.mode = promptMode;
+      }
+      const principal = form.elements.principal?.value.trim();
+      if (principal) payload.principal = principal;
+      const data = await api('/api/credentials', payload);
+      $('create-dialog').close();
+      showSecret(data);
+      await refresh();
+    },
+    'create-error'
+  );
 }
 
 function handleSaveRoots(event) {
   event.preventDefault();
+  setDialogError('roots-error', '');
   if (!editingRootsId) {
-    toast('未选中要更新的客户端，请重新打开策略弹窗');
+    setDialogError('roots-error', '未选中要更新的客户端，请重新打开策略弹窗');
     return;
   }
   const form = event.currentTarget;
@@ -583,43 +618,53 @@ function handleSaveRoots(event) {
   const promptMode = form.elements.prompt_mode?.value || 'auto';
   const parsedRoots = parseRoots(form.elements.roots.value);
   if (pathMode !== 'all' && parsedRoots.length === 0) {
-    toast(pathMode === 'deny' ? '请至少填写一个要屏蔽的绝对路径' : '请至少填写一个要授权的绝对目录');
+    setDialogError(
+      'roots-error',
+      pathMode === 'deny' ? '请至少填写一个要屏蔽的绝对路径' : '请至少填写一个要授权的绝对目录'
+    );
     form.elements.roots?.focus();
     return;
   }
-  return withButtonLock($('roots-save'), async () => {
-    const payload = {
-      path_mode: pathMode,
-      mode: promptMode,
-    };
-    if (pathMode === 'allow') {
-      payload.roots = parsedRoots;
-    } else if (pathMode === 'deny') {
-      payload.denied_paths = parsedRoots;
-    }
-    await api(`/api/credentials/${encodeURIComponent(editingRootsId)}/roots`, payload);
-    $('roots-dialog').close();
-    toast('访问策略已更新（路径策略即时生效，提示词模式需客户端重连或刷新工具列表）');
-    await refresh();
-  });
+  return withButtonLock(
+    $('roots-save'),
+    async () => {
+      const payload = {
+        path_mode: pathMode,
+        mode: promptMode,
+      };
+      if (pathMode === 'allow') {
+        payload.roots = parsedRoots;
+      } else if (pathMode === 'deny') {
+        payload.denied_paths = parsedRoots;
+      }
+      await api(`/api/credentials/${encodeURIComponent(editingRootsId)}/roots`, payload);
+      $('roots-dialog').close();
+      toast('访问策略已更新（路径策略即时生效，提示词模式需客户端重连或刷新工具列表）');
+      await refresh();
+    },
+    'roots-error'
+  );
 }
 
 function handleClientAction(event) {
   const btn = event.target.closest('button[data-action]');
   if (!btn || btn.disabled) return;
+  if (!snapshot?.clients) return;
   const client = snapshot.clients.find(c => c.id === btn.dataset.id);
   if (!client) return;
   if (btn.dataset.action === 'roots') {
     editingRootsId = client.id;
     const form = $('roots-form');
-    const pathMode = client.path_mode || (client.roots?.length ? 'allow' : 'all');
+    const pathMode = effectivePathMode(client);
     $('roots-title').textContent = `更新「${client.label}」的访问策略`;
+    setDialogError('roots-error', '');
     syncAutoPromptOption(form);
     form.elements.path_mode.value = pathMode;
     form.elements.prompt_mode.value = client.mode || 'auto';
+    const defaultRoots = snapshot.default_cwd ? [snapshot.default_cwd] : [];
     pathDrafts.roots = {
       all: '',
-      allow: (client.roots?.length ? client.roots : [snapshot.default_cwd]).join('\n'),
+      allow: (client.roots?.length ? client.roots : defaultRoots).join('\n'),
       deny: (client.denied_paths || []).join('\n'),
     };
     form.elements.roots.value = pathDrafts.roots[pathMode] || '';
@@ -639,7 +684,7 @@ function handleClientAction(event) {
       async () =>
         showSecret(
           await api(`/api/credentials/${encodeURIComponent(client.id)}/rotate`, {
-            remote: !!snapshot.ssh_mcp,
+            remote: !!snapshot?.ssh_mcp,
           })
         )
     );
@@ -656,10 +701,19 @@ function bindEvents() {
     $('connection-config').value = '';
   });
 
+  $('create-dialog').addEventListener('close', () => {
+    setDialogError('create-error', '');
+  });
+
   $('roots-dialog').addEventListener('close', () => {
     editingRootsId = '';
     pathDrafts.roots = { all: '', allow: '', deny: '' };
     delete $('roots-form').dataset.activePathMode;
+    setDialogError('roots-error', '');
+  });
+
+  $('confirm-dialog').addEventListener('close', () => {
+    setDialogError('confirm-error', '');
   });
 
   $('confirm-cancel').onclick = () => $('confirm-dialog').close();
@@ -667,23 +721,26 @@ function bindEvents() {
   $('new-client').onclick = () => {
     const form = $('client-form');
     form.reset();
+    setDialogError('create-error', '');
     syncAutoPromptOption(form);
     form.elements.access.value = 'yolo';
     form.elements.path_mode.value = 'all';
     form.elements.prompt_mode.value = 'auto';
-    pathDrafts.create = { all: '', allow: snapshot.default_cwd || '', deny: '' };
+    pathDrafts.create = { all: '', allow: snapshot?.default_cwd || '', deny: '' };
     form.elements.roots.value = '';
     form.dataset.activePathMode = 'all';
-    form.elements.target.value = snapshot.ssh_mcp ? 'remote' : 'local';
-    $('target-label').hidden = !snapshot.ssh_mcp;
+    form.elements.target.value = snapshot?.ssh_mcp ? 'remote' : 'local';
+    $('target-label').hidden = !snapshot?.ssh_mcp;
     syncPathModeUI('create', form);
     $('create-dialog').showModal();
   };
 
   $('client-form').elements.path_mode.addEventListener('change', () => {
+    setDialogError('create-error', '');
     syncPathModeUI('create', $('client-form'), { preserveDraft: true });
   });
   $('roots-form').elements.path_mode.addEventListener('change', () => {
+    setDialogError('roots-error', '');
     syncPathModeUI('roots', $('roots-form'), { preserveDraft: true });
   });
 
@@ -715,7 +772,10 @@ function bindEvents() {
 
   $('copy-config').onclick = () => copy($('connection-config').value);
   $('copy-secret').onclick = () => copy(currentSecret);
-  $('copy-endpoint').onclick = () => copy(snapshot.local_mcp);
+  $('copy-endpoint').onclick = () => {
+    if (!snapshot?.local_mcp) return;
+    copy(snapshot.local_mcp);
+  };
   $('logout').onclick = async () => {
     try {
       await api('/api/logout', {});

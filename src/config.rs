@@ -426,17 +426,8 @@ fn is_safe_ssh_token(value: &str) -> bool {
     !value.is_empty() && !value.starts_with('-') && value.bytes().all(|b| b > 0x20 && b != 0x7f)
 }
 
-fn sanitize_host_label(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let clean: String = trimmed
-        .chars()
-        .filter(|c| !c.is_control() && *c != '`')
-        .take(64)
-        .collect();
-    let clean = clean.trim().to_owned();
+fn non_empty_host_label(raw: &str) -> Option<String> {
+    let clean = crate::util::sanitize_host_label(raw);
     (!clean.is_empty()).then_some(clean)
 }
 
@@ -455,23 +446,23 @@ impl Config {
 
     /// Human-readable host identifier displayed in `Remote` prompt mode.
     pub fn effective_host_label(&self) -> String {
-        if let Some(label) = self.host_label.as_deref().and_then(sanitize_host_label) {
+        if let Some(label) = self.host_label.as_deref().and_then(non_empty_host_label) {
             return label;
         }
         #[cfg(windows)]
         if let Ok(name) = std::env::var("COMPUTERNAME")
-            && let Some(label) = sanitize_host_label(&name)
+            && let Some(label) = non_empty_host_label(&name)
         {
             return label;
         }
         if let Ok(name) = std::env::var("HOSTNAME")
-            && let Some(label) = sanitize_host_label(&name)
+            && let Some(label) = non_empty_host_label(&name)
         {
             return label;
         }
         #[cfg(unix)]
         if let Ok(name) = std::fs::read_to_string("/etc/hostname")
-            && let Some(label) = sanitize_host_label(&name)
+            && let Some(label) = non_empty_host_label(&name)
         {
             return label;
         }

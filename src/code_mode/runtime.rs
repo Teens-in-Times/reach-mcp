@@ -303,7 +303,7 @@ struct GuardedIsolate {
 impl Drop for GuardedIsolate {
     fn drop(&mut self) {
         if let Some(mut iso) = self.isolate.take() {
-            iso.remove_near_heap_limit_callback(near_heap_limit, 0);
+            iso.remove_near_heap_limit_callback(near_heap_limit, MAX_HEAP_BYTES);
             drop(iso);
         }
         if !self.oom_ptr.is_null() {
@@ -794,7 +794,37 @@ fn catalog_global(
             .ok()
             .and_then(|s| raw_json_to_v8(scope, &s))
         {
-            Some(v) => retval.set(v),
+            Some(v) => {
+                if let Ok(arr_obj) = v8::Local::<v8::Array>::try_from(v) {
+                    let len = arr_obj.length();
+                    let params_key = v8::String::new(scope, "params");
+                    for i in 0..len {
+                        if let Some(elem) = arr_obj.get_index(scope, i)
+                            && let Ok(elem_obj) = v8::Local::<v8::Object>::try_from(elem)
+                        {
+                            if let Some(pk) = params_key
+                                && let Some(pv) = elem_obj.get(scope, pk.into())
+                                && let Ok(p_arr) = v8::Local::<v8::Array>::try_from(pv)
+                            {
+                                for j in 0..p_arr.length() {
+                                    if let Some(pair) = p_arr.get_index(scope, j)
+                                        && let Ok(pair_obj) =
+                                            v8::Local::<v8::Object>::try_from(pair)
+                                    {
+                                        let _ = pair_obj
+                                            .set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+                                    }
+                                }
+                                let _ =
+                                    p_arr.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+                            }
+                            let _ = elem_obj.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+                        }
+                    }
+                    let _ = arr_obj.set_integrity_level(scope, v8::IntegrityLevel::Frozen);
+                }
+                retval.set(v);
+            }
             None => throw_error(scope, "failed to construct ALL_TOOLS"),
         }
     }
@@ -1013,6 +1043,15 @@ fn tool_callback(
         throw_error(scope, "invalid tool callback index");
         return;
     };
+    if scope
+        .get_slot::<RuntimeState>()
+        .is_some_and(|s| s.exit_requested)
+    {
+        if let Some(resolver) = v8::PromiseResolver::new(scope) {
+            retval.set(resolver.get_promise(scope).into());
+        }
+        return;
+    }
     let (input, input_bytes) = if args.length() == 0 || args.get(0).is_undefined() {
         (empty_raw_object(), 2)
     } else {
@@ -1028,15 +1067,21 @@ fn tool_callback(
     if scope.is_execution_terminating() {
         return;
     }
+    if scope
+        .get_slot::<RuntimeState>()
+        .is_some_and(|s| s.exit_requested)
+    {
+        if let Some(resolver) = v8::PromiseResolver::new(scope) {
+            retval.set(resolver.get_promise(scope).into());
+        }
+        return;
+    }
 
     let op_name = {
         let Some(state) = scope.get_slot::<RuntimeState>() else {
             throw_error(scope, "runtime state unavailable");
             return;
         };
-        if state.exit_requested {
-            return;
-        }
         if state.total_tool_calls >= MAX_NESTED_TOOL_CALLS {
             throw_error(
                 scope,
@@ -1618,13 +1663,17 @@ fn set_timeout_callback(
             .map(|n| n.trunc().min(600_000.0) as u64)
             .unwrap_or(0)
     };
+    if scope
+        .get_slot::<RuntimeState>()
+        .is_some_and(|s| s.exit_requested)
+    {
+        retval.set(v8::Number::new(scope, 0.0).into());
+        return;
+    }
     let global_cb = v8::Global::new(scope, cb);
     let Some(state) = scope.get_slot_mut::<RuntimeState>() else {
         return;
     };
-    if state.exit_requested {
-        return;
-    }
     if state.pending_timeouts.len() >= MAX_PENDING_TIMEOUTS
         || state.total_timeouts >= MAX_TOTAL_TIMEOUTS
     {
@@ -1723,7 +1772,7 @@ fn dynamic_import_callback<'s>(
     let spec = specifier.to_rust_string_lossy(scope);
     let resolver = v8::PromiseResolver::new(scope)?;
     if let Some(msg) = v8::String::new(scope, &format!("Unsupported import in exec: {spec}")) {
-        let err = v8::Exception::error(scope, msg);
+        let err = v8::Exception::type_error(scope, msg);
         resolver.reject(scope, err);
     }
     Some(resolver.get_promise(scope))

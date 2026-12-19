@@ -188,6 +188,48 @@ fn build_entry_and_hashes(change: &Change, inline_before: bool) -> Result<(Entry
     ))
 }
 
+#[cfg(unix)]
+fn is_hard_link_unsupported(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    let Some(code) = e.raw_os_error() else {
+        return false;
+    };
+    // EPERM (1), EXDEV (18), EMLINK (31) are identical across Linux/macOS/BSDs.
+    if matches!(code, 1 | 18 | 31) {
+        return true;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        code == 95
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        matches!(code, 45 | 102)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        false
+    }
+}
+
 fn write_flat_manifest(root: &Path, id: Uuid, line: &[u8], strict: bool) -> Result<File> {
     struct CleanupGuard(Option<PathBuf>);
     impl Drop for CleanupGuard {
@@ -198,37 +240,82 @@ fn write_flat_manifest(root: &Path, id: Uuid, line: &[u8], strict: bool) -> Resu
         }
     }
     let path = flat_path(root, id);
-    if strict {
-        let (tmp, mut tmp_file) =
-            ensure_dir_on_not_found(root, || changes::create_temp_file(root))?;
-        let mut tmp_guard = CleanupGuard(Some(tmp.clone()));
-        let write_res = tmp_file.write_all(line).and_then(|()| tmp_file.sync_all());
-        drop(tmp_file);
-        write_res?;
-        #[cfg(windows)]
-        changes::atomic_replace_existing(&path, &tmp, true)?;
-        #[cfg(not(windows))]
+    let (tmp, mut tmp_file) = ensure_dir_on_not_found(root, || changes::create_temp_file(root))?;
+    let mut tmp_guard = CleanupGuard(Some(tmp.clone()));
+    let write_res = tmp_file
+        .write_all(line)
+        .and_then(|()| if strict { tmp_file.sync_all() } else { Ok(()) });
+    drop(tmp_file);
+    write_res?;
+    #[cfg(unix)]
+    {
+        match fs::hard_link(&tmp, &path) {
+            Ok(()) => {
+                let _ = fs::remove_file(&tmp);
+                tmp_guard.0 = None;
+            }
+            Err(e) if is_hard_link_unsupported(&e) => {
+                if path.exists() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!("journal manifest already exists: {}", path.display()),
+                    )
+                    .into());
+                }
+                fs::rename(&tmp, &path)?;
+                tmp_guard.0 = None;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    #[cfg(windows)]
+    {
+        if path.exists() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("journal manifest already exists: {}", path.display()),
+            )
+            .into());
+        }
+        match fs::hard_link(&tmp, &path) {
+            Ok(()) => {
+                let _ = fs::remove_file(&tmp);
+                tmp_guard.0 = None;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+            Err(_) => {
+                if path.exists() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!("journal manifest already exists: {}", path.display()),
+                    )
+                    .into());
+                }
+                changes::atomic_replace_existing(&path, &tmp, strict)?;
+                tmp_guard.0 = None;
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        if path.exists() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("journal manifest already exists: {}", path.display()),
+            )
+            .into());
+        }
         fs::rename(&tmp, &path)?;
         tmp_guard.0 = None;
-        let mut path_guard = CleanupGuard(Some(path.clone()));
-        #[cfg(not(windows))]
-        File::open(root)?.sync_all()?;
-        let append_handle = OpenOptions::new().append(true).open(&path)?;
-        path_guard.0 = None;
-        Ok(append_handle)
-    } else {
-        let mut f = ensure_dir_on_not_found(root, || {
-            OpenOptions::new().write(true).create_new(true).open(&path)
-        })?;
-        let mut guard = CleanupGuard(Some(path));
-        if let Err(e) = f.write_all(line) {
-            drop(f);
-            drop(guard);
-            return Err(e.into());
-        }
-        guard.0 = None;
-        Ok(f)
     }
+    let mut path_guard = CleanupGuard(Some(path.clone()));
+    #[cfg(not(windows))]
+    if strict {
+        File::open(root)?.sync_all()?;
+    }
+    let append_handle = OpenOptions::new().append(true).open(&path)?;
+    path_guard.0 = None;
+    Ok(append_handle)
 }
 
 fn try_prepare_flat(
@@ -1190,5 +1277,33 @@ mod tests {
         assert!(changes::execute(&restored, false).unwrap().success);
         assert_eq!(fs::read(workspace.join("a")).unwrap(), b"before-a");
         assert_eq!(fs::read(workspace.join("b")).unwrap(), b"before-b");
+    }
+
+    #[test]
+    fn duplicate_prepare_rejects_overwrite_for_flat_manifest() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("recovery");
+        let id = Uuid::new_v4();
+        let first = vec![Change {
+            path: d.path().join("a.txt"),
+            before: Some(b"first-before".to_vec()),
+            after: Some(b"first-after".to_vec()),
+        }];
+        let second = vec![Change {
+            path: d.path().join("b.txt"),
+            before: Some(b"second-before".to_vec()),
+            after: Some(b"second-after".to_vec()),
+        }];
+        prepare(&root, id, "first-owner", &first).unwrap();
+        let err = prepare(&root, id, "second-owner", &second).unwrap_err();
+        assert!(
+            !err.message.is_empty(),
+            "duplicate prepare should return an error"
+        );
+        let raw = fs::read_to_string(flat_path(&root, id)).unwrap();
+        assert!(
+            raw.contains("first-owner") && !raw.contains("second-owner"),
+            "existing flat manifest must not be overwritten: {raw}"
+        );
     }
 }

@@ -418,9 +418,10 @@ struct SnapshotState {
         { SnapshotCache::MAX_ENTRIES },
         { SnapshotCache::MAX_TOTAL_BYTES },
     >,
-    /// Most-recent 64-hex SHA-256 read or written per `owner -> normalized_canon_path`.
+    /// Most-recent `(64-hex SHA-256, monotonic_seq)` read or written per `owner -> normalized_canon_path`.
     /// Strictly isolated by `owner` (`principal.id`) for automatic implicit OCC protection.
-    latest: std::collections::HashMap<String, std::collections::HashMap<PathBuf, String>>,
+    latest: std::collections::HashMap<String, std::collections::HashMap<PathBuf, (String, u64)>>,
+    latest_seq: u64,
     outlines: BoundedLru<
         (PathBuf, String, String),
         Arc<ParsedOutline>,
@@ -438,11 +439,14 @@ impl SnapshotState {
     }
 
     fn set_latest_locked(&mut self, owner: &str, key_path: PathBuf, sha256: String) {
+        self.latest_seq = self.latest_seq.saturating_add(1);
+        let seq = self.latest_seq;
         let owner_map = self.latest.entry(owner.to_owned()).or_default();
         if owner_map.len() >= SnapshotCache::MAX_LATEST_PER_OWNER
             && !owner_map.contains_key(&key_path)
         {
-            // Evict any hash-only entries no longer backed by `entries` to keep the index bounded.
+            // Evict a single oldest inactive entry first (falling back to the oldest entry
+            // overall) so large-file (>1 MiB) OCC baselines are not wiped out in bulk.
             let live_paths: std::collections::HashSet<&Path> = self
                 .entries
                 .items
@@ -450,9 +454,17 @@ impl SnapshotState {
                 .filter(|(k, _)| k.owner == owner)
                 .map(|(k, _)| k.path.as_path())
                 .collect();
-            owner_map.retain(|p, _| live_paths.contains(p.as_path()));
+            let victim = owner_map
+                .iter()
+                .filter(|(p, _)| !live_paths.contains(p.as_path()))
+                .min_by_key(|(_, (_, s))| *s)
+                .or_else(|| owner_map.iter().min_by_key(|(_, (_, s))| *s))
+                .map(|(p, _)| p.clone());
+            if let Some(v) = victim {
+                owner_map.remove(&v);
+            }
         }
-        owner_map.insert(key_path, sha256);
+        owner_map.insert(key_path, (sha256, seq));
     }
 
     fn remove_owner_latest_locked(&mut self, owner: &str, key_path: &Path) {
@@ -473,7 +485,7 @@ impl SnapshotState {
                 .latest
                 .get(&ev.owner)
                 .and_then(|m| m.get(&ev.path))
-                .is_some_and(|cur| cur == &ev.sha256);
+                .is_some_and(|(cur, _)| cur == &ev.sha256);
             if !is_current_latest {
                 continue;
             }
@@ -485,8 +497,10 @@ impl SnapshotState {
                 .find(|(k, _)| k.owner == ev.owner && k.path == ev.path)
                 .map(|(k, _)| k.sha256.clone());
             if let Some(next_sha) = replacement {
+                self.latest_seq = self.latest_seq.saturating_add(1);
+                let seq = self.latest_seq;
                 if let Some(owner_map) = self.latest.get_mut(&ev.owner) {
-                    owner_map.insert(ev.path, next_sha);
+                    owner_map.insert(ev.path, (next_sha, seq));
                 }
             } else {
                 let remove_owner = if let Some(owner_map) = self.latest.get_mut(&ev.owner) {
@@ -582,7 +596,7 @@ impl SnapshotCache {
         let stamp = snap.stamp;
         let sha256 = snap.sha256.clone();
         let key_path = normalize_cache_path(canon_path);
-        let mut st = self.inner.lock().expect("snapshot cache");
+        let mut st = crate::util::lock_reset_on_poison(&self.inner);
         // Clear freshness stamps on older versions of this path across ALL owners while preserving their bytes for diffs.
         // On macOS, match case-insensitively on invalidation ONLY so case-insensitive APFS aliases
         // are invalidated without poisoning case-sensitive APFS lookup keys.
@@ -611,8 +625,11 @@ impl SnapshotCache {
     /// Strictly isolated by `owner` (`principal.id`); never returns another principal's snapshot.
     pub fn latest_sha256_canonical(&self, owner: &str, canon_path: &Path) -> Option<String> {
         let key_path = normalize_cache_path(canon_path);
-        let st = self.inner.lock().expect("snapshot cache");
-        st.latest.get(owner)?.get(&key_path).cloned()
+        let st = crate::util::lock_reset_on_poison(&self.inner);
+        st.latest
+            .get(owner)?
+            .get(&key_path)
+            .map(|(sha, _)| sha.clone())
     }
 
     /// Remove `owner`'s latest SHA-256 record for `canon_path` (e.g. after deletion or failed
@@ -621,7 +638,7 @@ impl SnapshotCache {
     pub fn invalidate_owner_path(&self, owner: &str, canon_path: &Path) {
         let canon = canonicalize_best_effort(canon_path);
         let key_path = normalize_cache_path(&canon);
-        let mut st = self.inner.lock().expect("snapshot cache");
+        let mut st = crate::util::lock_reset_on_poison(&self.inner);
         st.remove_owner_latest_locked(owner, &key_path);
         st.invalidate_fresh_locked(&key_path);
     }
@@ -644,7 +661,7 @@ impl SnapshotCache {
                 None,
             ));
             let sha = snap.sha256.clone();
-            let mut st = self.inner.lock().expect("snapshot cache");
+            let mut st = crate::util::lock_reset_on_poison(&self.inner);
             st.invalidate_fresh_locked(&key_path);
             let evicted = st.entries.upsert(
                 |k| k.owner == owner && k.path == key_path && k.sha256 == sha,
@@ -659,7 +676,7 @@ impl SnapshotCache {
             st.reconcile_evicted_locked(evicted);
             st.set_latest_locked(owner, key_path, sha);
         } else {
-            let mut st = self.inner.lock().expect("snapshot cache");
+            let mut st = crate::util::lock_reset_on_poison(&self.inner);
             st.invalidate_fresh_locked(&key_path);
             st.set_latest_locked(owner, key_path, sha256.to_owned());
         }
@@ -676,7 +693,7 @@ impl SnapshotCache {
     pub fn record_written_sha256(&self, owner: &str, path: &Path, sha256: &str) {
         let canon = canonicalize_best_effort(path);
         let key_path = normalize_cache_path(&canon);
-        let mut st = self.inner.lock().expect("snapshot cache");
+        let mut st = crate::util::lock_reset_on_poison(&self.inner);
         st.invalidate_fresh_locked(&key_path);
         st.set_latest_locked(owner, key_path, sha256.to_owned());
     }
@@ -686,7 +703,7 @@ impl SnapshotCache {
     pub fn invalidate_fresh(&self, _owner: &str, path: &Path) {
         let canon = canonicalize_best_effort(path);
         let key_path = normalize_cache_path(&canon);
-        let mut st = self.inner.lock().expect("snapshot cache");
+        let mut st = crate::util::lock_reset_on_poison(&self.inner);
         st.invalidate_fresh_locked(&key_path);
     }
 
@@ -702,7 +719,7 @@ impl SnapshotCache {
             return None;
         }
         let key_path = normalize_cache_path(canon_path);
-        let st = self.inner.lock().expect("snapshot cache");
+        let st = crate::util::lock_reset_on_poison(&self.inner);
         let (_, entry) = st
             .entries
             .items
@@ -738,7 +755,7 @@ impl SnapshotCache {
         }
         let needle = trimmed.to_ascii_lowercase();
         let key_path = normalize_cache_path(canon_path);
-        let st = self.inner.lock().expect("snapshot cache");
+        let st = crate::util::lock_reset_on_poison(&self.inner);
         st.entries
             .items
             .iter()
@@ -754,7 +771,7 @@ impl SnapshotCache {
         lang_key: &str,
     ) -> Option<Arc<ParsedOutline>> {
         let key_path = normalize_cache_path(canon_path);
-        let st = self.inner.lock().expect("snapshot cache");
+        let st = crate::util::lock_reset_on_poison(&self.inner);
         st.outlines
             .items
             .iter()
@@ -774,7 +791,7 @@ impl SnapshotCache {
             return;
         }
         let key_path = normalize_cache_path(canon_path);
-        let mut st = self.inner.lock().expect("snapshot cache");
+        let mut st = crate::util::lock_reset_on_poison(&self.inner);
         st.outlines.upsert(
             |(p, h, l)| p == &key_path && h == sha256 && l == lang_key,
             || (key_path.clone(), sha256.to_owned(), lang_key.to_owned()),
@@ -1075,5 +1092,65 @@ mod wire_path_tests {
 
         let cwd = Path::new("/tmp/ws");
         assert_eq!(wire_path(cwd, Path::new("../foo")), PathBuf::from("../foo"));
+    }
+}
+
+#[cfg(test)]
+mod snapshot_cache_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_cache_resets_cleanly_after_mutex_poison() {
+        let cache = Arc::new(SnapshotCache::default());
+        let p = PathBuf::from("/tmp/poison_test.txt");
+        let sha = hash(b"before");
+        cache.insert_canonical("owner", &p, &sha, b"before".to_vec());
+        assert_eq!(cache.latest_sha256_canonical("owner", &p), Some(sha));
+
+        let poisoned = Arc::clone(&cache);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.inner.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+
+        assert!(cache.latest_sha256_canonical("owner", &p).is_none());
+        let sha2 = hash(b"after");
+        cache.insert_canonical("owner", &p, &sha2, b"after".to_vec());
+        assert_eq!(cache.latest_sha256_canonical("owner", &p), Some(sha2));
+    }
+
+    #[test]
+    fn latest_eviction_preserves_recent_large_file_occ_baseline() {
+        let cache = SnapshotCache::default();
+        let owner = "owner";
+        let oldest = PathBuf::from("/tmp/occ_0.txt");
+        for i in 0..(SnapshotCache::MAX_LATEST_PER_OWNER - 1) {
+            let p = PathBuf::from(format!("/tmp/occ_{i}.txt"));
+            let sha = hash(format!("v{i}").as_bytes());
+            cache.record_written_sha256(owner, &p, &sha);
+        }
+        let large_path = PathBuf::from("/tmp/large_file.bin");
+        let large_sha = hash(b"large-file-content");
+        cache.record_written_sha256(owner, &large_path, &large_sha);
+
+        // Exceed MAX_LATEST_PER_OWNER by 1 to trigger gentle eviction.
+        let extra = PathBuf::from("/tmp/occ_extra.txt");
+        let extra_sha = hash(b"extra");
+        cache.record_written_sha256(owner, &extra, &extra_sha);
+
+        assert_eq!(
+            cache.latest_sha256_canonical(owner, &large_path),
+            Some(large_sha),
+            "recently recorded large-file OCC baseline must survive gentle eviction"
+        );
+        assert_eq!(
+            cache.latest_sha256_canonical(owner, &extra),
+            Some(extra_sha)
+        );
+        assert!(
+            cache.latest_sha256_canonical(owner, &oldest).is_none(),
+            "oldest inactive entry should be evicted first"
+        );
     }
 }

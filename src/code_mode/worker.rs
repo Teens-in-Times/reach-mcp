@@ -20,6 +20,7 @@ use super::{
     schema::ToolSpecEntry,
 };
 use crate::error::{Code, Failure};
+use crate::util::lock_or_recover;
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
@@ -47,6 +48,7 @@ const MAX_IPC_FRAME_BYTES: usize = 24 * 1024 * 1024;
 const MAX_INIT_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const MAX_WORKER_STDERR_BYTES: usize = 4 * 1024;
 const WORKER_READY_TIMEOUT: Duration = Duration::from_secs(15);
+const WORKER_EXIT_GRACE: Duration = Duration::from_secs(2);
 const WORKER_CMD_QUEUE_CAP: usize = 64;
 const MAX_WORKER_TOOLS: usize = 64;
 const PIPE_BUF_CAP: usize = 64 * 1024;
@@ -204,11 +206,14 @@ struct WarmWorker {
 }
 
 impl WarmWorker {
-    fn is_healthy(&self) -> bool {
+    fn is_within_limits(&self) -> bool {
         !self.cmd_tx.is_closed()
-            && (self.is_alive)()
             && self.cells_used < MAX_WORKER_REUSE_CELLS
             && self.created_at.elapsed() < MAX_WORKER_REUSE_AGE
+    }
+
+    fn is_healthy(&self) -> bool {
+        self.is_within_limits() && (self.is_alive)()
     }
 
     fn attach(
@@ -268,23 +273,65 @@ struct PoolState {
 }
 
 impl PoolState {
-    fn apply_idle_decay(&mut self, trim_excess: bool) -> bool {
+    fn drain_expired_limits(&mut self, evicted: &mut Vec<WarmWorker>, check_idle_ttl: bool) {
+        let mut i = 0;
+        while i < self.idle.len() {
+            let keep = self.idle[i].is_within_limits()
+                && (!check_idle_ttl || self.idle[i].idle_since.elapsed() < WORKER_IDLE_TTL);
+            if keep {
+                i += 1;
+            } else if let Some(w) = self.idle.remove(i) {
+                evicted.push(w);
+            }
+        }
+    }
+
+    fn apply_idle_decay(&mut self, trim_excess: bool, evicted: &mut Vec<WarmWorker>) -> bool {
         if let Some(last) = self.last_acquire {
             let idle_for = last.elapsed();
             if idle_for >= WORKER_IDLE_TTL {
                 self.target_idle = 0;
-                self.idle.clear();
+                evicted.extend(self.idle.drain(..));
                 return true;
             } else if idle_for >= POOL_BURST_DECAY {
                 self.target_idle = self.target_idle.min(1);
                 if trim_excess {
                     while self.idle.len() > self.target_idle {
-                        self.idle.pop_back();
+                        if let Some(w) = self.idle.pop_back() {
+                            evicted.push(w);
+                        }
                     }
                 }
             }
         }
         false
+    }
+}
+
+struct InFlightGuard {
+    pool: Arc<WorkerPool>,
+    active: bool,
+}
+
+impl InFlightGuard {
+    fn new(pool: Arc<WorkerPool>) -> Self {
+        Self { pool, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.active {
+            {
+                let mut st = lock_or_recover(&self.pool.state);
+                st.in_flight = st.in_flight.saturating_sub(1);
+            }
+            self.pool.ready_notify.notify_waiters();
+        }
     }
 }
 
@@ -315,76 +362,125 @@ impl WorkerPool {
     }
 
     fn is_closed(&self) -> bool {
-        self.state.lock().expect("v8 pool").closed
+        lock_or_recover(&self.state).closed
     }
 
     pub(crate) fn evict_idle(&self) {
-        let mut st = self.state.lock().expect("v8 pool");
-        st.idle
-            .retain(|w| w.is_healthy() && w.idle_since.elapsed() < WORKER_IDLE_TTL);
-        st.apply_idle_decay(true);
+        let mut evicted = Vec::new();
+        let probes: Vec<Arc<dyn Fn() -> bool + Send + Sync>> = {
+            let mut st = lock_or_recover(&self.state);
+            st.drain_expired_limits(&mut evicted, true);
+            st.apply_idle_decay(true, &mut evicted);
+            st.idle.iter().map(|w| Arc::clone(&w.is_alive)).collect()
+        };
+        drop(evicted);
+
+        let dead: Vec<Arc<dyn Fn() -> bool + Send + Sync>> =
+            probes.into_iter().filter(|probe| !(probe)()).collect();
+        if !dead.is_empty() {
+            let mut dead_workers = Vec::new();
+            {
+                let mut st = lock_or_recover(&self.state);
+                let mut i = 0;
+                while i < st.idle.len() {
+                    if dead.iter().any(|d| Arc::ptr_eq(&st.idle[i].is_alive, d)) {
+                        if let Some(w) = st.idle.remove(i) {
+                            dead_workers.push(w);
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            drop(dead_workers);
+        }
     }
 
     pub(crate) fn shutdown(&self) {
-        let mut st = self.state.lock().expect("v8 pool");
-        st.closed = true;
-        st.idle.clear();
+        let evicted: Vec<WarmWorker> = {
+            let mut st = lock_or_recover(&self.state);
+            st.closed = true;
+            st.idle.drain(..).collect()
+        };
         self.ready_notify.notify_waiters();
+        drop(evicted);
     }
 
     fn return_reusable(&self, warm: WarmWorker) -> bool {
-        let mut st = self.state.lock().expect("v8 pool");
-        if st.closed || !warm.is_healthy() {
+        if !warm.is_healthy() {
+            drop(warm);
             return false;
         }
-        st.idle.retain(WarmWorker::is_healthy);
-        if st.idle.len() >= self.max_idle {
-            // Prefer keeping a same-principal warm worker over an oldest idle worker.
-            st.idle.pop_back();
+        let mut evicted = Vec::new();
+        let mut rejected: Option<WarmWorker> = None;
+        let accepted = {
+            let mut st = lock_or_recover(&self.state);
+            if st.closed {
+                rejected = Some(warm);
+                false
+            } else {
+                st.drain_expired_limits(&mut evicted, false);
+                if st.idle.len() >= self.max_idle
+                    && let Some(oldest) = st.idle.pop_back()
+                {
+                    // Prefer keeping a same-principal warm worker over an oldest idle worker.
+                    evicted.push(oldest);
+                }
+                st.idle.push_front(warm);
+                true
+            }
+        };
+        drop(rejected);
+        drop(evicted);
+        if accepted {
+            self.ready_notify.notify_one();
         }
-        st.idle.push_front(warm);
-        drop(st);
-        self.ready_notify.notify_one();
-        true
+        accepted
     }
 
     fn ensure_warm(self: &Arc<Self>) {
+        let mut evicted = Vec::new();
         let to_spawn = {
-            let mut st = self.state.lock().expect("v8 pool");
-            if st.closed || st.target_idle == 0 {
-                return;
+            let mut st = lock_or_recover(&self.state);
+            if st.closed || st.target_idle == 0 || st.apply_idle_decay(false, &mut evicted) {
+                0
+            } else {
+                st.drain_expired_limits(&mut evicted, false);
+                let total = st.idle.len() + st.in_flight;
+                let need = st.target_idle.saturating_sub(total);
+                let slots = MAX_CONCURRENT_WARM_SPAWNS.saturating_sub(st.in_flight);
+                let batch = need.min(slots);
+                st.in_flight += batch;
+                batch
             }
-            if st.apply_idle_decay(false) {
-                return;
-            }
-            st.idle.retain(WarmWorker::is_healthy);
-            let total = st.idle.len() + st.in_flight;
-            let need = st.target_idle.saturating_sub(total);
-            let slots = MAX_CONCURRENT_WARM_SPAWNS.saturating_sub(st.in_flight);
-            let batch = need.min(slots);
-            st.in_flight += batch;
-            batch
         };
+        drop(evicted);
         for _ in 0..to_spawn {
             let pool = Arc::clone(self);
+            let mut in_flight_guard = InFlightGuard::new(Arc::clone(self));
             let spawn_task = move || {
                 let res = resolve_exe(pool.exe.as_deref())
                     .and_then(|exe| spawn_and_warm_worker(&exe, Arc::downgrade(&pool)));
+                let mut rejected_warm: Option<WarmWorker> = None;
                 let (pushed, need_more) = {
-                    let mut st = pool.state.lock().expect("v8 pool");
+                    let mut st = lock_or_recover(&pool.state);
                     st.in_flight = st.in_flight.saturating_sub(1);
-                    let pushed = if let Ok(warm) = res
-                        && !st.closed
-                        && st.idle.len() < pool.max_idle
-                    {
-                        st.idle.push_back(warm);
-                        true
-                    } else {
-                        false
+                    in_flight_guard.disarm();
+                    let pushed = match res {
+                        Ok(warm) if !st.closed && st.idle.len() < pool.max_idle => {
+                            st.idle.push_back(warm);
+                            true
+                        }
+                        Ok(warm) => {
+                            rejected_warm = Some(warm);
+                            false
+                        }
+                        Err(_) => false,
                     };
                     let need_more = !st.closed && (st.idle.len() + st.in_flight) < st.target_idle;
                     (pushed, need_more)
                 };
+                drop(rejected_warm);
                 if pushed {
                     pool.ready_notify.notify_one();
                 } else {
@@ -396,10 +492,12 @@ impl WorkerPool {
             };
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn_blocking(spawn_task);
-            } else {
-                let _ = thread::Builder::new()
-                    .name("reach-cm-warm".to_string())
-                    .spawn(spawn_task);
+            } else if thread::Builder::new()
+                .name("reach-cm-warm".to_string())
+                .spawn(spawn_task)
+                .is_err()
+            {
+                // `spawn_task` was dropped on Err, so `in_flight_guard` already rolled back `in_flight`.
             }
         }
     }
@@ -409,13 +507,14 @@ impl WorkerPool {
             let notified = self.ready_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            let mut evicted = Vec::new();
             let (popped, has_in_flight) = {
-                let mut st = self.state.lock().expect("v8 pool");
+                let mut st = lock_or_recover(&self.state);
                 if st.closed {
                     return Err(internal_failure("V8 worker pool is shut down"));
                 }
                 st.last_acquire = Some(Instant::now());
-                st.idle.retain(WarmWorker::is_healthy);
+                st.drain_expired_limits(&mut evicted, false);
 
                 // 1. Prefer a same-principal warm reusable worker.
                 // 2. Otherwise take an unassigned fresh worker (NEVER cross-principal).
@@ -434,8 +533,13 @@ impl WorkerPool {
                 }
                 (found, st.in_flight > 0)
             };
+            drop(evicted);
 
             if let Some(warm) = popped {
+                if !warm.is_healthy() {
+                    drop(warm);
+                    continue;
+                }
                 self.ensure_warm();
                 return Ok(warm);
             }
@@ -768,6 +872,54 @@ fn drive_cell_frames(
     }
 }
 
+struct StopperWatchdog {
+    cancel_tx: Option<std_mpsc::SyncSender<()>>,
+    handle: Option<thread::JoinHandle<()>>,
+    timed_out: Arc<AtomicBool>,
+}
+
+impl StopperWatchdog {
+    fn start(timeout: Duration, stopper: &Arc<dyn Fn() + Send + Sync>) -> io::Result<Self> {
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let (cancel_tx, cancel_rx) = std_mpsc::sync_channel::<()>(1);
+        let wd_stopper = Arc::clone(stopper);
+        let wd_timed_out = Arc::clone(&timed_out);
+        let handle = thread::Builder::new()
+            .name("reach-cm-wd".to_string())
+            .spawn(move || {
+                if matches!(
+                    cancel_rx.recv_timeout(timeout),
+                    Err(std_mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    wd_timed_out.store(true, Ordering::Release);
+                    wd_stopper();
+                }
+            })?;
+        Ok(Self {
+            cancel_tx: Some(cancel_tx),
+            handle: Some(handle),
+            timed_out,
+        })
+    }
+
+    fn finish(mut self) -> bool {
+        self.cancel_tx.take();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        self.timed_out.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for StopperWatchdog {
+    fn drop(&mut self) {
+        self.cancel_tx.take();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn await_reuse_ready(
     stdout: &mut BufReader<std::fs::File>,
@@ -781,7 +933,15 @@ fn await_reuse_ready(
     cells_used: usize,
     created_at: Instant,
 ) -> bool {
+    let Ok(wd) = StopperWatchdog::start(WORKER_READY_TIMEOUT, reader_stopper) else {
+        reader_stopper();
+        return false;
+    };
     let next_ready = read_frame_with_buf::<_, WorkerMsg>(stdout, read_buf, MAX_IPC_FRAME_BYTES);
+    if wd.finish() {
+        reader_stopper();
+        return false;
+    }
     match next_ready {
         Ok(Some((WorkerMsg::Ready { protocol, version }, _)))
             if is_compatible_protocol(protocol, &version) =>
@@ -846,6 +1006,7 @@ fn run_reader_thread(
     let mut last_terminated: Option<Arc<AtomicBool>> = None;
     let mut last_saw_terminal = true;
     let mut last_protocol_err: Option<String> = None;
+    let mut sent_graceful_term = false;
 
     // Reuse loop: execute cells serially for the same principal (each with a brand-new Isolate).
     loop {
@@ -890,6 +1051,8 @@ fn run_reader_thread(
                     .is_err()
             {
                 reader_stopper();
+            } else {
+                sent_graceful_term = true;
             }
             break;
         }
@@ -913,7 +1076,21 @@ fn run_reader_thread(
 
     drop(reuse_cmd_tx);
     drop(reuse_attach_tx);
-    let exit_code = waiter();
+    let exit_code = if sent_graceful_term {
+        match StopperWatchdog::start(WORKER_EXIT_GRACE, &reader_stopper) {
+            Ok(wd) => {
+                let code = waiter();
+                let _ = wd.finish();
+                code
+            }
+            Err(_) => {
+                reader_stopper();
+                waiter()
+            }
+        }
+    } else {
+        waiter()
+    };
     let stderr_bytes = stderr_handle.join().unwrap_or_default();
     let was_terminated = last_terminated
         .as_ref()
@@ -1086,25 +1263,43 @@ fn spawn_worker_process(exe: &Path) -> Result<SpawnedWorker> {
     let kill_slot = Arc::clone(&slot);
     let alive_slot = Arc::clone(&slot);
     let stopper: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-        if let Some(c) = kill_slot.lock().expect("worker child").0.as_mut() {
+        if let Some(c) = lock_or_recover(&kill_slot).0.as_mut() {
             let _ = c.kill();
         }
     });
     let is_alive: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-        alive_slot
-            .lock()
-            .expect("worker child")
+        lock_or_recover(&alive_slot)
             .0
             .as_mut()
             .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
     });
     let waiter = Box::new(move || {
-        slot.lock()
-            .expect("worker child")
-            .0
-            .take()
-            .and_then(|mut c| c.wait().ok())
-            .and_then(|s| s.code())
+        let mut backoff_ms = 2u64;
+        loop {
+            {
+                let mut guard = lock_or_recover(&slot);
+                let Some(c) = guard.0.as_mut() else {
+                    return None;
+                };
+                match c.try_wait() {
+                    Ok(Some(status)) => {
+                        guard.0.take();
+                        return status.code();
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        guard.0.take();
+                        return None;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(backoff_ms));
+            backoff_ms = match backoff_ms {
+                2 => 5,
+                5 => 10,
+                _ => 25,
+            };
+        }
     });
     Ok(SpawnedWorker {
         stdin,
@@ -1156,7 +1351,7 @@ fn suppress_windows_crash_dialogs() {
 /// Creates a fresh `v8::Isolate` + `Context` + `helpers.js` BEFORE signaling `Ready` for each cell
 /// (reusable serially by the same principal up to `MAX_WORKER_REUSE_CELLS`, always fresh Isolate).
 fn dispatch_if_active_cell(ctrl: &Mutex<ActiveCellCtrl>, cell_seq: u64, cmd: RuntimeCommand) {
-    if let Some((active_seq, tx)) = ctrl.lock().expect("ctrl").command_tx.as_ref()
+    if let Some((active_seq, tx)) = lock_or_recover(ctrl).command_tx.as_ref()
         && *active_seq == cell_seq
     {
         let _ = tx.send(cmd);
@@ -1219,7 +1414,7 @@ fn spawn_worker_stdin_thread(
                         );
                     }
                     Ok(Some((ParentMsg::Terminate, _))) | Ok(None) | Err(_) => {
-                        let mut c = in_ctrl.lock().expect("ctrl");
+                        let mut c = lock_or_recover(&in_ctrl);
                         c.shutdown = true;
                         if let Some(f) = c.terminated.as_ref() {
                             f.store(true, Ordering::SeqCst);
@@ -1345,7 +1540,7 @@ fn await_cell_init(
     command_tx: std_mpsc::Sender<RuntimeCommand>,
 ) -> std::result::Result<Option<RuntimeSpec>, String> {
     {
-        let mut c = ctrl.lock().expect("ctrl");
+        let mut c = lock_or_recover(ctrl);
         if c.shutdown {
             return Ok(None);
         }
@@ -1410,7 +1605,7 @@ fn await_cell_init(
     validate_inputs(inputs.iter().map(|(k, v)| (k.as_str(), v.as_str())))?;
 
     {
-        let mut c = ctrl.lock().expect("ctrl");
+        let mut c = lock_or_recover(ctrl);
         if c.shutdown {
             return Ok(None);
         }
@@ -1469,7 +1664,7 @@ pub fn run_worker() -> Result<()> {
         }));
 
         {
-            let mut c = ctrl.lock().expect("ctrl");
+            let mut c = lock_or_recover(&ctrl);
             c.command_tx = None;
             c.isolate_handle = None;
             c.terminated = None;
@@ -1477,7 +1672,7 @@ pub fn run_worker() -> Result<()> {
 
         match run_res {
             Ok(Ok(outcome)) => {
-                let is_shutdown = ctrl.lock().expect("ctrl").shutdown;
+                let is_shutdown = lock_or_recover(&ctrl).shutdown;
                 if !outcome.clean || is_shutdown || cell_idx + 1 >= MAX_WORKER_REUSE_CELLS {
                     break;
                 }

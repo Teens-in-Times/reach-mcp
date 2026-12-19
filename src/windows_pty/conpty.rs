@@ -156,6 +156,12 @@ struct Slave(Arc<Mutex<Inner>>);
 pub struct System {
     pub limits: crate::config::ExecLimits,
 }
+fn clamp_coord(size: PtySize) -> COORD {
+    COORD {
+        X: size.cols.clamp(1, i16::MAX as u16) as i16,
+        Y: size.rows.clamp(1, i16::MAX as u16) as i16,
+    }
+}
 impl PtySystem for System {
     fn openpty(&self, size: PtySize) -> Result<PtyPair> {
         let job = Job::with_limits(&self.limits)?;
@@ -165,10 +171,7 @@ impl PtySystem for System {
         let api = API.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
         let result = unsafe {
             (api.create)(
-                COORD {
-                    X: size.cols as i16,
-                    Y: size.rows as i16,
-                },
+                clamp_coord(size),
                 input.as_raw_handle() as _,
                 output.as_raw_handle() as _,
                 0,
@@ -198,16 +201,8 @@ impl PtySystem for System {
 }
 impl MasterPty for Master {
     fn resize(&self, size: PtySize) -> Result<()> {
-        let mut inner = self.0.lock().expect("ConPTY");
-        let result = unsafe {
-            (inner.console.1.resize)(
-                inner.console.0,
-                COORD {
-                    X: size.cols as i16,
-                    Y: size.rows as i16,
-                },
-            )
-        };
+        let mut inner = crate::util::lock_or_recover(&self.0);
+        let result = unsafe { (inner.console.1.resize)(inner.console.0, clamp_coord(size)) };
         ensure!(
             result >= 0,
             "ResizePseudoConsole failed: HRESULT {result:#x}"
@@ -216,16 +211,16 @@ impl MasterPty for Master {
         Ok(())
     }
     fn get_size(&self) -> Result<PtySize> {
-        Ok(self.0.lock().expect("ConPTY").size)
+        Ok(crate::util::lock_or_recover(&self.0).size)
     }
     fn try_clone_reader(&self) -> Result<Box<dyn io::Read + Send>> {
-        Ok(Box::new(self.0.lock().expect("ConPTY").reader.try_clone()?))
+        Ok(Box::new(
+            crate::util::lock_or_recover(&self.0).reader.try_clone()?,
+        ))
     }
     fn take_writer(&self) -> Result<Box<dyn io::Write + Send>> {
         Ok(Box::new(
-            self.0
-                .lock()
-                .expect("ConPTY")
+            crate::util::lock_or_recover(&self.0)
                 .writer
                 .take()
                 .context("PTY writer already taken")?,
@@ -280,7 +275,7 @@ fn build_conpty_env_block(cmd: &CommandBuilder) -> Result<Vec<u16>> {
 }
 impl SlavePty for Slave {
     fn spawn_command(&self, cmd: CommandBuilder) -> Result<Box<dyn Child + Send + Sync>> {
-        let inner = self.0.lock().expect("ConPTY");
+        let inner = crate::util::lock_or_recover(&self.0);
         let resolved = executable(&cmd)?;
         let (exe_path, mut command_line) = build_conpty_command_line(&resolved, cmd.get_argv())?;
         let exe = wide(exe_path.as_os_str())?;
@@ -302,6 +297,9 @@ impl SlavePty for Slave {
             jobs.as_ptr() as _,
             mem::size_of_val(&jobs),
         )?;
+        // MUST set `STARTF_USESTDHANDLES` with `INVALID_HANDLE_VALUE` so children spawned from a
+        // headless/piped host (e.g. Scheduled Task or `cargo test`) do NOT inherit the parent's
+        // redirected stdio pipes and instead bind stdin/stdout/stderr to the ConPTY pseudoconsole.
         let startup = startup_info_ex(&attrs, [INVALID_HANDLE_VALUE; 3]);
         let info = unsafe {
             create_process_ex(

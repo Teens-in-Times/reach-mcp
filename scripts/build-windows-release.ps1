@@ -19,7 +19,7 @@ try {
     }
     $docs=Join-Path $portable 'docs'
     New-Item -ItemType Directory -Path $docs | Out-Null
-    foreach($name in @('architecture.md','refactor-v0.3.md')) {
+    foreach($name in @('architecture.md','refactor-v0.3.md','local-mode-design.md')) {
         Copy-Item -LiteralPath (Join-Path (Join-Path $root 'docs') $name) -Destination $docs
     }
     & (Join-Path $PSScriptRoot 'prepare-windows-runtime.ps1') -Destination $portable

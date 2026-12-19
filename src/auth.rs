@@ -38,12 +38,14 @@ pub fn acquire_file_lock(path: &Path, busy_context: &'static str) -> Result<fs::
     {
         fs::create_dir_all(parent)?;
     }
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&lock_path)?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     let mut backoff = std::time::Duration::from_millis(10);
     loop {
@@ -503,6 +505,15 @@ impl Store {
         file.write_all(&serde_json::to_vec_pretty(self)?)?;
         file.as_file().sync_all()?;
         file.persist(path).map_err(|e| e.error)?;
+        #[cfg(unix)]
+        {
+            let sync_dir = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            let _ = fs::File::open(sync_dir).and_then(|dir| dir.sync_all());
+        }
         Ok(())
     }
     pub fn issue(
@@ -702,14 +713,11 @@ impl CachedStore {
         }
     }
     pub fn invalidate(&self) {
-        *self.cache.write().expect("auth cache") = None;
+        *crate::util::rwlock_write_or_recover(&self.cache) = None;
     }
     fn get_if_fresh(&self) -> Result<Option<Arc<Store>>> {
         let stamp = FileStamp::from_path(&self.path)?;
-        Ok(self
-            .cache
-            .read()
-            .expect("auth cache")
+        Ok(crate::util::rwlock_read_or_recover(&self.cache)
             .as_ref()
             .filter(|cached| cached.stamp == stamp)
             .map(|cached| cached.store.clone()))
@@ -731,12 +739,13 @@ impl CachedStore {
                 let file_stamp = FileStamp::from_file(&file)?;
                 let mut bytes = Vec::new();
                 file.read_to_end(&mut bytes)?;
-                let store = Arc::new(serde_json::from_slice::<Store>(&bytes)?);
-                Ok((file_stamp, store))
+                let store: Store = serde_json::from_slice(&bytes)?;
+                store.validate()?;
+                Ok((file_stamp, Arc::new(store)))
             })
             .await
             .context("Credential cache reload task failed")??;
-        *self.cache.write().expect("auth cache") = Some(Snapshot {
+        *crate::util::rwlock_write_or_recover(&self.cache) = Some(Snapshot {
             stamp: new_stamp,
             store: store.clone(),
         });
@@ -1147,5 +1156,61 @@ mod tests {
         let bad = make_store(base(Some(PathMode::All), vec![abs], vec![], false));
         bad.save(&path).unwrap();
         assert!(Store::load(&path).is_err());
+    }
+
+    #[tokio::test]
+    async fn cached_store_load_rejects_invalid_policy_combination() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("credentials.json");
+        let abs = d.path().join("secret");
+        let mut s = Store::default();
+        let (id, _) = s
+            .issue("bad-policy", "Bad", vec!["*".into()], Some(60))
+            .unwrap();
+        s.save(&path).unwrap();
+
+        let cache = CachedStore::new(path.clone());
+        assert!(cache.load().await.is_ok());
+
+        // Mutate on disk to an illegal policy (`path_mode: "all"` + non-empty `denied_paths`).
+        let cred = s.credentials.get_mut(&id).unwrap();
+        cred.path_mode = Some(PathMode::All);
+        cred.denied_paths = vec![abs];
+        s.save(&path).unwrap();
+
+        assert!(
+            cache.load().await.is_err(),
+            "CachedStore::load must validate deserialized Store on hot-reload"
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_store_recovers_after_rwlock_poison() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("credentials.json");
+        let mut s = Store::default();
+        let (_, token) = s
+            .issue("poison-test", "P", vec!["read".into()], Some(60))
+            .unwrap();
+        s.save(&path).unwrap();
+
+        let cache = Arc::new(CachedStore::new(path));
+        let first = cache.load().await.unwrap();
+        assert!(first.authenticate(&token).is_some());
+
+        let poison_target = Arc::clone(&cache);
+        let handle = std::thread::spawn(move || {
+            let _guard = poison_target.cache.write().unwrap();
+            panic!("intentional poison");
+        });
+        assert!(handle.join().is_err());
+        assert!(cache.cache.is_poisoned());
+
+        let loaded = cache.load().await.unwrap();
+        assert!(loaded.authenticate(&token).is_some());
+        cache.invalidate();
+        let reloaded = cache.load().await.unwrap();
+        assert!(reloaded.authenticate(&token).is_some());
+        assert!(!cache.cache.is_poisoned());
     }
 }

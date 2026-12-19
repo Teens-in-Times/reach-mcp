@@ -103,8 +103,8 @@ impl Output {
             end: 0,
             capacity,
             parser: vt100::Parser::new_with_callbacks(
-                rows.try_into().unwrap(),
-                cols.try_into().unwrap(),
+                std::num::NonZeroU16::new(rows.max(1)).unwrap_or(std::num::NonZeroU16::MIN),
+                std::num::NonZeroU16::new(cols.max(1)).unwrap_or(std::num::NonZeroU16::MIN),
                 500,
                 Responses::default(),
             ),
@@ -127,8 +127,10 @@ impl Output {
         std::mem::take(&mut self.parser.callbacks_mut().bytes)
     }
     pub fn resize(&mut self, rows: u16, cols: u16) {
-        self.parser
-            .set_size(rows.try_into().unwrap(), cols.try_into().unwrap());
+        self.parser.set_size(
+            std::num::NonZeroU16::new(rows.max(1)).unwrap_or(std::num::NonZeroU16::MIN),
+            std::num::NonZeroU16::new(cols.max(1)).unwrap_or(std::num::NonZeroU16::MIN),
+        );
         self.version_cache = None;
     }
     pub fn end(&self) -> u64 {

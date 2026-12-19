@@ -89,8 +89,12 @@ pub fn extract(path: &Path, source: &str) -> Result<ParsedOutline> {
             return outline_ts(name, ts_lang, source, lang);
         }
     }
+    #[cfg(feature = "ast")]
+    const SUPPORTED_EXTS: &str = "rs, py, ts, tsx, js, jsx, md, toml";
+    #[cfg(not(feature = "ast"))]
+    const SUPPORTED_EXTS: &str = "md, toml";
     Err(Failure::invalid(format!(
-        "Outline/symbol extraction is not supported for `.{ext}` files (supported: rs, py, ts, tsx, js, jsx, md, toml)"
+        "Outline/symbol extraction is not supported for `.{ext}` files (supported: {SUPPORTED_EXTS})"
     )))
 }
 
@@ -217,35 +221,87 @@ fn expand_leading_docs(source: &str, start_line: usize, language: &str) -> usize
     if start_line <= 1 || language == "markdown" {
         return start_line;
     }
-    let lines: Vec<&str> = source.lines().take(start_line).collect();
+    let bytes = source.as_bytes();
+    let Some(mut pos) = memchr::memchr_iter(b'\n', bytes).nth(start_line - 2) else {
+        return start_line;
+    };
     let mut cur = start_line;
+    let mut in_block_comment = false;
+    let mut block_entry_cur = start_line;
     while cur > 1 {
-        let prev = lines.get(cur - 2).map(|s| s.trim()).unwrap_or("");
+        let line_start = memchr::memrchr(b'\n', &bytes[..pos]).map_or(0, |nl| nl + 1);
+        let raw = &source[line_start..pos];
+        let prev = raw.strip_suffix('\n').unwrap_or(raw).trim();
         let is_doc = match language {
             "rust" => {
-                prev.starts_with("///")
-                    || prev.starts_with("//!")
-                    || prev.starts_with("//")
-                    || prev.starts_with("#[")
-                    || prev.starts_with("/**")
-                    || prev.starts_with('*')
+                if in_block_comment {
+                    if prev.contains("/*") {
+                        if !prev.starts_with("/*") {
+                            cur = block_entry_cur;
+                            in_block_comment = false;
+                            break;
+                        }
+                        in_block_comment = false;
+                    }
+                    true
+                } else if prev.ends_with("*/") {
+                    if prev.starts_with("/*") {
+                        prev.find("*/") == Some(prev.len() - 2)
+                    } else if !prev.contains("/*") {
+                        in_block_comment = true;
+                        block_entry_cur = cur;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    prev.starts_with("///")
+                        || prev.starts_with("//!")
+                        || prev.starts_with("//")
+                        || prev.starts_with("#[")
+                }
             }
             "python" => prev.starts_with('#') || prev.starts_with('@'),
             "typescript" | "tsx" | "javascript" => {
-                prev.starts_with("///")
-                    || prev.starts_with("//")
-                    || prev.starts_with("/**")
-                    || prev.starts_with('*')
-                    || prev.starts_with('@')
+                if in_block_comment {
+                    if prev.contains("/*") {
+                        if !prev.starts_with("/*") {
+                            cur = block_entry_cur;
+                            in_block_comment = false;
+                            break;
+                        }
+                        in_block_comment = false;
+                    }
+                    true
+                } else if prev.ends_with("*/") {
+                    if prev.starts_with("/*") {
+                        prev.find("*/") == Some(prev.len() - 2)
+                    } else if !prev.contains("/*") {
+                        in_block_comment = true;
+                        block_entry_cur = cur;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    prev.starts_with("///") || prev.starts_with("//") || prev.starts_with('@')
+                }
             }
             "toml" => prev.starts_with('#'),
             _ => false,
         };
         if is_doc {
             cur -= 1;
+            if line_start == 0 {
+                break;
+            }
+            pos = line_start - 1;
         } else {
             break;
         }
+    }
+    if in_block_comment {
+        cur = block_entry_cur;
     }
     cur
 }
@@ -1021,5 +1077,62 @@ export const helper = (a: number) => a * 2;
         assert!(tout.qualified.contains(&"Config".to_owned()));
         assert!(tout.qualified.contains(&"Server.listen".to_owned()));
         assert!(tout.qualified.contains(&"helper".to_owned()));
+    }
+
+    #[test]
+    fn expand_leading_docs_does_not_absorb_deref_statement_but_keeps_block_docs() {
+        let deref_src = "fn outer(ptr: *mut i32) {
+    *ptr = 1;
+    fn inner() {}
+}
+";
+        assert_eq!(
+            expand_leading_docs(deref_src, 3, "rust"),
+            3,
+            "`*ptr = 1;` must not be mistaken for a block doc comment line"
+        );
+
+        let block_doc_src = "/**
+ * Line one
+ * Line two
+ */
+pub fn documented() {}
+";
+        assert_eq!(expand_leading_docs(block_doc_src, 5, "rust"), 1);
+
+        let trailing_comment_src = "let x = 1; /* trailing */
+pub fn next_fn() {}
+";
+        assert_eq!(expand_leading_docs(trailing_comment_src, 2, "rust"), 2);
+
+        let multiline_trailing_block_src = "let x = 1; /* start
+ * trailing body
+ */
+pub fn after_multiline_trailing() {}
+";
+        assert_eq!(
+            expand_leading_docs(multiline_trailing_block_src, 4, "rust"),
+            4,
+            "multi-line trailing block comment attached to code must not be absorbed"
+        );
+        assert_eq!(
+            expand_leading_docs(multiline_trailing_block_src, 4, "typescript"),
+            4,
+            "multi-line trailing block comment in TS must not be absorbed"
+        );
+
+        let code_between_blocks_src = "/* a */ let x = 1; /* b */
+pub fn after_code_between_blocks() {}
+";
+        assert_eq!(
+            expand_leading_docs(code_between_blocks_src, 2, "rust"),
+            2,
+            "code sandwiched between two single-line block comments must not be absorbed"
+        );
+        assert_eq!(
+            expand_leading_docs(code_between_blocks_src, 2, "typescript"),
+            2,
+            "code sandwiched between two single-line block comments in TS must not be absorbed"
+        );
     }
 }

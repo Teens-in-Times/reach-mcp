@@ -509,14 +509,18 @@ pub(crate) fn resolve_executable(
     let default_path = if is_bare && path_env.is_none() {
         let cur_path = std::env::var_os("PATH").unwrap_or_default();
         let key = norm_program.to_string_lossy().to_ascii_lowercase();
-        {
-            let guard = EXEC_PATH_CACHE.lock().expect("exec path cache");
-            if guard.0 == cur_path
-                && let Some(hit) = guard.1.get(&key)
-                && hit.is_file()
-            {
-                return Ok(hit.clone());
+        let cached = {
+            let guard = crate::util::lock_or_recover(&EXEC_PATH_CACHE);
+            if guard.0 == cur_path {
+                guard.1.get(&key).cloned()
+            } else {
+                None
             }
+        };
+        if let Some(hit) = cached
+            && hit.is_file()
+        {
+            return Ok(hit);
         }
         Some((cur_path, key))
     } else {
@@ -563,7 +567,7 @@ pub(crate) fn resolve_executable(
 
     if let Some(resolved) = found {
         if let Some((cur_path, key)) = default_path {
-            let mut guard = EXEC_PATH_CACHE.lock().expect("exec path cache");
+            let mut guard = crate::util::lock_or_recover(&EXEC_PATH_CACHE);
             if guard.0 != cur_path {
                 guard.0 = cur_path;
                 guard.1.clear();

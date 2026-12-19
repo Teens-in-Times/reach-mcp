@@ -6,6 +6,9 @@
 //! - `yield_control()` and `yield_time_ms` yielding random `cell_id`s resumed via `Wait`
 //! - `exit()` early successful termination, `setTimeout`/`clearTimeout`, `text`/`image`/`content`
 //! - `as_settled`/`stream_settled` promise combinators and `ALL_TOOLS` metadata
+#[cfg(not(any(feature = "js-quickjs", feature = "js-v8")))]
+compile_error!("At least one of Cargo features `js-quickjs` or `js-v8` must be enabled");
+
 pub(crate) mod common;
 #[cfg(feature = "js-quickjs")]
 pub(crate) mod quickjs_runtime;
@@ -24,6 +27,7 @@ use crate::{
     config::JsEngine,
     engine::Hand,
     error::{Code, Failure, Result},
+    util::lock_or_recover,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -277,12 +281,6 @@ impl RuntimeBackend {
                 {
                     Self::for_v8_default()
                 }
-                #[cfg(not(any(feature = "js-quickjs", feature = "js-v8")))]
-                {
-                    panic!(
-                        "At least one of Cargo features `js-quickjs` or `js-v8` must be enabled"
-                    );
-                }
             }
             JsEngine::V8 => {
                 #[cfg(feature = "js-v8")]
@@ -292,12 +290,6 @@ impl RuntimeBackend {
                 #[cfg(all(not(feature = "js-v8"), feature = "js-quickjs"))]
                 {
                     Self::QuickJs
-                }
-                #[cfg(not(any(feature = "js-quickjs", feature = "js-v8")))]
-                {
-                    panic!(
-                        "At least one of Cargo features `js-quickjs` or `js-v8` must be enabled"
-                    );
                 }
             }
         }
@@ -500,13 +492,7 @@ impl CodeMode {
 
     fn cached_specs(&self, principal: &Principal, read_only: bool) -> Arc<CachedSpecs> {
         let key = (scopes_mask(&principal.scopes), read_only);
-        if let Some(hit) = self
-            .specs_cache
-            .lock()
-            .expect("specs cache")
-            .get(&key)
-            .cloned()
-        {
+        if let Some(hit) = lock_or_recover(&self.specs_cache).get(&key).cloned() {
             return hit;
         }
         let mut list = Vec::with_capacity(self.all_specs.len());
@@ -528,10 +514,7 @@ impl CodeMode {
             raw_json: Arc::new(raw),
             allowed_mask: mask,
         });
-        self.specs_cache
-            .lock()
-            .expect("specs cache")
-            .insert(key, Arc::clone(&entry));
+        lock_or_recover(&self.specs_cache).insert(key, Arc::clone(&entry));
         entry
     }
 
@@ -545,19 +528,19 @@ impl CodeMode {
 
     #[cfg(test)]
     pub(crate) fn set_cell_lifetime_for_test(&self, lifetime: Duration) {
-        *self.cell_lifetime_override.lock().expect("lifetime") = Some(lifetime);
+        *lock_or_recover(&self.cell_lifetime_override) = Some(lifetime);
     }
 
     fn cell_lifetime(&self) -> Duration {
         #[cfg(test)]
-        if let Some(d) = *self.cell_lifetime_override.lock().expect("lifetime") {
+        if let Some(d) = *lock_or_recover(&self.cell_lifetime_override) {
             return d;
         }
         MAX_CELL_LIFETIME
     }
 
     pub fn active_count(&self) -> usize {
-        let mut map = self.cells.lock().expect("code_mode cells");
+        let mut map = lock_or_recover(&self.cells);
         map.retain(|_, h| !h.req_tx.is_closed());
         map.len()
     }
@@ -566,7 +549,7 @@ impl CodeMode {
     pub fn shutdown(&self) {
         self.backend.shutdown();
         let handles: Vec<tokio_mpsc::UnboundedSender<ActorRequest>> = {
-            let mut map = self.cells.lock().expect("code_mode cells");
+            let mut map = lock_or_recover(&self.cells);
             map.drain().map(|(_, h)| h.req_tx).collect()
         };
         for tx in handles {
@@ -641,7 +624,7 @@ impl CodeMode {
         let cell_id = format!("cell-{}", &Uuid::new_v4().simple().to_string()[..12]);
         let (req_tx, req_rx) = tokio_mpsc::unbounded_channel();
         {
-            let mut cells = self.cells.lock().expect("code_mode cells");
+            let mut cells = lock_or_recover(&self.cells);
             cells.retain(|_, h| !h.req_tx.is_closed());
             if cells.len() >= MAX_ACTIVE_CELLS_GLOBAL {
                 return Err(Failure::new(
@@ -673,7 +656,7 @@ impl CodeMode {
         }
 
         let initial_store = {
-            let mut reg = self.stores.lock().expect("code_mode stores");
+            let mut reg = lock_or_recover(&self.stores);
             reg.global_seq += 1;
             let gseq = reg.global_seq;
             if let Some(bucket) = reg.buckets.get_mut(&store_key) {
@@ -710,7 +693,7 @@ impl CodeMode {
         {
             Ok(sender) => sender,
             Err(err) => {
-                self.cells.lock().expect("code_mode cells").remove(&cell_id);
+                lock_or_recover(&self.cells).remove(&cell_id);
                 return Err(err);
             }
         };
@@ -758,7 +741,7 @@ impl CodeMode {
         principal: &Principal,
         cell_id: &str,
     ) -> Result<tokio_mpsc::UnboundedSender<ActorRequest>> {
-        let mut cells = self.cells.lock().expect("code_mode cells");
+        let mut cells = lock_or_recover(&self.cells);
         cells.retain(|_, h| !h.req_tx.is_closed());
         let Some(handle) = cells.get(cell_id) else {
             return Err(cell_missing(cell_id));
@@ -909,7 +892,7 @@ impl ActorDropGuard {
     fn cancel_active_tasks(&self) {
         self.tools_cancelled.store(true, Ordering::SeqCst);
         let task_ids = {
-            let mut st = self.active_tasks.lock().expect("active tasks");
+            let mut st = lock_or_recover(&self.active_tasks);
             st.terminated = true;
             std::mem::take(&mut st.ids)
         };
@@ -939,10 +922,7 @@ impl ActorDropGuard {
 impl Drop for ActorDropGuard {
     fn drop(&mut self) {
         self.stop_runtime_and_tasks();
-        self.cells
-            .lock()
-            .expect("code_mode cells")
-            .remove(&self.cell_id);
+        lock_or_recover(&self.cells).remove(&self.cell_id);
     }
 }
 
@@ -1096,7 +1076,7 @@ fn track_durable_task(tasks: &Mutex<TaskTracker>, raw_str: &str) -> Option<(Uuid
             (id, Some(id))
         }
     };
-    let mut st = tasks.lock().expect("active tasks");
+    let mut st = lock_or_recover(tasks);
     if st.terminated {
         return None;
     }
@@ -1182,17 +1162,10 @@ async fn deliver_tool_reply(call: &NestedToolCall, reply: crate::operation::Repl
             return;
         }
     };
-    call.inflight_replies
-        .lock()
-        .expect("inflight replies")
-        .insert(call.id.clone(), kib);
+    lock_or_recover(&call.inflight_replies).insert(call.id.clone(), kib);
     permit.forget();
     if !call.tx.send_response(call.id.clone(), raw_val).await
-        && let Some(n) = call
-            .inflight_replies
-            .lock()
-            .expect("inflight replies")
-            .remove(&call.id)
+        && let Some(n) = lock_or_recover(&call.inflight_replies).remove(&call.id)
     {
         call.reply_slots.add_permits(n);
     }
@@ -1292,11 +1265,7 @@ async fn execute_nested_tool_call(call: NestedToolCall, input_reservation: ByteR
         .await;
     drop(_input_res);
     if let Some(tid) = tracked_task_id {
-        call.tasks
-            .lock()
-            .expect("active tasks")
-            .ids
-            .retain(|x| *x != tid);
+        lock_or_recover(&call.tasks).ids.retain(|x| *x != tid);
     }
 
     let audit_ok = match &res {
@@ -1544,10 +1513,7 @@ async fn run_cell_actor(args: CellActorArgs) {
                         }
                     }
                     Some(common::RuntimeEvent::ToolAck { id }) => {
-                        if let Some(kib) = inflight_reply_kib
-                            .lock()
-                            .expect("inflight replies")
-                            .remove(&id)
+                        if let Some(kib) = lock_or_recover(&inflight_reply_kib).remove(&id)
                         {
                             reply_sem.add_permits(kib);
                         }
@@ -1845,20 +1811,20 @@ fn collect_background_shells(
     owner: &str,
     running: &Mutex<Vec<String>>,
 ) -> Vec<(String, bool)> {
-    let ids = running.lock().expect("running shell tasks").clone();
+    let ids = lock_or_recover(running).clone();
     ids.into_iter()
         .map(|tid_str| {
             let still_running = Uuid::parse_str(&tid_str)
                 .ok()
                 .and_then(|tid| hand.jobs.get_owned(owner, tid).ok())
-                .is_some_and(|task| !task.record.lock().expect("task").phase.is_terminal());
+                .is_some_and(|task| !lock_or_recover(&task.record).phase.is_terminal());
             (tid_str, still_running)
         })
         .collect()
 }
 
 fn cancel_background_shells(hand: &Hand, owner: &str, running: &Mutex<Vec<String>>) {
-    let ids = std::mem::take(&mut *running.lock().expect("running shell tasks"));
+    let ids = std::mem::take(&mut *lock_or_recover(running));
     for tid_str in ids {
         if let Ok(tid) = Uuid::parse_str(&tid_str)
             && let Ok(task) = hand.jobs.get_owned(owner, tid)
@@ -1873,7 +1839,7 @@ fn update_running_shell_tasks(running: &Mutex<Vec<String>>, reply: &crate::opera
         crate::operation::Reply::Shell(shell_reply) => {
             let report = &shell_reply.0;
             let tid = report.task_id.to_string();
-            let mut list = running.lock().expect("running shell tasks");
+            let mut list = lock_or_recover(running);
             if !report.phase.is_terminal() {
                 if !list.contains(&tid) {
                     list.push(tid);
@@ -1887,7 +1853,7 @@ fn update_running_shell_tasks(running: &Mutex<Vec<String>>, reply: &crate::opera
         crate::operation::Reply::Cancel(cancel_reply) => &cancel_reply.0,
         crate::operation::Reply::Tasks(crate::results::TasksReply::Task(report)) => report.as_ref(),
         crate::operation::Reply::Tasks(crate::results::TasksReply::List(list_reply)) => {
-            let mut list = running.lock().expect("running shell tasks");
+            let mut list = lock_or_recover(running);
             if list.is_empty() {
                 return;
             }
@@ -1906,10 +1872,7 @@ fn update_running_shell_tasks(running: &Mutex<Vec<String>>, reply: &crate::opera
     };
     if report.phase.is_terminal() {
         let tid = report.task_id.to_string();
-        running
-            .lock()
-            .expect("running shell tasks")
-            .retain(|x| x != &tid);
+        lock_or_recover(running).retain(|x| x != &tid);
     }
 }
 
@@ -2192,7 +2155,7 @@ fn merge_store(stores: &Arc<Mutex<StoreRegistry>>, key: &str, writes: Vec<common
         return;
     }
 
-    let mut reg = stores.lock().expect("code_mode stores");
+    let mut reg = lock_or_recover(stores);
     let bucket_exists = reg.buckets.contains_key(key);
     let has_effective_delete = bucket_exists
         && reg
@@ -2344,5 +2307,53 @@ mod drain_tests {
             .filter(|it| matches!(it, OutputItem::Image { .. }))
             .count();
         assert_eq!(img_count, MAX_IMAGES_PER_RESPONSE);
+    }
+
+    #[test]
+    fn poisoned_code_mode_mutexes_recover_without_panicking() {
+        let cm = CodeMode::new();
+        let cells_ref = Arc::clone(&cm.cells);
+        let _ = std::thread::spawn(move || {
+            let _guard = cells_ref.lock().unwrap();
+            panic!("intentional poison for cells mutex");
+        })
+        .join();
+        assert!(cm.cells.is_poisoned());
+        assert_eq!(cm.active_count(), 0);
+        assert!(!cm.cells.is_poisoned());
+
+        let stores_ref = Arc::clone(&cm.stores);
+        let _ = std::thread::spawn(move || {
+            let _guard = stores_ref.lock().unwrap();
+            panic!("intentional poison for stores mutex");
+        })
+        .join();
+        assert!(cm.stores.is_poisoned());
+        let raw = Arc::new(RawValue::from_string("42".to_string()).expect("valid json"));
+        merge_store(
+            &cm.stores,
+            "cred-1",
+            vec![("k".to_string(), Some((raw, 2)))],
+        );
+        assert!(!cm.stores.is_poisoned());
+        assert!(
+            lock_or_recover(&cm.stores)
+                .buckets
+                .get("cred-1")
+                .is_some_and(|b| b.entries.contains_key("k"))
+        );
+
+        let tasks = Arc::new(Mutex::new(TaskTracker::default()));
+        let tasks_ref = Arc::clone(&tasks);
+        let _ = std::thread::spawn(move || {
+            let _guard = tasks_ref.lock().unwrap();
+            panic!("intentional poison for tasks mutex");
+        })
+        .join();
+        assert!(tasks.is_poisoned());
+        assert!(track_durable_task(&tasks, "{}").is_some());
+        assert!(!tasks.is_poisoned());
+
+        cm.shutdown();
     }
 }

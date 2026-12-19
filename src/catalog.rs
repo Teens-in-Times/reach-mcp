@@ -270,6 +270,10 @@ pub fn tools() -> Vec<Tool> {
     TOOLS.clone()
 }
 
+pub(crate) fn spec_by_name(name: &str) -> Option<&'static ToolSpecEntry> {
+    ALL_SPECS.iter().find(|s| s.op_name == name)
+}
+
 fn has_mutating_scope(p: &Principal) -> bool {
     ALL_SPECS
         .iter()
@@ -284,8 +288,7 @@ fn specs_for(p: &Principal, read_only: bool) -> Vec<ToolSpecEntry> {
         .collect()
 }
 
-/// Static outer tool definitions for `ServerHandler::get_tool` and signature lookup.
-pub fn code_mode_placeholders() -> Vec<Tool> {
+static CODE_MODE_PLACEHOLDERS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     vec![
         typed_tool::<ExecArgs>(
             "Explore",
@@ -298,6 +301,11 @@ pub fn code_mode_placeholders() -> Vec<Tool> {
         typed_tool::<OuterTasksArgs>("Tasks", TASKS_DESCRIPTION, true, false),
         typed_tool::<OuterCancelArgs>("Cancel", CANCEL_DESCRIPTION, false, false),
     ]
+});
+
+/// Static outer tool definitions for `ServerHandler::get_tool` and signature lookup.
+pub fn code_mode_placeholders() -> Vec<Tool> {
+    CODE_MODE_PLACEHOLDERS.clone()
 }
 
 fn has_readonly_scope(p: &Principal) -> bool {
@@ -423,24 +431,10 @@ pub fn signature_for_tool(tool: &Tool) -> String {
 }
 
 pub fn signature(name: &str) -> Option<String> {
-    code_mode_placeholders()
-        .into_iter()
+    CODE_MODE_PLACEHOLDERS
+        .iter()
         .find(|t| t.name == name)
-        .map(|t| signature_for_tool(&t))
-}
-
-pub(crate) fn sanitize_host_label(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let clean: String = trimmed
-        .chars()
-        .filter(|c| !c.is_control() && *c != '`')
-        .take(64)
-        .collect();
-    let clean = clean.trim().to_owned();
-    (!clean.is_empty()).then_some(clean)
+        .map(signature_for_tool)
 }
 
 pub(crate) fn format_mode_tag(
@@ -450,10 +444,15 @@ pub(crate) fn format_mode_tag(
 ) -> String {
     match mode {
         crate::config::PromptMode::Code => "local Code Mode".to_owned(),
-        crate::config::PromptMode::Remote => match host_label.and_then(sanitize_host_label) {
-            Some(label) => format!("remote host `{label}`, {client_phrase}"),
-            None => format!("remote host, {client_phrase}"),
-        },
+        crate::config::PromptMode::Remote => {
+            match host_label
+                .map(crate::util::sanitize_host_label)
+                .filter(|s| !s.is_empty())
+            {
+                Some(label) => format!("remote host `{label}`, {client_phrase}"),
+                None => format!("remote host, {client_phrase}"),
+            }
+        }
     }
 }
 

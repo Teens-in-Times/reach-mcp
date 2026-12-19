@@ -23,7 +23,12 @@ async function run(tool,args,allowError=false){
   if(!allowError)assert(out&&out.ok,JSON.stringify(out||res));
   return out&&out.ok?out.value:out;
  }
- return(await call(tool,args,allowError)).structuredContent;
+ const res=await call(tool,args,allowError);
+ if(res.structuredContent)return res.structuredContent;
+ const raw=res.content?.[0]?.text||'';
+ const m=raw.match(/^\[(\S+)\s+(\S+)(?:[^\]]*?\btask=(\S+))?[^\]]*\]/);
+ if(m)return{tool:m[1],status:m[2],task_id:m[3],text:raw};
+ return{text:raw};
 }
 async function ready(){await until(async()=>{try{return(await fetch(base+'/health',{headers:{Authorization:'Bearer '+token},signal:AbortSignal.timeout(500)})).ok;}catch{return false;}},'Reach listener');}
 function alive(pid){try{process.kill(pid,0);return true;}catch{return false;}}

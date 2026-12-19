@@ -645,11 +645,7 @@ fn read_large_file_streaming(
             if budgets.image == 0 {
                 return Err(batch_image_budget_reached());
             }
-            let read_cap = if image_opts.original {
-                8 * 1024 * 1024
-            } else {
-                32 * 1024 * 1024
-            };
+            let read_cap = image_opts.read_cap();
             let cap = (meta_len as usize).min(read_cap + 1);
             let mut raw_img = Vec::with_capacity(cap);
             reader.take(read_cap as u64 + 1).read_to_end(&mut raw_img)?;
@@ -856,7 +852,7 @@ fn read_file_streaming(
             );
         }
         // File grew concurrently past 1 MiB: reopen for streaming pass and refresh metadata.
-        file = fs::File::open(canon_path)?;
+        file = open_file_for_read(canon_path)?;
         meta_len = file.metadata()?.len();
     }
 
@@ -1417,14 +1413,18 @@ fn read_many_metadata_parallel(
                         }
                         Err(e) => MetaWork::Done(path, Err(e)),
                     };
-                    *slots[i].lock().expect("slot") = Some(item);
+                    *crate::util::lock_or_recover(&slots[i]) = Some(item);
                 }
             });
         }
     });
     let mut files = Vec::with_capacity(requested.len());
     for slot in slots {
-        match slot.into_inner().expect("slot").expect("filled") {
+        match slot
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .expect("filled")
+        {
             MetaWork::Done(path, res) => {
                 if budgets.output < 96 {
                     push_resolved(

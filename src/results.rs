@@ -535,9 +535,6 @@ pub enum RecoveryReply {
 pub fn shell_failed(r: &ShellReply) -> bool {
     r.0.phase.is_failure()
 }
-pub fn task_failed(r: &Report) -> bool {
-    r.phase.is_failure()
-}
 pub fn terminal_failed(r: &terminal::Record) -> bool {
     r.state == terminal::State::Interrupted
 }

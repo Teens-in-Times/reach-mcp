@@ -1100,7 +1100,7 @@ fn plan_update_file(
         if let Some(dest_name) = patch.get(*i).and_then(|l| l.strip_prefix("*** Move to: ")) {
             *i += 1;
             let p = target(ctx.cwd, ctx.canonical_cwd, dest_name, ctx.policy)?;
-            if !seen.insert(key(&p)) || changes::bytes(&p)?.is_some() {
+            if !seen.insert(key(&p)) || changes::bytes_no_follow_leaf(&p)?.is_some() {
                 return Err(Failure::conflict("Move target exists or is duplicated"));
             }
             Some(p)
@@ -1247,7 +1247,7 @@ pub fn plan(cwd: &Path, args: &PatchArgs, policy: &Policy) -> Result<Vec<Change>
         if !seen.insert(key(&path)) {
             return Err(Failure::invalid("Duplicate patch target"));
         }
-        let before = changes::bytes(&path)?;
+        let before = changes::bytes_no_follow_leaf(&path)?;
         let map_hash = lookup_expected(&expected_map, ctx.cwd, ctx.canonical_cwd, name, &path);
         verify_target_hash(
             kind,

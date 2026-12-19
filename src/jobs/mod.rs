@@ -9,6 +9,7 @@ use crate::{
     error::{Code, Failure, Result},
     operation::Kind,
     results::{CommandOutput, TaskOutput},
+    util::lock_or_recover,
 };
 pub(crate) use output::trim_incomplete_utf8_tail;
 pub use output::{
@@ -320,6 +321,9 @@ pub(crate) async fn write_stdin_with_deadline(
 
 pub struct Task {
     pub record: Mutex<Record>,
+    /// Serializes per-task state transitions and disk persistence so `running()` and `finish()`
+    /// cannot race out of order on disk while readers of `record` never block on storage I/O.
+    persist_lock: Mutex<()>,
     pub cancel: CancellationToken,
     pub stdin: Arc<tokio::sync::Mutex<Option<Stdin>>>,
     pub changed: Notify,
@@ -359,7 +363,7 @@ impl ActiveTaskGuard {
 impl Drop for ActiveTaskGuard {
     fn drop(&mut self) {
         if let Some(task) = self.task.take() {
-            let terminal = task.record.lock().is_ok_and(|r| r.phase.is_terminal());
+            let terminal = lock_or_recover(&task.record).phase.is_terminal();
             if !terminal {
                 self.jobs.finish(
                     &task,
@@ -477,7 +481,7 @@ impl Registry {
             if !t.accounted.load(Ordering::Acquire) {
                 continue;
             }
-            let r = t.record.lock().expect("task");
+            let r = lock_or_recover(&t.record);
             if !r.phase.is_terminal() || matches!(r.phase, Phase::Expired { .. }) {
                 continue;
             }
@@ -572,6 +576,7 @@ fn task(record: Record) -> Arc<Task> {
         .unwrap_or([None, None]);
     Arc::new(Task {
         record: Mutex::new(record),
+        persist_lock: Mutex::new(()),
         cancel: CancellationToken::new(),
         stdin: Arc::new(tokio::sync::Mutex::new(None)),
         changed: Notify::new(),
@@ -743,7 +748,7 @@ impl Jobs {
         let known_live_ids: std::collections::HashSet<Uuid> = tasks
             .iter()
             .filter_map(|(&id, t)| {
-                let expired = matches!(t.record.lock().expect("task").phase, Phase::Expired { .. });
+                let expired = matches!(lock_or_recover(&t.record).phase, Phase::Expired { .. });
                 (!expired).then_some(id)
             })
             .collect();
@@ -876,17 +881,13 @@ impl Jobs {
         let retention_ms = self.limits.retention.as_millis() as u64;
         let now_ms = now();
         self.cleanup_running.load(Ordering::Acquire)
-            || !self
-                .cleanup_pending
-                .lock()
-                .expect("cleanup queue")
-                .is_empty()
+            || !lock_or_recover(&self.cleanup_pending).is_empty()
             || reg.retained_count > self.limits.retained
             || reg.retained_log_bytes > self.limits.log_bytes
             || reg.retained_recovery_bytes > self.limits.recovery_bytes
             || now_ms.saturating_sub(reg.retained_oldest_ms) > retention_ms
             || reg.tasks.values().any(|t| {
-                let r = t.record.lock().expect("task");
+                let r = lock_or_recover(&t.record);
                 !r.caller_id && matches!(r.phase, Phase::Expired { .. })
             })
     }
@@ -904,12 +905,7 @@ impl Jobs {
         internal_id: Option<Uuid>,
         start_running: bool,
     ) -> Result<(Arc<Task>, bool)> {
-        if !self
-            .cleanup_pending
-            .lock()
-            .expect("cleanup queue")
-            .is_empty()
-        {
+        if !lock_or_recover(&self.cleanup_pending).is_empty() {
             self.cleanup()?;
         }
         let fingerprint = hash_json(&(owner, tool, cwd, args))?;
@@ -917,7 +913,7 @@ impl Jobs {
         let id = id.or(internal_id).unwrap_or_else(Uuid::new_v4);
         let mut retried_cleanup = false;
         loop {
-            let mut reg = self.registry.lock().expect("task registry");
+            let mut reg = lock_or_recover(&self.registry);
             if self.stopped.load(Ordering::Acquire) {
                 return Err(Failure::new(
                     Code::InvalidState,
@@ -926,7 +922,7 @@ impl Jobs {
                 ));
             }
             if let Some(t) = reg.tasks.get(&id) {
-                let r = t.record.lock().expect("task");
+                let r = lock_or_recover(&t.record);
                 verify_operation_dedup(&r.owner, &r.fingerprint, owner, &fingerprint)?;
                 return Ok((t.clone(), false));
             }
@@ -981,21 +977,29 @@ impl Jobs {
         }
     }
     pub fn running(&self, t: &Task) -> Result<bool> {
-        let mut r = t.record.lock().expect("task");
-        if !matches!(r.phase, Phase::Queued) {
-            return Err(Failure::new(
-                Code::InvalidState,
-                "Task is not queued",
-                "Inspect its state.",
-            ));
-        }
-        if t.cancel.is_cancelled() {
-            return Ok(false);
-        }
-        let mut next = r.clone();
-        next.phase = Phase::Running;
+        let _persist = lock_or_recover(&t.persist_lock);
+        let next = {
+            let r = lock_or_recover(&t.record);
+            if !matches!(r.phase, Phase::Queued) {
+                return Err(Failure::new(
+                    Code::InvalidState,
+                    "Task is not queued",
+                    "Inspect its state.",
+                ));
+            }
+            if t.cancel.is_cancelled() {
+                return Ok(false);
+            }
+            let mut next = r.clone();
+            next.phase = Phase::Running;
+            next
+        };
         self.persist_delta(&next)?;
-        r.phase = Phase::Running;
+        {
+            let mut r = lock_or_recover(&t.record);
+            r.phase = Phase::Running;
+        }
+        drop(_persist);
         t.changed.notify_waiters();
         Ok(true)
     }
@@ -1010,43 +1014,57 @@ impl Jobs {
             t.log_sizes_known.store(true, Ordering::Release);
         }
         let (owner, when) = {
-            let mut r = t.record.lock().expect("task");
-            if r.phase.is_terminal() {
-                return;
-            }
-            let finished = now();
-            r.phase = completion.into();
-            r.finished_ms = Some(finished);
-            if let Err(e) = self.persist_delta(&r) {
-                let result = match &r.phase {
-                    Phase::Completed { result }
-                    | Phase::Failed {
-                        result: Some(result),
-                        ..
+            let _persist = lock_or_recover(&t.persist_lock);
+            let (snapshot, owner, when) = {
+                let r = lock_or_recover(&t.record);
+                if r.phase.is_terminal() {
+                    return;
+                }
+                let finished = now();
+                let mut next = r.clone();
+                next.phase = completion.into();
+                next.finished_ms = Some(finished);
+                let owner = next.owner.clone();
+                (next, owner, finished)
+            };
+            let persist_res = self.persist_delta(&snapshot);
+            {
+                let mut r = lock_or_recover(&t.record);
+                r.finished_ms = Some(when);
+                r.phase = match persist_res {
+                    Ok(()) => snapshot.phase,
+                    Err(e) => {
+                        let result = match snapshot.phase {
+                            Phase::Completed { result }
+                            | Phase::Failed {
+                                result: Some(result),
+                                ..
+                            }
+                            | Phase::Unknown {
+                                result: Some(result),
+                                ..
+                            } => Some(result),
+                            Phase::Cancelled {
+                                result: Some(c), ..
+                            }
+                            | Phase::TimedOut { result: c } => Some(TaskOutput::Command(c)),
+                            _ => None,
+                        };
+                        Phase::Unknown {
+                            error: Failure::new(
+                                Code::DurabilityLost,
+                                format!("Outcome could not be saved: {e}"),
+                                "Inspect files, logs and Recover. Never blindly resubmit unknown work.",
+                            ),
+                            result,
+                        }
                     }
-                    | Phase::Unknown {
-                        result: Some(result),
-                        ..
-                    } => Some(result.clone()),
-                    Phase::Cancelled {
-                        result: Some(c), ..
-                    }
-                    | Phase::TimedOut { result: c } => Some(TaskOutput::Command(c.clone())),
-                    _ => None,
-                };
-                r.phase = Phase::Unknown {
-                    error: Failure::new(
-                        Code::DurabilityLost,
-                        format!("Outcome could not be saved: {e}"),
-                        "Inspect files, logs and Recover. Never blindly resubmit unknown work.",
-                    ),
-                    result,
                 };
             }
-            (r.owner.clone(), finished)
+            (owner, when)
         };
         {
-            let mut reg = self.registry.lock().expect("task registry");
+            let mut reg = lock_or_recover(&self.registry);
             reg.active_total = reg.active_total.saturating_sub(1);
             if let Some(cnt) = reg.active_by_owner.get_mut(&owner) {
                 *cnt = cnt.saturating_sub(1);
@@ -1074,7 +1092,7 @@ impl Jobs {
         self.snapshot(t)
     }
     pub fn get(&self, id: Uuid) -> Result<Arc<Task>> {
-        let reg = self.registry.lock().expect("task registry");
+        let reg = lock_or_recover(&self.registry);
         if let Some(t) = reg.tasks.get(&id) {
             return Ok(t.clone());
         }
@@ -1085,18 +1103,18 @@ impl Jobs {
     }
     pub fn get_owned(&self, owner: &str, id: Uuid) -> Result<Arc<Task>> {
         let t = self.get(id)?;
-        if t.record.lock().expect("task").owner != owner {
+        if lock_or_recover(&t.record).owner != owner {
             return Err(not_found());
         }
         Ok(t)
     }
     pub fn owned_tool(&self, owner: &str, id: Uuid) -> Option<Kind> {
         let t = self.get(id).ok()?;
-        let r = t.record.lock().expect("task");
+        let r = lock_or_recover(&t.record);
         (r.owner == owner).then_some(r.tool)
     }
     fn snapshot(&self, t: &Task) -> Report {
-        let r = t.record.lock().expect("task");
+        let r = lock_or_recover(&t.record);
         Report {
             task_id: r.task_id,
             tool: r.tool,
@@ -1143,7 +1161,7 @@ impl Jobs {
             && !ct.is_some_and(CancellationToken::is_cancelled)
         {
             let paths = self.logs(r.task_id);
-            let streams = *t.streams.lock().expect("streams");
+            let streams = *lock_or_recover(&t.streams);
             let submitted_ms = r.submitted_ms;
             if let Ok(live) = tokio::task::spawn_blocking(move || {
                 read_live_preview(&paths.0, &paths.1, streams, submitted_ms)
@@ -1167,12 +1185,12 @@ impl Jobs {
         }
     }
     pub fn list(&self, owner: &str, cwd: Option<&Path>, limit: usize) -> List {
-        let reg = self.registry.lock().expect("task registry");
+        let reg = lock_or_recover(&self.registry);
         let mut records: Vec<Summary> = reg
             .tasks
             .values()
             .filter_map(|t| {
-                let r = t.record.lock().expect("task");
+                let r = lock_or_recover(&t.record);
                 (r.owner == owner && cwd.is_none_or(|cwd| r.cwd == cwd)).then(|| Self::summary(&r))
             })
             .chain(
@@ -1195,11 +1213,11 @@ impl Jobs {
         }
     }
     pub fn summaries(&self, limit: usize) -> Vec<Summary> {
-        let reg = self.registry.lock().expect("task registry");
+        let reg = lock_or_recover(&self.registry);
         let mut rows: Vec<Summary> = reg
             .tasks
             .values()
-            .map(|t| Self::summary(&t.record.lock().expect("task")))
+            .map(|t| Self::summary(&lock_or_recover(&t.record)))
             .chain(reg.tombstones.iter().map(|(&id, tomb)| tomb.summary(id)))
             .collect();
         drop(reg);
@@ -1291,9 +1309,9 @@ impl Jobs {
             let notified = t.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let done = t.record.lock().expect("task").phase.is_terminal();
+            let done = lock_or_recover(&t.record).phase.is_terminal();
             let ready = {
-                let s = t.streams.lock().expect("streams");
+                let s = lock_or_recover(&t.streams);
                 watch_out.is_some_and(|w| s[0].is_some_and(|st| st.stored > w))
                     || watch_err.is_some_and(|w| s[1].is_some_and(|st| st.stored > w))
             };
@@ -1327,7 +1345,7 @@ impl Jobs {
         ct: Option<&CancellationToken>,
     ) -> Result<PollReport> {
         let (id, tool) = {
-            let r = t.record.lock().expect("task");
+            let r = lock_or_recover(&t.record);
             (r.task_id, r.tool)
         };
         if tool != Kind::Shell {
@@ -1341,7 +1359,7 @@ impl Jobs {
             (Some(o), None) => (Some(o), None),
             (None, Some(e)) => (None, Some(e)),
             (None, None) if tail => {
-                let s = t.streams.lock().expect("streams");
+                let s = lock_or_recover(&t.streams);
                 (
                     Some(s[0].map_or(0, |st| st.stored)),
                     Some(s[1].map_or(0, |st| st.stored)),
@@ -1373,7 +1391,7 @@ impl Jobs {
             c.stderr_tail = None;
         }
         let running = !report.phase.is_terminal();
-        let streams = *t.streams.lock().expect("streams");
+        let streams = *lock_or_recover(&t.streams);
         // Page reads touch the log files; keep blocking I/O off the async runtime.
         let pages = tokio::task::spawn_blocking(move || {
             Ok::<_, Failure>(OutputPages {
@@ -1395,7 +1413,7 @@ impl Jobs {
         })
     }
     pub fn cancel(&self, t: &Task) -> Result<()> {
-        let r = t.record.lock().expect("task");
+        let r = lock_or_recover(&t.record);
         if matches!(r.phase, Phase::Running) && r.tool != Kind::Shell {
             return Err(Failure::new(
                 Code::InvalidState,
@@ -1407,12 +1425,12 @@ impl Jobs {
         Ok(())
     }
     pub fn cancel_all(&self) {
-        for t in self.registry.lock().expect("task registry").tasks.values() {
+        for t in lock_or_recover(&self.registry).tasks.values() {
             t.cancel.cancel();
         }
     }
     pub fn shutdown(&self) {
-        let reg = self.registry.lock().expect("task registry");
+        let reg = lock_or_recover(&self.registry);
         self.stopped.store(true, Ordering::Release);
         self.slots.close();
         for t in reg.tasks.values() {
@@ -1420,11 +1438,11 @@ impl Jobs {
         }
     }
     pub fn active_count(&self) -> usize {
-        self.registry.lock().expect("task registry").active_total
+        lock_or_recover(&self.registry).active_total
     }
     pub fn ledger_stats(&self) -> (usize, usize) {
         (
-            self.registry.lock().expect("task registry").ledger_len(),
+            lock_or_recover(&self.registry).ledger_len(),
             self.limits.ledger,
         )
     }
@@ -1463,7 +1481,7 @@ impl Jobs {
     }
     fn cleanup_sync(&self) -> Result<()> {
         self.cleanup_dirty.store(true, Ordering::Release);
-        let _guard = self.cleanup_lock.lock().expect("cleanup lock");
+        let _guard = lock_or_recover(&self.cleanup_lock);
         self.drain_cleanup_under_lock()
     }
     fn remove_task_artifacts(
@@ -1519,7 +1537,7 @@ impl Jobs {
                 // Clone and drop `t.record.lock()` BEFORE `persist_rewrite` so readers/waiters
                 // never block on disk I/O, and never early-return on error.
                 let expired_candidate = {
-                    let r = t.record.lock().expect("task");
+                    let r = lock_or_recover(&t.record);
                     if r.caller_id {
                         let mut expired_record = r.clone();
                         expired_record.phase = Phase::Expired {};
@@ -1537,7 +1555,7 @@ impl Jobs {
                     }
                     let tomb = ExpiredTombstone::from_record(&expired_record);
                     {
-                        let mut r = t.record.lock().expect("task");
+                        let mut r = lock_or_recover(&t.record);
                         *r = expired_record;
                     }
                     t.recovery.store(false, Ordering::Release);
@@ -1563,12 +1581,9 @@ impl Jobs {
         // `recovery = false` BEFORE deleting from disk, then evict from memory on success.
         let mut just_failed = HashSet::new();
         for (id, t) in ephemeral_evict {
-            self.cleanup_pending
-                .lock()
-                .expect("cleanup queue")
-                .insert(id);
+            lock_or_recover(&self.cleanup_pending).insert(id);
             {
-                let mut r = t.record.lock().expect("task");
+                let mut r = lock_or_recover(&t.record);
                 r.phase = Phase::Expired {};
             }
             t.recovery.store(false, Ordering::Release);
@@ -1580,15 +1595,8 @@ impl Jobs {
             })();
             match res {
                 Ok(()) => {
-                    self.cleanup_pending
-                        .lock()
-                        .expect("cleanup queue")
-                        .remove(&id);
-                    self.registry
-                        .lock()
-                        .expect("task registry")
-                        .tasks
-                        .remove(&id);
+                    lock_or_recover(&self.cleanup_pending).remove(&id);
+                    lock_or_recover(&self.registry).tasks.remove(&id);
                 }
                 Err(e) => {
                     just_failed.insert(id);
@@ -1605,7 +1613,7 @@ impl Jobs {
         first_err: &mut Option<Failure>,
     ) {
         let pending_ids: Vec<Uuid> = {
-            let mut pending = self.cleanup_pending.lock().expect("cleanup queue");
+            let mut pending = lock_or_recover(&self.cleanup_pending);
             pending.extend(expired_ids);
             pending
                 .iter()
@@ -1616,24 +1624,15 @@ impl Jobs {
         for id in pending_ids {
             let res = (|| -> Result<()> {
                 self.remove_task_artifacts(id, true, true)?;
-                let is_ephemeral = self
-                    .registry
-                    .lock()
-                    .expect("task registry")
+                let is_ephemeral = lock_or_recover(&self.registry)
                     .tasks
                     .get(&id)
-                    .is_some_and(|t| !t.record.lock().expect("task").caller_id);
+                    .is_some_and(|t| !lock_or_recover(&t.record).caller_id);
                 if is_ephemeral {
                     let record_path = self.root.join(format!("{id}.json"));
                     remove_file_if_exists(&record_path)?;
-                    if let Some(t) = self
-                        .registry
-                        .lock()
-                        .expect("task registry")
-                        .tasks
-                        .remove(&id)
-                    {
-                        t.record.lock().expect("task").phase = Phase::Expired {};
+                    if let Some(t) = lock_or_recover(&self.registry).tasks.remove(&id) {
+                        lock_or_recover(&t.record).phase = Phase::Expired {};
                         t.recovery.store(false, Ordering::Release);
                         t.changed.notify_waiters();
                     }
@@ -1642,10 +1641,7 @@ impl Jobs {
             })();
             match res {
                 Ok(()) => {
-                    self.cleanup_pending
-                        .lock()
-                        .expect("cleanup queue")
-                        .remove(&id);
+                    lock_or_recover(&self.cleanup_pending).remove(&id);
                 }
                 Err(e) => {
                     first_err.get_or_insert(e);
@@ -1658,15 +1654,11 @@ impl Jobs {
     /// dropping from memory, and retained counters are always recounted under lock so concurrent
     /// `finish()` calls can never be overwritten with stale snapshots.
     fn cleanup_pass(&self) -> Result<()> {
-        let has_pending = !self
-            .cleanup_pending
-            .lock()
-            .expect("cleanup queue")
-            .is_empty();
+        let has_pending = !lock_or_recover(&self.cleanup_pending).is_empty();
         let retention_ms = self.limits.retention.as_millis() as u64;
         let now_ms = now();
         let ended = {
-            let reg = self.registry.lock().expect("task registry");
+            let reg = lock_or_recover(&self.registry);
             if !has_pending
                 && reg.unknown_log_tasks == 0
                 && reg.retained_count <= self.limits.retained
@@ -1683,7 +1675,7 @@ impl Jobs {
                         if !t.accounted.load(Ordering::Acquire) {
                             return None;
                         }
-                        let r = t.record.lock().expect("task");
+                        let r = lock_or_recover(&t.record);
                         (r.phase.is_terminal() && !matches!(r.phase, Phase::Expired { .. }))
                             .then_some((
                                 r.finished_ms.unwrap_or(r.submitted_ms),
@@ -1703,7 +1695,7 @@ impl Jobs {
         // Convert expired caller-ID tasks into lightweight tombstones immediately.
         let mut expired_ids = Vec::with_capacity(expired_tombstones.len());
         if !expired_tombstones.is_empty() {
-            let mut reg = self.registry.lock().expect("task registry");
+            let mut reg = lock_or_recover(&self.registry);
             for (id, tomb) in expired_tombstones {
                 reg.tasks.remove(&id);
                 reg.tombstones.insert(id, tomb);
@@ -1720,10 +1712,7 @@ impl Jobs {
 
         // Recount retained stats under lock from live `reg.tasks` (which excludes tombstones)
         // so concurrent `finish()` calls during disk I/O are never lost or drifted.
-        self.registry
-            .lock()
-            .expect("task registry")
-            .recount_retained();
+        lock_or_recover(&self.registry).recount_retained();
 
         if let Some(err) = first_err {
             Err(err)

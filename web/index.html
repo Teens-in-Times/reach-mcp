@@ -189,6 +189,8 @@
         统一采用审批友好的 5 工具 Code Mode 暴露面：只读免审批组 <code>Explore</code> / <code>Wait</code> / <code>Tasks</code>，变更审批组 <code>Exec</code> / <code>Cancel</code>；凭证权限 scope 自动控制 JS 运行时内可见的 <code>tools.*</code> 能力。
       </p>
 
+      <p id="create-error" class="dialog-error" role="alert" hidden></p>
+
       <div class="dialog-actions">
         <button type="button" class="secondary" data-close="create-dialog">取消</button>
         <button type="submit" class="primary" id="issue-button">生成连接配置</button>
@@ -229,6 +231,7 @@
         <textarea name="roots" rows="4" spellcheck="false"></textarea>
         <span class="help" id="roots-paths-help">每行一个已存在的绝对目录，保存后立即对下一次请求生效，无需重启服务或轮换密钥。</span>
       </label>
+      <p id="roots-error" class="dialog-error" role="alert" hidden></p>
       <div class="dialog-actions">
         <button type="button" class="secondary" data-close="roots-dialog">取消</button>
         <button type="submit" class="primary" id="roots-save">保存策略</button>
@@ -256,6 +259,7 @@
   <dialog id="confirm-dialog">
     <h2 id="confirm-title">确认操作</h2>
     <p id="confirm-body" class="muted"></p>
+    <p id="confirm-error" class="dialog-error" role="alert" hidden></p>
     <div class="dialog-actions">
       <button id="confirm-cancel" class="secondary" type="button">取消</button>
       <button id="confirm-accept" class="danger" type="button">确认</button>

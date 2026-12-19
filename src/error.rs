@@ -20,6 +20,27 @@ pub enum Code {
     DurabilityLost,
     OutputExpired,
 }
+impl Code {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidArguments => "invalid_arguments",
+            Self::PermissionDenied => "permission_denied",
+            Self::NotFound => "not_found",
+            Self::Conflict => "conflict",
+            Self::AmbiguousMatch => "ambiguous_match",
+            Self::UnsupportedEncoding => "unsupported_encoding",
+            Self::CapacityExceeded => "capacity_exceeded",
+            Self::InvalidState => "invalid_state",
+            Self::CursorInvalid => "cursor_invalid",
+            Self::Io => "io",
+            Self::Internal => "internal",
+            Self::ExecutionFailed => "execution_failed",
+            Self::Interrupted => "interrupted",
+            Self::DurabilityLost => "durability_lost",
+            Self::OutputExpired => "output_expired",
+        }
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Failure {
     pub code: Code,

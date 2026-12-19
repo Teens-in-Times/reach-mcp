@@ -326,18 +326,62 @@ pub(crate) fn empty_raw_object() -> Box<RawValue> {
 }
 
 pub(crate) fn contains_reserved_serde_key(json: &str) -> bool {
-    json.contains("$serde_json::private::")
-        && [
-            r#"{"$serde_json::private::RawValue":"#,
-            r#","$serde_json::private::RawValue":"#,
-            r#"{"$serde_json::private::Number":"#,
-            r#","$serde_json::private::Number":"#,
-        ]
-        .iter()
-        .any(|k| json.contains(k))
+    if !json.contains("serde_json::private::") && !json.contains(r"\u") {
+        return false;
+    }
+    let bytes = json.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let quote_start = i;
+        i += 1;
+        let mut has_escape = false;
+        while i < len {
+            if bytes[i] == b'\\' {
+                has_escape = true;
+                i = (i + 2).min(len);
+            } else if bytes[i] == b'"' {
+                break;
+            } else {
+                i += 1;
+            }
+        }
+        if i >= len {
+            break;
+        }
+        let quote_end = i;
+        i += 1;
+
+        // Only inspect strings in JSON object-key position (followed by optional whitespace + ':').
+        let mut j = i;
+        while j < len && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
+            j += 1;
+        }
+        if j >= len || bytes[j] != b':' {
+            continue;
+        }
+
+        let inner = &json[quote_start + 1..quote_end];
+        if !has_escape {
+            if inner == "$serde_json::private::RawValue" || inner == "$serde_json::private::Number"
+            {
+                return true;
+            }
+        } else if quote_end - quote_start <= 256
+            && let Ok(decoded) = serde_json::from_str::<String>(&json[quote_start..=quote_end])
+            && (decoded == "$serde_json::private::RawValue"
+                || decoded == "$serde_json::private::Number")
+        {
+            return true;
+        }
+    }
+    false
 }
 
-#[cfg(any(feature = "js-quickjs", feature = "js-v8"))]
 pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> (String, bool) {
     if s.len() <= max_bytes {
         return (s.to_owned(), false);
@@ -803,6 +847,40 @@ mod tests {
             assert!(
                 wrap_cell_expression_fn(src).is_none(),
                 "expected None for `{src}`"
+            );
+        }
+    }
+
+    #[test]
+    fn contains_reserved_serde_key_blocks_whitespace_and_unicode_escapes() {
+        use super::contains_reserved_serde_key;
+
+        for blocked in [
+            r#"{"$serde_json::private::RawValue":"1"}"#,
+            r#"{"a":1,"$serde_json::private::Number":"2"}"#,
+            r#"{ "$serde_json::private::RawValue" : "1" }"#,
+            "{\n\t\"$serde_json::private::Number\"\r\n:\t\"2\"\n}",
+            r#"{"\u0024serde_json::private::RawValue":"1"}"#,
+            r#"{ "\u0024serde_json::private::RawValue" : "1" }"#,
+            r#"{"a":1, "\u0024serde_json::private::Number" : "2"}"#,
+            r#"{"\u0024\u0073erde_json\u003a\u003aprivate\u003a\u003aRawValue":"1"}"#,
+        ] {
+            assert!(
+                contains_reserved_serde_key(blocked),
+                "expected reserved key detection for `{blocked}`"
+            );
+        }
+
+        for allowed in [
+            r#"{"normal":"value"}"#,
+            r#"{"msg":"$serde_json::private::RawValue"}"#,
+            r#"{"msg":"{\"$serde_json::private::RawValue\":1}"}"#,
+            r#"{"msg":"\u0024serde_json::private::RawValue"}"#,
+            r#"{"text":"\u4e2d\u6587"}"#,
+        ] {
+            assert!(
+                !contains_reserved_serde_key(allowed),
+                "unexpected reserved key detection for `{allowed}`"
             );
         }
     }

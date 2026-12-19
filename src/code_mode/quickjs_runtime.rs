@@ -402,10 +402,26 @@ fn run_quickjs_cell(
     rt.set_host_promise_rejection_tracker(None);
 }
 
+#[inline]
+fn qjs_string_utf16_len<'js>(ctx: &Ctx<'js>, s: &rquickjs::String<'js>) -> Option<usize> {
+    let mut len: i64 = 0;
+    let rc = unsafe { rquickjs::qjs::JS_GetLength(ctx.as_raw().as_ptr(), s.as_raw(), &mut len) };
+    if rc == 0 && len >= 0 {
+        usize::try_from(len).ok()
+    } else {
+        None
+    }
+}
+
 fn qjs_string_to_lossy_truncated<'js>(
     s: &rquickjs::String<'js>,
     max_bytes: usize,
 ) -> rquickjs::Result<(String, bool)> {
+    if max_bytes == 0
+        && let Some(len) = qjs_string_utf16_len(s.ctx(), s)
+    {
+        return Ok((String::new(), len > 0));
+    }
     let cstr = s.clone().to_cstring()?;
     let bytes = cstr.as_bytes();
     if max_bytes == 0 {
@@ -429,6 +445,13 @@ fn qjs_string_bounded<'js>(
     max_bytes: usize,
     err_msg: &str,
 ) -> rquickjs::Result<String> {
+    // UTF-8 byte length is always >= UTF-16 code-unit length; reject oversized strings in O(1)
+    // before allocating a C UTF-8 buffer in QuickJS.
+    if let Some(utf16_len) = qjs_string_utf16_len(ctx, s)
+        && utf16_len > max_bytes
+    {
+        return Err(Exception::throw_type(ctx, err_msg));
+    }
     let cstr = s.clone().to_cstring()?;
     let bytes = cstr.as_bytes();
     if bytes.len() > max_bytes {
@@ -527,7 +550,16 @@ fn format_js_exception<'js>(ctx: &Ctx<'js>, exc: &Exception<'js>) -> String {
             "Error".to_string()
         }
     };
-    let msg = exc.message().unwrap_or_default();
+    let msg: String = match exc.as_object().get::<_, Value<'js>>("message") {
+        Ok(mv) if !mv.is_undefined() => value_to_js_string(ctx, &mv, MAX_ERROR_TEXT_BYTES)
+            .map(|(s, _)| s)
+            .unwrap_or_default(),
+        Ok(_) => String::new(),
+        Err(_) => {
+            let _ = ctx.catch();
+            String::new()
+        }
+    };
     let _ = ctx.catch();
     if is_oom_message(&msg) {
         return OOM_ERROR_TEXT.to_string();
@@ -544,7 +576,16 @@ fn format_js_exception<'js>(ctx: &Ctx<'js>, exc: &Exception<'js>) -> String {
     } else {
         format!("{name}: {msg}")
     };
-    let stack_opt = exc.stack();
+    let stack_opt: Option<String> = match exc.as_object().get::<_, Value<'js>>("stack") {
+        Ok(sv) if !sv.is_undefined() => {
+            value_to_js_string(ctx, &sv, MAX_ERROR_TEXT_BYTES).map(|(s, _)| s)
+        }
+        Ok(_) => None,
+        Err(_) => {
+            let _ = ctx.catch();
+            None
+        }
+    };
     let _ = ctx.catch();
     let full = match stack_opt {
         Some(stack) if !stack.trim().is_empty() => {
@@ -616,6 +657,14 @@ fn qjs_to_raw_json<'js>(
     let Some(js_str) = ctx.json_stringify(val)? else {
         return Ok(None);
     };
+    if let Some(utf16_len) = qjs_string_utf16_len(ctx, &js_str)
+        && utf16_len > max_bytes
+    {
+        return Err(Exception::throw_type(
+            ctx,
+            &format!("serialized JS value exceeds {max_bytes}-byte limit ({utf16_len}+ bytes)"),
+        ));
+    }
     let cstr = js_str.to_cstring()?;
     let bytes = cstr.as_bytes();
     if bytes.len() > max_bytes {
@@ -939,6 +988,11 @@ fn install_store_globals<'js>(
                     .next()
                     .unwrap_or_else(|| Value::new_undefined(ctx.clone()));
                 let key_str = Coerced::<rquickjs::String<'js>>::from_js(&ctx, key_val)?.0;
+                if let Some(utf16_len) = qjs_string_utf16_len(&ctx, &key_str)
+                    && utf16_len > MAX_STORE_KEY_BYTES
+                {
+                    return Ok(Value::new_undefined(ctx));
+                }
                 let key_cstr = key_str.to_cstring()?;
                 let key_bytes = key_cstr.as_bytes();
                 if key_bytes.len() > MAX_STORE_KEY_BYTES {
@@ -1158,6 +1212,10 @@ fn install_tools_globals<'js>(
         let tool_fn = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<Value<'js>> {
+                if st.borrow().exit_requested {
+                    let (promise, _, _) = ctx.promise()?;
+                    return promise.into_js(&ctx);
+                }
                 let (input, input_bytes) = match args.0.into_iter().next() {
                     Some(v) if !v.is_undefined() => {
                         match qjs_to_raw_json(&ctx, v, MAX_TOOL_INPUT_BYTES)? {
@@ -1212,7 +1270,31 @@ fn install_tools_globals<'js>(
     global.set("tools", tools_obj)?;
 
     let js_arr = ctx.json_parse(all_tools_json)?;
-    global.set("ALL_TOOLS", js_arr)?;
+    let freeze: Function<'js> = ctx.eval("Object.freeze")?;
+    if let Some(arr) = js_arr.as_array() {
+        for item in arr.iter::<Value<'js>>() {
+            if let Ok(v) = item
+                && v.is_object()
+            {
+                if let Some(obj) = v.as_object()
+                    && let Ok(params) = obj.get::<_, Value<'js>>("params")
+                    && let Some(p_arr) = params.as_array()
+                {
+                    for pair in p_arr.iter::<Value<'js>>() {
+                        if let Ok(pv) = pair
+                            && pv.is_object()
+                        {
+                            let _ = freeze.call::<_, Value<'js>>((pv,));
+                        }
+                    }
+                    let _ = freeze.call::<_, Value<'js>>((params,));
+                }
+                let _ = freeze.call::<_, Value<'js>>((v,));
+            }
+        }
+    }
+    let frozen_all_tools: Value<'js> = freeze.call((js_arr,))?;
+    global.prop("ALL_TOOLS", Property::from(frozen_all_tools).enumerable())?;
     Ok(())
 }
 

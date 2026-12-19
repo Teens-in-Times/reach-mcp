@@ -2652,6 +2652,19 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
                         try { new Uint8Array("67108865"); }
                         catch (e) { strBypass = e.name === "RangeError"; }
 
+                        // Frozen array-like / iterable targets must not violate ES Proxy invariants.
+                        const frozenLenArr = new Uint8Array(Object.freeze({ length: "2", 0: 10, 1: 20 }));
+                        const frozenNullIter = new Uint8Array(Object.freeze({ [Symbol.iterator]: null, length: 1, 0: 7 }));
+                        const frozenIter = new Uint8Array(Object.freeze({ [Symbol.iterator]() { return [3, 4].values(); } }));
+                        const frozenTaOk =
+                            frozenLenArr.length === 2 && frozenLenArr[0] === 10 && frozenLenArr[1] === 20 &&
+                            frozenNullIter.length === 1 && frozenNullIter[0] === 7 &&
+                            frozenIter.length === 2 && frozenIter[0] === 3 && frozenIter[1] === 4;
+
+                        let badIterTypeErr = false;
+                        try { new Uint8Array(Object.freeze({ [Symbol.iterator]: 123 })); }
+                        catch (e) { badIterTypeErr = e.name === "TypeError"; }
+
                         let transferBlocked = true;
                         if (typeof ArrayBuffer.prototype.transfer === "function") {
                             transferBlocked = false;
@@ -2690,6 +2703,8 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
                         text(JSON.stringify({
                             toctou,
                             strBypass,
+                            frozenTaOk,
+                            badIterTypeErr,
                             transferBlocked,
                             symStoreErr,
                             symLoadErr,
@@ -2721,6 +2736,8 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
         };
         assert_eq!(pv["toctou"], true, "engine={engine:?} {pv}");
         assert_eq!(pv["strBypass"], true, "engine={engine:?} {pv}");
+        assert_eq!(pv["frozenTaOk"], true, "engine={engine:?} {pv}");
+        assert_eq!(pv["badIterTypeErr"], true, "engine={engine:?} {pv}");
         assert_eq!(pv["transferBlocked"], true, "engine={engine:?} {pv}");
         assert_eq!(pv["symStoreErr"], true, "engine={engine:?} {pv}");
         assert_eq!(pv["symLoadErr"], true, "engine={engine:?} {pv}");

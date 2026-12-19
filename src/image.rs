@@ -52,7 +52,7 @@ impl Default for Options {
     }
 }
 impl Options {
-    fn read_cap(self) -> usize {
+    pub(crate) fn read_cap(self) -> usize {
         if self.original {
             MAX_WIRE_BYTES
         } else {
@@ -98,15 +98,19 @@ fn decode_limits() -> Limits {
 
 // Fast header-only dimension probe: reject invalid/zero headers and decompression bombs pre-decode.
 fn probe_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
-    let header_dims = image::ImageReader::new(Cursor::new(bytes))
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
-        .ok()
-        .and_then(|mut r| {
-            r.limits(decode_limits());
-            r.into_dimensions().ok()
-        });
-    let (ow, oh) = match header_dims {
-        Some((w, h)) if w > 0 && h > 0 => (w, h),
+        .map_err(|_| {
+            Failure::invalid("Invalid or corrupted image header (missing or zero dimensions)")
+        })?;
+    reader.limits(decode_limits());
+    let (ow, oh) = match reader.into_dimensions() {
+        Ok((w, h)) if w > 0 && h > 0 => (w, h),
+        Err(image::ImageError::Limits(e)) => {
+            return Err(Failure::invalid(format!(
+                "Image dimensions exceed maximum allowed ({MAX_IMAGE_DIM}px per side, {MAX_IMAGE_PIXELS} pixels): {e}"
+            )));
+        }
         _ => {
             return Err(Failure::invalid(
                 "Invalid or corrupted image header (missing or zero dimensions)",

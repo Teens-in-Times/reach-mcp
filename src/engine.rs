@@ -283,7 +283,7 @@ fn plan_work_checked(
 }
 fn ended_task(jobs: &Jobs, owner: &str, id: Uuid) -> Result<()> {
     let t = jobs.get_owned(owner, id)?;
-    let r = t.record.lock().expect("task");
+    let r = crate::util::lock_or_recover(&t.record);
     if !r.phase.is_terminal() {
         return Err(Failure::new(
             Code::InvalidState,
@@ -534,26 +534,6 @@ impl Hand {
                 default_shell_wait_secs,
             })
             .await
-    }
-    async fn submit_with_cancel(
-        &self,
-        p: &Principal,
-        work: Work,
-        cancel: Option<Arc<AtomicBool>>,
-        internal_task_id: Option<Uuid>,
-        default_cwd: Option<PathBuf>,
-        default_shell_wait_secs: Option<u64>,
-    ) -> Result<MutationReply> {
-        self.submit_with_cancel_ct(
-            p,
-            work,
-            cancel,
-            None,
-            internal_task_id,
-            default_cwd,
-            default_shell_wait_secs,
-        )
-        .await
     }
     async fn preview_work(
         &self,
@@ -962,10 +942,11 @@ impl Context<'_> {
             .map(results::RecoveryReply::Inspection)
         } else {
             self.hand
-                .submit_with_cancel(
+                .submit_with_cancel_ct(
                     self.principal,
                     Work::Recover(a),
                     self.cancel.clone(),
+                    self.request_ct.clone(),
                     self.internal_task_id,
                     self.default_cwd.map(Path::to_path_buf),
                     None,
@@ -1356,7 +1337,9 @@ fn enrich_conflict_for(
 async fn finish_blocking(jobs: &Arc<Jobs>, task: &Arc<crate::jobs::Task>, completion: Completion) {
     let jobs = jobs.clone();
     let task = task.clone();
-    let _ = tokio::task::spawn_blocking(move || jobs.finish(&task, completion)).await;
+    if let Err(err) = tokio::task::spawn_blocking(move || jobs.finish(&task, completion)).await {
+        eprintln!("Warning: task finish blocking worker failed: {err}");
+    }
 }
 struct WorkerArgs {
     jobs: Arc<Jobs>,
@@ -1651,7 +1634,7 @@ fn execute_mutation_blocking(
     snapshots: &files::SnapshotCache,
     can_read: bool,
 ) -> Result<Completion> {
-    let id = tracked.record.lock().expect("task").task_id;
+    let id = crate::util::lock_or_recover(&tracked.record).task_id;
     let changes = plan_work_checked(work, cwd, policy, jobs, owner, snapshots, can_read)?;
     let committed = crate::journal::commit_with_durability(
         &jobs.recovery_root(),

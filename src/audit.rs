@@ -73,10 +73,14 @@ impl Writer {
     }
 
     fn reopen_append(&mut self) -> Result<()> {
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&self.path)?;
         self.bytes = file.metadata()?.len();
         self.file = Some(BufWriter::with_capacity(16 * 1024, file));
         Ok(())
@@ -115,7 +119,11 @@ impl Writer {
             self.rotate_backoff_until = None;
         }
         // Always reopen in append mode so the current record is not dropped.
-        self.reopen_append()
+        if let Err(e) = self.reopen_append() {
+            self.rotate_backoff_until = Some(now + ROTATE_RETRY_BACKOFF);
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn write_line(&mut self, line: &[u8]) -> Result<()> {
@@ -220,29 +228,35 @@ impl Audit {
         let Ok(buf) = Self::format_call_row(p, tool, started, ok) else {
             return;
         };
-        let sender = self.tx.lock().expect("audit tx").clone();
+        let sender = crate::util::lock_or_recover(&self.tx).clone();
         let Some(tx) = sender else {
             return;
         };
         match tx.try_send(AuditMsg::Line(buf)) {
             Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
+            Err(err) => {
                 let total = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
                 let now = Instant::now();
-                let mut last = self.last_drop_warn.lock().expect("audit drop warn");
+                let mut last = crate::util::lock_or_recover(&self.last_drop_warn);
                 if last.is_none_or(|t| now.duration_since(t) >= DROP_WARN_INTERVAL) {
                     *last = Some(now);
-                    eprintln!("Audit queue full; dropped {total} audit record(s)");
+                    match err {
+                        TrySendError::Full(_) => {
+                            eprintln!("Audit queue full; dropped {total} audit record(s)");
+                        }
+                        TrySendError::Disconnected(_) => {
+                            eprintln!("Audit writer disconnected; dropped {total} audit record(s)");
+                        }
+                    }
                 }
             }
-            Err(TrySendError::Disconnected(_)) => {}
         }
     }
     pub fn dropped_count(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
     }
     fn enqueue(&self, line: Vec<u8>) -> Result<()> {
-        let sender = self.tx.lock().expect("audit tx").clone();
+        let sender = crate::util::lock_or_recover(&self.tx).clone();
         let Some(tx) = sender else {
             return Ok(());
         };
@@ -251,7 +265,7 @@ impl Audit {
     }
     /// Wait until all previously enqueued audit entries are flushed to disk.
     pub fn flush(&self) {
-        let sender = self.tx.lock().expect("audit tx").clone();
+        let sender = crate::util::lock_or_recover(&self.tx).clone();
         if let Some(tx) = sender {
             let (done_tx, done_rx) = mpsc::sync_channel(1);
             if tx.send(AuditMsg::Flush(done_tx)).is_ok() {
@@ -263,12 +277,8 @@ impl Audit {
 
 impl Drop for Audit {
     fn drop(&mut self) {
-        if let Ok(mut tx) = self.tx.lock() {
-            tx.take();
-        }
-        if let Ok(mut worker) = self.worker.lock()
-            && let Some(h) = worker.take()
-        {
+        crate::util::lock_or_recover(&self.tx).take();
+        if let Some(h) = crate::util::lock_or_recover(&self.worker).take() {
             let _ = h.join();
         }
     }

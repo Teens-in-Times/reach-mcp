@@ -7,21 +7,49 @@
   const iteratorKey = Symbol.iterator;
   const apply = Reflect.apply;
   const construct = Reflect.construct;
+  const reflectGet = Reflect.get;
 
   // Reject resizable ArrayBuffers (`maxByteLength`) and oversized single ArrayBuffer/TypedArray
   // allocations (> 64 MiB) with a clean catchable RangeError across both V8 and QuickJS-NG.
   const MAX_AB_BYTES = 64 * 1024 * 1024;
   const NativeArrayBuffer = globalThis.ArrayBuffer;
+  const NativeDataView = globalThis.DataView;
   const NativeRangeError = globalThis.RangeError;
   const NativeTypeError = globalThis.TypeError;
   const NativeNumber = globalThis.Number;
   const NativeString = globalThis.String;
+  const NativePromise = globalThis.Promise;
+  const NativeMap = globalThis.Map;
   const isArray = Array.isArray;
+  const arrayIterator = Array.prototype[iteratorKey];
+  const isArrayBufferView = NativeArrayBuffer.isView;
+  const mathFloor = Math.floor;
+  const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+  const getPrototypeOf = Object.getPrototypeOf;
+  const typedArrayLengthGetter = (() => {
+    const proto = globalThis.Uint8Array && getPrototypeOf(globalThis.Uint8Array.prototype);
+    const desc = proto && getOwnPropertyDescriptor(proto, "length");
+    return desc && desc.get;
+  })();
   const objectToString = Object.prototype.toString;
   const defineProperty = Object.defineProperty;
   const setPrototypeOf = Object.setPrototypeOf;
   const freeze = Object.freeze;
   const objectAssign = Object.assign;
+  const strStartsWith = NativeString.prototype.startsWith;
+  const strEndsWith = NativeString.prototype.endsWith;
+  const strSlice = NativeString.prototype.slice;
+  const strTrim = NativeString.prototype.trim;
+  const strToLowerCase = NativeString.prototype.toLowerCase;
+  const strIncludes = NativeString.prototype.includes;
+  const arrJoin = Array.prototype.join;
+  const arrPush = Array.prototype.push;
+  const arrMap = Array.prototype.map;
+  const arrFilter = Array.prototype.filter;
+  const regexTest = RegExp.prototype.test;
+  const regexReplace = RegExp.prototype[Symbol.replace];
+  const promiseResolve = NativePromise.resolve;
+  const promiseThen = NativePromise.prototype.then;
   function assertMaxBytes(bytes) {
     if (bytes > MAX_AB_BYTES) {
       throw new NativeRangeError("Array buffer allocation failed");
@@ -101,13 +129,105 @@
             }
             const first = args[0];
             if (first !== null && typeof first === "object") {
-              if (!(first instanceof NativeArrayBuffer)) {
-                const rawLen = first.length;
-                if (rawLen !== undefined) {
-                  assertMaxBytes(NativeNumber(rawLen) * bpe);
-                }
+              if (first instanceof NativeArrayBuffer) {
+                return construct(target, args, resolvedTarget);
               }
-              return construct(target, args, resolvedTarget);
+              if (isArrayBufferView(first) && !(first instanceof NativeDataView)) {
+                if (typedArrayLengthGetter) {
+                  const len = apply(typedArrayLengthGetter, first, []);
+                  assertMaxBytes(len * bpe);
+                }
+                return construct(target, args, resolvedTarget);
+              }
+              const iterMethod = first[iteratorKey];
+              if (isArray(first) && iterMethod === arrayIterator) {
+                // O(1) pre-check; still fall through to wrappedIterable so a Proxy or
+                // getter-backed Symbol.iterator cannot flip on the second lookup.
+                assertMaxBytes(first.length * bpe);
+              }
+              if (iterMethod === undefined || iterMethod === null) {
+                // Read `length` once and lock it behind a virtual Proxy over a null-prototype
+                // target so frozen/non-configurable own properties on `first` never violate
+                // ES Proxy [[Get]] invariants.
+                const rawLen = first.length;
+                const len = rawLen === undefined ? 0 : NativeNumber(rawLen);
+                assertMaxBytes(len * bpe);
+                const snapshot = new Proxy(
+                  setPrototypeOf({}, null),
+                  setPrototypeOf(
+                    {
+                      get(_t, prop) {
+                        if (prop === "length") return len;
+                        if (prop === iteratorKey) return undefined;
+                        return reflectGet(first, prop, first);
+                      },
+                    },
+                    null,
+                  ),
+                );
+                return construct(target, [snapshot], resolvedTarget);
+              }
+              if (typeof iterMethod === "function") {
+                const maxElements = mathFloor(MAX_AB_BYTES / bpe);
+                // TypedArray(iterable) only invokes [Symbol.iterator](); passing a fresh
+                // null-prototype wrapper avoids ES Proxy invariants on frozen objects with
+                // non-configurable own iterators.
+                const wrappedIterable = setPrototypeOf(
+                  {
+                    [iteratorKey]() {
+                      const iter = apply(iterMethod, first, []);
+                      if (
+                        iter === null ||
+                        (typeof iter !== "object" && typeof iter !== "function")
+                      ) {
+                        throw new NativeTypeError(
+                          "Result of the Symbol.iterator method is not an object",
+                        );
+                      }
+                      const nextFn = iter.next;
+                      if (typeof nextFn !== "function") {
+                        throw new NativeTypeError("Iterator next is not a function");
+                      }
+                      let count = 0;
+                      return setPrototypeOf(
+                        {
+                          next() {
+                            const step = apply(nextFn, iter, []);
+                            if (
+                              step === null ||
+                              (typeof step !== "object" && typeof step !== "function")
+                            ) {
+                              return step;
+                            }
+                            const done = !!step.done;
+                            if (!done) {
+                              count++;
+                              if (count > maxElements) {
+                                const retFn = iter.return;
+                                if (typeof retFn === "function") {
+                                  try {
+                                    apply(retFn, iter, []);
+                                  } catch {
+                                    // ignore cleanup error so the RangeError surfaces cleanly
+                                  }
+                                }
+                                throw new NativeRangeError("Array buffer allocation failed");
+                              }
+                              return setPrototypeOf({ done: false, value: step.value }, null);
+                            }
+                            return setPrototypeOf({ done: true, value: undefined }, null);
+                          },
+                        },
+                        null,
+                      );
+                    },
+                  },
+                  null,
+                );
+                return construct(target, [wrappedIterable], resolvedTarget);
+              }
+              const badIterSnapshot = setPrototypeOf({ [iteratorKey]: iterMethod }, null);
+              return construct(target, [badIterSnapshot], resolvedTarget);
             }
             const len = first === undefined ? 0 : +first;
             assertMaxBytes(len * bpe);
@@ -142,7 +262,6 @@
   // Returned to Rust so warm-started isolates install `INPUTS` on Init with zero global leak.
   const NativeReferenceError = globalThis.ReferenceError;
   const hasOwn = Object.prototype.hasOwnProperty;
-  const reflectGet = Reflect.get;
   const jsonStringify = JSON.stringify;
   const setHas = Set.prototype.has;
   const objectKeys = Object.keys;
@@ -318,6 +437,7 @@
   // Deterministic `tools` Proxy (single-arg shortcuts + unknown-tool guidance) and `inDir(dir)`.
   const WINDOWS_ABS_RE = /^[A-Za-z]:[\\/]/;
   const FILE_URI_RE = /^file:\/\//i;
+  const MULTI_SLASH_RE = /\/{2,}/g;
   const CWD_TOOLS = new Set([
     "read",
     "read_many",
@@ -382,13 +502,13 @@
 
   function isAbsPath(p) {
     return (
-      p.startsWith("/") ||
-      p.startsWith("\\") ||
-      WINDOWS_ABS_RE.test(p) ||
+      apply(strStartsWith, p, ["/"]) ||
+      apply(strStartsWith, p, ["\\"]) ||
+      apply(regexTest, WINDOWS_ABS_RE, [p]) ||
       p === "~" ||
-      p.startsWith("~/") ||
-      p.startsWith("~\\") ||
-      FILE_URI_RE.test(p)
+      apply(strStartsWith, p, ["~/"]) ||
+      apply(strStartsWith, p, ["~\\"]) ||
+      apply(regexTest, FILE_URI_RE, [p])
     );
   }
 
@@ -397,13 +517,13 @@
       return sub;
     }
     let s = sub;
-    while (s.startsWith("./") || s.startsWith(".\\")) {
-      s = s.slice(2);
+    while (apply(strStartsWith, s, ["./"]) || apply(strStartsWith, s, [".\\"])) {
+      s = apply(strSlice, s, [2]);
     }
     if (s === ".") {
       s = "";
     }
-    s = s.replace(/\/{2,}/g, "/");
+    s = apply(regexReplace, MULTI_SLASH_RE, [s, "/"]);
     if (base === "." || base === "./" || base === ".\\") {
       return s || ".";
     }
@@ -413,17 +533,17 @@
     let b = base;
     while (
       b.length > 1 &&
-      (b.endsWith("/") || b.endsWith("\\")) &&
-      !(b.length === 3 && WINDOWS_ABS_RE.test(b))
+      (apply(strEndsWith, b, ["/"]) || apply(strEndsWith, b, ["\\"])) &&
+      !(b.length === 3 && apply(regexTest, WINDOWS_ABS_RE, [b]))
     ) {
-      b = b.slice(0, -1);
+      b = apply(strSlice, b, [0, -1]);
     }
-    const sep = b.endsWith("/") || b.endsWith("\\") ? "" : "/";
+    const sep = apply(strEndsWith, b, ["/"]) || apply(strEndsWith, b, ["\\"]) ? "" : "/";
     return `${b}${sep}${s}`;
   }
 
   function validateDirArg(dir) {
-    if (typeof dir !== "string" || dir.trim().length === 0) {
+    if (typeof dir !== "string" || apply(strTrim, dir, []).length === 0) {
       throw new NativeTypeError("inDir(dir) requires a non-empty string path");
     }
     return dir;
@@ -444,14 +564,15 @@
     freeze(rawMap);
 
     const availNames = objectKeys(rawMap);
-    const availSummary = availNames.length > 0 ? availNames.join(", ") : "(none)";
+    const availSummary = availNames.length > 0 ? apply(arrJoin, availNames, [", "]) : "(none)";
 
     let sigByName = null;
     function getSigByName() {
       if (sigByName === null) {
         sigByName = setPrototypeOf({}, null);
         const allToolsList = isArray(globalThis.ALL_TOOLS) ? globalThis.ALL_TOOLS : [];
-        for (const t of allToolsList) {
+        for (let i = 0; i < allToolsList.length; i++) {
+          const t = allToolsList[i];
           if (t && typeof t.name === "string" && typeof t.signature === "string" && t.signature) {
             sigByName[t.name] = t.signature;
           }
@@ -467,13 +588,14 @@
 
     function unknownToolError(prop) {
       const propStr = NativeString(prop);
-      const lower = propStr.toLowerCase();
+      const lower = apply(strToLowerCase, propStr, []);
       const targets = TOOL_ALIASES[lower];
       if (targets) {
         const available = [];
-        for (const name of targets) {
+        for (let i = 0; i < targets.length; i++) {
+          const name = targets[i];
           if (apply(hasOwn, rawMap, [name])) {
-            available.push(name);
+            apply(arrPush, available, [name]);
           }
         }
         if (available.length > 0) {
@@ -487,10 +609,10 @@
               `Unknown tool tools.${propStr}. Use ${formatSuggestedTool("read")} (for directory listing) or ${formatSuggestedTool("glob")}.`,
             );
           }
-          const formatted = available.map(formatSuggestedTool).join(" or ");
+          const formatted = apply(arrJoin, apply(arrMap, available, [formatSuggestedTool]), [" or "]);
           return new NativeTypeError(`Unknown tool tools.${propStr}. Use ${formatted}.`);
         }
-        const targetList = targets.map((n) => `tools.${n}`).join(" / ");
+        const targetList = apply(arrJoin, apply(arrMap, targets, [(n) => `tools.${n}`]), [" / "]);
         return new NativeTypeError(
           `Unknown tool tools.${propStr}. ${targetList} is not available in this cell. Available tools: ${availSummary}`,
         );
@@ -535,16 +657,18 @@
         if (payload === undefined || payload === null) {
           payload = { cwd: scopedDir };
         } else if (typeof payload === "object" && !isArray(payload)) {
-          const existingCwd = payload.cwd;
+          const existingCwd = apply(hasOwn, payload, ["cwd"]) ? payload.cwd : undefined;
+          const existingDir = apply(hasOwn, payload, ["dir"]) ? payload.dir : undefined;
           if (
             (targetName === "glob" || targetName === "grep") &&
-            typeof payload.dir === "string"
+            typeof existingDir === "string"
           ) {
             const cwdEmpty =
               existingCwd === undefined ||
-              (typeof existingCwd === "string" && existingCwd.trim() === "");
+              existingCwd === null ||
+              (typeof existingCwd === "string" && apply(strTrim, existingCwd, []) === "");
             if (cwdEmpty) {
-              const trimmedDir = payload.dir.trim();
+              const trimmedDir = apply(strTrim, existingDir, []);
               const copy = objectAssign({}, payload, {
                 cwd: trimmedDir === "" ? scopedDir : joinDir(scopedDir, trimmedDir),
               });
@@ -554,7 +678,7 @@
           } else if (existingCwd === undefined || existingCwd === null) {
             payload = objectAssign({}, payload, { cwd: scopedDir });
           } else if (typeof existingCwd === "string") {
-            const trimmedCwd = existingCwd.trim();
+            const trimmedCwd = apply(strTrim, existingCwd, []);
             payload = objectAssign({}, payload, {
               cwd: trimmedCwd === "" ? scopedDir : joinDir(scopedDir, trimmedCwd),
             });
@@ -653,34 +777,51 @@
 
   globalThis.help = function help(nameOrPrefix) {
     const list = isArray(globalThis.ALL_TOOLS) ? globalThis.ALL_TOOLS : [];
-    const raw = nameOrPrefix === undefined || nameOrPrefix === null ? "" : NativeString(nameOrPrefix).trim();
+    const raw =
+      nameOrPrefix === undefined || nameOrPrefix === null
+        ? ""
+        : apply(strTrim, NativeString(nameOrPrefix), []);
     if (!raw) {
       const hot = [];
       const cold = [];
-      for (const t of list) {
+      for (let i = 0; i < list.length; i++) {
+        const t = list[i];
         const line = `  ${t.name}: ${t.description}`;
-        if (t.cold) cold.push(line);
-        else hot.push(line);
+        if (t.cold) apply(arrPush, cold, [line]);
+        else apply(arrPush, hot, [line]);
       }
       const sections = [];
-      if (hot.length > 0) sections.push(`Tools:\n${hot.join("\n")}`);
-      if (cold.length > 0) sections.push(`Additional (cold):\n${cold.join("\n")}`);
-      sections.push('Call help("name") or help("prefix") for full TS signature and parameter docs.');
-      return sections.join("\n\n");
+      if (hot.length > 0) apply(arrPush, sections, [`Tools:\n${apply(arrJoin, hot, ["\n"])}`]);
+      if (cold.length > 0) {
+        apply(arrPush, sections, [`Additional (cold):\n${apply(arrJoin, cold, ["\n"])}`]);
+      }
+      apply(arrPush, sections, [
+        'Call help("name") or help("prefix") for full TS signature and parameter docs.',
+      ]);
+      return apply(arrJoin, sections, ["\n\n"]);
     }
-    const q = raw.toLowerCase().replace(/^tools\./, "");
-    let matches = list.filter((t) => NativeString(t.name).toLowerCase() === q);
+    const lowerRaw = apply(strToLowerCase, raw, []);
+    const q = apply(strStartsWith, lowerRaw, ["tools."])
+      ? apply(strSlice, lowerRaw, [6])
+      : lowerRaw;
+    let matches = apply(arrFilter, list, [
+      (t) => apply(strToLowerCase, NativeString(t.name), []) === q,
+    ]);
     if (matches.length === 0) {
-      matches = list.filter((t) => NativeString(t.name).toLowerCase().startsWith(q));
+      matches = apply(arrFilter, list, [
+        (t) => apply(strStartsWith, apply(strToLowerCase, NativeString(t.name), []), [q]),
+      ]);
     }
     if (matches.length === 0) {
-      matches = list.filter((t) => NativeString(t.name).toLowerCase().includes(q));
+      matches = apply(arrFilter, list, [
+        (t) => apply(strIncludes, apply(strToLowerCase, NativeString(t.name), []), [q]),
+      ]);
     }
     if (matches.length === 0) {
-      const names = list.map((t) => t.name).join(", ");
+      const names = apply(arrJoin, apply(arrMap, list, [(t) => t.name]), [", "]);
       return `No tool matching ${jsonStringify(raw)}. Available: ${names}`;
     }
-    return matches.map(formatToolDoc).join("\n\n");
+    return apply(arrJoin, apply(arrMap, matches, [formatToolDoc]), ["\n\n"]);
   };
 
   function as_settled(promises) {
@@ -692,7 +833,7 @@
     function settle(result) {
       pending--;
       if (closed) return;
-      ready.push(result);
+      apply(arrPush, ready, [result]);
       if (wake) {
         const resolve = wake;
         wake = undefined;
@@ -700,16 +841,17 @@
       }
     }
 
-    const keyed = promises instanceof Map;
+    const keyed = promises instanceof NativeMap;
     let position = 0;
     try {
       for (const entry of promises) {
         const [index, promise] = keyed ? entry : [position++, entry];
         pending++;
-        Promise.resolve(promise).then(
+        const resolved = apply(promiseResolve, NativePromise, [promise]);
+        apply(promiseThen, resolved, [
           (value) => settle({ index, status: "fulfilled", value }),
           (reason) => settle({ index, status: "rejected", reason }),
-        );
+        ]);
       }
     } catch (error) {
       closed = true;
@@ -720,13 +862,15 @@
       try {
         while (pending > 0 || ready.length > 0) {
           if (ready.length === 0) {
-            await new Promise((resolve) => {
+            await new NativePromise((resolve) => {
               wake = resolve;
             });
           }
           const batch = ready;
           ready = [];
-          yield* batch;
+          for (let i = 0; i < batch.length; i++) {
+            yield batch[i];
+          }
         }
       } finally {
         closed = true;

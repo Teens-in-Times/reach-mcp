@@ -461,7 +461,7 @@ fn check_unauth_rate_limit(guard: &Guard) -> Option<u64> {
     let now = Instant::now();
     let window = Duration::from_secs(60);
     let limit = guard.config.requests_per_minute.clamp(1, 60) as usize;
-    let mut bucket = guard.unauth_limits.lock().expect("unauth rate lock");
+    let mut bucket = crate::util::lock_or_recover(&guard.unauth_limits);
     prune_window(&mut bucket, now, window);
     check_window_slot(&mut bucket, now, limit)
 }
@@ -469,7 +469,7 @@ fn check_unauth_rate_limit(guard: &Guard) -> Option<u64> {
 fn check_auth_rate_limit(guard: &Guard, credential_id: &str) -> Option<u64> {
     let now = Instant::now();
     let window = Duration::from_secs(60);
-    let mut limits = guard.limits.lock().expect("rate lock");
+    let mut limits = crate::util::lock_or_recover(&guard.limits);
     limits.retain(|_, q| {
         prune_window(q, now, window);
         !q.is_empty()
@@ -613,16 +613,18 @@ async fn compress_json_response(request: Request, next: Next) -> Response {
         return response;
     }
     const MAX_COMPRESS_BYTES: usize = 32 * 1024 * 1024;
-    if let Some(cl) = response
+    let content_length = response
         .headers()
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<usize>().ok())
-        && cl > MAX_COMPRESS_BYTES
-    {
-        return response;
+        .and_then(|s| s.parse::<usize>().ok());
+    let hint = axum::body::HttpBody::size_hint(response.body());
+    let known_bound = content_length.or_else(|| hint.upper().and_then(|u| usize::try_from(u).ok()));
+    match known_bound {
+        Some(bound) if bound <= MAX_COMPRESS_BYTES => {}
+        _ => return response,
     }
-    if axum::body::HttpBody::size_hint(response.body()).lower() > MAX_COMPRESS_BYTES as u64 {
+    if hint.lower() > MAX_COMPRESS_BYTES as u64 {
         return response;
     }
     let (mut parts, body) = response.into_parts();

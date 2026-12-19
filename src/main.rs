@@ -989,7 +989,9 @@ async fn cmd_serve_foreground(config: Config) -> Result<()> {
     };
     let pid_file = config.state_dir.join("daemon.pid");
     let my_pid = std::process::id();
-    let _ = std::fs::write(&pid_file, my_pid.to_string());
+    if let Err(err) = std::fs::write(&pid_file, my_pid.to_string()) {
+        eprintln!("Warning: failed to write {}: {err}", pid_file.display());
+    }
     let _pid_guard = PidFileGuard {
         path: pid_file,
         pid: my_pid,
@@ -1003,7 +1005,7 @@ async fn cmd_serve_foreground(config: Config) -> Result<()> {
         ))
     });
     let server_stop = stop.clone();
-    let result = {
+    let (result, subsystems_shut_down) = {
         use std::future::IntoFuture;
         let mut serve_fut = std::pin::pin!(
             axum::serve(listener, reach_mcp::http::router(hand, stop.clone()))
@@ -1014,25 +1016,30 @@ async fn cmd_serve_foreground(config: Config) -> Result<()> {
                 .into_future()
         );
         tokio::select! {
-            res = &mut serve_fut => Some(res),
+            res = &mut serve_fut => (Some(res), false),
             _ = stop.cancelled() => {
                 code_mode.shutdown();
                 shutdown_hand.shutdown_shell_pool();
                 jobs.shutdown();
                 let terms_for_drain = terminals.clone();
                 let _ = tokio::task::spawn_blocking(move || terms_for_drain.shutdown()).await;
-                tokio::time::timeout(std::time::Duration::from_secs(5), &mut serve_fut)
+                let res = tokio::time::timeout(std::time::Duration::from_secs(5), &mut serve_fut)
                     .await
-                    .ok()
+                    .ok();
+                (res, true)
             }
         }
     };
     stop.cancel();
-    code_mode.shutdown();
-    shutdown_hand.shutdown_shell_pool();
-    jobs.shutdown();
+    if !subsystems_shut_down {
+        code_mode.shutdown();
+        shutdown_hand.shutdown_shell_pool();
+        jobs.shutdown();
+    }
     maintenance.await?;
-    tokio::task::spawn_blocking(move || terminals.shutdown()).await?;
+    if !subsystems_shut_down {
+        tokio::task::spawn_blocking(move || terminals.shutdown()).await?;
+    }
     for _ in 0..100 {
         if jobs.active_count() == 0 {
             break;
@@ -1054,18 +1061,30 @@ async fn cmd_serve_foreground(config: Config) -> Result<()> {
 }
 
 fn dir_size(path: &std::path::Path) -> u64 {
+    dir_size_bounded(path, 32)
+}
+
+fn dir_size_bounded(path: &std::path::Path, max_depth: usize) -> u64 {
+    if max_depth == 0 {
+        return 0;
+    }
     let Ok(entries) = std::fs::read_dir(path) else {
         return 0;
     };
     let mut total = 0u64;
     for entry in entries.flatten() {
-        let p = entry.path();
-        if let Ok(m) = entry.metadata() {
-            if m.is_file() {
-                total += m.len();
-            } else if m.is_dir() {
-                total += dir_size(&p);
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_file() {
+            if let Ok(m) = entry.metadata() {
+                total = total.saturating_add(m.len());
             }
+        } else if ft.is_dir() {
+            total = total.saturating_add(dir_size_bounded(&entry.path(), max_depth - 1));
         }
     }
     total

@@ -147,6 +147,18 @@ pub enum Outcome {
     RolledBack,
     RollbackFailed,
 }
+impl Outcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Planned => "planned",
+            Self::Applied => "applied",
+            Self::NotAttempted => "not_attempted",
+            Self::Failed => "failed",
+            Self::RolledBack => "rolled_back",
+            Self::RollbackFailed => "rollback_failed",
+        }
+    }
+}
 use crate::util::{is_false, is_zero};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileReceipt {
@@ -841,7 +853,11 @@ fn try_atomic_single_update(
     let (temp_path, mut guard) = write_sibling_temp(parent, after, perms, strict)?;
     #[cfg(windows)]
     {
-        // Release exclusive target handle so NTFS atomic rename can swap.
+        // Trade-off: NTFS `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` cannot overwrite a file
+        // while our non-sharing handle is open, so we briefly drop `locked` to attempt a
+        // crash-atomic swap (`crash_atomic = true`). If another handle or AV scanner blocks
+        // the rename, we clean up the sibling temp and fall back to reopening an exclusive
+        // handle (re-verifying `before`) for in-place `store` (`crash_atomic = false`).
         drop(locked.take());
         match atomic_replace_existing(&change.path, &temp_path, strict) {
             Ok(()) => {
@@ -994,7 +1010,11 @@ fn record_rollback_outcome(file: &mut FileReceipt, rb: Result<()>) {
     file.outcome = match rb {
         Ok(()) => Outcome::RolledBack,
         Err(re) => {
-            file.error = Some(re);
+            if let Some(orig) = file.error.as_mut() {
+                orig.message = format!("{} (rollback failed: {})", orig.message, re.message);
+            } else {
+                file.error = Some(re);
+            }
             Outcome::RollbackFailed
         }
     };
@@ -1101,13 +1121,14 @@ fn rollback_multi(
     changes: &[Change],
     locked: &mut [Locked],
     order: &[usize],
-    failed_step: usize,
+    written_count: usize,
     strict: bool,
     receipt: &mut Receipt,
     before_write: &mut impl FnMut(Point) -> Result<()>,
 ) {
-    let attempted = &order[..=failed_step];
-    // Phase 1: free space by truncating and deleting newly created files first.
+    let attempted = &order[..written_count];
+    let unattempted = &order[written_count..];
+    // Phase 1: free space by truncating and deleting newly created files that were written.
     for &j in attempted.iter().rev() {
         if changes[j].before.is_none() {
             let result =
@@ -1115,16 +1136,16 @@ fn rollback_multi(
             record_rollback_outcome(&mut receipt.files[j], result);
         }
     }
-    // Reservations for not-yet-attempted new files also need removal.
-    for &j in &order[failed_step + 1..] {
+    // Reservations for not-yet-written new files also need removal without overwriting
+    // `Outcome::Failed` or the original failure error on an unattempted failed step.
+    for &j in unattempted {
         if locked[j].created
             && let Err(e) = locked[j].discard_created(strict)
         {
-            receipt.files[j].outcome = Outcome::RollbackFailed;
-            receipt.files[j].error = Some(e);
+            record_rollback_outcome(&mut receipt.files[j], Err(e));
         }
     }
-    // Phase 2: restore modified and deleted existing files.
+    // Phase 2: restore modified and deleted existing files that were actually attempted.
     for &j in attempted.iter().rev() {
         if let Some(b) = &changes[j].before {
             let result = before_write(Point::Rollback(j)).and_then(|()| {
@@ -1206,49 +1227,69 @@ fn execute_inner(
         execute_single_create(&changes[0], after, strict, &mut receipt, &mut before_write);
         return Ok(receipt);
     }
-    let mut locked: Vec<Locked> = Vec::with_capacity(changes.len());
-    for (i, c) in changes.iter().enumerate() {
-        match Locked::open(c) {
-            Ok(f) => locked.push(f),
+    // Acquire locks in canonical normalized-path order to eliminate cross-process livelock,
+    // while keeping `locked[i]` and `receipt.files[i]` aligned with the original change index.
+    let mut lock_order: Vec<usize> = (0..changes.len()).collect();
+    lock_order.sort_by_key(|&i| normalize_target_key(&changes[i].path));
+    let mut locked_slots: Vec<Option<Locked>> = (0..changes.len()).map(|_| None).collect();
+    for &i in &lock_order {
+        match Locked::open(&changes[i]) {
+            Ok(f) => locked_slots[i] = Some(f),
             Err(e) => {
                 record_failure(&mut receipt, i, e);
                 receipt.files[i].outcome = Outcome::Failed;
-                for (j, f) in locked.iter_mut().enumerate().filter(|(_, f)| f.created) {
-                    if let Err(e) = f.discard_created(strict) {
-                        receipt.files[j].outcome = Outcome::RollbackFailed;
-                        receipt.files[j].error = Some(e);
+                for (j, slot) in locked_slots.iter_mut().enumerate() {
+                    if let Some(f) = slot.as_mut()
+                        && f.created
+                        && let Err(re) = f.discard_created(strict)
+                    {
+                        record_rollback_outcome(&mut receipt.files[j], Err(re));
                     }
                 }
                 return Ok(receipt);
             }
         }
     }
+    let mut locked: Vec<Locked> = locked_slots
+        .into_iter()
+        .map(|slot| slot.expect("every change locked"))
+        .collect();
     // Execute creates/modifies BEFORE deletes while preserving `receipt.files[i]` indexing.
     let mut order: Vec<usize> = (0..changes.len()).collect();
     order.sort_by_key(|&i| changes[i].after.is_none());
 
     for (step_idx, &i) in order.iter().enumerate() {
         let c = &changes[i];
+        let mut step_attempted_write = false;
         let result = before_write(Point::Apply(i))
-            .and_then(|()| match &c.after {
-                Some(b) => {
-                    locked[i].store(b, strict)?;
-                    #[cfg(not(windows))]
-                    if locked[i].created && strict {
-                        sync_parent_dir(&c.path)?;
+            .and_then(|()| {
+                step_attempted_write = true;
+                match &c.after {
+                    Some(b) => {
+                        locked[i].store(b, strict)?;
+                        #[cfg(not(windows))]
+                        if locked[i].created && strict {
+                            sync_parent_dir(&c.path)?;
+                        }
+                        Ok(())
                     }
-                    Ok(())
+                    None => locked[i].delete(strict),
                 }
-                None => locked[i].delete(strict),
             })
             .and_then(|()| before_write(Point::AfterApply(i)));
         if let Err(e) = result {
             record_failure(&mut receipt, i, e);
+            receipt.files[i].outcome = Outcome::Failed;
+            let written_count = if step_attempted_write {
+                step_idx + 1
+            } else {
+                step_idx
+            };
             rollback_multi(
                 changes,
                 &mut locked,
                 &order,
-                step_idx,
+                written_count,
                 strict,
                 &mut receipt,
                 &mut before_write,
@@ -1298,7 +1339,7 @@ mod tests {
         .unwrap();
         assert!(!report.success);
         assert_eq!(report.files[0].outcome, Outcome::RolledBack);
-        assert_eq!(report.files[1].outcome, Outcome::RolledBack);
+        assert_eq!(report.files[1].outcome, Outcome::Failed);
         assert_eq!(fs::read(&a).unwrap(), b"old");
         assert!(!b.exists());
     }
@@ -1335,7 +1376,7 @@ mod tests {
         .unwrap();
         assert!(!r.success);
         assert_eq!(r.files[0].outcome, Outcome::RollbackFailed);
-        assert_eq!(r.files[1].outcome, Outcome::RolledBack);
+        assert_eq!(r.files[1].outcome, Outcome::Failed);
         assert_eq!(fs::read(&a).unwrap(), b"new-a");
         assert_eq!(fs::read(&b).unwrap(), b"old-b");
     }
@@ -1467,7 +1508,7 @@ mod tests {
         assert_eq!(applied_order, vec![1]);
         assert!(!r.success);
         assert_eq!(r.files[0].outcome, Outcome::NotAttempted);
-        assert_eq!(r.files[1].outcome, Outcome::RolledBack);
+        assert_eq!(r.files[1].outcome, Outcome::Failed);
         assert_eq!(fs::read(&del).unwrap(), b"keep-me");
         assert!(!create.exists());
     }

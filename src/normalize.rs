@@ -486,13 +486,7 @@ fn levenshtein(a: &str, b: &str) -> usize {
 }
 
 fn lookup_full_ts_signature(op_name: &str) -> Option<String> {
-    let tool = crate::operation::Operation::definitions()
-        .into_iter()
-        .find(|t| t.name == op_name)?;
-    crate::code_mode::schema::build_specs(&[tool])
-        .into_iter()
-        .next()
-        .map(|spec| spec.full_ts_signature)
+    crate::catalog::spec_by_name(op_name).map(|spec| spec.full_ts_signature.clone())
 }
 
 #[cfg(test)]

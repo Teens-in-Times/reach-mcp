@@ -1,7 +1,7 @@
 use super::{WireCwd, is_pruned_dir, resolve, wire_path_canonical_pre};
 use crate::{
     changes,
-    error::{Failure, Result},
+    error::{Code, Failure, Result},
     operation::{GlobArgs, GrepArgs},
     policy::Policy,
     util::{is_false, truncate_chars},
@@ -356,13 +356,10 @@ struct GlobThread<'job> {
 }
 impl Drop for GlobThread<'_> {
     fn drop(&mut self) {
-        if !self.local.is_empty() {
-            self.job
-                .common
-                .matches
-                .lock()
-                .expect("glob merge")
-                .append(&mut self.local);
+        if !self.local.is_empty()
+            && let Ok(mut guard) = self.job.common.matches.lock()
+        {
+            guard.append(&mut self.local);
         }
     }
 }
@@ -446,7 +443,13 @@ fn search_glob(
         wb.threads(threads);
         wb.build_parallel().visit(&mut GlobBuilder(&job));
     }
-    let mut matches = job.common.matches.into_inner().expect("glob merge");
+    let mut matches = job.common.matches.into_inner().map_err(|_| {
+        Failure::new(
+            Code::Internal,
+            "Parallel glob worker panicked while merging results",
+            "Retry the search operation.",
+        )
+    })?;
     matches.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     let mut truncated = job.common.overflow.load(Ordering::Relaxed);
     // Scale output byte budget with caller's explicit `limit` (capped at 256 KiB) so
@@ -883,13 +886,10 @@ impl GrepThread<'_> {
 }
 impl Drop for GrepThread<'_> {
     fn drop(&mut self) {
-        if !self.local.is_empty() {
-            self.job
-                .common
-                .matches
-                .lock()
-                .expect("grep merge")
-                .append(&mut self.local);
+        if !self.local.is_empty()
+            && let Ok(mut guard) = self.job.common.matches.lock()
+        {
+            guard.append(&mut self.local);
         }
     }
 }
@@ -946,7 +946,7 @@ fn compute_file_hashes(cwd: &Path, root: &Path, kept: &[SearchMatch]) -> BTreeMa
         } else {
             join_relative(cwd, &m.path)
         };
-        if let Ok(Some(bytes)) = changes::bytes(&disk_path) {
+        if let Ok(Some(bytes)) = changes::bytes_no_follow_leaf(&disk_path) {
             let full = super::hash(&bytes);
             file_hashes.insert(key, changes::short_hash(&full).to_owned());
         }
@@ -1015,7 +1015,13 @@ fn search_grep(
         wb.threads(threads);
         wb.build_parallel().visit(&mut GrepBuilder(&job));
     }
-    let mut matches = job.common.matches.into_inner().expect("grep merge");
+    let mut matches = job.common.matches.into_inner().map_err(|_| {
+        Failure::new(
+            Code::Internal,
+            "Parallel grep worker panicked while merging results",
+            "Retry the search operation.",
+        )
+    })?;
     // Parallel collection replaces sequential walk order with a deterministic one:
     // sort, then apply the global cap and byte budget exactly once.
     matches.sort_unstable_by(|a, b| a.path.cmp(&b.path).then(a.line.cmp(&b.line)));
