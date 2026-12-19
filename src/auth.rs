@@ -308,41 +308,7 @@ pub(crate) fn create_owner_only_temp_file(
     }
 }
 
-/// Per-credential filesystem path policy mode.
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum PathMode {
-    /// Full filesystem access (within OS account permissions), still blocking Reach internal
-    /// private files (`auth_file`, `state_dir`, `tickets_file`, `.lock`, binary/ConPTY) and
-    /// server `config.protected_paths`.
-    #[default]
-    All,
-    /// Allowlist: only paths inside `roots` are permitted.
-    Allow,
-    /// Denylist: full filesystem access EXCEPT `denied_paths` (plus Reach protected files).
-    Deny,
-}
-
-impl PathMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::All => "all",
-            Self::Allow => "allow",
-            Self::Deny => "deny",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "all" => Some(Self::All),
-            "allow" => Some(Self::Allow),
-            "deny" => Some(Self::Deny),
-            _ => None,
-        }
-    }
-}
+pub use crate::types::PathMode;
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
@@ -358,7 +324,7 @@ pub struct Credential {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub denied_paths: Vec<std::path::PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<crate::config::PromptMode>,
+    pub mode: Option<crate::types::PromptMode>,
     /// Ignore legacy `profile` field from pre-1.0 `credentials.json` files while keeping
     /// `deny_unknown_fields` active for genuinely unknown keys; omitted on next save.
     #[serde(default, skip_serializing, rename = "profile")]
@@ -413,8 +379,8 @@ pub struct Principal {
     pub path_mode: PathMode,
     pub roots: Vec<std::path::PathBuf>,
     pub denied_paths: Vec<std::path::PathBuf>,
-    pub prompt_mode: Option<crate::config::PromptMode>,
-    pub request_prompt_mode: Option<crate::config::PromptMode>,
+    pub prompt_mode: Option<crate::types::PromptMode>,
+    pub request_prompt_mode: Option<crate::types::PromptMode>,
 }
 
 impl Principal {
@@ -550,7 +516,7 @@ impl Store {
             Credential {
                 principal: principal.into(),
                 label: label.into(),
-                sha256: crate::files::hash(token.as_bytes()),
+                sha256: crate::util::hash(token.as_bytes()),
                 scopes,
                 path_mode: Some(PathMode::Allow),
                 roots: vec![],
@@ -572,7 +538,7 @@ impl Store {
         let c = self.credentials.get(id)?;
         // Unconditionally compute SHA-256 and constant-time comparison before combining
         // with revoked/expiration status so timing does not leak credential state.
-        let digest = crate::files::hash(token.as_bytes());
+        let digest = crate::util::hash(token.as_bytes());
         let hash_ok = bool::from(digest.as_bytes().ct_eq(c.sha256.as_bytes()));
         let active = c.is_active();
         if !(hash_ok & active) {
@@ -1026,7 +992,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(deny_cred.effective_path_mode(), PathMode::Deny);
-        assert_eq!(deny_cred.mode, Some(crate::config::PromptMode::Remote));
+        assert_eq!(deny_cred.mode, Some(crate::types::PromptMode::Remote));
     }
 
     #[test]

@@ -201,7 +201,7 @@ fn render_cell_outcome(cell: crate::code_mode::CellOutput) -> (String, bool, Vec
     (text, is_err, images)
 }
 
-fn render_reply_outcome(reply: crate::operation::Reply) -> (String, bool, Vec<ContentBlock>) {
+fn render_reply_outcome(reply: crate::results::Reply) -> (String, bool, Vec<ContentBlock>) {
     let images: Vec<ContentBlock> = reply
         .images()
         .into_iter()
@@ -374,7 +374,7 @@ impl ServerHandler for Hand {
             let _progress_guard = progress_stop.clone().drop_guard();
             let exec_outcome = match outer_op {
                 OuterOp::Exec { read_only, args } => tokio::select! {
-                    res = self.code_mode.execute(self.clone(), p.clone(), read_only, args) => res.map(render_cell_outcome),
+                    res = self.code_mode.execute(Arc::new(self.clone()), p.clone(), read_only, args) => res.map(render_cell_outcome),
                     _ = request_ct.cancelled() => Err(crate::error::Failure::new(
                         crate::error::Code::Interrupted,
                         "Request cancelled by client",

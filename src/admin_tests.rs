@@ -364,7 +364,7 @@ async fn file_capabilities_cannot_read_credentials_or_escape_workspace() {
         )
         .await
         .unwrap();
-    let crate::operation::Reply::ReadMany(read) = read else {
+    let crate::results::Reply::ReadMany(read) = read else {
         panic!("wrong reply")
     };
     assert!(matches!(&read.files[0],crate::files::ReadEntry::Text(f)if f.text.contains("hello")));
@@ -376,7 +376,7 @@ async fn file_capabilities_cannot_read_credentials_or_escape_workspace() {
         .execute_for(&p, "Grep", json!({"pattern":"NEVER_LEAK_PRIVATE_MARKER"}))
         .await
         .unwrap();
-    let crate::operation::Reply::Grep(found) = found else {
+    let crate::results::Reply::Grep(found) = found else {
         panic!("wrong reply")
     };
     assert!(found.matches.is_empty());
@@ -385,7 +385,7 @@ async fn file_capabilities_cannot_read_credentials_or_escape_workspace() {
         .execute_for(&p, "Read", json!({"path":"."}))
         .await
         .unwrap();
-    let crate::operation::Reply::Read(listing) = listing else {
+    let crate::results::Reply::Read(listing) = listing else {
         panic!("wrong reply")
     };
     assert!(
@@ -532,7 +532,7 @@ async fn admin_updates_credential_roots_live_without_restarting() {
         .execute_for(&p_after, "Read", json!({"path": &extra_file}))
         .await
         .unwrap();
-    let crate::operation::Reply::Read(allowed) = allowed else {
+    let crate::results::Reply::Read(allowed) = allowed else {
         panic!("wrong reply")
     };
     assert!(matches!(&allowed, crate::files::ReadEntry::Text(t) if t.text.contains("extra-ok")));
@@ -542,7 +542,7 @@ async fn admin_updates_credential_roots_live_without_restarting() {
         .execute_for(&p_after, "Info", json!({}))
         .await
         .unwrap();
-    let crate::operation::Reply::Info(info) = info else {
+    let crate::results::Reply::Info(info) = info else {
         panic!("wrong reply")
     };
     assert_eq!(info.roots.len(), 2);
@@ -636,7 +636,7 @@ async fn admin_state_exposes_diagnostics_custom_principal_and_terminal_close() {
         .execute_for(&p, "TerminalOpen", json!({}))
         .await
         .unwrap();
-    let crate::operation::Reply::TerminalOpen(term) = opened else {
+    let crate::results::Reply::TerminalOpen(term) = opened else {
         panic!("expected TerminalOpen")
     };
     let (s, state, _) = request(
@@ -1053,7 +1053,7 @@ async fn admin_default_yolo_path_modes_prompt_mode_hot_update_and_rotate() {
         .unwrap();
     assert!(matches!(
         ok_read,
-        crate::operation::Reply::Read(crate::files::ReadEntry::Text(t)) if t.text.contains("OUTSIDE_OK")
+        crate::results::Reply::Read(crate::files::ReadEntry::Text(t)) if t.text.contains("OUTSIDE_OK")
     ));
     let auth_err = f
         .hand
@@ -1142,7 +1142,7 @@ async fn admin_default_yolo_path_modes_prompt_mode_hot_update_and_rotate() {
             .code,
         crate::error::Code::PermissionDenied
     );
-    let crate::operation::Reply::Info(info) = f
+    let crate::results::Reply::Info(info) = f
         .hand
         .execute_for(&p_deny, "Info", json!({}))
         .await

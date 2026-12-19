@@ -1,0 +1,531 @@
+use super::super::{
+    CachedSnapshot, Encoding, FileStamp, LineEndings, MetadataFile, ReadEntry, SnapshotCache,
+    TextFile, UnchangedFile,
+};
+use super::views::{is_likely_image, load_image_with_budget, try_build_cached_diff};
+use super::{
+    CacheCtx, FileSliceOpts, ReadBudgets, batch_image_budget_reached, lookup_fresh_snapshot,
+    meta_stamp, open_file_for_read, validate_since_sha256, verified_non_racy_stamp,
+};
+use crate::{
+    changes,
+    error::{Failure, Result},
+    util::truncate_chars,
+};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::VecDeque,
+    fs,
+    io::{BufRead, BufReader, Read},
+    path::Path,
+    sync::Arc,
+    time::SystemTime,
+};
+
+fn strip_line_ending(raw: &str) -> &str {
+    raw.strip_suffix("\r\n")
+        .or_else(|| raw.strip_suffix('\n'))
+        .unwrap_or(raw)
+}
+
+fn format_line(line_no: usize, shown: String, raw: bool) -> String {
+    if raw {
+        shown
+    } else {
+        format!("{line_no}: {shown}")
+    }
+}
+
+fn select_tail_lines<I>(ring: I, raw: bool, budget: usize) -> (Vec<String>, usize, bool)
+where
+    I: DoubleEndedIterator<Item = (usize, String, bool)> + ExactSizeIterator,
+{
+    let mut selected = Vec::with_capacity(ring.len());
+    let mut used = 0usize;
+    let mut long_lines_truncated = false;
+    for (line_no, shown, was_trunc) in ring.rev() {
+        let row = format_line(line_no, shown, raw);
+        if used + row.len() + 32 > budget && !selected.is_empty() {
+            break;
+        }
+        used += row.len() + 32;
+        long_lines_truncated |= was_trunc;
+        selected.push(row);
+    }
+    selected.reverse();
+    (selected, used, long_lines_truncated)
+}
+
+struct SlicedLines {
+    lines: Vec<String>,
+    next: usize,
+    long_lines_truncated: bool,
+    formatted_budget_used: usize,
+}
+
+fn slice_snapshot_lines(
+    path: &Path,
+    snap: &CachedSnapshot,
+    body_text: &str,
+    slice: FileSliceOpts<'_>,
+    budget: usize,
+) -> Result<SlicedLines> {
+    let total_lines = snap.total_lines;
+    let mut lines: Vec<String> = Vec::new();
+    let mut next = slice.offset;
+    let mut long_lines_truncated = false;
+    let mut formatted_budget_used = 0usize;
+
+    if slice.tail {
+        if total_lines > 0 && slice.limit > 0 {
+            if total_lines == 1 && body_text.is_empty() {
+                // BOM-only file: 1 empty line (matches non-tail behavior)
+                let row = format_line(1, String::new(), slice.raw);
+                formatted_budget_used += row.len() + 32;
+                lines.push(row);
+            } else {
+                let start_line = total_lines.saturating_sub(slice.limit) + 1;
+                let start_byte = snap
+                    .line_offsets
+                    .get(start_line - 1)
+                    .copied()
+                    .map(|v| v as usize)
+                    .unwrap_or(0);
+                let mut ring: Vec<(usize, String, bool)> =
+                    Vec::with_capacity(slice.limit.min(total_lines));
+                for (lineno, raw_line) in
+                    (start_line..).zip(body_text[start_byte..].split_inclusive('\n'))
+                {
+                    let (shown, was_trunc) = truncate_chars(strip_line_ending(raw_line), 2000);
+                    ring.push((lineno, shown, was_trunc));
+                }
+                (lines, formatted_budget_used, long_lines_truncated) =
+                    select_tail_lines(ring.into_iter(), slice.raw, budget);
+            }
+        }
+        next = total_lines + 1;
+    } else {
+        if slice.offset > total_lines.max(1) {
+            return Err(Failure::invalid(format!(
+                "{}: offset {} exceeds {total_lines} lines",
+                crate::util::clean_path(path).display(),
+                slice.offset
+            )));
+        }
+        if total_lines > 0 && slice.limit > 0 {
+            let start_byte = snap
+                .line_offsets
+                .get(slice.offset - 1)
+                .copied()
+                .map(|v| v as usize)
+                .unwrap_or(body_text.len());
+            let mut cur_line = slice.offset;
+            if start_byte < body_text.len() || (total_lines == 1 && body_text.is_empty()) {
+                let text_slice = &body_text[start_byte..];
+                if text_slice.is_empty() {
+                    // BOM-only file: 1 empty line
+                    let row = format_line(cur_line, String::new(), slice.raw);
+                    formatted_budget_used += row.len() + 32;
+                    lines.push(row);
+                    next = cur_line + 1;
+                } else {
+                    for raw_line in text_slice.split_inclusive('\n') {
+                        if lines.len() >= slice.limit {
+                            break;
+                        }
+                        let (shown, was_trunc) = truncate_chars(strip_line_ending(raw_line), 2000);
+                        let row = format_line(cur_line, shown, slice.raw);
+                        if formatted_budget_used + row.len() + 32 > budget && !lines.is_empty() {
+                            break;
+                        }
+                        long_lines_truncated |= was_trunc;
+                        formatted_budget_used += row.len() + 32;
+                        lines.push(row);
+                        next = cur_line + 1;
+                        cur_line += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(SlicedLines {
+        lines,
+        next,
+        long_lines_truncated,
+        formatted_budget_used,
+    })
+}
+
+/// Render a `ReadEntry` from a pre-analyzed `CachedSnapshot` in O(returned lines) time
+/// using `line_offsets` (zero re-hashing, zero full-file rescan).
+pub(super) fn read_file_from_snapshot(
+    path: &Path,
+    canon_path: &Path,
+    snap: Arc<CachedSnapshot>,
+    already_cached: bool,
+    slice: FileSliceOpts<'_>,
+    cache_ctx: CacheCtx<'_>,
+    budget: &mut usize,
+) -> Result<ReadEntry> {
+    let total_bytes = snap.bytes.len();
+    let full_text = changes::text(&snap.bytes)?;
+    let body_text = full_text.strip_prefix('\u{feff}').unwrap_or(full_text);
+    let total_lines = snap.total_lines;
+    let sha256 = &snap.sha256;
+
+    if slice.metadata_only {
+        *budget = budget.saturating_sub(96);
+        return Ok(ReadEntry::Metadata(MetadataFile {
+            path: crate::util::clean_path(path),
+            sha256: sha256.clone(),
+            bytes: total_bytes,
+            encoding: snap.encoding,
+            line_endings: snap.line_endings.compact(),
+            total_lines,
+            metadata_only: true,
+        }));
+    }
+
+    if let Some(prefix) = slice.since_sha256 {
+        let lower = prefix.trim().to_ascii_lowercase();
+        if sha256.starts_with(&lower) {
+            if !already_cached && let Some(c) = cache_ctx.cache {
+                c.insert_snapshot_canonical(cache_ctx.owner, canon_path, Arc::clone(&snap));
+            }
+            *budget = budget.saturating_sub(96);
+            return Ok(ReadEntry::Unchanged(UnchangedFile {
+                path: crate::util::clean_path(path),
+                sha256: sha256.clone(),
+                total_lines,
+                unchanged: true,
+            }));
+        }
+    }
+
+    let sliced = slice_snapshot_lines(path, &snap, body_text, slice, *budget)?;
+
+    if let Some(prefix) = slice.since_sha256 {
+        let full_len: usize = sliced.lines.iter().map(|l| l.len() + 1).sum();
+        let diff_cap = if full_len > 0 {
+            (*budget).min(full_len.saturating_sub(1))
+        } else {
+            *budget
+        };
+        if let Some(diff_file) = try_build_cached_diff(
+            path, canon_path, &snap, full_text, prefix, cache_ctx, diff_cap,
+        ) {
+            *budget = budget.saturating_sub(diff_file.diff.len() + 64);
+            if !already_cached && let Some(c) = cache_ctx.cache {
+                c.insert_snapshot_canonical(cache_ctx.owner, canon_path, Arc::clone(&snap));
+            }
+            return Ok(ReadEntry::Diff(diff_file));
+        }
+    }
+
+    *budget = budget.saturating_sub(sliced.formatted_budget_used);
+    if !already_cached && let Some(c) = cache_ctx.cache {
+        c.insert_snapshot_canonical(cache_ctx.owner, canon_path, Arc::clone(&snap));
+    }
+
+    Ok(ReadEntry::Text(TextFile {
+        path: crate::util::clean_path(path),
+        sha256: sha256.clone(),
+        encoding: snap.encoding,
+        line_endings: snap.line_endings.compact(),
+        total_lines,
+        text: sliced.lines.join("\n"),
+        next_offset: (!slice.tail && sliced.next <= total_lines).then_some(sliced.next),
+        long_lines_truncated: sliced.long_lines_truncated,
+    }))
+}
+
+/// Fast single-pass in-memory reader for files <= 1 MiB.
+fn read_file_from_bytes(
+    path: &Path,
+    canon_path: &Path,
+    bytes: Vec<u8>,
+    stamp: Option<FileStamp>,
+    slice: FileSliceOpts<'_>,
+    cache_ctx: CacheCtx<'_>,
+    budget: &mut usize,
+) -> Result<ReadEntry> {
+    if bytes.len() > changes::MAX_FILE {
+        return Err(Failure::invalid("File exceeds 16 MiB"));
+    }
+    let snap = Arc::new(CachedSnapshot::from_utf8_bytes(bytes, None, stamp)?);
+    read_file_from_snapshot(path, canon_path, snap, false, slice, cache_ctx, budget)
+}
+
+fn try_read_large_image(
+    path: &Path,
+    reader: &mut BufReader<fs::File>,
+    meta_len: u64,
+    image_opts: crate::image::Options,
+    budgets: &mut ReadBudgets,
+) -> Result<Option<ReadEntry>> {
+    let peek = reader.fill_buf()?;
+    if !is_likely_image(peek, false) {
+        return Ok(None);
+    }
+    if budgets.image == 0 {
+        return Err(batch_image_budget_reached());
+    }
+    let read_cap = image_opts.read_cap();
+    let cap = (meta_len as usize).min(read_cap + 1);
+    let mut raw_img = Vec::with_capacity(cap);
+    reader.take(read_cap as u64 + 1).read_to_end(&mut raw_img)?;
+    load_image_with_budget(path.to_path_buf(), raw_img, image_opts, &mut budgets.image).map(Some)
+}
+
+struct StreamStats {
+    total_bytes: usize,
+    total_lines: usize,
+    encoding: Encoding,
+    endings: LineEndings,
+    sha256: String,
+    lines: Vec<String>,
+    tail_ring: VecDeque<(usize, String, bool)>,
+    next: usize,
+    long_lines_truncated: bool,
+    formatted_budget_used: usize,
+}
+
+fn scan_large_stream(
+    reader: BufReader<fs::File>,
+    slice: FileSliceOpts<'_>,
+    output_budget: usize,
+) -> Result<StreamStats> {
+    let mut reader = reader.take(changes::MAX_FILE as u64 + 1);
+    let mut hasher = Sha256::new();
+    let mut raw_line = Vec::with_capacity(256);
+    let mut total_bytes = 0usize;
+    let mut total_lines = 0usize;
+    let mut encoding = Encoding::Utf8;
+    let mut endings = LineEndings {
+        lf: 0,
+        crlf: 0,
+        lone_cr: 0,
+    };
+    let mut lines: Vec<String> = Vec::new();
+    let mut tail_ring: VecDeque<(usize, String, bool)> = VecDeque::new();
+    let mut next = slice.offset;
+    let mut long_lines_truncated = false;
+    let mut slice_budget_hit = false;
+    let mut formatted_budget_used = 0usize;
+
+    loop {
+        raw_line.clear();
+        let n = reader.read_until(b'\n', &mut raw_line)?;
+        if n == 0 {
+            break;
+        }
+        total_bytes += n;
+        if total_bytes > changes::MAX_FILE {
+            return Err(Failure::invalid("File exceeds 16 MiB"));
+        }
+        hasher.update(&raw_line);
+        let s = changes::text(&raw_line)?;
+        total_lines += 1;
+        let s = if total_lines == 1
+            && let Some(stripped) = s.strip_prefix('\u{feff}')
+        {
+            encoding = Encoding::Utf8Bom;
+            stripped
+        } else {
+            s
+        };
+        let body = if let Some(b) = s.strip_suffix("\r\n") {
+            endings.crlf += 1;
+            b
+        } else if let Some(b) = s.strip_suffix('\n') {
+            endings.lf += 1;
+            b
+        } else {
+            s
+        };
+        if memchr::memchr(b'\r', body.as_bytes()).is_some() {
+            endings.lone_cr += body.bytes().filter(|&b| b == b'\r').count();
+        }
+
+        if slice.metadata_only {
+            // Only collect byte count, SHA-256, encoding, line count, and line endings.
+        } else if slice.tail {
+            let (shown, was_trunc) = truncate_chars(body, 2000);
+            if tail_ring.len() == slice.limit {
+                tail_ring.pop_front();
+            }
+            tail_ring.push_back((total_lines, shown, was_trunc));
+        } else if !slice_budget_hit && total_lines >= slice.offset && lines.len() < slice.limit {
+            let (shown, was_trunc) = truncate_chars(body, 2000);
+            let row = format_line(total_lines, shown, slice.raw);
+            if formatted_budget_used + row.len() + 32 > output_budget && !lines.is_empty() {
+                slice_budget_hit = true;
+            } else {
+                long_lines_truncated |= was_trunc;
+                formatted_budget_used += row.len() + 32;
+                lines.push(row);
+                next = total_lines + 1;
+            }
+        }
+    }
+
+    Ok(StreamStats {
+        total_bytes,
+        total_lines,
+        encoding,
+        endings,
+        sha256: format!("{:x}", hasher.finalize()),
+        lines,
+        tail_ring,
+        next,
+        long_lines_truncated,
+        formatted_budget_used,
+    })
+}
+
+fn read_large_file_streaming(
+    path: &Path,
+    file: fs::File,
+    meta_len: u64,
+    slice: FileSliceOpts<'_>,
+    image_opts: crate::image::Options,
+    budgets: &mut ReadBudgets,
+) -> Result<ReadEntry> {
+    // Large-file (> 1 MiB) streaming path: peek magic bytes via BufReader::fill_buf() with zero seek.
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    if !slice.metadata_only
+        && let Some(img) = try_read_large_image(path, &mut reader, meta_len, image_opts, budgets)?
+    {
+        return Ok(img);
+    }
+    if meta_len > changes::MAX_FILE as u64 {
+        return Err(Failure::invalid("File exceeds 16 MiB"));
+    }
+
+    let mut stats = scan_large_stream(reader, slice, budgets.output)?;
+
+    if slice.metadata_only {
+        budgets.output = budgets.output.saturating_sub(96);
+        return Ok(ReadEntry::Metadata(MetadataFile {
+            path: crate::util::clean_path(path),
+            sha256: stats.sha256,
+            bytes: stats.total_bytes,
+            encoding: stats.encoding,
+            line_endings: stats.endings.compact(),
+            total_lines: stats.total_lines,
+            metadata_only: true,
+        }));
+    }
+
+    if let Some(prefix) = slice.since_sha256 {
+        let lower = prefix.trim().to_ascii_lowercase();
+        if stats.sha256.starts_with(&lower) {
+            budgets.output = budgets.output.saturating_sub(96);
+            return Ok(ReadEntry::Unchanged(UnchangedFile {
+                path: crate::util::clean_path(path),
+                sha256: stats.sha256,
+                total_lines: stats.total_lines,
+                unchanged: true,
+            }));
+        }
+    }
+
+    if slice.tail {
+        let (selected, used, tail_trunc) =
+            select_tail_lines(stats.tail_ring.into_iter(), slice.raw, budgets.output);
+        stats.long_lines_truncated |= tail_trunc;
+        budgets.output = budgets.output.saturating_sub(used);
+        stats.lines = selected;
+        stats.next = stats.total_lines + 1;
+    } else if slice.offset > stats.total_lines.max(1) {
+        return Err(Failure::invalid(format!(
+            "{}: offset {} exceeds {} lines",
+            crate::util::clean_path(path).display(),
+            slice.offset,
+            stats.total_lines
+        )));
+    } else {
+        budgets.output = budgets.output.saturating_sub(stats.formatted_budget_used);
+    }
+
+    Ok(ReadEntry::Text(TextFile {
+        path: crate::util::clean_path(path),
+        sha256: stats.sha256,
+        encoding: stats.encoding,
+        line_endings: stats.endings.compact(),
+        total_lines: stats.total_lines,
+        text: stats.lines.join("\n"),
+        next_offset: (!slice.tail && stats.next <= stats.total_lines).then_some(stats.next),
+        long_lines_truncated: stats.long_lines_truncated,
+    }))
+}
+
+pub(super) fn read_file_streaming(
+    path: &Path,
+    canon_path: &Path,
+    slice: FileSliceOpts<'_>,
+    image_opts: crate::image::Options,
+    cache_ctx: CacheCtx<'_>,
+    budgets: &mut ReadBudgets,
+) -> Result<ReadEntry> {
+    validate_since_sha256(slice.since_sha256)?;
+
+    // Warm snapshot cache hit: avoid opening, reading, UTF-8 scanning, and SHA-256 hashing.
+    if let Some(snap) = lookup_fresh_snapshot(canon_path, cache_ctx) {
+        return read_file_from_snapshot(
+            path,
+            canon_path,
+            snap,
+            true,
+            slice,
+            cache_ctx,
+            &mut budgets.output,
+        );
+    }
+
+    let mut file = open_file_for_read(canon_path)?;
+    let read_start = SystemTime::now();
+    let file_meta = file.metadata()?;
+    let mut meta_len = file_meta.len();
+    let before_stamp = meta_stamp(&file_meta);
+
+    // Fast path for files <= 1 MiB (99.9% of source files): single read + single SIMD/SHA-NI pass.
+    if meta_len <= SnapshotCache::MAX_SINGLE_FILE as u64 {
+        let mut buf = Vec::with_capacity(meta_len as usize);
+        std::io::Read::by_ref(&mut file)
+            .take(SnapshotCache::MAX_SINGLE_FILE as u64 + 1)
+            .read_to_end(&mut buf)?;
+        if buf.len() <= SnapshotCache::MAX_SINGLE_FILE {
+            if !slice.metadata_only && is_likely_image(&buf, true) {
+                return load_image_with_budget(
+                    path.to_path_buf(),
+                    buf,
+                    image_opts,
+                    &mut budgets.image,
+                );
+            }
+            let after_stamp = file.metadata().ok().and_then(|m| meta_stamp(&m));
+            let stamp = verified_non_racy_stamp(read_start, before_stamp, after_stamp);
+            let store_ctx = if slice.metadata_only {
+                cache_ctx.without_store()
+            } else {
+                cache_ctx
+            };
+            return read_file_from_bytes(
+                path,
+                canon_path,
+                buf,
+                stamp,
+                slice,
+                store_ctx,
+                &mut budgets.output,
+            );
+        }
+        // File grew concurrently past 1 MiB: reopen for streaming pass and refresh metadata.
+        file = open_file_for_read(canon_path)?;
+        meta_len = file.metadata()?.len();
+    }
+
+    read_large_file_streaming(path, file, meta_len, slice, image_opts, budgets)
+}

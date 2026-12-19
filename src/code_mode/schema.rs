@@ -1,4 +1,5 @@
 //! Snake_case tool naming, logical TypeScript declaration rendering, and Code Mode prompts.
+use crate::operation::OperationKind;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -7,9 +8,7 @@ use std::path::Path;
 
 pub const DEFAULT_YIELD_TIME_MS: u64 = 10_000;
 pub const MAX_YIELD_TIME_MS: u64 = 300_000;
-pub const DEFAULT_MAX_OUTPUT_TOKENS: usize = 10_000;
-pub const MIN_MAX_OUTPUT_TOKENS: usize = 128;
-pub const MAX_MAX_OUTPUT_TOKENS: usize = 50_000;
+pub use crate::types::{DEFAULT_MAX_OUTPUT_TOKENS, MAX_MAX_OUTPUT_TOKENS, MIN_MAX_OUTPUT_TOKENS};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolSpecEntry {
@@ -97,52 +96,78 @@ pub fn parse_exec_source_with_default(
 }
 
 fn is_cold_op(op_name: &str) -> bool {
-    matches!(op_name, "Recover" | "Info" | "Input")
+    OperationKind::from_name(op_name).is_some_and(OperationKind::is_cold)
 }
 
 fn cold_summary(op_name: &str) -> Option<&'static str> {
-    match op_name {
-        "Info" => Some("info (runtime/scopes/PTY)"),
-        "Input" => Some("input (pipe stdin)"),
-        "Recover" => Some("recover (inspect/restore file task)"),
-        _ => None,
+    let kind = OperationKind::from_name(op_name)?;
+    match kind {
+        OperationKind::Info => Some("info (runtime/scopes/PTY)"),
+        OperationKind::Input => Some("input (pipe stdin)"),
+        OperationKind::Recover => Some("recover (inspect/restore file task)"),
+        OperationKind::Read
+        | OperationKind::ReadMany
+        | OperationKind::Glob
+        | OperationKind::Grep
+        | OperationKind::Shell
+        | OperationKind::Tasks
+        | OperationKind::Cancel
+        | OperationKind::Poll
+        | OperationKind::TerminalOpen
+        | OperationKind::TerminalRead
+        | OperationKind::TerminalInput
+        | OperationKind::TerminalResize
+        | OperationKind::TerminalClose
+        | OperationKind::Terminals
+        | OperationKind::Write
+        | OperationKind::Edit
+        | OperationKind::ApplyPatch
+        | OperationKind::Delete
+        | OperationKind::Rename => None,
     }
 }
 
 /// Compact TypeScript return shape for each Reach operation, aligned 1-to-1 with Stage 1 wire JSON.
-fn return_ts_type(op_name: &str) -> &'static str {
-    match op_name {
-        "Read" => "FileEntry",
-        "ReadMany" => "{files:FileEntry[]}",
-        "Glob" => "{root:string;matches:{path:string}[];truncated?:boolean;skipped:number}",
-        "Grep" => {
+fn return_ts_type(kind: OperationKind) -> &'static str {
+    match kind {
+        OperationKind::Read => "FileEntry",
+        OperationKind::ReadMany => "{files:FileEntry[]}",
+        OperationKind::Glob => {
+            "{root:string;matches:{path:string}[];truncated?:boolean;skipped:number}"
+        }
+        OperationKind::Grep => {
             "{root:string;matches:{path:string;line?:number;text?:string;line_truncated?:boolean;snippet?:string}[];file_hashes?:Record<string,string>;truncated?:boolean;skipped:number}"
         }
-        "Shell" => "ShellRes",
-        "Cancel" => {
+        OperationKind::Shell => "ShellRes",
+        OperationKind::Cancel => {
             "{task_id:string;tool:string;status:string;not_started?:boolean;exit_code?:number;error?:Err}"
         }
-        "Tasks" => {
+        OperationKind::Tasks => {
             "{tasks:{task_id:string;tool:string;cwd:string;status:string}[];total:number;cwd?:string}"
         }
-        "Poll" => {
+        OperationKind::Poll => {
             "{task_id:string;tool:string;status:string;exit_code?:number;output:{stdout:Page;stderr:Page};error_context?:ErrCtx[];hint?:string;error?:Err}"
         }
-        "Input" => "{task_id:string;accepted_bytes:number;stdin_closed:boolean}",
-        "Info" => {
+        OperationKind::Input => "{task_id:string;accepted_bytes:number;stdin_closed:boolean}",
+        OperationKind::Info => {
             "{server:string;version:string;os:string;shell:string;available_shells:string[];default_cwd:string;path_mode:\"all\"|\"allow\"|\"deny\";roots:string[];denied_paths?:string[];prompt_mode:\"code\"|\"remote\";host_label?:string;principal:string;scopes:string[];js_engine:string;stateless_http:boolean;pty:boolean;terminal_backend:{available:boolean;implementation:string;alternate_screen:boolean;process_tree_owned_before_start:boolean;error?:string}}"
         }
-        "Write" | "Edit" | "ApplyPatch" | "Delete" | "Rename" => "MutRes",
-        "Recover" => {
+        OperationKind::Write
+        | OperationKind::Edit
+        | OperationKind::ApplyPatch
+        | OperationKind::Delete
+        | OperationKind::Rename => "MutRes",
+        OperationKind::Recover => {
             "MutRes|{source_task_id:string;files:{path:string;before:any;proposed:any;current:any;matches_before:boolean;matches_proposed:boolean}[];recorded_receipt?:any}"
         }
-        "TerminalOpen" | "TerminalResize" | "TerminalClose" => "TermRec",
-        "TerminalRead" => "{terminal:TermRec;screen?:any;stream?:any}",
-        "TerminalInput" => {
+        OperationKind::TerminalOpen
+        | OperationKind::TerminalResize
+        | OperationKind::TerminalClose => "TermRec",
+        OperationKind::TerminalRead => "{terminal:TermRec;screen?:any;stream?:any}",
+        OperationKind::TerminalInput => {
             "{terminal_id:string;input_id:string;delivery:\"queued\"|\"written\"|\"unknown\";error?:Err}"
         }
-        "Terminals" => "{terminals:TermRec[]}",
-        _ => "any",
+        OperationKind::Terminals => "{terminals:TermRec[]}",
     }
 }
 
@@ -152,6 +177,7 @@ pub fn build_specs(tools: &[rmcp::model::Tool]) -> Vec<ToolSpecEntry> {
         .iter()
         .map(|t| {
             let op_name = t.name.to_string();
+            let kind = OperationKind::from_name(&op_name);
             let js_name = to_js_name(&op_name);
             let description = t.description.as_deref().unwrap_or_default().to_string();
             let read_only = t
@@ -161,9 +187,9 @@ pub fn build_specs(tools: &[rmcp::model::Tool]) -> Vec<ToolSpecEntry> {
                 .unwrap_or(false);
             let cold = is_cold_op(&op_name);
             let schema = Value::Object((*t.input_schema).clone());
-            let ts_ret = return_ts_type(&op_name);
-            let ts_signature = format_signature(&op_name, &js_name, &schema, ts_ret, true);
-            let full_ts_signature = format_signature(&op_name, &js_name, &schema, ts_ret, false);
+            let ts_ret = kind.map_or("any", return_ts_type);
+            let ts_signature = format_signature(kind, &js_name, &schema, ts_ret, true);
+            let full_ts_signature = format_signature(kind, &js_name, &schema, ts_ret, false);
             let params = extract_param_docs(&schema);
             ToolSpecEntry {
                 op_name,
@@ -180,7 +206,7 @@ pub fn build_specs(tools: &[rmcp::model::Tool]) -> Vec<ToolSpecEntry> {
 }
 
 fn format_signature(
-    op_name: &str,
+    kind: Option<OperationKind>,
     js_name: &str,
     schema: &Value,
     ts_ret: &str,
@@ -199,10 +225,10 @@ fn format_signature(
                 .filter_map(Value::as_str)
                 .any(|name| !omit.contains(&name))
         });
-    if hoist_common && op_name == "Read" {
+    if hoist_common && kind == Some(OperationKind::Read) {
         return format!("{js_name}(a:{{path:string}}&ReadOpts):Promise<{ts_ret}>");
     }
-    if hoist_common && op_name == "ReadMany" {
+    if hoist_common && kind == Some(OperationKind::ReadMany) {
         return format!("{js_name}(a:{{paths:string[]}}&ReadOpts):Promise<{ts_ret}>");
     }
     let ts_param = render_ts_object(
@@ -210,7 +236,7 @@ fn format_signature(
         schema,
         0,
         &mut BTreeSet::new(),
-        Some(op_name),
+        kind,
         omit,
         hoist_common,
     );
@@ -467,11 +493,17 @@ fn capability_tips(specs: &[ToolSpecEntry], allow_rw: bool) -> (String, bool) {
     if !allow_rw {
         return (String::new(), false);
     }
-    let has_shell = specs.iter().any(|s| s.js_name == "shell");
-    let has_mut = specs
+    let has_shell = specs
         .iter()
-        .any(|s| matches!(s.js_name.as_str(), "write" | "edit" | "apply_patch"));
-    let has_patch = specs.iter().any(|s| s.js_name == "apply_patch");
+        .any(|s| s.js_name == OperationKind::Shell.js_name());
+    let has_mut = specs.iter().any(|s| {
+        s.js_name == OperationKind::Write.js_name()
+            || s.js_name == OperationKind::Edit.js_name()
+            || s.js_name == OperationKind::ApplyPatch.js_name()
+    });
+    let has_patch = specs
+        .iter()
+        .any(|s| s.js_name == OperationKind::ApplyPatch.js_name());
     let mut tips = String::new();
     if has_shell {
         tips.push_str(SHELL_TIP);
@@ -540,7 +572,7 @@ pub fn render_tool_description_with_env_and_mode(
     host_label: Option<&str>,
 ) -> String {
     let resolved_shell = shell.resolve().as_str();
-    let mode_tag = crate::catalog::format_mode_tag(mode, host_label, "NOT client");
+    let mode_tag = crate::types::format_mode_tag(mode, host_label, "NOT client");
     let env_line = if read_only {
         match default_cwd {
             Some(cwd) => format!(
@@ -569,9 +601,15 @@ pub fn render_tool_description_with_env_and_mode(
         }
     };
     let scope_line = "ES module JS sandbox (top-level await, Promise.all; no Node/fs/net/import).";
-    let has_read = specs.iter().any(|s| s.js_name == "read");
-    let has_read_many = specs.iter().any(|s| s.js_name == "read_many");
-    let has_grep = specs.iter().any(|s| s.js_name == "grep");
+    let has_read = specs
+        .iter()
+        .any(|s| s.js_name == OperationKind::Read.js_name());
+    let has_read_many = specs
+        .iter()
+        .any(|s| s.js_name == OperationKind::ReadMany.js_name());
+    let has_grep = specs
+        .iter()
+        .any(|s| s.js_name == OperationKind::Grep.js_name());
 
     let mut read_tips = String::new();
     if has_read || has_read_many || has_grep {
@@ -637,25 +675,25 @@ pub fn render_wait_description() -> String {
 }
 
 fn semantic_field_type(
-    op_name: Option<&str>,
+    kind: Option<OperationKind>,
     field_name: &str,
     base_ty: String,
     use_aliases: bool,
 ) -> String {
-    if use_aliases && op_name == Some("Edit") && field_name == "edits" {
+    if use_aliases && kind == Some(OperationKind::Edit) && field_name == "edits" {
         return "EditOp[]/*1..=50*/".to_string();
     }
-    match (op_name, field_name) {
-        (Some("Shell"), "argv") => {
+    match (kind, field_name) {
+        (Some(OperationKind::Shell), "argv") => {
             return format!("{base_ty}/*direct exec, no shell quoting*/");
         }
-        (Some("TerminalInput"), "key") => {
+        (Some(OperationKind::TerminalInput), "key") => {
             return format!("{base_ty}/*enter|esc|shift+tab|up|f1..f12|ctrl+c|alt+b*/");
         }
-        (Some("Write"), "mode") => {
+        (Some(OperationKind::Write), "mode") => {
             return format!("{base_ty}/*default:create/replace;auto-mkdir*/");
         }
-        (Some("TerminalRead"), "wait_seconds") => {
+        (Some(OperationKind::TerminalRead), "wait_seconds") => {
             return format!("{base_ty}/*wait if since_screen matches/cursor at end*/");
         }
         _ => {}
@@ -678,7 +716,7 @@ fn render_ts_object(
     root: &Value,
     depth: usize,
     visiting: &mut BTreeSet<String>,
-    op_name: Option<&str>,
+    kind: Option<OperationKind>,
     omit_fields: &[&str],
     use_aliases: bool,
 ) -> String {
@@ -704,7 +742,7 @@ fn render_ts_object(
                 serde_json::to_string(name).unwrap_or_else(|_| name.clone())
             };
             let base_ty = render_ts_type(prop_schema, root, depth + 1, visiting, use_aliases);
-            let ty = semantic_field_type(op_name, name, base_ty, use_aliases);
+            let ty = semantic_field_type(kind, name, base_ty, use_aliases);
             fields.push(format!("{key}{opt}:{ty}"));
         }
         return format!("{{{}}}", fields.join(";"));
@@ -824,3 +862,7 @@ fn render_ts_type(
         _ => "any".to_string(),
     }
 }
+
+#[cfg(test)]
+#[path = "wire_ts_contract_tests.rs"]
+mod wire_ts_contract_tests;

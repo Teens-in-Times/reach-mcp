@@ -1,0 +1,287 @@
+use super::{Context, Hand, blocking};
+use crate::{
+    Config,
+    auth::Principal,
+    changes,
+    error::{Code, Failure, Result},
+    files as file_ops,
+    operation::{Mutation, Operation},
+    policy::{BasePolicy, Policy},
+    results::Reply,
+};
+use serde_json::Value;
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, atomic::AtomicBool},
+};
+use uuid::Uuid;
+
+impl crate::operation::Mutation {
+    pub fn plan(&self, cwd: &Path, policy: &Policy) -> Result<Vec<changes::Change>> {
+        match self {
+            Self::Write(a) => file_ops::plan_write(cwd, a, policy),
+            Self::Edit(a) => file_ops::plan_edit(cwd, a, policy),
+            Self::ApplyPatch(a) => crate::patch::plan(cwd, a, policy),
+            Self::Delete(a) => file_ops::plan_delete(cwd, a, policy),
+            Self::Rename(a) => file_ops::plan_rename(cwd, a, policy),
+        }
+    }
+}
+
+impl crate::operation::Operation {
+    pub(crate) async fn dispatch(self, ctx: Context<'_>) -> Result<Reply> {
+        match self {
+            Self::Read(a) => ctx.read(a).await.map(Reply::Read),
+            Self::ReadMany(a) => ctx.read_many(a).await.map(Reply::ReadMany),
+            Self::Glob(a) => ctx.glob(a).await.map(Reply::Glob),
+            Self::Grep(a) => ctx.grep(a).await.map(Reply::Grep),
+            Self::Shell(a) => ctx.shell(a).await.map(Reply::Shell),
+            Self::Tasks(a) => ctx.tasks(a).await.map(Reply::Tasks),
+            Self::Cancel(a) => ctx.cancel(a).await.map(Reply::Cancel),
+            Self::Poll(a) => ctx.poll(a).await.map(Reply::Poll),
+            Self::Input(a) => ctx.input(a).await.map(Reply::Input),
+            Self::Info(a) => ctx.info(a).await.map(Reply::Info),
+            Self::TerminalOpen(a) => ctx.terminal_open(a).await.map(Reply::TerminalOpen),
+            Self::TerminalRead(a) => ctx.terminal_read(a).await.map(Reply::TerminalRead),
+            Self::TerminalInput(a) => ctx.terminal_input(a).await.map(Reply::TerminalInput),
+            Self::TerminalResize(a) => ctx.terminal_resize(a).await.map(Reply::TerminalResize),
+            Self::TerminalClose(a) => ctx.terminal_close(a).await.map(Reply::TerminalClose),
+            Self::Terminals(a) => ctx.terminals(a).await.map(Reply::Terminals),
+            Self::Recover(a) => ctx.recover(a).await.map(Reply::Recover),
+            Self::Write(a) => ctx.mutation(Mutation::Write(a)).await.map(Reply::Write),
+            Self::Edit(a) => ctx.mutation(Mutation::Edit(a)).await.map(Reply::Edit),
+            Self::ApplyPatch(a) => ctx
+                .mutation(Mutation::ApplyPatch(a))
+                .await
+                .map(Reply::ApplyPatch),
+            Self::Delete(a) => ctx.mutation(Mutation::Delete(a)).await.map(Reply::Delete),
+            Self::Rename(a) => ctx.mutation(Mutation::Rename(a)).await.map(Reply::Rename),
+        }
+    }
+}
+
+pub(super) fn ensure_allowed(p: &Principal, op: &str) -> Result<()> {
+    if !p.allows(op) {
+        return Err(Failure::new(
+            Code::PermissionDenied,
+            "Operation is not permitted",
+            "Inspect your token scopes or call help() in Code Mode.",
+        ));
+    }
+    Ok(())
+}
+
+impl Hand {
+    fn validate_cwd_component_form(p: &Path) -> Result<()> {
+        if !p.is_absolute()
+            && (p.has_root()
+                || matches!(p.components().next(), Some(std::path::Component::Prefix(_))))
+        {
+            return Err(Failure::invalid(
+                "cwd must be either fully absolute or a plain relative path",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn resolve_cwd_blocking(
+        config: &Config,
+        base_policy: &BasePolicy,
+        requested: Option<&Path>,
+        default_cwd: Option<&Path>,
+        p: &Principal,
+        policy: Option<&Policy>,
+    ) -> Result<PathBuf> {
+        if let Some(d) = default_cwd {
+            Self::validate_cwd_component_form(d)?;
+        }
+        if let Some(req) = requested {
+            Self::validate_cwd_component_form(req)?;
+        }
+        let root_base = match policy {
+            Some(pol) => pol.effective_default_cwd(config, p),
+            None => base_policy.effective_default_cwd(config, p),
+        };
+        let base = match default_cwd {
+            Some(d) if d.is_absolute() => d.to_path_buf(),
+            Some(d) => root_base.join(d),
+            None => root_base.to_path_buf(),
+        };
+        let candidate = match requested {
+            Some(req) if req.is_absolute() => req.to_path_buf(),
+            Some(req) => base.join(req),
+            None => base,
+        };
+        if let Some(pol) = policy {
+            let canon = pol.check_canonical(&candidate)?;
+            if !canon.is_dir() {
+                return Err(Failure::invalid(format!(
+                    "cwd must be an existing directory (resolved: {})",
+                    crate::policy::clean_path(&canon).display()
+                )));
+            }
+            return Ok(canon);
+        }
+        if !candidate.is_dir() {
+            return Err(Failure::invalid(format!(
+                "cwd must be an existing directory (resolved: {})",
+                crate::policy::clean_path(&candidate).display()
+            )));
+        }
+        Ok(std::fs::canonicalize(candidate)?)
+    }
+
+    pub(crate) async fn resolve_cwd(
+        &self,
+        requested: Option<PathBuf>,
+        default_cwd: Option<PathBuf>,
+        p: &Principal,
+    ) -> Result<PathBuf> {
+        let enforce_policy = !p.allows("Shell") && !p.allows("TerminalOpen");
+        self.resolve_cwd_checked(requested, default_cwd, p, enforce_policy)
+            .await
+    }
+
+    pub(crate) async fn resolve_cwd_checked(
+        &self,
+        requested: Option<PathBuf>,
+        default_cwd: Option<PathBuf>,
+        p: &Principal,
+        enforce_policy: bool,
+    ) -> Result<PathBuf> {
+        let config = self.config.clone();
+        let base_policy = self.base_policy.clone();
+        let principal = p.clone();
+        blocking(move || {
+            let pol = if enforce_policy {
+                Some(Policy::with_base(&base_policy, &config, &principal)?)
+            } else {
+                None
+            };
+            Self::resolve_cwd_blocking(
+                &config,
+                &base_policy,
+                requested.as_deref(),
+                default_cwd.as_deref(),
+                &principal,
+                pol.as_ref(),
+            )
+        })
+        .await
+    }
+
+    #[cfg(test)]
+    pub async fn execute(&self, name: &str, args: Value) -> Result<Value> {
+        self.execute_for(&Principal::full("test"), name, args)
+            .await
+            .map(|r| serde_json::to_value(r).expect("typed reply"))
+    }
+
+    pub async fn execute_for(&self, p: &Principal, name: &str, args: Value) -> Result<Reply> {
+        self.execute_operation(p, Operation::decode(name, args)?)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn execute_for_cancellable(
+        &self,
+        p: &Principal,
+        name: &str,
+        args: Value,
+        cancel: Arc<AtomicBool>,
+        internal_task_id: Option<Uuid>,
+        default_cwd: Option<&Path>,
+    ) -> Result<Reply> {
+        self.execute_operation_with_cancel(
+            p,
+            Operation::decode(name, args)?,
+            Some(cancel),
+            internal_task_id,
+            default_cwd,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn execute_for_cancellable_raw(
+        &self,
+        p: &Principal,
+        name: &str,
+        args_json: &str,
+        cancel: Arc<AtomicBool>,
+        internal_task_id: Option<Uuid>,
+        default_cwd: Option<&Path>,
+        default_shell_wait_secs: Option<u64>,
+    ) -> Result<Reply> {
+        self.execute_operation_with_cancel(
+            p,
+            Operation::decode_str(name, args_json)?,
+            Some(cancel),
+            internal_task_id,
+            default_cwd,
+            default_shell_wait_secs,
+        )
+        .await
+    }
+
+    pub async fn execute_operation(&self, p: &Principal, operation: Operation) -> Result<Reply> {
+        self.execute_operation_with_ct(p, operation, None).await
+    }
+
+    pub async fn execute_operation_with_ct(
+        &self,
+        p: &Principal,
+        operation: Operation,
+        request_ct: Option<tokio_util::sync::CancellationToken>,
+    ) -> Result<Reply> {
+        self.execute_operation_inner(p, operation, None, request_ct, None, None, None)
+            .await
+    }
+
+    async fn execute_operation_with_cancel(
+        &self,
+        p: &Principal,
+        operation: Operation,
+        cancel: Option<Arc<AtomicBool>>,
+        internal_task_id: Option<Uuid>,
+        default_cwd: Option<&Path>,
+        default_shell_wait_secs: Option<u64>,
+    ) -> Result<Reply> {
+        self.execute_operation_inner(
+            p,
+            operation,
+            cancel,
+            None,
+            internal_task_id,
+            default_cwd,
+            default_shell_wait_secs,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_operation_inner(
+        &self,
+        p: &Principal,
+        operation: Operation,
+        cancel: Option<Arc<AtomicBool>>,
+        request_ct: Option<tokio_util::sync::CancellationToken>,
+        internal_task_id: Option<Uuid>,
+        default_cwd: Option<&Path>,
+        default_shell_wait_secs: Option<u64>,
+    ) -> Result<Reply> {
+        ensure_allowed(p, operation.name())?;
+        operation
+            .dispatch(Context {
+                hand: self,
+                principal: p,
+                cancel,
+                request_ct,
+                internal_task_id,
+                default_cwd,
+                default_shell_wait_secs,
+            })
+            .await
+    }
+}

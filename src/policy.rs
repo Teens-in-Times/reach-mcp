@@ -28,16 +28,15 @@ impl Prefix {
 
 #[derive(Clone)]
 pub struct Policy {
-    path_mode: crate::auth::PathMode,
+    path_mode: crate::types::PathMode,
     roots: Arc<Vec<Prefix>>,
     display_roots: Arc<Vec<PathBuf>>,
     denied: Arc<Vec<Prefix>>,
 }
 
+pub use crate::util::clean_path;
 #[cfg_attr(not(windows), allow(dead_code))]
-fn has_trailing_dot_or_space(seg: &str) -> bool {
-    seg.ends_with(' ') || (seg.ends_with('.') && seg != "." && seg != "..")
-}
+use crate::util::has_trailing_dot_or_space;
 
 #[cfg(windows)]
 fn is_verbatim_path(path: &Path) -> bool {
@@ -45,29 +44,6 @@ fn is_verbatim_path(path: &Path) -> bool {
         path.components().next(),
         Some(Component::Prefix(p)) if p.kind().is_verbatim()
     )
-}
-
-/// Strip Windows verbatim path prefixes (`\\?\` and `\\?\UNC\`) for clean wire/display paths
-/// while preserving long paths (>= 248 chars) or paths with trailing spaces/dots verbatim.
-pub fn clean_path(path: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let s = path.to_string_lossy();
-        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
-            if unc.len() + 2 < 248 && !unc.split('\\').any(has_trailing_dot_or_space) {
-                return PathBuf::from(format!(r"\\{unc}"));
-            }
-            return path.to_path_buf();
-        }
-        if let Some(rest) = s.strip_prefix(r"\\?\")
-            && rest.len() < 248
-            && rest.as_bytes().get(1) == Some(&b':')
-            && !rest.split('\\').any(has_trailing_dot_or_space)
-        {
-            return PathBuf::from(rest);
-        }
-    }
-    path.to_path_buf()
 }
 
 fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
@@ -333,7 +309,7 @@ fn exe_denied_paths(exe: PathBuf) -> Vec<PathBuf> {
 static CURRENT_EXE_PATHS: LazyLock<Option<Vec<PathBuf>>> =
     LazyLock::new(|| std::env::current_exe().ok().map(exe_denied_paths));
 
-type PolicyCacheKey = (crate::auth::PathMode, Vec<PathBuf>, Vec<PathBuf>);
+type PolicyCacheKey = (crate::types::PathMode, Vec<PathBuf>, Vec<PathBuf>);
 type CachedPolicy = (Arc<Vec<Prefix>>, Arc<Vec<PathBuf>>, Arc<Vec<Prefix>>);
 
 /// Pre-normalized, immutable denied-path set + bounded per-credential policy cache owned by a `Hand`.
@@ -402,7 +378,7 @@ impl BasePolicy {
         config: &crate::Config,
         p: &crate::auth::Principal,
     ) -> PathBuf {
-        if p.path_mode != crate::auth::PathMode::Allow || p.roots.is_empty() {
+        if p.path_mode != crate::types::PathMode::Allow || p.roots.is_empty() {
             return config.default_cwd.clone();
         }
         match Policy::with_base(self, config, p) {
@@ -439,7 +415,7 @@ impl Policy {
         {
             return Some(config.default_cwd.clone());
         }
-        if p.path_mode == crate::auth::PathMode::Allow {
+        if p.path_mode == crate::types::PathMode::Allow {
             return p
                 .roots
                 .iter()
@@ -462,7 +438,7 @@ impl Policy {
         config: &crate::Config,
         p: &crate::auth::Principal,
     ) -> PathBuf {
-        if p.path_mode != crate::auth::PathMode::Allow || p.roots.is_empty() {
+        if p.path_mode != crate::types::PathMode::Allow || p.roots.is_empty() {
             return config.default_cwd.clone();
         }
         self.effective_default_cwd_if_allowed(config, p)
@@ -473,7 +449,7 @@ impl Policy {
     pub fn unrestricted_for_test(root: &Path) -> Self {
         let canon = std::fs::canonicalize(root).unwrap();
         Self {
-            path_mode: crate::auth::PathMode::Allow,
+            path_mode: crate::types::PathMode::Allow,
             display_roots: Arc::new(vec![clean_path(&canon)]),
             roots: Arc::new(vec![Prefix::from_path(&canon)]),
             denied: Arc::new(vec![]),
@@ -490,20 +466,22 @@ impl Policy {
     ) -> Result<Self> {
         let path_mode = p.path_mode;
         let raw_roots: &[PathBuf] = match path_mode {
-            crate::auth::PathMode::Allow => {
+            crate::types::PathMode::Allow => {
                 if p.roots.is_empty() {
                     std::slice::from_ref(&config.default_cwd)
                 } else {
                     p.roots.as_slice()
                 }
             }
-            crate::auth::PathMode::All | crate::auth::PathMode::Deny => &[],
+            crate::types::PathMode::All | crate::types::PathMode::Deny => &[],
         };
         let raw_denied: &[PathBuf] = match path_mode {
             // Defense-in-depth: merge `p.denied_paths` in `Allow` mode too so malformed
             // credentials carrying both `roots` and `denied_paths` still fail closed.
-            crate::auth::PathMode::Deny | crate::auth::PathMode::Allow => p.denied_paths.as_slice(),
-            crate::auth::PathMode::All => &[],
+            crate::types::PathMode::Deny | crate::types::PathMode::Allow => {
+                p.denied_paths.as_slice()
+            }
+            crate::types::PathMode::All => &[],
         };
         let cache_key = (path_mode, raw_roots.to_vec(), raw_denied.to_vec());
         if let Some((roots, display_roots, denied)) =
@@ -564,7 +542,7 @@ impl Policy {
         if actual.parent().is_none() {
             return Ok(true);
         }
-        if self.path_mode != crate::auth::PathMode::Allow {
+        if self.path_mode != crate::types::PathMode::Allow {
             return Ok(false);
         }
         let key = path_key(&actual);
@@ -579,7 +557,7 @@ impl Policy {
                 "Choose a path outside denied directories and protected executor data.",
             ));
         }
-        if self.path_mode == crate::auth::PathMode::Allow
+        if self.path_mode == crate::types::PathMode::Allow
             && !self.roots.iter().any(|root| root.contains(&key))
         {
             let granted = self
@@ -651,7 +629,7 @@ impl Policy {
     }
     pub fn allows_walk(&self, path: &Path) -> bool {
         let key = path_key(path);
-        let in_roots = self.path_mode != crate::auth::PathMode::Allow
+        let in_roots = self.path_mode != crate::types::PathMode::Allow
             || self.roots.iter().any(|root| root.contains(&key));
         in_roots && !self.denied.iter().any(|denied| denied.contains(&key))
     }
@@ -660,7 +638,7 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::PathMode;
+    use crate::types::PathMode;
 
     fn test_config(project: &Path, state: &Path, auth: &Path) -> crate::Config {
         crate::Config {
@@ -1083,18 +1061,18 @@ mod tests {
         // 4. Config prompt mode precedence and host_label validation.
         assert_eq!(
             cfg.resolve_prompt_mode(None, None),
-            crate::config::PromptMode::Code
+            crate::types::PromptMode::Code
         );
         assert_eq!(
-            cfg.resolve_prompt_mode(None, Some(crate::config::PromptMode::Remote)),
-            crate::config::PromptMode::Remote
+            cfg.resolve_prompt_mode(None, Some(crate::types::PromptMode::Remote)),
+            crate::types::PromptMode::Remote
         );
         assert_eq!(
             cfg.resolve_prompt_mode(
-                Some(crate::config::PromptMode::Code),
-                Some(crate::config::PromptMode::Remote)
+                Some(crate::types::PromptMode::Code),
+                Some(crate::types::PromptMode::Remote)
             ),
-            crate::config::PromptMode::Code
+            crate::types::PromptMode::Code
         );
         let mut bad_cfg = cfg.clone();
         bad_cfg.host_label = Some("bad`label".into());

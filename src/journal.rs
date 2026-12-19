@@ -1,13 +1,12 @@
 //! Durable before-images precede workspace writes. Recovery is explicit and version-guarded.
 //! A journal is recovery material, not evidence of crash-atomic filesystem mutation.
+use crate::util::hash;
 use crate::{
     changes::{self, Change, Receipt},
-    config::Durability,
     error::{Code, Failure, Result},
-    files::hash,
     policy::Policy,
+    types::Durability,
 };
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -21,17 +20,7 @@ const INLINE_BEFORE_FILE_LIMIT: usize = 256 * 1024;
 const INLINE_BEFORE_TOTAL_LIMIT: usize = 512 * 1024;
 const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
-#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Version {
-    Absent,
-    Present { sha256: String },
-}
-impl Version {
-    pub fn of(bytes: Option<&[u8]>) -> Self {
-        bytes.map_or(Self::Absent, |b| Self::Present { sha256: hash(b) })
-    }
-}
+pub use crate::types::Version;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Entry {
     path: PathBuf,
@@ -445,6 +434,7 @@ fn prepare(root: &Path, id: Uuid, owner: &str, changes: &[Change]) -> Result<Man
     Ok(prepare_inner(root, id, owner, changes, Durability::Balanced)?.manifest)
 }
 
+#[cfg(test)]
 pub fn commit(root: &Path, id: Uuid, owner: &str, changes: &[Change]) -> Result<Commit> {
     commit_with_durability(root, id, owner, changes, Durability::Balanced)
 }
@@ -605,7 +595,7 @@ pub fn inspect(root: &Path, id: Uuid, owner: &str, policy: &Policy) -> Result<In
         let target = policy.check_canonical_no_follow_leaf(&f.path)?;
         let current = Version::of(changes::bytes_no_follow_leaf(&target)?.as_deref());
         files.push(InspectedFile {
-            path: crate::policy::clean_path(&target),
+            path: crate::util::clean_path(&target),
             matches_before: f.before == current,
             matches_proposed: f.proposed == current,
             before: f.before,

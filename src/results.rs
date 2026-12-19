@@ -8,7 +8,7 @@ use crate::{
     operation::Kind,
     terminal,
 };
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Serialize, Serializer};
 use std::path::PathBuf;
 
 fn phase_error(phase: &Phase) -> Option<Failure> {
@@ -71,49 +71,7 @@ fn project_wire_files(
     (projected, sha256, outcome)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CommandOutput {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pid: Option<u32>,
-    #[serde(default)]
-    pub stdout: String,
-    #[serde(default)]
-    pub stderr: String,
-    /// Rolling tail snippet captured when stdout exceeded the head preview cap.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stdout_tail: Option<String>,
-    /// Rolling tail snippet captured when stderr exceeded the head preview cap.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stderr_tail: Option<String>,
-    pub stdout_bytes: u64,
-    pub stderr_bytes: u64,
-    pub stdout_stored: u64,
-    pub stderr_stored: u64,
-    pub stdout_next_offset: u64,
-    pub stderr_next_offset: u64,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub stdout_encoding_errors: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub stderr_encoding_errors: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub output_truncated: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub logs_truncated: bool,
-    /// Auto-attached bounded source snippets referenced by a non-zero exit (with 16-hex SHA-256).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub error_context: Vec<crate::context::ErrorSnippet>,
-    /// Concise deterministic diagnostic hint for cross-shell syntax misuse or missing POSIX tools.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hint: Option<String>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum TaskOutput {
-    Command(Box<CommandOutput>),
-    Files(Receipt),
-}
+pub use crate::jobs::{CommandOutput, TaskOutput};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct WireFileReceipt {
@@ -133,7 +91,7 @@ impl WireFileReceipt {
     fn from_internal(f: &FileReceipt, cwd: Option<&WireCwd>) -> Self {
         let path = match cwd {
             Some(c) => crate::files::wire_path_pre(c, &f.path),
-            None => crate::policy::clean_path(&f.path),
+            None => crate::util::clean_path(&f.path),
         };
         Self {
             path,
@@ -545,6 +503,76 @@ pub fn recovery_failed(r: &RecoveryReply) -> bool {
     match r {
         RecoveryReply::Inspection(_) => false,
         RecoveryReply::Mutation(r) => r.failed(),
+    }
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum Reply {
+    Read(crate::files::ReadEntry),
+    ReadMany(crate::files::ReadBatch),
+    Glob(crate::files::SearchResult),
+    Grep(crate::files::SearchResult),
+    Shell(ShellReply),
+    Tasks(TasksReply),
+    Cancel(CancelReply),
+    Poll(crate::jobs::PollReport),
+    Input(InputReceipt),
+    Info(Info),
+    TerminalOpen(terminal::Record),
+    TerminalRead(terminal::ReadReceipt),
+    TerminalInput(terminal::InputReceipt),
+    TerminalResize(terminal::Record),
+    TerminalClose(terminal::Record),
+    Terminals(TerminalList),
+    Recover(RecoveryReply),
+    Write(MutationReply),
+    Edit(MutationReply),
+    ApplyPatch(MutationReply),
+    Delete(MutationReply),
+    Rename(MutationReply),
+}
+
+impl Reply {
+    pub fn execution_failed(&self) -> bool {
+        match self {
+            Self::Shell(r) => shell_failed(r),
+            Self::TerminalOpen(r) | Self::TerminalClose(r) => terminal_failed(r),
+            Self::TerminalInput(r) => terminal_input_failed(r),
+            Self::Recover(r) => recovery_failed(r),
+            Self::Write(r)
+            | Self::Edit(r)
+            | Self::ApplyPatch(r)
+            | Self::Delete(r)
+            | Self::Rename(r) => r.failed(),
+            Self::Read(_)
+            | Self::ReadMany(_)
+            | Self::Glob(_)
+            | Self::Grep(_)
+            | Self::Tasks(_)
+            | Self::Cancel(_)
+            | Self::Poll(_)
+            | Self::Input(_)
+            | Self::Info(_)
+            | Self::TerminalRead(_)
+            | Self::TerminalResize(_)
+            | Self::Terminals(_) => false,
+        }
+    }
+
+    pub fn images(&self) -> Vec<&crate::image::Image> {
+        match self {
+            Self::Read(crate::files::ReadEntry::Image(i)) => vec![i],
+            Self::ReadMany(batch) => batch
+                .files
+                .iter()
+                .filter_map(|e| match e {
+                    crate::files::ReadEntry::Image(i) => Some(i),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 }
 

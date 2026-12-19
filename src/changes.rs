@@ -2,9 +2,9 @@
 //! Windows holds non-sharing handles through commit and rollback. Existing files
 //! are updated through those handles; this is NOT crash-atomic replacement.
 use crate::{
-    config::Durability,
     error::{Code, Failure, Result},
-    files::hash,
+    types::Durability,
+    util::hash,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -332,16 +332,9 @@ pub(crate) fn exclusively_held() -> Failure {
         "Retry after the commit finishes; inspect Tasks for the owning task.",
     )
 }
-pub const SHORT_HASH_LEN: usize = 8;
-pub const WIRE_HASH_LEN: usize = 16;
-
-pub fn short_hash(full: &str) -> &str {
-    &full[..full.len().min(SHORT_HASH_LEN)]
-}
-
-pub fn wire_hash(full: &str) -> &str {
-    &full[..full.len().min(WIRE_HASH_LEN)]
-}
+#[cfg(test)]
+pub use crate::util::WIRE_HASH_LEN;
+pub use crate::util::{SHORT_HASH_LEN, short_hash, wire_hash};
 /// Verify optimistic-concurrency version guard. Accepts either a full 64-char SHA-256
 /// or a short 8+ hex character prefix (32+ bits of entropy).
 pub fn verify(expected: &str, bytes: &[u8]) -> Result<()> {
@@ -419,7 +412,7 @@ impl Change {
             ),
         };
         Ok(FileReceipt {
-            path: crate::policy::clean_path(&self.path),
+            path: crate::util::clean_path(&self.path),
             before_sha256,
             sha256,
             outcome: Outcome::Planned,

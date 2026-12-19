@@ -1,7 +1,7 @@
 //! A continuously drained, bounded PTY stream and a real VT screen model.
 use crate::{
     error::{Code, Failure, Result},
-    files::hash,
+    util::hash,
 };
 use base64::Engine;
 use serde::Serialize;

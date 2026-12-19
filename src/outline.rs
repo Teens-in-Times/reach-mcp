@@ -4,7 +4,7 @@
 //! heading/section outlines for Markdown and TOML.
 use crate::{
     error::{Code, Failure, Result},
-    files::OutlineSymbol,
+    types::OutlineSymbol,
 };
 #[cfg(feature = "ast")]
 use std::cell::RefCell;
@@ -100,6 +100,7 @@ pub fn extract(path: &Path, source: &str) -> Result<ParsedOutline> {
 
 /// Resolve a symbol query (e.g. `open`, `Hand::open`, `MyClass.run`) to a 1-based inclusive
 /// `(start_line, end_line)` range, automatically including contiguous leading doc comments.
+#[cfg(test)]
 pub fn resolve_symbol(path: &Path, source: &str, query: &str) -> Result<(usize, usize)> {
     let q = query.trim();
     if q.is_empty() {
@@ -189,7 +190,7 @@ pub fn resolve_symbol_in(
             Code::NotFound,
             format!(
                 "Symbol `{q}` not found in {} ({} symbols indexed)",
-                crate::policy::clean_path(path).display(),
+                crate::util::clean_path(path).display(),
                 parsed.symbols.len()
             ),
             "Use Read with `outline: true` to list available symbols and line ranges.",

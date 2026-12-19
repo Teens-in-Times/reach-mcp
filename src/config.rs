@@ -3,29 +3,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::PathBuf, sync::LazyLock};
 
-/// Which shell implements the Shell tool and default TerminalOpen.
-/// `Auto` prefers `pwsh` (PowerShell 7+) on Windows, falling back to `powershell` (5.1)
-/// and then `cmd`; on non-Windows it selects `bash`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum ShellKind {
-    #[default]
-    Auto,
-    Pwsh,
-    Powershell,
-    Cmd,
-    Bash,
-}
+pub use crate::types::{Durability, ExecLimits, JsEngine, PromptMode, ShellKind};
+
 impl ShellKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Pwsh => "pwsh",
-            Self::Powershell => "powershell",
-            Self::Cmd => "cmd",
-            Self::Bash => "bash",
-        }
-    }
     /// Resolve `Auto` to a concrete shell installed on this host.
     pub fn resolve(self) -> Self {
         if self != Self::Auto {
@@ -33,7 +13,7 @@ impl ShellKind {
         }
         #[cfg(windows)]
         {
-            let detected = detected_shells();
+            let detected = crate::config::detected_shells();
             if detected.pwsh {
                 Self::Pwsh
             } else if detected.powershell {
@@ -183,128 +163,6 @@ static DETECTED_SHELLS: LazyLock<DetectedShells> = LazyLock::new(|| {
 
 pub fn detected_shells() -> &'static DetectedShells {
     &DETECTED_SHELLS
-}
-
-fn default_max_processes() -> u32 {
-    256
-}
-/// Resource and privilege guardrails enforced via native Windows Job Objects / restricted tokens.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExecLimits {
-    /// Max concurrent processes inside one Shell/Terminal job (fork-bomb guard; 0 disables).
-    #[serde(default = "default_max_processes")]
-    pub max_processes: u32,
-    /// Optional total memory cap in MiB for one Shell/Terminal job.
-    #[serde(default)]
-    pub max_memory_mb: Option<u64>,
-    /// Windows: drop privileges via `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)` when spawning commands.
-    #[serde(default)]
-    pub restricted_token: bool,
-}
-impl Default for ExecLimits {
-    fn default() -> Self {
-        Self {
-            max_processes: default_max_processes(),
-            max_memory_mb: None,
-            restricted_token: false,
-        }
-    }
-}
-
-/// Controls `FlushFileBuffers` / `fsync` timing for task ledger, recovery journal, and file commits.
-/// - `Balanced` (default): writes hit the OS kernel page cache immediately (survives `SIGKILL` /
-///   process crashes with atomic temp-file + `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` on Windows),
-///   skipping synchronous per-write `FlushFileBuffers` / `sync_all()`.
-/// - `Strict`: synchronous `sync_all()` on every durability barrier for abrupt OS power-loss safety.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Durability {
-    #[default]
-    Balanced,
-    Strict,
-}
-
-impl Durability {
-    #[inline]
-    pub fn is_strict(self) -> bool {
-        matches!(self, Self::Strict)
-    }
-}
-
-/// Embedded JavaScript engine for Code Mode (`Explore` / `Exec`).
-/// - `QuickJs` (default): in-process QuickJS-NG with hard 64 MiB memory limit, zero subprocess/conhost
-///   overhead, and sub-millisecond cold start.
-/// - `V8`: isolated V8 worker subprocess pool for full V8 JIT performance on heavy compute scripts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub enum JsEngine {
-    #[serde(rename = "quickjs", alias = "quick-js", alias = "quick_js")]
-    QuickJs,
-    #[serde(rename = "v8")]
-    V8,
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for JsEngine {
-    fn default() -> Self {
-        #[cfg(feature = "js-quickjs")]
-        {
-            Self::QuickJs
-        }
-        #[cfg(all(not(feature = "js-quickjs"), feature = "js-v8"))]
-        {
-            Self::V8
-        }
-        #[cfg(not(any(feature = "js-quickjs", feature = "js-v8")))]
-        {
-            Self::QuickJs
-        }
-    }
-}
-
-impl JsEngine {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::QuickJs => "quickjs",
-            Self::V8 => "v8",
-        }
-    }
-
-    pub fn is_compiled(self) -> bool {
-        match self {
-            Self::QuickJs => cfg!(feature = "js-quickjs"),
-            Self::V8 => cfg!(feature = "js-v8"),
-        }
-    }
-}
-
-/// Effective prompt framing sent to an MCP client during `initialize` and `tools/list`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum PromptMode {
-    /// Local Code Mode on the client's machine (batch multi-step JS workflows).
-    #[default]
-    #[serde(alias = "local")]
-    Code,
-    /// Remote Host Operation + Code Mode (host is NOT the client machine).
-    Remote,
-}
-
-impl PromptMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Code => "code",
-            Self::Remote => "remote",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "code" | "local" => Some(Self::Code),
-            "remote" => Some(Self::Remote),
-            _ => None,
-        }
-    }
 }
 
 /// Server-level default prompt mode (`config.json`).
@@ -498,8 +356,8 @@ impl Config {
             );
         }
         if let Some(tokens) = self.default_max_output_tokens {
-            let min = crate::code_mode::schema::MIN_MAX_OUTPUT_TOKENS;
-            let max = crate::code_mode::schema::MAX_MAX_OUTPUT_TOKENS;
+            let min = crate::types::MIN_MAX_OUTPUT_TOKENS;
+            let max = crate::types::MAX_MAX_OUTPUT_TOKENS;
             anyhow::ensure!(
                 (min..=max).contains(&tokens),
                 "default_max_output_tokens must be in {min}..={max}, got {tokens}"

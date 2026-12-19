@@ -5,10 +5,7 @@ use image::{
     imageops::FilterType, metadata::Orientation,
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    io::{Cursor, Read},
-    path::PathBuf,
-};
+use std::{io::Cursor, path::PathBuf};
 
 pub const DEFAULT_MAX_DIM: u32 = 1568;
 const MAX_WIRE_BYTES: usize = 8 * 1024 * 1024;
@@ -179,10 +176,9 @@ fn reencode_image(processed: DynamicImage) -> Option<(Vec<u8>, &'static str)> {
     Some((encoded, mime))
 }
 
-pub fn load_open(path: PathBuf, file: std::fs::File) -> Result<Image> {
-    load_open_with_options(path, file, Options::default())
-}
-
+#[cfg(test)]
+use std::io::Read;
+#[cfg(test)]
 pub fn load_open_with_options(path: PathBuf, file: std::fs::File, opts: Options) -> Result<Image> {
     let read_cap = opts.read_cap();
     let cap = file
@@ -205,7 +201,7 @@ pub fn load_bytes_with_options(path: PathBuf, raw: Vec<u8>, opts: Options) -> Re
     let orig_mime = detect_mime(&raw).ok_or_else(|| {
         Failure::invalid("Unsupported image signature; use PNG, JPEG, GIF or WebP")
     })?;
-    let sha256 = crate::files::hash(&raw);
+    let sha256 = crate::util::hash(&raw);
 
     let mut out_bytes = raw;
     let mut out_mime = orig_mime.to_owned();
@@ -267,7 +263,7 @@ pub fn load_bytes_with_options(path: PathBuf, raw: Vec<u8>, opts: Options) -> Re
     }
 
     Ok(Image {
-        path: crate::policy::clean_path(&path),
+        path: crate::util::clean_path(&path),
         mime_type: out_mime,
         bytes: out_bytes.len(),
         sha256,

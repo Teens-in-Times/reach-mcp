@@ -99,7 +99,7 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
     let inp_res = hand
         .code_mode
         .execute(
-            hand.clone(),
+            std::sync::Arc::new(hand.clone()),
             ro.clone(),
             true,
             ExecArgs {
@@ -133,7 +133,7 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
     let ctrl_err = hand
         .code_mode
         .execute(
-            hand.clone(),
+            std::sync::Arc::new(hand.clone()),
             ro.clone(),
             true,
             ExecArgs {
@@ -152,7 +152,7 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
     let first = hand
         .code_mode
         .execute(
-            hand.clone(),
+            std::sync::Arc::new(hand.clone()),
             rw.clone(),
             true,
             ExecArgs {
@@ -183,7 +183,7 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
     let second = hand
         .code_mode
         .execute(
-            hand.clone(),
+            std::sync::Arc::new(hand.clone()),
             rw.clone(),
             true,
             ExecArgs {
@@ -210,7 +210,7 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
     let other_p = hand
         .code_mode
         .execute(
-            hand.clone(),
+            std::sync::Arc::new(hand.clone()),
             ro.clone(),
             true,
             ExecArgs {
@@ -229,7 +229,7 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
     let crashed = hand
         .code_mode
         .execute(
-            hand.clone(),
+            std::sync::Arc::new(hand.clone()),
             ro.clone(),
             true,
             ExecArgs {
@@ -262,7 +262,7 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
     let after = hand
         .code_mode
         .execute(
-            hand.clone(),
+            std::sync::Arc::new(hand.clone()),
             ro.clone(),
             true,
             ExecArgs {
@@ -281,7 +281,7 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
     let rab = hand
         .code_mode
         .execute(
-            hand.clone(),
+            std::sync::Arc::new(hand.clone()),
             ro.clone(),
             true,
             ExecArgs {
@@ -308,7 +308,7 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
     let running = hand
         .code_mode
         .execute(
-            hand.clone(),
+            std::sync::Arc::new(hand.clone()),
             rw.clone(),
             false,
             ExecArgs {
@@ -416,7 +416,7 @@ async fn worker_preserves_inputs_order_flushes_before_yield_and_isolates_credent
     let ordered = hand
         .code_mode
         .execute(
-            hand.clone(),
+            std::sync::Arc::new(hand.clone()),
             p1.clone(),
             false,
             ExecArgs {
@@ -453,7 +453,7 @@ async fn worker_preserves_inputs_order_flushes_before_yield_and_isolates_credent
     let yielded = hand
         .code_mode
         .execute(
-            hand.clone(),
+            std::sync::Arc::new(hand.clone()),
             p1.clone(),
             false,
             ExecArgs {
@@ -493,7 +493,7 @@ async fn worker_preserves_inputs_order_flushes_before_yield_and_isolates_credent
     let w1 = hand
         .code_mode
         .execute(
-            hand.clone(),
+            std::sync::Arc::new(hand.clone()),
             p1.clone(),
             false,
             ExecArgs {
@@ -509,7 +509,7 @@ async fn worker_preserves_inputs_order_flushes_before_yield_and_isolates_credent
     let r2 = hand
         .code_mode
         .execute(
-            hand.clone(),
+            std::sync::Arc::new(hand.clone()),
             p2.clone(),
             false,
             ExecArgs {

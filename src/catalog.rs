@@ -4,263 +4,16 @@ const TASKS_DESCRIPTION: &str = "List recent tasks (omit `task_id`) or poll stat
 const CANCEL_DESCRIPTION: &str =
     "Stop a running cell (`cell_id`) or durable task (`task_id`). Pass exactly one.";
 
+pub use crate::operation::typed_tool;
+pub use crate::types::format_mode_tag;
 use crate::{
     auth::Principal,
     code_mode::{self, ExecArgs, ToolSpecEntry, WaitArgs},
-    operation::{Operation, OuterCancelArgs, OuterTasksArgs},
+    operation::{Operation, OperationKind, OuterCancelArgs, OuterTasksArgs},
 };
 use rmcp::model::Tool;
-use schemars::JsonSchema;
-use serde_json::{Map, Value, json};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt::Write,
-    sync::LazyLock,
-};
-
-fn def_ref_name(map: &Map<String, Value>) -> Option<&str> {
-    map.get("$ref")
-        .and_then(Value::as_str)
-        .and_then(|r| r.strip_prefix("#/$defs/"))
-}
-
-fn count_def_refs(node: &Value, counts: &mut BTreeMap<String, usize>) {
-    match node {
-        Value::Object(map) => {
-            if let Some(def_name) = def_ref_name(map) {
-                *counts.entry(def_name.to_owned()).or_insert(0) += 1;
-            }
-            for v in map.values() {
-                count_def_refs(v, counts);
-            }
-        }
-        Value::Array(arr) => {
-            for v in arr {
-                count_def_refs(v, counts);
-            }
-        }
-        _ => {}
-    }
-}
-
-struct DefInliner<'a> {
-    defs: &'a Map<String, Value>,
-    ref_counts: BTreeMap<String, usize>,
-    visiting: BTreeSet<String>,
-    kept_refs: BTreeSet<String>,
-}
-
-impl<'a> DefInliner<'a> {
-    fn try_inline_ref(&mut self, node: &mut Value) -> bool {
-        let Some(def_name) = node.as_object().and_then(def_ref_name).map(str::to_owned) else {
-            return false;
-        };
-        let Some(target) = self.defs.get(&def_name) else {
-            return false;
-        };
-        let single_use = self.ref_counts.get(&def_name).copied().unwrap_or(0) <= 1;
-        if single_use && self.visiting.insert(def_name.clone()) {
-            let mut resolved = target.clone();
-            self.inline(&mut resolved);
-            self.visiting.remove(&def_name);
-            match (node, resolved) {
-                (Value::Object(map), Value::Object(mut resolved_map)) => {
-                    map.remove("$ref");
-                    for (k, mut v) in std::mem::take(map) {
-                        self.inline(&mut v);
-                        resolved_map.insert(k, v);
-                    }
-                    *map = resolved_map;
-                }
-                (slot, resolved) => *slot = resolved,
-            }
-            true
-        } else {
-            self.kept_refs.insert(def_name);
-            false
-        }
-    }
-
-    fn inline(&mut self, node: &mut Value) {
-        match node {
-            Value::Object(_) => {
-                if self.try_inline_ref(node) {
-                    return;
-                }
-                if let Value::Object(map) = node {
-                    for v in map.values_mut() {
-                        self.inline(v);
-                    }
-                }
-            }
-            Value::Array(arr) => {
-                for v in arr {
-                    self.inline(v);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn inline_and_prune_defs(root: &mut Map<String, Value>, defs: Map<String, Value>) {
-    let mut ref_counts = BTreeMap::new();
-    for v in root.values() {
-        count_def_refs(v, &mut ref_counts);
-    }
-    for v in defs.values() {
-        count_def_refs(v, &mut ref_counts);
-    }
-    let mut inliner = DefInliner {
-        defs: &defs,
-        ref_counts,
-        visiting: BTreeSet::new(),
-        kept_refs: BTreeSet::new(),
-    };
-    for v in root.values_mut() {
-        inliner.inline(v);
-    }
-    let mut remaining = Map::new();
-    let mut processed = BTreeSet::new();
-    while let Some(name) = inliner
-        .kept_refs
-        .iter()
-        .find(|k| !processed.contains(*k))
-        .cloned()
-    {
-        processed.insert(name.clone());
-        if let Some(mut def_val) = defs.get(&name).cloned() {
-            inliner.visiting.insert(name.clone());
-            inliner.inline(&mut def_val);
-            inliner.visiting.remove(&name);
-            remaining.insert(name, def_val);
-        }
-    }
-    if !remaining.is_empty() {
-        root.insert("$defs".to_string(), Value::Object(remaining));
-    }
-}
-
-fn simplify_optional_property(prop: &mut Value) {
-    let Some(map) = prop.as_object_mut() else {
-        return;
-    };
-    // Remove noisy `"default": false` and `"default": []` on optional properties.
-    if let Some(def) = map.get("default") {
-        let noisy = def.is_null()
-            || def == &Value::Bool(false)
-            || def.as_array().is_some_and(Vec::is_empty);
-        if noisy {
-            map.remove("default");
-        }
-    }
-    // Fold `"type": ["T", "null"]` -> `"type": "T"`.
-    if let Some(arr) = map.get("type").and_then(Value::as_array) {
-        let non_null: Vec<Value> = arr
-            .iter()
-            .filter(|v| v.as_str() != Some("null"))
-            .cloned()
-            .collect();
-        if non_null.len() == 1 && arr.len() == 2 {
-            map.insert("type".to_string(), non_null.into_iter().next().unwrap());
-        }
-    }
-    // Fold `"anyOf": [X, {"type": "null"}]` -> merge `X` into the property map.
-    if let Some(arr) = map.get("anyOf").and_then(Value::as_array) {
-        let non_null: Vec<&Value> = arr
-            .iter()
-            .filter(|v| {
-                !(v.as_object().is_some_and(|o| {
-                    o.len() == 1 && o.get("type").and_then(Value::as_str) == Some("null")
-                }))
-            })
-            .collect();
-        if non_null.len() == 1
-            && arr.len() == 2
-            && let Some(inner_obj) = non_null[0].as_object().cloned()
-        {
-            map.remove("anyOf");
-            for (k, v) in inner_obj {
-                map.entry(k).or_insert(v);
-            }
-        }
-    }
-}
-
-fn strip_redundant_schema_fields(node: &mut Value) {
-    match node {
-        Value::Object(map) => {
-            if map.get("default").is_some_and(Value::is_null) {
-                map.remove("default");
-            }
-            if map
-                .get("format")
-                .and_then(Value::as_str)
-                .is_some_and(|f| matches!(f, "uint" | "uint64" | "uint32" | "uint16" | "uint8"))
-            {
-                map.remove("format");
-            }
-            let required: BTreeSet<String> = map
-                .get("required")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
-            if let Some(Value::Object(props)) = map.get_mut("properties") {
-                for (name, prop_val) in props.iter_mut() {
-                    if !required.contains(name) {
-                        simplify_optional_property(prop_val);
-                    }
-                }
-            }
-            for v in map.values_mut() {
-                strip_redundant_schema_fields(v);
-            }
-        }
-        Value::Array(arr) => {
-            for v in arr {
-                strip_redundant_schema_fields(v);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn clean_schema(schema: &mut Value) {
-    if let Some(root) = schema.as_object_mut() {
-        root.remove("$schema");
-        root.remove("title");
-        if let Some(Value::Object(defs)) = root.remove("$defs") {
-            inline_and_prune_defs(root, defs);
-        }
-    }
-    strip_redundant_schema_fields(schema);
-}
-
-pub fn typed_tool<T: JsonSchema>(
-    name: &str,
-    description: &str,
-    read_only: bool,
-    open_world: bool,
-) -> Tool {
-    let mut schema = serde_json::to_value(schemars::schema_for!(T)).expect("generated schema");
-    clean_schema(&mut schema);
-    serde_json::from_value(json!({
-        "name": name,
-        "description": description,
-        "inputSchema": schema,
-        "annotations": {
-            "readOnlyHint": read_only,
-            "destructiveHint": !read_only,
-            "openWorldHint": open_world
-        }
-    }))
-    .expect("generated tool")
-}
+use serde_json::Value;
+use std::{fmt::Write, sync::LazyLock};
 
 static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(Operation::definitions);
 static ALL_SPECS: LazyLock<Vec<ToolSpecEntry>> =
@@ -357,7 +110,8 @@ pub fn exposed_with_env_and_mode(
     }
     if has_exec {
         let rw_specs = specs_for(p, false);
-        let open_world = p.allows("Shell") || p.allows("TerminalOpen");
+        let open_world = p.allows(OperationKind::Shell.as_str())
+            || p.allows(OperationKind::TerminalOpen.as_str());
         let exec_desc = if ro_specs.is_empty() {
             code_mode::render_tool_description_with_env_and_mode(
                 "Exec",
@@ -384,7 +138,7 @@ pub fn exposed_with_env_and_mode(
             false,
         ));
     }
-    if p.allows("Tasks") || p.allows("Poll") {
+    if p.allows(OperationKind::Tasks.as_str()) || p.allows(OperationKind::Poll.as_str()) {
         out.push(typed_tool::<OuterTasksArgs>(
             "Tasks",
             TASKS_DESCRIPTION,
@@ -392,7 +146,7 @@ pub fn exposed_with_env_and_mode(
             false,
         ));
     }
-    if has_code_mode || p.allows("Cancel") {
+    if has_code_mode || p.allows(OperationKind::Cancel.as_str()) {
         out.push(typed_tool::<OuterCancelArgs>(
             "Cancel",
             CANCEL_DESCRIPTION,
@@ -409,8 +163,14 @@ pub fn exposes(p: &Principal, name: &str) -> bool {
         "Explore" => has_readonly_scope(p),
         "Exec" => has_mutating_scope(p),
         "Wait" => has_readonly_scope(p) || has_mutating_scope(p),
-        "Tasks" => p.allows("Tasks") || p.allows("Poll"),
-        "Cancel" => has_readonly_scope(p) || has_mutating_scope(p) || p.allows("Cancel"),
+        "Tasks" => {
+            p.allows(OperationKind::Tasks.as_str()) || p.allows(OperationKind::Poll.as_str())
+        }
+        "Cancel" => {
+            has_readonly_scope(p)
+                || has_mutating_scope(p)
+                || p.allows(OperationKind::Cancel.as_str())
+        }
         _ => false,
     }
 }
@@ -435,25 +195,6 @@ pub fn signature(name: &str) -> Option<String> {
         .iter()
         .find(|t| t.name == name)
         .map(signature_for_tool)
-}
-
-pub(crate) fn format_mode_tag(
-    mode: crate::config::PromptMode,
-    host_label: Option<&str>,
-    client_phrase: &str,
-) -> String {
-    match mode {
-        crate::config::PromptMode::Code => "local Code Mode".to_owned(),
-        crate::config::PromptMode::Remote => {
-            match host_label
-                .map(crate::util::sanitize_host_label)
-                .filter(|s| !s.is_empty())
-            {
-                Some(label) => format!("remote host `{label}`, {client_phrase}"),
-                None => format!("remote host, {client_phrase}"),
-            }
-        }
-    }
 }
 
 pub fn guide(p: &Principal, cwd: &std::path::Path, shell: crate::ShellKind) -> String {
@@ -491,8 +232,8 @@ pub fn guide_with_mode(
     );
     let has_exec = exposes(p, "Exec");
     let has_tasks = exposes(p, "Tasks");
-    let has_shell = p.allows("Shell");
-    let has_terminal = p.allows("TerminalOpen");
+    let has_shell = p.allows(OperationKind::Shell.as_str());
+    let has_terminal = p.allows(OperationKind::TerminalOpen.as_str());
     let tasks_suffix = if has_tasks { ", `Tasks`" } else { "" };
     let entry = match (mode, has_exec) {
         (crate::config::PromptMode::Code, true) => format!(
@@ -994,22 +735,42 @@ mod tests {
         }
 
         // Single-use $defs are inlined while multi-referenced $defs stay factored.
-        let mut synthetic = json!({
-            "type": "object",
-            "$defs": {
-                "Once": { "type": "string", "enum": ["a", "b"] },
-                "Shared": { "type": "object", "properties": { "x": { "type": "integer", "format": "uint64" } } }
-            },
-            "properties": {
-                "one": { "$ref": "#/$defs/Once" },
-                "first": { "$ref": "#/$defs/Shared" },
-                "second": { "$ref": "#/$defs/Shared" }
-            }
-        });
-        clean_schema(&mut synthetic);
-        assert!(synthetic["$defs"].get("Once").is_none(), "{synthetic}");
-        assert!(synthetic["$defs"].get("Shared").is_some(), "{synthetic}");
-        assert_eq!(synthetic["properties"]["one"]["enum"], json!(["a", "b"]));
+        use schemars::JsonSchema;
+        #[derive(JsonSchema)]
+        #[allow(dead_code)]
+        enum Once {
+            A,
+            B,
+        }
+        #[derive(JsonSchema)]
+        #[allow(dead_code)]
+        struct Shared {
+            x: u64,
+        }
+        #[derive(JsonSchema)]
+        #[allow(dead_code)]
+        struct Synthetic {
+            one: Once,
+            first: Shared,
+            second: Shared,
+        }
+        let synthetic_tool = typed_tool::<Synthetic>("Synthetic", "test", true, false);
+        let synthetic = Value::Object((*synthetic_tool.input_schema).clone());
+        assert!(
+            synthetic.get("$defs").and_then(|d| d.get("Once")).is_none(),
+            "{synthetic}"
+        );
+        assert!(
+            synthetic
+                .get("$defs")
+                .and_then(|d| d.get("Shared"))
+                .is_some(),
+            "{synthetic}"
+        );
+        assert_eq!(
+            synthetic["properties"]["one"]["enum"],
+            serde_json::json!(["A", "B"])
+        );
         assert_eq!(synthetic["properties"]["first"]["$ref"], "#/$defs/Shared");
         assert!(
             synthetic["$defs"]["Shared"]["properties"]["x"]

@@ -6,12 +6,15 @@ credentials and checks principal ownership; no MCP session ID supplies authority
 
 ## One contract and one executor
 
-`operation.rs` is the registry of operation names, Rust parameter/result types,
-permissions, annotations, descriptions and handler/planner bindings. The registry
-macro derives `Operation`, `Kind`, typed `Reply`, file-mutation dispatch, schema
-discovery and typed execution dispatch. Add an argument type and handler/planner,
-then register it once. There is no second handwritten signature list, permission
-map, schema validator or separate outer execution implementation.
+`src/operation.rs` is the single source of truth (SSOT) for `OperationKind`,
+operation names, Rust parameter/result types, permissions, annotations and
+descriptions. The registry macro derives `Operation`, `OperationKind`
+(re-exported as `Kind`), tool definitions via `typed_tool`, and metadata helpers.
+Typed `Reply` lives in `src/results.rs`, decoding lives in `src/normalize.rs`,
+and `Mutation::plan` / `Operation::dispatch` live in `src/engine/dispatch.rs`.
+Add an argument type and handler/planner, then register it once. There is no
+second handwritten signature list, permission map, schema validator or separate
+outer execution implementation.
 
 Serde decodes the same types Schemars inspects. Tagged sums distinguish create,
 replace and append with different required fields. Bounded number/sequence types
@@ -35,6 +38,42 @@ assembly, provider caching or whether a host uses initialization instructions.
 unauthorized calls return a rejected tool result. Accepted asynchronous operations
 return durable task states, including typed execution errors and optional partial
 outcomes. A failed Tasks/Poll observation is distinct from the original job failing.
+
+## Layered module architecture
+
+Dependencies flow strictly downward along an acyclic layered DAG, verified by
+`tests/arch_fitness.rs`:
+
+- **L0 — Foundations**: `types`, `util`, `config`, `error`
+- **L1 — Subsystems**: `policy`, `auth`, `audit`, `changes`, `files`, `jobs`,
+  `terminal`, `process` (plus `context`, `image`, `journal`, `outline`, `patch`,
+  `terminal_output`, `windows_pty`)
+- **L2 — Contracts & normalization**: `operation` (`OperationKind` SSOT),
+  `results` (`Reply`), `normalize` (`Operation::decode*`)
+- **L3 — Execution & discovery**: `code_mode` (decoupled from `engine` via the
+  `CodeModeHost` trait), `engine` (implements `CodeModeHost` for `Hand`),
+  `catalog`
+- **L4 — Entrypoints & transports**: `http`, `admin`, `cli`, `main`
+
+Major decomposed submodules:
+
+- `src/cli/`: `args`, `mod`, `serve`, `status`, `token`
+- `src/code_mode/`: `actor`, `common`, `host_bridge`, `js.rs` +
+  `js/{01_guards,02_inputs,03_tools,04_async,05_base64}.js` (replaces
+  `helpers.js`), `mod`, `nested_call`, `output`, `quickjs_runtime`, `runtime`,
+  `schema`, `store`, `types`, `v8_init`, `worker/{child,mod,pool,protocol}`,
+  `tests/{harness,helpers_b64,lifecycle,mod,parity,security,store}`
+- `src/engine/`: `dispatch`, `files`, `info`, `mod`, `recover`, `schedule`,
+  `shell`
+- `src/files/read/`: `dir`, `mod`, `stream`, `views` (alongside `edit`, `mod`,
+  `search`, `tests`)
+- `src/jobs/`: `mod`, `output`, `record`, `registry`, `store`, `streams`,
+  `tests`
+- `src/terminal/`: `mod`, `protocol`, `queue`, `record`, `session`
+
+Automated checks include `tests/arch_fitness.rs` (enforcing the layered DAG and
+structural invariants) and `scripts/test-helpers.mjs` (unit tests for the
+modular `src/code_mode/js/*.js` helper runtime).
 
 ## Durable tasks
 

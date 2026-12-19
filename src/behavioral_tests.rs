@@ -124,7 +124,12 @@ impl Harness {
         let out = self
             .hand
             .code_mode
-            .execute(self.hand.clone(), p.clone(), read_only, args)
+            .execute(
+                std::sync::Arc::new(self.hand.clone()),
+                p.clone(),
+                read_only,
+                args,
+            )
             .await
             .expect("execute succeeded");
         assert_eq!(out.status, CellStatus::Completed, "cell output: {out:?}");
@@ -141,7 +146,7 @@ impl Harness {
     }
 }
 
-fn reply_json(reply: &crate::operation::Reply) -> Value {
+fn reply_json(reply: &crate::results::Reply) -> Value {
     serde_json::to_value(reply).expect("serialize reply")
 }
 
@@ -825,7 +830,7 @@ async fn code_mode_cwd_isolation_inputs_proxy_and_tasks_limit_contracts() {
         .hand
         .code_mode
         .execute(
-            h.hand.clone(),
+            std::sync::Arc::new(h.hand.clone()),
             p.clone(),
             true,
             ExecArgs {
@@ -846,7 +851,7 @@ async fn code_mode_cwd_isolation_inputs_proxy_and_tasks_limit_contracts() {
         .hand
         .code_mode
         .execute(
-            h.hand.clone(),
+            std::sync::Arc::new(h.hand.clone()),
             p_live.clone(),
             true,
             ExecArgs {
@@ -1011,7 +1016,7 @@ async fn code_mode_cwd_isolation_inputs_proxy_and_tasks_limit_contracts() {
         .hand
         .code_mode
         .execute(
-            h.hand.clone(),
+            std::sync::Arc::new(h.hand.clone()),
             p.clone(),
             true,
             ExecArgs {

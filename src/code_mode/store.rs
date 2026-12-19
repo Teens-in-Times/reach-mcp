@@ -1,0 +1,156 @@
+//! Per-credential deterministic LRU `store()` / `load()` registry for Code Mode.
+use crate::{
+    code_mode::{common, types::MAX_STORE_BUCKETS_GLOBAL},
+    util::lock_or_recover,
+};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
+/// Deterministic LRU bucket for `store()` / `load()`.
+#[derive(Default)]
+pub(super) struct StoreBucket {
+    pub(super) entries: HashMap<String, StoredEntry>,
+    pub(super) total_bytes: usize,
+    pub(super) seq: u64,
+    pub(super) last_touched: u64,
+}
+
+pub(super) struct StoredEntry {
+    pub(super) value: common::SharedRawJson,
+    pub(super) bytes: usize,
+    pub(super) seq: u64,
+}
+
+#[derive(Default)]
+pub(super) struct StoreRegistry {
+    /// Keyed by `principal.credential_id` so distinct credentials sharing the same `principal.id`
+    /// never cross-contaminate `store()`/`load()`, while a single read-write credential shares
+    /// `store()`/`load()` seamlessly between its `Explore` and `Exec` calls.
+    pub(super) buckets: HashMap<String, StoreBucket>,
+    pub(super) global_seq: u64,
+}
+
+pub(super) fn snapshot_store(
+    stores: &Arc<Mutex<StoreRegistry>>,
+    store_key: &str,
+) -> HashMap<String, (common::SharedRawJson, usize)> {
+    let mut reg = lock_or_recover(stores);
+    reg.global_seq += 1;
+    let gseq = reg.global_seq;
+    if let Some(bucket) = reg.buckets.get_mut(store_key) {
+        bucket.last_touched = gseq;
+        bucket
+            .entries
+            .iter()
+            .map(|(k, e)| (k.clone(), (Arc::clone(&e.value), e.bytes)))
+            .collect()
+    } else {
+        HashMap::new()
+    }
+}
+
+pub(super) fn merge_store(
+    stores: &Arc<Mutex<StoreRegistry>>,
+    key: &str,
+    writes: Vec<common::StoredWrite>,
+) {
+    let mut deletes: Vec<String> = Vec::new();
+    let mut upserts: Vec<(String, common::SharedRawJson, usize)> = Vec::new();
+    for (k, val_opt) in writes
+        .into_iter()
+        .take(common::MAX_STORE_KEYS_PER_PRINCIPAL * 2)
+    {
+        if k.len() > common::MAX_STORE_KEY_BYTES {
+            continue;
+        }
+        match val_opt {
+            None => deletes.push(k),
+            Some((v, _reported_bytes)) => {
+                // Use actual parent-observed raw JSON byte length so a compromised worker cannot bypass caps.
+                let v_bytes = v.get().len();
+                let entry_bytes = k.len().saturating_add(v_bytes);
+                if v_bytes <= common::MAX_STORED_VALUE_BYTES
+                    && entry_bytes <= common::MAX_STORE_BYTES_PER_PRINCIPAL
+                {
+                    upserts.push((k, v, v_bytes));
+                }
+            }
+        }
+    }
+    if deletes.is_empty() && upserts.is_empty() {
+        return;
+    }
+
+    let mut reg = lock_or_recover(stores);
+    let bucket_exists = reg.buckets.contains_key(key);
+    let has_effective_delete = bucket_exists
+        && reg
+            .buckets
+            .get(key)
+            .is_some_and(|b| deletes.iter().any(|k| b.entries.contains_key(k)));
+    if upserts.is_empty() && !has_effective_delete {
+        return;
+    }
+
+    reg.global_seq += 1;
+    let gseq = reg.global_seq;
+
+    if !bucket_exists
+        && reg.buckets.len() >= MAX_STORE_BUCKETS_GLOBAL
+        && let Some(oldest_bucket) = reg
+            .buckets
+            .iter()
+            .min_by_key(|(_, b)| b.last_touched)
+            .map(|(k, _)| k.clone())
+    {
+        reg.buckets.remove(&oldest_bucket);
+    }
+
+    let bucket = reg.buckets.entry(key.to_owned()).or_default();
+    bucket.last_touched = gseq;
+
+    for k in deletes {
+        if let Some(prev) = bucket.entries.remove(&k) {
+            bucket.total_bytes = bucket.total_bytes.saturating_sub(k.len() + prev.bytes);
+        }
+    }
+
+    for (k, v, v_bytes) in upserts {
+        let entry_bytes = k.len().saturating_add(v_bytes);
+        bucket.seq += 1;
+        let eseq = bucket.seq;
+        if let Some(prev) = bucket.entries.remove(&k) {
+            bucket.total_bytes = bucket.total_bytes.saturating_sub(k.len() + prev.bytes);
+        }
+        while bucket.entries.len() >= common::MAX_STORE_KEYS_PER_PRINCIPAL
+            || (bucket.total_bytes.saturating_add(entry_bytes)
+                > common::MAX_STORE_BYTES_PER_PRINCIPAL
+                && !bucket.entries.is_empty())
+        {
+            if let Some(oldest_k) = bucket
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.seq)
+                .map(|(ek, _)| ek.clone())
+                && let Some(removed) = bucket.entries.remove(&oldest_k)
+            {
+                bucket.total_bytes = bucket
+                    .total_bytes
+                    .saturating_sub(oldest_k.len() + removed.bytes);
+            } else {
+                break;
+            }
+        }
+        bucket.total_bytes += k.len() + v_bytes;
+        bucket.entries.insert(
+            k,
+            StoredEntry {
+                value: v,
+                bytes: v_bytes,
+                seq: eseq,
+            },
+        );
+    }
+}

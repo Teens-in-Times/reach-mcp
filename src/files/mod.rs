@@ -6,14 +6,15 @@ mod search;
 mod tests;
 
 pub use edit::{plan_delete, plan_edit, plan_rename, plan_write};
-pub use read::{read_many, read_many_with_cache, read_one, read_one_with_cache};
+#[cfg(test)]
+pub use read::{read_many, read_one};
+pub use read::{read_many_with_cache, read_one_with_cache};
 pub use search::{Search, SearchMatch, SearchResult, search};
 
 use crate::error::Failure;
 use crate::outline::ParsedOutline;
-use crate::util::{is_false, is_zero};
+use crate::util::is_false;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -40,9 +41,7 @@ pub(super) fn is_pruned_dir(name: &str) -> bool {
         PRUNED_DIRECTORIES.contains(&name)
     }
 }
-pub fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
+pub use crate::util::hash;
 pub fn resolve(cwd: &Path, path: &str) -> PathBuf {
     let p = Path::new(path);
     if p.is_absolute() {
@@ -165,17 +164,7 @@ pub struct DiffFile {
     pub removed_lines: usize,
     pub diff: String,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct OutlineSymbol {
-    pub kind: String,
-    pub name: String,
-    pub start_line: usize,
-    pub end_line: usize,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub signature: String,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub depth: usize,
-}
+pub use crate::types::OutlineSymbol;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutlineFile {
     pub path: PathBuf,
@@ -547,10 +536,12 @@ impl SnapshotCache {
         Self::is_non_racy_at(std::time::SystemTime::now(), modified)
     }
 
+    #[cfg(test)]
     pub fn insert(&self, owner: &str, path: &Path, sha256: &str, bytes: Vec<u8>) {
         self.insert_with_stamp(owner, path, sha256, bytes, None);
     }
 
+    #[cfg(test)]
     pub fn insert_with_stamp(
         &self,
         owner: &str,
@@ -572,6 +563,7 @@ impl SnapshotCache {
         self.insert_snapshot_canonical(owner, &canon, snap);
     }
 
+    #[cfg(test)]
     pub fn insert_canonical(&self, owner: &str, canon_path: &Path, sha256: &str, bytes: Vec<u8>) {
         if bytes.len() > Self::MAX_SINGLE_FILE {
             return;
@@ -733,16 +725,6 @@ impl SnapshotCache {
         }
     }
 
-    pub fn get_prefix(
-        &self,
-        owner: &str,
-        path: &Path,
-        prefix: &str,
-    ) -> Option<(String, Arc<[u8]>)> {
-        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        self.get_prefix_canonical(owner, &canon, prefix)
-    }
-
     pub fn get_prefix_canonical(
         &self,
         owner: &str,
@@ -815,7 +797,7 @@ fn canonicalize_best_effort(path: &Path) -> PathBuf {
 #[cfg(windows)]
 fn normalize_cache_path(p: &Path) -> PathBuf {
     PathBuf::from(
-        crate::policy::clean_path(p)
+        crate::util::clean_path(p)
             .to_string_lossy()
             .replace('/', "\\")
             .to_ascii_lowercase(),
@@ -855,10 +837,10 @@ pub(crate) struct WireCwd {
 
 impl WireCwd {
     pub(crate) fn new(cwd: &Path) -> Self {
-        let orig = split_lexical(&crate::policy::clean_path(cwd));
+        let orig = split_lexical(&crate::util::clean_path(cwd));
         let canon = std::fs::canonicalize(cwd)
             .ok()
-            .map(|c| split_lexical(&crate::policy::clean_path(&c)));
+            .map(|c| split_lexical(&crate::util::clean_path(&c)));
         Self { orig, canon }
     }
 }
@@ -974,12 +956,12 @@ pub(crate) fn rel_posix_pre(cwd: &WireCwd, path: &Path) -> Option<String> {
     if let Some(canon_cwd) = &cwd.canon
         && let Ok(canon_path) = std::fs::canonicalize(path)
     {
-        let canon_target = split_lexical(&crate::policy::clean_path(&canon_path));
+        let canon_target = split_lexical(&crate::util::clean_path(&canon_path));
         if let Some(rel) = rel_posix_lex(canon_cwd, &canon_target) {
             return Some(rel);
         }
     }
-    let cleaned_path = crate::policy::clean_path(path);
+    let cleaned_path = crate::util::clean_path(path);
     let orig_target = split_lexical(&cleaned_path);
     if let Some(rel) = rel_posix_lex(&cwd.orig, &orig_target) {
         return Some(rel);
@@ -989,7 +971,7 @@ pub(crate) fn rel_posix_pre(cwd: &WireCwd, path: &Path) -> Option<String> {
         return Some(rel);
     }
     let canon_ancestor = canonicalize_longest_ancestor(&cleaned_path)?;
-    let ancestor_target = split_lexical(&crate::policy::clean_path(&canon_ancestor));
+    let ancestor_target = split_lexical(&crate::util::clean_path(&canon_ancestor));
     rel_posix_lex(canon_cwd, &ancestor_target)
 }
 
@@ -998,14 +980,14 @@ pub(crate) fn rel_posix_pre(cwd: &WireCwd, path: &Path) -> Option<String> {
 pub(crate) fn wire_path_pre(cwd: &WireCwd, path: &Path) -> PathBuf {
     match rel_posix_pre(cwd, path) {
         Some(rel) => PathBuf::from(rel),
-        None => crate::policy::clean_path(path),
+        None => crate::util::clean_path(path),
     }
 }
 
 /// Zero-syscall variant of [`wire_path_pre`] for paths that are already canonicalized
 /// (e.g. walk entries under a `policy.check_canonical` root with `follow_links(false)`).
 pub(crate) fn wire_path_canonical_pre(cwd: &WireCwd, canonical_path: &Path) -> PathBuf {
-    let cleaned = crate::policy::clean_path(canonical_path);
+    let cleaned = crate::util::clean_path(canonical_path);
     let target = split_lexical(&cleaned);
     if let Some(canon_cwd) = &cwd.canon
         && let Some(rel) = rel_posix_lex(canon_cwd, &target)
@@ -1067,7 +1049,7 @@ mod wire_path_tests {
         std::fs::write(&outside, "x").unwrap();
         assert_eq!(
             wire_path(&real_ws, &outside),
-            crate::policy::clean_path(&outside)
+            crate::util::clean_path(&outside)
         );
 
         // Deleted / non-existent leaf under symlinked workspace still resolves relative to real_ws.

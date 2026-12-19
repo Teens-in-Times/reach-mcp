@@ -1,0 +1,176 @@
+use super::session::Session;
+use crate::{
+    error::{Failure, Result},
+    types::{InputArgs, Key},
+    util::lock_or_recover,
+};
+use serde::Serialize;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) enum KeyAction {
+    Key(Key),
+    Ctrl(u8),
+    Alt(u8),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct NormalizedInput {
+    pub(super) text: Option<String>,
+    pub(super) paste: bool,
+    pub(super) key: Option<KeyAction>,
+}
+
+pub(super) fn parse_key(raw: &str) -> Result<KeyAction> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Failure::invalid("key must not be empty"));
+    }
+    if trimmed.len() >= 4
+        && trimmed.as_bytes()[..3].eq_ignore_ascii_case(b"alt")
+        && matches!(trimmed.as_bytes()[3], b'+' | b'_')
+    {
+        let bytes = &trimmed.as_bytes()[4..];
+        if bytes.len() == 1 && bytes[0].is_ascii_graphic() {
+            return Ok(KeyAction::Alt(bytes[0]));
+        }
+        return Err(Failure::invalid(
+            "alt key must be a single printable ASCII character",
+        ));
+    }
+    let s = trimmed.to_ascii_lowercase();
+    let mapped = match s.as_str() {
+        "enter" | "return" | "cr" => Some(KeyAction::Key(Key::Enter)),
+        "tab" => Some(KeyAction::Key(Key::Tab)),
+        "shift+tab" | "shift_tab" | "backtab" => Some(KeyAction::Key(Key::ShiftTab)),
+        "space" => Some(KeyAction::Key(Key::Space)),
+        "backspace" | "bs" => Some(KeyAction::Key(Key::Backspace)),
+        "esc" | "escape" => Some(KeyAction::Key(Key::Escape)),
+        "up" => Some(KeyAction::Key(Key::Up)),
+        "down" => Some(KeyAction::Key(Key::Down)),
+        "left" => Some(KeyAction::Key(Key::Left)),
+        "right" => Some(KeyAction::Key(Key::Right)),
+        "home" => Some(KeyAction::Key(Key::Home)),
+        "end" => Some(KeyAction::Key(Key::End)),
+        "delete" | "del" => Some(KeyAction::Key(Key::Delete)),
+        "pageup" | "page_up" | "pgup" => Some(KeyAction::Key(Key::PageUp)),
+        "pagedown" | "page_down" | "pgdn" => Some(KeyAction::Key(Key::PageDown)),
+        "f1" => Some(KeyAction::Key(Key::F1)),
+        "f2" => Some(KeyAction::Key(Key::F2)),
+        "f3" => Some(KeyAction::Key(Key::F3)),
+        "f4" => Some(KeyAction::Key(Key::F4)),
+        "f5" => Some(KeyAction::Key(Key::F5)),
+        "f6" => Some(KeyAction::Key(Key::F6)),
+        "f7" => Some(KeyAction::Key(Key::F7)),
+        "f8" => Some(KeyAction::Key(Key::F8)),
+        "f9" => Some(KeyAction::Key(Key::F9)),
+        "f10" => Some(KeyAction::Key(Key::F10)),
+        "f11" => Some(KeyAction::Key(Key::F11)),
+        "f12" => Some(KeyAction::Key(Key::F12)),
+        _ => None,
+    };
+    if let Some(hit) = mapped {
+        return Ok(hit);
+    }
+    if let Some(rest) = s.strip_prefix("ctrl+").or_else(|| s.strip_prefix("ctrl_")) {
+        let bytes = rest.as_bytes();
+        if bytes.len() == 1 && bytes[0].is_ascii_lowercase() {
+            return Ok(KeyAction::Ctrl(bytes[0]));
+        }
+        return Err(Failure::invalid(
+            "ctrl key must be a single ASCII letter (a-z)",
+        ));
+    }
+    Err(Failure::invalid(format!("Unknown terminal key: {raw}")))
+}
+
+impl InputArgs {
+    pub(super) fn normalize(&self) -> Result<NormalizedInput> {
+        match (&self.text, &self.key) {
+            (None, None) => Err(Failure::invalid("Provide either `text` or `key`")),
+            (None, Some(_)) if self.paste => Err(Failure::invalid(
+                "`paste: true` is only allowed with `text`",
+            )),
+            (text, key) => Ok(NormalizedInput {
+                text: text.clone(),
+                paste: self.paste,
+                key: key.as_deref().map(parse_key).transpose()?,
+            }),
+        }
+    }
+}
+
+pub(super) fn encode(input: &NormalizedInput, s: &Session) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    if let Some(text) = &input.text {
+        if input.paste && text.contains("\x1b[201~") {
+            return Err(Failure::invalid(
+                "Bracketed paste text must not contain paste-end sequence",
+            ));
+        }
+        let bracketed = input.paste
+            && lock_or_recover(&s.output)
+                .as_ref()
+                .is_some_and(|o| o.bracketed_paste());
+        if bracketed {
+            out.extend_from_slice(b"\x1b[200~");
+            out.extend_from_slice(text.as_bytes());
+            out.extend_from_slice(b"\x1b[201~");
+        } else {
+            out.extend_from_slice(text.as_bytes());
+        }
+    }
+    if let Some(key) = &input.key {
+        match key {
+            KeyAction::Ctrl(letter) => out.push((*letter - b'a') + 1),
+            KeyAction::Alt(ch) => out.extend_from_slice(&[0x1b, *ch]),
+            KeyAction::Key(key) => {
+                let application_cursor = matches!(
+                    key,
+                    Key::Up | Key::Down | Key::Right | Key::Left | Key::Home | Key::End
+                ) && lock_or_recover(&s.output)
+                    .as_ref()
+                    .is_some_and(|o| o.application_cursor());
+                let bytes: &[u8] = match key {
+                    Key::Up if application_cursor => b"\x1bOA",
+                    Key::Down if application_cursor => b"\x1bOB",
+                    Key::Right if application_cursor => b"\x1bOC",
+                    Key::Left if application_cursor => b"\x1bOD",
+                    Key::Home if application_cursor => b"\x1bOH",
+                    Key::End if application_cursor => b"\x1bOF",
+                    Key::Enter => b"\r",
+                    Key::Tab => b"\t",
+                    Key::ShiftTab => b"\x1b[Z",
+                    Key::Space => b" ",
+                    Key::Backspace => b"\x7f",
+                    Key::Escape => b"\x1b",
+                    Key::Up => b"\x1b[A",
+                    Key::Down => b"\x1b[B",
+                    Key::Right => b"\x1b[C",
+                    Key::Left => b"\x1b[D",
+                    Key::Home => b"\x1b[H",
+                    Key::End => b"\x1b[F",
+                    Key::Delete => b"\x1b[3~",
+                    Key::PageUp => b"\x1b[5~",
+                    Key::PageDown => b"\x1b[6~",
+                    Key::F1 => b"\x1bOP",
+                    Key::F2 => b"\x1bOQ",
+                    Key::F3 => b"\x1bOR",
+                    Key::F4 => b"\x1bOS",
+                    Key::F5 => b"\x1b[15~",
+                    Key::F6 => b"\x1b[17~",
+                    Key::F7 => b"\x1b[18~",
+                    Key::F8 => b"\x1b[19~",
+                    Key::F9 => b"\x1b[20~",
+                    Key::F10 => b"\x1b[21~",
+                    Key::F11 => b"\x1b[23~",
+                    Key::F12 => b"\x1b[24~",
+                };
+                out.extend_from_slice(bytes);
+            }
+        }
+    }
+    if out.len() > 8192 {
+        return Err(Failure::invalid("Terminal input exceeds 8 KiB"));
+    }
+    Ok(out)
+}

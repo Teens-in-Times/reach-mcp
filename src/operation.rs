@@ -6,44 +6,7 @@ use serde_json::{Value, json};
 use std::{borrow::Cow, collections::BTreeMap, path::PathBuf};
 use uuid::Uuid;
 
-/// Schema and decoder enforce exactly the same bounds.
-#[derive(Debug, Clone, Copy, Serialize)]
-#[serde(transparent)]
-pub struct Number<const MIN: u64, const MAX: u64>(u64);
-impl<const MIN: u64, const MAX: u64> Number<MIN, MAX> {
-    pub fn new(v: u64) -> Option<Self> {
-        (MIN..=MAX).contains(&v).then_some(Self(v))
-    }
-    pub fn get(self) -> u64 {
-        self.0
-    }
-}
-impl<'de, const MIN: u64, const MAX: u64> Deserialize<'de> for Number<MIN, MAX> {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        let n = u64::deserialize(d)?;
-        if !(MIN..=MAX).contains(&n) {
-            return Err(serde::de::Error::custom(format!(
-                "expected integer in {MIN}..={MAX}, got {n}"
-            )));
-        }
-        Ok(Self(n))
-    }
-}
-impl<const MIN: u64, const MAX: u64> JsonSchema for Number<MIN, MAX> {
-    fn schema_name() -> Cow<'static, str> {
-        format!("Integer_{MIN}_{MAX}").into()
-    }
-    fn inline_schema() -> bool {
-        true
-    }
-    fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json!({"type":"integer","minimum":MIN,"maximum":MAX})
-            .try_into()
-            .unwrap()
-    }
-}
-pub type Wait = Number<0, 300>;
-pub type Limit = Number<4, 12000>;
+pub use crate::types::{Limit, Number, Wait};
 #[derive(Debug, Clone, Serialize)]
 #[serde(transparent)]
 pub struct Sequence<T, const MIN: usize, const MAX: usize>(Vec<T>);
@@ -229,7 +192,7 @@ args!(ShellArgs {
     #[serde(default)] pub argv: Option<Sequence<String, 1, 128>>,
     pub cwd: Option<PathBuf>, pub operation_id: Option<Uuid>,
     /// Optional per-call shell override (pwsh, powershell, cmd, bash) when using `command`.
-    #[serde(default)] pub shell: Option<crate::ShellKind>,
+    #[serde(default)] pub shell: Option<crate::types::ShellKind>,
     /// Optional environment variables added/overridden for this command.
     #[serde(default)] pub env: BTreeMap<String, String>,
     /// Optional one-shot stdin text written immediately to the child process and closed (unless keep_stdin is true); ideal for multiline `python -` or `node -` scripts without shell quoting.
@@ -257,7 +220,7 @@ args!(PollArgs {
     pub stderr_offset: Option<u64>, pub limit: Option<Limit>,
     /// When true and an offset is omitted, read the trailing `limit` bytes of that stream.
     #[serde(default)] pub tail: bool,
-    #[serde(default)] pub encoding:crate::jobs::OutputEncoding,
+    #[serde(default)] pub encoding: crate::types::OutputEncoding,
 });
 args!(InputArgs { pub task_id: Uuid, pub text: String, #[serde(default)] pub eof: bool });
 args!(Empty {});
@@ -285,7 +248,7 @@ args!(OuterTasksArgs {
     pub wait_seconds: Option<Wait>,
     /// Output encoding.
     #[serde(default)]
-    pub encoding: Option<crate::jobs::OutputEncoding>,
+    pub encoding: Option<crate::types::OutputEncoding>,
 });
 impl OuterTasksArgs {
     pub fn into_operation(self) -> Result<Operation> {
@@ -359,7 +322,7 @@ pub enum RecoveryAction {
     #[default]
     Inspect,
     Restore {
-        versions: BTreeMap<PathBuf, crate::journal::Version>,
+        versions: BTreeMap<PathBuf, crate::types::Version>,
     },
 }
 args!(RecoverArgs {
@@ -378,105 +341,340 @@ macro_rules! path_hint {
     };
 }
 
-fn fmt_decode_err<E: std::fmt::Display>(
-    op_name: &str,
-    err: serde_path_to_error::Error<E>,
-) -> Failure {
-    let path = err.path().to_string();
-    let inner = err.into_inner();
-    let failure = if path.is_empty() || path == "." {
-        Failure::invalid(inner.to_string())
-    } else {
-        Failure::invalid(format!("{path}: {inner}"))
+fn def_ref_name(map: &serde_json::Map<String, Value>) -> Option<&str> {
+    map.get("$ref")
+        .and_then(Value::as_str)
+        .and_then(|r| r.strip_prefix("#/$defs/"))
+}
+
+fn count_def_refs(node: &Value, counts: &mut BTreeMap<String, usize>) {
+    match node {
+        Value::Object(map) => {
+            if let Some(def_name) = def_ref_name(map) {
+                *counts.entry(def_name.to_owned()).or_insert(0) += 1;
+            }
+            for v in map.values() {
+                count_def_refs(v, counts);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                count_def_refs(v, counts);
+            }
+        }
+        _ => {}
+    }
+}
+
+struct DefInliner<'a> {
+    defs: &'a serde_json::Map<String, Value>,
+    ref_counts: BTreeMap<String, usize>,
+    visiting: std::collections::BTreeSet<String>,
+    kept_refs: std::collections::BTreeSet<String>,
+}
+
+impl<'a> DefInliner<'a> {
+    fn try_inline_ref(&mut self, node: &mut Value) -> bool {
+        let Some(def_name) = node.as_object().and_then(def_ref_name).map(str::to_owned) else {
+            return false;
+        };
+        let Some(target) = self.defs.get(&def_name) else {
+            return false;
+        };
+        let single_use = self.ref_counts.get(&def_name).copied().unwrap_or(0) <= 1;
+        if single_use && self.visiting.insert(def_name.clone()) {
+            let mut resolved = target.clone();
+            self.inline(&mut resolved);
+            self.visiting.remove(&def_name);
+            match (node, resolved) {
+                (Value::Object(map), Value::Object(mut resolved_map)) => {
+                    map.remove("$ref");
+                    for (k, mut v) in std::mem::take(map) {
+                        self.inline(&mut v);
+                        resolved_map.insert(k, v);
+                    }
+                    *map = resolved_map;
+                }
+                (slot, resolved) => *slot = resolved,
+            }
+            true
+        } else {
+            self.kept_refs.insert(def_name);
+            false
+        }
+    }
+
+    fn inline(&mut self, node: &mut Value) {
+        match node {
+            Value::Object(_) => {
+                if self.try_inline_ref(node) {
+                    return;
+                }
+                if let Value::Object(map) = node {
+                    for v in map.values_mut() {
+                        self.inline(v);
+                    }
+                }
+            }
+            Value::Array(arr) => {
+                for v in arr {
+                    self.inline(v);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn inline_and_prune_defs(
+    root: &mut serde_json::Map<String, Value>,
+    defs: serde_json::Map<String, Value>,
+) {
+    let mut ref_counts = BTreeMap::new();
+    for v in root.values() {
+        count_def_refs(v, &mut ref_counts);
+    }
+    for v in defs.values() {
+        count_def_refs(v, &mut ref_counts);
+    }
+    let mut inliner = DefInliner {
+        defs: &defs,
+        ref_counts,
+        visiting: std::collections::BTreeSet::new(),
+        kept_refs: std::collections::BTreeSet::new(),
     };
-    crate::normalize::enrich_decode_failure(op_name, failure)
+    for v in root.values_mut() {
+        inliner.inline(v);
+    }
+    let mut remaining = serde_json::Map::new();
+    let mut processed = std::collections::BTreeSet::new();
+    while let Some(name) = inliner
+        .kept_refs
+        .iter()
+        .find(|k| !processed.contains(*k))
+        .cloned()
+    {
+        processed.insert(name.clone());
+        if let Some(mut def_val) = defs.get(&name).cloned() {
+            inliner.visiting.insert(name.clone());
+            inliner.inline(&mut def_val);
+            inliner.visiting.remove(&name);
+            remaining.insert(name, def_val);
+        }
+    }
+    if !remaining.is_empty() {
+        root.insert("$defs".to_string(), Value::Object(remaining));
+    }
 }
 
-fn decode_value<T: serde::de::DeserializeOwned>(op_name: &str, args: Value) -> Result<T> {
-    let args = crate::normalize::normalize_args(op_name, args)?;
-    serde_path_to_error::deserialize(args).map_err(|e| fmt_decode_err(op_name, e))
+fn simplify_optional_property(prop: &mut Value) {
+    let Some(map) = prop.as_object_mut() else {
+        return;
+    };
+    // Remove noisy `"default": false` and `"default": []` on optional properties.
+    if let Some(def) = map.get("default") {
+        let noisy = def.is_null()
+            || def == &Value::Bool(false)
+            || def.as_array().is_some_and(Vec::is_empty);
+        if noisy {
+            map.remove("default");
+        }
+    }
+    // Fold `"type": ["T", "null"]` -> `"type": "T"`.
+    if let Some(arr) = map.get("type").and_then(Value::as_array) {
+        let non_null: Vec<Value> = arr
+            .iter()
+            .filter(|v| v.as_str() != Some("null"))
+            .cloned()
+            .collect();
+        if non_null.len() == 1 && arr.len() == 2 {
+            map.insert("type".to_string(), non_null.into_iter().next().unwrap());
+        }
+    }
+    // Fold `"anyOf": [X, {"type": "null"}]` -> merge `X` into the property map.
+    if let Some(arr) = map.get("anyOf").and_then(Value::as_array) {
+        let non_null: Vec<&Value> = arr
+            .iter()
+            .filter(|v| {
+                !(v.as_object().is_some_and(|o| {
+                    o.len() == 1 && o.get("type").and_then(Value::as_str) == Some("null")
+                }))
+            })
+            .collect();
+        if non_null.len() == 1
+            && arr.len() == 2
+            && let Some(inner_obj) = non_null[0].as_object().cloned()
+        {
+            map.remove("anyOf");
+            for (k, v) in inner_obj {
+                map.entry(k).or_insert(v);
+            }
+        }
+    }
 }
 
-fn decode_json_str<T: serde::de::DeserializeOwned>(op_name: &str, args: &str) -> Result<T> {
-    let mut de = serde_json::Deserializer::from_str(args);
-    let value = Value::deserialize(&mut de).map_err(|e| Failure::invalid(e.to_string()))?;
-    de.end().map_err(|e| Failure::invalid(e.to_string()))?;
-    decode_value(op_name, value)
+fn strip_redundant_schema_fields(node: &mut Value) {
+    match node {
+        Value::Object(map) => {
+            if map.get("default").is_some_and(Value::is_null) {
+                map.remove("default");
+            }
+            if map
+                .get("format")
+                .and_then(Value::as_str)
+                .is_some_and(|f| matches!(f, "uint" | "uint64" | "uint32" | "uint16" | "uint8"))
+            {
+                map.remove("format");
+            }
+            let required: std::collections::BTreeSet<String> = map
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(Value::Object(props)) = map.get_mut("properties") {
+                for (name, prop_val) in props.iter_mut() {
+                    if !required.contains(name) {
+                        simplify_optional_property(prop_val);
+                    }
+                }
+            }
+            for v in map.values_mut() {
+                strip_redundant_schema_fields(v);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                strip_redundant_schema_fields(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn clean_schema(schema: &mut Value) {
+    if let Some(root) = schema.as_object_mut() {
+        root.remove("$schema");
+        root.remove("title");
+        if let Some(Value::Object(defs)) = root.remove("$defs") {
+            inline_and_prune_defs(root, defs);
+        }
+    }
+    strip_redundant_schema_fields(schema);
+}
+
+pub fn typed_tool<T: JsonSchema>(
+    name: &str,
+    description: &str,
+    read_only: bool,
+    open_world: bool,
+) -> rmcp::model::Tool {
+    let mut schema = serde_json::to_value(schemars::schema_for!(T)).expect("generated schema");
+    clean_schema(&mut schema);
+    serde_json::from_value(json!({
+        "name": name,
+        "description": description,
+        "inputSchema": schema,
+        "annotations": {
+            "readOnlyHint": read_only,
+            "destructiveHint": !read_only,
+            "openWorldHint": open_world
+        }
+    }))
+    .expect("generated tool")
 }
 
 macro_rules! operations {
-    (direct {$( $name:ident($args:ty)->$output:ty => $handler:ident, $scope:literal, $read_only:literal, $description:literal $(,error=$failure:path)?; )+}
-     mutations {$( $mutation:ident($margs:ty) => $planner:path, $mdescription:literal $(,path=$field:ident)?; )+})=>{
+    (direct {$( $name:ident($args:ty) => $js_name:literal, $scope:literal, $read_only:literal, $description:literal; )+}
+     mutations {$( $mutation:ident($margs:ty) => $mjs_name:literal, $mdescription:literal $(,path=$field:ident)?; )+})=>{
         #[derive(Debug,Clone,Serialize)]
         #[serde(tag="operation",content="arguments")]pub enum Operation {$($name($args),)+$($mutation($margs)),+}
-        #[derive(Debug,Clone,Copy,Serialize,Deserialize,PartialEq,Eq)]pub enum Kind {$($name,)+$($mutation),+}
-        impl Kind {pub fn name(self)->&'static str {match self {$(Self::$name=>stringify!($name),)+$(Self::$mutation=>stringify!($mutation)),+}}}
-        #[derive(Serialize)]#[serde(untagged)]pub enum Reply {$($name($output),)+$($mutation(crate::results::MutationReply)),+}
+        #[derive(Debug,Clone,Copy,Serialize,Deserialize,PartialEq,Eq,Hash)]pub enum OperationKind {$($name,)+$($mutation),+}
+        pub use OperationKind as Kind;
+        impl OperationKind {
+            pub const ALL: &'static [OperationKind] = &[$(Self::$name,)+$(Self::$mutation),+];
+            pub const fn as_str(self) -> &'static str {
+                match self {$(Self::$name=>stringify!($name),)+$(Self::$mutation=>stringify!($mutation)),+}
+            }
+            pub const fn name(self) -> &'static str { self.as_str() }
+            pub fn from_name(name: &str) -> Option<Self> {
+                match name {
+                    $(stringify!($name)=>Some(Self::$name),)+
+                    $(stringify!($mutation)=>Some(Self::$mutation),)+
+                    _=>None,
+                }
+            }
+            pub const fn js_name(self) -> &'static str {
+                match self {$(Self::$name=>$js_name,)+$(Self::$mutation=>$mjs_name),+}
+            }
+            pub const fn is_read_only(self) -> bool {
+                match self {$(Self::$name=>$read_only,)+$(Self::$mutation=>false),+}
+            }
+            pub const fn is_cold(self) -> bool {
+                matches!(self, Self::Recover | Self::Info | Self::Input)
+            }
+            pub const fn scope(self) -> &'static str {
+                match self {$(Self::$name=>$scope,)+$(Self::$mutation=>"write"),+}
+            }
+            pub const fn is_mutation(self) -> bool {
+                match self {$(Self::$name=>false,)+$(Self::$mutation=>true),+}
+            }
+        }
         #[derive(Debug,Clone,Serialize)]pub(crate) enum Mutation {$($mutation($margs)),+}
         impl Mutation {
-            pub fn kind(&self)->Kind {match self {$(Self::$mutation(_)=>Kind::$mutation),+}}
+            pub fn kind(&self)->OperationKind {match self {$(Self::$mutation(_)=>OperationKind::$mutation),+}}
             pub fn options(&mut self)->(Option<PathBuf>,Option<Uuid>,bool) {match self {$(Self::$mutation(a)=>(a.cwd.take(),a.operation_id.take(),a.preview)),+}}
             pub fn target(&self)->Option<&str> {match self {$(Self::$mutation(a)=>{let _=a;path_hint!(a $(,$field)?) }),+}}
-            pub fn plan(&self,cwd:&std::path::Path,policy:&crate::policy::Policy)->Result<Vec<crate::changes::Change>> {match self {$(Self::$mutation(a)=>$planner(cwd,a,policy)),+}}
         }
         impl Operation {
-            pub fn decode(name:&str,args:Value)->Result<Self> {match name {
-                $(stringify!($name)=>decode_value(name,args).map(Self::$name),)+
-                $(stringify!($mutation)=>decode_value(name,args).map(Self::$mutation),)+
-                _=>Err(Failure::invalid("Unknown operation")),
-            }}
-            pub fn decode_str(name:&str,args:&str)->Result<Self> {match name {
-                $(stringify!($name)=>decode_json_str(name,args).map(Self::$name),)+
-                $(stringify!($mutation)=>decode_json_str(name,args).map(Self::$mutation),)+
-                _=>Err(Failure::invalid("Unknown operation")),
-            }}
-            pub fn kind(&self)->Kind {match self {$(Self::$name(_)=>Kind::$name,)+$(Self::$mutation(_)=>Kind::$mutation),+}}
-            pub fn name(&self)->&'static str {self.kind().name()}
-            pub fn scope(name:&str)->Option<&'static str> {match name {$(stringify!($name)=>Some($scope),)+$(stringify!($mutation)=>Some("write"),)+_=>None}}
+            pub fn kind(&self)->OperationKind {match self {$(Self::$name(_)=>OperationKind::$name,)+$(Self::$mutation(_)=>OperationKind::$mutation),+}}
+            pub fn name(&self)->&'static str {self.kind().as_str()}
+            pub fn scope(name:&str)->Option<&'static str> {OperationKind::from_name(name).map(OperationKind::scope)}
             pub fn definitions()->Vec<rmcp::model::Tool> {vec![
-                $(crate::catalog::typed_tool::<$args>(stringify!($name),$description,$read_only,!$read_only && matches!($scope,"exec"|"terminal")),)+
-                $(crate::catalog::typed_tool::<$margs>(stringify!($mutation),$mdescription,false,false)),+
+                $(typed_tool::<$args>(stringify!($name),$description,$read_only,!$read_only && matches!($scope,"exec"|"terminal")),)+
+                $(typed_tool::<$margs>(stringify!($mutation),$mdescription,false,false)),+
             ]}
-            pub(crate) async fn dispatch(self,ctx:crate::engine::Context<'_>)->Result<Reply> {match self {
-                $(Self::$name(a)=>ctx.$handler(a).await.map(Reply::$name),)+
-                $(Self::$mutation(a)=>ctx.mutation(Mutation::$mutation(a)).await.map(Reply::$mutation)),+
-            }}
-        }
-        impl Reply {
-            pub fn execution_failed(&self)->bool {match self {
-                $(Self::$name(r)=>{let _=r;false $(||$failure(r))?},)+
-                $(Self::$mutation(r)=>r.failed()),+
-            }}
         }
     }
 }
 operations! {
     direct {
-        Read(ReadArgs)->crate::files::ReadEntry => read, "read", true, "Read one UTF-8 text file (supports path:start-end, #Symbol, metadata_only, raw without line numbers), image, or directory listing.";
-        ReadMany(ReadManyArgs)->crate::files::ReadBatch => read_many, "read", true, "Batch-read up to 20 files/dirs/images (100 with metadata_only) within a shared 48 KiB budget; per-file errors appear at files[i].error.";
-        Glob(GlobArgs)->crate::files::SearchResult => glob, "read", true, "Find sorted relative paths, respecting ignore files and workspace roots.";
-        Grep(GrepArgs)->crate::files::SearchResult => grep, "read", true, "Search UTF-8 files by regex or literal with optional context lines, respecting ignore files and workspace roots.";
-        Shell(ShellArgs)->crate::results::ShellReply => shell, "exec", false, "Run a fresh command (prefer `argv` over `command` when no shell syntax is needed) with separate stdout/stderr and head+tail preview.",error=crate::results::shell_failed;
-        Tasks(TasksArgs)->crate::results::TasksReply => tasks, "tasks", true, "List recent durable tasks.";
-        Cancel(TaskId)->crate::results::CancelReply => cancel, "tasks", false, "Cancel a running command (and its process tree) or queued task, and wait for its final state.";
-        Poll(PollArgs)->crate::jobs::PollReport => poll, "tasks", true, "Read stdout/stderr from a task by byte offset or tail.";
-        Input(InputArgs)->crate::results::InputReceipt => input, "exec", false, "Write pipe stdin to a command started with `keep_stdin` (not a PTY terminal).";
-        Info(Empty)->crate::results::Info => info, "", true, "Report runtime info, detected shells, and effective permissions.";
-        TerminalOpen(crate::terminal::OpenArgs)->crate::terminal::Record => terminal_open, "terminal", false, "Open a persistent PTY terminal and return `terminal_id` (cwd and env persist inside it; optional `operation_id` deduplicates retries).",error=crate::results::terminal_failed;
-        TerminalRead(crate::terminal::ReadArgs)->crate::terminal::ReadReceipt => terminal_read, "terminal", true, "Read a PTY screen, scrollback, or raw stream (`wait_seconds` waits only while `since_screen` matches or cursor is at end).";
-        TerminalInput(crate::terminal::InputArgs)->crate::terminal::InputReceipt => terminal_input, "terminal", false, "Send text, named keys, or ctrl/alt combos to a PTY (optional `input_id` deduplicates retries).",error=crate::results::terminal_input_failed;
-        TerminalResize(crate::terminal::ResizeArgs)->crate::terminal::Record => terminal_resize, "terminal", false, "Resize a PTY and notify the running process.";
-        TerminalClose(crate::terminal::Id)->crate::terminal::Record => terminal_close, "terminal", false, "Close a PTY and its process tree (read until closed to confirm exit).",error=crate::results::terminal_failed;
-        Terminals(Empty)->crate::results::TerminalList => terminals, "terminal", true, "List active/recent terminal IDs and status.";
-        Recover(RecoverArgs)->crate::results::RecoveryReply => recover, "write", false, "Inspect an ended file task's before-images, or restore them using current per-path versions (runs as a new guarded task).",error=crate::results::recovery_failed;
+        Read(ReadArgs) => "read", "read", true, "Read one UTF-8 text file (supports path:start-end, #Symbol, metadata_only, raw without line numbers), image, or directory listing.";
+        ReadMany(ReadManyArgs) => "read_many", "read", true, "Batch-read up to 20 files/dirs/images (100 with metadata_only) within a shared 48 KiB budget; per-file errors appear at files[i].error.";
+        Glob(GlobArgs) => "glob", "read", true, "Find sorted relative paths, respecting ignore files and workspace roots.";
+        Grep(GrepArgs) => "grep", "read", true, "Search UTF-8 files by regex or literal with optional context lines, respecting ignore files and workspace roots.";
+        Shell(ShellArgs) => "shell", "exec", false, "Run a fresh command (prefer `argv` over `command` when no shell syntax is needed) with separate stdout/stderr and head+tail preview.";
+        Tasks(TasksArgs) => "tasks", "tasks", true, "List recent durable tasks.";
+        Cancel(TaskId) => "cancel", "tasks", false, "Cancel a running command (and its process tree) or queued task, and wait for its final state.";
+        Poll(PollArgs) => "poll", "tasks", true, "Read stdout/stderr from a task by byte offset or tail.";
+        Input(InputArgs) => "input", "exec", false, "Write pipe stdin to a command started with `keep_stdin` (not a PTY terminal).";
+        Info(Empty) => "info", "", true, "Report runtime info, detected shells, and effective permissions.";
+        TerminalOpen(crate::types::OpenArgs) => "terminal_open", "terminal", false, "Open a persistent PTY terminal and return `terminal_id` (cwd and env persist inside it; optional `operation_id` deduplicates retries).";
+        TerminalRead(crate::types::ReadArgs) => "terminal_read", "terminal", true, "Read a PTY screen, scrollback, or raw stream (`wait_seconds` waits only while `since_screen` matches or cursor is at end).";
+        TerminalInput(crate::types::InputArgs) => "terminal_input", "terminal", false, "Send text, named keys, or ctrl/alt combos to a PTY (optional `input_id` deduplicates retries).";
+        TerminalResize(crate::types::ResizeArgs) => "terminal_resize", "terminal", false, "Resize a PTY and notify the running process.";
+        TerminalClose(crate::types::Id) => "terminal_close", "terminal", false, "Close a PTY and its process tree (read until closed to confirm exit).";
+        Terminals(Empty) => "terminals", "terminal", true, "List active/recent terminal IDs and status.";
+        Recover(RecoverArgs) => "recover", "write", false, "Inspect an ended file task's before-images, or restore them using current per-path versions (runs as a new guarded task).";
     }
     mutations {
-        Write(WriteArgs) => crate::files::plan_write, "Create, replace, or append a UTF-8 file. Creates missing parent directories automatically; existing files require `expected_sha256`.",path=path;
-        Edit(EditArgs) => crate::files::plan_edit, "Replace exact text or line ranges (single or batch `edits`) with optional `expected_sha256` and CRLF preservation.",path=path;
-        ApplyPatch(PatchArgs) => crate::patch::plan, "Preview or apply a multi-file patch (`*** Begin Patch` / `*** Add|Update|Delete File: <rel> [@<8+hex>]` / `@@ [anchor]` / `*** End Patch`, or unified diff `--- a/<rel>` / `+++ b/<rel>`) with per-file version guards.";
-        Delete(DeleteArgs) => crate::files::plan_delete, "Delete one regular UTF-8 file (up to 16 MiB; optional SHA-256 guard, backed up for Recover), or one empty subdirectory with `empty_dir: true` (never deletes non-empty dirs, symlinks, or workspace roots).",path=path;
-        Rename(RenameArgs) => crate::files::plan_rename, "Rename or move one regular UTF-8 file (up to 16 MiB; creates missing parent dirs, refuses overwriting existing files; optional SHA-256 guard, backed up for Recover).",path=from;
+        Write(WriteArgs) => "write", "Create, replace, or append a UTF-8 file. Creates missing parent directories automatically; existing files require `expected_sha256`.",path=path;
+        Edit(EditArgs) => "edit", "Replace exact text or line ranges (single or batch `edits`) with optional `expected_sha256` and CRLF preservation.",path=path;
+        ApplyPatch(PatchArgs) => "apply_patch", "Preview or apply a multi-file patch (`*** Begin Patch` / `*** Add|Update|Delete File: <rel> [@<8+hex>]` / `@@ [anchor]` / `*** End Patch`, or unified diff `--- a/<rel>` / `+++ b/<rel>`) with per-file version guards.";
+        Delete(DeleteArgs) => "delete", "Delete one regular UTF-8 file (up to 16 MiB; optional SHA-256 guard, backed up for Recover), or one empty subdirectory with `empty_dir: true` (never deletes non-empty dirs, symlinks, or workspace roots).",path=path;
+        Rename(RenameArgs) => "rename", "Rename or move one regular UTF-8 file (up to 16 MiB; creates missing parent dirs, refuses overwriting existing files; optional SHA-256 guard, backed up for Recover).",path=from;
     }
+}
+
+static TOOL_DEFINITIONS: std::sync::LazyLock<Vec<rmcp::model::Tool>> =
+    std::sync::LazyLock::new(Operation::definitions);
+
+pub fn tool_definitions() -> &'static [rmcp::model::Tool] {
+    &TOOL_DEFINITIONS
 }
 
 impl Mutation {
@@ -484,23 +682,6 @@ impl Mutation {
         match self {
             Self::Rename(a) => vec![a.from.as_str(), a.to.as_str()],
             other => other.target().into_iter().collect(),
-        }
-    }
-}
-
-impl Reply {
-    pub fn images(&self) -> Vec<&crate::image::Image> {
-        match self {
-            Self::Read(crate::files::ReadEntry::Image(i)) => vec![i],
-            Self::ReadMany(batch) => batch
-                .files
-                .iter()
-                .filter_map(|e| match e {
-                    crate::files::ReadEntry::Image(i) => Some(i),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
         }
     }
 }

@@ -1,0 +1,562 @@
+//! Shared host-side state, quotas, validation, and formatting unified across V8 and QuickJS-NG.
+use super::common::*;
+use super::schema::ToolSpecEntry;
+use crate::operation::OperationKind;
+use serde::Serialize;
+use serde_json::value::RawValue;
+use std::{
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap, HashSet},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+pub(super) const FORBIDDEN_GLOBALS: &[&str] =
+    &["console", "Atomics", "SharedArrayBuffer", "WebAssembly"];
+pub(super) const OOM_ERROR_TEXT: &str = "JavaScript heap memory limit exceeded";
+pub(super) const TERMINATED_ERROR_TEXT: &str = "JavaScript execution terminated";
+pub(super) const TOP_LEVEL_AWAIT_ERROR_TEXT: &str =
+    "Top-level await never settled (no pending tool calls or timers)";
+pub(super) const IMAGE_ARG_ERROR: &str =
+    "image() expects a data: URI, { image_url }, or { data, mime_type }";
+pub(super) const IMAGE_TYPE_ERROR: &str = "image() expects a data: URI or image object";
+pub(super) const IMAGE_PAYLOAD_LIMIT_ERROR: &str = "image() payload exceeds 8 MiB limit";
+pub(super) const SET_TIMEOUT_CALLBACK_ERROR: &str = "setTimeout expects a function callback";
+pub(super) const CONTENT_ARG_ERROR: &str = "content() expects a ContentBlock";
+pub(super) const CONTENT_OBJECT_ERROR: &str = "content() expects a ContentBlock object";
+pub(super) const CONTENT_TEXT_ERROR: &str = "text ContentBlock requires string `text`";
+pub(super) const MAX_TIMEOUT_DELAY_MS: f64 = 600_000.0;
+
+/// Single source of truth for non-read-only JS tool names passed to `helpers.js`'s `wrapTools(...)`.
+pub(super) fn non_read_only_js_tools() -> Vec<&'static str> {
+    OperationKind::ALL
+        .iter()
+        .filter(|k| !k.is_read_only())
+        .map(|k| k.js_name())
+        .collect()
+}
+
+pub(super) struct CellHostState {
+    pub(super) event_sink: EventSink,
+    pub(super) timer_heap: BinaryHeap<Reverse<(Instant, u64)>>,
+    pub(super) initial_store_keys: HashSet<String>,
+    pub(super) stored_values: HashMap<String, (SharedRawJson, usize)>,
+    pub(super) stored_writes: HashMap<String, (Option<(SharedRawJson, usize)>, u64)>,
+    pub(super) stored_write_seq: u64,
+    pub(super) stored_total_bytes: usize,
+    pub(super) enabled_tools: Arc<Vec<ToolSpecEntry>>,
+    pub(super) next_tool_call_id: u64,
+    pub(super) total_tool_calls: usize,
+    pub(super) next_timeout_id: u64,
+    pub(super) total_timeouts: usize,
+    pub(super) pending_tool_input_bytes: usize,
+    pub(super) emitted_items: usize,
+    pub(super) emitted_text_bytes: usize,
+    pub(super) emitted_images: usize,
+    pub(super) emitted_image_bytes: usize,
+    pub(super) truncation_notified: bool,
+    pub(super) exit_requested: bool,
+    pub(super) had_error: bool,
+    pub(super) started_at: Instant,
+    pub(super) terminated_flag: Arc<AtomicBool>,
+    pub(super) yield_sent_this_turn: bool,
+    pub(super) yield_queued: Option<Arc<AtomicBool>>,
+}
+
+impl CellHostState {
+    pub(super) fn new(
+        enabled_tools: Arc<Vec<ToolSpecEntry>>,
+        stored_values: HashMap<String, (SharedRawJson, usize)>,
+        event_sink: EventSink,
+        terminated_flag: Arc<AtomicBool>,
+        yield_queued: Option<Arc<AtomicBool>>,
+    ) -> Self {
+        let initial_store_keys: HashSet<String> = stored_values.keys().cloned().collect();
+        let stored_total_bytes: usize = stored_values.iter().map(|(k, (_, b))| k.len() + *b).sum();
+        Self {
+            event_sink,
+            timer_heap: BinaryHeap::new(),
+            initial_store_keys,
+            stored_values,
+            stored_writes: HashMap::new(),
+            stored_write_seq: 0,
+            stored_total_bytes,
+            enabled_tools,
+            next_tool_call_id: 1,
+            total_tool_calls: 0,
+            next_timeout_id: 1,
+            total_timeouts: 0,
+            pending_tool_input_bytes: 0,
+            emitted_items: 0,
+            emitted_text_bytes: 0,
+            emitted_images: 0,
+            emitted_image_bytes: 0,
+            truncation_notified: false,
+            exit_requested: false,
+            had_error: false,
+            started_at: Instant::now(),
+            terminated_flag,
+            yield_sent_this_turn: false,
+            yield_queued,
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_terminated(&self) -> bool {
+        self.terminated_flag.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(super) fn elapsed_ms(&self) -> f64 {
+        self.started_at.elapsed().as_secs_f64() * 1000.0
+    }
+
+    pub(super) fn mark_truncated(&mut self) {
+        if self.exit_requested {
+            return;
+        }
+        if !self.truncation_notified {
+            self.truncation_notified = true;
+            self.event_sink.send(RuntimeEvent::OutputTruncated);
+        }
+    }
+
+    pub(super) fn remaining_text_budget(&self) -> usize {
+        if self.exit_requested || self.emitted_items >= MAX_OUTPUT_ITEMS_PER_CELL {
+            0
+        } else {
+            MAX_CELL_TEXT_BYTES
+                .saturating_sub(self.emitted_text_bytes)
+                .min(MAX_SINGLE_TEXT_BYTES)
+        }
+    }
+
+    pub(super) fn take_text_budget(&mut self) -> Option<usize> {
+        let r = self.remaining_text_budget();
+        if r == 0 {
+            self.mark_truncated();
+            None
+        } else {
+            Some(r)
+        }
+    }
+
+    pub(super) fn emit_text(&mut self, mut text: String, was_truncated: bool) {
+        if self.exit_requested {
+            return;
+        }
+        if was_truncated {
+            self.mark_truncated();
+        }
+        if text.is_empty() && was_truncated {
+            return;
+        }
+        if self.emitted_items >= MAX_OUTPUT_ITEMS_PER_CELL {
+            self.mark_truncated();
+            return;
+        }
+        let remain = MAX_CELL_TEXT_BYTES.saturating_sub(self.emitted_text_bytes);
+        if remain == 0 {
+            self.mark_truncated();
+            return;
+        }
+        let cut = truncate_utf8_in_place(&mut text, remain);
+        self.emitted_text_bytes += text.len();
+        self.emitted_items += 1;
+        self.event_sink
+            .send(RuntimeEvent::Output(OutputItem::Text { text }));
+        if cut {
+            self.mark_truncated();
+        }
+    }
+
+    pub(super) fn emit_image(&mut self, item: OutputItem) {
+        if self.exit_requested {
+            return;
+        }
+        let OutputItem::Image { ref data, .. } = item else {
+            return;
+        };
+        if self.emitted_items >= MAX_OUTPUT_ITEMS_PER_CELL
+            || self.emitted_images >= MAX_CELL_IMAGES
+            || self.emitted_image_bytes + data.len() > MAX_CELL_IMAGE_B64_BYTES
+        {
+            self.mark_truncated();
+            return;
+        }
+        self.emitted_images += 1;
+        self.emitted_image_bytes += data.len();
+        self.emitted_items += 1;
+        self.event_sink.send(RuntimeEvent::Output(item));
+    }
+
+    pub(super) fn delete_stored(&mut self, key: String) {
+        if let Some((_, prev_b)) = self.stored_values.remove(&key) {
+            self.stored_total_bytes = self.stored_total_bytes.saturating_sub(key.len() + prev_b);
+        }
+        if self.initial_store_keys.contains(&key) {
+            self.stored_write_seq += 1;
+            let seq = self.stored_write_seq;
+            self.stored_writes.insert(key, (None, seq));
+        } else {
+            self.stored_writes.remove(&key);
+        }
+    }
+
+    pub(super) fn put_stored(
+        &mut self,
+        key: String,
+        val: Box<RawValue>,
+        val_bytes: usize,
+    ) -> Result<(), String> {
+        let prev_bytes = self
+            .stored_values
+            .get(&key)
+            .map_or(0, |(_, b)| key.len() + *b);
+        let next_bytes = self.stored_total_bytes.saturating_sub(prev_bytes) + key.len() + val_bytes;
+        let is_new = !self.stored_values.contains_key(&key);
+        if is_new && self.stored_values.len() >= MAX_STORE_KEYS_PER_PRINCIPAL {
+            return Err(format!(
+                "store() key limit exceeded ({MAX_STORE_KEYS_PER_PRINCIPAL} keys)"
+            ));
+        }
+        if next_bytes > MAX_STORE_BYTES_PER_PRINCIPAL {
+            return Err("store() total memory limit exceeded (4 MiB)".to_string());
+        }
+        self.stored_total_bytes = next_bytes;
+        self.stored_write_seq += 1;
+        let seq = self.stored_write_seq;
+        let val = Arc::new(val);
+        self.stored_values
+            .insert(key.clone(), (Arc::clone(&val), val_bytes));
+        self.stored_writes
+            .insert(key, (Some((val, val_bytes)), seq));
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn load_stored(&self, key: &str) -> Option<SharedRawJson> {
+        self.stored_values.get(key).map(|(v, _)| Arc::clone(v))
+    }
+
+    pub(super) fn sorted_store_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.stored_values.keys().cloned().collect();
+        keys.sort();
+        keys
+    }
+
+    pub(super) fn check_and_reserve_tool_call(
+        &mut self,
+        idx: usize,
+        input_bytes: usize,
+    ) -> Result<(String, String), String> {
+        if self.total_tool_calls >= MAX_NESTED_TOOL_CALLS {
+            return Err(format!(
+                "nested tool call limit exceeded ({MAX_NESTED_TOOL_CALLS})"
+            ));
+        }
+        if self.pending_tool_input_bytes.saturating_add(input_bytes)
+            > MAX_PENDING_HOST_BYTES_PER_CELL
+        {
+            return Err(format!(
+                "pending nested tool input buffer exceeded ({MAX_PENDING_HOST_BYTES_PER_CELL} bytes); await existing calls first"
+            ));
+        }
+        let Some(spec) = self.enabled_tools.get(idx) else {
+            return Err("tool index out of range".to_string());
+        };
+        let op_name = spec.op_name.clone();
+        let id = format!("t-{}", self.next_tool_call_id);
+        self.next_tool_call_id += 1;
+        self.total_tool_calls += 1;
+        self.pending_tool_input_bytes = self.pending_tool_input_bytes.saturating_add(input_bytes);
+        Ok((id, op_name))
+    }
+
+    pub(super) fn send_tool_call(
+        &mut self,
+        id: String,
+        op_name: String,
+        input: Box<RawValue>,
+        input_bytes: usize,
+    ) {
+        self.event_sink.send(RuntimeEvent::ToolCall {
+            id,
+            op_name,
+            input,
+            input_bytes,
+        });
+    }
+
+    #[inline]
+    pub(super) fn release_tool_input_bytes(&mut self, bytes: usize) {
+        self.pending_tool_input_bytes = self.pending_tool_input_bytes.saturating_sub(bytes);
+    }
+
+    pub(super) fn schedule_timeout(
+        &mut self,
+        pending_len: usize,
+        delay_ms: u64,
+    ) -> Result<u64, String> {
+        if pending_len >= MAX_PENDING_TIMEOUTS || self.total_timeouts >= MAX_TOTAL_TIMEOUTS {
+            return Err(format!(
+                "setTimeout limit exceeded (max {MAX_PENDING_TIMEOUTS} pending / {MAX_TOTAL_TIMEOUTS} total)"
+            ));
+        }
+        let id = self.next_timeout_id;
+        self.next_timeout_id += 1;
+        self.total_timeouts += 1;
+        let fire_at = Instant::now() + Duration::from_millis(delay_ms);
+        self.timer_heap.push(Reverse((fire_at, id)));
+        Ok(id)
+    }
+
+    pub(super) fn pop_due_timer(
+        &mut self,
+        now: Instant,
+        mut is_pending: impl FnMut(u64) -> bool,
+    ) -> Option<u64> {
+        while let Some(&Reverse((when, id))) = self.timer_heap.peek() {
+            if !is_pending(id) {
+                self.timer_heap.pop();
+                continue;
+            }
+            if when <= now {
+                self.timer_heap.pop();
+                return Some(id);
+            }
+            break;
+        }
+        None
+    }
+
+    pub(super) fn next_timer_deadline(
+        &mut self,
+        mut is_pending: impl FnMut(u64) -> bool,
+    ) -> Option<Instant> {
+        while let Some(&Reverse((when, id))) = self.timer_heap.peek() {
+            if is_pending(id) {
+                return Some(when);
+            }
+            self.timer_heap.pop();
+        }
+        None
+    }
+
+    pub(super) fn request_yield(&mut self) {
+        if !self.exit_requested && !self.yield_sent_this_turn {
+            self.yield_sent_this_turn = true;
+            let should_send = self
+                .yield_queued
+                .as_ref()
+                .is_none_or(|f| !f.swap(true, Ordering::AcqRel));
+            if should_send {
+                self.event_sink.send(RuntimeEvent::YieldRequested);
+            }
+        }
+    }
+
+    pub(super) fn send_result(&mut self, error_text: Option<String>, oom: bool) {
+        let mut writes: Vec<_> = self
+            .stored_writes
+            .drain()
+            .map(|(k, (val, seq))| (k, val, seq))
+            .collect();
+        writes.sort_by_key(|(_, _, seq)| *seq);
+        let ordered: Vec<StoredWrite> = writes.into_iter().map(|(k, v, _)| (k, v)).collect();
+        let error_text = if self.exit_requested {
+            None
+        } else if oom {
+            Some(OOM_ERROR_TEXT.to_string())
+        } else {
+            error_text.map(augment_sandbox_error)
+        };
+        if error_text.is_some() {
+            self.had_error = true;
+        }
+        self.event_sink.send(RuntimeEvent::Result {
+            stored_writes: ordered,
+            error_text,
+        });
+    }
+}
+
+fn augment_sandbox_error(mut err: String) -> String {
+    let tip = if err.contains("ReferenceError: Buffer is not defined")
+        || err.contains("ReferenceError: 'Buffer' is not defined")
+    {
+        Some(
+            "\nTip: Node Buffer is unavailable in the sandbox; use built-in atob()/btoa(), Uint8Array, and TextDecoder/TextEncoder.",
+        )
+    } else if err.contains("ReferenceError: process is not defined")
+        || err.contains("ReferenceError: 'process' is not defined")
+    {
+        Some(
+            "\nTip: Node process is unavailable in the sandbox; use tools.info() for env/cwd and tools.shell({ argv: [...] }) to run commands.",
+        )
+    } else {
+        None
+    };
+    if let Some(tip) = tip
+        && err.len() + tip.len() <= MAX_ERROR_TEXT_BYTES
+    {
+        err.push_str(tip);
+    }
+    err
+}
+
+pub(super) fn truncate_utf8_in_place(s: &mut String, max_bytes: usize) -> bool {
+    if s.len() <= max_bytes {
+        return false;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    true
+}
+
+#[inline]
+#[cfg(feature = "js-quickjs")]
+pub(super) fn is_oom_message(msg: &str) -> bool {
+    msg.to_ascii_lowercase().contains("out of memory")
+}
+
+#[inline]
+#[cfg(feature = "js-quickjs")]
+pub(super) fn finalize_error_text(text: &str) -> String {
+    if is_oom_message(text) {
+        OOM_ERROR_TEXT.to_string()
+    } else {
+        truncate_utf8(text, MAX_ERROR_TEXT_BYTES).0
+    }
+}
+
+#[cfg(feature = "js-quickjs")]
+pub(super) fn format_js_error_header(name: &str, msg: &str) -> String {
+    if msg.is_empty() {
+        if name == "AggregateError" {
+            "AggregateError: All promises were rejected".to_string()
+        } else {
+            name.to_string()
+        }
+    } else {
+        format!("{name}: {msg}")
+    }
+}
+
+#[cfg(feature = "js-quickjs")]
+pub(super) fn format_error_with_stack(header: &str, stack: Option<String>) -> String {
+    match stack {
+        Some(s) if !s.trim().is_empty() => {
+            if s.starts_with(header) || header.is_empty() {
+                s
+            } else {
+                format!("{header}\n{}", s.trim_end())
+            }
+        }
+        _ => header.to_string(),
+    }
+}
+
+#[inline]
+pub(super) fn clamp_timeout_delay_ms(n: f64) -> u64 {
+    if n.is_finite() && n > 0.0 {
+        n.trunc().min(MAX_TIMEOUT_DELAY_MS) as u64
+    } else {
+        0
+    }
+}
+
+#[inline]
+pub(super) fn parse_timeout_id(n: f64) -> Option<u64> {
+    (n.is_finite() && n > 0.0).then(|| n.trunc().min(u64::MAX as f64) as u64)
+}
+
+pub(super) fn validate_store_json(
+    json: String,
+    max_bytes: usize,
+) -> Result<(Box<RawValue>, usize), String> {
+    if json.len() > max_bytes {
+        return Err(format!(
+            "serialized JS value exceeds {max_bytes}-byte limit ({} bytes)",
+            json.len()
+        ));
+    }
+    if contains_reserved_serde_key(&json) {
+        return Err("reserved JSON key is not permitted".to_string());
+    }
+    let raw = RawValue::from_string(json)
+        .map_err(|e| format!("failed to serialize JavaScript value: {e}"))?;
+    let bytes = raw.get().len();
+    Ok((raw, bytes))
+}
+
+#[inline]
+pub(super) fn store_key_too_long_error() -> String {
+    format!("store() key exceeds {MAX_STORE_KEY_BYTES} bytes")
+}
+
+#[inline]
+pub(super) fn unserializable_store_error(key: &str) -> String {
+    format!("Unable to store {key:?}: only plain JSON-serializable values can be stored")
+}
+
+#[inline]
+pub(super) fn format_content_block_error(other: &str) -> String {
+    format!("unsupported ContentBlock type `{other}`")
+}
+
+#[inline]
+pub(super) fn unsupported_import_error(spec: &str) -> String {
+    format!("Unsupported import in exec: {spec}")
+}
+
+pub(super) fn parse_image_fields(
+    image_url: Option<String>,
+    data: Option<String>,
+    mime_type: Option<String>,
+    mime_type_camel: Option<String>,
+) -> Result<OutputItem, String> {
+    if let Some(url) = image_url {
+        return parse_data_uri(&url);
+    }
+    let data = data.ok_or("image() object requires non-empty `data` or `image_url`")?;
+    let mime = mime_type
+        .or(mime_type_camel)
+        .ok_or("image() object requires non-empty `mime_type`")?;
+    validate_image_item(&mime, &data)
+}
+
+pub(super) fn serialize_all_tools(enabled: &[ToolSpecEntry]) -> Result<String, String> {
+    #[derive(Serialize)]
+    struct AllToolEntry<'a> {
+        name: &'a str,
+        description: &'a str,
+        signature: &'a str,
+        read_only: bool,
+        cold: bool,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        params: &'a Vec<(String, String)>,
+    }
+    let arr: Vec<AllToolEntry<'_>> = enabled
+        .iter()
+        .map(|t| AllToolEntry {
+            name: &t.js_name,
+            description: &t.description,
+            signature: if t.full_ts_signature.is_empty() {
+                &t.ts_signature
+            } else {
+                &t.full_ts_signature
+            },
+            read_only: t.read_only,
+            cold: t.cold,
+            params: &t.params,
+        })
+        .collect();
+    serde_json::to_string(&arr).map_err(|e| e.to_string())
+}

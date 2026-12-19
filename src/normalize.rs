@@ -1,8 +1,99 @@
 //! Deterministic argument normalization, upper-bound clamping, path pre-cleaning,
 //! and unknown-field recovery hints for `Operation::decode` / `Operation::decode_str`.
 use crate::error::{Failure, Result};
+use crate::operation::{Operation, OperationKind};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
+
+fn fmt_decode_err<E: std::fmt::Display>(
+    op_name: &str,
+    err: serde_path_to_error::Error<E>,
+) -> Failure {
+    let path = err.path().to_string();
+    let inner = err.into_inner();
+    let failure = if path.is_empty() || path == "." {
+        Failure::invalid(inner.to_string())
+    } else {
+        Failure::invalid(format!("{path}: {inner}"))
+    };
+    enrich_decode_failure(op_name, failure)
+}
+
+fn decode_value<T: serde::de::DeserializeOwned>(kind: OperationKind, args: Value) -> Result<T> {
+    let op_name = kind.as_str();
+    let args = normalize_args_for(kind, args)?;
+    serde_path_to_error::deserialize(args).map_err(|e| fmt_decode_err(op_name, e))
+}
+
+fn decode_json_str<T: serde::de::DeserializeOwned>(kind: OperationKind, args: &str) -> Result<T> {
+    let mut de = serde_json::Deserializer::from_str(args);
+    let value = Value::deserialize(&mut de).map_err(|e| Failure::invalid(e.to_string()))?;
+    de.end().map_err(|e| Failure::invalid(e.to_string()))?;
+    decode_value(kind, value)
+}
+
+impl Operation {
+    pub fn decode(name: &str, args: Value) -> Result<Self> {
+        let Some(kind) = OperationKind::from_name(name) else {
+            return Err(Failure::invalid("Unknown operation"));
+        };
+        match kind {
+            OperationKind::Read => decode_value(kind, args).map(Self::Read),
+            OperationKind::ReadMany => decode_value(kind, args).map(Self::ReadMany),
+            OperationKind::Glob => decode_value(kind, args).map(Self::Glob),
+            OperationKind::Grep => decode_value(kind, args).map(Self::Grep),
+            OperationKind::Shell => decode_value(kind, args).map(Self::Shell),
+            OperationKind::Tasks => decode_value(kind, args).map(Self::Tasks),
+            OperationKind::Cancel => decode_value(kind, args).map(Self::Cancel),
+            OperationKind::Poll => decode_value(kind, args).map(Self::Poll),
+            OperationKind::Input => decode_value(kind, args).map(Self::Input),
+            OperationKind::Info => decode_value(kind, args).map(Self::Info),
+            OperationKind::TerminalOpen => decode_value(kind, args).map(Self::TerminalOpen),
+            OperationKind::TerminalRead => decode_value(kind, args).map(Self::TerminalRead),
+            OperationKind::TerminalInput => decode_value(kind, args).map(Self::TerminalInput),
+            OperationKind::TerminalResize => decode_value(kind, args).map(Self::TerminalResize),
+            OperationKind::TerminalClose => decode_value(kind, args).map(Self::TerminalClose),
+            OperationKind::Terminals => decode_value(kind, args).map(Self::Terminals),
+            OperationKind::Recover => decode_value(kind, args).map(Self::Recover),
+            OperationKind::Write => decode_value(kind, args).map(Self::Write),
+            OperationKind::Edit => decode_value(kind, args).map(Self::Edit),
+            OperationKind::ApplyPatch => decode_value(kind, args).map(Self::ApplyPatch),
+            OperationKind::Delete => decode_value(kind, args).map(Self::Delete),
+            OperationKind::Rename => decode_value(kind, args).map(Self::Rename),
+        }
+    }
+
+    pub fn decode_str(name: &str, args: &str) -> Result<Self> {
+        let Some(kind) = OperationKind::from_name(name) else {
+            return Err(Failure::invalid("Unknown operation"));
+        };
+        match kind {
+            OperationKind::Read => decode_json_str(kind, args).map(Self::Read),
+            OperationKind::ReadMany => decode_json_str(kind, args).map(Self::ReadMany),
+            OperationKind::Glob => decode_json_str(kind, args).map(Self::Glob),
+            OperationKind::Grep => decode_json_str(kind, args).map(Self::Grep),
+            OperationKind::Shell => decode_json_str(kind, args).map(Self::Shell),
+            OperationKind::Tasks => decode_json_str(kind, args).map(Self::Tasks),
+            OperationKind::Cancel => decode_json_str(kind, args).map(Self::Cancel),
+            OperationKind::Poll => decode_json_str(kind, args).map(Self::Poll),
+            OperationKind::Input => decode_json_str(kind, args).map(Self::Input),
+            OperationKind::Info => decode_json_str(kind, args).map(Self::Info),
+            OperationKind::TerminalOpen => decode_json_str(kind, args).map(Self::TerminalOpen),
+            OperationKind::TerminalRead => decode_json_str(kind, args).map(Self::TerminalRead),
+            OperationKind::TerminalInput => decode_json_str(kind, args).map(Self::TerminalInput),
+            OperationKind::TerminalResize => decode_json_str(kind, args).map(Self::TerminalResize),
+            OperationKind::TerminalClose => decode_json_str(kind, args).map(Self::TerminalClose),
+            OperationKind::Terminals => decode_json_str(kind, args).map(Self::Terminals),
+            OperationKind::Recover => decode_json_str(kind, args).map(Self::Recover),
+            OperationKind::Write => decode_json_str(kind, args).map(Self::Write),
+            OperationKind::Edit => decode_json_str(kind, args).map(Self::Edit),
+            OperationKind::ApplyPatch => decode_json_str(kind, args).map(Self::ApplyPatch),
+            OperationKind::Delete => decode_json_str(kind, args).map(Self::Delete),
+            OperationKind::Rename => decode_json_str(kind, args).map(Self::Rename),
+        }
+    }
+}
 
 /// Normalize raw JSON arguments for a known operation before strict serde deserialization.
 ///
@@ -10,21 +101,21 @@ use std::borrow::Cow;
 /// 1. Unambiguous alias renaming (with immediate conflict rejection and `Shell.timeout > 300` guard).
 /// 2. Upper-bound clamping of valid positive integers on read/wait parameters.
 /// 3. Deterministic path pre-cleaning (trim, `file://` URI stripping, `~` expansion).
-pub fn normalize_args(op_name: &str, mut args: Value) -> Result<Value> {
+fn normalize_args_for(kind: OperationKind, mut args: Value) -> Result<Value> {
     let Some(map) = args.as_object_mut() else {
         return Ok(args);
     };
 
-    normalize_aliases(op_name, map)?;
-    clamp_upper_bounds(op_name, map);
-    clean_paths(op_name, map);
+    normalize_aliases(kind, map)?;
+    clamp_upper_bounds(kind, map);
+    clean_paths(kind, map);
 
     Ok(args)
 }
 
-fn normalize_aliases(op_name: &str, map: &mut Map<String, Value>) -> Result<()> {
-    match op_name {
-        "Read" => {
+fn normalize_aliases(kind: OperationKind, map: &mut Map<String, Value>) -> Result<()> {
+    match kind {
+        OperationKind::Read => {
             apply_aliases(
                 map,
                 &[
@@ -36,7 +127,7 @@ fn normalize_aliases(op_name: &str, map: &mut Map<String, Value>) -> Result<()> 
             )?;
             normalize_end_line(map)?;
         }
-        "ReadMany" => {
+        OperationKind::ReadMany => {
             apply_aliases(
                 map,
                 &[
@@ -48,8 +139,10 @@ fn normalize_aliases(op_name: &str, map: &mut Map<String, Value>) -> Result<()> 
             )?;
             normalize_end_line(map)?;
         }
-        "Glob" => apply_aliases(map, &[("pattern", &["glob"]), ("cwd", &["dir"])], None)?,
-        "Grep" => apply_aliases(
+        OperationKind::Glob => {
+            apply_aliases(map, &[("pattern", &["glob"]), ("cwd", &["dir"])], None)?
+        }
+        OperationKind::Grep => apply_aliases(
             map,
             &[
                 ("pattern", &["query", "regex"]),
@@ -58,15 +151,23 @@ fn normalize_aliases(op_name: &str, map: &mut Map<String, Value>) -> Result<()> 
             ],
             None,
         )?,
-        "Shell" => {
+        OperationKind::Shell => {
             if map.contains_key("timeout") && map.contains_key("wait_seconds") {
                 return Err(Failure::invalid(
                     "Conflicting arguments: both `wait_seconds` and its alias `timeout` were provided",
                 ));
             }
-            if map.get("timeout").is_some_and(is_number_gt_300) {
+            if map.get("timeout").is_some_and(|v| is_number_gt(v, 300)) {
                 return Err(Failure::invalid(
                     "`wait_seconds` (and its `timeout` alias) is in seconds with a maximum of 300 (not milliseconds). For a longer command execution timeout, use `timeout_seconds`.",
+                ));
+            }
+            if map
+                .get("timeout_seconds")
+                .is_some_and(|v| is_number_gt(v, 86_400))
+            {
+                return Err(Failure::invalid(
+                    "`timeout_seconds` is in seconds with a maximum of 86400 (not milliseconds).",
                 ));
             }
             apply_aliases(
@@ -75,7 +176,7 @@ fn normalize_aliases(op_name: &str, map: &mut Map<String, Value>) -> Result<()> 
                 None,
             )?;
         }
-        "Edit" => {
+        OperationKind::Edit => {
             apply_aliases(
                 map,
                 &[
@@ -103,7 +204,7 @@ fn normalize_aliases(op_name: &str, map: &mut Map<String, Value>) -> Result<()> 
                 }
             }
         }
-        "Write" => apply_aliases(
+        OperationKind::Write => apply_aliases(
             map,
             &[
                 ("path", &["file_path", "file"]),
@@ -112,7 +213,7 @@ fn normalize_aliases(op_name: &str, map: &mut Map<String, Value>) -> Result<()> 
             ],
             None,
         )?,
-        "Delete" => apply_aliases(
+        OperationKind::Delete => apply_aliases(
             map,
             &[
                 ("path", &["file_path", "file"]),
@@ -120,7 +221,7 @@ fn normalize_aliases(op_name: &str, map: &mut Map<String, Value>) -> Result<()> 
             ],
             None,
         )?,
-        "Rename" => apply_aliases(
+        OperationKind::Rename => apply_aliases(
             map,
             &[
                 ("from", &["src", "source", "old_path"]),
@@ -129,7 +230,19 @@ fn normalize_aliases(op_name: &str, map: &mut Map<String, Value>) -> Result<()> 
             ],
             None,
         )?,
-        _ => {}
+        OperationKind::Tasks
+        | OperationKind::Cancel
+        | OperationKind::Poll
+        | OperationKind::Input
+        | OperationKind::Info
+        | OperationKind::TerminalOpen
+        | OperationKind::TerminalRead
+        | OperationKind::TerminalInput
+        | OperationKind::TerminalResize
+        | OperationKind::TerminalClose
+        | OperationKind::Terminals
+        | OperationKind::Recover
+        | OperationKind::ApplyPatch => {}
     }
     Ok(())
 }
@@ -212,15 +325,15 @@ fn normalize_end_line(map: &mut Map<String, Value>) -> Result<()> {
     Ok(())
 }
 
-fn is_number_gt_300(v: &Value) -> bool {
+fn is_number_gt(v: &Value, max: u64) -> bool {
     match v {
         Value::Number(n) => {
             if let Some(u) = n.as_u64() {
-                u > 300
+                u > max
             } else if let Some(i) = n.as_i64() {
-                i > 300
+                i > max as i64
             } else if let Some(f) = n.as_f64() {
-                f > 300.0
+                f > max as f64
             } else {
                 false
             }
@@ -229,19 +342,34 @@ fn is_number_gt_300(v: &Value) -> bool {
     }
 }
 
-fn clamp_upper_bounds(op_name: &str, map: &mut Map<String, Value>) {
-    match op_name {
-        "Read" | "ReadMany" => {
+fn clamp_upper_bounds(kind: OperationKind, map: &mut Map<String, Value>) {
+    match kind {
+        OperationKind::Read | OperationKind::ReadMany => {
             clamp_upper_positive_u64(map, "limit", 2000);
             clamp_upper_positive_u64(map, "depth", 4);
         }
-        "Grep" => {
+        OperationKind::Grep => {
             clamp_upper_positive_u64(map, "context", 25);
         }
-        "Shell" | "Poll" | "TerminalRead" => {
+        OperationKind::Shell | OperationKind::Poll | OperationKind::TerminalRead => {
             clamp_upper_positive_u64(map, "wait_seconds", 300);
         }
-        _ => {}
+        OperationKind::Glob
+        | OperationKind::Tasks
+        | OperationKind::Cancel
+        | OperationKind::Input
+        | OperationKind::Info
+        | OperationKind::TerminalOpen
+        | OperationKind::TerminalInput
+        | OperationKind::TerminalResize
+        | OperationKind::TerminalClose
+        | OperationKind::Terminals
+        | OperationKind::Recover
+        | OperationKind::Write
+        | OperationKind::Edit
+        | OperationKind::ApplyPatch
+        | OperationKind::Delete
+        | OperationKind::Rename => {}
     }
 }
 
@@ -254,25 +382,42 @@ fn clamp_upper_positive_u64(map: &mut Map<String, Value>, key: &str, max: u64) {
     }
 }
 
-fn clean_paths(op_name: &str, map: &mut Map<String, Value>) {
-    match op_name {
-        "Read" | "Glob" | "Grep" | "Write" | "Edit" | "Delete" => {
+fn clean_paths(kind: OperationKind, map: &mut Map<String, Value>) {
+    match kind {
+        OperationKind::Read
+        | OperationKind::Glob
+        | OperationKind::Grep
+        | OperationKind::Write
+        | OperationKind::Edit
+        | OperationKind::Delete => {
             clean_path_field(map, "path");
             clean_path_field(map, "cwd");
         }
-        "ReadMany" => {
+        OperationKind::ReadMany => {
             clean_path_array_field(map, "paths");
             clean_path_field(map, "cwd");
         }
-        "Rename" => {
+        OperationKind::Rename => {
             clean_path_field(map, "from");
             clean_path_field(map, "to");
             clean_path_field(map, "cwd");
         }
-        "ApplyPatch" | "Shell" | "Tasks" | "TerminalOpen" | "Recover" => {
+        OperationKind::ApplyPatch
+        | OperationKind::Shell
+        | OperationKind::Tasks
+        | OperationKind::TerminalOpen
+        | OperationKind::Recover => {
             clean_path_field(map, "cwd");
         }
-        _ => {}
+        OperationKind::Cancel
+        | OperationKind::Poll
+        | OperationKind::Input
+        | OperationKind::Info
+        | OperationKind::TerminalRead
+        | OperationKind::TerminalInput
+        | OperationKind::TerminalResize
+        | OperationKind::TerminalClose
+        | OperationKind::Terminals => {}
     }
 }
 
@@ -464,7 +609,7 @@ fn home_dir() -> Option<String> {
 /// suggestion (Levenshtein distance <= 2) and the operation's full TypeScript signature.
 /// Only computes schemas/signatures on the cold error path.
 pub fn enrich_decode_failure(op_name: &str, mut failure: Failure) -> Failure {
-    if op_name == "Info" {
+    if OperationKind::from_name(op_name) == Some(OperationKind::Info) {
         failure.recovery = "tools.info() takes no arguments (returns runtime/env metadata). To inspect a tool's TypeScript signature, call help(\"<name>\") in JS (e.g. help(\"write\")).".to_string();
         return failure;
     }
@@ -914,5 +1059,31 @@ mod tests {
             .unwrap_err();
             assert_eq!(err.code, Code::InvalidArguments, "bad offset={bad}");
         }
+    }
+
+    #[test]
+    fn shell_timeout_seconds_over_86400_explains_seconds_not_ms() {
+        for bad in [json!(120_000), json!(86_401), json!(120_000.0)] {
+            let err = Operation::decode(
+                "Shell",
+                json!({ "command": "echo hi", "timeout_seconds": bad }),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, Code::InvalidArguments);
+            assert!(
+                err.message.contains("86400") && err.message.contains("not milliseconds"),
+                "got: {}",
+                err.message
+            );
+        }
+        let ok = Operation::decode(
+            "Shell",
+            json!({ "command": "echo hi", "timeout_seconds": 86_400 }),
+        )
+        .unwrap();
+        let Operation::Shell(s) = ok else {
+            panic!("expected Shell");
+        };
+        assert_eq!(s.timeout_seconds.unwrap().get(), 86_400);
     }
 }

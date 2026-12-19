@@ -1,4 +1,6 @@
 //! Small pure helpers shared across modules (serde skip predicates, clocks, bounded text, lock recovery).
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -102,4 +104,81 @@ pub(crate) fn truncate_chars(line: &str, max_chars: usize) -> (String, bool) {
         Some((idx, _)) => (line[..idx].to_owned(), true),
         None => (line.to_owned(), false),
     }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn has_trailing_dot_or_space(seg: &str) -> bool {
+    seg.ends_with(' ') || (seg.ends_with('.') && seg != "." && seg != "..")
+}
+
+/// Strip Windows verbatim path prefixes (`\\?\` and `\\?\UNC\`) for clean wire/display paths
+/// while preserving long paths (>= 248 chars) or paths with trailing spaces/dots verbatim.
+pub fn clean_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            if unc.len() + 2 < 248 && !unc.split('\\').any(has_trailing_dot_or_space) {
+                return PathBuf::from(format!(r"\\{unc}"));
+            }
+            return path.to_path_buf();
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\")
+            && rest.len() < 248
+            && rest.as_bytes().get(1) == Some(&b':')
+            && !rest.split('\\').any(has_trailing_dot_or_space)
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+pub fn hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+pub const SHORT_HASH_LEN: usize = 8;
+pub const WIRE_HASH_LEN: usize = 16;
+
+pub fn short_hash(full: &str) -> &str {
+    &full[..full.len().min(SHORT_HASH_LEN)]
+}
+
+pub fn wire_hash(full: &str) -> &str {
+    &full[..full.len().min(WIRE_HASH_LEN)]
+}
+
+/// Trim up to 3 trailing bytes if they form an incomplete UTF-8 sequence split
+/// across a chunk boundary, even when earlier bytes contain invalid UTF-8 (e.g. OEM output).
+pub(crate) fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
+    let len = bytes.len();
+    if len == 0 {
+        return bytes;
+    }
+    let start = len.saturating_sub(3);
+    for i in (start..len).rev() {
+        let b = bytes[i];
+        if b < 0x80 {
+            return bytes;
+        }
+        if (b & 0xC0) != 0x80 {
+            let expected = if (b & 0xE0) == 0xC0 {
+                2
+            } else if (b & 0xF0) == 0xE0 {
+                3
+            } else if (b & 0xF8) == 0xF0 {
+                4
+            } else {
+                return bytes;
+            };
+            if len - i < expected
+                && std::str::from_utf8(&bytes[i..]).is_err_and(|e| e.error_len().is_none())
+            {
+                return &bytes[..i];
+            }
+            return bytes;
+        }
+    }
+    bytes
 }

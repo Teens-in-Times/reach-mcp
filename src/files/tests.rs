@@ -1564,7 +1564,7 @@ fn glob_subdir_paths_relative_to_cwd_and_feed_read_many() {
     assert_eq!(sub_paths, vec!["src/sub/deep.rs"]);
 
     // 3. Formatted output does not duplicate the `src/` prefix.
-    let rendered = crate::format::reply(&crate::operation::Reply::Glob(res));
+    let rendered = crate::format::reply(&crate::results::Reply::Glob(res));
     assert!(rendered.contains("\nsrc/admin.rs\n"), "{rendered}");
     assert!(!rendered.contains("src/src/"), "{rendered}");
 }
@@ -1598,7 +1598,7 @@ fn grep_subdir_paths_and_file_hashes_feed_edit_directly() {
     }))
     .unwrap();
     let res = search(&canon_cwd, Search::Grep(&grep_args), &policy).unwrap();
-    let rendered = crate::format::reply(&crate::operation::Reply::Grep(res.clone()));
+    let rendered = crate::format::reply(&crate::results::Reply::Grep(res.clone()));
     assert!(rendered.contains("=== src/admin.rs (v="), "{rendered}");
     assert!(!rendered.contains("src/src/"), "{rendered}");
     let paths: Vec<String> = res

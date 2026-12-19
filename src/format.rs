@@ -9,10 +9,9 @@ use crate::{
     image::Image,
     jobs::{Data, LivePreview, Page, Phase, PollReport, Report},
     journal::{Inspection, Version},
-    operation::Reply,
     results::{
-        CommandOutput, Info, InputReceipt, MutationReply, RecoveryReply, TaskOutput, TasksReply,
-        TerminalList,
+        CommandOutput, Info, InputReceipt, MutationReply, RecoveryReply, Reply, TaskOutput,
+        TasksReply, TerminalList,
     },
     terminal::{ReadReceipt, Record as TerminalRecord},
     terminal_output::{Screen, Stream},
@@ -20,7 +19,7 @@ use crate::{
 use std::{borrow::Cow, collections::BTreeMap, fmt::Write, path::Path};
 
 pub fn display_path(path: &Path) -> Cow<'_, str> {
-    let cleaned = crate::policy::clean_path(path);
+    let cleaned = crate::util::clean_path(path);
     Cow::Owned(cleaned.to_string_lossy().into_owned())
 }
 

@@ -460,6 +460,7 @@ impl Write for BoundedWriter {
 
 /// Render a bounded, timed unified diff between a principal+path-scoped cached snapshot matching
 /// `expected_prefix` (8..=64 hex) and `current_bytes`.
+#[cfg(test)]
 pub fn conflict_diff(
     cache: &files::SnapshotCache,
     owner: &str,

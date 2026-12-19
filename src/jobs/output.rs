@@ -1,22 +1,16 @@
 use super::{LivePreview, Report, StreamStats, now};
+pub use crate::types::OutputEncoding;
 use crate::{
     error::{Code, Failure, Result},
     util::is_false,
 };
 use base64::Engine;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{
     fs,
     io::{Read, Seek, SeekFrom},
     path::Path,
 };
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum OutputEncoding {
-    #[default]
-    Text,
-    Base64,
-}
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum Data {
@@ -107,39 +101,7 @@ fn strip_leading_utf8_continuations(buf: &mut Vec<u8>) -> usize {
     lead
 }
 
-/// Trim up to 3 trailing bytes if they form an incomplete UTF-8 sequence split
-/// across a chunk boundary, even when earlier bytes contain invalid UTF-8 (e.g. OEM output).
-pub(crate) fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
-    let len = bytes.len();
-    if len == 0 {
-        return bytes;
-    }
-    let start = len.saturating_sub(3);
-    for i in (start..len).rev() {
-        let b = bytes[i];
-        if b < 0x80 {
-            return bytes;
-        }
-        if (b & 0xC0) != 0x80 {
-            let expected = if (b & 0xE0) == 0xC0 {
-                2
-            } else if (b & 0xF0) == 0xE0 {
-                3
-            } else if (b & 0xF8) == 0xF0 {
-                4
-            } else {
-                return bytes;
-            };
-            if len - i < expected
-                && std::str::from_utf8(&bytes[i..]).is_err_and(|e| e.error_len().is_none())
-            {
-                return &bytes[..i];
-            }
-            return bytes;
-        }
-    }
-    bytes
-}
+pub(crate) use crate::util::trim_incomplete_utf8_tail;
 
 pub(super) fn page(
     path: &Path,

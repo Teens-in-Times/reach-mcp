@@ -468,7 +468,7 @@ fn search_glob(
         kept.push(m);
     }
     Ok(SearchResult {
-        root: crate::policy::clean_path(root),
+        root: crate::util::clean_path(root),
         matches: kept,
         file_hashes: BTreeMap::new(),
         truncated,
@@ -608,7 +608,7 @@ impl GrepThread<'_> {
         let probe_check = if hit_eof {
             &self.scratch[..]
         } else {
-            crate::jobs::trim_incomplete_utf8_tail(&self.scratch)
+            crate::util::trim_incomplete_utf8_tail(&self.scratch)
         };
         if std::str::from_utf8(probe_check).is_err() {
             return false;
@@ -1039,7 +1039,7 @@ fn search_grep(
     }
     let file_hashes = compute_file_hashes(cwd, root, &kept);
     Ok(SearchResult {
-        root: crate::policy::clean_path(root),
+        root: crate::util::clean_path(root),
         matches: kept,
         file_hashes,
         truncated,

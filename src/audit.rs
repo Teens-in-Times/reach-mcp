@@ -201,7 +201,7 @@ impl Audit {
     }
     pub fn event(&self, action: &str, target: &str) -> Result<()> {
         let buf = encode_jsonl_row(&EventRow {
-            at: crate::auth::now(),
+            at: crate::util::now_secs(),
             principal: "local-admin",
             action,
             target,
@@ -210,7 +210,7 @@ impl Audit {
     }
     fn format_call_row(p: &Principal, tool: &str, started: Instant, ok: bool) -> Result<Vec<u8>> {
         encode_jsonl_row(&CallRow {
-            at: crate::auth::now(),
+            at: crate::util::now_secs(),
             principal: &p.id,
             credential_id: &p.credential_id,
             tool,
