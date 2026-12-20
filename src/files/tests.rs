@@ -535,6 +535,8 @@ fn v072_search_read_edit_cache_and_batch_fixes() {
         request_prompt_mode: None,
         tool_surface: None,
         request_tool_surface: None,
+        default_cwd: None,
+        request_default_cwd: None,
     };
     let restricted = Policy::new(&cfg, &principal).unwrap();
     let dir_args: ReadManyArgs =
@@ -1119,6 +1121,8 @@ fn windows_ntfs_junction_does_not_escape_root_or_protected_in_glob_grep_and_read
         request_prompt_mode: None,
         tool_surface: None,
         request_tool_surface: None,
+        default_cwd: None,
+        request_default_cwd: None,
     };
     let policy = Policy::new(&cfg, &principal).unwrap();
 
@@ -1896,4 +1900,335 @@ fn search_symlinked_cwd_returns_cwd_relative_paths_and_hashes() {
     assert_eq!(gr.matches.len(), 1);
     assert_eq!(gr.matches[0].path.to_string_lossy(), "src/mod.rs");
     assert!(gr.file_hashes.contains_key("src/mod.rs"));
+}
+
+#[test]
+fn edit_symbol_rust_single_qualified_batch_and_leading_doc_comments() {
+    let d = tempfile::tempdir().unwrap();
+    let policy = Policy::unrestricted_for_test(d.path());
+    let src = "\
+/// Leading doc line 1
+/// Leading doc line 2
+pub fn helper() -> i32 {
+    0
+}
+
+pub struct Foo;
+
+impl Foo {
+    pub fn bar(&self) -> i32 {
+        1
+    }
+
+    pub fn baz(&self) -> i32 {
+        2
+    }
+}
+";
+    let p = d.path().join("lib.rs");
+    fs::write(&p, src).unwrap();
+
+    // Single symbol replacement including contiguous leading `///` doc comments.
+    let doc_edit: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+        "path": "lib.rs",
+        "symbol": "helper",
+        "new_string": "/// Updated doc\npub fn helper() -> i32 {\n    42\n}",
+        "expected_sha256": hash(src.as_bytes())
+    }))
+    .unwrap();
+    changes::execute(&plan_edit(d.path(), &doc_edit, &policy).unwrap(), false).unwrap();
+    let after_doc = fs::read_to_string(&p).unwrap();
+    assert!(!after_doc.contains("Leading doc line 1"), "{after_doc}");
+    assert!(!after_doc.contains("Leading doc line 2"), "{after_doc}");
+    assert!(
+        after_doc.contains("/// Updated doc\npub fn helper() -> i32 {\n    42\n}"),
+        "{after_doc}"
+    );
+    assert!(after_doc.contains("pub fn bar(&self) -> i32 {\n        1\n    }"));
+
+    // Qualified impl method replacement (`Foo::bar`).
+    let qual_edit: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+        "path": "lib.rs",
+        "symbol": "Foo::bar",
+        "new_string": "    pub fn bar(&self) -> i32 {\n        10\n    }",
+        "expected_sha256": hash(after_doc.as_bytes())
+    }))
+    .unwrap();
+    changes::execute(&plan_edit(d.path(), &qual_edit, &policy).unwrap(), false).unwrap();
+    let after_qual = fs::read_to_string(&p).unwrap();
+    assert!(
+        after_qual.contains("pub fn bar(&self) -> i32 {\n        10\n    }"),
+        "{after_qual}"
+    );
+    assert!(
+        after_qual.contains("pub fn baz(&self) -> i32 {\n        2\n    }"),
+        "{after_qual}"
+    );
+
+    // Multi-symbol batch edit in one atomic edit call.
+    let batch_edit: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+        "path": "lib.rs",
+        "expected_sha256": hash(after_qual.as_bytes()),
+        "edits": [
+            {
+                "symbol": "Foo::bar",
+                "new_string": "    pub fn bar(&self) -> i32 {\n        100\n    }"
+            },
+            {
+                "symbol": "Foo::baz",
+                "new_string": "    pub fn baz(&self) -> i32 {\n        200\n    }"
+            }
+        ]
+    }))
+    .unwrap();
+    changes::execute(&plan_edit(d.path(), &batch_edit, &policy).unwrap(), false).unwrap();
+    let after_batch = fs::read_to_string(&p).unwrap();
+    assert!(after_batch.contains("100"), "{after_batch}");
+    assert!(after_batch.contains("200"), "{after_batch}");
+    assert!(after_batch.contains("/// Updated doc"), "{after_batch}");
+}
+
+#[test]
+fn edit_symbol_python_ts_js_markdown_and_toml() {
+    let d = tempfile::tempdir().unwrap();
+    let policy = Policy::unrestricted_for_test(d.path());
+
+    // Python class method `MyClass.render`
+    let py = "class MyClass:\n    def render(self):\n        return 'old'\n\n    def other(self):\n        return 'keep'\n";
+    fs::write(d.path().join("view.py"), py).unwrap();
+    let py_edit: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+        "path": "view.py",
+        "symbol": "MyClass.render",
+        "new_string": "    def render(self):\n        return 'new'",
+        "expected_sha256": hash(py.as_bytes())
+    }))
+    .unwrap();
+    changes::execute(&plan_edit(d.path(), &py_edit, &policy).unwrap(), false).unwrap();
+    let py_after = fs::read_to_string(d.path().join("view.py")).unwrap();
+    assert!(py_after.contains("return 'new'"), "{py_after}");
+    assert!(py_after.contains("return 'keep'"), "{py_after}");
+
+    // TypeScript class method + function
+    let ts = "export function greet(): string {\n    return 'hi';\n}\n\nexport class Panel {\n    show(): string {\n        return 'old';\n    }\n}\n";
+    fs::write(d.path().join("panel.ts"), ts).unwrap();
+    let ts_edit: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+        "path": "panel.ts",
+        "symbol": "Panel.show",
+        "new_string": "    show(): string {\n        return 'shown';\n    }",
+        "expected_sha256": hash(ts.as_bytes())
+    }))
+    .unwrap();
+    changes::execute(&plan_edit(d.path(), &ts_edit, &policy).unwrap(), false).unwrap();
+    let ts_after = fs::read_to_string(d.path().join("panel.ts")).unwrap();
+    assert!(ts_after.contains("return 'shown';"), "{ts_after}");
+    assert!(ts_after.contains("return 'hi';"), "{ts_after}");
+
+    // JavaScript function
+    let js = "function compute(x) {\n    return x + 1;\n}\nfunction keep() {\n    return 0;\n}\n";
+    fs::write(d.path().join("calc.js"), js).unwrap();
+    let js_edit: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+        "path": "calc.js",
+        "symbol": "compute",
+        "new_string": "function compute(x) {\n    return x * 2;\n}",
+        "expected_sha256": hash(js.as_bytes())
+    }))
+    .unwrap();
+    changes::execute(&plan_edit(d.path(), &js_edit, &policy).unwrap(), false).unwrap();
+    let js_after = fs::read_to_string(d.path().join("calc.js")).unwrap();
+    assert!(js_after.contains("return x * 2;"), "{js_after}");
+    assert!(js_after.contains("return 0;"), "{js_after}");
+
+    // Markdown heading section (`## Section` -> outline symbol name `Section`)
+    let md = "# Title\n\n## Section\nold body\n\n## Next\nkeep body\n";
+    fs::write(d.path().join("notes.md"), md).unwrap();
+    let md_edit: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+        "path": "notes.md",
+        "symbol": "Section",
+        "new_string": "## Section\nnew body\n",
+        "expected_sha256": hash(md.as_bytes())
+    }))
+    .unwrap();
+    changes::execute(&plan_edit(d.path(), &md_edit, &policy).unwrap(), false).unwrap();
+    let md_after = fs::read_to_string(d.path().join("notes.md")).unwrap();
+    assert!(md_after.contains("new body"), "{md_after}");
+    assert!(!md_after.contains("old body"), "{md_after}");
+    assert!(md_after.contains("## Next\nkeep body"), "{md_after}");
+
+    // TOML table section (`[section]` -> outline symbol name `section`)
+    let toml = "[package]\nname = \"demo\"\n\n[section]\nvalue = 1\n\n[other]\nkeep = true\n";
+    fs::write(d.path().join("config.toml"), toml).unwrap();
+    let toml_edit: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+        "path": "config.toml",
+        "symbol": "section",
+        "new_string": "[section]\nvalue = 99\n",
+        "expected_sha256": hash(toml.as_bytes())
+    }))
+    .unwrap();
+    changes::execute(&plan_edit(d.path(), &toml_edit, &policy).unwrap(), false).unwrap();
+    let toml_after = fs::read_to_string(d.path().join("config.toml")).unwrap();
+    assert!(toml_after.contains("value = 99"), "{toml_after}");
+    assert!(toml_after.contains("[other]\nkeep = true"), "{toml_after}");
+}
+
+#[test]
+fn edit_symbol_errors_and_mutual_exclusion() {
+    let d = tempfile::tempdir().unwrap();
+    let policy = Policy::unrestricted_for_test(d.path());
+    let src = "\
+pub struct Alpha;
+impl Alpha {
+    pub fn render(&self) -> i32 { 1 }
+}
+pub struct Beta;
+impl Beta {
+    pub fn render(&self) -> i32 { 2 }
+}
+";
+    fs::write(d.path().join("dup.rs"), src).unwrap();
+    let sha = hash(src.as_bytes());
+
+    // Ambiguous symbol name -> Code::AmbiguousMatch
+    let ambig: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+        "path": "dup.rs",
+        "symbol": "render",
+        "new_string": "    pub fn render(&self) -> i32 { 9 }",
+        "expected_sha256": sha
+    }))
+    .unwrap();
+    let err = plan_edit(d.path(), &ambig, &policy).err().unwrap();
+    assert_eq!(err.code, Code::AmbiguousMatch, "{err:?}");
+
+    // Missing symbol -> Code::NotFound
+    let missing: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+        "path": "dup.rs",
+        "symbol": "does_not_exist",
+        "new_string": "fn x() {}",
+        "expected_sha256": sha
+    }))
+    .unwrap();
+    let err = plan_edit(d.path(), &missing, &policy).err().unwrap();
+    assert_eq!(err.code, Code::NotFound, "{err:?}");
+
+    // Nested/overlapping symbol ranges in batch edit -> Code::InvalidArguments
+    let overlap: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+        "path": "dup.rs",
+        "expected_sha256": sha,
+        "edits": [
+            { "symbol": "impl:Alpha", "new_string": "impl Alpha {}" },
+            { "symbol": "Alpha::render", "new_string": "pub fn render(&self) -> i32 { 3 }" }
+        ]
+    }))
+    .unwrap();
+    let err = plan_edit(d.path(), &overlap, &policy).err().unwrap();
+    assert_eq!(err.code, Code::InvalidArguments, "{err:?}");
+    assert!(
+        err.message.to_ascii_lowercase().contains("overlap"),
+        "{}",
+        err.message
+    );
+
+    // Mutual exclusion & empty/whitespace symbol -> Code::InvalidArguments
+    let invalid_cases = [
+        serde_json::json!({
+            "path": "dup.rs", "symbol": "Alpha::render", "old_string": "render", "new_string": "x"
+        }),
+        serde_json::json!({
+            "path": "dup.rs", "symbol": "Alpha::render", "start_line": 1, "new_string": "x"
+        }),
+        serde_json::json!({
+            "path": "dup.rs", "symbol": "Alpha::render", "end_line": 3, "new_string": "x"
+        }),
+        serde_json::json!({
+            "path": "dup.rs", "symbol": "Alpha::render", "replace_all": true, "new_string": "x"
+        }),
+        serde_json::json!({
+            "path": "dup.rs", "symbol": "", "new_string": "x"
+        }),
+        serde_json::json!({
+            "path": "dup.rs", "symbol": "   \t  ", "new_string": "x"
+        }),
+    ];
+    for (i, payload) in invalid_cases.iter().enumerate() {
+        let args: crate::operation::EditArgs = serde_json::from_value(payload.clone()).unwrap();
+        let err = plan_edit(d.path(), &args, &policy).err().unwrap();
+        assert_eq!(
+            err.code,
+            Code::InvalidArguments,
+            "case {i} payload={payload}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn grep_include_symbols_multilang_default_and_unsupported() {
+    let d = tempfile::tempdir().unwrap();
+    let policy = Policy::unrestricted_for_test(d.path());
+    fs::write(
+        d.path().join("hand.rs"),
+        "pub struct Hand;\nimpl Hand {\n    pub fn open(&self) {\n        let k = \"SYM_NEEDLE\";\n    }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        d.path().join("view.py"),
+        "class MyClass:\n    def render(self):\n        return \"SYM_NEEDLE\"\n",
+    )
+    .unwrap();
+    fs::write(
+        d.path().join("panel.ts"),
+        "class Panel {\n    show() {\n        return \"SYM_NEEDLE\";\n    }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        d.path().join("readme.md"),
+        "# Top\n\n## Section\nContains SYM_NEEDLE here.\n",
+    )
+    .unwrap();
+    fs::write(d.path().join("plain.txt"), "just SYM_NEEDLE text\n").unwrap();
+    fs::write(d.path().join("blob.unknown"), "raw SYM_NEEDLE data\n").unwrap();
+
+    // include_symbols: true
+    let with_sym: GrepArgs = serde_json::from_value(serde_json::json!({
+        "pattern": "SYM_NEEDLE",
+        "include_symbols": true
+    }))
+    .unwrap();
+    let found = search(d.path(), Search::Grep(&with_sym), &policy).unwrap();
+    assert_eq!(found.matches.len(), 6, "{:?}", found.matches);
+
+    let sym_for = |name: &str| {
+        found
+            .matches
+            .iter()
+            .find(|m| m.path.to_string_lossy() == name)
+            .unwrap_or_else(|| panic!("missing match for {name}"))
+            .enclosing_symbol
+            .as_deref()
+    };
+    assert_eq!(sym_for("hand.rs"), Some("Hand::open"));
+    assert_eq!(sym_for("view.py"), Some("MyClass.render"));
+    assert_eq!(sym_for("panel.ts"), Some("Panel.show"));
+    assert_eq!(sym_for("readme.md"), Some("Section"));
+    assert_eq!(sym_for("plain.txt"), None);
+    assert_eq!(sym_for("blob.unknown"), None);
+
+    // Default (include_symbols omitted / false): enclosing_symbol is None and omitted from JSON.
+    let default_args: GrepArgs = serde_json::from_value(serde_json::json!({
+        "pattern": "SYM_NEEDLE"
+    }))
+    .unwrap();
+    let default_found = search(d.path(), Search::Grep(&default_args), &policy).unwrap();
+    assert_eq!(default_found.matches.len(), 6);
+    assert!(
+        default_found
+            .matches
+            .iter()
+            .all(|m| m.enclosing_symbol.is_none())
+    );
+    let serialized = serde_json::to_value(&default_found).unwrap();
+    for m in serialized["matches"].as_array().unwrap() {
+        assert!(
+            m.get("enclosing_symbol").is_none(),
+            "enclosing_symbol must not be serialized when None: {m}"
+        );
+    }
 }

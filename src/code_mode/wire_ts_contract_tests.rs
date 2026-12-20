@@ -682,3 +682,60 @@ fn operation_kind_all_is_exhaustive_and_consistent() {
         );
     }
 }
+
+#[test]
+fn wire_edit_symbol_and_grep_symbols_match_ts() {
+    let ts_block = emitted_alias_block();
+    let edit_op_fields = extract_alias_fields(&ts_block, "EditOp");
+    assert_eq!(edit_op_fields.get("symbol"), Some(&true));
+
+    let specs = build_specs(&Operation::definitions());
+    let edit_sig = specs
+        .iter()
+        .find(|s| s.op_name == OperationKind::Edit.as_str())
+        .expect("Edit spec missing");
+    assert!(
+        edit_sig.ts_signature.contains("symbol?:string"),
+        "Edit TS signature missing symbol?:string: {}",
+        edit_sig.ts_signature
+    );
+
+    let grep_sig = specs
+        .iter()
+        .find(|s| s.op_name == OperationKind::Grep.as_str())
+        .expect("Grep spec missing");
+    assert!(
+        grep_sig.ts_signature.contains("include_symbols?:boolean"),
+        "Grep TS signature missing include_symbols?:boolean: {}",
+        grep_sig.ts_signature
+    );
+
+    let grep_ret = return_ts_type(OperationKind::Grep);
+    let grep_ret_fields = parse_ts_object_fields(grep_ret);
+    assert!(grep_ret_fields.contains_key("matches"));
+    let match_start = grep_ret
+        .find("matches:{")
+        .expect("Grep return type missing matches object")
+        + "matches:".len();
+    let match_end = grep_ret[match_start..]
+        .find("}[]")
+        .expect("Grep return type missing matches array end")
+        + match_start
+        + 1;
+    let match_fields = parse_ts_object_fields(&grep_ret[match_start..match_end]);
+    assert_eq!(match_fields.get("enclosing_symbol"), Some(&true));
+
+    let sample_match = crate::files::SearchMatch {
+        path: PathBuf::from("src/lib.rs"),
+        line: Some(10),
+        text: Some("let x = 1;".into()),
+        line_truncated: Some(false),
+        snippet: Some(">10: let x = 1;".into()),
+        enclosing_symbol: Some("MyStruct::run".into()),
+    };
+    assert_wire_matches_ts(
+        "Grep::SearchMatch",
+        &serde_json::to_value(&sample_match).unwrap(),
+        &match_fields,
+    );
+}

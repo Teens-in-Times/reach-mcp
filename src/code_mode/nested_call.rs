@@ -297,6 +297,10 @@ pub(super) async fn execute_nested_tool_call(
     if let Some(surface) = call.fallback_principal.request_tool_surface {
         p.request_tool_surface = Some(surface);
     }
+    // Preserve per-request HTTP default cwd override (X-Reach-Cwd / ?cwd=) across nested tool calls.
+    if let Some(ref cwd) = call.fallback_principal.request_default_cwd {
+        p.request_default_cwd = Some(cwd.clone());
+    }
     if !p.allows(&call.op_name)
         || (call.read_only && !call.hand.code_mode().is_read_only_op(&call.op_name))
     {

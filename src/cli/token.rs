@@ -1,6 +1,7 @@
 //! Credential management subcommands (`token issue|list|revoke|roots`).
 use super::args::{
-    TokenCommand, parse_cli_path_mode, parse_cli_prompt_mode, parse_cli_tool_surface,
+    TokenCommand, parse_cli_default_cwd, parse_cli_path_mode, parse_cli_prompt_mode,
+    parse_cli_tool_surface,
 };
 use anyhow::{Context, Result};
 use reach_mcp::policy::{dedupe_roots, root_key};
@@ -46,6 +47,7 @@ pub(crate) fn cmd_token(config: &Config, command: TokenCommand) -> Result<()> {
             denied_paths,
             mode,
             surface,
+            default_cwd,
         } => token_issue(
             config,
             &mut store,
@@ -60,6 +62,7 @@ pub(crate) fn cmd_token(config: &Config, command: TokenCommand) -> Result<()> {
                 denied_paths,
                 mode,
                 surface,
+                default_cwd,
             },
         ),
         TokenCommand::List => token_list(&store),
@@ -73,6 +76,7 @@ pub(crate) fn cmd_token(config: &Config, command: TokenCommand) -> Result<()> {
             denied_paths,
             mode,
             surface,
+            default_cwd,
         } => token_roots(
             config,
             &mut store,
@@ -85,6 +89,7 @@ pub(crate) fn cmd_token(config: &Config, command: TokenCommand) -> Result<()> {
                 denied_paths,
                 mode,
                 surface,
+                default_cwd,
             },
         ),
     }
@@ -101,6 +106,7 @@ struct IssueParams {
     denied_paths: Vec<PathBuf>,
     mode: Option<String>,
     surface: Option<String>,
+    default_cwd: Option<String>,
 }
 
 struct RootsParams {
@@ -112,6 +118,7 @@ struct RootsParams {
     denied_paths: Vec<PathBuf>,
     mode: Option<String>,
     surface: Option<String>,
+    default_cwd: Option<String>,
 }
 
 fn resolve_issue_policy(
@@ -197,6 +204,10 @@ fn token_issue(config: &Config, store: &mut Store, params: IssueParams) -> Resul
         Some(raw) => parse_cli_tool_surface(raw)?,
         None => None,
     };
+    let parsed_default_cwd = match params.default_cwd.as_deref() {
+        Some(raw) => parse_cli_default_cwd(raw)?,
+        None => None,
+    };
     let (resolved_path_mode, final_roots, final_denied) = resolve_issue_policy(
         &config.default_cwd,
         params.path_mode.as_deref(),
@@ -209,6 +220,7 @@ fn token_issue(config: &Config, store: &mut Store, params: IssueParams) -> Resul
         params.scopes,
         Some(params.ttl_hours.checked_mul(3600).context("TTL overflow")?),
     )?;
+    store.set_default_cwd(&id, parsed_default_cwd.clone())?;
     let cred = store.credentials.get_mut(&id).expect("issued credential");
     cred.path_mode = Some(resolved_path_mode);
     cred.roots = final_roots;
@@ -218,6 +230,10 @@ fn token_issue(config: &Config, store: &mut Store, params: IssueParams) -> Resul
     let scopes_summary = cred.scopes.join(",");
     let mode_summary = parsed_mode.map_or("auto", |m| m.as_str());
     let surface_summary = parsed_surface.map_or("auto", |s| s.as_str());
+    let default_cwd_summary = parsed_default_cwd
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "auto".to_string());
     if let Some(file) = params.token_file {
         write_token_file_and_save(&file, &token, store, &config.auth_file)?;
         println!(
@@ -230,7 +246,7 @@ fn token_issue(config: &Config, store: &mut Store, params: IssueParams) -> Resul
         println!("{token}");
     }
     eprintln!(
-        "Issued credential {id}: path_mode={}, scopes={scopes_summary}, mode={mode_summary}, surface={surface_summary}",
+        "Issued credential {id}: path_mode={}, scopes={scopes_summary}, mode={mode_summary}, surface={surface_summary}, default_cwd={default_cwd_summary}",
         resolved_path_mode.as_str()
     );
     Ok(())
@@ -251,6 +267,7 @@ fn token_list(store: &Store) -> Result<()> {
                 "denied_paths": c.denied_paths,
                 "mode": c.mode,
                 "surface": c.surface,
+                "default_cwd": c.default_cwd,
                 "created_at": c.created_at,
                 "expires_at": c.expires_at,
                 "revoked": c.revoked
@@ -365,52 +382,71 @@ fn apply_roots_update(
 }
 
 fn token_roots(config: &Config, store: &mut Store, params: RootsParams) -> Result<()> {
-    let cred = store
-        .credentials
-        .get_mut(&params.id)
-        .filter(|c| !c.revoked)
-        .context("Credential not found or already revoked")?;
     let has_path_change = params.path_mode.is_some()
         || !params.roots.is_empty()
         || !params.add.is_empty()
         || !params.remove.is_empty()
         || !params.denied_paths.is_empty();
-    if !has_path_change && params.mode.is_none() && params.surface.is_none() {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "path_mode": cred.effective_path_mode(),
-                "roots": cred.roots,
-                "denied_paths": cred.denied_paths,
-                "mode": cred.mode,
-                "surface": cred.surface,
-            }))?
-        );
-        return Ok(());
+    let parsed_default_cwd = match params.default_cwd.as_deref() {
+        Some(raw) => Some(parse_cli_default_cwd(raw)?),
+        None => None,
+    };
+    {
+        let cred = store
+            .credentials
+            .get_mut(&params.id)
+            .filter(|c| !c.revoked)
+            .context("Credential not found or already revoked")?;
+        if !has_path_change
+            && params.mode.is_none()
+            && params.surface.is_none()
+            && parsed_default_cwd.is_none()
+        {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "path_mode": cred.effective_path_mode(),
+                    "roots": cred.roots,
+                    "denied_paths": cred.denied_paths,
+                    "mode": cred.mode,
+                    "surface": cred.surface,
+                    "default_cwd": cred.default_cwd,
+                }))?
+            );
+            return Ok(());
+        }
+        if has_path_change {
+            apply_roots_update(
+                cred,
+                &config.default_cwd,
+                params.path_mode.as_deref(),
+                params.roots,
+                params.add,
+                params.remove,
+                params.denied_paths,
+            )?;
+        }
+        if let Some(raw_mode) = params.mode.as_deref() {
+            cred.mode = parse_cli_prompt_mode(raw_mode)?;
+        }
+        if let Some(raw_surface) = params.surface.as_deref() {
+            cred.surface = parse_cli_tool_surface(raw_surface)?;
+        }
     }
-    if has_path_change {
-        apply_roots_update(
-            cred,
-            &config.default_cwd,
-            params.path_mode.as_deref(),
-            params.roots,
-            params.add,
-            params.remove,
-            params.denied_paths,
-        )?;
+    if let Some(new_default_cwd) = parsed_default_cwd {
+        store.set_default_cwd(&params.id, new_default_cwd)?;
     }
-    if let Some(raw_mode) = params.mode.as_deref() {
-        cred.mode = parse_cli_prompt_mode(raw_mode)?;
-    }
-    if let Some(raw_surface) = params.surface.as_deref() {
-        cred.surface = parse_cli_tool_surface(raw_surface)?;
-    }
+    let cred = store
+        .credentials
+        .get(&params.id)
+        .context("Credential not found")?;
     let summary = serde_json::json!({
         "path_mode": cred.effective_path_mode(),
         "roots": cred.roots,
         "denied_paths": cred.denied_paths,
         "mode": cred.mode,
         "surface": cred.surface,
+        "default_cwd": cred.default_cwd,
     });
     store.save(&config.auth_file)?;
     println!(

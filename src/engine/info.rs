@@ -41,20 +41,8 @@ impl Context<'_> {
         let cfg = self.hand.config.clone();
         let p_for_cwd = self.principal.clone();
         let default_cwd = blocking(move || {
-            // In `Deny` mode, `effective_default_cwd` does not scan `p.roots` and only keeps
-            // returning `config.default_cwd` for compatibility (tool execution still enforces
-            // `check_canonical` fail-closed). Prefer `effective_default_cwd_if_allowed` so a
-            // denied default cwd is not reported as active in `info()`.
-            let resolved = Policy::with_base(&base_policy, &cfg, &p_for_cwd)
-                .ok()
-                .and_then(|pol| pol.effective_default_cwd_if_allowed(&cfg, &p_for_cwd))
-                .unwrap_or_else(|| {
-                    if p_for_cwd.path_mode == crate::auth::PathMode::Deny {
-                        PathBuf::new()
-                    } else {
-                        base_policy.effective_default_cwd(&cfg, &p_for_cwd)
-                    }
-                });
+            let pol = Policy::with_base(&base_policy, &cfg, &p_for_cwd)?;
+            let resolved = pol.resolve_default_cwd(&cfg, &p_for_cwd)?;
             Ok(crate::policy::clean_path(&resolved))
         })
         .await?;

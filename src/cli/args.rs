@@ -92,6 +92,9 @@ pub(crate) enum TokenCommand {
         /// Client tool surface override: `auto`/`inherit` (default), `split` (5-tool), or `unified` (4-tool).
         #[arg(long = "surface")]
         surface: Option<String>,
+        /// Credential default working directory override (`<absolute path>`, `auto`, or `clear`).
+        #[arg(long = "default-cwd")]
+        default_cwd: Option<String>,
     },
     List,
     Revoke {
@@ -117,6 +120,9 @@ pub(crate) enum TokenCommand {
         /// Update client tool surface override (`auto`, `inherit`, `split`, or `unified`).
         #[arg(long = "surface")]
         surface: Option<String>,
+        /// Update credential default working directory (`<absolute path>`, `auto`, or `clear`).
+        #[arg(long = "default-cwd")]
+        default_cwd: Option<String>,
     },
 }
 
@@ -145,6 +151,26 @@ pub(crate) fn parse_cli_tool_surface(raw: &str) -> Result<Option<reach_mcp::type
         .with_context(|| {
             format!("Invalid --surface '{raw}' (expected auto, inherit, split, or unified)")
         })
+}
+
+pub(crate) fn parse_cli_default_cwd(raw: &str) -> Result<Option<PathBuf>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("auto")
+        || trimmed.eq_ignore_ascii_case("clear")
+    {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        !trimmed.contains('\0'),
+        "Invalid --default-cwd: contains null byte"
+    );
+    let path = PathBuf::from(trimmed);
+    anyhow::ensure!(
+        path.is_absolute(),
+        "Invalid --default-cwd '{raw}' (expected an absolute path, 'auto', or 'clear')"
+    );
+    Ok(Some(path))
 }
 
 pub(crate) fn load_and_validate_config(

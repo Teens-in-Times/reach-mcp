@@ -29,7 +29,29 @@ impl Context<'_> {
         else {
             unreachable!("command has no preview")
         };
+        if report_has_shell_hint(&r.phase) {
+            self.hand.audit.telemetry().record_shell_hint();
+        }
         Ok(results::ShellReply(r))
+    }
+}
+
+fn report_has_shell_hint(phase: &crate::jobs::Phase) -> bool {
+    use crate::{jobs::Phase, results::TaskOutput};
+    match phase {
+        Phase::Completed {
+            result: TaskOutput::Command(c),
+        }
+        | Phase::Failed {
+            result: Some(TaskOutput::Command(c)),
+            ..
+        }
+        | Phase::Unknown {
+            result: Some(TaskOutput::Command(c)),
+            ..
+        }
+        | Phase::TimedOut { result: c } => c.hint.is_some(),
+        _ => false,
     }
 }
 

@@ -60,6 +60,8 @@ fn open_worker_hand() -> (tempfile::TempDir, Hand, Principal, Principal) {
         request_prompt_mode: None,
         tool_surface: None,
         request_tool_surface: None,
+        default_cwd: None,
+        request_default_cwd: None,
     };
     let ro = Principal {
         credential_id: ro_id,
@@ -72,6 +74,8 @@ fn open_worker_hand() -> (tempfile::TempDir, Hand, Principal, Principal) {
         request_prompt_mode: None,
         tool_surface: None,
         request_tool_surface: None,
+        default_cwd: None,
+        request_default_cwd: None,
     };
     (dir, hand, rw, ro)
 }
@@ -408,6 +412,8 @@ async fn worker_preserves_inputs_order_flushes_before_yield_and_isolates_credent
         request_prompt_mode: None,
         tool_surface: None,
         request_tool_surface: None,
+        default_cwd: None,
+        request_default_cwd: None,
     };
     let p2 = Principal {
         credential_id: cred2_id,
@@ -420,6 +426,8 @@ async fn worker_preserves_inputs_order_flushes_before_yield_and_isolates_credent
         request_prompt_mode: None,
         tool_surface: None,
         request_tool_surface: None,
+        default_cwd: None,
+        request_default_cwd: None,
     };
 
     // 1. INPUTS preserves insertion order across worker IPC.

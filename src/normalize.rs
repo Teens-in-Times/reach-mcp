@@ -6,6 +6,13 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 
+/// Counters emitted by argument normalization (must not depend on `crate::audit`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NormalizeStats {
+    pub alias_rewrites: u64,
+    pub bound_clamps: u64,
+}
+
 fn fmt_decode_err<E: std::fmt::Display>(
     op_name: &str,
     err: serde_path_to_error::Error<E>,
@@ -20,13 +27,20 @@ fn fmt_decode_err<E: std::fmt::Display>(
     enrich_decode_failure(op_name, failure)
 }
 
-fn decode_value<T: serde::de::DeserializeOwned>(kind: OperationKind, args: Value) -> Result<T> {
+fn decode_value<T: serde::de::DeserializeOwned>(
+    kind: OperationKind,
+    args: Value,
+) -> Result<(T, NormalizeStats)> {
     let op_name = kind.as_str();
-    let args = normalize_args_for(kind, args)?;
-    serde_path_to_error::deserialize(args).map_err(|e| fmt_decode_err(op_name, e))
+    let (args, stats) = normalize_args_with_stats(kind, args)?;
+    let decoded = serde_path_to_error::deserialize(args).map_err(|e| fmt_decode_err(op_name, e))?;
+    Ok((decoded, stats))
 }
 
-fn decode_json_str<T: serde::de::DeserializeOwned>(kind: OperationKind, args: &str) -> Result<T> {
+fn decode_json_str<T: serde::de::DeserializeOwned>(
+    kind: OperationKind,
+    args: &str,
+) -> Result<(T, NormalizeStats)> {
     let mut de = serde_json::Deserializer::from_str(args);
     let value = Value::deserialize(&mut de).map_err(|e| Failure::invalid(e.to_string()))?;
     de.end().map_err(|e| Failure::invalid(e.to_string()))?;
@@ -35,85 +49,127 @@ fn decode_json_str<T: serde::de::DeserializeOwned>(kind: OperationKind, args: &s
 
 impl Operation {
     pub fn decode(name: &str, args: Value) -> Result<Self> {
+        Self::decode_with_stats(name, args).map(|(op, _)| op)
+    }
+
+    pub fn decode_with_stats(name: &str, args: Value) -> Result<(Self, NormalizeStats)> {
         let Some(kind) = OperationKind::from_name(name) else {
             return Err(Failure::invalid("Unknown operation"));
         };
+        Self::decode_kind_with_stats(kind, args)
+    }
+
+    pub fn decode_kind_with_stats(
+        kind: OperationKind,
+        args: Value,
+    ) -> Result<(Self, NormalizeStats)> {
+        macro_rules! dec {
+            ($variant:ident) => {{
+                let (v, stats) = decode_value(kind, args)?;
+                Ok((Self::$variant(v), stats))
+            }};
+        }
         match kind {
-            OperationKind::Read => decode_value(kind, args).map(Self::Read),
-            OperationKind::ReadMany => decode_value(kind, args).map(Self::ReadMany),
-            OperationKind::Glob => decode_value(kind, args).map(Self::Glob),
-            OperationKind::Grep => decode_value(kind, args).map(Self::Grep),
-            OperationKind::Shell => decode_value(kind, args).map(Self::Shell),
-            OperationKind::Tasks => decode_value(kind, args).map(Self::Tasks),
-            OperationKind::Cancel => decode_value(kind, args).map(Self::Cancel),
-            OperationKind::Poll => decode_value(kind, args).map(Self::Poll),
-            OperationKind::Input => decode_value(kind, args).map(Self::Input),
-            OperationKind::Info => decode_value(kind, args).map(Self::Info),
-            OperationKind::TerminalOpen => decode_value(kind, args).map(Self::TerminalOpen),
-            OperationKind::TerminalRead => decode_value(kind, args).map(Self::TerminalRead),
-            OperationKind::TerminalInput => decode_value(kind, args).map(Self::TerminalInput),
-            OperationKind::TerminalResize => decode_value(kind, args).map(Self::TerminalResize),
-            OperationKind::TerminalClose => decode_value(kind, args).map(Self::TerminalClose),
-            OperationKind::Terminals => decode_value(kind, args).map(Self::Terminals),
-            OperationKind::Recover => decode_value(kind, args).map(Self::Recover),
-            OperationKind::Write => decode_value(kind, args).map(Self::Write),
-            OperationKind::Edit => decode_value(kind, args).map(Self::Edit),
-            OperationKind::ApplyPatch => decode_value(kind, args).map(Self::ApplyPatch),
-            OperationKind::Delete => decode_value(kind, args).map(Self::Delete),
-            OperationKind::Rename => decode_value(kind, args).map(Self::Rename),
+            OperationKind::Read => dec!(Read),
+            OperationKind::ReadMany => dec!(ReadMany),
+            OperationKind::Glob => dec!(Glob),
+            OperationKind::Grep => dec!(Grep),
+            OperationKind::Shell => dec!(Shell),
+            OperationKind::Tasks => dec!(Tasks),
+            OperationKind::Cancel => dec!(Cancel),
+            OperationKind::Poll => dec!(Poll),
+            OperationKind::Input => dec!(Input),
+            OperationKind::Info => dec!(Info),
+            OperationKind::TerminalOpen => dec!(TerminalOpen),
+            OperationKind::TerminalRead => dec!(TerminalRead),
+            OperationKind::TerminalInput => dec!(TerminalInput),
+            OperationKind::TerminalResize => dec!(TerminalResize),
+            OperationKind::TerminalClose => dec!(TerminalClose),
+            OperationKind::Terminals => dec!(Terminals),
+            OperationKind::Recover => dec!(Recover),
+            OperationKind::Write => dec!(Write),
+            OperationKind::Edit => dec!(Edit),
+            OperationKind::ApplyPatch => dec!(ApplyPatch),
+            OperationKind::Delete => dec!(Delete),
+            OperationKind::Rename => dec!(Rename),
         }
     }
 
     pub fn decode_str(name: &str, args: &str) -> Result<Self> {
+        Self::decode_str_with_stats(name, args).map(|(op, _)| op)
+    }
+
+    pub fn decode_str_with_stats(name: &str, args: &str) -> Result<(Self, NormalizeStats)> {
         let Some(kind) = OperationKind::from_name(name) else {
             return Err(Failure::invalid("Unknown operation"));
         };
+        macro_rules! dec {
+            ($variant:ident) => {{
+                let (v, stats) = decode_json_str(kind, args)?;
+                Ok((Self::$variant(v), stats))
+            }};
+        }
         match kind {
-            OperationKind::Read => decode_json_str(kind, args).map(Self::Read),
-            OperationKind::ReadMany => decode_json_str(kind, args).map(Self::ReadMany),
-            OperationKind::Glob => decode_json_str(kind, args).map(Self::Glob),
-            OperationKind::Grep => decode_json_str(kind, args).map(Self::Grep),
-            OperationKind::Shell => decode_json_str(kind, args).map(Self::Shell),
-            OperationKind::Tasks => decode_json_str(kind, args).map(Self::Tasks),
-            OperationKind::Cancel => decode_json_str(kind, args).map(Self::Cancel),
-            OperationKind::Poll => decode_json_str(kind, args).map(Self::Poll),
-            OperationKind::Input => decode_json_str(kind, args).map(Self::Input),
-            OperationKind::Info => decode_json_str(kind, args).map(Self::Info),
-            OperationKind::TerminalOpen => decode_json_str(kind, args).map(Self::TerminalOpen),
-            OperationKind::TerminalRead => decode_json_str(kind, args).map(Self::TerminalRead),
-            OperationKind::TerminalInput => decode_json_str(kind, args).map(Self::TerminalInput),
-            OperationKind::TerminalResize => decode_json_str(kind, args).map(Self::TerminalResize),
-            OperationKind::TerminalClose => decode_json_str(kind, args).map(Self::TerminalClose),
-            OperationKind::Terminals => decode_json_str(kind, args).map(Self::Terminals),
-            OperationKind::Recover => decode_json_str(kind, args).map(Self::Recover),
-            OperationKind::Write => decode_json_str(kind, args).map(Self::Write),
-            OperationKind::Edit => decode_json_str(kind, args).map(Self::Edit),
-            OperationKind::ApplyPatch => decode_json_str(kind, args).map(Self::ApplyPatch),
-            OperationKind::Delete => decode_json_str(kind, args).map(Self::Delete),
-            OperationKind::Rename => decode_json_str(kind, args).map(Self::Rename),
+            OperationKind::Read => dec!(Read),
+            OperationKind::ReadMany => dec!(ReadMany),
+            OperationKind::Glob => dec!(Glob),
+            OperationKind::Grep => dec!(Grep),
+            OperationKind::Shell => dec!(Shell),
+            OperationKind::Tasks => dec!(Tasks),
+            OperationKind::Cancel => dec!(Cancel),
+            OperationKind::Poll => dec!(Poll),
+            OperationKind::Input => dec!(Input),
+            OperationKind::Info => dec!(Info),
+            OperationKind::TerminalOpen => dec!(TerminalOpen),
+            OperationKind::TerminalRead => dec!(TerminalRead),
+            OperationKind::TerminalInput => dec!(TerminalInput),
+            OperationKind::TerminalResize => dec!(TerminalResize),
+            OperationKind::TerminalClose => dec!(TerminalClose),
+            OperationKind::Terminals => dec!(Terminals),
+            OperationKind::Recover => dec!(Recover),
+            OperationKind::Write => dec!(Write),
+            OperationKind::Edit => dec!(Edit),
+            OperationKind::ApplyPatch => dec!(ApplyPatch),
+            OperationKind::Delete => dec!(Delete),
+            OperationKind::Rename => dec!(Rename),
         }
     }
 }
 
 /// Normalize raw JSON arguments for a known operation before strict serde deserialization.
+#[allow(dead_code)]
+pub fn normalize_args(kind: OperationKind, args: Value) -> Result<Value> {
+    normalize_args_with_stats(kind, args).map(|(v, _)| v)
+}
+
+/// Normalize raw JSON arguments for a known operation before strict serde deserialization,
+/// returning counters for alias rewrites (including `end_line` conversion) and upper-bound clamps.
 ///
 /// Order of operations:
 /// 1. Unambiguous alias renaming (with immediate conflict rejection and `Shell.timeout > 300` guard).
 /// 2. Upper-bound clamping of valid positive integers on read/wait parameters.
 /// 3. Deterministic path pre-cleaning (trim, `file://` URI stripping, `~` expansion).
-fn normalize_args_for(kind: OperationKind, mut args: Value) -> Result<Value> {
+pub fn normalize_args_with_stats(
+    kind: OperationKind,
+    mut args: Value,
+) -> Result<(Value, NormalizeStats)> {
+    let mut stats = NormalizeStats::default();
     let Some(map) = args.as_object_mut() else {
-        return Ok(args);
+        return Ok((args, stats));
     };
 
-    normalize_aliases(kind, map)?;
-    clamp_upper_bounds(kind, map);
+    normalize_aliases(kind, map, &mut stats)?;
+    clamp_upper_bounds(kind, map, &mut stats);
     clean_paths(kind, map);
 
-    Ok(args)
+    Ok((args, stats))
 }
 
-fn normalize_aliases(kind: OperationKind, map: &mut Map<String, Value>) -> Result<()> {
+fn normalize_aliases(
+    kind: OperationKind,
+    map: &mut Map<String, Value>,
+    stats: &mut NormalizeStats,
+) -> Result<()> {
     match kind {
         OperationKind::Read => {
             apply_aliases(
@@ -124,8 +180,9 @@ fn normalize_aliases(kind: OperationKind, map: &mut Map<String, Value>) -> Resul
                     ("limit", &["max_lines", "lines"]),
                 ],
                 None,
+                stats,
             )?;
-            normalize_end_line(map)?;
+            normalize_end_line(map, stats)?;
         }
         OperationKind::ReadMany => {
             apply_aliases(
@@ -136,12 +193,16 @@ fn normalize_aliases(kind: OperationKind, map: &mut Map<String, Value>) -> Resul
                     ("limit", &["max_lines", "lines"]),
                 ],
                 None,
+                stats,
             )?;
-            normalize_end_line(map)?;
+            normalize_end_line(map, stats)?;
         }
-        OperationKind::Glob => {
-            apply_aliases(map, &[("pattern", &["glob"]), ("cwd", &["dir"])], None)?
-        }
+        OperationKind::Glob => apply_aliases(
+            map,
+            &[("pattern", &["glob"]), ("cwd", &["dir"])],
+            None,
+            stats,
+        )?,
         OperationKind::Grep => apply_aliases(
             map,
             &[
@@ -150,6 +211,7 @@ fn normalize_aliases(kind: OperationKind, map: &mut Map<String, Value>) -> Resul
                 ("glob", &["include"]),
             ],
             None,
+            stats,
         )?,
         OperationKind::Shell => {
             if map.contains_key("timeout") && map.contains_key("wait_seconds") {
@@ -174,6 +236,7 @@ fn normalize_aliases(kind: OperationKind, map: &mut Map<String, Value>) -> Resul
                 map,
                 &[("command", &["cmd"]), ("wait_seconds", &["timeout"])],
                 None,
+                stats,
             )?;
         }
         OperationKind::Edit => {
@@ -186,6 +249,7 @@ fn normalize_aliases(kind: OperationKind, map: &mut Map<String, Value>) -> Resul
                     ("expected_sha256", &["sha256"]),
                 ],
                 None,
+                stats,
             )?;
             if let Some(Value::Array(edits)) = map.get_mut("edits") {
                 for (idx, item) in edits.iter_mut().enumerate() {
@@ -200,6 +264,7 @@ fn normalize_aliases(kind: OperationKind, map: &mut Map<String, Value>) -> Resul
                             ("new_string", &["new_text", "new"]),
                         ],
                         Some(&ctx),
+                        stats,
                     )?;
                 }
             }
@@ -212,6 +277,7 @@ fn normalize_aliases(kind: OperationKind, map: &mut Map<String, Value>) -> Resul
                 ("expected_sha256", &["sha256"]),
             ],
             None,
+            stats,
         )?,
         OperationKind::Delete => apply_aliases(
             map,
@@ -220,6 +286,7 @@ fn normalize_aliases(kind: OperationKind, map: &mut Map<String, Value>) -> Resul
                 ("expected_sha256", &["sha256"]),
             ],
             None,
+            stats,
         )?,
         OperationKind::Rename => apply_aliases(
             map,
@@ -229,6 +296,7 @@ fn normalize_aliases(kind: OperationKind, map: &mut Map<String, Value>) -> Resul
                 ("expected_sha256", &["sha256"]),
             ],
             None,
+            stats,
         )?,
         OperationKind::Tasks
         | OperationKind::Cancel
@@ -251,6 +319,7 @@ fn apply_aliases(
     map: &mut Map<String, Value>,
     groups: &[(&str, &[&str])],
     context: Option<&str>,
+    stats: &mut NormalizeStats,
 ) -> Result<()> {
     for &(canonical, aliases) in groups {
         let has_canonical = map.contains_key(canonical);
@@ -281,6 +350,7 @@ fn apply_aliases(
         let alias = present[0];
         if let Some(val) = map.remove(alias) {
             map.insert(canonical.to_string(), val);
+            stats.alias_rewrites += 1;
         }
     }
     Ok(())
@@ -289,7 +359,7 @@ fn apply_aliases(
 /// Convert an optional `end_line` into `limit = end_line - start + 1` for `Read`/`ReadMany`.
 /// Must run after `apply_aliases` so `start_line` is already `offset` and `max_lines`/`lines`
 /// are already `limit`.
-fn normalize_end_line(map: &mut Map<String, Value>) -> Result<()> {
+fn normalize_end_line(map: &mut Map<String, Value>, stats: &mut NormalizeStats) -> Result<()> {
     let Some(end_val) = map.get("end_line") else {
         return Ok(());
     };
@@ -322,6 +392,7 @@ fn normalize_end_line(map: &mut Map<String, Value>) -> Result<()> {
     map.remove("end_line");
     let limit = end_line.saturating_sub(start).saturating_add(1);
     map.insert("limit".to_string(), Value::from(limit));
+    stats.alias_rewrites += 1;
     Ok(())
 }
 
@@ -342,17 +413,21 @@ fn is_number_gt(v: &Value, max: u64) -> bool {
     }
 }
 
-fn clamp_upper_bounds(kind: OperationKind, map: &mut Map<String, Value>) {
+fn clamp_upper_bounds(
+    kind: OperationKind,
+    map: &mut Map<String, Value>,
+    stats: &mut NormalizeStats,
+) {
     match kind {
         OperationKind::Read | OperationKind::ReadMany => {
-            clamp_upper_positive_u64(map, "limit", 2000);
-            clamp_upper_positive_u64(map, "depth", 4);
+            clamp_upper_positive_u64(map, "limit", 2000, stats);
+            clamp_upper_positive_u64(map, "depth", 4, stats);
         }
         OperationKind::Grep => {
-            clamp_upper_positive_u64(map, "context", 25);
+            clamp_upper_positive_u64(map, "context", 25, stats);
         }
         OperationKind::Shell | OperationKind::Poll | OperationKind::TerminalRead => {
-            clamp_upper_positive_u64(map, "wait_seconds", 300);
+            clamp_upper_positive_u64(map, "wait_seconds", 300, stats);
         }
         OperationKind::Glob
         | OperationKind::Tasks
@@ -373,12 +448,18 @@ fn clamp_upper_bounds(kind: OperationKind, map: &mut Map<String, Value>) {
     }
 }
 
-fn clamp_upper_positive_u64(map: &mut Map<String, Value>, key: &str, max: u64) {
+fn clamp_upper_positive_u64(
+    map: &mut Map<String, Value>,
+    key: &str,
+    max: u64,
+    stats: &mut NormalizeStats,
+) {
     let Some(val) = map.get_mut(key) else {
         return;
     };
     if val.as_u64().is_some_and(|n| n > max) {
         *val = Value::from(max);
+        stats.bound_clamps += 1;
     }
 }
 
@@ -1085,5 +1166,55 @@ mod tests {
             panic!("expected Shell");
         };
         assert_eq!(s.timeout_seconds.unwrap().get(), 86_400);
+    }
+
+    #[test]
+    fn normalize_stats_counts_aliases_end_line_and_clamps() {
+        // Read: file_path -> path, start_line -> offset, end_line -> limit (3 alias_rewrites),
+        // derived limit > 2000 & depth > 4 (2 bound_clamps).
+        let (op, stats) = Operation::decode_with_stats(
+            "Read",
+            json!({
+                "file_path": "  src/lib.rs  ",
+                "start_line": 1,
+                "end_line": 5000,
+                "depth": 9
+            }),
+        )
+        .unwrap();
+        let Operation::Read(r) = op else {
+            panic!("expected Read");
+        };
+        assert_eq!(r.path, "src/lib.rs");
+        assert_eq!(r.limit.unwrap().get(), 2000);
+        assert_eq!(r.depth.unwrap().get(), 4);
+        assert_eq!(
+            stats,
+            NormalizeStats {
+                alias_rewrites: 3,
+                bound_clamps: 2,
+            }
+        );
+
+        // Edit: file -> path, edits[0] old -> old_string, new_text -> new_string.
+        let (edit_op, edit_stats) = Operation::decode_str_with_stats(
+            "Edit",
+            r#"{"file":"a.rs","edits":[{"old":"foo","new_text":"bar"}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(edit_op, Operation::Edit(_)));
+        assert_eq!(
+            edit_stats,
+            NormalizeStats {
+                alias_rewrites: 3,
+                bound_clamps: 0,
+            }
+        );
+
+        // Canonical args emit zero stats.
+        let (_, zero_stats) =
+            normalize_args_with_stats(OperationKind::Grep, json!({ "pattern": "x", "context": 5 }))
+                .unwrap();
+        assert_eq!(zero_stats, NormalizeStats::default());
     }
 }

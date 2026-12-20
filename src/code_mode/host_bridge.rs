@@ -408,6 +408,11 @@ fn augment_sandbox_error(mut err: String) -> String {
     err
 }
 
+pub(super) fn has_sandbox_tip(error_text: &str) -> bool {
+    error_text.contains("\nTip: Node Buffer is unavailable in the sandbox;")
+        || error_text.contains("\nTip: Node process is unavailable in the sandbox;")
+}
+
 pub(super) fn truncate_utf8_in_place(s: &mut String, max_bytes: usize) -> bool {
     if s.len() <= max_bytes {
         return false;

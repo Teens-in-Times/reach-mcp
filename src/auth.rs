@@ -324,6 +324,8 @@ pub struct Credential {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub denied_paths: Vec<std::path::PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_cwd: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<crate::types::PromptMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface: Option<crate::types::ToolSurface>,
@@ -361,6 +363,8 @@ impl Credential {
             path_mode: self.effective_path_mode(),
             roots: self.roots.clone(),
             denied_paths: self.denied_paths.clone(),
+            default_cwd: self.default_cwd.clone(),
+            request_default_cwd: None,
             prompt_mode: self.mode,
             request_prompt_mode: None,
             tool_surface: self.surface,
@@ -383,6 +387,8 @@ pub struct Principal {
     pub path_mode: PathMode,
     pub roots: Vec<std::path::PathBuf>,
     pub denied_paths: Vec<std::path::PathBuf>,
+    pub default_cwd: Option<PathBuf>,
+    pub request_default_cwd: Option<PathBuf>,
     pub prompt_mode: Option<crate::types::PromptMode>,
     pub request_prompt_mode: Option<crate::types::PromptMode>,
     pub tool_surface: Option<crate::types::ToolSurface>,
@@ -408,6 +414,8 @@ impl Principal {
             path_mode: PathMode::All,
             roots: vec![],
             denied_paths: vec![],
+            default_cwd: None,
+            request_default_cwd: None,
             prompt_mode: None,
             request_prompt_mode: None,
             tool_surface: None,
@@ -439,6 +447,13 @@ impl Store {
                     p.is_absolute(),
                     "Credential '{id}' denied_paths entry must be absolute: {}",
                     p.display()
+                );
+            }
+            if let Some(cwd) = &cred.default_cwd {
+                ensure!(
+                    cwd.is_absolute(),
+                    "Credential '{id}' default_cwd must be absolute: {}",
+                    cwd.display()
                 );
             }
             match cred.path_mode {
@@ -490,6 +505,25 @@ impl Store {
         }
         Ok(())
     }
+    pub fn set_default_cwd(
+        &mut self,
+        credential_id: &str,
+        default_cwd: Option<PathBuf>,
+    ) -> Result<()> {
+        if let Some(ref cwd) = default_cwd {
+            ensure!(
+                cwd.is_absolute(),
+                "Credential '{credential_id}' default_cwd must be absolute: {}",
+                cwd.display()
+            );
+        }
+        let cred = self
+            .credentials
+            .get_mut(credential_id)
+            .with_context(|| format!("Credential '{credential_id}' not found"))?;
+        cred.default_cwd = default_cwd;
+        Ok(())
+    }
     pub fn issue(
         &mut self,
         principal: &str,
@@ -529,6 +563,7 @@ impl Store {
                 path_mode: Some(PathMode::Allow),
                 roots: vec![],
                 denied_paths: vec![],
+                default_cwd: None,
                 mode: None,
                 surface: None,
                 _legacy_profile: None,
@@ -1020,6 +1055,7 @@ mod tests {
             path_mode,
             roots,
             denied_paths,
+            default_cwd: None,
             mode: None,
             surface: None,
             _legacy_profile: None,
@@ -1188,5 +1224,49 @@ mod tests {
         let reloaded = cache.load().await.unwrap();
         assert!(reloaded.authenticate(&token).is_some());
         assert!(!cache.cache.is_poisoned());
+    }
+
+    #[test]
+    fn credential_default_cwd_validates_serializes_and_passes_through() {
+        let mut s = Store::default();
+        let (id, token) = s
+            .issue("cwd-agent", "CWD", vec!["read".into()], Some(60))
+            .unwrap();
+        let raw = serde_json::to_value(&s).unwrap();
+        assert!(
+            raw["credentials"][&id].get("default_cwd").is_none(),
+            "None default_cwd must be omitted from JSON"
+        );
+
+        let abs = std::env::temp_dir().join("reach-cred-cwd");
+        s.set_default_cwd(&id, Some(abs.clone())).unwrap();
+        s.validate().unwrap();
+        let p = s.authenticate(&token).unwrap();
+        assert_eq!(p.default_cwd.as_deref(), Some(abs.as_path()));
+        assert!(p.request_default_cwd.is_none());
+
+        let p_ref = s.refresh_principal(&id).unwrap();
+        assert_eq!(p_ref.default_cwd.as_deref(), Some(abs.as_path()));
+        assert!(p_ref.request_default_cwd.is_none());
+
+        let raw_set = serde_json::to_value(&s).unwrap();
+        assert_eq!(
+            raw_set["credentials"][&id]["default_cwd"],
+            serde_json::json!(abs)
+        );
+
+        // Relative path rejected by both set_default_cwd and validate().
+        assert!(
+            s.set_default_cwd(&id, Some(PathBuf::from("relative/dir")))
+                .is_err()
+        );
+        s.credentials.get_mut(&id).unwrap().default_cwd = Some(PathBuf::from("relative/dir"));
+        assert!(s.validate().is_err());
+
+        // Clearing works and validates.
+        s.set_default_cwd(&id, None).unwrap();
+        s.validate().unwrap();
+        assert!(s.authenticate(&token).unwrap().default_cwd.is_none());
+        assert!(s.set_default_cwd("missing", None).is_err());
     }
 }

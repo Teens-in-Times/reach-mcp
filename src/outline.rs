@@ -100,7 +100,7 @@ pub fn extract(path: &Path, source: &str) -> Result<ParsedOutline> {
 
 /// Resolve a symbol query (e.g. `open`, `Hand::open`, `MyClass.run`) to a 1-based inclusive
 /// `(start_line, end_line)` range, automatically including contiguous leading doc comments.
-#[cfg(test)]
+#[allow(dead_code)]
 pub fn resolve_symbol(path: &Path, source: &str, query: &str) -> Result<(usize, usize)> {
     let q = query.trim();
     if q.is_empty() {
@@ -108,6 +108,21 @@ pub fn resolve_symbol(path: &Path, source: &str, query: &str) -> Result<(usize, 
     }
     let parsed = extract(path, source)?;
     resolve_symbol_in(path, source, &parsed, q)
+}
+
+/// Return the qualified name of the innermost symbol covering 1-based `line`,
+/// preferring the smallest line span and breaking ties by greatest nesting `depth`.
+pub fn enclosing_symbol_at_line(parsed: &ParsedOutline, line: usize) -> Option<String> {
+    if line == 0 {
+        return None;
+    }
+    parsed
+        .symbols
+        .iter()
+        .enumerate()
+        .filter(|(_, sym)| sym.start_line <= line && line <= sym.end_line)
+        .min_by_key(|(_, sym)| (sym.end_line - sym.start_line, std::cmp::Reverse(sym.depth)))
+        .and_then(|(i, _)| parsed.qualified.get(i).cloned())
 }
 
 pub fn resolve_symbol_in(
@@ -1134,6 +1149,59 @@ pub fn after_code_between_blocks() {}
             expand_leading_docs(code_between_blocks_src, 2, "typescript"),
             2,
             "code sandwiched between two single-line block comments in TS must not be absorbed"
+        );
+    }
+
+    #[test]
+    fn enclosing_symbol_at_line_picks_innermost_and_breaks_ties_by_depth() {
+        let parsed = ParsedOutline {
+            language: "rust",
+            symbols: vec![
+                OutlineSymbol {
+                    kind: "impl".into(),
+                    name: "impl Hand".into(),
+                    start_line: 1,
+                    end_line: 20,
+                    signature: "impl Hand".into(),
+                    depth: 0,
+                },
+                OutlineSymbol {
+                    kind: "fn".into(),
+                    name: "open".into(),
+                    start_line: 3,
+                    end_line: 10,
+                    signature: "fn open()".into(),
+                    depth: 1,
+                },
+                OutlineSymbol {
+                    kind: "fn".into(),
+                    name: "inner".into(),
+                    start_line: 3,
+                    end_line: 10,
+                    signature: "fn inner()".into(),
+                    depth: 2,
+                },
+            ],
+            qualified: vec![
+                "impl Hand".into(),
+                "Hand::open".into(),
+                "Hand::open::inner".into(),
+            ],
+            truncated: false,
+        };
+        assert_eq!(enclosing_symbol_at_line(&parsed, 0), None);
+        assert_eq!(enclosing_symbol_at_line(&parsed, 25), None);
+        assert_eq!(
+            enclosing_symbol_at_line(&parsed, 2).as_deref(),
+            Some("impl Hand")
+        );
+        assert_eq!(
+            enclosing_symbol_at_line(&parsed, 5).as_deref(),
+            Some("Hand::open::inner")
+        );
+        assert_eq!(
+            enclosing_symbol_at_line(&parsed, 15).as_deref(),
+            Some("impl Hand")
         );
     }
 }

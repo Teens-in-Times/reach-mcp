@@ -35,6 +35,9 @@ struct RequestPromptMode(Option<crate::config::PromptMode>);
 #[derive(Clone, Copy, Debug)]
 struct RequestToolSurface(Option<crate::types::ToolSurface>);
 
+#[derive(Clone, Debug)]
+struct RequestDefaultCwd(Option<std::path::PathBuf>);
+
 fn principal(ctx: &RequestContext<RoleServer>) -> Result<Principal, ErrorData> {
     let mut p = ctx
         .extensions
@@ -48,6 +51,9 @@ fn principal(ctx: &RequestContext<RoleServer>) -> Result<Principal, ErrorData> {
     }
     if let Some(req_surface) = request_tool_surface(ctx) {
         p.request_tool_surface = Some(req_surface);
+    }
+    if let Some(req_cwd) = request_default_cwd(ctx) {
+        p.request_default_cwd = Some(req_cwd);
     }
     Ok(p)
 }
@@ -64,6 +70,13 @@ fn request_tool_surface(ctx: &RequestContext<RoleServer>) -> Option<crate::types
         .get::<axum::http::request::Parts>()
         .and_then(|p| p.extensions.get::<RequestToolSurface>())
         .and_then(|s| s.0)
+}
+
+fn request_default_cwd(ctx: &RequestContext<RoleServer>) -> Option<std::path::PathBuf> {
+    ctx.extensions
+        .get::<axum::http::request::Parts>()
+        .and_then(|p| p.extensions.get::<RequestDefaultCwd>())
+        .and_then(|c| c.0.clone())
 }
 
 fn parse_request_prompt_mode(
@@ -167,6 +180,92 @@ fn extract_request_tool_surface(
     }
     Ok(None)
 }
+fn is_absolute_request_cwd(s: &str) -> bool {
+    std::path::Path::new(s).is_absolute()
+}
+
+pub(crate) fn percent_decode_utf8(raw: &str) -> std::result::Result<String, ()> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = *bytes.get(i + 1).ok_or(())?;
+            let lo = *bytes.get(i + 2).ok_or(())?;
+            let hex = |b: u8| -> std::result::Result<u8, ()> {
+                match b {
+                    b'0'..=b'9' => Ok(b - b'0'),
+                    b'a'..=b'f' => Ok(b - b'a' + 10),
+                    b'A'..=b'F' => Ok(b - b'A' + 10),
+                    _ => Err(()),
+                }
+            };
+            out.push((hex(hi)? << 4) | hex(lo)?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| ())
+}
+
+fn parse_request_default_cwd(
+    raw: &str,
+    err_msg: &'static str,
+) -> std::result::Result<Option<std::path::PathBuf>, &'static str> {
+    if raw.contains('\0') {
+        return Err(err_msg);
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(err_msg);
+    }
+    if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("inherit") {
+        return Ok(None);
+    }
+    if !is_absolute_request_cwd(trimmed) {
+        return Err(err_msg);
+    }
+    Ok(Some(std::path::PathBuf::from(trimmed)))
+}
+
+fn extract_request_default_cwd(
+    headers: &axum::http::HeaderMap,
+    uri: &axum::http::Uri,
+) -> std::result::Result<Option<std::path::PathBuf>, &'static str> {
+    const HEADER_ERR: &str =
+        "Invalid X-Reach-Cwd header; expected an absolute path, 'auto', or 'inherit'";
+    const QUERY_ERR: &str =
+        "Invalid cwd query parameter; expected an absolute path, 'auto', or 'inherit'";
+
+    let mut header_values = headers.get_all("x-reach-cwd").iter();
+    if let Some(first) = header_values.next() {
+        if header_values.next().is_some() {
+            return Err("Duplicate X-Reach-Cwd header; provide at most one value");
+        }
+        let s = first.to_str().map_err(|_| HEADER_ERR)?;
+        return parse_request_default_cwd(s, HEADER_ERR);
+    }
+    if let Some(query) = uri.query() {
+        let mut cwd_value: Option<&str> = None;
+        for pair in query.split('&') {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            if k == "cwd" {
+                if cwd_value.is_some() {
+                    return Err("Duplicate cwd query parameter; provide at most one value");
+                }
+                cwd_value = Some(v);
+            }
+        }
+        if let Some(v) = cwd_value {
+            let decoded = percent_decode_utf8(v).map_err(|_| QUERY_ERR)?;
+            return parse_request_default_cwd(&decoded, QUERY_ERR);
+        }
+    }
+    Ok(None)
+}
+
 /// RFC 7235 authentication schemes are case-insensitive.
 fn bearer_token(value: &str) -> Option<&str> {
     let (scheme, token) = value.split_once(' ')?;
@@ -186,7 +285,8 @@ async fn resolve_effective_default_cwd(
             .ok()
             .and_then(|pol| pol.effective_default_cwd_if_allowed(&cfg, &p_for_cwd))
             .or_else(|| {
-                (p_for_cwd.path_mode != crate::auth::PathMode::Deny)
+                (p_for_cwd.request_default_cwd.is_none()
+                    && p_for_cwd.path_mode != crate::auth::PathMode::Deny)
                     .then(|| base_policy.effective_default_cwd(&cfg, &p_for_cwd))
             });
         resolved.map(|d| crate::policy::clean_path(&d))
@@ -447,7 +547,24 @@ impl ServerHandler for Hand {
         }
         let audit_operation = name.clone();
         let request_ct = ctx.ct.clone();
+        let mut outer_err_code: Option<&'static str> = None;
         let outcome: crate::error::Result<(String, bool, Vec<ContentBlock>)> = async {
+            if p.request_default_cwd.is_some() {
+                let base_policy = self.base_policy.clone();
+                let cfg = self.config.clone();
+                let p_check = p.clone();
+                tokio::task::spawn_blocking(move || {
+                    base_policy.resolve_default_cwd(&cfg, &p_check)
+                })
+                .await
+                .map_err(|_| {
+                    crate::error::Failure::new(
+                        crate::error::Code::Internal,
+                        "Failed to validate requested default working directory",
+                        "Retry the request or omit X-Reach-Cwd.",
+                    )
+                })??;
+            }
             let outer_op = self.decode_outer_op(&p, surface, &name, arguments)?;
             let (progress_stop, progress_task) =
                 spawn_progress_keepalive(&ctx, audit_operation.clone());
@@ -494,10 +611,25 @@ impl ServerHandler for Hand {
         }
         .await;
         let (text, error, images) = match outcome {
-            Ok(r) => r,
-            Err(error) => (crate::format::failure(&error), true, Vec::new()),
+            Ok((text, is_err, images)) => {
+                if is_err {
+                    outer_err_code = Some(crate::error::Code::ExecutionFailed.as_str());
+                }
+                (text, is_err, images)
+            }
+            Err(error) => {
+                outer_err_code = Some(error.code.as_str());
+                (crate::format::failure(&error), true, Vec::new())
+            }
         };
         self.audit.try_record(&p, &audit_operation, started, !error);
+        self.audit.telemetry().record_outer_tool(
+            &p.id,
+            &audit_operation,
+            !error,
+            started.elapsed().as_millis() as u64,
+            outer_err_code,
+        );
         let mut blocks: Vec<ContentBlock> = Vec::with_capacity(1 + images.len());
         blocks.push(ContentBlock::text(text));
         blocks.extend(images);
@@ -642,10 +774,17 @@ async fn authenticate(State(guard): State<Guard>, mut request: Request, next: Ne
         Ok(surface) => surface,
         Err(msg) => return reject(StatusCode::BAD_REQUEST, msg, None),
     };
+    let req_default_cwd = match extract_request_default_cwd(request.headers(), request.uri()) {
+        Ok(cwd) => cwd,
+        Err(msg) => return reject(StatusCode::BAD_REQUEST, msg, None),
+    };
     request.extensions_mut().insert(RequestPromptMode(req_mode));
     request
         .extensions_mut()
         .insert(RequestToolSurface(req_surface));
+    request
+        .extensions_mut()
+        .insert(RequestDefaultCwd(req_default_cwd));
     request.extensions_mut().insert(p);
     next.run(request).await
 }

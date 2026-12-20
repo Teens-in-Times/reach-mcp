@@ -138,7 +138,7 @@ args!(RenameArgs {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct EditOp {
-    /// Exact text to replace (omit when using `start_line`/`end_line`).
+    /// Exact text to replace (omit when using `start_line`/`end_line` or `symbol`).
     #[serde(default)]
     pub old_string: Option<String>,
     /// 1-based inclusive start line to replace (guarded by `expected_sha256`; omit `old_string`).
@@ -147,18 +147,23 @@ pub struct EditOp {
     /// 1-based inclusive end line to replace (defaults to `start_line`).
     #[serde(default)]
     pub end_line: Option<Number<1, 4294967295>>,
+    /// Replace a named symbol's line range (resolved via AST/structural outline).
+    #[serde(default)]
+    pub symbol: Option<String>,
     pub new_string: String,
     #[serde(default)]
     pub replace_all: bool,
 }
 args!(EditArgs {
     pub path: String,
-    /// Single replacement source text (omit when using `edits` or `start_line`).
+    /// Single replacement source text (omit when using `edits`, `start_line`, or `symbol`).
     #[serde(default)] pub old_string: Option<String>,
     /// 1-based inclusive start line for range replacement (guarded by `expected_sha256`; omit `old_string`).
     #[serde(default)] pub start_line: Option<Number<1, 4294967295>>,
     /// 1-based inclusive end line for range replacement (defaults to `start_line`).
     #[serde(default)] pub end_line: Option<Number<1, 4294967295>>,
+    /// Replace a named symbol's line range (resolved via AST/structural outline).
+    #[serde(default)] pub symbol: Option<String>,
     /// Single replacement text (omit when using `edits`).
     #[serde(default)] pub new_string: Option<String>,
     /// Multiple ordered replacements applied to the same file in one version-guarded step (non-overlapping line-range edits apply cleanly bottom-to-top using original line numbers).
@@ -179,6 +184,8 @@ args!(GrepArgs {
     #[serde(default)] pub case_insensitive: bool,
     #[serde(default)] pub files_only: bool,
     #[serde(default)] pub include_ignored: bool,
+    /// Annotate each match with its enclosing symbol when supported by the outline extractor.
+    #[serde(default)] pub include_symbols: bool,
     /// Number of context lines before and after each match (like `rg -C`).
     pub context: Option<Number<0, 25>>,
     /// Maximum matches returned from any single file.

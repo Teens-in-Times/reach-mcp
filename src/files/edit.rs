@@ -750,14 +750,88 @@ fn parse_op_line_range(
     Ok((s, e))
 }
 
+fn validate_symbol_arg(
+    symbol: &str,
+    has_old: bool,
+    has_range: bool,
+    replace_all: bool,
+) -> Result<&str> {
+    if has_old {
+        return Err(Failure::invalid(
+            "Specify either `symbol` or `old_string`, not both",
+        ));
+    }
+    if has_range {
+        return Err(Failure::invalid(
+            "Specify either `symbol` or `start_line`/`end_line`, not both",
+        ));
+    }
+    if replace_all {
+        return Err(Failure::invalid(
+            "`symbol` cannot be combined with `replace_all: true`",
+        ));
+    }
+    let trimmed = symbol.trim();
+    if trimmed.is_empty() {
+        return Err(Failure::invalid("symbol must not be empty"));
+    }
+    Ok(trimmed)
+}
+
+fn resolve_batch_symbols(
+    path: &Path,
+    body_str: &str,
+    edits: &[crate::operation::EditOp],
+    default_replace_all: bool,
+    display_label: &str,
+) -> Result<Vec<Option<(usize, usize)>>> {
+    let mut validated: Vec<Option<&str>> = Vec::with_capacity(edits.len());
+    let mut has_symbol = false;
+    for (idx, op) in edits.iter().enumerate() {
+        if let Some(sym) = op.symbol.as_deref() {
+            let trimmed = validate_symbol_arg(
+                sym,
+                op.old_string.is_some(),
+                op.start_line.is_some() || op.end_line.is_some(),
+                op.replace_all || default_replace_all,
+            )
+            .map_err(|err| tag_err(display_label, err, Some(idx)))?;
+            validated.push(Some(trimmed));
+            has_symbol = true;
+        } else {
+            validated.push(None);
+        }
+    }
+    if !has_symbol {
+        return Ok(vec![None; edits.len()]);
+    }
+    let parsed =
+        crate::outline::extract(path, body_str).map_err(|err| tag_err(display_label, err, None))?;
+    let mut resolved = Vec::with_capacity(edits.len());
+    for (idx, sym) in validated.into_iter().enumerate() {
+        if let Some(q) = sym {
+            let range = crate::outline::resolve_symbol_in(path, body_str, &parsed, q)
+                .map_err(|err| tag_err(display_label, err, Some(idx)))?;
+            resolved.push(Some(range));
+        } else {
+            resolved.push(None);
+        }
+    }
+    Ok(resolved)
+}
+
 fn apply_batch_line_range_edits(
     body_str: &str,
     edits: &[crate::operation::EditOp],
+    resolved_symbols: &[Option<(usize, usize)>],
     display_label: &str,
 ) -> Result<String> {
     let mut ranges: Vec<(usize, usize, usize, &str)> = Vec::with_capacity(edits.len());
     for (idx, op) in edits.iter().enumerate() {
-        let (s, e) = parse_op_line_range(op, display_label, idx)?;
+        let (s, e) = match resolved_symbols.get(idx).copied().flatten() {
+            Some(range) => range,
+            None => parse_op_line_range(op, display_label, idx)?,
+        };
         if e < s {
             return Err(tag_err(
                 display_label,
@@ -852,6 +926,7 @@ fn apply_batch_line_range_edits(
 fn apply_batch_mixed_edits(
     body_str: &str,
     edits: &[crate::operation::EditOp],
+    resolved_symbols: &[Option<(usize, usize)>],
     default_replace_all: bool,
     display_label: &str,
     before_bytes: &[u8],
@@ -859,8 +934,9 @@ fn apply_batch_mixed_edits(
     let mut current = body_str.to_owned();
     for (idx, op) in edits.iter().enumerate() {
         let op_range = op.start_line.is_some() || op.end_line.is_some();
-        current = match (&op.old_string, op_range) {
-            (Some(old), false) => apply_single_edit(
+        let sym_range = resolved_symbols.get(idx).copied().flatten();
+        current = match (&op.old_string, op_range, sym_range) {
+            (Some(old), false, None) => apply_single_edit(
                 &current,
                 old,
                 &op.new_string,
@@ -868,16 +944,18 @@ fn apply_batch_mixed_edits(
                 before_bytes,
             )
             .map_err(|err| tag_err(display_label, err, Some(idx)))?,
-            (None, true) => {
+            (None, true, None) => {
                 let (s, e) = parse_op_line_range(op, display_label, idx)?;
                 apply_line_range_edit(&current, s, e, &op.new_string)
                     .map_err(|err| tag_err(display_label, err, Some(idx)))?
             }
+            (None, false, Some((s, e))) => apply_line_range_edit(&current, s, e, &op.new_string)
+                .map_err(|err| tag_err(display_label, err, Some(idx)))?,
             _ => {
                 return Err(tag_err(
                     display_label,
                     Failure::invalid(
-                        "Each edit op requires either `old_string` or `start_line` (not both)",
+                        "Each edit op requires exactly one of `old_string`, `start_line`, or `symbol`",
                     ),
                     Some(idx),
                 ));
@@ -934,23 +1012,46 @@ pub fn plan_edit(
         &args.edits,
         &args.old_string,
         has_single_range,
+        &args.symbol,
         &args.new_string,
     ) {
-        (Some(edits), None, false, None) => {
-            let all_ranges = edits.iter().all(|op| {
-                op.old_string.is_none() && (op.start_line.is_some() || op.end_line.is_some())
+        (Some(edits), None, false, None, None) => {
+            let resolved_symbols =
+                resolve_batch_symbols(&path, body_str, edits, args.replace_all, &display_label)?;
+            let all_ranges = edits.iter().enumerate().all(|(idx, op)| {
+                op.old_string.is_none()
+                    && (op.start_line.is_some()
+                        || op.end_line.is_some()
+                        || resolved_symbols[idx].is_some())
             });
             if all_ranges {
-                apply_batch_line_range_edits(body_str, edits, &display_label)?
+                apply_batch_line_range_edits(body_str, edits, &resolved_symbols, &display_label)?
             } else {
-                apply_batch_mixed_edits(body_str, edits, args.replace_all, &display_label, &before)?
+                apply_batch_mixed_edits(
+                    body_str,
+                    edits,
+                    &resolved_symbols,
+                    args.replace_all,
+                    &display_label,
+                    &before,
+                )?
             }
         }
-        (None, Some(old_string), false, Some(new_string)) => {
+        (None, None, false, Some(symbol), Some(new_string)) => {
+            let query = validate_symbol_arg(symbol, false, false, args.replace_all)
+                .map_err(|err| tag_err(&display_label, err, None))?;
+            let parsed = crate::outline::extract(&path, body_str)
+                .map_err(|err| tag_err(&display_label, err, None))?;
+            let (s, e) = crate::outline::resolve_symbol_in(&path, body_str, &parsed, query)
+                .map_err(|err| tag_err(&display_label, err, None))?;
+            apply_line_range_edit(body_str, s, e, new_string)
+                .map_err(|err| tag_err(&display_label, err, None))?
+        }
+        (None, Some(old_string), false, None, Some(new_string)) => {
             apply_single_edit(body_str, old_string, new_string, args.replace_all, &before)
                 .map_err(|err| tag_err(&display_label, err, None))?
         }
-        (None, None, true, Some(new_string)) => {
+        (None, None, true, None, Some(new_string)) => {
             let s = args
                 .start_line
                 .ok_or_else(|| {
@@ -965,19 +1066,27 @@ pub fn plan_edit(
             apply_line_range_edit(body_str, s, e, new_string)
                 .map_err(|err| tag_err(&display_label, err, None))?
         }
-        (Some(_), _, _, _) => {
+        (Some(_), _, _, _, _) => {
             return Err(Failure::invalid(
-                "Specify either `edits` or single-edit fields (`old_string`/`start_line`+`new_string`), not both",
+                "Specify either `edits` or single-edit fields (`old_string`/`start_line`/`symbol`+`new_string`), not both",
             ));
         }
-        (_, Some(_), true, _) => {
+        (None, old_opt, range_set, Some(symbol), new_opt) => {
+            validate_symbol_arg(symbol, old_opt.is_some(), range_set, args.replace_all)
+                .map_err(|err| tag_err(&display_label, err, None))?;
+            if new_opt.is_none() {
+                return Err(Failure::invalid("Edit with `symbol` requires `new_string`"));
+            }
+            unreachable!("covered by symbol edit arm above");
+        }
+        (_, Some(_), true, _, _) => {
             return Err(Failure::invalid(
                 "Specify either `old_string` or `start_line`/`end_line`, not both",
             ));
         }
         _ => {
             return Err(Failure::invalid(
-                "Edit requires (`old_string` or `start_line`) + `new_string`, or `edits`",
+                "Edit requires (`old_string`, `start_line`, or `symbol`) + `new_string`, or `edits`",
             ));
         }
     };

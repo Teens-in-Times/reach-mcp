@@ -90,6 +90,8 @@ impl Harness {
             request_prompt_mode: None,
             tool_surface: None,
             request_tool_surface: None,
+            default_cwd: None,
+            request_default_cwd: None,
         }
     }
 
@@ -2697,4 +2699,147 @@ async fn v103_read_and_read_many_end_line_normalization() {
         .call_err(&full, "Read", json!({ "path": "a.txt", "end_line": 0 }))
         .await;
     assert_eq!(zero_err.code, Code::InvalidArguments);
+}
+
+#[tokio::test]
+async fn v130_write_only_edit_symbol_redacts_symbol_names_on_errors() {
+    let h = Harness::new();
+    let full = h.issue("full-sym", &["read", "write"], vec![h.root.clone()]);
+    let write_only = h.issue("wo-sym", &["write"], vec![h.root.clone()]);
+
+    let src = "\
+pub fn secret_fn_alpha() -> i32 {
+    1
+}
+
+pub fn secret_fn_beta() -> i32 {
+    2
+}
+
+pub struct VaultA;
+impl VaultA {
+    pub fn hidden_dup(&self) {}
+}
+
+pub struct VaultB;
+impl VaultB {
+    pub fn hidden_dup(&self) {}
+}
+";
+    std::fs::write(h.root.join("secret.rs"), src).unwrap();
+    let sha = crate::files::hash(src.as_bytes());
+
+    // Sanity check: a principal WITH read scope receives the detailed diagnostic.
+    let full_missing = h
+        .call_err(
+            &full,
+            "Edit",
+            json!({
+                "path": "secret.rs",
+                "expected_sha256": sha,
+                "symbol": "nonexistent_probe",
+                "new_string": "fn x() {}"
+            }),
+        )
+        .await;
+    assert_eq!(full_missing.code, Code::NotFound);
+    assert!(
+        full_missing.message.contains("symbols indexed"),
+        "expected full diagnostic for reader: {}",
+        full_missing.message
+    );
+
+    let full_ambig = h
+        .call_err(
+            &full,
+            "Edit",
+            json!({
+                "path": "secret.rs",
+                "expected_sha256": sha,
+                "symbol": "hidden_dup",
+                "new_string": "fn hidden_dup(&self) {}"
+            }),
+        )
+        .await;
+    assert_eq!(full_ambig.code, Code::AmbiguousMatch);
+
+    let forbidden = [
+        "secret_fn_alpha",
+        "secret_fn_beta",
+        "VaultA",
+        "VaultB",
+        "hidden_dup",
+        "symbols indexed",
+        "Available symbols",
+        "Matches:",
+    ];
+
+    // Write-only principal: NotFound must not leak any real symbol names.
+    let wo_missing = h
+        .call_err(
+            &write_only,
+            "Edit",
+            json!({
+                "path": "secret.rs",
+                "expected_sha256": sha,
+                "symbol": "nonexistent_probe",
+                "new_string": "fn x() {}"
+            }),
+        )
+        .await;
+    assert_eq!(wo_missing.code, Code::NotFound);
+    for needle in forbidden {
+        assert!(
+            !wo_missing.message.contains(needle) && !wo_missing.recovery.contains(needle),
+            "write-only NotFound leaked `{needle}`: msg={:?} rec={:?}",
+            wo_missing.message,
+            wo_missing.recovery
+        );
+    }
+
+    // Write-only principal: AmbiguousMatch must not leak any real symbol names.
+    let wo_ambig = h
+        .call_err(
+            &write_only,
+            "Edit",
+            json!({
+                "path": "secret.rs",
+                "expected_sha256": sha,
+                "symbol": "hidden_dup",
+                "new_string": "fn hidden_dup(&self) {}"
+            }),
+        )
+        .await;
+    assert_eq!(wo_ambig.code, Code::AmbiguousMatch);
+    for needle in forbidden {
+        assert!(
+            !wo_ambig.message.contains(needle) && !wo_ambig.recovery.contains(needle),
+            "write-only AmbiguousMatch leaked `{needle}`: msg={:?} rec={:?}",
+            wo_ambig.message,
+            wo_ambig.recovery
+        );
+    }
+
+    // Write-only principal: overlapping symbol edits must not leak exact line ranges.
+    let wo_overlap = h
+        .call_err(
+            &write_only,
+            "Edit",
+            json!({
+                "path": "secret.rs",
+                "expected_sha256": sha,
+                "edits": [
+                    { "symbol": "impl:VaultA", "new_string": "impl VaultA {}" },
+                    { "symbol": "VaultA::hidden_dup", "new_string": "fn hidden_dup(&self) {}" }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(wo_overlap.code, Code::InvalidArguments);
+    assert!(
+        !wo_overlap.message.contains("..=") && !wo_overlap.recovery.contains("..="),
+        "write-only overlapping symbol edit leaked line numbers: msg={:?} rec={:?}",
+        wo_overlap.message,
+        wo_overlap.recovery
+    );
 }

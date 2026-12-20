@@ -27,11 +27,25 @@ impl Context<'_> {
 
     pub(crate) async fn read_many(self, a: ReadManyArgs) -> Result<file_ops::ReadBatch> {
         let snapshots = self.hand.snapshots.clone();
+        let telemetry = self.hand.audit.telemetry().clone();
         let req_cwd = a.cwd.clone();
-        self.with_policy_cwd(req_cwd, move |cwd, policy, principal| {
-            file_ops::read_many_with_cache(cwd, &a, policy, &principal.id, Some(&snapshots))
-        })
-        .await
+        let batch = self
+            .with_policy_cwd(req_cwd, move |cwd, policy, principal| {
+                file_ops::read_many_with_cache(cwd, &a, policy, &principal.id, Some(&snapshots))
+            })
+            .await?;
+        let overflowed = batch.files.iter().any(|entry| {
+            matches!(
+                entry,
+                file_ops::ReadEntry::Error(pf)
+                    if pf.error.code == Code::CapacityExceeded
+                        && pf.error.message.starts_with("Batch output budget reached")
+            )
+        });
+        if overflowed {
+            telemetry.record_read_many_budget_overflow();
+        }
+        Ok(batch)
     }
 
     pub(crate) async fn glob(self, a: GlobArgs) -> Result<file_ops::SearchResult> {
@@ -56,7 +70,37 @@ impl Context<'_> {
         {
             return self.delete_empty_dir(a.clone()).await;
         }
-        self.hand
+        let implicit_occ_hit = if let Some((req_cwd, raw_path)) = implicit_occ_target(&m) {
+            let config = self.hand.config.clone();
+            let base_policy = self.hand.base_policy.clone();
+            let principal = self.principal.clone();
+            let default_cwd = self.default_cwd.map(Path::to_path_buf);
+            let snapshots = self.hand.snapshots.clone();
+            let req_cwd = req_cwd.map(Path::to_path_buf);
+            let raw_path = raw_path.to_owned();
+            blocking(move || {
+                let policy = Policy::with_base(&base_policy, &config, &principal)?;
+                let cwd = Hand::resolve_cwd_blocking(
+                    &config,
+                    &base_policy,
+                    req_cwd.as_deref(),
+                    default_cwd.as_deref(),
+                    &principal,
+                    Some(&policy),
+                )?;
+                Ok(
+                    lookup_implicit_occ(&raw_path, &cwd, &policy, &principal.id, &snapshots)
+                        .is_some(),
+                )
+            })
+            .await
+            .ok()
+        } else {
+            None
+        };
+        let telemetry = self.hand.audit.telemetry().clone();
+        let res = self
+            .hand
             .submit_with_cancel_ct(
                 self.principal,
                 Work::Mutation(m),
@@ -66,7 +110,19 @@ impl Context<'_> {
                 self.default_cwd.map(Path::to_path_buf),
                 self.default_shell_wait_secs,
             )
-            .await
+            .await;
+        let failed = res.is_err()
+            || matches!(
+                &res,
+                Ok(MutationReply::Task(report))
+                    if matches!(report.phase, crate::jobs::Phase::Failed { .. })
+            );
+        match implicit_occ_hit {
+            Some(true) => telemetry.record_occ_cache_hit(),
+            Some(false) if failed => telemetry.record_occ_cache_miss(),
+            _ => {}
+        }
+        res
     }
 
     async fn delete_empty_dir(self, a: DeleteArgs) -> Result<MutationReply> {
@@ -111,6 +167,26 @@ pub(super) fn validate_mutation_targets(work: &Work, cwd: &Path, policy: &Policy
         }
     }
     Ok(())
+}
+
+fn implicit_occ_target(m: &Mutation) -> Option<(Option<&Path>, &str)> {
+    match m {
+        Mutation::Edit(a) if a.expected_sha256.is_none() => {
+            Some((a.cwd.as_deref(), a.path.as_str()))
+        }
+        Mutation::Write(a)
+            if a.expected_sha256.is_none() && !matches!(a.mode, Some(WriteMode::Create)) =>
+        {
+            Some((a.cwd.as_deref(), a.path.as_str()))
+        }
+        Mutation::Delete(a) if !a.empty_dir && a.expected_sha256.is_none() => {
+            Some((a.cwd.as_deref(), a.path.as_str()))
+        }
+        Mutation::Rename(a) if a.expected_sha256.is_none() => {
+            Some((a.cwd.as_deref(), a.from.as_str()))
+        }
+        _ => None,
+    }
 }
 
 fn lookup_implicit_occ(
@@ -363,7 +439,27 @@ fn enrich_conflict_for(
     err
 }
 
+fn is_symbol_leak_error(err: &Failure) -> bool {
+    let msg = &err.message;
+    let rec = &err.recovery;
+    (msg.contains("Symbol `") && msg.contains("not found in"))
+        || msg.contains("symbols indexed")
+        || msg.contains("Multiple symbols matched")
+        || msg.contains("Ambiguous symbol")
+        || msg.contains("Available symbols")
+        || msg.contains("Matches:")
+        || rec.contains("available symbols")
+        || rec.contains("Available symbols")
+        || rec.contains("Matches:")
+}
+
 fn scrub_write_only_error(mut err: Failure, work: &Work) -> Failure {
+    if is_symbol_leak_error(&err) {
+        err.message = "Symbol could not be resolved in target file".into();
+        err.recovery =
+            "Read permission is required to inspect available symbols in this file.".into();
+        return err;
+    }
     match err.code {
         Code::Conflict => {
             if matches!(work, Work::Mutation(Mutation::Edit(_))) {
@@ -380,6 +476,10 @@ fn scrub_write_only_error(mut err: Failure, work: &Work) -> Failure {
         Code::AmbiguousMatch => {
             err.message = "Target text matched multiple locations".into();
             err.recovery = "Provide more surrounding context to disambiguate.".into();
+        }
+        Code::InvalidArguments if err.message.contains("Overlapping line ranges") => {
+            err.message = "Edit ranges overlap in target file".into();
+            err.recovery = "Provide non-overlapping edit targets.".into();
         }
         Code::InvalidArguments
             if err.message.contains("exceeds ") && err.message.contains(" lines") =>

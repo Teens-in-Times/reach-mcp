@@ -74,6 +74,8 @@ pub(crate) fn cmd_catalog() -> Result<()> {
         request_prompt_mode: None,
         tool_surface: None,
         request_tool_surface: None,
+        default_cwd: None,
+        request_default_cwd: None,
     };
     println!(
         "{}",
@@ -190,6 +192,7 @@ pub(crate) fn print_status(config: &Config) -> Result<()> {
             "configured": config.tool_surface.as_str(),
             "effective": config.resolve_tool_surface(None, None).as_str(),
         },
+        "default_cwd": config.default_cwd,
         "js_engine": config.js_engine.as_str(),
         "terminal_backend": backend,
         "exec_limits": {
@@ -200,6 +203,7 @@ pub(crate) fn print_status(config: &Config) -> Result<()> {
         "credentials": {
             "total": store.credentials.len(),
             "active": active_keys,
+            "with_default_cwd": store.credentials.values().filter(|c| c.default_cwd.is_some()).count(),
         },
         "ledger": {
             "tasks": task_count,

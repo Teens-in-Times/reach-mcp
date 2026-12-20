@@ -100,6 +100,33 @@
         <div id="tasks" class="tasks"></div>
       </section>
 
+      <section class="section" id="metrics-section">
+        <div class="section-heading">
+          <div>
+            <h2>AI 诊断与指标</h2>
+            <p class="muted small">仅内存统计调用频次、耗时与脱敏错误码，不记录路径、命令、文件正文或凭证。</p>
+          </div>
+          <div class="section-actions">
+            <span id="metrics-uptime" class="refresh-note">运行 --</span>
+            <button id="metrics-refresh" class="secondary" type="button">刷新</button>
+            <button id="metrics-reset" class="quiet danger-text" type="button">重置指标</button>
+          </div>
+        </div>
+
+        <div id="metrics-kpi" class="metrics-kpi-grid"></div>
+        <div id="metrics-breakdown" class="metrics-breakdown"></div>
+
+        <div class="metrics-sub">
+          <h3 class="metrics-subtitle">工具调用与错误排行</h3>
+          <div id="metrics-tools" class="metrics-table-wrap"></div>
+        </div>
+
+        <div class="metrics-sub">
+          <h3 class="metrics-subtitle">最近摩擦事件</h3>
+          <div id="metrics-friction" class="metrics-table-wrap"></div>
+        </div>
+      </section>
+
       <footer>
         <span>管理页只在本机开放 · 标准 Bearer 鉴权</span>
         <span id="version"></span>
@@ -170,6 +197,11 @@
         <span id="create-paths-label">授权目录</span>
         <textarea name="roots" rows="2" spellcheck="false"></textarea>
         <span class="help" id="create-paths-help">每行一个绝对路径。</span>
+      </label>
+
+      <label>
+        默认工作目录（可选，留空跟随服务端）
+        <input name="default_cwd" type="text" spellcheck="false" placeholder="留空跟随服务端默认目录，需为已存在的绝对目录">
       </label>
 
       <p class="permission-note" id="create-permission-note">
@@ -247,6 +279,10 @@
         <span id="roots-paths-label">授权目录</span>
         <textarea name="roots" rows="4" spellcheck="false"></textarea>
         <span class="help" id="roots-paths-help">每行一个已存在的绝对目录，保存后立即对下一次请求生效，无需重启服务或轮换密钥。</span>
+      </label>
+      <label>
+        默认工作目录（可选，留空跟随服务端）
+        <input name="default_cwd" type="text" spellcheck="false" placeholder="留空跟随服务端默认目录，需为已存在的绝对目录">
       </label>
       <p id="roots-error" class="dialog-error" role="alert" hidden></p>
       <div class="dialog-actions">

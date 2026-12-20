@@ -34,6 +34,8 @@ pub struct SearchMatch {
     pub line_truncated: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snippet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclosing_symbol: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +61,7 @@ const WALK_BUDGET_MAX: usize = 256 * 1024;
 const WALK_GLOBAL_BYTE_CAP: usize = 1024 * 1024;
 const WALK_DEADLINE: Duration = Duration::from_secs(5);
 const MAX_GREP_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SYMBOL_FILE_BYTES: usize = 512 * 1024;
 const BINARY_PROBE_BYTES: usize = 8 * 1024;
 const VISIT_BATCH: usize = 128;
 const MAX_FILE_HASHES: usize = 32;
@@ -106,6 +109,7 @@ struct GrepSpec {
     max: usize,
     files_only: bool,
     include_ignored: bool,
+    include_symbols: bool,
     context: usize,
     max_per_file: Option<usize>,
 }
@@ -149,6 +153,7 @@ fn compile_grep_spec(
         max,
         files_only: a.files_only,
         include_ignored: a.include_ignored,
+        include_symbols: a.include_symbols,
         context: a.context.map(|n| n.get() as usize).unwrap_or(0),
         max_per_file: a.max_per_file.map(|n| n.get() as usize),
     })
@@ -381,6 +386,7 @@ impl GlobThread<'_> {
             text: None,
             line_truncated: None,
             snippet: None,
+            enclosing_symbol: None,
         });
         WalkState::Continue
     }
@@ -484,6 +490,7 @@ struct GrepJob {
     jump_safe: bool,
     skip_prefilter: bool,
     files_only: bool,
+    include_symbols: bool,
     context: usize,
     max_per_file: Option<usize>,
     thread_byte_budget: usize,
@@ -502,7 +509,8 @@ impl GrepJob {
 
 fn match_byte_cost(m: &SearchMatch) -> usize {
     let ctx_bytes = m.snippet.as_ref().map_or(0, String::len);
-    m.path.as_os_str().len() + m.text.as_ref().map_or(0, String::len) + ctx_bytes + 48
+    let sym_bytes = m.enclosing_symbol.as_ref().map_or(0, String::len);
+    m.path.as_os_str().len() + m.text.as_ref().map_or(0, String::len) + ctx_bytes + sym_bytes + 48
 }
 
 /// Read from `file` into `buf` starting at `buf.len()` until `target` bytes are in `buf`
@@ -722,6 +730,7 @@ impl GrepThread<'_> {
             text: Some(shown),
             line_truncated: line_truncated.then_some(true),
             snippet,
+            enclosing_symbol: None,
         }) {
             return HitAction::StopWalk;
         }
@@ -741,6 +750,7 @@ impl GrepThread<'_> {
             text: None,
             line_truncated: None,
             snippet: None,
+            enclosing_symbol: None,
         }) {
             return self.job.stop();
         }
@@ -863,6 +873,7 @@ impl GrepThread<'_> {
             if job.files_only {
                 self.match_files_only(body, rel_path)
             } else {
+                let local_start = self.local.len();
                 let stopped = if job.context > 0 {
                     self.scan_with_context(body, &rel_path)
                 } else if job.jump_safe {
@@ -870,6 +881,18 @@ impl GrepThread<'_> {
                 } else {
                     self.scan_line_by_line(body, &rel_path)
                 };
+                if job.include_symbols
+                    && self.local.len() > local_start
+                    && scratch.len() <= MAX_SYMBOL_FILE_BYTES
+                    && let Ok(parsed) = crate::outline::extract(e.path(), body)
+                {
+                    for m in &mut self.local[local_start..] {
+                        if let Some(line) = m.line {
+                            m.enclosing_symbol =
+                                crate::outline::enclosing_symbol_at_line(&parsed, line);
+                        }
+                    }
+                }
                 if stopped {
                     job.stop()
                 } else {
@@ -987,6 +1010,7 @@ fn search_grep(
         jump_safe: spec.jump_safe,
         skip_prefilter: spec.skip_prefilter,
         files_only: spec.files_only,
+        include_symbols: spec.include_symbols,
         context: spec.context,
         max_per_file: spec.max_per_file,
         thread_byte_budget: final_budget,

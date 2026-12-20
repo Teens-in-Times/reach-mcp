@@ -487,6 +487,8 @@ mod tests {
             request_prompt_mode: None,
             tool_surface: None,
             request_tool_surface: None,
+            default_cwd: None,
+            request_default_cwd: None,
         }
     }
 

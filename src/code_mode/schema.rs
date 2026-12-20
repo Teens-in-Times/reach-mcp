@@ -136,7 +136,7 @@ fn return_ts_type(kind: OperationKind) -> &'static str {
             "{root:string;matches:{path:string}[];truncated?:boolean;skipped:number}"
         }
         OperationKind::Grep => {
-            "{root:string;matches:{path:string;line?:number;text?:string;line_truncated?:boolean;snippet?:string}[];file_hashes?:Record<string,string>;truncated?:boolean;skipped:number}"
+            "{root:string;matches:{path:string;line?:number;text?:string;line_truncated?:boolean;snippet?:string;enclosing_symbol?:string}[];file_hashes?:Record<string,string>;truncated?:boolean;skipped:number}"
         }
         OperationKind::Shell => "ShellRes",
         OperationKind::Cancel => {
@@ -334,6 +334,7 @@ fn field_sort_key(name: &str, is_required: bool) -> (u8, usize, &str) {
         "context",
         "max_per_file",
         "include_ignored",
+        "include_symbols",
         "replace_all",
         "empty_dir",
         "stdin",
@@ -424,13 +425,13 @@ impl AliasNeeds {
             out.push_str("type Err={code:string;message:string;recovery:string};\n");
         }
         if self.read_opts && !skip.read_opts {
-            out.push_str("type ReadOpts={offset?:number/*1-based*/;limit?:number;tail?:boolean;depth?:number/*1..=4 dir tree*/;outline?:boolean;symbol?:string;since_sha256?:string/*diff-read*/;metadata_only?:boolean;raw?:boolean/*strip \"N: \"*/;max_image_dim?:number;original_image?:boolean};\n");
+            out.push_str("type ReadOpts={offset?:number/*1-based*/;limit?:number;tail?:boolean;depth?:number/*1..=4*/;outline?:boolean;symbol?:string;since_sha256?:string/*diff-read*/;metadata_only?:boolean;raw?:boolean/*no \"N: \"*/;max_image_dim?:number;original_image?:boolean};\n");
         }
         if self.file_entry && !skip.file_entry {
             out.push_str("type FileEntry={path:string;sha256?:string/*16-hex*/;from_sha256?:string;bytes?:number;total_lines?:number;text?:string;next_offset?:number;unchanged?:boolean;metadata_only?:boolean;diff?:string;encoding?:\"utf8_bom\";line_endings?:\"crlf\"|\"mixed\"|\"lone_cr\";language?:string;symbols?:{kind:string;name:string;start_line:number;end_line:number;signature?:string;depth?:number}[];entries?:{name:string;directory:boolean;bytes?:number}[];data?:string;mime_type?:string;width?:number;height?:number;data_omitted?:boolean;truncated?:boolean;long_lines_truncated?:boolean;error?:Err};\n");
         }
         if self.edit_op && !skip.edit_op {
-            out.push_str("type EditOp={old_string?:string;start_line?:number/*1-based incl*/;end_line?:number;new_string:string;replace_all?:boolean};\n");
+            out.push_str("type EditOp={old_string?:string;start_line?:number/*1-based*/;end_line?:number;symbol?:string;new_string:string;replace_all?:boolean};\n");
         }
         if self.err_ctx && !skip.err_ctx {
             out.push_str("type ErrCtx={path:string;sha256:string;line:number;start_line:number;snippet:string};\n");
@@ -478,7 +479,7 @@ fn render_cold_index(out: &mut String, specs: &[ToolSpecEntry]) {
 }
 
 const SHELL_TIP: &str = "- shell: prefer argv; omit wait_seconds for yield_time_ms. status:\"exited\": check r.exit_code!==0 & r.error_context; \"running\": emit r.task_id & r.live?.stdout_tail. Child trees die on exit (use terminal_open for daemons).\n";
-const MUTATION_TIP: &str = "- Mutations: 8+ hex sha256; return 16-hex r.sha256 & files[i].sha256. Pass multi-line text via outer inputs:[{key,value}] (INPUTS.<k>) to avoid backtick/${} escaping; write/edit/delete reuse cached sha256 (incl. append).\n";
+const MUTATION_TIP: &str = "- Mutations: 8+ hex sha256; return 16-hex r.sha256 & files[i].sha256. Pass multi-line text in outer inputs:[{key,value}] (INPUTS.<k>; no backtick/${} escaping); write/edit/delete reuse cached sha256 (incl. append).\n";
 const APPLY_PATCH_TIP: &str = "- apply_patch: *** Begin Patch (*** Add|Update|Delete File: <rel> [@<8+hex>], @@ [anchor], *** End Patch) or Unified Diff (needs expected_sha256 map).\n";
 
 pub fn render_tool_description(
@@ -533,7 +534,7 @@ fn render_tools_ts_tail(
     };
     out.push_str(hoist_comment);
     if declare_inputs {
-        out.push_str("declare const INPUTS: Readonly<Record<string, string>>;\n");
+        out.push_str("declare const INPUTS:Readonly<Record<string,string>>;\n");
     }
     if specs.iter().any(|s| !s.cold) {
         out.push_str("declare const tools: {\n");
@@ -600,7 +601,7 @@ pub fn render_tool_description_with_env_and_mode(
             ),
         }
     };
-    let scope_line = "ES module JS sandbox (top-level await, Promise.all; no Node/fs/net/import).";
+    let scope_line = "ESM JS sandbox (top-level await, Promise.all; no Node/fs/net/import).";
     let has_read = specs
         .iter()
         .any(|s| s.js_name == OperationKind::Read.js_name());
@@ -618,9 +619,7 @@ pub fn render_tool_description_with_env_and_mode(
             parts.push("read: path:start-end, #Symbol, outline, raw");
         }
         if has_read_many {
-            parts.push(
-                "read_many: shared 48KiB (20 paths, 100 metadata_only), per-file files[i].error",
-            );
+            parts.push("read_many: 48KiB cap (20 paths, 100 metadata_only), files[i].error");
         }
         if has_grep {
             parts.push("grep(context): m.snippet & 8-char file_hashes");
@@ -637,7 +636,7 @@ pub fn render_tool_description_with_env_and_mode(
     let mut out = format!(
         concat!(
             "{env_line}{scope_line} Call tools.*; cwd is stateless & must exist. Rejects Error(.code,.recovery).\n",
-            "- Helpers: INPUTS (missing throws ReferenceError, max 64/256B/8MiB); store(k,v)/load(k)/store_keys() shared across {store_scope}; text(...args)/console.log; image({{data,mime_type}}|data: URI); help(name?).\n",
+            "- Helpers: INPUTS (missing throws ReferenceError, 64/256B/8MiB); store(k,v)/load(k)/store_keys() across {store_scope}; text(...)/console.log; image({{data,mime_type}}|data:URI); help(name?).\n",
             "{read_tips}{rw_tips}\n",
             "```ts\n",
         ),
@@ -666,7 +665,7 @@ pub fn render_exec_incremental_description(
         .join(", ");
     let (rw_tips, has_mut) = capability_tips(rw_only_specs, true);
     let mut out = format!(
-        "Write/exec/terminal JS sandbox (shell={resolved_shell}); shares helpers/INPUTS/store & read-only tools.* declared in Explore ({ro_names}).\n\
+        "Write/exec/terminal sandbox (shell={resolved_shell}); shares helpers/INPUTS/store & read-only tools.* declared in Explore ({ro_names}).\n\
 {rw_tips}\n\
 ```ts\n"
     );
@@ -681,8 +680,8 @@ pub fn render_wait_description() -> String {
 
 pub fn render_wait_description_for_surface(surface: crate::types::ToolSurface) -> String {
     match surface {
-        crate::types::ToolSurface::Split => "Wait on a yielded `Explore`/`Exec` cell for new output or final result. Call `Cancel({ cell_id })` to stop.".to_string(),
-        crate::types::ToolSurface::Unified => "Wait on a yielded `Exec` cell for new output or final result. Call `Cancel({ cell_id })` to stop.".to_string(),
+        crate::types::ToolSurface::Split => "Wait on yielded `Explore`/`Exec` cell for output/result. Call `Cancel({ cell_id })` to stop.".to_string(),
+        crate::types::ToolSurface::Unified => "Wait on yielded `Exec` cell for output/result. Call `Cancel({ cell_id })` to stop.".to_string(),
     }
 }
 
@@ -712,10 +711,10 @@ fn semantic_field_type(
     }
     match field_name {
         "offset" => "number/*1-based*/".to_string(),
-        "start_line" => "number/*1-based incl*/".to_string(),
-        "depth" => "number/*1..=4 dir tree*/".to_string(),
+        "start_line" => "number/*1-based*/".to_string(),
+        "depth" => "number/*1..=4*/".to_string(),
         "context" => "number/*0..=25*/".to_string(),
-        "raw" => "boolean/*strip \"N: \"*/".to_string(),
+        "raw" => "boolean/*no \"N: \"*/".to_string(),
         "since_sha256" => "string/*diff-read*/".to_string(),
         "stdin" => "string/*one-shot EOF*/".to_string(),
         "keep_stdin" => "boolean/*pipe via tools.input*/".to_string(),

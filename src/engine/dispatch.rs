@@ -98,19 +98,26 @@ impl Hand {
         if let Some(req) = requested {
             Self::validate_cwd_component_form(req)?;
         }
-        let root_base = match policy {
-            Some(pol) => pol.effective_default_cwd(config, p),
-            None => base_policy.effective_default_cwd(config, p),
-        };
-        let base = match default_cwd {
-            Some(d) if d.is_absolute() => d.to_path_buf(),
-            Some(d) => root_base.join(d),
-            None => root_base.to_path_buf(),
-        };
-        let candidate = match requested {
-            Some(req) if req.is_absolute() => req.to_path_buf(),
-            Some(req) => base.join(req),
-            None => base,
+        let candidate = if let Some(req) = requested.filter(|r| r.is_absolute()) {
+            req.to_path_buf()
+        } else if let Some(d) = default_cwd.filter(|d| d.is_absolute()) {
+            match requested {
+                Some(req) => d.join(req),
+                None => d.to_path_buf(),
+            }
+        } else {
+            let root_base = match policy {
+                Some(pol) => pol.resolve_default_cwd(config, p)?,
+                None => base_policy.resolve_default_cwd(config, p)?,
+            };
+            let base = match default_cwd {
+                Some(d) => root_base.join(d),
+                None => root_base,
+            };
+            match requested {
+                Some(req) => base.join(req),
+                None => base,
+            }
         };
         if let Some(pol) = policy {
             let canon = pol.check_canonical(&candidate)?;
@@ -170,6 +177,16 @@ impl Hand {
         .await
     }
 
+    fn record_normalize_stats(&self, stats: crate::normalize::NormalizeStats) {
+        let tel = self.audit.telemetry();
+        for _ in 0..stats.alias_rewrites {
+            tel.record_alias_rewrite();
+        }
+        for _ in 0..stats.bound_clamps {
+            tel.record_bound_clamp();
+        }
+    }
+
     #[cfg(test)]
     pub async fn execute(&self, name: &str, args: Value) -> Result<Value> {
         self.execute_for(&Principal::full("test"), name, args)
@@ -178,8 +195,9 @@ impl Hand {
     }
 
     pub async fn execute_for(&self, p: &Principal, name: &str, args: Value) -> Result<Reply> {
-        self.execute_operation(p, Operation::decode(name, args)?)
-            .await
+        let (op, stats) = Operation::decode_with_stats(name, args)?;
+        self.record_normalize_stats(stats);
+        self.execute_operation(p, op).await
     }
 
     #[cfg(test)]
@@ -192,15 +210,10 @@ impl Hand {
         internal_task_id: Option<Uuid>,
         default_cwd: Option<&Path>,
     ) -> Result<Reply> {
-        self.execute_operation_with_cancel(
-            p,
-            Operation::decode(name, args)?,
-            Some(cancel),
-            internal_task_id,
-            default_cwd,
-            None,
-        )
-        .await
+        let (op, stats) = Operation::decode_with_stats(name, args)?;
+        self.record_normalize_stats(stats);
+        self.execute_operation_with_cancel(p, op, Some(cancel), internal_task_id, default_cwd, None)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -214,9 +227,11 @@ impl Hand {
         default_cwd: Option<&Path>,
         default_shell_wait_secs: Option<u64>,
     ) -> Result<Reply> {
+        let (op, stats) = Operation::decode_str_with_stats(name, args_json)?;
+        self.record_normalize_stats(stats);
         self.execute_operation_with_cancel(
             p,
-            Operation::decode_str(name, args_json)?,
+            op,
             Some(cancel),
             internal_task_id,
             default_cwd,
@@ -271,8 +286,19 @@ impl Hand {
         default_cwd: Option<&Path>,
         default_shell_wait_secs: Option<u64>,
     ) -> Result<Reply> {
-        ensure_allowed(p, operation.name())?;
-        operation
+        let started = std::time::Instant::now();
+        let op_name = operation.name();
+        if let Err(err) = ensure_allowed(p, op_name) {
+            self.audit.telemetry().record_inner_op(
+                &p.id,
+                op_name,
+                false,
+                started.elapsed().as_millis() as u64,
+                Some(err.code.as_str()),
+            );
+            return Err(err);
+        }
+        let res = operation
             .dispatch(Context {
                 hand: self,
                 principal: p,
@@ -282,6 +308,19 @@ impl Hand {
                 default_cwd,
                 default_shell_wait_secs,
             })
-            .await
+            .await;
+        let (ok, err_code) = match &res {
+            Ok(reply) if reply.execution_failed() => (false, Some(Code::ExecutionFailed.as_str())),
+            Ok(_) => (true, None),
+            Err(err) => (false, Some(err.code.as_str())),
+        };
+        self.audit.telemetry().record_inner_op(
+            &p.id,
+            op_name,
+            ok,
+            started.elapsed().as_millis() as u64,
+            err_code,
+        );
+        res
     }
 }

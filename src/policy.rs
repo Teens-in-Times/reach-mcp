@@ -364,26 +364,55 @@ impl BasePolicy {
         })
     }
 
+    /// Fail-closed execution resolution of the principal's default working directory:
+    /// `principal.request_default_cwd` > `principal.default_cwd` > `config.default_cwd`
+    /// > (in `Allow` mode) first permitted existing directory in `principal.roots`.
+    pub fn resolve_default_cwd(
+        &self,
+        config: &crate::Config,
+        p: &crate::auth::Principal,
+    ) -> Result<PathBuf> {
+        let pol = Policy::with_base(self, config, p)?;
+        pol.resolve_default_cwd(config, p)
+    }
+
+    /// Safe display resolution for `initialize` / `tools/list` environment anchors.
+    /// Returns `None` if `principal.request_default_cwd` is denied or does not exist
+    /// (never leaks rejected paths) or if no permitted existing directory exists.
+    pub fn effective_default_cwd_if_allowed(
+        &self,
+        config: &crate::Config,
+        p: &crate::auth::Principal,
+    ) -> Option<PathBuf> {
+        Policy::with_base(self, config, p)
+            .ok()?
+            .effective_default_cwd_if_allowed(config, p)
+    }
+
     /// Pick the principal's effective default working directory:
-    /// - In `Allow` mode (with non-empty `p.roots`), prefer `config.default_cwd` when it resolves
-    ///   to an existing permitted directory; otherwise fall back to scanning `p.roots` for the
-    ///   first permitted existing directory before `p.roots[0]`.
-    /// - In `Deny` (or `All`) mode, keep returning `config.default_cwd` for signature
-    ///   compatibility without scanning `p.roots`; this does not bypass `denied_paths`, because
-    ///   tool execution still validates `cwd` via `check_canonical` (fail-closed). Callers that
-    ///   need to avoid exposing or assuming a denied default should use
-    ///   [`Self::default_cwd_is_allowed`] or [`Policy::effective_default_cwd_if_allowed`].
+    /// - Resolves in priority order: `principal.request_default_cwd` > `principal.default_cwd`
+    ///   > `config.default_cwd` > (in `Allow` mode with non-empty `p.roots`) first permitted
+    ///   > existing directory before `p.roots[0]`.
+    /// - Never returns a rejected `principal.request_default_cwd`.
+    /// - In `Deny` (or `All`) mode, falls back to `config.default_cwd` for signature
+    ///   compatibility when no higher-tier directory applies; tool execution still validates
+    ///   `cwd` via `check_canonical` (fail-closed). Callers that need to avoid exposing or
+    ///   assuming a denied default should use [`Self::resolve_default_cwd`] or
+    ///   [`Self::effective_default_cwd_if_allowed`].
     pub fn effective_default_cwd(
         &self,
         config: &crate::Config,
         p: &crate::auth::Principal,
     ) -> PathBuf {
-        if p.path_mode != crate::types::PathMode::Allow || p.roots.is_empty() {
+        if (p.path_mode != crate::types::PathMode::Allow || p.roots.is_empty())
+            && p.request_default_cwd.is_none()
+            && p.default_cwd.is_none()
+        {
             return config.default_cwd.clone();
         }
         match Policy::with_base(self, config, p) {
             Ok(pol) => pol.effective_default_cwd(config, p),
-            Err(_) => p
+            Err(_) if p.path_mode == crate::types::PathMode::Allow && !p.roots.is_empty() => p
                 .roots
                 .iter()
                 .find(|r| {
@@ -394,21 +423,87 @@ impl BasePolicy {
                 })
                 .cloned()
                 .unwrap_or_else(|| p.roots[0].clone()),
+            Err(_) => config.default_cwd.clone(),
         }
     }
 }
 
 impl Policy {
-    /// Return the effective default working directory only if it resolves to an existing
-    /// directory permitted by this `Policy`.
-    /// - Prefer `config.default_cwd` when permitted by `check_canonical`.
-    /// - Only in `Allow` mode fall back to scanning `p.roots` for the first permitted directory.
-    /// - In `Deny` (or `All`) mode, return `None` when `config.default_cwd` is denied or missing.
+    /// Fail-closed execution resolution of the effective default working directory:
+    /// 1. `p.request_default_cwd` — if `Some(req)`, MUST pass `check_canonical` and be an
+    ///    existing directory, otherwise returns `Err` (never falls back).
+    /// 2. `p.default_cwd` — if `Some(cwd)` and permitted existing directory, returns it.
+    /// 3. `config.default_cwd` — if permitted existing directory, returns it.
+    /// 4. In `Allow` mode, first permitted existing directory in `p.roots`.
+    /// 5. Otherwise returns `Err(Code::PermissionDenied)`.
+    pub fn resolve_default_cwd(
+        &self,
+        config: &crate::Config,
+        p: &crate::auth::Principal,
+    ) -> Result<PathBuf> {
+        if let Some(req) = &p.request_default_cwd {
+            let canon = self.check_canonical(req)?;
+            if !canon.is_dir() {
+                return Err(Failure::invalid(
+                    "Requested default_cwd does not exist or is not a directory",
+                ));
+            }
+            return Ok(req.clone());
+        }
+        if let Some(cred_cwd) = &p.default_cwd
+            && self
+                .check_canonical(cred_cwd)
+                .is_ok_and(|canon| canon.is_dir())
+        {
+            return Ok(cred_cwd.clone());
+        }
+        if self
+            .check_canonical(&config.default_cwd)
+            .is_ok_and(|canon| canon.is_dir())
+        {
+            return Ok(config.default_cwd.clone());
+        }
+        if p.path_mode == crate::types::PathMode::Allow
+            && let Some(root) = p
+                .roots
+                .iter()
+                .find(|r| self.check_canonical(r).is_ok_and(|canon| canon.is_dir()))
+        {
+            return Ok(root.clone());
+        }
+        Err(Failure::new(
+            Code::PermissionDenied,
+            "No accessible default working directory is available for this credential",
+            "Pass an explicit allowed path or update the credential's roots / default_cwd.",
+        ))
+    }
+
+    /// Safe display resolution of the effective default working directory.
+    /// - If `p.request_default_cwd` is `Some(req)`: returns `Some(req)` only when `req` passes
+    ///   `check_canonical` and is an existing directory; otherwise returns `None` (never leaks
+    ///   a rejected or missing requested path).
+    /// - Otherwise checks `p.default_cwd`, then `config.default_cwd`, and in `Allow` mode scans
+    ///   `p.roots` for the first permitted existing directory.
+    /// - In `Deny` (or `All`) mode, returns `None` when neither `p.default_cwd` nor
+    ///   `config.default_cwd` is permitted and existing.
     pub fn effective_default_cwd_if_allowed(
         &self,
         config: &crate::Config,
         p: &crate::auth::Principal,
     ) -> Option<PathBuf> {
+        if let Some(req) = &p.request_default_cwd {
+            return self
+                .check_canonical(req)
+                .is_ok_and(|canon| canon.is_dir())
+                .then(|| req.clone());
+        }
+        if let Some(cred_cwd) = &p.default_cwd
+            && self
+                .check_canonical(cred_cwd)
+                .is_ok_and(|canon| canon.is_dir())
+        {
+            return Some(cred_cwd.clone());
+        }
         if self
             .check_canonical(&config.default_cwd)
             .is_ok_and(|canon| canon.is_dir())
@@ -427,21 +522,43 @@ impl Policy {
 
     /// Pick the principal's effective default working directory using this already-constructed
     /// `Policy`:
-    /// - In `Allow` mode (with non-empty `p.roots`), prefer `config.default_cwd` when it resolves
-    ///   to an existing permitted directory; otherwise fall back to scanning `p.roots` before
+    /// - Checks `p.request_default_cwd` (only if permitted existing dir; never returns a denied
+    ///   requested path), then `p.default_cwd` (only if permitted existing dir), then
+    ///   `config.default_cwd`, and in `Allow` mode scans `p.roots` before falling back to
     ///   `p.roots[0]`.
-    /// - In `Deny` (or `All`) mode, keep returning `config.default_cwd` for signature
-    ///   compatibility without scanning `p.roots`; this does not bypass `denied_paths`, because
-    ///   tool execution still validates `cwd` via `check_canonical` (fail-closed).
+    /// - In `Deny` (or `All`) mode, falls back to `config.default_cwd` for signature
+    ///   compatibility when no higher-tier directory is permitted; tool execution still validates
+    ///   `cwd` via `check_canonical` (fail-closed).
     pub fn effective_default_cwd(
         &self,
         config: &crate::Config,
         p: &crate::auth::Principal,
     ) -> PathBuf {
+        if let Some(req) = &p.request_default_cwd
+            && self.check_canonical(req).is_ok_and(|canon| canon.is_dir())
+        {
+            return req.clone();
+        }
+        if let Some(cred_cwd) = &p.default_cwd
+            && self
+                .check_canonical(cred_cwd)
+                .is_ok_and(|canon| canon.is_dir())
+        {
+            return cred_cwd.clone();
+        }
         if p.path_mode != crate::types::PathMode::Allow || p.roots.is_empty() {
             return config.default_cwd.clone();
         }
-        self.effective_default_cwd_if_allowed(config, p)
+        if self
+            .check_canonical(&config.default_cwd)
+            .is_ok_and(|canon| canon.is_dir())
+        {
+            return config.default_cwd.clone();
+        }
+        p.roots
+            .iter()
+            .find(|r| self.check_canonical(r).is_ok_and(|canon| canon.is_dir()))
+            .cloned()
             .unwrap_or_else(|| p.roots[0].clone())
     }
 
@@ -844,6 +961,8 @@ mod tests {
             },
             roots,
             denied_paths: vec![],
+            default_cwd: None,
+            request_default_cwd: None,
             prompt_mode: None,
             request_prompt_mode: None,
             tool_surface: None,
@@ -937,6 +1056,8 @@ mod tests {
             path_mode: PathMode::Allow,
             roots: vec![denied_root.clone(), missing_root.clone(), good_root.clone()],
             denied_paths: vec![],
+            default_cwd: None,
+            request_default_cwd: None,
             prompt_mode: None,
             request_prompt_mode: None,
             tool_surface: None,
@@ -958,6 +1079,8 @@ mod tests {
                 good_root.clone(),
             ],
             denied_paths: vec![],
+            default_cwd: None,
+            request_default_cwd: None,
             prompt_mode: None,
             request_prompt_mode: None,
             tool_surface: None,
@@ -974,6 +1097,8 @@ mod tests {
             path_mode: PathMode::Allow,
             roots: vec![missing_root.clone(), denied_root],
             denied_paths: vec![],
+            default_cwd: None,
+            request_default_cwd: None,
             prompt_mode: None,
             request_prompt_mode: None,
             tool_surface: None,
@@ -1090,5 +1215,217 @@ mod tests {
         assert!(bad_cfg.validate_with_options(false).is_err());
         bad_cfg.host_label = Some("gpu-box_01.local".into());
         assert!(bad_cfg.validate_with_options(false).is_ok());
+    }
+
+    #[test]
+    fn three_tier_default_cwd_resolution_is_fail_closed_and_safe() {
+        let d = tempfile::tempdir().unwrap();
+        let root_a = d.path().join("root_a");
+        let root_b = d.path().join("root_b");
+        let cred_dir = root_a.join("cred");
+        let req_dir = root_b.join("req");
+        let outside = d.path().join("outside");
+        let protected = root_a.join("protected");
+        let state_dir = d.path().join("state");
+        std::fs::create_dir_all(&cred_dir).unwrap();
+        std::fs::create_dir_all(&req_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&protected).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let a_file = root_a.join("file.txt");
+        std::fs::write(&a_file, b"hello").unwrap();
+
+        let auth_file = state_dir.join("credentials.json");
+        let mut cfg = test_config(&root_a, &state_dir, &auth_file);
+        cfg.protected_paths = vec![protected.clone()];
+        let base = BasePolicy::new(&cfg).unwrap();
+
+        let mut p = crate::auth::Principal::full("tiered");
+        p.path_mode = PathMode::Allow;
+        p.roots = vec![root_a.clone(), root_b.clone()];
+        p.default_cwd = Some(cred_dir.clone());
+        p.request_default_cwd = Some(req_dir.clone());
+
+        // Tier 1 beats Tier 2 and Tier 3.
+        assert_eq!(base.resolve_default_cwd(&cfg, &p).unwrap(), req_dir);
+        assert_eq!(
+            base.effective_default_cwd_if_allowed(&cfg, &p),
+            Some(req_dir.clone())
+        );
+        assert_eq!(base.effective_default_cwd(&cfg, &p), req_dir);
+
+        // Request outside roots -> fail-closed Err, safe display None, never leaks or falls back.
+        p.request_default_cwd = Some(outside.clone());
+        assert_eq!(
+            base.resolve_default_cwd(&cfg, &p).unwrap_err().code,
+            Code::PermissionDenied
+        );
+        assert!(base.effective_default_cwd_if_allowed(&cfg, &p).is_none());
+        assert_ne!(base.effective_default_cwd(&cfg, &p), outside);
+
+        // Request inside protected_paths -> fail-closed Err, safe display None.
+        p.request_default_cwd = Some(protected.clone());
+        assert_eq!(
+            base.resolve_default_cwd(&cfg, &p).unwrap_err().code,
+            Code::PermissionDenied
+        );
+        assert!(base.effective_default_cwd_if_allowed(&cfg, &p).is_none());
+        assert_ne!(base.effective_default_cwd(&cfg, &p), protected);
+
+        // Request missing or regular file -> fail-closed InvalidArguments, safe display None.
+        p.request_default_cwd = Some(root_a.join("missing"));
+        assert_eq!(
+            base.resolve_default_cwd(&cfg, &p).unwrap_err().code,
+            Code::InvalidArguments
+        );
+        assert!(base.effective_default_cwd_if_allowed(&cfg, &p).is_none());
+        p.request_default_cwd = Some(a_file);
+        assert_eq!(
+            base.resolve_default_cwd(&cfg, &p).unwrap_err().code,
+            Code::InvalidArguments
+        );
+        assert!(base.effective_default_cwd_if_allowed(&cfg, &p).is_none());
+
+        // Request None -> Tier 2 (cred_dir) beats Tier 3 (config.default_cwd = root_a).
+        p.request_default_cwd = None;
+        assert_eq!(base.resolve_default_cwd(&cfg, &p).unwrap(), cred_dir);
+        assert_eq!(
+            base.effective_default_cwd_if_allowed(&cfg, &p),
+            Some(cred_dir)
+        );
+
+        // Tier 2 denied -> falls back to Tier 3 (config.default_cwd = root_a).
+        p.default_cwd = Some(protected);
+        assert_eq!(base.resolve_default_cwd(&cfg, &p).unwrap(), root_a);
+        assert_eq!(
+            base.effective_default_cwd_if_allowed(&cfg, &p),
+            Some(root_a.clone())
+        );
+
+        // Deny mode with protected config.default_cwd and no valid higher tier -> Err / None.
+        let mut cfg_denied = test_config(&outside, &state_dir, &auth_file);
+        cfg_denied.protected_paths = vec![outside.clone()];
+        let base_denied = BasePolicy::new(&cfg_denied).unwrap();
+        let mut p_deny = crate::auth::Principal::full("deny-cwd");
+        p_deny.path_mode = PathMode::Deny;
+        p_deny.denied_paths = vec![root_b.clone()];
+        assert_eq!(
+            base_denied
+                .resolve_default_cwd(&cfg_denied, &p_deny)
+                .unwrap_err()
+                .code,
+            Code::PermissionDenied
+        );
+        assert!(
+            base_denied
+                .effective_default_cwd_if_allowed(&cfg_denied, &p_deny)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn default_cwd_deny_all_modes_spaces_and_fallback_matrix() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg_dir = d.path().join("cfg_default");
+        let cred_dir = d.path().join("cred default");
+        let req_space_dir = d.path().join("my app");
+        let sibling_ok = d.path().join("sibling_ok");
+        let denied_dir = d.path().join("denied_sub");
+        let protected_dir = d.path().join("protected_sub");
+        let state_dir = d.path().join("state");
+        for dir in [
+            &cfg_dir,
+            &cred_dir,
+            &req_space_dir,
+            &sibling_ok,
+            &denied_dir,
+            &protected_dir,
+            &state_dir,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let regular_file = cfg_dir.join("not_a_dir.txt");
+        std::fs::write(&regular_file, b"content").unwrap();
+        let auth_file = state_dir.join("credentials.json");
+        std::fs::write(&auth_file, b"{}").unwrap();
+
+        let mut cfg = test_config(&cfg_dir, &state_dir, &auth_file);
+        cfg.protected_paths = vec![protected_dir.clone()];
+        let base = BasePolicy::new(&cfg).unwrap();
+
+        // 1. Deny mode: valid sibling request_default_cwd succeeds.
+        let mut p_deny = crate::auth::Principal::full("deny-req");
+        p_deny.path_mode = PathMode::Deny;
+        p_deny.denied_paths = vec![denied_dir.clone()];
+        p_deny.default_cwd = Some(cred_dir.clone());
+        p_deny.request_default_cwd = Some(sibling_ok.clone());
+        assert_eq!(base.resolve_default_cwd(&cfg, &p_deny).unwrap(), sibling_ok);
+        assert_eq!(
+            base.effective_default_cwd_if_allowed(&cfg, &p_deny),
+            Some(sibling_ok.clone())
+        );
+
+        // 2. Deny mode: request_default_cwd inside denied_paths fails closed and never leaks or falls back.
+        p_deny.request_default_cwd = Some(denied_dir.clone());
+        assert_eq!(
+            base.resolve_default_cwd(&cfg, &p_deny).unwrap_err().code,
+            Code::PermissionDenied
+        );
+        assert!(
+            base.effective_default_cwd_if_allowed(&cfg, &p_deny)
+                .is_none()
+        );
+        assert_ne!(base.effective_default_cwd(&cfg, &p_deny), denied_dir);
+
+        // 3. Deny mode: Credential.default_cwd in denied_paths gracefully falls back to config.default_cwd.
+        p_deny.request_default_cwd = None;
+        p_deny.default_cwd = Some(denied_dir.clone());
+        assert_eq!(base.resolve_default_cwd(&cfg, &p_deny).unwrap(), cfg_dir);
+        assert_eq!(
+            base.effective_default_cwd_if_allowed(&cfg, &p_deny),
+            Some(cfg_dir.clone())
+        );
+
+        // 4. All mode: space-containing request_default_cwd succeeds; protected/state/auth fail closed.
+        let mut p_all = crate::auth::Principal::full("all-req");
+        p_all.path_mode = PathMode::All;
+        p_all.default_cwd = Some(cred_dir.clone());
+        p_all.request_default_cwd = Some(req_space_dir.clone());
+        assert_eq!(
+            base.resolve_default_cwd(&cfg, &p_all).unwrap(),
+            req_space_dir
+        );
+        for blocked in [protected_dir.clone(), state_dir.clone(), auth_file.clone()] {
+            p_all.request_default_cwd = Some(blocked.clone());
+            assert_eq!(
+                base.resolve_default_cwd(&cfg, &p_all).unwrap_err().code,
+                Code::PermissionDenied,
+                "All mode must block {}",
+                blocked.display()
+            );
+            assert!(
+                base.effective_default_cwd_if_allowed(&cfg, &p_all)
+                    .is_none()
+            );
+            assert_ne!(base.effective_default_cwd(&cfg, &p_all), blocked);
+        }
+
+        // 5. Credential.default_cwd pointing to a missing path or regular file falls back to config.default_cwd.
+        p_all.request_default_cwd = None;
+        p_all.default_cwd = Some(d.path().join("does_not_exist"));
+        assert_eq!(base.resolve_default_cwd(&cfg, &p_all).unwrap(), cfg_dir);
+        p_all.default_cwd = Some(regular_file.clone());
+        assert_eq!(base.resolve_default_cwd(&cfg, &p_all).unwrap(), cfg_dir);
+
+        // 6. Explicit request_default_cwd pointing to a regular file fails closed with InvalidArguments.
+        p_all.request_default_cwd = Some(regular_file);
+        assert_eq!(
+            base.resolve_default_cwd(&cfg, &p_all).unwrap_err().code,
+            Code::InvalidArguments
+        );
+        assert!(
+            base.effective_default_cwd_if_allowed(&cfg, &p_all)
+                .is_none()
+        );
     }
 }
