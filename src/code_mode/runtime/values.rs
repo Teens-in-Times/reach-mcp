@@ -1,0 +1,521 @@
+use super::*;
+
+pub(super) fn emit_text(scope: &mut v8::PinScope<'_, '_>, text: String, was_truncated: bool) {
+    if let Some(s) = scope.get_slot_mut::<RuntimeState>() {
+        s.host.emit_text(text, was_truncated);
+    }
+}
+pub(super) fn emit_image(scope: &mut v8::PinScope<'_, '_>, item: OutputItem) {
+    if let Some(s) = scope.get_slot_mut::<RuntimeState>() {
+        s.host.emit_image(item);
+    }
+}
+
+pub(super) fn copy_v8_string_truncated(
+    scope: &mut v8::PinScope<'_, '_>,
+    s: v8::Local<'_, v8::String>,
+    max_bytes: usize,
+) -> (String, bool) {
+    if max_bytes == 0 {
+        return (String::new(), s.utf8_length(scope) > 0);
+    }
+    if s.utf8_length(scope) <= max_bytes {
+        return (s.to_rust_string_lossy(scope), false);
+    }
+    let mut buf = vec![0u8; max_bytes];
+    let written = s.write_utf8_v2(scope, &mut buf, v8::WriteFlags::kReplaceInvalidUtf8, None);
+    buf.truncate(written);
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    host_bridge::truncate_utf8_in_place(&mut text, max_bytes);
+    (text, true)
+}
+
+v8_cb!(pub(super) text_callback(scope, args, _retval) {
+    let Some(remain) = scope.get_slot_mut::<RuntimeState>().and_then(|s| s.host.take_text_budget()) else {
+        return;
+    };
+    let val = if args.length() == 0 {
+        v8::undefined(scope).into()
+    } else {
+        args.get(0)
+    };
+    if val.is_null_or_undefined() || val.is_boolean() || val.is_number() || val.is_big_int() || val.is_string() {
+        let (text, cut) = if let Ok(s) = v8::Local::<v8::String>::try_from(val) {
+            copy_v8_string_truncated(scope, s, remain)
+        } else {
+            let mut s = val.to_rust_string_lossy(scope);
+            let cut = host_bridge::truncate_utf8_in_place(&mut s, remain);
+            (s, cut)
+        };
+        return emit_text(scope, text, cut);
+    }
+    match stringify_v8(scope, val, Some(remain)) {
+        Ok(Some(s)) => {
+            let (kept, cut) = copy_v8_string_truncated(scope, s, remain);
+            emit_text(scope, kept, cut);
+        }
+        Ok(None) | Err(_) if !scope.is_execution_terminating() && !is_exit_requested(scope) => {
+            tc!(tc = scope);
+            if let Some(s) = val.to_string(&tc) {
+                if tc.has_terminated() || !tc.can_continue() {
+                    tc.rethrow();
+                    return;
+                }
+                let (kept, cut) = copy_v8_string_truncated(&mut tc, s, remain);
+                emit_text(&mut tc, kept, cut);
+            } else if tc.has_terminated() || !tc.can_continue() {
+                tc.rethrow();
+            } else {
+                let (kept, cut) = truncate_utf8("[object Object]", remain);
+                emit_text(&mut tc, kept, cut);
+            }
+        }
+        _ => {}
+    }
+});
+
+v8_cb!(pub(super) image_callback(scope, args, _retval) {
+    if args.length() == 0 {
+        return throw_error(scope, host_bridge::IMAGE_ARG_ERROR);
+    }
+    match parse_image_value(scope, args.get(0)) {
+        Ok(item) => emit_image(scope, item),
+        Err(e) => throw_error(scope, &e),
+    }
+});
+
+fn get_v8_string_prop(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<'_, v8::Object>,
+    name: &str,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
+    tc!(tc = scope);
+    let k = v8::String::new(&tc, name).ok_or("alloc property key")?;
+    let val = obj.get(&tc, k.into());
+    if tc.has_caught() || tc.has_terminated() {
+        return Err(extract_catch!(tc));
+    }
+    let Some(val) = val else { return Ok(None) };
+    let Ok(s) = v8::Local::<v8::String>::try_from(val) else {
+        return Ok(None);
+    };
+    if s.utf8_length(&tc) > max_bytes {
+        return Err(format!("`{name}` exceeds {max_bytes}-byte limit"));
+    }
+    Ok(Some(s.to_rust_string_lossy(&tc)))
+}
+
+fn parse_image_object(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: v8::Local<'_, v8::Object>,
+) -> Result<OutputItem, String> {
+    let image_url = get_v8_string_prop(scope, obj, "image_url", MAX_SINGLE_IMAGE_B64_BYTES + 64)?;
+    if image_url.is_some() {
+        return host_bridge::parse_image_fields(image_url, None, None, None);
+    }
+    let data = get_v8_string_prop(scope, obj, "data", MAX_SINGLE_IMAGE_B64_BYTES)?;
+    if data.as_deref().is_none_or(|d| d.trim().is_empty()) {
+        return host_bridge::parse_image_fields(None, data, None, None);
+    }
+    let mime = get_v8_string_prop(scope, obj, "mime_type", 128)?;
+    let mime_camel = match mime {
+        None => get_v8_string_prop(scope, obj, "mimeType", 128)?,
+        Some(_) => None,
+    };
+    host_bridge::parse_image_fields(None, data, mime, mime_camel)
+}
+
+v8_cb!(pub(super) content_callback(scope, args, _retval) {
+    if args.length() == 0 {
+        return throw_error(scope, host_bridge::CONTENT_ARG_ERROR);
+    }
+    let Some(obj) = as_plain_object(args.get(0)) else {
+        return throw_error(scope, host_bridge::CONTENT_OBJECT_ERROR);
+    };
+    let kind = match get_v8_string_prop(scope, obj, "type", 64) {
+        Ok(k) => k.unwrap_or_default(),
+        Err(e) => return throw_error(scope, &e),
+    };
+    match kind.as_str() {
+        "text" => {
+            let Some(remain) = scope.get_slot_mut::<RuntimeState>().and_then(|s| s.host.take_text_budget()) else {
+                return;
+            };
+            tc!(tc = scope);
+            let Some(k) = v8::String::new(&tc, "text") else {
+                return;
+            };
+            let val = obj.get(&tc, k.into());
+            if tc.has_caught() || tc.has_terminated() {
+                let err = extract_catch!(tc);
+                return throw_error(&mut tc, &err);
+            }
+            if let Some(s) = val.and_then(|v| v8::Local::<v8::String>::try_from(v).ok()) {
+                let (text, cut) = copy_v8_string_truncated(&mut tc, s, remain);
+                emit_text(&mut tc, text, cut);
+            } else {
+                throw_error(&mut tc, host_bridge::CONTENT_TEXT_ERROR);
+            }
+        }
+        "image" => match parse_image_object(scope, obj) {
+            Ok(item) => emit_image(scope, item),
+            Err(e) => throw_error(scope, &e),
+        },
+        other => throw_error(scope, &host_bridge::format_content_block_error(other)),
+    }
+});
+
+pub(super) fn as_plain_object<'s>(
+    val: v8::Local<'s, v8::Value>,
+) -> Option<v8::Local<'s, v8::Object>> {
+    (!val.is_null() && !val.is_array() && val.is_object())
+        .then(|| v8::Local::<v8::Object>::try_from(val).ok())
+        .flatten()
+}
+
+pub(super) fn parse_image_value(
+    scope: &mut v8::PinScope<'_, '_>,
+    val: v8::Local<'_, v8::Value>,
+) -> Result<OutputItem, String> {
+    if let Ok(s) = v8::Local::<v8::String>::try_from(val) {
+        if s.utf8_length(scope) > MAX_SINGLE_IMAGE_B64_BYTES + 64 {
+            return Err(host_bridge::IMAGE_PAYLOAD_LIMIT_ERROR.to_string());
+        }
+        return parse_data_uri(&s.to_rust_string_lossy(scope));
+    }
+    parse_image_object(
+        scope,
+        as_plain_object(val).ok_or_else(|| host_bridge::IMAGE_TYPE_ERROR.to_string())?,
+    )
+}
+
+pub(super) enum StoreKey {
+    Ok(String),
+    TooLong,
+    Failed,
+}
+
+pub(super) fn read_store_key(
+    scope: &mut v8::PinScope<'_, '_>,
+    val: v8::Local<'_, v8::Value>,
+    fn_name: &str,
+) -> StoreKey {
+    tc!(tc = scope);
+    let Some(key_v8) = val.to_string(&tc) else {
+        if tc.has_caught() || tc.has_terminated() {
+            tc.rethrow();
+        } else {
+            throw_error(&mut tc, &format!("{fn_name}() key must be a string"));
+        }
+        return StoreKey::Failed;
+    };
+    if tc.has_caught() || tc.has_terminated() {
+        tc.rethrow();
+        return StoreKey::Failed;
+    }
+    if key_v8.utf8_length(&tc) > MAX_STORE_KEY_BYTES {
+        StoreKey::TooLong
+    } else {
+        StoreKey::Ok(key_v8.to_rust_string_lossy(&tc))
+    }
+}
+
+v8_cb!(pub(super) store_callback(scope, args, _retval) {
+    let key = match read_store_key(scope, args.get(0), "store") {
+        StoreKey::Ok(k) => k,
+        StoreKey::TooLong => return throw_error(scope, &host_bridge::store_key_too_long_error()),
+        StoreKey::Failed => return,
+    };
+    if args.length() < 2 || args.get(1).is_undefined() {
+        if let Some(state) = scope.get_slot_mut::<RuntimeState>()
+            && !state.host.exit_requested
+        {
+            state.host.delete_stored(key);
+        }
+        return;
+    }
+    let (val, val_bytes) = match v8_to_raw_json(scope, args.get(1), MAX_STORED_VALUE_BYTES) {
+        Ok(Some(pair)) => pair,
+        Ok(None) => return throw_error(scope, &host_bridge::unserializable_store_error(&key)),
+        Err(e) => return throw_error(scope, &e),
+    };
+    if scope.is_execution_terminating() {
+        return;
+    }
+    let put_res = scope
+        .get_slot_mut::<RuntimeState>()
+        .and_then(|s| (!s.host.exit_requested).then(|| s.host.put_stored(key, val, val_bytes)));
+    if let Some(Err(msg)) = put_res {
+        throw_error(scope, &msg);
+    }
+});
+
+v8_cb!(pub(super) store_keys_callback(scope, _args, retval) {
+    let keys = scope
+        .get_slot::<RuntimeState>()
+        .map(|s| s.host.sorted_store_keys())
+        .unwrap_or_default();
+    let arr = v8::Array::new(scope, keys.len() as i32);
+    for (i, k) in keys.iter().enumerate() {
+        if let Some(js_k) = v8::String::new(scope, k) {
+            let _ = arr.set_index(scope, i as u32, js_k.into());
+        }
+    }
+    retval.set(arr.into());
+});
+
+v8_cb!(pub(super) perf_now_callback(scope, _args, retval) {
+    let ms = scope
+        .get_slot::<RuntimeState>()
+        .map_or(0.0, |s| s.host.elapsed_ms());
+    retval.set(v8::Number::new(scope, ms).into());
+});
+
+v8_cb!(pub(super) load_callback(scope, args, retval) {
+    let key = match read_store_key(scope, args.get(0), "load") {
+        StoreKey::Ok(k) => k,
+        StoreKey::TooLong => return retval.set(v8::undefined(scope).into()),
+        StoreKey::Failed => return,
+    };
+    let found = scope
+        .get_slot::<RuntimeState>()
+        .and_then(|s| s.host.load_stored(&key));
+    match found {
+        Some(v) => match raw_json_to_v8(scope, v.get()) {
+            Some(js) => retval.set(js),
+            None => throw_error(scope, "failed to deserialize stored value"),
+        },
+        None => retval.set(v8::undefined(scope).into()),
+    }
+});
+
+v8_cb!(pub(super) yield_control_callback(scope, _args, _retval) {
+    if let Some(state) = scope.get_slot_mut::<RuntimeState>() {
+        state.host.request_yield();
+    }
+});
+
+v8_cb!(pub(super) exit_callback(scope, _args, _retval) {
+    if let Some(state) = scope.get_slot_mut::<RuntimeState>() {
+        state.host.exit_requested = true;
+    }
+    scope.terminate_execution();
+});
+
+pub(super) fn try_coerce_number(
+    scope: &mut v8::PinScope<'_, '_>,
+    val: v8::Local<'_, v8::Value>,
+) -> Option<Option<f64>> {
+    tc!(tc = scope);
+    let num = val.number_value(&tc);
+    if tc.has_caught() || tc.has_terminated() {
+        tc.rethrow();
+        return None;
+    }
+    Some(num)
+}
+
+v8_cb!(pub(super) set_timeout_callback(scope, args, retval) {
+    let Ok(cb) = v8::Local::<v8::Function>::try_from(args.get(0)) else {
+        return throw_error(scope, host_bridge::SET_TIMEOUT_CALLBACK_ERROR);
+    };
+    let delay = if args.length() < 2 || args.get(1).is_undefined() {
+        0
+    } else {
+        let Some(num) = try_coerce_number(scope, args.get(1)) else {
+            return;
+        };
+        num.map(host_bridge::clamp_timeout_delay_ms).unwrap_or(0)
+    };
+    if is_exit_requested(scope) {
+        return retval.set(v8::Number::new(scope, 0.0).into());
+    }
+    let global_cb = v8::Global::new(scope, cb);
+    let Some(state) = scope.get_slot_mut::<RuntimeState>() else {
+        return;
+    };
+    match state
+        .host
+        .schedule_timeout(state.pending_timeouts.len(), delay)
+    {
+        Ok(id) => {
+            state.pending_timeouts.insert(id, global_cb);
+            retval.set(v8::Number::new(scope, id as f64).into());
+        }
+        Err(e) => throw_error(scope, &e),
+    }
+});
+
+v8_cb!(pub(super) clear_timeout_callback(scope, args, _retval) {
+    if args.length() == 0 || args.get(0).is_null_or_undefined() {
+        return;
+    }
+    if let Some(id) = try_coerce_number(scope, args.get(0))
+        .flatten()
+        .and_then(host_bridge::parse_timeout_id)
+        && let Some(state) = scope.get_slot_mut::<RuntimeState>()
+    {
+        state.pending_timeouts.remove(&id);
+    }
+});
+
+pub(super) fn invoke_timeout(scope: &mut v8::PinScope<'_, '_>, id: u64) -> Result<(), String> {
+    let Some(callback) = scope
+        .get_slot_mut::<RuntimeState>()
+        .and_then(|s| s.pending_timeouts.remove(&id))
+    else {
+        return Ok(());
+    };
+    v8::scope!(let scope, scope);
+    tc!(tc = scope);
+    let cb = v8::Local::new(&tc, &callback);
+    let recv = v8::undefined(&tc).into();
+    let _ = cb.call(&tc, recv, &[]);
+    if tc.has_caught() || tc.has_terminated() {
+        return Err(extract_catch!(tc));
+    }
+    Ok(())
+}
+
+pub(super) extern "C" fn promise_reject_callback(msg: v8::PromiseRejectMessage) {
+    v8::callback_scope!(unsafe scope, &msg);
+    let key = msg.get_promise().get_identity_hash().get() as u32 as u64;
+    match msg.get_event() {
+        v8::PromiseRejectEvent::PromiseRejectWithNoHandler
+            if scope
+                .get_slot_mut::<RuntimeState>()
+                .is_some_and(|s| s.unhandled_rejections.record_pending(key)) =>
+        {
+            let text = msg.get_value().map_or_else(
+                || "Promise rejected".to_string(),
+                |v| value_to_error_text(scope, v),
+            );
+            if let Some(s) = scope.get_slot_mut::<RuntimeState>() {
+                s.unhandled_rejections.set_message(key, text);
+            }
+        }
+        v8::PromiseRejectEvent::PromiseHandlerAddedAfterReject => {
+            if let Some(s) = scope.get_slot_mut::<RuntimeState>() {
+                s.unhandled_rejections.mark_handled(key);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn dynamic_import_callback<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    _host_opts: v8::Local<'s, v8::Data>,
+    _resource: v8::Local<'s, v8::Value>,
+    specifier: v8::Local<'s, v8::String>,
+    _attrs: v8::Local<'s, v8::FixedArray>,
+) -> Option<v8::Local<'s, v8::Promise>> {
+    let spec = specifier.to_rust_string_lossy(scope);
+    let resolver = v8::PromiseResolver::new(scope)?;
+    if let Some(msg) = v8::String::new(scope, &host_bridge::unsupported_import_error(&spec)) {
+        let err = v8::Exception::type_error(scope, msg);
+        resolver.reject(scope, err);
+    }
+    Some(resolver.get_promise(scope))
+}
+
+pub(super) fn stringify_v8<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    val: v8::Local<'s, v8::Value>,
+    _max_hint: Option<usize>,
+) -> Result<Option<v8::Local<'s, v8::String>>, String> {
+    tc!(tc = scope);
+    if let Some(s) = v8::json::stringify(&tc, val) {
+        return Ok(Some(s));
+    }
+    let terminated = tc.has_terminated() || !tc.can_continue();
+    if terminated {
+        tc.rethrow();
+        return Err(host_bridge::TERMINATED_ERROR_TEXT.to_string());
+    }
+    if tc.has_caught() {
+        return Err(match tc.exception() {
+            Some(exc) => value_to_error_text(&mut tc, exc),
+            None => "unknown JavaScript exception".to_string(),
+        });
+    }
+    Ok(None)
+}
+
+pub(super) fn v8_to_raw_json<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    val: v8::Local<'a, v8::Value>,
+    max_bytes: usize,
+) -> Result<Option<(Box<RawValue>, usize)>, String> {
+    if scope.is_execution_terminating() {
+        return Err(host_bridge::TERMINATED_ERROR_TEXT.to_string());
+    }
+    if val.is_undefined() {
+        return Ok(None);
+    }
+    let Some(s) = stringify_v8(scope, val, Some(max_bytes))? else {
+        return Ok(None);
+    };
+    let len = s.utf8_length(scope);
+    if len > max_bytes {
+        return Err(format!(
+            "serialized JS value exceeds {max_bytes}-byte limit ({len} bytes)"
+        ));
+    }
+    host_bridge::validate_store_json(s.to_rust_string_lossy(scope), max_bytes).map(Some)
+}
+
+pub(super) fn raw_json_to_v8<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    raw_json: &str,
+) -> Option<v8::Local<'s, v8::Value>> {
+    if raw_json.len() > MAX_TOOL_REPLY_BYTES {
+        return None;
+    }
+    v8::String::new(scope, raw_json).and_then(|js| v8::json::parse(scope, js))
+}
+
+pub(super) fn value_to_error_text(
+    scope: &mut v8::PinScope<'_, '_>,
+    val: v8::Local<'_, v8::Value>,
+) -> String {
+    if scope.is_execution_terminating() {
+        return host_bridge::TERMINATED_ERROR_TEXT.to_string();
+    }
+    if is_exit_requested(scope) {
+        return String::new();
+    }
+    tc!(tc = scope);
+    let stack = v8::Local::<v8::Object>::try_from(val)
+        .ok()
+        .and_then(|o| v8::String::new(&tc, "stack").and_then(|k| o.get(&tc, k.into())));
+    if tc.has_terminated() || !tc.can_continue() {
+        tc.rethrow();
+        return host_bridge::TERMINATED_ERROR_TEXT.to_string();
+    }
+    if let Some(s) = stack.and_then(|v| v8::Local::<v8::String>::try_from(v).ok()) {
+        return copy_v8_string_truncated(&mut tc, s, MAX_ERROR_TEXT_BYTES).0;
+    }
+    if is_exit_requested(&tc) {
+        return String::new();
+    }
+    let s = val.to_string(&tc);
+    if tc.has_terminated() || !tc.can_continue() {
+        tc.rethrow();
+        return host_bridge::TERMINATED_ERROR_TEXT.to_string();
+    }
+    s.map_or_else(
+        || "JavaScript error".to_string(),
+        |s| copy_v8_string_truncated(&mut tc, s, MAX_ERROR_TEXT_BYTES).0,
+    )
+}
+
+pub(super) fn throw_error(scope: &mut v8::PinScope<'_, '_>, msg: &str) {
+    if !scope.is_execution_terminating()
+        && let Some(s) = v8::String::new(scope, msg)
+    {
+        let err = v8::Exception::type_error(scope, s);
+        scope.throw_exception(err);
+    }
+}

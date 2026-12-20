@@ -1,0 +1,175 @@
+function renderDiagnostics(s) {
+  const box = $('diagnostics');
+  box.replaceChildren();
+  const pills = [];
+  if (s.effective_mode) {
+    const modeLabel = formatPromptModeLabel(s.effective_mode);
+    const hostSuffix = s.host_label ? ` · ${s.host_label}` : '';
+    pills.push(`提示词: ${modeLabel}${hostSuffix}`);
+  }
+  if (s.effective_surface) {
+    pills.push(`工具面: ${formatToolSurfaceLabel(s.effective_surface)}`);
+  }
+  if (s.available_shells?.length) {
+    pills.push(`Shell: ${s.available_shells.join(' / ')}`);
+  }
+  if (s.terminal_backend) {
+    const mode = s.terminal_backend.alternate_screen ? '全屏 TUI' : '基础';
+    pills.push(`PTY: ${s.terminal_backend.implementation} (${mode})`);
+  }
+  if (typeof s.active_cells === 'number') {
+    pills.push(`V8 单元: ${s.active_cells}`);
+  }
+  if (s.ledger) {
+    pills.push(
+      `账本: 任务 ${s.ledger.tasks}/${s.ledger.tasks_limit} · 终端 ${s.ledger.terminals}/${s.ledger.terminals_limit}`
+    );
+  }
+  for (const label of pills) {
+    box.append(node('span', 'diag-pill', label));
+  }
+}
+
+function buildTaskRow({
+  tool,
+  cwd,
+  ownerLabel,
+  statusClass,
+  statusLabel,
+  action,
+  id,
+  canAct,
+  actLabel,
+}) {
+  const row = node('div', 'task');
+  row.append(node('span', 'task-tool', tool));
+
+  const place = node('div');
+  place.append(
+    node('div', 'task-place', cwd),
+    node('div', 'task-owner', ownerLabel)
+  );
+  row.append(place, node('span', `status ${statusClass}`, statusLabel));
+
+  const btn = node('button', 'stop', canAct ? actLabel : '');
+  btn.type = 'button';
+  btn.disabled = !canAct;
+  btn.dataset.action = action;
+  btn.dataset.id = id;
+  row.append(btn);
+  return row;
+}
+
+function renderTerminals(s) {
+  const container = $('terminals');
+  container.replaceChildren();
+  const list = s.terminals || [];
+  if (!list.length) {
+    container.append(node('div', 'empty', '持久终端会话会出现在这里。'));
+    return;
+  }
+
+  for (const t of list) {
+    const owner = s.clients.find(c => c.principal === t.owner);
+    const active = ['starting', 'running', 'closing'].includes(t.state);
+    container.append(
+      buildTaskRow({
+        tool: `${t.program} ${t.rows}x${t.cols}`,
+        cwd: t.cwd,
+        ownerLabel: `${owner?.label || t.owner} · ${t.terminal_id.slice(0, 8)}`,
+        statusClass: active ? 'running' : t.state,
+        statusLabel: termStateText[t.state] || t.state,
+        action: 'close-terminal',
+        id: t.terminal_id,
+        canAct: active,
+        actLabel: '关闭',
+      })
+    );
+  }
+}
+
+function renderTasks(s) {
+  const container = $('tasks');
+  container.replaceChildren();
+  if (!s.tasks.length) {
+    container.append(
+      node('div', 'empty', '任务会出现在这里。客户端断开不会中止已提交的任务。')
+    );
+    return;
+  }
+
+  for (const t of s.tasks) {
+    const owner = s.clients.find(c => c.principal === t.owner);
+    const canStop = t.status === 'queued' || (t.status === 'running' && t.tool === 'Shell');
+    container.append(
+      buildTaskRow({
+        tool: t.tool,
+        cwd: t.cwd,
+        ownerLabel: owner?.label || t.owner,
+        statusClass: t.status,
+        statusLabel: statusText[t.status] || t.status,
+        action: 'stop',
+        id: t.task_id,
+        canAct: canStop,
+        actLabel: '停止',
+      })
+    );
+  }
+}
+
+function render(s) {
+  snapshot = s;
+  if (s.csrf) {
+    saveStoredAuth(session, s.csrf);
+  }
+  $('locked').hidden = true;
+  $('workspace').hidden = false;
+  $('logout').hidden = false;
+
+  const osLabel = s.os === 'windows' ? 'Windows' : s.os;
+  const shellLabel = s.shell ? ` · Shell ${s.shell}` : '';
+  $('runtime').textContent = `${osLabel}${shellLabel} · 默认目录 ${s.default_cwd}`;
+  renderDiagnostics(s);
+
+  $('endpoint').textContent = s.local_mcp;
+  if (s.ssh_mcp) {
+    const ts = s.tunnel
+      ? `${tunnelStateText[s.tunnel.state] || s.tunnel.state}${
+          s.tunnel.last_error ? ` (${s.tunnel.last_error})` : ''
+        }`
+      : 'SSH';
+    $('relay').textContent = `${ts} · ${s.ssh_mcp}`;
+  } else {
+    $('relay').textContent = '直接连接本机';
+  }
+
+  $('version').textContent = `Reach ${s.version}`;
+  $('task-count').textContent = s.active_tasks;
+  $('terminal-count').textContent = s.active_terminals ?? 0;
+
+  const now = Date.now() / 1000;
+  const liveKeys = s.clients.filter(c => !c.revoked && (!c.expires_at || c.expires_at > now));
+  $('key-count').textContent = liveKeys.length;
+
+  renderClients(s, now);
+  renderTerminals(s);
+  renderTasks(s);
+}
+
+async function refresh() {
+  if (refreshing) return;
+  refreshing = true;
+  try {
+    const state = await api('/api/state');
+    render(state);
+    try {
+      renderMetrics(await api('/api/metrics'));
+    } catch {
+      // Keep console responsive even if metrics endpoint transiently fails.
+    }
+  } catch (err) {
+    if (session) toast(err.message);
+  } finally {
+    refreshing = false;
+  }
+}

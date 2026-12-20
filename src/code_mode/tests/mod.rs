@@ -2,5 +2,8 @@ mod harness;
 mod helpers_b64;
 mod lifecycle;
 mod parity;
+mod parity_ergonomics;
 mod security;
+mod security_promises;
+mod security_regressions;
 mod store;

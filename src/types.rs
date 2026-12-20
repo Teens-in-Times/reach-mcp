@@ -39,7 +39,7 @@ impl<const MIN: u64, const MAX: u64> JsonSchema for Number<MIN, MAX> {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json!({"type":"integer","minimum":MIN,"maximum":MAX})
             .try_into()
-            .unwrap()
+            .expect("static integer json schema")
     }
 }
 pub type Wait = Number<0, 300>;

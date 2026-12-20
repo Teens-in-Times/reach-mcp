@@ -570,7 +570,9 @@ fn skip_leading_ws_and_comments(mut s: &str) -> &str {
             let rest = &s[2..];
             match rest.find(is_js_line_terminator) {
                 Some(pos) => {
-                    let ch = rest[pos..].chars().next().unwrap();
+                    let Some(ch) = rest[pos..].chars().next() else {
+                        return "";
+                    };
                     s = &rest[pos + ch.len_utf8()..];
                 }
                 None => return "",
@@ -615,8 +617,7 @@ fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
             let b = bytes[i];
             if b == b'\\' {
                 i += 1;
-                if i < len {
-                    let ch = source[i..].chars().next().unwrap();
+                if let Some(ch) = source[i..].chars().next() {
                     i += ch.len_utf8();
                 }
             } else if b == b'`' {
@@ -631,7 +632,9 @@ fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
                 last_code_end = i;
                 last_semi_pos = None;
             } else {
-                let ch = source[i..].chars().next().unwrap();
+                let Some(ch) = source[i..].chars().next() else {
+                    break;
+                };
                 i += ch.len_utf8();
             }
             continue;
@@ -640,8 +643,7 @@ fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
         let b = bytes[i];
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
             i += 2;
-            while i < len {
-                let ch = source[i..].chars().next().unwrap();
+            while let Some(ch) = source[i..].chars().next() {
                 i += ch.len_utf8();
                 if is_js_line_terminator(ch) {
                     break;
@@ -655,7 +657,9 @@ fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
             i = i + 2 + end + 2;
             continue;
         }
-        let ch = source[i..].chars().next().unwrap();
+        let Some(ch) = source[i..].chars().next() else {
+            break;
+        };
         if ch.is_whitespace() {
             i += ch.len_utf8();
             continue;
@@ -667,15 +671,16 @@ fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
                 let sb = bytes[i];
                 if sb == b'\\' {
                     i += 1;
-                    if i < len {
-                        let esc = source[i..].chars().next().unwrap();
+                    if let Some(esc) = source[i..].chars().next() {
                         i += esc.len_utf8();
                     }
                 } else if sb == quote {
                     i += 1;
                     break;
                 } else {
-                    let sc = source[i..].chars().next().unwrap();
+                    let Some(sc) = source[i..].chars().next() else {
+                        break;
+                    };
                     i += sc.len_utf8();
                 }
             }
@@ -720,7 +725,7 @@ fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
         last_semi_pos = None;
     }
 
-    if in_template {
+    if in_template || !template_brace_depths.is_empty() {
         return None;
     }
 

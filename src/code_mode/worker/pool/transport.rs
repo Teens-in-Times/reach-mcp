@@ -1,0 +1,493 @@
+use super::*;
+
+pub(super) struct AttachPayload {
+    pub(super) owner: String,
+    pub(super) event_tx: tokio_mpsc::UnboundedSender<RuntimeEvent>,
+    pub(super) terminated_flag: Arc<AtomicBool>,
+    pub(super) yield_queued: Arc<AtomicBool>,
+    pub(super) cell_active: Arc<AtomicBool>,
+}
+
+pub(super) fn spawn_writer_thread(
+    mut stdin: std::fs::File,
+    mut cmd_rx: tokio_mpsc::Receiver<WriterCmd>,
+    writer_stopper: Arc<dyn Fn() + Send + Sync>,
+) -> Result<()> {
+    thread::Builder::new()
+        .name("reach-cm-w".to_string())
+        .spawn(move || {
+            let mut frame_buf = Vec::with_capacity(4096);
+            while let Some(cmd) = cmd_rx.blocking_recv() {
+                match cmd {
+                    WriterCmd::RawFrame(frame) => {
+                        if stdin.write_all(&frame).is_err() {
+                            writer_stopper();
+                            break;
+                        }
+                    }
+                    WriterCmd::Msg(msg) => {
+                        let is_term = matches!(msg, ParentMsg::Terminate);
+                        let ok = encode_frame_into(&mut frame_buf, &msg, MAX_IPC_FRAME_BYTES)
+                            .and_then(|()| stdin.write_all(&frame_buf))
+                            .is_ok();
+                        maybe_shrink_ipc_buf(&mut frame_buf);
+                        if !ok || is_term {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .context("spawn worker writer thread")?;
+    Ok(())
+}
+
+type WorkerWaitHandles = (
+    Box<dyn FnOnce() -> Option<i32> + Send>,
+    thread::JoinHandle<Vec<u8>>,
+);
+
+pub(super) fn await_initial_ready(
+    stdout: &mut BufReader<std::fs::File>,
+    read_buf: &mut Vec<u8>,
+    ready_tx: &std_mpsc::SyncSender<std::result::Result<(), String>>,
+    reader_stopper: &Arc<dyn Fn() + Send + Sync>,
+    waiter: Box<dyn FnOnce() -> Option<i32> + Send>,
+    stderr_handle: thread::JoinHandle<Vec<u8>>,
+) -> Option<WorkerWaitHandles> {
+    let fail_msg = match read_frame_with_buf::<_, WorkerMsg>(stdout, read_buf, MAX_IPC_FRAME_BYTES)
+    {
+        Ok(Some((WorkerMsg::Ready { protocol, version }, _))) => {
+            if !is_compatible_protocol(protocol, &version) {
+                Some(format!(
+                    "V8 worker version mismatch (got protocol {protocol}/{version}, expected {PROTOCOL_VERSION}/{})",
+                    env!("CARGO_PKG_VERSION")
+                ))
+            } else if ready_tx.send(Ok(())).is_err() {
+                None
+            } else {
+                return Some((waiter, stderr_handle));
+            }
+        }
+        Ok(Some((WorkerMsg::Fatal { message }, _))) => Some(sanitize_worker_error(&message)),
+        Ok(Some(_)) => Some("V8 worker sent unexpected handshake frame".to_string()),
+        Ok(None) => {
+            let exit_code = waiter();
+            let stderr_bytes = stderr_handle.join().unwrap_or_default();
+            let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+            let _ = ready_tx.send(Err(classify_worker_exit(exit_code, &stderr_text, None)));
+            return None;
+        }
+        Err(err) => {
+            reader_stopper();
+            let exit_code = waiter();
+            let stderr_bytes = stderr_handle.join().unwrap_or_default();
+            let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+            let _ = ready_tx.send(Err(classify_worker_exit(
+                exit_code,
+                &stderr_text,
+                Some(&err.to_string()),
+            )));
+            return None;
+        }
+    };
+    if let Some(msg) = fail_msg {
+        let _ = ready_tx.send(Err(msg));
+    }
+    reader_stopper();
+    let _ = waiter();
+    let _ = stderr_handle.join();
+    None
+}
+
+pub(super) struct CellFrameOutcome {
+    pub(super) saw_terminal: bool,
+    pub(super) protocol_err: Option<String>,
+    pub(super) want_reuse: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn drive_cell_frames(
+    stdout: &mut BufReader<std::fs::File>,
+    read_buf: &mut Vec<u8>,
+    event_tx: &tokio_mpsc::UnboundedSender<RuntimeEvent>,
+    reader_terminated: &Arc<AtomicBool>,
+    yield_queued: &Arc<AtomicBool>,
+    cell_active: &Arc<AtomicBool>,
+    reader_stopper: &Arc<dyn Fn() + Send + Sync>,
+    reuse_cmd_tx: &tokio_mpsc::Sender<WriterCmd>,
+    pool_weak: &Weak<WorkerPool>,
+    created_at: Instant,
+    cells_used: &mut usize,
+) -> CellFrameOutcome {
+    let mut saw_terminal = false;
+    let mut protocol_err: Option<String> = None;
+    let mut want_reuse = false;
+
+    loop {
+        match read_frame_with_buf::<_, WorkerMsg>(stdout, read_buf, MAX_IPC_FRAME_BYTES) {
+            Ok(Some((msg, frame_len))) => match msg {
+                WorkerMsg::Ready { .. } => {
+                    let _ = event_tx.send(RuntimeEvent::WorkerFailed(
+                        "V8 worker sent unexpected Ready frame during cell execution".to_string(),
+                    ));
+                    saw_terminal = true;
+                    reader_stopper();
+                    break;
+                }
+                WorkerMsg::Fatal { message } => {
+                    let safe = sanitize_worker_error(&message);
+                    let _ = event_tx.send(RuntimeEvent::WorkerFailed(safe));
+                    saw_terminal = true;
+                    reader_stopper();
+                    break;
+                }
+                WorkerMsg::OutputBatch { items } => {
+                    let mut broken = false;
+                    for item in items {
+                        if event_tx.send(RuntimeEvent::Output(item)).is_err() {
+                            broken = true;
+                            break;
+                        }
+                    }
+                    if broken {
+                        break;
+                    }
+                }
+                WorkerMsg::OutputText { text } => {
+                    if event_tx
+                        .send(RuntimeEvent::Output(OutputItem::Text { text }))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                WorkerMsg::OutputImage {
+                    data,
+                    mime_type,
+                    bytes,
+                } => {
+                    if event_tx
+                        .send(RuntimeEvent::Output(OutputItem::Image {
+                            data,
+                            mime_type,
+                            bytes,
+                        }))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                WorkerMsg::OutputTruncated => {
+                    let _ = event_tx.send(RuntimeEvent::OutputTruncated);
+                }
+                WorkerMsg::YieldRequested => {
+                    if !yield_queued.swap(true, Ordering::AcqRel) {
+                        let _ = event_tx.send(RuntimeEvent::YieldRequested);
+                    }
+                }
+                WorkerMsg::ToolCall { id, op_name, input } => {
+                    // Charge actual IPC frame size so a faulty worker cannot under-report.
+                    if event_tx
+                        .send(RuntimeEvent::ToolCall {
+                            id,
+                            op_name,
+                            input,
+                            input_bytes: frame_len,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                WorkerMsg::ToolAck { id } => {
+                    let _ = event_tx.send(RuntimeEvent::ToolAck { id });
+                }
+                WorkerMsg::Result {
+                    stored_writes,
+                    error_text,
+                } => {
+                    saw_terminal = true;
+                    *cells_used += 1;
+                    let clean_result =
+                        error_text.is_none() && !reader_terminated.load(Ordering::Acquire);
+                    if clean_result {
+                        // Disarm cell's stopper before returning to pool so old cell Drop cannot kill us.
+                        cell_active.store(false, Ordering::Release);
+                    }
+                    let writes: Vec<StoredWrite> = stored_writes
+                        .into_iter()
+                        .map(|(k, opt)| (k, opt.map(|(v, bytes)| (Arc::new(v), bytes))))
+                        .collect();
+                    let _ = event_tx.send(RuntimeEvent::Result {
+                        stored_writes: writes,
+                        error_text,
+                    });
+                    want_reuse = clean_result
+                        && *cells_used < MAX_WORKER_REUSE_CELLS
+                        && created_at.elapsed() < MAX_WORKER_REUSE_AGE
+                        && !reuse_cmd_tx.is_closed()
+                        && pool_weak.upgrade().is_some_and(|p| !p.is_closed());
+                    break;
+                }
+                WorkerMsg::ThreadPanicked => {
+                    saw_terminal = true;
+                    let _ = event_tx.send(RuntimeEvent::ThreadPanicked);
+                    break;
+                }
+            },
+            Ok(None) => break,
+            Err(err) => {
+                if !reader_terminated.load(Ordering::Acquire) {
+                    protocol_err = Some(err.to_string());
+                }
+                reader_stopper();
+                break;
+            }
+        }
+    }
+
+    CellFrameOutcome {
+        saw_terminal,
+        protocol_err,
+        want_reuse,
+    }
+}
+
+pub(super) struct StopperWatchdog {
+    cancel_tx: Option<std_mpsc::SyncSender<()>>,
+    handle: Option<thread::JoinHandle<()>>,
+    timed_out: Arc<AtomicBool>,
+}
+
+impl StopperWatchdog {
+    fn start(timeout: Duration, stopper: &Arc<dyn Fn() + Send + Sync>) -> io::Result<Self> {
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let (cancel_tx, cancel_rx) = std_mpsc::sync_channel::<()>(1);
+        let wd_stopper = Arc::clone(stopper);
+        let wd_timed_out = Arc::clone(&timed_out);
+        let handle = thread::Builder::new()
+            .name("reach-cm-wd".to_string())
+            .spawn(move || {
+                if matches!(
+                    cancel_rx.recv_timeout(timeout),
+                    Err(std_mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    wd_timed_out.store(true, Ordering::Release);
+                    wd_stopper();
+                }
+            })?;
+        Ok(Self {
+            cancel_tx: Some(cancel_tx),
+            handle: Some(handle),
+            timed_out,
+        })
+    }
+
+    fn finish(mut self) -> bool {
+        self.cancel_tx.take();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        self.timed_out.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for StopperWatchdog {
+    fn drop(&mut self) {
+        self.cancel_tx.take();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn await_reuse_ready(
+    stdout: &mut BufReader<std::fs::File>,
+    read_buf: &mut Vec<u8>,
+    pool_weak: &Weak<WorkerPool>,
+    reuse_cmd_tx: &tokio_mpsc::Sender<WriterCmd>,
+    reuse_attach_tx: &std_mpsc::SyncSender<Option<AttachPayload>>,
+    reader_stopper: &Arc<dyn Fn() + Send + Sync>,
+    reuse_is_alive: &Arc<dyn Fn() -> bool + Send + Sync>,
+    owner: String,
+    cells_used: usize,
+    created_at: Instant,
+) -> bool {
+    let Ok(wd) = StopperWatchdog::start(WORKER_READY_TIMEOUT, reader_stopper) else {
+        reader_stopper();
+        return false;
+    };
+    let next_ready = read_frame_with_buf::<_, WorkerMsg>(stdout, read_buf, MAX_IPC_FRAME_BYTES);
+    if wd.finish() {
+        reader_stopper();
+        return false;
+    }
+    match next_ready {
+        Ok(Some((WorkerMsg::Ready { protocol, version }, _)))
+            if is_compatible_protocol(protocol, &version) =>
+        {
+            if let Some(pool) = pool_weak.upgrade() {
+                let reused = WarmWorker {
+                    cmd_tx: reuse_cmd_tx.clone(),
+                    attach_tx: Some(reuse_attach_tx.clone()),
+                    stopper: Arc::clone(reader_stopper),
+                    is_alive: Arc::clone(reuse_is_alive),
+                    owner: Some(owner),
+                    cells_used,
+                    created_at,
+                    idle_since: Instant::now(),
+                    armed: true,
+                };
+                if pool.return_reusable(reused) {
+                    return true;
+                }
+            }
+            reader_stopper();
+            false
+        }
+        _ => {
+            reader_stopper();
+            false
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_reader_thread(
+    stdout: std::fs::File,
+    ready_tx: std_mpsc::SyncSender<std::result::Result<(), String>>,
+    attach_rx: std_mpsc::Receiver<Option<AttachPayload>>,
+    reuse_attach_tx: std_mpsc::SyncSender<Option<AttachPayload>>,
+    reuse_cmd_tx: tokio_mpsc::Sender<WriterCmd>,
+    reader_stopper: Arc<dyn Fn() + Send + Sync>,
+    reuse_is_alive: Arc<dyn Fn() -> bool + Send + Sync>,
+    waiter: Box<dyn FnOnce() -> Option<i32> + Send>,
+    stderr_handle: thread::JoinHandle<Vec<u8>>,
+    pool_weak: Weak<WorkerPool>,
+    created_at: Instant,
+) {
+    let mut stdout = BufReader::with_capacity(PIPE_BUF_CAP, stdout);
+    let mut read_buf = Vec::with_capacity(4096);
+
+    // Phase 1: Wait for initial WorkerMsg::Ready before entering the pool.
+    let Some((waiter, stderr_handle)) = await_initial_ready(
+        &mut stdout,
+        &mut read_buf,
+        &ready_tx,
+        &reader_stopper,
+        waiter,
+        stderr_handle,
+    ) else {
+        return;
+    };
+
+    let mut cells_used = 0usize;
+    let mut last_event_tx: Option<tokio_mpsc::UnboundedSender<RuntimeEvent>> = None;
+    let mut last_terminated: Option<Arc<AtomicBool>> = None;
+    let mut last_saw_terminal = true;
+    let mut last_protocol_err: Option<String> = None;
+    let mut sent_graceful_term = false;
+
+    // Reuse loop: execute cells serially for the same principal (each with a brand-new Isolate).
+    loop {
+        let payload = match attach_rx.recv() {
+            Ok(Some(p)) => p,
+            _ => {
+                reader_stopper();
+                break;
+            }
+        };
+        let AttachPayload {
+            owner,
+            event_tx,
+            terminated_flag: reader_terminated,
+            yield_queued,
+            cell_active,
+        } = payload;
+
+        let outcome = drive_cell_frames(
+            &mut stdout,
+            &mut read_buf,
+            &event_tx,
+            &reader_terminated,
+            &yield_queued,
+            &cell_active,
+            &reader_stopper,
+            &reuse_cmd_tx,
+            &pool_weak,
+            created_at,
+            &mut cells_used,
+        );
+
+        last_event_tx = Some(event_tx);
+        last_terminated = Some(reader_terminated);
+        last_saw_terminal = outcome.saw_terminal;
+        last_protocol_err = outcome.protocol_err;
+
+        if !outcome.want_reuse {
+            if !outcome.saw_terminal
+                || reuse_cmd_tx
+                    .try_send(WriterCmd::Msg(ParentMsg::Terminate))
+                    .is_err()
+            {
+                reader_stopper();
+            } else {
+                sent_graceful_term = true;
+            }
+            break;
+        }
+
+        // Wait for the child to spin up its fresh Isolate and emit the next Ready frame.
+        if !await_reuse_ready(
+            &mut stdout,
+            &mut read_buf,
+            &pool_weak,
+            &reuse_cmd_tx,
+            &reuse_attach_tx,
+            &reader_stopper,
+            &reuse_is_alive,
+            owner,
+            cells_used,
+            created_at,
+        ) {
+            break;
+        }
+    }
+
+    drop(reuse_cmd_tx);
+    drop(reuse_attach_tx);
+    let exit_code = if sent_graceful_term {
+        match StopperWatchdog::start(WORKER_EXIT_GRACE, &reader_stopper) {
+            Ok(wd) => {
+                let code = waiter();
+                let _ = wd.finish();
+                code
+            }
+            Err(_) => {
+                reader_stopper();
+                waiter()
+            }
+        }
+    } else {
+        waiter()
+    };
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    let was_terminated = last_terminated
+        .as_ref()
+        .is_some_and(|f| f.load(Ordering::Acquire));
+    if !last_saw_terminal && !was_terminated {
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+        if !stderr_text.trim().is_empty() || last_protocol_err.is_some() {
+            eprintln!(
+                "reach v8-worker exited unexpectedly (code={exit_code:?}, proto={last_protocol_err:?}): {}",
+                stderr_text.trim()
+            );
+        }
+        let msg = classify_worker_exit(exit_code, &stderr_text, last_protocol_err.as_deref());
+        if let Some(tx) = last_event_tx {
+            let _ = tx.send(RuntimeEvent::WorkerFailed(msg));
+        }
+    }
+}

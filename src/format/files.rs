@@ -1,0 +1,235 @@
+use super::{display_path, human_bytes, push_nonempty_block, rel_slash, render_image};
+use crate::files::{
+    Directory, Encoding, LineEndingKind, MetadataFile, OutlineFile, ReadBatch, ReadEntry,
+    SearchMatch, SearchResult, TextFile,
+};
+use std::{collections::BTreeMap, fmt::Write, path::Path};
+
+fn push_text_format_meta(
+    meta: &mut Vec<String>,
+    encoding: Encoding,
+    line_endings: Option<LineEndingKind>,
+) {
+    if matches!(encoding, Encoding::Utf8Bom) {
+        meta.push("utf8_bom".into());
+    }
+    match line_endings {
+        Some(LineEndingKind::Mixed) => meta.push("mixed".into()),
+        Some(LineEndingKind::Crlf) => meta.push("crlf".into()),
+        Some(LineEndingKind::LoneCr) => meta.push("lone_cr".into()),
+        None => {}
+    }
+}
+
+pub(super) fn render_read(batch: &ReadBatch) -> String {
+    let mut out = String::new();
+    for (idx, entry) in batch.files.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        render_read_entry(&mut out, entry);
+    }
+    out.trim_end_matches('\n').to_owned()
+}
+
+fn render_read_metadata(out: &mut String, m: &MetadataFile) {
+    let mut meta = vec![
+        "metadata".to_string(),
+        format!("{} lines", m.total_lines),
+        human_bytes(m.bytes as u64),
+    ];
+    push_text_format_meta(&mut meta, m.encoding, m.line_endings);
+    meta.push(format!("v={}", crate::changes::short_hash(&m.sha256)));
+    let _ = writeln!(
+        out,
+        "=== {} ({}) ===",
+        display_path(&m.path),
+        meta.join(", ")
+    );
+}
+
+fn render_read_outline(out: &mut String, o: &OutlineFile) {
+    let trunc = if o.truncated { ", truncated" } else { "" };
+    let _ = writeln!(
+        out,
+        "=== {} (outline {}, {} lines, {} symbols{}, v={}) ===",
+        display_path(&o.path),
+        o.language,
+        o.total_lines,
+        o.symbols.len(),
+        trunc,
+        crate::changes::short_hash(&o.sha256)
+    );
+    for sym in &o.symbols {
+        let indent = "  ".repeat(sym.depth);
+        let label = if sym.signature.is_empty() {
+            format!("{} {}", sym.kind, sym.name)
+        } else {
+            sym.signature.clone()
+        };
+        let _ = writeln!(out, "L{}-{}  {indent}{label}", sym.start_line, sym.end_line);
+    }
+}
+
+fn render_read_text(out: &mut String, f: &TextFile) {
+    let mut meta = vec![format!("{} lines", f.total_lines)];
+    if let Some(next) = f.next_offset {
+        meta.push(format!("next_offset={next}"));
+    }
+    push_text_format_meta(&mut meta, f.encoding, f.line_endings);
+    if f.long_lines_truncated {
+        meta.push("long_lines_truncated".into());
+    }
+    meta.push(format!("v={}", crate::changes::short_hash(&f.sha256)));
+    let _ = writeln!(
+        out,
+        "=== {} ({}) ===",
+        display_path(&f.path),
+        meta.join(", ")
+    );
+    push_nonempty_block(out, &f.text);
+}
+
+fn render_read_directory(out: &mut String, d: &Directory) {
+    let trunc = if d.truncated { ", truncated" } else { "" };
+    let _ = writeln!(
+        out,
+        "=== {}/ ({} entries{}) ===",
+        display_path(&d.path),
+        d.entries.len(),
+        trunc
+    );
+    for e in &d.entries {
+        if e.directory {
+            let _ = writeln!(out, "{}/", e.name);
+        } else if let Some(bytes) = e.bytes {
+            let _ = writeln!(out, "{} ({})", e.name, human_bytes(bytes));
+        } else {
+            let _ = writeln!(out, "{}", e.name);
+        }
+    }
+}
+
+pub(super) fn render_read_entry(out: &mut String, entry: &ReadEntry) {
+    match entry {
+        ReadEntry::Metadata(m) => render_read_metadata(out, m),
+        ReadEntry::Unchanged(u) => {
+            let _ = writeln!(
+                out,
+                "=== {} (unchanged, {} lines, v={}) ===",
+                display_path(&u.path),
+                u.total_lines,
+                crate::changes::short_hash(&u.sha256)
+            );
+        }
+        ReadEntry::Diff(d) => {
+            let _ = writeln!(
+                out,
+                "=== {} (diff v={} -> v={}, +{}/-{}, {} lines) ===",
+                display_path(&d.path),
+                crate::changes::short_hash(&d.from_sha256),
+                crate::changes::short_hash(&d.sha256),
+                d.added_lines,
+                d.removed_lines,
+                d.total_lines
+            );
+            push_nonempty_block(out, &d.diff);
+        }
+        ReadEntry::Outline(o) => render_read_outline(out, o),
+        ReadEntry::Text(f) => render_read_text(out, f),
+        ReadEntry::Directory(d) => render_read_directory(out, d),
+        ReadEntry::Image(i) => {
+            let _ = writeln!(out, "{}", render_image(i));
+        }
+        ReadEntry::Error(e) => {
+            let _ = writeln!(
+                out,
+                "=== {} [Error: {}] {} ===",
+                display_path(&e.path),
+                e.error.code.as_str(),
+                e.error.message
+            );
+            if !e.error.recovery.is_empty() {
+                let _ = writeln!(out, "Hint: {}", e.error.recovery);
+            }
+        }
+    }
+}
+
+fn push_search_header(out: &mut String, kind: &str, unit: &str, r: &SearchResult) {
+    let _ = write!(
+        out,
+        "# {kind} {} ({} {unit}",
+        display_path(&r.root),
+        r.matches.len()
+    );
+    if r.truncated {
+        out.push_str(", truncated");
+    }
+    if r.skipped > 0 {
+        let _ = write!(out, ", skipped={}", r.skipped);
+    }
+    out.push_str(")\n");
+}
+
+pub(super) fn render_glob(r: &SearchResult) -> String {
+    let mut out = String::new();
+    push_search_header(&mut out, "Glob", "files", r);
+    for m in &r.matches {
+        let _ = writeln!(out, "{}", rel_slash(&m.path));
+    }
+    out.trim_end_matches('\n').to_owned()
+}
+
+fn render_grep_match_line(
+    out: &mut String,
+    path: &str,
+    m: &SearchMatch,
+    file_hashes: &BTreeMap<String, String>,
+) {
+    if let Some(snippet) = m.snippet.as_deref() {
+        let _ = writeln!(out, "{snippet}");
+        return;
+    }
+    match (m.line, m.text.as_deref()) {
+        (Some(line), Some(text)) => {
+            let trunc = if m.line_truncated == Some(true) {
+                " [truncated]"
+            } else {
+                ""
+            };
+            let _ = writeln!(out, "{path}:{line}: {text}{trunc}");
+        }
+        _ => {
+            if let Some(h) = file_hashes.get(path) {
+                let _ = writeln!(out, "{path} (v={h})");
+            } else {
+                let _ = writeln!(out, "{path}");
+            }
+        }
+    }
+}
+
+pub(super) fn render_grep(r: &SearchResult) -> String {
+    let mut out = String::new();
+    push_search_header(&mut out, "Grep", "matches", r);
+    let has_context = r.matches.iter().any(|m| m.snippet.is_some());
+    let mut last_path: Option<&Path> = None;
+    for (idx, m) in r.matches.iter().enumerate() {
+        let same_file = last_path == Some(m.path.as_path());
+        if has_context && idx > 0 && same_file {
+            out.push_str("--\n");
+        }
+        let path = rel_slash(&m.path);
+        if !same_file && m.line.is_some() {
+            if let Some(h) = r.file_hashes.get(path.as_ref()) {
+                let _ = writeln!(out, "=== {path} (v={h}) ===");
+            } else if m.snippet.is_some() {
+                let _ = writeln!(out, "=== {path} ===");
+            }
+        }
+        last_path = Some(m.path.as_path());
+        render_grep_match_line(&mut out, path.as_ref(), m, &r.file_hashes);
+    }
+    out.trim_end_matches('\n').to_owned()
+}

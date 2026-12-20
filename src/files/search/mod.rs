@@ -1,0 +1,407 @@
+mod grep;
+
+use grep::{compile_grep_spec, search_grep};
+
+use super::{WireCwd, is_pruned_dir, resolve, wire_path_canonical_pre};
+use crate::{
+    error::{Code, Failure, Result},
+    operation::{GlobArgs, GrepArgs},
+    policy::Policy,
+    util::is_false,
+};
+use globset::Glob;
+use ignore::{DirEntry, ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchMatch {
+    pub path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_truncated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclosing_symbol: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchResult {
+    pub root: PathBuf,
+    pub matches: Vec<SearchMatch>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub file_hashes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    #[serde(default)]
+    pub skipped: usize,
+}
+
+pub enum Search<'a> {
+    Glob(&'a GlobArgs),
+    Grep(&'a GrepArgs),
+}
+
+const MAX_VISITED: usize = 200_000;
+pub(super) const WALK_BUDGET_BASE: usize = 24_000;
+pub(super) const WALK_BUDGET_MAX: usize = 256 * 1024;
+pub(super) const WALK_GLOBAL_BYTE_CAP: usize = 1024 * 1024;
+pub(super) const WALK_DEADLINE: Duration = Duration::from_secs(5);
+pub(super) const MAX_GREP_FILE_BYTES: u64 = 4 * 1024 * 1024;
+pub(super) const MAX_SYMBOL_FILE_BYTES: usize = 512 * 1024;
+pub(super) const BINARY_PROBE_BYTES: usize = 8 * 1024;
+pub(super) const VISIT_BATCH: usize = 128;
+pub(super) const MAX_FILE_HASHES: usize = 32;
+
+/// Normalize relative search match paths to POSIX `/` so `matches[i].path` always matches
+/// `file_hashes` keys and `Read`'s `rel_path` consistently across Windows and Unix.
+#[cfg(windows)]
+pub(super) fn posix_rel_path(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if s.contains('\\') && !s.starts_with(r"\\?\") {
+        PathBuf::from(s.replace('\\', "/"))
+    } else {
+        path.to_owned()
+    }
+}
+
+#[cfg(not(windows))]
+pub(super) fn posix_rel_path(path: &Path) -> PathBuf {
+    path.to_owned()
+}
+
+pub fn search(cwd: &Path, query: Search<'_>, policy: &Policy) -> Result<SearchResult> {
+    let (pattern, path, filter, max, grep) = match query {
+        Search::Glob(a) => (
+            &a.pattern,
+            a.path.as_deref(),
+            Some(a.pattern.as_str()),
+            a.limit.map(|n| n.get() as usize).unwrap_or(200),
+            None,
+        ),
+        Search::Grep(a) => (
+            &a.pattern,
+            a.path.as_deref(),
+            a.glob.as_deref(),
+            a.limit.map(|n| n.get() as usize).unwrap_or(200),
+            Some(a),
+        ),
+    };
+    if pattern.len() > 16384 {
+        return Err(Failure::invalid("Pattern exceeds 16 KiB"));
+    }
+    let root = resolve(cwd, path.unwrap_or("."));
+    let root = policy.check_canonical(&root)?;
+    let no_denied = !policy.has_denied_descendant(&root);
+    let glob = filter
+        .map(|s| Glob::new(s).map(|g| g.compile_matcher()))
+        .transpose()
+        .map_err(|e| Failure::invalid(e.to_string()))?;
+    match grep {
+        None => {
+            let include_ignored = matches!(query, Search::Glob(a) if a.include_ignored);
+            search_glob(cwd, &root, glob, max, include_ignored, policy, no_denied)
+        }
+        Some(a) => {
+            let spec = compile_grep_spec(a, glob, max)?;
+            search_grep(cwd, &root, spec, policy, no_denied)
+        }
+    }
+}
+
+pub(super) fn configure_walker(
+    root: &Path,
+    include_ignored: bool,
+    policy: &Policy,
+    no_denied: bool,
+) -> WalkBuilder {
+    let mut wb = WalkBuilder::new(root);
+    wb.hidden(false)
+        .follow_links(false)
+        .require_git(false)
+        .git_global(false);
+    if include_ignored {
+        wb.ignore(false)
+            .git_ignore(false)
+            .git_exclude(false)
+            .parents(false);
+    }
+    let pol = policy.clone();
+    wb.filter_entry(move |e| {
+        if !no_denied && !pol.allows_walk(e.path()) {
+            return false;
+        }
+        if !include_ignored
+            && e.depth() > 0
+            && e.file_type().is_some_and(|t| t.is_dir())
+            && is_pruned_dir(e.file_name().to_str().unwrap_or(""))
+        {
+            return false;
+        }
+        true
+    });
+    wb
+}
+
+/// Choose single-threaded vs bounded parallel traversal so small directories never pay
+/// thread-spawn overhead, while flat directories with many files still grep in parallel.
+pub(super) fn choose_walk_threads(root: &Path, include_ignored: bool, is_grep: bool) -> usize {
+    let Ok(rd) = fs::read_dir(root) else {
+        return 1;
+    };
+    let mut subdirs = 0usize;
+    let mut files = 0usize;
+    for entry in rd.take(64).flatten() {
+        if let Ok(ft) = entry.file_type() {
+            if ft.is_dir() {
+                if include_ignored || !is_pruned_dir(entry.file_name().to_str().unwrap_or("")) {
+                    subdirs += 1;
+                }
+            } else if ft.is_file() {
+                files += 1;
+            }
+            if subdirs >= 8 || (is_grep && files >= 32) {
+                break;
+            }
+        }
+    }
+    let hw = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    if is_grep {
+        if subdirs == 0 && files < 32 {
+            1
+        } else {
+            hw.clamp(2, 8)
+        }
+    } else if subdirs <= 6 {
+        1
+    } else {
+        subdirs.min(6)
+    }
+}
+
+pub(super) struct WalkCommon {
+    pub(super) root: PathBuf,
+    pub(super) wire_cwd: WireCwd,
+    pub(super) policy: Policy,
+    no_denied: bool,
+    glob: Option<globset::GlobMatcher>,
+    max: usize,
+    include_ignored: bool,
+    pub(super) deadline: Instant,
+    pub(super) visited: AtomicUsize,
+    skipped: AtomicUsize,
+    overflow: AtomicBool,
+    matches: Mutex<Vec<SearchMatch>>,
+}
+
+pub(super) fn relative_path<'a>(root: &Path, entry_path: &'a Path) -> &'a Path {
+    let relative = entry_path.strip_prefix(root).unwrap_or(entry_path);
+    if relative.as_os_str().is_empty() {
+        entry_path.file_name().map(Path::new).unwrap_or(relative)
+    } else {
+        relative
+    }
+}
+
+// Short-lived stack return value on the hot walk loop; avoid per-entry heap boxing.
+#[allow(clippy::large_enum_variant)]
+pub(super) enum PreparedEntry {
+    File(DirEntry),
+    Control(WalkState),
+    LimitHit,
+}
+
+pub(super) fn prepare_file_entry(
+    common: &WalkCommon,
+    local_visited: &mut usize,
+    entry: std::result::Result<DirEntry, ignore::Error>,
+) -> PreparedEntry {
+    let e = match entry {
+        Ok(e) => e,
+        Err(_) => {
+            common.skipped.fetch_add(1, Ordering::Relaxed);
+            return PreparedEntry::Control(WalkState::Continue);
+        }
+    };
+    if !common.no_denied && !common.policy.allows_walk(e.path()) {
+        return PreparedEntry::Control(WalkState::Skip);
+    }
+    let ft = e.file_type();
+    if !common.include_ignored
+        && e.depth() > 0
+        && ft.is_some_and(|t| t.is_dir())
+        && is_pruned_dir(e.file_name().to_str().unwrap_or(""))
+    {
+        return PreparedEntry::Control(WalkState::Skip);
+    }
+    *local_visited += 1;
+    if *local_visited >= VISIT_BATCH {
+        let batch = *local_visited;
+        *local_visited = 0;
+        if common.visited.fetch_add(batch, Ordering::Relaxed) + batch >= MAX_VISITED
+            || Instant::now() > common.deadline
+        {
+            return PreparedEntry::LimitHit;
+        }
+    }
+    if !ft.is_some_and(|t| t.is_file()) {
+        return PreparedEntry::Control(WalkState::Continue);
+    }
+    let relative = relative_path(&common.root, e.path());
+    if common.glob.as_ref().is_some_and(|g| !g.is_match(relative)) {
+        return PreparedEntry::Control(WalkState::Continue);
+    }
+    PreparedEntry::File(e)
+}
+
+struct GlobJob {
+    common: WalkCommon,
+}
+impl GlobJob {
+    fn stop(&self) -> WalkState {
+        self.common.overflow.store(true, Ordering::Relaxed);
+        WalkState::Quit
+    }
+}
+struct GlobThread<'job> {
+    job: &'job GlobJob,
+    local: Vec<SearchMatch>,
+    local_visited: usize,
+}
+impl Drop for GlobThread<'_> {
+    fn drop(&mut self) {
+        if !self.local.is_empty()
+            && let Ok(mut guard) = self.job.common.matches.lock()
+        {
+            guard.append(&mut self.local);
+        }
+    }
+}
+impl GlobThread<'_> {
+    fn visit_entry(&mut self, entry: std::result::Result<DirEntry, ignore::Error>) -> WalkState {
+        let job = self.job;
+        let e = match prepare_file_entry(&job.common, &mut self.local_visited, entry) {
+            PreparedEntry::File(e) => e,
+            PreparedEntry::Control(state) => return state,
+            PreparedEntry::LimitHit => return job.stop(),
+        };
+        if self.local.len() >= job.common.max {
+            return job.stop();
+        }
+        let out_path = posix_rel_path(&wire_path_canonical_pre(&job.common.wire_cwd, e.path()));
+        self.local.push(SearchMatch {
+            path: out_path,
+            line: None,
+            text: None,
+            line_truncated: None,
+            snippet: None,
+            enclosing_symbol: None,
+        });
+        WalkState::Continue
+    }
+}
+impl ParallelVisitor for GlobThread<'_> {
+    fn visit(&mut self, entry: std::result::Result<DirEntry, ignore::Error>) -> WalkState {
+        self.visit_entry(entry)
+    }
+}
+struct GlobBuilder<'job>(&'job GlobJob);
+impl<'s> ParallelVisitorBuilder<'s> for GlobBuilder<'s> {
+    fn build(&mut self) -> Box<dyn ParallelVisitor + 's> {
+        Box::new(GlobThread {
+            job: self.0,
+            local: Vec::new(),
+            local_visited: 0,
+        })
+    }
+}
+fn search_glob(
+    cwd: &Path,
+    root: &Path,
+    glob: Option<globset::GlobMatcher>,
+    max: usize,
+    include_ignored: bool,
+    policy: &Policy,
+    no_denied: bool,
+) -> Result<SearchResult> {
+    let job = GlobJob {
+        common: WalkCommon {
+            root: root.to_owned(),
+            wire_cwd: WireCwd::new(cwd),
+            policy: policy.clone(),
+            no_denied,
+            glob,
+            max,
+            include_ignored,
+            deadline: Instant::now() + WALK_DEADLINE,
+            visited: AtomicUsize::new(0),
+            skipped: AtomicUsize::new(0),
+            overflow: AtomicBool::new(false),
+            matches: Mutex::new(Vec::new()),
+        },
+    };
+    let threads = choose_walk_threads(root, include_ignored, false);
+    let mut wb = configure_walker(root, include_ignored, policy, no_denied);
+    if threads <= 1 {
+        let mut visitor = GlobThread {
+            job: &job,
+            local: Vec::new(),
+            local_visited: 0,
+        };
+        for entry in wb.build() {
+            if matches!(visitor.visit_entry(entry), WalkState::Quit) {
+                break;
+            }
+        }
+        drop(visitor);
+    } else {
+        wb.threads(threads);
+        wb.build_parallel().visit(&mut GlobBuilder(&job));
+    }
+    let mut matches = job.common.matches.into_inner().map_err(|_| {
+        Failure::new(
+            Code::Internal,
+            "Parallel glob worker panicked while merging results",
+            "Retry the search operation.",
+        )
+    })?;
+    matches.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    let mut truncated = job.common.overflow.load(Ordering::Relaxed);
+    // Scale output byte budget with caller's explicit `limit` (capped at 256 KiB) so
+    // `limit: 2000` is not artificially truncated at ~240 paths.
+    let mut budget = WALK_BUDGET_BASE
+        .max(max.saturating_mul(160))
+        .min(WALK_BUDGET_MAX);
+    let mut kept = Vec::with_capacity(matches.len().min(max));
+    for m in matches {
+        let size = m.path.as_os_str().len() + 16;
+        if kept.len() >= max || size > budget {
+            truncated = true;
+            break;
+        }
+        budget -= size;
+        kept.push(m);
+    }
+    Ok(SearchResult {
+        root: crate::util::clean_path(root),
+        matches: kept,
+        file_hashes: BTreeMap::new(),
+        truncated,
+        skipped: job.common.skipped.load(Ordering::Relaxed),
+    })
+}

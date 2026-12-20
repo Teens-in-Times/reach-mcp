@@ -582,7 +582,19 @@ fn router_inner(
             get(|| async {
                 (
                     [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                    include_str!("../../web/app.js"),
+                    concat!(
+                        include_str!("../../web/js/01_state.js"),
+                        "\n",
+                        include_str!("../../web/js/02_api.js"),
+                        "\n",
+                        include_str!("../../web/js/03_credentials.js"),
+                        "\n",
+                        include_str!("../../web/js/04_metrics.js"),
+                        "\n",
+                        include_str!("../../web/js/05_operations.js"),
+                        "\n",
+                        include_str!("../../web/js/06_bootstrap.js"),
+                    ),
                 )
             }),
         )
@@ -591,7 +603,15 @@ fn router_inner(
             get(|| async {
                 (
                     [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                    include_str!("../../web/style.css"),
+                    concat!(
+                        include_str!("../../web/css/01_tokens.css"),
+                        "\n",
+                        include_str!("../../web/css/02_layout.css"),
+                        "\n",
+                        include_str!("../../web/css/03_components.css"),
+                        "\n",
+                        include_str!("../../web/css/04_metrics.css"),
+                    ),
                 )
             }),
         )

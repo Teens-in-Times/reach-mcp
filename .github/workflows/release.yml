@@ -1,0 +1,196 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Build Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Determine version
+        id: version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $ver = $env:GITHUB_REF_NAME
+          } else {
+            $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+            $pkg = $metadata.packages | Where-Object { $_.name -eq 'reach-mcp' }
+            $ver = "v$($pkg.version)"
+          }
+          Write-Output "version=$ver" >> $env:GITHUB_OUTPUT
+          Write-Host "Release version: $ver"
+
+      - name: Build and stage QuickJS release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ steps.version.outputs.version }}'
+          $outDir = Join-Path $PWD 'dist'
+          $stageDir = Join-Path $outDir "reach-$version-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path $stageDir, (Join-Path $stageDir 'docs') | Out-Null
+
+          cargo build --locked --release
+          if ($LASTEXITCODE -ne 0) { throw 'QuickJS release build failed' }
+
+          Copy-Item -LiteralPath 'target/release/reach.exe' -Destination $stageDir
+          foreach ($f in @('README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'config.example.json')) {
+            Copy-Item -LiteralPath $f -Destination $stageDir
+          }
+          Copy-Item -LiteralPath 'docs/architecture.md' -Destination (Join-Path $stageDir 'docs')
+          pwsh -File scripts/prepare-windows-runtime.ps1 -Destination $stageDir
+
+          $zipPath = Join-Path $outDir "reach-$version-windows-x86_64.zip"
+          if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+          Compress-Archive -Path (Join-Path $stageDir '*') -DestinationPath $zipPath
+
+      - name: Build and stage V8 release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ steps.version.outputs.version }}'
+          $outDir = Join-Path $PWD 'dist'
+          $stageDir = Join-Path $outDir "reach-$version-windows-x86_64-v8"
+          New-Item -ItemType Directory -Force -Path $stageDir, (Join-Path $stageDir 'docs') | Out-Null
+
+          cargo build --locked --release --features js-v8
+          if ($LASTEXITCODE -ne 0) { throw 'V8 release build failed' }
+
+          Copy-Item -LiteralPath 'target/release/reach.exe' -Destination $stageDir
+          foreach ($f in @('README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md', 'config.example.json')) {
+            Copy-Item -LiteralPath $f -Destination $stageDir
+          }
+          Copy-Item -LiteralPath 'docs/architecture.md' -Destination (Join-Path $stageDir 'docs')
+          pwsh -File scripts/prepare-windows-runtime.ps1 -Destination $stageDir
+
+          $zipPath = Join-Path $outDir "reach-$version-windows-x86_64-v8.zip"
+          if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+          Compress-Archive -Path (Join-Path $stageDir '*') -DestinationPath $zipPath
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: |
+            dist/reach-${{ steps.version.outputs.version }}-windows-x86_64.zip
+            dist/reach-${{ steps.version.outputs.version }}-windows-x86_64-v8.zip
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Determine version
+        id: version
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME}"
+          else
+            VER="v$(cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; print(next(p['version'] for p in json.load(sys.stdin)['packages'] if p['name']=='reach-mcp'))")"
+          fi
+          echo "version=${VER}" >> "${GITHUB_OUTPUT}"
+          echo "Release version: ${VER}"
+
+      - name: Build and stage QuickJS release
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.version.outputs.version }}"
+          STAGE="dist/reach-${VERSION}-linux-x86_64"
+          mkdir -p "${STAGE}/docs"
+
+          cargo build --locked --release
+
+          cp target/release/reach "${STAGE}/"
+          cp README.md LICENSE THIRD_PARTY_NOTICES.md config.example.json "${STAGE}/"
+          cp docs/architecture.md "${STAGE}/docs/"
+          tar -czf "dist/reach-${VERSION}-linux-x86_64.tar.gz" -C dist "reach-${VERSION}-linux-x86_64"
+
+      - name: Build and stage V8 release
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.version.outputs.version }}"
+          STAGE="dist/reach-${VERSION}-linux-x86_64-v8"
+          mkdir -p "${STAGE}/docs"
+
+          cargo build --locked --release --features js-v8
+
+          cp target/release/reach "${STAGE}/"
+          cp README.md LICENSE THIRD_PARTY_NOTICES.md config.example.json "${STAGE}/"
+          cp docs/architecture.md "${STAGE}/docs/"
+          tar -czf "dist/reach-${VERSION}-linux-x86_64-v8.tar.gz" -C dist "reach-${VERSION}-linux-x86_64-v8"
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: |
+            dist/reach-${{ steps.version.outputs.version }}-linux-x86_64.tar.gz
+            dist/reach-${{ steps.version.outputs.version }}-linux-x86_64-v8.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish Release
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist
+          LC_ALL=C sha256sum *.zip *.tar.gz > ../SHA256SUMS.txt
+          mv ../SHA256SUMS.txt ./SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload SHA256SUMS.txt artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: checksums
+          path: dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Create or update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

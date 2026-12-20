@@ -494,8 +494,11 @@ fn simplify_optional_property(prop: &mut Value) {
             .filter(|v| v.as_str() != Some("null"))
             .cloned()
             .collect();
-        if non_null.len() == 1 && arr.len() == 2 {
-            map.insert("type".to_string(), non_null.into_iter().next().unwrap());
+        if non_null.len() == 1
+            && arr.len() == 2
+            && let Some(first) = non_null.into_iter().next()
+        {
+            map.insert("type".to_string(), first);
         }
     }
     // Fold `"anyOf": [X, {"type": "null"}]` -> merge `X` into the property map.

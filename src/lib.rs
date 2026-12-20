@@ -37,6 +37,8 @@ mod admin_tests;
 #[cfg(test)]
 mod behavioral_tests;
 #[cfg(test)]
+mod chaos_tests;
+#[cfg(test)]
 mod http_tests;
 #[cfg(test)]
 mod integration_tests;

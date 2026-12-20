@@ -564,7 +564,7 @@ impl Policy {
 
     #[cfg(test)]
     pub fn unrestricted_for_test(root: &Path) -> Self {
-        let canon = std::fs::canonicalize(root).unwrap();
+        let canon = std::fs::canonicalize(root).expect("canonicalize test root");
         Self {
             path_mode: crate::types::PathMode::Allow,
             display_roots: Arc::new(vec![clean_path(&canon)]),

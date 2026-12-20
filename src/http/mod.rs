@@ -1,0 +1,469 @@
+mod middleware;
+
+#[cfg(test)]
+pub(crate) use middleware::percent_decode_utf8;
+use middleware::{
+    Guard, RequestDefaultCwd, RequestPromptMode, RequestToolSurface, authenticate,
+    compress_json_response,
+};
+
+use crate::{
+    auth::Principal,
+    catalog,
+    engine::Hand,
+    operation::{Operation, OuterCancelArgs, OuterTasksArgs, TaskId},
+};
+use axum::{Router, middleware as axum_middleware, routing::get};
+use rmcp::{
+    ErrorData, RoleServer, ServerHandler,
+    model::*,
+    service::RequestContext,
+    transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+    },
+};
+use serde_json::{Value, json};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio_util::sync::CancellationToken;
+
+fn principal(ctx: &RequestContext<RoleServer>) -> Result<Principal, ErrorData> {
+    let mut p = ctx
+        .extensions
+        .get::<axum::http::request::Parts>()
+        .and_then(|p| p.extensions.get::<Principal>())
+        .cloned()
+        .ok_or_else(|| ErrorData::internal_error("Missing authenticated request identity", None))?;
+    if let Some(req_mode) = request_prompt_mode(ctx) {
+        p.request_prompt_mode = Some(req_mode);
+        p.prompt_mode = Some(req_mode);
+    }
+    if let Some(req_surface) = request_tool_surface(ctx) {
+        p.request_tool_surface = Some(req_surface);
+    }
+    if let Some(req_cwd) = request_default_cwd(ctx) {
+        p.request_default_cwd = Some(req_cwd);
+    }
+    Ok(p)
+}
+
+fn request_prompt_mode(ctx: &RequestContext<RoleServer>) -> Option<crate::config::PromptMode> {
+    ctx.extensions
+        .get::<axum::http::request::Parts>()
+        .and_then(|p| p.extensions.get::<RequestPromptMode>())
+        .and_then(|m| m.0)
+}
+
+fn request_tool_surface(ctx: &RequestContext<RoleServer>) -> Option<crate::types::ToolSurface> {
+    ctx.extensions
+        .get::<axum::http::request::Parts>()
+        .and_then(|p| p.extensions.get::<RequestToolSurface>())
+        .and_then(|s| s.0)
+}
+
+fn request_default_cwd(ctx: &RequestContext<RoleServer>) -> Option<std::path::PathBuf> {
+    ctx.extensions
+        .get::<axum::http::request::Parts>()
+        .and_then(|p| p.extensions.get::<RequestDefaultCwd>())
+        .and_then(|c| c.0.clone())
+}
+
+async fn resolve_effective_default_cwd(
+    hand: &Hand,
+    p: &Principal,
+) -> Result<Option<std::path::PathBuf>, ErrorData> {
+    let base_policy = hand.base_policy.clone();
+    let cfg = hand.config.clone();
+    let p_for_cwd = p.clone();
+    tokio::task::spawn_blocking(move || {
+        let resolved = crate::policy::Policy::with_base(&base_policy, &cfg, &p_for_cwd)
+            .ok()
+            .and_then(|pol| pol.effective_default_cwd_if_allowed(&cfg, &p_for_cwd))
+            .or_else(|| {
+                (p_for_cwd.request_default_cwd.is_none()
+                    && p_for_cwd.path_mode != crate::auth::PathMode::Deny)
+                    .then(|| base_policy.effective_default_cwd(&cfg, &p_for_cwd))
+            });
+        resolved.map(|d| crate::policy::clean_path(&d))
+    })
+    .await
+    .map_err(|_| ErrorData::internal_error("Failed to resolve default working directory", None))
+}
+
+enum OuterOp {
+    Exec {
+        read_only: bool,
+        args: crate::code_mode::ExecArgs,
+    },
+    Wait(crate::code_mode::WaitArgs),
+    CancelCell(String),
+    InspectTask {
+        task_id: uuid::Uuid,
+        wait_seconds: u64,
+    },
+    Operation(Operation),
+}
+
+fn attach_signature(mut err: crate::error::Failure, name: &str) -> crate::error::Failure {
+    if let Some(sig) = catalog::signature(name) {
+        err.recovery = format!("Signature: {sig}");
+    }
+    err
+}
+
+/// Emit SSE progress keepalives ONLY when the client supplied a progressToken AND
+/// the operation runs > 2s, preserving fast application/json for quick calls.
+fn spawn_progress_keepalive(
+    ctx: &RequestContext<RoleServer>,
+    op_label: String,
+) -> (CancellationToken, Option<tokio::task::JoinHandle<()>>) {
+    let stop = CancellationToken::new();
+    let handle = ctx.meta.get_progress_token().map(|token| {
+        let stop_inner = stop.clone();
+        let ct_inner = ctx.ct.clone();
+        let peer_inner = ctx.peer.clone();
+        tokio::spawn(async move {
+            let started_at = Instant::now();
+            tokio::select! {
+                _ = stop_inner.cancelled() => return,
+                _ = ct_inner.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
+            let mut interval = tokio::time::interval(Duration::from_secs(3));
+            loop {
+                tokio::select! {
+                    _ = stop_inner.cancelled() => break,
+                    _ = ct_inner.cancelled() => break,
+                    _ = interval.tick() => {
+                        let elapsed = started_at.elapsed().as_secs();
+                        let param =
+                            ProgressNotificationParam::new(token.clone(), elapsed as f64)
+                                .with_message(format!("{op_label} running ({elapsed}s)"));
+                        if peer_inner.notify_progress(param).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    });
+    (stop, handle)
+}
+
+fn render_cell_outcome(cell: crate::code_mode::CellOutput) -> (String, bool, Vec<ContentBlock>) {
+    let (text, raw_images) = cell.render();
+    let images: Vec<ContentBlock> = raw_images
+        .into_iter()
+        .map(|(data, mime_type)| ContentBlock::image(data, mime_type))
+        .collect();
+    let is_err = cell.is_error();
+    (text, is_err, images)
+}
+
+fn render_reply_outcome(reply: crate::results::Reply) -> (String, bool, Vec<ContentBlock>) {
+    let images: Vec<ContentBlock> = reply
+        .images()
+        .into_iter()
+        .map(|i| ContentBlock::image(i.data.clone(), i.mime_type.clone()))
+        .collect();
+    let text = crate::format::reply(&reply);
+    (text, reply.execution_failed(), images)
+}
+
+impl Hand {
+    fn decode_outer_op(
+        &self,
+        p: &Principal,
+        surface: crate::types::ToolSurface,
+        name: &str,
+        arguments: Value,
+    ) -> crate::error::Result<OuterOp> {
+        let decode_outer = |err: serde_json::Error| {
+            attach_signature(crate::error::Failure::invalid(err.to_string()), name)
+        };
+        match name {
+            "Explore" | "Exec" => {
+                let args: crate::code_mode::ExecArgs =
+                    serde_json::from_value(arguments).map_err(decode_outer)?;
+                let read_only = if name == "Explore" {
+                    true
+                } else if surface == crate::types::ToolSurface::Unified {
+                    !catalog::has_mutating_scope(p)
+                } else {
+                    false
+                };
+                Ok(OuterOp::Exec { read_only, args })
+            }
+            "Wait" => {
+                let args: crate::code_mode::WaitArgs =
+                    serde_json::from_value(arguments).map_err(decode_outer)?;
+                Ok(OuterOp::Wait(args))
+            }
+            "Tasks" => {
+                let args: OuterTasksArgs =
+                    serde_json::from_value(arguments).map_err(decode_outer)?;
+                let is_non_shell_inspect = args.task_id.is_some_and(|tid| {
+                    args.stdout_offset.is_none()
+                        && args.stderr_offset.is_none()
+                        && !args.tail
+                        && args.encoding.is_none()
+                        && args.limit.is_none()
+                        && args.cwd.is_none()
+                        && self
+                            .jobs
+                            .owned_tool(&p.id, tid)
+                            .is_some_and(|k| k != crate::operation::Kind::Shell)
+                });
+                if is_non_shell_inspect {
+                    Ok(OuterOp::InspectTask {
+                        task_id: args.task_id.expect("checked is_some_and"),
+                        wait_seconds: args.wait_seconds.map(|n| n.get()).unwrap_or(0),
+                    })
+                } else {
+                    let op = args
+                        .into_operation()
+                        .map_err(|err| attach_signature(err, name))?;
+                    Ok(OuterOp::Operation(op))
+                }
+            }
+            "Cancel" => {
+                let args: OuterCancelArgs =
+                    serde_json::from_value(arguments).map_err(decode_outer)?;
+                match (args.cell_id, args.task_id) {
+                    (Some(cell_id), None) if !cell_id.trim().is_empty() => {
+                        Ok(OuterOp::CancelCell(cell_id))
+                    }
+                    (None, Some(task_id)) => {
+                        Ok(OuterOp::Operation(Operation::Cancel(TaskId { task_id })))
+                    }
+                    _ => Err(attach_signature(
+                        crate::error::Failure::invalid(
+                            "Provide exactly one of `cell_id` or `task_id`",
+                        ),
+                        name,
+                    )),
+                }
+            }
+            _ => Err(crate::error::Failure::invalid("Unknown tool")),
+        }
+    }
+}
+
+impl ServerHandler for Hand {
+    fn get_info(&self) -> ServerConfig {
+        let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("reach", env!("CARGO_PKG_VERSION")));
+        info.protocol_version = ProtocolVersion::V_2025_11_25;
+        info
+    }
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Borrowed(&[
+            ProtocolVersion::V_2025_03_26,
+            ProtocolVersion::V_2025_06_18,
+            ProtocolVersion::V_2025_11_25,
+        ])
+    }
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, ErrorData> {
+        let p = principal(&ctx)?;
+        ctx.peer.set_peer_info(request.clone());
+        let mut info = self.negotiate_initialize(&request)?;
+        let default_cwd = resolve_effective_default_cwd(self, &p).await?;
+        let mode = self
+            .config
+            .resolve_prompt_mode(request_prompt_mode(&ctx), p.prompt_mode);
+        let surface = self
+            .config
+            .resolve_tool_surface(request_tool_surface(&ctx), p.tool_surface);
+        let host_label =
+            (mode == crate::config::PromptMode::Remote).then(|| self.config.effective_host_label());
+        info.instructions = Some(catalog::guide_with_mode_and_surface(
+            &p,
+            default_cwd.as_deref().unwrap_or(std::path::Path::new("")),
+            self.config.shell,
+            mode,
+            host_label.as_deref(),
+            surface,
+        ));
+        Ok(info)
+    }
+    async fn list_tools(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        let p = principal(&ctx)?;
+        let default_cwd = resolve_effective_default_cwd(self, &p).await?;
+        let mode = self
+            .config
+            .resolve_prompt_mode(request_prompt_mode(&ctx), p.prompt_mode);
+        let surface = self
+            .config
+            .resolve_tool_surface(request_tool_surface(&ctx), p.tool_surface);
+        let host_label =
+            (mode == crate::config::PromptMode::Remote).then(|| self.config.effective_host_label());
+        Ok(ListToolsResult {
+            tools: catalog::exposed_with_env_mode_and_surface(
+                &p,
+                default_cwd.as_deref(),
+                self.config.shell,
+                mode,
+                host_label.as_deref(),
+                surface,
+            ),
+            ..Default::default()
+        })
+    }
+    fn get_tool(&self, name: &str) -> Option<Tool> {
+        catalog::code_mode_placeholders()
+            .into_iter()
+            .find(|t| t.name == name)
+    }
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let p = principal(&ctx)?;
+        let started = Instant::now();
+        let name = request.name.to_string();
+        let arguments = Value::Object(request.arguments.unwrap_or_default());
+        let surface = self
+            .config
+            .resolve_tool_surface(request_tool_surface(&ctx), p.tool_surface);
+        if !catalog::exposes_with_surface(&p, surface, &name) {
+            return Err(ErrorData::invalid_params(
+                "Tool is not exposed for this credential",
+                None,
+            ));
+        }
+        let audit_operation = name.clone();
+        let request_ct = ctx.ct.clone();
+        let mut outer_err_code: Option<&'static str> = None;
+        let outcome: crate::error::Result<(String, bool, Vec<ContentBlock>)> = async {
+            if p.request_default_cwd.is_some() {
+                let base_policy = self.base_policy.clone();
+                let cfg = self.config.clone();
+                let p_check = p.clone();
+                tokio::task::spawn_blocking(move || {
+                    base_policy.resolve_default_cwd(&cfg, &p_check)
+                })
+                .await
+                .map_err(|_| {
+                    crate::error::Failure::new(
+                        crate::error::Code::Internal,
+                        "Failed to validate requested default working directory",
+                        "Retry the request or omit X-Reach-Cwd.",
+                    )
+                })??;
+            }
+            let outer_op = self.decode_outer_op(&p, surface, &name, arguments)?;
+            let (progress_stop, progress_task) =
+                spawn_progress_keepalive(&ctx, audit_operation.clone());
+            let _progress_guard = progress_stop.clone().drop_guard();
+            let exec_outcome = match outer_op {
+                OuterOp::Exec { read_only, args } => tokio::select! {
+                    res = self.code_mode.execute(Arc::new(self.clone()), p.clone(), read_only, args) => res.map(render_cell_outcome),
+                    _ = request_ct.cancelled() => Err(crate::error::Failure::new(
+                        crate::error::Code::Interrupted,
+                        "Request cancelled by client",
+                        "Use Wait or Tasks if the started operation is still running.",
+                    )),
+                },
+                OuterOp::Wait(args) => tokio::select! {
+                    res = self.code_mode.wait(&p, args) => res.map(render_cell_outcome),
+                    _ = request_ct.cancelled() => Err(crate::error::Failure::new(
+                        crate::error::Code::Interrupted,
+                        "Request cancelled by client",
+                        "Retry Wait if you still need the cell output.",
+                    )),
+                },
+                OuterOp::CancelCell(cell_id) => self
+                    .code_mode
+                    .cancel_cell(&p, &cell_id)
+                    .await
+                    .map(render_cell_outcome),
+                OuterOp::InspectTask {
+                    task_id,
+                    wait_seconds,
+                } => self
+                    .inspect_task_with_ct(&p, task_id, wait_seconds, Some(request_ct.clone()))
+                    .await
+                    .map(render_reply_outcome),
+                OuterOp::Operation(op) => self
+                    .execute_operation_with_ct(&p, op, Some(request_ct.clone()))
+                    .await
+                    .map(render_reply_outcome),
+            };
+            progress_stop.cancel();
+            if let Some(handle) = progress_task {
+                let _ = handle.await;
+            }
+            exec_outcome
+        }
+        .await;
+        let (text, error, images) = match outcome {
+            Ok((text, is_err, images)) => {
+                if is_err {
+                    outer_err_code = Some(crate::error::Code::ExecutionFailed.as_str());
+                }
+                (text, is_err, images)
+            }
+            Err(error) => {
+                outer_err_code = Some(error.code.as_str());
+                (crate::format::failure(&error), true, Vec::new())
+            }
+        };
+        self.audit.try_record(&p, &audit_operation, started, !error);
+        self.audit.telemetry().record_outer_tool(
+            &p.id,
+            &audit_operation,
+            !error,
+            started.elapsed().as_millis() as u64,
+            outer_err_code,
+        );
+        let mut blocks: Vec<ContentBlock> = Vec::with_capacity(1 + images.len());
+        blocks.push(ContentBlock::text(text));
+        blocks.extend(images);
+        let mut result = CallToolResult::success(blocks);
+        result.is_error = Some(error);
+        Ok(result.into())
+    }
+}
+
+pub fn router(hand: Hand, stop: CancellationToken) -> Router {
+    let guard = Guard {
+        auth: hand.auth_cache.clone(),
+        config: hand.config.clone(),
+        limits: Arc::new(Mutex::new(HashMap::new())),
+        unauth_limits: Arc::new(Mutex::new(VecDeque::new())),
+    };
+    let service: StreamableHttpService<Hand, LocalSessionManager> = StreamableHttpService::new(
+        move || Ok(hand.clone()),
+        Default::default(),
+        StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true)
+            .with_sse_keep_alive(Some(Duration::from_secs(15)))
+            .with_max_request_body_bytes(16 * 1024 * 1024)
+            .with_cancellation_token(stop)
+            .with_allowed_hosts(["localhost", "127.0.0.1", "::1"]),
+    );
+    Router::new()
+        .nest_service("/mcp", service)
+        .route(
+            "/health",
+            get(|| async {
+                axum::Json(json!({"status":"ok","server":"reach","version":env!("CARGO_PKG_VERSION"),"stateless":true}))
+            }),
+        )
+        .layer(axum_middleware::from_fn_with_state(guard, authenticate))
+        .layer(axum_middleware::from_fn(compress_json_response))
+}

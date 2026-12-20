@@ -1,0 +1,404 @@
+use crate::error::{Code, Failure, Result};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use super::MAX_FILE;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static TMP_NONCE: OnceLock<u64> = OnceLock::new();
+
+pub(crate) fn fast_temp_path(dir: &Path) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let nonce = *TMP_NONCE.get_or_init(|| uuid::Uuid::new_v4().as_u128() as u64);
+    dir.join(format!(".reach-tmp-{pid}-{nonce:016x}-{seq}"))
+}
+
+pub(crate) fn create_temp_file(dir: &Path) -> std::io::Result<(PathBuf, File)> {
+    for attempt in 0..16 {
+        let path = fast_temp_path(dir);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 15 => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
+
+pub(super) struct TempPathGuard(Option<PathBuf>);
+impl TempPathGuard {
+    pub(super) fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+    pub(super) fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+pub(super) fn mutation_symlink_denied() -> Failure {
+    Failure::new(
+        Code::PermissionDenied,
+        "Mutation target is a symbolic link",
+        "Use its explicit workspace target path; link deletion/replacement requires an explicit filesystem command.",
+    )
+}
+
+pub(super) fn read_bounded(file: &mut File) -> Result<Vec<u8>> {
+    let cap = file
+        .metadata()
+        .ok()
+        .map_or(0, |m| (m.len() as usize).min(MAX_FILE + 1));
+    let mut b = Vec::with_capacity(cap);
+    Read::by_ref(file)
+        .take(MAX_FILE as u64 + 1)
+        .read_to_end(&mut b)?;
+    if b.len() > MAX_FILE {
+        return Err(Failure::invalid("File exceeds 16 MiB"));
+    }
+    Ok(b)
+}
+
+#[cfg(windows)]
+pub(super) fn reject_reparse_point(
+    file: &File,
+    message: &'static str,
+    recovery: &'static str,
+) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+    };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(Failure::new(Code::PermissionDenied, message, recovery));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn set_delete_disposition(file: &File, delete: bool) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: delete };
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle() as _,
+            FileDispositionInfo,
+            &info as *const _ as _,
+            std::mem::size_of_val(&info) as _,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+pub fn bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    match File::open(path) {
+        Ok(mut f) => Ok(Some(read_bounded(&mut f)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if exclusive(&e) => Err(exclusively_held()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Read up to `MAX_FILE` bytes without following a leaf symbolic link or reparse point.
+pub(crate) fn bytes_no_follow_leaf(path: &Path) -> Result<Option<Vec<u8>>> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if O_NOFOLLOW != 0 {
+            opts.custom_flags(O_NOFOLLOW);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut f = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(e)
+            if is_eloop(&e)
+                || fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) =>
+        {
+            return Err(Failure::new(
+                Code::PermissionDenied,
+                "Target path is a symbolic link",
+                "Use its explicit workspace target path instead of a symbolic link.",
+            ));
+        }
+        Err(e) if exclusive(&e) => return Err(exclusively_held()),
+        Err(e) => return Err(e.into()),
+    };
+    #[cfg(windows)]
+    reject_reparse_point(
+        &f,
+        "Target path is a symbolic link or reparse point",
+        "Use its explicit workspace target path instead of a symbolic link.",
+    )?;
+    Ok(Some(read_bounded(&mut f)?))
+}
+/// Windows sharing/lock violations mean another handle (typically a Reach commit's
+/// exclusive handle) currently owns the file. Unix errno 32/33 are unrelated errors.
+#[cfg(windows)]
+pub(crate) fn exclusive(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(32 | 33))
+}
+#[cfg(not(windows))]
+pub(crate) fn exclusive(_: &std::io::Error) -> bool {
+    false
+}
+pub(crate) fn exclusively_held() -> Failure {
+    Failure::new(
+        Code::Conflict,
+        "File is held by an exclusive handle, likely a concurrent commit",
+        "Retry after the commit finishes; inspect Tasks for the owning task.",
+    )
+}
+
+#[cfg(unix)]
+pub(super) const O_NOFOLLOW: i32 = {
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "aarch64", target_arch = "arm")
+    ))]
+    {
+        0x10000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+};
+
+#[cfg(unix)]
+pub(super) fn is_eloop(e: &std::io::Error) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        e.raw_os_error() == Some(40)
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        e.raw_os_error() == Some(62)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+#[cfg(not(windows))]
+pub(super) fn lock_exclusive(file: &File, path: &Path) -> Result<()> {
+    fs2::FileExt::try_lock_exclusive(file).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::WouldBlock {
+            Failure::conflict(format!(
+                "File is locked by another concurrent commit: {}",
+                path.display()
+            ))
+        } else {
+            e.into()
+        }
+    })
+}
+
+#[cfg(not(windows))]
+pub(super) fn sync_parent_dir(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn verify_same_inode(
+    path: &Path,
+    file: &File,
+    removed_msg: &str,
+    replaced_msg: &str,
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let link_meta = fs::symlink_metadata(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            Failure::conflict(format!("{removed_msg}: {}", path.display()))
+        } else {
+            e.into()
+        }
+    })?;
+    let file_meta = file.metadata()?;
+    if link_meta.file_type().is_symlink()
+        || link_meta.dev() != file_meta.dev()
+        || link_meta.ino() != file_meta.ino()
+    {
+        return Err(Failure::conflict(format!(
+            "{replaced_msg}: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn is_hard_link_unsupported(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::Unsupported {
+        return true;
+    }
+    let Some(code) = e.raw_os_error() else {
+        return false;
+    };
+    // EPERM (1), EXDEV (18), EMLINK (31) are identical across Linux/macOS/BSDs.
+    if matches!(code, 1 | 18 | 31) {
+        return true;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        code == 95
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        matches!(code, 45 | 102)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        false
+    }
+}
+
+/// Replace an existing target file crash-atomically from a sibling temp file.
+/// On Windows, `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` performs an atomic NTFS rename (~0.36 ms vs
+/// ~4.64 ms for `ReplaceFileW`).
+#[cfg(windows)]
+pub(crate) fn atomic_replace_existing(
+    target: &Path,
+    replacement: &Path,
+    strict: bool,
+) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    let mut dst: Vec<u16> = target.as_os_str().encode_wide().collect();
+    dst.push(0);
+    let mut src: Vec<u16> = replacement.as_os_str().encode_wide().collect();
+    src.push(0);
+    let flags = if strict {
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    } else {
+        MOVEFILE_REPLACE_EXISTING
+    };
+    let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), flags) };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+pub(super) fn write_sibling_temp(
+    parent: &Path,
+    bytes: &[u8],
+    perms: Option<fs::Permissions>,
+    strict: bool,
+) -> Result<(PathBuf, TempPathGuard)> {
+    let (temp_path, mut temp_file) = create_temp_file(parent)?;
+    let guard = TempPathGuard::new(temp_path.clone());
+    let res = (|| -> std::io::Result<()> {
+        if let Some(perms) = perms {
+            temp_file.set_permissions(perms)?;
+        }
+        temp_file.write_all(bytes)?;
+        if strict {
+            temp_file.sync_all()?;
+        }
+        Ok(())
+    })();
+    drop(temp_file);
+    res?;
+    Ok((temp_path, guard))
+}

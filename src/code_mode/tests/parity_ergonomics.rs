@@ -1,0 +1,610 @@
+use super::super::*;
+use super::harness::TestEnv;
+use crate::catalog;
+use serde_json::Value as JsonValue;
+
+#[tokio::test]
+async fn hot_tool_invalid_args_returns_full_signature_with_hoisted_params() {
+    let env = TestEnv::new();
+    let p = env.issue("hot-sig", &["*"]);
+    let res = env
+        .hand
+        .code_mode
+        .execute(
+            Arc::new(env.hand.clone()),
+            p,
+            true,
+            ExecArgs {
+                code: r#"
+                    try {
+                        await tools.read({ path: "a.txt", cwd: 123 });
+                        text("unexpected_ok");
+                    } catch (e) {
+                        text(JSON.stringify({ code: e.code, recovery: e.recovery }));
+                    }
+                "#
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status, CellStatus::Completed, "{res:?}");
+    let v: JsonValue = match &res.items[0] {
+        OutputItem::Text { text } => serde_json::from_str(text).unwrap(),
+        other => panic!("expected text, got {other:?}"),
+    };
+    assert_eq!(v["code"], "invalid_arguments", "{v}");
+    let rec = v["recovery"].as_str().unwrap_or("");
+    assert!(
+        rec.contains("cwd?:string"),
+        "expected full_ts_signature with hoisted cwd param in recovery, got: {rec}"
+    );
+}
+
+#[tokio::test]
+async fn wave2_a1_auto_capture_return_value_and_explicit_output_precedence() {
+    let env = TestEnv::new();
+    let p = env.issue("wave2-a1", &["read"]);
+
+    // 1. Top-level return string, object, Promise, and bare single expression are auto-captured.
+    let cases = [
+        (r#"return "hello";"#, "hello"),
+        (r#"return { a: 1 };"#, r#"{"a":1}"#),
+        (r#"return Promise.resolve(42);"#, "42"),
+        (r#"1 + 2"#, "3"),
+    ];
+    for (code, expected) in cases {
+        let out = env
+            .hand
+            .code_mode
+            .execute(
+                Arc::new(env.hand.clone()),
+                p.clone(),
+                true,
+                ExecArgs {
+                    code: code.into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.status, CellStatus::Completed, "code={code}: {out:?}");
+        let (rendered, _) = out.render();
+        assert!(
+            rendered.contains(expected),
+            "code={code}: expected `{expected}` in `{rendered}`"
+        );
+    }
+
+    // 2. Explicit empty text("") suppresses return-value capture.
+    let empty_explicit = env
+        .hand
+        .code_mode
+        .execute(
+            Arc::new(env.hand.clone()),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: r#"text(""); return "MUST_NOT_APPEAR";"#.into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_explicit.status, CellStatus::Completed);
+    let (r_empty, _) = empty_explicit.render();
+    assert!(
+        !r_empty.contains("MUST_NOT_APPEAR"),
+        "explicit empty text(\"\") must suppress auto-capture: {r_empty}"
+    );
+
+    // 3. Explicit console.log("x") suppresses return-value capture.
+    let log_explicit = env
+        .hand
+        .code_mode
+        .execute(
+            Arc::new(env.hand.clone()),
+            p,
+            true,
+            ExecArgs {
+                code: r#"console.log("x"); return "MUST_NOT_OVERRIDE";"#.into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(log_explicit.status, CellStatus::Completed);
+    let (r_log, _) = log_explicit.render();
+    assert!(r_log.contains("x"), "{r_log}");
+    assert!(
+        !r_log.contains("MUST_NOT_OVERRIDE"),
+        "explicit console.log must suppress auto-capture: {r_log}"
+    );
+}
+
+#[tokio::test]
+async fn wave2_a2_single_arg_shortcuts_and_read_many_guard() {
+    let env = TestEnv::new();
+    let p = env.issue("wave2-a2", &["*"]);
+    std::fs::write(env.dir.path().join("a.txt"), "alpha\n").unwrap();
+    std::fs::write(env.dir.path().join("b.txt"), "beta\n").unwrap();
+    std::fs::write(env.dir.path().join("tmp.txt"), "temp\n").unwrap();
+
+    let out = env
+        .hand
+        .code_mode
+        .execute(
+            Arc::new(env.hand.clone()),
+            p,
+            false,
+            ExecArgs {
+                code: r#"
+                    const r1 = await tools.read("a.txt");
+                    const rm = await tools.read(["a.txt", "b.txt"]);
+                    let emptyErr = "";
+                    try {
+                        await tools.read([]);
+                    } catch (e) {
+                        emptyErr = e.code || e.message;
+                    }
+                    const gl = await tools.glob("*.txt");
+                    const sh = await tools.shell("echo shortcut_ok");
+                    await tools.delete("tmp.txt");
+                    await tools.rename("a.txt", "renamed.txt");
+                    return {
+                        r1: r1.text,
+                        rmCount: rm.files.length,
+                        rm0: rm.files[0].text,
+                        rm1: rm.files[1].text,
+                        emptyErr,
+                        globCount: gl.matches.length,
+                        shellOut: sh.stdout.trim(),
+                    };
+                "#
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.status, CellStatus::Completed, "{out:?}");
+    let (rendered, _) = out.render();
+    assert!(rendered.contains("alpha"), "{rendered}");
+    assert!(rendered.contains("beta"), "{rendered}");
+    assert!(rendered.contains("\"rmCount\":2"), "{rendered}");
+    assert!(
+        rendered.contains("\"emptyErr\":\"invalid_arguments\""),
+        "{rendered}"
+    );
+    assert!(rendered.contains("\"globCount\":3"), "{rendered}");
+    assert!(rendered.contains("shortcut_ok"), "{rendered}");
+    assert!(!env.dir.path().join("tmp.txt").exists());
+    assert!(!env.dir.path().join("a.txt").exists());
+    assert!(env.dir.path().join("renamed.txt").exists());
+
+    // When `read_many` is absent from enabled_tools, `tools.read(["a.txt", "b.txt"])` throws TypeError.
+    let only_read: Vec<schema::ToolSpecEntry> = schema::build_specs(&catalog::tools())
+        .into_iter()
+        .filter(|s| s.js_name == "read")
+        .collect();
+    assert_eq!(only_read.len(), 1);
+    let enabled_raw =
+        serde_json::value::RawValue::from_string(serde_json::to_string(&only_read).unwrap())
+            .unwrap();
+    let backend = RuntimeBackend::for_engine(JsEngine::default());
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _sender = backend
+        .spawn(
+            "wave2-a2-no-read-many".into(),
+            common::RuntimeSpec {
+                source: r#"await tools.read(["a.txt", "b.txt"]);"#.into(),
+                enabled_tools: Arc::new(only_read),
+                stored_values: std::collections::HashMap::new(),
+                inputs: vec![],
+                tool_surface: crate::types::ToolSurface::Split,
+            },
+            &enabled_raw,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            event_tx,
+        )
+        .await
+        .unwrap();
+
+    let mut result_err = None;
+    while let Some(ev) = event_rx.recv().await {
+        if let common::RuntimeEvent::Result { error_text, .. } = ev {
+            result_err = error_text;
+            break;
+        }
+    }
+    backend.shutdown();
+    let err_msg = result_err.expect("tools.read(string[]) without read_many must fail");
+    assert!(
+        err_msg.contains("TypeError") && err_msg.contains("requires tools.read_many"),
+        "unexpected error message: {err_msg}"
+    );
+}
+
+#[tokio::test]
+async fn wave2_a3_tools_proxy_unknown_tool_guidance() {
+    let env = TestEnv::new();
+    let p = env.issue("wave2-a3", &["*"]);
+
+    let out = env
+        .hand
+        .code_mode
+        .execute(
+            Arc::new(env.hand.clone()),
+            p,
+            false,
+            ExecArgs {
+                code: r#"
+                    const probes = ["cat", "rg", "bash", "rm", "mv", "ls", "unknown_xyz"];
+                    const results = {};
+                    for (const name of probes) {
+                        try {
+                            const _ = tools[name];
+                            results[name] = { ok: true };
+                        } catch (e) {
+                            results[name] = {
+                                isTypeError: e instanceof TypeError,
+                                message: String(e.message),
+                            };
+                        }
+                    }
+                    return results;
+                "#
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.status, CellStatus::Completed, "{out:?}");
+    let (rendered, _) = out.render();
+    let (_, body) = rendered.split_once("Output:\n").expect("Output section");
+    let v: serde_json::Value = serde_json::from_str(body.trim()).expect("valid JSON output");
+
+    for (alias, expected_hint) in [
+        ("cat", "tools.read"),
+        ("rg", "tools.grep"),
+        ("bash", "tools.shell"),
+        ("rm", "tools.delete"),
+        ("mv", "tools.rename"),
+        ("unknown_xyz", "Available tools:"),
+    ] {
+        assert_eq!(v[alias]["isTypeError"], true, "{alias}: {}", v[alias]);
+        let msg = v[alias]["message"].as_str().unwrap_or("");
+        assert!(
+            msg.contains(expected_hint),
+            "tools.{alias} expected hint `{expected_hint}`, got `{msg}`"
+        );
+    }
+    let ls_msg = v["ls"]["message"].as_str().unwrap_or("");
+    assert_eq!(v["ls"]["isTypeError"], true);
+    assert!(
+        ls_msg.contains("tools.read") && ls_msg.contains("tools.glob"),
+        "tools.ls expected read + glob hints, got `{ls_msg}`"
+    );
+}
+
+#[tokio::test]
+async fn wave2_a4_in_dir_nesting_cwd_concurrency_and_immutability() {
+    let env = TestEnv::new();
+    let p = env.issue("wave2-a4", &["read"]);
+
+    std::fs::create_dir_all(env.dir.path().join("sub")).unwrap();
+    std::fs::create_dir_all(env.dir.path().join("a/b")).unwrap();
+    std::fs::create_dir_all(env.dir.path().join("b")).unwrap();
+    let abs_other = env.dir.path().join("abs_other");
+    std::fs::create_dir_all(&abs_other).unwrap();
+
+    std::fs::write(env.dir.path().join("sub/f.txt"), "sub-content\n").unwrap();
+    std::fs::write(env.dir.path().join("a/who.txt"), "from-a\n").unwrap();
+    std::fs::write(env.dir.path().join("a/b/deep.txt"), "deep-content\n").unwrap();
+    std::fs::write(env.dir.path().join("b/who.txt"), "from-b\n").unwrap();
+    std::fs::write(abs_other.join("other.txt"), "abs-content\n").unwrap();
+
+    let code = format!(
+        r#"
+            const single = await inDir("sub").read("f.txt");
+            const nested = await inDir("a").inDir("b").read("deep.txt");
+
+            const relArg = {{ path: "deep.txt", cwd: "b" }};
+            const joined = await inDir("a").read(relArg);
+
+            const plainArg = {{ path: "f.txt" }};
+            await inDir("sub").read(plainArg);
+
+            const absDir = {abs_dir};
+            const overridden = await inDir("a").read({{ path: "other.txt", cwd: absDir }});
+
+            const [ca, cb] = await Promise.all([
+                inDir("a").read("who.txt"),
+                inDir("b").read("who.txt"),
+            ]);
+
+            return {{
+                single: single.text,
+                nested: nested.text,
+                joined: joined.text,
+                overridden: overridden.text,
+                ca: ca.text,
+                cb: cb.text,
+                relArgCwdUnchanged: relArg.cwd === "b",
+                plainArgHasNoCwd: !("cwd" in plainArg),
+            }};
+        "#,
+        abs_dir = serde_json::to_string(&abs_other).unwrap(),
+    );
+
+    let out = env
+        .hand
+        .code_mode
+        .execute(
+            Arc::new(env.hand.clone()),
+            p,
+            true,
+            ExecArgs {
+                code,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.status, CellStatus::Completed, "{out:?}");
+    let (rendered, _) = out.render();
+    let (_, body) = rendered.split_once("Output:\n").expect("Output section");
+    let v: serde_json::Value = serde_json::from_str(body.trim()).expect("valid JSON output");
+
+    assert!(v["single"].as_str().unwrap().contains("sub-content"), "{v}");
+    assert!(
+        v["nested"].as_str().unwrap().contains("deep-content"),
+        "{v}"
+    );
+    assert!(
+        v["joined"].as_str().unwrap().contains("deep-content"),
+        "{v}"
+    );
+    assert!(
+        v["overridden"].as_str().unwrap().contains("abs-content"),
+        "{v}"
+    );
+    assert!(v["ca"].as_str().unwrap().contains("from-a"), "{v}");
+    assert!(v["cb"].as_str().unwrap().contains("from-b"), "{v}");
+    assert_eq!(v["relArgCwdUnchanged"], true, "{v}");
+    assert_eq!(v["plainArgHasNoCwd"], true, "{v}");
+}
+
+#[tokio::test]
+async fn explore_glob_subdir_pipes_directly_into_read_many() {
+    let env = TestEnv::new();
+    std::fs::create_dir_all(env.dir.path().join("src/sub")).unwrap();
+    std::fs::write(
+        env.dir.path().join("src/admin.rs"),
+        "pub fn export_marker_a() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        env.dir.path().join("src/sub/deep.rs"),
+        "pub fn export_marker_b() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        env.dir.path().join("other.rs"),
+        "pub fn export_marker_other() {}\n",
+    )
+    .unwrap();
+
+    let p = env.issue("explore-glob-pipe", &["read"]);
+    let out = env
+        .hand
+        .code_mode
+        .execute(
+            Arc::new(env.hand.clone()),
+            p,
+            true,
+            ExecArgs {
+                code: r#"
+const rsGlob = await tools.glob({ pattern: "**/*.rs", path: "src", limit: 2000, include_ignored: true });
+const rsPaths = rsGlob.matches.map(m => m.path);
+const res = await tools.read_many({ paths: rsPaths, metadata_only: true });
+const grepRes = await tools.grep({ pattern: "export_marker_", path: "src" });
+return {
+  rsPaths,
+  okCount: res.files.filter(f => !f.error).length,
+  errCount: res.files.filter(f => f.error).length,
+  readPaths: res.files.map(f => f.path),
+  grepPaths: grepRes.matches.map(m => m.path),
+  grepHashKeys: Object.keys(grepRes.file_hashes || {}).sort(),
+};
+"#
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.status, CellStatus::Completed, "{out:?}");
+    let (rendered, _) = out.render();
+    let json_payload = rendered
+        .split_once("Output:\n")
+        .map(|(_, body)| body.trim())
+        .unwrap_or_else(|| panic!("missing Output section: {rendered}"));
+    let parsed: serde_json::Value =
+        serde_json::from_str(json_payload).unwrap_or_else(|e| panic!("{e}: {rendered}"));
+    assert_eq!(
+        parsed["rsPaths"],
+        serde_json::json!(["src/admin.rs", "src/sub/deep.rs"])
+    );
+    assert_eq!(parsed["okCount"], 2);
+    assert_eq!(parsed["errCount"], 0);
+    assert_eq!(
+        parsed["readPaths"],
+        serde_json::json!(["src/admin.rs", "src/sub/deep.rs"])
+    );
+    assert_eq!(
+        parsed["grepPaths"],
+        serde_json::json!(["src/admin.rs", "src/sub/deep.rs"])
+    );
+    assert_eq!(
+        parsed["grepHashKeys"],
+        serde_json::json!(["src/admin.rs", "src/sub/deep.rs"])
+    );
+}
+
+#[tokio::test]
+async fn dual_engine_v102_explore_exec_guidance_and_wire_ergonomics() {
+    let engines = [
+        #[cfg(feature = "js-quickjs")]
+        crate::JsEngine::QuickJs,
+        #[cfg(feature = "js-v8")]
+        crate::JsEngine::V8,
+    ];
+    for engine in engines {
+        let env = TestEnv::with_engine(engine);
+        let full = env.issue("v102-full", &["*"]);
+        let write_only = env.issue("v102-wo", &["write"]);
+
+        // 1. Explore cell calling tools.shell / tools.write / tools.bash directs caller to Exec.
+        let explore_res = env
+            .hand
+            .code_mode
+            .execute(
+                Arc::new(env.hand.clone()),
+                full.clone(),
+                true,
+                ExecArgs {
+                    code: r#"
+                        const msgs = {};
+                        for (const k of ["shell", "write", "bash", "rm"]) {
+                            try { tools[k]; } catch (e) { msgs[k] = e.message; }
+                        }
+                        const info = await tools.info();
+                        let infoErr = null;
+                        try {
+                            await tools.info({ tool: "write" });
+                        } catch (e) {
+                            infoErr = { code: e.code, recovery: e.recovery };
+                        }
+                        text(JSON.stringify({
+                            msgs,
+                            hasBackendErrorKey: Object.prototype.hasOwnProperty.call(info.terminal_backend, "error"),
+                            infoErr,
+                        }));
+                    "#
+                    .into(),
+                    yield_time_ms: Some(10_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            explore_res.status,
+            CellStatus::Completed,
+            "{engine:?}: {explore_res:?}"
+        );
+        let v: serde_json::Value = match &explore_res.items[0] {
+            OutputItem::Text { text } => serde_json::from_str(text).unwrap(),
+            other => panic!("expected text, got {other:?}"),
+        };
+        for k in ["shell", "write", "bash", "rm"] {
+            let m = v["msgs"][k].as_str().unwrap();
+            assert!(
+                m.contains("read-only Explore") && m.contains("Exec"),
+                "{engine:?} {k}: expected Explore->Exec guidance, got: {m}"
+            );
+        }
+        assert_eq!(v["hasBackendErrorKey"], false, "{engine:?}: {v}");
+        assert_eq!(v["infoErr"]["code"], "invalid_arguments", "{engine:?}: {v}");
+        assert!(
+            v["infoErr"]["recovery"]
+                .as_str()
+                .unwrap()
+                .contains("help(\"write\")"),
+            "{engine:?}: {v}"
+        );
+
+        // 2. Write-only Exec cell calling tools.shell says "not available under current scopes" (never blames Explore).
+        let wo_res = env
+            .hand
+            .code_mode
+            .execute(
+                Arc::new(env.hand.clone()),
+                write_only.clone(),
+                false,
+                ExecArgs {
+                    code: r#"
+                        let msg = "";
+                        try { tools.shell; } catch (e) { msg = e.message; }
+                        text(msg);
+                    "#
+                    .into(),
+                    yield_time_ms: Some(10_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            wo_res.status,
+            CellStatus::Completed,
+            "{engine:?}: {wo_res:?}"
+        );
+        let wo_msg = wo_res.render().0;
+        assert!(
+            wo_msg.contains("not available under current scopes") && !wo_msg.contains("Explore"),
+            "{engine:?}: unexpected write-only Exec error: {wo_msg}"
+        );
+
+        // 3. Exec cell: ShellRes.stdout/stderr always strings (no "undefined" concat, .slice() safe),
+        //    and single-file write hoists outcome + implicit OCC rewrite on omitted mode works.
+        let exec_res = env
+            .hand
+            .code_mode
+            .execute(
+                Arc::new(env.hand.clone()),
+                full.clone(),
+                false,
+                ExecArgs {
+                    code: r#"
+                        const sh = await tools.shell({ command: "echo ok_v102" });
+                        const combined = sh.stdout + sh.stderr;
+                        const w1 = await tools.write({ path: "demo.txt", content: "one\n" });
+                        const w2 = await tools.write({ path: "demo.txt", content: "two\n" });
+                        text(JSON.stringify({
+                            stdoutType: typeof sh.stdout,
+                            stderrType: typeof sh.stderr,
+                            stderrSlice: sh.stderr.slice(-10),
+                            hasUndefined: combined.includes("undefined"),
+                            w1Outcome: w1.outcome,
+                            w2Outcome: w2.outcome,
+                        }));
+                    "#
+                    .into(),
+                    yield_time_ms: Some(10_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            exec_res.status,
+            CellStatus::Completed,
+            "{engine:?}: {exec_res:?}"
+        );
+        let ev: serde_json::Value = match &exec_res.items[0] {
+            OutputItem::Text { text } => serde_json::from_str(text).unwrap(),
+            other => panic!("expected text, got {other:?}"),
+        };
+        assert_eq!(ev["stdoutType"], "string", "{engine:?}: {ev}");
+        assert_eq!(ev["stderrType"], "string", "{engine:?}: {ev}");
+        assert_eq!(ev["stderrSlice"], "", "{engine:?}: {ev}");
+        assert_eq!(ev["hasUndefined"], false, "{engine:?}: {ev}");
+        assert_eq!(ev["w1Outcome"], "applied", "{engine:?}: {ev}");
+        assert_eq!(ev["w2Outcome"], "applied", "{engine:?}: {ev}");
+    }
+}

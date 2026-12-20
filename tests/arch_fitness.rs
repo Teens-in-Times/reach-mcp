@@ -3,14 +3,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const PROD_LINE_BUDGET: usize = 1350;
+const PROD_LINE_BUDGET: usize = 850;
 
 /// Legacy files temporarily allowed above `PROD_LINE_BUDGET`.
 /// Each entry stores `(path_relative_to_src, max_allowed_prod_lines)`.
-const LEGACY_LINE_WHITELIST: &[(&str, usize)] = &[
-    // Untouched by v1.1.0 refactor scope (1,399 prod lines before `#[cfg(test)] mod tests {`).
-    ("process.rs", 1399),
-];
+const LEGACY_LINE_WHITELIST: &[(&str, usize)] = &[];
 
 const WINDOWS_PTY_FORBIDDEN_MODS: &[&str] = &["engine", "code_mode", "jobs", "http"];
 
@@ -46,11 +43,19 @@ fn rel_posix(root: &Path, path: &Path) -> String {
 }
 
 fn is_excluded_from_prod_scan(rel: &str) -> bool {
-    rel.starts_with("windows_pty/")
-        || rel.starts_with("code_mode/tests/")
+    if rel.starts_with("windows_pty/")
         || rel.ends_with("/tests.rs")
         || rel == "tests.rs"
         || rel.ends_with("_tests.rs")
+    {
+        return true;
+    }
+    // Exclude any nested `tests/` or `*_tests/` directories (e.g. `code_mode/tests/`,
+    // `files/tests/`, `http_tests/`, `behavioral_tests/`, `admin_tests/`, `chaos_tests/`).
+    let mut parts = rel.split('/');
+    // Check all directory components (everything except the final filename).
+    let _file = parts.next_back();
+    parts.any(|dir| dir == "tests" || dir.ends_with("_tests"))
 }
 
 fn is_inline_test_mod_header(lines: &[&str], idx: usize) -> bool {
@@ -198,6 +203,8 @@ fn top_level_modules(root: &Path) -> BTreeSet<String> {
         if path.is_dir() {
             if path.join("mod.rs").is_file()
                 && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && name != "tests"
+                && !name.ends_with("_tests")
             {
                 mods.insert(name.to_owned());
             }
@@ -522,6 +529,88 @@ fn arch_windows_pty_boundary_clean() {
     assert!(
         violations.is_empty(),
         "src/windows_pty boundary violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+/// Strips individual `#[cfg(test)]` / `#[cfg(all(test, ...))]` items (functions,
+/// impls, modules, statements) from comment/string-stripped production source while
+/// preserving line numbers.
+fn strip_cfg_test_items(stripped: &str) -> String {
+    let lines: Vec<&str> = stripped.lines().collect();
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if trimmed.starts_with("#[cfg(test)]") || trimmed.starts_with("#[cfg(all(test,") {
+            out.push("");
+            i += 1;
+            // Skip any chained attributes on the same item.
+            while i < lines.len() {
+                let t = lines[i].trim();
+                if t.is_empty() || t.starts_with("#[") {
+                    out.push("");
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            // Skip the item body: either brace-delimited `{ ... }` or terminated by `;`.
+            let mut brace_depth = 0usize;
+            let mut saw_brace = false;
+            while i < lines.len() {
+                let line = lines[i];
+                out.push("");
+                for b in line.bytes() {
+                    if b == b'{' {
+                        brace_depth += 1;
+                        saw_brace = true;
+                    } else if b == b'}' {
+                        brace_depth = brace_depth.saturating_sub(1);
+                    }
+                }
+                i += 1;
+                if saw_brace && brace_depth == 0 {
+                    break;
+                }
+                if !saw_brace && line.contains(';') {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(lines[i]);
+        i += 1;
+    }
+    out.join("\n")
+}
+
+#[test]
+fn arch_no_prod_unwrap() {
+    let root = src_root();
+    let mut files = Vec::new();
+    collect_rs_files(&root, &mut files);
+
+    let mut violations = Vec::new();
+    for path in files {
+        let rel = rel_posix(&root, &path);
+        if is_excluded_from_prod_scan(&rel) {
+            continue;
+        }
+        let content = fs::read_to_string(&path).expect("failed to read source file");
+        let prod = prod_source(&content);
+        let stripped = strip_comments_and_strings(&prod);
+        let non_test = strip_cfg_test_items(&stripped);
+        for (idx, line) in non_test.lines().enumerate() {
+            if line.contains(".unwrap()") {
+                violations.push(format!("src/{rel}:{}: {}", idx + 1, line.trim()));
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "production `.unwrap()` calls are forbidden:\n{}",
         violations.join("\n")
     );
 }

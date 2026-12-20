@@ -1,0 +1,281 @@
+#[cfg(not(windows))]
+use super::tree;
+use crate::SshConfig;
+#[cfg(windows)]
+use std::collections::BTreeMap;
+#[cfg(not(windows))]
+use std::process::Stdio;
+use std::{sync::Arc, time::Duration};
+#[cfg(not(windows))]
+use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct TunnelSnapshot {
+    pub state: &'static str,
+    pub attempts: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub updated_ms: u64,
+}
+#[derive(Clone)]
+pub struct TunnelStatus(Arc<std::sync::Mutex<TunnelSnapshot>>);
+impl TunnelStatus {
+    pub fn new(enabled: bool) -> Self {
+        Self(Arc::new(std::sync::Mutex::new(TunnelSnapshot {
+            state: if enabled { "starting" } else { "disabled" },
+            attempts: 0,
+            last_error: None,
+            updated_ms: crate::jobs::now(),
+        })))
+    }
+    pub fn snapshot(&self) -> TunnelSnapshot {
+        crate::util::lock_or_recover(&self.0).clone()
+    }
+    fn set(&self, state: &'static str, last_error: Option<String>, bump_attempt: bool) {
+        let mut s = crate::util::lock_or_recover(&self.0);
+        s.state = state;
+        if bump_attempt {
+            s.attempts += 1;
+        }
+        if last_error.is_some() || state == "connected" {
+            s.last_error = last_error;
+        }
+        s.updated_ms = crate::jobs::now();
+    }
+}
+
+pub(super) fn ssh_tunnel_args(config: &SshConfig, local_port: u16) -> Vec<String> {
+    vec![
+        "-N".into(),
+        "-T".into(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+        // Do NOT set ClearAllForwardings=yes: per ssh_config(5), OpenSSH clears `-L`/`-R`/`-D`
+        // forwardings from the command line too, silently disabling our own `-R` tunnel.
+        "-o".into(),
+        "ExitOnForwardFailure=yes".into(),
+        "-o".into(),
+        "TCPKeepAlive=yes".into(),
+        "-o".into(),
+        "ServerAliveInterval=8".into(),
+        "-o".into(),
+        "ServerAliveCountMax=2".into(),
+        "-o".into(),
+        "ConnectTimeout=8".into(),
+        "-o".into(),
+        "Compression=no".into(),
+        "-o".into(),
+        format!("HostName={}", config.hostname),
+        "-o".into(),
+        format!("HostKeyAlias={}", config.host_key_alias),
+        "-R".into(),
+        format!("127.0.0.1:{}:127.0.0.1:{local_port}", config.remote_port),
+        "--".into(),
+        config.host.clone(),
+    ]
+}
+
+fn record_tunnel_stderr_line(line: &str, last: &mut Option<String>, saw_forward_busy: &mut bool) {
+    let trimmed = line.trim();
+    if !trimmed.is_empty() {
+        if trimmed
+            .to_ascii_lowercase()
+            .contains("remote port forwarding failed")
+        {
+            *saw_forward_busy = true;
+        }
+        *last = Some(trimmed.chars().take(240).collect::<String>());
+    }
+}
+
+#[cfg(windows)]
+async fn run_tunnel_attempt(
+    ssh_args: &[String],
+    stop: &CancellationToken,
+    status: &TunnelStatus,
+) -> std::result::Result<Option<(String, bool)>, String> {
+    let args_clone = ssh_args.to_vec();
+    let proc = tokio::task::spawn_blocking(move || {
+        let refs: Vec<&str> = args_clone.iter().map(String::as_str).collect();
+        let cwd = std::env::temp_dir();
+        let empty_env = BTreeMap::new();
+        crate::windows_pty::PipedProcess::spawn_null_stdout(
+            "ssh.exe",
+            crate::windows_pty::CommandLine::Args(&refs),
+            &cwd,
+            &empty_env,
+            false,
+            &crate::config::ExecLimits::default(),
+        )
+    })
+    .await
+    .map_err(|e| format!("could not start ssh: {e}"))?
+    .map_err(|e| format!("could not start ssh: {e}"))?;
+
+    let job = proc.job.clone();
+    drop(proc.stdout);
+    let stderr_file = proc.stderr;
+    let stderr_task = tokio::task::spawn_blocking(move || {
+        use std::io::BufRead;
+        let reader = std::io::BufReader::new(stderr_file);
+        let mut last = None;
+        let mut saw_forward_busy = false;
+        for line in reader.lines().map_while(std::result::Result::ok) {
+            record_tunnel_stderr_line(&line, &mut last, &mut saw_forward_busy);
+        }
+        (last, saw_forward_busy)
+    });
+    let process = proc.process;
+    let mut waiter =
+        tokio::task::spawn_blocking(move || crate::windows_pty::wait_process(&process));
+    // Wait beyond ConnectTimeout (8s) before declaring connected; with
+    // ExitOnForwardFailure=yes, surviving past 9s means the tunnel is live
+    // even if the server printed a harmless banner on stderr.
+    let alive_mark = tokio::time::sleep(Duration::from_secs(9));
+    tokio::pin!(alive_mark);
+    let mut marked_connected = false;
+    let exited = loop {
+        tokio::select! {
+            result = &mut waiter => break Some(result),
+            _ = &mut alive_mark, if !marked_connected => {
+                marked_connected = true;
+                status.set("connected", None, false);
+            }
+            _ = stop.cancelled() => {
+                let _ = job.terminate();
+                let _ = tokio::time::timeout(Duration::from_secs(2), &mut waiter).await;
+                break None;
+            }
+        }
+    };
+    let _ = job.terminate();
+    let (last_err, forward_busy) =
+        match tokio::time::timeout(Duration::from_secs(2), stderr_task).await {
+            Ok(Ok(res)) => res,
+            _ => (None, false),
+        };
+    Ok(exited.map(|res| {
+        let msg = last_err.unwrap_or_else(|| format!("exit: {res:?}"));
+        (msg, forward_busy)
+    }))
+}
+
+#[cfg(not(windows))]
+async fn run_tunnel_attempt(
+    ssh_args: &[String],
+    stop: &CancellationToken,
+    status: &TunnelStatus,
+) -> std::result::Result<Option<(String, bool)>, String> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut command = Command::new("ssh");
+    command
+        .args(ssh_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("could not start ssh: {error}"))?;
+    let mut owner = match tree::attach(&child) {
+        Ok(owner) => owner,
+        Err(error) => {
+            let _ = child.kill().await;
+            return Err(format!("process ownership failed: {error}"));
+        }
+    };
+    let stderr_task = child.stderr.take().map(|err| {
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(err).lines();
+            let mut last = None;
+            let mut saw_forward_busy = false;
+            while let Ok(Some(line)) = reader.next_line().await {
+                record_tunnel_stderr_line(&line, &mut last, &mut saw_forward_busy);
+            }
+            (last, saw_forward_busy)
+        })
+    });
+    // Wait beyond ConnectTimeout (8s) before declaring connected; with
+    // ExitOnForwardFailure=yes, surviving past 9s means the tunnel is live
+    // even if the server printed a harmless banner on stderr.
+    let alive_mark = tokio::time::sleep(Duration::from_secs(9));
+    tokio::pin!(alive_mark);
+    let mut marked_connected = false;
+    let exited = loop {
+        tokio::select! {
+            result = child.wait() => break Some(result),
+            _ = &mut alive_mark, if !marked_connected => {
+                marked_connected = true;
+                status.set("connected", None, false);
+            }
+            _ = stop.cancelled() => {
+                owner.terminate();
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                break None;
+            }
+        }
+    };
+    drop(owner);
+    let (last_err, forward_busy) = if let Some(handle) = stderr_task {
+        match tokio::time::timeout(Duration::from_secs(2), handle).await {
+            Ok(Ok(res)) => res,
+            _ => (None, false),
+        }
+    } else {
+        (None, false)
+    };
+    Ok(exited.map(|res| {
+        let msg = last_err.unwrap_or_else(|| format!("exit: {res:?}"));
+        (msg, forward_busy)
+    }))
+}
+
+pub async fn tunnel(
+    config: SshConfig,
+    local_port: u16,
+    stop: CancellationToken,
+    status: TunnelStatus,
+) {
+    const MAX_FAST_FORWARD_RETRIES: u32 = 3;
+    let ssh_args = ssh_tunnel_args(&config, local_port);
+    let mut backoff_secs = 1u64;
+    let mut fast_retries = 0u32;
+    while !stop.is_cancelled() {
+        status.set("connecting", None, true);
+        let started = std::time::Instant::now();
+        let outcome = run_tunnel_attempt(&ssh_args, &stop, &status).await;
+        match outcome {
+            Ok(Some((msg, forward_busy))) => {
+                eprintln!("SSH transport exited: {msg}");
+                status.set("reconnecting", Some(msg), false);
+                if started.elapsed() >= Duration::from_secs(15) {
+                    backoff_secs = 1;
+                    fast_retries = 0;
+                } else if forward_busy && fast_retries < MAX_FAST_FORWARD_RETRIES {
+                    // Stale remote sshd usually releases the forwarded port within 1-3s;
+                    // cap fast retries before falling back to exponential backoff.
+                    fast_retries += 1;
+                    backoff_secs = backoff_secs.min(2);
+                }
+            }
+            Ok(None) => {}
+            Err(msg) => {
+                eprintln!("SSH {msg}");
+                status.set("reconnecting", Some(msg), false);
+            }
+        }
+        if stop.is_cancelled() {
+            break;
+        }
+        tokio::select! {
+            _ = stop.cancelled() => {}
+            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+        }
+        backoff_secs = (backoff_secs * 2).min(20);
+    }
+    status.set("stopped", None, false);
+}

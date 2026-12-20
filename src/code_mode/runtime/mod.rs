@@ -1,0 +1,494 @@
+//! Supervised V8 isolate worker thread implementing OpenAI Codex's async ES module execution.
+use super::{
+    common::*,
+    host_bridge::{self, CellHostState},
+    js::HELPERS_JS,
+    v8_init::ensure_initialized,
+};
+use serde_json::value::RawValue;
+use std::{
+    alloc::{Layout, alloc, alloc_zeroed, dealloc},
+    collections::HashMap,
+    ffi::c_void,
+    ptr::null_mut,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc as std_mpsc,
+    },
+    time::Instant,
+};
+#[cfg(test)]
+pub(crate) use test_support::spawn_runtime;
+
+const MAX_HEAP_BYTES: usize = 128 * 1024 * 1024;
+const AB_ALIGN: usize = 16;
+macro_rules! tc {
+    ($tc:ident = $scope:expr) => {
+        let $tc = std::pin::pin!(v8::TryCatch::new($scope));
+        #[allow(unused_mut)]
+        let mut $tc = $tc.init();
+    };
+}
+
+macro_rules! extract_catch {
+    ($tc:expr) => {{
+        let tc = &mut $tc;
+        if tc.has_terminated() || !tc.can_continue() {
+            host_bridge::TERMINATED_ERROR_TEXT.to_string()
+        } else if let Some(exc) = tc.exception() {
+            value_to_error_text(tc, exc)
+        } else {
+            "unknown JavaScript exception".to_string()
+        }
+    }};
+}
+
+macro_rules! v8_cb {
+    ($vis:vis $name:ident ($scope:ident, $args:ident, $retval:ident) $body:block) => {
+        $vis fn $name<'a>(
+            $scope: &mut v8::PinScope<'a, '_>,
+            $args: v8::FunctionCallbackArguments<'a>,
+            #[allow(unused_mut)] mut $retval: v8::ReturnValue<'a, v8::Value>,
+        ) $body
+    };
+}
+
+mod globals;
+mod values;
+
+use globals::{
+    completion_state, evaluate_main_script, install_base_globals, install_cell_wrappers,
+    resolve_tool,
+};
+use values::{dynamic_import_callback, invoke_timeout, promise_reject_callback};
+
+/// True only when the cell ran to normal completion without JS errors, OOM, or termination.
+pub(crate) struct IsolateOutcome {
+    pub(crate) clean: bool,
+}
+pub(super) struct RuntimeState {
+    pub(super) host: CellHostState,
+    pub(super) pending_tool_calls: HashMap<String, (v8::Global<v8::PromiseResolver>, usize)>,
+    pending_timeouts: HashMap<u64, v8::Global<v8::Function>>,
+    oom_flag: Arc<AtomicBool>,
+    unhandled_rejections: UnhandledRejections,
+}
+
+impl RuntimeState {
+    fn pop_due_timer(&mut self) -> Option<u64> {
+        let pending = &self.pending_timeouts;
+        self.host
+            .pop_due_timer(Instant::now(), |id| pending.contains_key(&id))
+    }
+    fn next_timer_deadline(&mut self) -> Option<Instant> {
+        let pending = &self.pending_timeouts;
+        self.host
+            .next_timer_deadline(|id| pending.contains_key(&id))
+    }
+}
+pub(super) enum CompletionState {
+    Pending,
+    Completed { error_text: Option<String> },
+}
+
+// `rusty_v8` builds with `v8_typed_array_max_size_in_heap = 0`, so every non-empty TypedArray
+// allocates off-heap at construction (yielding a catchable RangeError) instead of deferring to
+// `JSTypedArray::GetBuffer` where a null return would call `FatalProcessOutOfMemory`. Lock this
+// invariant at compile time so a future `v8` upgrade cannot silently regress it.
+const _: () = assert!(v8::TYPED_ARRAY_MAX_SIZE_IN_HEAP == 0);
+
+// --- Bounded off-heap ArrayBuffer allocator (prevents Uint8Array/ArrayBuffer bypassing V8 heap cap) ---
+static ZERO_SENTINEL: [u128; 1] = [0];
+struct BoundedArrayBufferAllocator {
+    used: AtomicUsize,
+}
+impl BoundedArrayBufferAllocator {
+    fn alloc_impl(&self, len: usize, zeroed: bool) -> *mut c_void {
+        if len == 0 {
+            return ZERO_SENTINEL.as_ptr() as *mut c_void;
+        }
+        let Ok(layout) = Layout::from_size_align(len, AB_ALIGN) else {
+            return null_mut();
+        };
+        let reserved = self
+            .used
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                cur.checked_add(len)
+                    .filter(|&n| n <= MAX_ARRAY_BUFFER_BYTES)
+            });
+        if reserved.is_err() {
+            return null_mut();
+        }
+        let ptr = unsafe {
+            if zeroed {
+                alloc_zeroed(layout)
+            } else {
+                alloc(layout)
+            }
+        };
+        if ptr.is_null() {
+            self.used.fetch_sub(len, Ordering::AcqRel);
+        }
+        ptr as *mut c_void
+    }
+}
+unsafe extern "C" fn ab_allocate(h: &BoundedArrayBufferAllocator, len: usize) -> *mut c_void {
+    h.alloc_impl(len, true)
+}
+unsafe extern "C" fn ab_allocate_uninit(
+    h: &BoundedArrayBufferAllocator,
+    len: usize,
+) -> *mut c_void {
+    h.alloc_impl(len, false)
+}
+unsafe extern "C" fn ab_free(h: &BoundedArrayBufferAllocator, data: *mut c_void, len: usize) {
+    if len == 0 || data.is_null() || data == ZERO_SENTINEL.as_ptr() as *mut c_void {
+        return;
+    }
+    if let Ok(layout) = Layout::from_size_align(len, AB_ALIGN) {
+        unsafe { dealloc(data as *mut u8, layout) };
+        h.used.fetch_sub(len, Ordering::AcqRel);
+    }
+}
+unsafe extern "C" fn ab_drop(h: *const BoundedArrayBufferAllocator) {
+    if !h.is_null() {
+        unsafe { drop(Box::from_raw(h as *mut BoundedArrayBufferAllocator)) };
+    }
+}
+unsafe extern "C" fn ab_max_size(_h: &BoundedArrayBufferAllocator) -> usize {
+    MAX_ARRAY_BUFFER_BYTES
+}
+static AB_VTABLE: v8::RustAllocatorVtable<BoundedArrayBufferAllocator> = v8::RustAllocatorVtable {
+    allocate: ab_allocate,
+    allocate_uninitialized: ab_allocate_uninit,
+    free: ab_free,
+    drop: ab_drop,
+    max_allocation_size: Some(ab_max_size),
+};
+
+// --- Near-heap-limit callback + RAII guard guaranteeing callback removal and drop order ---
+struct OomContext {
+    handle: v8::IsolateHandle,
+    flag: Arc<AtomicBool>,
+}
+unsafe extern "C" fn near_heap_limit(
+    data: *mut c_void,
+    current_heap_limit: usize,
+    _initial: usize,
+) -> usize {
+    if !data.is_null() {
+        let ctx = unsafe { &*(data as *const OomContext) };
+        let already = ctx.flag.swap(true, Ordering::AcqRel);
+        ctx.handle.terminate_execution();
+        if !already {
+            // Grant unwind headroom exactly once so V8 unwinds via TerminationException.
+            return current_heap_limit.saturating_add(16 * 1024 * 1024);
+        }
+    }
+    current_heap_limit
+}
+struct GuardedIsolate {
+    isolate: Option<v8::OwnedIsolate>,
+    oom_ptr: *mut OomContext,
+}
+impl Drop for GuardedIsolate {
+    fn drop(&mut self) {
+        if let Some(mut iso) = self.isolate.take() {
+            iso.remove_near_heap_limit_callback(near_heap_limit, MAX_HEAP_BYTES);
+            drop(iso);
+        }
+        if !self.oom_ptr.is_null() {
+            unsafe { drop(Box::from_raw(self.oom_ptr)) };
+        }
+    }
+}
+
+/// Initialize a fresh V8 isolate, context, globals, and `helpers.js` upfront, then invoke
+/// `on_ready` (which receives the `IsolateHandle` and blocks waiting for the cell's `RuntimeSpec`).
+/// Returning `Ok(None)` shuts the isolate down cleanly without running user code.
+pub(crate) fn run_warm_isolate(
+    terminated_flag: Arc<AtomicBool>,
+    yield_queued: Option<Arc<AtomicBool>>,
+    command_rx: std_mpsc::Receiver<RuntimeCommand>,
+    on_ready: impl FnOnce(v8::IsolateHandle) -> Result<Option<RuntimeSpec>, String>,
+    event_sink: EventSink,
+) -> Result<IsolateOutcome, String> {
+    ensure_initialized()?;
+    let ab_handle = Box::into_raw(Box::new(BoundedArrayBufferAllocator {
+        used: AtomicUsize::new(0),
+    }));
+    let allocator = unsafe { v8::new_rust_allocator(ab_handle, &AB_VTABLE) };
+    let params = v8::CreateParams::default()
+        .heap_limits(0, MAX_HEAP_BYTES)
+        .array_buffer_allocator(allocator);
+    let mut isolate = v8::Isolate::new(params);
+    let isolate_handle = isolate.thread_safe_handle();
+    let oom_flag = Arc::new(AtomicBool::new(false));
+    let oom_ptr = Box::into_raw(Box::new(OomContext {
+        handle: isolate_handle.clone(),
+        flag: Arc::clone(&oom_flag),
+    }));
+    isolate.add_near_heap_limit_callback(near_heap_limit, oom_ptr as *mut c_void);
+    isolate.set_host_import_module_dynamically_callback(dynamic_import_callback);
+    isolate.set_promise_reject_callback(promise_reject_callback);
+
+    let mut guarded = GuardedIsolate {
+        isolate: Some(isolate),
+        oom_ptr,
+    };
+    let clean = {
+        let iso = guarded.isolate.as_mut().expect("isolate");
+        v8::scope!(let scope, iso);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+
+        let hooks = install_base_globals(scope)?;
+        let emit_return_fn = v8::Global::new(scope, hooks.emit_return_value);
+        let Some(spec) = on_ready(isolate_handle)? else {
+            return Ok(IsolateOutcome { clean: false });
+        };
+        if terminated_flag.load(Ordering::Acquire) {
+            return Ok(IsolateOutcome { clean: false });
+        }
+        scope.set_slot(RuntimeState {
+            host: CellHostState::new(
+                spec.enabled_tools,
+                spec.stored_values,
+                event_sink,
+                Arc::clone(&terminated_flag),
+                yield_queued,
+            ),
+            pending_tool_calls: HashMap::new(),
+            pending_timeouts: HashMap::new(),
+            oom_flag: Arc::clone(&oom_flag),
+            unhandled_rejections: UnhandledRejections::default(),
+        });
+        if let Err(err) = install_cell_wrappers(scope, hooks, &spec.inputs, spec.tool_surface) {
+            send_result(scope, Some(err));
+            false
+        } else {
+            drive_isolate(scope, &spec.source, &emit_return_fn, &command_rx);
+            scope
+                .get_slot::<RuntimeState>()
+                .is_some_and(|s| !s.host.had_error && !s.oom_flag.load(Ordering::Acquire))
+                && !terminated_flag.load(Ordering::Acquire)
+        }
+    };
+    drop(guarded);
+    Ok(IsolateOutcome { clean })
+}
+
+#[inline]
+pub(super) fn is_terminated(s: &v8::PinScope<'_, '_>) -> bool {
+    s.get_slot::<RuntimeState>()
+        .is_some_and(|st| st.host.is_terminated())
+}
+#[inline]
+pub(super) fn is_exit_requested(s: &v8::PinScope<'_, '_>) -> bool {
+    s.get_slot::<RuntimeState>()
+        .is_some_and(|st| st.host.exit_requested)
+}
+#[inline]
+pub(super) fn pending_promise_obj<'s>(
+    s: &mut v8::PinScope<'s, '_>,
+) -> Option<v8::Local<'s, v8::Value>> {
+    v8::PromiseResolver::new(s).map(|r| r.get_promise(s).into())
+}
+fn drain_microtasks_and_check(
+    scope: &mut v8::PinScope<'_, '_>,
+    pending_promise: &mut Option<v8::Global<v8::Promise>>,
+    emit_return_fn: &v8::Global<v8::Function>,
+) -> bool {
+    {
+        tc!(tc = scope);
+        tc.perform_microtask_checkpoint();
+        if tc.has_terminated() || !tc.can_continue() {
+            send_result(
+                &mut tc,
+                Some(host_bridge::TERMINATED_ERROR_TEXT.to_string()),
+            );
+            return false;
+        }
+    }
+    if let CompletionState::Completed { error_text } =
+        completion_state(scope, pending_promise.as_ref(), emit_return_fn)
+    {
+        send_result(scope, error_text);
+        return false;
+    }
+    if let Some(p) = pending_promise.as_ref()
+        && v8::Local::new(scope, p).state() != v8::PromiseState::Pending
+    {
+        *pending_promise = None;
+    }
+    true
+}
+fn fire_due_timers(
+    scope: &mut v8::PinScope<'_, '_>,
+    pending_promise: &mut Option<v8::Global<v8::Promise>>,
+    emit_return_fn: &v8::Global<v8::Function>,
+) -> bool {
+    while let Some(id) = scope
+        .get_slot_mut::<RuntimeState>()
+        .and_then(RuntimeState::pop_due_timer)
+    {
+        if is_terminated(scope) {
+            return false;
+        }
+        if let Some(s) = scope.get_slot_mut::<RuntimeState>() {
+            s.host.yield_sent_this_turn = false;
+        }
+        v8::scope!(let iter_scope, scope);
+        if let Err(err) = invoke_timeout(iter_scope, id) {
+            send_result(iter_scope, Some(err));
+            return false;
+        }
+        if !drain_microtasks_and_check(iter_scope, pending_promise, emit_return_fn) {
+            return false;
+        }
+    }
+    !is_terminated(scope)
+}
+fn handle_command(
+    scope: &mut v8::PinScope<'_, '_>,
+    command: RuntimeCommand,
+    pending_promise: &mut Option<v8::Global<v8::Promise>>,
+    emit_return_fn: &v8::Global<v8::Function>,
+) -> bool {
+    if let Some(s) = scope.get_slot_mut::<RuntimeState>() {
+        s.host.yield_sent_this_turn = false;
+    }
+    v8::scope!(let iter_scope, scope);
+    let res = match command {
+        RuntimeCommand::Terminate => return false,
+        RuntimeCommand::ToolResponse { id, value } => {
+            if let Some(s) = iter_scope.get_slot_mut::<RuntimeState>() {
+                s.host
+                    .event_sink
+                    .send(RuntimeEvent::ToolAck { id: id.clone() });
+            }
+            resolve_tool(iter_scope, &id, Ok(value))
+        }
+        RuntimeCommand::ToolError {
+            id,
+            error_text,
+            code,
+            recovery,
+        } => resolve_tool(iter_scope, &id, Err((error_text, code, recovery))),
+    };
+    if let Err(err) = res {
+        send_result(iter_scope, Some(err));
+        return false;
+    }
+    drain_microtasks_and_check(iter_scope, pending_promise, emit_return_fn)
+}
+fn drive_isolate(
+    scope: &mut v8::PinScope<'_, '_>,
+    source: &str,
+    emit_return_fn: &v8::Global<v8::Function>,
+    command_rx: &std_mpsc::Receiver<RuntimeCommand>,
+) {
+    let mut pending_promise = match evaluate_main_script(scope, source) {
+        Ok(p) => p,
+        Err(err) => return send_result(scope, Some(err)),
+    };
+    if let CompletionState::Completed { error_text } =
+        completion_state(scope, pending_promise.as_ref(), emit_return_fn)
+    {
+        return send_result(scope, error_text);
+    }
+    loop {
+        if !fire_due_timers(scope, &mut pending_promise, emit_return_fn) {
+            return;
+        }
+        if let Some(s) = scope.get_slot_mut::<RuntimeState>() {
+            s.host.event_sink.flush();
+        }
+        let next_deadline = scope
+            .get_slot_mut::<RuntimeState>()
+            .and_then(RuntimeState::next_timer_deadline);
+        let no_pending_tools = scope
+            .get_slot::<RuntimeState>()
+            .is_some_and(|s| s.pending_tool_calls.is_empty());
+        if next_deadline.is_none() && no_pending_tools {
+            return send_result(
+                scope,
+                Some(host_bridge::TOP_LEVEL_AWAIT_ERROR_TEXT.to_string()),
+            );
+        }
+        let command = match next_deadline {
+            Some(when) => {
+                match command_rx.recv_timeout(when.saturating_duration_since(Instant::now())) {
+                    Ok(c) => c,
+                    Err(std_mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            None => match command_rx.recv() {
+                Ok(c) => c,
+                Err(_) => break,
+            },
+        };
+        if is_terminated(scope)
+            || !handle_command(scope, command, &mut pending_promise, emit_return_fn)
+        {
+            return;
+        }
+    }
+}
+fn send_result(scope: &mut v8::PinScope<'_, '_>, error_text: Option<String>) {
+    if let Some(s) = scope.get_slot_mut::<RuntimeState>() {
+        s.host
+            .send_result(error_text, s.oom_flag.load(Ordering::Acquire));
+    }
+}
+
+#[cfg(test)]
+mod test_support {
+    use super::*;
+
+    pub(crate) async fn spawn_runtime(
+        spec: RuntimeSpec,
+        terminated_flag: Arc<AtomicBool>,
+        yield_queued: Arc<AtomicBool>,
+        event_tx: tokio::sync::mpsc::UnboundedSender<RuntimeEvent>,
+    ) -> Result<(std_mpsc::Sender<RuntimeCommand>, v8::IsolateHandle), String> {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        tokio::task::spawn_blocking(ensure_initialized)
+            .await
+            .map_err(|e| format!("V8 init task failed: {e}"))??;
+        let (command_tx, command_rx) = std_mpsc::channel();
+        let (handle_tx, handle_rx) = tokio::sync::oneshot::channel();
+        let (mut handle_tx, mut spec) = (Some(handle_tx), Some(spec));
+        std::thread::Builder::new()
+            .name("reach-v8-cell".to_string())
+            .spawn(move || {
+                let panic_tx = event_tx.clone();
+                let res = catch_unwind(AssertUnwindSafe(|| {
+                    let _ = run_warm_isolate(
+                        terminated_flag,
+                        Some(yield_queued),
+                        command_rx,
+                        |iso_handle| {
+                            let tx = handle_tx
+                                .take()
+                                .ok_or_else(|| "handle_tx taken".to_string())?;
+                            tx.send(iso_handle)
+                                .map_err(|_| "handle_rx dropped".to_string())?;
+                            Ok(spec.take())
+                        },
+                        EventSink::Channel(event_tx),
+                    );
+                }));
+                if res.is_err() {
+                    let _ = panic_tx.send(RuntimeEvent::ThreadPanicked);
+                }
+            })
+            .map_err(|e| format!("failed to spawn V8 worker thread: {e}"))?;
+        let isolate_handle = handle_rx
+            .await
+            .map_err(|_| "V8 worker thread exited before initialization".to_string())?;
+        Ok((command_tx, isolate_handle))
+    }
+}

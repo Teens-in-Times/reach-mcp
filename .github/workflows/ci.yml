@@ -1,0 +1,125 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint-and-js:
+    name: Format & JS Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (rustfmt)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check Rust formatting
+        run: cargo fmt --check
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Run JS helper and UI logic tests
+        run: |
+          node --test scripts/test-helpers.mjs scripts/test-ui-logic.mjs
+          if [ -f scripts/test-helpers-chaos.mjs ]; then
+            node --test scripts/test-helpers-chaos.mjs
+          fi
+
+  rust-linux:
+    name: Rust (Linux, QuickJS)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (default features)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test (default features)
+        run: cargo test --locked
+
+      - name: Test architecture fitness
+        run: cargo test --locked --test arch_fitness
+
+      - name: Clippy (no default features, js-quickjs only)
+        run: cargo clippy --locked --no-default-features --features js-quickjs --all-targets -- -D warnings
+
+      - name: Test lib (no default features, js-quickjs only)
+        run: cargo test --locked --no-default-features --features js-quickjs --lib
+
+  rust-windows:
+    name: Rust (Windows, ConPTY + QuickJS)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Prepare Microsoft ConPTY runtime
+        shell: pwsh
+        run: pwsh -File scripts/prepare-windows-runtime.ps1 -Destination target/debug/deps
+
+      - name: Clippy (Windows, default features)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test (Windows, ConPTY PTY + background stdio)
+        run: cargo test --locked
+
+  rust-v8-check:
+    name: Rust (Linux, V8)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts (V8)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: v8
+
+      - name: Clippy (js-v8)
+        run: cargo clippy --locked --features js-v8 --all-targets -- -D warnings
+
+      - name: Test code_mode_worker (js-v8)
+        run: cargo test --locked --features js-v8 --test code_mode_worker
+
+      - name: Test dual_engine lib tests (js-v8)
+        run: cargo test --locked --features js-v8 --lib dual_engine
