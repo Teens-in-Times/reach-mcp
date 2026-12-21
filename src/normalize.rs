@@ -121,12 +121,6 @@ impl Operation {
 }
 
 /// Normalize raw JSON arguments for a known operation before strict serde deserialization.
-#[allow(dead_code)]
-pub fn normalize_args(kind: OperationKind, args: Value) -> Result<Value> {
-    normalize_args_with_stats(kind, args).map(|(v, _)| v)
-}
-
-/// Normalize raw JSON arguments for a known operation before strict serde deserialization.
 pub fn normalize_args_with_stats(
     kind: OperationKind,
     mut args: Value,
@@ -648,7 +642,7 @@ fn home_dir() -> Option<String> {
 }
 
 /// Enrich a serde `unknown field` decode failure with a deterministic `Did you mean '<nearest>'?`
-/// suggestion (Levenshtein distance <= 2) and the operation's full TypeScript signature.
+/// suggestion (Levenshtein distance <= 2), falling back to `Expected fields: ...` when distance > 2, plus the full TypeScript signature.
 pub fn enrich_decode_failure(op_name: &str, mut failure: Failure) -> Failure {
     if OperationKind::from_name(op_name) == Some(OperationKind::Info) {
         failure.recovery = "tools.info() takes no arguments (returns runtime/env metadata). To inspect a tool's TypeScript signature, call help(\"<name>\") in JS (e.g. help(\"write\")).".to_string();
@@ -660,7 +654,8 @@ pub fn enrich_decode_failure(op_name: &str, mut failure: Failure) -> Failure {
 
     let bad_lower = bad.to_ascii_lowercase();
     let best = candidates
-        .into_iter()
+        .iter()
+        .copied()
         .map(|cand| (cand, levenshtein(&bad_lower, &cand.to_ascii_lowercase())))
         .filter(|&(_, dist)| dist <= 2)
         .min_by_key(|&(_, dist)| dist);
@@ -670,6 +665,13 @@ pub fn enrich_decode_failure(op_name: &str, mut failure: Failure) -> Failure {
             failure.recovery = format!("Did you mean '{nearest}'? Signature: {sig}");
         } else {
             failure.recovery = format!("Did you mean '{nearest}'?");
+        }
+    } else if !candidates.is_empty() {
+        let expected = candidates.join(", ");
+        if let Some(sig) = lookup_full_ts_signature(op_name) {
+            failure.recovery = format!("Expected fields: {expected}. Signature: {sig}");
+        } else {
+            failure.recovery = format!("Expected fields: {expected}.");
         }
     }
 
@@ -789,5 +791,16 @@ mod tests {
             "/tmp/hello world.rs"
         );
         assert_eq!(clean_path("file:///C:/Users/dev/a.rs"), "C:/Users/dev/a.rs");
+    }
+
+    #[test]
+    fn enrich_decode_failure_lists_expected_fields_when_distance_gt_2() {
+        let err = Operation::decode("Read", json!({ "completely_wrong_field": true })).unwrap_err();
+        assert_eq!(err.code, Code::InvalidArguments);
+        assert!(
+            err.recovery.contains("Expected fields:"),
+            "unexpected recovery hint: {}",
+            err.recovery
+        );
     }
 }

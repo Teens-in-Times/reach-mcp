@@ -84,7 +84,6 @@ pub(crate) struct ErgonomicsStats {
     pub occ_cache_misses: u64,
     pub shell_hints_emitted: u64,
     pub sandbox_tips_emitted: u64,
-    pub read_many_budget_overflows: u64,
     pub dedent_edit_hits: u64,
     pub edit_not_found_count: u64,
 }

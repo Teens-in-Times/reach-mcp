@@ -116,7 +116,7 @@ pub fn extract(path: &Path, source: &str) -> Result<ParsedOutline> {
 
 /// Resolve a symbol query (e.g. `open`, `Hand::open`, `MyClass.run`) to a 1-based inclusive
 /// `(start_line, end_line)` range, automatically including contiguous leading doc comments.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn resolve_symbol(path: &Path, source: &str, query: &str) -> Result<(usize, usize)> {
     let q = query.trim();
     if q.is_empty() {

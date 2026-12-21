@@ -99,26 +99,6 @@ pub fn wire_status(tool: Kind, state: State) -> &'static str {
     }
 }
 
-impl Completion {
-    #[allow(dead_code)]
-    pub(crate) fn command_mut(&mut self) -> Option<&mut CommandOutput> {
-        match self {
-            Self::Completed {
-                result: TaskOutput::Command(c),
-            }
-            | Self::Failed {
-                result: Some(TaskOutput::Command(c)),
-                ..
-            }
-            | Self::Cancelled {
-                result: Some(c), ..
-            }
-            | Self::TimedOut { result: c } => Some(c.as_mut()),
-            _ => None,
-        }
-    }
-}
-
 impl Phase {
     pub fn is_terminal(&self) -> bool {
         !matches!(self, Self::Queued | Self::Running)
@@ -139,22 +119,6 @@ impl Phase {
                 result: Some(c), ..
             }
             | Self::TimedOut { result: c } => Some(c.as_ref()),
-            _ => None,
-        }
-    }
-    pub(crate) fn command_mut(&mut self) -> Option<&mut CommandOutput> {
-        match self {
-            Self::Completed {
-                result: TaskOutput::Command(c),
-            }
-            | Self::Failed {
-                result: Some(TaskOutput::Command(c)),
-                ..
-            }
-            | Self::Cancelled {
-                result: Some(c), ..
-            }
-            | Self::TimedOut { result: c } => Some(c.as_mut()),
             _ => None,
         }
     }
@@ -183,8 +147,7 @@ pub struct Record {
     pub caller_id: bool,
 }
 
-/// Live non-persisted progress tail attached when returning a `running` Shell report,
-/// eliminating blind `Tasks` -> `Poll` round-trips for long-running commands.
+/// Live non-persisted progress tail attached when returning a `running` Shell report.
 #[derive(Debug, Clone, Serialize)]
 pub struct LivePreview {
     pub elapsed_ms: u64,
@@ -245,14 +208,6 @@ impl Serialize for Summary {
     }
 }
 
-#[derive(Debug, Serialize)]
-pub struct List {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<PathBuf>,
-    pub tasks: Vec<Summary>,
-    pub total: usize,
-}
-
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StreamStats {
     pub total: u64,
@@ -260,8 +215,8 @@ pub struct StreamStats {
 }
 
 /// Compact tombstone for expired caller-provided `operation_id` tasks.
-/// Avoids retaining per-task `CancellationToken`, `tokio::sync::Mutex`, `Notify`, and
-/// stream locks across up to 10,000 permanent retry-ledger entries.
+/// Avoids retaining per-task `CancellationToken`, `Notify`, and stream locks
+/// across up to 10,000 permanent retry-ledger entries.
 pub(crate) struct ExpiredTombstone {
     pub(super) owner: String,
     pub(super) tool: Kind,
@@ -329,7 +284,7 @@ pub(super) fn not_found() -> Failure {
     Failure::new(
         Code::NotFound,
         "Task not found",
-        "Use Tasks to recover owned work; do not blindly repeat a lost submission.",
+        "Check task status or recent work before repeating a lost submission.",
     )
 }
 

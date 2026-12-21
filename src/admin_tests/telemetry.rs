@@ -113,7 +113,6 @@ async fn metrics_auth_csrf_and_reset_clears_state() {
     assert_eq!(after["ergonomics"]["occ_cache_misses"], 0);
     assert_eq!(after["ergonomics"]["shell_hints_emitted"], 0);
     assert_eq!(after["ergonomics"]["sandbox_tips_emitted"], 0);
-    assert_eq!(after["ergonomics"]["read_many_budget_overflows"], 0);
     assert!(after["recent_friction"].as_array().unwrap().is_empty());
     assert!(after["top_error_codes"].as_array().unwrap().is_empty());
     assert_eq!(after["avg_ops_per_cell"], 0.0);
@@ -301,7 +300,6 @@ async fn metrics_end_to_end_telemetry_tracks_hand_ops_code_mode_and_shell_hints(
         ergo["sandbox_tips_emitted"].as_u64().unwrap() >= 1,
         "{ergo}"
     );
-    assert_eq!(ergo["read_many_budget_overflows"], 0, "{ergo}");
 
     assert!(
         (metrics["occ_hit_rate"].as_f64().unwrap() - 0.5).abs() < 1e-9,

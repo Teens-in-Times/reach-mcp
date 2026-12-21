@@ -336,7 +336,14 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
         .await
         .unwrap();
     assert_eq!(running.status, CellStatus::Yielded, "{running:?}");
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let start_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while hand.jobs.active_count() == 0 && tokio::time::Instant::now() < start_deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        hand.jobs.active_count() > 0,
+        "worker did not start Shell task within 2s"
+    );
     let term = hand
         .code_mode
         .cancel_cell(&rw, &running.cell_id)
