@@ -93,12 +93,13 @@ async fn windows_real_pty_persistent_shell_resize_unicode_and_independent_agents
     screen(&m, "a", id, "PERSIST_VALUE").await;
     screen(&m, "a", id, "TEXT_东京").await;
     let r = screen(&m, "a", id, "DIR_").await;
+    let expected_root = crate::policy::clean_path(&std::fs::canonicalize(root.path()).unwrap());
     assert!(
         r.screen
             .unwrap()
             .lines
             .join("\n")
-            .contains(root.path().to_str().unwrap())
+            .contains(expected_root.to_str().unwrap())
     );
     send(
         &m,

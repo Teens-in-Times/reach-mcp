@@ -163,7 +163,7 @@ impl JsonSchema for InputsArg {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExecArgs {
-    /// ESM JS.
+    /// Async JS.
     pub code: String,
     /// Frozen INPUTS (`[{key,value}]` or `{k:v}`).
     #[serde(default)]

@@ -127,9 +127,11 @@ fn return_ts_type(kind: OperationKind) -> &'static str {
         | OperationKind::ApplyPatch
         | OperationKind::Delete
         | OperationKind::Rename => "MutRes",
-        OperationKind::Recover => "MutRes|any",
+        OperationKind::Recover => {
+            "MutRes|{source_task_id:string;files:{path:string;before:object;proposed:object;current:object;matches_before:boolean;matches_proposed:boolean}[];recorded_receipt?:object}"
+        }
         OperationKind::Info => {
-            "{server:string;version:string;os:string;shell:string;available_shells:string[];default_cwd:string;path_mode:string;roots:string[];denied_paths?:string[];prompt_mode:string;tool_surface:string;host_label?:string;principal:string;scopes:string[];js_engine:string;stateless_http:boolean;pty:boolean;terminal_backend:any}"
+            "{server:string;version:string;os:string;shell:string;available_shells:string[];default_cwd:string;path_mode:string;roots:string[];denied_paths?:string[];prompt_mode:string;tool_surface:string;host_label?:string;principal:string;scopes:string[];js_engine:string;stateless_http:boolean;pty:boolean;terminal_backend:{available:boolean;implementation:string;alternate_screen:boolean;process_tree_owned_before_start:boolean;error?:string}}"
         }
     }
 }
@@ -329,7 +331,7 @@ pub fn render_tool_description_with_env_and_mode(
     };
     let mut out = format!(
         concat!(
-            "{env_line}ESM JS (top-level await, Promise.all; no Node/fs/Buffer/process/import). tools.* return typed objects; top-level return auto-renders text (or text()/console.log); store/load/store_keys across {store_scope}; help(name?).\n",
+            "{env_line}Async JS (top-level await & return, Promise.all; no Node/fs/Buffer/process/import). tools.* return typed objects; top-level return auto-renders text (or text()/console.log); store/load/store_keys across {store_scope}; help(name?).\n",
             "{read_tips}{rw_tips}```ts\n",
         ),
         env_line = env_line,

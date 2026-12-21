@@ -281,20 +281,11 @@ mod unit_tests {
         .unwrap();
         let receipt = mgr.send("alice", send_args).await.unwrap();
         assert!(receipt.eof_sent);
-        use base64::Engine as _;
-        let decoded = receipt
+        let text = receipt
             .stream
             .as_ref()
-            .map(|s| {
-                String::from_utf8(
-                    base64::engine::general_purpose::STANDARD
-                        .decode(&s.data_base64)
-                        .unwrap(),
-                )
-                .unwrap()
-            })
+            .and_then(|s| s.text.as_deref())
             .unwrap_or_default();
-        let text = decoded.as_str();
         assert!(text.contains("hello piped"), "unexpected stream: {text:?}");
 
         // Wait briefly for exit.
@@ -312,16 +303,12 @@ mod unit_tests {
                     rows: None,
                     scrollback: None,
                     wait_ms: Some(crate::types::Number::new(1000).unwrap()),
+                    encoding: crate::types::OutputEncoding::Text,
                 },
             )
             .await
             .unwrap();
-        let rr_text = String::from_utf8(
-            base64::engine::general_purpose::STANDARD
-                .decode(&rr.stream.unwrap().data_base64)
-                .unwrap(),
-        )
-        .unwrap();
+        let rr_text = rr.stream.unwrap().text.unwrap_or_default();
         assert!(rr_text.contains("hello piped"));
         let _ = Duration::from_millis(1);
     }
