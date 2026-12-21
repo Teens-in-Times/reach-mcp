@@ -15,7 +15,7 @@ pub(crate) mod common;
 mod host_bridge;
 mod js;
 mod nested_call;
-mod output;
+pub(crate) mod output;
 #[cfg(feature = "js-quickjs")]
 pub(crate) mod quickjs_runtime;
 #[cfg(feature = "js-v8")]

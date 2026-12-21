@@ -75,8 +75,28 @@ pub(crate) fn spill_text_entry(
     store_key: &str,
     text: &str,
 ) -> Option<(String, common::SharedRawJson, usize)> {
-    let slice = truncate_utf8(text, MAX_SPILL_BYTES);
-    let json_str = serde_json::to_string(slice).ok()?;
+    let mut slice = truncate_utf8(text, MAX_SPILL_BYTES);
+    let mut json_str = serde_json::to_string(slice).ok()?;
+    if json_str.len() > MAX_SPILL_BYTES {
+        let mut lo = 0usize;
+        let mut hi = slice.len();
+        let mut best = 0usize;
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            let cand = truncate_utf8(slice, mid);
+            if serde_json::to_string(cand)
+                .map(|j| j.len() <= MAX_SPILL_BYTES)
+                .unwrap_or(false)
+            {
+                best = cand.len();
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        slice = truncate_utf8(slice, best);
+        json_str = serde_json::to_string(slice).ok()?;
+    }
     let raw = Arc::new(RawValue::from_string(json_str).ok()?);
     let bytes = raw.get().len();
 

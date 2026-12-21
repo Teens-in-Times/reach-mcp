@@ -45,6 +45,23 @@ pub struct Change {
     pub matched_by: Option<String>,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn normalize_windows_target_key(raw: &str) -> String {
+    let mut s = raw.replace('/', "\\");
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if rest
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"UNC\\"))
+        {
+            s = format!(r"\\{}", &rest[4..]);
+        } else {
+            s = rest.to_owned();
+        }
+    }
+    s.to_lowercase()
+}
+
 fn normalize_target_key(path: &Path) -> String {
     let mut clean = PathBuf::new();
     for part in path.components() {
@@ -57,15 +74,7 @@ fn normalize_target_key(path: &Path) -> String {
         }
     }
     if cfg!(windows) {
-        let mut s = clean.to_string_lossy().replace('/', "\\");
-        if let Some(rest) = s.strip_prefix(r"\\?\") {
-            if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("UNC\\") {
-                s = format!(r"\\{}", &rest[4..]);
-            } else {
-                s = rest.to_owned();
-            }
-        }
-        s.to_lowercase()
+        normalize_windows_target_key(&clean.to_string_lossy())
     } else if cfg!(target_os = "macos") {
         clean.to_string_lossy().to_lowercase()
     } else {
@@ -683,5 +692,29 @@ mod tests {
         assert_eq!(fs::read(&b).unwrap(), b"brand-new-inode");
         // And file a was rolled back cleanly.
         assert_eq!(fs::read(&a).unwrap(), b"old-a");
+    }
+
+    #[test]
+    fn normalize_windows_target_key_handles_non_ascii_verbatim_paths() {
+        assert_eq!(normalize_windows_target_key(r"\\?\a中"), "a中");
+        assert_eq!(normalize_windows_target_key(r"\\?\ab中"), "ab中");
+        assert_eq!(normalize_windows_target_key(r"\\?\a😀"), "a😀");
+        assert_eq!(normalize_windows_target_key(r"\\?\😀"), "😀");
+        assert_eq!(normalize_windows_target_key(r"\\?\a"), "a");
+        assert_eq!(
+            normalize_windows_target_key(r"\\?\C:\Dir\a中.txt"),
+            r"c:\dir\a中.txt"
+        );
+        assert_eq!(
+            normalize_windows_target_key(r"\\?\UNC\Server\Share\a中.txt"),
+            r"\\server\share\a中.txt"
+        );
+        assert_eq!(
+            normalize_windows_target_key(r"\\?\unc\SERVER\share/sub/😀.png"),
+            r"\\server\share\sub\😀.png"
+        );
+        // Exercise the Path entrypoint directly without panicking on any OS.
+        let _ = normalize_target_key(Path::new(r"\\?\a中"));
+        let _ = normalize_target_key(Path::new(r"\\?\ab中"));
     }
 }

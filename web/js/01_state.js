@@ -40,6 +40,7 @@ const statusText = {
   queued: '排队中',
   running: '执行中',
   completed: '已完成',
+  exited: '已退出',
   failed: '失败',
   cancelled: '已停止',
   timed_out: '超时',
@@ -73,8 +74,8 @@ const promptModeText = {
 };
 
 const toolSurfaceText = {
-  split: '5-tool 拆分面',
-  unified: '4-tool 统一面',
+  split: '4-tool 拆分面',
+  unified: '3-tool 统一面',
 };
 
 const pathDrafts = {
@@ -121,7 +122,8 @@ function formatAccessLabel(scopes) {
 }
 
 function formatDurationMs(ms) {
-  const value = Number(ms) || 0;
+  const value = Number(ms);
+  if (!Number.isFinite(value) || value <= 0) return '0 ms';
   if (value < 1000) return `${Math.round(value)} ms`;
   if (value < 60_000) return `${(value / 1000).toFixed(1)} s`;
   if (value < 3_600_000) return `${Math.floor(value / 60_000)}m ${Math.floor((value % 60_000) / 1000)}s`;
@@ -134,6 +136,20 @@ function formatPercent(ratio) {
   const value = Number(ratio);
   if (!Number.isFinite(value)) return '0.0%';
   return `${(value * 100).toFixed(1)}%`;
+}
+
+function formatBytes(bytes) {
+  const value = Number(bytes);
+  if (!Number.isFinite(value) || value <= 0) return '0 B';
+  if (Math.round(value) < 1024) return `${Math.round(value)} B`;
+  const units = ['KiB', 'MiB', 'GiB'];
+  let n = value / 1024;
+  let idx = 0;
+  while (Math.round(n * 10) >= 10240 && idx < units.length - 1) {
+    n /= 1024;
+    idx += 1;
+  }
+  return `${n.toFixed(1)} ${units[idx]}`;
 }
 
 function formatTimestampMs(tsMs) {

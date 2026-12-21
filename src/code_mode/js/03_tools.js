@@ -327,6 +327,7 @@
           pushNull(lines, `${mPath}`);
         }
       }
+      const shownCount = lines.length;
       const fh = own(r, "file_hashes");
       if (fh && typeof fh === "object") {
         const fhKeys = objectKeys(fh);
@@ -339,7 +340,7 @@
           pushNull(lines, `[hashes: ${apply(arrJoin, pairs, [", "])}]`);
         }
       }
-      if (own(r, "truncated") === true) pushNull(lines, `[truncated; ${lines.length} shown]`);
+      if (own(r, "truncated") === true) pushNull(lines, `[truncated; ${shownCount} shown]`);
       return lines.length > 0 ? apply(arrJoin, lines, ["\n"]) : "[no matches]";
     }
     const rStatus = own(r, "status");

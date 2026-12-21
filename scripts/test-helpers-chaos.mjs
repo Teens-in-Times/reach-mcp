@@ -656,3 +656,595 @@ test("chaos: as_settled early break cleans up without throwing", async () => {
   );
   assert.equal(count, 1, ctxMsg(seed, 0, "early break should yield exactly 1 item"));
 });
+
+// ===========================================================================
+// Reach v2.0.0 Chaos Tests: Lean Layer 2 Formatter, decodeBase64Utf8,
+// REMOVED_V1_HINTS, and tools.sh transparent alias under full prototype pollution
+// ===========================================================================
+
+function polluteAllPrototypesV2(context) {
+  pollutePrototypes(context, { includeSet: true, includeString: true });
+  const extra = `
+    Object.prototype.text = "POISONED_TEXT";
+    Object.prototype.diff = "POISONED_DIFF";
+    Object.prototype.unchanged = true;
+    Object.prototype.metadata_only = true;
+    Object.prototype.mime_type = "POISONED_MIME";
+    Object.prototype.entries = [{ name: "POISONED_ENTRY", directory: false }];
+    Object.prototype.files = [{ path: "POISONED_FILE", outcome: "ok" }];
+    Object.prototype.symbols = [{ kind: "fn", name: "POISONED_SYM", start_line: 1 }];
+    Object.prototype.matches = [{ path: "POISONED_MATCH", line: 1, text: "PWNED" }];
+    Object.prototype.stdout = "POISONED_STDOUT";
+    Object.prototype.stderr = "POISONED_STDERR";
+    Object.prototype.hint = "POISONED_HINT";
+    Object.prototype.spill_key = "POISONED_SPILL";
+    Object.prototype.data_base64 = "UFdORUQ=";
+    Object.prototype.screen = { lines: ["POISONED_SCREEN"] };
+    Object.prototype.stream = { text: "POISONED_STREAM" };
+    Object.prototype.error = { message: "POISONED_ERR" };
+    Object.prototype.exit_code = 99;
+    Object.prototype.truncated = true;
+    Object.prototype.data_omitted = true;
+    Object.prototype.long_lines_truncated = true;
+    Object.prototype.diff_truncated = true;
+    Object.prototype.recovery_available = true;
+    Object.prototype.pty = true;
+    Object.prototype.resized = true;
+    Object.prototype.eof_sent = true;
+    Object.prototype.has_more = true;
+    Object.prototype.path = "POISONED_PATH";
+    Object.prototype.sha256 = "POISONED_SHA";
+    Object.prototype.enclosing_symbol = "POISONED_ENCL";
+    Object.prototype.snippet = "POISONED_SNIPPET";
+    Object.prototype.file_hashes = { poisoned: "PWNED" };
+    Object.prototype.status = "POISONED_STATUS";
+    Object.prototype.outcome = "POISONED_OUTCOME";
+    Object.prototype.id = "POISONED_ID";
+    Object.prototype.state = "POISONED_STATE";
+    Object.prototype.poll = () => "EVIL_POLL";
+    Object.prototype.read_many = () => "EVIL_READ_MANY";
+    Object.prototype.sh = () => "EVIL_SH";
+    Array.prototype.forEach = () => { throw new Error("EVIL_FOREACH"); };
+    String.prototype.replace = () => "EVIL_REPLACE";
+    String.prototype.split = () => ["EVIL_SPLIT"];
+    String.prototype.indexOf = () => -1;
+    Map.prototype.get = () => "POISONED_MAP_GET";
+    Map.prototype.set = function () { return this; };
+    Map.prototype.has = () => false;
+    Map.prototype.delete = () => false;
+    Map.prototype.entries = () => { throw new Error("EVIL_MAP_ENTRIES"); };
+    Map.prototype.clear = () => { throw new Error("EVIL_MAP_CLEAR"); };
+  `;
+  vm.runInContext(extra, context);
+}
+
+// Allocate plain objects & arrays inside the VM realm so they genuinely inherit the
+// poisoned VM Object.prototype / Array.prototype (host objects would bypass VM pollution).
+const VM_REALM_OBJECTS = new WeakSet();
+
+function toVmValue(context, val) {
+  if (val === null || typeof val !== "object") return val;
+  if (VM_REALM_OBJECTS.has(val)) return val;
+  if (Array.isArray(val)) {
+    const arr = vm.runInContext("[]", context);
+    arr.length = val.length;
+    for (let i = 0; i < val.length; i++) {
+      if (Object.prototype.hasOwnProperty.call(val, i)) {
+        arr[i] = toVmValue(context, val[i]);
+      }
+    }
+    VM_REALM_OBJECTS.add(arr);
+    return arr;
+  }
+  const obj = vm.runInContext("({})", context);
+  for (const key of Object.keys(val)) {
+    const desc = Object.getOwnPropertyDescriptor(val, key);
+    Object.defineProperty(obj, key, {
+      value: toVmValue(context, desc.value),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  VM_REALM_OBJECTS.add(obj);
+  return obj;
+}
+
+function makeHoleyArray(context, items) {
+  const arr = vm.runInContext("[]", context);
+  for (let i = 0; i < items.length; i++) {
+    if (items[i] !== undefined) {
+      arr[i] = toVmValue(context, items[i]);
+    }
+  }
+  arr.length = items.length + 1; // trailing hole
+  VM_REALM_OBJECTS.add(arr);
+  return arr;
+}
+
+function withOwnProto(obj, val) {
+  Object.defineProperty(obj, "__proto__", {
+    value: val,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+  return obj;
+}
+
+test("chaos: v2.0 Lean Layer 2 formatNativeToolResult under full prototype pollution and adversarial payloads", async () => {
+  const seed = 0x2000_1ea0_0000_0006n;
+  const rng = new SplitMix64(seed);
+
+  const toolNames = [
+    "shell",
+    "read",
+    "glob",
+    "grep",
+    "write",
+    "edit",
+    "apply_patch",
+    "proc_open",
+    "proc_read",
+    "proc_send",
+    "delete",
+    "rename",
+    "recover",
+    "info",
+  ];
+
+  // 14 tools * 9 read variants = 126 iterations so every tool & all 9 read variants execute.
+  for (let iter = 0; iter < toolNames.length * 9; iter++) {
+    let nextPayload = {};
+    const rawTools = {};
+    for (const name of toolNames) {
+      rawTools[name] = async () => toVmValue(context, nextPayload);
+    }
+
+    const { context, exports, emittedText } = createSandbox({ tools: rawTools });
+    exports.wrapTools(["write", "edit", "delete", "rename", "shell", "proc_open", "proc_send"]);
+    polluteAllPrototypesV2(context);
+
+    const tool = toolNames[iter % toolNames.length];
+    const invalidVal = () => rng.choose([null, undefined, 0, -1, 42, true, false, "", "ok"]);
+
+    if (tool === "shell") {
+      const errCtx = rng.nextBool(1, 2)
+        ? makeHoleyArray(context, [
+            { path: "src/a.rs", line: 12, sha256: "deadbeef", snippet: "12: boom();" },
+            undefined,
+            { path: invalidVal(), line: invalidVal(), snippet: invalidVal() },
+          ])
+        : invalidVal();
+      nextPayload = withOwnProto(
+        {
+          exit_code: rng.choose([0, 1, null, undefined]),
+          truncated: rng.nextBool(1, 2),
+          spill_key: rng.choose(["_out_1", "", null, 123]),
+          stdout: rng.choose(["hello\nworld", "", null, 42]),
+          stderr: rng.choose(["err line", "", null]),
+          error_context: errCtx,
+          hint: rng.choose(["try again", "", 99]),
+          error: rng.nextBool(1, 2) ? { message: "boom" } : invalidVal(),
+        },
+        { polluted: true },
+      );
+    } else if (tool === "read") {
+      const variant = Math.floor(iter / toolNames.length) % 9;
+      if (variant === 0) {
+        nextPayload = withOwnProto(
+          {
+            path: "a.rs",
+            sha256: "0123456789abcdef",
+            text: "1: fn main() {}\n",
+            next_offset: rng.choose([10, undefined, "bad"]),
+            long_lines_truncated: rng.nextBool(1, 2),
+          },
+          "proto_val",
+        );
+      } else if (variant === 1) {
+        nextPayload = { path: "b.rs", sha256: "abcdef", diff: "@@ -1 +1 @@\n-a\n+b" };
+      } else if (variant === 2) {
+        nextPayload = { path: "c.rs", sha256: "abcdef", unchanged: true };
+      } else if (variant === 3) {
+        nextPayload = {
+          path: "d.txt",
+          metadata_only: true,
+          sha256: "1234",
+          bytes: 128,
+          total_lines: 4,
+          encoding: "utf-8",
+          line_endings: "lf",
+        };
+      } else if (variant === 4) {
+        nextPayload = {
+          path: "img.png",
+          mime_type: "image/png",
+          width: 64,
+          height: 32,
+          bytes: 512,
+          sha256: "beef",
+          data_omitted: rng.nextBool(1, 2),
+        };
+      } else if (variant === 5) {
+        nextPayload = {
+          path: "dir",
+          entries: makeHoleyArray(context, [
+            { name: "sub", directory: true },
+            undefined,
+            { name: "f.txt", directory: false, bytes: 10 },
+          ]),
+          truncated: rng.nextBool(1, 2),
+        };
+      } else if (variant === 6) {
+        nextPayload = {
+          path: "src",
+          files: makeHoleyArray(context, [
+            {
+              path: "src/lib.rs",
+              language: "rust",
+              symbols: makeHoleyArray(context, [
+                { kind: "fn", name: "f", start_line: 1, end_line: 5, depth: 2, signature: "fn f()" },
+                undefined,
+              ]),
+            },
+            undefined,
+          ]),
+          remaining_files: makeHoleyArray(context, ["src/more.rs", undefined]),
+          truncated: true,
+        };
+      } else if (variant === 7) {
+        nextPayload = {
+          path: "out.rs",
+          sha256: "1122",
+          symbols: makeHoleyArray(context, [
+            { kind: "struct", name: "S", start_line: 2, end_line: 2, depth: 99 },
+            undefined,
+          ]),
+        };
+      } else {
+        // Empty object must NOT pick up Object.prototype.text/diff/unchanged/etc.
+        nextPayload = {};
+      }
+    } else if (tool === "grep") {
+      nextPayload = withOwnProto(
+        {
+          matches: makeHoleyArray(context, [
+            { path: "a.rs", line: 3, text: "hit", enclosing_symbol: "fn x" },
+            { path: "b.rs", line: 7, snippet: "7: snip" },
+            { path: "c.rs" },
+            undefined,
+          ]),
+          file_hashes: withOwnProto({ "a.rs": "deadbeef" }, "ignored"),
+          truncated: rng.nextBool(1, 2),
+        },
+        null,
+      );
+    } else if (
+      tool === "write" ||
+      tool === "edit" ||
+      tool === "apply_patch" ||
+      tool === "delete" ||
+      tool === "rename"
+    ) {
+      nextPayload = withOwnProto(
+        {
+          status: rng.choose(["completed", "failed"]),
+          outcome: rng.choose(["modified", "created", undefined]),
+          sha256: "cafebabe",
+          recovery_available: rng.nextBool(1, 2),
+          files: makeHoleyArray(context, [
+            {
+              path: "x.rs",
+              outcome: "modified",
+              matched_by: "dedent",
+              sha256: "1234",
+              diff: "@@ -1 +1 @@",
+              diff_truncated: rng.nextBool(1, 2),
+              error: rng.nextBool(1, 2) ? { message: "file err" } : undefined,
+            },
+            undefined,
+          ]),
+          error: rng.nextBool(1, 2) ? { message: "batch err" } : undefined,
+        },
+        {},
+      );
+    } else if (tool === "proc_open" || tool === "proc_read" || tool === "proc_send") {
+      nextPayload = withOwnProto(
+        {
+          id: "p_test",
+          state: rng.choose(["running", "exited"]),
+          pty: rng.nextBool(1, 2),
+          rows: 24,
+          cols: 80,
+          pid: 1234,
+          delivery: "sent",
+          resized: rng.nextBool(1, 2),
+          eof_sent: rng.nextBool(1, 2),
+          exit_code: rng.choose([0, 1, null]),
+          screen: rng.nextBool(1, 2)
+            ? {
+                scrollback: makeHoleyArray(context, ["sb1", undefined]),
+                lines: makeHoleyArray(context, ["line1", "   ", undefined]),
+              }
+            : undefined,
+          stream: rng.nextBool(1, 2)
+            ? {
+                text: rng.nextBool(1, 2) ? "plain out" : undefined,
+                data_base64: rng.choose([
+                  Buffer.from("utf8 中文🚀", "utf8").toString("base64"),
+                  "!!!MALFORMED_B64!!!",
+                  "",
+                ]),
+                next_cursor: 10,
+                end_cursor: 20,
+                gap: rng.nextBool(1, 2) ? { from: 0, to: 5 } : undefined,
+                has_more: rng.nextBool(1, 2),
+              }
+            : undefined,
+          error: rng.nextBool(1, 3) ? { message: "proc err" } : undefined,
+        },
+        "proto",
+      );
+    } else {
+      // glob, recover, info (no dedicated lean formatter branch -> falls back cleanly to JSON)
+      nextPayload = withOwnProto({ ok: true, tool, items: makeHoleyArray(context, ["a", undefined]) }, 1);
+    }
+
+    const res = await context.tools[tool]({});
+    const syms = Object.getOwnPropertySymbols(res);
+    assert.ok(syms.length >= 1, ctxMsg(seed, iter, `missing LEAN_FORMAT_SYM on ${tool}`));
+
+    // Direct lean formatter call must not throw or leak poisoned prototype values.
+    const formatted = res[syms[0]]();
+    const isFallbackOnly =
+      tool === "glob" ||
+      tool === "recover" ||
+      tool === "info" ||
+      (tool === "read" && Math.floor(iter / toolNames.length) % 9 === 8);
+    if (!isFallbackOnly) {
+      assert.equal(
+        typeof formatted,
+        "string",
+        ctxMsg(seed, iter, `dedicated lean formatter for ${tool} returned ${typeof formatted}`),
+      );
+      if (tool === "grep" && nextPayload.truncated === true) {
+        // Regression check for grep shown-count off-by-one when file_hashes is present
+        // (holey matches array has length 5; hashes line must NOT be counted as 6th match).
+        assert.ok(
+          formatted.includes("[truncated; 5 shown]") && !formatted.includes("[truncated; 6 shown]"),
+          ctxMsg(seed, iter, `grep truncated count off-by-one: ${formatted}`),
+        );
+      }
+    } else if (tool === "read" && Math.floor(iter / toolNames.length) % 9 === 8) {
+      // Empty VM object must NOT trigger any poisoned Object.prototype.* read branch.
+      assert.equal(
+        formatted,
+        undefined,
+        ctxMsg(seed, iter, `empty VM read payload leaked poisoned Object.prototype branch: ${formatted}`),
+      );
+    }
+    if (formatted !== undefined) {
+      assert.equal(typeof formatted, "string", ctxMsg(seed, iter, `non-string lean output on ${tool}`));
+      for (const poison of ["PWNED", "POISONED_", "EVIL_"]) {
+        assert.ok(
+          !formatted.includes(poison),
+          ctxMsg(seed, iter, `prototype poison ${poison} leaked in ${tool} lean output: ${formatted}`),
+        );
+      }
+    }
+
+    // Passing through `emitReturnValue([res])` (before explicit `text()`) and `text(res)` must succeed with zero poison.
+    const countBeforeReturn = emittedText.length;
+    exports.emitReturnValue([res]);
+    assert.ok(
+      emittedText.length > countBeforeReturn,
+      ctxMsg(seed, iter, `emitReturnValue([${tool}]) did not emit output`),
+    );
+    const emittedRet = emittedText[emittedText.length - 1];
+    assert.equal(typeof emittedRet, "string", ctxMsg(seed, iter, `emitReturnValue([${tool}]) non-string`));
+    for (const poison of ["PWNED", "POISONED_", "EVIL_"]) {
+      assert.ok(
+        !emittedRet.includes(poison),
+        ctxMsg(seed, iter, `prototype poison ${poison} leaked in emitReturnValue(${tool}): ${emittedRet}`),
+      );
+    }
+
+    context.text(res);
+    const emitted = emittedText[emittedText.length - 1];
+    assert.equal(typeof emitted, "string", ctxMsg(seed, iter, `text(${tool}) did not emit string`));
+    for (const poison of ["PWNED", "POISONED_", "EVIL_"]) {
+      assert.ok(
+        !emitted.includes(poison),
+        ctxMsg(seed, iter, `prototype poison ${poison} leaked in text(${tool}): ${emitted}`),
+      );
+    }
+  }
+});
+
+test("chaos: v2.0 decodeBase64Utf8 UTF-8 edges, malformed sequences, and oversized RangeError degradation", async () => {
+  const seed = 0x2000_b648_0000_0007n;
+  const rng = new SplitMix64(seed);
+
+  let currentB64 = "";
+  const { context, exports } = createSandbox({
+    tools: {
+      async proc_read() {
+        return {
+          id: "p_dec",
+          state: "running",
+          stream: { data_base64: currentB64, next_cursor: 1, end_cursor: 1 },
+        };
+      },
+    },
+  });
+  exports.wrapTools([]);
+  polluteAllPrototypesV2(context);
+
+  async function decodeViaLean(b64) {
+    currentB64 = b64;
+    const r = await context.tools.proc_read({ id: "p_dec" });
+    const sym = Object.getOwnPropertySymbols(r)[0];
+    const out = r[sym]();
+    const nl = out.indexOf("\n");
+    return nl === -1 ? "" : out.slice(nl + 1);
+  }
+
+  // 1. Valid 1/2/3/4-byte UTF-8 including chunk boundary (>4096 chars) & supplementary plane boundaries.
+  const validCases = [
+    "ASCII_only_0123456789!@#",
+    "café ümlaut ñ ß ЖЯ λπ",
+    "中文测试日本語한글",
+    "🚀🦀🧪🔥\u{10000}\u{10FFFF}",
+    "混合🚀中文abc".repeat(800), // > 4096 chars to exercise chunked flushing
+  ];
+  for (let i = 0; i < validCases.length; i++) {
+    const s = validCases[i];
+    const b64 = Buffer.from(s, "utf8").toString("base64");
+    const got = await decodeViaLean(b64);
+    assert.equal(got, s, ctxMsg(seed, i, "valid UTF-8 base64 decode mismatch"));
+  }
+
+  // 2. Randomized valid UTF-8 strings (50 iterations).
+  const pool = ["a", "Z", "\n", "é", "Ж", "中", "文", "🚀", "🦀", "\u{10000}"];
+  for (let iter = 0; iter < 50; iter++) {
+    const len = rng.nextRange(1, 200);
+    let s = "";
+    for (let j = 0; j < len; j++) s += rng.choose(pool);
+    const got = await decodeViaLean(Buffer.from(s, "utf8").toString("base64"));
+    assert.equal(got, s, ctxMsg(seed, iter, "randomized UTF-8 decode mismatch"));
+  }
+
+  // 3. Adversarial byte sequences: truncated multi-byte, overlong encodings, UTF-16 surrogates, >U+10FFFF.
+  const invalidByteCases = [
+    ["truncated 2-byte", [0xc2]],
+    ["truncated 3-byte (1)", [0xe4]],
+    ["truncated 3-byte (2)", [0xe4, 0xb8]],
+    ["truncated 4-byte (3)", [0xf0, 0x9f, 0x98]],
+    ["lone continuation", [0x80, 0xbf]],
+    ["overlong 2-byte '/'", [0xc0, 0xaf]],
+    ["overlong 2-byte NUL", [0xc0, 0x80]],
+    ["overlong 3-byte '/'", [0xe0, 0x80, 0xaf]],
+    ["overlong 2-byte U+007F", [0xc1, 0xbf]],
+    ["overlong 3-byte U+07FF", [0xe0, 0x9f, 0xbf]],
+    ["overlong 4-byte '/'", [0xf0, 0x80, 0x80, 0xaf]],
+    ["overlong 4-byte U+FFFF", [0xf0, 0x8f, 0xbf, 0xbf]],
+    ["surrogate U+D800", [0xed, 0xa0, 0x80]],
+    ["surrogate U+DFFF", [0xed, 0xbf, 0xbf]],
+    ["out of range >U+10FFFF", [0xf4, 0x90, 0x80, 0x80]],
+    ["invalid lead 0xFE 0xFF", [0xfe, 0xff]],
+    ["valid lead followed by ASCII", [0xc2, 0x41]],
+  ];
+  for (let i = 0; i < invalidByteCases.length; i++) {
+    const [label, bytes] = invalidByteCases[i];
+    const wrapped = Buffer.from([0x41, ...bytes, 0x42]); // 'A' + bad + 'B'
+    const got = await decodeViaLean(wrapped.toString("base64"));
+    assert.ok(
+      got.startsWith("A") && got.endsWith("B") && got.includes("\uFFFD"),
+      ctxMsg(seed, i, `${label} should emit U+FFFD without throwing, got ${JSON.stringify(got)}`),
+    );
+  }
+
+  // 4. Malformed base64 falls back to raw input without throwing.
+  const malformedB64 = ["!!!", "abcde", "a===", "ab=c", "中文base64"];
+  for (let i = 0; i < malformedB64.length; i++) {
+    const bad = malformedB64[i];
+    const got = await decodeViaLean(bad);
+    assert.equal(got, bad, ctxMsg(seed, i, "malformed base64 should gracefully return raw input"));
+  }
+
+  // 5. Oversized base64 exceeding MAX_B64_CHARS (22_369_624) and MAX_AB_BYTES (64 MiB) degrade gracefully.
+  for (const [idx, size] of [
+    [0, 22_369_625],
+    [1, 64 * 1024 * 1024 + 1],
+  ]) {
+    const oversized = "A".repeat(size);
+    const degraded = await decodeViaLean(oversized);
+    assert.equal(
+      degraded,
+      "[stream too large to decode]",
+      ctxMsg(seed, idx, `oversized base64 (len=${size}) must degrade gracefully`),
+    );
+  }
+});
+
+test("chaos: v2.0 all 11 REMOVED_V1_HINTS and tools.sh transparent alias under full prototype pollution", async () => {
+  const seed = 0x2000_5100_0000_0008n;
+  const rng = new SplitMix64(seed);
+
+  const removedV1 = [
+    "read_many",
+    "poll",
+    "tasks",
+    "cancel",
+    "input",
+    "terminal_open",
+    "terminal_read",
+    "terminal_input",
+    "terminal_resize",
+    "terminal_close",
+    "terminals",
+  ];
+
+  const shellCalls = [];
+  const { context, exports } = createSandbox({
+    tools: {
+      shell(payload) {
+        shellCalls.push(payload);
+        return { exit_code: 0, stdout: "ok" };
+      },
+      read(payload) {
+        return { path: payload.path, text: "hi" };
+      },
+    },
+    allTools: [
+      { name: "shell", signature: "shell(args)", description: "Run shell", read_only: false },
+      { name: "read", signature: "read(args)", description: "Read file", read_only: true },
+    ],
+  });
+  exports.wrapTools(["shell"]);
+  polluteAllPrototypesV2(context);
+
+  // 1. All 11 REMOVED_V1_HINTS in lowercase, UPPERCASE, and randomized MiXeD case throw TypeError with v2.0 hint.
+  for (let iter = 0; iter < removedV1.length * 3; iter++) {
+    const base = removedV1[iter % removedV1.length];
+    let variant = base;
+    if (iter >= removedV1.length && iter < removedV1.length * 2) {
+      variant = base.toUpperCase();
+    } else if (iter >= removedV1.length * 2) {
+      variant = [...base].map((ch) => (rng.nextBool(1, 2) ? ch.toUpperCase() : ch)).join("");
+    }
+    context.__v1 = variant;
+    assert.throws(
+      () => vm.runInContext("tools[__v1]", context),
+      (err) => err.name === "TypeError" && err.message.includes("removed in v2.0"),
+      ctxMsg(seed, iter, `REMOVED_V1_HINTS[${variant}] must throw v2.0 migration TypeError`),
+    );
+  }
+
+  // `tools.read(string[])` also throws v2.0 migration TypeError under prototype pollution.
+  assert.throws(
+    () => vm.runInContext('tools.read(["a.rs", "b.rs"])', context),
+    (err) => err.name === "TypeError" && err.message.includes("removed in v2.0"),
+    ctxMsg(seed, 0, "tools.read(string[]) must throw v2.0 migration TypeError"),
+  );
+
+  // 2. `tools.sh` (root + inside `inDir(...)` + nested `inDir(...).inDir(...)`) transparently routes to `tools.shell`.
+  await vm.runInContext('tools.sh("echo root")', context);
+  await vm.runInContext('tools.sh(["echo", "argv"])', context);
+  await vm.runInContext('inDir("/repo").sh("echo indir")', context);
+  await vm.runInContext('inDir("/repo").inDir("./sub").sh({ command: "echo nested" })', context);
+  await vm.runInContext('inDir("/repo").sh({ command: "echo rel", cwd: "pkg" })', context);
+
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(shellCalls)),
+    [
+      { command: "echo root" },
+      { argv: ["echo", "argv"] },
+      { command: "echo indir", cwd: "/repo" },
+      { command: "echo nested", cwd: "/repo/sub" },
+      { command: "echo rel", cwd: "/repo/pkg" },
+    ],
+    ctxMsg(seed, 0, "tools.sh / inDir().sh routing mismatch under prototype pollution"),
+  );
+});

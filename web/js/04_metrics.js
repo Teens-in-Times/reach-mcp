@@ -44,54 +44,80 @@ function renderMetrics(m) {
 
   const cm = m.code_mode || {};
   const erg = m.ergonomics || {};
+  const finiteNum = v => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  const pickNum = (...vals) => {
+    for (const v of vals) {
+      if (v === undefined || v === null) continue;
+      if (typeof v === 'string' && v.trim() === '') continue;
+      const n = Number(v);
+      if (Number.isFinite(n)) return n > 0 ? n : 0;
+    }
+    return 0;
+  };
+  const cellsTotal = finiteNum(cm.cells_total);
+  const totalOutBytes = pickNum(m.output_bytes_total, cm.output_bytes_total);
+  const avgOutBytes = pickNum(m.avg_output_bytes_per_cell, cellsTotal > 0 ? totalOutBytes / cellsTotal : 0);
+  const spillCount = pickNum(m.spill_to_store_count, cm.spill_to_store_count);
+  const spillReads = pickNum(m.spill_reads_count, cm.spill_reads_count);
+  const dedentHits = pickNum(m.dedent_edit_hits, erg.dedent_edit_hits);
+  const editNotFound = pickNum(m.edit_not_found_count, erg.edit_not_found_count);
   const autoHeals =
-    (erg.alias_rewrites || 0) +
-    (erg.bound_clamps || 0) +
-    (erg.shell_hints_emitted || 0) +
-    (erg.sandbox_tips_emitted || 0);
-  const occTotal = (erg.occ_cache_hits || 0) + (erg.occ_cache_misses || 0);
+    finiteNum(erg.alias_rewrites) +
+    finiteNum(erg.bound_clamps) +
+    finiteNum(erg.shell_hints_emitted) +
+    finiteNum(erg.sandbox_tips_emitted) +
+    dedentHits;
+  const occTotal = finiteNum(erg.occ_cache_hits) + finiteNum(erg.occ_cache_misses);
 
   kpiBox.append(
     makeKpiCard('总调用数', totalCalls, `外层 ${outerEntries.length} 类 · 原语 ${innerEntries.length} 类`),
     makeKpiCard('整体成功率', totalCalls > 0 ? formatPercent(m.overall_success_rate) : '--', `错误 ${totalErrors}`),
     makeKpiCard(
       '单 Cell 平均扇出',
-      (cm.cells_total || 0) > 0 ? Number(m.avg_ops_per_cell || 0).toFixed(2) : '0.00',
-      `Cell ${cm.cells_total || 0} · 原语 ${cm.inner_ops_total || 0}`
+      cellsTotal > 0 ? finiteNum(m.avg_ops_per_cell).toFixed(2) : '0.00',
+      `Cell ${cellsTotal} · 原语 ${finiteNum(cm.inner_ops_total)}`
+    ),
+    makeKpiCard(
+      '单 Cell 均出字节',
+      cellsTotal > 0 ? formatBytes(avgOutBytes) : '--',
+      `累计 ${formatBytes(totalOutBytes)} · Spill ${spillCount}/${spillReads}`
     ),
     makeKpiCard(
       'OCC 缓存命中率',
       occTotal > 0 ? formatPercent(m.occ_hit_rate) : '--',
       `命中 ${erg.occ_cache_hits || 0} / 总 ${occTotal}`
     ),
-    makeKpiCard('自动自愈 / 纠偏', autoHeals, '别名 / 钳位 / Shell / Sandbox')
+    makeKpiCard('自动自愈 / 纠偏', autoHeals, `Dedent ${dedentHits} · 别名/钳位/Hint`)
   );
 
   const cellCard = node('div', 'metrics-card');
-  cellCard.append(node('div', 'metrics-card-title', 'Code Mode Cell 状态分布'));
+  cellCard.append(node('div', 'metrics-card-title', 'Code Mode Cell 与 Spill 分布'));
   const cellPills = node('div', 'metrics-pill-list');
   cellPills.append(
-    makeMetricsPill(`总计 ${cm.cells_total || 0}`),
+    makeMetricsPill(`总计 ${cellsTotal}`),
     makeMetricsPill(`完成 ${cm.cells_completed || 0}`),
     makeMetricsPill(`失败 ${cm.cells_failed || 0}`, (cm.cells_failed || 0) > 0 ? 'err' : ''),
     makeMetricsPill(`Yielded ${cm.cells_yielded || 0}`, (cm.cells_yielded || 0) > 0 ? 'warn' : ''),
     makeMetricsPill(`取消 ${cm.cells_cancelled || 0}`),
-    makeMetricsPill(`输出截断 ${cm.output_truncated_cells || 0}`, (cm.output_truncated_cells || 0) > 0 ? 'warn' : '')
+    makeMetricsPill(`输出截断 ${cm.output_truncated_cells || 0}`, (cm.output_truncated_cells || 0) > 0 ? 'warn' : ''),
+    makeMetricsPill(`Spill 落盘 ${spillCount}`),
+    makeMetricsPill(`Spill 回读 ${spillReads}`)
   );
   cellCard.append(cellPills);
 
   const ergCard = node('div', 'metrics-card');
-  ergCard.append(node('div', 'metrics-card-title', 'AI 友好度与纠偏明细'));
+  ergCard.append(node('div', 'metrics-card-title', 'AI 友好度与编辑健康度'));
   const ergPills = node('div', 'metrics-pill-list');
   ergPills.append(
     makeMetricsPill(`别名重写 ${erg.alias_rewrites || 0}`),
     makeMetricsPill(`上限钳位 ${erg.bound_clamps || 0}`),
+    makeMetricsPill(`Dedent 缩进自愈 ${dedentHits}`),
+    makeMetricsPill(`Edit 未命中 ${editNotFound}`, editNotFound > 0 ? 'warn' : ''),
     makeMetricsPill(`Shell Hint ${erg.shell_hints_emitted || 0}`),
     makeMetricsPill(`Sandbox Tip ${erg.sandbox_tips_emitted || 0}`),
-    makeMetricsPill(
-      `read_many 溢出 ${erg.read_many_budget_overflows || 0}`,
-      (erg.read_many_budget_overflows || 0) > 0 ? 'warn' : ''
-    ),
     makeMetricsPill(`OCC 未命中 ${erg.occ_cache_misses || 0}`)
   );
   ergCard.append(ergPills);
@@ -173,7 +199,7 @@ function renderMetrics(m) {
     toolsBox.append(table);
   }
 
-  const friction = [...(m.recent_friction || [])].reverse();
+  const friction = Array.isArray(m.recent_friction) ? [...m.recent_friction].reverse() : [];
   if (!friction.length) {
     frictionBox.append(node('div', 'empty', '最近无摩擦事件，调用运行顺畅。'));
   } else {

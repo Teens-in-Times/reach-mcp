@@ -169,7 +169,11 @@ pub fn inspect(root: &Path, id: Uuid, owner: &str, policy: &Policy) -> Result<In
 fn normalize_windows_version_key(raw: &str) -> String {
     let mut s = raw.replace('/', "\\");
     if let Some(rest) = s.strip_prefix(r"\\?\") {
-        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("UNC\\") {
+        if rest
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"UNC\\"))
+        {
             s = format!(r"\\{}", &rest[4..]);
         } else {
             s = rest.to_owned();
@@ -748,5 +752,28 @@ mod tests {
             raw.contains("first-owner") && !raw.contains("second-owner"),
             "existing flat manifest must not be overwritten: {raw}"
         );
+    }
+
+    #[test]
+    fn normalize_windows_version_key_handles_non_ascii_verbatim_paths() {
+        assert_eq!(normalize_windows_version_key(r"\\?\a中"), "a中");
+        assert_eq!(normalize_windows_version_key(r"\\?\ab中"), "ab中");
+        assert_eq!(normalize_windows_version_key(r"\\?\a😀"), "a😀");
+        assert_eq!(normalize_windows_version_key(r"\\?\😀"), "😀");
+        assert_eq!(normalize_windows_version_key(r"\\?\a"), "a");
+        assert_eq!(
+            normalize_windows_version_key(r"\\?\C:\Dir\a中.txt"),
+            r"c:\dir\a中.txt"
+        );
+        assert_eq!(
+            normalize_windows_version_key(r"\\?\UNC\Server\Share\a中.txt"),
+            r"\\server\share\a中.txt"
+        );
+        assert_eq!(
+            normalize_windows_version_key(r"\\?\unc\SERVER\share/sub/😀.png"),
+            r"\\server\share\sub\😀.png"
+        );
+        let _ = normalize_version_key(Path::new(r"\\?\a中"));
+        let _ = normalize_version_key(Path::new(r"\\?\ab中"));
     }
 }
