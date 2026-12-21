@@ -36,6 +36,11 @@ pub(crate) mod tree {
                 }
             }
         }
+        /// Disarm after `child.wait()` has already reaped the group leader so we never
+        /// signal a potentially recycled PGID.
+        pub fn disarm(&mut self) {
+            self.pgid = None;
+        }
     }
     impl Drop for Owner {
         fn drop(&mut self) {

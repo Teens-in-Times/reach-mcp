@@ -23,15 +23,103 @@ const MAX_CAPTURE_BYTES: usize = 1024 * 1024; // 1 MiB per stream (matches Spill
 const MAX_CAPTURE_HEAD_BYTES: usize = 256 * 1024;
 const MAX_CAPTURE_TAIL_BYTES: usize = MAX_CAPTURE_BYTES - MAX_CAPTURE_HEAD_BYTES - 256;
 
-struct LiveTailState {
+struct LiveTailRing {
     ring: VecDeque<u8>,
     total_bytes: u64,
     read_cursor: u64,
+}
+
+impl LiveTailRing {
+    fn new() -> Self {
+        Self {
+            ring: VecDeque::new(),
+            total_bytes: 0,
+            read_cursor: 0,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        self.total_bytes = self.total_bytes.saturating_add(chunk.len() as u64);
+        if chunk.len() >= LIVE_TAIL_RING_CAP {
+            self.ring.clear();
+            self.ring.extend(&chunk[chunk.len() - LIVE_TAIL_RING_CAP..]);
+        } else {
+            let overflow = (self.ring.len() + chunk.len()).saturating_sub(LIVE_TAIL_RING_CAP);
+            if overflow > 0 {
+                self.ring.drain(..overflow);
+            }
+            self.ring.extend(chunk);
+        }
+    }
+
+    fn read_delta(&mut self, max_bytes: usize, idle: u64) -> (Option<String>, bool) {
+        let delta_bytes = self.total_bytes.saturating_sub(self.read_cursor);
+        if delta_bytes == 0 {
+            return (None, false);
+        }
+        let ring_len = self.ring.len() as u64;
+        let jumped_mid_stream = delta_bytes > ring_len;
+        let available = if jumped_mid_stream {
+            self.ring.len()
+        } else {
+            delta_bytes as usize
+        };
+        let start_idx = self.ring.len().saturating_sub(available);
+        let base_cursor = self.total_bytes.saturating_sub(available as u64);
+        let mut take = available.min(max_bytes.max(1));
+        let mut raw: Vec<u8> = self.ring.iter().skip(start_idx).take(take).copied().collect();
+        let mut lead = 0usize;
+        if jumped_mid_stream {
+            while lead < raw.len().min(3) && (raw[lead] & 0xC0) == 0x80 {
+                lead += 1;
+            }
+        }
+        let mut trimmed = trim_incomplete_utf8_tail(&raw[lead..]);
+        let mut held_back = raw.len().saturating_sub(lead + trimmed.len());
+        // Avoid stalling when `max_bytes` < 4 and the remaining bytes already contain a full UTF-8 char.
+        if trimmed.is_empty() && held_back > 0 && available > take {
+            let lead_byte = raw[lead];
+            let needed = if (lead_byte & 0xE0) == 0xC0 {
+                2
+            } else if (lead_byte & 0xF0) == 0xE0 {
+                3
+            } else if (lead_byte & 0xF8) == 0xF0 {
+                4
+            } else {
+                take - lead
+            };
+            let target = (lead + needed).min(available);
+            if target > take {
+                take = target;
+                raw = self.ring.iter().skip(start_idx).take(take).copied().collect();
+                trimmed = trim_incomplete_utf8_tail(&raw[lead..]);
+                held_back = raw.len().saturating_sub(lead + trimmed.len());
+            }
+        }
+        // Hold back up to 3 trailing incomplete UTF-8 bytes so the next poll completes the char,
+        // unless all buffered bytes were read and output has been idle >= IDLE_STUCK_SECS.
+        let (slice, advance_to, stuck_idle) =
+            if held_back > 0 && take == available && idle >= IDLE_STUCK_SECS {
+                (&raw[lead..], self.total_bytes, true)
+            } else {
+                let consumed = (lead + trimmed.len()) as u64;
+                (trimmed, base_cursor.saturating_add(consumed), false)
+            };
+        self.read_cursor = advance_to;
+        let cleaned = clean_terminal_noise(&decode_text_bytes(slice).0);
+        ((!cleaned.is_empty()).then_some(cleaned), stuck_idle)
+    }
+}
+
+struct LiveTailState {
+    stdout: LiveTailRing,
+    stderr: LiveTailRing,
     last_output_at: Instant,
 }
 
 /// Lightweight per-cell live output handle populated by the currently running inner `sh`.
 /// Outer `Exec` yield and `Wait(c_*)` read ONLY incremental delta bytes since the previous yield.
+/// Separate `stdout`/`stderr` rings prevent cross-stream byte interleaving inside UTF-8/ANSI.
 pub struct LiveTail {
     started_at: Instant,
     state: Mutex<LiveTailState>,
@@ -51,30 +139,27 @@ impl LiveTail {
         Self {
             started_at: now,
             state: Mutex::new(LiveTailState {
-                ring: VecDeque::new(),
-                total_bytes: 0,
-                read_cursor: 0,
+                stdout: LiveTailRing::new(),
+                stderr: LiveTailRing::new(),
                 last_output_at: now,
             }),
         }
     }
 
     pub fn push(&self, chunk: &[u8]) {
+        self.push_stream(chunk, false);
+    }
+
+    pub(crate) fn push_stream(&self, chunk: &[u8], is_stderr: bool) {
         if chunk.is_empty() {
             return;
         }
         let mut s = lock_or_recover(&self.state);
-        s.total_bytes = s.total_bytes.saturating_add(chunk.len() as u64);
         s.last_output_at = Instant::now();
-        if chunk.len() >= LIVE_TAIL_RING_CAP {
-            s.ring.clear();
-            s.ring.extend(&chunk[chunk.len() - LIVE_TAIL_RING_CAP..]);
+        if is_stderr {
+            s.stderr.push(chunk);
         } else {
-            let overflow = (s.ring.len() + chunk.len()).saturating_sub(LIVE_TAIL_RING_CAP);
-            if overflow > 0 {
-                s.ring.drain(..overflow);
-            }
-            s.ring.extend(chunk);
+            s.stdout.push(chunk);
         }
     }
 
@@ -83,32 +168,35 @@ impl LiveTail {
     pub fn read_delta(&self, max_bytes: usize) -> LiveTailSnapshot {
         let mut s = lock_or_recover(&self.state);
         let elapsed_ms = self.started_at.elapsed().as_millis() as u64;
-        let total_bytes = s.total_bytes;
-        let delta_bytes = total_bytes.saturating_sub(s.read_cursor);
-        if delta_bytes > 0 {
-            let take = usize::try_from(delta_bytes)
-                .unwrap_or(usize::MAX)
-                .min(max_bytes.max(1))
-                .min(s.ring.len());
-            let start_idx = s.ring.len().saturating_sub(take);
-            let raw: Vec<u8> = s.ring.iter().skip(start_idx).copied().collect();
-            let mut lead = 0usize;
-            while lead < raw.len().min(3) && (raw[lead] & 0xC0) == 0x80 {
-                lead += 1;
-            }
-            let trimmed = trim_incomplete_utf8_tail(&raw[lead..]);
-            let held_back = raw.len().saturating_sub(lead + trimmed.len());
-            let idle = s.last_output_at.elapsed().as_secs();
-            // Hold back up to 3 trailing incomplete UTF-8 bytes so the next poll completes the char,
-            // unless output has been idle >= IDLE_STUCK_SECS (preventing permanent cursor stall).
-            let (slice, advance_to, stuck_idle) = if held_back > 0 && idle >= IDLE_STUCK_SECS {
-                (&raw[lead..], total_bytes, true)
+        let total_bytes = s.stdout.total_bytes.saturating_add(s.stderr.total_bytes);
+        let has_unread = s.stdout.total_bytes > s.stdout.read_cursor
+            || s.stderr.total_bytes > s.stderr.read_cursor;
+        let idle = s.last_output_at.elapsed().as_secs();
+        if has_unread {
+            let cap = max_bytes.max(1);
+            let (out_delta, out_stuck) = s.stdout.read_delta(cap, idle);
+            let remaining = out_delta
+                .as_deref()
+                .map_or(cap, |d| cap.saturating_sub(d.len()));
+            let (err_delta, err_stuck) = if remaining > 0 || out_delta.is_none() {
+                s.stderr.read_delta(remaining.max(1), idle)
             } else {
-                (trimmed, total_bytes.saturating_sub(held_back as u64), false)
+                (None, false)
             };
-            s.read_cursor = advance_to;
-            let cleaned = clean_terminal_noise(&decode_text_bytes(slice).0);
-            let idle_warning = (stuck_idle && cleaned.is_empty()).then(|| {
+            let delta = match (out_delta, err_delta) {
+                (Some(mut o), Some(e)) => {
+                    if !o.ends_with('\n') && !e.starts_with('\n') {
+                        o.push('\n');
+                    }
+                    o.push_str(&e);
+                    Some(o)
+                }
+                (Some(o), None) => Some(o),
+                (None, Some(e)) => Some(e),
+                (None, None) => None,
+            };
+            let stuck_idle = out_stuck || err_stuck;
+            let idle_warning = (stuck_idle && delta.is_none()).then(|| {
                 format!(
                     "no new output for {idle}s — may be waiting for stdin or stuck; Cancel(id) or use proc_open(pty:true)"
                 )
@@ -116,11 +204,10 @@ impl LiveTail {
             LiveTailSnapshot {
                 elapsed_ms,
                 total_bytes,
-                delta: (!cleaned.is_empty()).then_some(cleaned),
+                delta,
                 idle_warning,
             }
         } else {
-            let idle = s.last_output_at.elapsed().as_secs();
             let idle_warning = (idle >= IDLE_STUCK_SECS).then(|| {
                 format!(
                     "no new output for {idle}s — may be waiting for stdin or stuck; Cancel(id) or use proc_open(pty:true)"
@@ -207,10 +294,10 @@ impl StreamBuf {
         }
     }
 
-    fn push(&mut self, chunk: &[u8], live_tail: Option<&LiveTail>) {
+    fn push(&mut self, chunk: &[u8], live_tail: Option<&LiveTail>, is_stderr: bool) {
         self.total = self.total.saturating_add(chunk.len() as u64);
         if let Some(lt) = live_tail {
-            lt.push(chunk);
+            lt.push_stream(chunk, is_stderr);
         }
         if self.overflowed {
             Self::push_tail_bytes(&mut self.tail, chunk);
@@ -261,6 +348,7 @@ async fn drain_async(
     live_tail: Option<Arc<LiveTail>>,
     cancel: CancellationToken,
     acc: Arc<Mutex<StreamBuf>>,
+    is_stderr: bool,
 ) {
     use tokio::io::AsyncReadExt;
     let mut chunk = [0u8; 16384];
@@ -272,7 +360,7 @@ async fn drain_async(
         };
         match r {
             Ok(0) => break,
-            Ok(n) => lock_or_recover(&acc).push(&chunk[..n], live_tail.as_deref()),
+            Ok(n) => lock_or_recover(&acc).push(&chunk[..n], live_tail.as_deref(), is_stderr),
             Err(e) => {
                 lock_or_recover(&acc).err = Some(e.to_string());
                 break;
@@ -282,24 +370,60 @@ async fn drain_async(
 }
 
 #[cfg(windows)]
+fn cancel_pipe_io(raw_handle: usize) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CancelIoEx(
+            hfile: windows_sys::Win32::Foundation::HANDLE,
+            lpoverlapped: *const std::ffi::c_void,
+        ) -> i32;
+    }
+    unsafe {
+        let _ = CancelIoEx(
+            raw_handle as windows_sys::Win32::Foundation::HANDLE,
+            std::ptr::null(),
+        );
+    }
+}
+
+#[cfg(windows)]
 fn drain_blocking(
     mut reader: std::fs::File,
     live_tail: Option<Arc<LiveTail>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    handle_slot: Arc<Mutex<Option<usize>>>,
     acc: Arc<Mutex<StreamBuf>>,
+    is_stderr: bool,
 ) {
     use std::io::Read;
+    use std::sync::atomic::Ordering;
     let mut chunk = [0u8; 16384];
     loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         match reader.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => lock_or_recover(&acc).push(&chunk[..n], live_tail.as_deref()),
-            Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => break,
+            Ok(n) => {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                lock_or_recover(&acc).push(&chunk[..n], live_tail.as_deref(), is_stderr);
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::BrokenPipe
+                    || stop.load(Ordering::Acquire) =>
+            {
+                break;
+            }
             Err(e) => {
                 lock_or_recover(&acc).err = Some(e.to_string());
                 break;
             }
         }
     }
+    // Clear the handle slot before `reader` drops so `CancelIoEx` cannot target a recycled handle.
+    *lock_or_recover(&handle_slot) = None;
 }
 
 #[cfg(not(windows))]
@@ -378,6 +502,7 @@ pub(crate) async fn run_sh(
             live_tail.clone(),
             drain_cancel.clone(),
             Arc::clone(&out_acc),
+            false,
         ))
     });
     let err_handle = child.stderr.take().map(|r| {
@@ -386,6 +511,7 @@ pub(crate) async fn run_sh(
             live_tail,
             drain_cancel.clone(),
             Arc::clone(&err_acc),
+            true,
         ))
     });
 
@@ -393,6 +519,8 @@ pub(crate) async fn run_sh(
     let mut cancelled = false;
     let exit_code = tokio::select! {
         status = child.wait() => {
+            // Leader is already reaped; disarm to avoid signalling a recycled PGID.
+            owner.disarm();
             let st = status.context("Failed waiting for command")?;
             st.code()
         }
@@ -505,15 +633,29 @@ pub(crate) async fn run_sh(
         _ => None,
     };
 
+    let drain_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (out_slot, err_slot) = {
+        use std::os::windows::io::AsRawHandle;
+        (
+            Arc::new(Mutex::new(Some(spawned.stdout.as_raw_handle() as usize))),
+            Arc::new(Mutex::new(Some(spawned.stderr.as_raw_handle() as usize))),
+        )
+    };
     let out_acc = Arc::new(Mutex::new(StreamBuf::new()));
     let err_acc = Arc::new(Mutex::new(StreamBuf::new()));
     let out_acc_w = Arc::clone(&out_acc);
     let err_acc_w = Arc::clone(&err_acc);
     let out_lt = live_tail.clone();
-    let out_handle =
-        tokio::task::spawn_blocking(move || drain_blocking(spawned.stdout, out_lt, out_acc_w));
-    let err_handle =
-        tokio::task::spawn_blocking(move || drain_blocking(spawned.stderr, live_tail, err_acc_w));
+    let out_stop = Arc::clone(&drain_stop);
+    let err_stop = Arc::clone(&drain_stop);
+    let out_slot_w = Arc::clone(&out_slot);
+    let err_slot_w = Arc::clone(&err_slot);
+    let out_handle = tokio::task::spawn_blocking(move || {
+        drain_blocking(spawned.stdout, out_lt, out_stop, out_slot_w, out_acc_w, false)
+    });
+    let err_handle = tokio::task::spawn_blocking(move || {
+        drain_blocking(spawned.stderr, live_tail, err_stop, err_slot_w, err_acc_w, true)
+    });
 
     let process = spawned.process;
     let mut waiter =
@@ -543,8 +685,18 @@ pub(crate) async fn run_sh(
     }
 
     let drain_grace = Duration::from_secs(2);
-    let _ = tokio::time::timeout(drain_grace, out_handle).await;
-    let _ = tokio::time::timeout(drain_grace, err_handle).await;
+    if tokio::time::timeout(drain_grace, out_handle).await.is_err() {
+        drain_stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(raw) = *lock_or_recover(&out_slot) {
+            cancel_pipe_io(raw);
+        }
+    }
+    if tokio::time::timeout(drain_grace, err_handle).await.is_err() {
+        drain_stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(raw) = *lock_or_recover(&err_slot) {
+            cancel_pipe_io(raw);
+        }
+    }
     let mut out_buf = std::mem::replace(&mut *lock_or_recover(&out_acc), StreamBuf::new());
     let mut err_buf = std::mem::replace(&mut *lock_or_recover(&err_acc), StreamBuf::new());
     let io_error = out_buf.err.take().or_else(|| err_buf.err.take());
@@ -595,14 +747,59 @@ mod tests {
     }
 
     #[test]
+    fn live_tail_isolates_stdout_and_stderr_multibyte_utf8() {
+        let lt = LiveTail::new();
+        // Split 3-byte UTF-8 '中' (E4 B8 AD) across stdout pushes while stderr interleaves.
+        lt.push_stream(&[0xE4, 0xB8], false);
+        lt.push_stream(b"ERR\n", true);
+        let s1 = lt.read_delta(1024);
+        assert_eq!(s1.delta.as_deref(), Some("ERR\n"));
+
+        lt.push_stream(&[0xAD], false);
+        let s2 = lt.read_delta(1024);
+        assert_eq!(s2.delta.as_deref(), Some("中"));
+    }
+
+    #[test]
+    fn live_tail_pages_sequentially_without_skipping_unread_bytes() {
+        let lt = LiveTail::new();
+        let mut payload = Vec::with_capacity(2000);
+        payload.extend(std::iter::repeat_n(b'a', 512));
+        payload.extend(std::iter::repeat_n(b'b', 512));
+        payload.extend(std::iter::repeat_n(b'c', 512));
+        payload.extend(std::iter::repeat_n(b'd', 464));
+        lt.push(&payload);
+
+        let p1 = lt.read_delta(512);
+        let p2 = lt.read_delta(512);
+        let p3 = lt.read_delta(512);
+        let p4 = lt.read_delta(512);
+        let p5 = lt.read_delta(512);
+
+        assert_eq!(p1.delta.as_deref(), Some("a".repeat(512).as_str()));
+        assert_eq!(p2.delta.as_deref(), Some("b".repeat(512).as_str()));
+        assert_eq!(p3.delta.as_deref(), Some("c".repeat(512).as_str()));
+        assert_eq!(p4.delta.as_deref(), Some("d".repeat(464).as_str()));
+        assert!(p5.delta.is_none());
+
+        // Single-byte read cap must still make progress on a complete UTF-8 char.
+        let lt_utf8 = LiveTail::new();
+        lt_utf8.push("中x".as_bytes());
+        let u1 = lt_utf8.read_delta(1);
+        let u2 = lt_utf8.read_delta(1);
+        assert_eq!(u1.delta.as_deref(), Some("中"));
+        assert_eq!(u2.delta.as_deref(), Some("x"));
+    }
+
+    #[test]
     fn stream_buf_preserves_head_and_tail_past_capture_limit() {
         let mut sb = StreamBuf::new();
-        sb.push(b"HEAD_MARKER\n", None);
+        sb.push(b"HEAD_MARKER\n", None, false);
         let filler = vec![b'x'; 64 * 1024];
         for _ in 0..20 {
-            sb.push(&filler, None);
+            sb.push(&filler, None, false);
         }
-        sb.push(b"\nTAIL_CRASH_ERROR: boom\n", None);
+        sb.push(b"\nTAIL_CRASH_ERROR: boom\n", None, false);
         let total = sb.total;
         let out = String::from_utf8(sb.into_bytes()).expect("valid utf8");
         assert!(total > MAX_CAPTURE_BYTES as u64);

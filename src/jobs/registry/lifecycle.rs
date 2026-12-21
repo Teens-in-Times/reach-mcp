@@ -214,9 +214,22 @@ impl Jobs {
             next
         };
         self.persist_delta(&next)?;
-        {
+        let cancelled = {
             let mut r = lock_or_recover(&t.record);
-            r.phase = Phase::Running;
+            if t.cancel.is_cancelled() {
+                true
+            } else {
+                r.phase = Phase::Running;
+                false
+            }
+        };
+        if cancelled {
+            let mut rollback = next;
+            rollback.phase = Phase::Queued;
+            let _ = self.persist_delta(&rollback);
+            drop(_persist);
+            t.changed.notify_waiters();
+            return Ok(false);
         }
         drop(_persist);
         t.changed.notify_waiters();
@@ -414,5 +427,25 @@ impl Jobs {
         });
         rows.truncate(limit);
         rows
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jobs::registry::Limits;
+
+    #[test]
+    fn running_returns_false_when_cancelled_before_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let jobs = Jobs::with_limits(dir.path(), Limits::default()).expect("open jobs");
+        let (t, is_new) = jobs
+            .start_owned("a", Kind::Write, dir.path(), &("k", 1), None)
+            .expect("start task");
+        assert!(is_new);
+        jobs.cancel(&t).expect("cancel queued file write");
+        let started = jobs.running(&t).expect("running check");
+        assert!(!started);
+        assert!(matches!(lock_or_recover(&t.record).phase, Phase::Queued));
     }
 }

@@ -244,21 +244,30 @@ impl Jobs {
         let mut retained_recovery_bytes = 0u64;
         let mut retained_oldest_ms = u64::MAX;
         let mut cleanup_pending = HashSet::new();
+        let mut ledger_count = 0usize;
         for entry in fs::read_dir(&root)? {
             let path = entry?.path();
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            if tasks.len() + tombstones.len() >= limits.ledger {
+            let record = load_validated_record(&path, &root, durability)?;
+            let id = record.task_id;
+            let is_expired = matches!(record.phase, Phase::Expired { .. });
+            if is_expired && !record.caller_id {
+                // Expired ephemeral records are queued for immediate reclamation by `cleanup()`
+                // and must not trigger `limits.ledger` rejection during startup.
+                cleanup_pending.insert(id);
+                tasks.insert(id, task(record));
+                continue;
+            }
+            if ledger_count >= limits.ledger {
                 return Err(Failure::new(
                     Code::CapacityExceeded,
                     "Task ledger exceeds configured capacity",
                     "Archive this state namespace before accepting new work.",
                 ));
             }
-            let record = load_validated_record(&path, &root, durability)?;
-            let id = record.task_id;
-            let is_expired = matches!(record.phase, Phase::Expired { .. });
+            ledger_count += 1;
             if is_expired && record.caller_id {
                 tombstones.insert(id, ExpiredTombstone::from_record(&record));
                 cleanup_pending.insert(id);
@@ -396,5 +405,41 @@ impl Jobs {
             lock_or_recover(&self.registry).ledger_len(),
             self.limits.ledger,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_reclaims_expired_ephemeral_records_before_ledger_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tasks_dir = dir.path().join("tasks");
+        fs::create_dir_all(&tasks_dir).expect("create tasks dir");
+        let limits = Limits {
+            ledger: 1,
+            ..Default::default()
+        };
+        for i in 0..2u8 {
+            let id = Uuid::new_v4();
+            let rec = Record {
+                version: 3,
+                owner: "a".into(),
+                task_id: id,
+                tool: Kind::Shell,
+                cwd: dir.path().to_path_buf(),
+                phase: Phase::Expired {},
+                submitted_ms: 1 + u64::from(i),
+                finished_ms: Some(2 + u64::from(i)),
+                fingerprint: format!("fp-{i}"),
+                caller_id: false,
+            };
+            let mut bytes = serde_json::to_vec(&rec).expect("serialize");
+            bytes.push(b'\n');
+            fs::write(tasks_dir.join(format!("{id}.json")), bytes).expect("write record");
+        }
+        let jobs = Jobs::with_limits(dir.path(), limits).expect("Jobs::open must reclaim expired");
+        assert_eq!(jobs.ledger_stats().0, 0);
     }
 }

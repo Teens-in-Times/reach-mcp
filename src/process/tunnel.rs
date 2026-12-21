@@ -129,9 +129,9 @@ async fn run_tunnel_attempt(
     let process = proc.process;
     let mut waiter =
         tokio::task::spawn_blocking(move || crate::windows_pty::wait_process(&process));
-    // Wait beyond ConnectTimeout (8s) before declaring connected; with
-    // ExitOnForwardFailure=yes, surviving past 9s means the tunnel is live
-    // even if the server printed a harmless banner on stderr.
+    // Heuristic liveness mark: wait beyond ConnectTimeout (8s) before reporting "connected".
+    // ConnectTimeout only bounds TCP establishment (not SSH auth or `-R` bind over a stalled
+    // handshake), so surviving past 9s with ExitOnForwardFailure=yes is a best-effort signal.
     let alive_mark = tokio::time::sleep(Duration::from_secs(9));
     tokio::pin!(alive_mark);
     let mut marked_connected = false;
@@ -198,15 +198,19 @@ async fn run_tunnel_attempt(
             (last, saw_forward_busy)
         })
     });
-    // Wait beyond ConnectTimeout (8s) before declaring connected; with
-    // ExitOnForwardFailure=yes, surviving past 9s means the tunnel is live
-    // even if the server printed a harmless banner on stderr.
+    // Heuristic liveness mark: wait beyond ConnectTimeout (8s) before reporting "connected".
+    // ConnectTimeout only bounds TCP establishment (not SSH auth or `-R` bind over a stalled
+    // handshake), so surviving past 9s with ExitOnForwardFailure=yes is a best-effort signal.
     let alive_mark = tokio::time::sleep(Duration::from_secs(9));
     tokio::pin!(alive_mark);
     let mut marked_connected = false;
     let exited = loop {
         tokio::select! {
-            result = child.wait() => break Some(result),
+            result = child.wait() => {
+                // Leader is already reaped; disarm to avoid signalling a recycled PGID.
+                owner.disarm();
+                break Some(result);
+            }
             _ = &mut alive_mark, if !marked_connected => {
                 marked_connected = true;
                 status.set("connected", None, false);
