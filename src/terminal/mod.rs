@@ -483,18 +483,58 @@ mod unit_tests {
         }))
         .unwrap();
         let start = std::time::Instant::now();
-        let rec = mgr.create("alice", d.path(), open_args).unwrap();
-        let elapsed = start.elapsed();
+        let mut rec = mgr.create("alice", d.path(), open_args).unwrap();
+        let pid = rec.proc_id();
+        // When the escaped setsid grandchild keeps stdout/stderr open, the exit thread waits up to
+        // 500ms before stopping pipe readers, which exceeds create()'s 120ms fast-exit probe.
+        while rec.state.active() || !rec.output_closed {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "escaped grandchild did not converge in time: state={:?}, output_closed={}",
+                rec.state,
+                rec.output_closed
+            );
+            let read = mgr
+                .read(
+                    "alice",
+                    serde_json::from_value(serde_json::json!({
+                        "id": pid,
+                        "view": "stream",
+                        "wait_ms": 1500
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            rec = read.terminal;
+            if rec.state.active() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
         assert!(
-            elapsed < Duration::from_secs(5),
-            "create took too long: {elapsed:?}"
+            start.elapsed() < Duration::from_secs(5),
+            "convergence took too long: {:?}",
+            start.elapsed()
         );
         assert_eq!(rec.state, State::Exited);
         assert!(
             rec.output_closed,
             "output_closed must converge to true even when escaped grandchild holds pipe"
         );
-        let text = rec
+        let full = mgr
+            .read(
+                "alice",
+                serde_json::from_value(serde_json::json!({
+                    "id": pid,
+                    "view": "stream",
+                    "cursor": 0,
+                    "wait_ms": 0
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let text = full
             .stream
             .as_ref()
             .and_then(|s| s.text.as_deref())
