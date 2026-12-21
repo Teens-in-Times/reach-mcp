@@ -189,13 +189,17 @@ impl LiveTail {
             let out_unread = s.stdout.total_bytes.saturating_sub(s.stdout.read_cursor) as usize;
             let err_unread = s.stderr.total_bytes.saturating_sub(s.stderr.read_cursor) as usize;
             let (out_cap, err_cap) = if out_unread > 0 && err_unread > 0 {
-                let half = (cap / 2).max(1);
-                if out_unread < half {
-                    (out_unread, cap.saturating_sub(out_unread).max(1))
-                } else if err_unread < half {
-                    (cap.saturating_sub(err_unread).max(1), err_unread)
+                if cap == 1 {
+                    (1, 0)
                 } else {
-                    (half, cap.saturating_sub(half).max(1))
+                    let half = (cap / 2).max(1);
+                    if out_unread < half {
+                        (out_unread, cap.saturating_sub(out_unread).max(1))
+                    } else if err_unread < half {
+                        (cap.saturating_sub(err_unread).max(1), err_unread)
+                    } else {
+                        (half, cap.saturating_sub(half).max(1))
+                    }
                 }
             } else if out_unread > 0 {
                 (cap, 0)
@@ -568,16 +572,21 @@ pub(crate) async fn run_sh(
     let mut timed_out = false;
     let mut cancelled = false;
     let exit_code = tokio::select! {
-        _ = async {
+        wait_res = async {
             if let Some(pid) = leader_pid {
-                let _ = super::tree::wait_leader_exited(pid).await;
+                super::tree::wait_leader_exited(pid).await
             } else {
-                std::future::pending::<()>().await;
+                std::future::pending::<std::io::Result<()>>().await
             }
         } => {
             // Leader is now a zombie (PGID pinned by kernel): terminate descendants first,
             // then reap the leader and disarm to prevent PID-reuse signalling.
-            owner.terminate();
+            match wait_res {
+                Ok(()) => owner.terminate(),
+                Err(e) => {
+                    eprintln!("reach-mcp: wait_leader_exited failed for sh: {e}; falling back to child.wait()");
+                }
+            }
             let status = child.wait().await.context("Failed waiting for command")?;
             owner.disarm();
             status.code()

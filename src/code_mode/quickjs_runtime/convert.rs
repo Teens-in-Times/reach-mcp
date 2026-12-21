@@ -172,11 +172,19 @@ fn catch_uncatchable_error_text<'js>(ctx: &Ctx<'js>) -> Option<&'static str> {
     if !caught.is_uncatchable_error() {
         return None;
     }
-    if let Some(e) = caught.as_exception()
-        && let Some(m) = e.message()
-        && host_bridge::is_oom_message(&m)
-    {
-        return Some(OOM_ERROR_TEXT);
+    if let Some(e) = caught.as_exception() {
+        match e.as_object().get::<_, Value<'js>>("message") {
+            Ok(v) => {
+                if let Some((m, _)) = value_to_js_string_checked(ctx, &v, 256).ok().flatten()
+                    && host_bridge::is_oom_message(&m)
+                {
+                    return Some(OOM_ERROR_TEXT);
+                }
+            }
+            Err(_) => {
+                let _ = ctx.catch();
+            }
+        }
     }
     Some(TERMINATED_ERROR_TEXT)
 }
@@ -228,14 +236,19 @@ pub(super) fn format_js_exception<'js>(ctx: &Ctx<'js>, exc: &Exception<'js>) -> 
 
 pub(super) fn format_exception_value<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> String {
     if val.is_uncatchable_error() {
-        if let Some(exc) = val.as_exception()
-            && let Ok(Some((m, _))) = exc
-                .as_object()
-                .get::<_, Value<'js>>("message")
-                .map(|v| value_to_js_string_checked(ctx, &v, 256).ok().flatten())
-            && host_bridge::is_oom_message(&m)
-        {
-            return OOM_ERROR_TEXT.to_string();
+        if let Some(exc) = val.as_exception() {
+            match exc.as_object().get::<_, Value<'js>>("message") {
+                Ok(v) => {
+                    if let Some((m, _)) = value_to_js_string_checked(ctx, &v, 256).ok().flatten()
+                        && host_bridge::is_oom_message(&m)
+                    {
+                        return OOM_ERROR_TEXT.to_string();
+                    }
+                }
+                Err(_) => {
+                    let _ = ctx.catch();
+                }
+            }
         }
         return TERMINATED_ERROR_TEXT.to_string();
     }

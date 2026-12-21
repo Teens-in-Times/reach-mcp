@@ -214,22 +214,29 @@ async fn run_tunnel_attempt(
             None::<u32>
         }
     };
+    let wait_leader = async {
+        #[cfg(not(windows))]
+        if let Some(pid) = leader_pid {
+            super::tree::wait_leader_exited(pid).await
+        } else {
+            std::future::pending::<std::io::Result<()>>().await
+        }
+        #[cfg(windows)]
+        {
+            let _ = leader_pid;
+            std::future::pending::<std::io::Result<()>>().await
+        }
+    };
+    tokio::pin!(wait_leader);
     let exited = loop {
         tokio::select! {
-            _ = async {
-                #[cfg(not(windows))]
-                if let Some(pid) = leader_pid {
-                    let _ = super::tree::wait_leader_exited(pid).await;
-                } else {
-                    std::future::pending::<()>().await;
+            wait_res = &mut wait_leader => {
+                match wait_res {
+                    Ok(()) => owner.terminate(),
+                    Err(e) => {
+                        eprintln!("reach-mcp: wait_leader_exited failed for tunnel: {e}; falling back to child.wait()");
+                    }
                 }
-                #[cfg(windows)]
-                {
-                    let _ = leader_pid;
-                    std::future::pending::<()>().await;
-                }
-            } => {
-                owner.terminate();
                 let result = child.wait().await;
                 #[cfg(not(windows))]
                 owner.disarm();

@@ -313,6 +313,7 @@
             } else if (typeof existingCwd === "string") {
               const trimmedCwd = apply(strTrim, existingCwd, []);
               copy.cwd = trimmedCwd === "" ? scopedDir : joinDir(scopedDir, trimmedCwd);
+              delete copy.dir;
             }
           } else if (existingCwd === undefined || existingCwd === null) {
             copy.cwd = scopedDir;

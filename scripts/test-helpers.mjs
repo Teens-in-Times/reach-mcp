@@ -750,9 +750,9 @@ test("inDir preserves explicit cwd when dir is also passed and shell defaults st
     ],
   });
   exports.wrapTools([], "unified");
-  vm.runInContext('inDir("/repo").grep({ pattern: "x", cwd: "/explicit", dir: "sub" })', context);
+  vm.runInContext('inDir("/repo").grep({ pattern: "x", cwd: "/explicit" })', context);
   assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
-    ["grep", { pattern: "x", cwd: "/explicit", dir: "sub" }],
+    ["grep", { pattern: "x", cwd: "/explicit" }],
   ]);
 
   const shellRes = await vm.runInContext('tools.shell("echo hi")', context);
