@@ -132,11 +132,14 @@ fn acquire_file_lock_waits_and_acquires_after_release() {
     let target = d.path().join("credentials.json");
     let guard = acquire_file_lock(&target, "busy").unwrap();
     assert!(lock_path_for(&target).exists());
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(0);
     let target_clone = target.clone();
     let handle = std::thread::spawn(move || {
+        ready_tx.send(()).unwrap();
         let _g = acquire_file_lock(&target_clone, "busy").unwrap();
     });
-    std::thread::sleep(std::time::Duration::from_millis(40));
+    ready_rx.recv().unwrap();
+    std::thread::yield_now();
     drop(guard);
     handle.join().unwrap();
 }

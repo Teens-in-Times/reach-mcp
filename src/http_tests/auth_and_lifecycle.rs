@@ -31,7 +31,7 @@ async fn stateless_discovery_five_tool_surface_annotations_and_scope_enforcement
         "{instr}"
     );
 
-    // Full scope exposes ONLY the 5-tool Code Mode surface with exact readOnlyHint annotations.
+    // Full scope exposes ONLY the 4-tool Code Mode surface with exact readOnlyHint annotations.
     let (_, listed, _) = rpc(&f, Some(&code_full), "tools/list", json!({})).await;
     let tools_arr = listed["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools_arr
@@ -748,14 +748,18 @@ async fn wait_list_defaults_to_active_only_and_include_closed_shows_history() {
     let active_list = tool(&f, &f.a, "Wait", json!({})).await;
     assert!(result_text(&active_list).contains(&bg_pid), "{active_list}");
 
-    // Cancel the proc and wait briefly for exit state to settle.
+    // Cancel the proc and poll default Wait({}) until exit state settles.
     let cancel_res = tool(&f, &f.a, "Cancel", json!({"id": bg_pid})).await;
     assert_eq!(cancel_res["result"]["isError"], false, "{cancel_res}");
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-
-    // Default Wait({}) must omit closed procs; Wait({ include_closed: true }) must show them.
-    let after_close = tool(&f, &f.a, "Wait", json!({})).await;
-    let after_text = result_text(&after_close);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let after_text = loop {
+        let after_close = tool(&f, &f.a, "Wait", json!({})).await;
+        let text = result_text(&after_close);
+        if !text.contains(&bg_pid) || std::time::Instant::now() >= deadline {
+            break text;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
     assert!(
         !after_text.contains(&bg_pid),
         "default Wait({{}}) should only return active procs, got:\n{after_text}"

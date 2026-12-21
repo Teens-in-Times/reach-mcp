@@ -231,8 +231,7 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
         .await
         .unwrap();
     assert_eq!(faf.status, CellStatus::Yielded);
-    tokio::time::sleep(Duration::from_millis(450)).await;
-    for _ in 0..40 {
+    for _ in 0..50 {
         if env.hand.jobs.active_count() == 0 {
             break;
         }

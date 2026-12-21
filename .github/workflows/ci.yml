@@ -70,8 +70,8 @@ jobs:
       - name: Clippy (no default features, js-quickjs only)
         run: cargo clippy --locked --no-default-features --features js-quickjs --all-targets -- -D warnings
 
-      - name: Test lib (no default features, js-quickjs only)
-        run: cargo test --locked --no-default-features --features js-quickjs --lib
+      - name: Test lib & integration (no default features, js-quickjs only)
+        run: cargo test --locked --no-default-features --features js-quickjs --lib --test code_mode_worker --test arch_fitness
 
   rust-windows:
     name: Rust (Windows, ConPTY + QuickJS + V8)
@@ -100,8 +100,8 @@ jobs:
       - name: Test (Windows, ConPTY PTY + background stdio)
         run: cargo test --locked
 
-      - name: Test code_mode_worker (Windows, js-v8)
-        run: cargo test --locked --features js-v8 --test code_mode_worker
+      - name: Test code_mode_worker, v2_core_contract & dual_engine (Windows, js-v8)
+        run: cargo test --locked --features js-v8 --test code_mode_worker --test v2_core_contract --lib dual_engine
 
   rust-v8-check:
     name: Rust (Linux, V8)
@@ -134,3 +134,6 @@ jobs:
 
       - name: Test dual_engine lib tests (js-v8)
         run: cargo test --locked --features js-v8 --lib dual_engine
+
+      - name: Test code_mode_worker & dual_engine (no default features, js-v8 only)
+        run: cargo test --locked --no-default-features --features js-v8 --test code_mode_worker --lib dual_engine

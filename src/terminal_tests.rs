@@ -181,11 +181,37 @@ async fn windows_pty_interactive_keys_input_retry_gaps_idle_and_restart() {
     assert!(st.end_cursor > 0);
     assert!(st.text.is_some());
     assert!(st.data_base64.is_none());
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    m.sweep();
+    let idle_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        m.sweep();
+        if matches!(
+            m.list("a").first().map(|r| r.state),
+            Some(State::IdleExpired | State::Exited | State::Closed)
+        ) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < idle_deadline,
+            "terminal did not close after sweep"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     closed(&m, id).await;
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    m.sweep();
+    let expire_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        m.sweep();
+        if m.list("a")
+            .first()
+            .is_some_and(|r| r.state == State::IdleExpired)
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < expire_deadline,
+            "terminal did not transition to IdleExpired"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(m.read("a", args(json!({"id": pid(id)}))).await.is_err());
     assert_eq!(m.list("a")[0].state, State::IdleExpired);
     m.shutdown();

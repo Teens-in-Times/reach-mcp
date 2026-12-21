@@ -44,6 +44,10 @@ jobs:
           Write-Output "version=$ver" >> $env:GITHUB_OUTPUT
           Write-Host "Release version: $ver"
 
+      # Note: Intentionally staged inline rather than calling scripts/build-windows-release.ps1
+      # because that helper only builds QuickJS (no -Features js-v8 flag), rejects an existing
+      # destination dir, copies legacy docs (refactor-v0.3.md, local-mode-design.md), and emits
+      # a per-OS SHA256SUMS.txt instead of the combined checksums file built in the release job.
       - name: Build and stage QuickJS release
         shell: pwsh
         run: |

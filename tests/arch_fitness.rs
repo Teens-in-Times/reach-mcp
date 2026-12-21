@@ -1,4 +1,4 @@
-//! Pure-`std` architecture fitness tests enforcing Reach MCP v1.1.0 invariants.
+//! Pure-`std` architecture fitness tests enforcing Reach MCP v2.0.x invariants.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -52,7 +52,7 @@ fn is_excluded_from_dag_scan(rel: &str) -> bool {
 }
 
 fn is_excluded_from_prod_scan(rel: &str) -> bool {
-    rel.starts_with("windows_pty/") || is_excluded_from_dag_scan(rel)
+    is_excluded_from_dag_scan(rel)
 }
 
 fn is_inline_test_mod_header(lines: &[&str], idx: usize) -> bool {
@@ -599,7 +599,7 @@ fn arch_no_prod_unwrap() {
         let stripped = strip_comments_and_strings(&prod);
         let non_test = strip_cfg_test_items(&stripped);
         for (idx, line) in non_test.lines().enumerate() {
-            if line.contains(".unwrap()") {
+            if line.contains(".unwrap()") || line.contains(".unwrap_unchecked(") {
                 violations.push(format!("src/{rel}:{}: {}", idx + 1, line.trim()));
             }
         }
@@ -607,7 +607,39 @@ fn arch_no_prod_unwrap() {
 
     assert!(
         violations.is_empty(),
-        "production `.unwrap()` calls are forbidden:\n{}",
+        "production `.unwrap()` / `.unwrap_unchecked(` calls are forbidden:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn arch_js_file_line_budget() {
+    let js_dir = src_root().join("code_mode/js");
+    if !js_dir.is_dir() {
+        return;
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(&js_dir)
+        .expect("failed to read src/code_mode/js")
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("js"))
+        .collect();
+    entries.sort();
+
+    let mut violations = Vec::new();
+    for path in entries {
+        let rel = rel_posix(&src_root(), &path);
+        let content = fs::read_to_string(&path).expect("failed to read JS runtime file");
+        let line_count = content.lines().count();
+        if line_count > PROD_LINE_BUDGET {
+            violations.push(format!(
+                "src/{rel}: {line_count} lines (limit {PROD_LINE_BUDGET})"
+            ));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "JS runtime file line budget violations:\n{}",
         violations.join("\n")
     );
 }
