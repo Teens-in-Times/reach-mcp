@@ -276,9 +276,7 @@ impl Jobs {
             let is_shell = record.tool == Kind::Shell;
             let when = record.finished_ms.unwrap_or(record.submitted_ms);
             let t = task(record);
-            if is_expired {
-                cleanup_pending.insert(id);
-            } else {
+            {
                 let has_rec = crate::journal::exists(&recovery_root, id);
                 t.recovery.store(has_rec, Ordering::Release);
                 let rec_bytes = if has_rec {

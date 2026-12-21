@@ -71,12 +71,20 @@ impl OutputBuffer {
         self.cell_capped = true;
     }
 
+    #[cfg(test)]
     pub(crate) fn drain(
         &mut self,
         max_tokens: usize,
         spill: SpillCallback<'_>,
     ) -> (Vec<OutputItem>, bool) {
         drain_budgeted(&mut self.buffer, max_tokens, self.cell_capped, spill)
+    }
+
+    /// Move all buffered items out without applying token or image-count truncation.
+    /// Used by deferred-spill delivery so images 9..=16 and `cell_capped` are never dropped.
+    pub(super) fn drain_raw(&mut self) -> (Vec<OutputItem>, bool) {
+        let items: Vec<OutputItem> = self.buffer.drain(..).collect();
+        (items, self.cell_capped)
     }
 
     pub(super) fn restore_front(&mut self, items: Vec<OutputItem>) {

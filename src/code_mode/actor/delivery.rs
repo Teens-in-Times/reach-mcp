@@ -4,10 +4,10 @@ use crate::{
     audit::telemetry::CellOutcome,
     code_mode::{
         common, output,
-        store::{SpillCommit, rollback_spill_commit, spill_text_entry, spill_text_entry_reversible},
+        store::{SpillCommit, rollback_spill_commit, spill_text_entry_reversible},
         types::{
-            CellOutput, CellStatus, CellSummary, MAX_IMAGES_PER_RESPONSE, MAX_RECENT_CLOSED_CELLS,
-            PendingObserver, encode_cell_status,
+            CellOutput, CellStatus, CellSummary, MAX_RECENT_CLOSED_CELLS, PendingObserver,
+            encode_cell_status,
         },
     },
     process::{LiveTail, LiveTailSnapshot},
@@ -24,19 +24,7 @@ const LIVE_TAIL_DELTA_BYTES: usize = 1024;
 type PendingSpill = SpillCommit;
 
 fn drain_raw_snapshot(out: &mut output::OutputBuffer) -> (Vec<common::OutputItem>, bool) {
-    let (mut raw_items, first_trunc) = out.drain(usize::MAX / 4, None);
-    let first_img_count = raw_items
-        .iter()
-        .filter(|i| matches!(i, common::OutputItem::Image { .. }))
-        .count();
-    let runtime_truncated = if first_img_count >= MAX_IMAGES_PER_RESPONSE {
-        let (mut more, second_trunc) = out.drain(usize::MAX / 4, None);
-        raw_items.append(&mut more);
-        second_trunc
-    } else {
-        first_trunc
-    };
-    (raw_items, runtime_truncated)
+    out.drain_raw()
 }
 
 fn drain_snapshot_with_deferred_spill(
@@ -78,23 +66,52 @@ impl CellActor {
         }
     }
 
-    pub(super) fn drain_with_spill(
+    pub(super) fn drain_snapshot_deferred(
         &mut self,
         max_tokens: usize,
-    ) -> (Vec<common::OutputItem>, bool) {
-        let stores = Arc::clone(&self.stores);
-        let store_key = self.store_key.clone();
-        let hand = Arc::clone(&self.hand);
-        let inject_tx = self.terminal.is_none().then(|| self.cmd_tx.clone());
-        let mut cb = move |raw: &str| {
-            let (key, val, bytes) = spill_text_entry(&stores, &store_key, raw)?;
-            hand.audit().telemetry().record_spill_to_store();
-            if let Some(ref tx) = inject_tx {
-                tx.send_inject_spill_nonblocking(key.clone(), val, bytes);
-            }
-            Some(key)
-        };
-        self.out.drain(max_tokens, Some(&mut cb))
+    ) -> (
+        Vec<common::OutputItem>,
+        bool,
+        Option<PendingSpill>,
+        Vec<common::OutputItem>,
+        bool,
+    ) {
+        let (raw_items, runtime_truncated) = drain_raw_snapshot(&mut self.out);
+        let (items, truncated, pending_spill) = drain_snapshot_with_deferred_spill(
+            &self.stores,
+            &self.store_key,
+            &raw_items,
+            runtime_truncated,
+            max_tokens,
+        );
+        (
+            items,
+            truncated,
+            pending_spill,
+            raw_items,
+            runtime_truncated,
+        )
+    }
+
+    pub(super) fn commit_pending_spill(&self, pending: Option<PendingSpill>) {
+        if let Some(p) = pending {
+            self.commit_spill(p);
+        }
+    }
+
+    pub(super) fn rollback_pending_spill(
+        &mut self,
+        pending: Option<PendingSpill>,
+        raw_items: Vec<common::OutputItem>,
+        runtime_truncated: bool,
+    ) {
+        if let Some(p) = pending {
+            rollback_spill_commit(&self.stores, &self.store_key, p);
+        }
+        self.out.restore_front(raw_items);
+        if runtime_truncated {
+            self.out.mark_truncated();
+        }
     }
 
     pub(super) fn snapshot_live_tail(&self) -> Option<LiveTailSnapshot> {
@@ -283,7 +300,8 @@ impl CellActor {
         if let Some(obs) = self.observer.take()
             && !obs.reply.is_closed()
         {
-            let (items, truncated) = self.drain_with_spill(obs.max_tokens);
+            let (items, truncated, pending_spill, raw_items, runtime_truncated) =
+                self.drain_snapshot_deferred(obs.max_tokens);
             let bytes = items_byte_len(&items);
             was_truncated = truncated;
             if obs
@@ -299,10 +317,13 @@ impl CellActor {
                 })
                 .is_ok()
             {
+                self.commit_pending_spill(pending_spill);
                 self.hand
                     .audit()
                     .telemetry()
                     .record_cell_output_bytes((bytes) as u64);
+            } else {
+                self.rollback_pending_spill(pending_spill, raw_items, runtime_truncated);
             }
         }
         let final_status = self
@@ -336,7 +357,8 @@ impl CellActor {
         }
         let mut was_truncated = false;
         if let Some(reply) = reply {
-            let (items, truncated) = self.drain_with_spill(max_tokens);
+            let (items, truncated, pending_spill, raw_items, runtime_truncated) =
+                self.drain_snapshot_deferred(max_tokens);
             let bytes = items_byte_len(&items);
             was_truncated = truncated;
             if reply
@@ -351,10 +373,13 @@ impl CellActor {
                 })
                 .is_ok()
             {
+                self.commit_pending_spill(pending_spill);
                 self.hand
                     .audit()
                     .telemetry()
                     .record_cell_output_bytes((bytes) as u64);
+            } else {
+                self.rollback_pending_spill(pending_spill, raw_items, runtime_truncated);
             }
         }
         self.record_terminal_outcome(status, was_truncated);
@@ -380,8 +405,13 @@ mod tests {
 
         let (raw_items, runtime_truncated) = drain_raw_snapshot(&mut out);
         assert!(!runtime_truncated);
-        let (items, truncated, pending) =
-            drain_snapshot_with_deferred_spill(&stores, "cred-rb", &raw_items, runtime_truncated, 80);
+        let (items, truncated, pending) = drain_snapshot_with_deferred_spill(
+            &stores,
+            "cred-rb",
+            &raw_items,
+            runtime_truncated,
+            80,
+        );
         assert!(truncated);
         let Some(pending) = pending else {
             panic!("expected pending spill");
@@ -414,5 +444,39 @@ mod tests {
             }
             _ => panic!("expected text item"),
         }
+    }
+
+    #[test]
+    fn drain_raw_snapshot_preserves_all_ten_images_and_truncated_flag() {
+        let mut out = crate::code_mode::output::OutputBuffer::default();
+        for i in 0..10 {
+            out.push(common::OutputItem::Image {
+                mime_type: "image/png".to_string(),
+                data: format!("img{i}"),
+                bytes: 4,
+            });
+        }
+        let (items, runtime_truncated) = drain_raw_snapshot(&mut out);
+        assert_eq!(items.len(), 10);
+        assert!(!runtime_truncated);
+        let stores = Arc::new(std::sync::Mutex::new(
+            crate::code_mode::store::StoreRegistry::default(),
+        ));
+        let (delivered, delivered_trunc, _) = drain_snapshot_with_deferred_spill(
+            &stores,
+            "cred-img",
+            &items,
+            runtime_truncated,
+            usize::MAX / 4,
+        );
+        assert_eq!(delivered.len(), 8);
+        assert!(delivered_trunc);
+        out.restore_front(items);
+        if runtime_truncated {
+            out.mark_truncated();
+        }
+        let (restored, restored_trunc) = drain_raw_snapshot(&mut out);
+        assert_eq!(restored.len(), 10);
+        assert!(!restored_trunc);
     }
 }

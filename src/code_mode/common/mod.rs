@@ -4,7 +4,10 @@ mod js_wrap;
 mod validate;
 
 #[cfg(any(test, feature = "js-quickjs", feature = "js-v8"))]
-pub(crate) use js_wrap::{wrap_cell_expression_fn, wrap_cell_statement_fn};
+pub(crate) use js_wrap::{
+    format_syntax_error_with_location, parse_quickjs_syntax_location, wrap_cell_expression_fn,
+    wrap_cell_statement_fn,
+};
 pub(crate) use validate::*;
 
 use super::schema::ToolSpecEntry;

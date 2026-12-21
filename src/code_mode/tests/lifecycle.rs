@@ -231,6 +231,14 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
         .await
         .unwrap();
     assert_eq!(faf.status, CellStatus::Yielded);
+    // Ensure the background shell job actually started (or already finished) before
+    // asserting that it is cancelled/reaped after the cell exits.
+    for _ in 0..10 {
+        if env.hand.jobs.active_count() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     for _ in 0..50 {
         if env.hand.jobs.active_count() == 0 {
             break;

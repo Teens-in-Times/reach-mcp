@@ -202,13 +202,13 @@ async fn windows_pty_interactive_keys_input_retry_gaps_idle_and_restart() {
         m.sweep();
         if m.list("a")
             .first()
-            .is_some_and(|r| r.state == State::IdleExpired)
+            .is_some_and(|r| r.state == State::IdleExpired && r.output_expired)
         {
             break;
         }
         assert!(
             std::time::Instant::now() < expire_deadline,
-            "terminal did not transition to IdleExpired"
+            "terminal did not transition to IdleExpired with output_expired"
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

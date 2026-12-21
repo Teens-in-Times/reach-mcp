@@ -476,7 +476,6 @@ fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     end
 }
 
-
 struct BoundedWriter {
     buf: String,
     limit: usize,

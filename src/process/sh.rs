@@ -67,7 +67,13 @@ impl LiveTailRing {
         let start_idx = self.ring.len().saturating_sub(available);
         let base_cursor = self.total_bytes.saturating_sub(available as u64);
         let mut take = available.min(max_bytes.max(1));
-        let mut raw: Vec<u8> = self.ring.iter().skip(start_idx).take(take).copied().collect();
+        let mut raw: Vec<u8> = self
+            .ring
+            .iter()
+            .skip(start_idx)
+            .take(take)
+            .copied()
+            .collect();
         let mut lead = 0usize;
         if jumped_mid_stream {
             while lead < raw.len().min(3) && (raw[lead] & 0xC0) == 0x80 {
@@ -91,7 +97,13 @@ impl LiveTailRing {
             let target = (lead + needed).min(available);
             if target > take {
                 take = target;
-                raw = self.ring.iter().skip(start_idx).take(take).copied().collect();
+                raw = self
+                    .ring
+                    .iter()
+                    .skip(start_idx)
+                    .take(take)
+                    .copied()
+                    .collect();
                 trimmed = trim_incomplete_utf8_tail(&raw[lead..]);
                 held_back = raw.len().saturating_sub(lead + trimmed.len());
             }
@@ -174,12 +186,29 @@ impl LiveTail {
         let idle = s.last_output_at.elapsed().as_secs();
         if has_unread {
             let cap = max_bytes.max(1);
-            let (out_delta, out_stuck) = s.stdout.read_delta(cap, idle);
-            let remaining = out_delta
-                .as_deref()
-                .map_or(cap, |d| cap.saturating_sub(d.len()));
-            let (err_delta, err_stuck) = if remaining > 0 || out_delta.is_none() {
-                s.stderr.read_delta(remaining.max(1), idle)
+            let out_unread = s.stdout.total_bytes.saturating_sub(s.stdout.read_cursor) as usize;
+            let err_unread = s.stderr.total_bytes.saturating_sub(s.stderr.read_cursor) as usize;
+            let (out_cap, err_cap) = if out_unread > 0 && err_unread > 0 {
+                let half = (cap / 2).max(1);
+                if out_unread < half {
+                    (out_unread, cap.saturating_sub(out_unread).max(1))
+                } else if err_unread < half {
+                    (cap.saturating_sub(err_unread).max(1), err_unread)
+                } else {
+                    (half, cap.saturating_sub(half).max(1))
+                }
+            } else if out_unread > 0 {
+                (cap, 0)
+            } else {
+                (0, cap)
+            };
+            let (out_delta, out_stuck) = if out_cap > 0 {
+                s.stdout.read_delta(out_cap, idle)
+            } else {
+                (None, false)
+            };
+            let (err_delta, err_stuck) = if err_cap > 0 {
+                s.stderr.read_delta(err_cap, idle)
             } else {
                 (None, false)
             };
@@ -195,7 +224,7 @@ impl LiveTail {
                 (None, Some(e)) => Some(e),
                 (None, None) => None,
             };
-            let stuck_idle = out_stuck || err_stuck;
+            let stuck_idle = out_stuck || err_stuck || idle >= IDLE_STUCK_SECS;
             let idle_warning = (stuck_idle && delta.is_none()).then(|| {
                 format!(
                     "no new output for {idle}s — may be waiting for stdin or stuck; Cancel(id) or use proc_open(pty:true)"
@@ -387,8 +416,24 @@ fn cancel_pipe_io(raw_handle: usize) {
 }
 
 #[cfg(windows)]
+struct DrainHandleGuard {
+    reader: Option<std::fs::File>,
+    handle_slot: Arc<Mutex<Option<usize>>>,
+}
+
+#[cfg(windows)]
+impl Drop for DrainHandleGuard {
+    fn drop(&mut self) {
+        // Clear the handle slot before dropping `reader` even during panic unwinding,
+        // preventing `CancelIoEx` from ever targeting a recycled Windows HANDLE.
+        *lock_or_recover(&self.handle_slot) = None;
+        let _ = self.reader.take();
+    }
+}
+
+#[cfg(windows)]
 fn drain_blocking(
-    mut reader: std::fs::File,
+    reader: std::fs::File,
     live_tail: Option<Arc<LiveTail>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     handle_slot: Arc<Mutex<Option<usize>>>,
@@ -397,6 +442,13 @@ fn drain_blocking(
 ) {
     use std::io::Read;
     use std::sync::atomic::Ordering;
+    let mut guard = DrainHandleGuard {
+        reader: Some(reader),
+        handle_slot,
+    };
+    let Some(reader) = guard.reader.as_mut() else {
+        return;
+    };
     let mut chunk = [0u8; 16384];
     loop {
         if stop.load(Ordering::Acquire) {
@@ -411,8 +463,7 @@ fn drain_blocking(
                 lock_or_recover(&acc).push(&chunk[..n], live_tail.as_deref(), is_stderr);
             }
             Err(e)
-                if e.kind() == std::io::ErrorKind::BrokenPipe
-                    || stop.load(Ordering::Acquire) =>
+                if e.kind() == std::io::ErrorKind::BrokenPipe || stop.load(Ordering::Acquire) =>
             {
                 break;
             }
@@ -422,8 +473,6 @@ fn drain_blocking(
             }
         }
     }
-    // Clear the handle slot before `reader` drops so `CancelIoEx` cannot target a recycled handle.
-    *lock_or_recover(&handle_slot) = None;
 }
 
 #[cfg(not(windows))]
@@ -515,20 +564,30 @@ pub(crate) async fn run_sh(
         ))
     });
 
+    let leader_pid = owner.pgid();
     let mut timed_out = false;
     let mut cancelled = false;
     let exit_code = tokio::select! {
-        status = child.wait() => {
-            // Leader is already reaped; disarm to avoid signalling a recycled PGID.
+        _ = async {
+            if let Some(pid) = leader_pid {
+                let _ = super::tree::wait_leader_exited(pid).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {
+            // Leader is now a zombie (PGID pinned by kernel): terminate descendants first,
+            // then reap the leader and disarm to prevent PID-reuse signalling.
+            owner.terminate();
+            let status = child.wait().await.context("Failed waiting for command")?;
             owner.disarm();
-            let st = status.context("Failed waiting for command")?;
-            st.code()
+            status.code()
         }
         _ = cancel.cancelled() => {
             cancelled = true;
             owner.terminate();
             let _ = child.kill().await;
             let _ = child.wait().await;
+            owner.disarm();
             None
         }
         _ = tokio::time::sleep(Duration::from_secs(req.timeout_s)) => {
@@ -536,10 +595,10 @@ pub(crate) async fn run_sh(
             owner.terminate();
             let _ = child.kill().await;
             let _ = child.wait().await;
+            owner.disarm();
             None
         }
     };
-    owner.terminate();
     if let Some(h) = stdin_task {
         h.abort();
         let _ = h.await;
@@ -651,10 +710,24 @@ pub(crate) async fn run_sh(
     let out_slot_w = Arc::clone(&out_slot);
     let err_slot_w = Arc::clone(&err_slot);
     let out_handle = tokio::task::spawn_blocking(move || {
-        drain_blocking(spawned.stdout, out_lt, out_stop, out_slot_w, out_acc_w, false)
+        drain_blocking(
+            spawned.stdout,
+            out_lt,
+            out_stop,
+            out_slot_w,
+            out_acc_w,
+            false,
+        )
     });
     let err_handle = tokio::task::spawn_blocking(move || {
-        drain_blocking(spawned.stderr, live_tail, err_stop, err_slot_w, err_acc_w, true)
+        drain_blocking(
+            spawned.stderr,
+            live_tail,
+            err_stop,
+            err_slot_w,
+            err_acc_w,
+            true,
+        )
     });
 
     let process = spawned.process;
@@ -686,22 +759,34 @@ pub(crate) async fn run_sh(
 
     let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let (out_res, err_res) = tokio::join!(
-        tokio::time::timeout_at(drain_deadline, out_handle),
-        tokio::time::timeout_at(drain_deadline, err_handle),
+        tokio::time::timeout_at(drain_deadline, &mut out_handle),
+        tokio::time::timeout_at(drain_deadline, &mut err_handle),
     );
     if out_res.is_err() || err_res.is_err() {
         drain_stop.store(true, std::sync::atomic::Ordering::Release);
-        if out_res.is_err() {
-            let slot = lock_or_recover(&out_slot);
-            if let Some(raw) = *slot {
-                cancel_pipe_io(raw);
+        let mut out_pending = out_res.is_err();
+        let mut err_pending = err_res.is_err();
+        for _ in 0..3 {
+            if out_pending {
+                let slot = lock_or_recover(&out_slot);
+                if let Some(raw) = *slot {
+                    cancel_pipe_io(raw);
+                } else {
+                    out_pending = false;
+                }
             }
-        }
-        if err_res.is_err() {
-            let slot = lock_or_recover(&err_slot);
-            if let Some(raw) = *slot {
-                cancel_pipe_io(raw);
+            if err_pending {
+                let slot = lock_or_recover(&err_slot);
+                if let Some(raw) = *slot {
+                    cancel_pipe_io(raw);
+                } else {
+                    err_pending = false;
+                }
             }
+            if !out_pending && !err_pending {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
     let mut out_buf = std::mem::replace(&mut *lock_or_recover(&out_acc), StreamBuf::new());
@@ -814,5 +899,61 @@ mod tests {
         assert!(out.starts_with("HEAD_MARKER\n"));
         assert!(out.contains("bytes omitted from capture"));
         assert!(out.ends_with("\nTAIL_CRASH_ERROR: boom\n"));
+    }
+}
+
+#[cfg(test)]
+mod rework_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_sh_background_grandchild_returns_fast_without_drain_hang() {
+        let start = std::time::Instant::now();
+        let req = ShRequest {
+            cwd: std::env::temp_dir(),
+            command: Some("sleep 60 & echo done".to_string()),
+            argv: None,
+            env: BTreeMap::new(),
+            stdin: None,
+            shell: None,
+            timeout_s: 10,
+        };
+        let cancel = CancellationToken::new();
+        let pool = Arc::new(PwshPool::new(ShellKind::Bash, ExecLimits::default()));
+        let outcome = run_sh(
+            req,
+            ShellKind::Bash,
+            ExecLimits::default(),
+            pool,
+            cancel,
+            None,
+        )
+        .await
+        .expect("run_sh should succeed");
+        assert_eq!(outcome.exit_code, Some(0));
+        assert!(
+            String::from_utf8_lossy(&outcome.stdout_raw).contains("done"),
+            "stdout={:?}",
+            String::from_utf8_lossy(&outcome.stdout_raw)
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "took {:?}, expected fast PGID cleanup",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn live_tail_splits_stdout_and_stderr_fairly() {
+        let tail = LiveTail::new();
+        let big_out = "a".repeat(200);
+        let big_err = "e".repeat(200);
+        tail.push_stream(big_out.as_bytes(), false);
+        tail.push_stream(big_err.as_bytes(), true);
+        let snap = tail.read_delta(100);
+        let delta = snap.delta.expect("expected combined delta");
+        assert!(delta.contains('a'), "expected stdout bytes in {delta:?}");
+        assert!(delta.contains('e'), "expected stderr bytes in {delta:?}");
     }
 }

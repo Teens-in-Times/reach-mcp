@@ -24,8 +24,20 @@ pub(in crate::terminal::session) fn spawn(
     // Drain output before spawning: ConPTY creation/startup can issue terminal queries.
     let (sender, responses, receiver) = input_channel();
     let stop_reading = Arc::new(AtomicBool::new(false));
-    spawn_output_thread(s.clone(), reader, responses, stop_reading.clone())?;
-    spawn_input_thread(writer, receiver)?;
+    #[cfg(not(windows))]
+    let poll_fd = pair.master.as_raw_fd().and_then(unix_kill::dup_fd);
+    spawn_output_thread(
+        s.clone(),
+        reader,
+        #[cfg(not(windows))]
+        poll_fd,
+        responses,
+        stop_reading.clone(),
+    )?;
+    if let Err(e) = spawn_input_thread(writer, receiver) {
+        stop_reading.store(true, Ordering::Release);
+        return Err(e.into());
+    }
     let child = match pair.slave.spawn_command(command) {
         Ok(c) => c,
         Err(e) => {

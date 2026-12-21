@@ -77,6 +77,7 @@ impl Controls {
 pub(super) fn spawn_output_thread(
     read_session: Arc<Session>,
     mut reader: Box<dyn Read + Send>,
+    #[cfg(not(windows))] poll_fd: Option<std::os::unix::io::OwnedFd>,
     responses: ResponseSender,
     stop_reading: Arc<AtomicBool>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
@@ -88,6 +89,32 @@ pub(super) fn spawn_output_thread(
             loop {
                 if stop_reading.load(Ordering::Acquire) {
                     return;
+                }
+                #[cfg(not(windows))]
+                if let Some(ref fd) = poll_fd {
+                    use std::os::unix::io::AsRawFd;
+                    match unix_kill::wait_readable(fd.as_raw_fd(), 50) {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(e) => {
+                            if stop_reading.load(Ordering::Acquire) {
+                                return;
+                            }
+                            if e.kind() != std::io::ErrorKind::BrokenPipe {
+                                read_session.update(|r| {
+                                    r.error = Some(Failure::new(
+                                        Code::Internal,
+                                        e.to_string(),
+                                        "Inspect the process and reopen if needed.",
+                                    ));
+                                });
+                            }
+                            break;
+                        }
+                    }
+                    if stop_reading.load(Ordering::Acquire) {
+                        return;
+                    }
                 }
                 match reader.read(&mut b) {
                     Ok(0) => break,

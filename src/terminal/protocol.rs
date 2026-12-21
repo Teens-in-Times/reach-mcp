@@ -289,8 +289,7 @@ mod tests {
         assert!(!ended_cr3);
 
         // Paste mode clears state and never rewrites.
-        let (r4, ended_cr4) =
-            normalize_windows_conpty_text_stateful(true, true, true, "\n", true);
+        let (r4, ended_cr4) = normalize_windows_conpty_text_stateful(true, true, true, "\n", true);
         assert_eq!(r4, None);
         assert!(!ended_cr4);
     }

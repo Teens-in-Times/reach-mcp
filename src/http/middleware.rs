@@ -365,10 +365,12 @@ fn check_unauth_rate_limit(guard: &Guard, ip: std::net::IpAddr) -> Option<u64> {
     res
 }
 
-fn last_auth_sweep_map() -> &'static Mutex<Vec<(std::sync::Weak<Mutex<HashMap<String, VecDeque<Instant>>>>, Instant)>> {
-    static SWEEPS: std::sync::OnceLock<
-        Mutex<Vec<(std::sync::Weak<Mutex<HashMap<String, VecDeque<Instant>>>>, Instant)>>,
-    > = std::sync::OnceLock::new();
+type AuthSweepKey = std::sync::Weak<Mutex<HashMap<String, VecDeque<Instant>>>>;
+type AuthSweepEntry = (AuthSweepKey, Instant);
+type AuthSweepMap = Mutex<Vec<AuthSweepEntry>>;
+
+fn last_auth_sweep_map() -> &'static AuthSweepMap {
+    static SWEEPS: std::sync::OnceLock<AuthSweepMap> = std::sync::OnceLock::new();
     SWEEPS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
@@ -697,7 +699,9 @@ mod rate_limit_tests {
         let now = Instant::now();
         let window = Duration::from_secs(60);
         let ip1 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 0, 0, 0, 1));
-        let ip2 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 0xffff, 0xffff, 0xffff, 0xfffe));
+        let ip2 = IpAddr::V6(Ipv6Addr::new(
+            0x2001, 0xdb8, 1, 2, 0xffff, 0xffff, 0xffff, 0xfffe,
+        ));
         let other = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 3, 0, 0, 0, 1));
 
         assert!(limiter.check(ip1, now, window, 1).is_none());

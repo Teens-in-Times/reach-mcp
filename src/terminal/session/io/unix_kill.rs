@@ -32,8 +32,20 @@ type Nfds = std::ffi::c_ulong;
 type Nfds = std::ffi::c_uint;
 
 unsafe extern "C" {
+    fn dup(oldfd: c_int) -> c_int;
     fn kill(pid: c_int, sig: c_int) -> c_int;
     fn poll(fds: *mut PollFd, nfds: Nfds, timeout: c_int) -> c_int;
+}
+
+pub(super) fn dup_fd(fd: RawFd) -> Option<std::os::unix::io::OwnedFd> {
+    use std::os::unix::io::FromRawFd;
+    // SAFETY: `dup` returns either -1 on error or a fresh owned file descriptor.
+    let cloned = unsafe { dup(fd) };
+    if cloned >= 0 {
+        Some(unsafe { std::os::unix::io::OwnedFd::from_raw_fd(cloned) })
+    } else {
+        None
+    }
 }
 
 /// Wait until `fd` is readable (or hung up / errored) up to `timeout_ms`.

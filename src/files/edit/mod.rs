@@ -554,13 +554,16 @@ fn plan_single_file_edit(
         (Some(edits), None, false, None, None) => {
             let all_ranges = edits.iter().all(|op| {
                 op.old_string.is_none()
-                    && (op.start_line.is_some()
-                        || op.end_line.is_some()
-                        || op.symbol.is_some())
+                    && (op.start_line.is_some() || op.end_line.is_some() || op.symbol.is_some())
             });
             if all_ranges {
-                let resolved_symbols =
-                    resolve_batch_symbols(&path, body_str, edits, spec.replace_all, &display_label)?;
+                let resolved_symbols = resolve_batch_symbols(
+                    &path,
+                    body_str,
+                    edits,
+                    spec.replace_all,
+                    &display_label,
+                )?;
                 (
                     apply_batch_line_range_edits(
                         body_str,
@@ -869,7 +872,9 @@ mod line_prefix_tests {
                 start_line: None,
                 end_line: None,
                 symbol: None,
-                new_string: "    let x = 1;\n    let y = 2;\n    let z = 3;\n    let _ = (x, y, z);\n".to_owned(),
+                new_string:
+                    "    let x = 1;\n    let y = 2;\n    let z = 3;\n    let _ = (x, y, z);\n"
+                        .to_owned(),
                 replace_all: false,
             },
             crate::operation::EditOp {

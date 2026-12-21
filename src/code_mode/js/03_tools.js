@@ -310,22 +310,29 @@
               const trimmedDir = apply(strTrim, existingDir, []);
               copy.cwd = trimmedDir === "" ? scopedDir : joinDir(scopedDir, trimmedDir);
               delete copy.dir;
-              payload = copy;
+            } else if (typeof existingCwd === "string") {
+              const trimmedCwd = apply(strTrim, existingCwd, []);
+              copy.cwd = trimmedCwd === "" ? scopedDir : joinDir(scopedDir, trimmedCwd);
             }
           } else if (existingCwd === undefined || existingCwd === null) {
             copy.cwd = scopedDir;
-            payload = copy;
           } else if (typeof existingCwd === "string") {
             const trimmedCwd = apply(strTrim, existingCwd, []);
             copy.cwd = trimmedCwd === "" ? scopedDir : joinDir(scopedDir, trimmedCwd);
-            payload = copy;
           }
+          payload = copy;
         }
       }
 
       const promise = apply(rawMap[targetName], undefined, payload === undefined ? [] : [payload]);
       return apply(promiseThen, apply(promiseResolve, NativePromise, [promise]), [
-        (res) => attachLeanFormatter(targetName, res),
+        (res) => {
+          if (targetName === "shell" && res !== null && typeof res === "object") {
+            if (typeof res.stdout !== "string") res.stdout = "";
+            if (typeof res.stderr !== "string") res.stderr = "";
+          }
+          return attachLeanFormatter(targetName, res);
+        },
       ]);
     }
 
@@ -417,6 +424,9 @@
           out += `\n    - ${p[0]}: ${p[1]}`;
         }
       }
+    }
+    if (t.name === "proc_send") {
+      out += '\n  Windows ConPTY note: trailing \\n is converted to \\r; example: await tools.proc_send({ id, text: "help\\n", wait_ms: 500 })';
     }
     return out;
   }

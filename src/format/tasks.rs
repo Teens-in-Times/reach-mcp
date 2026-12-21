@@ -178,7 +178,10 @@ mod tests {
             error: None,
         };
         let rendered = render_shell(&reply);
-        assert!(rendered.starts_with("[shell exit=0 truncated]\n"), "{rendered}");
+        assert!(
+            rendered.starts_with("[shell exit=0 truncated]\n"),
+            "{rendered}"
+        );
         assert!(!rendered.contains("spill=_out_1"), "{rendered}");
         assert!(
             rendered.contains("[full output saved in load(\"_out_1\")]"),

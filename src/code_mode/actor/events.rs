@@ -238,7 +238,8 @@ impl CellActor {
             if !reply.is_closed() {
                 let term_status = term.status;
                 let term_error = term.error.clone();
-                let (items, truncated) = self.drain_with_spill(max_tokens);
+                let (items, truncated, pending_spill, raw_items, runtime_truncated) =
+                    self.drain_snapshot_deferred(max_tokens);
                 let bytes = items_byte_len(&items);
                 match reply.send(CellOutput {
                     cell_id: self.cell_id.clone(),
@@ -250,6 +251,7 @@ impl CellActor {
                     live_tail: None,
                 }) {
                     Ok(()) => {
+                        self.commit_pending_spill(pending_spill);
                         self.hand
                             .audit()
                             .telemetry()
@@ -257,7 +259,9 @@ impl CellActor {
                         self.record_terminal_outcome(term_status, truncated);
                         return true;
                     }
-                    Err(unsent) => self.out.restore_front(unsent.items),
+                    Err(_) => {
+                        self.rollback_pending_spill(pending_spill, raw_items, runtime_truncated);
+                    }
                 }
             }
             return false;
@@ -265,7 +269,8 @@ impl CellActor {
         if let Some(prev) = self.observer.take()
             && !prev.reply.is_closed()
         {
-            let (items, truncated) = self.drain_with_spill(prev.max_tokens);
+            let (items, truncated, pending_spill, raw_items, runtime_truncated) =
+                self.drain_snapshot_deferred(prev.max_tokens);
             let bytes = items_byte_len(&items);
             let live_tail = self.snapshot_live_tail();
             match prev.reply.send(CellOutput {
@@ -278,11 +283,14 @@ impl CellActor {
                 live_tail,
             }) {
                 Ok(()) => {
+                    self.commit_pending_spill(pending_spill);
                     let tel = self.hand.audit().telemetry();
                     tel.record_cell_output_bytes((bytes) as u64);
                     tel.record_cell_outcome(CellOutcome::Yielded, truncated);
                 }
-                Err(unsent) => self.out.restore_front(unsent.items),
+                Err(_) => {
+                    self.rollback_pending_spill(pending_spill, raw_items, runtime_truncated);
+                }
             }
         }
         self.yield_pending = false;

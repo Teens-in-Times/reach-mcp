@@ -230,7 +230,26 @@ fn compile_cell_script<'s>(
     let src = v8::String::new(&tc, &format!("{}()", wrap_cell_statement_fn(source_text)))
         .ok_or("failed to allocate script source")?;
     let origin = make_cell_origin(&tc)?;
-    v8::Script::compile(&tc, src, Some(&origin)).ok_or_else(|| extract_catch!(tc))
+    v8::Script::compile(&tc, src, Some(&origin)).ok_or_else(|| {
+        let loc = tc.message().and_then(|msg| {
+            let line = msg.get_line_number(&tc)?;
+            let col = Some(msg.get_start_column().saturating_add(1));
+            Some((line, col))
+        });
+        let base = extract_catch!(tc);
+        if base.contains("SyntaxError")
+            && let Some((line, col)) = loc
+        {
+            crate::code_mode::common::format_syntax_error_with_location(
+                &base,
+                source_text,
+                line,
+                col,
+            )
+        } else {
+            base
+        }
+    })
 }
 
 pub(super) fn evaluate_main_script(

@@ -144,12 +144,14 @@ pub(super) fn configure_walker(
         if !no_denied && !pol.allows_walk(e.path()) {
             return false;
         }
-        if !include_ignored
-            && e.depth() > 0
-            && e.file_type().is_some_and(|t| t.is_dir())
-            && is_pruned_dir(e.file_name().to_str().unwrap_or(""))
-        {
-            return false;
+        if e.depth() > 0 && e.file_type().is_some_and(|t| t.is_dir()) {
+            let name = e.file_name();
+            if name == ".git" {
+                return false;
+            }
+            if !include_ignored && is_pruned_dir(name.to_str().unwrap_or("")) {
+                return false;
+            }
         }
         true
     });

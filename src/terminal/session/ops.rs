@@ -118,8 +118,7 @@ impl Terminals {
             let r = lock_or_recover(&s.record).clone();
             let now_inst = tokio::time::Instant::now();
             let allow_defer_utf8_tail = !r.output_closed
-                && now_inst < deadline
-                && drain_deadline.is_none_or(|d| now_inst < d)
+                && now_inst < drain_deadline.unwrap_or(deadline)
                 && !ct.is_some_and(CancellationToken::is_cancelled);
             let (screen, stream, changed) = {
                 let mut o = lock_or_recover(&s.output);
@@ -165,9 +164,7 @@ impl Terminals {
                 } else {
                     None
                 };
-                let stream_progressed = stream
-                    .as_ref()
-                    .is_some_and(|st| st.next_cursor > cursor);
+                let stream_progressed = stream.as_ref().is_some_and(|st| st.next_cursor > cursor);
                 let changed = screen.is_some()
                     || ((!r.pty || !matches!(view, View::Screen))
                         && if allow_defer_utf8_tail {
@@ -199,9 +196,7 @@ impl Terminals {
                 || now_inst >= effective_deadline
                 || ct.is_some_and(CancellationToken::is_cancelled)
             {
-                if cursor_omitted
-                    && let Some(ref st) = stream
-                {
+                if cursor_omitted && let Some(ref st) = stream {
                     let mut cur = lock_or_recover(&s.last_wait_cursor);
                     if st.next_cursor > *cur {
                         *cur = st.next_cursor;
@@ -300,27 +295,8 @@ impl Terminals {
             ));
         }
         let mut conpty_newline_rewritten = false;
-        let mut next_conpty_ended_cr: Option<bool> = None;
         let normalized = if a.has_input() {
-            let mut n = a.normalize_input()?;
-            let prev_cr = *lock_or_recover(&s.last_conpty_ended_cr);
-            if let Some(ref text) = n.text {
-                let (rewritten, next_cr) = normalize_windows_conpty_text_stateful(
-                    cfg!(windows),
-                    is_pty,
-                    n.paste,
-                    text,
-                    prev_cr,
-                );
-                if let Some(rewritten) = rewritten {
-                    n.text = Some(rewritten);
-                    conpty_newline_rewritten = true;
-                }
-                next_conpty_ended_cr = Some(if n.key.is_some() { false } else { next_cr });
-            } else {
-                next_conpty_ended_cr = Some(false);
-            }
-            Some(n)
+            Some(a.normalize_input()?)
         } else {
             None
         };
@@ -371,12 +347,36 @@ impl Terminals {
             let sent = if let Some(sent) = existing {
                 sent
             } else {
-                let bytes = encode(&normalized, &s)?;
+                // Compute fingerprint from the raw (pre-stateful-rewrite) normalized input above,
+                // then serialize read/rewrite/encode/enqueue/update under `last_conpty_ended_cr`
+                // so retries with the same `input_id` stay idempotent and concurrent sends never
+                // race and swallow a carriage return.
+                let mut prev_cr_guard = lock_or_recover(&s.last_conpty_ended_cr);
+                let mut effective = normalized.clone();
+                let next_cr = if let Some(ref text) = effective.text {
+                    let (rewritten, cr_tail) = normalize_windows_conpty_text_stateful(
+                        cfg!(windows),
+                        is_pty,
+                        effective.paste,
+                        text,
+                        *prev_cr_guard,
+                    );
+                    if let Some(rewritten) = rewritten {
+                        effective.text = Some(rewritten);
+                        conpty_newline_rewritten = true;
+                    }
+                    if effective.key.is_some() {
+                        false
+                    } else {
+                        cr_tail
+                    }
+                } else {
+                    false
+                };
+                let bytes = encode(&effective, &s)?;
                 let queued_sent =
-                    resolve_or_enqueue_input(&s, explicit_id, fingerprint, bytes, normalized.eof)?;
-                if let Some(next_cr) = next_conpty_ended_cr {
-                    *lock_or_recover(&s.last_conpty_ended_cr) = next_cr;
-                }
+                    resolve_or_enqueue_input(&s, explicit_id, fingerprint, bytes, effective.eof)?;
+                *prev_cr_guard = next_cr;
                 queued_sent
             };
             s.touch();
@@ -425,8 +425,7 @@ impl Terminals {
                         if st.next_cursor > *cur {
                             *cur = st.next_cursor;
                         }
-                    } else if let Some(end) = lock_or_recover(&s.output).as_ref().map(|o| o.end())
-                    {
+                    } else if let Some(end) = lock_or_recover(&s.output).as_ref().map(|o| o.end()) {
                         let mut cur = lock_or_recover(&s.last_wait_cursor);
                         if end > *cur {
                             *cur = end;

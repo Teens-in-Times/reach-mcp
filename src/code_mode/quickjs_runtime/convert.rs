@@ -52,10 +52,7 @@ pub(super) fn qjs_string_to_lossy_truncated<'js>(
         return Ok((String::new(), force_truncated || !bytes.is_empty()));
     }
     if bytes.len() <= max_bytes {
-        return Ok((
-            String::from_utf8_lossy(bytes).into_owned(),
-            force_truncated,
-        ));
+        return Ok((String::from_utf8_lossy(bytes).into_owned(), force_truncated));
     }
     let mut end = max_bytes;
     while end > 0 && (bytes[end] & 0xC0) == 0x80 {
@@ -165,7 +162,9 @@ pub(super) fn value_to_js_string<'js>(
     val: &Value<'js>,
     max_bytes: usize,
 ) -> Option<(String, bool)> {
-    value_to_js_string_checked(ctx, val, max_bytes).ok().flatten()
+    value_to_js_string_checked(ctx, val, max_bytes)
+        .ok()
+        .flatten()
 }
 
 fn catch_uncatchable_error_text<'js>(ctx: &Ctx<'js>) -> Option<&'static str> {
@@ -183,11 +182,6 @@ fn catch_uncatchable_error_text<'js>(ctx: &Ctx<'js>) -> Option<&'static str> {
 }
 
 pub(super) fn format_js_exception<'js>(ctx: &Ctx<'js>, exc: &Exception<'js>) -> String {
-    if let Some(m) = exc.message()
-        && host_bridge::is_oom_message(&m)
-    {
-        return OOM_ERROR_TEXT.to_string();
-    }
     let get_str = |key: &str, max_bytes: usize| -> Result<Option<String>, &'static str> {
         match exc.as_object().get::<_, Value<'js>>(key) {
             Ok(v) if !v.is_undefined() => {
@@ -233,11 +227,20 @@ pub(super) fn format_js_exception<'js>(ctx: &Ctx<'js>, exc: &Exception<'js>) -> 
 }
 
 pub(super) fn format_exception_value<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> String {
+    if val.is_uncatchable_error() {
+        if let Some(exc) = val.as_exception()
+            && let Ok(Some((m, _))) = exc
+                .as_object()
+                .get::<_, Value<'js>>("message")
+                .map(|v| value_to_js_string_checked(ctx, &v, 256).ok().flatten())
+            && host_bridge::is_oom_message(&m)
+        {
+            return OOM_ERROR_TEXT.to_string();
+        }
+        return TERMINATED_ERROR_TEXT.to_string();
+    }
     if let Some(exc) = val.as_exception() {
         return format_js_exception(ctx, exc);
-    }
-    if val.is_uncatchable_error() {
-        return TERMINATED_ERROR_TEXT.to_string();
     }
     if let Some(obj) = val.as_object() {
         match obj.get::<_, Value<'js>>("stack") {
@@ -281,6 +284,35 @@ pub(super) fn format_qjs_err<'js>(ctx: &Ctx<'js>, err: QjsError) -> String {
         QjsError::Exception => {
             let val = ctx.catch();
             format_exception_value(ctx, val)
+        }
+        other => host_bridge::finalize_error_text(&other.to_string()),
+    }
+}
+
+pub(super) fn format_qjs_compile_err<'js>(ctx: &Ctx<'js>, err: QjsError, source: &str) -> String {
+    match err {
+        QjsError::Allocation => OOM_ERROR_TEXT.to_string(),
+        QjsError::Exception => {
+            let val = ctx.catch();
+            let base = format_exception_value(ctx, val.clone());
+            if !base.contains("SyntaxError") {
+                return base;
+            }
+            let loc =
+                crate::code_mode::common::parse_quickjs_syntax_location(&base).or_else(|| {
+                    let obj = val.as_object()?;
+                    let line = obj.get::<_, usize>("lineNumber").ok()?;
+                    let col = obj.get::<_, usize>("columnNumber").ok();
+                    Some((line, col))
+                });
+            let _ = ctx.catch();
+            if let Some((line, col)) = loc {
+                crate::code_mode::common::format_syntax_error_with_location(
+                    &base, source, line, col,
+                )
+            } else {
+                base
+            }
         }
         other => host_bridge::finalize_error_text(&other.to_string()),
     }

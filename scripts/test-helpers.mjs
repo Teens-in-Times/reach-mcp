@@ -732,3 +732,33 @@ test("tools.help transparently forwards to help() even under global tampering", 
   context.help = () => "TAMPERED";
   assert.equal(context.tools.help("read"), doc1);
 });
+
+
+test("inDir preserves explicit cwd when dir is also passed and shell defaults stdout/stderr", async () => {
+  const calls = [];
+  const { context, exports } = createSandbox({
+    tools: {
+      grep: (args) => {
+        calls.push(["grep", args]);
+        return {};
+      },
+      shell: () => ({ exit_code: 0 }),
+    },
+    allTools: [
+      { name: "grep", signature: "grep()", description: "g", read_only: true },
+      { name: "shell", signature: "shell()", description: "s", read_only: false },
+    ],
+  });
+  exports.wrapTools([], "unified");
+  vm.runInContext('inDir("/repo").grep({ pattern: "x", cwd: "/explicit", dir: "sub" })', context);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
+    ["grep", { pattern: "x", cwd: "/explicit", dir: "sub" }],
+  ]);
+
+  const shellRes = await vm.runInContext('tools.shell("echo hi")', context);
+  assert.equal(shellRes.stdout, "");
+  assert.equal(shellRes.stderr, "");
+  const shRes = await vm.runInContext('tools.sh("echo hi")', context);
+  assert.equal(shRes.stdout, "");
+  assert.equal(shRes.stderr, "");
+});

@@ -222,9 +222,9 @@ fn run_quickjs_cell(
 
     context.with(|ctx| {
         if let Ok(slice_fn) = ctx.eval::<Function<'_>, _>("String.prototype.slice") {
-            let _ = ctx.store_userdata(convert::OriginalStringSlice(
-                rquickjs::Persistent::save(&ctx, slice_fn),
-            ));
+            let _ = ctx.store_userdata(convert::OriginalStringSlice(rquickjs::Persistent::save(
+                &ctx, slice_fn,
+            )));
         }
         let host = CellHostState::new(
             spec.enabled_tools,
@@ -405,15 +405,15 @@ fn evaluate_cell_script<'js>(
     ctx: &Ctx<'js>,
     state: &Rc<RefCell<QjsState<'js>>>,
     source: &str,
-) -> rquickjs::Result<rquickjs::Promise<'js>> {
+) -> Result<rquickjs::Promise<'js>, String> {
     let mut compiled: Option<Function<'js>> = None;
     if let Some(expr_src) = wrap_cell_expression_fn(source) {
         match ctx.eval::<Function<'js>, _>(expr_src) {
             Ok(func) => compiled = Some(func),
-            Err(QjsError::Allocation) => return Err(QjsError::Allocation),
+            Err(QjsError::Allocation) => return Err(host_bridge::OOM_ERROR_TEXT.to_string()),
             Err(err) => {
                 if state.borrow().host.exit_requested || state.borrow().host.is_terminated() {
-                    return Err(err);
+                    return Err(format_qjs_err(ctx, err));
                 }
                 let _ = ctx.catch();
             }
@@ -421,9 +421,11 @@ fn evaluate_cell_script<'js>(
     }
     let func = match compiled {
         Some(f) => f,
-        None => ctx.eval::<Function<'js>, _>(wrap_cell_statement_fn(source))?,
+        None => ctx
+            .eval::<Function<'js>, _>(wrap_cell_statement_fn(source))
+            .map_err(|err| convert::format_qjs_compile_err(ctx, err, source))?,
     };
-    func.call(())
+    func.call(()).map_err(|err| format_qjs_err(ctx, err))
 }
 
 fn drive_quickjs<'js>(
@@ -435,8 +437,13 @@ fn drive_quickjs<'js>(
 ) {
     let module_promise = match evaluate_cell_script(ctx, state, source) {
         Ok(p) => p,
-        Err(err) => {
-            finish_with_qjs_err(ctx, state, err);
+        Err(err_text) => {
+            let err_opt = if state.borrow().host.exit_requested {
+                None
+            } else {
+                Some(err_text)
+            };
+            state.borrow_mut().send_result(err_opt);
             return;
         }
     };

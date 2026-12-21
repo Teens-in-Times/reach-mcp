@@ -19,14 +19,54 @@ use std::collections::BTreeMap;
 #[cfg(not(windows))]
 pub(crate) mod tree {
     use super::*;
-    const SIGKILL: std::ffi::c_int = 9;
+    use std::ffi::{c_int, c_uint};
+
+    const SIGKILL: c_int = 9;
+    const P_PID: c_uint = 1;
+    const WEXITED: c_int = 4;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const WNOWAIT: c_int = 0x0100_0000;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    const WNOWAIT: c_int = 0x0000_0020;
+
+    #[repr(C, align(8))]
+    struct RawSigInfo([u64; 16]);
+
     unsafe extern "C" {
-        fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+        fn kill(pid: c_int, sig: c_int) -> c_int;
+        fn waitid(idtype: c_uint, id: c_uint, infop: *mut RawSigInfo, options: c_int) -> c_int;
     }
+
+    /// Block until `pid` exits while leaving it unreaped (`WNOWAIT`) so its PID/PGID
+    /// remains pinned in the kernel and cannot be recycled before `SIGKILL` hits `-pgid`.
+    pub async fn wait_leader_exited(pid: u32) -> std::io::Result<()> {
+        let raw_id: c_uint = pid;
+        tokio::task::spawn_blocking(move || {
+            let mut info = RawSigInfo([0u64; 16]);
+            loop {
+                // SAFETY: `info` is 8-byte aligned and 128 bytes wide (>= POSIX siginfo_t).
+                let rc = unsafe { waitid(P_PID, raw_id, &mut info, WEXITED | WNOWAIT) };
+                if rc == 0 {
+                    return Ok(());
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
     pub struct Owner {
-        pgid: Option<std::ffi::c_int>,
+        pgid: Option<c_int>,
     }
     impl Owner {
+        pub fn pgid(&self) -> Option<u32> {
+            self.pgid.and_then(|p| u32::try_from(p).ok())
+        }
         pub fn terminate(&mut self) {
             if let Some(pgid) = self.pgid.take()
                 && pgid > 0

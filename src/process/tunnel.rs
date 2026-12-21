@@ -204,10 +204,34 @@ async fn run_tunnel_attempt(
     let alive_mark = tokio::time::sleep(Duration::from_secs(9));
     tokio::pin!(alive_mark);
     let mut marked_connected = false;
+    let leader_pid = {
+        #[cfg(not(windows))]
+        {
+            owner.pgid()
+        }
+        #[cfg(windows)]
+        {
+            None::<u32>
+        }
+    };
     let exited = loop {
         tokio::select! {
-            result = child.wait() => {
-                // Leader is already reaped; disarm to avoid signalling a recycled PGID.
+            _ = async {
+                #[cfg(not(windows))]
+                if let Some(pid) = leader_pid {
+                    let _ = super::tree::wait_leader_exited(pid).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+                #[cfg(windows)]
+                {
+                    let _ = leader_pid;
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                owner.terminate();
+                let result = child.wait().await;
+                #[cfg(not(windows))]
                 owner.disarm();
                 break Some(result);
             }
@@ -219,6 +243,8 @@ async fn run_tunnel_attempt(
                 owner.terminate();
                 let _ = child.kill().await;
                 let _ = child.wait().await;
+                #[cfg(not(windows))]
+                owner.disarm();
                 break None;
             }
         }

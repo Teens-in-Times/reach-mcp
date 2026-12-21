@@ -232,6 +232,73 @@ pub(crate) fn wrap_cell_statement_fn(source: &str) -> String {
     format!("(async () => {{\n\"use strict\";\n{source}\n}})")
 }
 
+#[cfg(any(test, feature = "js-quickjs", feature = "js-v8"))]
+pub(crate) const CELL_WRAPPER_HEADER_LINES: usize = 2;
+
+#[cfg(any(test, feature = "js-quickjs", feature = "js-v8"))]
+pub(crate) fn format_syntax_error_with_location(
+    base_error: &str,
+    source: &str,
+    wrapped_line: usize,
+    col: Option<usize>,
+) -> String {
+    let user_line = wrapped_line.saturating_sub(CELL_WRAPPER_HEADER_LINES);
+    if user_line == 0 {
+        return base_error.to_string();
+    }
+    let lines: Vec<&str> = source.split('\n').collect();
+    let loc = match col {
+        Some(c) if c > 0 => format!("{user_line}:{c}"),
+        _ => format!("{user_line}"),
+    };
+    let Some(raw_line) = lines.get(user_line - 1) else {
+        return format!("{base_error}\n  at line {loc}");
+    };
+    let raw_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    let (snippet, _) = crate::code_mode::common::validate::truncate_utf8(raw_line, 200);
+    let mut out = format!("{base_error}\n  at line {loc}\n  {snippet}");
+    if let Some(c) = col
+        && c > 0
+    {
+        let char_count = snippet.chars().count();
+        let caret_pos = c.saturating_sub(1).min(char_count);
+        out.push_str("\n  ");
+        for _ in 0..caret_pos {
+            out.push(' ');
+        }
+        out.push('^');
+    }
+    out
+}
+
+#[cfg(any(test, feature = "js-quickjs", feature = "js-v8"))]
+pub(crate) fn parse_quickjs_syntax_location(stack: &str) -> Option<(usize, Option<usize>)> {
+    // QuickJS stack frames look like `    at <input> (eval_script:3:12)` or `    at eval_script:3`
+    for line in stack.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("at ") else {
+            continue;
+        };
+        let target = if let Some(start) = rest.rfind('(') {
+            rest[start + 1..].trim_end_matches(')')
+        } else {
+            rest
+        };
+        let mut parts = target.rsplit(':');
+        let last = parts.next()?.trim();
+        let Ok(first_num) = last.parse::<usize>() else {
+            continue;
+        };
+        if let Some(prev) = parts.next()
+            && let Ok(line_num) = prev.trim().parse::<usize>()
+        {
+            return Some((line_num, Some(first_num)));
+        }
+        return Some((first_num, None));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::wrap_cell_expression_fn;
@@ -297,5 +364,42 @@ mod tests {
                 "expected None for `{src}`"
             );
         }
+    }
+
+    #[test]
+    fn syntax_error_formatter_deducts_wrapper_header_and_truncates_utf8() {
+        let src = "const x = 1;\nconst s = `a${{ a.b }}`;";
+        let formatted = super::format_syntax_error_with_location(
+            "SyntaxError: Unexpected token '{'",
+            src,
+            4,
+            Some(16),
+        );
+        assert!(formatted.contains("at line 2:16"), "{formatted}");
+        assert!(
+            formatted.contains("const s = `a${{ a.b }}`;"),
+            "{formatted}"
+        );
+        assert!(formatted.contains("^"), "{formatted}");
+
+        let long_line = "あ".repeat(120);
+        let long_fmt =
+            super::format_syntax_error_with_location("SyntaxError: bad", &long_line, 3, Some(200));
+        let snippet_line = long_fmt.lines().nth(2).expect("snippet line").trim_start();
+        assert!(snippet_line.len() <= 200, "len={}", snippet_line.len());
+    }
+
+    #[test]
+    fn parse_quickjs_syntax_location_handles_line_and_col() {
+        let stack = "SyntaxError: bad\n    at <input> (eval_script:4:12)";
+        assert_eq!(
+            super::parse_quickjs_syntax_location(stack),
+            Some((4, Some(12)))
+        );
+        let stack_no_col = "SyntaxError: bad\n    at eval_script:3";
+        assert_eq!(
+            super::parse_quickjs_syntax_location(stack_no_col),
+            Some((3, None))
+        );
     }
 }
