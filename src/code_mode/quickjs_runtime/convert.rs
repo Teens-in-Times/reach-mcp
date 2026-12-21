@@ -167,24 +167,38 @@ pub(super) fn value_to_js_string<'js>(
         .flatten()
 }
 
+fn inspect_uncatchable_message<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> Option<String> {
+    let exc = val.as_exception()?;
+    // Never call `value_to_js_string_checked` here: during OOM or interruption, coercing
+    // arbitrary values can re-enter JS (`toString()`) and recurse back into
+    // `catch_uncatchable_error_text`.
+    match exc.as_object().get::<_, Value<'js>>("message") {
+        Ok(v) => {
+            let s = v.as_string()?;
+            match qjs_string_to_lossy_truncated(s, 256) {
+                Ok((m, _)) => Some(m),
+                Err(_) => {
+                    let _ = ctx.catch();
+                    None
+                }
+            }
+        }
+        Err(_) => {
+            let _ = ctx.catch();
+            None
+        }
+    }
+}
+
 fn catch_uncatchable_error_text<'js>(ctx: &Ctx<'js>) -> Option<&'static str> {
     let caught = ctx.catch();
     if !caught.is_uncatchable_error() {
         return None;
     }
-    if let Some(e) = caught.as_exception() {
-        match e.as_object().get::<_, Value<'js>>("message") {
-            Ok(v) => {
-                if let Some((m, _)) = value_to_js_string_checked(ctx, &v, 256).ok().flatten()
-                    && host_bridge::is_oom_message(&m)
-                {
-                    return Some(OOM_ERROR_TEXT);
-                }
-            }
-            Err(_) => {
-                let _ = ctx.catch();
-            }
-        }
+    if let Some(m) = inspect_uncatchable_message(ctx, &caught)
+        && host_bridge::is_oom_message(&m)
+    {
+        return Some(OOM_ERROR_TEXT);
     }
     Some(TERMINATED_ERROR_TEXT)
 }
@@ -236,19 +250,18 @@ pub(super) fn format_js_exception<'js>(ctx: &Ctx<'js>, exc: &Exception<'js>) -> 
 
 pub(super) fn format_exception_value<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> String {
     if val.is_uncatchable_error() {
-        if let Some(exc) = val.as_exception() {
-            match exc.as_object().get::<_, Value<'js>>("message") {
-                Ok(v) => {
-                    if let Some((m, _)) = value_to_js_string_checked(ctx, &v, 256).ok().flatten()
-                        && host_bridge::is_oom_message(&m)
-                    {
-                        return OOM_ERROR_TEXT.to_string();
-                    }
-                }
-                Err(_) => {
-                    let _ = ctx.catch();
-                }
+        if let Some(m) = inspect_uncatchable_message(ctx, &val) {
+            if host_bridge::is_oom_message(&m) {
+                return OOM_ERROR_TEXT.to_string();
             }
+            if m.contains("interrupted") {
+                return TERMINATED_ERROR_TEXT.to_string();
+            }
+            return truncate_utf8(
+                &host_bridge::format_js_error_header("InternalError", &m),
+                MAX_ERROR_TEXT_BYTES,
+            )
+            .0;
         }
         return TERMINATED_ERROR_TEXT.to_string();
     }

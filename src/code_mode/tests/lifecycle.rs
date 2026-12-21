@@ -231,24 +231,19 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
         .await
         .unwrap();
     assert_eq!(faf.status, CellStatus::Yielded);
-    // Ensure the background shell job actually started (or already finished) before
-    // asserting that it is cancelled/reaped after the cell exits.
-    for _ in 0..10 {
-        if env.hand.jobs.active_count() > 0 {
+    // Ensure the fire-and-forget shell tool call actually became inflight before asserting
+    // that it is cancelled/reaped as soon as the yielded cell exits.
+    let mut saw_inflight = false;
+    for _ in 0..30 {
+        if env.hand.code_mode.inflight_tool_calls() > 0 {
+            saw_inflight = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    for _ in 0..50 {
-        if env.hand.jobs.active_count() == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert_eq!(
-        env.hand.jobs.active_count(),
-        0,
-        "un-awaited Shell in exited yielded cell must be cancelled immediately"
+    assert!(
+        saw_inflight,
+        "expected un-awaited tools.sh to register an inflight tool call before cell exit"
     );
     let faf_done = env
         .hand
@@ -257,7 +252,7 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
             &p,
             WaitArgs {
                 id: Some(faf.cell_id),
-                wait_ms: Some(1000),
+                wait_ms: Some(2000),
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -266,6 +261,22 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
         .unwrap();
     assert_eq!(faf_done.status, CellStatus::Completed);
     assert!(faf_done.render().0.contains("done_without_await"));
+    for _ in 0..50 {
+        if env.hand.code_mode.inflight_tool_calls() == 0 && env.hand.jobs.active_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        env.hand.code_mode.inflight_tool_calls(),
+        0,
+        "un-awaited Shell in exited yielded cell must release its inflight slot immediately"
+    );
+    assert_eq!(
+        env.hand.jobs.active_count(),
+        0,
+        "un-awaited Shell in exited yielded cell must be cancelled immediately"
+    );
 
     // 4. Calling exit() inside toJSON() passed to text() must not falsely mark truncated.
     let exit_out = env

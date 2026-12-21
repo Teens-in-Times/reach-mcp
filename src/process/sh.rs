@@ -576,7 +576,7 @@ pub(crate) async fn run_sh(
             if let Some(pid) = leader_pid {
                 super::tree::wait_leader_exited(pid).await
             } else {
-                std::future::pending::<std::io::Result<()>>().await
+                Err(std::io::Error::other("missing process group id"))
             }
         } => {
             // Leader is now a zombie (PGID pinned by kernel): terminate descendants first,
@@ -718,7 +718,7 @@ pub(crate) async fn run_sh(
     let err_stop = Arc::clone(&drain_stop);
     let out_slot_w = Arc::clone(&out_slot);
     let err_slot_w = Arc::clone(&err_slot);
-    let out_handle = tokio::task::spawn_blocking(move || {
+    let mut out_handle = tokio::task::spawn_blocking(move || {
         drain_blocking(
             spawned.stdout,
             out_lt,
@@ -728,7 +728,7 @@ pub(crate) async fn run_sh(
             false,
         )
     });
-    let err_handle = tokio::task::spawn_blocking(move || {
+    let mut err_handle = tokio::task::spawn_blocking(move || {
         drain_blocking(
             spawned.stderr,
             live_tail,

@@ -407,3 +407,71 @@ fn search_glob(
         skipped: job.common.skipped.load(Ordering::Relaxed),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{auth::Principal, config::Config, types::PathMode};
+
+    #[test]
+    fn glob_include_ignored_unlocks_gitignore_but_still_skips_dot_git_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join(".gitignore"), ".env\n").unwrap();
+        fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+        fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
+        fs::create_dir_all(root.join(".git/objects/ab")).unwrap();
+        fs::write(root.join(".git/config"), "[core]\n").unwrap();
+        fs::write(root.join(".git/objects/ab/cd"), "blob").unwrap();
+
+        let state = tempfile::tempdir().unwrap();
+        let auth = state.path().join("credentials.json");
+        fs::write(&auth, "{}").unwrap();
+        let cfg = Config {
+            listen: "127.0.0.1:1".parse().unwrap(),
+            auth_file: auth,
+            default_cwd: root.to_path_buf(),
+            state_dir: state.path().to_path_buf(),
+            ssh: None,
+            requests_per_minute: 240,
+            admin: None,
+            protected_paths: vec![],
+            shell: Default::default(),
+            exec_limits: Default::default(),
+            durability: Default::default(),
+            js_engine: Default::default(),
+            default_max_output_tokens: None,
+            mode: Default::default(),
+            tool_surface: Default::default(),
+            host_label: None,
+        };
+        let mut p = Principal::full("tester");
+        p.path_mode = PathMode::Allow;
+        p.roots = vec![root.to_path_buf()];
+        let policy = Policy::new(&cfg, &p).unwrap();
+
+        let args: GlobArgs = serde_json::from_value(serde_json::json!({
+            "pattern": "**/*",
+            "include_ignored": true
+        }))
+        .unwrap();
+        let res = search(root, Search::Glob(&args), &policy).unwrap();
+        let paths: Vec<String> = res
+            .matches
+            .iter()
+            .map(|m| m.path.to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert!(
+            paths.iter().any(|p| p.ends_with(".env")),
+            "include_ignored should include .gitignore'd .env: {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p.ends_with("main.rs")),
+            "expected main.rs: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|p| p.contains(".git/")),
+            "include_ignored must still prune .git/ internal metadata: {paths:?}"
+        );
+    }
+}

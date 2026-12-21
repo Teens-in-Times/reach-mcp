@@ -329,8 +329,26 @@
       return apply(promiseThen, apply(promiseResolve, NativePromise, [promise]), [
         (res) => {
           if (targetName === "shell" && res !== null && typeof res === "object") {
-            if (typeof res.stdout !== "string") res.stdout = "";
-            if (typeof res.stderr !== "string") res.stderr = "";
+            try {
+              if (!apply(hasOwn, res, ["stdout"]) || typeof res.stdout !== "string") {
+                defineProperty(res, "stdout", {
+                  value: "",
+                  writable: true,
+                  enumerable: true,
+                  configurable: true,
+                });
+              }
+              if (!apply(hasOwn, res, ["stderr"]) || typeof res.stderr !== "string") {
+                defineProperty(res, "stderr", {
+                  value: "",
+                  writable: true,
+                  enumerable: true,
+                  configurable: true,
+                });
+              }
+            } catch {
+              // Non-extensible/frozen result object; leave untouched.
+            }
           }
           return attachLeanFormatter(targetName, res);
         },

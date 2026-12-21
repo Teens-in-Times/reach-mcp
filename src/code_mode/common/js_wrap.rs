@@ -271,7 +271,7 @@ pub(crate) fn format_syntax_error_with_location(
     out
 }
 
-#[cfg(any(test, feature = "js-quickjs", feature = "js-v8"))]
+#[cfg(any(test, feature = "js-quickjs"))]
 pub(crate) fn parse_quickjs_syntax_location(stack: &str) -> Option<(usize, Option<usize>)> {
     // QuickJS stack frames look like `    at <input> (eval_script:3:12)` or `    at eval_script:3`
     for line in stack.lines() {

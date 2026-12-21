@@ -352,32 +352,44 @@ impl Terminals {
                 // so retries with the same `input_id` stay idempotent and concurrent sends never
                 // race and swallow a carriage return.
                 let mut prev_cr_guard = lock_or_recover(&s.last_conpty_ended_cr);
-                let mut effective = normalized.clone();
-                let next_cr = if let Some(ref text) = effective.text {
-                    let (rewritten, cr_tail) = normalize_windows_conpty_text_stateful(
-                        cfg!(windows),
-                        is_pty,
-                        effective.paste,
-                        text,
-                        *prev_cr_guard,
-                    );
-                    if let Some(rewritten) = rewritten {
-                        effective.text = Some(rewritten);
-                        conpty_newline_rewritten = true;
-                    }
-                    if effective.key.is_some() {
-                        false
-                    } else {
-                        cr_tail
-                    }
+                if let Some(explicit) = explicit_id
+                    && let Some(sent) =
+                        lookup_input(&lock_or_recover(&s.inputs), explicit, &fingerprint)?
+                {
+                    sent
                 } else {
-                    false
-                };
-                let bytes = encode(&effective, &s)?;
-                let queued_sent =
-                    resolve_or_enqueue_input(&s, explicit_id, fingerprint, bytes, effective.eof)?;
-                *prev_cr_guard = next_cr;
-                queued_sent
+                    let mut effective = normalized.clone();
+                    let next_cr = if let Some(ref text) = effective.text {
+                        let (rewritten, cr_tail) = normalize_windows_conpty_text_stateful(
+                            cfg!(windows),
+                            is_pty,
+                            effective.paste,
+                            text,
+                            *prev_cr_guard,
+                        );
+                        if let Some(rewritten) = rewritten {
+                            effective.text = Some(rewritten);
+                            conpty_newline_rewritten = true;
+                        }
+                        if effective.key.is_some() {
+                            false
+                        } else {
+                            cr_tail
+                        }
+                    } else {
+                        false
+                    };
+                    let bytes = encode(&effective, &s)?;
+                    let queued_sent = resolve_or_enqueue_input(
+                        &s,
+                        explicit_id,
+                        fingerprint,
+                        bytes,
+                        effective.eof,
+                    )?;
+                    *prev_cr_guard = next_cr;
+                    queued_sent
+                }
             };
             s.touch();
             let notified = sent.changed.notified();

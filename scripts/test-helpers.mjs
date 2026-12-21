@@ -750,15 +750,23 @@ test("inDir preserves explicit cwd when dir is also passed and shell defaults st
     ],
   });
   exports.wrapTools([], "unified");
-  vm.runInContext('inDir("/repo").grep({ pattern: "x", cwd: "/explicit" })', context);
+  vm.runInContext('inDir("/repo").grep({ pattern: "x", cwd: "/explicit", dir: "sub" })', context);
   assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
     ["grep", { pattern: "x", cwd: "/explicit" }],
   ]);
 
-  const shellRes = await vm.runInContext('tools.shell("echo hi")', context);
-  assert.equal(shellRes.stdout, "");
-  assert.equal(shellRes.stderr, "");
-  const shRes = await vm.runInContext('tools.sh("echo hi")', context);
-  assert.equal(shRes.stdout, "");
-  assert.equal(shRes.stderr, "");
+  // Verify prototype pollution on Object.prototype.stdout/stderr does not break shell defaults.
+  vm.runInContext('Object.prototype.stdout = "polluted"; Object.prototype.stderr = "polluted";', context);
+  try {
+    const shellRes = await vm.runInContext('tools.shell("echo hi")', context);
+    assert.equal(Object.prototype.hasOwnProperty.call(shellRes, "stdout"), true);
+    assert.equal(Object.prototype.hasOwnProperty.call(shellRes, "stderr"), true);
+    assert.equal(shellRes.stdout, "");
+    assert.equal(shellRes.stderr, "");
+    const shRes = await vm.runInContext('tools.sh("echo hi")', context);
+    assert.equal(shRes.stdout, "");
+    assert.equal(shRes.stderr, "");
+  } finally {
+    vm.runInContext('delete Object.prototype.stdout; delete Object.prototype.stderr;', context);
+  }
 });

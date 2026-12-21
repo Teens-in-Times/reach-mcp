@@ -204,27 +204,12 @@ async fn run_tunnel_attempt(
     let alive_mark = tokio::time::sleep(Duration::from_secs(9));
     tokio::pin!(alive_mark);
     let mut marked_connected = false;
-    let leader_pid = {
-        #[cfg(not(windows))]
-        {
-            owner.pgid()
-        }
-        #[cfg(windows)]
-        {
-            None::<u32>
-        }
-    };
+    let leader_pid = owner.pgid();
     let wait_leader = async {
-        #[cfg(not(windows))]
         if let Some(pid) = leader_pid {
             super::tree::wait_leader_exited(pid).await
         } else {
-            std::future::pending::<std::io::Result<()>>().await
-        }
-        #[cfg(windows)]
-        {
-            let _ = leader_pid;
-            std::future::pending::<std::io::Result<()>>().await
+            Err(std::io::Error::other("missing process group id"))
         }
     };
     tokio::pin!(wait_leader);
@@ -238,7 +223,6 @@ async fn run_tunnel_attempt(
                     }
                 }
                 let result = child.wait().await;
-                #[cfg(not(windows))]
                 owner.disarm();
                 break Some(result);
             }
@@ -250,7 +234,6 @@ async fn run_tunnel_attempt(
                 owner.terminate();
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                #[cfg(not(windows))]
                 owner.disarm();
                 break None;
             }

@@ -476,6 +476,31 @@ async fn dual_engine_parity_and_v072_ergonomics() {
         assert_eq!(v3["aGone"], true, "{v3}");
         assert_eq!(v3["b"], 2, "{v3}");
         assert_eq!(v3["keys"], serde_json::json!(["b"]), "{v3}");
+
+        // UX-2: Compile-time SyntaxError includes user line number and offending source snippet
+        // on both QuickJS and V8 (e.g. unescaped `${{ a.b }}` inside a template literal).
+        let syn = env
+            .hand
+            .code_mode
+            .execute(
+                Arc::new(env.hand.clone()),
+                p.clone(),
+                true,
+                ExecArgs {
+                    code: "const ok = 1;\nconst bad = `echo ${{ steps.lint.outputs.clean }}`;\nreturn bad;".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(syn.status, CellStatus::Failed, "engine={engine:?} {syn:?}");
+        let syn_err = syn.error.as_deref().unwrap_or("");
+        assert!(
+            syn_err.contains("SyntaxError")
+                && syn_err.contains("line 2")
+                && syn_err.contains("steps.lint.outputs.clean"),
+            "engine={engine:?} expected line 2 + snippet in SyntaxError, got: {syn_err}"
+        );
     }
 
     // QuickJS-NG 64 MiB catchable OOM isolation: host stays healthy and serves next cell.
@@ -528,6 +553,29 @@ async fn dual_engine_parity_and_v072_ergonomics() {
             .unwrap();
         assert_eq!(alive.status, CellStatus::Completed, "{alive:?}");
         assert!(alive.render().0.contains("host_survived_qjs_oom"));
+
+        // Non-interrupt uncatchable InternalError (`string too long`) must preserve its
+        // InternalError message instead of misreporting termination.
+        let str_limit = env
+            .hand
+            .code_mode
+            .execute(
+                Arc::new(env.hand.clone()),
+                p.clone(),
+                true,
+                ExecArgs {
+                    code: r#"const s = "a".repeat(1 << 30); text(s.length);"#.into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(str_limit.status, CellStatus::Failed, "{str_limit:?}");
+        let sl_err = str_limit.error.as_deref().unwrap_or("");
+        assert!(
+            !sl_err.contains("execution terminated"),
+            "string too long should not be misreported as terminated: {sl_err}"
+        );
     }
 }
 

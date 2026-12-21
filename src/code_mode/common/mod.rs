@@ -3,10 +3,11 @@
 mod js_wrap;
 mod validate;
 
+#[cfg(feature = "js-quickjs")]
+pub(crate) use js_wrap::parse_quickjs_syntax_location;
 #[cfg(any(test, feature = "js-quickjs", feature = "js-v8"))]
 pub(crate) use js_wrap::{
-    format_syntax_error_with_location, parse_quickjs_syntax_location, wrap_cell_expression_fn,
-    wrap_cell_statement_fn,
+    format_syntax_error_with_location, wrap_cell_expression_fn, wrap_cell_statement_fn,
 };
 pub(crate) use validate::*;
 
