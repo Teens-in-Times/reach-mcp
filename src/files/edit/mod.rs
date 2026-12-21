@@ -439,7 +439,6 @@ fn apply_batch_mixed_edits(
     path: &Path,
     body_str: &str,
     edits: &[EditOp],
-    resolved_symbols: &[Option<(usize, usize)>],
     default_replace_all: bool,
     display_label: &str,
     before_bytes: &[u8],
@@ -448,8 +447,7 @@ fn apply_batch_mixed_edits(
     let mut matched_by: Option<&'static str> = None;
     for (idx, op) in edits.iter().enumerate() {
         let op_range = op.start_line.is_some() || op.end_line.is_some();
-        let sym_range = resolved_symbols.get(idx).copied().flatten();
-        current = match (&op.old_string, op_range, sym_range) {
+        current = match (&op.old_string, op_range, op.symbol.as_deref()) {
             (Some(old), false, None) => {
                 let (next, mb) = apply_single_edit(
                     path,
@@ -470,8 +468,17 @@ fn apply_batch_mixed_edits(
                 apply_line_range_edit(&current, s, e, &op.new_string)
                     .map_err(|err| tag_err(display_label, err, Some(idx)))?
             }
-            (None, false, Some((s, e))) => apply_line_range_edit(&current, s, e, &op.new_string)
-                .map_err(|err| tag_err(display_label, err, Some(idx)))?,
+            (None, false, Some(sym)) => {
+                let query =
+                    validate_symbol_arg(sym, false, false, op.replace_all || default_replace_all)
+                        .map_err(|err| tag_err(display_label, err, Some(idx)))?;
+                let parsed = crate::outline::extract(path, &current)
+                    .map_err(|err| tag_err(display_label, err, Some(idx)))?;
+                let (s, e) = crate::outline::resolve_symbol_in(path, &current, &parsed, query)
+                    .map_err(|err| tag_err(display_label, err, Some(idx)))?;
+                apply_line_range_edit(&current, s, e, &op.new_string)
+                    .map_err(|err| tag_err(display_label, err, Some(idx)))?
+            }
             _ => {
                 return Err(tag_err(
                     display_label,
@@ -545,15 +552,15 @@ fn plan_single_file_edit(
         spec.new_string,
     ) {
         (Some(edits), None, false, None, None) => {
-            let resolved_symbols =
-                resolve_batch_symbols(&path, body_str, edits, spec.replace_all, &display_label)?;
-            let all_ranges = edits.iter().enumerate().all(|(idx, op)| {
+            let all_ranges = edits.iter().all(|op| {
                 op.old_string.is_none()
                     && (op.start_line.is_some()
                         || op.end_line.is_some()
-                        || resolved_symbols[idx].is_some())
+                        || op.symbol.is_some())
             });
             if all_ranges {
+                let resolved_symbols =
+                    resolve_batch_symbols(&path, body_str, edits, spec.replace_all, &display_label)?;
                 (
                     apply_batch_line_range_edits(
                         body_str,
@@ -568,7 +575,6 @@ fn plan_single_file_edit(
                     &path,
                     body_str,
                     edits,
-                    &resolved_symbols,
                     spec.replace_all,
                     &display_label,
                     &before,
@@ -851,5 +857,39 @@ mod line_prefix_tests {
             "recovery exceeded 1500 bytes: {}",
             err.recovery.len()
         );
+    }
+
+    #[test]
+    fn mixed_batch_edits_re_resolves_symbol_after_line_insertion() {
+        let src = "fn alpha() {\n    let x = 1;\n}\n\nfn beta() -> i32 {\n    1\n}\n\nfn gamma() -> i32 {\n    2\n}\n";
+        let edits = vec![
+            crate::operation::EditOp {
+                old_string: Some("    let x = 1;\n".to_owned()),
+                start_line: None,
+                end_line: None,
+                symbol: None,
+                new_string: "    let x = 1;\n    let y = 2;\n    let z = 3;\n    let _ = (x, y, z);\n".to_owned(),
+                replace_all: false,
+            },
+            crate::operation::EditOp {
+                old_string: None,
+                start_line: None,
+                end_line: None,
+                symbol: Some("beta".to_owned()),
+                new_string: "fn beta() -> i32 {\n    42\n}\n".to_owned(),
+                replace_all: false,
+            },
+        ];
+        let (out, _) = super::apply_batch_mixed_edits(
+            Path::new("lib.rs"),
+            src,
+            &edits,
+            false,
+            "lib.rs",
+            src.as_bytes(),
+        )
+        .expect("mixed batch edit should succeed");
+        let expected = "fn alpha() {\n    let x = 1;\n    let y = 2;\n    let z = 3;\n    let _ = (x, y, z);\n}\n\nfn beta() -> i32 {\n    42\n}\n\nfn gamma() -> i32 {\n    2\n}\n";
+        assert_eq!(out, expected);
     }
 }

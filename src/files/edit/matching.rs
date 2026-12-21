@@ -234,11 +234,31 @@ pub(super) fn push_bounded(out: &mut String, chunk: &str) -> Result<()> {
 }
 
 pub(super) fn adapt_crlf(s: &str, to_crlf: bool) -> Cow<'_, str> {
-    if to_crlf && !s.contains('\r') && s.contains('\n') {
-        Cow::Owned(s.replace('\n', "\r\n"))
-    } else {
-        Cow::Borrowed(s)
+    if !to_crlf || !s.contains('\n') {
+        return Cow::Borrowed(s);
     }
+    if !s.contains('\r') {
+        return Cow::Owned(s.replace('\n', "\r\n"));
+    }
+    let bytes = s.as_bytes();
+    let has_bare_lf = bytes
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| b == b'\n' && (i == 0 || bytes[i - 1] != b'\r'));
+    if !has_bare_lf {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' && (i == 0 || bytes[i - 1] != b'\r') {
+            out.push_str(&s[start..i]);
+            out.push_str("\r\n");
+            start = i + 1;
+        }
+    }
+    out.push_str(&s[start..]);
+    Cow::Owned(out)
 }
 
 fn format_ambiguous_message(lines: &[usize], total: usize, cap: usize, suffix: &str) -> String {
@@ -698,4 +718,18 @@ pub(super) fn apply_single_edit(
         )
     };
     Err(Failure::new(Code::Conflict, message, recovery))
+}
+
+#[cfg(test)]
+mod adapt_crlf_tests {
+    use super::adapt_crlf;
+    use std::borrow::Cow;
+
+    #[test]
+    fn normalizes_mixed_line_endings_without_doubling_cr() {
+        assert_eq!(adapt_crlf("a\r\nb\nc\r\n", true).as_ref(), "a\r\nb\r\nc\r\n");
+        assert_eq!(adapt_crlf("\na\r\n", true).as_ref(), "\r\na\r\n");
+        assert!(matches!(adapt_crlf("a\r\nb\r\n", true), Cow::Borrowed("a\r\nb\r\n")));
+        assert!(matches!(adapt_crlf("a\nb\n", false), Cow::Borrowed("a\nb\n")));
+    }
 }

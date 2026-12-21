@@ -30,10 +30,15 @@ fn try_atomic_single_update(
     #[cfg(windows)]
     {
         // Trade-off: NTFS `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` cannot overwrite a file
-        // while our non-sharing handle is open, so we briefly drop `locked` to attempt a
-        // crash-atomic swap (`crash_atomic = true`). If another handle or AV scanner blocks
-        // the rename, we clean up the sibling temp and fall back to reopening an exclusive
-        // handle (re-verifying `before`) for in-place `store` (`crash_atomic = false`).
+        // while our non-sharing (`share_mode(0)`) handle is open. The sibling temp file is
+        // already written and flushed (when `strict`), so dropping `locked` exposes only
+        // the `MoveFileExW` syscall itself:
+        // - `Ok(())` achieves a crash-atomic swap (`crash_atomic = true`), though an external
+        //   write or reparse-point swap inside that narrow gap cannot be prevented once the
+        //   handle is dropped.
+        // - `Err(_)` (e.g. another handle or AV scanner blocking rename) cleans up the sibling
+        //   temp and falls back to reopening an exclusive handle via `Locked::open(change)?`,
+        //   which strictly re-verifies `before` before in-place `store` (`crash_atomic = false`).
         drop(locked.take());
         match atomic_replace_existing(&change.path, &temp_path, strict) {
             Ok(()) => {
@@ -230,6 +235,10 @@ fn execute_single_update(
                     if let Some(h) = handle.as_mut() {
                         h.store(before, strict)
                     } else {
+                        // On Windows (and Unix after unlinked-inode flock drop), `handle` is None
+                        // once `try_atomic_single_update` released it. `Locked::open(&revert)?`
+                        // re-verifies the file still holds `after` before reverting to `before`,
+                        // refusing to overwrite an intervening external modification.
                         let revert = Change {
                             path: change.path.clone(),
                             before: Some(after.to_vec()),

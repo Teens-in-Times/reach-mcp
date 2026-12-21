@@ -247,14 +247,29 @@ fn write_flat_manifest(root: &Path, id: Uuid, line: &[u8], strict: bool) -> Resu
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e.into()),
             Err(_) => {
-                if path.exists() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::AlreadyExists,
-                        format!("journal manifest already exists: {}", path.display()),
-                    )
-                    .into());
+                use std::os::windows::ffi::OsStrExt;
+                use windows_sys::Win32::Storage::FileSystem::{
+                    MOVEFILE_WRITE_THROUGH, MoveFileExW,
+                };
+                let mut dst: Vec<u16> = path.as_os_str().encode_wide().collect();
+                dst.push(0);
+                let mut src: Vec<u16> = tmp.as_os_str().encode_wide().collect();
+                src.push(0);
+                // Omit MOVEFILE_REPLACE_EXISTING so an existing manifest can never be clobbered.
+                let flags = if strict { MOVEFILE_WRITE_THROUGH } else { 0 };
+                let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), flags) };
+                if ok == 0 {
+                    let err = std::io::Error::last_os_error();
+                    // ERROR_FILE_EXISTS (80) / ERROR_ALREADY_EXISTS (183)
+                    if matches!(err.raw_os_error(), Some(80) | Some(183)) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            format!("journal manifest already exists: {}", path.display()),
+                        )
+                        .into());
+                    }
+                    return Err(err.into());
                 }
-                changes::atomic_replace_existing(&path, &tmp, strict)?;
                 tmp_guard.0 = None;
             }
         }
