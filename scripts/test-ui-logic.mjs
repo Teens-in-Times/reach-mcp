@@ -1356,7 +1356,7 @@ test("T2-7: renderTerminals disables close button and shows 关闭中 when state
 test("R1-E-1: stale 401 from previous authEpoch does not lock newly logged-in session", async () => {
   let resolveStale;
   const ui = createUISandbox({
-    initialSession: { reach_admin_session: "old-sess", reach_admin_csrf: "old-csrf" },
+    initialSession: { reach_session: "old-sess", reach_csrf: "old-csrf" },
     fetchHandler: (path) => {
       if (path === "/api/metrics") {
         return new Promise((resolve) => {
@@ -1401,7 +1401,7 @@ test("R1-E-2: resetPollState clears refreshing so post-relogin refresh executes 
   let resolveOld;
   let stateCalls = 0;
   const ui = createUISandbox({
-    initialSession: { reach_admin_session: "s1", reach_admin_csrf: "c1" },
+    initialSession: { reach_session: "s1", reach_csrf: "c1" },
     fetchHandler: (path) => {
       if (path === "/api/state") {
         stateCalls += 1;

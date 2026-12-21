@@ -76,7 +76,9 @@ function bindEvents() {
         '重置 AI 诊断指标？',
         '将清空内存中的工具调用计数、耗时分布、纠偏统计与最近摩擦事件。不会影响运行中的任务或客户端凭证。',
         async () => {
+          const epoch = authEpoch;
           const data = await api('/api/metrics/reset', {});
+          if (epoch !== authEpoch || !session) return;
           metricsSeq += 1;
           if (data?.metrics) renderMetrics(data.metrics);
           toast('指标已重置');

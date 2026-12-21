@@ -300,24 +300,25 @@ impl Terminals {
             ));
         }
         let mut conpty_newline_rewritten = false;
+        let mut next_conpty_ended_cr: Option<bool> = None;
         let normalized = if a.has_input() {
             let mut n = a.normalize_input()?;
-            let mut prev_cr_guard = lock_or_recover(&s.last_conpty_ended_cr);
+            let prev_cr = *lock_or_recover(&s.last_conpty_ended_cr);
             if let Some(ref text) = n.text {
                 let (rewritten, next_cr) = normalize_windows_conpty_text_stateful(
                     cfg!(windows),
                     is_pty,
                     n.paste,
                     text,
-                    *prev_cr_guard,
+                    prev_cr,
                 );
                 if let Some(rewritten) = rewritten {
                     n.text = Some(rewritten);
                     conpty_newline_rewritten = true;
                 }
-                *prev_cr_guard = if n.key.is_some() { false } else { next_cr };
+                next_conpty_ended_cr = Some(if n.key.is_some() { false } else { next_cr });
             } else {
-                *prev_cr_guard = false;
+                next_conpty_ended_cr = Some(false);
             }
             Some(n)
         } else {
@@ -371,7 +372,12 @@ impl Terminals {
                 sent
             } else {
                 let bytes = encode(&normalized, &s)?;
-                resolve_or_enqueue_input(&s, explicit_id, fingerprint, bytes, normalized.eof)?
+                let queued_sent =
+                    resolve_or_enqueue_input(&s, explicit_id, fingerprint, bytes, normalized.eof)?;
+                if let Some(next_cr) = next_conpty_ended_cr {
+                    *lock_or_recover(&s.last_conpty_ended_cr) = next_cr;
+                }
+                queued_sent
             };
             s.touch();
             let notified = sent.changed.notified();

@@ -194,6 +194,21 @@ impl Output {
             ));
         }
         let actual = cursor.max(self.start);
+        if limit == 0 {
+            return Ok(Stream {
+                text: matches!(encoding, crate::types::OutputEncoding::Text).then(String::new),
+                data_base64: matches!(encoding, crate::types::OutputEncoding::Base64)
+                    .then(String::new),
+                next_cursor: actual,
+                oldest_cursor: self.start,
+                end_cursor: self.end,
+                gap: (cursor < self.start).then_some(Gap {
+                    from: cursor,
+                    to: self.start,
+                }),
+                has_more: actual < self.end,
+            });
+        }
         let skip = (actual - self.start) as usize;
         let b: Vec<_> = self.bytes.iter().skip(skip).take(limit).copied().collect();
         let (text, data_base64, consumed) = match encoding {
@@ -216,13 +231,9 @@ impl Output {
                         let ext_trimmed = crate::jobs::trim_incomplete_utf8_tail(ext_ref);
                         if !ext_trimmed.is_empty() {
                             ext_trimmed
-                        } else if !allow_defer_utf8_tail {
-                            b.as_slice()
                         } else {
                             trimmed
                         }
-                    } else if trimmed.is_empty() && !allow_defer_utf8_tail {
-                        b.as_slice()
                     } else {
                         trimmed
                     }
