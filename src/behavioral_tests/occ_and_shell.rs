@@ -642,6 +642,7 @@ async fn v103_read_and_read_many_end_line_normalization() {
     assert_eq!(zero_err.code, Code::InvalidArguments);
 }
 
+#[cfg(feature = "ast")]
 #[tokio::test]
 async fn v130_write_only_edit_symbol_redacts_symbol_names_on_errors() {
     let h = Harness::new();

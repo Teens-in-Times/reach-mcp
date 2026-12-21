@@ -53,19 +53,23 @@ fn short_hash_8_char_prefix_and_full_64_char_semantics() {
     std::fs::write(&fpath, "hello world\n").unwrap();
 
     // #Symbol read also accepts 8-char since_sha256 prefix.
-    let rs_path = d.path().join("lib.rs");
-    std::fs::write(&rs_path, "fn alpha() -> i32 { 1 }\n").unwrap();
-    let rs_read: ReadArgs = serde_json::from_value(serde_json::json!({"path": "lib.rs"})).unwrap();
-    let ReadEntry::Text(rs_tf) = &read_one(d.path(), &rs_read, &policy).unwrap() else {
-        panic!("expected text");
-    };
-    let sym_since: ReadArgs = serde_json::from_value(serde_json::json!({
-        "path": "lib.rs#alpha",
-        "since_sha256": &rs_tf.sha256[..8]
-    }))
-    .unwrap();
-    let sym_res = read_one(d.path(), &sym_since, &policy).unwrap();
-    assert!(matches!(sym_res, ReadEntry::Unchanged(_)));
+    #[cfg(feature = "ast")]
+    {
+        let rs_path = d.path().join("lib.rs");
+        std::fs::write(&rs_path, "fn alpha() -> i32 { 1 }\n").unwrap();
+        let rs_read: ReadArgs =
+            serde_json::from_value(serde_json::json!({"path": "lib.rs"})).unwrap();
+        let ReadEntry::Text(rs_tf) = &read_one(d.path(), &rs_read, &policy).unwrap() else {
+            panic!("expected text");
+        };
+        let sym_since: ReadArgs = serde_json::from_value(serde_json::json!({
+            "path": "lib.rs#alpha",
+            "since_sha256": &rs_tf.sha256[..8]
+        }))
+        .unwrap();
+        let sym_res = read_one(d.path(), &sym_since, &policy).unwrap();
+        assert!(matches!(sym_res, ReadEntry::Unchanged(_)));
+    }
 
     // Read returns 16-char short sha256; Grep.file_hashes returns 8-char short hash.
     let r_args: ReadArgs = serde_json::from_value(serde_json::json!({"path": "ver.txt"})).unwrap();

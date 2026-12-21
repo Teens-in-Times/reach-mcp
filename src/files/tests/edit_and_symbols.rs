@@ -388,6 +388,7 @@ fn search_symlinked_cwd_returns_cwd_relative_paths_and_hashes() {
     assert!(gr.file_hashes.contains_key("src/mod.rs"));
 }
 
+#[cfg(feature = "ast")]
 #[test]
 fn edit_symbol_rust_single_qualified_batch_and_leading_doc_comments() {
     let d = tempfile::tempdir().unwrap();
@@ -474,6 +475,7 @@ impl Foo {
     assert!(after_batch.contains("/// Updated doc"), "{after_batch}");
 }
 
+#[cfg(feature = "ast")]
 #[test]
 fn edit_symbol_python_ts_js_markdown_and_toml() {
     let d = tempfile::tempdir().unwrap();
@@ -556,6 +558,7 @@ fn edit_symbol_python_ts_js_markdown_and_toml() {
     assert!(toml_after.contains("[other]\nkeep = true"), "{toml_after}");
 }
 
+#[cfg(feature = "ast")]
 #[test]
 fn edit_symbol_errors_and_mutual_exclusion() {
     let d = tempfile::tempdir().unwrap();
@@ -645,6 +648,7 @@ impl Beta {
     }
 }
 
+#[cfg(feature = "ast")]
 #[test]
 fn grep_include_symbols_multilang_default_and_unsupported() {
     let d = tempfile::tempdir().unwrap();
