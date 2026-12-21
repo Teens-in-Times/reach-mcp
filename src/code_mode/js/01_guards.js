@@ -5,7 +5,6 @@
   const emitText = globalThis.text;
   const emitImage = globalThis.image;
   const iteratorKey = Symbol.iterator;
-  const LEAN_FORMAT_SYM = Symbol("reach.lean_format");
   const apply = Reflect.apply;
   const construct = Reflect.construct;
   const reflectGet = Reflect.get;
@@ -23,6 +22,10 @@
   const NativePromise = globalThis.Promise;
   const NativeMap = globalThis.Map;
   const NativeSet = globalThis.Set;
+  const NativeWeakMap = globalThis.WeakMap;
+  const leanFormatters = new NativeWeakMap();
+  const weakMapGet = NativeWeakMap.prototype.get;
+  const weakMapSet = NativeWeakMap.prototype.set;
   const isArray = Array.isArray;
   const arrayIterator = Array.prototype[iteratorKey];
   const isArrayBufferView = NativeArrayBuffer.isView;
@@ -323,9 +326,10 @@
   function formatArg(v) {
     if (typeof v === "string") return v;
     if (v === null || v === undefined || typeof v !== "object") return NativeString(v);
-    if (typeof v[LEAN_FORMAT_SYM] === "function") {
+    const vFmt = apply(weakMapGet, leanFormatters, [v]);
+    if (typeof vFmt === "function") {
       try {
-        const lean = apply(v[LEAN_FORMAT_SYM], v, []);
+        const lean = apply(vFmt, v, []);
         if (typeof lean === "string") return lean;
       } catch {
         // fall through to JSON.stringify
@@ -336,12 +340,13 @@
       const parts = setPrototypeOf([], null);
       for (let i = 0; i < v.length; i++) {
         const el = v[i];
-        if (!el || typeof el !== "object" || typeof el[LEAN_FORMAT_SYM] !== "function") {
+        const elFmt = el && typeof el === "object" ? apply(weakMapGet, leanFormatters, [el]) : undefined;
+        if (typeof elFmt !== "function") {
           allLean = false;
           break;
         }
         try {
-          const lean = apply(el[LEAN_FORMAT_SYM], el, []);
+          const lean = apply(elFmt, el, []);
           if (typeof lean !== "string") {
             allLean = false;
             break;

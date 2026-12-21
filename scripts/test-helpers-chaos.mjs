@@ -10,6 +10,7 @@ const JS_DIR = path.resolve(__dirname, "..", "src", "code_mode", "js");
 const MODULE_FILES = [
   "01_guards.js",
   "02_inputs.js",
+  "03_format.js",
   "03_tools.js",
   "04_async.js",
   "05_base64.js",
@@ -1049,11 +1050,16 @@ test("chaos: v2.0 Lean Layer 2 formatNativeToolResult under full prototype pollu
     }
 
     const res = await context.tools[tool]({});
-    const syms = Object.getOwnPropertySymbols(res);
-    assert.ok(syms.length >= 1, ctxMsg(seed, iter, `missing LEAN_FORMAT_SYM on ${tool}`));
+    assert.equal(
+      Object.getOwnPropertySymbols(res).length,
+      0,
+      ctxMsg(seed, iter, `lean formatter must not leak symbol on ${tool}`),
+    );
 
-    // Direct lean formatter call must not throw or leak poisoned prototype values.
-    const formatted = res[syms[0]]();
+    // Lean formatter call via text() must not throw or leak poisoned prototype values.
+    const prevLen = emittedText.length;
+    context.text(res);
+    const formatted = emittedText.length > prevLen ? emittedText.pop() : undefined;
     const isFallbackOnly =
       tool === "read" && Math.floor(iter / toolNames.length) % 9 === 8;
     if (!isFallbackOnly) {
@@ -1150,8 +1156,10 @@ test("chaos: v2.0 decodeBase64Utf8 UTF-8 edges, malformed sequences, and oversiz
   async function decodeViaLean(b64) {
     currentB64 = b64;
     const r = await context.tools.proc_read({ id: "p_dec" });
-    const sym = Object.getOwnPropertySymbols(r)[0];
-    const out = r[sym]();
+    assert.equal(Object.getOwnPropertySymbols(r).length, 0);
+    const prevLen = emittedText.length;
+    context.text(r);
+    const out = emittedText.length > prevLen ? emittedText.pop() : "";
     const nl = out.indexOf("\n");
     return nl === -1 ? "" : out.slice(nl + 1);
   }
@@ -1337,13 +1345,17 @@ test("chaos: sparse array Array.prototype[1] pollution does not leak in info/gre
   vm.runInContext('Array.prototype[1] = "POISONED_IDX_1";', context);
 
   const infoRes = await vm.runInContext("tools.info()", context);
-  const infoText = infoRes[Object.getOwnPropertySymbols(infoRes)[0]]();
+  assert.equal(Object.getOwnPropertySymbols(infoRes).length, 0);
+  context.text(infoRes);
+  const infoText = emittedText.pop();
   assert.equal(infoText.includes("POISONED_IDX_1"), false, "info must not leak Array.prototype[1]");
   assert.equal(infoText.includes("scopes=[read, write]"), true);
   assert.equal(infoText.includes("roots=[/repo, /tmp]"), true);
 
   const grepRes = await vm.runInContext('tools.grep({ pattern: "hi" })', context);
-  const grepText = grepRes[Object.getOwnPropertySymbols(grepRes)[0]]();
+  assert.equal(Object.getOwnPropertySymbols(grepRes).length, 0);
+  context.text(grepRes);
+  const grepText = emittedText.pop();
   assert.equal(grepText.includes("undefined"), false, "grep must skip sparse/null/non-object entries");
   assert.equal(grepText.includes("[truncated; 1 shown]"), true, "grep shownCount must only count valid entries");
 });

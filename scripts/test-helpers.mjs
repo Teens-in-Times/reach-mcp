@@ -10,6 +10,7 @@ const JS_DIR = path.resolve(__dirname, "..", "src", "code_mode", "js");
 const MODULE_FILES = [
   "01_guards.js",
   "02_inputs.js",
+  "03_format.js",
   "03_tools.js",
   "04_async.js",
   "05_base64.js",
@@ -17,6 +18,13 @@ const MODULE_FILES = [
 
 function loadConcatenatedHelpers() {
   return MODULE_FILES.map((name) => fs.readFileSync(path.join(JS_DIR, name), "utf8")).join("\n");
+}
+
+function formatLean(context, emittedText, val) {
+  const before = emittedText.length;
+  context.text(val);
+  assert.equal(emittedText.length, before + 1);
+  return emittedText.pop();
 }
 
 function createSandbox({ tools = {}, allTools = [] } = {}) {
@@ -380,15 +388,10 @@ test("v2.0 migration hints, sh shortcuts, and non-configurable LEAN_FORMAT_SYM",
   assert.equal(JSON.stringify(seen[0]), JSON.stringify({ command: "git status" }));
   assert.equal(JSON.stringify(seen[1]), JSON.stringify({ argv: ["cargo", "test"] }));
 
-  // LEAN_FORMAT_SYM is non-enumerable, non-configurable, and leaves JSON.stringify intact
+  // Lean formatter is stored in a closure WeakMap (no symbol property leak) and leaves JSON.stringify intact
   assert.equal(Object.keys(r1).includes("lean"), false);
   assert.equal(JSON.stringify(r1), JSON.stringify({ exit_code: 0, stdout: "ok\n", stderr: "" }));
-  const syms = Object.getOwnPropertySymbols(r1);
-  assert.equal(syms.length, 1);
-  const desc = Object.getOwnPropertyDescriptor(r1, syms[0]);
-  assert.equal(desc.enumerable, false);
-  assert.equal(desc.writable, false);
-  assert.equal(desc.configurable, false);
+  assert.equal(Object.getOwnPropertySymbols(r1).length, 0);
   assert.equal(r2.exit_code, 0);
 });
 
@@ -406,22 +409,22 @@ test("v2.0 Lean formatters match Rust wire shapes for read (text/outline/dir/unc
       return { root: ".", matches: [{ path: "src/lib.rs", line: 7, text: "let x = 1;" }], truncated: true, skipped: 0 };
     },
   };
-  const { context, exports } = createSandbox({ tools: rawTools });
+  const { context, exports, emittedText } = createSandbox({ tools: rawTools });
   exports.wrapTools([]);
   const rText = await context.tools.read("a.rs");
-  const sym = Object.getOwnPropertySymbols(rText)[0];
-  assert.ok(sym, "LEAN_FORMAT_SYM must be attached");
-  assert.equal(rText[sym](), "a.rs (0123456789abcdef)\nfn main() {}");
+  assert.equal(Object.getOwnPropertySymbols(rText).length, 0, "lean formatter must not attach symbol properties");
+  const lean = (v) => formatLean(context, emittedText, v);
+  assert.equal(lean(rText), "a.rs (0123456789abcdef)\nfn main() {}");
   const rUnch = await context.tools.read("unchanged.rs");
-  assert.equal(rUnch[sym](), "unchanged.rs [unchanged 0123456789abcdef]");
+  assert.equal(lean(rUnch), "unchanged.rs [unchanged 0123456789abcdef]");
   const rOut = await context.tools.read("out.rs");
-  assert.equal(rOut[sym](), "out.rs [outline 0123456789abcdef]\nL12 fn foo: fn foo()");
+  assert.equal(lean(rOut), "out.rs [outline 0123456789abcdef]\nL12 fn foo: fn foo()");
   const rDir = await context.tools.read("src");
-  assert.equal(rDir[sym](), "src [dir_outline: 1 files, truncated]\nsrc/lib.rs (rust)\n  L4 fn bar: pub fn bar()\nremaining (1): src/extra.rs");
+  assert.equal(lean(rDir), "src [dir_outline: 1 files, truncated]\nsrc/lib.rs (rust)\n  L4 fn bar: pub fn bar()\nremaining (1): src/extra.rs");
   const gFo = await context.tools.grep({ pattern: "x", files_only: true });
-  assert.equal(gFo[sym](), "src/lib.rs");
+  assert.equal(lean(gFo), "src/lib.rs");
   const gNorm = await context.tools.grep({ pattern: "x" });
-  assert.equal(gNorm[sym](), "src/lib.rs:7: let x = 1;\n[truncated; 1 shown]");
+  assert.equal(lean(gNorm), "src/lib.rs:7: let x = 1;\n[truncated; 1 shown]");
 });
 
 test("v2.0 Lean formatters handle proc stream.data_base64 (UTF-8), grep snippet, read entries/metadata, delete/rename errors, and sh error_context", async () => {
@@ -492,33 +495,34 @@ test("v2.0 Lean formatters handle proc stream.data_base64 (UTF-8), grep snippet,
       };
     },
   };
-  const { context, exports } = createSandbox({ tools: rawTools });
+  const { context, exports, emittedText } = createSandbox({ tools: rawTools });
   exports.wrapTools(["shell", "delete", "proc_send"]);
+  const lean = (v) => formatLean(context, emittedText, v);
 
   const pr = await context.tools.proc_read({ id: "p_piped" });
-  const sym = Object.getOwnPropertySymbols(pr)[0];
-  assert.equal(pr[sym](), "[p_piped running cursor=13/20]\nhello 世界\n\n[stream next=13 end=20 has_more]");
+  assert.equal(Object.getOwnPropertySymbols(pr).length, 0);
+  assert.equal(lean(pr), "[p_piped running cursor=13/20]\nhello 世界\n\n[stream next=13 end=20 has_more]");
 
   const prUnch = await context.tools.proc_read({ id: "p_unchanged" });
-  assert.equal(prUnch[sym](), "[p_unchanged running pty]\n[unchanged]");
+  assert.equal(lean(prUnch), "[p_unchanged running pty]\n[unchanged]");
 
   const ps = await context.tools.proc_send({ id: "p_piped", text: "hi" });
-  assert.equal(ps[sym](), "[p_piped running sent cursor=4/4]\nok!\n");
+  assert.equal(lean(ps), "[p_piped running sent cursor=4/4]\nok!\n");
 
   const rDir = await context.tools.read("dir_list");
-  assert.equal(rDir[sym](), "dir_list [dir: 2 entries]\nsub/\na.txt (42B)");
+  assert.equal(lean(rDir), "dir_list [dir: 2 entries]\nsub/\na.txt (42B)");
 
   const rMeta = await context.tools.read("meta.txt");
-  assert.equal(rMeta[sym](), "meta.txt [metadata abcdef0123456789 100B 5L utf-8 lf]");
+  assert.equal(lean(rMeta), "meta.txt [metadata abcdef0123456789 100B 5L utf-8 lf]");
 
   const g = await context.tools.grep({ pattern: "foo", context: 1 });
-  assert.equal(g[sym](), "src/lib.rs:10 [fn bar]:\n 9: // c\n10: foo()");
+  assert.equal(lean(g), "src/lib.rs:10 [fn bar]:\n 9: // c\n10: foo()");
 
   const del = await context.tools.delete({ path: "gone.txt" });
-  assert.equal(del[sym](), "failed\ngone.txt [failed]\n[error] missing file\n[error] delete failed");
+  assert.equal(lean(del), "failed\ngone.txt [failed]\n[error] missing file\n[error] delete failed");
 
   const shRes = await context.tools.shell("false");
-  assert.equal(shRes[sym](), "[shell exit 1]\n[stderr]\nerror[E0425]\n[context src/main.rs:3 (0123456789abcdef)]\n3: bad();");
+  assert.equal(lean(shRes), "[shell exit 1]\n[stderr]\nerror[E0425]\n[context src/main.rs:3 (0123456789abcdef)]\n3: bad();");
 });
 
 test("v2.0 Lean formatters handle plaintext stream.text, proc_open fast-exit, read image, grep hashes, and Promise.all array return", async () => {
@@ -541,20 +545,21 @@ test("v2.0 Lean formatters handle plaintext stream.text, proc_open fast-exit, re
   };
   const { context, exports, emittedText } = createSandbox({ tools: rawTools });
   exports.wrapTools(["proc_open"]);
+  const lean = (v) => formatLean(context, emittedText, v);
 
   const img = await context.tools.read("img.png");
-  const sym = Object.getOwnPropertySymbols(img)[0];
-  assert.equal(img[sym](), "img.png [image image/png 100x80 1024B 0123456789abcdef]");
-  assert.ok(!img[sym]().includes("AAAA"), "image lean formatter must not dump base64 data");
+  assert.equal(Object.getOwnPropertySymbols(img).length, 0);
+  assert.equal(lean(img), "img.png [image image/png 100x80 1024B 0123456789abcdef]");
+  assert.ok(!lean(img).includes("AAAA"), "image lean formatter must not dump base64 data");
 
   const g = await context.tools.grep({ pattern: "main" });
-  assert.equal(g[sym](), "a.rs:1: fn main()\n[hashes: a.rs=deadbeef]");
+  assert.equal(lean(g), "a.rs:1: fn main()\n[hashes: a.rs=deadbeef]");
 
   const po = await context.tools.proc_open({ command: "bad" });
-  assert.equal(po[sym](), "[p_crash exited exit=1 cursor=11/11]\nfatal boom\n");
+  assert.equal(lean(po), "[p_crash exited exit=1 cursor=11/11]\nfatal boom\n");
 
   const pr = await context.tools.proc_read({ id: "p_txt" });
-  assert.equal(pr[sym](), "[p_txt running cursor=13/13]\nplain 中文\n");
+  assert.equal(lean(pr), "[p_txt running cursor=13/13]\nplain 中文\n");
 
   const batch = await Promise.all([context.tools.read("a.rs"), context.tools.read("b.rs")]);
   context.text(batch);
@@ -654,49 +659,50 @@ test("Lean formatters cover grep skipped/line_truncated, shell spill load() hint
       };
     },
   };
-  const { context, exports } = createSandbox({ tools: rawTools });
+  const { context, exports, emittedText } = createSandbox({ tools: rawTools });
   exports.wrapTools(["shell", "recover"]);
+  const lean = (v) => formatLean(context, emittedText, v);
 
   const sh = await context.tools.shell("seq 1 20");
-  const sym = Object.getOwnPropertySymbols(sh)[0];
+  assert.equal(Object.getOwnPropertySymbols(sh).length, 0);
   assert.equal(
-    sh[sym](),
-    '[shell exit 0 truncated spill=_out_1]\nhead\n\n[spill: load("_out_1")]',
+    lean(sh),
+    '[shell exit 0 truncated]\nhead\n\n[spill: load("_out_1")]',
   );
 
   const gText = await context.tools.grep({ pattern: "x" });
   assert.equal(
-    gText[sym](),
+    lean(gText),
     "src/a.rs:5: very long [truncated]\n[truncated; 1 shown, skipped=2]",
   );
 
   const gSnip = await context.tools.grep({ pattern: "x", mode: "snippet" });
   assert.equal(
-    gSnip[sym](),
+    lean(gSnip),
     "src/a.rs:5 [truncated]:\n5: very long\n[skipped=3]",
   );
 
   const gl = await context.tools.glob("*.rs");
   assert.equal(
-    gl[sym](),
+    lean(gl),
     'src/lib.rs\nsrc/main.rs\n[truncated; 2 shown, skipped=1]\n[spill: load("_glob_1")]',
   );
 
   const recInsp = await context.tools.recover({ inspect: true });
   assert.equal(
-    recInsp[sym](),
+    lean(recInsp),
     "[recover inspect 00000000-0000-0000-0000-000000000001]\na.rs [before]\nb.rs [proposed]",
   );
 
   const recMut = await context.tools.recover({ id: "t1" });
   assert.equal(
-    recMut[sym](),
+    lean(recMut),
     'completed (restored) deadbeef\n[spill: load("_rec_1")]',
   );
 
   const inf = await context.tools.info();
   assert.equal(
-    inf[sym](),
+    lean(inf),
     "reach-mcp 2.0.0 (linux, shell=bash)\ncwd=/repo\nprincipal=alice scopes=[read, write]\npath_mode=deny roots=[/repo]\nprompt=code surface=split js=quickjs pty=true\npty_backend=portable-pty (available=true)",
   );
 });

@@ -405,6 +405,10 @@ impl WorkerPool {
                 .await
                 .map_err(|e| internal_failure(format!("spawn worker task failed: {e}")))?
                 .map_err(|e| internal_failure(format!("failed to spawn V8 worker process: {e}")))?;
+            if self.is_closed() {
+                drop(warm);
+                return Err(internal_failure("V8 worker pool is shut down"));
+            }
             return Ok(warm);
         }
     }

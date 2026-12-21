@@ -18,18 +18,38 @@ pub(super) fn qjs_string_to_lossy_truncated<'js>(
     s: &rquickjs::String<'js>,
     max_bytes: usize,
 ) -> rquickjs::Result<(String, bool)> {
-    if max_bytes == 0
-        && let Some(len) = qjs_string_utf16_len(s.ctx(), s)
-    {
-        return Ok((String::new(), len > 0));
-    }
-    let cstr = s.clone().to_cstring()?;
+    let ctx = s.ctx();
+    let (target, force_truncated) = match qjs_string_utf16_len(ctx, s) {
+        Some(len) if max_bytes == 0 => return Ok((String::new(), len > 0)),
+        Some(len) if len > max_bytes => {
+            // Slice to at most `max_bytes` UTF-16 code units before converting to a C UTF-8
+            // buffer so multi-megabyte strings cannot double memory and OOM QuickJS.
+            let sliced = ctx
+                .eval::<Function<'js>, _>("(s, n) => s.slice(0, n)")
+                .and_then(|f| f.call::<_, rquickjs::String<'js>>((s.clone(), max_bytes)))
+                .unwrap_or_else(|_| {
+                    let _ = ctx.catch();
+                    s.clone()
+                });
+            // Re-check length in case user code overrode `String.prototype.slice`.
+            if qjs_string_utf16_len(ctx, &sliced).is_some_and(|l| l <= max_bytes) {
+                (sliced, true)
+            } else {
+                return Ok((String::new(), true));
+            }
+        }
+        _ => (s.clone(), false),
+    };
+    let cstr = target.to_cstring()?;
     let bytes = cstr.as_bytes();
     if max_bytes == 0 {
-        return Ok((String::new(), !bytes.is_empty()));
+        return Ok((String::new(), force_truncated || !bytes.is_empty()));
     }
     if bytes.len() <= max_bytes {
-        return Ok((String::from_utf8_lossy(bytes).into_owned(), false));
+        return Ok((
+            String::from_utf8_lossy(bytes).into_owned(),
+            force_truncated,
+        ));
     }
     let mut end = max_bytes;
     while end > 0 && (bytes[end] & 0xC0) == 0x80 {
@@ -118,20 +138,38 @@ pub(super) fn value_to_js_string<'js>(
     }
 }
 
+#[inline]
+fn catch_is_uncatchable<'js>(ctx: &Ctx<'js>) -> bool {
+    ctx.catch().is_uncatchable_error()
+}
+
 pub(super) fn format_js_exception<'js>(ctx: &Ctx<'js>, exc: &Exception<'js>) -> String {
-    let get_str = |key: &str, max_bytes: usize| -> Option<String> {
+    let get_str = |key: &str, max_bytes: usize| -> Result<Option<String>, ()> {
         match exc.as_object().get::<_, Value<'js>>(key) {
-            Ok(v) if !v.is_undefined() => value_to_js_string(ctx, &v, max_bytes).map(|(s, _)| s),
-            Ok(_) => None,
+            Ok(v) if !v.is_undefined() => {
+                Ok(value_to_js_string(ctx, &v, max_bytes).map(|(s, _)| s))
+            }
+            Ok(_) => Ok(None),
             Err(_) => {
-                let _ = ctx.catch();
-                None
+                if catch_is_uncatchable(ctx) {
+                    Err(())
+                } else {
+                    Ok(None)
+                }
             }
         }
     };
-    let name = get_str("name", 256).unwrap_or_else(|| "Error".to_string());
-    let msg = get_str("message", MAX_ERROR_TEXT_BYTES).unwrap_or_default();
-    let _ = ctx.catch();
+    let name = match get_str("name", 256) {
+        Ok(opt) => opt.unwrap_or_else(|| "Error".to_string()),
+        Err(()) => return TERMINATED_ERROR_TEXT.to_string(),
+    };
+    let msg = match get_str("message", MAX_ERROR_TEXT_BYTES) {
+        Ok(opt) => opt.unwrap_or_default(),
+        Err(()) => return TERMINATED_ERROR_TEXT.to_string(),
+    };
+    if catch_is_uncatchable(ctx) {
+        return TERMINATED_ERROR_TEXT.to_string();
+    }
     if host_bridge::is_oom_message(&msg) {
         return OOM_ERROR_TEXT.to_string();
     }
@@ -139,13 +177,21 @@ pub(super) fn format_js_exception<'js>(ctx: &Ctx<'js>, exc: &Exception<'js>) -> 
         return TERMINATED_ERROR_TEXT.to_string();
     }
     let header = host_bridge::format_js_error_header(&name, &msg);
-    let stack = get_str("stack", MAX_ERROR_TEXT_BYTES);
-    let _ = ctx.catch();
+    let stack = match get_str("stack", MAX_ERROR_TEXT_BYTES) {
+        Ok(opt) => opt,
+        Err(()) => return TERMINATED_ERROR_TEXT.to_string(),
+    };
+    if catch_is_uncatchable(ctx) {
+        return TERMINATED_ERROR_TEXT.to_string();
+    }
     let full = host_bridge::format_error_with_stack(&header, stack);
     truncate_utf8(&full, MAX_ERROR_TEXT_BYTES).0
 }
 
 pub(super) fn format_exception_value<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> String {
+    if val.is_uncatchable_error() {
+        return TERMINATED_ERROR_TEXT.to_string();
+    }
     if let Some(exc) = val.as_exception() {
         return format_js_exception(ctx, exc);
     }
@@ -164,10 +210,14 @@ pub(super) fn format_exception_value<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> St
                         &host_bridge::format_error_with_stack(&header, Some(stack)),
                     );
                 }
-                let _ = ctx.catch();
+                if catch_is_uncatchable(ctx) {
+                    return TERMINATED_ERROR_TEXT.to_string();
+                }
             }
             Err(_) => {
-                let _ = ctx.catch();
+                if catch_is_uncatchable(ctx) {
+                    return TERMINATED_ERROR_TEXT.to_string();
+                }
             }
         }
     }

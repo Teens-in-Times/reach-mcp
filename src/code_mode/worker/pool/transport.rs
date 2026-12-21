@@ -32,6 +32,9 @@ pub(super) fn spawn_writer_thread(
                             .is_ok();
                         maybe_shrink_ipc_buf(&mut frame_buf);
                         if !ok || is_term {
+                            if !ok && !is_term {
+                                writer_stopper();
+                            }
                             break;
                         }
                     }
