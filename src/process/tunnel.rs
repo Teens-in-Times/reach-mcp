@@ -234,6 +234,31 @@ async fn run_tunnel_attempt(
     }))
 }
 
+const TUNNEL_BACKOFF_MAX_SECS: u64 = 60;
+const TUNNEL_JITTER_MAX_PCT: u64 = 25;
+
+fn next_backoff_secs(current_secs: u64) -> u64 {
+    current_secs.saturating_mul(2).min(TUNNEL_BACKOFF_MAX_SECS)
+}
+
+/// Apply +0..=25% jitter using an explicit random byte sample (0..=255) so jitter bounds are testable.
+fn apply_jitter_with_sample(base_secs: u64, sample: u8) -> Duration {
+    let base_ms = base_secs.saturating_mul(1000);
+    let max_jitter_ms = base_ms.saturating_mul(TUNNEL_JITTER_MAX_PCT) / 100;
+    let jitter_ms = max_jitter_ms.saturating_mul(u64::from(sample)) / 255;
+    Duration::from_millis(base_ms.saturating_add(jitter_ms))
+}
+
+fn jittered_backoff(base_secs: u64) -> Duration {
+    let mut buf = [0u8; 1];
+    let sample = if getrandom::fill(&mut buf).is_ok() {
+        buf[0]
+    } else {
+        0
+    };
+    apply_jitter_with_sample(base_secs, sample)
+}
+
 pub async fn tunnel(
     config: SshConfig,
     local_port: u16,
@@ -273,9 +298,42 @@ pub async fn tunnel(
         }
         tokio::select! {
             _ = stop.cancelled() => {}
-            _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+            _ = tokio::time::sleep(jittered_backoff(backoff_secs)) => {}
         }
-        backoff_secs = (backoff_secs * 2).min(20);
+        backoff_secs = next_backoff_secs(backoff_secs);
     }
     status.set("stopped", None, false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_doubles_and_caps_at_60s() {
+        assert_eq!(next_backoff_secs(1), 2);
+        assert_eq!(next_backoff_secs(2), 4);
+        assert_eq!(next_backoff_secs(16), 32);
+        assert_eq!(next_backoff_secs(32), 60);
+        assert_eq!(next_backoff_secs(60), 60);
+    }
+
+    #[test]
+    fn backoff_no_overflow_on_large_values() {
+        assert_eq!(next_backoff_secs(u64::MAX), TUNNEL_BACKOFF_MAX_SECS);
+    }
+
+    #[test]
+    fn jitter_bounds_within_0_to_25_percent() {
+        assert_eq!(apply_jitter_with_sample(60, 0), Duration::from_secs(60));
+        assert_eq!(apply_jitter_with_sample(60, 255), Duration::from_secs(75));
+        let mid = apply_jitter_with_sample(40, 128);
+        assert!(mid >= Duration::from_secs(40) && mid <= Duration::from_secs(50));
+    }
+
+    #[test]
+    fn jitter_no_overflow_on_u64_max() {
+        let dur = apply_jitter_with_sample(u64::MAX, 255);
+        assert!(dur >= Duration::from_millis(u64::MAX));
+    }
 }

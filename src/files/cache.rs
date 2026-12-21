@@ -215,6 +215,7 @@ pub(super) struct SnapshotState {
     /// Most-recent `(64-hex SHA-256, monotonic_seq)` read or written per `owner -> normalized_canon_path`.
     /// Strictly isolated by `owner` (`principal.id`) for automatic implicit OCC protection.
     latest: std::collections::HashMap<String, std::collections::HashMap<PathBuf, (String, u64)>>,
+    owner_last_active: std::collections::HashMap<String, u64>,
     latest_seq: u64,
     outlines: BoundedLru<
         (PathBuf, String, String),
@@ -224,6 +225,19 @@ pub(super) struct SnapshotState {
     >,
 }
 impl SnapshotState {
+    fn next_seq(&mut self) -> u64 {
+        self.latest_seq = self.latest_seq.saturating_add(1);
+        self.latest_seq
+    }
+
+    fn touch_owner_locked(&mut self, owner: &str, seq: u64) {
+        if let Some(last) = self.owner_last_active.get_mut(owner) {
+            *last = seq;
+        } else {
+            self.owner_last_active.insert(owner.to_owned(), seq);
+        }
+    }
+
     fn invalidate_fresh_locked(&mut self, key_path: &Path) {
         for (k, entry) in &mut self.entries.items {
             if paths_match_for_invalidation(&k.path, key_path) {
@@ -233,8 +247,29 @@ impl SnapshotState {
     }
 
     fn set_latest_locked(&mut self, owner: &str, key_path: PathBuf, sha256: String) {
-        self.latest_seq = self.latest_seq.saturating_add(1);
-        let seq = self.latest_seq;
+        let seq = self.next_seq();
+        if !self.latest.contains_key(owner) && self.latest.len() >= SnapshotCache::MAX_OWNERS {
+            let victim = self
+                .latest
+                .keys()
+                .min_by_key(|o| self.owner_last_active.get(*o).copied().unwrap_or(0))
+                .cloned();
+            if let Some(v) = victim {
+                self.latest.remove(&v);
+                self.owner_last_active.remove(&v);
+                let mut freed_bytes = 0usize;
+                self.entries.items.retain(|(k, entry)| {
+                    if k.owner == v {
+                        freed_bytes = freed_bytes.saturating_add(entry.snap.mem_bytes());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                self.entries.total_bytes = self.entries.total_bytes.saturating_sub(freed_bytes);
+            }
+        }
+        self.touch_owner_locked(owner, seq);
         let owner_map = self.latest.entry(owner.to_owned()).or_default();
         if owner_map.len() >= SnapshotCache::MAX_LATEST_PER_OWNER
             && !owner_map.contains_key(&key_path)
@@ -270,11 +305,13 @@ impl SnapshotState {
         };
         if remove_owner {
             self.latest.remove(owner);
+            self.owner_last_active.remove(owner);
         }
     }
 }
 impl SnapshotCache {
     pub(super) const MAX_ENTRIES: usize = 64;
+    pub(super) const MAX_OWNERS: usize = 64;
     pub(super) const MAX_LATEST_PER_OWNER: usize = 512;
     const MAX_OUTLINES: usize = 64;
     const MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
@@ -384,11 +421,15 @@ impl SnapshotCache {
     /// Strictly isolated by `owner` (`principal.id`); never returns another principal's snapshot.
     pub fn latest_sha256_canonical(&self, owner: &str, canon_path: &Path) -> Option<String> {
         let key_path = normalize_cache_path(canon_path);
-        let st = crate::util::lock_reset_on_poison(&self.inner);
-        st.latest
+        let mut st = crate::util::lock_reset_on_poison(&self.inner);
+        let sha = st
+            .latest
             .get(owner)?
             .get(&key_path)
-            .map(|(sha, _)| sha.clone())
+            .map(|(sha, _)| sha.clone())?;
+        let seq = st.next_seq();
+        st.touch_owner_locked(owner, seq);
+        Some(sha)
     }
 
     /// Remove `owner`'s latest SHA-256 record for `canon_path` (e.g. after deletion or failed
@@ -485,18 +526,25 @@ impl SnapshotCache {
             return None;
         }
         let key_path = normalize_cache_path(canon_path);
-        let st = crate::util::lock_reset_on_poison(&self.inner);
-        let (_, entry) = st
-            .entries
-            .items
-            .iter()
-            .rev()
-            .find(|(k, _)| k.owner == owner && k.path == key_path)?;
-        if entry.stamp == Some(stamp) {
-            Some(Arc::clone(&entry.snap))
-        } else {
-            None
+        let mut st = crate::util::lock_reset_on_poison(&self.inner);
+        let snap = {
+            let (_, entry) = st
+                .entries
+                .items
+                .iter()
+                .rev()
+                .find(|(k, _)| k.owner == owner && k.path == key_path)?;
+            if entry.stamp == Some(stamp) {
+                Arc::clone(&entry.snap)
+            } else {
+                return None;
+            }
+        };
+        if st.latest.contains_key(owner) {
+            let seq = st.next_seq();
+            st.touch_owner_locked(owner, seq);
         }
+        Some(snap)
     }
 
     pub fn get_prefix_canonical(
@@ -511,13 +559,19 @@ impl SnapshotCache {
         }
         let needle = trimmed.to_ascii_lowercase();
         let key_path = normalize_cache_path(canon_path);
-        let st = crate::util::lock_reset_on_poison(&self.inner);
-        st.entries
+        let mut st = crate::util::lock_reset_on_poison(&self.inner);
+        let found = st
+            .entries
             .items
             .iter()
             .rev()
             .find(|(k, _)| k.owner == owner && k.path == key_path && k.sha256.starts_with(&needle))
-            .map(|(k, e)| (k.sha256.clone(), Arc::clone(&e.snap.bytes)))
+            .map(|(k, e)| (k.sha256.clone(), Arc::clone(&e.snap.bytes)))?;
+        if st.latest.contains_key(owner) {
+            let seq = st.next_seq();
+            st.touch_owner_locked(owner, seq);
+        }
+        Some(found)
     }
 
     pub fn get_outline(
@@ -590,4 +644,69 @@ fn paths_match_for_invalidation(a: &Path, b: &Path) -> bool {
 #[cfg(not(target_os = "macos"))]
 fn paths_match_for_invalidation(a: &Path, b: &Path) -> bool {
     a == b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latest_evicts_least_recently_active_owner_over_64() {
+        let cache = SnapshotCache::default();
+        let path = Path::new("/tmp/test-owner-evict.txt");
+        for i in 0..SnapshotCache::MAX_OWNERS {
+            let owner = format!("owner-{i}");
+            let sha = format!("{i:064x}");
+            cache.insert_canonical(&owner, path, &sha, b"hello".to_vec());
+        }
+        // Touch owner-0 via read so owner-1 becomes the least recently active.
+        assert!(cache.latest_sha256_canonical("owner-0", path).is_some());
+
+        // Inserting the 65th owner must evict owner-1 (and its snapshot entries) while keeping owner-0.
+        let new_owner = "owner-64";
+        cache.insert_canonical(new_owner, path, &format!("{:064x}", 64), b"world".to_vec());
+
+        let st = crate::util::lock_reset_on_poison(&cache.inner);
+        assert_eq!(st.latest.len(), SnapshotCache::MAX_OWNERS);
+        assert!(st.latest.contains_key("owner-0"));
+        assert!(!st.latest.contains_key("owner-1"));
+        assert!(st.latest.contains_key(new_owner));
+        assert!(st.entries.items.iter().all(|(k, _)| k.owner != "owner-1"));
+    }
+
+    #[test]
+    fn latest_owner_eviction_updates_snapshot_total_bytes() {
+        let cache = SnapshotCache::default();
+        let path = Path::new("/tmp/test-owner-bytes.txt");
+        for i in 0..SnapshotCache::MAX_OWNERS {
+            let owner = format!("u-{i}");
+            let sha = format!("{i:064x}");
+            cache.insert_canonical(&owner, path, &sha, vec![b'a'; 16]);
+        }
+        let expected_before: usize = {
+            let st = crate::util::lock_reset_on_poison(&cache.inner);
+            st.entries
+                .items
+                .iter()
+                .map(|(_, e)| e.snap.mem_bytes())
+                .sum()
+        };
+        assert_eq!(
+            crate::util::lock_reset_on_poison(&cache.inner)
+                .entries
+                .total_bytes,
+            expected_before
+        );
+
+        cache.insert_canonical("u-64", path, &format!("{:064x}", 64), vec![b'b'; 16]);
+        let st = crate::util::lock_reset_on_poison(&cache.inner);
+        let expected_after: usize = st
+            .entries
+            .items
+            .iter()
+            .map(|(_, e)| e.snap.mem_bytes())
+            .sum();
+        assert_eq!(st.entries.total_bytes, expected_after);
+        assert!(!st.latest.contains_key("u-0"));
+    }
 }

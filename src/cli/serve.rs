@@ -30,18 +30,25 @@ fn windows_system32_cmd(name: &str) -> std::process::Command {
 fn current_user_sid_string() -> Result<String> {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, HANDLE},
-        Security::{GetTokenInformation, SID, TOKEN_QUERY, TOKEN_USER, TokenUser},
+        Security::{
+            GetSidLengthRequired, GetTokenInformation, IsValidSid, SID, TOKEN_QUERY, TOKEN_USER,
+            TokenUser,
+        },
         System::Threading::{GetCurrentProcess, OpenProcessToken},
     };
     struct HandleGuard(HANDLE);
     impl Drop for HandleGuard {
         fn drop(&mut self) {
+            // SAFETY: `self.0` is an owned process token handle obtained from `OpenProcessToken`
+            // and is closed exactly once on drop.
             unsafe {
                 CloseHandle(self.0);
             }
         }
     }
     let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle and `token` is a
+    // valid writable out-pointer.
     let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
     anyhow::ensure!(
         ok != 0,
@@ -51,6 +58,7 @@ fn current_user_sid_string() -> Result<String> {
     let _guard = HandleGuard(token);
 
     let mut needed: u32 = 0;
+    // SAFETY: Passing null buffer with length 0 queries the required byte length into `needed`.
     unsafe {
         GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
     }
@@ -59,12 +67,15 @@ fn current_user_sid_string() -> Result<String> {
         "GetTokenInformation size query failed"
     );
     let mut buf = vec![0u64; (needed as usize).div_ceil(std::mem::size_of::<u64>())];
+    let buf_bytes = buf.len() * std::mem::size_of::<u64>();
+    let buf_len_u32 = u32::try_from(buf_bytes).context("TokenUser buffer length overflow")?;
+    // SAFETY: `buf` is uniquely owned, 8-byte aligned, and provides `buf_len_u32` writable bytes.
     let ok = unsafe {
         GetTokenInformation(
             token,
             TokenUser,
             buf.as_mut_ptr().cast(),
-            needed,
+            buf_len_u32,
             &mut needed,
         )
     };
@@ -73,20 +84,80 @@ fn current_user_sid_string() -> Result<String> {
         "GetTokenInformation failed: {}",
         std::io::Error::last_os_error()
     );
+    let valid_len = usize::try_from(needed)
+        .context("TokenUser returned length overflow")?
+        .min(buf_bytes);
+    anyhow::ensure!(
+        valid_len >= std::mem::size_of::<TOKEN_USER>(),
+        "GetTokenInformation returned truncated TOKEN_USER buffer"
+    );
+    // SAFETY: `buf` is 8-byte aligned and contains at least `size_of::<TOKEN_USER>()` initialized
+    // bytes written by `GetTokenInformation`.
     let user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
-    let sid_ptr = user.User.Sid.cast::<SID>();
-    anyhow::ensure!(!sid_ptr.is_null(), "TokenUser SID was null");
-    let sid = unsafe { &*sid_ptr };
-    let b = sid.IdentifierAuthority.Value;
+    let sid_raw = user.User.Sid;
+    anyhow::ensure!(!sid_raw.is_null(), "TokenUser SID was null");
+
+    let buf_start = buf.as_ptr() as usize;
+    let sid_addr = sid_raw as usize;
+    anyhow::ensure!(
+        sid_addr >= buf_start,
+        "TokenUser SID pointer precedes token buffer"
+    );
+    let sid_offset = sid_addr - buf_start;
+    anyhow::ensure!(
+        sid_offset
+            .checked_add(std::mem::size_of::<SID>())
+            .is_some_and(|end| end <= valid_len),
+        "TokenUser SID header exceeds token buffer bounds"
+    );
+    // SAFETY: `sid_raw` is non-null and at least `size_of::<SID>()` bytes starting at `sid_raw`
+    // lie within the initialized `buf[..valid_len]` slice.
+    anyhow::ensure!(
+        unsafe { IsValidSid(sid_raw) } != 0,
+        "TokenUser SID failed IsValidSid validation"
+    );
+
+    let sid_ptr = sid_raw.cast::<SID>();
+    // SAFETY: Header bytes within `buf[..valid_len]` were verified above; `read_unaligned` avoids
+    // any alignment assumption beyond byte-level validity.
+    let revision = unsafe { std::ptr::addr_of!((*sid_ptr).Revision).read_unaligned() };
+    let sub_count = unsafe { std::ptr::addr_of!((*sid_ptr).SubAuthorityCount).read_unaligned() };
+    let b = unsafe { std::ptr::addr_of!((*sid_ptr).IdentifierAuthority.Value).read_unaligned() };
+
+    let required_len = usize::try_from(
+        // SAFETY: `GetSidLengthRequired` is a pure calculation on `u8` returning the SID byte size.
+        unsafe { GetSidLengthRequired(sub_count) },
+    )
+    .context("GetSidLengthRequired overflow")?;
+    let sub_bytes = usize::from(sub_count)
+        .checked_mul(std::mem::size_of::<u32>())
+        .context("SID sub-authority length overflow")?;
+    let min_len = std::mem::size_of::<SID>()
+        .saturating_sub(std::mem::size_of::<u32>())
+        .checked_add(sub_bytes)
+        .context("SID length overflow")?;
+    let sid_len = required_len.max(min_len);
+    anyhow::ensure!(
+        sid_offset
+            .checked_add(sid_len)
+            .is_some_and(|end| end <= valid_len),
+        "TokenUser SID sub-authorities exceed token buffer bounds"
+    );
+
     let auth: u64 = ((b[0] as u64) << 40)
         | ((b[1] as u64) << 32)
         | ((b[2] as u64) << 24)
         | ((b[3] as u64) << 16)
         | ((b[4] as u64) << 8)
         | (b[5] as u64);
-    let mut out = format!("S-{}-{auth}", sid.Revision);
-    let sub_ptr = std::ptr::addr_of!(sid.SubAuthority).cast::<u32>();
-    for i in 0..usize::from(sid.SubAuthorityCount) {
+    let mut out = format!("S-{revision}-{auth}");
+    // SAFETY: `sid_ptr` points to a validated `SID` header completely inside `buf[..valid_len]`,
+    // and `sub_ptr` addresses the flexible `SubAuthority` array whose `sub_count` elements were
+    // bounds-checked against `valid_len` above.
+    let sub_ptr = unsafe { std::ptr::addr_of!((*sid_ptr).SubAuthority) }.cast::<u32>();
+    for i in 0..usize::from(sub_count) {
+        // SAFETY: `sid_offset + sid_len <= valid_len` guarantees all `sub_count` `u32` entries
+        // starting at `sub_ptr` lie within `buf[..valid_len]`, and `read_unaligned` handles alignment.
         let sub = unsafe { sub_ptr.add(i).read_unaligned() };
         out.push('-');
         out.push_str(&sub.to_string());
@@ -388,9 +459,12 @@ pub(crate) async fn cmd_serve_foreground(config: Config) -> Result<()> {
         let router = reach_mcp::admin::router(hand.clone(), admin);
         let shutdown = stop.clone();
         Some(tokio::spawn(async move {
-            axum::serve(listener, router)
-                .with_graceful_shutdown(shutdown.cancelled_owned())
-                .await
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(shutdown.cancelled_owned())
+            .await
         }))
     } else {
         None
@@ -416,12 +490,16 @@ pub(crate) async fn cmd_serve_foreground(config: Config) -> Result<()> {
     let (result, subsystems_shut_down) = {
         use std::future::IntoFuture;
         let mut serve_fut = std::pin::pin!(
-            axum::serve(listener, reach_mcp::http::router(hand, stop.clone()))
-                .with_graceful_shutdown(async move {
-                    wait_for_shutdown_signal().await;
-                    server_stop.cancel();
-                })
-                .into_future()
+            axum::serve(
+                listener,
+                reach_mcp::http::router(hand, stop.clone())
+                    .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                wait_for_shutdown_signal().await;
+                server_stop.cancel();
+            })
+            .into_future()
         );
         tokio::select! {
             res = &mut serve_fut => (Some(res), false),

@@ -3,6 +3,50 @@ use super::*;
 #[cfg(not(windows))]
 use crate::config::ShellKind;
 
+#[cfg(any(windows, test))]
+const PWSH_WARM_BACKOFF_BASE: std::time::Duration = std::time::Duration::from_secs(1);
+#[cfg(any(windows, test))]
+const PWSH_WARM_BACKOFF_CAP: std::time::Duration = std::time::Duration::from_secs(60);
+#[cfg(any(windows, test))]
+const PWSH_WARM_BACKOFF_MAX_EXP: u32 = 16;
+
+#[cfg(any(windows, test))]
+fn compute_warm_backoff(consecutive_failures: u32) -> std::time::Duration {
+    let exp = consecutive_failures
+        .saturating_sub(1)
+        .min(PWSH_WARM_BACKOFF_MAX_EXP);
+    let mult = 1u32 << exp;
+    PWSH_WARM_BACKOFF_BASE
+        .saturating_mul(mult)
+        .min(PWSH_WARM_BACKOFF_CAP)
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct WarmBackoff {
+    consecutive_failures: u32,
+    backoff_until: Option<std::time::Instant>,
+}
+
+#[cfg(any(windows, test))]
+impl WarmBackoff {
+    fn should_skip(&self, now: std::time::Instant) -> bool {
+        self.backoff_until.is_some_and(|until| now < until)
+    }
+
+    fn record_failure(&mut self, now: std::time::Instant) -> std::time::Duration {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let delay = compute_warm_backoff(self.consecutive_failures);
+        self.backoff_until = Some(now + delay);
+        delay
+    }
+
+    fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.backoff_until = None;
+    }
+}
+
 #[cfg(windows)]
 mod win {
     use super::*;
@@ -25,6 +69,7 @@ mod win {
         in_flight_job: Option<Arc<crate::windows_pty::Job>>,
         spawning: bool,
         closed: bool,
+        backoff: WarmBackoff,
     }
 
     /// One-shot warm standby pool for `pwsh.exe`.
@@ -99,7 +144,8 @@ mod win {
             }
             {
                 let mut s = crate::util::lock_or_recover(&self.state);
-                if s.closed || s.spawning || s.standby.is_some() {
+                let now = Instant::now();
+                if s.closed || s.spawning || s.standby.is_some() || s.backoff.should_skip(now) {
                     return;
                 }
                 s.spawning = true;
@@ -116,11 +162,14 @@ mod win {
                         s.spawning = false;
                         s.in_flight_job = None;
                         if let Some(w) = warm {
+                            s.backoff.record_success();
                             if s.closed || s.standby.is_some() {
                                 discard = Some(w);
                             } else {
                                 s.standby = Some(w);
                             }
+                        } else if !s.closed {
+                            s.backoff.record_failure(Instant::now());
                         }
                     }
                     if let Some(w) = discard {
@@ -130,6 +179,9 @@ mod win {
             if spawned.is_err() {
                 let mut s = crate::util::lock_or_recover(&self.state);
                 s.spawning = false;
+                if !s.closed {
+                    s.backoff.record_failure(Instant::now());
+                }
             }
         }
 
@@ -365,4 +417,48 @@ impl PwshPool {
     pub(crate) fn warm(&self) {}
     pub(crate) fn evict_idle(&self) {}
     pub(crate) fn shutdown(&self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn warm_backoff_grows_exponentially_and_caps() {
+        let mut backoff = WarmBackoff::default();
+        let base = Instant::now();
+        assert_eq!(backoff.record_failure(base), Duration::from_secs(1));
+        assert_eq!(backoff.consecutive_failures, 1);
+        assert_eq!(backoff.record_failure(base), Duration::from_secs(2));
+        assert_eq!(backoff.record_failure(base), Duration::from_secs(4));
+        assert_eq!(backoff.record_failure(base), Duration::from_secs(8));
+        assert_eq!(backoff.record_failure(base), Duration::from_secs(16));
+        assert_eq!(backoff.record_failure(base), Duration::from_secs(32));
+        assert_eq!(backoff.record_failure(base), Duration::from_secs(60));
+        assert_eq!(backoff.record_failure(base), Duration::from_secs(60));
+        assert_eq!(backoff.backoff_until, Some(base + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn warm_backoff_skips_within_window_and_resets_on_success() {
+        let mut backoff = WarmBackoff::default();
+        let t0 = Instant::now();
+        assert!(!backoff.should_skip(t0));
+        let delay = backoff.record_failure(t0);
+        assert!(backoff.should_skip(t0));
+        assert!(backoff.should_skip(t0 + delay - Duration::from_millis(1)));
+        assert!(!backoff.should_skip(t0 + delay));
+
+        backoff.record_success();
+        assert_eq!(backoff.consecutive_failures, 0);
+        assert_eq!(backoff.backoff_until, None);
+        assert!(!backoff.should_skip(t0));
+    }
+
+    #[test]
+    fn warm_backoff_handles_u32_max_without_overflow() {
+        assert_eq!(compute_warm_backoff(u32::MAX), PWSH_WARM_BACKOFF_CAP);
+        assert_eq!(compute_warm_backoff(0), PWSH_WARM_BACKOFF_BASE);
+    }
 }

@@ -1,0 +1,349 @@
+//! Private-transport credentials. This is deliberately not an OAuth authorization server.
+mod file_stamp;
+mod owner_file;
+
+pub use file_stamp::CachedStore;
+pub(crate) use owner_file::create_owner_only_temp_file;
+pub use owner_file::{acquire_file_lock, create_owner_only_file, lock_path_for};
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
+use subtle::ConstantTimeEq;
+use uuid::Uuid;
+
+pub fn now() -> u64 {
+    crate::util::now_secs()
+}
+
+pub fn secret() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("OS randomness failed: {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Validate exact bearer token syntax (`len == 103`, `reach_<32hex>.<64hex>`) without touching disk.
+pub(crate) fn is_valid_token_format(token: &str) -> bool {
+    if token.len() != 103 {
+        return false;
+    }
+    let Some((id, secret)) = token.strip_prefix("reach_").and_then(|s| s.split_once('.')) else {
+        return false;
+    };
+    id.len() == 32
+        && secret.len() == 64
+        && id
+            .bytes()
+            .chain(secret.bytes())
+            .all(|b| b.is_ascii_hexdigit())
+}
+
+pub use crate::types::PathMode;
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Credential {
+    pub principal: String,
+    pub label: String,
+    pub sha256: String,
+    pub scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_mode: Option<PathMode>,
+    #[serde(default)]
+    pub roots: Vec<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denied_paths: Vec<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_cwd: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<crate::types::PromptMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<crate::types::ToolSurface>,
+    /// Ignore legacy `profile` field from pre-1.0 `credentials.json` files while keeping
+    /// `deny_unknown_fields` active for genuinely unknown keys; omitted on next save.
+    #[serde(default, skip_serializing, rename = "profile")]
+    _legacy_profile: Option<String>,
+    pub created_at: u64,
+    pub expires_at: Option<u64>,
+    #[serde(default)]
+    pub revoked: bool,
+}
+
+impl Credential {
+    pub fn effective_path_mode(&self) -> PathMode {
+        if let Some(mode) = self.path_mode {
+            return mode;
+        }
+        if !self.roots.is_empty() {
+            PathMode::Allow
+        } else if !self.denied_paths.is_empty() {
+            PathMode::Deny
+        } else {
+            PathMode::Allow
+        }
+    }
+    fn is_active(&self) -> bool {
+        !self.revoked && !self.expires_at.is_some_and(|t| t <= now())
+    }
+    fn to_principal(&self, credential_id: &str) -> Principal {
+        Principal {
+            credential_id: credential_id.into(),
+            id: self.principal.clone(),
+            scopes: self.scopes.clone(),
+            path_mode: self.effective_path_mode(),
+            roots: self.roots.clone(),
+            denied_paths: self.denied_paths.clone(),
+            default_cwd: self.default_cwd.clone(),
+            request_default_cwd: None,
+            prompt_mode: self.mode,
+            request_prompt_mode: None,
+            tool_surface: self.surface,
+            request_tool_surface: None,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Store {
+    pub credentials: BTreeMap<String, Credential>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Principal {
+    pub credential_id: String,
+    pub id: String,
+    pub scopes: Vec<String>,
+    pub path_mode: PathMode,
+    pub roots: Vec<std::path::PathBuf>,
+    pub denied_paths: Vec<std::path::PathBuf>,
+    pub default_cwd: Option<PathBuf>,
+    pub request_default_cwd: Option<PathBuf>,
+    pub prompt_mode: Option<crate::types::PromptMode>,
+    pub request_prompt_mode: Option<crate::types::PromptMode>,
+    pub tool_surface: Option<crate::types::ToolSurface>,
+    pub request_tool_surface: Option<crate::types::ToolSurface>,
+}
+
+impl Principal {
+    pub fn has_scope(&self, scope: &str) -> bool {
+        scope.is_empty() || self.scopes.iter().any(|s| s == scope || s == "*")
+    }
+    pub fn allows(&self, tool: &str) -> bool {
+        let Some(kind) = crate::operation::OperationKind::from_name(tool) else {
+            return false;
+        };
+        kind.allows_scopes(&self.scopes)
+    }
+    #[cfg(test)]
+    pub fn full(id: &str) -> Self {
+        Self {
+            credential_id: id.into(),
+            id: id.into(),
+            scopes: vec!["*".into()],
+            path_mode: PathMode::All,
+            roots: vec![],
+            denied_paths: vec![],
+            default_cwd: None,
+            request_default_cwd: None,
+            prompt_mode: None,
+            request_prompt_mode: None,
+            tool_surface: None,
+            request_tool_surface: None,
+        }
+    }
+}
+
+impl Store {
+    pub fn load(path: &Path) -> Result<Self> {
+        let store: Self = serde_json::from_slice(&fs::read(path)?)?;
+        store.validate()?;
+        Ok(store)
+    }
+    pub fn validate(&self) -> Result<()> {
+        for (id, cred) in &self.credentials {
+            if cred.revoked {
+                continue;
+            }
+            for p in &cred.roots {
+                ensure!(
+                    p.is_absolute(),
+                    "Credential '{id}' roots entry must be absolute: {}",
+                    p.display()
+                );
+            }
+            for p in &cred.denied_paths {
+                ensure!(
+                    p.is_absolute(),
+                    "Credential '{id}' denied_paths entry must be absolute: {}",
+                    p.display()
+                );
+            }
+            if let Some(cwd) = &cred.default_cwd {
+                ensure!(
+                    cwd.is_absolute(),
+                    "Credential '{id}' default_cwd must be absolute: {}",
+                    cwd.display()
+                );
+            }
+            match cred.path_mode {
+                Some(PathMode::All) => {
+                    ensure!(
+                        cred.roots.is_empty() && cred.denied_paths.is_empty(),
+                        "Credential '{id}' with path_mode 'all' must have empty roots and denied_paths"
+                    );
+                }
+                Some(PathMode::Deny) => {
+                    ensure!(
+                        cred.roots.is_empty() && !cred.denied_paths.is_empty(),
+                        "Credential '{id}' with path_mode 'deny' must have empty roots and non-empty denied_paths"
+                    );
+                }
+                Some(PathMode::Allow) => {
+                    ensure!(
+                        cred.denied_paths.is_empty(),
+                        "Credential '{id}' with path_mode 'allow' must have empty denied_paths"
+                    );
+                }
+                None => {
+                    anyhow::ensure!(
+                        cred.roots.is_empty() || cred.denied_paths.is_empty(),
+                        "Credential {id} omits path_mode but sets both roots and denied_paths"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let parent = path
+            .parent()
+            .context("Credential file needs a parent directory")?;
+        fs::create_dir_all(parent)?;
+        let mut file = create_owner_only_temp_file(parent)?;
+        file.write_all(&serde_json::to_vec_pretty(self)?)?;
+        file.as_file().sync_all()?;
+        file.persist(path).map_err(|e| e.error)?;
+        #[cfg(unix)]
+        {
+            let sync_dir = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            let _ = fs::File::open(sync_dir).and_then(|dir| dir.sync_all());
+        }
+        Ok(())
+    }
+    pub fn set_default_cwd(
+        &mut self,
+        credential_id: &str,
+        default_cwd: Option<PathBuf>,
+    ) -> Result<()> {
+        if let Some(ref cwd) = default_cwd {
+            ensure!(
+                cwd.is_absolute(),
+                "Credential '{credential_id}' default_cwd must be absolute: {}",
+                cwd.display()
+            );
+        }
+        let cred = self
+            .credentials
+            .get_mut(credential_id)
+            .with_context(|| format!("Credential '{credential_id}' not found"))?;
+        cred.default_cwd = default_cwd;
+        Ok(())
+    }
+    pub fn issue(
+        &mut self,
+        principal: &str,
+        label: &str,
+        scopes: Vec<String>,
+        ttl: Option<u64>,
+    ) -> Result<(String, String)> {
+        ensure!(
+            !principal.is_empty()
+                && principal.len() <= 64
+                && principal
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
+            "principal must be 1-64 ASCII letters, digits, -, _ or ."
+        );
+        ensure!(
+            !scopes.is_empty()
+                && scopes
+                    .iter()
+                    .all(|s| ["*", "read", "write", "exec", "terminal", "tasks"]
+                        .contains(&s.as_str())),
+            "Unknown or empty scopes"
+        );
+        ensure!(ttl != Some(0), "TTL must be positive");
+        let id = Uuid::new_v4().simple().to_string();
+        let token = format!("reach_{id}.{}", secret()?);
+        let expires_at = ttl
+            .map(|t| now().checked_add(t).context("TTL overflow"))
+            .transpose()?;
+        self.credentials.insert(
+            id.clone(),
+            Credential {
+                principal: principal.into(),
+                label: label.into(),
+                sha256: crate::util::hash(token.as_bytes()),
+                scopes,
+                path_mode: Some(PathMode::Allow),
+                roots: vec![],
+                denied_paths: vec![],
+                default_cwd: None,
+                mode: None,
+                surface: None,
+                _legacy_profile: None,
+                created_at: now(),
+                expires_at,
+                revoked: false,
+            },
+        );
+        Ok((id, token))
+    }
+    pub fn authenticate(&self, token: &str) -> Option<Principal> {
+        if !is_valid_token_format(token) {
+            return None;
+        }
+        let (id, _) = token.strip_prefix("reach_")?.split_once('.')?;
+        // Unconditionally compute SHA-256, read the clock, and run constant-time comparison
+        // even when `id` is absent so timing does not leak whether a credential ID exists.
+        const DUMMY_SHA256: [u8; 64] = [b'0'; 64];
+        let current_ts = now();
+        let digest = std::hint::black_box(crate::util::hash(token.as_bytes()));
+        let (expected_sha256, active, cred) = match self.credentials.get(id) {
+            Some(c) => (
+                c.sha256.as_bytes(),
+                !c.revoked && c.expires_at.is_none_or(|e| current_ts < e),
+                Some(c),
+            ),
+            None => (DUMMY_SHA256.as_slice(), false, None),
+        };
+        let hash_ok = bool::from(
+            std::hint::black_box(digest.as_bytes()).ct_eq(std::hint::black_box(expected_sha256)),
+        );
+        if !(std::hint::black_box(hash_ok) & std::hint::black_box(active)) {
+            return None;
+        }
+        cred.map(|c| c.to_principal(id))
+    }
+    /// Re-validate an existing credential ID (for long-running Code Mode cells) without needing the raw token.
+    pub fn refresh_principal(&self, credential_id: &str) -> Option<Principal> {
+        let c = self.credentials.get(credential_id)?;
+        if !c.is_active() {
+            return None;
+        }
+        Some(c.to_principal(credential_id))
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -24,7 +24,14 @@ pub(crate) fn fast_temp_path(dir: &Path) -> PathBuf {
 pub(crate) fn create_temp_file(dir: &Path) -> std::io::Result<(PathBuf, File)> {
     for attempt in 0..16 {
         let path = fast_temp_path(dir);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
             Ok(file) => return Ok((path, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 15 => continue,
             Err(e) => return Err(e),
@@ -401,4 +408,20 @@ pub(super) fn write_sibling_temp(
     drop(temp_file);
     res?;
     Ok((temp_path, guard))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn unix_create_temp_file_sets_mode_0600() {
+        let d = tempfile::tempdir().unwrap();
+        let (path, file) = create_temp_file(d.path()).unwrap();
+        let mode = file.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "temp file mode must be 0600, got {mode:#o}");
+        drop(file);
+        let _ = fs::remove_file(path);
+    }
 }

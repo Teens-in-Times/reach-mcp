@@ -1,7 +1,4 @@
-use super::{
-    record::{Delivery, State},
-    session::Session,
-};
+use super::{record::Delivery, session::Session};
 use crate::{
     error::{Code, Failure, Result},
     util::lock_or_recover,
@@ -208,7 +205,7 @@ pub(super) fn resolve_or_enqueue_input(
         Failure::new(
             Code::InvalidState,
             "Process is not accepting input",
-            "Check process state with Wait or proc_read.",
+            "Check process state with proc_read or tasks.",
         )
     })?;
     if !is_active {
@@ -236,7 +233,7 @@ pub(super) fn resolve_or_enqueue_input(
             return Err(Failure::new(
                 Code::InvalidState,
                 "Process stdin is closed",
-                "Check process state with Wait or proc_read.",
+                "Check process state with proc_read or tasks.",
             ));
         }
     }
@@ -244,9 +241,4 @@ pub(super) fn resolve_or_enqueue_input(
         inputs.insert(explicit, sent.clone());
     }
     Ok(sent)
-}
-
-#[allow(dead_code)]
-pub(super) fn is_closed_state(state: State) -> bool {
-    !state.active()
 }

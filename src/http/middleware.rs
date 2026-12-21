@@ -246,13 +246,99 @@ fn check_window_slot(bucket: &mut VecDeque<Instant>, now: Instant, limit: usize)
     None
 }
 
-fn check_unauth_rate_limit(guard: &Guard) -> Option<u64> {
+const MAX_UNAUTH_IP_BUCKETS: usize = 256;
+
+struct IpBucket {
+    hits: VecDeque<Instant>,
+    last_seq: u64,
+}
+
+#[derive(Default)]
+struct IpRateLimiter {
+    buckets: HashMap<std::net::IpAddr, IpBucket>,
+    seq: u64,
+}
+
+impl IpRateLimiter {
+    fn check(
+        &mut self,
+        ip: std::net::IpAddr,
+        now: Instant,
+        window: Duration,
+        limit: usize,
+    ) -> Option<u64> {
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        if let Some(bucket) = self.buckets.get_mut(&ip) {
+            prune_window(&mut bucket.hits, now, window);
+            // Refresh LRU recency even on throttled (429) hits so active abusers
+            // cannot evict themselves and reset their quota.
+            bucket.last_seq = seq;
+            return check_window_slot(&mut bucket.hits, now, limit);
+        }
+        if self.buckets.len() >= MAX_UNAUTH_IP_BUCKETS {
+            self.buckets.retain(|_, b| {
+                prune_window(&mut b.hits, now, window);
+                !b.hits.is_empty()
+            });
+        }
+        if self.buckets.len() >= MAX_UNAUTH_IP_BUCKETS
+            && let Some(lru_ip) = self
+                .buckets
+                .iter()
+                .min_by_key(|(_, b)| b.last_seq)
+                .map(|(k, _)| *k)
+        {
+            self.buckets.remove(&lru_ip);
+        }
+        let mut hits = VecDeque::new();
+        let res = check_window_slot(&mut hits, now, limit);
+        self.buckets.insert(
+            ip,
+            IpBucket {
+                hits,
+                last_seq: seq,
+            },
+        );
+        res
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.buckets.len()
+    }
+}
+
+type UnauthLimiterEntry = (std::sync::Weak<Mutex<VecDeque<Instant>>>, IpRateLimiter);
+
+fn unauth_limiters() -> &'static Mutex<Vec<UnauthLimiterEntry>> {
+    static LIMITERS: std::sync::OnceLock<Mutex<Vec<UnauthLimiterEntry>>> =
+        std::sync::OnceLock::new();
+    LIMITERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn client_ip(request: &Request) -> std::net::IpAddr {
+    request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip().to_canonical())
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+}
+
+fn check_unauth_rate_limit(guard: &Guard, ip: std::net::IpAddr) -> Option<u64> {
     let now = Instant::now();
     let window = Duration::from_secs(60);
     let limit = guard.config.requests_per_minute.clamp(1, 60) as usize;
-    let mut bucket = crate::util::lock_or_recover(&guard.unauth_limits);
-    prune_window(&mut bucket, now, window);
-    check_window_slot(&mut bucket, now, limit)
+    let key = Arc::downgrade(&guard.unauth_limits);
+    let mut entries = crate::util::lock_or_recover(unauth_limiters());
+    entries.retain(|(weak, _)| weak.strong_count() > 0);
+    if let Some((_, limiter)) = entries.iter_mut().find(|(weak, _)| weak.ptr_eq(&key)) {
+        return limiter.check(ip, now, window, limit);
+    }
+    let mut limiter = IpRateLimiter::default();
+    let res = limiter.check(ip, now, window, limit);
+    entries.push((key, limiter));
+    res
 }
 
 fn check_auth_rate_limit(guard: &Guard, credential_id: &str) -> Option<u64> {
@@ -283,8 +369,8 @@ fn reject(status: StatusCode, message: &str, retry_after: Option<u64>) -> Respon
     response
 }
 
-fn reject_unauthorized(guard: &Guard) -> Response {
-    if let Some(retry_after) = check_unauth_rate_limit(guard) {
+fn reject_unauthorized(guard: &Guard, ip: std::net::IpAddr) -> Response {
+    if let Some(retry_after) = check_unauth_rate_limit(guard, ip) {
         return reject(
             StatusCode::TOO_MANY_REQUESTS,
             "Too many unauthorized requests",
@@ -318,6 +404,7 @@ pub(super) async fn authenticate(
     }) {
         return reject(StatusCode::FORBIDDEN, "Invalid local host", None);
     }
+    let ip = client_ip(&request);
     let token = request
         .headers()
         .get(header::AUTHORIZATION)
@@ -325,7 +412,7 @@ pub(super) async fn authenticate(
         .and_then(bearer_token)
         .filter(|t| crate::auth::is_valid_token_format(t));
     let Some(token) = token else {
-        return reject_unauthorized(&guard);
+        return reject_unauthorized(&guard, ip);
     };
     let store = match guard.auth.load().await {
         Ok(s) => s,
@@ -338,7 +425,7 @@ pub(super) async fn authenticate(
         }
     };
     let Some(p) = store.authenticate(token) else {
-        return reject_unauthorized(&guard);
+        return reject_unauthorized(&guard, ip);
     };
     if let Some(retry_after) = check_auth_rate_limit(&guard, &p.credential_id) {
         return reject(
@@ -485,4 +572,63 @@ pub(super) async fn compress_json_response(request: Request, next: Next) -> Resp
         parts.headers.remove(header::CONTENT_LENGTH);
     }
     Response::from_parts(parts, axum::body::Body::from(compressed))
+}
+
+#[cfg(test)]
+mod rate_limit_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    #[test]
+    fn unauth_ip_limiter_isolates_ips_and_bounds_lru_to_256() {
+        let mut limiter = IpRateLimiter::default();
+        let now = Instant::now();
+        let window = Duration::from_secs(60);
+        let ip_a = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let ip_b = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+
+        // Exhaust IP A's quota (limit = 2).
+        assert!(limiter.check(ip_a, now, window, 2).is_none());
+        assert!(limiter.check(ip_a, now, window, 2).is_none());
+        assert!(limiter.check(ip_a, now, window, 2).is_some());
+
+        // IP B is completely unaffected by IP A hitting 429.
+        assert!(limiter.check(ip_b, now, window, 2).is_none());
+        assert!(limiter.check(ip_b, now, window, 2).is_none());
+        assert!(limiter.check(ip_b, now, window, 2).is_some());
+
+        // Flood with > 256 distinct IPs; bucket count must remain bounded at <= 256.
+        for i in 0..300u16 {
+            let ip = IpAddr::V4(Ipv4Addr::new(192, 168, (i / 256) as u8, (i % 256) as u8));
+            let _ = limiter.check(ip, now, window, 2);
+            assert!(limiter.len() <= MAX_UNAUTH_IP_BUCKETS);
+        }
+        assert_eq!(limiter.len(), MAX_UNAUTH_IP_BUCKETS);
+    }
+
+    #[test]
+    fn unauth_ip_limiter_refreshes_lru_on_429_so_active_attacker_is_not_evicted() {
+        let mut limiter = IpRateLimiter::default();
+        let now = Instant::now();
+        let window = Duration::from_secs(60);
+        let attacker = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+
+        // Exhaust attacker quota (limit = 1).
+        assert!(limiter.check(attacker, now, window, 1).is_none());
+        assert!(limiter.check(attacker, now, window, 1).is_some());
+
+        // Fill remaining 255 slots.
+        for i in 1..256u16 {
+            let ip = IpAddr::V4(Ipv4Addr::new(198, 51, (i / 256) as u8, (i % 256) as u8));
+            assert!(limiter.check(ip, now, window, 1).is_none());
+        }
+        // Attacker hits 429 again, refreshing its LRU recency.
+        assert!(limiter.check(attacker, now, window, 1).is_some());
+
+        // A new IP arrives and evicts the oldest idle IP (198.51.0.1), NOT the attacker.
+        let newcomer = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        assert!(limiter.check(newcomer, now, window, 1).is_none());
+        assert_eq!(limiter.len(), MAX_UNAUTH_IP_BUCKETS);
+        assert!(limiter.check(attacker, now, window, 1).is_some());
+    }
 }

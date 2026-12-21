@@ -312,4 +312,192 @@ mod unit_tests {
         assert!(rr_text.contains("hello piped"));
         let _ = Duration::from_millis(1);
     }
+
+    #[tokio::test]
+    async fn caller_id_tombstone_demotion_ttl_and_eviction() {
+        let d = tempfile::tempdir().unwrap();
+        let mgr = Terminals::open(d.path()).unwrap();
+        let now_ms = now();
+
+        // 1. Expired caller_id session within TTL demotes from `sessions` to `tombstones`.
+        let id_recent = Uuid::new_v4();
+        let mut r_recent = dummy_record(
+            id_recent,
+            false,
+            "alice",
+            d.path(),
+            State::Exited,
+            now_ms - 60_000,
+            "fp-recent",
+        );
+        r_recent.caller_id = true;
+        r_recent.ended_ms = Some(now_ms - 30_000);
+        r_recent.output_closed = true;
+        r_recent.output_expired = true;
+        super::record::save(&mgr.root, &r_recent).unwrap();
+        lock_or_recover(&mgr.sessions)
+            .insert(id_recent, Session::new(mgr.root.clone(), r_recent, None));
+
+        // 2. Expired caller_id session past 7d TTL is evicted and its JSON deleted.
+        let id_old = Uuid::new_v4();
+        let old_ts = now_ms.saturating_sub(8 * 24 * 60 * 60 * 1000);
+        let mut r_old = dummy_record(
+            id_old,
+            false,
+            "alice",
+            d.path(),
+            State::Exited,
+            old_ts,
+            "fp-old",
+        );
+        r_old.caller_id = true;
+        r_old.ended_ms = Some(old_ts);
+        r_old.output_closed = true;
+        r_old.output_expired = true;
+        super::record::save(&mgr.root, &r_old).unwrap();
+        lock_or_recover(&mgr.sessions).insert(id_old, Session::new(mgr.root.clone(), r_old, None));
+
+        mgr.sweep();
+
+        assert!(lock_or_recover(&mgr.sessions).is_empty());
+        assert!(lock_or_recover(&mgr.tombstones).contains_key(&id_recent));
+        assert!(!lock_or_recover(&mgr.tombstones).contains_key(&id_old));
+        assert!(mgr.root.join(format!("{id_recent}.json")).exists());
+        assert!(!mgr.root.join(format!("{id_old}.json")).exists());
+
+        // Query semantics stay compatible for in-TTL tombstone.
+        assert_eq!(mgr.is_pty_owned("alice", id_recent), Some(false));
+        assert!(mgr.list("alice").iter().any(|r| r.terminal_id == id_recent));
+        let err = mgr
+            .read(
+                "alice",
+                ProcReadArgs {
+                    id: format_proc_id(id_recent),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, Code::OutputExpired);
+        assert_eq!(
+            mgr.close("alice", id_recent).unwrap().terminal_id,
+            id_recent
+        );
+
+        // 3. Overflow past LEDGER_SOFT_LIMIT evicts oldest tombstones and deletes their JSONs.
+        let mut oldest_ids = Vec::new();
+        {
+            let mut tombstones = lock_or_recover(&mgr.tombstones);
+            tombstones.clear();
+            let base = now_ms - 100_000;
+            for i in 0..(super::session::LEDGER_SOFT_LIMIT + 5) {
+                let id = Uuid::new_v4();
+                let mut r = dummy_record(
+                    id,
+                    false,
+                    "alice",
+                    d.path(),
+                    State::Exited,
+                    base + i as u64,
+                    format!("fp-{i}"),
+                );
+                r.caller_id = true;
+                r.ended_ms = Some(base + i as u64);
+                r.output_closed = true;
+                r.output_expired = true;
+                if i < 5 {
+                    super::record::save(&mgr.root, &r).unwrap();
+                    oldest_ids.push(id);
+                }
+                tombstones.insert(id, super::session::ExpiredTerminalTombstone::from_record(r));
+            }
+        }
+        mgr.sweep();
+        assert_eq!(
+            lock_or_recover(&mgr.tombstones).len(),
+            super::session::LEDGER_SOFT_LIMIT
+        );
+        for old_id in oldest_ids {
+            assert!(!lock_or_recover(&mgr.tombstones).contains_key(&old_id));
+            assert!(!mgr.root.join(format!("{old_id}.json")).exists());
+        }
+    }
+
+    #[test]
+    fn restart_recovers_from_over_10k_caller_id_records() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("terminals");
+        std::fs::create_dir_all(&root).unwrap();
+        let now_ms = now();
+        let total = super::session::MAX_LEDGER_ENTRIES + 5;
+        let mut oldest_id = None;
+        let mut newest_id = None;
+        for i in 0..total {
+            let id = Uuid::new_v4();
+            let ts = now_ms.saturating_sub((total - i) as u64 * 10);
+            if i == 0 {
+                oldest_id = Some(id);
+            }
+            if i == total - 1 {
+                newest_id = Some(id);
+            }
+            let body = serde_json::json!({
+                "record": {
+                    "terminal_id": id,
+                    "pty": false,
+                    "owner": "alice",
+                    "cwd": d.path(),
+                    "program": "echo",
+                    "state": "exited",
+                    "rows": 24,
+                    "cols": 80,
+                    "created_ms": ts,
+                    "last_client_ms": ts,
+                    "ended_ms": ts,
+                    "output_closed": true,
+                    "output_expired": true,
+                    "caller_id": true
+                },
+                "fingerprint": format!("fp-{i}")
+            });
+            std::fs::write(root.join(format!("{id}.json")), body.to_string()).unwrap();
+        }
+
+        let mgr = Terminals::with_limits(d.path(), Limits::default()).unwrap();
+        let (used, cap) = mgr.ledger_stats();
+        assert_eq!(cap, super::session::MAX_LEDGER_ENTRIES);
+        assert_eq!(used, super::session::LEDGER_SOFT_LIMIT);
+        assert!(!root.join(format!("{}.json", oldest_id.unwrap())).exists());
+        assert!(root.join(format!("{}.json", newest_id.unwrap())).exists());
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn piped_escaped_grandchild_converges_output_closed() {
+        let d = tempfile::tempdir().unwrap();
+        let mgr = Terminals::open(d.path()).unwrap();
+        let open_args: ProcOpenArgs = serde_json::from_value(serde_json::json!({
+            "command": "setsid sh -c 'sleep 30' </dev/null & echo hi-escaped",
+            "pty": false
+        }))
+        .unwrap();
+        let start = std::time::Instant::now();
+        let rec = mgr.create("alice", d.path(), open_args).unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "create took too long: {elapsed:?}"
+        );
+        assert_eq!(rec.state, State::Exited);
+        assert!(
+            rec.output_closed,
+            "output_closed must converge to true even when escaped grandchild holds pipe"
+        );
+        let text = rec
+            .stream
+            .as_ref()
+            .and_then(|s| s.text.as_deref())
+            .unwrap_or_default();
+        assert!(text.contains("hi-escaped"), "unexpected stream: {text:?}");
+    }
 }
