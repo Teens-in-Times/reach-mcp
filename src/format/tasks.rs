@@ -15,9 +15,6 @@ pub(super) fn render_shell(r: &ShellReply) -> String {
     if r.truncated {
         out.push_str(" truncated");
     }
-    if let Some(ref key) = r.spill_key {
-        let _ = write!(out, " spill={key}");
-    }
     out.push_str("]\n");
     let both = !r.stdout.is_empty() && !r.stderr.is_empty();
     if !r.stdout.is_empty() {
@@ -161,5 +158,31 @@ pub(super) fn render_mutation(m: &MutationReply) -> String {
             out.trim_end_matches('\n').to_owned()
         }
         MutationReply::Task(r) => render_report(r),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_shell_omits_duplicate_spill_header() {
+        let reply = ShellReply {
+            exit_code: Some(0),
+            stdout: "tail".to_string(),
+            stderr: String::new(),
+            spill_key: Some("_out_1".to_string()),
+            truncated: true,
+            error_context: Vec::new(),
+            hint: None,
+            error: None,
+        };
+        let rendered = render_shell(&reply);
+        assert!(rendered.starts_with("[shell exit=0 truncated]\n"), "{rendered}");
+        assert!(!rendered.contains("spill=_out_1"), "{rendered}");
+        assert!(
+            rendered.contains("[full output saved in load(\"_out_1\")]"),
+            "{rendered}"
+        );
     }
 }

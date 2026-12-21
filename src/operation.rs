@@ -267,7 +267,7 @@ args!(ShellArgs {
     /// Maximum execution timeout in seconds (default 300, max 86400).
     #[serde(default)]
     pub timeout_s: Option<Number<1, 86400>>,
-    /// When true and exit_code == 0 with >5 stdout lines, spill full stdout to `_out_N` and return only the last 5 lines + `spill_key`.
+    /// When true and exit_code == 0 with >5 stdout lines, spill full stdout (or combined stdout+stderr if stderr > 64 KiB) to `_out_N` and return only the last 5 lines + `spill_key`.
     #[serde(default)]
     pub quiet: bool,
     /// When true, preserve raw `\r` progress overwrites and ANSI SGR escape sequences.

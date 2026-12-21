@@ -408,18 +408,19 @@ pub fn extract_error_context(
         let Some((start_line, mut snippet)) = format_snippet_window(body, line) else {
             continue;
         };
-        const ENTRY_OVERHEAD: usize = 64;
-        if out.is_empty() && snippet.len() + ENTRY_OVERHEAD > MAX_TOTAL_BYTES {
-            let cap = MAX_TOTAL_BYTES.saturating_sub(ENTRY_OVERHEAD);
+        let path_wire = files::wire_path(&canon_cwd, &canon);
+        let meta_overhead = path_wire.as_os_str().as_encoded_bytes().len() + short.len() + 64;
+        if out.is_empty() && snippet.len() + meta_overhead > MAX_TOTAL_BYTES {
+            let cap = MAX_TOTAL_BYTES.saturating_sub(meta_overhead);
             snippet = truncate_bytes_with_ellipsis(&snippet, cap);
         }
-        let entry_cost = snippet.len() + ENTRY_OVERHEAD;
+        let entry_cost = snippet.len() + meta_overhead;
         if used_bytes + entry_cost > MAX_TOTAL_BYTES {
             continue;
         }
         used_bytes += entry_cost;
         out.push(ErrorSnippet {
-            path: files::wire_path(&canon_cwd, &canon),
+            path: path_wire,
             sha256: short.clone(),
             line,
             start_line,
@@ -644,6 +645,32 @@ mod tests {
             diff.len()
         );
         assert!(diff.ends_with("[diff truncated]"));
+    }
+
+    #[test]
+    fn error_context_budget_accounts_for_long_paths_and_metadata() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let seg = "a".repeat(80);
+        let deep = dir.path().join(&seg).join(&seg);
+        std::fs::create_dir_all(&deep).expect("mkdir");
+        let mut stderr = String::new();
+        for i in 0..3 {
+            let name = format!("long_file_{i}.rs");
+            let file_path = deep.join(&name);
+            let body = "let x = 1;\n".repeat(12);
+            std::fs::write(&file_path, body).expect("write");
+            let _ = writeln!(stderr, " --> {seg}/{seg}/{name}:5:1");
+        }
+        let policy = test_policy(dir.path());
+        let snippets = extract_error_context(dir.path(), &policy, "", &stderr, None, None);
+        let accounted: usize = snippets
+            .iter()
+            .map(|s| s.path.as_os_str().len() + s.sha256.len() + s.snippet.len() + 64)
+            .sum();
+        assert!(
+            accounted <= MAX_TOTAL_BYTES,
+            "accounted error_context budget {accounted} > {MAX_TOTAL_BYTES}"
+        );
     }
 
     #[test]
