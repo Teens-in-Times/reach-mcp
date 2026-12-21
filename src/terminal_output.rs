@@ -177,6 +177,15 @@ impl Output {
         limit: usize,
         encoding: crate::types::OutputEncoding,
     ) -> Result<Stream> {
+        self.stream_encoded_with_tail(cursor, limit, encoding, false)
+    }
+    pub fn stream_encoded_with_tail(
+        &self,
+        cursor: u64,
+        limit: usize,
+        encoding: crate::types::OutputEncoding,
+        allow_defer_utf8_tail: bool,
+    ) -> Result<Stream> {
         if cursor > self.end {
             return Err(Failure::new(
                 Code::CursorInvalid,
@@ -195,9 +204,9 @@ impl Output {
         let (text, data_base64, consumed) = match encoding {
             crate::types::OutputEncoding::Text => {
                 let more_follows = actual + (b.len() as u64) < self.end;
-                let slice = if more_follows && b.len() > 3 {
+                let slice = if (more_follows && b.len() > 3) || allow_defer_utf8_tail {
                     let trimmed = crate::jobs::trim_incomplete_utf8_tail(&b);
-                    if trimmed.is_empty() {
+                    if trimmed.is_empty() && !allow_defer_utf8_tail {
                         b.as_slice()
                     } else {
                         trimmed
@@ -407,5 +416,36 @@ mod tests {
         o.push(b"same\r\n");
         let v2 = o.screen_version();
         assert_ne!(v1, v2);
+    }
+    #[test]
+    fn stream_encoded_with_tail_defers_split_utf8_until_complete_or_closed() {
+        let mut o = Output::new(4, 40, 1024);
+        // "中" = [0xE4, 0xB8, 0xAD], split after 2 bytes across live chunks.
+        o.push(&[0xE4, 0xB8]);
+        let r1 = o
+            .stream_encoded_with_tail(0, 12000, crate::types::OutputEncoding::Text, true)
+            .unwrap();
+        assert_eq!(r1.text.as_deref(), Some(""));
+        assert_eq!(r1.next_cursor, 0);
+
+        o.push(&[0xAD]);
+        let r2 = o
+            .stream_encoded_with_tail(
+                r1.next_cursor,
+                12000,
+                crate::types::OutputEncoding::Text,
+                true,
+            )
+            .unwrap();
+        assert_eq!(r2.text.as_deref(), Some("中"));
+        assert_eq!(r2.next_cursor, 3);
+
+        // When allow_defer_utf8_tail is false (closed/timeout), incomplete tail flushes with U+FFFD.
+        o.push(&[0xE4, 0xB8]);
+        let r3 = o
+            .stream_encoded_with_tail(3, 12000, crate::types::OutputEncoding::Text, false)
+            .unwrap();
+        assert_eq!(r3.text.as_deref(), Some("\u{FFFD}"));
+        assert_eq!(r3.next_cursor, 5);
     }
 }

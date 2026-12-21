@@ -78,6 +78,7 @@ pub(super) fn spawn_output_thread(
     read_session: Arc<Session>,
     mut reader: Box<dyn Read + Send>,
     responses: ResponseSender,
+    stop_reading: Arc<AtomicBool>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("reach-pty-output".into())
@@ -85,9 +86,15 @@ pub(super) fn spawn_output_thread(
             let mut b = [0; 8192];
             let mut response_dropped = false;
             loop {
+                if stop_reading.load(Ordering::Acquire) {
+                    return;
+                }
                 match reader.read(&mut b) {
                     Ok(0) => break,
                     Ok(n) => {
+                        if stop_reading.load(Ordering::Acquire) {
+                            return;
+                        }
                         let replies = lock_or_recover(&read_session.output)
                             .as_mut()
                             .map(|o| o.push(&b[..n]))
@@ -107,6 +114,9 @@ pub(super) fn spawn_output_thread(
                         }
                     }
                     Err(e) => {
+                        if stop_reading.load(Ordering::Acquire) {
+                            return;
+                        }
                         if e.kind() != std::io::ErrorKind::BrokenPipe {
                             read_session.update(|r| {
                                 r.error = Some(e.into());
@@ -122,6 +132,9 @@ pub(super) fn spawn_output_thread(
                         break;
                     }
                 }
+            }
+            if stop_reading.load(Ordering::Acquire) {
+                return;
             }
             read_session.update(|r| r.output_closed = true);
             read_session.mark_output_drained();
@@ -280,6 +293,7 @@ pub(super) fn spawn_input_thread(
 pub(super) fn spawn_exit_thread(
     exit_session: Arc<Session>,
     child_cell: Arc<std::sync::Mutex<Option<Box<dyn portable_pty::Child + Send + Sync>>>>,
+    stop_reading: Arc<AtomicBool>,
     #[cfg(not(windows))] pgid: std::ffi::c_int,
     #[cfg(not(windows))] fg_pgid: Arc<std::sync::atomic::AtomicI32>,
     #[cfg(not(windows))] exited: Arc<AtomicBool>,
@@ -291,13 +305,18 @@ pub(super) fn spawn_exit_thread(
                 return;
             };
             let result = child.wait();
+            // Mark exited immediately after wait() returns so any escalation thread
+            // stops racing against PID/PGID reuse.
+            #[cfg(not(windows))]
+            exited.store(true, Ordering::Release);
             let controls = lock_or_recover(&exit_session.controls).take();
             if let Some(ref c) = controls {
                 c.refresh_fg_pgid();
             }
             #[cfg(not(windows))]
             {
-                exited.store(true, Ordering::Release);
+                // Note: portable_pty::Child does not expose waitid(WNOWAIT); signal the
+                // leader/foreground PGIDs immediately before releasing master/controls.
                 if pgid > 0 {
                     let _ = unix_kill::send_pgid(pgid, unix_kill::SIGKILL);
                 }
@@ -307,8 +326,14 @@ pub(super) fn spawn_exit_thread(
                 }
             }
             drop(controls);
-            let _ = exit_session.wait_output_drained(Duration::from_millis(500));
+            let drained = exit_session.wait_output_drained(Duration::from_millis(500));
+            if !drained {
+                stop_reading.store(true, Ordering::Release);
+            }
             exit_session.update(|r| {
+                if !drained {
+                    r.output_closed = true;
+                }
                 if r.state.active() {
                     r.state = r.close_reason.unwrap_or(if result.is_ok() {
                         State::Exited
@@ -322,6 +347,9 @@ pub(super) fn spawn_exit_thread(
                     Err(e) => r.error = Some(e.into()),
                 }
             });
+            if !drained {
+                exit_session.mark_output_drained();
+            }
             exit_session.mark_exited();
         })
 }

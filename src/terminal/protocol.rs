@@ -155,16 +155,39 @@ impl ProcSendArgs {
 /// only when `is_windows && is_pty && !paste` and `text` contains `\n`,
 /// normalize `\r\n` and bare `\n` to `\r` (Enter).
 /// Never touches Linux/macOS PTYs, `pty: false` pipes, `paste: true`, or `key: "ctrl+j"`.
+#[cfg(test)]
 pub(super) fn normalize_windows_conpty_text(
     is_windows: bool,
     is_pty: bool,
     paste: bool,
     text: &str,
 ) -> Option<String> {
-    if !is_windows || !is_pty || paste || !text.contains('\n') {
-        return None;
+    normalize_windows_conpty_text_stateful(is_windows, is_pty, paste, text, false).0
+}
+
+/// Stateful Windows ConPTY 4-condition narrow guardrail:
+/// tracks whether the previous chunk ended with `\r` so a `\r\n` split across
+/// consecutive `proc_send` calls coalesces into a single `\r` instead of `\r\r`.
+pub(super) fn normalize_windows_conpty_text_stateful(
+    is_windows: bool,
+    is_pty: bool,
+    paste: bool,
+    text: &str,
+    prev_ended_cr: bool,
+) -> (Option<String>, bool) {
+    if !is_windows || !is_pty || paste {
+        return (None, false);
     }
-    Some(text.replace("\r\n", "\r").replace('\n', "\r"))
+    let strip_leading_lf = prev_ended_cr && text.starts_with('\n');
+    let next_ended_cr = text.ends_with('\r');
+    if !strip_leading_lf && !text.contains('\n') {
+        return (None, next_ended_cr);
+    }
+    let src = if strip_leading_lf { &text[1..] } else { text };
+    (
+        Some(src.replace("\r\n", "\r").replace('\n', "\r")),
+        next_ended_cr,
+    )
 }
 
 pub(super) fn encode(input: &NormalizedInput, s: &Session) -> Result<Vec<u8>> {
@@ -241,4 +264,34 @@ pub(super) fn encode(input: &NormalizedInput, s: &Session) -> Result<Vec<u8>> {
         return Err(Failure::invalid("Process input exceeds 8 KiB"));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_windows_conpty_text_stateful;
+
+    #[test]
+    fn stateful_conpty_cr_coalesces_split_crlf() {
+        let (r1, ended_cr1) =
+            normalize_windows_conpty_text_stateful(true, true, false, "echo hi\r", false);
+        assert_eq!(r1, None);
+        assert!(ended_cr1);
+
+        let (r2, ended_cr2) =
+            normalize_windows_conpty_text_stateful(true, true, false, "\n", ended_cr1);
+        assert_eq!(r2.as_deref(), Some(""));
+        assert!(!ended_cr2);
+
+        // Leading LF stripped and remaining lines still normalized.
+        let (r3, ended_cr3) =
+            normalize_windows_conpty_text_stateful(true, true, false, "\nnext\r\n", true);
+        assert_eq!(r3.as_deref(), Some("next\r"));
+        assert!(!ended_cr3);
+
+        // Paste mode clears state and never rewrites.
+        let (r4, ended_cr4) =
+            normalize_windows_conpty_text_stateful(true, true, true, "\n", true);
+        assert_eq!(r4, None);
+        assert!(!ended_cr4);
+    }
 }

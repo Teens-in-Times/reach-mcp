@@ -71,7 +71,10 @@ impl Terminals {
         };
         let receipt = self.read_cancellable(owner, read_args, ct).await?;
         if let Some(ref st) = receipt.stream {
-            *lock_or_recover(&s.last_wait_cursor) = st.next_cursor;
+            let mut cur = lock_or_recover(&s.last_wait_cursor);
+            if st.next_cursor > *cur {
+                *cur = st.next_cursor;
+            }
         }
         if let Some(ref sc) = receipt.screen {
             *lock_or_recover(&s.last_wait_screen) = Some(sc.version.clone());
@@ -100,6 +103,7 @@ impl Terminals {
             }
         };
         s.touch();
+        let cursor_omitted = a.cursor.is_none();
         let cursor = a
             .cursor
             .unwrap_or_else(|| *lock_or_recover(&s.last_wait_cursor));
@@ -112,6 +116,11 @@ impl Terminals {
             tokio::pin!(notified);
             notified.as_mut().enable();
             let r = lock_or_recover(&s.record).clone();
+            let now_inst = tokio::time::Instant::now();
+            let allow_defer_utf8_tail = !r.output_closed
+                && now_inst < deadline
+                && drain_deadline.is_none_or(|d| now_inst < d)
+                && !ct.is_some_and(CancellationToken::is_cancelled);
             let (screen, stream, changed) = {
                 let mut o = lock_or_recover(&s.output);
                 let o = o.as_mut().ok_or_else(|| {
@@ -147,19 +156,27 @@ impl Terminals {
                     None
                 };
                 let stream = if !r.pty || matches!(view, View::Stream | View::Both) {
-                    Some(o.stream_encoded(
+                    Some(o.stream_encoded_with_tail(
                         cursor,
                         a.limit.map(|n| n.get() as usize).unwrap_or(12000),
                         a.encoding,
+                        allow_defer_utf8_tail,
                     )?)
                 } else {
                     None
                 };
+                let stream_progressed = stream
+                    .as_ref()
+                    .is_some_and(|st| st.next_cursor > cursor);
                 let changed = screen.is_some()
-                    || ((!r.pty || !matches!(view, View::Screen)) && o.end() > cursor);
+                    || ((!r.pty || !matches!(view, View::Screen))
+                        && if allow_defer_utf8_tail {
+                            stream_progressed
+                        } else {
+                            o.end() > cursor
+                        });
                 (screen, stream, changed)
             };
-            let now_inst = tokio::time::Instant::now();
             // Case 1: Process already exited while pipe/PTY reader threads are still flushing
             // buffered bytes -> allow up to 500ms drain grace before returning empty output.
             // Case 2: Pipe/PTY output hit EOF while child-waiter thread is still flipping
@@ -182,7 +199,9 @@ impl Terminals {
                 || now_inst >= effective_deadline
                 || ct.is_some_and(CancellationToken::is_cancelled)
             {
-                if let Some(ref st) = stream {
+                if cursor_omitted
+                    && let Some(ref st) = stream
+                {
                     let mut cur = lock_or_recover(&s.last_wait_cursor);
                     if st.next_cursor > *cur {
                         *cur = st.next_cursor;
@@ -203,7 +222,9 @@ impl Terminals {
                 tokio::select! {
                     _ = tokio::time::timeout_at(effective_deadline, notified) => {}
                     _ = ct.cancelled() => {
-                        if let Some(ref st) = stream {
+                        if cursor_omitted
+                            && let Some(ref st) = stream
+                        {
                             let mut cur = lock_or_recover(&s.last_wait_cursor);
                             if st.next_cursor > *cur {
                                 *cur = st.next_cursor;
@@ -281,12 +302,25 @@ impl Terminals {
         let mut conpty_newline_rewritten = false;
         let normalized = if a.has_input() {
             let mut n = a.normalize_input()?;
-            if let Some(ref text) = n.text
-                && let Some(rewritten) =
-                    normalize_windows_conpty_text(cfg!(windows), is_pty, n.paste, text)
-            {
-                n.text = Some(rewritten);
-                conpty_newline_rewritten = true;
+            if let Some(ref text) = n.text {
+                let prev_cr = s.last_conpty_ended_cr.load(Ordering::Acquire);
+                let (rewritten, next_cr) = normalize_windows_conpty_text_stateful(
+                    cfg!(windows),
+                    is_pty,
+                    n.paste,
+                    text,
+                    prev_cr,
+                );
+                if let Some(rewritten) = rewritten {
+                    n.text = Some(rewritten);
+                    conpty_newline_rewritten = true;
+                }
+                s.last_conpty_ended_cr.store(
+                    if n.key.is_some() { false } else { next_cr },
+                    Ordering::Release,
+                );
+            } else {
+                s.last_conpty_ended_cr.store(false, Ordering::Release);
             }
             Some(n)
         } else {
@@ -383,8 +417,12 @@ impl Terminals {
                     if let Some(ref sc) = rr.screen {
                         *lock_or_recover(&s.last_wait_screen) = Some(sc.version.clone());
                     }
-                    if rr.stream.is_none()
-                        && let Some(end) = lock_or_recover(&s.output).as_ref().map(|o| o.end())
+                    if let Some(ref st) = rr.stream {
+                        let mut cur = lock_or_recover(&s.last_wait_cursor);
+                        if st.next_cursor > *cur {
+                            *cur = st.next_cursor;
+                        }
+                    } else if let Some(end) = lock_or_recover(&s.output).as_ref().map(|o| o.end())
                     {
                         let mut cur = lock_or_recover(&s.last_wait_cursor);
                         if end > *cur {
@@ -610,5 +648,124 @@ impl Terminals {
         for s in active {
             s.close(State::Closed);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn explicit_cursor_replay_does_not_advance_default_cursor() {
+        let d = tempfile::tempdir().unwrap();
+        let mgr = Terminals::open(d.path()).unwrap();
+        let id = Uuid::new_v4();
+        let ts = now();
+        let record = Record {
+            terminal_id: id,
+            pty: false,
+            owner: "alice".into(),
+            cwd: d.path().to_path_buf(),
+            program: "echo".into(),
+            pid: None,
+            state: State::Running,
+            rows: 24,
+            cols: 80,
+            created_ms: ts,
+            last_client_ms: ts,
+            ended_ms: None,
+            exit_code: None,
+            output_closed: false,
+            output_expired: false,
+            error: None,
+            fingerprint: "fp-cur".into(),
+            close_reason: None,
+            caller_id: false,
+            screen: None,
+            stream: None,
+        };
+        let s = Session::new(mgr.root.clone(), record, Some(Output::new(24, 80, 4096)));
+        lock_or_recover(&s.output)
+            .as_mut()
+            .unwrap()
+            .push(b"0123456789abcdef");
+        *lock_or_recover(&s.last_wait_cursor) = 4;
+        lock_or_recover(&mgr.sessions).insert(id, s.clone());
+
+        // Explicit cursor: 0 reads full 16 bytes but must NOT advance default cursor past 4.
+        let replay = mgr
+            .read(
+                "alice",
+                ProcReadArgs {
+                    id: crate::types::format_proc_id(id),
+                    cursor: Some(0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            replay.stream.as_ref().and_then(|st| st.text.as_deref()),
+            Some("0123456789abcdef")
+        );
+        assert_eq!(*lock_or_recover(&s.last_wait_cursor), 4);
+
+        // Subsequent omitted-cursor read resumes at byte 4 and advances to 16.
+        let inc = mgr
+            .read(
+                "alice",
+                ProcReadArgs {
+                    id: crate::types::format_proc_id(id),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            inc.stream.as_ref().and_then(|st| st.text.as_deref()),
+            Some("456789abcdef")
+        );
+        assert_eq!(*lock_or_recover(&s.last_wait_cursor), 16);
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn pty_escaped_grandchild_converges_output_closed() {
+        let d = tempfile::tempdir().unwrap();
+        let mgr = Terminals::open(d.path()).unwrap();
+        let open_args: ProcOpenArgs = serde_json::from_value(serde_json::json!({
+            "command": "setsid sh -c 'sleep 30' </dev/null & echo hi-pty-escaped",
+            "pty": true
+        }))
+        .unwrap();
+        let start = std::time::Instant::now();
+        let mut rec = mgr.create("alice", d.path(), open_args).unwrap();
+        let pid = rec.proc_id();
+        while rec.state.active() || !rec.output_closed {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "PTY escaped grandchild did not converge in time: state={:?}, output_closed={}",
+                rec.state,
+                rec.output_closed
+            );
+            let read = mgr
+                .read(
+                    "alice",
+                    serde_json::from_value(serde_json::json!({
+                        "id": pid,
+                        "view": "stream",
+                        "wait_ms": 1500
+                    }))
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            rec = read.terminal;
+            if rec.state.active() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        assert_eq!(rec.state, State::Exited);
+        assert!(rec.output_closed);
     }
 }

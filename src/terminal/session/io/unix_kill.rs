@@ -187,3 +187,31 @@ impl portable_pty::ChildKiller for UnixPtyKiller {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct NeverKill;
+    impl portable_pty::ChildKiller for NeverKill {
+        fn kill(&mut self) -> io::Result<()> {
+            panic!("fallback killer must not be called when exited is true");
+        }
+        fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+            Box::new(NeverKill)
+        }
+    }
+
+    #[test]
+    fn exited_flag_short_circuits_pgid_and_pty_kill() {
+        let exited = Arc::new(AtomicBool::new(true));
+        let escalating = Arc::new(AtomicBool::new(false));
+        assert!(terminate_pgid_with_escalation(999_999, exited.clone(), &escalating).is_ok());
+        assert!(!escalating.load(Ordering::Acquire));
+
+        let fg_pgid = Arc::new(AtomicI32::new(999_998));
+        let mut pty_killer = UnixPtyKiller::new(999_999, fg_pgid, exited, Box::new(NeverKill));
+        assert!(pty_killer.kill().is_ok());
+    }
+}

@@ -23,9 +23,16 @@ pub(in crate::terminal::session) fn spawn(
     let writer = pair.master.take_writer().map_err(Failure::from)?;
     // Drain output before spawning: ConPTY creation/startup can issue terminal queries.
     let (sender, responses, receiver) = input_channel();
-    spawn_output_thread(s.clone(), reader, responses)?;
+    let stop_reading = Arc::new(AtomicBool::new(false));
+    spawn_output_thread(s.clone(), reader, responses, stop_reading.clone())?;
     spawn_input_thread(writer, receiver)?;
-    let child = pair.slave.spawn_command(command).map_err(Failure::from)?;
+    let child = match pair.slave.spawn_command(command) {
+        Ok(c) => c,
+        Err(e) => {
+            stop_reading.store(true, Ordering::Release);
+            return Err(Failure::from(e));
+        }
+    };
     drop(pair.slave);
     let pid = child.process_id();
     #[cfg(not(windows))]
@@ -78,6 +85,7 @@ pub(in crate::terminal::session) fn spawn(
     if let Err(err) = spawn_exit_thread(
         s.clone(),
         child_cell.clone(),
+        stop_reading.clone(),
         #[cfg(not(windows))]
         pgid,
         #[cfg(not(windows))]
@@ -85,6 +93,7 @@ pub(in crate::terminal::session) fn spawn(
         #[cfg(not(windows))]
         exited.clone(),
     ) {
+        stop_reading.store(true, Ordering::Release);
         #[cfg(not(windows))]
         {
             exited.store(true, Ordering::Release);
