@@ -1,6 +1,6 @@
 use super::{display_path, human_bytes, push_nonempty_block, rel_slash, render_image};
 use crate::files::{
-    Directory, Encoding, LineEndingKind, MetadataFile, OutlineFile, ReadBatch, ReadEntry,
+    DirOutline, Directory, Encoding, LineEndingKind, MetadataFile, OutlineFile, ReadEntry,
     SearchMatch, SearchResult, TextFile,
 };
 use std::{collections::BTreeMap, fmt::Write, path::Path};
@@ -19,17 +19,6 @@ fn push_text_format_meta(
         Some(LineEndingKind::LoneCr) => meta.push("lone_cr".into()),
         None => {}
     }
-}
-
-pub(super) fn render_read(batch: &ReadBatch) -> String {
-    let mut out = String::new();
-    for (idx, entry) in batch.files.iter().enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        render_read_entry(&mut out, entry);
-    }
-    out.trim_end_matches('\n').to_owned()
 }
 
 fn render_read_metadata(out: &mut String, m: &MetadataFile) {
@@ -68,6 +57,35 @@ fn render_read_outline(out: &mut String, o: &OutlineFile) {
             sym.signature.clone()
         };
         let _ = writeln!(out, "L{}-{}  {indent}{label}", sym.start_line, sym.end_line);
+    }
+}
+
+fn render_dir_outline(out: &mut String, d: &DirOutline) {
+    let trunc = if d.truncated { ", truncated" } else { "" };
+    let _ = writeln!(
+        out,
+        "=== {}/ (outline {} files{}) ===",
+        display_path(&d.path),
+        d.files.len(),
+        trunc
+    );
+    for f in &d.files {
+        let _ = writeln!(out, "--- {} ({}) ---", rel_slash(&f.path), f.language);
+        for sym in &f.symbols {
+            let indent = "  ".repeat(sym.depth);
+            let label = if sym.signature.is_empty() {
+                format!("{} {}", sym.kind, sym.name)
+            } else {
+                sym.signature.clone()
+            };
+            let _ = writeln!(out, "L{}-{}  {indent}{label}", sym.start_line, sym.end_line);
+        }
+    }
+    if !d.remaining_files.is_empty() {
+        let _ = writeln!(out, "--- remaining ({} files) ---", d.remaining_files.len());
+        for p in &d.remaining_files {
+            let _ = writeln!(out, "{}", rel_slash(p));
+        }
     }
 }
 
@@ -136,6 +154,7 @@ pub(super) fn render_read_entry(out: &mut String, entry: &ReadEntry) {
             push_nonempty_block(out, &d.diff);
         }
         ReadEntry::Outline(o) => render_read_outline(out, o),
+        ReadEntry::DirOutline(d) => render_dir_outline(out, d),
         ReadEntry::Text(f) => render_read_text(out, f),
         ReadEntry::Directory(d) => render_read_directory(out, d),
         ReadEntry::Image(i) => {

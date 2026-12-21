@@ -456,9 +456,28 @@ async fn state(State(admin): State<Admin>, request: Request) -> ApiResult {
     let (tasks_used, tasks_limit) = admin.hand.jobs.ledger_stats();
     let (terms_used, terms_limit) = admin.hand.terminals.ledger_stats();
     let term_mgr = admin.hand.terminals.clone();
-    let terminals = tokio::task::spawn_blocking(move || term_mgr.all_summaries(12))
+    let raw_terminals = tokio::task::spawn_blocking(move || term_mgr.all_summaries(12))
         .await
         .map_err(internal)?;
+    let terminals: Vec<_> = raw_terminals
+        .into_iter()
+        .map(|t| {
+            json!({
+                "terminal_id": t.terminal_id,
+                "id": t.proc_id(),
+                "owner": t.owner,
+                "pty": t.pty,
+                "cwd": t.cwd,
+                "program": t.program,
+                "state": t.state,
+                "pid": t.pid,
+                "rows": t.rows,
+                "cols": t.cols,
+                "exit_code": t.exit_code,
+                "error": t.error
+            })
+        })
+        .collect();
     Ok(Json(json!({
         "name": "Reach",
         "version": env!("CARGO_PKG_VERSION"),
@@ -510,8 +529,8 @@ async fn cancel(State(admin): State<Admin>, Path(id): Path<String>) -> ApiResult
 }
 
 async fn close_terminal(State(admin): State<Admin>, Path(id): Path<String>) -> ApiResult {
-    let id = uuid::Uuid::parse_str(&id)
-        .map_err(|_| fail(StatusCode::BAD_REQUEST, "Invalid terminal ID"))?;
+    let id = crate::types::parse_proc_or_uuid(&id)
+        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "Invalid terminal ID"))?;
     let terminals = admin.hand.terminals.clone();
     let rec = tokio::task::spawn_blocking(move || terminals.admin_close(id))
         .await

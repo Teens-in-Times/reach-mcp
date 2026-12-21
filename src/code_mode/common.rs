@@ -70,6 +70,11 @@ pub(crate) enum RuntimeCommand {
         code: Option<String>,
         recovery: Option<String>,
     },
+    InjectSpill {
+        key: String,
+        value: SharedRawJson,
+        bytes: usize,
+    },
     Terminate,
 }
 
@@ -90,6 +95,7 @@ pub(crate) enum RuntimeEvent {
     Result {
         stored_writes: Vec<StoredWrite>,
         error_text: Option<String>,
+        spill_reads: u64,
     },
     ThreadPanicked,
     WorkerFailed(String),
@@ -168,7 +174,39 @@ impl RuntimeSender {
         }
     }
 
-    pub(crate) async fn send_response(&self, id: String, value: Box<RawValue>) -> bool {
+    #[cfg(feature = "js-v8")]
+    fn to_parent_msg(cell_seq: u64, cmd: RuntimeCommand) -> super::worker::ParentMsg {
+        match cmd {
+            RuntimeCommand::ToolResponse { id, value } => super::worker::ParentMsg::ToolResponse {
+                cell_seq,
+                id,
+                value,
+            },
+            RuntimeCommand::ToolError {
+                id,
+                error_text,
+                code,
+                recovery,
+            } => super::worker::ParentMsg::ToolError {
+                cell_seq,
+                id,
+                error_text,
+                code,
+                recovery,
+            },
+            RuntimeCommand::InjectSpill { key, value, bytes } => {
+                super::worker::ParentMsg::InjectSpill {
+                    cell_seq,
+                    key,
+                    value: (*value).clone(),
+                    bytes,
+                }
+            }
+            RuntimeCommand::Terminate => super::worker::ParentMsg::Terminate,
+        }
+    }
+
+    async fn send_cmd(&self, cmd: RuntimeCommand) -> bool {
         match self {
             #[cfg(feature = "js-v8")]
             Self::V8Worker {
@@ -180,75 +218,18 @@ impl RuntimeSender {
                 if !cell_active.load(std::sync::atomic::Ordering::Acquire) {
                     return false;
                 }
-                tx.send(super::worker::WriterCmd::Msg(
-                    super::worker::ParentMsg::ToolResponse {
-                        cell_seq: *cell_seq,
-                        id,
-                        value,
-                    },
-                ))
+                tx.send(super::worker::WriterCmd::Msg(Self::to_parent_msg(
+                    *cell_seq, cmd,
+                )))
                 .await
                 .is_ok()
             }
             #[cfg(any(feature = "js-quickjs", all(test, feature = "js-v8")))]
-            other => other
-                .sync_tx()
-                .send(RuntimeCommand::ToolResponse { id, value })
-                .is_ok(),
+            other => other.sync_tx().send(cmd).is_ok(),
         }
     }
 
-    pub(crate) async fn send_error(
-        &self,
-        id: String,
-        error_text: String,
-        code: Option<String>,
-        recovery: Option<String>,
-    ) -> bool {
-        match self {
-            #[cfg(feature = "js-v8")]
-            Self::V8Worker {
-                tx,
-                cell_active,
-                cell_seq,
-                ..
-            } => {
-                if !cell_active.load(std::sync::atomic::Ordering::Acquire) {
-                    return false;
-                }
-                tx.send(super::worker::WriterCmd::Msg(
-                    super::worker::ParentMsg::ToolError {
-                        cell_seq: *cell_seq,
-                        id,
-                        error_text,
-                        code,
-                        recovery,
-                    },
-                ))
-                .await
-                .is_ok()
-            }
-            #[cfg(any(feature = "js-quickjs", all(test, feature = "js-v8")))]
-            other => other
-                .sync_tx()
-                .send(RuntimeCommand::ToolError {
-                    id,
-                    error_text,
-                    code,
-                    recovery,
-                })
-                .is_ok(),
-        }
-    }
-
-    /// Non-blocking error dispatch for the actor event loop (falls back to a spawned send if full).
-    pub(crate) fn send_error_nonblocking(
-        &self,
-        id: String,
-        error_text: String,
-        code: Option<String>,
-        recovery: Option<String>,
-    ) {
+    fn send_cmd_nonblocking(&self, cmd: RuntimeCommand) {
         match self {
             #[cfg(feature = "js-v8")]
             Self::V8Worker {
@@ -260,14 +241,8 @@ impl RuntimeSender {
                 if !cell_active.load(std::sync::atomic::Ordering::Acquire) {
                     return;
                 }
-                let cmd = super::worker::WriterCmd::Msg(super::worker::ParentMsg::ToolError {
-                    cell_seq: *cell_seq,
-                    id,
-                    error_text,
-                    code,
-                    recovery,
-                });
-                if let Err(tokio_mpsc::error::TrySendError::Full(msg)) = tx.try_send(cmd) {
+                let msg = super::worker::WriterCmd::Msg(Self::to_parent_msg(*cell_seq, cmd));
+                if let Err(tokio_mpsc::error::TrySendError::Full(msg)) = tx.try_send(msg) {
                     let tx = tx.clone();
                     let active = Arc::clone(cell_active);
                     tokio::spawn(async move {
@@ -279,14 +254,65 @@ impl RuntimeSender {
             }
             #[cfg(any(feature = "js-quickjs", all(test, feature = "js-v8")))]
             other => {
-                let _ = other.sync_tx().send(RuntimeCommand::ToolError {
-                    id,
-                    error_text,
-                    code,
-                    recovery,
-                });
+                let _ = other.sync_tx().send(cmd);
             }
         }
+    }
+
+    pub(crate) async fn send_response(&self, id: String, value: Box<RawValue>) -> bool {
+        self.send_cmd(RuntimeCommand::ToolResponse { id, value })
+            .await
+    }
+
+    pub(crate) async fn send_error(
+        &self,
+        id: String,
+        error_text: String,
+        code: Option<String>,
+        recovery: Option<String>,
+    ) -> bool {
+        self.send_cmd(RuntimeCommand::ToolError {
+            id,
+            error_text,
+            code,
+            recovery,
+        })
+        .await
+    }
+
+    /// Non-blocking error dispatch for the actor event loop (falls back to a spawned send if full).
+    pub(crate) fn send_error_nonblocking(
+        &self,
+        id: String,
+        error_text: String,
+        code: Option<String>,
+        recovery: Option<String>,
+    ) {
+        self.send_cmd_nonblocking(RuntimeCommand::ToolError {
+            id,
+            error_text,
+            code,
+            recovery,
+        });
+    }
+
+    pub(crate) async fn send_inject_spill(
+        &self,
+        key: String,
+        value: SharedRawJson,
+        bytes: usize,
+    ) -> bool {
+        self.send_cmd(RuntimeCommand::InjectSpill { key, value, bytes })
+            .await
+    }
+
+    pub(crate) fn send_inject_spill_nonblocking(
+        &self,
+        key: String,
+        value: SharedRawJson,
+        bytes: usize,
+    ) {
+        self.send_cmd_nonblocking(RuntimeCommand::InjectSpill { key, value, bytes });
     }
 
     /// Forcefully terminate the underlying JS execution without blocking on channel capacity.

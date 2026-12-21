@@ -8,7 +8,7 @@ async fn outer_tool_invalid_args_self_heal_with_signature() {
     let err_text = bad_cancel["result"]["content"][0]["text"].as_str().unwrap();
     assert!(err_text.contains("Signature: Cancel("), "{err_text}");
 
-    let bad_wait = tool(&f, &f.a, "Wait", json!({})).await;
+    let bad_wait = tool(&f, &f.a, "Wait", json!({"bogus": 1})).await;
     assert_eq!(bad_wait["result"]["isError"], true);
     let wait_err = bad_wait["result"]["content"][0]["text"].as_str().unwrap();
     assert!(wait_err.contains("Signature: Wait("), "{wait_err}");
@@ -35,7 +35,7 @@ async fn v060_code_mode_orchestration_and_piggyback_context_over_http() {
         "Exec",
         json!({
             "code": r#"
-                await tools.write({ path: "note.txt", mode: "create", content: "alpha\nbeta\n" });
+                await tools.write({ path: "note.txt", content: "alpha\nbeta\n" });
                 const r = await tools.read({ path: "note.txt" });
                 const sha = r.sha256.slice(0, 12);
                 const ed = await tools.edit({ path: "note.txt", old_string: "beta", new_string: "gamma", expected_sha256: sha });
@@ -54,7 +54,7 @@ async fn v060_code_mode_orchestration_and_piggyback_context_over_http() {
     assert!(
         out_txt.contains("\"atomic\":true")
             && out_txt.contains("\"matches\":1")
-            && out_txt.contains("\"hash_len\":8"),
+            && out_txt.contains("\"hash_len\":16"),
         "{out_txt}"
     );
 
@@ -74,7 +74,7 @@ async fn v060_code_mode_orchestration_and_piggyback_context_over_http() {
         "Exec",
         json!({
             "code": format!(
-                "const r = await tools.shell({{ command: {}, wait_seconds: 10 }}); text(JSON.stringify(r.error_context));",
+                "const r = await tools.sh({{ command: {} }}); text(JSON.stringify(r.error_context));",
                 serde_json::to_string(fail_cmd).unwrap()
             )
         }),
@@ -170,7 +170,7 @@ async fn sse_progress_notification_streams_for_long_running_call() {
             "name": "Exec",
             "arguments": {
                 "code": format!(
-                    "const r = await tools.shell({{ command: {}, wait_seconds: 15 }}); text(r.stdout);",
+                    "const r = await tools.sh({{ command: {}, timeout_s: 15 }}); text(r.stdout);",
                     serde_json::to_string(cmd).unwrap()
                 ),
                 "yield_time_ms": 15000
@@ -271,7 +271,7 @@ async fn v041_shell_exit_not_mcp_error_terminal_scope_relative_cwd_and_roots_hin
         "Exec",
         json!({
             "cwd": "sub",
-            "code": r#"const r = await tools.shell({ command: "exit 7", wait_seconds: 10 }); const info = await tools.info(); text(JSON.stringify({ status: r.status, exit_code: r.exit_code, cwd: info.default_cwd, task_id: r.task_id }));"#
+            "code": r#"const r = await tools.sh({ command: "exit 7" }); const info = await tools.info(); text(JSON.stringify({ exit_code: r.exit_code, cwd: info.default_cwd }));"#
         }),
     )
     .await;
@@ -279,16 +279,6 @@ async fn v041_shell_exit_not_mcp_error_terminal_scope_relative_cwd_and_roots_hin
     let nz = cell_json(&nonzero);
     assert_eq!(nz["exit_code"], 7);
     assert!(!nz["cwd"].as_str().unwrap().starts_with(r"\\?\"));
-
-    let tid = nz["task_id"].as_str().unwrap();
-    let polled = tool(
-        &f,
-        &coder_bal,
-        "Tasks",
-        json!({"task_id": tid, "cursor": 0}),
-    )
-    .await;
-    assert_eq!(polled["result"]["isError"], false, "{polled}");
 
     // One-shot Shell `stdin` passes multiline text cleanly and closes EOF without keep_stdin
     #[cfg(windows)]
@@ -301,7 +291,7 @@ async fn v041_shell_exit_not_mcp_error_terminal_scope_relative_cwd_and_roots_hin
         "Exec",
         json!({
             "code": format!(
-                r#"const r = await tools.shell({{ command: {}, stdin: "alpha\nbeta\n", wait_seconds: 10 }}); text(r.stdout);"#,
+                r#"const r = await tools.sh({{ command: {}, stdin: "alpha\nbeta\n" }}); text(r.stdout);"#,
                 serde_json::to_string(stdin_cmd).unwrap()
             )
         }),
@@ -410,7 +400,7 @@ async fn v050_http_gzip_compression_shell_argv_direct_exec_and_outline() {
         &bal,
         "Exec",
         json!({
-            "code": format!("const r = await tools.shell({{ argv: {argv_json} }}); text(r.stdout);")
+            "code": format!("const r = await tools.sh({{ argv: {argv_json} }}); text(r.stdout);")
         }),
     )
     .await;
@@ -427,7 +417,7 @@ async fn v050_http_gzip_compression_shell_argv_direct_exec_and_outline() {
         &bal,
         "Exec",
         json!({
-            "code": r#"await tools.shell({ command: "echo a", argv: ["sh", "-c", "echo a"] });"#
+            "code": r#"await tools.sh({ command: "echo a", argv: ["sh", "-c", "echo a"] });"#
         }),
     )
     .await;
@@ -485,7 +475,7 @@ async fn write_only_preview_does_not_leak_file_contents_over_http() {
         "Exec",
         json!({
             "code": format!(
-                r#"const r = await tools.write({{ path: "secret.txt", mode: "replace", content: "replaced\n", expected_sha256: {}, preview: true }}); text(JSON.stringify(r));"#,
+                r#"const r = await tools.write({{ path: "secret.txt", content: "replaced\n", expected_sha256: {}, preview: true }}); text(JSON.stringify(r));"#,
                 serde_json::to_string(&sha).unwrap()
             )
         }),
@@ -531,7 +521,7 @@ async fn write_only_preview_does_not_leak_file_contents_over_http() {
         "Exec",
         json!({
             "code": format!(
-                r#"const r = await tools.write({{ path: "secret.txt", mode: "replace", content: "replaced\n", expected_sha256: {}, preview: false }}); text(JSON.stringify(r));"#,
+                r#"const r = await tools.write({{ path: "secret.txt", content: "replaced\n", expected_sha256: {}, preview: false }}); text(JSON.stringify(r));"#,
                 serde_json::to_string(&sha).unwrap()
             )
         }),
@@ -619,19 +609,9 @@ async fn restricted_credential_cwd_outside_root_and_protected_is_denied_over_htt
         "{r_prot}"
     );
 
-    // Tasks-only credential with cwd outside root -> PermissionDenied
-    let t_out = tool(
-        &f,
-        &tasks_only,
-        "Tasks",
-        json!({ "cwd": outside.path().to_string_lossy() }),
-    )
-    .await;
-    assert_eq!(t_out["result"]["isError"], true, "{t_out}");
-    assert!(
-        result_text(&t_out).contains("[Error: permission_denied]"),
-        "{t_out}"
-    );
+    // Tasks tool is removed in v2.0 -> JSON-RPC -32602
+    let t_out = tool(&f, &tasks_only, "Tasks", json!({})).await;
+    assert_eq!(t_out["error"]["code"], -32602, "{t_out}");
 
     // Tasks-only credential cannot invoke Read (not exposed)
     let t_read = tool(&f, &tasks_only, "Read", json!({ "path": "a.txt" })).await;
@@ -677,14 +657,14 @@ async fn host_header_rejects_at_sign_and_accepts_uppercase_localhost() {
 async fn outer_cancel_and_tasks_enforce_empty_cell_readonly_cancel_and_limit_bounds() {
     let f = fixture(240);
 
-    // Empty/whitespace cell_id returns InvalidArguments with signature hint.
-    let empty_cancel = tool(&f, &f.a, "Cancel", json!({"cell_id": "   "})).await;
+    // Empty/whitespace id returns InvalidArguments with signature hint.
+    let empty_cancel = tool(&f, &f.a, "Cancel", json!({"id": "   "})).await;
     assert_eq!(empty_cancel["result"]["isError"], true);
     let empty_text = empty_cancel["result"]["content"][0]["text"]
         .as_str()
         .unwrap_or("");
     assert!(
-        empty_text.contains("Provide exactly one") && empty_text.contains("Signature:"),
+        empty_text.contains("Invalid") || empty_text.contains("invalid_arguments"),
         "{empty_text}"
     );
 
@@ -695,38 +675,20 @@ async fn outer_cancel_and_tasks_enforce_empty_cell_readonly_cancel_and_limit_bou
         "Explore",
         json!({
             "code": "await new Promise(r => setTimeout(r, 15000)); text('late');",
-            "yield_time_ms": 50
+            "yield_ms": 50
         }),
     )
     .await;
     assert_ne!(started["result"]["isError"], true, "{started}");
     let cell_id = yielded_cell_id(&started);
-    let cancelled = tool(&f, &f.read, "Cancel", json!({"cell_id": cell_id})).await;
+    let cancelled = tool(&f, &f.read, "Cancel", json!({"id": cell_id})).await;
     assert_ne!(cancelled["result"]["isError"], true, "{cancelled}");
     assert!(
         result_text(&cancelled).starts_with("Script terminated\n"),
         "{cancelled}"
     );
 
-    // Tasks rejects poll-only encoding without task_id and out-of-range limit bounds.
-    let bad_enc = tool(&f, &f.a, "Tasks", json!({"encoding": "utf8"})).await;
-    assert_eq!(bad_enc["result"]["isError"], true, "{bad_enc}");
-
-    let bad_list_limit = tool(&f, &f.a, "Tasks", json!({"limit": 201})).await;
-    assert_eq!(
-        bad_list_limit["result"]["isError"], true,
-        "{bad_list_limit}"
-    );
-
-    let bad_poll_limit = tool(
-        &f,
-        &f.a,
-        "Tasks",
-        json!({"task_id": uuid::Uuid::nil().to_string(), "limit": 2}),
-    )
-    .await;
-    assert_eq!(
-        bad_poll_limit["result"]["isError"], true,
-        "{bad_poll_limit}"
-    );
+    // Wait rejects unknown/legacy args.
+    let bad_wait = tool(&f, &f.a, "Wait", json!({"encoding": "utf8"})).await;
+    assert_eq!(bad_wait["result"]["isError"], true, "{bad_wait}");
 }

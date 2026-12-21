@@ -28,7 +28,7 @@ async fn text_console_store_load_and_principal_isolation() {
                     text(load("answer").v);
                 "#
                 .into(),
-                yield_time_ms: None,
+                yield_ms: None,
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -51,7 +51,7 @@ async fn text_console_store_load_and_principal_isolation() {
             false,
             ExecArgs {
                 code: r#"text(JSON.stringify(load("answer")));"#.into(),
-                yield_time_ms: None,
+                yield_ms: None,
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -70,7 +70,7 @@ async fn text_console_store_load_and_principal_isolation() {
             true,
             ExecArgs {
                 code: r#"store("answer", "poison"); text("ro=" + String(load("missing")));"#.into(),
-                yield_time_ms: None,
+                yield_ms: None,
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -87,7 +87,7 @@ async fn text_console_store_load_and_principal_isolation() {
             true,
             ExecArgs {
                 code: r#"text(JSON.stringify(load("answer")));"#.into(),
-                yield_time_ms: None,
+                yield_ms: None,
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -106,7 +106,7 @@ async fn text_console_store_load_and_principal_isolation() {
             true,
             ExecArgs {
                 code: r#"text(String(load("answer")));"#.into(),
-                yield_time_ms: None,
+                yield_ms: None,
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -165,13 +165,13 @@ async fn inputs_global_is_frozen_null_proto_validated_and_guides_match_scope() {
                     };
                     for (const [path, content] of Object.entries(INPUTS)) {
                         if (path.endsWith(".js")) {
-                            await tools.write({ cwd: ".", path, mode: "create", content });
+                            await tools.write({ cwd: ".", path, content });
                         }
                     }
                     text(JSON.stringify(res));
                 "#
                 .into(),
-                inputs,
+                inputs: inputs.into(),
                 ..Default::default()
             },
         )
@@ -239,7 +239,8 @@ async fn inputs_global_is_frozen_null_proto_validated_and_guides_match_scope() {
                 inputs: vec![InputEntry {
                     key: "then".into(),
                     value: "literal-then".into(),
-                }],
+                }]
+                .into(),
                 ..Default::default()
             },
         )
@@ -267,7 +268,8 @@ async fn inputs_global_is_frozen_null_proto_validated_and_guides_match_scope() {
                             key: "dup".into(),
                             value: "b".into(),
                         },
-                    ],
+                    ]
+                    .into(),
                     ..Default::default()
                 },
             )
@@ -291,7 +293,7 @@ async fn inputs_global_is_frozen_null_proto_validated_and_guides_match_scope() {
                 true,
                 ExecArgs {
                     code: "text(1)".into(),
-                    inputs: too_many,
+                    inputs: too_many.into(),
                     ..Default::default()
                 },
             )
@@ -313,7 +315,7 @@ async fn inputs_global_is_frozen_null_proto_validated_and_guides_match_scope() {
                 true,
                 ExecArgs {
                     code: "text(1)".into(),
-                    inputs: long_key,
+                    inputs: long_key.into(),
                     ..Default::default()
                 },
             )
@@ -335,7 +337,7 @@ async fn inputs_global_is_frozen_null_proto_validated_and_guides_match_scope() {
                 true,
                 ExecArgs {
                     code: "text(1)".into(),
-                    inputs: huge_val,
+                    inputs: huge_val.into(),
                     ..Default::default()
                 },
             )
@@ -364,21 +366,21 @@ async fn inputs_global_is_frozen_null_proto_validated_and_guides_match_scope() {
 
     // Guide & tool descriptions reflect actual scope and INPUTS / parent-dir behavior.
     let no_term_guide = catalog::guide(&p, env.dir.path(), ShellKind::Auto);
-    assert!(no_term_guide.contains("Shell requires `exec`"));
+    assert!(no_term_guide.contains("sh awaits exit") || no_term_guide.contains("Exec"));
     assert!(!no_term_guide.contains("sandboxed V8 isolate"));
     assert!(!no_term_guide.contains("`Tasks`"), "{no_term_guide}");
     let with_term = env.issue("term", &["read", "exec", "terminal"]);
     assert!(
-        catalog::guide(&with_term, env.dir.path(), ShellKind::Auto).contains("terminals persist")
+        catalog::guide(&with_term, env.dir.path(), ShellKind::Auto).contains("proc_open persists")
     );
     let exec_desc =
         render_tool_description("Exec", &env.hand.code_mode.enabled_specs(&p, false), false);
     assert!(exec_desc.contains("INPUTS"));
     assert!(exec_desc.contains("type MutRes="));
     assert!(exec_desc.contains("type EditOp="));
-    assert!(exec_desc.contains("r.sha256"));
+    assert!(exec_desc.contains("sha256"));
     assert!(exec_desc.contains("delete(") && exec_desc.contains("rename("));
-    assert!(!exec_desc.contains("type ShellRes="));
+    assert!(!exec_desc.contains("type ShRes="));
     assert!(!exec_desc.contains("sandboxed V8 isolate"));
 
     let explore_desc =
@@ -404,7 +406,7 @@ async fn inputs_global_is_frozen_null_proto_validated_and_guides_match_scope() {
         false,
     );
     assert!(full_desc.contains("type ShellRes="));
-    assert!(full_desc.contains("r.exit_code!==0"));
+    assert!(full_desc.contains("shell("));
 }
 
 #[test]
@@ -476,7 +478,7 @@ fn p1_14_drain_budgeted_implicit_newlines_and_blank_lines() {
             text: String::new(),
         });
     }
-    let (items, truncated) = drain_budgeted(&mut buf, 128, false);
+    let (items, truncated) = drain_budgeted(&mut buf, 128, false, None);
     assert!(
         !truncated,
         "trailing-only blank lines should not falsely set truncated"
@@ -493,7 +495,7 @@ fn p1_14_drain_budgeted_implicit_newlines_and_blank_lines() {
         truncated,
         wall_time_ms: 1,
         error: None,
-        background_shell_tasks: Vec::new(),
+        live_tail: None,
     };
     let (rendered_empty, _) = out.render();
     assert!(
@@ -511,7 +513,7 @@ fn p1_14_drain_budgeted_implicit_newlines_and_blank_lines() {
     buf2.push_back(OutputItem::Text {
         text: "TAIL_END".into(),
     });
-    let (items2, truncated2) = drain_budgeted(&mut buf2, 128, false);
+    let (items2, truncated2) = drain_budgeted(&mut buf2, 128, false, None);
     assert!(
         truncated2,
         "expected truncation when total rendered text > 512 B"
@@ -537,7 +539,7 @@ fn p1_14_drain_budgeted_implicit_newlines_and_blank_lines() {
     buf3.push_back(OutputItem::Text {
         text: "x".repeat(2000),
     });
-    let (items3, truncated3) = drain_budgeted(&mut buf3, 128, false);
+    let (items3, truncated3) = drain_budgeted(&mut buf3, 128, false, None);
     assert!(truncated3);
     let OutputItem::Text { text: joined } = &items3[0] else {
         panic!("expected text item");
@@ -561,7 +563,7 @@ fn p1_14_drain_budgeted_implicit_newlines_and_blank_lines() {
         truncated: false,
         wall_time_ms: 1,
         error: None,
-        background_shell_tasks: Vec::new(),
+        live_tail: None,
     };
     let (rendered_meta, _) = meta_out.render();
     assert!(

@@ -7,12 +7,7 @@ use middleware::{
     compress_json_response,
 };
 
-use crate::{
-    auth::Principal,
-    catalog,
-    engine::Hand,
-    operation::{Operation, OuterCancelArgs, OuterTasksArgs, TaskId},
-};
+use crate::{auth::Principal, catalog, engine::Hand, operation::CancelArgs};
 use axum::{Router, middleware as axum_middleware, routing::get};
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
@@ -99,13 +94,21 @@ enum OuterOp {
         read_only: bool,
         args: crate::code_mode::ExecArgs,
     },
-    Wait(crate::code_mode::WaitArgs),
-    CancelCell(String),
-    InspectTask {
-        task_id: uuid::Uuid,
-        wait_seconds: u64,
+    WaitList {
+        include_closed: bool,
     },
-    Operation(Operation),
+    WaitCell {
+        id: String,
+        wait_ms: Option<u64>,
+        max_output_tokens: Option<usize>,
+    },
+    WaitProc {
+        id: String,
+        wait_ms: Option<u64>,
+        max_output_tokens: Option<usize>,
+    },
+    CancelCell(String),
+    CancelProc(uuid::Uuid),
 }
 
 fn attach_signature(mut err: crate::error::Failure, name: &str) -> crate::error::Failure {
@@ -113,6 +116,26 @@ fn attach_signature(mut err: crate::error::Failure, name: &str) -> crate::error:
         err.recovery = format!("Signature: {sig}");
     }
     err
+}
+
+fn reject_duplicate_aliases(
+    arguments: &Value,
+    pairs: &[(&str, &str)],
+    tool_name: &str,
+) -> crate::error::Result<()> {
+    if let Some(obj) = arguments.as_object() {
+        for &(canonical, alias) in pairs {
+            if obj.contains_key(canonical) && obj.contains_key(alias) {
+                return Err(attach_signature(
+                    crate::error::Failure::invalid(format!(
+                        "Conflicting duplicate arguments: provide `{canonical}` or `{alias}`, not both"
+                    )),
+                    tool_name,
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Emit SSE progress keepalives ONLY when the client supplied a progressToken AND
@@ -187,6 +210,7 @@ impl Hand {
         };
         match name {
             "Explore" | "Exec" => {
+                reject_duplicate_aliases(&arguments, &[("yield_ms", "yield_time_ms")], name)?;
                 let args: crate::code_mode::ExecArgs =
                     serde_json::from_value(arguments).map_err(decode_outer)?;
                 let read_only = if name == "Explore" {
@@ -199,53 +223,65 @@ impl Hand {
                 Ok(OuterOp::Exec { read_only, args })
             }
             "Wait" => {
+                reject_duplicate_aliases(
+                    &arguments,
+                    &[("id", "cell_id"), ("wait_ms", "yield_time_ms")],
+                    name,
+                )?;
                 let args: crate::code_mode::WaitArgs =
                     serde_json::from_value(arguments).map_err(decode_outer)?;
-                Ok(OuterOp::Wait(args))
-            }
-            "Tasks" => {
-                let args: OuterTasksArgs =
-                    serde_json::from_value(arguments).map_err(decode_outer)?;
-                let is_non_shell_inspect = args.task_id.is_some_and(|tid| {
-                    args.stdout_offset.is_none()
-                        && args.stderr_offset.is_none()
-                        && !args.tail
-                        && args.encoding.is_none()
-                        && args.limit.is_none()
-                        && args.cwd.is_none()
-                        && self
-                            .jobs
-                            .owned_tool(&p.id, tid)
-                            .is_some_and(|k| k != crate::operation::Kind::Shell)
-                });
-                if is_non_shell_inspect {
-                    Ok(OuterOp::InspectTask {
-                        task_id: args.task_id.expect("checked is_some_and"),
-                        wait_seconds: args.wait_seconds.map(|n| n.get()).unwrap_or(0),
-                    })
-                } else {
-                    let op = args
-                        .into_operation()
-                        .map_err(|err| attach_signature(err, name))?;
-                    Ok(OuterOp::Operation(op))
+                match args.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    None => Ok(OuterOp::WaitList {
+                        include_closed: args.include_closed,
+                    }),
+                    Some(id) if crate::types::is_cell_id(id) => Ok(OuterOp::WaitCell {
+                        id: id.to_owned(),
+                        wait_ms: args.wait_ms,
+                        max_output_tokens: args.max_output_tokens,
+                    }),
+                    Some(id) if id.starts_with("p_") => {
+                        let _ = crate::types::parse_proc_or_uuid(id).ok_or_else(|| {
+                            attach_signature(
+                                crate::error::Failure::invalid(format!(
+                                    "Invalid process id '{id}'"
+                                )),
+                                name,
+                            )
+                        })?;
+                        Ok(OuterOp::WaitProc {
+                            id: id.to_owned(),
+                            wait_ms: args.wait_ms,
+                            max_output_tokens: args.max_output_tokens,
+                        })
+                    }
+                    Some(id) => Err(attach_signature(
+                        crate::error::Failure::invalid(format!(
+                            "Invalid id `{id}`; expected `c_<hex>` (cell) or `p_<uuid>` (proc)"
+                        )),
+                        name,
+                    )),
                 }
             }
             "Cancel" => {
-                let args: OuterCancelArgs =
-                    serde_json::from_value(arguments).map_err(decode_outer)?;
-                match (args.cell_id, args.task_id) {
-                    (Some(cell_id), None) if !cell_id.trim().is_empty() => {
-                        Ok(OuterOp::CancelCell(cell_id))
-                    }
-                    (None, Some(task_id)) => {
-                        Ok(OuterOp::Operation(Operation::Cancel(TaskId { task_id })))
-                    }
-                    _ => Err(attach_signature(
-                        crate::error::Failure::invalid(
-                            "Provide exactly one of `cell_id` or `task_id`",
-                        ),
+                let args: CancelArgs = serde_json::from_value(arguments).map_err(decode_outer)?;
+                let id = args.id.trim();
+                if crate::types::is_cell_id(id) {
+                    Ok(OuterOp::CancelCell(id.to_owned()))
+                } else if id.starts_with("p_") {
+                    let uuid = crate::types::parse_proc_or_uuid(id).ok_or_else(|| {
+                        attach_signature(
+                            crate::error::Failure::invalid(format!("Invalid process id '{id}'")),
+                            name,
+                        )
+                    })?;
+                    Ok(OuterOp::CancelProc(uuid))
+                } else {
+                    Err(attach_signature(
+                        crate::error::Failure::invalid(format!(
+                            "Invalid id `{id}`; expected `c_<hex>` (cell) or `p_<uuid>` (proc)"
+                        )),
                         name,
-                    )),
+                    ))
                 }
             }
             _ => Err(crate::error::Failure::invalid("Unknown tool")),
@@ -374,33 +410,117 @@ impl ServerHandler for Hand {
                     _ = request_ct.cancelled() => Err(crate::error::Failure::new(
                         crate::error::Code::Interrupted,
                         "Request cancelled by client",
-                        "Use Wait or Tasks if the started operation is still running.",
+                        "Use Wait({ id }) if the started cell is still running.",
                     )),
                 },
-                OuterOp::Wait(args) => tokio::select! {
-                    res = self.code_mode.wait(&p, args) => res.map(render_cell_outcome),
+                OuterOp::WaitList { include_closed } => {
+                    let cells = self.code_mode.list_cells(&p.credential_id, include_closed);
+                    let procs = if p.allows("ProcRead") {
+                        let terms = self.terminals.clone();
+                        let owner = p.id.clone();
+                        tokio::task::spawn_blocking(move || {
+                            terms.list_filtered(&owner, include_closed)
+                        })
+                        .await
+                        .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    Ok((crate::format::wait_list(&cells, &procs), false, Vec::new()))
+                }
+                OuterOp::WaitCell {
+                    id,
+                    wait_ms,
+                    max_output_tokens,
+                } => tokio::select! {
+                    res = self.code_mode.wait_cell(&p, &id, wait_ms, max_output_tokens) => res.map(render_cell_outcome),
                     _ = request_ct.cancelled() => Err(crate::error::Failure::new(
                         crate::error::Code::Interrupted,
                         "Request cancelled by client",
                         "Retry Wait if you still need the cell output.",
                     )),
                 },
+                OuterOp::WaitProc {
+                    id,
+                    wait_ms,
+                    max_output_tokens,
+                } => {
+                    if !p.allows("ProcRead") {
+                        Err(crate::error::Failure::new(
+                            crate::error::Code::PermissionDenied,
+                            "Operation `ProcRead` is not permitted",
+                            "Inspect your token scopes.",
+                        ))
+                    } else {
+                        self.terminals
+                            .wait_proc_cancellable(&p.id, &id, wait_ms, Some(&request_ct))
+                            .await
+                            .map(|r| {
+                                let (mut text, is_error, images) =
+                                    render_reply_outcome(crate::results::Reply::ProcRead(Box::new(r)));
+                                if let Some(toks) = max_output_tokens {
+                                    let clamped = toks.clamp(
+                                        crate::types::MIN_MAX_OUTPUT_TOKENS,
+                                        crate::types::MAX_MAX_OUTPUT_TOKENS,
+                                    );
+                                    let max_bytes = clamped.saturating_mul(4);
+                                    if text.len() > max_bytes {
+                                        let mut end = max_bytes;
+                                        while end > 0 && !text.is_char_boundary(end) {
+                                            end -= 1;
+                                        }
+                                        text.truncate(end);
+                                        text.push_str("\n[truncated to max_output_tokens]");
+                                    }
+                                }
+                                (text, is_error, images)
+                            })
+                    }
+                }
                 OuterOp::CancelCell(cell_id) => self
                     .code_mode
                     .cancel_cell(&p, &cell_id)
                     .await
                     .map(render_cell_outcome),
-                OuterOp::InspectTask {
-                    task_id,
-                    wait_seconds,
-                } => self
-                    .inspect_task_with_ct(&p, task_id, wait_seconds, Some(request_ct.clone()))
-                    .await
-                    .map(render_reply_outcome),
-                OuterOp::Operation(op) => self
-                    .execute_operation_with_ct(&p, op, Some(request_ct.clone()))
-                    .await
-                    .map(render_reply_outcome),
+                OuterOp::CancelProc(uuid) => {
+                    let scope_err = if !p.allows("ProcSend") {
+                        Some("Closing a persistent process requires `exec` or `terminal` scope")
+                    } else if let Some(is_pty) = self.terminals.is_pty_owned(&p.id, uuid) {
+                        let has_star = p.scopes.iter().any(|s| s == "*");
+                        let req = if is_pty { "terminal" } else { "exec" };
+                        if !has_star && !p.scopes.iter().any(|s| s == req) {
+                            Some(if is_pty {
+                                "Closing a PTY process requires `terminal` scope"
+                            } else {
+                                "Closing a piped process requires `exec` scope"
+                            })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(msg) = scope_err {
+                        Err(crate::error::Failure::new(
+                            crate::error::Code::PermissionDenied,
+                            msg,
+                            "Inspect your token scopes.",
+                        ))
+                    } else {
+                        let terms = self.terminals.clone();
+                        let owner = p.id.clone();
+                        tokio::task::spawn_blocking(move || terms.close(&owner, uuid))
+                            .await
+                            .map_err(|e| {
+                                crate::error::Failure::new(
+                                    crate::error::Code::Internal,
+                                    e.to_string(),
+                                    "Retry Cancel.",
+                                )
+                            })?
+                            .map(|rec| render_reply_outcome(crate::results::Reply::ProcOpen(rec)))
+                    }
+                }
             };
             progress_stop.cancel();
             if let Some(handle) = progress_task {

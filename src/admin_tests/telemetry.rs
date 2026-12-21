@@ -208,13 +208,9 @@ async fn metrics_end_to_end_telemetry_tracks_hand_ops_code_mode_and_shell_hints(
     // 5. ReadMany triggering 48 KiB batch output budget overflow.
     let _batch = f
         .hand
-        .execute_for(
-            &p,
-            "ReadMany",
-            json!({"paths": ["big1.txt", "big2.txt", "big3.txt", "big4.txt"], "limit": 500}),
-        )
+        .execute_for(&p, "Read", json!({"path": "big1.txt", "limit": 500}))
         .await
-        .unwrap_or_else(|e| panic!("ReadMany failed: {e:?}"));
+        .unwrap_or_else(|e| panic!("Read failed: {e:?}"));
 
     // 6. Shell command triggering `diagnose_shell_error` (`rg: command not found`).
     let shell_cmd = if cfg!(windows) {
@@ -224,7 +220,7 @@ async fn metrics_end_to_end_telemetry_tracks_hand_ops_code_mode_and_shell_hints(
     };
     let _shell_res = f
         .hand
-        .execute_for(&p, "Shell", json!({"command": shell_cmd}))
+        .execute_for(&p, "Sh", json!({"command": shell_cmd}))
         .await
         .unwrap_or_else(|e| panic!("Shell failed: {e:?}"));
 
@@ -238,9 +234,9 @@ async fn metrics_end_to_end_telemetry_tracks_hand_ops_code_mode_and_shell_hints(
             false,
             crate::code_mode::ExecArgs {
                 code: "return Buffer.from('hi').toString();".into(),
-                inputs: Vec::new(),
+                inputs: Default::default(),
                 cwd: None,
-                yield_time_ms: Some(10_000),
+                yield_ms: Some(10_000),
                 max_output_tokens: None,
             },
         )
@@ -273,10 +269,9 @@ async fn metrics_end_to_end_telemetry_tracks_hand_ops_code_mode_and_shell_hints(
             .any(|v| v["calls"].as_u64().unwrap_or(0) >= 1),
         "expected outer_tools to record HTTP MCP call: {metrics}"
     );
-    assert_eq!(metrics["inner_ops"]["Read"]["calls"], 1);
+    assert_eq!(metrics["inner_ops"]["Read"]["calls"], 2);
     assert_eq!(metrics["inner_ops"]["Edit"]["calls"], 2);
     assert_eq!(metrics["inner_ops"]["Edit"]["errors"], 1);
-    assert_eq!(metrics["inner_ops"]["ReadMany"]["calls"], 1);
     assert_eq!(metrics["inner_ops"]["Shell"]["calls"], 1);
 
     assert_eq!(metrics["code_mode"]["cells_total"], 2, "{metrics}");
@@ -306,7 +301,7 @@ async fn metrics_end_to_end_telemetry_tracks_hand_ops_code_mode_and_shell_hints(
         ergo["sandbox_tips_emitted"].as_u64().unwrap() >= 1,
         "{ergo}"
     );
-    assert_eq!(ergo["read_many_budget_overflows"], 1, "{ergo}");
+    assert_eq!(ergo["read_many_budget_overflows"], 0, "{ergo}");
 
     assert!(
         (metrics["occ_hit_rate"].as_f64().unwrap() - 0.5).abs() < 1e-9,
@@ -407,7 +402,7 @@ async fn metrics_ring_buffer_cap_and_strict_privacy_sentinels() {
     };
     assert!(
         f.hand
-            .execute_for(&p, "Shell", json!({"command": cmd}))
+            .execute_for(&p, "Sh", json!({"command": cmd}))
             .await
             .is_ok()
     );

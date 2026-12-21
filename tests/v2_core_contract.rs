@@ -1,0 +1,591 @@
+use reach_mcp::{
+    Config, PromptMode, ShellKind, ToolSurface,
+    auth::{PathMode, Principal},
+    catalog,
+    code_mode::{ExecArgs, InputsArg},
+    engine::Hand,
+    types::{is_cell_id, parse_proc_or_uuid},
+};
+use serde_json::{Value, json};
+use std::{fs, path::Path};
+
+fn test_principal(dir: &Path) -> Principal {
+    Principal {
+        credential_id: "cred-alice".into(),
+        id: "alice".into(),
+        scopes: vec!["*".into()],
+        path_mode: PathMode::default(),
+        roots: vec![dir.to_path_buf()],
+        denied_paths: Vec::new(),
+        default_cwd: Some(dir.to_path_buf()),
+        request_default_cwd: None,
+        prompt_mode: None,
+        request_prompt_mode: None,
+        tool_surface: None,
+        request_tool_surface: None,
+    }
+}
+
+fn test_hand(dir: &Path) -> Hand {
+    let mut cfg: Config = serde_json::from_value(json!({"listen": "127.0.0.1:0", "auth_file": dir.join(".reach-data/auth.json"), "default_cwd": dir, "state_dir": dir.join(".reach-data")})).expect("config via serde");
+    cfg.state_dir = dir.join(".reach-data");
+    cfg.default_cwd = dir.to_path_buf();
+    Hand::open(cfg).expect("open Hand")
+}
+
+async fn exec_json(hand: &Hand, p: &Principal, name: &str, args: Value) -> Result<Value, String> {
+    match hand.execute_for(p, name, args).await {
+        Ok(reply) => {
+            let v = serde_json::to_value(&reply).unwrap();
+            if reply.execution_failed() {
+                let code = v["error"]["code"].as_str().unwrap_or("unknown").to_owned();
+                Err(code)
+            } else {
+                Ok(v)
+            }
+        }
+        Err(e) => Err(serde_json::to_value(e.code)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned()),
+    }
+}
+
+#[test]
+fn v2_static_prompt_byte_budgets_and_outer_surface() {
+    let p = test_principal(Path::new("/workspace"));
+    let cwd = Path::new("/workspace");
+
+    let unified = catalog::exposed_with_env_mode_and_surface(
+        &p,
+        Some(cwd),
+        ShellKind::Bash,
+        PromptMode::Code,
+        None,
+        ToolSurface::Unified,
+    );
+    let split = catalog::exposed_with_env_mode_and_surface(
+        &p,
+        Some(cwd),
+        ShellKind::Bash,
+        PromptMode::Code,
+        None,
+        ToolSurface::Split,
+    );
+
+    let unified_names: Vec<&str> = unified.iter().map(|t| t.name.as_ref()).collect();
+    let split_names: Vec<&str> = split.iter().map(|t| t.name.as_ref()).collect();
+    assert_eq!(unified_names, vec!["Exec", "Wait", "Cancel"]);
+    assert_eq!(split_names, vec!["Explore", "Exec", "Wait", "Cancel"]);
+
+    let unified_bytes = serde_json::to_string(&unified).unwrap().len();
+    let split_bytes = serde_json::to_string(&split).unwrap().len();
+    println!("UNIFIED_STATIC_PROMPT_BYTES={unified_bytes}");
+    println!("SPLIT_STATIC_PROMPT_BYTES={split_bytes}");
+    let unified_guide = catalog::guide_with_mode_and_surface(
+        &p,
+        cwd,
+        ShellKind::Bash,
+        PromptMode::Code,
+        None,
+        ToolSurface::Unified,
+    );
+    let split_guide = catalog::guide_with_mode_and_surface(
+        &p,
+        cwd,
+        ShellKind::Bash,
+        PromptMode::Code,
+        None,
+        ToolSurface::Split,
+    );
+    let unified_total = unified_guide.len() + unified_bytes;
+    let split_total = split_guide.len() + split_bytes;
+    println!("UNIFIED_TOTAL_BYTES={unified_total}");
+    println!("SPLIT_TOTAL_BYTES={split_total}");
+    assert!(
+        unified_total <= 6800,
+        "Unified static prompt {unified_total} B exceeds 6800 B budget"
+    );
+    assert!(
+        split_total <= 7800,
+        "Split static prompt {split_total} B exceeds 7800 B budget"
+    );
+
+    // Anti-mistake prompt anchors & zero `any` on proc_* declarations.
+    let exec_desc = unified[0].description.as_deref().unwrap();
+    for anchor in [
+        "no Node/fs/Buffer/process/import",
+        "tools.* return typed objects",
+        "top-level return",
+        "Promise.all",
+        "outline",
+        "diff:true",
+        "shell(",
+        "proc_open(",
+        "INPUTS",
+        "ProcScreen",
+        "ProcStream",
+    ] {
+        assert!(
+            exec_desc.contains(anchor),
+            "missing anchor {anchor:?} in Exec prompt:\n{exec_desc}"
+        );
+    }
+
+    let wait_tool = unified.iter().find(|t| t.name.as_ref() == "Wait").unwrap();
+    let cancel_tool = unified
+        .iter()
+        .find(|t| t.name.as_ref() == "Cancel")
+        .unwrap();
+    assert_eq!(
+        wait_tool
+            .annotations
+            .as_ref()
+            .and_then(|a| a.read_only_hint),
+        Some(true)
+    );
+    assert_eq!(
+        cancel_tool
+            .annotations
+            .as_ref()
+            .and_then(|a| a.read_only_hint),
+        Some(false)
+    );
+}
+
+#[test]
+fn v2_id_validation_and_dual_format_inputs() {
+    assert!(is_cell_id("c_deadbeef"));
+    assert!(!is_cell_id("c_"));
+    assert!(!is_cell_id("c_nothex"));
+    assert!(!is_cell_id("p_deadbeef"));
+
+    let u = uuid::Uuid::new_v4();
+    assert_eq!(parse_proc_or_uuid(&format!("p_{u}")), Some(u));
+    assert_eq!(parse_proc_or_uuid(&u.to_string()), Some(u));
+    assert_eq!(parse_proc_or_uuid("p_invalid"), None);
+
+    let arr: ExecArgs = serde_json::from_value(json!({
+        "code": "1+1",
+        "inputs": [{"key": "a", "value": "1"}],
+        "yield_ms": 500
+    }))
+    .unwrap();
+    assert!(!arr.inputs.from_object);
+    assert_eq!(arr.inputs.entries.len(), 1);
+    assert_eq!(arr.yield_ms, Some(500));
+
+    let obj: ExecArgs = serde_json::from_value(json!({
+        "code": "1+1",
+        "inputs": {"a": "1", "b": "2"},
+        "yield_time_ms": 250
+    }))
+    .unwrap();
+    assert!(obj.inputs.from_object);
+    assert_eq!(obj.inputs.entries.len(), 2);
+    assert_eq!(obj.yield_ms, Some(250));
+
+    // Empty object {} must NOT count as alias rewrite
+    let empty_obj: InputsArg = serde_json::from_value(json!({})).unwrap();
+    assert!(!empty_obj.from_object);
+    assert!(empty_obj.entries.is_empty());
+}
+
+#[tokio::test]
+async fn v2_write_occ_edit_dedent_multifile_and_hardlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let hand = test_hand(dir.path());
+    let p = test_principal(dir.path());
+
+    // 1. Write auto-creates absent target
+    let w1 = exec_json(
+        &hand,
+        &p,
+        "Write",
+        json!({"path": "a.txt", "content": "hello\n"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(w1["success"], true);
+
+    // 2. Write blind overwrite on unread existing file MUST fail with Conflict
+    fs::write(dir.path().join("ext.txt"), "original\n").unwrap();
+    let err = exec_json(
+        &hand,
+        &p,
+        "Write",
+        json!({"path": "ext.txt", "content": "clobbered\n"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, "conflict");
+
+    // 3. Read populates SnapshotCache -> Write(append: true) works with implicit OCC
+    let r = exec_json(&hand, &p, "Read", json!({"path": "ext.txt"}))
+        .await
+        .unwrap();
+    assert!(r["text"].as_str().unwrap().contains("original"));
+    let w2 = exec_json(
+        &hand,
+        &p,
+        "Write",
+        json!({"path": "ext.txt", "content": "appended\n", "append": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(w2["success"], true);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("ext.txt")).unwrap(),
+        "original\nappended\n"
+    );
+
+    // 4. Tier-3 Dedent Match on brace language (.rs) with trailing-newline alignment
+    let rs = dir.path().join("demo.rs");
+    fs::write(
+        &rs,
+        "fn main() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n}\n",
+    )
+    .unwrap();
+    let _ = exec_json(&hand, &p, "Read", json!({"path": "demo.rs"}))
+        .await
+        .unwrap();
+    let ed = exec_json(
+        &hand,
+        &p,
+        "Edit",
+        json!({
+            "path": "demo.rs",
+            "old_string": "let a = 1;\nlet b = 2;\n",
+            "new_string": "let a = 10;\nlet b = 20;"
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ed["success"], true);
+    assert_eq!(ed["files"][0]["matched_by"], "dedent");
+    assert_eq!(
+        fs::read_to_string(&rs).unwrap(),
+        "fn main() {\n    let a = 10;\n    let b = 20;\n    let c = 3;\n}\n"
+    );
+
+    // 5. Tier-3 Dedent Match STRICTLY FORBIDDEN on indentation-sensitive & unknown extensions
+    for name in ["script.py", "cfg.yaml", "Makefile", "noext"] {
+        fs::write(dir.path().join(name), "def f():\n    x = 1\n    y = 2\n").unwrap();
+        let _ = exec_json(&hand, &p, "Read", json!({"path": name}))
+            .await
+            .unwrap();
+        let err = exec_json(
+            &hand,
+            &p,
+            "Edit",
+            json!({
+                "path": name,
+                "old_string": "x = 1\ny = 2",
+                "new_string": "x = 10\ny = 20"
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err, "conflict",
+            "Dedent match must be strictly forbidden for {name}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join(name)).unwrap(),
+            "def f():\n    x = 1\n    y = 2\n"
+        );
+    }
+
+    // 6. Multi-file atomic Edit + rollback + hard-link alias rejection
+    fs::write(dir.path().join("f1.rs"), "const A: i32 = 1;\n").unwrap();
+    fs::write(dir.path().join("f2.rs"), "const B: i32 = 2;\n").unwrap();
+    let _ = exec_json(&hand, &p, "Read", json!({"path": "f1.rs"}))
+        .await
+        .unwrap();
+    let _ = exec_json(&hand, &p, "Read", json!({"path": "f2.rs"}))
+        .await
+        .unwrap();
+
+    // Failing file #2 leaves file #1 untouched
+    let bad = exec_json(
+        &hand,
+        &p,
+        "Edit",
+        json!({
+            "files": [
+                {"path": "f1.rs", "old_string": "= 1;", "new_string": "= 10;"},
+                {"path": "f2.rs", "old_string": "NONEXISTENT", "new_string": "20"}
+            ]
+        }),
+    )
+    .await;
+    assert!(bad.is_err());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("f1.rs")).unwrap(),
+        "const A: i32 = 1;\n"
+    );
+
+    // Atomic success
+    let ok = exec_json(
+        &hand,
+        &p,
+        "Edit",
+        json!({
+            "files": [
+                {"path": "f1.rs", "old_string": "= 1;", "new_string": "= 10;"},
+                {"path": "f2.rs", "old_string": "= 2;", "new_string": "= 20;"}
+            ]
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok["success"], true);
+    assert_eq!(ok["files"].as_array().unwrap().len(), 2);
+
+    #[cfg(unix)]
+    {
+        fs::hard_link(dir.path().join("f1.rs"), dir.path().join("f1_hl.rs")).unwrap();
+        let _ = exec_json(&hand, &p, "Read", json!({"path": "f1_hl.rs"}))
+            .await
+            .unwrap();
+        let hl_err = exec_json(
+            &hand,
+            &p,
+            "Edit",
+            json!({
+                "files": [
+                    {"path": "f1.rs", "old_string": "= 10;", "new_string": "= 11;"},
+                    {"path": "f1_hl.rs", "old_string": "= 10;", "new_string": "= 12;"}
+                ]
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(hl_err, "invalid_arguments");
+    }
+}
+
+#[tokio::test]
+async fn v2_read_diff_dir_outline_16k_cap_and_sh_proc() {
+    let dir = tempfile::tempdir().unwrap();
+    let hand = test_hand(dir.path());
+    let p = test_principal(dir.path());
+
+    // 1. read(diff: true)
+    let f = dir.path().join("note.rs");
+    let mut lines: Vec<String> = (1..=30)
+        .map(|i| format!("fn f{i}() {{ let v = {i}; }}"))
+        .collect();
+    fs::write(&f, lines.join("\n") + "\n").unwrap();
+    let _ = exec_json(&hand, &p, "Read", json!({"path": "note.rs"}))
+        .await
+        .unwrap();
+    let unchanged = exec_json(&hand, &p, "Read", json!({"path": "note.rs", "diff": true}))
+        .await
+        .unwrap();
+    assert_eq!(unchanged["unchanged"], true);
+
+    lines[15] = "fn f16() { println!(\"hi\"); }".to_owned();
+    fs::write(&f, lines.join("\n") + "\n").unwrap();
+    let diff = exec_json(&hand, &p, "Read", json!({"path": "note.rs", "diff": true}))
+        .await
+        .unwrap();
+    let diff_txt = diff["diff"]
+        .as_str()
+        .or_else(|| diff["text"].as_str())
+        .unwrap_or("");
+    assert!(
+        diff_txt.contains("println!") && diff_txt.contains("@@"),
+        "unexpected diff: {diff}"
+    );
+
+    // 2. read(dir, outline: true) strictly <= 16 KiB even with 250 files
+    let sub = dir.path().join("many");
+    fs::create_dir(&sub).unwrap();
+    for i in 0..250 {
+        fs::write(
+            sub.join(format!("mod_{i:03}_long_filename_for_budget_test.rs")),
+            format!("pub fn func_{i}_one() {{}}\npub fn func_{i}_two() {{}}\n"),
+        )
+        .unwrap();
+    }
+    let outline = exec_json(&hand, &p, "Read", json!({"path": "many", "outline": true}))
+        .await
+        .unwrap();
+    let raw_bytes = serde_json::to_vec(&outline).unwrap().len();
+    println!("DIR_OUTLINE_250_FILES_JSON_BYTES={raw_bytes}");
+    assert_eq!(outline["truncated"], true);
+    assert!(
+        raw_bytes <= 16 * 1024,
+        "DirOutline JSON {raw_bytes} B exceeded 16 KiB cap"
+    );
+
+    // 3. Shell execution: ANSI/CR cleaning & quiet spill (cross-platform)
+    #[cfg(windows)]
+    let ansi_cmd = "[Console]::Write(\"step1`rstep2`n$([char]27)[32mgreen$([char]27)[0m`n\")";
+    #[cfg(not(windows))]
+    let ansi_cmd = "printf 'step1\\rstep2\\n\\033[32mgreen\\033[0m\\n'";
+    let sh_res = exec_json(&hand, &p, "Shell", json!({ "command": ansi_cmd }))
+        .await
+        .unwrap();
+    assert_eq!(sh_res["exit_code"], 0);
+    let out = sh_res["stdout"].as_str().unwrap();
+    assert!(
+        out.contains("step2") && !out.contains("step1") && !out.contains("\x1b[32m"),
+        "unexpected cleaned stdout: {out:?}"
+    );
+
+    #[cfg(windows)]
+    let seq_cmd = "1..20";
+    #[cfg(not(windows))]
+    let seq_cmd = "seq 1 20";
+    let quiet_res = exec_json(
+        &hand,
+        &p,
+        "Shell",
+        json!({ "command": seq_cmd, "quiet": true }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(quiet_res["exit_code"], 0);
+    assert!(
+        quiet_res["spill_key"]
+            .as_str()
+            .unwrap()
+            .starts_with("_out_")
+    );
+    assert_eq!(quiet_res["stdout"].as_str().unwrap().lines().count(), 5);
+
+    // 4. proc_open(pty: false) + proc_send(wait_ms) default plaintext text + explicit base64
+    #[cfg(windows)]
+    let echo_stdin_args = json!({
+        "argv": ["powershell.exe", "-NoLogo", "-NoProfile", "-Command", "[Console]::Out.Write([Console]::In.ReadToEnd())"],
+        "pty": false
+    });
+    #[cfg(not(windows))]
+    let echo_stdin_args = json!({"command": "cat", "pty": false});
+    let opened = exec_json(&hand, &p, "ProcOpen", echo_stdin_args)
+        .await
+        .unwrap();
+    let pid = opened["id"].as_str().unwrap().to_owned();
+    assert!(pid.starts_with("p_"));
+
+    let sent = exec_json(
+        &hand,
+        &p,
+        "ProcSend",
+        json!({"id": pid, "text": "hello v2\n", "eof": true, "wait_ms": 5000}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sent["eof_sent"], true);
+    let plain = sent["stream"]["text"].as_str().unwrap_or("");
+    assert!(
+        plain.contains("hello v2"),
+        "expected plaintext stream.text: {sent}"
+    );
+    assert!(
+        sent["stream"].get("data_base64").is_none(),
+        "default must omit data_base64: {sent}"
+    );
+
+    // Explicit encoding: "base64" returns data_base64 and omits text.
+    let b64_read = exec_json(
+        &hand,
+        &p,
+        "ProcRead",
+        json!({"id": pid, "cursor": 0, "encoding": "base64"}),
+    )
+    .await
+    .unwrap();
+    assert!(b64_read["stream"]["data_base64"].is_string(), "{b64_read}");
+    assert!(b64_read["stream"].get("text").is_none(), "{b64_read}");
+}
+
+#[tokio::test]
+async fn v2_shell_primary_sh_alias_same_cell_spill_metadata_and_write_recreate() {
+    let dir = tempfile::tempdir().unwrap();
+    let auth_path = dir.path().join(".reach-data/auth.json");
+    fs::create_dir_all(auth_path.parent().unwrap()).unwrap();
+    let mut store = reach_mcp::auth::Store::default();
+    let (_, tok) = store
+        .issue("alice", "Alice", vec!["*".into()], Some(600))
+        .unwrap();
+    store.save(&auth_path).unwrap();
+    let mut p = store.authenticate(&tok).unwrap();
+    p.roots = vec![dir.path().to_path_buf()];
+    p.default_cwd = Some(dir.path().to_path_buf());
+    let hand = std::sync::Arc::new(test_hand(dir.path()));
+    fs::write(dir.path().join("meta.txt"), "line1\nline2\n").unwrap();
+
+    #[cfg(windows)]
+    let seq_cmd = "1..20";
+    #[cfg(not(windows))]
+    let seq_cmd = "seq 1 20";
+
+    // 1. tools.shell primary + tools.sh transparent alias + same-cell load(r.spill_key)
+    //    + read({ metadata_only: true }) + help("read") & help("sh")
+    let code = format!(
+        r#"
+        const s1 = await tools.shell({{ command: {seq_cmd:?}, quiet: true }});
+        const spilled = load(s1.spill_key);
+        const s2 = await tools.sh("echo ALIAS_OK");
+        const m = await tools.read({{ path: "meta.txt", metadata_only: true }});
+        const hRead = help("read");
+        const hSh = help("sh");
+        return JSON.stringify({{
+            spillKey: s1.spill_key,
+            spilledHas1: typeof spilled === "string" && spilled.includes("1") && spilled.includes("20"),
+            aliasOk: s2.exit_code === 0 && s2.stdout.includes("ALIAS_OK"),
+            metaOnly: m.metadata_only === true && m.total_lines === 2 && !m.text && typeof m.sha256 === "string",
+            helpReadHasMeta: hRead.includes("metadata_only"),
+            helpShShowsShell: hSh.includes("tools.shell("),
+        }});
+        "#
+    );
+    let out = hand
+        .code_mode
+        .execute(
+            hand.clone(),
+            p.clone(),
+            false,
+            ExecArgs {
+                code,
+                yield_ms: Some(15_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let rendered = out.render().0;
+    let body = rendered
+        .split_once("Output:\n")
+        .map(|(_, b)| b)
+        .unwrap_or(&rendered);
+    let v: Value =
+        serde_json::from_str(body.trim()).unwrap_or_else(|e| panic!("bad json {e}: {rendered}"));
+    assert_eq!(v["spilledHas1"], true, "{v}");
+    assert_eq!(v["aliasOk"], true, "{v}");
+    assert_eq!(v["metaOnly"], true, "{v}");
+    assert_eq!(v["helpReadHasMeta"], true, "{v}");
+    assert_eq!(v["helpShShowsShell"], true, "{v}");
+
+    // 2. Write OCC: reading a file caches sha256; if externally deleted, write must cleanly recreate it.
+    let target = dir.path().join("recreate.txt");
+    fs::write(&target, "v1\n").unwrap();
+    let _ = exec_json(&hand, &p, "Read", json!({"path": "recreate.txt"}))
+        .await
+        .unwrap();
+    fs::remove_file(&target).unwrap();
+    let recreated = exec_json(
+        &hand,
+        &p,
+        "Write",
+        json!({"path": "recreate.txt", "content": "v2\n"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(recreated["status"], "completed", "{recreated}");
+    assert_eq!(fs::read_to_string(&target).unwrap(), "v2\n");
+}

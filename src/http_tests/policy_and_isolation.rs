@@ -4,52 +4,37 @@ use super::*;
 async fn outer_tasks_inspects_file_mutation_task_and_rejects_poll_only_args() {
     let f = fixture(240);
 
-    // Create a non-shell file-mutation task via Exec -> tools.write.
+    // Create a file-mutation task via Exec -> tools.write (v2.0 uses `id`, no `mode`).
     let write_res = tool(
         &f,
         &f.a,
         "Exec",
         json!({
-            "code": "const r = await tools.write({ path: 'note.txt', mode: 'create', content: 'hello\\n' }); text(r.task_id);"
+            "code": "const r = await tools.write({ path: 'note.txt', content: 'hello\\n' }); text(r.id);"
         }),
     )
     .await;
     assert_ne!(write_res["result"]["isError"], true, "{write_res}");
     let raw_write = write_res["result"]["content"][0]["text"]
         .as_str()
-        .expect("file mutation task_id");
+        .expect("file mutation id");
     let task_id = raw_write
         .split_once("Output:\n")
         .map(|(_, body)| body)
         .unwrap_or(raw_write)
         .trim()
         .to_string();
+    assert!(!task_id.is_empty());
 
-    // Pure status inspection via outer Tasks({ task_id }) succeeds for non-shell tasks.
-    let inspected = tool(&f, &f.a, "Tasks", json!({"task_id": task_id})).await;
-    assert_ne!(inspected["result"]["isError"], true, "{inspected}");
-    assert!(
-        result_text(&inspected).contains(" completed ")
-            && result_text(&inspected).contains(&task_id),
-        "{inspected}"
-    );
+    // v2.0 removes outer `Tasks` tool completely.
+    let legacy_tasks = tool(&f, &f.a, "Tasks", json!({})).await;
+    assert_eq!(legacy_tasks["error"]["code"], -32602, "{legacy_tasks}");
 
-    // Passing poll-only output cursor args on a non-shell task returns a clear Tasks-oriented error.
-    let bad_poll = tool(
-        &f,
-        &f.a,
-        "Tasks",
-        json!({"task_id": task_id, "stdout_offset": 0}),
-    )
-    .await;
-    assert_eq!(bad_poll["result"]["isError"], true, "{bad_poll}");
-    let err_text = bad_poll["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap_or("");
-    assert!(
-        err_text.contains("Tasks({ task_id })"),
-        "expected Tasks hint in error: {err_text}"
-    );
+    // v2.0 `Wait({})` lists active cells and persistent procs, and rejects unknown legacy poll args.
+    let listed = tool(&f, &f.a, "Wait", json!({})).await;
+    assert_ne!(listed["result"]["isError"], true, "{listed}");
+    let bad_wait = tool(&f, &f.a, "Wait", json!({"stdout_offset": 0})).await;
+    assert_eq!(bad_wait["result"]["isError"], true, "{bad_wait}");
 }
 
 #[tokio::test]
@@ -338,7 +323,7 @@ async fn http_cleaned_path_uri_tilde_whitespace_still_enforces_policy() {
                 r#"
                 let writeErr = "";
                 try {{
-                    await tools.write({{ file_path: {outside_uri}, mode: "replace", text: "pwned\n" }});
+                    await tools.write({{ file_path: {outside_uri}, text: "pwned\n" }});
                 }} catch (e) {{
                     writeErr = e.code;
                 }}
@@ -538,13 +523,13 @@ async fn p0_tool_responses_omit_structured_content_across_all_outer_tools() {
         &f.a,
         "Exec",
         json!({
-            "code": r#"const r = await tools.write({ path: "p0.txt", mode: "create", content: "ok" }); text(JSON.stringify({ task_id: r.task_id }));"#
+            "code": r#"const r = await tools.write({ path: "p0.txt", content: "ok" }); text(JSON.stringify({ id: r.id }));"#
         }),
     )
     .await;
     let txt = assert_no_sc("Exec ok", &exec_ok, false);
     assert!(txt.starts_with("Script succeeded\n"), "{txt}");
-    let write_tid = cell_json(&exec_ok)["task_id"].as_str().unwrap().to_string();
+    let _write_tid = cell_json(&exec_ok)["id"].as_str().unwrap().to_string();
 
     let exec_yield = tool(
         &f,
@@ -552,14 +537,14 @@ async fn p0_tool_responses_omit_structured_content_across_all_outer_tools() {
         "Exec",
         json!({
             "code": "text('p0-yielded'); await new Promise(r => setTimeout(r, 15000));",
-            "yield_time_ms": 100
+            "yield_ms": 100
         }),
     )
     .await;
     let txt = assert_no_sc("Exec yielded", &exec_yield, false);
     assert!(
-        txt.contains("Script running with cell ID ")
-            && txt.contains("Call Wait({ cell_id }) or Cancel({ cell_id }).")
+        txt.contains("Script running with id ")
+            && txt.contains("Call Wait({ id:")
             && txt.contains("p0-yielded"),
         "{txt}"
     );
@@ -572,99 +557,57 @@ async fn p0_tool_responses_omit_structured_content_across_all_outer_tools() {
         "{txt}"
     );
 
-    // 3. Wait: success (still yielded) + error (not_found + invalid_arguments)
-    let wait_ok = tool(
-        &f,
-        &f.a,
-        "Wait",
-        json!({"cell_id": cell_id, "yield_time_ms": 50}),
-    )
-    .await;
+    // 3. Wait: list (no id) + wait cell + wait proc + error (not_found + invalid_arguments)
+    let wait_list = tool(&f, &f.a, "Wait", json!({})).await;
+    let txt = assert_no_sc("Wait list", &wait_list, false);
+    assert!(txt.contains(&cell_id), "{txt}");
+
+    let wait_ok = tool(&f, &f.a, "Wait", json!({"id": cell_id, "wait_ms": 50})).await;
     let txt = assert_no_sc("Wait ok", &wait_ok, false);
     assert!(
-        txt.contains(&format!("Script running with cell ID {cell_id}")),
+        txt.contains(&format!("Script running with id {cell_id}")),
         "{txt}"
     );
 
-    let wait_missing = tool(&f, &f.a, "Wait", json!({"cell_id": "nonexistent-cell"})).await;
+    let wait_missing = tool(&f, &f.a, "Wait", json!({"id": "c_deadbeef0000"})).await;
     let txt = assert_no_sc("Wait not_found", &wait_missing, true);
     assert!(
         txt.contains("[Error: not_found]") && txt.contains("Hint:"),
         "{txt}"
     );
 
-    let wait_bad = tool(&f, &f.a, "Wait", json!({})).await;
+    let wait_bad = tool(&f, &f.a, "Wait", json!({"bogus": 1})).await;
     let txt = assert_no_sc("Wait invalid args", &wait_bad, true);
     assert!(
         txt.contains("[Error: invalid_arguments]") && txt.contains("Hint: Signature:"),
         "{txt}"
     );
 
-    // 4. Tasks: list + inspect non-shell task + poll shell task + error (invalid_arguments & not_found)
+    // 4. Persistent proc_open -> Wait(p_*) + Cancel(p_*)
     #[cfg(windows)]
     let sleep_cmd = "Start-Sleep -Seconds 30";
     #[cfg(not(windows))]
     let sleep_cmd = "sleep 30";
-    let shell_bg = tool(
+    let proc_bg = tool(
         &f,
         &f.a,
         "Exec",
         json!({
             "code": format!(
-                "const r = await tools.shell({{ command: {}, wait_seconds: 0 }}); text(JSON.stringify({{ task_id: r.task_id }}));",
+                "const r = await tools.proc_open({{ command: {}, pty: false }}); text(JSON.stringify({{ id: r.id }}));",
                 serde_json::to_string(sleep_cmd).unwrap()
             )
         }),
     )
     .await;
-    assert_no_sc("Exec spawn shell", &shell_bg, false);
-    let shell_tid = cell_json(&shell_bg)["task_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    assert_no_sc("Exec spawn proc", &proc_bg, false);
+    let proc_id = cell_json(&proc_bg)["id"].as_str().unwrap().to_string();
 
-    let tasks_list = tool(&f, &f.a, "Tasks", json!({})).await;
-    let txt = assert_no_sc("Tasks list", &tasks_list, false);
-    assert!(
-        txt.starts_with("# Tasks (") && txt.contains(&write_tid) && txt.contains(&shell_tid),
-        "{txt}"
-    );
+    let wait_proc = tool(&f, &f.a, "Wait", json!({"id": proc_id, "wait_ms": 50})).await;
+    let txt = assert_no_sc("Wait proc", &wait_proc, false);
+    assert!(txt.contains(&proc_id), "{txt}");
 
-    let tasks_inspect = tool(&f, &f.a, "Tasks", json!({"task_id": write_tid})).await;
-    let txt = assert_no_sc("Tasks inspect", &tasks_inspect, false);
-    assert!(
-        txt.contains(" completed ") && txt.contains(&write_tid),
-        "{txt}"
-    );
-
-    let tasks_poll = tool(&f, &f.a, "Tasks", json!({"task_id": shell_tid})).await;
-    let txt = assert_no_sc("Tasks poll", &tasks_poll, false);
-    assert!(
-        txt.starts_with("[Poll ") && txt.contains(&shell_tid),
-        "{txt}"
-    );
-
-    let tasks_bad = tool(&f, &f.a, "Tasks", json!({"tail": true})).await;
-    let txt = assert_no_sc("Tasks invalid args", &tasks_bad, true);
-    assert!(
-        txt.contains("[Error: invalid_arguments]") && txt.contains("Hint: Signature:"),
-        "{txt}"
-    );
-
-    let tasks_missing = tool(
-        &f,
-        &f.a,
-        "Tasks",
-        json!({"task_id": uuid::Uuid::new_v4().to_string()}),
-    )
-    .await;
-    let txt = assert_no_sc("Tasks not_found", &tasks_missing, true);
-    assert!(
-        txt.contains("[Error: not_found]") && txt.contains("Hint:"),
-        "{txt}"
-    );
-
-    // 5. Cancel: error (invalid_arguments, not_found, permission_denied) + success (cell & task)
+    // 5. Cancel: error (invalid_arguments, not_found, permission_denied) + success (cell & proc)
     let cancel_bad = tool(&f, &f.a, "Cancel", json!({})).await;
     let txt = assert_no_sc("Cancel invalid args", &cancel_bad, true);
     assert!(
@@ -672,28 +615,25 @@ async fn p0_tool_responses_omit_structured_content_across_all_outer_tools() {
         "{txt}"
     );
 
-    let cancel_ro = tool(&f, &f.read, "Cancel", json!({"task_id": shell_tid})).await;
+    let cancel_ro = tool(&f, &f.read, "Cancel", json!({"id": proc_id})).await;
     let txt = assert_no_sc("Cancel permission_denied", &cancel_ro, true);
     assert!(
         txt.contains("[Error: permission_denied]") && txt.contains("Hint:"),
         "{txt}"
     );
 
-    let cancel_missing = tool(&f, &f.b, "Cancel", json!({"cell_id": cell_id})).await;
+    let cancel_missing = tool(&f, &f.b, "Cancel", json!({"id": cell_id})).await;
     let txt = assert_no_sc("Cancel not_found", &cancel_missing, true);
     assert!(
         txt.contains("[Error: not_found]") && txt.contains("Hint:"),
         "{txt}"
     );
 
-    let cancel_cell = tool(&f, &f.a, "Cancel", json!({"cell_id": cell_id})).await;
+    let cancel_cell = tool(&f, &f.a, "Cancel", json!({"id": cell_id})).await;
     let txt = assert_no_sc("Cancel cell ok", &cancel_cell, false);
     assert!(txt.starts_with("Script terminated\n"), "{txt}");
 
-    let cancel_task = tool(&f, &f.a, "Cancel", json!({"task_id": shell_tid})).await;
-    let txt = assert_no_sc("Cancel task ok", &cancel_task, false);
-    assert!(
-        txt.starts_with("[Shell cancelled ") && txt.contains(&shell_tid),
-        "{txt}"
-    );
+    let cancel_proc = tool(&f, &f.a, "Cancel", json!({"id": proc_id})).await;
+    let txt = assert_no_sc("Cancel proc ok", &cancel_proc, false);
+    assert!(txt.contains(&proc_id), "{txt}");
 }

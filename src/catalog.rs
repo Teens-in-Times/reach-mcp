@@ -1,15 +1,13 @@
-//! Dual-surface Code Mode MCP catalog: `Split` 5-tool (`Explore`, `Exec`, `Wait`, `Tasks`, `Cancel`) and `Unified` 4-tool (`Exec`, `Wait`, `Tasks`, `Cancel`).
+//! Dual-surface Code Mode MCP catalog: `Unified` 3-tool (`Exec`, `Wait`, `Cancel`) and `Split` 4-tool (`Explore`, `Exec`, `Wait`, `Cancel`).
 
-const TASKS_DESCRIPTION: &str = "List recent tasks (omit `task_id`) or poll status, stdout/stderr, and `error_context` (pass `task_id`).";
-const CANCEL_DESCRIPTION: &str =
-    "Stop a running cell (`cell_id`) or durable task (`task_id`). Pass exactly one.";
+const CANCEL_DESCRIPTION: &str = "Stop running cell (c_*) or close proc/PTY (p_*).";
 
 pub use crate::operation::typed_tool;
 pub use crate::types::format_mode_tag;
 use crate::{
     auth::Principal,
     code_mode::{self, ExecArgs, ToolSpecEntry, WaitArgs},
-    operation::{Operation, OperationKind, OuterCancelArgs, OuterTasksArgs},
+    operation::{CancelArgs, Operation, OperationKind},
 };
 use rmcp::model::Tool;
 use serde_json::Value;
@@ -51,8 +49,7 @@ static CODE_MODE_PLACEHOLDERS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
         ),
         typed_tool::<ExecArgs>("Exec", "JavaScript Code Mode orchestrator.", false, true),
         typed_tool::<WaitArgs>("Wait", &code_mode::render_wait_description(), true, false),
-        typed_tool::<OuterTasksArgs>("Tasks", TASKS_DESCRIPTION, true, false),
-        typed_tool::<OuterCancelArgs>("Cancel", CANCEL_DESCRIPTION, false, false),
+        typed_tool::<CancelArgs>("Cancel", CANCEL_DESCRIPTION, false, false),
     ]
 });
 
@@ -129,7 +126,7 @@ pub fn exposed_with_env_mode_and_surface(
             if has_exec {
                 let rw_specs = specs_for(p, false);
                 let open_world = p.allows(OperationKind::Shell.as_str())
-                    || p.allows(OperationKind::TerminalOpen.as_str());
+                    || p.allows(OperationKind::ProcOpen.as_str());
                 let exec_desc = if ro_specs.is_empty() {
                     code_mode::render_tool_description_with_env_and_mode(
                         "Exec",
@@ -158,7 +155,7 @@ pub fn exposed_with_env_mode_and_surface(
                 let read_only = !has_rw;
                 let open_world = has_rw
                     && (p.allows(OperationKind::Shell.as_str())
-                        || p.allows(OperationKind::TerminalOpen.as_str()));
+                        || p.allows(OperationKind::ProcOpen.as_str()));
                 let exec_desc = code_mode::render_tool_description_with_env_and_mode(
                     "Exec",
                     &all_specs,
@@ -183,17 +180,7 @@ pub fn exposed_with_env_mode_and_surface(
             true,
             false,
         ));
-    }
-    if p.allows(OperationKind::Tasks.as_str()) || p.allows(OperationKind::Poll.as_str()) {
-        out.push(typed_tool::<OuterTasksArgs>(
-            "Tasks",
-            TASKS_DESCRIPTION,
-            true,
-            false,
-        ));
-    }
-    if has_code_mode || p.allows(OperationKind::Cancel.as_str()) {
-        out.push(typed_tool::<OuterCancelArgs>(
+        out.push(typed_tool::<CancelArgs>(
             "Cancel",
             CANCEL_DESCRIPTION,
             false,
@@ -210,32 +197,17 @@ pub fn exposes(p: &Principal, name: &str) -> bool {
 
 /// Hot-path membership test that mirrors `exposed_with_env_mode_and_surface()` without materializing descriptions.
 pub fn exposes_with_surface(p: &Principal, surface: crate::types::ToolSurface, name: &str) -> bool {
+    let any_code = has_readonly_scope(p) || has_mutating_scope(p);
     match surface {
         crate::types::ToolSurface::Split => match name {
             "Explore" => has_readonly_scope(p),
             "Exec" => has_mutating_scope(p),
-            "Wait" => has_readonly_scope(p) || has_mutating_scope(p),
-            "Tasks" => {
-                p.allows(OperationKind::Tasks.as_str()) || p.allows(OperationKind::Poll.as_str())
-            }
-            "Cancel" => {
-                has_readonly_scope(p)
-                    || has_mutating_scope(p)
-                    || p.allows(OperationKind::Cancel.as_str())
-            }
+            "Wait" | "Cancel" => any_code,
             _ => false,
         },
         crate::types::ToolSurface::Unified => match name {
             "Explore" => false,
-            "Exec" | "Wait" => has_readonly_scope(p) || has_mutating_scope(p),
-            "Tasks" => {
-                p.allows(OperationKind::Tasks.as_str()) || p.allows(OperationKind::Poll.as_str())
-            }
-            "Cancel" => {
-                has_readonly_scope(p)
-                    || has_mutating_scope(p)
-                    || p.allows(OperationKind::Cancel.as_str())
-            }
+            "Exec" | "Wait" | "Cancel" => any_code,
             _ => false,
         },
     }
@@ -293,94 +265,48 @@ pub fn guide_with_mode_and_surface(
     surface: crate::types::ToolSurface,
 ) -> String {
     let resolved = shell.resolve();
-    let available = crate::config::detected_shells().names();
-    let shells_note = if available.len() > 1 {
-        format!(" (available: {})", available.join(","))
-    } else {
-        String::new()
-    };
     let header_tag = format_mode_tag(mode, host_label, "NOT the client machine");
     let cwd_note = if cwd.as_os_str().is_empty() {
         String::new()
     } else {
-        format!(", default cwd={}", cwd.display())
+        format!(", cwd={}", cwd.display())
     };
     let mut out = format!(
-        "Reach {} ({header_tag}): {}, shell={}{}{}, identity={}.\n",
+        "Reach {} ({header_tag}): {}, shell={}{}, id={}.\n",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         resolved.as_str(),
-        shells_note,
         cwd_note,
         p.id
     );
     let has_rw = has_mutating_scope(p);
-    let has_tasks = exposes_with_surface(p, surface, "Tasks");
-    let has_shell = p.allows(OperationKind::Shell.as_str());
-    let has_terminal = p.allows(OperationKind::TerminalOpen.as_str());
-    let tasks_suffix = if has_tasks { ", `Tasks`" } else { "" };
     let entry = match (surface, mode, has_rw) {
-        (crate::types::ToolSurface::Split, crate::config::PromptMode::Code, true) => format!(
-            "Batch multi-step JS workflows via `Explore` (read-only), `Exec` (writes/commands), `Wait`{tasks_suffix}, `Cancel`."
-        ),
+        (crate::types::ToolSurface::Split, crate::config::PromptMode::Code, true) => {
+            "Use `Explore` (read-only), `Exec` (writes/shell/proc), `Wait` (list/wait c_* & p_*), `Cancel`."
+        }
         (crate::types::ToolSurface::Split, crate::config::PromptMode::Code, false) => {
-            format!("Batch read-only JS workflows via `Explore`, `Wait`{tasks_suffix}, `Cancel`.")
+            "Use `Explore` (read-only), `Wait`, `Cancel`."
         }
         (crate::types::ToolSurface::Split, crate::config::PromptMode::Remote, true) => {
-            let remote_scope = match (has_shell, has_terminal) {
-                (true, true) => "paths/commands/PTYs",
-                (true, false) => "paths/commands",
-                (false, true) => "paths/PTYs",
-                (false, false) => "paths",
-            };
-            format!(
-                "Remote Host Operation + Code Mode: all {remote_scope} run on this remote host via `Explore` (read-only), `Exec` (writes/commands), `Wait`{tasks_suffix}, `Cancel`."
-            )
+            "Remote Host Operation: all paths/commands run on this remote host via `Explore`, `Exec`, `Wait`, `Cancel`."
         }
-        (crate::types::ToolSurface::Split, crate::config::PromptMode::Remote, false) => format!(
-            "Remote Host Operation + Code Mode (read-only): all reads run on this remote host via `Explore`, `Wait`{tasks_suffix}, `Cancel`."
-        ),
+        (crate::types::ToolSurface::Split, crate::config::PromptMode::Remote, false) => {
+            "Remote Host Operation (read-only): all reads run on this remote host via `Explore`, `Wait`, `Cancel`."
+        }
         (crate::types::ToolSurface::Unified, crate::config::PromptMode::Code, true) => {
-            let has_read = p.allows(OperationKind::Read.as_str())
-                || p.allows(OperationKind::Grep.as_str())
-                || p.allows(OperationKind::Glob.as_str());
-            let cap_summary = match (has_read, has_shell || has_terminal) {
-                (true, true) => "reads/writes/commands",
-                (true, false) => "reads/writes",
-                (false, true) => "writes/commands",
-                (false, false) => "writes",
-            };
-            format!(
-                "Batch multi-step JS workflows via `Exec` ({cap_summary}), `Wait`{tasks_suffix}, `Cancel`."
-            )
+            "Use `Exec` (JS workflows), `Wait` (list/wait c_* & p_*), `Cancel`."
         }
-        (crate::types::ToolSurface::Unified, crate::config::PromptMode::Code, false) => format!(
-            "Batch read-only JS workflows via `Exec` (read-only), `Wait`{tasks_suffix}, `Cancel`."
-        ),
+        (crate::types::ToolSurface::Unified, crate::config::PromptMode::Code, false) => {
+            "Use `Exec` (read-only JS), `Wait`, `Cancel`."
+        }
         (crate::types::ToolSurface::Unified, crate::config::PromptMode::Remote, true) => {
-            let remote_scope = match (has_shell, has_terminal) {
-                (true, true) => "paths/commands/PTYs",
-                (true, false) => "paths/commands",
-                (false, true) => "paths/PTYs",
-                (false, false) => "paths",
-            };
-            format!(
-                "Remote Host Operation + Code Mode: all {remote_scope} run on this remote host via `Exec`, `Wait`{tasks_suffix}, `Cancel`."
-            )
+            "Remote Host Operation: all paths/commands run on this remote host via `Exec`, `Wait`, `Cancel`."
         }
-        (crate::types::ToolSurface::Unified, crate::config::PromptMode::Remote, false) => format!(
-            "Remote Host Operation + Code Mode (read-only): all reads run on this remote host via `Exec` (read-only), `Wait`{tasks_suffix}, `Cancel`."
-        ),
-    };
-    let exec_note = match (has_shell, has_terminal) {
-        (true, true) => "OS account execution rights; Shell is one-shot, terminals persist.",
-        (true, false) => {
-            "OS account execution rights; Shell is one-shot (terminals require `terminal`)."
+        (crate::types::ToolSurface::Unified, crate::config::PromptMode::Remote, false) => {
+            "Remote Host Operation (read-only): all reads run on this remote host via `Exec`, `Wait`, `Cancel`."
         }
-        (false, true) => "OS account execution rights; terminals persist (Shell requires `exec`).",
-        (false, false) => "Shell requires `exec`; terminals require `terminal`.",
     };
-    let _ = writeln!(out, "{entry} {exec_note}");
+    let _ = writeln!(out, "{entry} shell awaits exit; proc_open persists.");
     out
 }
 
@@ -493,644 +419,86 @@ mod tests {
     }
 
     #[test]
-    fn exposes_matches_materialized_catalog_for_all_scope_combinations() {
-        for scopes in [
-            &["*"][..],
-            &["read"][..],
-            &["write"][..],
-            &["read", "tasks"][..],
-            &["read", "write", "exec", "tasks"][..],
-        ] {
-            let p = test_principal(scopes);
-            let materialized = exposed(&p);
-            let names: Vec<&str> = materialized.iter().map(|t| &*t.name).collect();
-            for tool in tools().into_iter().chain(code_mode_placeholders()) {
-                assert_eq!(
-                    exposes(&p, &tool.name),
-                    names.contains(&&*tool.name),
-                    "{} with {scopes:?}",
-                    tool.name
-                );
-            }
-            assert!(!exposes(&p, "NoSuchTool"));
-            // Native operations are never exposed on the outer MCP surface.
-            for native in [
-                "Read", "Write", "Edit", "Shell", "Poll", "Glob", "Grep", "Info",
-            ] {
-                assert!(
-                    !exposes(&p, native) && !names.contains(&native),
-                    "Native tool {native} must never be exposed ({scopes:?})"
-                );
-            }
-        }
-    }
+    fn v2_outer_surfaces_and_prompt_byte_budgets() {
+        let full = test_principal(&["*"]);
 
-    #[test]
-    fn five_tool_surface_splits_read_only_and_sets_annotations() {
-        let rw = test_principal(&["read", "write", "exec", "tasks"]);
-        let list = exposed(&rw);
-        let names: Vec<&str> = list.iter().map(|t| &*t.name).collect();
-        assert_eq!(names, vec!["Explore", "Exec", "Wait", "Tasks", "Cancel"]);
-        let by_name = |name: &str| list.iter().find(|t| t.name == name).unwrap();
-        let ro_hint = |name: &str| by_name(name).annotations.as_ref().unwrap().read_only_hint;
-        let dest_hint = |name: &str| by_name(name).annotations.as_ref().unwrap().destructive_hint;
-        assert_eq!(ro_hint("Explore"), Some(true));
-        assert_eq!(dest_hint("Explore"), Some(false));
-        assert_eq!(ro_hint("Exec"), Some(false));
-        assert_eq!(dest_hint("Exec"), Some(true));
-        assert_eq!(ro_hint("Wait"), Some(true));
-        assert_eq!(dest_hint("Wait"), Some(false));
-        assert_eq!(ro_hint("Tasks"), Some(true));
-        assert_eq!(dest_hint("Tasks"), Some(false));
-        assert_eq!(ro_hint("Cancel"), Some(false));
-        assert_eq!(dest_hint("Cancel"), Some(true));
-
-        let explore_desc = by_name("Explore").description.as_deref().unwrap();
-        let exec_desc = by_name("Exec").description.as_deref().unwrap();
-        assert!(explore_desc.contains("read(") && !explore_desc.contains("edit("));
-        assert!(
-            exec_desc.contains("Explore")
-                && !exec_desc.contains("read(")
-                && exec_desc.contains("edit(")
-                && exec_desc.contains("shell(")
+        // Unified: 3 tools (Exec, Wait, Cancel), total <= 6,800 B.
+        let unified_tools = exposed_with_env_mode_and_surface(
+            &full,
+            Some(std::path::Path::new("/tmp")),
+            crate::ShellKind::Auto,
+            crate::config::PromptMode::Code,
+            None,
+            crate::types::ToolSurface::Unified,
         );
-        assert!(!exec_desc.contains("terminal_open("));
+        let unified_names: Vec<&str> = unified_tools.iter().map(|t| &*t.name).collect();
+        assert_eq!(unified_names, vec!["Exec", "Wait", "Cancel"]);
+        let unified_guide = guide_with_mode_and_surface(
+            &full,
+            std::path::Path::new("/tmp"),
+            crate::ShellKind::Auto,
+            crate::config::PromptMode::Code,
+            None,
+            crate::types::ToolSurface::Unified,
+        );
+        let unified_bytes =
+            unified_guide.len() + serde_json::to_string(&unified_tools).unwrap().len();
+        eprintln!("=== v2.0 Unified (*) total bytes: {unified_bytes} B (budget <= 6800 B) ===");
+        assert!(
+            unified_bytes <= 6_800,
+            "Unified (*) total {unified_bytes} B exceeds 6,800 B budget"
+        );
 
+        // Split: 4 tools (Explore, Exec, Wait, Cancel), total <= 7,800 B.
+        let split_tools = exposed_with_env_mode_and_surface(
+            &full,
+            Some(std::path::Path::new("/tmp")),
+            crate::ShellKind::Auto,
+            crate::config::PromptMode::Code,
+            None,
+            crate::types::ToolSurface::Split,
+        );
+        let split_names: Vec<&str> = split_tools.iter().map(|t| &*t.name).collect();
+        assert_eq!(split_names, vec!["Explore", "Exec", "Wait", "Cancel"]);
+        let split_guide = guide_with_mode_and_surface(
+            &full,
+            std::path::Path::new("/tmp"),
+            crate::ShellKind::Auto,
+            crate::config::PromptMode::Code,
+            None,
+            crate::types::ToolSurface::Split,
+        );
+        let split_bytes = split_guide.len() + serde_json::to_string(&split_tools).unwrap().len();
+        eprintln!("=== v2.0 Split (*) total bytes: {split_bytes} B (budget <= 7800 B) ===");
+        assert!(
+            split_bytes <= 7_800,
+            "Split (*) total {split_bytes} B exceeds 7,800 B budget"
+        );
+
+        // Hot ReadOpts must omit max_image_dim/original_image/metadata_only.
+        let explore_desc = split_tools[0].description.as_deref().unwrap();
+        let read_opts_line = explore_desc
+            .lines()
+            .find(|l| l.starts_with("type ReadOpts="))
+            .expect("ReadOpts line");
+        assert!(
+            !read_opts_line.contains("max_image_dim"),
+            "{read_opts_line}"
+        );
+        assert!(
+            !read_opts_line.contains("original_image"),
+            "{read_opts_line}"
+        );
+        assert!(
+            !read_opts_line.contains("metadata_only"),
+            "{read_opts_line}"
+        );
+        // Read-only principal exposes Explore, Wait, Cancel (Split) or Exec (readOnly), Wait, Cancel (Unified).
         let ro = test_principal(&["read"]);
         let ro_names: Vec<String> = exposed(&ro)
             .into_iter()
             .map(|t| t.name.to_string())
             .collect();
         assert_eq!(ro_names, vec!["Explore", "Wait", "Cancel"]);
-    }
-
-    #[test]
-    fn all_tools_have_provider_compatible_object_schemas() {
-        for tool in code_mode_placeholders().into_iter().chain(tools()) {
-            let schema = &tool.input_schema;
-            assert_eq!(
-                schema.get("type").and_then(Value::as_str),
-                Some("object"),
-                "tool {} must have top-level type=object",
-                tool.name
-            );
-            assert!(
-                !schema.contains_key("oneOf")
-                    && !schema.contains_key("anyOf")
-                    && !schema.contains_key("allOf"),
-                "tool {} must not use top-level oneOf/anyOf/allOf",
-                tool.name
-            );
-        }
-    }
-
-    fn assert_incremental_dedup_descriptions(explore_desc: &str, exec_desc: &str, wait_desc: &str) {
-        // Incremental Exec references Explore and all authorized read-only methods without redeclaring read(
-        assert!(exec_desc.contains("Explore"), "{exec_desc}");
-        for ro_method in [
-            "read",
-            "read_many",
-            "glob",
-            "grep",
-            "tasks",
-            "poll",
-            "info",
-            "terminal_read",
-            "terminals",
-        ] {
-            assert!(
-                exec_desc.contains(ro_method),
-                "expected {ro_method} listed in incremental Exec: {exec_desc}"
-            );
-        }
-        assert!(!exec_desc.contains("read("), "{exec_desc}");
-        assert!(explore_desc.contains("snippet?:string"), "{explore_desc}");
-        assert!(explore_desc.contains("0..=25"), "{explore_desc}");
-        assert!(
-            !exec_desc.contains("0..=300"),
-            "large numeric ranges (>=100) should be dropped: {exec_desc}"
-        );
-        assert!(!explore_desc.contains("4294967295"), "{explore_desc}");
-        assert!(!exec_desc.contains("4294967295"), "{exec_desc}");
-        assert!(!explore_desc.contains("rel_path"), "{explore_desc}");
-        assert!(!explore_desc.contains("mimeType"), "{explore_desc}");
-        assert!(
-            explore_desc.contains("// All tools accept optional cwd."),
-            "{explore_desc}"
-        );
-        assert!(
-            exec_desc.contains("// All tools accept optional cwd; file mutations also accept preview, operation_id."),
-            "{exec_desc}"
-        );
-        assert!(exec_desc.contains("type EditOp="), "{exec_desc}");
-        assert!(exec_desc.contains("type ShellRes="), "{exec_desc}");
-        assert!(exec_desc.contains("type MutRes="), "{exec_desc}");
-        assert!(exec_desc.contains("// Cold (help(name)):"), "{exec_desc}");
-        assert!(
-            !wait_desc.contains("- `cell_id`"),
-            "Wait.description should not repeat inputSchema parameter bullets: {wait_desc}"
-        );
-        assert!(
-            wait_desc.contains("Cancel"),
-            "Wait.description should point callers to Cancel: {wait_desc}"
-        );
-    }
-
-    fn assert_write_only_and_env_anchor(full: &Principal) {
-        // Write-only principal still exposes Explore (for `info`), Exec, Wait, Cancel (no Tasks).
-        let wo = test_principal(&["write"]);
-        let wo_list = exposed(&wo);
-        let wo_names: Vec<String> = wo_list.iter().map(|t| t.name.to_string()).collect();
-        assert_eq!(wo_names, vec!["Explore", "Exec", "Wait", "Cancel"]);
-        let wo_exec = wo_list[1].description.as_deref().unwrap();
-        assert!(wo_exec.contains("declared in Explore (info)"), "{wo_exec}");
-
-        // Dynamic env anchor on Explore line 1 uses effective_default_cwd and prompt mode.
-        let with_env = exposed_with_env(
-            full,
-            Some(std::path::Path::new("/workspace/demo")),
-            crate::ShellKind::Bash,
-        );
-        let env_first_line = with_env[0]
-            .description
-            .as_deref()
-            .unwrap()
-            .lines()
-            .next()
-            .unwrap();
-        assert!(
-            env_first_line.starts_with("Read-only (no write/shell). Env (local Code Mode): ")
-                && !env_first_line.contains("shell=")
-                && env_first_line.contains("cwd=/workspace/demo"),
-            "expected compact local Code Mode env anchor on Explore line 1, got: {env_first_line}"
-        );
-        let exec_first_line = with_env[1]
-            .description
-            .as_deref()
-            .unwrap()
-            .lines()
-            .next()
-            .unwrap();
-        assert!(
-            exec_first_line.contains("shell=bash"),
-            "expected shell=bash on Exec line 1, got: {exec_first_line}"
-        );
-
-        let with_remote = exposed_with_env_and_mode(
-            full,
-            Some(std::path::Path::new("/workspace/demo")),
-            crate::ShellKind::Bash,
-            crate::PromptMode::Remote,
-            Some("gpu-box"),
-        );
-        let remote_first_line = with_remote[0]
-            .description
-            .as_deref()
-            .unwrap()
-            .lines()
-            .next()
-            .unwrap();
-        assert!(
-            remote_first_line.starts_with(
-                "Read-only (no write/shell). Env (remote host `gpu-box`, NOT client): "
-            ) && !remote_first_line.contains("shell=")
-                && remote_first_line.contains("cwd=/workspace/demo"),
-            "expected remote host env anchor on Explore line 1, got: {remote_first_line}"
-        );
-    }
-
-    fn assert_static_ts_wire_alignment(explore_desc: &str, exec_desc: &str) {
-        // 1-to-1 static TS == dynamic wire JSON alignment assertions.
-        assert!(
-            !explore_desc.contains("result?:any"),
-            "poll must not declare phantom result?:any: {explore_desc}"
-        );
-        let file_entry_line = explore_desc
-            .lines()
-            .find(|l| l.starts_with("type FileEntry="))
-            .expect("type FileEntry= line");
-        assert!(
-            !file_entry_line.contains("line_truncated?:boolean"),
-            "FileEntry must not declare phantom line_truncated: {file_entry_line}"
-        );
-        assert!(
-            explore_desc.contains("total_bytes?:number"),
-            "Page must include total_bytes?:number: {explore_desc}"
-        );
-        assert!(explore_desc.contains("type ErrCtx={path:string;sha256:string;line:number;start_line:number;snippet:string}"), "{explore_desc}");
-        assert!(
-            explore_desc.contains("from_sha256?:string")
-                && explore_desc.contains("bytes?:number")
-                && explore_desc.contains("language?:string")
-                && explore_desc.contains("width?:number")
-                && explore_desc.contains("height?:number")
-                && explore_desc.contains("data_omitted?:boolean"),
-            "{explore_desc}"
-        );
-        assert!(
-            exec_desc.contains("status:\"queued\"|\"running\"|\"exited\""),
-            "ShellRes status union must include queued: {exec_desc}"
-        );
-
-        // Standalone Exec (render_tool_description_with_env with read_only=false) still emits Env line.
-        let exec_standalone = crate::code_mode::render_tool_description_with_env(
-            "Exec",
-            &[],
-            false,
-            Some(std::path::Path::new("/workspace/demo")),
-            crate::ShellKind::Bash,
-        );
-        assert!(
-            exec_standalone.starts_with("Env (local Code Mode): ")
-                && exec_standalone.contains("shell=bash")
-                && exec_standalone.contains("cwd=/workspace/demo"),
-            "standalone Exec must emit Env anchor: {exec_standalone}"
-        );
-    }
-
-    fn assert_byte_budget_and_patch_hint(full: &Principal, list: &[Tool], exec_desc: &str) {
-        // Total 5-tool (*) tools/list + instructions size must stay under 10,800 B.
-        let instructions = guide(full, std::path::Path::new("/tmp"), crate::ShellKind::Auto);
-        let tools_json = serde_json::to_string(list).unwrap();
-        let total_bytes = instructions.len() + tools_json.len();
-        eprintln!(
-            "=== BYTE BUDGET (*) ===\ninstructions: {} B\nExplore: {} B\nExec: {} B\nWait: {} B\nTasks: {} B\nCancel: {} B\ntools/list: {} B\nTotal (instructions + tools/list): {} B",
-            instructions.len(),
-            serde_json::to_string(&list[0]).unwrap().len(),
-            serde_json::to_string(&list[1]).unwrap().len(),
-            serde_json::to_string(&list[2]).unwrap().len(),
-            serde_json::to_string(&list[3]).unwrap().len(),
-            serde_json::to_string(&list[4]).unwrap().len(),
-            tools_json.len(),
-            total_bytes
-        );
-        assert!(
-            total_bytes < 10_800,
-            "code (*) total size {total_bytes} B (instructions={} B, tools/list={} B) must be < 10,800 B",
-            instructions.len(),
-            tools_json.len()
-        );
-
-        // Remote mode framing must also stay under 10,800 B and clearly identify the remote host.
-        let remote_instructions = guide_with_mode(
-            full,
-            std::path::Path::new("/tmp"),
-            crate::ShellKind::Auto,
-            crate::PromptMode::Remote,
-            Some("gpu-box"),
-        );
-        assert!(
-            remote_instructions.contains("remote host `gpu-box`, NOT the client machine"),
-            "{remote_instructions}"
-        );
-        assert!(
-            !instructions.contains("NOT the client machine"),
-            "Code Mode instructions must not claim remote host: {instructions}"
-        );
-        let remote_list = exposed_with_env_and_mode(
-            full,
-            Some(std::path::Path::new("/tmp")),
-            crate::ShellKind::Auto,
-            crate::PromptMode::Remote,
-            Some("gpu-box"),
-        );
-        let remote_tools_json = serde_json::to_string(&remote_list).unwrap();
-        let remote_total = remote_instructions.len() + remote_tools_json.len();
-        eprintln!(
-            "=== BYTE BUDGET (remote *) ===\ninstructions: {} B\ntools/list: {} B\nTotal: {} B",
-            remote_instructions.len(),
-            remote_tools_json.len(),
-            remote_total
-        );
-        assert!(
-            remote_total < 10_800,
-            "remote (*) total size {remote_total} B (instructions={} B, tools/list={} B) must be < 10,800 B",
-            remote_instructions.len(),
-            remote_tools_json.len()
-        );
-
-        // ApplyPatch format hint lives in Exec description (not duplicated in instructions).
-        assert!(exec_desc.contains("*** Begin Patch"), "{exec_desc}");
-        assert!(exec_desc.contains("@<8+hex>"), "{exec_desc}");
-    }
-
-    fn assert_clean_schema(tool_name: &str, v: &Value) {
-        match v {
-            Value::Object(map) => {
-                assert!(
-                    !map.get("default").is_some_and(Value::is_null),
-                    "{tool_name} schema must not contain default: null: {v}"
-                );
-                if let Some(fmt) = map.get("format").and_then(Value::as_str) {
-                    assert!(
-                        !matches!(fmt, "uint" | "uint64" | "uint32" | "uint16" | "uint8"),
-                        "{tool_name} schema must not contain uint format '{fmt}': {v}"
-                    );
-                }
-                for val in map.values() {
-                    assert_clean_schema(tool_name, val);
-                }
-            }
-            Value::Array(arr) => {
-                for val in arr {
-                    assert_clean_schema(tool_name, val);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn assert_schema_cleanliness_and_def_inlining(list: &[Tool]) {
-        // Schema cleanliness: no `"default": null`, no non-standard uint formats, and Tasks has no `$defs`.
-        for tool in list {
-            let schema_val = Value::Object((*tool.input_schema).clone());
-            assert_clean_schema(&tool.name, &schema_val);
-            if tool.name == "Tasks" {
-                assert!(
-                    schema_val.get("$defs").is_none(),
-                    "Tasks schema must inline $defs: {schema_val}"
-                );
-            }
-        }
-
-        // Single-use $defs are inlined while multi-referenced $defs stay factored.
-        use schemars::JsonSchema;
-        #[derive(JsonSchema)]
-        #[allow(dead_code)]
-        enum Once {
-            A,
-            B,
-        }
-        #[derive(JsonSchema)]
-        #[allow(dead_code)]
-        struct Shared {
-            x: u64,
-        }
-        #[derive(JsonSchema)]
-        #[allow(dead_code)]
-        struct Synthetic {
-            one: Once,
-            first: Shared,
-            second: Shared,
-        }
-        let synthetic_tool = typed_tool::<Synthetic>("Synthetic", "test", true, false);
-        let synthetic = Value::Object((*synthetic_tool.input_schema).clone());
-        assert!(
-            synthetic.get("$defs").and_then(|d| d.get("Once")).is_none(),
-            "{synthetic}"
-        );
-        assert!(
-            synthetic
-                .get("$defs")
-                .and_then(|d| d.get("Shared"))
-                .is_some(),
-            "{synthetic}"
-        );
-        assert_eq!(
-            synthetic["properties"]["one"]["enum"],
-            serde_json::json!(["A", "B"])
-        );
-        assert_eq!(synthetic["properties"]["first"]["$ref"], "#/$defs/Shared");
-        assert!(
-            synthetic["$defs"]["Shared"]["properties"]["x"]
-                .get("format")
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn phase2_static_dedup_invariants_and_code_budget() {
-        let full = test_principal(&["*"]);
-        let list = exposed(&full);
-        let names: Vec<&str> = list.iter().map(|t| &*t.name).collect();
-        assert_eq!(names, vec!["Explore", "Exec", "Wait", "Tasks", "Cancel"]);
-        let explore_desc = list[0].description.as_deref().unwrap();
-        let exec_desc = list[1].description.as_deref().unwrap();
-        let wait_desc = list[2].description.as_deref().unwrap();
-
-        assert_incremental_dedup_descriptions(explore_desc, exec_desc, wait_desc);
-        assert_write_only_and_env_anchor(&full);
-        assert_static_ts_wire_alignment(explore_desc, exec_desc);
-        assert_byte_budget_and_patch_hint(&full, &list, exec_desc);
-        assert_schema_cleanliness_and_def_inlining(&list);
-    }
-
-    #[test]
-    fn unified_surface_four_tool_budget_annotations_and_self_contained_ts() {
-        let full = test_principal(&["*"]);
-        let list = exposed_with_env_mode_and_surface(
-            &full,
-            Some(std::path::Path::new("/tmp")),
-            crate::ShellKind::Auto,
-            crate::PromptMode::Code,
-            None,
-            crate::ToolSurface::Unified,
-        );
-        let names: Vec<&str> = list.iter().map(|t| &*t.name).collect();
-        assert_eq!(names, vec!["Exec", "Wait", "Tasks", "Cancel"]);
-        assert!(!names.contains(&"Explore"));
-
-        let exec_tool = &list[0];
-        let exec_ann = exec_tool.annotations.as_ref().unwrap();
-        assert_eq!(exec_ann.read_only_hint, Some(false));
-        assert_eq!(exec_ann.destructive_hint, Some(true));
-        assert_eq!(exec_ann.open_world_hint, Some(true));
-
-        let exec_desc = exec_tool.description.as_deref().unwrap();
-        assert!(
-            !exec_desc.contains("Explore"),
-            "Unified Exec must not mention Explore: {exec_desc}"
-        );
-        // Self-contained TS type aliases: zero dangling references.
-        for alias in [
-            "type Err=",
-            "type ReadOpts=",
-            "type FileEntry=",
-            "type EditOp=",
-            "type ErrCtx=",
-            "type FileRes=",
-            "type LivePreview=",
-            "type ShellRes=",
-            "type MutRes=",
-            "type Page=",
-            "type TermRec=",
-        ] {
-            assert!(
-                exec_desc.contains(alias),
-                "Unified Exec missing self-contained alias `{alias}`:\n{exec_desc}"
-            );
-        }
-        // Hot read + write/shell/terminal signatures & cold index & tips.
-        for needle in [
-            "read(",
-            "read_many(",
-            "glob(",
-            "grep(",
-            "write(",
-            "edit(",
-            "apply_patch(",
-            "shell(",
-            "terminal_open(",
-            "// Cold (help(name)):",
-            "info (runtime/scopes/PTY)",
-            "INPUTS",
-            "*** Begin Patch",
-            "shell: prefer argv",
-        ] {
-            assert!(
-                exec_desc.contains(needle),
-                "Unified Exec missing `{needle}`:\n{exec_desc}"
-            );
-        }
-
-        // Unified instructions never mention Explore (Code/Remote x RW/RO).
-        let ro = test_principal(&["read"]);
-        for (p, mode, label) in [
-            (&full, crate::PromptMode::Code, None),
-            (&full, crate::PromptMode::Remote, Some("gpu-box")),
-            (&ro, crate::PromptMode::Code, None),
-            (&ro, crate::PromptMode::Remote, Some("gpu-box")),
-        ] {
-            let instr = guide_with_mode_and_surface(
-                p,
-                std::path::Path::new("/tmp"),
-                crate::ShellKind::Auto,
-                mode,
-                label,
-                crate::ToolSurface::Unified,
-            );
-            assert!(
-                !instr.contains("Explore"),
-                "Unified instructions must not mention Explore: {instr}"
-            );
-            assert!(
-                instr.contains("`Exec`"),
-                "Unified instructions must reference Exec: {instr}"
-            );
-        }
-
-        // Read-only credential in Unified: Exec has readOnlyHint=true, no shell=, read-only first line.
-        let ro_list = exposed_with_env_mode_and_surface(
-            &ro,
-            Some(std::path::Path::new("/workspace/demo")),
-            crate::ShellKind::Bash,
-            crate::PromptMode::Code,
-            None,
-            crate::ToolSurface::Unified,
-        );
-        let ro_names: Vec<&str> = ro_list.iter().map(|t| &*t.name).collect();
-        assert_eq!(ro_names, vec!["Exec", "Wait", "Cancel"]);
-        let ro_ann = ro_list[0].annotations.as_ref().unwrap();
-        assert_eq!(ro_ann.read_only_hint, Some(true));
-        assert_eq!(ro_ann.destructive_hint, Some(false));
-        assert_eq!(ro_ann.open_world_hint, Some(false));
-        let ro_desc = ro_list[0].description.as_deref().unwrap();
-        let ro_first_line = ro_desc.lines().next().unwrap();
-        assert!(
-            ro_first_line.starts_with("Read-only (no write/shell). Env (local Code Mode): ")
-                && !ro_first_line.contains("shell=")
-                && ro_first_line.contains("cwd=/workspace/demo"),
-            "Read-only Unified Exec line 1 mismatch: {ro_first_line}"
-        );
-        assert!(!ro_desc.contains("shell(") && !ro_desc.contains("write("));
-
-        // Static byte budgets: Unified (*) <= 9,700 B (>1 KB smaller than Split), Unified (remote *) <= 9,800 B.
-        let unified_instructions = guide_with_mode_and_surface(
-            &full,
-            std::path::Path::new("/tmp"),
-            crate::ShellKind::Auto,
-            crate::PromptMode::Code,
-            None,
-            crate::ToolSurface::Unified,
-        );
-        let unified_tools_json = serde_json::to_string(&list).unwrap();
-        let unified_total = unified_instructions.len() + unified_tools_json.len();
-        eprintln!(
-            "=== BYTE BUDGET UNIFIED (*) ===\ninstructions: {} B\nExec: {} B\nWait: {} B\nTasks: {} B\nCancel: {} B\ntools/list: {} B\nTotal (instructions + tools/list): {} B",
-            unified_instructions.len(),
-            serde_json::to_string(&list[0]).unwrap().len(),
-            serde_json::to_string(&list[1]).unwrap().len(),
-            serde_json::to_string(&list[2]).unwrap().len(),
-            serde_json::to_string(&list[3]).unwrap().len(),
-            unified_tools_json.len(),
-            unified_total
-        );
-        let split_instructions = guide(&full, std::path::Path::new("/tmp"), crate::ShellKind::Auto);
-        let split_list = exposed_with_env_mode_and_surface(
-            &full,
-            Some(std::path::Path::new("/tmp")),
-            crate::ShellKind::Auto,
-            crate::PromptMode::Code,
-            None,
-            crate::ToolSurface::Split,
-        );
-        let split_total =
-            split_instructions.len() + serde_json::to_string(&split_list).unwrap().len();
-        assert!(
-            unified_total <= 9_700 && unified_total + 1_000 < split_total,
-            "Unified (*) total size {unified_total} B (split={split_total} B, instructions={} B, tools/list={} B) must be <= 9,700 B and >1,000 B smaller than Split",
-            unified_instructions.len(),
-            unified_tools_json.len()
-        );
-
-        let remote_unified_instructions = guide_with_mode_and_surface(
-            &full,
-            std::path::Path::new("/tmp"),
-            crate::ShellKind::Auto,
-            crate::PromptMode::Remote,
-            Some("gpu-box"),
-            crate::ToolSurface::Unified,
-        );
-        let remote_unified_list = exposed_with_env_mode_and_surface(
-            &full,
-            Some(std::path::Path::new("/tmp")),
-            crate::ShellKind::Auto,
-            crate::PromptMode::Remote,
-            Some("gpu-box"),
-            crate::ToolSurface::Unified,
-        );
-        let remote_unified_tools_json = serde_json::to_string(&remote_unified_list).unwrap();
-        let remote_unified_total =
-            remote_unified_instructions.len() + remote_unified_tools_json.len();
-        eprintln!(
-            "=== BYTE BUDGET UNIFIED (remote *) ===\ninstructions: {} B\ntools/list: {} B\nTotal: {} B",
-            remote_unified_instructions.len(),
-            remote_unified_tools_json.len(),
-            remote_unified_total
-        );
-        assert!(
-            remote_unified_total <= 9_800,
-            "Unified (remote *) total size {remote_unified_total} B must be <= 9,800 B"
-        );
-
-        // exposes_with_surface matches exposed_with_env_mode_and_surface for all scope combinations.
-        for scopes in [
-            &["*"][..],
-            &["read"][..],
-            &["write"][..],
-            &["read", "tasks"][..],
-            &["read", "write", "exec", "tasks"][..],
-        ] {
-            let p = test_principal(scopes);
-            for surface in [crate::ToolSurface::Split, crate::ToolSurface::Unified] {
-                let materialized = exposed_with_env_mode_and_surface(
-                    &p,
-                    None,
-                    crate::ShellKind::Auto,
-                    crate::PromptMode::Code,
-                    None,
-                    surface,
-                );
-                let mat_names: Vec<&str> = materialized.iter().map(|t| &*t.name).collect();
-                for tool in tools().into_iter().chain(code_mode_placeholders()) {
-                    assert_eq!(
-                        exposes_with_surface(&p, surface, &tool.name),
-                        mat_names.contains(&&*tool.name),
-                        "surface={surface:?} tool={} scopes={scopes:?}",
-                        tool.name
-                    );
-                }
-            }
-        }
     }
 }

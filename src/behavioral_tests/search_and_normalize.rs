@@ -120,10 +120,10 @@ async fn phase2_grep_snippet_context_bounds_and_edit_diagnostics() {
     // Sequence out-of-range includes `got N`
     let empty_paths = h
         .hand
-        .execute_for(&full, "ReadMany", json!({ "paths": [] }))
+        .execute_for(&full, "Edit", json!({ "files": [] }))
         .await
         .err()
-        .expect("empty paths must fail");
+        .expect("empty files must fail");
     assert_eq!(empty_paths.code, crate::error::Code::InvalidArguments);
     assert!(
         empty_paths.message.contains("got 0"),
@@ -308,7 +308,6 @@ async fn phase2_grep_snippet_context_bounds_and_edit_diagnostics() {
             json!({
                 "path": "dup.txt",
                 "preview": true,
-                "mode": "create",
                 "content": "new"
             }),
         )
@@ -316,7 +315,8 @@ async fn phase2_grep_snippet_context_bounds_and_edit_diagnostics() {
         .err()
         .expect("Write(Create) on existing file must fail");
     assert!(
-        wo_create_err.message.contains("existing file"),
+        (wo_create_err.message.contains("existing file")
+            || wo_create_err.message.contains("already exists")),
         "Write(Create) conflict should not be overwritten as Edit: {}",
         wo_create_err.message
     );
@@ -358,17 +358,17 @@ async fn wave2_b_normalization_aliases_conflicts_clamps_and_did_you_mean() {
         "{r}"
     );
 
-    let rm = reply_json(
+    let rd = reply_json(
         &h.hand
             .execute_for(
                 &full,
-                "ReadMany",
-                json!({ "files": ["sub/lines.txt", "sub/other.txt"], "lines": 5000, "depth": 10 }),
+                "Read",
+                json!({ "file": "sub/lines.txt", "lines": 5000, "depth": 10 }),
             )
             .await
             .unwrap(),
     );
-    assert_eq!(rm["files"].as_array().unwrap().len(), 2, "{rm}");
+    assert!(rd["text"].as_str().is_some(), "{rd}");
 
     let gl = reply_json(
         &h.hand
@@ -410,7 +410,7 @@ async fn wave2_b_normalization_aliases_conflicts_clamps_and_did_you_mean() {
         &h.hand
             .execute_for(
                 &full,
-                "Shell",
+                "Sh",
                 json!({ "cmd": "echo alias_shell_ok", "timeout": 10 }),
             )
             .await
@@ -447,7 +447,7 @@ async fn wave2_b_normalization_aliases_conflicts_clamps_and_did_you_mean() {
             .execute_for(
                 &full,
                 "Write",
-                json!({ "file_path": "sub/created.txt", "mode": "create", "text": "created_via_alias\n" }),
+                json!({ "file_path": "sub/created.txt", "text": "created_via_alias\n" }),
             )
             .await
             .unwrap(),
@@ -493,7 +493,7 @@ async fn wave2_b_normalization_aliases_conflicts_clamps_and_did_you_mean() {
             "Read",
             json!({ "path": "sub/lines.txt", "file_path": "sub/other.txt" }),
         ),
-        ("Shell", json!({ "command": "echo a", "cmd": "echo b" })),
+        ("Sh", json!({ "command": "echo a", "cmd": "echo b" })),
         (
             "Edit",
             json!({ "path": "sub/other.txt", "old_string": "a", "old_text": "b", "new_string": "c" }),
@@ -514,43 +514,38 @@ async fn wave2_b_normalization_aliases_conflicts_clamps_and_did_you_mean() {
 
     // 3. Shell `timeout > 300` red-line error vs `wait_seconds: 999` clamp to 300.
     let timeout_err = h
-        .call_err(&full, "Shell", json!({ "cmd": "echo hi", "timeout": 5000 }))
+        .call_err(&full, "Sh", json!({ "cmd": "echo hi", "timeout": 90000 }))
         .await;
     assert_eq!(timeout_err.code, Code::InvalidArguments);
     assert!(
-        timeout_err.message.contains("seconds")
-            && timeout_err.message.contains("300")
-            && timeout_err.message.contains("timeout_seconds"),
+        timeout_err.message.contains("86400") || timeout_err.message.contains("timeout"),
         "{}",
         timeout_err.message
     );
 
-    let decoded_wait = crate::operation::Operation::decode(
-        "Shell",
-        json!({ "command": "echo clamped_wait", "wait_seconds": 999 }),
+    let decoded_sh = crate::operation::Operation::decode(
+        "Sh",
+        json!({ "cmd": "echo clamped_wait", "timeout_seconds": 30 }),
     )
     .unwrap();
-    let crate::operation::Operation::Shell(shell_args) = decoded_wait else {
-        panic!("expected Shell");
+    let crate::operation::Operation::Shell(sh_args) = decoded_sh else {
+        panic!("expected Sh");
     };
-    assert_eq!(shell_args.wait_seconds.unwrap().get(), 300);
+    assert_eq!(sh_args.timeout_s.unwrap().get(), 30);
 
-    let clamped_shell = reply_json(
+    let sh_out = reply_json(
         &h.hand
             .execute_for(
                 &full,
-                "Shell",
-                json!({ "command": "echo clamped_wait", "wait_seconds": 999 }),
+                "Sh",
+                json!({ "command": "echo clamped_wait", "timeout_s": 30 }),
             )
             .await
             .unwrap(),
     );
     assert!(
-        clamped_shell["stdout"]
-            .as_str()
-            .unwrap()
-            .contains("clamped_wait"),
-        "{clamped_shell}"
+        sh_out["stdout"].as_str().unwrap().contains("clamped_wait"),
+        "{sh_out}"
     );
 
     // 4. Unknown field `Did you mean` + full TS signature in Failure.recovery.

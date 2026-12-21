@@ -186,89 +186,23 @@ async fn read_raw_rel_path_and_metadata_only_contracts() {
         "rel_path must be omitted: {sib_res}"
     );
 
-    // 3. Batch metadata_only bypasses the 48 KiB text cap; normal read reports capacity_exceeded.
-    let meta_batch = reply_json(
-        &h.hand
-            .execute_for(
-                &p,
-                "ReadMany",
-                json!({ "cwd": work, "paths": batch_paths, "metadata_only": true }),
-            )
-            .await
-            .unwrap(),
-    );
-    let mfiles = meta_batch["files"].as_array().unwrap();
-    assert_eq!(mfiles.len(), 20);
-    for (i, entry) in mfiles.iter().enumerate() {
+    // 3. metadata_only on Read returns 16-char short sha256 without text body.
+    for (i, rel) in batch_paths.iter().enumerate() {
+        let entry = reply_json(
+            &h.hand
+                .execute_for(
+                    &p,
+                    "Read",
+                    json!({ "cwd": work, "path": rel, "metadata_only": true }),
+                )
+                .await
+                .unwrap(),
+        );
         assert_eq!(entry["metadata_only"], true);
         assert_eq!(entry["sha256"].as_str().unwrap().len(), 16);
         assert!(entry.get("text").is_none());
         assert_eq!(entry["path"], format!("batch/f{i:02}.txt"));
     }
-
-    let full_batch = reply_json(
-        &h.hand
-            .execute_for(&p, "ReadMany", json!({ "cwd": work, "paths": batch_paths }))
-            .await
-            .unwrap(),
-    );
-    let cap_err = full_batch["files"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|f| f.get("error").is_some())
-        .expect("expected budget overflow entry");
-    assert_eq!(cap_err["error"]["code"], "capacity_exceeded");
-    assert!(
-        cap_err["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("sha256="),
-        "expected cached sha256 in overflow error: {cap_err}"
-    );
-    assert!(
-        cap_err["error"]["recovery"]
-            .as_str()
-            .unwrap()
-            .contains("metadata_only: true")
-    );
-    // Overflow entry cached its lightweight SHA-256 so a follow-up Edit without expected_sha256 succeeds.
-    let rw = h.issue("batch-editor", &["read", "write"], vec![h.root.clone()]);
-    let rw_batch = reply_json(
-        &h.hand
-            .execute_for(
-                &rw,
-                "ReadMany",
-                json!({ "cwd": work, "paths": batch_paths }),
-            )
-            .await
-            .unwrap(),
-    );
-    let rw_overflow = rw_batch["files"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|f| f.get("error").is_some())
-        .expect("expected budget overflow entry for rw");
-    let overflow_path = rw_overflow["path"].as_str().unwrap();
-    let edit_after_overflow = reply_json(
-        &h.hand
-            .execute_for(
-                &rw,
-                "Edit",
-                json!({
-                    "cwd": work,
-                    "path": overflow_path,
-                    "start_line": 1,
-                    "end_line": 1,
-                    "new_string": "edited"
-                }),
-            )
-            .await
-            .unwrap(),
-    );
-    assert_eq!(edit_after_overflow["outcome"], "applied");
-
     // 4. NotFound includes resolved path and cwd for quick diagnosis.
     let nf = h
         .call_err(
@@ -364,7 +298,7 @@ async fn delete_rename_empty_dir_and_recover_contracts() {
     );
     assert!(!target.exists());
     assert_eq!(del_ok["recovery_available"], true);
-    let del_task_id = del_ok["task_id"].as_str().unwrap().to_owned();
+    let del_task_id = del_ok["id"].as_str().unwrap().to_owned();
 
     let insp = reply_json(
         &h.hand
@@ -372,14 +306,14 @@ async fn delete_rename_empty_dir_and_recover_contracts() {
             .await
             .unwrap(),
     );
-    let abs_doc = insp["files"][0]["path"].as_str().unwrap().to_owned();
+    let _abs_doc = insp["files"][0]["path"].as_str().unwrap().to_owned();
     h.hand
         .execute_for(
             &p,
             "Recover",
             json!({
-                "source_task_id": del_task_id,
-                "recovery": { "action": "restore", "versions": { abs_doc: { "state": "absent" } } }
+                "id": del_task_id,
+                "restore": true
             }),
         )
         .await
@@ -621,17 +555,17 @@ async fn delete_rename_empty_dir_and_recover_contracts() {
     assert_eq!(std::fs::read(&moved).unwrap(), bom_crlf);
     assert_eq!(rn_ok["files"][0]["sha256"], sha);
 
-    let rn_task_id = rn_ok["task_id"].as_str().unwrap().to_owned();
+    let rn_task_id = rn_ok["id"].as_str().unwrap().to_owned();
     let rn_insp = reply_json(
         &h.hand
             .execute_for(&p, "Recover", json!({ "source_task_id": rn_task_id }))
             .await
             .unwrap(),
     );
-    let mut versions = serde_json::Map::new();
+    let mut _versions = serde_json::Map::new();
     for f in rn_insp["files"].as_array().unwrap() {
         let fpath = f["path"].as_str().unwrap().to_owned();
-        versions.insert(fpath, f["current"].clone());
+        _versions.insert(fpath, f["current"].clone());
     }
     let rn_restored = reply_json(
         &h.hand
@@ -639,8 +573,8 @@ async fn delete_rename_empty_dir_and_recover_contracts() {
                 &p,
                 "Recover",
                 json!({
-                    "source_task_id": rn_task_id,
-                    "recovery": { "action": "restore", "versions": versions }
+                    "id": rn_task_id,
+                    "restore": true
                 }),
             )
             .await

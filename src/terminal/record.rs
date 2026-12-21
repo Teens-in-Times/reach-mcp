@@ -1,6 +1,7 @@
 use crate::{
     error::{Code, Failure, Result},
     terminal_output::{Screen, Stream},
+    types::format_proc_id,
     util::is_false,
 };
 use serde::{Deserialize, Serialize};
@@ -9,6 +10,10 @@ use std::{
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -35,7 +40,7 @@ impl State {
         }
     }
 
-    pub(super) fn active(self) -> bool {
+    pub fn active(self) -> bool {
         matches!(self, Self::Starting | Self::Running | Self::Closing)
     }
 }
@@ -43,6 +48,7 @@ impl State {
 #[derive(Debug, Clone)]
 pub struct Record {
     pub terminal_id: Uuid,
+    pub pty: bool,
     pub owner: String,
     pub cwd: PathBuf,
     pub program: String,
@@ -60,6 +66,16 @@ pub struct Record {
     pub fingerprint: String,
     pub close_reason: Option<State>,
     pub caller_id: bool,
+    /// Optional drained screen snapshot attached when a PTY `proc_open` fast-exits.
+    pub screen: Option<Box<Screen>>,
+    /// Optional drained stream snapshot attached when a piped `proc_open` fast-exits.
+    pub stream: Option<Box<Stream>>,
+}
+
+impl Record {
+    pub fn proc_id(&self) -> String {
+        format_proc_id(self.terminal_id)
+    }
 }
 
 impl Serialize for Record {
@@ -69,25 +85,39 @@ impl Serialize for Record {
     ) -> std::result::Result<S::Ok, S::Error> {
         #[derive(Serialize)]
         struct WireRecord<'a> {
-            terminal_id: Uuid,
+            id: String,
+            #[serde(skip_serializing_if = "is_false")]
+            pty: bool,
             cwd: &'a Path,
             program: &'a str,
             state: State,
-            rows: u16,
-            cols: u16,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pid: Option<u32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            rows: Option<u16>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            cols: Option<u16>,
             #[serde(skip_serializing_if = "Option::is_none")]
             exit_code: Option<u32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            screen: Option<&'a Screen>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            stream: Option<&'a Stream>,
             #[serde(skip_serializing_if = "Option::is_none")]
             error: Option<&'a Failure>,
         }
         WireRecord {
-            terminal_id: self.terminal_id,
+            id: self.proc_id(),
+            pty: self.pty,
             cwd: &self.cwd,
             program: &self.program,
             state: self.state,
-            rows: self.rows,
-            cols: self.cols,
+            pid: self.pid,
+            rows: self.pty.then_some(self.rows),
+            cols: self.pty.then_some(self.cols),
             exit_code: self.exit_code,
+            screen: self.screen.as_deref(),
+            stream: self.stream.as_deref(),
             error: self.error.as_ref(),
         }
         .serialize(serializer)
@@ -97,6 +127,8 @@ impl Serialize for Record {
 #[derive(Serialize, Deserialize)]
 struct StoredRecord {
     terminal_id: Uuid,
+    #[serde(default = "default_true")]
+    pty: bool,
     owner: String,
     cwd: PathBuf,
     program: String,
@@ -127,6 +159,7 @@ impl From<&Record> for StoredRecord {
     fn from(r: &Record) -> Self {
         Self {
             terminal_id: r.terminal_id,
+            pty: r.pty,
             owner: r.owner.clone(),
             cwd: r.cwd.clone(),
             program: r.program.clone(),
@@ -151,6 +184,7 @@ impl StoredRecord {
     pub(super) fn into_record(self, fingerprint: String) -> Record {
         Record {
             terminal_id: self.terminal_id,
+            pty: self.pty,
             owner: self.owner,
             cwd: self.cwd,
             program: self.program,
@@ -168,6 +202,8 @@ impl StoredRecord {
             fingerprint,
             close_reason: self.close_reason,
             caller_id: self.caller_id,
+            screen: None,
+            stream: None,
         }
     }
 }
@@ -204,21 +240,42 @@ impl Delivery {
 }
 
 #[derive(Debug, Serialize)]
-pub struct InputReceipt {
-    pub terminal_id: Uuid,
-    pub input_id: Uuid,
-    pub delivery: Delivery,
+pub struct SendReceipt {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<Delivery>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub resized: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub eof_sent: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<Failure>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ReadReceipt {
-    pub terminal: Record,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<State>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub screen: Option<Screen>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream: Option<Stream>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReadReceipt {
+    pub id: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub pty: bool,
+    pub state: State,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<Failure>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screen: Option<Screen>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream: Option<Stream>,
+    #[serde(skip)]
+    pub terminal: Record,
 }
 
 pub(super) fn save(root: &Path, r: &Record) -> Result<()> {

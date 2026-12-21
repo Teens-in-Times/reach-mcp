@@ -306,7 +306,7 @@ mod quickjs_chaos {
                     read_only,
                     ExecArgs {
                         code: code.into(),
-                        yield_time_ms: Some(3000),
+                        yield_ms: Some(3000),
                         max_output_tokens: None,
                         ..Default::default()
                     },
@@ -469,7 +469,7 @@ mod quickjs_chaos {
                 r#"
                     text(JSON.stringify({
                         hasWrite: typeof tools.write === "function",
-                        hasShell: typeof tools.shell === "function",
+                        hasShell: typeof tools.sh === "function",
                     }));
                 "#,
             )

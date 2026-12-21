@@ -206,6 +206,7 @@ pub(super) fn drive_cell_frames(
                 WorkerMsg::Result {
                     stored_writes,
                     error_text,
+                    spill_reads,
                 } => {
                     saw_terminal = true;
                     *cells_used += 1;
@@ -222,6 +223,7 @@ pub(super) fn drive_cell_frames(
                     let _ = event_tx.send(RuntimeEvent::Result {
                         stored_writes: writes,
                         error_text,
+                        spill_reads,
                     });
                     want_reuse = clean_result
                         && *cells_used < MAX_WORKER_REUSE_CELLS

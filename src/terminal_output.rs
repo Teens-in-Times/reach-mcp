@@ -63,14 +63,17 @@ pub struct Output {
     version_cache: Option<String>,
 }
 use crate::util::is_false;
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Gap {
     pub from: u64,
     pub to: u64,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Stream {
-    pub data_base64: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_base64: Option<String>,
     pub next_cursor: u64,
     pub oldest_cursor: u64,
     pub end_cursor: u64,
@@ -79,7 +82,7 @@ pub struct Stream {
     #[serde(skip_serializing_if = "is_false")]
     pub has_more: bool,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Screen {
     pub version: String,
     pub rows: u16,
@@ -164,7 +167,16 @@ impl Output {
         self.version_cache = Some(version.clone());
         version
     }
+    #[cfg(test)]
     pub fn stream(&self, cursor: u64, limit: usize) -> Result<Stream> {
+        self.stream_encoded(cursor, limit, crate::types::OutputEncoding::Text)
+    }
+    pub fn stream_encoded(
+        &self,
+        cursor: u64,
+        limit: usize,
+        encoding: crate::types::OutputEncoding,
+    ) -> Result<Stream> {
         if cursor > self.end {
             return Err(Failure::new(
                 Code::CursorInvalid,
@@ -180,9 +192,35 @@ impl Output {
             .take(limit)
             .copied()
             .collect();
-        let next = actual + b.len() as u64;
+        let (text, data_base64, consumed) = match encoding {
+            crate::types::OutputEncoding::Text => {
+                let more_follows = actual + (b.len() as u64) < self.end;
+                let slice = if more_follows && b.len() > 3 {
+                    let trimmed = crate::jobs::trim_incomplete_utf8_tail(&b);
+                    if trimmed.is_empty() {
+                        b.as_slice()
+                    } else {
+                        trimmed
+                    }
+                } else {
+                    b.as_slice()
+                };
+                (
+                    Some(String::from_utf8_lossy(slice).into_owned()),
+                    None,
+                    slice.len(),
+                )
+            }
+            crate::types::OutputEncoding::Base64 => (
+                None,
+                Some(base64::engine::general_purpose::STANDARD.encode(&b)),
+                b.len(),
+            ),
+        };
+        let next = actual + consumed as u64;
         Ok(Stream {
-            data_base64: base64::engine::general_purpose::STANDARD.encode(b),
+            text,
+            data_base64,
             next_cursor: next,
             oldest_cursor: self.start,
             end_cursor: self.end,
@@ -305,6 +343,13 @@ mod tests {
         let r = o.stream(0, 12).unwrap();
         assert!(r.gap.is_some());
         assert!(r.has_more);
+        assert_eq!(r.text.as_deref(), Some("xxxxxxxxxxxx"));
+        assert!(r.data_base64.is_none());
+        let rb = o
+            .stream_encoded(0, 12, crate::types::OutputEncoding::Base64)
+            .unwrap();
+        assert!(rb.text.is_none());
+        assert!(rb.data_base64.is_some());
         assert!(o.stream(9999, 12).is_err());
     }
     #[test]

@@ -3,7 +3,8 @@
 //! Each `Explore` / `Exec` call runs raw ES module JavaScript in a fresh isolated JS sandbox with:
 //! - top-level `await` and concurrent `Promise.all` nested tool calls routed through `Hand`
 //! - `store(key, value)` / `load(key)` deterministic-LRU persistence scoped by `credential_id`
-//! - `yield_control()` and `yield_time_ms` yielding random `cell_id`s resumed via `Wait`
+//! - isolated `_out_N` spill ring for truncated outputs
+//! - `yield_control()` and `yield_ms` yielding random `c_<hex>` IDs resumed via `Wait`
 //! - `exit()` early successful termination, `setTimeout`/`clearTimeout`, `text`/`image`/`content`
 //! - `as_settled`/`stream_settled` promise combinators and `ALL_TOOLS` metadata
 #[cfg(not(any(feature = "js-quickjs", feature = "js-v8")))]
@@ -20,7 +21,7 @@ pub(crate) mod quickjs_runtime;
 #[cfg(feature = "js-v8")]
 pub(crate) mod runtime;
 pub mod schema;
-mod store;
+pub(crate) mod store;
 mod types;
 #[cfg(feature = "js-v8")]
 mod v8_init;
@@ -35,9 +36,12 @@ use crate::{
 };
 use serde_json::value::RawValue;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8},
+    },
     time::Duration,
 };
 use tokio::sync::{Semaphore, mpsc as tokio_mpsc, oneshot};
@@ -50,7 +54,9 @@ pub use schema::{
     render_tool_description_with_env, render_tool_description_with_env_and_mode,
     render_wait_description, render_wait_description_for_surface,
 };
-pub use types::{CellOutput, CellStatus, CodeModeHost, ExecArgs, InputEntry, WaitArgs};
+pub use types::{
+    CellOutput, CellStatus, CellSummary, CodeModeHost, ExecArgs, InputEntry, InputsArg, WaitArgs,
+};
 #[cfg(feature = "js-v8")]
 pub use worker::{WORKER_ARG, run_worker};
 
@@ -63,10 +69,9 @@ use store::{StoreRegistry, snapshot_store};
 #[cfg(test)]
 use types::MAX_STORE_BUCKETS_GLOBAL;
 use types::{
-    ActorRequest, CachedSpecs, CellHandle, MAX_CELL_LIFETIME, MAX_INFLIGHT_TOOLS_GLOBAL,
-    PendingObserver, cell_missing, scopes_mask,
+    ActorRequest, CachedSpecs, CellHandle, MAX_ACTIVE_CELLS_GLOBAL, MAX_ACTIVE_CELLS_PER_PRINCIPAL,
+    MAX_CELL_LIFETIME, MAX_INFLIGHT_TOOLS_GLOBAL, PendingObserver, cell_missing, scopes_mask,
 };
-use types::{MAX_ACTIVE_CELLS_GLOBAL, MAX_ACTIVE_CELLS_PER_PRINCIPAL};
 
 enum RuntimeBackend {
     #[cfg(feature = "js-quickjs")]
@@ -196,6 +201,7 @@ impl RuntimeBackend {
 /// Owned by `Hand`; manages active JS cells and per-credential `store()`/`load()` state.
 pub struct CodeMode {
     cells: Arc<Mutex<HashMap<String, CellHandle>>>,
+    recent_closed: Arc<Mutex<VecDeque<(String, CellSummary)>>>,
     stores: Arc<Mutex<StoreRegistry>>,
     global_tool_slots: Arc<Semaphore>,
     all_specs: Vec<ToolSpecEntry>,
@@ -252,10 +258,21 @@ impl CodeMode {
         self.backend.evict_idle();
     }
 
+    /// Spill oversized text into this principal's isolated `_out_N` FIFO ring.
+    pub fn spill_text(&self, store_key: &str, text: &str) -> Option<String> {
+        store::spill_text(&self.stores, store_key, text)
+    }
+
+    /// Fetch a spilled `_out_N` value for live same-cell injection.
+    pub fn load_spill(&self, store_key: &str, key: &str) -> Option<(common::SharedRawJson, usize)> {
+        store::get_spill(&self.stores, store_key, key)
+    }
+
     fn with_backend(backend: RuntimeBackend) -> Self {
         let all_specs = schema::build_specs(crate::operation::tool_definitions());
         Self {
             cells: Arc::new(Mutex::new(HashMap::new())),
+            recent_closed: Arc::new(Mutex::new(VecDeque::new())),
             stores: Arc::new(Mutex::new(StoreRegistry::default())),
             global_tool_slots: Arc::new(Semaphore::new(MAX_INFLIGHT_TOOLS_GLOBAL)),
             all_specs,
@@ -322,6 +339,38 @@ impl CodeMode {
         map.len()
     }
 
+    /// List yielded cells owned by `credential_id` for `Wait({})` (active-only unless `include_closed`).
+    pub fn list_cells(&self, owner: &str, include_closed: bool) -> Vec<CellSummary> {
+        let mut map = lock_or_recover(&self.cells);
+        map.retain(|_, h| !h.req_tx.is_closed());
+        let mut seen = std::collections::HashSet::new();
+        let mut out: Vec<CellSummary> = map
+            .iter()
+            .filter(|(_, h)| {
+                h.owner == owner && (include_closed || h.status() == CellStatus::Yielded)
+            })
+            .map(|(id, h)| {
+                seen.insert(id.clone());
+                CellSummary {
+                    id: id.clone(),
+                    status: h.status(),
+                    wall_time_ms: h.started_at.elapsed().as_millis() as u64,
+                }
+            })
+            .collect();
+        drop(map);
+        if include_closed {
+            let closed = lock_or_recover(&self.recent_closed);
+            for (c_owner, summary) in closed.iter().rev() {
+                if c_owner == owner && !seen.contains(&summary.id) {
+                    out.push(summary.clone());
+                }
+            }
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
     /// Terminate all currently active JS cells and idle warm workers (called on graceful shutdown).
     pub fn shutdown(&self) {
         self.backend.shutdown();
@@ -346,7 +395,7 @@ impl CodeMode {
             .collect()
     }
 
-    /// Start a fresh isolated JS cell and wait up to `yield_time_ms` for output or completion.
+    /// Start a fresh isolated JS cell and wait up to `yield_ms` for output or completion.
     pub async fn execute(
         &self,
         hand: Arc<dyn CodeModeHost>,
@@ -360,46 +409,54 @@ impl CodeMode {
                 common::MAX_INPUT_TOTAL_BYTES
             )));
         }
+        if args.inputs.from_object {
+            hand.audit().telemetry().record_alias_rewrite();
+        }
         common::validate_inputs(
             args.inputs
+                .entries
                 .iter()
                 .map(|e| (e.key.as_str(), e.value.as_str())),
         )
         .map_err(Failure::invalid)?;
         let parsed = schema::parse_exec_source_with_default(
             &args.code,
-            args.yield_time_ms,
+            args.yield_ms,
             args.max_output_tokens,
             self.default_max_output_tokens,
         )
         .map_err(Failure::invalid)?;
         let cell_cwd = match args.cwd {
             Some(c) => {
-                // Validate upfront before reserving a cell slot, but retain the raw path so
-                // relative `cwd` re-resolves against live `principal.roots` on nested calls.
                 let _ = hand
                     .resolve_cwd_checked(
                         Some(c.clone()),
                         None,
                         &principal,
-                        !principal.allows("Shell") && !principal.allows("TerminalOpen"),
+                        !principal.allows("Shell") && !principal.allows("ProcOpen"),
                     )
                     .await?;
                 Some(c)
             }
             None => None,
         };
-        let inputs: Vec<(String, String)> =
-            args.inputs.into_iter().map(|e| (e.key, e.value)).collect();
+        let inputs: Vec<(String, String)> = args
+            .inputs
+            .entries
+            .into_iter()
+            .map(|e| (e.key, e.value))
+            .collect();
 
         let cached = self.cached_specs(&principal, read_only);
         let specs = Arc::clone(&cached.specs);
         let allowed_mask = cached.allowed_mask;
         let store_key = principal.credential_id.clone();
 
-        // Non-sequential random cell_id prevents cross-credential cell count/ID enumeration.
-        let cell_id = format!("cell-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        // Unified v2.0 ID space: `c_<hex>` for cells, `p_<uuid>` for persistent procs.
+        let cell_id = format!("c_{}", &Uuid::new_v4().simple().to_string()[..12]);
         let (req_tx, req_rx) = tokio_mpsc::unbounded_channel();
+        let started_at = tokio::time::Instant::now();
+        let cell_status = Arc::new(AtomicU8::new(0));
         {
             let mut cells = lock_or_recover(&self.cells);
             cells.retain(|_, h| !h.req_tx.is_closed());
@@ -407,7 +464,7 @@ impl CodeMode {
                 return Err(Failure::new(
                     Code::CapacityExceeded,
                     format!("Too many active code-mode cells (limit {MAX_ACTIVE_CELLS_GLOBAL})"),
-                    "Wait for or Cancel({ cell_id }) an existing cell before starting a new one.",
+                    "Wait for or Cancel({ id }) an existing cell before starting a new one.",
                 ));
             }
             let owned = cells
@@ -420,13 +477,15 @@ impl CodeMode {
                     format!(
                         "Too many active code-mode cells for this principal (limit {MAX_ACTIVE_CELLS_PER_PRINCIPAL})"
                     ),
-                    "Call Cancel({ cell_id }) on finished or unneeded cells.",
+                    "Call Cancel({ id }) on finished or unneeded cells.",
                 ));
             }
             cells.insert(
                 cell_id.clone(),
                 CellHandle {
                     owner: principal.credential_id.clone(),
+                    started_at,
+                    status: Arc::clone(&cell_status),
                     req_tx,
                 },
             );
@@ -488,6 +547,9 @@ impl CodeMode {
             initial_observer,
             cell_lifetime,
             cells: Arc::clone(&self.cells),
+            recent_closed: Arc::clone(&self.recent_closed),
+            cell_status,
+            started_at,
             stores: Arc::clone(&self.stores),
             global_tool_slots: Arc::clone(&self.global_tool_slots),
         }));
@@ -520,13 +582,26 @@ impl CodeMode {
     /// Read-only wait on a yielded cell, strictly verifying principal ownership with a
     /// uniform error hint so callers cannot distinguish missing vs other-principal cell IDs.
     pub async fn wait(&self, principal: &Principal, args: WaitArgs) -> Result<CellOutput> {
-        let req_tx = self.lookup_owned_cell(principal, &args.cell_id)?;
-        let max_tokens = args
-            .max_output_tokens
+        let cell_id = args
+            .id
+            .as_deref()
+            .ok_or_else(|| Failure::invalid("Wait on cell requires `id`"))?;
+        self.wait_cell(principal, cell_id, args.wait_ms, args.max_output_tokens)
+            .await
+    }
+
+    pub async fn wait_cell(
+        &self,
+        principal: &Principal,
+        cell_id: &str,
+        wait_ms: Option<u64>,
+        max_output_tokens: Option<usize>,
+    ) -> Result<CellOutput> {
+        let req_tx = self.lookup_owned_cell(principal, cell_id)?;
+        let max_tokens = max_output_tokens
             .unwrap_or(self.default_max_output_tokens)
             .clamp(schema::MIN_MAX_OUTPUT_TOKENS, schema::MAX_MAX_OUTPUT_TOKENS);
-        let yield_ms = args
-            .yield_time_ms
+        let yield_ms = wait_ms
             .unwrap_or(DEFAULT_YIELD_TIME_MS)
             .clamp(1, schema::MAX_YIELD_TIME_MS);
         let (reply_tx, reply_rx) = oneshot::channel();
@@ -536,8 +611,8 @@ impl CodeMode {
                 max_tokens,
                 reply: reply_tx,
             })
-            .map_err(|_| cell_missing(&args.cell_id))?;
-        reply_rx.await.map_err(|_| cell_missing(&args.cell_id))
+            .map_err(|_| cell_missing(cell_id))?;
+        reply_rx.await.map_err(|_| cell_missing(cell_id))
     }
 
     /// Terminate an active yielded cell and cancel its pending nested tasks, strictly verifying

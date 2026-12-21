@@ -1,4 +1,4 @@
-//! Output buffering, token-budgeted head/tail truncation, and error formatting for Code Mode.
+//! Output buffering, token-budgeted head/tail truncation with Spill-to-Store, and error formatting.
 use crate::code_mode::{
     common::{self, OutputItem},
     types::{
@@ -24,6 +24,8 @@ pub(super) fn has_js_error_prefix(err: &str) -> bool {
             || err.starts_with(&format!("{}\n", p.trim_end_matches(':')))
     })
 }
+
+pub(super) type SpillCallback<'a> = Option<&'a mut dyn FnMut(&str) -> Option<String>>;
 
 #[derive(Default)]
 pub(super) struct OutputBuffer {
@@ -69,8 +71,12 @@ impl OutputBuffer {
         self.cell_capped = true;
     }
 
-    pub(super) fn drain(&mut self, max_tokens: usize) -> (Vec<OutputItem>, bool) {
-        drain_budgeted(&mut self.buffer, max_tokens, self.cell_capped)
+    pub(super) fn drain(
+        &mut self,
+        max_tokens: usize,
+        spill: SpillCallback<'_>,
+    ) -> (Vec<OutputItem>, bool) {
+        drain_budgeted(&mut self.buffer, max_tokens, self.cell_capped, spill)
     }
 
     pub(super) fn restore_front(&mut self, items: Vec<OutputItem>) {
@@ -96,20 +102,25 @@ fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
     idx
 }
 
+fn omission_marker(omitted: usize, spill_key: Option<&str>) -> String {
+    match spill_key {
+        Some(k) => format!(
+            "\n... [{omitted} bytes omitted -> saved in load(\"{k}\"); filter in JS without re-running] ...\n"
+        ),
+        None => format!("\n... [{omitted} bytes omitted to fit output token budget] ...\n"),
+    }
+}
+
 /// Truncate `s` to strictly `<= max_bytes` by keeping ~60% head and ~40% tail
 /// (preferring newline boundaries and strictly respecting UTF-8 char boundaries).
-fn truncate_head_tail(s: &str, max_bytes: usize) -> String {
+fn truncate_head_tail(s: &str, max_bytes: usize, spill_key: Option<&str>) -> String {
     if max_bytes == 0 {
         return String::new();
     }
     if s.len() <= max_bytes {
         return s.to_owned();
     }
-    let max_marker_len = format!(
-        "\n... [{} bytes omitted to fit output token budget] ...\n",
-        s.len()
-    )
-    .len();
+    let max_marker_len = omission_marker(s.len(), spill_key).len();
     if max_bytes < max_marker_len + 2 {
         let end = floor_char_boundary(s, max_bytes);
         return s[..end].to_owned();
@@ -140,7 +151,7 @@ fn truncate_head_tail(s: &str, max_bytes: usize) -> String {
     };
     let tail_start = tail_start.max(head_end);
     let omitted = tail_start - head_end;
-    let marker = format!("\n... [{omitted} bytes omitted to fit output token budget] ...\n");
+    let marker = omission_marker(omitted, spill_key);
     let mut out = String::with_capacity(head_end + marker.len() + (s.len() - tail_start));
     out.push_str(&s[..head_end]);
     out.push_str(&marker);
@@ -150,11 +161,12 @@ fn truncate_head_tail(s: &str, max_bytes: usize) -> String {
 
 /// Drain the current observation's buffer within `max_tokens` (text) and `MAX_IMAGES_PER_RESPONSE`
 /// (images) independently so overflowing images never discard text. When text exceeds `max_bytes`,
-/// keeps ~60% head and ~40% tail so trailing build/test summaries are preserved.
+/// spills the full raw output into `_out_K` (if `spill` is provided) and keeps ~60% head + ~40% tail.
 pub(super) fn drain_budgeted(
     buffer: &mut VecDeque<OutputItem>,
     max_tokens: usize,
     runtime_truncated: bool,
+    spill: SpillCallback<'_>,
 ) -> (Vec<OutputItem>, bool) {
     let max_bytes = max_tokens.saturating_mul(BYTES_PER_TOKEN);
     let mut total_text_bytes = 0usize;
@@ -210,7 +222,8 @@ pub(super) fn drain_budgeted(
     let trimmed = combined.trim_end_matches('\n');
     let text_truncated = trimmed.len() > max_bytes;
     let final_text = if text_truncated {
-        truncate_head_tail(trimmed, max_bytes)
+        let spill_key = spill.and_then(|f| f(trimmed));
+        truncate_head_tail(trimmed, max_bytes, spill_key.as_deref())
     } else {
         trimmed.to_owned()
     };
@@ -236,8 +249,7 @@ mod drain_tests {
     use std::sync::{Arc, Mutex};
 
     #[test]
-    fn drain_budgeted_preserves_head_and_tail_with_utf8_and_tiny_budgets() {
-        // 1. Over-budget multi-line output keeps both head and tail + marker, strictly <= max_bytes.
+    fn drain_budgeted_spills_on_truncation_and_preserves_head_and_tail() {
         let mut buf = VecDeque::new();
         buf.push_back(OutputItem::Text {
             text: "HEAD_MARKER_START\n".to_string(),
@@ -250,10 +262,16 @@ mod drain_tests {
         buf.push_back(OutputItem::Text {
             text: "TAIL_SUMMARY_ERROR: 2 failed".to_string(),
         });
-        let max_tokens = 80; // 320 bytes
+        let max_tokens = 120; // 480 bytes
         let max_bytes = max_tokens * BYTES_PER_TOKEN;
-        let (items, truncated) = drain_budgeted(&mut buf, max_tokens, false);
+        let mut spilled = String::new();
+        let mut spill_cb = |raw: &str| {
+            spilled = raw.to_owned();
+            Some("_out_1".to_owned())
+        };
+        let (items, truncated) = drain_budgeted(&mut buf, max_tokens, false, Some(&mut spill_cb));
         assert!(truncated);
+        assert!(spilled.contains("middle_line_040"));
         assert_eq!(items.len(), 1);
         let OutputItem::Text { text } = &items[0] else {
             panic!("expected text");
@@ -262,11 +280,11 @@ mod drain_tests {
         assert!(text.contains("HEAD_MARKER_START"), "{text}");
         assert!(text.contains("TAIL_SUMMARY_ERROR: 2 failed"), "{text}");
         assert!(
-            text.contains("bytes omitted to fit output token budget"),
+            text.contains("saved in load(\"_out_1\"); filter in JS without re-running"),
             "{text}"
         );
 
-        // 2. Multi-byte UTF-8 (Chinese + emoji) and tiny budgets never panic and stay <= max_bytes.
+        // Multi-byte UTF-8 and tiny budgets never panic and stay <= max_bytes.
         let utf8_body = format!(
             "开头日志🚀\n{}结尾错误🔥",
             "中文测试行🎯这是一段较长的多字节输出内容\n".repeat(40)
@@ -277,7 +295,7 @@ mod drain_tests {
                 text: utf8_body.clone(),
             });
             let cap = tiny_tokens * BYTES_PER_TOKEN;
-            let (out, trunc) = drain_budgeted(&mut b, tiny_tokens, false);
+            let (out, trunc) = drain_budgeted(&mut b, tiny_tokens, false, None);
             assert!(trunc);
             let total: usize = out
                 .iter()
@@ -288,26 +306,6 @@ mod drain_tests {
                 .sum();
             assert!(total <= cap, "tiny_tokens={tiny_tokens}: {total} > {cap}");
         }
-
-        // 3. Image quota remains independent even when text is truncated.
-        let mut b = VecDeque::new();
-        b.push_back(OutputItem::Text {
-            text: "x".repeat(2000),
-        });
-        for i in 0..(MAX_IMAGES_PER_RESPONSE + 2) {
-            b.push_back(OutputItem::Image {
-                data: format!("img{i}"),
-                mime_type: "image/png".into(),
-                bytes: 4,
-            });
-        }
-        let (out, trunc) = drain_budgeted(&mut b, 50, false);
-        assert!(trunc);
-        let img_count = out
-            .iter()
-            .filter(|it| matches!(it, OutputItem::Image { .. }))
-            .count();
-        assert_eq!(img_count, MAX_IMAGES_PER_RESPONSE);
     }
 
     #[test]

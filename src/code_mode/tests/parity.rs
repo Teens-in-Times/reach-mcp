@@ -36,7 +36,7 @@ async fn concurrent_tools_as_settled_readonly_and_failed_mutation_rejects() {
                     text("settled=" + settled.sort().join(","));
                 "#
                 .into(),
-                yield_time_ms: None,
+                yield_ms: None,
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -70,7 +70,7 @@ async fn concurrent_tools_as_settled_readonly_and_failed_mutation_rejects() {
                     }
                 "#
                 .into(),
-                yield_time_ms: None,
+                yield_ms: None,
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -99,7 +99,7 @@ async fn concurrent_tools_as_settled_readonly_and_failed_mutation_rejects() {
                     await tools.edit({ path: "a.txt", old_string: "alpha", new_string: "omega", expected_sha256: sha.slice(0, 12) });
                 "#
                 .into(),
-                yield_time_ms: None,
+                yield_ms: None,
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -223,8 +223,7 @@ async fn v070_cell_cwd_metadata_only_delete_rename_and_error_dedup() {
                 code: format!(
                     r#"
                     const paths = {names_json};
-                    const meta = await tools.read_many({{ paths, metadata_only: true }});
-                    const full = await tools.read_many({{ paths }});
+                    const metaFiles = await Promise.all(paths.map(path => tools.read({{ path, metadata_only: true }})));
                     let pngCode = null;
                     try {{
                         const png = await tools.read({{ path: "pic.png", metadata_only: true }});
@@ -233,10 +232,9 @@ async fn v070_cell_cwd_metadata_only_delete_rename_and_error_dedup() {
                         pngCode = e.code;
                     }}
                     text(JSON.stringify({{
-                        metaCount: meta.files.length,
-                        metaAllOk: meta.files.every(f => f.metadata_only === true && typeof f.sha256 === "string" && f.sha256.length === 16 && f.text === undefined),
-                        f0: {{ bytes: meta.files[0].bytes, lines: meta.files[0].total_lines, enc: meta.files[0].encoding, line_endings: meta.files[0].line_endings }},
-                        fullErrors: full.files.filter(f => f.error).map(f => ({{ code: f.error.code, rec: f.error.recovery }})),
+                        metaCount: metaFiles.length,
+                        metaAllOk: metaFiles.every(f => f.metadata_only === true && typeof f.sha256 === "string" && f.sha256.length === 16 && f.text === undefined),
+                        f0: {{ bytes: metaFiles[0].bytes, lines: metaFiles[0].total_lines, enc: metaFiles[0].encoding, line_endings: metaFiles[0].line_endings }},
                         pngCode,
                     }}));
                     "#
@@ -257,15 +255,7 @@ async fn v070_cell_cwd_metadata_only_delete_rename_and_error_dedup() {
     assert_eq!(mv["f0"]["line_endings"], "mixed");
     assert_eq!(mv["f0"]["lines"], 12);
     assert!(mv["f0"]["bytes"].as_u64().unwrap() > 5000);
-    let full_errs = mv["fullErrors"].as_array().unwrap();
-    assert!(!full_errs.is_empty(), "expected 48 KiB budget cap: {mv}");
-    assert_eq!(full_errs[0]["code"], "capacity_exceeded");
-    assert!(
-        full_errs[0]["rec"]
-            .as_str()
-            .unwrap()
-            .contains("metadata_only: true")
-    );
+
     assert_eq!(mv["pngCode"], "unsupported_encoding");
 
     // 4. `cwd` inheritance + `Delete` & `Rename` (guards, dir refusal, Recover restore).
@@ -284,9 +274,9 @@ async fn v070_cell_cwd_metadata_only_delete_rename_and_error_dedup() {
                 inputs: vec![InputEntry {
                     key: "orig.txt".into(),
                     value: "hello-v070\r\n".into(),
-                }],
+                }].into(),
                 code: r#"
-                    const w = await tools.write({ path: "orig.txt", mode: "create", content: INPUTS["orig.txt"] });
+                    const w = await tools.write({ path: "orig.txt", content: INPUTS["orig.txt"] });
                     const sha = w.sha256;
 
                     // Per-call cwd override reaches sibling directory.
@@ -310,12 +300,8 @@ async fn v070_cell_cwd_metadata_only_delete_rename_and_error_dedup() {
 
                     // Delete moved file, then inspect & restore via Recover.
                     const del = await tools.delete({ path: "nested/moved.txt", expected_sha256: movedSha });
-                    const insp = await tools.recover({ source_task_id: del.task_id });
-                    const movedAbs = insp.files[0].path;
-                    await tools.recover({
-                        source_task_id: del.task_id,
-                        recovery: { action: "restore", versions: { [movedAbs]: { state: "absent" } } },
-                    });
+                    const insp = await tools.recover({ id: del.id });
+                    await tools.recover({ id: del.id, restore: true });
                     const restored = await tools.read({ path: "nested/moved.txt" });
 
                     text(JSON.stringify({
@@ -361,23 +347,11 @@ async fn dual_engine_parity_and_v072_ergonomics() {
     // Schema declarations include array bounds and `js_engine` in Info.
     let env0 = TestEnv::with_engine(engines[0]);
     let rw0 = env0.issue("schema", &["read", "write"]);
-    let mut specs_with_term = env0.hand.code_mode.enabled_specs(&rw0, false);
-    if !specs_with_term.iter().any(|s| s.op_name == "Terminals") {
-        specs_with_term.push(crate::code_mode::ToolSpecEntry {
-            js_name: "terminals".into(),
-            op_name: "Terminals".into(),
-            description: "List owned terminal sessions.".into(),
-            read_only: true,
-            cold: false,
-            ts_signature: "terminals(): Promise<{ terminals: TermRec[] }>".into(),
-            full_ts_signature: "terminals(): Promise<{ terminals: TermRec[] }>".into(),
-            params: vec![],
-        });
-    }
+    let specs_with_term = env0.hand.code_mode.enabled_specs(&rw0, false);
     let exec_desc = render_tool_description("Exec", &specs_with_term, false);
     assert!(
-        exec_desc.contains("/*1..=50*/") && exec_desc.contains("type EditOp="),
-        "expected EditOp alias and small bounds in TS declaration: {exec_desc}"
+        exec_desc.contains("type EditOp=") && exec_desc.contains("type FileEdit="),
+        "expected EditOp and FileEdit aliases in TS declaration: {exec_desc}"
     );
     let info_spec = specs_with_term
         .iter()
@@ -524,7 +498,7 @@ async fn dual_engine_parity_and_v072_ergonomics() {
                         }
                     "#
                     .into(),
-                    yield_time_ms: Some(15_000),
+                    yield_ms: Some(15_000),
                     ..Default::default()
                 },
             )
@@ -575,10 +549,9 @@ async fn stage2_help_invalid_args_signature_print_empty_hint_and_yield_message()
                     const all = help();
                     const rec = help("recover");
                     const inf = help("info");
-                    const inp = help("input");
-                    const term = help("terminal");
-                    const sh = help("shell");
-                    text(JSON.stringify({ all, rec, inf, inp, term, sh }));
+                    const proc = help("proc");
+                    const sh = help("sh");
+                    text(JSON.stringify({ all, rec, inf, proc, sh }));
                 "#
                 .into(),
                 ..Default::default()
@@ -597,13 +570,13 @@ async fn stage2_help_invalid_args_signature_print_empty_hint_and_yield_message()
         "{all}"
     );
     assert!(
-        all.contains("recover") && all.contains("info") && all.contains("input"),
+        all.contains("recover") && all.contains("info") && all.contains("apply_patch"),
         "{all}"
     );
     let rec = hv["rec"].as_str().unwrap();
     assert!(
         rec.contains("tools.recover(")
-            && rec.contains("source_task_id:string")
+            && rec.contains("restore?:boolean")
             && rec.contains("preview?:boolean"),
         "{rec}"
     );
@@ -617,15 +590,12 @@ async fn stage2_help_invalid_args_signature_print_empty_hint_and_yield_message()
         inf.contains("tools.info(") && inf.contains("js_engine"),
         "{inf}"
     );
-    let inp = hv["inp"].as_str().unwrap();
+    let proc = hv["proc"].as_str().unwrap();
     assert!(
-        inp.contains("tools.input(") && inp.contains("task_id"),
-        "{inp}"
-    );
-    let term = hv["term"].as_str().unwrap();
-    assert!(
-        term.contains("tools.terminal_open(") && term.contains("tools.terminals("),
-        "{term}"
+        proc.contains("tools.proc_open(")
+            && proc.contains("tools.proc_read(")
+            && proc.contains("tools.proc_send("),
+        "{proc}"
     );
 
     // 2. InvalidArguments from nested tools.<op> auto-attaches `Signature: tools.<sig>` to err.recovery.
@@ -698,7 +668,7 @@ async fn stage2_help_invalid_args_signature_print_empty_hint_and_yield_message()
     assert_eq!(empty_out.status, CellStatus::Completed, "{empty_out:?}");
     let (empty_rendered, _) = empty_out.render();
     assert!(
-        empty_rendered.contains("[no output; call text(...) or console.log(...) to emit results]"),
+        empty_rendered.contains("[no output; return a value or call text(...) / console.log(...)]"),
         "expected empty-output hint: {empty_rendered}"
     );
     assert!(
@@ -717,7 +687,7 @@ async fn stage2_help_invalid_args_signature_print_empty_hint_and_yield_message()
             ExecArgs {
                 code: r#"await new Promise(r => setTimeout(r, 300)); text("A".repeat(4000));"#
                     .into(),
-                yield_time_ms: Some(50),
+                yield_ms: Some(50),
                 ..Default::default()
             },
         )
@@ -727,8 +697,8 @@ async fn stage2_help_invalid_args_signature_print_empty_hint_and_yield_message()
     let (yield_rendered, _) = yielded.render();
     assert!(
         yield_rendered.contains(&format!(
-            "Script running with cell ID {}. Call Wait({{ cell_id }}) or Cancel({{ cell_id }}).",
-            yielded.cell_id
+            "Script running with id {}. Call Wait({{ id: \"{}\" }}) or Cancel({{ id: \"{}\" }}).",
+            yielded.cell_id, yielded.cell_id, yielded.cell_id
         )),
         "expected self-explaining yield header: {yield_rendered}"
     );
@@ -748,9 +718,10 @@ async fn stage2_help_invalid_args_signature_print_empty_hint_and_yield_message()
         .wait(
             &p,
             WaitArgs {
-                cell_id: yielded.cell_id,
-                yield_time_ms: Some(5000),
+                id: Some(yielded.cell_id),
+                wait_ms: Some(5000),
                 max_output_tokens: Some(128),
+                ..Default::default()
             },
         )
         .await

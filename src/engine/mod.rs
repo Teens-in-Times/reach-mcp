@@ -13,7 +13,7 @@ use crate::{
     files as file_ops,
     jobs::{Completion, Jobs},
     policy::BasePolicy,
-    process::TunnelStatus,
+    process::{LiveTail, TunnelStatus},
     results::Reply,
 };
 use std::{
@@ -177,10 +177,16 @@ impl crate::code_mode::CodeModeHost for Hand {
 
     fn cancel_task(&self, owner: &str, task_id: Uuid) {
         if let Ok(task) = self.jobs.get_owned(owner, task_id) {
-            // `jobs.cancel` stops running/queued Shell tasks and queued file mutations, while
-            // refusing to interrupt an already-running file commit (preserving atomicity).
             let _ = self.jobs.cancel(&task);
         }
+    }
+
+    fn load_spill(
+        &self,
+        store_key: &str,
+        key: &str,
+    ) -> Option<(crate::code_mode::common::SharedRawJson, usize)> {
+        self.code_mode.load_spill(store_key, key)
     }
 
     fn execute_for_cancellable_raw<'a>(
@@ -191,7 +197,7 @@ impl crate::code_mode::CodeModeHost for Hand {
         cancel: Arc<AtomicBool>,
         internal_task_id: Option<Uuid>,
         default_cwd: Option<&'a Path>,
-        default_shell_wait_secs: Option<u64>,
+        live_tail: Option<Arc<LiveTail>>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Reply>> + Send + 'a>> {
         Box::pin(Hand::execute_for_cancellable_raw(
             self,
@@ -201,7 +207,7 @@ impl crate::code_mode::CodeModeHost for Hand {
             cancel,
             internal_task_id,
             default_cwd,
-            default_shell_wait_secs,
+            live_tail,
         ))
     }
 }
@@ -213,7 +219,7 @@ pub(crate) struct Context<'a> {
     pub(super) request_ct: Option<tokio_util::sync::CancellationToken>,
     pub(super) internal_task_id: Option<Uuid>,
     pub(super) default_cwd: Option<&'a Path>,
-    pub(super) default_shell_wait_secs: Option<u64>,
+    pub(super) live_tail: Option<Arc<LiveTail>>,
 }
 
 impl Context<'_> {

@@ -1,8 +1,10 @@
 mod io;
 mod ops;
 
+#[cfg(test)]
+pub(super) use io::BackendControls;
 pub(super) use io::Controls;
-use io::spawn;
+use io::{spawn, spawn_piped};
 
 use super::{
     protocol::encode,
@@ -10,12 +12,12 @@ use super::{
         InputReceiver, InputSender, Message, ResponseSender, Sent, input_channel, lookup_input,
         resolve_or_enqueue_input,
     },
-    record::{Delivery, InputReceipt, ReadReceipt, Record, State, Stored, save},
+    record::{Delivery, ReadReceipt, Record, SendReceipt, State, Stored, save},
 };
 use crate::{
     error::{Code, Failure, Result},
     terminal_output::Output,
-    types::{InputArgs, OpenArgs, ReadArgs, ResizeArgs, View},
+    types::{ProcOpenArgs, ProcReadArgs, ProcSendArgs, View, parse_proc_or_uuid},
     util::{hash, lock_or_recover},
 };
 use portable_pty::{CommandBuilder, MasterPty, PtySize};
@@ -25,7 +27,7 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -44,6 +46,10 @@ pub(super) struct Session {
     pub(super) controls: Mutex<Option<Controls>>,
     pub(super) inputs: Mutex<HashMap<Uuid, Arc<Sent>>>,
     pub(super) changed: Notify,
+    pub(super) output_drained: (Mutex<bool>, Condvar),
+    pub(super) exited_signal: (Mutex<bool>, Condvar),
+    pub(super) last_wait_cursor: Mutex<u64>,
+    pub(super) last_wait_screen: Mutex<Option<String>>,
     pub(super) root: PathBuf,
     pub(super) lifecycle: Mutex<()>,
 }
@@ -90,8 +96,8 @@ pub(super) fn now() -> u64 {
 fn unavailable() -> Failure {
     Failure::new(
         Code::NotFound,
-        "Terminal not found",
-        "Use Terminals to recover owned terminal IDs.",
+        "Process not found",
+        "Use Wait({}) to list owned active/recent processes.",
     )
 }
 
@@ -114,17 +120,67 @@ impl Session {
             controls: Mutex::new(None),
             inputs: Mutex::new(HashMap::new()),
             changed: Notify::new(),
+            output_drained: (Mutex::new(false), Condvar::new()),
+            exited_signal: (Mutex::new(false), Condvar::new()),
+            last_wait_cursor: Mutex::new(0),
+            last_wait_screen: Mutex::new(None),
             root,
             lifecycle: Mutex::new(()),
         })
+    }
+
+    pub(super) fn mark_output_drained(&self) {
+        let mut done = lock_or_recover(&self.output_drained.0);
+        *done = true;
+        self.output_drained.1.notify_all();
+    }
+
+    pub(super) fn wait_output_drained(&self, timeout: Duration) -> bool {
+        let mut done = lock_or_recover(&self.output_drained.0);
+        if *done {
+            return true;
+        }
+        let res = self
+            .output_drained
+            .1
+            .wait_timeout_while(done, timeout, |d| !*d);
+        done = res
+            .unwrap_or_else(|e| {
+                self.output_drained.0.clear_poison();
+                e.into_inner()
+            })
+            .0;
+        *done
+    }
+
+    pub(super) fn mark_exited(&self) {
+        let mut done = lock_or_recover(&self.exited_signal.0);
+        *done = true;
+        self.exited_signal.1.notify_all();
+    }
+
+    pub(super) fn wait_exited(&self, timeout: Duration) -> bool {
+        let mut done = lock_or_recover(&self.exited_signal.0);
+        if *done {
+            return true;
+        }
+        let res = self
+            .exited_signal
+            .1
+            .wait_timeout_while(done, timeout, |d| !*d);
+        done = res
+            .unwrap_or_else(|e| {
+                self.exited_signal.0.clear_poison();
+                e.into_inner()
+            })
+            .0;
+        *done
     }
 
     pub(super) fn touch(&self) {
         lock_or_recover(&self.record).last_client_ms = now();
     }
 
-    /// Mutate in-memory state briefly under `record`, release `record` before disk `fsync`,
-    /// and serialize disk writes with `save_lock` so readers never block on storage I/O.
     pub(super) fn update(&self, f: impl FnOnce(&mut Record)) {
         let _save = lock_or_recover(&self.save_lock);
         let snapshot = {
@@ -155,13 +211,12 @@ impl Session {
         let controls = lock_or_recover(&self.controls).take();
         if let Some(mut c) = controls {
             c.sender.0.close_and_drain();
-            c.refresh_fg_pgid();
-            if let Err(e) = c.killer.kill() {
+            if let Err(e) = c.kill() {
                 self.update(|r| {
                     r.error = Some(Failure::new(
                         Code::Io,
                         e.to_string(),
-                        "Terminal termination failed; inspect lifecycle and OS process state.",
+                        "Process termination failed; inspect lifecycle and OS process state.",
                     ))
                 });
             }
@@ -174,8 +229,8 @@ impl Session {
                     Delivery::Unknown,
                     Some(Failure::new(
                         Code::Interrupted,
-                        "Terminal closed before input delivery was confirmed",
-                        "Inspect the final screen; input may have been partly delivered and must not be blindly resent.",
+                        "Process closed before input delivery was confirmed",
+                        "Inspect the final output; input may have been partly delivered and must not be blindly resent.",
                     )),
                 );
                 sent.changed.notify_waiters();
@@ -283,6 +338,11 @@ impl Terminals {
         Ok(manager)
     }
 
+    pub fn is_pty_owned(&self, owner: &str, id: Uuid) -> Option<bool> {
+        let s = self.get(owner, id).ok()?;
+        Some(lock_or_recover(&s.record).pty)
+    }
+
     pub(super) fn get(&self, owner: &str, id: Uuid) -> Result<Arc<Session>> {
         let s = lock_or_recover(&self.sessions)
             .get(&id)
@@ -312,23 +372,65 @@ impl Terminals {
         {
             return Err(Failure::new(
                 Code::CapacityExceeded,
-                "Terminal quota reached",
-                "Close an owned active terminal, or wait for idle recycling. Durable retry identities are not silently forgotten.",
+                "Process quota reached",
+                "Cancel an owned active process, or wait for idle recycling.",
             ));
         }
         Ok(())
     }
 
-    fn build_command(&self, cwd: &Path, a: &OpenArgs) -> Result<(String, CommandBuilder)> {
-        let resolved_shell = self.limits.default_shell.resolve();
-        let (default_program, default_args): (String, Vec<&'static str>) = if cfg!(windows) {
+    fn validate_env_and_cwd(
+        cwd: &Path,
+        env: &std::collections::BTreeMap<String, String>,
+    ) -> Result<()> {
+        if !cwd.is_absolute()
+            || !cwd.is_dir()
+            || env.len() > 128
+            || env.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() > 16384
+            || env
+                .iter()
+                .any(|(k, v)| k.contains(['=', '\0']) || k.is_empty() || v.contains('\0'))
+        {
+            return Err(Failure::invalid("Invalid working directory or environment"));
+        }
+        Ok(())
+    }
+
+    fn build_pty_command(&self, cwd: &Path, a: &ProcOpenArgs) -> Result<(String, CommandBuilder)> {
+        Self::validate_env_and_cwd(cwd, &a.env)?;
+        if let Some(argv) = &a.argv {
+            if argv.is_empty()
+                || argv.len() > 128
+                || argv.iter().any(|s| s.contains('\0'))
+                || argv[0].is_empty()
+                || argv.iter().map(String::len).sum::<usize>() > 24000
+            {
+                return Err(Failure::invalid("Invalid argv for proc_open"));
+            }
+            let mut command = CommandBuilder::new(&argv[0]);
+            command.args(&argv[1..]);
+            command.cwd(cwd);
+            command.env("TERM", "xterm-256color");
+            for (k, v) in &a.env {
+                command.env(k, v);
+            }
+            return Ok((argv[0].clone(), command));
+        }
+        let resolved_shell = a.shell.unwrap_or(self.limits.default_shell).resolve();
+        let (default_program, default_args): (String, Vec<String>) = if cfg!(windows) {
             match resolved_shell {
-                crate::ShellKind::Pwsh => ("pwsh.exe".into(), vec!["-NoLogo", "-NoProfile"]),
+                crate::ShellKind::Pwsh => (
+                    "pwsh.exe".into(),
+                    vec!["-NoLogo".into(), "-NoProfile".into()],
+                ),
                 crate::ShellKind::Cmd => {
-                    if a.args.is_empty() {
-                        ("cmd.exe".into(), vec!["/D", "/K", "chcp 65001>nul"])
+                    if a.command.is_none() {
+                        (
+                            "cmd.exe".into(),
+                            vec!["/D".into(), "/K".into(), "chcp 65001>nul".into()],
+                        )
                     } else {
-                        ("cmd.exe".into(), vec!["/D"])
+                        ("cmd.exe".into(), vec!["/D".into(), "/C".into()])
                     }
                 }
                 crate::ShellKind::Bash => {
@@ -340,50 +442,42 @@ impl Terminals {
                             Failure::new(
                                 Code::NotFound,
                                 "Git Bash was not found on this Windows host",
-                                "Install Git for Windows or specify an explicit terminal program.",
+                                "Install Git for Windows or specify an explicit argv.",
                             )
                         })?;
-                    (bash, vec!["--noprofile", "--norc"])
+                    (bash, vec!["--noprofile".into(), "--norc".into()])
                 }
-                crate::ShellKind::Powershell | crate::ShellKind::Auto => {
-                    ("powershell.exe".into(), vec!["-NoLogo", "-NoProfile"])
-                }
+                crate::ShellKind::Powershell | crate::ShellKind::Auto => (
+                    "powershell.exe".into(),
+                    vec!["-NoLogo".into(), "-NoProfile".into()],
+                ),
             }
         } else {
-            ("bash".into(), vec!["--noprofile", "--norc"])
+            ("bash".into(), vec!["--noprofile".into(), "--norc".into()])
         };
-        let program = a.program.as_deref().unwrap_or(default_program.as_str());
-        if program.is_empty()
-            || program.contains('\0')
-            || !cwd.is_absolute()
-            || !cwd.is_dir()
-            || a.args.iter().any(|s| s.contains('\0'))
-            || a.args.len() > 128
-            || a.env.len() > 128
-            || a.env.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>() > 16384
-            || a.args.iter().map(String::len).sum::<usize>() > 24000
-            || a.env
-                .iter()
-                .any(|(k, v)| k.contains(['=', '\0']) || k.is_empty() || v.contains('\0'))
-        {
-            return Err(Failure::invalid(
-                "Invalid terminal program, argument count or environment",
-            ));
+        let mut command = CommandBuilder::new(&default_program);
+        command.args(&default_args);
+        if let Some(cmd_str) = &a.command {
+            if cmd_str.contains('\0') {
+                return Err(Failure::invalid("command must not contain NUL bytes"));
+            }
+            if cfg!(windows) && matches!(resolved_shell, crate::ShellKind::Cmd) {
+                command.arg(cmd_str);
+            } else if cfg!(windows) && !matches!(resolved_shell, crate::ShellKind::Bash) {
+                command.args(["-Command", cmd_str]);
+            } else {
+                command.args(["-c", cmd_str]);
+            }
         }
-        let mut command = CommandBuilder::new(program);
-        if a.program.is_none() {
-            command.args(default_args);
-        }
-        command.args(&a.args);
         command.cwd(cwd);
         command.env("TERM", "xterm-256color");
         for (k, v) in &a.env {
             command.env(k, v);
         }
-        Ok((program.into(), command))
+        Ok((default_program, command))
     }
 
-    pub fn create(&self, owner: &str, cwd: &Path, a: OpenArgs) -> Result<Record> {
+    pub fn create(&self, owner: &str, cwd: &Path, a: ProcOpenArgs) -> Result<Record> {
         self.create_cancellable(owner, cwd, a, None)
     }
 
@@ -391,7 +485,7 @@ impl Terminals {
         &self,
         owner: &str,
         cwd: &Path,
-        mut a: OpenArgs,
+        mut a: ProcOpenArgs,
         cancel: Option<&AtomicBool>,
     ) -> Result<Record> {
         let cancelled = || cancel.is_some_and(|c| c.load(Ordering::SeqCst));
@@ -399,7 +493,7 @@ impl Terminals {
             Failure::new(
                 Code::Interrupted,
                 "Operation was cancelled before it started",
-                "Start a new call if the terminal is still needed.",
+                "Start a new call if the process is still needed.",
             )
         };
         if cancelled() {
@@ -409,19 +503,43 @@ impl Terminals {
         if self.stopped.load(Ordering::SeqCst) {
             return Err(Failure::new(
                 Code::InvalidState,
-                "Terminal system is shutting down",
+                "Process manager is shutting down",
                 "Reconnect after the executor restarts.",
+            ));
+        }
+        if !a.args.is_empty() && a.program.is_none() {
+            return Err(Failure::invalid("`args` requires `program` in proc_open"));
+        }
+        if a.program.is_some() && (a.command.is_some() || a.argv.is_some()) {
+            return Err(Failure::invalid(
+                "Provide only one of `command`, `argv`, or `program`",
+            ));
+        }
+        if a.command.is_some() && a.argv.is_some() {
+            return Err(Failure::invalid(
+                "Provide either `command` or `argv`, not both",
+            ));
+        }
+        if let Some(prog) = a.program.take() {
+            let mut argv = Vec::with_capacity(1 + a.args.len());
+            argv.push(prog);
+            argv.extend(std::mem::take(&mut a.args));
+            a.argv = Some(argv);
+        }
+        if !a.pty && a.command.is_none() && a.argv.is_none() {
+            return Err(Failure::invalid(
+                "Piped proc_open (pty: false) requires `command`, `argv`, or `program`",
             ));
         }
         a.cwd = None;
         let caller_id = a.operation_id.is_some();
         let id = a.operation_id.take().unwrap_or_else(Uuid::new_v4);
-        let fingerprint = hash(&serde_json::to_vec(&(owner, cwd, &a)).expect("terminal args"));
+        let fingerprint = hash(&serde_json::to_vec(&(owner, cwd, &a)).expect("proc_open args"));
         let mut sessions = lock_or_recover(&self.sessions);
         if self.stopped.load(Ordering::SeqCst) {
             return Err(Failure::new(
                 Code::InvalidState,
-                "Terminal system is shutting down",
+                "Process manager is shutting down",
                 "Reconnect after restart.",
             ));
         }
@@ -432,7 +550,7 @@ impl Terminals {
             }
             if r.fingerprint != fingerprint {
                 return Err(Failure::conflict(
-                    "Terminal operation_id belongs to different arguments",
+                    "proc_open operation_id belongs to different arguments",
                 ));
             }
             return Ok(r.clone());
@@ -443,9 +561,40 @@ impl Terminals {
         self.check_quota(&sessions, owner)?;
         let rows = a.rows.map(|n| n.get() as u16).unwrap_or(24);
         let cols = a.cols.map(|n| n.get() as u16).unwrap_or(100);
-        let (program, command) = self.build_command(cwd, &a)?;
+
+        let (program, pty_command) = if a.pty {
+            let (prog, cmd) = self.build_pty_command(cwd, &a)?;
+            (prog, Some(cmd))
+        } else {
+            Self::validate_env_and_cwd(cwd, &a.env)?;
+            if let Some(argv) = &a.argv {
+                if argv.is_empty()
+                    || argv.len() > 128
+                    || argv.iter().any(|s| s.contains('\0'))
+                    || argv[0].is_empty()
+                    || argv.iter().map(String::len).sum::<usize>() > 24000
+                {
+                    return Err(Failure::invalid("Invalid argv for proc_open"));
+                }
+                (argv[0].clone(), None)
+            } else {
+                let cmd_str = a.command.as_deref().unwrap_or("");
+                if cmd_str.contains('\0') {
+                    return Err(Failure::invalid("command must not contain NUL bytes"));
+                }
+                let effective_shell = a.shell.unwrap_or(self.limits.default_shell);
+                let prog = if cfg!(windows) {
+                    effective_shell.resolve().as_str().to_owned()
+                } else {
+                    "bash".to_owned()
+                };
+                (prog, None)
+            }
+        };
+
         let record = Record {
             terminal_id: id,
+            pty: a.pty,
             owner: owner.into(),
             cwd: crate::util::clean_path(cwd),
             program,
@@ -463,9 +612,9 @@ impl Terminals {
             fingerprint,
             close_reason: None,
             caller_id,
+            screen: None,
+            stream: None,
         };
-        // Register under the lock so duplicate operation_id and quota checks see this
-        // terminal, but persist and spawn without holding the shared sessions lock.
         let s = Session::new(
             self.root.clone(),
             record,
@@ -473,7 +622,7 @@ impl Terminals {
         );
         sessions.insert(id, s.clone());
         drop(sessions);
-        // The durable reservation precedes process creation, so a crash never replays an open.
+
         let initial_save = {
             let _save = lock_or_recover(&s.save_lock);
             let snapshot = lock_or_recover(&s.record).clone();
@@ -503,7 +652,20 @@ impl Terminals {
             });
             return Err(cancel_err());
         }
-        if let Err(e) = spawn(s.clone(), command, rows, cols, &self.limits.exec_limits) {
+        let spawn_res = if let Some(cmd) = pty_command {
+            spawn(s.clone(), cmd, rows, cols, &self.limits.exec_limits)
+        } else {
+            spawn_piped(
+                s.clone(),
+                cwd,
+                a.command.as_deref(),
+                a.argv.as_deref(),
+                &a.env,
+                a.shell.unwrap_or(self.limits.default_shell),
+                &self.limits.exec_limits,
+            )
+        };
+        if let Err(e) = spawn_res {
             s.close(State::Interrupted);
             s.update(|r| {
                 r.state = State::Interrupted;
@@ -511,12 +673,38 @@ impl Terminals {
                 r.error = Some(e);
                 r.output_closed = true;
             });
+            s.mark_output_drained();
+            s.mark_exited();
+        } else if !cancelled() {
+            // Catch immediate crash / fast-exit processes (piped or PTY) and attach drained output
+            // so the caller sees error text immediately without an empty `state: "exited"`.
+            let _ = s.wait_exited(Duration::from_millis(120));
         }
         if cancelled() {
             s.close(State::Closed);
             return Err(cancel_err());
         }
-        let record = lock_or_recover(&s.record).clone();
+        let mut record = lock_or_recover(&s.record).clone();
+        if !record.state.active() {
+            let _ = s.wait_output_drained(Duration::from_millis(500));
+            record = lock_or_recover(&s.record).clone();
+            if let Some(o) = lock_or_recover(&s.output).as_mut()
+                && o.end() > 0
+            {
+                if record.pty {
+                    record.screen = o
+                        .screen(None, 0, record.rows.min(120), 0)
+                        .ok()
+                        .flatten()
+                        .map(Box::new);
+                } else {
+                    record.stream = o
+                        .stream_encoded(0, 12000, crate::types::OutputEncoding::Text)
+                        .ok()
+                        .map(Box::new);
+                }
+            }
+        }
         Ok(record)
     }
 }

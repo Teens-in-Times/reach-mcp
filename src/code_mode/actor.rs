@@ -1,34 +1,36 @@
-//! Cell actor lifecycle, event-loop dispatch, and structured cleanup guard.
+//! Cell actor lifecycle, event-loop dispatch, spill-to-store, live tail, and structured cleanup guard.
 use crate::{
     audit::telemetry::CellOutcome,
     auth::Principal,
     code_mode::{
         common, host_bridge,
         nested_call::{
-            NestedToolCall, cancel_background_shells, collect_terminal_bg_shells,
-            execute_nested_tool_call, record_audit_sync, try_reserve_bytes,
+            NestedToolCall, execute_nested_tool_call, record_audit_sync, try_reserve_bytes,
         },
         output::OutputBuffer,
-        store::{StoreRegistry, merge_store},
+        store::{StoreRegistry, merge_store, spill_text_entry},
         types::{
-            ActorRequest, CellHandle, CellOutput, CellStatus, CodeModeHost,
-            MAX_INFLIGHT_TOOLS_PER_CELL, PendingObserver, TERMINAL_GRACE_TTL, TaskTracker,
-            TerminalState,
+            ActorRequest, CellHandle, CellOutput, CellStatus, CellSummary, CodeModeHost,
+            MAX_INFLIGHT_TOOLS_PER_CELL, MAX_RECENT_CLOSED_CELLS, PendingObserver,
+            TERMINAL_GRACE_TTL, TaskTracker, TerminalState, encode_cell_status,
         },
     },
+    process::{LiveTail, LiveTailSnapshot},
     util::lock_or_recover,
 };
 use serde_json::value::RawValue;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 use tokio::sync::{Semaphore, mpsc as tokio_mpsc, oneshot};
+
+const LIVE_TAIL_DELTA_BYTES: usize = 1024;
 
 /// Ensures the JS runtime and any tracked in-flight/queued tasks are always terminated/cancelled
 /// even if `run_cell_actor` is cancelled or panics.
@@ -94,46 +96,21 @@ pub(super) struct CellActorArgs {
     pub(super) initial_observer: PendingObserver,
     pub(super) cell_lifetime: Duration,
     pub(super) cells: Arc<Mutex<HashMap<String, CellHandle>>>,
+    pub(super) recent_closed: Arc<Mutex<VecDeque<(String, CellSummary)>>>,
+    pub(super) cell_status: Arc<AtomicU8>,
+    pub(super) started_at: tokio::time::Instant,
     pub(super) stores: Arc<Mutex<StoreRegistry>>,
     pub(super) global_tool_slots: Arc<Semaphore>,
 }
 
-fn deliver_yielded(
-    cell_id: &str,
-    hand: &dyn CodeModeHost,
-    out: &mut OutputBuffer,
-    obs: PendingObserver,
-    cell_id_delivered: &mut bool,
-) -> bool {
-    if obs.reply.is_closed() {
-        return *cell_id_delivered;
-    }
-    let (items, truncated) = out.drain(obs.max_tokens);
-    match obs.reply.send(CellOutput {
-        cell_id: cell_id.to_owned(),
-        status: CellStatus::Yielded,
-        wall_time_ms: obs.started.elapsed().as_millis() as u64,
-        items,
-        error: None,
-        truncated,
-        background_shell_tasks: Vec::new(),
-    }) {
-        Ok(()) => {
-            *cell_id_delivered = true;
-            hand.audit()
-                .telemetry()
-                .record_cell_outcome(CellOutcome::Yielded, truncated);
-            true
-        }
-        Err(unsent) => {
-            if !*cell_id_delivered {
-                // Caller disconnected before ever receiving `cell_id`; do not leak quota.
-                return false;
-            }
-            out.restore_front(unsent.items);
-            true
-        }
-    }
+fn items_byte_len(items: &[common::OutputItem]) -> usize {
+    items
+        .iter()
+        .map(|i| match i {
+            common::OutputItem::Text { text } => text.len(),
+            common::OutputItem::Image { bytes, .. } => *bytes,
+        })
+        .sum()
 }
 
 struct CellActor {
@@ -146,6 +123,9 @@ struct CellActor {
     allowed_mask: u64,
     cmd_tx: common::RuntimeSender,
     yield_queued: Arc<AtomicBool>,
+    recent_closed: Arc<Mutex<VecDeque<(String, CellSummary)>>>,
+    cell_status: Arc<AtomicU8>,
+    started_at: tokio::time::Instant,
     stores: Arc<Mutex<StoreRegistry>>,
     global_tool_slots: Arc<Semaphore>,
     active_tasks: Arc<Mutex<TaskTracker>>,
@@ -156,7 +136,7 @@ struct CellActor {
     reply_budget_kib: usize,
     reply_sem: Arc<Semaphore>,
     inflight_reply_kib: Arc<Mutex<HashMap<String, usize>>>,
-    running_shell_tasks: Arc<Mutex<Vec<String>>>,
+    active_live_tail: Arc<Mutex<Vec<Arc<LiveTail>>>>,
     out: OutputBuffer,
     observer: Option<PendingObserver>,
     terminal: Option<TerminalState>,
@@ -200,6 +180,9 @@ impl CellActor {
             allowed_mask: args.allowed_mask,
             cmd_tx: args.cmd_tx,
             yield_queued: args.yield_queued,
+            recent_closed: args.recent_closed,
+            cell_status: args.cell_status,
+            started_at: args.started_at,
             stores: args.stores,
             global_tool_slots: args.global_tool_slots,
             active_tasks,
@@ -210,7 +193,7 @@ impl CellActor {
             reply_budget_kib,
             reply_sem: Arc::new(Semaphore::new(reply_budget_kib)),
             inflight_reply_kib: Arc::new(Mutex::new(HashMap::new())),
-            running_shell_tasks: Arc::new(Mutex::new(Vec::new())),
+            active_live_tail: Arc::new(Mutex::new(Vec::new())),
             out: OutputBuffer::default(),
             observer: Some(args.initial_observer),
             terminal: None,
@@ -223,11 +206,120 @@ impl CellActor {
         (actor, args.event_rx, args.req_rx)
     }
 
+    fn drain_with_spill(&mut self, max_tokens: usize) -> (Vec<common::OutputItem>, bool) {
+        let stores = Arc::clone(&self.stores);
+        let store_key = self.store_key.clone();
+        let hand = Arc::clone(&self.hand);
+        let inject_tx = self.terminal.is_none().then(|| self.cmd_tx.clone());
+        let mut cb = move |raw: &str| {
+            let (key, val, bytes) = spill_text_entry(&stores, &store_key, raw)?;
+            hand.audit().telemetry().record_spill_to_store();
+            if let Some(ref tx) = inject_tx {
+                tx.send_inject_spill_nonblocking(key.clone(), val, bytes);
+            }
+            Some(key)
+        };
+        self.out.drain(max_tokens, Some(&mut cb))
+    }
+
+    fn snapshot_live_tail(&self) -> Option<LiveTailSnapshot> {
+        let tails: Vec<Arc<LiveTail>> = lock_or_recover(&self.active_live_tail).clone();
+        if tails.is_empty() {
+            return None;
+        }
+        let mut combined_delta = String::new();
+        let mut first_warning = None;
+        let mut max_elapsed = 0u64;
+        let mut sum_bytes = 0u64;
+        let per_budget = (LIVE_TAIL_DELTA_BYTES / tails.len()).max(128);
+        for lt in &tails {
+            let snap = lt.read_delta(per_budget);
+            max_elapsed = max_elapsed.max(snap.elapsed_ms);
+            sum_bytes = sum_bytes.saturating_add(snap.total_bytes);
+            if let Some(d) = snap.delta {
+                if !combined_delta.is_empty() {
+                    combined_delta.push('\n');
+                }
+                combined_delta.push_str(&d);
+            }
+            if first_warning.is_none() {
+                first_warning = snap.idle_warning;
+            }
+        }
+        if combined_delta.len() > LIVE_TAIL_DELTA_BYTES {
+            let mut end = LIVE_TAIL_DELTA_BYTES;
+            while end > 0 && !combined_delta.is_char_boundary(end) {
+                end -= 1;
+            }
+            combined_delta.truncate(end);
+        }
+        let delta = (!combined_delta.is_empty()).then_some(combined_delta);
+        let idle_warning = first_warning;
+        if delta.is_some() || idle_warning.is_some() {
+            Some(LiveTailSnapshot {
+                elapsed_ms: max_elapsed,
+                total_bytes: sum_bytes,
+                delta,
+                idle_warning,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn deliver_yielded(&mut self, obs: PendingObserver) -> bool {
+        if obs.reply.is_closed() {
+            return self.cell_id_delivered;
+        }
+        let (items, truncated) = self.drain_with_spill(obs.max_tokens);
+        let bytes = items_byte_len(&items);
+        let live_tail = self.snapshot_live_tail();
+        match obs.reply.send(CellOutput {
+            cell_id: self.cell_id.clone(),
+            status: CellStatus::Yielded,
+            wall_time_ms: obs.started.elapsed().as_millis() as u64,
+            items,
+            error: None,
+            truncated,
+            live_tail,
+        }) {
+            Ok(()) => {
+                self.cell_id_delivered = true;
+                let tel = self.hand.audit().telemetry();
+                tel.record_cell_output_bytes((bytes) as u64);
+                tel.record_cell_outcome(CellOutcome::Yielded, truncated);
+                true
+            }
+            Err(unsent) => {
+                if !self.cell_id_delivered {
+                    return false;
+                }
+                self.out.restore_front(unsent.items);
+                true
+            }
+        }
+    }
+
     fn record_terminal_outcome(&mut self, status: CellStatus, truncated: bool) {
         if self.outcome_recorded {
             return;
         }
         self.outcome_recorded = true;
+        self.cell_status
+            .store(encode_cell_status(status), Ordering::Release);
+        let mut closed = lock_or_recover(&self.recent_closed);
+        if closed.len() >= MAX_RECENT_CLOSED_CELLS {
+            closed.pop_front();
+        }
+        closed.push_back((
+            self.store_key.clone(),
+            CellSummary {
+                id: self.cell_id.clone(),
+                status,
+                wall_time_ms: self.started_at.elapsed().as_millis() as u64,
+            },
+        ));
+        drop(closed);
         let outcome = match status {
             CellStatus::Completed => CellOutcome::Completed,
             CellStatus::Failed => CellOutcome::Failed,
@@ -265,24 +357,24 @@ impl CellActor {
         if obs.reply.is_closed() {
             return !self.cell_id_delivered;
         }
-        let (items, truncated) = self.out.drain(obs.max_tokens);
-        let bg = collect_terminal_bg_shells(
-            term.status,
-            self.hand.as_ref(),
-            &self.initial_principal.id,
-            &self.running_shell_tasks,
-        );
         let term_status = term.status;
+        let term_error = term.error.clone();
+        let (items, truncated) = self.drain_with_spill(obs.max_tokens);
+        let bytes = items_byte_len(&items);
         match obs.reply.send(CellOutput {
             cell_id: self.cell_id.clone(),
             status: term_status,
             wall_time_ms: obs.started.elapsed().as_millis() as u64,
             items,
-            error: term.error.clone(),
+            error: term_error,
             truncated,
-            background_shell_tasks: bg,
+            live_tail: None,
         }) {
             Ok(()) => {
+                self.hand
+                    .audit()
+                    .telemetry()
+                    .record_cell_output_bytes((bytes) as u64);
                 self.record_terminal_outcome(term_status, truncated);
                 true
             }
@@ -299,26 +391,31 @@ impl CellActor {
     fn handle_deadline_expired(&mut self) {
         self.abort_tools();
         self.guard.stop_runtime_and_tasks();
-        if self.terminal.is_none() {
-            cancel_background_shells(
-                self.hand.as_ref(),
-                &self.initial_principal.id,
-                &self.running_shell_tasks,
-            );
-        }
         let mut was_truncated = false;
-        if let Some(obs) = self.observer.take() {
-            let (items, truncated) = self.out.drain(obs.max_tokens);
+        if let Some(obs) = self.observer.take()
+            && !obs.reply.is_closed()
+        {
+            let (items, truncated) = self.drain_with_spill(obs.max_tokens);
+            let bytes = items_byte_len(&items);
             was_truncated = truncated;
-            let _ = obs.reply.send(CellOutput {
-                cell_id: self.cell_id.clone(),
-                status: CellStatus::Terminated,
-                wall_time_ms: obs.started.elapsed().as_millis() as u64,
-                items,
-                error: Some("Cell exceeded maximum 10-minute lifetime".to_string()),
-                truncated,
-                background_shell_tasks: Vec::new(),
-            });
+            if obs
+                .reply
+                .send(CellOutput {
+                    cell_id: self.cell_id.clone(),
+                    status: CellStatus::Terminated,
+                    wall_time_ms: obs.started.elapsed().as_millis() as u64,
+                    items,
+                    error: Some("Cell exceeded maximum 10-minute lifetime".to_string()),
+                    truncated,
+                    live_tail: None,
+                })
+                .is_ok()
+            {
+                self.hand
+                    .audit()
+                    .telemetry()
+                    .record_cell_output_bytes((bytes) as u64);
+            }
         }
         let final_status = self
             .terminal
@@ -333,7 +430,6 @@ impl CellActor {
             Some(common::RuntimeEvent::OutputTruncated) => self.out.mark_truncated(),
             Some(common::RuntimeEvent::YieldRequested) => {
                 self.yield_queued.store(false, Ordering::Release);
-                // Ignore stale yield requests when nobody is currently observing.
                 if self.observer.is_some() {
                     self.yield_pending = true;
                 }
@@ -352,7 +448,11 @@ impl CellActor {
             Some(common::RuntimeEvent::Result {
                 stored_writes,
                 error_text,
-            }) => self.handle_runtime_result(stored_writes, error_text).await,
+                spill_reads,
+            }) => {
+                self.handle_runtime_result(stored_writes, error_text, spill_reads)
+                    .await
+            }
             ev @ (Some(common::RuntimeEvent::ThreadPanicked)
             | Some(common::RuntimeEvent::WorkerFailed(_))
             | None) => self.handle_runtime_failure(ev),
@@ -409,14 +509,9 @@ impl CellActor {
             );
             return;
         };
-        let obs_deadline = if op_name == "Shell" {
-            self.observer.as_ref().map(|obs| obs.deadline)
-        } else {
-            None
-        };
         let is_durable_task = matches!(
             op_name.as_str(),
-            "Shell" | "Edit" | "Write" | "ApplyPatch" | "Delete" | "Rename" | "Recover"
+            "Edit" | "Write" | "ApplyPatch" | "Delete" | "Rename" | "Recover"
         );
         let call = NestedToolCall {
             id,
@@ -437,8 +532,7 @@ impl CellActor {
             tasks: Arc::clone(&self.active_tasks),
             cancelled: Arc::clone(&self.tools_cancelled),
             default_cwd: self.cell_cwd.clone(),
-            obs_deadline,
-            bg_shells: Arc::clone(&self.running_shell_tasks),
+            active_live_tail: Arc::clone(&self.active_live_tail),
             is_durable_task,
         };
         self.tool_tasks.retain(|t| !t.is_finished());
@@ -452,7 +546,14 @@ impl CellActor {
         &mut self,
         stored_writes: Vec<common::StoredWrite>,
         error_text: Option<String>,
+        spill_reads: u64,
     ) {
+        if spill_reads > 0 {
+            self.hand
+                .audit()
+                .telemetry()
+                .record_spill_reads(spill_reads);
+        }
         if !stored_writes.is_empty() {
             let still_valid = self
                 .hand
@@ -474,12 +575,15 @@ impl CellActor {
         } else {
             self.guard.stop_runtime_and_tasks();
         }
+        let status = if error_text.is_some() {
+            CellStatus::Failed
+        } else {
+            CellStatus::Completed
+        };
+        self.cell_status
+            .store(encode_cell_status(status), Ordering::Release);
         self.terminal = Some(TerminalState {
-            status: if error_text.is_some() {
-                CellStatus::Failed
-            } else {
-                CellStatus::Completed
-            },
+            status,
             error: error_text,
             at: tokio::time::Instant::now(),
         });
@@ -496,6 +600,8 @@ impl CellActor {
         };
         self.abort_tools();
         self.guard.stop_runtime_and_tasks();
+        self.cell_status
+            .store(encode_cell_status(CellStatus::Failed), Ordering::Release);
         self.terminal = Some(TerminalState {
             status: CellStatus::Failed,
             error: Some(msg),
@@ -531,24 +637,24 @@ impl CellActor {
         let started = tokio::time::Instant::now();
         if let Some(ref term) = self.terminal {
             if !reply.is_closed() {
-                let (items, truncated) = self.out.drain(max_tokens);
-                let bg = collect_terminal_bg_shells(
-                    term.status,
-                    self.hand.as_ref(),
-                    &self.initial_principal.id,
-                    &self.running_shell_tasks,
-                );
                 let term_status = term.status;
+                let term_error = term.error.clone();
+                let (items, truncated) = self.drain_with_spill(max_tokens);
+                let bytes = items_byte_len(&items);
                 match reply.send(CellOutput {
                     cell_id: self.cell_id.clone(),
                     status: term_status,
                     wall_time_ms: 0,
                     items,
-                    error: term.error.clone(),
+                    error: term_error,
                     truncated,
-                    background_shell_tasks: bg,
+                    live_tail: None,
                 }) {
                     Ok(()) => {
+                        self.hand
+                            .audit()
+                            .telemetry()
+                            .record_cell_output_bytes((bytes) as u64);
                         self.record_terminal_outcome(term_status, truncated);
                         return true;
                     }
@@ -560,7 +666,9 @@ impl CellActor {
         if let Some(prev) = self.observer.take()
             && !prev.reply.is_closed()
         {
-            let (items, truncated) = self.out.drain(prev.max_tokens);
+            let (items, truncated) = self.drain_with_spill(prev.max_tokens);
+            let bytes = items_byte_len(&items);
+            let live_tail = self.snapshot_live_tail();
             match prev.reply.send(CellOutput {
                 cell_id: self.cell_id.clone(),
                 status: CellStatus::Yielded,
@@ -568,13 +676,12 @@ impl CellActor {
                 items,
                 error: None,
                 truncated,
-                background_shell_tasks: Vec::new(),
+                live_tail,
             }) {
                 Ok(()) => {
-                    self.hand
-                        .audit()
-                        .telemetry()
-                        .record_cell_outcome(CellOutcome::Yielded, truncated);
+                    let tel = self.hand.audit().telemetry();
+                    tel.record_cell_output_bytes((bytes) as u64);
+                    tel.record_cell_outcome(CellOutcome::Yielded, truncated);
                 }
                 Err(unsent) => self.out.restore_front(unsent.items),
             }
@@ -592,13 +699,6 @@ impl CellActor {
     fn handle_terminate(&mut self, max_tokens: usize, reply: Option<oneshot::Sender<CellOutput>>) {
         self.abort_tools();
         self.guard.stop_runtime_and_tasks();
-        if self.terminal.is_none() {
-            cancel_background_shells(
-                self.hand.as_ref(),
-                &self.initial_principal.id,
-                &self.running_shell_tasks,
-            );
-        }
         let (status, error) = match &self.terminal {
             Some(term) => (term.status, term.error.clone()),
             None => (CellStatus::Terminated, None),
@@ -611,28 +711,31 @@ impl CellActor {
                 items: Vec::new(),
                 error: error.clone(),
                 truncated: false,
-                background_shell_tasks: Vec::new(),
+                live_tail: None,
             });
         }
         let mut was_truncated = false;
         if let Some(reply) = reply {
-            let (items, truncated) = self.out.drain(max_tokens);
+            let (items, truncated) = self.drain_with_spill(max_tokens);
+            let bytes = items_byte_len(&items);
             was_truncated = truncated;
-            let bg = collect_terminal_bg_shells(
-                status,
-                self.hand.as_ref(),
-                &self.initial_principal.id,
-                &self.running_shell_tasks,
-            );
-            let _ = reply.send(CellOutput {
-                cell_id: self.cell_id.clone(),
-                status,
-                wall_time_ms: 0,
-                items,
-                error,
-                truncated,
-                background_shell_tasks: bg,
-            });
+            if reply
+                .send(CellOutput {
+                    cell_id: self.cell_id.clone(),
+                    status,
+                    wall_time_ms: 0,
+                    items,
+                    error,
+                    truncated,
+                    live_tail: None,
+                })
+                .is_ok()
+            {
+                self.hand
+                    .audit()
+                    .telemetry()
+                    .record_cell_output_bytes((bytes) as u64);
+            }
         }
         self.record_terminal_outcome(status, was_truncated);
     }
@@ -652,13 +755,10 @@ impl CellActor {
         let mut sleep_elapsed = false;
 
         loop {
-            // 1. Always deliver an already-reached terminal state to an attached observer first.
             if self.try_deliver_terminal() {
                 break;
             }
 
-            // 2. Check hard lifetime / terminal grace TTL BEFORE flushing `yield_pending` so a cell
-            //    at its deadline returns `Terminated` (+ error) instead of `Yielded` + `NotFound`.
             let now = tokio::time::Instant::now();
             let effective_deadline = self.effective_deadline();
             if now >= effective_deadline {
@@ -666,18 +766,11 @@ impl CellActor {
                 break;
             }
 
-            // 3. Flush observer if `yield_control()` was requested while observing.
             if self.yield_pending
                 && let Some(obs) = self.observer.take()
             {
                 self.yield_pending = false;
-                if !deliver_yielded(
-                    &self.cell_id,
-                    self.hand.as_ref(),
-                    &mut self.out,
-                    obs,
-                    &mut self.cell_id_delivered,
-                ) {
+                if !self.deliver_yielded(obs) {
                     self.abort_tools();
                     break;
                 }
@@ -711,21 +804,18 @@ impl CellActor {
                 }, if self.observer.is_some() => {
                     self.observer = None;
                     if !self.cell_id_delivered {
-                        // Initial caller disconnected before ever receiving `cell_id`; do not leak quota.
                         self.abort_tools();
                         break;
                     }
                 }
                 () = &mut sleep, if !sleep_elapsed => {
                     sleep_elapsed = true;
-                    // If the hard lifetime or grace TTL fired, let the top of the loop emit
-                    // `Terminated` (+ error) rather than falsely returning `Yielded`.
                     if tokio::time::Instant::now() >= effective_deadline {
                         continue;
                     }
                     if let Some(obs) = self.observer.take() {
                         self.yield_pending = false;
-                        if !deliver_yielded(&self.cell_id, self.hand.as_ref(), &mut self.out, obs, &mut self.cell_id_delivered) {
+                        if !self.deliver_yielded(obs) {
                             self.abort_tools();
                             break;
                         }

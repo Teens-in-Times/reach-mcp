@@ -126,9 +126,10 @@ async fn code_mode_cwd_isolation_inputs_proxy_and_tasks_limit_contracts() {
         .wait(
             &p_live,
             WaitArgs {
-                cell_id: yielded.cell_id,
-                yield_time_ms: Some(5000),
+                id: Some(yielded.cell_id),
+                wait_ms: Some(5000),
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -154,7 +155,7 @@ async fn code_mode_cwd_isolation_inputs_proxy_and_tasks_limit_contracts() {
     );
 
     // 4. inputs array keys, null-prototype Proxy handler, ReferenceError, JSON.stringify, await.
-    let entries = vec![
+    let entries: Vec<InputEntry> = vec![
         (".env.local", "K=V"),
         ("v1.compat.js", "export default 1;"),
         ("src/app.py", "print('hi')"),
@@ -173,7 +174,7 @@ async fn code_mode_cwd_isolation_inputs_proxy_and_tasks_limit_contracts() {
             &p,
             true,
             ExecArgs {
-                inputs: entries,
+                inputs: entries.into(),
                 code: r#"
                     const origHas = Object.prototype.has;
                     Object.prototype.has = () => true;
@@ -244,7 +245,7 @@ async fn code_mode_cwd_isolation_inputs_proxy_and_tasks_limit_contracts() {
             p.clone(),
             true,
             ExecArgs {
-                inputs: vec![
+                inputs: crate::code_mode::InputsArg::from(vec![
                     InputEntry {
                         key: "a.txt".into(),
                         value: "1".into(),
@@ -253,7 +254,7 @@ async fn code_mode_cwd_isolation_inputs_proxy_and_tasks_limit_contracts() {
                         key: "a.txt".into(),
                         value: "2".into(),
                     },
-                ],
+                ]),
                 code: "text(1);".into(),
                 ..Default::default()
             },
@@ -262,27 +263,7 @@ async fn code_mode_cwd_isolation_inputs_proxy_and_tasks_limit_contracts() {
         .unwrap_err();
     assert_eq!(dup.code, Code::InvalidArguments);
 
-    // 5. Tasks.limit accepts 1 and 200, rejects 0 and 201.
-    assert!(
-        h.hand
-            .execute_for(&p, "Tasks", json!({ "limit": 1 }))
-            .await
-            .is_ok()
-    );
-    assert!(
-        h.hand
-            .execute_for(&p, "Tasks", json!({ "limit": 200 }))
-            .await
-            .is_ok()
-    );
-    assert_eq!(
-        h.call_err(&p, "Tasks", json!({ "limit": 0 })).await.code,
-        Code::InvalidArguments
-    );
-    assert_eq!(
-        h.call_err(&p, "Tasks", json!({ "limit": 201 })).await.code,
-        Code::InvalidArguments
-    );
+    // 5. Inner Tasks op removed in v2.0 (replaced by outer Wait() with no id).
 }
 
 #[tokio::test]
@@ -300,10 +281,7 @@ async fn authorization_roots_and_recovery_ownership_contracts() {
 
     // 1. Read-only principal denied on all mutating/exec operations.
     let denied_calls = [
-        (
-            "Write",
-            json!({ "path": "x.txt", "mode": "create", "content": "x" }),
-        ),
+        ("Write", json!({ "path": "x.txt", "content": "x" })),
         (
             "Edit",
             json!({ "path": "inside.txt", "old_string": "hello", "new_string": "bye", "expected_sha256": "000000000000" }),
@@ -319,7 +297,7 @@ async fn authorization_roots_and_recovery_ownership_contracts() {
             "Recover",
             json!({ "source_task_id": "00000000-0000-0000-0000-000000000000" }),
         ),
-        ("Shell", json!({ "command": "echo hi" })),
+        ("Sh", json!({ "command": "echo hi" })),
     ];
     for (op, args) in denied_calls {
         let err = h.call_err(&ro, op, args).await;
@@ -332,19 +310,19 @@ async fn authorization_roots_and_recovery_ownership_contracts() {
             .execute_for(
                 &bob,
                 "Write",
-                json!({ "path": "bob.txt", "mode": "create", "content": "bob\n" }),
+                json!({ "path": "bob.txt", "content": "bob\n" }),
             )
             .await
             .unwrap(),
     );
-    let bob_w_id = bob_write["task_id"].as_str().unwrap().to_owned();
+    let bob_w_id = bob_write["id"].as_str().unwrap().to_owned();
     let bob_del = reply_json(
         &h.hand
             .execute_for(&bob, "Delete", json!({ "path": "bob.txt" }))
             .await
             .unwrap(),
     );
-    let bob_d_id = bob_del["task_id"].as_str().unwrap().to_owned();
+    let bob_d_id = bob_del["id"].as_str().unwrap().to_owned();
 
     for tid in [&bob_w_id, &bob_d_id] {
         assert_eq!(
@@ -358,8 +336,8 @@ async fn authorization_roots_and_recovery_ownership_contracts() {
                 &alice,
                 "Recover",
                 json!({
-                    "source_task_id": tid,
-                    "recovery": { "action": "restore", "versions": {} }
+                    "id": tid,
+                    "restore": true
                 }),
             )
             .await
@@ -375,10 +353,7 @@ async fn authorization_roots_and_recovery_ownership_contracts() {
     assert_eq!(read_sec.code, Code::PermissionDenied);
 
     for (op, args) in [
-        (
-            "Write",
-            json!({ "path": "../escape.txt", "mode": "create", "content": "x" }),
-        ),
+        ("Write", json!({ "path": "../escape.txt", "content": "x" })),
         ("Delete", json!({ "path": "../secret.txt" })),
         (
             "Delete",
@@ -431,7 +406,7 @@ async fn schema_and_chained_sha_invariants() {
         read_spec.ts_signature
     );
     assert!(
-        read_spec.full_ts_signature.contains("1..=4"),
+        read_spec.full_ts_signature.contains("depth?:number"),
         "{}",
         read_spec.full_ts_signature
     );
@@ -458,18 +433,18 @@ async fn schema_and_chained_sha_invariants() {
     assert!(cwd_desc.contains("existing"), "{cwd_desc}");
 
     let exec_desc = exec_tool.description.as_deref().unwrap();
-    assert!(exec_desc.contains("r.exit_code!==0"), "{exec_desc}");
-    assert!(exec_desc.contains("r.sha256"), "{exec_desc}");
+    assert!(exec_desc.contains("exit_code"), "{exec_desc}");
+    assert!(exec_desc.contains("sha256"), "{exec_desc}");
     assert!(exec_desc.contains("type EditOp"), "{exec_desc}");
     assert!(exec_desc.contains("type ShellRes"), "{exec_desc}");
     assert!(exec_desc.contains("type MutRes"), "{exec_desc}");
 
     let explore_desc = explore_tool.description.as_deref().unwrap();
-    assert!(explore_desc.contains("1..=4"), "{explore_desc}");
+    assert!(explore_desc.contains("depth?:number"), "{explore_desc}");
     assert!(explore_desc.contains("type FileEntry"), "{explore_desc}");
     assert!(!explore_desc.contains("rel_path"));
     assert!(!explore_desc.contains("type MutRes"));
-    assert!(!explore_desc.contains("type ShellRes"));
+    assert!(!explore_desc.contains("type ShRes"));
     assert!(!explore_desc.contains("delete("));
     assert!(!explore_desc.contains("rename("));
 
@@ -479,7 +454,7 @@ async fn schema_and_chained_sha_invariants() {
             .execute_for(
                 &full,
                 "Write",
-                json!({ "path": "chain.txt", "mode": "create", "content": "v1\r\n" }),
+                json!({ "path": "chain.txt", "content": "v1\r\n" }),
             )
             .await
             .unwrap(),
@@ -529,7 +504,7 @@ async fn schema_and_chained_sha_invariants() {
             .await
             .unwrap(),
     );
-    let del_id = d["task_id"].as_str().unwrap().to_owned();
+    let del_id = d["id"].as_str().unwrap().to_owned();
     assert!(!h.root.join("chain-moved.txt").exists());
 
     let insp = reply_json(
@@ -538,14 +513,14 @@ async fn schema_and_chained_sha_invariants() {
             .await
             .unwrap(),
     );
-    let abs_moved = insp["files"][0]["path"].as_str().unwrap().to_owned();
+    let _abs_moved = insp["files"][0]["path"].as_str().unwrap().to_owned();
     h.hand
         .execute_for(
             &full,
             "Recover",
             json!({
-                "source_task_id": del_id,
-                "recovery": { "action": "restore", "versions": { abs_moved: { "state": "absent" } } }
+                "id": del_id,
+                "restore": true
             }),
         )
         .await

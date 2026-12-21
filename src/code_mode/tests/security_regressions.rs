@@ -30,8 +30,8 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
             description: "List owned terminal sessions.".into(),
             read_only: true,
             cold: false,
-            ts_signature: "terminals(): Promise<{ terminals: TermRec[] }>".into(),
-            full_ts_signature: "terminals(): Promise<{ terminals: TermRec[] }>".into(),
+            ts_signature: "proc_open(a?:any): Promise<ProcRec>".into(),
+            full_ts_signature: "proc_open(a?:any): Promise<ProcRec>".into(),
             params: vec![],
         });
     }
@@ -41,7 +41,7 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
     assert!(exec_desc.contains("type ShellRes="), "{exec_desc}");
     assert!(exec_desc.contains("type MutRes="), "{exec_desc}");
     assert!(exec_desc.contains("type FileEntry="), "{exec_desc}");
-    assert!(exec_desc.contains("type TermRec="), "{exec_desc}");
+    assert!(exec_desc.contains("type ProcRec="), "{exec_desc}");
 
     // 1. Infinite recursion fails cleanly without crashing the host, and next cell still runs.
     for engine in engines {
@@ -56,7 +56,7 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
                 false,
                 ExecArgs {
                     code: "function f() { return f(); } f();".into(),
-                    yield_time_ms: Some(10_000),
+                    yield_ms: Some(10_000),
                     ..Default::default()
                 },
             )
@@ -103,7 +103,7 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
                     true,
                     ExecArgs {
                         code: (*code).into(),
-                        yield_time_ms: Some(10_000),
+                        yield_ms: Some(10_000),
                         ..Default::default()
                     },
                 )
@@ -244,7 +244,7 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
                         text("yield_flood_ok");
                     "#
                     .into(),
-                    yield_time_ms: Some(10_000),
+                    yield_ms: Some(10_000),
                     ..Default::default()
                 },
             )
@@ -260,9 +260,10 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
                 .wait(
                     &p,
                     WaitArgs {
-                        cell_id: final_cy.cell_id,
-                        yield_time_ms: Some(10_000),
+                        id: Some(final_cy.cell_id),
+                        wait_ms: Some(10_000),
                         max_output_tokens: None,
+                        ..Default::default()
                     },
                 )
                 .await
@@ -331,7 +332,7 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
                 false,
                 ExecArgs {
                     code: r#"await new Promise(r => setTimeout(r, 300)); text("a_done");"#.into(),
-                    yield_time_ms: Some(50),
+                    yield_ms: Some(50),
                     ..Default::default()
                 },
             )
@@ -372,7 +373,7 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
                         text("done");
                     "#
                     .into(),
-                    yield_time_ms: Some(50),
+                    yield_ms: Some(50),
                     ..Default::default()
                 },
             )
@@ -394,9 +395,10 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
             .wait(
                 &cred_a,
                 WaitArgs {
-                    cell_id: rev_cell.cell_id,
-                    yield_time_ms: Some(2_000),
+                    id: Some(rev_cell.cell_id),
+                    wait_ms: Some(2_000),
                     max_output_tokens: None,
+                    ..Default::default()
                 },
             )
             .await;
@@ -448,7 +450,7 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
                 false,
                 ExecArgs {
                     code: "await new Promise(() => {});".into(),
-                    yield_time_ms: Some(15_000),
+                    yield_ms: Some(15_000),
                     ..Default::default()
                 },
             )
@@ -544,7 +546,7 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
                         }));
                     "#
                     .into(),
-                    yield_time_ms: Some(10_000),
+                    yield_ms: Some(10_000),
                     ..Default::default()
                 },
             )

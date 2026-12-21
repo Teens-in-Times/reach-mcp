@@ -509,6 +509,10 @@ fn drive_quickjs<'js>(
                     return;
                 }
             }
+            RuntimeCommand::InjectSpill { key, value, bytes } => {
+                state.borrow_mut().host.inject_spill(key, value, bytes);
+                continue;
+            }
         }
         if let Some(err_opt) = check_module_done(ctx, state, &module_promise, emit_return_fn) {
             state.borrow_mut().send_result(err_opt);

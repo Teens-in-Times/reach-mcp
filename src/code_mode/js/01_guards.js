@@ -5,6 +5,7 @@
   const emitText = globalThis.text;
   const emitImage = globalThis.image;
   const iteratorKey = Symbol.iterator;
+  const LEAN_FORMAT_SYM = Symbol("reach.lean_format");
   const apply = Reflect.apply;
   const construct = Reflect.construct;
   const reflectGet = Reflect.get;
@@ -295,6 +296,37 @@
   function formatArg(v) {
     if (typeof v === "string") return v;
     if (v === null || v === undefined || typeof v !== "object") return NativeString(v);
+    if (typeof v[LEAN_FORMAT_SYM] === "function") {
+      try {
+        const lean = apply(v[LEAN_FORMAT_SYM], v, []);
+        if (typeof lean === "string") return lean;
+      } catch {
+        // fall through to JSON.stringify
+      }
+    }
+    if (isArray(v) && v.length > 0) {
+      let allLean = true;
+      const parts = setPrototypeOf([], null);
+      for (let i = 0; i < v.length; i++) {
+        const el = v[i];
+        if (!el || typeof el !== "object" || typeof el[LEAN_FORMAT_SYM] !== "function") {
+          allLean = false;
+          break;
+        }
+        try {
+          const lean = apply(el[LEAN_FORMAT_SYM], el, []);
+          if (typeof lean !== "string") {
+            allLean = false;
+            break;
+          }
+          parts[parts.length] = lean;
+        } catch {
+          allLean = false;
+          break;
+        }
+      }
+      if (allLean) return apply(arrJoin, parts, ["\n\n"]);
+    }
     try {
       const s = jsonStringify(v);
       if (s !== undefined) return s;

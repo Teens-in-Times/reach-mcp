@@ -15,21 +15,15 @@ pub use crate::types::{DEFAULT_MAX_OUTPUT_TOKENS, MAX_MAX_OUTPUT_TOKENS, MIN_MAX
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolSpecEntry {
-    /// Original Reach operation name (e.g. `ApplyPatch`).
     pub op_name: String,
-    /// Normalized JS identifier on `globalThis.tools` (e.g. `apply_patch`).
     pub js_name: String,
     pub description: String,
     pub read_only: bool,
-    /// Cold-tier tools appear as a 1-line index in `Explore`/`Exec` and full docs via `help(name)`.
     #[serde(default)]
     pub cold: bool,
-    /// Compact TS signature (hoisted common params omitted) used in `Explore`/`Exec` prompts.
     pub ts_signature: String,
-    /// Full TS signature (including `cwd`, `preview`, `operation_id`) used by `help(name)` and `ALL_TOOLS`.
     #[serde(default)]
     pub full_ts_signature: String,
-    /// Logically ordered `(field_name, doc)` parameter descriptions for `help(name)` and `ALL_TOOLS`.
     #[serde(default)]
     pub params: Vec<(String, String)>,
 }
@@ -59,7 +53,7 @@ pub fn to_js_name(op_name: &str) -> String {
     out
 }
 
-/// Validate JavaScript source text and clamp explicit `yield_time_ms` / `max_output_tokens`.
+/// Validate JavaScript source text and clamp explicit `yield_ms` / `max_output_tokens`.
 pub fn parse_exec_source(
     input: &str,
     explicit_yield_ms: Option<u64>,
@@ -105,72 +99,38 @@ fn is_cold_op(op_name: &str) -> bool {
 fn cold_summary(op_name: &str) -> Option<&'static str> {
     let kind = OperationKind::from_name(op_name)?;
     match kind {
-        OperationKind::Info => Some("info (runtime/scopes/PTY)"),
-        OperationKind::Input => Some("input (pipe stdin)"),
-        OperationKind::Recover => Some("recover (inspect/restore file task)"),
-        OperationKind::Read
-        | OperationKind::ReadMany
-        | OperationKind::Glob
-        | OperationKind::Grep
-        | OperationKind::Shell
-        | OperationKind::Tasks
-        | OperationKind::Cancel
-        | OperationKind::Poll
-        | OperationKind::TerminalOpen
-        | OperationKind::TerminalRead
-        | OperationKind::TerminalInput
-        | OperationKind::TerminalResize
-        | OperationKind::TerminalClose
-        | OperationKind::Terminals
-        | OperationKind::Write
-        | OperationKind::Edit
-        | OperationKind::ApplyPatch
-        | OperationKind::Delete
-        | OperationKind::Rename => None,
+        OperationKind::ApplyPatch => Some("apply_patch"),
+        OperationKind::Recover => Some("recover (undo commit)"),
+        OperationKind::Info => Some("info (env/scopes/PTY)"),
+        _ => None,
     }
 }
 
-/// Compact TypeScript return shape for each Reach operation, aligned 1-to-1 with Stage 1 wire JSON.
+/// Compact TypeScript return shape for each Reach v2.0 operation.
 fn return_ts_type(kind: OperationKind) -> &'static str {
     match kind {
         OperationKind::Read => "FileEntry",
-        OperationKind::ReadMany => "{files:FileEntry[]}",
         OperationKind::Glob => {
             "{root:string;matches:{path:string}[];truncated?:boolean;skipped:number}"
         }
         OperationKind::Grep => {
-            "{root:string;matches:{path:string;line?:number;text?:string;line_truncated?:boolean;snippet?:string;enclosing_symbol?:string}[];file_hashes?:Record<string,string>;truncated?:boolean;skipped:number}"
+            "{root:string;matches:{path:string;line?:number;text?:string;snippet?:string;line_truncated?:boolean;enclosing_symbol?:string}[];file_hashes?:Record<string,string>;truncated?:boolean;skipped:number}"
         }
         OperationKind::Shell => "ShellRes",
-        OperationKind::Cancel => {
-            "{task_id:string;tool:string;status:string;not_started?:boolean;exit_code?:number;error?:Err}"
-        }
-        OperationKind::Tasks => {
-            "{tasks:{task_id:string;tool:string;cwd:string;status:string}[];total:number;cwd?:string}"
-        }
-        OperationKind::Poll => {
-            "{task_id:string;tool:string;status:string;exit_code?:number;output:{stdout:Page;stderr:Page};error_context?:ErrCtx[];hint?:string;error?:Err}"
-        }
-        OperationKind::Input => "{task_id:string;accepted_bytes:number;stdin_closed:boolean}",
-        OperationKind::Info => {
-            "{server:string;version:string;os:string;shell:string;available_shells:string[];default_cwd:string;path_mode:\"all\"|\"allow\"|\"deny\";roots:string[];denied_paths?:string[];prompt_mode:\"code\"|\"remote\";tool_surface:\"split\"|\"unified\";host_label?:string;principal:string;scopes:string[];js_engine:string;stateless_http:boolean;pty:boolean;terminal_backend:{available:boolean;implementation:string;alternate_screen:boolean;process_tree_owned_before_start:boolean;error?:string}}"
+        OperationKind::ProcOpen => "ProcRec",
+        OperationKind::ProcRead => "ProcReadRes",
+        OperationKind::ProcSend => {
+            "{id:string;delivery?:string;resized?:boolean;eof_sent?:boolean;state?:string;exit_code?:number;screen?:ProcScreen;stream?:ProcStream;error?:Err}"
         }
         OperationKind::Write
         | OperationKind::Edit
         | OperationKind::ApplyPatch
         | OperationKind::Delete
         | OperationKind::Rename => "MutRes",
-        OperationKind::Recover => {
-            "MutRes|{source_task_id:string;files:{path:string;before:any;proposed:any;current:any;matches_before:boolean;matches_proposed:boolean}[];recorded_receipt?:any}"
+        OperationKind::Recover => "MutRes|any",
+        OperationKind::Info => {
+            "{server:string;version:string;os:string;shell:string;available_shells:string[];default_cwd:string;path_mode:string;roots:string[];denied_paths?:string[];prompt_mode:string;tool_surface:string;host_label?:string;principal:string;scopes:string[];js_engine:string;stateless_http:boolean;pty:boolean;terminal_backend:any}"
         }
-        OperationKind::TerminalOpen
-        | OperationKind::TerminalResize
-        | OperationKind::TerminalClose => "TermRec",
-        OperationKind::TerminalRead => "{terminal:TermRec;screen?:any;stream?:any}",
-        OperationKind::TerminalInput => {
-            "{terminal_id:string;input_id:string;delivery:\"queued\"|\"written\"|\"unknown\";error?:Err}"
-        }
-        OperationKind::Terminals => "{terminals:TermRec[]}",
     }
 }
 
@@ -229,9 +189,9 @@ fn render_cold_index(out: &mut String, specs: &[ToolSpecEntry]) {
     }
 }
 
-const SHELL_TIP: &str = "- shell: prefer argv; omit wait_seconds for yield_time_ms. status:\"exited\": check r.exit_code!==0 & r.error_context; \"running\": emit r.task_id & r.live?.stdout_tail. Child trees die on exit (use terminal_open for daemons).\n";
-const MUTATION_TIP: &str = "- Mutations: 8+ hex sha256; return 16-hex r.sha256 & files[i].sha256. Pass multi-line text in outer inputs:[{key,value}] (INPUTS.<k>; no backtick/${} escaping); write/edit/delete reuse cached sha256 (incl. append).\n";
-const APPLY_PATCH_TIP: &str = "- apply_patch: *** Begin Patch (*** Add|Update|Delete File: <rel> [@<8+hex>], @@ [anchor], *** End Patch) or Unified Diff (needs expected_sha256 map).\n";
+const SHELL_TIP: &str = "- shell awaits exit (300s, string|argv[], >64KiB/quiet->load(\"_out_N\")); proc_open for daemons/PTYs (Wait/Cancel c_*/p_*).\n";
+const MUTATION_TIP: &str =
+    "- Mutate: cached sha256; edit path or atomic files[]; multiline text via inputs->INPUTS.\n";
 
 pub fn render_tool_description(
     tool_name: &str,
@@ -253,18 +213,12 @@ fn capability_tips(specs: &[ToolSpecEntry], allow_rw: bool) -> (String, bool) {
             || s.js_name == OperationKind::Edit.js_name()
             || s.js_name == OperationKind::ApplyPatch.js_name()
     });
-    let has_patch = specs
-        .iter()
-        .any(|s| s.js_name == OperationKind::ApplyPatch.js_name());
     let mut tips = String::new();
     if has_shell {
         tips.push_str(SHELL_TIP);
     }
     if has_mut {
         tips.push_str(MUTATION_TIP);
-    }
-    if has_patch {
-        tips.push_str(APPLY_PATCH_TIP);
     }
     (tips, has_mut)
 }
@@ -279,9 +233,9 @@ fn render_tools_ts_tail(
     let needs = AliasNeeds::for_specs(specs);
     needs.emit_into(out, already_emitted);
     let hoist_comment = if has_mut {
-        "// All tools accept optional cwd; file mutations also accept preview, operation_id.\n"
+        "// All: cwd?; mutations: preview?, operation_id?.\n"
     } else {
-        "// All tools accept optional cwd.\n"
+        "// All: cwd?.\n"
     };
     out.push_str(hoist_comment);
     if declare_inputs {
@@ -328,14 +282,11 @@ pub fn render_tool_description_with_env_and_mode(
     let env_line = if read_only {
         match default_cwd {
             Some(cwd) => format!(
-                "Read-only (no write/shell). Env ({mode_tag}): {}, cwd={}.\n",
+                "Read-only. Env ({mode_tag}): {}, cwd={}.\n",
                 std::env::consts::OS,
                 cwd.display()
             ),
-            None => format!(
-                "Read-only (no write/shell). Env ({mode_tag}): {}.\n",
-                std::env::consts::OS,
-            ),
+            None => format!("Read-only. Env ({mode_tag}): {}.\n", std::env::consts::OS),
         }
     } else {
         match default_cwd {
@@ -352,33 +303,25 @@ pub fn render_tool_description_with_env_and_mode(
             ),
         }
     };
-    let scope_line = "ESM JS sandbox (top-level await, Promise.all; no Node/fs/net/import).";
     let has_read = specs
         .iter()
         .any(|s| s.js_name == OperationKind::Read.js_name());
-    let has_read_many = specs
-        .iter()
-        .any(|s| s.js_name == OperationKind::ReadMany.js_name());
     let has_grep = specs
         .iter()
         .any(|s| s.js_name == OperationKind::Grep.js_name());
 
     let mut read_tips = String::new();
-    if has_read || has_read_many || has_grep {
+    if has_read || has_grep {
         let mut parts = Vec::new();
         if has_read {
-            parts.push("read: path:start-end, #Symbol, outline, raw");
-        }
-        if has_read_many {
-            parts.push("read_many: 48KiB cap (20 paths, 100 metadata_only), files[i].error");
+            parts.push("read: path:L1-L2, #Sym, dir/file outline, diff:true, Promise.all batch");
         }
         if has_grep {
-            parts.push("grep(context): m.snippet & 8-char file_hashes");
+            parts.push("grep(context): snippet+file_hashes");
         }
         let _ = writeln!(read_tips, "- {}.", parts.join("; "));
     }
     let (rw_tips, has_mut) = capability_tips(specs, !read_only);
-
     let store_scope = if tool_name == "Explore" {
         "Explore/Exec"
     } else {
@@ -386,13 +329,10 @@ pub fn render_tool_description_with_env_and_mode(
     };
     let mut out = format!(
         concat!(
-            "{env_line}{scope_line} Call tools.*; cwd is stateless & must exist. Rejects Error(.code,.recovery).\n",
-            "- Helpers: INPUTS (missing throws ReferenceError, 64/256B/8MiB); store(k,v)/load(k)/store_keys() across {store_scope}; text(...)/console.log; image({{data,mime_type}}|data:URI); help(name?).\n",
-            "{read_tips}{rw_tips}\n",
-            "```ts\n",
+            "{env_line}ESM JS (top-level await, Promise.all; no Node/fs/Buffer/process/import). tools.* return typed objects; top-level return auto-renders text (or text()/console.log); store/load/store_keys across {store_scope}; help(name?).\n",
+            "{read_tips}{rw_tips}```ts\n",
         ),
         env_line = env_line,
-        scope_line = scope_line,
         store_scope = store_scope,
         read_tips = read_tips,
         rw_tips = rw_tips,
@@ -401,8 +341,7 @@ pub fn render_tool_description_with_env_and_mode(
     out
 }
 
-/// Incremental `Exec` description when `Explore` is also exposed,
-/// avoiding duplicating the full sandbox preamble and read-only tool signatures.
+/// Incremental `Exec` description when `Explore` is also exposed.
 pub fn render_exec_incremental_description(
     rw_only_specs: &[ToolSpecEntry],
     ro_specs: &[ToolSpecEntry],
@@ -416,9 +355,8 @@ pub fn render_exec_incremental_description(
         .join(", ");
     let (rw_tips, has_mut) = capability_tips(rw_only_specs, true);
     let mut out = format!(
-        "Write/exec/terminal sandbox (shell={resolved_shell}); shares helpers/INPUTS/store & read-only tools.* declared in Explore ({ro_names}).\n\
-{rw_tips}\n\
-```ts\n"
+        "Write/exec (shell={resolved_shell}); shares helpers/INPUTS/store & Explore ({ro_names}).\n\
+{rw_tips}```ts\n"
     );
     let ro_needs = AliasNeeds::for_specs(ro_specs);
     render_tools_ts_tail(&mut out, rw_only_specs, has_mut, false, Some(&ro_needs));
@@ -429,11 +367,9 @@ pub fn render_wait_description() -> String {
     render_wait_description_for_surface(crate::types::ToolSurface::Split)
 }
 
-pub fn render_wait_description_for_surface(surface: crate::types::ToolSurface) -> String {
-    match surface {
-        crate::types::ToolSurface::Split => "Wait on yielded `Explore`/`Exec` cell for output/result. Call `Cancel({ cell_id })` to stop.".to_string(),
-        crate::types::ToolSurface::Unified => "Wait on yielded `Exec` cell for output/result. Call `Cancel({ cell_id })` to stop.".to_string(),
-    }
+pub fn render_wait_description_for_surface(_surface: crate::types::ToolSurface) -> String {
+    "Omit id to list active c_*/p_* (include_closed:true for history); pass id to wait/read."
+        .to_string()
 }
 
 #[cfg(test)]

@@ -41,17 +41,20 @@ fn read_reports_encoding_partial_failures_and_search_respects_ignores() {
     fs::write(d.path().join(".gitignore"), "ignored.txt\n").unwrap();
     fs::write(d.path().join("ignored.txt"), "two").unwrap();
     let policy = Policy::unrestricted_for_test(d.path());
-    let read_args =
-        serde_json::from_value(serde_json::json!({"paths":["a.txt","missing"],"limit":2})).unwrap();
-    let r = read_many(d.path(), &read_args, &policy).unwrap();
-    let ReadEntry::Text(first) = &r.files[0] else {
+    let read_args: ReadArgs =
+        serde_json::from_value(serde_json::json!({"path":"a.txt","limit":2})).unwrap();
+    let r = read_one(d.path(), &read_args, &policy).unwrap();
+    let ReadEntry::Text(first) = &r else {
         panic!("expected text")
     };
     assert!(matches!(first.encoding, Encoding::Utf8Bom));
     assert_eq!(first.line_endings, Some(LineEndingKind::Mixed));
     assert_eq!(first.next_offset, Some(3));
     assert_eq!(first.text, "1: one\n2: two");
-    assert!(matches!(&r.files[1],ReadEntry::Error(e)if e.error.code==Code::NotFound));
+    let missing_args: ReadArgs =
+        serde_json::from_value(serde_json::json!({"path":"missing","limit":2})).unwrap();
+    let err = read_one(d.path(), &missing_args, &policy).unwrap_err();
+    assert_eq!(err.code, Code::NotFound);
     let a = serde_json::from_value(serde_json::json!({"pattern":"two","glob":"*.txt"})).unwrap();
     let found = search(d.path(), Search::Grep(&a), &policy).unwrap();
     assert_eq!(found.matches.len(), 1);
@@ -59,19 +62,17 @@ fn read_reports_encoding_partial_failures_and_search_respects_ignores() {
 }
 #[test]
 fn create_append_replace_and_exact_edit_have_distinct_versioned_semantics() {
-    use crate::operation::WriteMode;
     let d = tempfile::tempdir().unwrap();
     let policy = Policy::unrestricted_for_test(d.path());
     let mut a: crate::operation::WriteArgs =
-        serde_json::from_value(serde_json::json!({"path":"a","mode":"create","content":"one\r\n"}))
-            .unwrap();
+        serde_json::from_value(serde_json::json!({"path":"a","content":"one\r\n"})).unwrap();
     assert!(
         changes::execute(&plan_write(d.path(), &a, &policy).unwrap(), false)
             .unwrap()
             .success
     );
     assert!(plan_write(d.path(), &a, &policy).is_err());
-    a.mode = Some(WriteMode::Append);
+    a.append = true;
     a.content = "two\r\n".into();
     a.expected_sha256 = Some(hash(b"stale"));
     assert_eq!(
@@ -86,7 +87,7 @@ fn create_append_replace_and_exact_edit_have_distinct_versioned_semantics() {
     assert_eq!(fs::read(d.path().join("a")).unwrap(), b"ONE\r\ntwo\r\n");
     fs::write(d.path().join("utf16"), [0xff, 0xfe, 65, 0]).unwrap();
     a.path = "utf16".into();
-    a.mode = Some(WriteMode::Replace);
+    a.append = false;
     a.content = "bad".into();
     a.expected_sha256 = Some(hash(&[0xff, 0xfe, 65, 0]));
     assert_eq!(
@@ -149,10 +150,10 @@ fn read_inline_ranges_batch_edit_and_grep_context_work() {
     fs::write(d.path().join("secret.log"), "needle in ignored\n").unwrap();
     let body = "line1\r\nline2\r\nneedle_a\r\nline4\r\nneedle_b\r\nline6\r\n";
     fs::write(d.path().join("src.txt"), body).unwrap();
-    let r_args: ReadManyArgs =
-        serde_json::from_value(serde_json::json!({"paths":["src.txt:2-4"]})).unwrap();
-    let batch = read_many(d.path(), &r_args, &policy).unwrap();
-    let ReadEntry::Text(tf) = &batch.files[0] else {
+    let r_args: ReadArgs =
+        serde_json::from_value(serde_json::json!({"path":"src.txt:2-4"})).unwrap();
+    let entry = read_one(d.path(), &r_args, &policy).unwrap();
+    let ReadEntry::Text(tf) = &entry else {
         panic!("expected text")
     };
     assert_eq!(tf.text, "2: line2\n3: needle_a\n4: line4");
@@ -195,11 +196,11 @@ fn read_inline_ranges_batch_edit_and_grep_context_work() {
     assert!(src_snip.contains(">3: needle_a"), "{src_snip}");
     assert!(src_snip.contains(" 4: line4"), "{src_snip}");
     // Read tail mode + short 12-char SHA-256 OCC
-    let tail_args: ReadManyArgs =
-        serde_json::from_value(serde_json::json!({"paths":["src.txt"],"tail":true,"limit":2}))
+    let tail_args: ReadArgs =
+        serde_json::from_value(serde_json::json!({"path":"src.txt","tail":true,"limit":2}))
             .unwrap();
-    let tail_batch = read_many(d.path(), &tail_args, &policy).unwrap();
-    let ReadEntry::Text(tail_tf) = &tail_batch.files[0] else {
+    let tail_entry = read_one(d.path(), &tail_args, &policy).unwrap();
+    let ReadEntry::Text(tail_tf) = &tail_entry else {
         panic!("expected text")
     };
     assert_eq!(tail_tf.text, "5: NEEDLE_B\n6: line6");
@@ -239,20 +240,20 @@ fn v041_read_singular_path_dir_tree_depth_and_edit_tolerance_and_diagnostics() {
     fs::write(d.path().join("node_modules/pkg/skip.js"), "ignored").unwrap();
 
     // Singular `path` shorthand + clean wire path (no verbatim \\?\ prefix)
-    let single: ReadManyArgs =
-        serde_json::from_value(serde_json::json!({"paths": ["src/app.rs"]})).unwrap();
-    let batch = read_many(d.path(), &single, &policy).unwrap();
-    let ReadEntry::Text(tf) = &batch.files[0] else {
+    let single: ReadArgs =
+        serde_json::from_value(serde_json::json!({"path": "src/app.rs"})).unwrap();
+    let entry = read_one(d.path(), &single, &policy).unwrap();
+    let ReadEntry::Text(tf) = &entry else {
         panic!("expected text");
     };
     assert!(!tf.path.to_string_lossy().starts_with(r"\\?\"));
     let sha = tf.sha256[..12].to_owned();
 
     // Recursive directory tree (`depth: 3`) skips node_modules and returns sorted slash paths
-    let tree_args: ReadManyArgs =
-        serde_json::from_value(serde_json::json!({"paths": ["."], "depth": 3})).unwrap();
-    let tree_batch = read_many(d.path(), &tree_args, &policy).unwrap();
-    let ReadEntry::Directory(dir) = &tree_batch.files[0] else {
+    let tree_args: ReadArgs =
+        serde_json::from_value(serde_json::json!({"path": ".", "depth": 3})).unwrap();
+    let tree_entry = read_one(d.path(), &tree_args, &policy).unwrap();
+    let ReadEntry::Directory(dir) = &tree_entry else {
         panic!("expected dir");
     };
     let names: Vec<&str> = dir.entries.iter().map(|e| e.name.as_str()).collect();
@@ -312,22 +313,19 @@ fn v050_line_range_edits_batch_bottom_to_top_diff_read_and_outline() {
     fs::write(d.path().join("mod.rs"), &initial).unwrap();
 
     // First read populates snapshot cache
-    let r1: ReadManyArgs =
-        serde_json::from_value(serde_json::json!({"paths": ["mod.rs"]})).unwrap();
-    let b1 = read_many_with_cache(d.path(), &r1, &policy, "test", Some(&cache)).unwrap();
-    let ReadEntry::Text(tf1) = &b1.files[0] else {
+    let r1: ReadArgs = serde_json::from_value(serde_json::json!({"path": "mod.rs"})).unwrap();
+    let b1 = read_one_with_cache(d.path(), &r1, &policy, "test", Some(&cache)).unwrap();
+    let ReadEntry::Text(tf1) = &b1 else {
         panic!("expected text");
     };
     let sha1 = tf1.sha256[..12].to_owned();
 
     // Conditional diff-read when unchanged -> ReadEntry::Unchanged
-    let r_same: ReadManyArgs =
-        serde_json::from_value(serde_json::json!({"paths": ["mod.rs"], "since_sha256": sha1}))
+    let r_same: ReadArgs =
+        serde_json::from_value(serde_json::json!({"path": "mod.rs", "since_sha256": sha1}))
             .unwrap();
-    let b_same = read_many_with_cache(d.path(), &r_same, &policy, "test", Some(&cache)).unwrap();
-    assert!(
-        matches!(&b_same.files[0], ReadEntry::Unchanged(u) if u.unchanged && u.total_lines == 40)
-    );
+    let b_same = read_one_with_cache(d.path(), &r_same, &policy, "test", Some(&cache)).unwrap();
+    assert!(matches!(&b_same, ReadEntry::Unchanged(u) if u.unchanged && u.total_lines == 40));
 
     // Batch non-overlapping line-range edits using ORIGINAL line numbers (applied bottom-to-top)
     let batch_range: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
@@ -346,9 +344,9 @@ fn v050_line_range_edits_batch_bottom_to_top_diff_read_and_outline() {
     assert!(!after.contains("func_3()"));
 
     // Conditional diff-read after small edit -> compact unified ReadEntry::Diff
-    let b_diff = read_many_with_cache(d.path(), &r_same, &policy, "test", Some(&cache)).unwrap();
-    let ReadEntry::Diff(df) = &b_diff.files[0] else {
-        panic!("expected diff entry, got {:?}", b_diff.files[0]);
+    let b_diff = read_one_with_cache(d.path(), &r_same, &policy, "test", Some(&cache)).unwrap();
+    let ReadEntry::Diff(df) = &b_diff else {
+        panic!("expected diff entry, got {:?}", b_diff);
     };
     assert_eq!(df.added_lines, 2);
     assert_eq!(df.removed_lines, 3);
@@ -370,20 +368,19 @@ fn v050_line_range_edits_batch_bottom_to_top_diff_read_and_outline() {
     // AST outline + inline #Symbol jump
     #[cfg(feature = "ast")]
     {
-        let ro: ReadManyArgs =
-            serde_json::from_value(serde_json::json!({"paths": ["mod.rs"], "outline": true}))
-                .unwrap();
-        let bo = read_many_with_cache(d.path(), &ro, &policy, "test", Some(&cache)).unwrap();
-        let ReadEntry::Outline(ol) = &bo.files[0] else {
+        let ro: ReadArgs =
+            serde_json::from_value(serde_json::json!({"path": "mod.rs", "outline": true})).unwrap();
+        let bo = read_one_with_cache(d.path(), &ro, &policy, "test", Some(&cache)).unwrap();
+        let ReadEntry::Outline(ol) = &bo else {
             panic!("expected outline");
         };
         assert_eq!(ol.language, "rust");
         assert_eq!(ol.symbols.len(), 39);
 
-        let rsym: ReadManyArgs =
-            serde_json::from_value(serde_json::json!({"paths": ["mod.rs#func_38"]})).unwrap();
-        let bsym = read_many_with_cache(d.path(), &rsym, &policy, "test", Some(&cache)).unwrap();
-        let ReadEntry::Text(sym_tf) = &bsym.files[0] else {
+        let rsym: ReadArgs =
+            serde_json::from_value(serde_json::json!({"path": "mod.rs#func_38"})).unwrap();
+        let bsym = read_one_with_cache(d.path(), &rsym, &policy, "test", Some(&cache)).unwrap();
+        let ReadEntry::Text(sym_tf) = &bsym else {
             panic!("expected text for symbol");
         };
         assert!(sym_tf.text.contains("func_38() -> i32 { 380 }"));
@@ -467,11 +464,11 @@ fn v072_search_read_edit_cache_and_batch_fixes() {
             "impl Widget {\n    pub fn new() -> Self { Self { id: 1 } }\n}\n\npub struct Widget {\n    pub id: u32,\n}\n\nimpl std::fmt::Display for Widget {\n    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, \"{}\", self.id) }\n}\n",
         )
         .unwrap();
-        let ro: ReadManyArgs =
-            serde_json::from_value(serde_json::json!({"paths": ["widget.rs"], "outline": true}))
+        let ro: ReadArgs =
+            serde_json::from_value(serde_json::json!({"path": "widget.rs", "outline": true}))
                 .unwrap();
-        let bo = read_many_with_cache(d.path(), &ro, &policy, "test", Some(&cache)).unwrap();
-        let ReadEntry::Outline(ol) = &bo.files[0] else {
+        let bo = read_one_with_cache(d.path(), &ro, &policy, "test", Some(&cache)).unwrap();
+        let ReadEntry::Outline(ol) = &bo else {
             panic!("expected outline");
         };
         assert!(
@@ -482,10 +479,10 @@ fn v072_search_read_edit_cache_and_batch_fixes() {
             ol.symbols
         );
 
-        let rsym: ReadManyArgs =
-            serde_json::from_value(serde_json::json!({"paths": ["widget.rs#Widget"]})).unwrap();
-        let bsym = read_many_with_cache(d.path(), &rsym, &policy, "test", Some(&cache)).unwrap();
-        let ReadEntry::Text(tf) = &bsym.files[0] else {
+        let rsym: ReadArgs =
+            serde_json::from_value(serde_json::json!({"path": "widget.rs#Widget"})).unwrap();
+        let bsym = read_one_with_cache(d.path(), &rsym, &policy, "test", Some(&cache)).unwrap();
+        let ReadEntry::Text(tf) = &bsym else {
             panic!("expected struct text");
         };
         assert!(
@@ -533,11 +530,11 @@ fn v072_search_read_edit_cache_and_batch_fixes() {
         request_default_cwd: None,
     };
     let restricted = Policy::new(&cfg, &principal).unwrap();
-    let dir_args: ReadManyArgs =
-        serde_json::from_value(serde_json::json!({"paths": ["guarded"], "depth": 1})).unwrap();
+    let dir_args: ReadArgs =
+        serde_json::from_value(serde_json::json!({"path": "guarded", "depth": 1})).unwrap();
     let dir_res =
-        read_many_with_cache(d.path(), &dir_args, &restricted, "alice", Some(&cache)).unwrap();
-    let ReadEntry::Directory(listing) = &dir_res.files[0] else {
+        read_one_with_cache(d.path(), &dir_args, &restricted, "alice", Some(&cache)).unwrap();
+    let ReadEntry::Directory(listing) = &dir_res else {
         panic!("expected dir listing");
     };
     assert_eq!(listing.entries.len(), 1);
@@ -551,11 +548,11 @@ fn v072_search_read_edit_cache_and_batch_fixes() {
     fs::write(d.path().join("bom_only.txt"), [0xEF, 0xBB, 0xBF]).unwrap();
     let mut bom_results = Vec::new();
     for tail in [false, true] {
-        let args: ReadManyArgs =
-            serde_json::from_value(serde_json::json!({"paths": ["bom_only.txt"], "tail": tail}))
+        let args: ReadArgs =
+            serde_json::from_value(serde_json::json!({"path": "bom_only.txt", "tail": tail}))
                 .unwrap();
-        let res = read_many_with_cache(d.path(), &args, &policy, "test", Some(&cache)).unwrap();
-        let ReadEntry::Text(tf) = &res.files[0] else {
+        let res = read_one_with_cache(d.path(), &args, &policy, "test", Some(&cache)).unwrap();
+        let ReadEntry::Text(tf) = &res else {
             panic!("expected text entry for BOM-only file");
         };
         assert_eq!(tf.total_lines, 1, "tail={tail}");
@@ -574,37 +571,24 @@ fn v072_search_read_edit_cache_and_batch_fixes() {
         .unwrap()
         .set_modified(past)
         .unwrap();
-    let r_full: ReadManyArgs =
-        serde_json::from_value(serde_json::json!({"paths": ["aged.txt"]})).unwrap();
-    let _ = read_many_with_cache(d.path(), &r_full, &policy, "test", Some(&cache)).unwrap();
-    let r_page: ReadManyArgs = serde_json::from_value(
-        serde_json::json!({"paths": ["aged.txt"], "offset": 2, "limit": 2, "raw": true}),
+    let r_full: ReadArgs = serde_json::from_value(serde_json::json!({"path": "aged.txt"})).unwrap();
+    let _ = read_one_with_cache(d.path(), &r_full, &policy, "test", Some(&cache)).unwrap();
+    let r_page: ReadArgs = serde_json::from_value(
+        serde_json::json!({"path": "aged.txt", "offset": 2, "limit": 2, "raw": true}),
     )
     .unwrap();
-    let page = read_many_with_cache(d.path(), &r_page, &policy, "test", Some(&cache)).unwrap();
-    let ReadEntry::Text(page_tf) = &page.files[0] else {
+    let page = read_one_with_cache(d.path(), &r_page, &policy, "test", Some(&cache)).unwrap();
+    let ReadEntry::Text(page_tf) = &page else {
         panic!("expected text");
     };
     assert_eq!(page_tf.text, "l2\nl3");
     assert_eq!(page_tf.next_offset, Some(4));
 
-    let batch25: Vec<String> = (0..25).map(|i| format!("many/f{i:03}.txt")).collect();
-    let meta25: ReadManyArgs =
-        serde_json::from_value(serde_json::json!({"paths": batch25, "metadata_only": true}))
+    let meta_one: ReadArgs =
+        serde_json::from_value(serde_json::json!({"path": "aged.txt", "metadata_only": true}))
             .unwrap();
-    let meta_res = read_many_with_cache(d.path(), &meta25, &policy, "test", Some(&cache)).unwrap();
-    assert_eq!(meta_res.files.len(), 25);
-    assert!(
-        meta_res
-            .files
-            .iter()
-            .all(|e| matches!(e, ReadEntry::Metadata(m) if m.metadata_only))
-    );
-
-    let full25: ReadManyArgs =
-        serde_json::from_value(serde_json::json!({"paths": batch25})).unwrap();
-    let err25 = read_many_with_cache(d.path(), &full25, &policy, "test", Some(&cache)).unwrap_err();
-    assert_eq!(err25.code, Code::InvalidArguments);
+    let meta_res = read_one_with_cache(d.path(), &meta_one, &policy, "test", Some(&cache)).unwrap();
+    assert!(matches!(meta_res, ReadEntry::Metadata(m) if m.metadata_only));
 
     // 7. Edit single-line `old_string` with multi-line LF `new_string` on CRLF file preserves CRLF.
     let crlf_path = d.path().join("crlf_multi.txt");
@@ -713,21 +697,18 @@ fn read_gif_text_since_sha_validation_cache_cross_owner_and_grep_empty() {
 
     // Plain UTF-8 text starting with GIF89a must stay ReadEntry::Text
     fs::write(d.path().join("note.txt"), "GIF89a is a header string\n").unwrap();
-    let r_gif: ReadManyArgs =
-        serde_json::from_value(serde_json::json!({"paths": ["note.txt"]})).unwrap();
-    let b_gif = read_many(d.path(), &r_gif, &policy).unwrap();
-    assert!(matches!(&b_gif.files[0], ReadEntry::Text(_)));
+    let r_gif: ReadArgs = serde_json::from_value(serde_json::json!({"path": "note.txt"})).unwrap();
+    let b_gif = read_one(d.path(), &r_gif, &policy).unwrap();
+    assert!(matches!(&b_gif, ReadEntry::Text(_)));
 
-    // Invalid since_sha256 rejected at read_with_cache entry even for >=4 paths
-    for i in 0..4 {
-        fs::write(d.path().join(format!("p{i}.txt")), format!("line {i}\n")).unwrap();
-    }
-    let bad_since: ReadManyArgs = serde_json::from_value(serde_json::json!({
-        "paths": ["p0.txt", "p1.txt", "p2.txt", "p3.txt"],
+    // Invalid since_sha256 rejected at read_one_with_cache entry
+    fs::write(d.path().join("p0.txt"), "line 0\n").unwrap();
+    let bad_since: ReadArgs = serde_json::from_value(serde_json::json!({
+        "path": "p0.txt",
         "since_sha256": "short"
     }))
     .unwrap();
-    let err = read_many_with_cache(d.path(), &bad_since, &policy, "u1", Some(&cache)).unwrap_err();
+    let err = read_one_with_cache(d.path(), &bad_since, &policy, "u1", Some(&cache)).unwrap_err();
     assert_eq!(err.code, Code::InvalidArguments);
 
     // Cross-owner invalidation clears stamps for other owners

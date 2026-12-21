@@ -2,17 +2,15 @@
 mod files;
 mod tasks;
 
-use files::{render_glob, render_grep, render_read, render_read_entry};
-#[cfg(test)]
-use tasks::render_command;
-use tasks::{render_input, render_mutation, render_poll, render_report, render_tasks};
+use files::{render_glob, render_grep, render_read_entry};
+use tasks::{render_mutation, render_shell};
 
 use crate::{
     error::Failure,
     image::Image,
     journal::{Inspection, Version},
-    results::{Info, RecoveryReply, Reply, TerminalList},
-    terminal::{ReadReceipt, Record as TerminalRecord},
+    results::{CellSummary, Info, RecoveryReply, Reply},
+    terminal::{ReadReceipt, Record as ProcRecord, SendReceipt},
     terminal_output::{Screen, Stream},
 };
 use std::{borrow::Cow, fmt::Write, path::Path};
@@ -67,21 +65,13 @@ pub fn reply(reply: &Reply) -> String {
             render_read_entry(&mut out, entry);
             out.trim_end_matches('\n').to_owned()
         }
-        Reply::ReadMany(b) => render_read(b),
         Reply::Glob(r) => render_glob(r),
         Reply::Grep(r) => render_grep(r),
-        Reply::Shell(s) => render_report(&s.0),
-        Reply::Cancel(r) => render_report(&r.0),
-        Reply::Tasks(t) => render_tasks(t),
-        Reply::Poll(p) => render_poll(p),
-        Reply::Input(r) => render_input(r),
+        Reply::Shell(s) => render_shell(s),
+        Reply::ProcOpen(r) => render_proc(r),
+        Reply::ProcRead(r) => render_proc_read(r),
+        Reply::ProcSend(r) => render_proc_send(r),
         Reply::Info(i) => render_info(i),
-        Reply::TerminalOpen(r) | Reply::TerminalResize(r) | Reply::TerminalClose(r) => {
-            render_terminal(r)
-        }
-        Reply::TerminalRead(r) => render_terminal_read(r),
-        Reply::TerminalInput(r) => render_terminal_input(r),
-        Reply::Terminals(l) => render_terminals(l),
         Reply::Recover(r) => render_recovery(r),
         Reply::Write(m)
         | Reply::Edit(m)
@@ -89,6 +79,20 @@ pub fn reply(reply: &Reply) -> String {
         | Reply::Delete(m)
         | Reply::Rename(m) => render_mutation(m),
     }
+}
+
+/// Render unified `Wait({})` listing of active yielded cells (`c_*`) and persistent procs (`p_*`).
+pub fn wait_list(cells: &[CellSummary], procs: &[ProcRecord]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "# Cells ({})", cells.len());
+    for c in cells {
+        let _ = writeln!(out, "{} {} {}ms", c.id, c.status.as_str(), c.wall_time_ms);
+    }
+    let _ = writeln!(out, "# Procs ({})", procs.len());
+    for p in procs {
+        let _ = writeln!(out, "{}", render_proc(p));
+    }
+    out.trim_end_matches('\n').to_owned()
 }
 
 pub(super) fn render_image(i: &Image) -> String {
@@ -131,15 +135,12 @@ fn render_info(i: &Info) -> String {
     )
 }
 
-fn render_terminal(r: &TerminalRecord) -> String {
-    let mut out = format!(
-        "[Terminal {} {} {}x{} {}",
-        r.terminal_id,
-        r.state.as_str(),
-        r.rows,
-        r.cols,
-        r.program
-    );
+pub fn render_proc(r: &ProcRecord) -> String {
+    let mut out = format!("[Proc {} {}", r.proc_id(), r.state.as_str());
+    if r.pty {
+        let _ = write!(out, " pty {}x{}", r.rows, r.cols);
+    }
+    let _ = write!(out, " {}", r.program);
     if let Some(pid) = r.pid {
         let _ = write!(out, " pid={pid}");
     }
@@ -147,21 +148,21 @@ fn render_terminal(r: &TerminalRecord) -> String {
         let _ = write!(out, " exit={code}");
     }
     let _ = write!(out, " cwd={}]", display_path(&r.cwd));
+    if let Some(s) = &r.screen {
+        out.push('\n');
+        render_proc_screen(&mut out, s);
+    }
+    if let Some(st) = &r.stream {
+        out.push('\n');
+        render_proc_stream(&mut out, st);
+    }
     if let Some(err) = &r.error {
         let _ = write!(out, "\n{}", failure(err));
-    }
-    out
-}
-
-fn render_terminals(l: &TerminalList) -> String {
-    let mut out = format!("# Terminals ({})\n", l.terminals.len());
-    for t in &l.terminals {
-        let _ = writeln!(out, "{}", render_terminal(t));
     }
     out.trim_end_matches('\n').to_owned()
 }
 
-fn render_terminal_screen(out: &mut String, s: &Screen) {
+fn render_proc_screen(out: &mut String, s: &Screen) {
     if !s.scrollback.is_empty() {
         let _ = writeln!(out, "--- scrollback ({} lines) ---", s.scrollback.len());
         for line in &s.scrollback {
@@ -169,7 +170,6 @@ fn render_terminal_screen(out: &mut String, s: &Screen) {
         }
         out.push_str("--- screen ---\n");
     }
-    // Trim trailing empty rows from plain-text screen view to save tokens.
     let last_non_empty = s
         .lines
         .iter()
@@ -184,7 +184,7 @@ fn render_terminal_screen(out: &mut String, s: &Screen) {
     }
 }
 
-fn render_terminal_stream(out: &mut String, st: &Stream) {
+fn render_proc_stream(out: &mut String, st: &Stream) {
     let _ = write!(
         out,
         "--- stream (next={} oldest={} end={}",
@@ -196,19 +196,27 @@ fn render_terminal_stream(out: &mut String, st: &Stream) {
     if st.has_more {
         out.push_str(" has_more");
     }
-    let _ = writeln!(out, ") ---\n{}", st.data_base64);
+    if let Some(ref txt) = st.text {
+        let _ = writeln!(out, ") ---");
+        push_nonempty_block(out, txt);
+    } else if let Some(ref b64) = st.data_base64 {
+        let _ = writeln!(out, " base64) ---\n{b64}");
+    } else {
+        let _ = writeln!(out, ") ---");
+    }
 }
 
-fn render_terminal_read(r: &ReadReceipt) -> String {
+fn render_proc_read(r: &ReadReceipt) -> String {
     let mut out = String::new();
     let _ = write!(
         out,
-        "[Terminal {} {} {}x{}",
-        r.terminal.terminal_id,
-        r.terminal.state.as_str(),
-        r.terminal.rows,
-        r.terminal.cols
+        "[Proc {} {}",
+        r.terminal.proc_id(),
+        r.terminal.state.as_str()
     );
+    if r.terminal.pty {
+        let _ = write!(out, " pty {}x{}", r.terminal.rows, r.terminal.cols);
+    }
     if let Some(code) = r.terminal.exit_code {
         let _ = write!(out, " exit={code}");
     }
@@ -226,10 +234,10 @@ fn render_terminal_read(r: &ReadReceipt) -> String {
     }
     out.push_str("]\n");
     if let Some(s) = &r.screen {
-        render_terminal_screen(&mut out, s);
+        render_proc_screen(&mut out, s);
     }
     if let Some(st) = &r.stream {
-        render_terminal_stream(&mut out, st);
+        render_proc_stream(&mut out, st);
     }
     if let Some(err) = &r.terminal.error {
         let _ = writeln!(out, "{}", failure(err));
@@ -237,17 +245,34 @@ fn render_terminal_read(r: &ReadReceipt) -> String {
     out.trim_end_matches('\n').to_owned()
 }
 
-fn render_terminal_input(r: &crate::terminal::InputReceipt) -> String {
-    let mut out = format!(
-        "[TerminalInput {} terminal={} input_id={}]",
-        r.delivery.as_str(),
-        r.terminal_id,
-        r.input_id
-    );
-    if let Some(err) = &r.error {
-        let _ = write!(out, "\n{}", failure(err));
+fn render_proc_send(r: &SendReceipt) -> String {
+    let mut out = format!("[ProcSend id={}", r.id);
+    if let Some(d) = r.delivery {
+        let _ = write!(out, " delivery={}", d.as_str());
     }
-    out
+    if r.resized {
+        out.push_str(" resized");
+    }
+    if r.eof_sent {
+        out.push_str(" eof");
+    }
+    if let Some(st) = r.state {
+        let _ = write!(out, " state={}", st.as_str());
+    }
+    if let Some(code) = r.exit_code {
+        let _ = write!(out, " exit={code}");
+    }
+    out.push_str("]\n");
+    if let Some(s) = &r.screen {
+        render_proc_screen(&mut out, s);
+    }
+    if let Some(st) = &r.stream {
+        render_proc_stream(&mut out, st);
+    }
+    if let Some(err) = &r.error {
+        let _ = writeln!(out, "{}", failure(err));
+    }
+    out.trim_end_matches('\n').to_owned()
 }
 
 fn render_version(v: &Version) -> String {
@@ -289,36 +314,19 @@ fn render_recovery(r: &RecoveryReply) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::results::TasksReply;
-    use crate::{
-        context::ErrorSnippet,
-        error::Code,
-        jobs::{Data, OutputPages, Page, Phase, PollReport, Report},
-        operation::Kind,
-        results::{CommandOutput, TaskOutput},
-    };
+    use crate::context::ErrorSnippet;
+    use crate::results::ShellReply;
     use std::path::PathBuf;
-    use uuid::Uuid;
 
     #[test]
-    fn render_poll_includes_auto_attached_error_context() {
-        let cmd = CommandOutput {
+    fn render_shell_includes_error_context_and_hint() {
+        let reply = ShellReply {
             exit_code: Some(1),
-            pid: None,
             stdout: String::new(),
             stderr: "error[E0425]".to_string(),
-            stdout_tail: None,
-            stderr_tail: None,
-            stdout_bytes: 0,
-            stderr_bytes: 12,
-            stdout_stored: 0,
-            stderr_stored: 12,
-            stdout_next_offset: 0,
-            stderr_next_offset: 12,
-            stdout_encoding_errors: false,
-            stderr_encoding_errors: false,
-            output_truncated: false,
-            logs_truncated: false,
+            truncated: false,
+            spill_key: None,
+            hint: Some("PowerShell reserves '<'.".to_string()),
             error_context: vec![ErrorSnippet {
                 path: PathBuf::from("src/main.rs"),
                 sha256: "abcdef123456".to_string(),
@@ -326,49 +334,13 @@ mod tests {
                 start_line: 2,
                 snippet: ">    4 |     let y = oops;\n".to_string(),
             }],
-            hint: None,
+            error: None,
         };
-        let empty_page = Page {
-            data: Data::Text {
-                text: String::new(),
-                encoding_errors: false,
-            },
-            next_offset: 0,
-            available_bytes: 0,
-            total_bytes: Some(0),
-            has_more: false,
-            truncated: None,
-        };
-        let report = PollReport {
-            task: Report {
-                task_id: Uuid::nil(),
-                tool: Kind::Shell,
-                cwd: PathBuf::from("."),
-                phase: Phase::Failed {
-                    error: crate::error::Failure::new(Code::ExecutionFailed, "exit 1", "fix it"),
-                    result: Some(TaskOutput::Command(Box::new(cmd))),
-                },
-                submitted_ms: 0,
-                finished_ms: Some(10),
-                recovery_available: false,
-                live: None,
-            },
-            output: OutputPages {
-                stdout: empty_page,
-                stderr: Page {
-                    data: Data::Text {
-                        text: "error[E0425]\n".to_string(),
-                        encoding_errors: false,
-                    },
-                    next_offset: 13,
-                    available_bytes: 13,
-                    total_bytes: Some(13),
-                    has_more: false,
-                    truncated: None,
-                },
-            },
-        };
-        let rendered = render_poll(&report);
+        let rendered = render_shell(&reply);
+        assert!(
+            rendered.contains("hint: PowerShell reserves '<'.\n"),
+            "{rendered}"
+        );
         assert!(
             rendered.contains("--- Error Context (auto-attached) ---"),
             "{rendered}"
@@ -376,76 +348,6 @@ mod tests {
         assert!(
             rendered.contains("src/main.rs (v=abcdef123456) around L4:"),
             "{rendered}"
-        );
-        assert!(
-            rendered.contains(">    4 |     let y = oops;"),
-            "{rendered}"
-        );
-    }
-
-    #[test]
-    fn render_tasks_list_uses_wire_status() {
-        let list = TasksReply::List(crate::jobs::List {
-            cwd: None,
-            tasks: vec![
-                crate::jobs::Summary {
-                    task_id: uuid::Uuid::nil(),
-                    owner: "u".into(),
-                    tool: crate::operation::Kind::Shell,
-                    cwd: std::path::PathBuf::from("/tmp"),
-                    status: crate::jobs::State::Completed,
-                    submitted_ms: 0,
-                    finished_ms: Some(10),
-                },
-                crate::jobs::Summary {
-                    task_id: uuid::Uuid::nil(),
-                    owner: "u".into(),
-                    tool: crate::operation::Kind::Edit,
-                    cwd: std::path::PathBuf::from("/tmp"),
-                    status: crate::jobs::State::Completed,
-                    submitted_ms: 0,
-                    finished_ms: Some(10),
-                },
-            ],
-            total: 2,
-        });
-        let rendered = render_tasks(&list);
-        assert!(rendered.contains("Shell exited "), "{rendered}");
-        assert!(rendered.contains("Edit completed "), "{rendered}");
-    }
-
-    #[test]
-    fn render_command_includes_diagnostic_hint() {
-        let cmd = CommandOutput {
-            exit_code: Some(1),
-            pid: None,
-            stdout: String::new(),
-            stderr: "The '<' operator is reserved for future use.\n".to_string(),
-            stdout_tail: None,
-            stderr_tail: None,
-            stdout_bytes: 0,
-            stderr_bytes: 45,
-            stdout_stored: 0,
-            stderr_stored: 45,
-            stdout_next_offset: 0,
-            stderr_next_offset: 45,
-            stdout_encoding_errors: false,
-            stderr_encoding_errors: false,
-            output_truncated: false,
-            logs_truncated: false,
-            error_context: vec![],
-            hint: Some(
-                "PowerShell reserves '<'/'<<' redirection; pass stdin: \"...\" or set shell: \"bash\"."
-                    .to_string(),
-            ),
-        };
-        let mut out = String::new();
-        render_command(&mut out, Uuid::nil(), &cmd);
-        assert!(
-            out.contains(
-                "hint: PowerShell reserves '<'/'<<' redirection; pass stdin: \"...\" or set shell: \"bash\".\n"
-            ),
-            "{out}"
         );
     }
 }

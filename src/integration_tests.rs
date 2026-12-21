@@ -30,11 +30,11 @@ fn setup_with(shell: crate::ShellKind) -> (tempfile::TempDir, engine::Hand) {
 #[tokio::test]
 async fn file_calls_generate_ids_and_retries_survive_recovery() {
     let (_root, hand) = setup();
-    let args = json!({"path":"sample.txt","content":"alpha\n","mode":"create"});
+    let args = json!({"path":"sample.txt","content":"alpha\n"});
     let first = hand.execute("Write", args.clone()).await.unwrap();
     assert_eq!(first["status"], "completed");
     let mut retry = args;
-    retry["operation_id"] = first["task_id"].clone();
+    retry["operation_id"] = first["id"].clone();
     assert_eq!(hand.execute("Write", retry).await.unwrap(), first);
     let read = hand
         .execute("Read", json!({"path":"sample.txt"}))
@@ -44,21 +44,8 @@ async fn file_calls_generate_ids_and_retries_survive_recovery() {
     assert_eq!(stale["status"], "failed");
     let edit=hand.execute("Edit",json!({"path":"sample.txt","old_string":"alpha","new_string":"beta","expected_sha256":read["sha256"]})).await.unwrap();
     assert_eq!(edit["status"], "completed");
-    let list = hand.execute("Tasks", json!({"limit":1})).await.unwrap();
-    assert_eq!(list["tasks"].as_array().unwrap().len(), 1);
-    let get = serde_json::to_value(
-        hand.inspect_task(
-            &crate::auth::Principal::full("test"),
-            uuid::Uuid::parse_str(edit["task_id"].as_str().unwrap()).unwrap(),
-            0,
-        )
-        .await
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(get["task_id"], edit["task_id"]);
-    assert_eq!(get["status"], "completed");
-    assert_eq!(get["recovery_available"], true);
+    let rec = hand.execute("Recover", json!({"last":true})).await.unwrap();
+    assert_eq!(rec["source_task_id"], edit["id"]);
 }
 
 #[cfg(windows)]
@@ -81,7 +68,7 @@ async fn windows_shell_cwd_unicode_and_deadline() {
     );
     let a = a.unwrap();
     let b = b.unwrap();
-    assert_eq!(a["status"], "exited");
+    assert_eq!(a["exit_code"], 0, "{a}");
     assert!(a["stdout"].as_str().unwrap().contains("东京测试"));
     assert!(a["stdout"].as_str().unwrap().contains("\\a"));
     assert!(b["stdout"].as_str().unwrap().contains("\\b"));
@@ -92,7 +79,13 @@ async fn windows_shell_cwd_unicode_and_deadline() {
         )
         .await
         .unwrap();
-    assert_eq!(timed["status"], "timed_out");
+    assert!(
+        timed["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("timed out"),
+        "expected timeout error: {timed}"
+    );
 }
 
 #[cfg(windows)]
@@ -108,11 +101,12 @@ async fn cancellation_owns_and_terminates_descendants() {
         "$child=Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 40' -WindowStyle Hidden -PassThru; Set-Content -LiteralPath '{}' -Value $child.Id; Start-Sleep -Seconds 40",
         pid_file.display()
     );
-    let task = hand
-        .execute("Shell", json!({"command":command,"wait_seconds":0}))
+    let proc_rec = hand
+        .execute("ProcOpen", json!({"command":command,"pty":false}))
         .await
         .unwrap();
-    let id = task["task_id"].clone();
+    let id_str = proc_rec["id"].as_str().unwrap().to_owned();
+    let uuid = crate::types::parse_proc_or_uuid(&id_str).unwrap();
     let mut child_pid = None;
     for _ in 0..200 {
         child_pid = std::fs::read_to_string(&pid_file)
@@ -124,8 +118,8 @@ async fn cancellation_owns_and_terminates_descendants() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     let pid = child_pid.expect("Child PID was not fully published");
-    let cancelled = hand.execute("Cancel", json!({"task_id":id})).await.unwrap();
-    assert_eq!(cancelled["status"], "cancelled");
+    let closed = hand.terminals.close("test", uuid).unwrap();
+    assert!(!closed.state.active());
     let mut alive = true;
     for _ in 0..40 {
         alive = unsafe {
@@ -153,21 +147,19 @@ async fn cmd_shell_runs_gated_utf8_commands_with_exit_codes() {
     let (_root, hand) = setup_with(crate::ShellKind::Cmd);
     let ok = hand
         .execute(
-            "Shell",
+            "Sh",
             json!({"command":"echo reach-cmd-ok! & echo (paren & echo 东京"}),
         )
         .await
         .unwrap();
-    assert_eq!(ok["status"], "exited");
     assert_eq!(ok["exit_code"], 0);
     let stdout = ok["stdout"].as_str().unwrap();
     assert!(stdout.contains("reach-cmd-ok!"), "{stdout}");
     assert!(stdout.contains("(paren"), "{stdout}");
     let failed = hand
-        .execute("Shell", json!({"command":"exit 3"}))
+        .execute("Sh", json!({"command":"exit 3"}))
         .await
         .unwrap();
-    assert_eq!(failed["status"], "exited");
     assert_eq!(failed["exit_code"], 3);
 }
 
@@ -177,29 +169,27 @@ async fn powershell_propagates_native_and_cmdlet_exit_codes() {
     for kind in [crate::ShellKind::Powershell, crate::ShellKind::Auto] {
         let (_root, hand) = setup_with(kind);
         let native_fail = hand
-            .execute("Shell", json!({"command":"cmd /c exit 42"}))
+            .execute("Sh", json!({"command":"cmd /c exit 42"}))
             .await
             .unwrap();
-        assert_eq!(native_fail["status"], "exited", "{kind:?}: {native_fail}");
         assert_eq!(native_fail["exit_code"], 42, "{kind:?}: {native_fail}");
         let recovered = hand
             .execute(
-                "Shell",
+                "Sh",
                 json!({"command":"cmd /c exit 42; Write-Output 'recovered'"}),
             )
             .await
             .unwrap();
-        assert_eq!(recovered["status"], "exited", "{kind:?}: {recovered}");
+        assert_eq!(recovered["exit_code"], 0, "{kind:?}: {recovered}");
         assert!(recovered["stdout"].as_str().unwrap().contains("recovered"));
         let cmdlet_fail = hand
             .execute(
-                "Shell",
+                "Sh",
                 json!({"command":"Get-Item 'Z:\\definitely_missing_reach_p0_test'"}),
             )
             .await
             .unwrap();
-        assert_eq!(cmdlet_fail["status"], "exited", "{kind:?}: {cmdlet_fail}");
-        assert_eq!(cmdlet_fail["exit_code"], 1);
+        assert_eq!(cmdlet_fail["exit_code"], 1, "{kind:?}: {cmdlet_fail}");
     }
 }
 
@@ -212,17 +202,16 @@ async fn bash_shell_runs_when_git_bash_installed() {
     }
     let (_root, hand) = setup_with(crate::ShellKind::Bash);
     let ok = hand
-        .execute("Shell", json!({"command":"printf 'bash-ok\\n'"}))
+        .execute("Sh", json!({"command":"printf 'bash-ok\\n'"}))
         .await
         .unwrap();
-    assert_eq!(ok["status"], "exited", "{ok}");
+    assert_eq!(ok["exit_code"], 0, "{ok}");
     assert!(ok["stdout"].as_str().unwrap().contains("bash-ok"));
     let fail = hand
-        .execute("Shell", json!({"command":"exit 9"}))
+        .execute("Sh", json!({"command":"exit 9"}))
         .await
         .unwrap();
-    assert_eq!(fail["status"], "exited", "{fail}");
-    assert_eq!(fail["exit_code"], 9);
+    assert_eq!(fail["exit_code"], 9, "{fail}");
 }
 
 #[cfg(windows)]
@@ -231,7 +220,7 @@ async fn shell_supports_per_call_env_override_and_head_tail_preview_with_poll_ta
     let (_root, hand) = setup();
     let env_run = hand
         .execute(
-            "Shell",
+            "Sh",
             json!({
                 "shell": "cmd",
                 "env": {"REACH_ONE_SHOT_ENV": "custom-42"},
@@ -240,7 +229,7 @@ async fn shell_supports_per_call_env_override_and_head_tail_preview_with_poll_ta
         )
         .await
         .unwrap();
-    assert_eq!(env_run["status"], "exited", "{env_run}");
+    assert_eq!(env_run["exit_code"], 0, "{env_run}");
     assert!(
         env_run["stdout"]
             .as_str()
@@ -249,30 +238,17 @@ async fn shell_supports_per_call_env_override_and_head_tail_preview_with_poll_ta
     );
     let big = hand
         .execute(
-            "Shell",
+            "Sh",
             json!({
-                "command": "Write-Output 'HEAD_MARKER'; 1..600 | ForEach-Object { Write-Output ('line_' + $_ + '_' + ('x'*40)) }; Write-Output 'TAIL_MARKER'"
+                "command": "Write-Output 'HEAD_MARKER'; 1..2000 | ForEach-Object { Write-Output ('line_' + $_ + '_' + ('x'*40)) }; Write-Output 'TAIL_MARKER'"
             }),
         )
         .await
         .unwrap();
-    assert_eq!(big["status"], "exited", "{big}");
-    assert_eq!(big["output_truncated"], true);
+    assert_eq!(big["exit_code"], 0, "{big}");
+    assert_eq!(big["truncated"], true);
     assert!(big["stdout"].as_str().unwrap().contains("HEAD_MARKER"));
-    assert!(big["stdout_tail"].as_str().unwrap().contains("TAIL_MARKER"));
-    let polled_tail = hand
-        .execute(
-            "Poll",
-            json!({"task_id": big["task_id"], "tail": true, "limit": 256}),
-        )
-        .await
-        .unwrap();
-    assert!(
-        polled_tail["output"]["stdout"]["text"]
-            .as_str()
-            .unwrap()
-            .contains("TAIL_MARKER")
-    );
+    assert!(big["spill_key"].as_str().is_some());
 }
 
 #[cfg(windows)]
@@ -289,22 +265,22 @@ async fn pwsh_shell_runs_when_installed() {
     }
     let (_root, hand) = setup_with(crate::ShellKind::Pwsh);
     let ok = hand
-        .execute("Shell", json!({"command":"Write-Output 'pwsh-ok'"}))
+        .execute("Sh", json!({"command":"Write-Output 'pwsh-ok'"}))
         .await
         .unwrap();
-    assert_eq!(ok["status"], "exited");
+    assert_eq!(ok["exit_code"], 0);
     assert!(ok["stdout"].as_str().unwrap().contains("pwsh-ok"));
 }
 
 #[test]
 fn catalog_is_small_and_ids_are_not_required_for_mutations() {
     let tools = catalog::tools();
-    assert_eq!(tools.len(), 22);
+    assert_eq!(tools.len(), 14);
     assert!(serde_json::to_vec(&tools).unwrap().len() < 38000);
     for tool in tools {
         if matches!(
             tool.name.as_ref(),
-            "Write" | "Edit" | "Delete" | "Rename" | "Shell"
+            "Write" | "Edit" | "Delete" | "Rename" | "Sh"
         ) {
             assert!(
                 !tool
@@ -321,63 +297,61 @@ fn catalog_is_small_and_ids_are_not_required_for_mutations() {
 #[tokio::test]
 async fn running_output_pages_and_stdin_do_not_rerun_the_command() {
     let (_root, hand) = setup();
-    let task=hand.execute("Shell",json!({"command":"[Console]::WriteLine('READY'); $line=[Console]::ReadLine(); [Console]::WriteLine('INPUT='+$line)","keep_stdin":true,"wait_seconds":0})).await.unwrap();
-    let id = task["task_id"].clone();
-    let mut first = Value::Null;
+    let proc_rec = hand
+        .execute(
+            "ProcOpen",
+            json!({
+                "command": "[Console]::WriteLine('READY'); $line=[Console]::ReadLine(); [Console]::WriteLine('INPUT='+$line)",
+                "pty": false
+            }),
+        )
+        .await
+        .unwrap();
+    let id = proc_rec["id"].clone();
+    let mut cursor = 0u64;
+    let mut saw_ready = false;
     for _ in 0..200 {
-        first = hand
-            .execute("Poll", json!({"task_id":id,"limit":12000}))
+        let r = hand
+            .execute(
+                "ProcRead",
+                json!({"id": id, "cursor": cursor, "wait_ms": 100}),
+            )
             .await
             .unwrap();
-        if first["output"]["stdout"]["text"]
-            .as_str()
-            .unwrap()
-            .contains("READY")
-        {
+        if let Some(st) = r.get("stream") {
+            cursor = st["next_cursor"].as_u64().unwrap_or(cursor);
+            if st["text"].as_str().unwrap_or("").contains("READY") {
+                saw_ready = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_ready, "expected READY output");
+    hand.execute(
+        "ProcSend",
+        json!({"id": id, "text": "hello\n", "eof": true, "wait_ms": 5000}),
+    )
+    .await
+    .unwrap();
+    let mut collected = String::new();
+    for _ in 0..50 {
+        let r = hand
+            .execute(
+                "ProcRead",
+                json!({"id": id, "cursor": cursor, "wait_ms": 100}),
+            )
+            .await
+            .unwrap();
+        if let Some(st) = r.get("stream") {
+            cursor = st["next_cursor"].as_u64().unwrap_or(cursor);
+            collected.push_str(st["text"].as_str().unwrap_or(""));
+        }
+        if collected.contains("INPUT=hello") || r["state"] == "exited" {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert!(
-        first["output"]["stdout"]["text"]
-            .as_str()
-            .unwrap()
-            .contains("READY")
-    );
-    hand.execute("Input", json!({"task_id":id,"text":"hello\n","eof":true}))
-        .await
-        .unwrap();
-    let confirmed = serde_json::to_value(
-        hand.inspect_task(
-            &crate::auth::Principal::full("test"),
-            uuid::Uuid::parse_str(id.as_str().unwrap()).unwrap(),
-            10,
-        )
-        .await
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(confirmed["status"], "exited");
-    let finished = hand
-        .execute(
-            "Poll",
-            json!({"task_id":id,"stdout_offset":first["output"]["stdout"]["next_offset"]}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(finished["task_id"], id);
-    assert!(
-        finished["output"]["stdout"]["text"]
-            .as_str()
-            .unwrap()
-            .contains("INPUT=hello")
-    );
-    assert!(
-        !finished["output"]["stdout"]["text"]
-            .as_str()
-            .unwrap()
-            .contains("READY")
-    );
+    assert!(collected.contains("INPUT=hello"), "{collected}");
+    assert!(!collected.contains("READY"), "{collected}");
 }
 
 #[cfg(windows)]
@@ -409,12 +383,12 @@ async fn restricted_token_and_job_limits_execute_shell_cleanly() {
     let hand = engine::Hand::open(config).unwrap();
     let out = hand
         .execute(
-            "Shell",
-            json!({"command": "Write-Output RESTRICTED_OK", "wait_seconds": 15}),
+            "Sh",
+            json!({"command": "Write-Output RESTRICTED_OK", "timeout_s": 15}),
         )
         .await
         .unwrap();
-    assert_eq!(out["status"], "exited", "{out}");
+    assert_eq!(out["exit_code"], 0, "{out}");
     assert!(
         out["stdout"]
             .as_str()
@@ -430,12 +404,12 @@ async fn v041_running_shell_returns_live_tail_preview_and_utf8_python_env() {
     let (_root, hand) = setup();
     let env_check = hand
         .execute(
-            "Shell",
+            "Sh",
             json!({"command": "Write-Output ($env:PYTHONUTF8 + ':' + $env:PYTHONIOENCODING)"}),
         )
         .await
         .unwrap();
-    assert_eq!(env_check["status"], "exited", "{env_check}");
+    assert_eq!(env_check["exit_code"], 0, "{env_check}");
     assert!(
         env_check["stdout"]
             .as_str()
@@ -444,39 +418,34 @@ async fn v041_running_shell_returns_live_tail_preview_and_utf8_python_env() {
         "{env_check}"
     );
 
-    // Running Shell / Tasks returns live stdout_tail so callers aren't blind while waiting
+    // Running piped proc exposes live output so callers aren't blind while waiting.
     let running = hand
         .execute(
-            "Shell",
+            "ProcOpen",
             json!({
                 "command": "[Console]::WriteLine('LIVE_FRAME_42'); [Console]::Out.Flush(); Start-Sleep -Seconds 30",
-                "wait_seconds": 0
+                "pty": false
             }),
         )
         .await
         .unwrap();
-    let tid = running["task_id"].as_str().unwrap().to_owned();
-    let tid_uuid = uuid::Uuid::parse_str(&tid).unwrap();
+    let pid = running["id"].as_str().unwrap().to_owned();
+    let uuid = crate::types::parse_proc_or_uuid(&pid).unwrap();
     let mut saw_live = false;
     for _ in 0..30 {
-        let rep = serde_json::to_value(
-            hand.inspect_task(&crate::auth::Principal::full("test"), tid_uuid, 0)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        if rep["live"]["stdout_tail"]
-            .as_str()
-            .is_some_and(|s| s.contains("LIVE_FRAME_42"))
+        let rep = hand
+            .execute("ProcRead", json!({"id": pid, "wait_ms": 100}))
+            .await
+            .unwrap();
+        if let Some(txt) = rep["stream"]["text"].as_str()
+            && txt.contains("LIVE_FRAME_42")
         {
-            assert!(rep["live"]["stdout_bytes"].as_u64().unwrap_or(0) > 0);
             saw_live = true;
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    let _ = hand.execute("Cancel", json!({"task_id": tid})).await;
-    assert!(saw_live, "expected live stdout_tail on running task");
+    let _ = hand.terminals.close("test", uuid);
+    assert!(saw_live, "expected live output on running proc");
 }
 
 #[cfg(windows)]
@@ -507,7 +476,7 @@ async fn pwsh_warm_pool_matches_cold_semantics() {
     // 1. CWD with literal brackets, clean path (no \\?\), and zero leaked bootstrap variables.
     let ok = hand
         .execute(
-            "Shell",
+            "Sh",
             json!({
                 "cwd": bracket_dir,
                 "command": "Write-Output \"PWD=$($PWD.Path)|NET=$([IO.Directory]::GetCurrentDirectory())|LEAK=$($null -ne $d -or $null -ne $raw -or $null -ne $cwd -or $null -ne $cmd)\""
@@ -515,7 +484,7 @@ async fn pwsh_warm_pool_matches_cold_semantics() {
         )
         .await
         .unwrap();
-    assert_eq!(ok["status"], "exited", "{ok}");
+    assert_eq!(ok["exit_code"], 0, "{ok}");
     let out = ok["stdout"].as_str().unwrap_or("");
     assert!(out.contains("dir[1]"), "{out}");
     assert!(!out.contains(r"\\?\"), "{out}");
@@ -524,21 +493,19 @@ async fn pwsh_warm_pool_matches_cold_semantics() {
     // Wait for background replenishment so every subsequent case also hits the warm pool.
     assert!(wait_warm(&hand).await);
     let native_fail = hand
-        .execute("Shell", json!({"command": "cmd /c exit 5"}))
+        .execute("Sh", json!({"command": "cmd /c exit 5"}))
         .await
         .unwrap();
-    assert_eq!(native_fail["status"], "exited", "{native_fail}");
     assert_eq!(native_fail["exit_code"], 5, "{native_fail}");
 
     assert!(wait_warm(&hand).await);
     let recovered = hand
         .execute(
-            "Shell",
+            "Sh",
             json!({"command": "cmd /c exit 5; Write-Output 'recovered'"}),
         )
         .await
         .unwrap();
-    assert_eq!(recovered["status"], "exited", "{recovered}");
     assert_eq!(recovered["exit_code"], 0, "{recovered}");
     assert!(
         recovered["stdout"]
@@ -549,41 +516,37 @@ async fn pwsh_warm_pool_matches_cold_semantics() {
 
     assert!(wait_warm(&hand).await);
     let write_err = hand
-        .execute("Shell", json!({"command": "Write-Error 'ps-err'"}))
+        .execute("Sh", json!({"command": "Write-Error 'ps-err'"}))
         .await
         .unwrap();
-    assert_eq!(write_err["status"], "exited", "{write_err}");
     assert_eq!(write_err["exit_code"], 1, "{write_err}");
 
     assert!(wait_warm(&hand).await);
     let thrown = hand
-        .execute("Shell", json!({"command": "throw 'boom'"}))
+        .execute("Sh", json!({"command": "throw 'boom'"}))
         .await
         .unwrap();
-    assert_eq!(thrown["status"], "exited", "{thrown}");
     assert_eq!(thrown["exit_code"], 1, "{thrown}");
 
     assert!(wait_warm(&hand).await);
     let explicit_exit = hand
-        .execute("Shell", json!({"command": "exit 7"}))
+        .execute("Sh", json!({"command": "exit 7"}))
         .await
         .unwrap();
-    assert_eq!(explicit_exit["status"], "exited", "{explicit_exit}");
     assert_eq!(explicit_exit["exit_code"], 7, "{explicit_exit}");
 
     assert!(wait_warm(&hand).await);
     let syntax_err = hand
-        .execute("Shell", json!({"command": "if ("}))
+        .execute("Sh", json!({"command": "if ("}))
         .await
         .unwrap();
-    assert_eq!(syntax_err["status"], "exited", "{syntax_err}");
     assert_eq!(syntax_err["exit_code"], 1, "{syntax_err}");
     assert!(!syntax_err["stderr"].as_str().unwrap_or("").is_empty());
 
     assert!(wait_warm(&hand).await);
     let env_out = hand
         .execute(
-            "Shell",
+            "Sh",
             json!({
                 "command": "Write-Output \"$env:REACH_WARM_TEST|$env:PYTHONUTF8\"",
                 "env": {"REACH_WARM_TEST": "ok42", "PYTHONUTF8": "0"}
@@ -591,7 +554,7 @@ async fn pwsh_warm_pool_matches_cold_semantics() {
         )
         .await
         .unwrap();
-    assert_eq!(env_out["status"], "exited", "{env_out}");
+    assert_eq!(env_out["exit_code"], 0, "{env_out}");
     assert!(
         env_out["stdout"].as_str().unwrap_or("").contains("ok42|0"),
         "{env_out}"

@@ -57,7 +57,7 @@ async fn wave2_d_implicit_occ_same_principal_external_conflict_and_preview() {
             .execute_for(
                 &alice,
                 "Write",
-                json!({ "path": "doc.txt", "mode": "replace", "content": "preview_body\n", "preview": true }),
+                json!({ "path": "doc.txt", "content": "preview_body\n", "preview": true }),
             )
             .await
             .unwrap(),
@@ -84,7 +84,7 @@ async fn wave2_d_implicit_occ_same_principal_external_conflict_and_preview() {
             .execute_for(
                 &alice,
                 "Write",
-                json!({ "path": "doc.txt", "mode": "replace", "content": "replaced_ok\n" }),
+                json!({ "path": "doc.txt", "content": "replaced_ok\n" }),
             )
             .await
             .unwrap(),
@@ -148,7 +148,7 @@ async fn wave2_d_implicit_occ_same_principal_external_conflict_and_preview() {
         .call_err(
             &alice,
             "Write",
-            json!({ "path": "raced.txt", "mode": "replace", "content": "overwrite\n" }),
+            json!({ "path": "raced.txt", "content": "overwrite\n" }),
         )
         .await;
     assert_eq!(write_conflict.code, Code::Conflict, "{write_conflict:?}");
@@ -228,11 +228,7 @@ async fn wave2_e_shell_diagnostics_hint_and_extended_error_context() {
     );
     let ts_node_reply = h
         .hand
-        .execute_for(
-            &scoped,
-            "Shell",
-            json!({ "command": ts_node_cmd, "wait_seconds": 10 }),
-        )
+        .execute_for(&scoped, "Sh", json!({ "command": ts_node_cmd }))
         .await
         .unwrap();
     let ts_node_json = reply_json(&ts_node_reply);
@@ -262,11 +258,7 @@ async fn wave2_e_shell_diagnostics_hint_and_extended_error_context() {
     let go_py_cmd = "printf '%s\\n' '\tpkg/main.go:3 +0x1a' 'tests/test_sample.py:2: AssertionError' >&2; exit 1";
     let go_py_reply = h
         .hand
-        .execute_for(
-            &scoped,
-            "Shell",
-            json!({ "command": go_py_cmd, "wait_seconds": 10 }),
-        )
+        .execute_for(&scoped, "Sh", json!({ "command": go_py_cmd }))
         .await
         .unwrap();
     let go_py_json = reply_json(&go_py_reply);
@@ -285,11 +277,7 @@ async fn wave2_e_shell_diagnostics_hint_and_extended_error_context() {
     let hint_fail_cmd = "printf '%s\\n' \"The token '&&' is not a valid statement separator in this version.\" >&2; exit 1";
     let hint_fail_reply = h
         .hand
-        .execute_for(
-            &scoped,
-            "Shell",
-            json!({ "command": hint_fail_cmd, "wait_seconds": 10 }),
-        )
+        .execute_for(&scoped, "Sh", json!({ "command": hint_fail_cmd }))
         .await
         .unwrap();
     let hint_fail_json = reply_json(&hint_fail_reply);
@@ -311,11 +299,7 @@ async fn wave2_e_shell_diagnostics_hint_and_extended_error_context() {
     let hint_ok_cmd = "printf '%s\\n' \"The token '&&' is not a valid statement separator in this version.\" >&2; exit 0";
     let hint_ok_reply = h
         .hand
-        .execute_for(
-            &scoped,
-            "Shell",
-            json!({ "command": hint_ok_cmd, "wait_seconds": 10 }),
-        )
+        .execute_for(&scoped, "Sh", json!({ "command": hint_ok_cmd }))
         .await
         .unwrap();
     let hint_ok_json = reply_json(&hint_ok_reply);
@@ -458,7 +442,7 @@ async fn v102_write_omitted_mode_implicit_occ_mut_outcome_and_info_cleanliness()
             .execute_for(
                 &full,
                 "Write",
-                json!({ "path": "log.txt", "mode": "append", "content": "line2\n" }),
+                json!({ "path": "log.txt", "append": true, "content": "line2\n" }),
             )
             .await
             .unwrap(),
@@ -469,31 +453,6 @@ async fn v102_write_omitted_mode_implicit_occ_mut_outcome_and_info_cleanliness()
         "line1\nline2\n"
     );
 
-    // (e) Explicit mode:"create" on already-read existing file must still fail with Conflict.
-    let _read_pre = h
-        .hand
-        .execute_for(&full, "Read", json!({ "path": "preexisting.txt" }))
-        .await
-        .unwrap();
-    let explicit_create_res = reply_json(
-        &h.hand
-            .execute_for(
-                &full,
-                "Write",
-                json!({ "path": "preexisting.txt", "mode": "create", "content": "nope\n" }),
-            )
-            .await
-            .unwrap(),
-    );
-    assert_eq!(
-        explicit_create_res["status"], "failed",
-        "{explicit_create_res}"
-    );
-    assert_eq!(
-        explicit_create_res["error"]["code"], "conflict",
-        "{explicit_create_res}"
-    );
-
     // (f) mode:"replace" on unread file without expected_sha256 gives self-healing recovery hint.
     std::fs::write(h.root.join("unread2.txt"), "hello\n").unwrap();
     let replace_res = reply_json(
@@ -501,22 +460,13 @@ async fn v102_write_omitted_mode_implicit_occ_mut_outcome_and_info_cleanliness()
             .execute_for(
                 &full,
                 "Write",
-                json!({ "path": "unread2.txt", "mode": "replace", "content": "x\n" }),
+                json!({ "path": "unread2.txt", "content": "x\n" }),
             )
             .await
             .unwrap(),
     );
     assert_eq!(replace_res["status"], "failed", "{replace_res}");
-    assert_eq!(
-        replace_res["error"]["code"], "invalid_arguments",
-        "{replace_res}"
-    );
-    assert!(
-        replace_res["error"]["recovery"].as_str().unwrap().contains(
-            "Omit mode to auto-create/replace files already read or written in this session"
-        ),
-        "unexpected replace recovery: {replace_res}"
-    );
+    assert_eq!(replace_res["error"]["code"], "conflict", "{replace_res}");
 
     // (g) Single-file Edit / Delete hoist outcome:"applied"; multi-file Rename / ApplyPatch omit top-level outcome.
     let edited = reply_json(
@@ -642,35 +592,28 @@ async fn v103_read_and_read_many_end_line_normalization() {
     assert!(!t3.contains("4: line_04"), "{t3}");
     assert!(!t3.contains("6: line_06"), "{t3}");
 
-    // ReadMany: offset=3, end_line=6 -> lines 3..=6 across both files
-    let rm = reply_json(
-        &h.hand
-            .execute_for(
-                &full,
-                "ReadMany",
-                json!({ "paths": ["a.txt", "b.txt"], "offset": 3, "end_line": 6 }),
-            )
-            .await
-            .unwrap(),
-    );
-    let a_text = rm["files"][0]["text"].as_str().unwrap();
-    let b_text = rm["files"][1]["text"].as_str().unwrap();
-    assert!(
-        a_text.contains("3: line_03") && a_text.contains("6: line_06"),
-        "{a_text}"
-    );
-    assert!(
-        !a_text.contains("2: line_02") && !a_text.contains("7: line_07"),
-        "{a_text}"
-    );
-    assert!(
-        b_text.contains("3: other_03") && b_text.contains("6: other_06"),
-        "{b_text}"
-    );
-    assert!(
-        !b_text.contains("2: other_02") && !b_text.contains("7: other_07"),
-        "{b_text}"
-    );
+    // Read: offset=3, end_line=6 -> lines 3..=6 across both files
+    for (fname, prefix) in [("a.txt", "line_"), ("b.txt", "other_")] {
+        let r = reply_json(
+            &h.hand
+                .execute_for(
+                    &full,
+                    "Read",
+                    json!({ "path": fname, "offset": 3, "end_line": 6 }),
+                )
+                .await
+                .unwrap(),
+        );
+        let txt = r["text"].as_str().unwrap();
+        assert!(
+            txt.contains(&format!("3: {prefix}03")) && txt.contains(&format!("6: {prefix}06")),
+            "{txt}"
+        );
+        assert!(
+            !txt.contains(&format!("2: {prefix}02")) && !txt.contains(&format!("7: {prefix}07")),
+            "{txt}"
+        );
+    }
 
     // Errors: conflict, end_line < start_line, end_line <= 0
     let conflict = h
@@ -686,8 +629,8 @@ async fn v103_read_and_read_many_end_line_normalization() {
     let range_err = h
         .call_err(
             &full,
-            "ReadMany",
-            json!({ "paths": ["a.txt"], "start_line": 10, "end_line": 5 }),
+            "Read",
+            json!({ "path": "a.txt", "start_line": 10, "end_line": 5 }),
         )
         .await;
     assert_eq!(range_err.code, Code::InvalidArguments);

@@ -42,6 +42,7 @@ pub struct Change {
     pub path: PathBuf,
     pub before: Option<Vec<u8>>,
     pub after: Option<Vec<u8>>,
+    pub matched_by: Option<String>,
 }
 
 fn normalize_target_key(path: &Path) -> String {
@@ -91,6 +92,8 @@ pub fn validate(changes: &[Change]) -> Result<()> {
         ));
     }
     let mut seen = HashSet::with_capacity(changes.len());
+    #[cfg(unix)]
+    let mut seen_inodes: HashSet<(u64, u64)> = HashSet::with_capacity(changes.len());
     for c in changes {
         if !c.path.is_absolute() {
             return Err(Failure::invalid(
@@ -103,8 +106,20 @@ pub fn validate(changes: &[Change]) -> Result<()> {
                 c.path.display()
             )));
         }
-        if fs::symlink_metadata(&c.path).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err(mutation_symlink_denied());
+        if let Ok(meta) = fs::symlink_metadata(&c.path) {
+            if crate::policy::is_symlink_or_reparse(&meta) {
+                return Err(mutation_symlink_denied());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.file_type().is_file() && !seen_inodes.insert((meta.dev(), meta.ino())) {
+                    return Err(Failure::invalid(format!(
+                        "Duplicate target file (hard-link alias) in change set: {}",
+                        c.path.display()
+                    )));
+                }
+            }
         }
         if c.before.as_ref().is_some_and(|b| b.len() > MAX_FILE)
             || c.after.as_ref().is_some_and(|b| b.len() > MAX_FILE)
@@ -157,6 +172,8 @@ pub struct FileReceipt {
     pub added_lines: usize,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub removed_lines: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_by: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Receipt {
@@ -273,6 +290,7 @@ impl Change {
             diff_truncated,
             added_lines,
             removed_lines,
+            matched_by: self.matched_by.clone(),
         })
     }
 }
@@ -291,11 +309,13 @@ mod tests {
                 path: a.clone(),
                 before: Some(b"old".to_vec()),
                 after: Some(b"new".to_vec()),
+                matched_by: None,
             },
             Change {
                 path: b.clone(),
                 before: None,
                 after: Some(b"b".to_vec()),
+                matched_by: None,
             },
         ];
         assert!(execute(&changes, true).unwrap().preview);
@@ -331,11 +351,13 @@ mod tests {
                 path: a.clone(),
                 before: Some(b"old-a".to_vec()),
                 after: Some(b"new-a".to_vec()),
+                matched_by: None,
             },
             Change {
                 path: b.clone(),
                 before: Some(b"old-b".to_vec()),
                 after: Some(b"new-b".to_vec()),
+                matched_by: None,
             },
         ];
         let r = execute_with(&changes, false, |point| {
@@ -372,6 +394,7 @@ mod tests {
                     path: target,
                     before: Some(b"old".to_vec()),
                     after: Some(b"new".to_vec()),
+                    matched_by: None,
                 }],
                 false,
                 |point| {
@@ -401,6 +424,7 @@ mod tests {
                 path: d.path().join(i.to_string()),
                 before: None,
                 after: Some(("line\n".repeat(5000)).into_bytes()),
+                matched_by: None,
             })
             .collect::<Vec<_>>();
         let r = execute(&changes, true).unwrap();
@@ -420,11 +444,13 @@ mod tests {
                 path: a,
                 before: None,
                 after: Some(b"one".to_vec()),
+                matched_by: None,
             },
             Change {
                 path: a_alias,
                 before: None,
                 after: Some(b"two".to_vec()),
+                matched_by: None,
             },
         ];
         let err = validate(&changes).unwrap_err();
@@ -439,6 +465,7 @@ mod tests {
             path: a.clone(),
             before: Some(b"original".to_vec()),
             after: Some(b"updated".to_vec()),
+            matched_by: None,
         }];
         let r = execute_with(&changes, false, |point| {
             if point == Point::AfterApply(0) {
@@ -463,11 +490,13 @@ mod tests {
                 path: del.clone(),
                 before: Some(b"keep-me".to_vec()),
                 after: None,
+                matched_by: None,
             },
             Change {
                 path: create.clone(),
                 before: None,
                 after: Some(b"new-file".to_vec()),
+                matched_by: None,
             },
         ];
         let mut applied_order = Vec::new();
@@ -503,11 +532,13 @@ mod tests {
                 path: a.clone(),
                 before: Some(b"old-a".to_vec()),
                 after: None,
+                matched_by: None,
             },
             Change {
                 path: b.clone(),
                 before: Some(b"old-b".to_vec()),
                 after: None,
+                matched_by: None,
             },
         ];
         let a_for_hook = a.clone();
@@ -555,6 +586,7 @@ mod tests {
             path: a.clone(),
             before: Some(b"#!/bin/sh\necho old\n".to_vec()),
             after: Some(b"#!/bin/sh\necho new\n".to_vec()),
+            matched_by: None,
         }];
         let r = execute(&changes, false).unwrap();
         assert!(r.success);
@@ -573,6 +605,7 @@ mod tests {
             path: target.clone(),
             before: None,
             after: Some(b"hello world".to_vec()),
+            matched_by: None,
         }];
         let r =
             execute_inner(&changes, false, None, Durability::Strict, false, |_| Ok(())).unwrap();
@@ -604,6 +637,7 @@ mod tests {
             path: a.clone(),
             before: Some(b"old".to_vec()),
             after: Some(b"new".to_vec()),
+            matched_by: None,
         }];
         let r = execute(&changes, false).unwrap();
         assert!(!r.success);
@@ -624,11 +658,13 @@ mod tests {
                 path: a.clone(),
                 before: Some(b"old-a".to_vec()),
                 after: Some(b"new-a".to_vec()),
+                matched_by: None,
             },
             Change {
                 path: b.clone(),
                 before: Some(b"old-b".to_vec()),
                 after: None,
+                matched_by: None,
             },
         ];
         let b_clone = b.clone();

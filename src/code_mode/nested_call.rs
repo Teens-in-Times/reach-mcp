@@ -1,12 +1,13 @@
-//! Nested tool call execution, reply delivery, image injection, and background shell tracking.
+//! Nested tool call execution, reply delivery, image injection, and live-tail attachment.
 use crate::{
     audit::Audit,
     auth::Principal,
     code_mode::{
         common,
-        types::{CellStatus, CodeModeHost, REPLY_BACKPRESSURE_TIMEOUT, TaskTracker},
+        types::{CodeModeHost, REPLY_BACKPRESSURE_TIMEOUT, TaskTracker},
     },
     error::{Code, Failure},
+    process::LiveTail,
     util::lock_or_recover,
 };
 use serde::Deserialize;
@@ -18,7 +19,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Instant,
 };
 use tokio::sync::Semaphore;
 use uuid::Uuid;
@@ -94,6 +95,18 @@ impl Drop for AuditGuard {
     }
 }
 
+struct LiveTailGuard {
+    slot: Arc<Mutex<Vec<Arc<LiveTail>>>>,
+    handle: Arc<LiveTail>,
+}
+
+impl Drop for LiveTailGuard {
+    fn drop(&mut self) {
+        let mut slot = lock_or_recover(&self.slot);
+        slot.retain(|cur| !Arc::ptr_eq(cur, &self.handle));
+    }
+}
+
 pub(super) struct NestedToolCall {
     pub(super) id: String,
     pub(super) op_name: String,
@@ -113,8 +126,7 @@ pub(super) struct NestedToolCall {
     pub(super) tasks: Arc<Mutex<TaskTracker>>,
     pub(super) cancelled: Arc<AtomicBool>,
     pub(super) default_cwd: Option<PathBuf>,
-    pub(super) obs_deadline: Option<tokio::time::Instant>,
-    pub(super) bg_shells: Arc<Mutex<Vec<String>>>,
+    pub(super) active_live_tail: Arc<Mutex<Vec<Arc<LiveTail>>>>,
     pub(super) is_durable_task: bool,
 }
 
@@ -268,7 +280,6 @@ pub(super) async fn execute_nested_tool_call(
     input_reservation: ByteReservation,
 ) {
     let _input_res = input_reservation;
-    // Re-validate credential on every nested call so revocation & live root updates apply immediately.
     let Some(mut p) = call.hand.refresh_principal(&call.cred_id).await else {
         AuditGuard::new(
             call.hand.audit().clone(),
@@ -288,16 +299,13 @@ pub(super) async fn execute_nested_tool_call(
             .await;
         return;
     };
-    // Preserve per-request HTTP prompt mode override (X-Reach-Mode / ?mode=) across nested tool calls.
     if let Some(mode) = call.fallback_principal.request_prompt_mode {
         p.request_prompt_mode = Some(mode);
         p.prompt_mode = Some(mode);
     }
-    // Preserve per-request HTTP tool surface override (X-Reach-Surface / ?surface=) across nested tool calls.
     if let Some(surface) = call.fallback_principal.request_tool_surface {
         p.request_tool_surface = Some(surface);
     }
-    // Preserve per-request HTTP default cwd override (X-Reach-Cwd / ?cwd=) across nested tool calls.
     if let Some(ref cwd) = call.fallback_principal.request_default_cwd {
         p.request_default_cwd = Some(cwd.clone());
     }
@@ -322,8 +330,6 @@ pub(super) async fn execute_nested_tool_call(
         call.audit_op.clone(),
         call.started,
     );
-    // Acquire per-cell permit BEFORE global permit so one cell can hold at
-    // most `MAX_INFLIGHT_TOOLS_PER_CELL` (8) of the 32 global slots.
     let Ok(_c_permit) = call.cell_sem.clone().acquire_owned().await else {
         return;
     };
@@ -333,19 +339,24 @@ pub(super) async fn execute_nested_tool_call(
     if call.cancelled.load(Ordering::Acquire) {
         return;
     }
-    let default_shell_wait_secs = call.obs_deadline.map(|deadline| {
-        deadline
-            .saturating_duration_since(tokio::time::Instant::now())
-            .saturating_sub(Duration::from_millis(500))
-            .as_secs()
-            .clamp(1, 300)
-    });
 
     let (tracked_task_id, internal_task_id) = if call.is_durable_task {
         let Some((tid, synth)) = track_durable_task(&call.tasks, call.input.get()) else {
             return;
         };
         (Some(tid), synth)
+    } else {
+        (None, None)
+    };
+
+    let (live_tail, _live_tail_guard) = if call.op_name == "Shell" || call.op_name == "Sh" {
+        let lt = Arc::new(LiveTail::new());
+        lock_or_recover(&call.active_live_tail).push(Arc::clone(&lt));
+        let guard = LiveTailGuard {
+            slot: Arc::clone(&call.active_live_tail),
+            handle: Arc::clone(&lt),
+        };
+        (Some(lt), Some(guard))
     } else {
         (None, None)
     };
@@ -359,9 +370,10 @@ pub(super) async fn execute_nested_tool_call(
             Arc::clone(&call.cancelled),
             internal_task_id,
             call.default_cwd.as_deref(),
-            default_shell_wait_secs,
+            live_tail,
         )
         .await;
+    drop(_live_tail_guard);
     drop(_input_res);
     if let Some(tid) = tracked_task_id {
         lock_or_recover(&call.tasks).ids.retain(|x| *x != tid);
@@ -375,7 +387,6 @@ pub(super) async fn execute_nested_tool_call(
 
     match res {
         Ok(reply) if reply.execution_failed() => {
-            update_running_shell_tasks(&call.bg_shells, &reply);
             let (code, mut recovery) = reply_failure_meta(&reply);
             if code.as_deref() == Some("invalid_arguments") {
                 recovery = append_ts_signature(recovery, call.hand.as_ref(), &call.op_name);
@@ -386,7 +397,15 @@ pub(super) async fn execute_nested_tool_call(
                 .await;
         }
         Ok(reply) => {
-            update_running_shell_tasks(&call.bg_shells, &reply);
+            if let crate::results::Reply::Shell(ref s) = reply
+                && let Some(ref spill_key) = s.spill_key
+                && let Some((val, bytes)) = call.hand.load_spill(&call.cred_id, spill_key)
+            {
+                let _ = call
+                    .tx
+                    .send_inject_spill(spill_key.clone(), val, bytes)
+                    .await;
+            }
             deliver_tool_reply(&call, reply).await;
         }
         Err(err) => {
@@ -399,90 +418,6 @@ pub(super) async fn execute_nested_tool_call(
                 .send_error(call.id, crate::format::failure(&err), code, recovery)
                 .await;
         }
-    }
-}
-
-pub(super) fn collect_terminal_bg_shells(
-    status: CellStatus,
-    hand: &dyn CodeModeHost,
-    owner: &str,
-    running: &Mutex<Vec<String>>,
-) -> Vec<(String, bool)> {
-    if matches!(status, CellStatus::Completed | CellStatus::Failed) {
-        collect_background_shells(hand, owner, running)
-    } else {
-        Vec::new()
-    }
-}
-
-fn collect_background_shells(
-    hand: &dyn CodeModeHost,
-    owner: &str,
-    running: &Mutex<Vec<String>>,
-) -> Vec<(String, bool)> {
-    let ids = lock_or_recover(running).clone();
-    ids.into_iter()
-        .map(|tid_str| {
-            let still_running = Uuid::parse_str(&tid_str)
-                .ok()
-                .is_some_and(|tid| hand.is_task_running(owner, tid));
-            (tid_str, still_running)
-        })
-        .collect()
-}
-
-pub(super) fn cancel_background_shells(
-    hand: &dyn CodeModeHost,
-    owner: &str,
-    running: &Mutex<Vec<String>>,
-) {
-    let ids = std::mem::take(&mut *lock_or_recover(running));
-    for tid_str in ids {
-        if let Ok(tid) = Uuid::parse_str(&tid_str) {
-            hand.cancel_task(owner, tid);
-        }
-    }
-}
-
-fn update_running_shell_tasks(running: &Mutex<Vec<String>>, reply: &crate::results::Reply) {
-    let report = match reply {
-        crate::results::Reply::Shell(shell_reply) => {
-            let report = &shell_reply.0;
-            let tid = report.task_id.to_string();
-            let mut list = lock_or_recover(running);
-            if !report.phase.is_terminal() {
-                if !list.contains(&tid) {
-                    list.push(tid);
-                }
-            } else {
-                list.retain(|x| x != &tid);
-            }
-            return;
-        }
-        crate::results::Reply::Poll(poll) => &poll.task,
-        crate::results::Reply::Cancel(cancel_reply) => &cancel_reply.0,
-        crate::results::Reply::Tasks(crate::results::TasksReply::Task(report)) => report.as_ref(),
-        crate::results::Reply::Tasks(crate::results::TasksReply::List(list_reply)) => {
-            let mut list = lock_or_recover(running);
-            if list.is_empty() {
-                return;
-            }
-            for s in &list_reply.tasks {
-                if !matches!(
-                    s.status,
-                    crate::jobs::State::Queued | crate::jobs::State::Running
-                ) {
-                    let tid = s.task_id.to_string();
-                    list.retain(|x| x != &tid);
-                }
-            }
-            return;
-        }
-        _ => return,
-    };
-    if report.phase.is_terminal() {
-        let tid = report.task_id.to_string();
-        lock_or_recover(running).retain(|x| x != &tid);
     }
 }
 
@@ -533,9 +468,12 @@ pub(super) fn reply_failure_meta(
         | crate::results::Reply::Recover(crate::results::RecoveryReply::Mutation(m)) => {
             from_mutation(m)
         }
-        crate::results::Reply::Shell(s) => from_report(&s.0),
-        crate::results::Reply::Cancel(r) => from_report(&r.0),
-        crate::results::Reply::TerminalOpen(r) | crate::results::Reply::TerminalClose(r) => {
+        crate::results::Reply::Shell(s) => s
+            .error
+            .as_ref()
+            .map(extract_failure)
+            .unwrap_or((None, None)),
+        crate::results::Reply::ProcOpen(r) => {
             if let Some(err) = &r.error {
                 extract_failure(err)
             } else if r.state == crate::terminal::State::Interrupted {
@@ -544,10 +482,10 @@ pub(super) fn reply_failure_meta(
                 (None, None)
             }
         }
-        crate::results::Reply::TerminalInput(r) => {
+        crate::results::Reply::ProcSend(r) => {
             if let Some(err) = &r.error {
                 extract_failure(err)
-            } else if matches!(r.delivery, crate::terminal::Delivery::Unknown) {
+            } else if matches!(r.delivery, Some(crate::terminal::Delivery::Unknown)) {
                 (Some("delivery_unknown".to_string()), None)
             } else {
                 (None, None)
@@ -559,37 +497,15 @@ pub(super) fn reply_failure_meta(
 
 pub(super) fn inject_reply_images(reply: &crate::results::Reply, value: &mut JsonValue) {
     let base_bytes = serde_json::to_string(value).map_or(0, |s| s.len());
-    // Reserve headroom for the surrounding JSON envelope so injected images never push
-    // the serialized tool reply over `MAX_TOOL_REPLY_BYTES` (16 MiB).
     let budget_bytes = common::MAX_TOOL_REPLY_BYTES
         .min(common::MAX_CELL_IMAGE_B64_BYTES)
         .saturating_sub(base_bytes)
         .saturating_sub(64 * 1024);
     let mut count = 0usize;
     let mut total_b64_bytes = 0usize;
-    match reply {
-        crate::results::Reply::Read(crate::files::ReadEntry::Image(img)) => {
-            if let Some(obj) = value.as_object_mut() {
-                inject_image_fields(obj, img, &mut count, &mut total_b64_bytes, budget_bytes);
-            }
-        }
-        crate::results::Reply::ReadMany(batch) => {
-            if let Some(arr) = value.get_mut("files").and_then(JsonValue::as_array_mut) {
-                for (entry, slot) in batch.files.iter().zip(arr.iter_mut()) {
-                    if let crate::files::ReadEntry::Image(img) = entry
-                        && let Some(obj) = slot.as_object_mut()
-                    {
-                        inject_image_fields(
-                            obj,
-                            img,
-                            &mut count,
-                            &mut total_b64_bytes,
-                            budget_bytes,
-                        );
-                    }
-                }
-            }
-        }
-        _ => {}
+    if let crate::results::Reply::Read(crate::files::ReadEntry::Image(img)) = reply
+        && let Some(obj) = value.as_object_mut()
+    {
+        inject_image_fields(obj, img, &mut count, &mut total_b64_bytes, budget_bytes);
     }
 }

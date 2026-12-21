@@ -32,9 +32,11 @@ fn read_all_stream_bytes(
             steps <= max_steps,
             "seed={seed:#x} iter={iter}: stream paging exceeded step bound ({steps} > {max_steps})"
         );
-        let page = out.stream(cursor, limit).unwrap_or_else(|e| {
-            panic!("seed={seed:#x} iter={iter}: stream({cursor}, {limit}) failed: {e}")
-        });
+        let page = out
+            .stream_encoded(cursor, limit, crate::types::OutputEncoding::Base64)
+            .unwrap_or_else(|e| {
+                panic!("seed={seed:#x} iter={iter}: stream({cursor}, {limit}) failed: {e}")
+            });
         assert!(
             page.next_cursor >= page.oldest_cursor && page.next_cursor <= page.end_cursor,
             "seed={seed:#x} iter={iter}: cursor bounds violated: next={} oldest={} end={}",
@@ -42,7 +44,7 @@ fn read_all_stream_bytes(
             page.oldest_cursor,
             page.end_cursor
         );
-        let chunk = decode_b64(&page.data_base64, seed, iter);
+        let chunk = decode_b64(page.data_base64.as_deref().unwrap_or(""), seed, iter);
         let expected_next = cursor.max(page.oldest_cursor) + chunk.len() as u64;
         assert_eq!(
             page.next_cursor, expected_next,
@@ -505,9 +507,11 @@ fn chaos_response_cap_and_empty_operations() {
         "seed={seed:#x} iter=0: unexpected reply on empty push"
     );
     assert_eq!(out.end(), 0, "seed={seed:#x} iter=0: end should remain 0");
-    let empty_page = out.stream(0, 16).unwrap();
+    let empty_page = out
+        .stream_encoded(0, 16, crate::types::OutputEncoding::Base64)
+        .unwrap();
     assert!(
-        empty_page.data_base64.is_empty(),
+        empty_page.data_base64.as_deref().unwrap_or("").is_empty(),
         "seed={seed:#x} iter=0: expected empty page"
     );
     assert!(
@@ -529,9 +533,11 @@ fn chaos_response_cap_and_empty_operations() {
     );
 
     // Zero-limit stream read returns empty payload without advancing cursor.
-    let zero_limit = out.stream(0, 0).unwrap();
+    let zero_limit = out
+        .stream_encoded(0, 0, crate::types::OutputEncoding::Base64)
+        .unwrap();
     assert!(
-        zero_limit.data_base64.is_empty(),
+        zero_limit.data_base64.as_deref().unwrap_or("").is_empty(),
         "seed={seed:#x} iter=2: limit=0 returned data"
     );
     assert_eq!(
@@ -546,7 +552,9 @@ fn chaos_response_cap_and_empty_operations() {
     // Zero-capacity Output never retains bytes but tracks monotonic end_cursor.
     let mut zero_cap = Output::new(4, 10, 0);
     zero_cap.push(b"abcdef");
-    let s = zero_cap.stream(0, 10).unwrap();
+    let s = zero_cap
+        .stream_encoded(0, 10, crate::types::OutputEncoding::Base64)
+        .unwrap();
     assert_eq!(
         s.oldest_cursor, 6,
         "seed={seed:#x} iter=3: zero-cap oldest_cursor mismatch"
@@ -556,7 +564,7 @@ fn chaos_response_cap_and_empty_operations() {
         "seed={seed:#x} iter=3: zero-cap end_cursor mismatch"
     );
     assert!(
-        s.data_base64.is_empty(),
+        s.data_base64.as_deref().unwrap_or("").is_empty(),
         "seed={seed:#x} iter=3: zero-cap retained bytes"
     );
     assert!(

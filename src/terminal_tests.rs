@@ -1,19 +1,25 @@
 #![cfg(windows)]
-use crate::terminal::{self, State, Terminals};
+use crate::{
+    terminal::{self, State, Terminals},
+    types::format_proc_id,
+};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
+
 fn args<T: DeserializeOwned>(v: Value) -> T {
     serde_json::from_value(v).unwrap()
 }
+
+fn pid(id: Uuid) -> String {
+    format_proc_id(id)
+}
+
 async fn screen(m: &Arc<Terminals>, owner: &str, id: Uuid, needle: &str) -> terminal::ReadReceipt {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
     loop {
-        let r = m
-            .read(owner, args(json!({"terminal_id":id})))
-            .await
-            .unwrap();
+        let r = m.read(owner, args(json!({"id": pid(id)}))).await.unwrap();
         if r.screen.as_ref().unwrap().lines.join("\n").contains(needle) {
             return r;
         }
@@ -24,13 +30,18 @@ async fn screen(m: &Arc<Terminals>, owner: &str, id: Uuid, needle: &str) -> term
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
 }
+
 async fn send(m: &Arc<Terminals>, owner: &str, id: Uuid, text: &str) {
     let r = m
-        .input(owner, args(json!({"terminal_id": id, "text": text})))
+        .send(owner, args(json!({"id": pid(id), "text": text})))
         .await
         .unwrap();
-    assert!(matches!(r.delivery, terminal::Delivery::Written), "{r:?}");
+    assert!(
+        matches!(r.delivery, Some(terminal::Delivery::Written)),
+        "{r:?}"
+    );
 }
+
 async fn closed(m: &Arc<Terminals>, id: Uuid) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     loop {
@@ -55,8 +66,11 @@ async fn windows_real_pty_persistent_shell_resize_unicode_and_independent_agents
     std::fs::create_dir(&cwd).unwrap();
     let m = Terminals::open(&root.path().join("state")).unwrap();
     let operation_id = Uuid::new_v4();
-    let a: terminal::OpenArgs =
-        args(json!({"env":{"REACH_PTY_TEST":"isolated-a"},"operation_id":operation_id}));
+    let a: terminal::ProcOpenArgs = args(json!({
+        "pty": true,
+        "env": {"REACH_PTY_TEST": "isolated-a"},
+        "operation_id": operation_id
+    }));
     let first = m.create("a", &cwd, a.clone()).unwrap();
     assert_eq!(first.state, State::Running);
     assert_eq!(
@@ -67,15 +81,15 @@ async fn windows_real_pty_persistent_shell_resize_unicode_and_independent_agents
         .create(
             "b",
             root.path(),
-            args(json!({"env":{"REACH_PTY_TEST":"isolated-b"}})),
+            args(json!({"pty": true, "env": {"REACH_PTY_TEST": "isolated-b"}})),
         )
         .unwrap();
     let id = first.terminal_id;
     // Construct markers at runtime so input echo cannot satisfy assertions.
-    send(&m,"a",id,"$global:reachValue='PERSIST'; Set-Location ..; Write-Output ('PTY_' + [Console]::IsOutputRedirected); Write-Output ('ENV_' + $env:REACH_PTY_TEST)\r").await;
+    send(&m, "a", id, "$global:reachValue='PERSIST'; Set-Location ..; Write-Output ('PTY_' + [Console]::IsOutputRedirected); Write-Output ('ENV_' + $env:REACH_PTY_TEST)\r").await;
     screen(&m, "a", id, "PTY_False").await;
     screen(&m, "a", id, "ENV_isolated-a").await;
-    send(&m,"a",id,"Write-Output ($global:reachValue + '_VALUE'); Write-Output ('TEXT_' + [char]0x4e1c + [char]0x4eac); Write-Output ('DIR_' + (Get-Location).Path)\r").await;
+    send(&m, "a", id, "Write-Output ($global:reachValue + '_VALUE'); Write-Output ('TEXT_' + [char]0x4e1c + [char]0x4eac); Write-Output ('DIR_' + (Get-Location).Path)\r").await;
     screen(&m, "a", id, "PERSIST_VALUE").await;
     screen(&m, "a", id, "TEXT_东京").await;
     let r = screen(&m, "a", id, "DIR_").await;
@@ -94,9 +108,15 @@ async fn windows_real_pty_persistent_shell_resize_unicode_and_independent_agents
     )
     .await;
     screen(&m, "b", second.terminal_id, "ENV_isolated-b").await;
-    assert!(m.read("b", args(json!({"terminal_id":id}))).await.is_err());
-    m.resize("a", args(json!({"terminal_id":id,"rows":32,"cols":120})))
+    assert!(m.read("b", args(json!({"id": pid(id)}))).await.is_err());
+    let resized = m
+        .send(
+            "a",
+            args(json!({"id": pid(id), "resize": {"rows": 32, "cols": 120}})),
+        )
+        .await
         .unwrap();
+    assert!(resized.resized);
     send(
         &m,
         "a",
@@ -109,7 +129,7 @@ async fn windows_real_pty_persistent_shell_resize_unicode_and_independent_agents
     m.close("a", id).unwrap();
     closed(&m, id).await;
     assert!(
-        m.input("a", args(json!({"terminal_id": id, "key": "enter"})))
+        m.send("a", args(json!({"id": pid(id), "key": "enter"})))
             .await
             .is_err()
     );
@@ -127,30 +147,45 @@ async fn windows_pty_interactive_keys_input_retry_gaps_idle_and_restart() {
     };
     let m = Terminals::with_limits(root.path(), limits).unwrap();
     let script = "[Console]::TreatControlCAsInput=$true; [Console]::WriteLine(('K'+'READY')); $key=[Console]::ReadKey($true); [Console]::WriteLine(('CODE_'+[int]$key.KeyChar)); Start-Sleep -Seconds 30";
-    let r=m.create("a",root.path(),args(json!({"program":"powershell.exe","args":["-NoLogo","-NoProfile","-Command",script]}))).unwrap();
+    let r = m
+        .create(
+            "a",
+            root.path(),
+            args(json!({
+                "pty": true,
+                "program": "powershell.exe",
+                "args": ["-NoLogo", "-NoProfile", "-Command", script]
+            })),
+        )
+        .unwrap();
     let id = r.terminal_id;
     screen(&m, "a", id, "KREADY").await;
     let input_id = Uuid::new_v4();
-    let input: terminal::InputArgs =
-        args(json!({"terminal_id": id, "input_id": input_id, "key": "ctrl_c"}));
-    let sent = m.input("a", input.clone()).await.unwrap();
-    assert!(matches!(sent.delivery, terminal::Delivery::Written));
-    assert_eq!(m.input("a", input).await.unwrap().input_id, input_id);
+    let input: terminal::ProcSendArgs =
+        args(json!({"id": pid(id), "input_id": input_id, "key": "ctrl_c"}));
+    let sent = m.send("a", input.clone()).await.unwrap();
+    assert!(matches!(sent.delivery, Some(terminal::Delivery::Written)));
+    // Idempotent retry with identical input_id succeeds without double-sending.
+    let retry = m.send("a", input).await.unwrap();
+    assert!(matches!(retry.delivery, Some(terminal::Delivery::Written)));
     screen(&m, "a", id, "CODE_3").await;
     let raw = m
         .read(
             "a",
-            args(json!({"terminal_id":id,"view":"both","cursor":0})),
+            args(json!({"id": pid(id), "view": "both", "cursor": 0})),
         )
         .await
         .unwrap();
-    assert!(raw.stream.unwrap().end_cursor > 0);
+    let st = raw.stream.unwrap();
+    assert!(st.end_cursor > 0);
+    assert!(st.text.is_some());
+    assert!(st.data_base64.is_none());
     tokio::time::sleep(Duration::from_millis(150)).await;
     m.sweep();
     closed(&m, id).await;
     tokio::time::sleep(Duration::from_millis(80)).await;
     m.sweep();
-    assert!(m.read("a", args(json!({"terminal_id":id}))).await.is_err());
+    assert!(m.read("a", args(json!({"id": pid(id)}))).await.is_err());
     assert_eq!(m.list("a")[0].state, State::IdleExpired);
     m.shutdown();
     drop(m);
@@ -171,7 +206,17 @@ async fn windows_fullscreen_vt_and_output_overflow_are_readable_without_replayin
     )
     .unwrap();
     let script = "$e=[char]27; [Console]::Write(($e+'[?1049h'+$e+'[2J'+$e+'[H'+('FRAME_'+'READY'))); [Console]::ReadLine() | Out-Null; [Console]::Write(($e+'[?1049l')); [Console]::WriteLine(('x'*4096)); [Console]::WriteLine(('FINAL_'+'READY')); Start-Sleep -Seconds 30";
-    let r=m.create("a",root.path(),args(json!({"program":"powershell.exe","args":["-NoLogo","-NoProfile","-Command",script]}))).unwrap();
+    let r = m
+        .create(
+            "a",
+            root.path(),
+            args(json!({
+                "pty": true,
+                "program": "powershell.exe",
+                "args": ["-NoLogo", "-NoProfile", "-Command", script]
+            })),
+        )
+        .unwrap();
     let id = r.terminal_id;
     let frame = screen(&m, "a", id, "FRAME_READY").await;
     assert!(frame.screen.as_ref().unwrap().alternate_screen, "{frame:?}");
@@ -182,7 +227,7 @@ async fn windows_fullscreen_vt_and_output_overflow_are_readable_without_replayin
     let same = m
         .read(
             "a",
-            args(json!({"terminal_id":id,"since_screen":snapshot.version})),
+            args(json!({"id": pid(id), "since_screen": snapshot.version})),
         )
         .await
         .unwrap();
@@ -190,7 +235,7 @@ async fn windows_fullscreen_vt_and_output_overflow_are_readable_without_replayin
     let raw = m
         .read(
             "a",
-            args(json!({"terminal_id":id,"view":"stream","cursor":0,"limit":100})),
+            args(json!({"id": pid(id), "view": "stream", "cursor": 0, "limit": 100, "encoding": "base64"})),
         )
         .await
         .unwrap()
@@ -198,6 +243,8 @@ async fn windows_fullscreen_vt_and_output_overflow_are_readable_without_replayin
         .unwrap();
     assert!(raw.gap.is_some());
     assert!(raw.has_more);
+    assert!(raw.data_base64.is_some());
+    assert!(raw.text.is_none());
     assert_eq!(raw.next_cursor, raw.oldest_cursor + 100);
     m.close("a", id).unwrap();
     closed(&m, id).await;
@@ -224,14 +271,18 @@ async fn windows_pty_quota_bad_start_retention_and_descendants_are_bounded() {
         .create(
             "a",
             root.path(),
-            args(json!({"program":"reach-does-not-exist.exe"})),
+            args(json!({"pty": true, "program": "reach-does-not-exist.exe"})),
         )
         .unwrap();
     assert_eq!(failed.state, State::Interrupted);
     assert!(failed.error.is_some());
     assert!(
-        m.create("a", root.path(), args(json!({"env":{"bad=name":"x"}})))
-            .is_err()
+        m.create(
+            "a",
+            root.path(),
+            args(json!({"pty": true, "env": {"bad=name": "x"}})),
+        )
+        .is_err()
     );
     let file = root.path().join("pid.txt");
     let script = format!(
@@ -242,19 +293,23 @@ async fn windows_pty_quota_bad_start_retention_and_descendants_are_bounded() {
         .create(
             "a",
             root.path(),
-            args(json!({"program":"powershell.exe","args":["-NoProfile","-Command",script]})),
+            args(json!({
+                "pty": true,
+                "program": "powershell.exe",
+                "args": ["-NoProfile", "-Command", script]
+            })),
         )
         .unwrap();
     let id = r.terminal_id;
     assert_eq!(
-        m.create("b", root.path(), args(json!({})))
+        m.create("b", root.path(), args(json!({"pty": true})))
             .err()
             .unwrap()
             .code,
         crate::error::Code::CapacityExceeded
     );
     screen(&m, "a", id, "CHILD_READY").await;
-    let pid: u32 = std::fs::read_to_string(&file)
+    let pid_val: u32 = std::fs::read_to_string(&file)
         .unwrap()
         .trim()
         .parse()
@@ -262,7 +317,7 @@ async fn windows_pty_quota_bad_start_retention_and_descendants_are_bounded() {
     m.close("a", id).unwrap();
     closed(&m, id).await;
     let alive = unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid_val);
         if h.is_null() {
             false
         } else {
@@ -282,22 +337,39 @@ async fn windows_pty_quota_bad_start_retention_and_descendants_are_bounded() {
             .output_expired
     );
     assert!(
-        m.read("a", args(json!({"terminal_id":failed.terminal_id})))
+        m.read("a", args(json!({"id": pid(failed.terminal_id)})))
             .await
             .is_err()
     );
 }
+
 #[tokio::test]
 async fn windows_pty_blocked_input_queue_reports_backpressure_and_close_releases_waiters() {
     let root = tempfile::tempdir().unwrap();
     let m = Terminals::open(root.path()).unwrap();
-    let r=m.create("a",root.path(),args(json!({"program":"powershell.exe","args":["-NoProfile","-Command","[Console]::WriteLine(('NO_'+'READ')); Start-Sleep -Seconds 60"]}))).unwrap();
+    let r = m
+        .create(
+            "a",
+            root.path(),
+            args(json!({
+                "pty": true,
+                "program": "powershell.exe",
+                "args": ["-NoProfile", "-Command", "[Console]::WriteLine(('NO_'+'READ')); Start-Sleep -Seconds 60"]
+            })),
+        )
+        .unwrap();
     let id = r.terminal_id;
     screen(&m, "a", id, "NO_READ").await;
     let mut calls = Vec::new();
     for _ in 0..64 {
         let m = m.clone();
-        calls.push(tokio::spawn(async move{m.input("a",args(json!({"terminal_id": id, "input_id": Uuid::new_v4(), "text": "x".repeat(8000)}))).await}));
+        calls.push(tokio::spawn(async move {
+            m.send(
+                "a",
+                args(json!({"id": pid(id), "input_id": Uuid::new_v4(), "text": "x".repeat(8000)})),
+            )
+            .await
+        }));
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
     let closer = m.clone();
@@ -324,7 +396,7 @@ async fn windows_pty_blocked_input_queue_reports_backpressure_and_close_releases
                 ));
                 rejected += 1;
             }
-            Ok(r) => assert!(!matches!(r.delivery, terminal::Delivery::Queued)),
+            Ok(r) => assert!(!matches!(r.delivery, Some(terminal::Delivery::Queued))),
         }
     }
     assert!(
@@ -342,7 +414,7 @@ async fn windows_pty_concurrent_open_close_never_resurrects_a_closed_session() {
         let manager = m.clone();
         let cwd = root.path().to_owned();
         let opening = tokio::task::spawn_blocking(move || {
-            manager.create("a", &cwd, args(json!({"operation_id":id})))
+            manager.create("a", &cwd, args(json!({"pty": true, "operation_id": id})))
         });
         let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
         while !m.list("a").iter().any(|r| r.terminal_id == id) {
@@ -361,7 +433,11 @@ async fn windows_pty_concurrent_open_close_never_resurrects_a_closed_session() {
         opening.await.unwrap().unwrap();
         closed(&m, id).await;
         let retry = m
-            .create("a", root.path(), args(json!({"operation_id":id})))
+            .create(
+                "a",
+                root.path(),
+                args(json!({"pty": true, "operation_id": id})),
+            )
             .unwrap();
         assert!(!matches!(
             retry.state,
@@ -374,12 +450,35 @@ async fn windows_pty_concurrent_open_close_never_resurrects_a_closed_session() {
 async fn windows_pty_screen_pagination_validates_version_even_when_unchanged() {
     let root = tempfile::tempdir().unwrap();
     let m = Terminals::open(root.path()).unwrap();
-    let r=m.create("a",root.path(),args(json!({"program":"powershell.exe","args":["-NoProfile","-Command","[Console]::WriteLine(('PAGE_'+'READY')); Start-Sleep -Seconds 30"]}))).unwrap();
+    let r = m
+        .create(
+            "a",
+            root.path(),
+            args(json!({
+                "pty": true,
+                "program": "powershell.exe",
+                "args": ["-NoProfile", "-Command", "[Console]::WriteLine(('PAGE_'+'READY')); Start-Sleep -Seconds 30"]
+            })),
+        )
+        .unwrap();
     let id = r.terminal_id;
     let first = screen(&m, "a", id, "PAGE_READY").await.screen.unwrap();
-    let next=m.read("a",args(json!({"terminal_id":id,"start_row":1,"rows":1,"since_screen":first.version,"expected_screen":first.version}))).await.unwrap();
+    let next = m
+        .read(
+            "a",
+            args(json!({"id": pid(id), "start_row": 1, "rows": 1, "since_screen": first.version, "expected_screen": first.version})),
+        )
+        .await
+        .unwrap();
     assert_eq!(next.screen.unwrap().start_row, 1);
-    let stale=m.read("a",args(json!({"terminal_id":id,"since_screen":first.version,"expected_screen":"incorrect"}))).await.err().unwrap();
+    let stale = m
+        .read(
+            "a",
+            args(json!({"id": pid(id), "since_screen": first.version, "expected_screen": "incorrect"})),
+        )
+        .await
+        .err()
+        .unwrap();
     assert_eq!(stale.code, crate::error::Code::Conflict);
     m.close("a", id).unwrap();
     closed(&m, id).await;
@@ -389,7 +488,9 @@ async fn windows_pty_screen_pagination_validates_version_even_when_unchanged() {
 async fn windows_pty_honors_configured_default_shell() {
     let root = tempfile::tempdir().unwrap();
     let m = Terminals::open_with_shell(root.path(), crate::ShellKind::Cmd).unwrap();
-    let r = m.create("a", root.path(), args(json!({}))).unwrap();
+    let r = m
+        .create("a", root.path(), args(json!({"pty": true})))
+        .unwrap();
     assert_eq!(r.program, "cmd.exe");
     let id = r.terminal_id;
     send(&m, "a", id, "echo CMD_PTY_OK\r").await;
@@ -407,16 +508,20 @@ async fn windows_pty_ctrl_combo_and_extended_keys_work() {
         .create(
             "a",
             root.path(),
-            args(json!({"program":"powershell.exe","args":["-NoLogo","-NoProfile","-Command",script]})),
+            args(json!({
+                "pty": true,
+                "program": "powershell.exe",
+                "args": ["-NoLogo", "-NoProfile", "-Command", script]
+            })),
         )
         .unwrap();
     let id = r.terminal_id;
     screen(&m, "a", id, "CREADY").await;
     let sent = m
-        .input("a", args(json!({"terminal_id": id, "key": "ctrl+a"})))
+        .send("a", args(json!({"id": pid(id), "key": "ctrl+a"})))
         .await
         .unwrap();
-    assert!(matches!(sent.delivery, terminal::Delivery::Written));
+    assert!(matches!(sent.delivery, Some(terminal::Delivery::Written)));
     screen(&m, "a", id, "CTRL_1").await;
     m.close("a", id).unwrap();
     closed(&m, id).await;
@@ -436,7 +541,7 @@ async fn windows_pty_rejects_bracketed_paste_escape_and_runs_batch_safely() {
         .create(
             "a",
             root.path(),
-            args(json!({"program": bat.to_str().unwrap(), "args": [payload]})),
+            args(json!({"pty": true, "program": bat.to_str().unwrap(), "args": [payload]})),
         )
         .unwrap();
     closed(&m, r.terminal_id).await;
@@ -447,15 +552,19 @@ async fn windows_pty_rejects_bracketed_paste_escape_and_runs_batch_safely() {
         .create(
             "a",
             root.path(),
-            args(json!({"program": "powershell.exe", "args": ["-NoLogo", "-NoProfile", "-Command", "[Console]::WriteLine('PASTE_READY'); Start-Sleep -Seconds 30"]})),
+            args(json!({
+                "pty": true,
+                "program": "powershell.exe",
+                "args": ["-NoLogo", "-NoProfile", "-Command", "[Console]::WriteLine('PASTE_READY'); Start-Sleep -Seconds 30"]
+            })),
         )
         .unwrap();
     screen(&m, "a", term.terminal_id, "PASTE_READY").await;
     let err = m
-        .input(
+        .send(
             "a",
             args(json!({
-                "terminal_id": term.terminal_id,
+                "id": pid(term.terminal_id),
                 "text": "ok\u{001b}[201~injected",
                 "paste": true
             })),
@@ -466,4 +575,88 @@ async fn windows_pty_rejects_bracketed_paste_escape_and_runs_batch_safely() {
     assert_eq!(err.code, crate::error::Code::InvalidArguments);
     m.close("a", term.terminal_id).unwrap();
     closed(&m, term.terminal_id).await;
+}
+
+#[tokio::test]
+async fn windows_fast_exit_preserves_crash_output_for_piped_and_pty() {
+    let root = tempfile::tempdir().unwrap();
+    let m = Terminals::open(&root.path().join("state")).unwrap();
+
+    // 1. Piped fast-exit (pty: false) with non-zero exit code preserves stderr/stdout immediately.
+    let piped = m
+        .create(
+            "a",
+            root.path(),
+            args(json!({
+                "pty": false,
+                "argv": ["cmd.exe", "/d", "/s", "/c", "echo PIPED_CRASH_MSG 1>&2 & exit 1"]
+            })),
+        )
+        .unwrap();
+    let piped_initial_text = piped
+        .stream
+        .as_ref()
+        .and_then(|s| s.text.as_deref())
+        .unwrap_or("");
+    closed(&m, piped.terminal_id).await;
+    let piped_read = m
+        .read(
+            "a",
+            args(json!({"id": pid(piped.terminal_id), "cursor": 0, "wait_ms": 2000})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(piped_read.state, State::Exited);
+    assert_eq!(piped_read.exit_code, Some(1));
+    let piped_text = piped_read
+        .stream
+        .as_ref()
+        .and_then(|s| s.text.as_deref())
+        .unwrap_or("");
+    assert!(
+        piped_text.contains("PIPED_CRASH_MSG"),
+        "expected piped crash error on proc_read (initial={piped_initial_text:?}, read={piped_text:?})"
+    );
+    if !piped.state.active() {
+        assert!(
+            piped_initial_text.contains("PIPED_CRASH_MSG"),
+            "fast-exited proc_open must include drained crash output: {piped:?}"
+        );
+    }
+
+    // 2. PTY fast-exit (pty: true) with non-zero exit code preserves screen/stream crash output.
+    let pty = m
+        .create(
+            "a",
+            root.path(),
+            args(json!({
+                "pty": true,
+                "argv": ["cmd.exe", "/d", "/s", "/c", "echo PTY_CRASH_MSG 1>&2 & exit 1"]
+            })),
+        )
+        .unwrap();
+    closed(&m, pty.terminal_id).await;
+    let pty_read = m
+        .read(
+            "a",
+            args(json!({"id": pid(pty.terminal_id), "view": "both", "cursor": 0, "wait_ms": 2000})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pty_read.state, State::Exited);
+    assert_eq!(pty_read.exit_code, Some(1));
+    let screen_joined = pty_read
+        .screen
+        .as_ref()
+        .map(|s| s.lines.join("\n"))
+        .unwrap_or_default();
+    let stream_text = pty_read
+        .stream
+        .as_ref()
+        .and_then(|s| s.text.as_deref())
+        .unwrap_or("");
+    assert!(
+        screen_joined.contains("PTY_CRASH_MSG") || stream_text.contains("PTY_CRASH_MSG"),
+        "expected PTY crash error preserved on exit (screen={screen_joined:?}, stream={stream_text:?})"
+    );
 }

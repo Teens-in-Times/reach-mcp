@@ -376,6 +376,12 @@ fn handle_command(
             code,
             recovery,
         } => resolve_tool(iter_scope, &id, Err((error_text, code, recovery))),
+        RuntimeCommand::InjectSpill { key, value, bytes } => {
+            if let Some(s) = iter_scope.get_slot_mut::<RuntimeState>() {
+                s.host.inject_spill(key, value, bytes);
+            }
+            Ok(())
+        }
     };
     if let Err(err) = res {
         send_result(iter_scope, Some(err));

@@ -100,6 +100,7 @@ pub fn wire_status(tool: Kind, state: State) -> &'static str {
 }
 
 impl Completion {
+    #[allow(dead_code)]
     pub(crate) fn command_mut(&mut self) -> Option<&mut CommandOutput> {
         match self {
             Self::Completed {

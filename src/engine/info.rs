@@ -1,4 +1,4 @@
-use super::{Context, blocking, cancelled_failure, is_cancel_set};
+use super::{Context, blocking, cancelled_failure};
 use crate::{error::Result, operation::Empty, policy::Policy, results};
 use std::path::PathBuf;
 
@@ -70,28 +70,9 @@ impl Context<'_> {
         })
     }
 
-    async fn run_terminal_cancellable<T: Send + 'static>(
+    pub(crate) async fn proc_open(
         self,
-        f: impl FnOnce(&crate::terminal::Terminals, &str) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        if self.is_cancelled() {
-            return Err(cancelled_failure());
-        }
-        let m = self.hand.terminals.clone();
-        let owner = self.principal.id.clone();
-        let cancel = self.cancel.clone();
-        blocking(move || {
-            if is_cancel_set(&cancel) {
-                return Err(cancelled_failure());
-            }
-            f(&m, &owner)
-        })
-        .await
-    }
-
-    pub(crate) async fn terminal_open(
-        self,
-        mut a: crate::terminal::OpenArgs,
+        mut a: crate::terminal::ProcOpenArgs,
     ) -> Result<crate::terminal::Record> {
         if self.is_cancelled() {
             return Err(cancelled_failure());
@@ -103,9 +84,9 @@ impl Context<'_> {
         blocking(move || m.create_cancellable(&owner, &cwd, a, cancel.as_deref())).await
     }
 
-    pub(crate) async fn terminal_read(
+    pub(crate) async fn proc_read(
         self,
-        a: crate::terminal::ReadArgs,
+        a: crate::terminal::ProcReadArgs,
     ) -> Result<crate::terminal::ReadReceipt> {
         self.hand
             .terminals
@@ -113,37 +94,29 @@ impl Context<'_> {
             .await
     }
 
-    pub(crate) async fn terminal_input(
+    pub(crate) async fn proc_send(
         self,
-        a: crate::terminal::InputArgs,
-    ) -> Result<crate::terminal::InputReceipt> {
+        a: crate::terminal::ProcSendArgs,
+    ) -> Result<crate::terminal::SendReceipt> {
         if self.is_cancelled() {
             return Err(cancelled_failure());
         }
-        self.hand.terminals.input(&self.principal.id, a).await
-    }
-
-    pub(crate) async fn terminal_resize(
-        self,
-        a: crate::terminal::ResizeArgs,
-    ) -> Result<crate::terminal::Record> {
-        self.run_terminal_cancellable(move |m, owner| m.resize(owner, a))
+        if let Some(tid) = crate::types::parse_proc_or_uuid(&a.id)
+            && let Some(is_pty) = self.hand.terminals.is_pty_owned(&self.principal.id, tid)
+        {
+            let has_star = self.principal.scopes.iter().any(|s| s == "*");
+            let req = if is_pty { "terminal" } else { "exec" };
+            if !has_star && !self.principal.scopes.iter().any(|s| s == req) {
+                return Err(crate::error::Failure::new(
+                    crate::error::Code::PermissionDenied,
+                    format!("Sending input to this process requires `{req}` scope"),
+                    "Inspect your token scopes.",
+                ));
+            }
+        }
+        self.hand
+            .terminals
+            .send_cancellable(&self.principal.id, a, self.request_ct.as_ref())
             .await
-    }
-
-    pub(crate) async fn terminal_close(
-        self,
-        a: crate::terminal::Id,
-    ) -> Result<crate::terminal::Record> {
-        self.run_terminal_cancellable(move |m, owner| m.close(owner, a.terminal_id))
-            .await
-    }
-
-    pub(crate) async fn terminals(self, _: Empty) -> Result<results::TerminalList> {
-        let m = self.hand.terminals.clone();
-        let owner = self.principal.id.clone();
-        Ok(results::TerminalList {
-            terminals: blocking(move || Ok(m.list(&owner))).await?,
-        })
     }
 }
