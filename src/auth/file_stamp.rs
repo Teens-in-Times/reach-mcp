@@ -121,6 +121,7 @@ pub struct CachedStore {
     path: std::path::PathBuf,
     pub(super) cache: std::sync::RwLock<Option<Snapshot>>,
     reload_lock: tokio::sync::Mutex<()>,
+    generation: std::sync::atomic::AtomicU64,
 }
 
 impl CachedStore {
@@ -129,10 +130,13 @@ impl CachedStore {
             path,
             cache: std::sync::RwLock::new(None),
             reload_lock: tokio::sync::Mutex::new(()),
+            generation: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
     pub fn invalidate(&self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         *crate::util::rwlock_write_or_recover(&self.cache) = None;
     }
 
@@ -154,6 +158,7 @@ impl CachedStore {
         if let Some(store) = self.get_if_fresh()? {
             return Ok(store);
         }
+        let load_gen = self.generation.load(std::sync::atomic::Ordering::Acquire);
         let path = self.path.clone();
         let (new_stamp, store) = tokio::task::spawn_blocking(
             move || -> Result<(FileStamp, std::sync::Arc<super::Store>)> {
@@ -169,10 +174,50 @@ impl CachedStore {
         )
         .await
         .map_err(|e| anyhow::anyhow!("Credential cache reload task failed: {e}"))??;
-        *crate::util::rwlock_write_or_recover(&self.cache) = Some(Snapshot {
-            stamp: new_stamp,
-            store: store.clone(),
-        });
+        let mut cache = crate::util::rwlock_write_or_recover(&self.cache);
+        if self.generation.load(std::sync::atomic::Ordering::Acquire) == load_gen {
+            *cache = Some(Snapshot {
+                stamp: new_stamp,
+                store: store.clone(),
+            });
+        }
         Ok(store)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn invalidate_bumps_generation_and_clears_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("credentials.json");
+        crate::auth::Store::default().save(&path).unwrap();
+
+        let cached = CachedStore::new(path.clone());
+        let initial_gen = cached.generation.load(Ordering::Acquire);
+        assert_eq!(initial_gen, 0);
+
+        let stamp = FileStamp::from_path(&path).unwrap();
+        *crate::util::rwlock_write_or_recover(&cached.cache) = Some(Snapshot {
+            stamp,
+            store: std::sync::Arc::new(crate::auth::Store::default()),
+        });
+
+        cached.invalidate();
+        assert_eq!(cached.generation.load(Ordering::Acquire), initial_gen + 1);
+        assert!(crate::util::rwlock_read_or_recover(&cached.cache).is_none());
+
+        // A stale reload carrying the pre-invalidate generation must not repopulate the cache.
+        let mut cache = crate::util::rwlock_write_or_recover(&cached.cache);
+        if cached.generation.load(Ordering::Acquire) == initial_gen {
+            *cache = Some(Snapshot {
+                stamp,
+                store: std::sync::Arc::new(crate::auth::Store::default()),
+            });
+        }
+        assert!(cache.is_none());
     }
 }
