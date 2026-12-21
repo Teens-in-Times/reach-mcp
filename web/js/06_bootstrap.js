@@ -41,10 +41,10 @@ function bindEvents() {
 
   $('terminals').addEventListener('click', event => {
     const btn = event.target.closest('button[data-action="close-terminal"]');
-    if (btn && !btn.disabled) {
+    if (btn && !btn.disabled && btn.dataset.id) {
       ask(
-        '关闭这个终端？',
-        '将终止该 PTY 及其全部子进程树，终端会话不可恢复。',
+        '关闭这个进程/终端？',
+        '将终止该 PTY / 管道子进程及其全部子进程树，会话不可恢复。',
         () => api(`/api/terminals/${encodeURIComponent(btn.dataset.id)}/close`, {})
       );
     }

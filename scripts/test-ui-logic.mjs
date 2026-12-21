@@ -444,8 +444,8 @@ test("pure formatters and policy helpers return expected values", async () => {
   assert.equal(ui.run("formatPromptModeLabel('remote')"), "Remote");
   assert.equal(ui.run("formatPromptModeLabel('custom-mode')"), "custom-mode");
 
-  assert.equal(ui.run("formatToolSurfaceLabel('split')"), "5-tool 拆分面");
-  assert.equal(ui.run("formatToolSurfaceLabel('unified')"), "4-tool 统一面");
+  assert.equal(ui.run("formatToolSurfaceLabel('split')"), "4-tool 拆分面");
+  assert.equal(ui.run("formatToolSurfaceLabel('unified')"), "3-tool 统一面");
   assert.equal(ui.run("formatToolSurfaceLabel('legacy-surface')"), "legacy-surface");
 
   assert.equal(ui.run("effectivePathMode({ path_mode: 'all' })"), "all");
@@ -468,6 +468,23 @@ test("pure formatters and policy helpers return expected values", async () => {
   assert.equal(ui.run("formatPercent(0.7534)"), "75.3%");
   assert.equal(ui.run("formatPercent(NaN)"), "0.0%");
   assert.equal(ui.run("formatPercent(Infinity)"), "0.0%");
+
+  assert.equal(ui.run("formatBytes(0)"), "0 B");
+  assert.equal(ui.run("formatBytes(512)"), "512 B");
+  assert.equal(ui.run("formatBytes(1023.6)"), "1.0 KiB");
+  assert.equal(ui.run("formatBytes(1024)"), "1.0 KiB");
+  assert.equal(ui.run("formatBytes(1536)"), "1.5 KiB");
+  assert.equal(ui.run("formatBytes(1048576)"), "1.0 MiB");
+  assert.equal(ui.run("formatBytes(1023.95 * 1024)"), "1.0 MiB");
+  assert.equal(ui.run("formatBytes(1073741824)"), "1.0 GiB");
+  assert.equal(ui.run("formatBytes(1023.95 * 1048576)"), "1.0 GiB");
+  assert.equal(ui.run("formatBytes(1024 ** 4)"), "1024.0 GiB");
+  assert.equal(ui.run("statusText.exited"), "已退出");
+  assert.equal(ui.run("formatBytes(NaN)"), "0 B");
+  assert.equal(ui.run("formatBytes(-42)"), "0 B");
+  assert.equal(ui.run("formatBytes(Infinity)"), "0 B");
+  assert.equal(ui.run("formatBytes(-Infinity)"), "0 B");
+  assert.equal(ui.run("formatBytes(undefined)"), "0 B");
 
   const formattedTs = ui.run("formatTimestampMs(1700000000000)");
   assert.equal(typeof formattedTs, "string");
@@ -532,7 +549,7 @@ test("renderClients renders empty state, badges, default_cwd chip, and revoked/e
   assert.match(activeText, /Active Agent/);
   assert.match(activeText, /默认目录: \/work\/proj/);
   assert.match(activeText, /Code Mode 模式/);
-  assert.match(activeText, /4-tool 统一面/);
+  assert.match(activeText, /3-tool 统一面/);
   assert.match(activeText, /YOLO 全权限/);
   assert.equal(findByClass(rows[0], "root-cwd").length, 1);
 
@@ -606,12 +623,13 @@ test("renderMetrics renders KPIs, sorted tool table, top error codes, reverse fr
   assert.equal(ui.byId.get("metrics-uptime").textContent, "运行 2m 5s");
 
   const kpiCards = findByClass(ui.byId.get("metrics-kpi"), "metrics-kpi-card");
-  assert.equal(kpiCards.length, 5);
+  assert.equal(kpiCards.length, 6);
   assert.match(allText(kpiCards[0]), /45/); // 10 + 25 + 10
   assert.match(allText(kpiCards[1]), /90\.0%/);
   assert.match(allText(kpiCards[2]), /3\.50/);
-  assert.match(allText(kpiCards[3]), /75\.0%/);
-  assert.match(allText(kpiCards[4]), /7/); // 2 + 1 + 3 + 1
+  assert.match(allText(kpiCards[3]), /0 B/);
+  assert.match(allText(kpiCards[4]), /75\.0%/);
+  assert.match(allText(kpiCards[5]), /7/); // 2 + 1 + 3 + 1
 
   const toolRows = findByTag(ui.byId.get("metrics-tools"), "tr");
   assert.equal(toolRows.length, 4); // header + 3 rows
@@ -846,4 +864,232 @@ test("401 locks UI and clears auth; setDialogError and withButtonLock manage err
   assert.equal(btn.disabled, false);
   assert.equal(errEl.hidden, true);
   assert.equal(errEl.textContent, "");
+});
+
+test("renderMetrics renders v2.0 token efficiency, spill, dedent, edit_not_found, fallbacks, and zero-cell state", async () => {
+  const ui = createUISandbox();
+  await flushAsync();
+
+  // Top-level v2.0 fields take precedence over nested code_mode / ergonomics values
+  ui.run(`renderMetrics({
+    uptime_ms: 5000,
+    overall_success_rate: 0.95,
+    avg_ops_per_cell: 4.0,
+    occ_hit_rate: 0.8,
+    output_bytes_total: 15360,
+    avg_output_bytes_per_cell: 1536,
+    spill_to_store_count: 3,
+    spill_reads_count: 5,
+    dedent_edit_hits: 4,
+    edit_not_found_count: 2,
+    outer_tools: { Exec: { calls: 10, errors: 0, total_duration_ms: 100, max_duration_ms: 20 } },
+    inner_ops: {},
+    code_mode: {
+      cells_total: 10,
+      cells_completed: 10,
+      inner_ops_total: 40,
+      output_bytes_total: 999,
+      spill_to_store_count: 1,
+      spill_reads_count: 1,
+    },
+    ergonomics: {
+      alias_rewrites: 2,
+      bound_clamps: 1,
+      shell_hints_emitted: 1,
+      sandbox_tips_emitted: 1,
+      occ_cache_hits: 4,
+      occ_cache_misses: 1,
+      dedent_edit_hits: 1,
+      edit_not_found_count: 0,
+    },
+    recent_friction: [],
+  })`);
+
+  const kpiCards = findByClass(ui.byId.get("metrics-kpi"), "metrics-kpi-card");
+  assert.equal(kpiCards.length, 6);
+  assert.match(allText(kpiCards[3]), /单 Cell 均出字节/);
+  assert.match(allText(kpiCards[3]), /1\.5 KiB/);
+  assert.match(allText(kpiCards[3]), /累计 15\.0 KiB · Spill 3\/5/);
+  assert.match(allText(kpiCards[5]), /9/); // 2 + 1 + 1 + 1 + 4 (dedent)
+  assert.match(allText(kpiCards[5]), /Dedent 4/);
+
+  const breakdown = ui.byId.get("metrics-breakdown");
+  const breakdownText = allText(breakdown);
+  assert.match(breakdownText, /Code Mode Cell 与 Spill 分布/);
+  assert.match(breakdownText, /Spill 落盘 3/);
+  assert.match(breakdownText, /Spill 回读 5/);
+  assert.match(breakdownText, /AI 友好度与编辑健康度/);
+  assert.match(breakdownText, /Dedent 缩进自愈 4/);
+  assert.match(breakdownText, /Edit 未命中 2/);
+  assert.equal(breakdownText.includes("read_many 溢出"), false);
+
+  const editNotFoundPill = findByClass(breakdown, "metrics-pill").find((el) =>
+    el.textContent.includes("Edit 未命中 2"),
+  );
+  assert.ok(editNotFoundPill, "Expected Edit 未命中 pill");
+  assert.ok(editNotFoundPill.className.split(/\s+/).includes("warn"));
+
+  // Nested fallback when top-level fields are absent
+  ui.run(`renderMetrics({
+    uptime_ms: 1000,
+    outer_tools: {},
+    inner_ops: {},
+    code_mode: {
+      cells_total: 2,
+      output_bytes_total: 2048,
+      spill_to_store_count: 2,
+      spill_reads_count: 1,
+    },
+    ergonomics: {
+      dedent_edit_hits: 3,
+      edit_not_found_count: 0,
+    },
+    recent_friction: [],
+  })`);
+
+  const fallbackCards = findByClass(ui.byId.get("metrics-kpi"), "metrics-kpi-card");
+  assert.match(allText(fallbackCards[3]), /1\.0 KiB/); // 2048 / 2
+  assert.match(allText(fallbackCards[3]), /累计 2\.0 KiB · Spill 2\/1/);
+  assert.match(allText(fallbackCards[5]), /3/);
+  assert.match(allText(fallbackCards[5]), /Dedent 3/);
+
+  const zeroEditPill = findByClass(ui.byId.get("metrics-breakdown"), "metrics-pill").find((el) =>
+    el.textContent.includes("Edit 未命中 0"),
+  );
+  assert.ok(zeroEditPill);
+  assert.equal(zeroEditPill.className.split(/\s+/).includes("warn"), false);
+
+  // Zero cells shows '--' for avg output bytes
+  ui.run(`renderMetrics({
+    uptime_ms: 1000,
+    outer_tools: {},
+    inner_ops: {},
+    code_mode: { cells_total: 0 },
+    ergonomics: {},
+    recent_friction: [],
+  })`);
+  const zeroCards = findByClass(ui.byId.get("metrics-kpi"), "metrics-kpi-card");
+  assert.equal(findByTag(zeroCards[3], "strong")[0].textContent, "--");
+
+  // Top-level 0 beats nested non-zero, and blank avg_output_bytes_per_cell falls back to total/cells
+  ui.run(`renderMetrics({
+    uptime_ms: 1000,
+    output_bytes_total: 4096,
+    avg_output_bytes_per_cell: "   ",
+    spill_to_store_count: 0,
+    edit_not_found_count: 0,
+    outer_tools: {},
+    inner_ops: {},
+    code_mode: { cells_total: 2, spill_to_store_count: 9 },
+    ergonomics: { edit_not_found_count: 7 },
+    recent_friction: {},
+  })`);
+  const edgeCards = findByClass(ui.byId.get("metrics-kpi"), "metrics-kpi-card");
+  assert.match(allText(edgeCards[3]), /2\.0 KiB/);
+  assert.match(allText(edgeCards[3]), /Spill 0\/0/);
+  assert.match(allText(ui.byId.get("metrics-breakdown")), /Edit 未命中 0/);
+});
+
+test("renderTerminals supports p_* unified IDs, PTY/PIPE badges, fallbacks, and XSS safety", async () => {
+  const ui = createUISandbox();
+  await flushAsync();
+
+  const xssPayload = `<img src=x onerror=alert(1)>`;
+  ui.run(`renderTerminals({
+    clients: [{ principal: 'dev', label: 'Dev Agent' }],
+    terminals: [
+      {
+        id: 'p_abcdef1234567890',
+        terminal_id: '11111111-2222-3333-4444-555555555555',
+        pty: true,
+        program: 'pwsh',
+        rows: 24,
+        cols: 80,
+        cwd: '/repo',
+        owner: 'dev',
+        state: 'running',
+      },
+      {
+        id: 'p_pipe9876543210',
+        terminal_id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+        pty: false,
+        program: 'python3',
+        cwd: '/repo',
+        owner: 'dev',
+        state: 'running',
+      },
+      {
+        terminal_id: '99999999-8888-7777-6666-555555555555',
+        pty: true,
+        rows: 0,
+        cols: 0,
+        program: ${JSON.stringify(xssPayload)},
+        cwd: '/repo',
+        owner: ${JSON.stringify(xssPayload)},
+        state: 'exited',
+      },
+      {
+        pty: false,
+        rows: 24,
+        cols: 80,
+        program: 'worker',
+        cwd: '/repo',
+        owner: 'dev',
+        state: 'running',
+      },
+    ],
+  })`);
+
+  const rows = findByClass(ui.byId.get("terminals"), "task");
+  assert.equal(rows.length, 4);
+
+  // PTY row with dimensions and p_* ID
+  assert.match(allText(rows[0]), /pwsh \[PTY 24x80\]/);
+  assert.match(allText(rows[0]), /Dev Agent · p_abcdef12/);
+  const btn0 = findByTag(rows[0], "button")[0];
+  assert.equal(btn0.dataset.id, "p_abcdef1234567890");
+  assert.equal(btn0.disabled, false);
+
+  // PIPE row
+  assert.match(allText(rows[1]), /python3 \[PIPE\]/);
+  assert.match(allText(rows[1]), /Dev Agent · p_pipe9876/);
+  const btn1 = findByTag(rows[1], "button")[0];
+  assert.equal(btn1.dataset.id, "p_pipe9876543210");
+
+  // Legacy row without id or rows/cols + XSS payload
+  assert.ok(allText(rows[2]).includes(`${xssPayload} [PTY]`));
+  assert.ok(allText(rows[2]).includes("99999999"));
+  const btn2 = findByTag(rows[2], "button")[0];
+  assert.equal(btn2.dataset.id, "99999999-8888-7777-6666-555555555555");
+  assert.equal(btn2.disabled, true);
+
+  // Pipe row with non-zero rows/cols still renders [PIPE]; missing ID disables close button
+  assert.match(allText(rows[3]), /worker \[PIPE\]/);
+  const btn3 = findByTag(rows[3], "button")[0];
+  assert.equal(btn3.dataset.id, "");
+  assert.equal(btn3.disabled, true);
+
+  assert.equal(ui.htmlSinkCalls.length, 0);
+  assert.equal(findByTag(ui.byId.get("terminals"), "img").length, 0);
+});
+
+test("renderDiagnostics shows engine-neutral 活跃 Cell and v2.0 tool surface labels", async () => {
+  const ui = createUISandbox();
+  await flushAsync();
+
+  ui.run(`renderDiagnostics({
+    effective_mode: 'code',
+    effective_surface: 'unified',
+    active_cells: 3,
+  })`);
+
+  const diagText = allText(ui.byId.get("diagnostics"));
+  assert.match(diagText, /活跃 Cell: 3/);
+  assert.equal(diagText.includes("V8 单元"), false);
+  assert.match(diagText, /工具面: 3-tool 统一面/);
+
+  ui.run(`renderDiagnostics({ effective_surface: 'split', active_cells: 0 })`);
+  const zeroDiag = allText(ui.byId.get("diagnostics"));
+  assert.match(zeroDiag, /活跃 Cell: 0/);
+  assert.match(zeroDiag, /工具面: 4-tool 拆分面/);
 });

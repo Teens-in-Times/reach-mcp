@@ -62,7 +62,7 @@
           <strong id="task-count">0</strong>
         </div>
         <div class="metric">
-          <span class="meta-label">活跃终端</span>
+          <span class="meta-label">活跃进程 / 终端</span>
           <strong id="terminal-count">0</strong>
         </div>
       </section>
@@ -81,8 +81,8 @@
       <section class="section">
         <div class="section-heading">
           <div>
-            <h2>持久终端</h2>
-            <p class="muted small">查看活跃与近期 PTY 会话，必要时立即终止进程树。</p>
+            <h2>持久进程 / 终端</h2>
+            <p class="muted small">查看活跃与近期 PTY / 管道子进程会话，必要时立即终止进程树。</p>
           </div>
           <span class="refresh-note">自动更新</span>
         </div>
@@ -188,8 +188,8 @@
         工具暴露面
         <select name="tool_surface">
           <option value="auto" selected>跟随服务端默认</option>
-          <option value="split">拆分 5-tool 审批面（Explore + Exec + Wait + Tasks + Cancel）</option>
-          <option value="unified">统一 4-tool YOLO 单入口（Exec + Wait + Tasks + Cancel）</option>
+          <option value="split">拆分 4-tool 审批面（Explore + Exec + Wait + Cancel）</option>
+          <option value="unified">统一 3-tool YOLO 单入口（Exec + Wait + Cancel）</option>
         </select>
       </label>
 
@@ -227,7 +227,7 @@
       </div>
 
       <p class="help">
-        支持 <code>split</code>（默认 5 工具审批面：<code>Explore</code> / <code>Exec</code> / <code>Wait</code> / <code>Tasks</code> / <code>Cancel</code>）与 <code>unified</code>（4 工具 YOLO 单入口：隐藏 <code>Explore</code>，由 <code>Exec</code> 自包含暴露全部已授权工具）；客户端亦可按请求使用 <code>X-Reach-Surface</code> 请求头或 <code>?surface=split|unified</code> 覆盖。
+        支持 <code>split</code>（默认 4 工具审批面：<code>Explore</code> / <code>Exec</code> / <code>Wait</code> / <code>Cancel</code>）与 <code>unified</code>（3 工具 YOLO 单入口：隐藏 <code>Explore</code>，由 <code>Exec</code> 自包含暴露全部已授权工具）；客户端亦可按请求使用 <code>X-Reach-Surface</code> 请求头或 <code>?surface=split|unified</code> 覆盖。
       </p>
 
       <p id="create-error" class="dialog-error" role="alert" hidden></p>
@@ -270,8 +270,8 @@
         工具暴露面
         <select name="tool_surface">
           <option value="auto">跟随服务端默认</option>
-          <option value="split">拆分 5-tool 审批面（Explore + Exec）</option>
-          <option value="unified">统一 4-tool YOLO 单入口（Exec）</option>
+          <option value="split">拆分 4-tool 审批面（Explore + Exec + Wait + Cancel）</option>
+          <option value="unified">统一 3-tool YOLO 单入口（Exec + Wait + Cancel）</option>
         </select>
       </label>
       <p class="help">路径策略保存后即时生效；提示词模式与工具暴露面需客户端重新连接或刷新工具列表后生效。</p>

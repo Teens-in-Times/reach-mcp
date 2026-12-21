@@ -70,13 +70,11 @@ fn is_windows_reserved_device(name: &str) -> bool {
     {
         return true;
     }
-    if stem.len() == 4 {
-        let (prefix, digit) = stem.split_at(3);
-        if (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
-            && matches!(digit.as_bytes(), [b'0'..=b'9'])
-        {
-            return true;
-        }
+    if let [p0, p1, p2, digit] = *stem.as_bytes()
+        && ([p0, p1, p2].eq_ignore_ascii_case(b"COM") || [p0, p1, p2].eq_ignore_ascii_case(b"LPT"))
+        && digit.is_ascii_digit()
+    {
+        return true;
     }
     false
 }
@@ -1427,5 +1425,47 @@ mod tests {
             base.effective_default_cwd_if_allowed(&cfg, &p_all)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn windows_reserved_device_handles_4byte_non_ascii_without_panic() {
+        for safe in [
+            "a中.txt", "😀.png", "abé.txt", "中a", "😀", "COM10", "COMa", "COM中", "LPT",
+        ] {
+            assert!(
+                !is_windows_reserved_device(safe),
+                "safe filename must not be treated as reserved device: {safe}"
+            );
+            assert!(
+                validate_windows_component(safe, false).is_ok(),
+                "safe filename must pass Windows component validation: {safe}"
+            );
+        }
+        for reserved in [
+            "CON", "con.txt", "PRN ", "AUX.log", "nul", "COM0", "com9.txt", "LPT1 ", "lpt3.log",
+        ] {
+            assert!(
+                is_windows_reserved_device(reserved),
+                "reserved device must be detected: {reserved}"
+            );
+            assert_eq!(
+                validate_windows_component(reserved, false)
+                    .unwrap_err()
+                    .code,
+                Code::InvalidArguments,
+                "reserved device must be rejected: {reserved}"
+            );
+        }
+
+        let d = tempfile::tempdir().unwrap();
+        let policy = Policy::unrestricted_for_test(d.path());
+        for name in ["a中.txt", "😀.png"] {
+            let p = d.path().join(name);
+            std::fs::write(&p, b"ok").unwrap();
+            assert!(
+                policy.check(&p).is_ok(),
+                "Policy::check must accept non-ASCII 4-byte stem file: {name}"
+            );
+        }
     }
 }

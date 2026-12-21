@@ -309,7 +309,7 @@ fn strip_ansi_escapes(input: &str) -> String {
                 }
                 b'(' | b')' | b'*' | b'+' => {
                     // 3-byte character set designation sequences such as `ESC ( B`.
-                    if i + 2 < bytes.len() && bytes[i + 2].is_ascii() {
+                    if i + 2 < bytes.len() && (0x20..=0x7E).contains(&bytes[i + 2]) {
                         i += 3;
                     } else {
                         i += 2;

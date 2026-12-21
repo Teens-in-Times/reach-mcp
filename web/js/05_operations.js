@@ -18,7 +18,7 @@ function renderDiagnostics(s) {
     pills.push(`PTY: ${s.terminal_backend.implementation} (${mode})`);
   }
   if (typeof s.active_cells === 'number') {
-    pills.push(`V8 单元: ${s.active_cells}`);
+    pills.push(`活跃 Cell: ${s.active_cells}`);
   }
   if (s.ledger) {
     pills.push(
@@ -65,23 +65,29 @@ function renderTerminals(s) {
   container.replaceChildren();
   const list = s.terminals || [];
   if (!list.length) {
-    container.append(node('div', 'empty', '持久终端会话会出现在这里。'));
+    container.append(node('div', 'empty', '持久进程 / 终端会话会出现在这里。'));
     return;
   }
 
   for (const t of list) {
-    const owner = s.clients.find(c => c.principal === t.owner);
+    const owner = (s.clients || []).find(c => c.principal === t.owner);
     const active = ['starting', 'running', 'closing'].includes(t.state);
+    const hasDims = Number.isFinite(t.rows) && Number.isFinite(t.cols) && t.rows > 0 && t.cols > 0;
+    const modeTag = t.pty === false ? '[PIPE]' : hasDims ? `[PTY ${t.rows}x${t.cols}]` : '[PTY]';
+    const hasProcId = t.id != null && String(t.id) !== '';
+    const termId = hasProcId ? String(t.id) : t.terminal_id != null ? String(t.terminal_id) : '';
+    const displayId = hasProcId ? termId.slice(0, 10) : termId.slice(0, 8);
+    const stateLabel = Object.hasOwn(termStateText, t.state) ? termStateText[t.state] : t.state;
     container.append(
       buildTaskRow({
-        tool: `${t.program} ${t.rows}x${t.cols}`,
+        tool: `${t.program || 'terminal'} ${modeTag}`,
         cwd: t.cwd,
-        ownerLabel: `${owner?.label || t.owner} · ${t.terminal_id.slice(0, 8)}`,
+        ownerLabel: [owner?.label || t.owner || '未知', displayId].filter(Boolean).join(' · '),
         statusClass: active ? 'running' : t.state,
-        statusLabel: termStateText[t.state] || t.state,
+        statusLabel: stateLabel,
         action: 'close-terminal',
-        id: t.terminal_id,
-        canAct: active,
+        id: termId,
+        canAct: active && Boolean(termId),
         actLabel: '关闭',
       })
     );
@@ -107,7 +113,7 @@ function renderTasks(s) {
         cwd: t.cwd,
         ownerLabel: owner?.label || t.owner,
         statusClass: t.status,
-        statusLabel: statusText[t.status] || t.status,
+        statusLabel: Object.hasOwn(statusText, t.status) ? statusText[t.status] : t.status,
         action: 'stop',
         id: t.task_id,
         canAct: canStop,
@@ -134,7 +140,7 @@ function render(s) {
   $('endpoint').textContent = s.local_mcp;
   if (s.ssh_mcp) {
     const ts = s.tunnel
-      ? `${tunnelStateText[s.tunnel.state] || s.tunnel.state}${
+      ? `${Object.hasOwn(tunnelStateText, s.tunnel.state) ? tunnelStateText[s.tunnel.state] : s.tunnel.state}${
           s.tunnel.last_error ? ` (${s.tunnel.last_error})` : ''
         }`
       : 'SSH';

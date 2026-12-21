@@ -25,10 +25,10 @@ pub(super) fn has_js_error_prefix(err: &str) -> bool {
     })
 }
 
-pub(super) type SpillCallback<'a> = Option<&'a mut dyn FnMut(&str) -> Option<String>>;
+pub(crate) type SpillCallback<'a> = Option<&'a mut dyn FnMut(&str) -> Option<String>>;
 
 #[derive(Default)]
-pub(super) struct OutputBuffer {
+pub(crate) struct OutputBuffer {
     buffer: VecDeque<OutputItem>,
     emitted_items_total: usize,
     emitted_text_total: usize,
@@ -38,7 +38,7 @@ pub(super) struct OutputBuffer {
 }
 
 impl OutputBuffer {
-    pub(super) fn push(&mut self, item: OutputItem) {
+    pub(crate) fn push(&mut self, item: OutputItem) {
         if self.emitted_items_total >= MAX_CELL_OUTPUT_ITEMS {
             self.cell_capped = true;
             return;
@@ -71,7 +71,7 @@ impl OutputBuffer {
         self.cell_capped = true;
     }
 
-    pub(super) fn drain(
+    pub(crate) fn drain(
         &mut self,
         max_tokens: usize,
         spill: SpillCallback<'_>,
@@ -113,7 +113,7 @@ fn omission_marker(omitted: usize, spill_key: Option<&str>) -> String {
 
 /// Truncate `s` to strictly `<= max_bytes` by keeping ~60% head and ~40% tail
 /// (preferring newline boundaries and strictly respecting UTF-8 char boundaries).
-fn truncate_head_tail(s: &str, max_bytes: usize, spill_key: Option<&str>) -> String {
+pub(crate) fn truncate_head_tail(s: &str, max_bytes: usize, spill_key: Option<&str>) -> String {
     if max_bytes == 0 {
         return String::new();
     }
@@ -162,7 +162,7 @@ fn truncate_head_tail(s: &str, max_bytes: usize, spill_key: Option<&str>) -> Str
 /// Drain the current observation's buffer within `max_tokens` (text) and `MAX_IMAGES_PER_RESPONSE`
 /// (images) independently so overflowing images never discard text. When text exceeds `max_bytes`,
 /// spills the full raw output into `_out_K` (if `spill` is provided) and keeps ~60% head + ~40% tail.
-pub(super) fn drain_budgeted(
+pub(crate) fn drain_budgeted(
     buffer: &mut VecDeque<OutputItem>,
     max_tokens: usize,
     runtime_truncated: bool,

@@ -26,7 +26,8 @@ async function until(check,message){const start=Date.now();while(!check()){if(Da
 async function click(element){assert(element,'Missing UI control');element.click();await pause(30);}
 (async()=>{
  try{
-  w.eval(fs.readFileSync(path.join(source,'web/app.js'),'utf8'));
+  const appBundle=['01_state.js','02_api.js','03_credentials.js','04_metrics.js','05_operations.js','06_bootstrap.js'].map(f=>fs.readFileSync(path.join(source,'web/js',f),'utf8')).join('\n');
+  w.eval(appBundle);
   await until(()=>!d.getElementById('workspace').hidden,'Login did not reveal workspace');
   assert.equal(w.location.hash,'');assert(d.getElementById('runtime').textContent.includes(conf.default_cwd));
   assert(cookie.startsWith(`reach_admin_${adminPort}=`),'Expected port-scoped admin cookie');
