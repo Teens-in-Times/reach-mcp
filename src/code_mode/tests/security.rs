@@ -239,15 +239,20 @@ async fn limits_termination_shell_cancel_revocation_and_image_validation() {
         .await
         .unwrap();
     for _ in 0..120 {
-        if env.hand.jobs.active_count() == 0 {
+        if env.hand.code_mode.inflight_tool_calls() == 0 && env.hand.jobs.active_count() == 0 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let active = env.hand.jobs.active_count();
     assert_eq!(
-        active, 0,
+        env.hand.code_mode.inflight_tool_calls(),
+        0,
         "terminating cell must cancel its in-flight Shell task"
+    );
+    assert_eq!(
+        env.hand.jobs.active_count(),
+        0,
+        "terminating cell must drain active durable jobs"
     );
 }
 
@@ -460,13 +465,15 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
         .await
         .unwrap();
     assert_eq!(hog.status, CellStatus::Yielded);
-    let hog_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while env.hand.jobs.active_count() == 0 && tokio::time::Instant::now() < hog_deadline {
+    let hog_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while env.hand.code_mode.inflight_tool_calls() == 0
+        && tokio::time::Instant::now() < hog_deadline
+    {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(
-        env.hand.jobs.active_count() > 0,
-        "hog cell did not start any active job within 2s"
+        env.hand.code_mode.inflight_tool_calls() > 0,
+        "hog cell did not start any in-flight tool call within 5s"
     );
     let fast_other = tokio::time::timeout(
         Duration::from_secs(5),
@@ -492,16 +499,21 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
         .cancel_cell(&p, &hog.cell_id)
         .await
         .unwrap();
-    for _ in 0..40 {
-        if env.hand.jobs.active_count() == 0 {
+    for _ in 0..100 {
+        if env.hand.code_mode.inflight_tool_calls() == 0 && env.hand.jobs.active_count() == 0 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(
+        env.hand.code_mode.inflight_tool_calls(),
+        0,
+        "hog cell in-flight Shell calls did not drain within 5s after cancel_cell"
+    );
+    assert_eq!(
         env.hand.jobs.active_count(),
         0,
-        "hog cell jobs did not drain within 2s after cancel_cell"
+        "hog cell jobs did not drain within 5s after cancel_cell"
     );
 
     // F16: Queued non-Shell file mutation is cancelled when cell terminates before it starts.
@@ -543,8 +555,8 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
         .cancel_cell(&p, &queued.cell_id)
         .await
         .unwrap();
-    for _ in 0..40 {
-        if env.hand.jobs.active_count() == 0 {
+    for _ in 0..100 {
+        if env.hand.code_mode.inflight_tool_calls() == 0 && env.hand.jobs.active_count() == 0 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;

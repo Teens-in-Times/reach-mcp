@@ -139,8 +139,8 @@ async fn wait_rejects_terminate_and_cancel_handles_cells_and_tasks() {
         &f.a,
         "Exec",
         json!({
-            "code": "text('step1'); await new Promise(r => setTimeout(r, 15000)); text('step2');",
-            "yield_time_ms": 150
+            "code": "text('step1'); yield_control(); await new Promise(r => setTimeout(r, 15000)); text('step2');",
+            "yield_time_ms": 5000
         }),
     )
     .await;

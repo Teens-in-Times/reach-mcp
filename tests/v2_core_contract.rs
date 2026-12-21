@@ -343,7 +343,7 @@ async fn v2_write_occ_edit_dedent_multifile_and_hardlink() {
     assert_eq!(ok["success"], true);
     assert_eq!(ok["files"].as_array().unwrap().len(), 2);
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         fs::hard_link(dir.path().join("f1.rs"), dir.path().join("f1_hl.rs")).unwrap();
         let _ = exec_json(&hand, &p, "Read", json!({"path": "f1_hl.rs"}))

@@ -563,3 +563,25 @@ pub(crate) fn open_browser(url: &str) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::current_user_sid_string;
+
+    #[test]
+    fn windows_current_user_sid_string_is_valid_sid() {
+        let sid = current_user_sid_string().expect("current_user_sid_string must succeed");
+        assert!(
+            sid.starts_with("S-1-"),
+            "unexpected Windows user SID format: {sid:?}"
+        );
+        let parts: Vec<&str> = sid.split('-').collect();
+        assert!(parts.len() >= 4, "SID must include sub-authorities: {sid:?}");
+        for part in &parts[1..] {
+            assert!(
+                part.parse::<u64>().is_ok(),
+                "non-numeric SID segment {part:?} in {sid:?}"
+            );
+        }
+    }
+}

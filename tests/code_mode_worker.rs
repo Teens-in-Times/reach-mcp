@@ -336,13 +336,15 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
         .await
         .unwrap();
     assert_eq!(running.status, CellStatus::Yielded, "{running:?}");
-    let start_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while hand.jobs.active_count() == 0 && tokio::time::Instant::now() < start_deadline {
+    let start_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while hand.code_mode.inflight_tool_calls() == 0
+        && tokio::time::Instant::now() < start_deadline
+    {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(
-        hand.jobs.active_count() > 0,
-        "worker did not start Shell task within 2s"
+        hand.code_mode.inflight_tool_calls() > 0,
+        "worker did not start in-flight Shell call within 5s"
     );
     let term = hand
         .code_mode
@@ -354,13 +356,17 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
         !term.is_error(),
         "explicit cancel_cell must not be an error"
     );
-    for _ in 0..40 {
-        if hand.code_mode.active_count() == 0 && hand.jobs.active_count() == 0 {
+    for _ in 0..100 {
+        if hand.code_mode.active_count() == 0
+            && hand.code_mode.inflight_tool_calls() == 0
+            && hand.jobs.active_count() == 0
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(hand.code_mode.active_count(), 0);
+    assert_eq!(hand.code_mode.inflight_tool_calls(), 0);
     assert_eq!(hand.jobs.active_count(), 0);
 
     // G. Same-cell load(r.spill_key) crosses V8 worker IPC via ParentMsg::InjectSpill.

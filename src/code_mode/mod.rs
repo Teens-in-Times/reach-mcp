@@ -339,6 +339,10 @@ impl CodeMode {
         map.len()
     }
 
+    pub fn inflight_tool_calls(&self) -> usize {
+        MAX_INFLIGHT_TOOLS_GLOBAL.saturating_sub(self.global_tool_slots.available_permits())
+    }
+
     /// List yielded cells owned by `credential_id` for `Wait({})` (active-only unless `include_closed`).
     pub fn list_cells(&self, owner: &str, include_closed: bool) -> Vec<CellSummary> {
         let mut map = lock_or_recover(&self.cells);
