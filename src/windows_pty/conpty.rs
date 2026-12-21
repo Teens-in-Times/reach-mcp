@@ -34,9 +34,9 @@ struct Api {
 }
 static API: std::sync::LazyLock<std::result::Result<Api, String>> =
     std::sync::LazyLock::new(|| load_api().map_err(|e| e.to_string()));
-pub fn capabilities() -> crate::terminal::Backend {
+pub fn capabilities() -> crate::types::Backend {
     match API.as_ref() {
-        Ok(api) => crate::terminal::Backend {
+        Ok(api) => crate::types::Backend {
             implementation: if api._library == 0 {
                 "windows_system_conpty"
             } else {
@@ -48,7 +48,7 @@ pub fn capabilities() -> crate::terminal::Backend {
             process_tree_owned_before_start: true,
             error: None,
         },
-        Err(e) => crate::terminal::Backend {
+        Err(e) => crate::types::Backend {
             implementation: "windows_conpty".into(),
             available: false,
             alternate_screen: false,
@@ -93,6 +93,8 @@ fn load_api() -> Result<Api> {
         });
     }
     let path = wide(path.as_os_str())?;
+    // SAFETY: `path` is a NUL-terminated UTF-16 string pointing to an existing DLL path,
+    // and restricted search flags prevent DLL search-order hijacking.
     let lib = unsafe {
         LoadLibraryExW(
             path.as_ptr(),
@@ -107,12 +109,17 @@ fn load_api() -> Result<Api> {
     );
     // The module stays loaded for the process lifetime on success; free it if any export is missing.
     let exports = (|| -> Result<(Create, Resize, Close)> {
+        // SAFETY: `lib` is a valid non-null HMODULE returned by `LoadLibraryExW`, and each
+        // symbol name is a static NUL-terminated C string.
         let create = unsafe { GetProcAddress(lib, c"ConptyCreatePseudoConsole".as_ptr() as _) }
             .context("ConptyCreatePseudoConsole export missing")?;
         let resize = unsafe { GetProcAddress(lib, c"ConptyResizePseudoConsole".as_ptr() as _) }
             .context("ConptyResizePseudoConsole export missing")?;
         let close = unsafe { GetProcAddress(lib, c"ConptyClosePseudoConsole".as_ptr() as _) }
             .context("ConptyClosePseudoConsole export missing")?;
+        // SAFETY: Microsoft redistributable conpty.dll exports these exact `extern "system"`
+        // ABI signatures matching Windows `Create/Resize/ClosePseudoConsole`; `lib` remains
+        // loaded for the process lifetime when this closure returns `Ok`.
         Ok((
             unsafe { mem::transmute::<unsafe extern "system" fn() -> isize, Create>(create) },
             unsafe { mem::transmute::<unsafe extern "system" fn() -> isize, Resize>(resize) },
@@ -122,6 +129,7 @@ fn load_api() -> Result<Api> {
     let (create, resize, close) = match exports {
         Ok(fns) => fns,
         Err(e) => {
+            // SAFETY: `lib` is a valid HMODULE that failed export resolution and is not retained.
             unsafe { FreeLibrary(lib) };
             return Err(e);
         }
@@ -137,6 +145,8 @@ fn load_api() -> Result<Api> {
 struct Console(HPCON, &'static Api);
 impl Drop for Console {
     fn drop(&mut self) {
+        // SAFETY: `self.0` is an owned HPCON created by `self.1.create` and closed exactly once
+        // here; `Inner` field order guarantees `reader` and `writer` are already dropped.
         unsafe { (self.1.close)(self.0) };
     }
 }
@@ -154,7 +164,7 @@ struct Inner {
 struct Master(Arc<Mutex<Inner>>);
 struct Slave(Arc<Mutex<Inner>>);
 pub struct System {
-    pub limits: crate::config::ExecLimits,
+    pub limits: crate::types::ExecLimits,
 }
 fn clamp_coord(size: PtySize) -> COORD {
     COORD {
@@ -169,6 +179,9 @@ impl PtySystem for System {
         let (reader, output) = pipe()?;
         let mut pc = 0;
         let api = API.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+        // SAFETY: `api.create` is a validated `CreatePseudoConsole` function pointer loaded
+        // from kernel32; `input` and `output` are valid live pipe handles for this call;
+        // `&mut pc` is a valid writable `HPCON` out-pointer.
         let result = unsafe {
             (api.create)(
                 clamp_coord(size),
@@ -202,6 +215,9 @@ impl PtySystem for System {
 impl MasterPty for Master {
     fn resize(&self, size: PtySize) -> Result<()> {
         let mut inner = crate::util::lock_or_recover(&self.0);
+        // SAFETY: `inner` holds the `Mutex` serializing all access to `inner.console.0`,
+        // which remains a live `HPCON` until `Console::drop`, and `resize` is a valid
+        // `ResizePseudoConsole` function pointer from kernel32.
         let result = unsafe { (inner.console.1.resize)(inner.console.0, clamp_coord(size)) };
         ensure!(
             result >= 0,
@@ -301,6 +317,9 @@ impl SlavePty for Slave {
         // headless/piped host (e.g. Scheduled Task or `cargo test`) do NOT inherit the parent's
         // redirected stdio pipes and instead bind stdin/stdout/stderr to the ConPTY pseudoconsole.
         let startup = startup_info_ex(&attrs, [INVALID_HANDLE_VALUE; 3]);
+        // SAFETY: `exe`, `command_line`, `block`, and optional `cwd` are valid NUL-terminated
+        // UTF-16 buffers that outlive the call; `attrs` references live `jobs` and `console.0`
+        // handles inside `inner`.
         let info = unsafe {
             create_process_ex(
                 inner.restricted_token,
@@ -313,6 +332,8 @@ impl SlavePty for Slave {
                 &startup,
             )?
         };
+        // SAFETY: `info` holds freshly created owned process and thread handles from
+        // `create_process_ex`, and the child was already assigned to `inner.job`.
         let process = unsafe { resume_or_terminate(info, &inner.job)? };
         Ok(Box::new(Process {
             handle: Arc::new(process),
@@ -340,6 +361,7 @@ impl Child for Process {
         try_wait_handle(&self.handle).map(|opt| opt.map(ExitStatus::with_exit_code))
     }
     fn wait(&mut self) -> io::Result<ExitStatus> {
+        // SAFETY: `self.handle` is a valid owned process handle kept alive by `Arc<OwnedHandle>`.
         if unsafe { WaitForSingleObject(self.handle.as_raw_handle() as _, INFINITE) }
             != WAIT_OBJECT_0
         {

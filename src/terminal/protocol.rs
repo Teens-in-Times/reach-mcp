@@ -151,6 +151,22 @@ impl ProcSendArgs {
     }
 }
 
+/// Windows ConPTY 4-condition narrow guardrail:
+/// only when `is_windows && is_pty && !paste` and `text` contains `\n`,
+/// normalize `\r\n` and bare `\n` to `\r` (Enter).
+/// Never touches Linux/macOS PTYs, `pty: false` pipes, `paste: true`, or `key: "ctrl+j"`.
+pub(super) fn normalize_windows_conpty_text(
+    is_windows: bool,
+    is_pty: bool,
+    paste: bool,
+    text: &str,
+) -> Option<String> {
+    if !is_windows || !is_pty || paste || !text.contains('\n') {
+        return None;
+    }
+    Some(text.replace("\r\n", "\r").replace('\n', "\r"))
+}
+
 pub(super) fn encode(input: &NormalizedInput, s: &Session) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     if let Some(text) = &input.text {

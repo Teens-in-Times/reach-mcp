@@ -13,9 +13,26 @@ impl Terminals {
             .map(|s| lock_or_recover(&s.record).clone())
             .filter(|r| r.owner == owner && (include_closed || r.state.active()))
             .collect();
+        if include_closed {
+            let tombstones = lock_or_recover(&self.tombstones);
+            r.extend(
+                tombstones
+                    .values()
+                    .filter(|t| t.record.owner == owner)
+                    .map(|t| t.record.clone()),
+            );
+        }
         r.sort_by_key(|r| std::cmp::Reverse(r.created_ms));
         r.truncate(100);
         r
+    }
+
+    fn output_expired_err() -> Failure {
+        Failure::new(
+            Code::OutputExpired,
+            "Process output expired or executor restarted",
+            "Use Wait({}) for lifecycle metadata. A previous process is never silently recreated.",
+        )
     }
 
     /// Stateful outer `Wait({ id: "p_*", wait_ms })` reader: tracks last cursor / screen version
@@ -28,7 +45,15 @@ impl Terminals {
         ct: Option<&CancellationToken>,
     ) -> Result<ReadReceipt> {
         let tid = parse_proc_or_uuid(id).ok_or_else(unavailable)?;
-        let s = self.get(owner, tid)?;
+        let s = match self.get(owner, tid) {
+            Ok(s) => s,
+            Err(e) => {
+                if self.get_tombstone(owner, tid).is_ok() {
+                    return Err(Self::output_expired_err());
+                }
+                return Err(e);
+            }
+        };
         let is_pty = lock_or_recover(&s.record).pty;
         let (cursor, since_screen) = if is_pty {
             (None, lock_or_recover(&s.last_wait_screen).clone())
@@ -65,8 +90,19 @@ impl Terminals {
         ct: Option<&CancellationToken>,
     ) -> Result<ReadReceipt> {
         let tid = parse_proc_or_uuid(&a.id).ok_or_else(unavailable)?;
-        let s = self.get(owner, tid)?;
+        let s = match self.get(owner, tid) {
+            Ok(s) => s,
+            Err(e) => {
+                if self.get_tombstone(owner, tid).is_ok() {
+                    return Err(Self::output_expired_err());
+                }
+                return Err(e);
+            }
+        };
         s.touch();
+        let cursor = a
+            .cursor
+            .unwrap_or_else(|| *lock_or_recover(&s.last_wait_cursor));
         let deadline = tokio::time::Instant::now()
             + Duration::from_millis(a.wait_ms.map(|n| n.get()).unwrap_or(0));
         let mut drain_deadline: Option<tokio::time::Instant> = None;
@@ -109,7 +145,6 @@ impl Terminals {
                 } else {
                     None
                 };
-                let cursor = a.cursor.unwrap_or(0);
                 let stream = if !r.pty || matches!(view, View::Stream | View::Both) {
                     Some(o.stream_encoded(
                         cursor,
@@ -137,6 +172,12 @@ impl Terminals {
                 || now_inst >= effective_deadline
                 || ct.is_some_and(CancellationToken::is_cancelled)
             {
+                if let Some(ref st) = stream {
+                    let mut cur = lock_or_recover(&s.last_wait_cursor);
+                    if st.next_cursor > *cur {
+                        *cur = st.next_cursor;
+                    }
+                }
                 return Ok(ReadReceipt {
                     id: r.proc_id(),
                     pty: r.pty,
@@ -152,6 +193,12 @@ impl Terminals {
                 tokio::select! {
                     _ = tokio::time::timeout_at(effective_deadline, notified) => {}
                     _ = ct.cancelled() => {
+                        if let Some(ref st) = stream {
+                            let mut cur = lock_or_recover(&s.last_wait_cursor);
+                            if st.next_cursor > *cur {
+                                *cur = st.next_cursor;
+                            }
+                        }
                         return Ok(ReadReceipt {
                             id: r.proc_id(),
                             pty: r.pty,
@@ -181,7 +228,15 @@ impl Terminals {
         ct: Option<&CancellationToken>,
     ) -> Result<SendReceipt> {
         let tid = parse_proc_or_uuid(&a.id).ok_or_else(unavailable)?;
-        let s = self.get(owner, tid)?;
+        let s = match self.get(owner, tid) {
+            Ok(s) => s,
+            Err(e) => {
+                if self.get_tombstone(owner, tid).is_ok() {
+                    return Err(Self::output_expired_err());
+                }
+                return Err(e);
+            }
+        };
         if !a.has_input() && a.resize.is_none() {
             return Err(Failure::invalid(
                 "Provide `text`, `key`, `eof: true`, or `resize`",
@@ -213,8 +268,17 @@ impl Terminals {
                 "`resize` is only supported for pty: true processes",
             ));
         }
+        let mut conpty_newline_rewritten = false;
         let normalized = if a.has_input() {
-            Some(a.normalize_input()?)
+            let mut n = a.normalize_input()?;
+            if let Some(ref text) = n.text
+                && let Some(rewritten) =
+                    normalize_windows_conpty_text(cfg!(windows), is_pty, n.paste, text)
+            {
+                n.text = Some(rewritten);
+                conpty_newline_rewritten = true;
+            }
+            Some(n)
         } else {
             None
         };
@@ -250,7 +314,13 @@ impl Terminals {
         let mut eof_sent = false;
         if let Some(normalized) = normalized {
             let explicit_id = a.input_id;
-            let fingerprint = hash(&serde_json::to_vec(&normalized).expect("proc input"));
+            let fingerprint = hash(&serde_json::to_vec(&normalized).map_err(|e| {
+                Failure::new(
+                    Code::Internal,
+                    e.to_string(),
+                    "Retry proc_send with valid input arguments.",
+                )
+            })?);
             let existing = if let Some(explicit) = explicit_id {
                 lookup_input(&lock_or_recover(&s.inputs), explicit, &fingerprint)?
             } else {
@@ -300,6 +370,17 @@ impl Terminals {
             };
             match self.read_cancellable(owner, read_args, ct).await {
                 Ok(rr) => {
+                    if let Some(ref sc) = rr.screen {
+                        *lock_or_recover(&s.last_wait_screen) = Some(sc.version.clone());
+                    }
+                    if rr.stream.is_none()
+                        && let Some(end) = lock_or_recover(&s.output).as_ref().map(|o| o.end())
+                    {
+                        let mut cur = lock_or_recover(&s.last_wait_cursor);
+                        if end > *cur {
+                            *cur = end;
+                        }
+                    }
                     state = Some(rr.state);
                     exit_code = rr.exit_code;
                     screen = rr.screen;
@@ -323,11 +404,20 @@ impl Terminals {
             exit_code,
             screen,
             stream,
+            conpty_newline_rewritten,
         })
     }
 
     pub fn close(&self, owner: &str, id: Uuid) -> Result<Record> {
-        let s = self.get(owner, id)?;
+        let s = match self.get(owner, id) {
+            Ok(s) => s,
+            Err(e) => {
+                if let Ok(t) = self.get_tombstone(owner, id) {
+                    return Ok(t.record);
+                }
+                return Err(e);
+            }
+        };
         s.close(State::Closed);
         let _ = s.wait_exited(Duration::from_millis(500));
         let r = lock_or_recover(&s.record).clone();
@@ -335,10 +425,12 @@ impl Terminals {
     }
 
     pub fn admin_close(&self, id: Uuid) -> Result<Record> {
-        let s = lock_or_recover(&self.sessions)
-            .get(&id)
-            .cloned()
-            .ok_or_else(unavailable)?;
+        let s = lock_or_recover(&self.sessions).get(&id).cloned();
+        let Some(s) = s else {
+            let tombstones = lock_or_recover(&self.tombstones);
+            let t = tombstones.get(&id).cloned().ok_or_else(unavailable)?;
+            return Ok(t.record);
+        };
         s.close(State::Closed);
         let _ = s.wait_exited(Duration::from_millis(500));
         let r = lock_or_recover(&s.record).clone();
@@ -353,15 +445,23 @@ impl Terminals {
     }
 
     pub fn ledger_stats(&self) -> (usize, usize) {
-        (lock_or_recover(&self.sessions).len(), 10000)
+        let sessions = lock_or_recover(&self.sessions);
+        let tombstones = lock_or_recover(&self.tombstones);
+        (sessions.len() + tombstones.len(), MAX_LEDGER_ENTRIES)
     }
 
     pub fn all_summaries(&self, limit: usize) -> Vec<Record> {
         self.try_sweep();
-        let mut rows: Vec<Record> = lock_or_recover(&self.sessions)
-            .values()
-            .map(|s| lock_or_recover(&s.record).clone())
-            .collect();
+        let mut rows: Vec<Record> = {
+            let sessions = lock_or_recover(&self.sessions);
+            let tombstones = lock_or_recover(&self.tombstones);
+            let mut rows: Vec<Record> = sessions
+                .values()
+                .map(|s| lock_or_recover(&s.record).clone())
+                .collect();
+            rows.extend(tombstones.values().map(|t| t.record.clone()));
+            rows
+        };
         rows.sort_by_key(|r| {
             (
                 if r.state.active() { 0u8 } else { 1u8 },
@@ -385,6 +485,7 @@ impl Terminals {
     }
 
     fn sweep_inner(&self) {
+        let now_ms = now();
         let mut entries: Vec<(u64, Arc<Session>)> = lock_or_recover(&self.sessions)
             .values()
             .map(|s| {
@@ -397,18 +498,19 @@ impl Terminals {
         let retention_ms = u64::try_from(self.limits.retention.as_millis()).unwrap_or(u64::MAX);
         let mut total_sessions = entries.len();
         let mut retained = 0usize;
-        let mut expired_ephemeral = 0usize;
+        let mut kept_ephemeral: Vec<(Uuid, Arc<Session>)> = Vec::new();
         let mut reclaim: Vec<(Uuid, Arc<Session>)> = Vec::new();
+        let mut demote: Vec<(Uuid, Arc<Session>, ExpiredTerminalTombstone)> = Vec::new();
         for (_, s) in entries {
             let mut r = lock_or_recover(&s.record).clone();
-            if r.state == State::Running && now().saturating_sub(r.last_client_ms) > idle_ms {
+            if r.state == State::Running && now_ms.saturating_sub(r.last_client_ms) > idle_ms {
                 s.close(State::IdleExpired);
                 r = lock_or_recover(&s.record).clone();
             }
             if !r.state.active() && r.output_closed && !r.output_expired {
                 if retained >= self.limits.retained
                     || r.ended_ms
-                        .is_some_and(|end| now().saturating_sub(end) > retention_ms)
+                        .is_some_and(|end| now_ms.saturating_sub(end) > retention_ms)
                 {
                     lock_or_recover(&s.output).take();
                     lock_or_recover(&s.inputs).clear();
@@ -418,27 +520,73 @@ impl Terminals {
                     retained += 1;
                 }
             }
-            if !r.state.active() && r.output_closed && r.output_expired && !r.caller_id {
-                if expired_ephemeral >= MAX_EXPIRED_EPHEMERAL || total_sessions >= 9_500 {
+            if !r.state.active() && r.output_closed && r.output_expired {
+                if r.caller_id {
+                    let tombstone = ExpiredTerminalTombstone::from_record(r.clone());
+                    demote.push((r.terminal_id, s, tombstone));
+                    total_sessions = total_sessions.saturating_sub(1);
+                } else if kept_ephemeral.len() >= MAX_EXPIRED_EPHEMERAL {
                     reclaim.push((r.terminal_id, s));
                     total_sessions = total_sessions.saturating_sub(1);
                 } else {
-                    expired_ephemeral += 1;
+                    kept_ephemeral.push((r.terminal_id, s));
                 }
             }
         }
-        if !reclaim.is_empty() {
-            {
-                let mut sessions = lock_or_recover(&self.sessions);
-                for (id, _) in &reclaim {
-                    sessions.remove(id);
+        // If ledger still exceeds soft limit, evict the oldest expired ephemeral records first.
+        while total_sessions >= LEDGER_SOFT_LIMIT {
+            let Some(oldest) = kept_ephemeral.pop() else {
+                break;
+            };
+            reclaim.push(oldest);
+            total_sessions = total_sessions.saturating_sub(1);
+        }
+        let mut evict_tombstone_ids: Vec<Uuid> = Vec::new();
+        {
+            let mut sessions = lock_or_recover(&self.sessions);
+            for (id, _) in &reclaim {
+                sessions.remove(id);
+            }
+            let mut tombstones = lock_or_recover(&self.tombstones);
+            for (id, s, tombstone) in demote {
+                sessions.remove(&id);
+                if tombstone.is_ttl_expired(now_ms) {
+                    reclaim.push((id, s));
+                } else {
+                    tombstones.insert(id, tombstone);
                 }
             }
-            for (id, s) in reclaim {
-                let _save = lock_or_recover(&s.save_lock);
-                s.reclaimed.store(true, Ordering::Release);
-                let _ = fs::remove_file(self.root.join(format!("{id}.json")));
+            let sessions_len = sessions.len();
+            drop(sessions);
+            tombstones.retain(|id, t| {
+                if t.is_ttl_expired(now_ms) {
+                    evict_tombstone_ids.push(*id);
+                    false
+                } else {
+                    true
+                }
+            });
+            let max_tombstones = LEDGER_SOFT_LIMIT.saturating_sub(sessions_len);
+            if tombstones.len() > max_tombstones {
+                let mut order: Vec<(u64, u64, Uuid)> = tombstones
+                    .values()
+                    .map(|t| (t.expired_at_ms, t.record.created_ms, t.record.terminal_id))
+                    .collect();
+                order.sort_unstable();
+                let evict_count = tombstones.len() - max_tombstones;
+                for (_, _, id) in order.into_iter().take(evict_count) {
+                    tombstones.remove(&id);
+                    evict_tombstone_ids.push(id);
+                }
             }
+        }
+        for (id, s) in reclaim {
+            let _save = lock_or_recover(&s.save_lock);
+            s.reclaimed.store(true, Ordering::Release);
+            let _ = fs::remove_file(self.root.join(format!("{id}.json")));
+        }
+        for id in evict_tombstone_ids {
+            let _ = fs::remove_file(self.root.join(format!("{id}.json")));
         }
     }
 

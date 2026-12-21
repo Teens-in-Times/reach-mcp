@@ -99,6 +99,65 @@ fn validate_windows_component(name: &str, is_verbatim: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_windows_device_namespace(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let is_sep = |b: u8| matches!(b, b'\\' | b'/');
+    // Reject NT object manager namespace (`\??\`).
+    if bytes.len() >= 4
+        && is_sep(bytes[0])
+        && bytes[1] == b'?'
+        && bytes[2] == b'?'
+        && is_sep(bytes[3])
+    {
+        return true;
+    }
+    // Count leading path separators.
+    let leading_seps = bytes.iter().take_while(|&&b| is_sep(b)).count();
+    if leading_seps < 2 {
+        return false;
+    }
+    let rest = &raw[leading_seps..];
+    let mut rest_bytes = rest.bytes();
+    match (rest_bytes.next(), rest_bytes.next()) {
+        // Win32 device namespace (`\\.\...`, `//./...`, and multi-slash variants like `\\\.\...`).
+        (Some(b'.'), Some(sep)) if is_sep(sep) => true,
+        // Extended-length prefix (`\\?\...`): allow standard `\\?\C:\...` and `\\?\UNC\...`,
+        // but reject multi-slash variants and device/volume/pipe/globalroot escapes.
+        (Some(b'?'), Some(sep)) if is_sep(sep) => {
+            if leading_seps > 2 {
+                return true;
+            }
+            let after = &rest[2..];
+            let lower: String = after
+                .bytes()
+                .take(12)
+                .map(|b| {
+                    if b == b'/' {
+                        '\\'
+                    } else {
+                        (b as char).to_ascii_lowercase()
+                    }
+                })
+                .collect();
+            lower.starts_with("globalroot\\")
+                || lower.starts_with("pipe\\")
+                || lower.starts_with("volume{")
+        }
+        _ => false,
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn reject_windows_device_namespace(path: &Path) -> Result<()> {
+    if is_windows_device_namespace(&path.to_string_lossy()) {
+        return Err(Failure::invalid(
+            "Windows device namespace paths (`\\\\.\\`) are forbidden",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct NormalizeState {
     resolved: PathBuf,
@@ -171,6 +230,8 @@ fn normalize(path: &Path) -> Result<PathBuf> {
     if !path.is_absolute() {
         return Err(Failure::invalid("Filesystem path must be absolute"));
     }
+    #[cfg(windows)]
+    reject_windows_device_namespace(path)?;
     #[cfg(windows)]
     let is_verbatim = is_verbatim_path(path);
 
@@ -707,6 +768,8 @@ impl Policy {
         if !path.is_absolute() {
             return Err(Failure::invalid("Filesystem path must be absolute"));
         }
+        #[cfg(windows)]
+        reject_windows_device_namespace(path)?;
         let leaf = path
             .file_name()
             .ok_or_else(|| Failure::invalid("Path must include a leaf file or directory name"))?;
@@ -1465,6 +1528,62 @@ mod tests {
             assert!(
                 policy.check(&p).is_ok(),
                 "Policy::check must accept non-ASCII 4-byte stem file: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_device_namespace_prefix_is_rejected() {
+        for bad in [
+            r"\\.\PhysicalDrive0",
+            r"\\.\NUL",
+            r"\\.\nul",
+            r"\\.\pipe\foo",
+            r"\\.\COM1",
+            r"\\.\C:\Windows\System32",
+            r"\\.\Volume{12345678-1234-1234-1234-1234567890ab}\",
+            r"\\.\GLOBALROOT\Device\Harddisk0\DR0",
+            "//./PhysicalDrive0",
+            "//./NUL",
+            "//./pipe/foo",
+            r"\/./PhysicalDrive0",
+            r"/\.\pipe\foo",
+            r"\??\C:\Windows\System32",
+            r"\\\.\PhysicalDrive0",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1",
+            r"\\?\pipe\foo",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\",
+            r"\\\?\C:\workspace\file.txt",
+        ] {
+            assert!(
+                is_windows_device_namespace(bad),
+                "expected device namespace to be detected: {bad}"
+            );
+            let err = reject_windows_device_namespace(Path::new(bad)).unwrap_err();
+            assert_eq!(
+                err.code,
+                Code::InvalidArguments,
+                "expected InvalidArguments for {bad}"
+            );
+        }
+
+        for safe in [
+            r"\\?\C:\workspace\file.txt",
+            r"\\?\UNC\server\share\file.txt",
+            r"\\server\share\file.txt",
+            r"C:\workspace\file.txt",
+            r"C:/workspace/file.txt",
+            r"\\..hidden\share",
+            "/tmp/workspace/file.txt",
+            "relative/path",
+        ] {
+            assert!(
+                !is_windows_device_namespace(safe),
+                "expected non-device path to pass: {safe}"
+            );
+            assert!(
+                reject_windows_device_namespace(Path::new(safe)).is_ok(),
+                "expected Ok for {safe}"
             );
         }
     }

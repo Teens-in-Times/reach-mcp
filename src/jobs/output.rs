@@ -1,94 +1,9 @@
-use super::{LivePreview, Report, StreamStats, now};
-pub use crate::types::OutputEncoding;
-use crate::{
-    error::{Code, Failure, Result},
-    util::is_false,
-};
-use base64::Engine;
-use serde::Serialize;
+use super::{LivePreview, StreamStats, now};
 use std::{
     fs,
     io::{Read, Seek, SeekFrom},
     path::Path,
 };
-#[derive(Debug, Serialize)]
-#[serde(untagged)]
-pub enum Data {
-    Text {
-        text: String,
-        #[serde(skip_serializing_if = "is_false")]
-        encoding_errors: bool,
-    },
-    Base64 {
-        data_base64: String,
-    },
-}
-#[derive(Debug, Serialize)]
-pub struct Page {
-    #[serde(flatten)]
-    pub data: Data,
-    pub next_offset: u64,
-    pub available_bytes: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub total_bytes: Option<u64>,
-    #[serde(skip_serializing_if = "is_false")]
-    pub has_more: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub truncated: Option<bool>,
-}
-#[derive(Debug, Serialize)]
-pub struct OutputPages {
-    pub stdout: Page,
-    pub stderr: Page,
-}
-#[derive(Debug)]
-pub struct PollReport {
-    pub task: Report,
-    pub output: OutputPages,
-}
-impl Serialize for PollReport {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct WirePollReport<'a> {
-            task_id: uuid::Uuid,
-            tool: crate::operation::Kind,
-            status: &'static str,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            exit_code: Option<i32>,
-            output: &'a OutputPages,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            error_context: Option<&'a [crate::context::ErrorSnippet]>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            hint: Option<&'a str>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            error: Option<&'a Failure>,
-        }
-        let cmd = self.task.phase.command();
-        let error_context = cmd
-            .map(|c| c.error_context.as_slice())
-            .filter(|s| !s.is_empty());
-        let error = match &self.task.phase {
-            super::Phase::Failed { error, .. }
-            | super::Phase::Interrupted { error }
-            | super::Phase::Unknown { error, .. } => Some(error),
-            _ => None,
-        };
-        WirePollReport {
-            task_id: self.task.task_id,
-            tool: self.task.tool,
-            status: super::wire_status(self.task.tool, self.task.phase.status()),
-            exit_code: cmd.and_then(|c| c.exit_code),
-            output: &self.output,
-            error_context,
-            hint: cmd.and_then(|c| c.hint.as_deref()),
-            error,
-        }
-        .serialize(serializer)
-    }
-}
 
 fn strip_leading_utf8_continuations(buf: &mut Vec<u8>) -> usize {
     let mut lead = 0usize;
@@ -101,92 +16,7 @@ fn strip_leading_utf8_continuations(buf: &mut Vec<u8>) -> usize {
     lead
 }
 
-pub(crate) use crate::util::trim_incomplete_utf8_tail;
-
-pub(super) fn page(
-    path: &Path,
-    requested_offset: Option<u64>,
-    limit: usize,
-    tail: bool,
-    stats: Option<StreamStats>,
-    encoding: OutputEncoding,
-    running: bool,
-) -> Result<Page> {
-    let mut file = match fs::File::open(path) {
-        Ok(f) => Some(f),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
-    };
-    if file.is_none() && stats.is_some_and(|s| s.total > 0 || s.stored > 0) {
-        return Err(Failure::new(
-            Code::OutputExpired,
-            "Task output log is no longer available",
-            "The output log was removed or expired.",
-        ));
-    }
-    let len = file
-        .as_ref()
-        .map(|f| f.metadata())
-        .transpose()?
-        .map_or(0, |m| m.len());
-    let (mut offset, from_tail) = match requested_offset {
-        Some(o) => (o, false),
-        None if tail => (len.saturating_sub(limit as u64), true),
-        None => (0, false),
-    };
-    if offset > len {
-        return Err(Failure::new(
-            Code::CursorInvalid,
-            "Output offset exceeds retained log length",
-            "Use a cursor returned by this task. Expired output is not reset to offset zero.",
-        ));
-    }
-    let mut data = vec![0; limit];
-    let mut n = 0usize;
-    if let Some(f) = file.as_mut() {
-        f.seek(SeekFrom::Start(offset))?;
-        while n < limit {
-            match f.read(&mut data[n..]) {
-                Ok(0) => break,
-                Ok(k) => n += k,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e.into()),
-            }
-        }
-    }
-    data.truncate(n);
-    if from_tail && offset > 0 && matches!(encoding, OutputEncoding::Text) {
-        offset += strip_leading_utf8_continuations(&mut data) as u64;
-    }
-    if matches!(encoding, OutputEncoding::Text) && (offset + (data.len() as u64) < len || running) {
-        let trimmed = trim_incomplete_utf8_tail(&data).len();
-        if trimmed > 0 || (running && offset + (data.len() as u64) >= len) {
-            data.truncate(trimmed);
-        }
-    }
-    let next_offset = offset + data.len() as u64;
-    let available = len.max(next_offset);
-    let data = match encoding {
-        OutputEncoding::Text => {
-            let (raw_text, encoding_errors) = decode_text_bytes(&data);
-            Data::Text {
-                encoding_errors,
-                text: clean_terminal_noise(&raw_text),
-            }
-        }
-        OutputEncoding::Base64 => Data::Base64 {
-            data_base64: base64::engine::general_purpose::STANDARD.encode(data),
-        },
-    };
-    Ok(Page {
-        data,
-        next_offset,
-        available_bytes: available,
-        total_bytes: stats.map(|s| s.total.max(available)),
-        has_more: next_offset < available,
-        truncated: stats.map(|s| s.total > s.stored),
-    })
-}
+use crate::util::trim_incomplete_utf8_tail;
 
 /// Decode command output bytes as UTF-8, falling back on Windows to the active ANSI/OEM codepage
 /// (e.g. CP936 GBK on Chinese Windows) so localized error messages remain human-readable while
@@ -354,7 +184,7 @@ fn collapse_bare_cr(stripped: &str) -> String {
 
 /// Strip ANSI CSI/OSC escape sequences and collapse bare `\r` carriage-return progress-bar
 /// overwrites (preserving normal `\r\n` newlines) for clean LLM text output; raw log bytes
-/// remain untouched for `Poll(encoding="base64")`.
+/// remain untouched on disk.
 pub fn clean_terminal_noise(input: &str) -> String {
     let bytes = input.as_bytes();
     let has_esc = memchr::memchr(0x1B, bytes).is_some();
@@ -438,81 +268,6 @@ pub(super) fn read_live_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn page_defers_incomplete_multibyte_utf8_at_running_tail() {
-        let d = tempfile::tempdir().unwrap();
-        let log = d.path().join("out.log");
-        // Write only the first 2 bytes of 3-byte UTF-8 '中' (0xE4, 0xB8, 0xAD).
-        fs::write(&log, [0xE4u8, 0xB8]).unwrap();
-        let p = page(
-            &log,
-            Some(0),
-            64,
-            false,
-            Some(StreamStats {
-                total: 2,
-                stored: 2,
-            }),
-            OutputEncoding::Text,
-            true,
-        )
-        .unwrap();
-        assert_eq!(p.next_offset, 0);
-        assert_eq!(p.available_bytes, 2);
-        assert_eq!(p.total_bytes, Some(2));
-        assert!(matches!(
-            p.data,
-            Data::Text {
-                ref text,
-                encoding_errors: false
-            } if text.is_empty()
-        ));
-
-        // Once the final byte arrives, reading from offset 0 yields '中' cleanly.
-        fs::write(&log, "中").unwrap();
-        let p2 = page(
-            &log,
-            Some(0),
-            64,
-            false,
-            Some(StreamStats {
-                total: 3,
-                stored: 3,
-            }),
-            OutputEncoding::Text,
-            true,
-        )
-        .unwrap();
-        assert_eq!(p2.next_offset, 3);
-        assert!(matches!(
-            p2.data,
-            Data::Text {
-                ref text,
-                encoding_errors: false
-            } if text == "中"
-        ));
-    }
-
-    #[test]
-    fn page_returns_output_expired_when_missing_log_had_output() {
-        let d = tempfile::tempdir().unwrap();
-        let missing = d.path().join("missing.log");
-        let err = page(
-            &missing,
-            Some(0),
-            64,
-            false,
-            Some(StreamStats {
-                total: 10,
-                stored: 10,
-            }),
-            OutputEncoding::Text,
-            false,
-        )
-        .unwrap_err();
-        assert_eq!(err.code, Code::OutputExpired);
-    }
 
     #[test]
     fn clean_terminal_noise_handles_malformed_csi_osc_and_charset_sequences() {

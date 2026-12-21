@@ -2,8 +2,6 @@
 //! A journal is recovery material, not evidence of crash-atomic filesystem mutation.
 mod storage;
 
-#[allow(unused_imports)]
-pub use storage::disk_usage;
 pub use storage::remove;
 use storage::{
     FinishDelta, Phase, PreparedJournal, encode_json_line, load, persist_manifest_dir,

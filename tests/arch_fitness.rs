@@ -42,20 +42,17 @@ fn rel_posix(root: &Path, path: &Path) -> String {
         .join("/")
 }
 
-fn is_excluded_from_prod_scan(rel: &str) -> bool {
-    if rel.starts_with("windows_pty/")
-        || rel.ends_with("/tests.rs")
-        || rel == "tests.rs"
-        || rel.ends_with("_tests.rs")
-    {
+fn is_excluded_from_dag_scan(rel: &str) -> bool {
+    if rel.ends_with("/tests.rs") || rel == "tests.rs" || rel.ends_with("_tests.rs") {
         return true;
     }
-    // Exclude any nested `tests/` or `*_tests/` directories (e.g. `code_mode/tests/`,
-    // `files/tests/`, `http_tests/`, `behavioral_tests/`, `admin_tests/`, `chaos_tests/`).
     let mut parts = rel.split('/');
-    // Check all directory components (everything except the final filename).
     let _file = parts.next_back();
     parts.any(|dir| dir == "tests" || dir.ends_with("_tests"))
+}
+
+fn is_excluded_from_prod_scan(rel: &str) -> bool {
+    rel.starts_with("windows_pty/") || is_excluded_from_dag_scan(rel)
 }
 
 fn is_inline_test_mod_header(lines: &[&str], idx: usize) -> bool {
@@ -419,7 +416,7 @@ fn arch_module_dag_is_acyclic() {
 
     for path in files {
         let rel = rel_posix(&root, &path);
-        if is_excluded_from_prod_scan(&rel) || rel == "lib.rs" || rel == "main.rs" {
+        if is_excluded_from_dag_scan(&rel) || rel == "lib.rs" || rel == "main.rs" {
             continue;
         }
         let self_mod = top_mod_of(&rel);

@@ -523,6 +523,7 @@ fn p1_16_reply_failure_meta_terminal_replies_and_fallbacks() {
                 exit_code: None,
                 screen: None,
                 stream: None,
+                conpty_newline_rewritten: false,
             }
         )),
         (
@@ -542,6 +543,7 @@ fn p1_16_reply_failure_meta_terminal_replies_and_fallbacks() {
                 exit_code: None,
                 screen: None,
                 stream: None,
+                conpty_newline_rewritten: false,
             }
         )),
         (Some("delivery_unknown".to_string()), None)

@@ -44,7 +44,7 @@ impl PipedProcess {
         cwd: &Path,
         extra_env: &std::collections::BTreeMap<String, String>,
         keep_stdin: bool,
-        limits: &crate::config::ExecLimits,
+        limits: &crate::types::ExecLimits,
     ) -> Result<Self> {
         spawn_piped_in_job_inner(SpawnOptions {
             program,
@@ -198,7 +198,7 @@ struct SpawnOptions<'a> {
     cwd: &'a Path,
     extra_env: &'a std::collections::BTreeMap<String, String>,
     keep_stdin: bool,
-    limits: &'a crate::config::ExecLimits,
+    limits: &'a crate::types::ExecLimits,
     inherit_env: bool,
     inject_python_utf8: bool,
     detached: bool,
@@ -264,7 +264,7 @@ pub(crate) fn spawn_piped_in_job(
     cwd: &Path,
     extra_env: &std::collections::BTreeMap<String, String>,
     keep_stdin: bool,
-    limits: &crate::config::ExecLimits,
+    limits: &crate::types::ExecLimits,
 ) -> Result<PipedProcess> {
     spawn_piped_in_job_inner(SpawnOptions {
         program,
@@ -288,7 +288,7 @@ pub(crate) fn spawn_piped_in_job_extra(
     cwd: &Path,
     extra_env: &std::collections::BTreeMap<String, String>,
     keep_stdin: bool,
-    limits: &crate::config::ExecLimits,
+    limits: &crate::types::ExecLimits,
     extra_handles: &[HANDLE],
 ) -> Result<PipedProcess> {
     spawn_piped_in_job_inner(SpawnOptions {
@@ -315,7 +315,7 @@ pub(crate) fn spawn_piped_in_job_clean(
     cwd: &Path,
     env: &std::collections::BTreeMap<String, String>,
     keep_stdin: bool,
-    limits: &crate::config::ExecLimits,
+    limits: &crate::types::ExecLimits,
 ) -> Result<PipedProcess> {
     spawn_piped_in_job_inner(SpawnOptions {
         program,

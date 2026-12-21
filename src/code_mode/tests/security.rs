@@ -239,15 +239,20 @@ async fn limits_termination_shell_cancel_revocation_and_image_validation() {
         .await
         .unwrap();
     for _ in 0..120 {
-        if env.hand.jobs.active_count() == 0 {
+        if env.hand.code_mode.inflight_tool_calls() == 0 && env.hand.jobs.active_count() == 0 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let active = env.hand.jobs.active_count();
     assert_eq!(
-        active, 0,
+        env.hand.code_mode.inflight_tool_calls(),
+        0,
         "terminating cell must cancel its in-flight Shell task"
+    );
+    assert_eq!(
+        env.hand.jobs.active_count(),
+        0,
+        "terminating cell must drain active durable jobs"
     );
 }
 
@@ -460,7 +465,16 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
         .await
         .unwrap();
     assert_eq!(hog.status, CellStatus::Yielded);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let hog_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while env.hand.code_mode.inflight_tool_calls() == 0
+        && tokio::time::Instant::now() < hog_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        env.hand.code_mode.inflight_tool_calls() > 0,
+        "hog cell did not start any in-flight tool call within 5s"
+    );
     let fast_other = tokio::time::timeout(
         Duration::from_secs(5),
         env.hand.code_mode.execute(
@@ -485,12 +499,22 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
         .cancel_cell(&p, &hog.cell_id)
         .await
         .unwrap();
-    for _ in 0..40 {
-        if env.hand.jobs.active_count() == 0 {
+    for _ in 0..100 {
+        if env.hand.code_mode.inflight_tool_calls() == 0 && env.hand.jobs.active_count() == 0 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert_eq!(
+        env.hand.code_mode.inflight_tool_calls(),
+        0,
+        "hog cell in-flight Shell calls did not drain within 5s after cancel_cell"
+    );
+    assert_eq!(
+        env.hand.jobs.active_count(),
+        0,
+        "hog cell jobs did not drain within 5s after cancel_cell"
+    );
 
     // F16: Queued non-Shell file mutation is cancelled when cell terminates before it starts.
     let target_file = env.dir.path().join("queued_never_written.txt");
@@ -531,8 +555,8 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
         .cancel_cell(&p, &queued.cell_id)
         .await
         .unwrap();
-    for _ in 0..40 {
-        if env.hand.jobs.active_count() == 0 {
+    for _ in 0..100 {
+        if env.hand.code_mode.inflight_tool_calls() == 0 && env.hand.jobs.active_count() == 0 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -605,8 +629,21 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
         )
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let audit_log = std::fs::read_to_string(env.dir.path().join("state/audit.jsonl")).unwrap();
+    let audit_path = env.dir.path().join("state/audit.jsonl");
+    let audit_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let audit_log = loop {
+        let content = std::fs::read_to_string(&audit_path).unwrap_or_default();
+        let has_info = content.lines().any(|l| {
+            l.contains("\"audit_rev\"") && l.contains("\"code:Info\"") && l.contains("\"ok\":false")
+        });
+        let has_shell = content
+            .lines()
+            .any(|l| l.contains("\"code:Shell\"") && l.contains("\"ok\":false"));
+        if (has_info && has_shell) || tokio::time::Instant::now() >= audit_deadline {
+            break content;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    };
     assert!(
         audit_log.lines().any(|l| l.contains("\"audit_rev\"")
             && l.contains("\"code:Info\"")

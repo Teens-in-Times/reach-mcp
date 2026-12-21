@@ -37,7 +37,7 @@ use windows_sys::Win32::{
 #[derive(Debug)]
 pub(crate) struct Job(OwnedHandle);
 impl Job {
-    pub(crate) fn with_limits(limits: &crate::config::ExecLimits) -> Result<Arc<Self>> {
+    pub(crate) fn with_limits(limits: &crate::types::ExecLimits) -> Result<Arc<Self>> {
         let handle = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
         ensure!(
             !handle.is_null(),
@@ -328,16 +328,13 @@ pub(super) fn is_batch_file(path: &Path) -> bool {
 }
 
 pub(super) fn resolve_system_cmd_exe() -> Result<PathBuf> {
-    if let Some(sys_root) = std::env::var_os("SystemRoot") {
-        let candidate = PathBuf::from(sys_root).join("System32").join("cmd.exe");
-        if candidate.is_file() {
-            return Ok(candidate);
+    for var in ["SystemRoot", "windir"] {
+        if let Some(sys_root) = std::env::var_os(var) {
+            let candidate = PathBuf::from(sys_root).join("System32").join("cmd.exe");
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
         }
-    }
-    if let Some(cmd) = crate::config::detected_shells().cmd_path.as_ref()
-        && cmd.is_file()
-    {
-        return Ok(cmd.clone());
     }
     anyhow::bail!("System cmd.exe not found under %SystemRoot%\\System32")
 }

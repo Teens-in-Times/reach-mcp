@@ -16,8 +16,6 @@ pub(crate) use execute::execute_with;
 #[cfg(windows)]
 pub(crate) use io::atomic_replace_existing;
 pub use io::bytes;
-#[allow(unused_imports)]
-pub(crate) use io::fast_temp_path;
 use io::mutation_symlink_denied;
 pub(crate) use io::{bytes_no_follow_leaf, create_temp_file, exclusive, exclusively_held};
 
@@ -82,6 +80,49 @@ fn normalize_target_key(path: &Path) -> String {
     }
 }
 
+#[cfg(windows)]
+fn windows_file_id(path: &Path) -> Option<(u32, u32, u32)> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            GetFileInformationByHandle,
+        },
+    };
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let handle: HANDLE = file.as_raw_handle().cast();
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe {
+        // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain-old-data Win32 struct
+        // (all integer/FILETIME fields) for which all-zeroes is a valid initial value.
+        std::mem::zeroed()
+    };
+    let ok = unsafe {
+        // SAFETY: `handle` is borrowed from the open `File` (valid for the duration of
+        // this call), and `&mut info` is a valid, aligned, writable pointer to a
+        // `BY_HANDLE_FILE_INFORMATION` struct.
+        GetFileInformationByHandle(handle, &mut info)
+    };
+    if ok == 0
+        || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        || info.dwVolumeSerialNumber == 0
+        || (info.nFileIndexHigh == 0 && info.nFileIndexLow == 0)
+    {
+        return None;
+    }
+    Some((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
+}
+
 pub fn validate(changes: &[Change]) -> Result<()> {
     if changes.is_empty()
         || changes.len() > 100
@@ -103,6 +144,8 @@ pub fn validate(changes: &[Change]) -> Result<()> {
     let mut seen = HashSet::with_capacity(changes.len());
     #[cfg(unix)]
     let mut seen_inodes: HashSet<(u64, u64)> = HashSet::with_capacity(changes.len());
+    #[cfg(windows)]
+    let mut seen_file_ids: HashSet<(u32, u32, u32)> = HashSet::with_capacity(changes.len());
     for c in changes {
         if !c.path.is_absolute() {
             return Err(Failure::invalid(
@@ -128,6 +171,16 @@ pub fn validate(changes: &[Change]) -> Result<()> {
                         c.path.display()
                     )));
                 }
+            }
+            #[cfg(windows)]
+            if meta.file_type().is_file()
+                && let Some(file_id) = windows_file_id(&c.path)
+                && !seen_file_ids.insert(file_id)
+            {
+                return Err(Failure::invalid(format!(
+                    "Duplicate target file (hard-link alias) in change set: {}",
+                    c.path.display()
+                )));
             }
         }
         if c.before.as_ref().is_some_and(|b| b.len() > MAX_FILE)

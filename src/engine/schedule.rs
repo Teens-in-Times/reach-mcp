@@ -1,5 +1,5 @@
 use super::{
-    Context, Hand, blocking, cancelled_failure, cancelled_not_started,
+    Hand, blocking, cancelled_failure, cancelled_not_started,
     files::{
         execute_mutation_blocking, plan_work_checked, scrub_write_only_receipt,
         validate_mutation_targets,
@@ -171,15 +171,15 @@ impl Hand {
                 None => (None, None),
             };
             let start_running = fast_permit.is_some();
-            let (task, created) = jobs.start_owned_with_phase_internal(
-                &owner,
-                work.kind(),
-                &cwd,
-                &work,
+            let (task, created) = jobs.start_owned_with_spec(crate::jobs::StartTaskSpec {
+                owner: &owner,
+                tool: work.kind(),
+                cwd: &cwd,
+                args: &work,
                 id,
-                internal_task_id,
+                internal_id: internal_task_id,
                 start_running,
-            )?;
+            })?;
             if !created {
                 if is_cancelled() {
                     return Err(cancelled_failure());
@@ -352,6 +352,3 @@ async fn run_work(args: WorkerArgs) {
     )
     .await;
 }
-
-#[allow(dead_code)]
-impl Context<'_> {}

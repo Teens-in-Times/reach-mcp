@@ -661,3 +661,160 @@ async fn windows_fast_exit_preserves_crash_output_for_piped_and_pty() {
         "expected PTY crash error preserved on exit (screen={screen_joined:?}, stream={stream_text:?})"
     );
 }
+
+#[tokio::test]
+async fn windows_conpty_newline_guardrail_live_and_telemetry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg: crate::Config = serde_json::from_value(json!({
+        "listen": "127.0.0.1:0",
+        "auth_file": dir.path().join(".reach-state/auth.json"),
+        "default_cwd": dir.path(),
+        "state_dir": dir.path().join(".reach-state")
+    }))
+    .unwrap();
+    cfg.state_dir = dir.path().join(".reach-state");
+    cfg.default_cwd = dir.path().to_path_buf();
+    let hand = crate::engine::Hand::open(cfg).unwrap();
+    let p = crate::auth::Principal {
+        credential_id: "cred-conpty".into(),
+        id: "alice".into(),
+        scopes: vec!["*".into()],
+        path_mode: crate::auth::PathMode::Allow,
+        roots: vec![dir.path().to_path_buf()],
+        denied_paths: vec![],
+        prompt_mode: None,
+        request_prompt_mode: None,
+        tool_surface: None,
+        request_tool_surface: None,
+        default_cwd: Some(dir.path().to_path_buf()),
+        request_default_cwd: None,
+    };
+
+    let rewrites = || hand.audit.telemetry().snapshot().ergonomics.alias_rewrites;
+    let base = rewrites();
+
+    // 1. PTY (ConPTY): bare LF and CRLF in non-paste text normalize to CR and record 1 rewrite each.
+    let open_reply = hand
+        .execute_for(
+            &p,
+            "ProcOpen",
+            json!({"pty": true, "argv": ["cmd.exe", "/d", "/q"]}),
+        )
+        .await
+        .unwrap();
+    let pty_id = serde_json::to_value(&open_reply).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pty_uuid = crate::types::parse_proc_or_uuid(&pty_id).unwrap();
+
+    let _ = hand
+        .execute_for(
+            &p,
+            "ProcSend",
+            json!({"id": pty_id, "text": "echo CONPTY_LF_OK\n"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rewrites(),
+        base + 1,
+        "bare LF on Windows ConPTY must record 1 alias_rewrite"
+    );
+    screen(&hand.terminals, "alice", pty_uuid, "CONPTY_LF_OK").await;
+
+    let _ = hand
+        .execute_for(
+            &p,
+            "ProcSend",
+            json!({"id": pty_id, "text": "echo CONPTY_CRLF_OK\r\n"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rewrites(),
+        base + 2,
+        "CRLF on Windows ConPTY must record 1 alias_rewrite"
+    );
+    screen(&hand.terminals, "alice", pty_uuid, "CONPTY_CRLF_OK").await;
+
+    // 2. CR-only, paste: true, and key: "ctrl+j" must NOT rewrite or bump alias_rewrites.
+    let _ = hand
+        .execute_for(
+            &p,
+            "ProcSend",
+            json!({"id": pty_id, "text": "echo CONPTY_CR_OK\r"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rewrites(), base + 2, "CR-only must not bump alias_rewrites");
+    screen(&hand.terminals, "alice", pty_uuid, "CONPTY_CR_OK").await;
+
+    let _ = hand
+        .execute_for(
+            &p,
+            "ProcSend",
+            json!({"id": pty_id, "text": "rem paste\r\nline2\n", "paste": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rewrites(),
+        base + 2,
+        "paste: true must never rewrite or bump alias_rewrites"
+    );
+
+    let _ = hand
+        .execute_for(&p, "ProcSend", json!({"id": pty_id, "key": "ctrl+j"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        rewrites(),
+        base + 2,
+        "key: ctrl+j must never rewrite or bump alias_rewrites"
+    );
+
+    let _ = hand.terminals.close("alice", pty_uuid);
+
+    // 3. pty: false pipe must NEVER rewrite CRLF/LF and must preserve exact bytes on stdin.
+    let pipe_open = hand
+        .execute_for(
+            &p,
+            "ProcOpen",
+            json!({
+                "pty": false,
+                "argv": [
+                    "powershell.exe",
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-Command",
+                    "$ms = New-Object IO.MemoryStream; [Console]::OpenStandardInput().CopyTo($ms); [Console]::Out.Write(([BitConverter]::ToString($ms.ToArray())))"
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    let pipe_id = serde_json::to_value(&pipe_open).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pipe_send = hand
+        .execute_for(
+            &p,
+            "ProcSend",
+            json!({"id": pipe_id, "text": "A\r\nB\n", "eof": true, "wait_ms": 5000}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rewrites(),
+        base + 2,
+        "pty: false pipe must never bump alias_rewrites"
+    );
+    let pipe_val = serde_json::to_value(&pipe_send).unwrap();
+    let hex_out = pipe_val["stream"]["text"].as_str().unwrap_or("");
+    assert!(
+        hex_out.contains("41-0D-0A-42-0A"),
+        "pty: false stdin bytes must stay exact (A\r\nB\n -> 41-0D-0A-42-0A), got: {hex_out:?}"
+    );
+}

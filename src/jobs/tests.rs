@@ -1,4 +1,3 @@
-use super::output::Data;
 use super::record::CommandOutput;
 use super::*;
 use crate::{
@@ -167,43 +166,6 @@ async fn ephemeral_expired_tasks_are_reclaimed_without_bricking_ledger() {
         "expired ephemeral records should be reclaimed: {used}"
     );
 }
-#[tokio::test]
-async fn output_wait_wakes_on_new_bytes_and_utf8_pages_keep_source_cursors() {
-    let d = tempfile::tempdir().unwrap();
-    let jobs = Arc::new(Jobs::open(d.path()).unwrap());
-    let (task, _) = jobs
-        .start_owned("a", Kind::Shell, d.path(), &"command", None)
-        .unwrap();
-    jobs.running(&task).unwrap();
-    let j = jobs.clone();
-    let t = task.clone();
-    let waiting = tokio::spawn(async move {
-        j.poll(&t, 5, Some(0), Some(0), 4, false, OutputEncoding::Text)
-            .await
-    });
-    tokio::task::yield_now().await;
-    let id = task.record.lock().unwrap().task_id;
-    fs::write(jobs.logs(id).0, "ab中").unwrap();
-    task.streams.lock().unwrap()[0] = Some(StreamStats {
-        total: 5,
-        stored: 5,
-    });
-    task.changed.notify_waiters();
-    let first = tokio::time::timeout(Duration::from_secs(2), waiting)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(first.output.stdout.next_offset, 2);
-    assert!(matches!(first.output.stdout.data,Data::Text{text,..}if text=="ab"));
-    assert!(matches!(first.task.phase, Phase::Running));
-    let second = jobs
-        .poll(&task, 0, Some(2), Some(0), 4, false, OutputEncoding::Text)
-        .await
-        .unwrap();
-    assert!(matches!(second.output.stdout.data,Data::Text{text,..}if text=="中"));
-    assert_eq!(second.output.stdout.next_offset, 5);
-}
 #[test]
 fn utf8_tail_trim_preserves_multibyte_char_after_invalid_prefix() {
     // 0xff invalid prefix + "a" + first 2 bytes of '中' (0xe4, 0xb8, 0xad)
@@ -269,7 +231,15 @@ async fn balanced_ndjson_ledger_and_flat_journal_survive_restart_and_truncated_t
     let d = tempfile::tempdir().unwrap();
     let jobs = Jobs::open_with_durability(d.path(), Durability::Balanced).unwrap();
     let (t1, created) = jobs
-        .start_owned_with_phase_internal("alice", Kind::Edit, d.path(), &1, None, None, true)
+        .start_owned_with_spec(StartTaskSpec {
+            owner: "alice",
+            tool: Kind::Edit,
+            cwd: d.path(),
+            args: &1,
+            id: None,
+            internal_id: None,
+            start_running: true,
+        })
         .unwrap();
     assert!(created);
     let id1 = t1.record.lock().unwrap().task_id;
@@ -290,7 +260,15 @@ async fn balanced_ndjson_ledger_and_flat_journal_survive_restart_and_truncated_t
 
     // Simulate a torn line-2 write on a second task: restart must recover line 1 and mark Interrupted.
     let (t2, _) = jobs
-        .start_owned_with_phase_internal("alice", Kind::Write, d.path(), &2, None, None, true)
+        .start_owned_with_spec(StartTaskSpec {
+            owner: "alice",
+            tool: Kind::Write,
+            cwd: d.path(),
+            args: &2,
+            id: None,
+            internal_id: None,
+            start_running: true,
+        })
         .unwrap();
     let id2 = t2.record.lock().unwrap().task_id;
     {
@@ -380,7 +358,15 @@ async fn load_record_tolerates_truncated_trailing_utf8_delta() {
     let d = tempfile::tempdir().unwrap();
     let jobs = Jobs::open_with_durability(d.path(), Durability::Balanced).unwrap();
     let (t, _) = jobs
-        .start_owned_with_phase_internal("alice", Kind::Write, d.path(), &10, None, None, true)
+        .start_owned_with_spec(StartTaskSpec {
+            owner: "alice",
+            tool: Kind::Write,
+            cwd: d.path(),
+            args: &10,
+            id: None,
+            internal_id: None,
+            start_running: true,
+        })
         .unwrap();
     let id = t.record.lock().unwrap().task_id;
     {
@@ -417,6 +403,10 @@ async fn active_task_guard_finishes_unfinished_task_on_drop_and_releases_quota()
         let _guard = ActiveTaskGuard::new(jobs.clone(), t.clone());
         // Drop without finishing (simulating panic/early abort).
     }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while jobs.active_count() != 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(jobs.active_count(), 0);
     assert!(matches!(
         jobs.report(&t, 0).await.phase,
@@ -427,73 +417,6 @@ async fn active_task_guard_finishes_unfinished_task_on_drop_and_releases_quota()
         .start_owned("alice", Kind::Write, d.path(), &2, None)
         .unwrap();
     assert!(created);
-}
-
-#[tokio::test]
-async fn poll_single_stream_offset_and_tail_watermark_avoid_spurious_wakeup() {
-    let d = tempfile::tempdir().unwrap();
-    let jobs = Arc::new(Jobs::open(d.path()).unwrap());
-    let (task, _) = jobs
-        .start_owned("alice", Kind::Shell, d.path(), &"cmd", None)
-        .unwrap();
-    jobs.running(&task).unwrap();
-    let id = task.record.lock().unwrap().task_id;
-    // Seed stderr with existing bytes while stdout is still empty.
-    fs::write(jobs.logs(id).1, b"warn").unwrap();
-    task.streams.lock().unwrap()[1] = Some(StreamStats {
-        total: 4,
-        stored: 4,
-    });
-
-    // Waiting on stdout only (`out: Some(0), err: None`) must NOT return immediately due to stderr.
-    let j = jobs.clone();
-    let t = task.clone();
-    let waiter = tokio::spawn(async move {
-        j.poll(&t, 5, Some(0), None, 64, false, OutputEncoding::Text)
-            .await
-    });
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    assert!(
-        !waiter.is_finished(),
-        "stdout-only poll woke up spuriously on stderr bytes"
-    );
-    fs::write(jobs.logs(id).0, b"hello").unwrap();
-    task.streams.lock().unwrap()[0] = Some(StreamStats {
-        total: 5,
-        stored: 5,
-    });
-    task.changed.notify_waiters();
-    let rep = tokio::time::timeout(Duration::from_secs(2), waiter)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(rep.output.stdout.next_offset, 5);
-
-    // Waiting with `tail: true, out: None, err: None` must wait on the initial watermark.
-    let j2 = jobs.clone();
-    let t2 = task.clone();
-    let tail_waiter = tokio::spawn(async move {
-        j2.poll(&t2, 5, None, None, 64, true, OutputEncoding::Text)
-            .await
-    });
-    tokio::time::sleep(Duration::from_millis(60)).await;
-    assert!(
-        !tail_waiter.is_finished(),
-        "tail poll busy-spun on already-existing bytes"
-    );
-    fs::write(jobs.logs(id).0, b"hello world").unwrap();
-    task.streams.lock().unwrap()[0] = Some(StreamStats {
-        total: 11,
-        stored: 11,
-    });
-    task.changed.notify_waiters();
-    let rep2 = tokio::time::timeout(Duration::from_secs(2), tail_waiter)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(rep2.output.stdout.next_offset, 11);
 }
 
 #[tokio::test]
@@ -516,7 +439,15 @@ async fn ephemeral_cleanup_removes_both_flat_and_dir_recovery_and_reclaims_ledge
     fs::create_dir_all(&dir_rec).unwrap();
     fs::write(dir_rec.join("0.before"), b"old").unwrap();
     jobs.finish(&t1, success());
-    tokio::time::sleep(Duration::from_millis(5)).await;
+    let t1_finished = t1.record.lock().unwrap().finished_ms.unwrap_or(0);
+    let tick_deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+    while now() <= t1_finished && tokio::time::Instant::now() < tick_deadline {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(
+        now() > t1_finished,
+        "timestamp did not advance past t1_finished within 200ms"
+    );
 
     // Second task finishes -> t1 is evicted; both recovery artifacts must be removed.
     let (t2, _) = jobs
@@ -576,22 +507,6 @@ async fn durability_lost_preserves_command_output_for_timed_out_and_cancelled() 
             result: Some(TaskOutput::Command(ref c)),
         } if c.stdout == "partial"
     ));
-}
-
-#[tokio::test]
-async fn jobs_input_lock_acquisition_is_bounded_by_timeout() {
-    let d = tempfile::tempdir().unwrap();
-    let jobs = Arc::new(Jobs::open(d.path()).unwrap());
-    let (task, _) = jobs
-        .start_owned("alice", Kind::Shell, d.path(), &"stdin-lock", None)
-        .unwrap();
-    // Hold the stdin mutex guard to simulate a slow/wedged concurrent write.
-    let _held = task.stdin.clone().lock_owned().await;
-    let err = jobs
-        .input_with_timeout(&task, "hello", false, Duration::from_millis(80))
-        .await
-        .unwrap_err();
-    assert_eq!(err.code, Code::Io);
 }
 
 #[tokio::test]
@@ -660,7 +575,7 @@ async fn cleanup_pass_and_recount_skip_unaccounted_tasks_between_finish_phases()
 }
 
 #[tokio::test]
-async fn report_and_poll_cancellable_exit_promptly_when_request_ct_cancelled() {
+async fn report_cancellable_exits_promptly_when_request_ct_cancelled() {
     let d = tempfile::tempdir().unwrap();
     let jobs = Arc::new(Jobs::open(d.path()).unwrap());
     let (task, _) = jobs
@@ -668,39 +583,27 @@ async fn report_and_poll_cancellable_exit_promptly_when_request_ct_cancelled() {
         .unwrap();
     jobs.running(&task).unwrap();
 
-    // 1. report_cancellable exits promptly on ct.cancel()
     let ct_report = CancellationToken::new();
     let ct_trigger = ct_report.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        ct_trigger.cancel();
+    let waiting = Arc::new(tokio::sync::Notify::new());
+    let waiting_bg = waiting.clone();
+    let jobs_bg = jobs.clone();
+    let task_bg = task.clone();
+    let waiter = tokio::spawn(async move {
+        waiting_bg.notify_one();
+        jobs_bg
+            .report_cancellable(&task_bg, 300, Some(&ct_report))
+            .await
     });
+    waiting.notified().await;
+    tokio::task::yield_now().await;
+    ct_trigger.cancel();
+
     let started = std::time::Instant::now();
-    let rep = jobs.report_cancellable(&task, 300, Some(&ct_report)).await;
+    let rep = tokio::time::timeout(Duration::from_secs(2), waiter)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(started.elapsed() < Duration::from_secs(2));
     assert!(matches!(rep.phase, Phase::Running));
-
-    // 2. poll_cancellable exits promptly with Interrupted on ct.cancel()
-    let ct_poll = CancellationToken::new();
-    let ct_trigger2 = ct_poll.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        ct_trigger2.cancel();
-    });
-    let started2 = std::time::Instant::now();
-    let err = jobs
-        .poll_cancellable(
-            &task,
-            300,
-            Some(0),
-            Some(0),
-            1024,
-            false,
-            OutputEncoding::Text,
-            Some(&ct_poll),
-        )
-        .await
-        .unwrap_err();
-    assert!(started2.elapsed() < Duration::from_secs(2));
-    assert_eq!(err.code, Code::Interrupted);
 }

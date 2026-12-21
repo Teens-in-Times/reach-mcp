@@ -7,7 +7,7 @@ pub(super) use io::Controls;
 use io::{spawn, spawn_piped};
 
 use super::{
-    protocol::encode,
+    protocol::{encode, normalize_windows_conpty_text},
     queue::{
         InputReceiver, InputSender, Message, ResponseSender, Sent, input_channel, lookup_input,
         resolve_or_enqueue_input,
@@ -37,6 +37,34 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub(super) const MAX_EXPIRED_EPHEMERAL: usize = 512;
+pub(super) const MAX_LEDGER_ENTRIES: usize = 10_000;
+pub(super) const LEDGER_SOFT_LIMIT: usize = 9_500;
+pub(super) const CALLER_ID_TOMBSTONE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+#[derive(Debug, Clone)]
+pub(super) struct ExpiredTerminalTombstone {
+    pub(super) record: Record,
+    pub(super) expired_at_ms: u64,
+}
+
+impl ExpiredTerminalTombstone {
+    pub(super) fn from_record(mut record: Record) -> Self {
+        record.screen = None;
+        record.stream = None;
+        record.output_closed = true;
+        record.output_expired = true;
+        let expired_at_ms = record.ended_ms.unwrap_or(record.last_client_ms);
+        Self {
+            record,
+            expired_at_ms,
+        }
+    }
+
+    pub(super) fn is_ttl_expired(&self, now_ms: u64) -> bool {
+        let ttl_ms = u64::try_from(CALLER_ID_TOMBSTONE_TTL.as_millis()).unwrap_or(u64::MAX);
+        now_ms.saturating_sub(self.expired_at_ms) > ttl_ms
+    }
+}
 
 pub(super) struct Session {
     pub(super) record: Mutex<Record>,
@@ -83,7 +111,9 @@ impl Default for Limits {
 
 pub struct Terminals {
     pub(super) root: PathBuf,
+    // Lock order: always acquire `sessions` before `tombstones`.
     pub(super) sessions: Mutex<HashMap<Uuid, Arc<Session>>>,
+    pub(super) tombstones: Mutex<HashMap<Uuid, ExpiredTerminalTombstone>>,
     sweep_lock: Mutex<()>,
     limits: Limits,
     stopped: AtomicBool,
@@ -276,12 +306,18 @@ impl Terminals {
         let root = state.join("terminals");
         fs::create_dir_all(&root)?;
         let mut sessions = HashMap::new();
+        let mut tombstones: HashMap<Uuid, ExpiredTerminalTombstone> = HashMap::new();
+        let mut dirty_tombstones: std::collections::HashSet<Uuid> =
+            std::collections::HashSet::new();
+        let mut ephemeral_expired: Vec<(Record, bool)> = Vec::new();
+        let mut delete_ids: Vec<Uuid> = Vec::new();
+        let now_ms = now();
         for entry in fs::read_dir(&root)? {
             let path = entry?.path();
             if path.extension().and_then(|p| p.to_str()) != Some("json") {
                 continue;
             }
-            if sessions.len() >= 10000 || fs::metadata(&path)?.len() > 65536 {
+            if fs::metadata(&path)?.len() > 65536 {
                 return Err(Failure::new(
                     Code::CapacityExceeded,
                     "Terminal metadata ledger exceeds limits",
@@ -299,7 +335,7 @@ impl Terminals {
             let mut changed = false;
             if r.state.active() {
                 r.state = State::Interrupted;
-                r.ended_ms = Some(now());
+                r.ended_ms = Some(now_ms);
                 changed = true;
             }
             if !r.output_closed {
@@ -310,14 +346,58 @@ impl Terminals {
                 r.output_expired = true;
                 changed = true;
             }
-            if changed {
-                save(&root, &r)?;
+            if r.caller_id {
+                let tombstone = ExpiredTerminalTombstone::from_record(r);
+                if tombstone.is_ttl_expired(now_ms) {
+                    delete_ids.push(tombstone.record.terminal_id);
+                } else {
+                    if changed {
+                        dirty_tombstones.insert(tombstone.record.terminal_id);
+                    }
+                    tombstones.insert(tombstone.record.terminal_id, tombstone);
+                }
+            } else {
+                ephemeral_expired.push((r, changed));
             }
-            sessions.insert(r.terminal_id, Session::new(root.clone(), r, None));
+        }
+        ephemeral_expired
+            .sort_by_key(|(r, _)| std::cmp::Reverse(r.ended_ms.unwrap_or(r.last_client_ms)));
+        for (idx, (r, changed)) in ephemeral_expired.into_iter().enumerate() {
+            if idx < MAX_EXPIRED_EPHEMERAL {
+                if changed {
+                    save(&root, &r)?;
+                }
+                sessions.insert(r.terminal_id, Session::new(root.clone(), r, None));
+            } else {
+                delete_ids.push(r.terminal_id);
+            }
+        }
+        let max_tombstones = LEDGER_SOFT_LIMIT.saturating_sub(sessions.len());
+        if tombstones.len() > max_tombstones {
+            let mut order: Vec<(u64, u64, Uuid)> = tombstones
+                .values()
+                .map(|t| (t.expired_at_ms, t.record.created_ms, t.record.terminal_id))
+                .collect();
+            order.sort_unstable();
+            let evict_count = tombstones.len() - max_tombstones;
+            for (_, _, id) in order.into_iter().take(evict_count) {
+                tombstones.remove(&id);
+                dirty_tombstones.remove(&id);
+                delete_ids.push(id);
+            }
+        }
+        for id in dirty_tombstones {
+            if let Some(tombstone) = tombstones.get(&id) {
+                save(&root, &tombstone.record)?;
+            }
+        }
+        for id in delete_ids {
+            let _ = fs::remove_file(root.join(format!("{id}.json")));
         }
         let manager = Arc::new(Self {
             root,
             sessions: Mutex::new(sessions),
+            tombstones: Mutex::new(tombstones),
             sweep_lock: Mutex::new(()),
             limits,
             stopped: AtomicBool::new(false),
@@ -339,8 +419,13 @@ impl Terminals {
     }
 
     pub fn is_pty_owned(&self, owner: &str, id: Uuid) -> Option<bool> {
-        let s = self.get(owner, id).ok()?;
-        Some(lock_or_recover(&s.record).pty)
+        if let Some(s) = lock_or_recover(&self.sessions).get(&id).cloned() {
+            let r = lock_or_recover(&s.record);
+            return (r.owner == owner).then_some(r.pty);
+        }
+        let tombstones = lock_or_recover(&self.tombstones);
+        let t = tombstones.get(&id)?;
+        (t.record.owner == owner).then_some(t.record.pty)
     }
 
     pub(super) fn get(&self, owner: &str, id: Uuid) -> Result<Arc<Session>> {
@@ -354,7 +439,23 @@ impl Terminals {
         Ok(s)
     }
 
-    fn check_quota(&self, sessions: &HashMap<Uuid, Arc<Session>>, owner: &str) -> Result<()> {
+    pub(super) fn get_tombstone(&self, owner: &str, id: Uuid) -> Result<ExpiredTerminalTombstone> {
+        let t = lock_or_recover(&self.tombstones)
+            .get(&id)
+            .cloned()
+            .ok_or_else(unavailable)?;
+        if t.record.owner != owner {
+            return Err(unavailable());
+        }
+        Ok(t)
+    }
+
+    fn check_quota(
+        &self,
+        sessions: &HashMap<Uuid, Arc<Session>>,
+        tombstone_count: usize,
+        owner: &str,
+    ) -> Result<()> {
         let mut active_total = 0usize;
         let mut active_owner = 0usize;
         for s in sessions.values() {
@@ -366,7 +467,7 @@ impl Terminals {
                 }
             }
         }
-        if sessions.len() >= 10000
+        if sessions.len() + tombstone_count >= MAX_LEDGER_ENTRIES
             || active_total >= self.limits.total
             || active_owner >= self.limits.per_owner
         {
@@ -534,7 +635,13 @@ impl Terminals {
         a.cwd = None;
         let caller_id = a.operation_id.is_some();
         let id = a.operation_id.take().unwrap_or_else(Uuid::new_v4);
-        let fingerprint = hash(&serde_json::to_vec(&(owner, cwd, &a)).expect("proc_open args"));
+        let fingerprint = hash(&serde_json::to_vec(&(owner, cwd, &a)).map_err(|e| {
+            Failure::new(
+                Code::Internal,
+                e.to_string(),
+                "Retry proc_open with valid arguments.",
+            )
+        })?);
         let mut sessions = lock_or_recover(&self.sessions);
         if self.stopped.load(Ordering::SeqCst) {
             return Err(Failure::new(
@@ -555,10 +662,25 @@ impl Terminals {
             }
             return Ok(r.clone());
         }
+        let tombstone_count = {
+            let tombstones = lock_or_recover(&self.tombstones);
+            if let Some(t) = tombstones.get(&id) {
+                if t.record.owner != owner {
+                    return Err(unavailable());
+                }
+                if t.record.fingerprint != fingerprint {
+                    return Err(Failure::conflict(
+                        "proc_open operation_id belongs to different arguments",
+                    ));
+                }
+                return Ok(t.record.clone());
+            }
+            tombstones.len()
+        };
         if cancelled() {
             return Err(cancel_err());
         }
-        self.check_quota(&sessions, owner)?;
+        self.check_quota(&sessions, tombstone_count, owner)?;
         let rows = a.rows.map(|n| n.get() as u16).unwrap_or(24);
         let cols = a.cols.map(|n| n.get() as u16).unwrap_or(100);
 
@@ -629,16 +751,14 @@ impl Terminals {
             save(&self.root, &snapshot)
         };
         if let Err(e) = initial_save {
+            let err = e.clone();
             s.update(|r| {
                 r.state = State::Interrupted;
                 r.ended_ms = Some(now());
                 r.error = Some(e);
                 r.output_closed = true;
             });
-            return Err(lock_or_recover(&s.record)
-                .error
-                .clone()
-                .expect("save error"));
+            return Err(err);
         }
         if cancelled() {
             let _lifecycle = lock_or_recover(&s.lifecycle);
@@ -697,11 +817,17 @@ impl Terminals {
                         .ok()
                         .flatten()
                         .map(Box::new);
+                    if let Some(ref sc) = record.screen {
+                        *lock_or_recover(&s.last_wait_screen) = Some(sc.version.clone());
+                    }
                 } else {
                     record.stream = o
                         .stream_encoded(0, 12000, crate::types::OutputEncoding::Text)
                         .ok()
                         .map(Box::new);
+                    if let Some(ref st) = record.stream {
+                        *lock_or_recover(&s.last_wait_cursor) = st.next_cursor;
+                    }
                 }
             }
         }

@@ -12,6 +12,10 @@
   "requests_per_minute": 240,
   "mode": "auto",
   "tool_surface": "split",
+  "durability": "balanced",
+  "js_engine": "quickjs",
+  "default_max_output_tokens": 4000,
+  "host_label": "workstation",
   "shell": "auto",
   "exec_limits": {
     "max_processes": 256,
