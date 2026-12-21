@@ -754,7 +754,7 @@ async fn wait_list_defaults_to_active_only_and_include_closed_shows_history() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let after_text = loop {
         let after_close = tool(&f, &f.a, "Wait", json!({})).await;
-        let text = result_text(&after_close);
+        let text = result_text(&after_close).to_owned();
         if !text.contains(&bg_pid) || std::time::Instant::now() >= deadline {
             break text;
         }

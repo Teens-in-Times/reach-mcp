@@ -1,18 +1,18 @@
 use super::*;
 
-pub(super) const MAX_EXPIRED_EPHEMERAL: usize = 512;
-pub(super) const MAX_LEDGER_ENTRIES: usize = 10_000;
-pub(super) const LEDGER_SOFT_LIMIT: usize = 9_500;
+pub(crate) const MAX_EXPIRED_EPHEMERAL: usize = 512;
+pub(crate) const MAX_LEDGER_ENTRIES: usize = 10_000;
+pub(crate) const LEDGER_SOFT_LIMIT: usize = 9_500;
 pub(super) const CALLER_ID_TOMBSTONE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 #[derive(Debug, Clone)]
-pub(super) struct ExpiredTerminalTombstone {
+pub(crate) struct ExpiredTerminalTombstone {
     pub(super) record: Record,
     pub(super) expired_at_ms: u64,
 }
 
 impl ExpiredTerminalTombstone {
-    pub(super) fn from_record(mut record: Record) -> Self {
+    pub(crate) fn from_record(mut record: Record) -> Self {
         record.screen = None;
         record.stream = None;
         record.output_closed = true;

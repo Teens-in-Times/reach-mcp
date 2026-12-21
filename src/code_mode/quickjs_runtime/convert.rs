@@ -138,21 +138,40 @@ pub(super) fn value_to_js_string<'js>(
     }
 }
 
+fn catch_uncatchable_error_text<'js>(ctx: &Ctx<'js>) -> Option<&'static str> {
+    let caught = ctx.catch();
+    if !caught.is_uncatchable_error() {
+        return None;
+    }
+    if let Some(e) = caught.as_exception()
+        && let Some(m) = e.message()
+        && host_bridge::is_oom_message(&m)
+    {
+        return Some(OOM_ERROR_TEXT);
+    }
+    Some(TERMINATED_ERROR_TEXT)
+}
+
 #[inline]
 fn catch_is_uncatchable<'js>(ctx: &Ctx<'js>) -> bool {
-    ctx.catch().is_uncatchable_error()
+    catch_uncatchable_error_text(ctx).is_some()
 }
 
 pub(super) fn format_js_exception<'js>(ctx: &Ctx<'js>, exc: &Exception<'js>) -> String {
-    let get_str = |key: &str, max_bytes: usize| -> Result<Option<String>, ()> {
+    if let Some(m) = exc.message()
+        && host_bridge::is_oom_message(&m)
+    {
+        return OOM_ERROR_TEXT.to_string();
+    }
+    let get_str = |key: &str, max_bytes: usize| -> Result<Option<String>, &'static str> {
         match exc.as_object().get::<_, Value<'js>>(key) {
             Ok(v) if !v.is_undefined() => {
                 Ok(value_to_js_string(ctx, &v, max_bytes).map(|(s, _)| s))
             }
             Ok(_) => Ok(None),
             Err(_) => {
-                if catch_is_uncatchable(ctx) {
-                    Err(())
+                if let Some(text) = catch_uncatchable_error_text(ctx) {
+                    Err(text)
                 } else {
                     Ok(None)
                 }
@@ -161,14 +180,14 @@ pub(super) fn format_js_exception<'js>(ctx: &Ctx<'js>, exc: &Exception<'js>) -> 
     };
     let name = match get_str("name", 256) {
         Ok(opt) => opt.unwrap_or_else(|| "Error".to_string()),
-        Err(()) => return TERMINATED_ERROR_TEXT.to_string(),
+        Err(text) => return text.to_string(),
     };
     let msg = match get_str("message", MAX_ERROR_TEXT_BYTES) {
         Ok(opt) => opt.unwrap_or_default(),
-        Err(()) => return TERMINATED_ERROR_TEXT.to_string(),
+        Err(text) => return text.to_string(),
     };
-    if catch_is_uncatchable(ctx) {
-        return TERMINATED_ERROR_TEXT.to_string();
+    if let Some(text) = catch_uncatchable_error_text(ctx) {
+        return text.to_string();
     }
     if host_bridge::is_oom_message(&msg) {
         return OOM_ERROR_TEXT.to_string();
@@ -179,21 +198,21 @@ pub(super) fn format_js_exception<'js>(ctx: &Ctx<'js>, exc: &Exception<'js>) -> 
     let header = host_bridge::format_js_error_header(&name, &msg);
     let stack = match get_str("stack", MAX_ERROR_TEXT_BYTES) {
         Ok(opt) => opt,
-        Err(()) => return TERMINATED_ERROR_TEXT.to_string(),
+        Err(text) => return text.to_string(),
     };
-    if catch_is_uncatchable(ctx) {
-        return TERMINATED_ERROR_TEXT.to_string();
+    if let Some(text) = catch_uncatchable_error_text(ctx) {
+        return text.to_string();
     }
     let full = host_bridge::format_error_with_stack(&header, stack);
     truncate_utf8(&full, MAX_ERROR_TEXT_BYTES).0
 }
 
 pub(super) fn format_exception_value<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> String {
-    if val.is_uncatchable_error() {
-        return TERMINATED_ERROR_TEXT.to_string();
-    }
     if let Some(exc) = val.as_exception() {
         return format_js_exception(ctx, exc);
+    }
+    if val.is_uncatchable_error() {
+        return TERMINATED_ERROR_TEXT.to_string();
     }
     if let Some(obj) = val.as_object() {
         match obj.get::<_, Value<'js>>("stack") {
@@ -210,13 +229,13 @@ pub(super) fn format_exception_value<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> St
                         &host_bridge::format_error_with_stack(&header, Some(stack)),
                     );
                 }
-                if catch_is_uncatchable(ctx) {
-                    return TERMINATED_ERROR_TEXT.to_string();
+                if let Some(text) = catch_uncatchable_error_text(ctx) {
+                    return text.to_string();
                 }
             }
             Err(_) => {
-                if catch_is_uncatchable(ctx) {
-                    return TERMINATED_ERROR_TEXT.to_string();
+                if let Some(text) = catch_uncatchable_error_text(ctx) {
+                    return text.to_string();
                 }
             }
         }

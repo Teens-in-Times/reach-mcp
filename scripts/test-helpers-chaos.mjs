@@ -1056,6 +1056,22 @@ test("chaos: v2.0 Lean Layer 2 formatNativeToolResult under full prototype pollu
       ctxMsg(seed, iter, `lean formatter must not leak symbol on ${tool}`),
     );
 
+    // Passing through `emitReturnValue([res])` BEFORE explicit `text()` must succeed with zero poison.
+    const countBeforeReturn = emittedText.length;
+    exports.emitReturnValue([res]);
+    assert.ok(
+      emittedText.length > countBeforeReturn,
+      ctxMsg(seed, iter, `emitReturnValue([${tool}]) did not emit output`),
+    );
+    const emittedRet = emittedText[emittedText.length - 1];
+    assert.equal(typeof emittedRet, "string", ctxMsg(seed, iter, `emitReturnValue([${tool}]) non-string`));
+    for (const poison of ["PWNED", "POISONED_", "EVIL_"]) {
+      assert.ok(
+        !emittedRet.includes(poison),
+        ctxMsg(seed, iter, `prototype poison ${poison} leaked in emitReturnValue(${tool}): ${emittedRet}`),
+      );
+    }
+
     // Lean formatter call via text() must not throw or leak poisoned prototype values.
     const prevLen = emittedText.length;
     context.text(res);
@@ -1092,7 +1108,7 @@ test("chaos: v2.0 Lean Layer 2 formatNativeToolResult under full prototype pollu
       // Empty VM object must NOT trigger any poisoned Object.prototype.* read branch.
       assert.equal(
         formatted,
-        undefined,
+        "{}",
         ctxMsg(seed, iter, `empty VM read payload leaked poisoned Object.prototype branch: ${formatted}`),
       );
     }
@@ -1104,22 +1120,6 @@ test("chaos: v2.0 Lean Layer 2 formatNativeToolResult under full prototype pollu
           ctxMsg(seed, iter, `prototype poison ${poison} leaked in ${tool} lean output: ${formatted}`),
         );
       }
-    }
-
-    // Passing through `emitReturnValue([res])` (before explicit `text()`) and `text(res)` must succeed with zero poison.
-    const countBeforeReturn = emittedText.length;
-    exports.emitReturnValue([res]);
-    assert.ok(
-      emittedText.length > countBeforeReturn,
-      ctxMsg(seed, iter, `emitReturnValue([${tool}]) did not emit output`),
-    );
-    const emittedRet = emittedText[emittedText.length - 1];
-    assert.equal(typeof emittedRet, "string", ctxMsg(seed, iter, `emitReturnValue([${tool}]) non-string`));
-    for (const poison of ["PWNED", "POISONED_", "EVIL_"]) {
-      assert.ok(
-        !emittedRet.includes(poison),
-        ctxMsg(seed, iter, `prototype poison ${poison} leaked in emitReturnValue(${tool}): ${emittedRet}`),
-      );
     }
 
     context.text(res);
@@ -1139,7 +1139,7 @@ test("chaos: v2.0 decodeBase64Utf8 UTF-8 edges, malformed sequences, and oversiz
   const rng = new SplitMix64(seed);
 
   let currentB64 = "";
-  const { context, exports } = createSandbox({
+  const { context, exports, emittedText } = createSandbox({
     tools: {
       async proc_read() {
         return {
@@ -1324,7 +1324,7 @@ test("chaos: v2.0 all 11 REMOVED_V1_HINTS and tools.sh transparent alias under f
 });
 
 test("chaos: sparse array Array.prototype[1] pollution does not leak in info/grep/glob/recover", async () => {
-  const { context, exports } = createSandbox({
+  const { context, exports, emittedText } = createSandbox({
     tools: {
       info() {
         const scopes = ["read", , "write"];

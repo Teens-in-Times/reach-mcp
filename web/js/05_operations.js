@@ -40,6 +40,7 @@ function buildTaskRow({
   id,
   canAct,
   actLabel,
+  disabledLabel = '',
 }) {
   const row = node('div', 'task');
   row.append(node('span', 'task-tool', tool));
@@ -51,7 +52,7 @@ function buildTaskRow({
   );
   row.append(place, node('span', `status ${statusClass}`, statusLabel));
 
-  const btn = node('button', 'stop', canAct ? actLabel : '');
+  const btn = node('button', 'stop', canAct ? actLabel : disabledLabel);
   btn.type = 'button';
   btn.disabled = !canAct;
   btn.dataset.action = action;
@@ -88,7 +89,8 @@ function renderTerminals(s) {
         action: 'close-terminal',
         id: termId,
         canAct: active && t.state !== 'closing' && Boolean(termId),
-        actLabel: t.state === 'closing' ? '关闭中' : '关闭',
+        actLabel: '关闭',
+        disabledLabel: t.state === 'closing' ? '关闭中' : '',
       })
     );
   }

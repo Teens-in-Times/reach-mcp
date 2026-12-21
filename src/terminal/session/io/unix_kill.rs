@@ -191,6 +191,7 @@ impl portable_pty::ChildKiller for UnixPtyKiller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use portable_pty::ChildKiller;
 
     #[derive(Debug)]
     struct NeverKill;
