@@ -258,6 +258,8 @@ pub struct SendReceipt {
     pub screen: Option<Screen>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream: Option<Stream>,
+    #[serde(skip)]
+    pub(crate) conpty_newline_rewritten: bool,
 }
 
 #[derive(Debug, Serialize)]

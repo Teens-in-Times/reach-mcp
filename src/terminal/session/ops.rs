@@ -100,6 +100,9 @@ impl Terminals {
             }
         };
         s.touch();
+        let cursor = a
+            .cursor
+            .unwrap_or_else(|| *lock_or_recover(&s.last_wait_cursor));
         let deadline = tokio::time::Instant::now()
             + Duration::from_millis(a.wait_ms.map(|n| n.get()).unwrap_or(0));
         let mut drain_deadline: Option<tokio::time::Instant> = None;
@@ -142,7 +145,6 @@ impl Terminals {
                 } else {
                     None
                 };
-                let cursor = a.cursor.unwrap_or(0);
                 let stream = if !r.pty || matches!(view, View::Stream | View::Both) {
                     Some(o.stream_encoded(
                         cursor,
@@ -170,6 +172,12 @@ impl Terminals {
                 || now_inst >= effective_deadline
                 || ct.is_some_and(CancellationToken::is_cancelled)
             {
+                if let Some(ref st) = stream {
+                    let mut cur = lock_or_recover(&s.last_wait_cursor);
+                    if st.next_cursor > *cur {
+                        *cur = st.next_cursor;
+                    }
+                }
                 return Ok(ReadReceipt {
                     id: r.proc_id(),
                     pty: r.pty,
@@ -185,6 +193,12 @@ impl Terminals {
                 tokio::select! {
                     _ = tokio::time::timeout_at(effective_deadline, notified) => {}
                     _ = ct.cancelled() => {
+                        if let Some(ref st) = stream {
+                            let mut cur = lock_or_recover(&s.last_wait_cursor);
+                            if st.next_cursor > *cur {
+                                *cur = st.next_cursor;
+                            }
+                        }
                         return Ok(ReadReceipt {
                             id: r.proc_id(),
                             pty: r.pty,
@@ -254,8 +268,17 @@ impl Terminals {
                 "`resize` is only supported for pty: true processes",
             ));
         }
+        let mut conpty_newline_rewritten = false;
         let normalized = if a.has_input() {
-            Some(a.normalize_input()?)
+            let mut n = a.normalize_input()?;
+            if let Some(ref text) = n.text
+                && let Some(rewritten) =
+                    normalize_windows_conpty_text(cfg!(windows), is_pty, n.paste, text)
+            {
+                n.text = Some(rewritten);
+                conpty_newline_rewritten = true;
+            }
+            Some(n)
         } else {
             None
         };
@@ -347,6 +370,17 @@ impl Terminals {
             };
             match self.read_cancellable(owner, read_args, ct).await {
                 Ok(rr) => {
+                    if let Some(ref sc) = rr.screen {
+                        *lock_or_recover(&s.last_wait_screen) = Some(sc.version.clone());
+                    }
+                    if rr.stream.is_none()
+                        && let Some(end) = lock_or_recover(&s.output).as_ref().map(|o| o.end())
+                    {
+                        let mut cur = lock_or_recover(&s.last_wait_cursor);
+                        if end > *cur {
+                            *cur = end;
+                        }
+                    }
                     state = Some(rr.state);
                     exit_code = rr.exit_code;
                     screen = rr.screen;
@@ -370,6 +404,7 @@ impl Terminals {
             exit_code,
             screen,
             stream,
+            conpty_newline_rewritten,
         })
     }
 

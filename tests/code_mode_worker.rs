@@ -337,8 +337,7 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
         .unwrap();
     assert_eq!(running.status, CellStatus::Yielded, "{running:?}");
     let start_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while hand.code_mode.inflight_tool_calls() == 0
-        && tokio::time::Instant::now() < start_deadline
+    while hand.code_mode.inflight_tool_calls() == 0 && tokio::time::Instant::now() < start_deadline
     {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }

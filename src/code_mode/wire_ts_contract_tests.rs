@@ -584,6 +584,7 @@ fn wire_proc_send_matches_ts_declaration() {
         exit_code: Some(0),
         screen: None,
         stream: None,
+        conpty_newline_rewritten: false,
     };
     assert_wire_matches_ts(
         "ProcSend",

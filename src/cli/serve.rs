@@ -576,7 +576,10 @@ mod tests {
             "unexpected Windows user SID format: {sid:?}"
         );
         let parts: Vec<&str> = sid.split('-').collect();
-        assert!(parts.len() >= 4, "SID must include sub-authorities: {sid:?}");
+        assert!(
+            parts.len() >= 4,
+            "SID must include sub-authorities: {sid:?}"
+        );
         for part in &parts[1..] {
             assert!(
                 part.parse::<u64>().is_ok(),

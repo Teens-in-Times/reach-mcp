@@ -28,7 +28,9 @@ pub fn backend() -> Backend {
 
 #[cfg(test)]
 mod unit_tests {
-    use super::protocol::{KeyAction, NormalizedInput, encode, parse_key};
+    use super::protocol::{
+        KeyAction, NormalizedInput, encode, normalize_windows_conpty_text, parse_key,
+    };
     use super::queue::{
         Message, RESPONSE_CAPACITY, Sent, TrySendInputError, input_channel,
         resolve_or_enqueue_input,
@@ -39,7 +41,6 @@ mod unit_tests {
         error::Code, terminal_output::Output, types::format_proc_id, util::lock_or_recover,
     };
     use portable_pty::{MasterPty, PtySize};
-    #[cfg(not(windows))]
     use std::time::Duration;
     use std::{
         io::{Read, Write},
@@ -499,5 +500,236 @@ mod unit_tests {
             .and_then(|s| s.text.as_deref())
             .unwrap_or_default();
         assert!(text.contains("hi-escaped"), "unexpected stream: {text:?}");
+    }
+
+    #[test]
+    fn windows_conpty_newline_guardrail_four_conditions_and_ctrl_j() {
+        // 1. All 4 conditions met (Windows + PTY + !paste + contains '\n'): CRLF and bare LF -> CR.
+        assert_eq!(
+            normalize_windows_conpty_text(true, true, false, "echo hi\r\n").as_deref(),
+            Some("echo hi\r")
+        );
+        assert_eq!(
+            normalize_windows_conpty_text(true, true, false, "echo hi\n").as_deref(),
+            Some("echo hi\r")
+        );
+        assert_eq!(
+            normalize_windows_conpty_text(true, true, false, "a\r\nb\nc\r\n").as_deref(),
+            Some("a\rb\rc\r")
+        );
+        assert_eq!(
+            normalize_windows_conpty_text(true, true, false, "中文\r\n行2\n").as_deref(),
+            Some("中文\r行2\r")
+        );
+
+        // 2. No '\n' present -> untouched (no rewrite, no alias_rewrites increment).
+        assert_eq!(
+            normalize_windows_conpty_text(true, true, false, "echo hi\r"),
+            None
+        );
+        assert_eq!(
+            normalize_windows_conpty_text(true, true, false, "echo hi"),
+            None
+        );
+
+        // 3. Any of the other 3 conditions false -> strictly untouched.
+        assert_eq!(
+            normalize_windows_conpty_text(false, true, false, "echo hi\r\n"),
+            None,
+            "Linux/macOS PTY must never be rewritten"
+        );
+        assert_eq!(
+            normalize_windows_conpty_text(true, false, false, "echo hi\r\n"),
+            None,
+            "pty: false pipe must never be rewritten"
+        );
+        assert_eq!(
+            normalize_windows_conpty_text(true, true, true, "echo hi\r\n"),
+            None,
+            "paste: true must never be rewritten"
+        );
+
+        // 4. key: "ctrl+j" and { ctrl: true, text: "j" } encode to raw LF (0x0a), never touched.
+        let d = tempfile::tempdir().unwrap();
+        let s = Session::new(
+            d.path().to_path_buf(),
+            dummy_record(Uuid::new_v4(), true, "a", d.path(), State::Running, 0, "fp"),
+            Some(Output::new(24, 80, 1024)),
+        );
+        let ctrl_j_key: ProcSendArgs =
+            serde_json::from_value(serde_json::json!({"id": "p_1", "key": "ctrl+j"})).unwrap();
+        let norm_key = ctrl_j_key.normalize_input().unwrap();
+        assert!(norm_key.text.is_none());
+        assert_eq!(encode(&norm_key, &s).unwrap(), vec![0x0a]);
+
+        let ctrl_j_mod: ProcSendArgs =
+            serde_json::from_value(serde_json::json!({"id": "p_1", "text": "j", "ctrl": true}))
+                .unwrap();
+        let norm_mod = ctrl_j_mod.normalize_input().unwrap();
+        assert!(norm_mod.text.is_none());
+        assert_eq!(encode(&norm_mod, &s).unwrap(), vec![0x0a]);
+    }
+
+    #[tokio::test]
+    async fn proc_read_omitted_cursor_continues_incrementally_and_waits() {
+        let d = tempfile::tempdir().unwrap();
+        let mgr = Terminals::open(d.path()).unwrap();
+        #[cfg(windows)]
+        let open_args: ProcOpenArgs = serde_json::from_value(serde_json::json!({
+            "argv": [
+                "powershell.exe",
+                "-NoLogo",
+                "-NoProfile",
+                "-Command",
+                "while (($l = [Console]::In.ReadLine()) -ne $null) { [Console]::Out.WriteLine('OUT:' + $l); [Console]::Out.Flush() }"
+            ],
+            "pty": false
+        }))
+        .unwrap();
+        #[cfg(not(windows))]
+        let open_args: ProcOpenArgs = serde_json::from_value(serde_json::json!({
+            "argv": ["sh", "-c", r#"while IFS= read -r l; do printf 'OUT:%s
+        ' "$l"; done"#],
+            "pty": false
+        }))
+        .unwrap();
+
+        let rec = mgr.create("alice", d.path(), open_args).unwrap();
+        let pid = rec.proc_id();
+
+        // 1. proc_send(wait_ms) reads LINE1 and advances session cursor.
+        let s1 = mgr
+            .send(
+                "alice",
+                serde_json::from_value(serde_json::json!({
+                    "id": pid,
+                    "text": "LINE1\n",
+                    "wait_ms": 5000
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let t1 = s1
+            .stream
+            .as_ref()
+            .and_then(|s| s.text.as_deref())
+            .unwrap_or("");
+        assert!(t1.contains("OUT:LINE1"), "expected OUT:LINE1, got {t1:?}");
+        let after_s1 = s1.stream.as_ref().unwrap().next_cursor;
+        assert!(after_s1 > 0);
+
+        // 2. proc_read omitting cursor starts at after_s1, genuinely waits wait_ms, and does NOT duplicate LINE1.
+        let wait_start = std::time::Instant::now();
+        let idle = mgr
+            .read(
+                "alice",
+                serde_json::from_value(serde_json::json!({
+                    "id": pid,
+                    "wait_ms": 250
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let wait_elapsed = wait_start.elapsed();
+        let idle_stream = idle.stream.as_ref().unwrap();
+        assert!(
+            idle_stream.text.as_deref().unwrap_or("").is_empty(),
+            "omitted cursor must not replay prior output: {idle_stream:?}"
+        );
+        assert_eq!(idle_stream.next_cursor, after_s1);
+        assert!(
+            wait_elapsed >= Duration::from_millis(180),
+            "omitted cursor must genuinely wait wait_ms instead of short-circuiting: {wait_elapsed:?}"
+        );
+
+        // 3. Second proc_send (without wait_ms) -> proc_read omitting cursor returns ONLY LINE2.
+        let _ = mgr
+            .send(
+                "alice",
+                serde_json::from_value(serde_json::json!({
+                    "id": pid,
+                    "text": "LINE2\n"
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let r2 = mgr
+            .read(
+                "alice",
+                serde_json::from_value(serde_json::json!({
+                    "id": pid,
+                    "wait_ms": 5000
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let t2 = r2
+            .stream
+            .as_ref()
+            .and_then(|s| s.text.as_deref())
+            .unwrap_or("");
+        assert!(t2.contains("OUT:LINE2"), "expected OUT:LINE2, got {t2:?}");
+        assert!(
+            !t2.contains("OUT:LINE1"),
+            "incremental proc_read must not duplicate LINE1: {t2:?}"
+        );
+        let after_r2 = r2.stream.as_ref().unwrap().next_cursor;
+        assert!(after_r2 > after_s1);
+
+        // 4. Explicit cursor: 0 replays full output from start without regressing session cursor.
+        let replay = mgr
+            .read(
+                "alice",
+                serde_json::from_value(serde_json::json!({
+                    "id": pid,
+                    "cursor": 0,
+                    "limit": 12
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let replay_text = replay
+            .stream
+            .as_ref()
+            .and_then(|s| s.text.as_deref())
+            .unwrap_or("");
+        assert!(
+            replay_text.contains("OUT:LINE1"),
+            "explicit cursor: 0 must replay from start: {replay_text:?}"
+        );
+
+        let after_replay = mgr
+            .read(
+                "alice",
+                serde_json::from_value(serde_json::json!({
+                    "id": pid,
+                    "wait_ms": 180
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            after_replay.stream.as_ref().unwrap().next_cursor,
+            after_r2,
+            "explicit cursor: 0 replay must not regress session cursor"
+        );
+        assert!(
+            after_replay
+                .stream
+                .as_ref()
+                .unwrap()
+                .text
+                .as_deref()
+                .unwrap_or("")
+                .is_empty()
+        );
+
+        let _ = mgr.close("alice", rec.terminal_id);
     }
 }

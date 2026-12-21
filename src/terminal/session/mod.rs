@@ -7,7 +7,7 @@ pub(super) use io::Controls;
 use io::{spawn, spawn_piped};
 
 use super::{
-    protocol::encode,
+    protocol::{encode, normalize_windows_conpty_text},
     queue::{
         InputReceiver, InputSender, Message, ResponseSender, Sent, input_channel, lookup_input,
         resolve_or_enqueue_input,
@@ -817,11 +817,17 @@ impl Terminals {
                         .ok()
                         .flatten()
                         .map(Box::new);
+                    if let Some(ref sc) = record.screen {
+                        *lock_or_recover(&s.last_wait_screen) = Some(sc.version.clone());
+                    }
                 } else {
                     record.stream = o
                         .stream_encoded(0, 12000, crate::types::OutputEncoding::Text)
                         .ok()
                         .map(Box::new);
+                    if let Some(ref st) = record.stream {
+                        *lock_or_recover(&s.last_wait_cursor) = st.next_cursor;
+                    }
                 }
             }
         }

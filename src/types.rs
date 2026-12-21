@@ -390,6 +390,7 @@ pub struct ProcReadArgs {
     pub wait_ms: Option<WaitMs>,
     #[serde(default)]
     pub view: Option<View>,
+    /// Stream byte offset. Omit to continue incrementally from the last read/send cursor; pass 0 to replay from start.
     #[serde(default)]
     pub cursor: Option<u64>,
     #[serde(default)]

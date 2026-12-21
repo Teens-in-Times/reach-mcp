@@ -114,9 +114,14 @@ impl Context<'_> {
                 ));
             }
         }
-        self.hand
+        let receipt = self
+            .hand
             .terminals
             .send_cancellable(&self.principal.id, a, self.request_ct.as_ref())
-            .await
+            .await?;
+        if receipt.conpty_newline_rewritten {
+            self.hand.audit.telemetry().record_alias_rewrite();
+        }
+        Ok(receipt)
     }
 }

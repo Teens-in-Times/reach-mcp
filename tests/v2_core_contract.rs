@@ -123,7 +123,11 @@ fn v2_static_prompt_byte_budgets_and_outer_surface() {
         "diff:true",
         "shell(",
         "proc_open(",
-        "INPUTS",
+        "INPUTS[k]",
+        "backtick",
+        "${}",
+        "pty:false",
+        "pty:true",
         "ProcScreen",
         "ProcStream",
     ] {
