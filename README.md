@@ -4,7 +4,7 @@
 
 独立、AI-Native 的 Rust MCP 执行服务：支持 `split`（4 工具审批面）与 `unified`（3 工具 YOLO 单入口）双工具面、统一 `c_*`/`p_*` ID 空间、11 热 + 3 冷原语、Token 节流与 Spill-to-Store 引擎、AST 符号级编辑/搜索、零隐私遥测诊断与 Code Mode，为本地或远程 AI Agent 提供本机文件、Shell、恢复与持久进程/ConPTY 终端能力。
 
-[![Version](https://img.shields.io/badge/Version-2.0.0-24684f?style=flat-square)](Cargo.toml)
+[![Version](https://img.shields.io/badge/Version-2.0.2-24684f?style=flat-square)](Cargo.toml)
 [![Release](https://img.shields.io/github/v/release/Teens-in-Times/reach-mcp?style=flat-square&color=24684f)](https://github.com/Teens-in-Times/reach-mcp/releases)
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-24684f?style=flat-square&logo=rust)](Cargo.toml)
 [![Runtime](https://img.shields.io/badge/Code%20Mode-QuickJS--NG%20%7C%20V8-24684f?style=flat-square)](src/code_mode/mod.rs)
@@ -29,13 +29,13 @@ Reach 不嵌套第二个 Agent，也不依赖外部 Python 或 Node.js 运行时
 
 > **复制发送给 AI：**
 >
-> 请帮我部署 `https://github.com/Teens-in-Times/reach-mcp`（v2.0.0）到本地回环服务：优先从 GitHub Releases 下载最新 `reach-*-windows-x86_64.zip`（或在本机用 `cargo build --release --locked` 构建并运行 `./scripts/prepare-windows-runtime.ps1 -Destination C:\Reach\bin` 放置 ConPTY），放到独立目录（例如 `C:\Reach\bin`），执行 `reach init --directory C:\Reach\private --cwd <我的默认工作目录>`，签发一把默认 YOLO 全权限 + 全目录放行且定位为本机 Code Mode 的密钥（`reach --config C:\Reach\private\config.json token issue --principal local --label "Local Agent" --scopes "*" --path-mode all --mode code --surface unified --default-cwd <我的默认工作目录> --ttl-hours 8760 --token-file C:\Reach\private\local.token`），使用 `serve --background` 后台启动服务，将 `http://127.0.0.1:42373/mcp`（含 `Authorization: Bearer ...` 与 `"X-Reach-Mode": "code"`、`"X-Reach-Surface": "unified"`，按需加 `"X-Reach-Cwd"`）写入我当前 MCP 客户端配置文件（Antigravity 为 `~/.gemini/config/mcp_config.json`），最后运行 `reach status` 并调用一次 `/health` 验证全部绿灯（不要把任何密钥或私有目录提交到 Git）。
+> 请帮我部署 `https://github.com/Teens-in-Times/reach-mcp`（v2.0.2）到本地回环服务：优先从 GitHub Releases 下载最新 `reach-*-windows-x86_64.zip`（或在本机用 `cargo build --release --locked` 构建并运行 `./scripts/prepare-windows-runtime.ps1 -Destination C:\Reach\bin` 放置 ConPTY），放到独立目录（例如 `C:\Reach\bin`），执行 `reach init --directory C:\Reach\private --cwd <我的默认工作目录>`，签发一把默认 YOLO 全权限 + 全目录放行且定位为本机 Code Mode 的密钥（`reach --config C:\Reach\private\config.json token issue --principal local --label "Local Agent" --scopes "*" --path-mode all --mode code --surface unified --default-cwd <我的默认工作目录> --ttl-hours 8760 --token-file C:\Reach\private\local.token`），使用 `serve --background` 后台启动服务，将 `http://127.0.0.1:42373/mcp`（含 `Authorization: Bearer ...` 与 `"X-Reach-Mode": "code"`、`"X-Reach-Surface": "unified"`，按需加 `"X-Reach-Cwd"`）写入我当前 MCP 客户端配置文件（Antigravity 为 `~/.gemini/config/mcp_config.json`），最后运行 `reach status` 并调用一次 `/health` 验证全部绿灯（不要把任何密钥或私有目录提交到 Git）。
 
 ### 2. 远程部署版（SSH 反向隧道 · 远程主机操作 + Code Mode）
 
 > **复制发送给 AI：**
 >
-> 请帮我把 `https://github.com/Teens-in-Times/reach-mcp`（v2.0.0）部署为远程受控端并接入我的远端 Agent：先在本机准备 `reach.exe` 与 ConPTY（下载 Release 或 `cargo build --release --locked`），执行 `reach init --directory C:\Reach\private --cwd <本机默认目录>`，确保本机 `~/.ssh/config` 已配置可免密登录目标服务器的别名且已写入 `known_hosts`，在 `C:\Reach\private\config.json` 中配置 `ssh` 段（`host`、`hostname`、`host_key_alias`、`remote_port`，`mode` 保持 `"auto"` 或显式设为 `"remote"`，按需设置 `tool_surface`、`host_label` 并将私有目录与 `.ssh` 加入 `protected_paths`），签发一把 YOLO 全权限 + 全目录放行（或按需 `--path-mode allow/deny`）的远程密钥（`reach --config C:\Reach\private\config.json token issue --principal remote-agent --label "Remote Agent" --scopes "*" --path-mode all --mode remote --surface unified --ttl-hours 8760 --token-file C:\Reach\private\remote.token`），用 `serve --background` 启动守护进程与自动重连的 `-R 127.0.0.1:<remote_port>:127.0.0.1:42373` 反向隧道，再把 `http://127.0.0.1:<remote_port>/mcp` 与 `Authorization: Bearer ...`（若需外网域名转发则配合 Caddy/Nginx 覆盖 `Host` 头为 `127.0.0.1:<remote_port>` 并关闭缓冲）写入远端 Agent 的 MCP 配置，最后通过 `reach status` 和远端对 `/mcp` 的 `initialize` 握手确认隧道在线且提示词正确进入 `remote` 模式。
+> 请帮我把 `https://github.com/Teens-in-Times/reach-mcp`（v2.0.2）部署为远程受控端并接入我的远端 Agent：先在本机准备 `reach.exe` 与 ConPTY（下载 Release 或 `cargo build --release --locked`），执行 `reach init --directory C:\Reach\private --cwd <本机默认目录>`，确保本机 `~/.ssh/config` 已配置可免密登录目标服务器的别名且已写入 `known_hosts`，在 `C:\Reach\private\config.json` 中配置 `ssh` 段（`host`、`hostname`、`host_key_alias`、`remote_port`，`mode` 保持 `"auto"` 或显式设为 `"remote"`，按需设置 `tool_surface`、`host_label` 并将私有目录与 `.ssh` 加入 `protected_paths`），签发一把 YOLO 全权限 + 全目录放行（或按需 `--path-mode allow/deny`）的远程密钥（`reach --config C:\Reach\private\config.json token issue --principal remote-agent --label "Remote Agent" --scopes "*" --path-mode all --mode remote --surface unified --ttl-hours 8760 --token-file C:\Reach\private\remote.token`），用 `serve --background` 启动守护进程与自动重连的 `-R 127.0.0.1:<remote_port>:127.0.0.1:42373` 反向隧道，再把 `http://127.0.0.1:<remote_port>/mcp` 与 `Authorization: Bearer ...`（若需外网域名转发则配合 Caddy/Nginx 覆盖 `Host` 头为 `127.0.0.1:<remote_port>` 并关闭缓冲）写入远端 Agent 的 MCP 配置，最后通过 `reach status` 和远端对 `/mcp` 的 `initialize` 握手确认隧道在线且提示词正确进入 `remote` 模式。
 
 ---
 
@@ -111,7 +111,7 @@ flowchart TB
 
 | 分类 | 原语 | 核心能力 |
 | :--- | :--- | :--- |
-| **热原语（11）** | `read` | 读取 UTF-8 文件（支持 `path:start-end`、`#Symbol`、`diff: true` 增量差异、`outline: true` 文件/目录级 AST 大纲、`metadata_only: true`）、图片或目录列表 |
+| **热原语（11）** | `read` | 读取 UTF-8 文件（支持 `path:start-end`、`#Symbol`、`diff: true` 增量差异、`outline: true` 文件/目录级 AST 大纲；另有冷/扩展选项 `metadata_only: true`，通过 `tools.help("read")` 可见，热路径 `ReadOpts` 签名刻意省略以节省 prompt 预算）、图片或目录列表 |
 | | `glob` | 按 ignore 规则返回排序后的工作区相对短 POSIX 路径 |
 | | `grep` | 正则或字面量检索，支持上下文行与 `include_symbols: true`（标注 `enclosing_symbol`） |
 | | `write` | 创建、覆写或追加 UTF-8 文件（自动建父目录；隐式 OCC，无需 `WriteMode`，修改已有文件须先读或提供 `expected_sha256`） |

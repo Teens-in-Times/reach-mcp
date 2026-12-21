@@ -1,4 +1,4 @@
-# Reach v2.0.0 Architecture
+# Reach v2.0.2 Architecture
 
 Reach is a standalone Rust MCP server with independent HTTP, file mutation, AST
 analysis, command execution, persistent process/PTY, token-throttling, and
@@ -17,7 +17,9 @@ decoding lives in `src/normalize.rs`, lean wire formatting lives in
 `src/engine/dispatch.rs`.
 
 - **11 hot primitives**: `read` (line ranges, `#Symbol`, `diff: true`, file/dir
-  AST `outline: true`, `metadata_only: true`, images, directory listings),
+  AST `outline: true`, images, directory listings; plus cold/extended
+  `metadata_only: true` visible via `tools.help("read")` and omitted from the
+  hot `ReadOpts` signature to save prompt budget),
   `glob`, `grep` (with `include_symbols: true`), `write` (implicit OCC without
   `WriteMode`), `edit` (single-file `old_string`/lines/`symbol`/`edits[]` or
   atomic `files[]` 1..=25 files, plus brace-language Tier-3 Dedent fallback),
@@ -79,7 +81,7 @@ TOML (`MAX_EXTRACTED_SYMBOLS = 4096`, `MAX_AST_DEPTH = 64`,
 storing file paths, file contents, command text, stdout/stderr, inputs, or
 credentials/tokens:
 
-- **Counters**: `outer_tools` (`calls`, `errors`, `total_duration_ms`, `max_duration_ms`), `inner_ops` (same plus `error_codes`), `code_mode` (`cells_total`, `cells_completed`, `cells_failed`, `cells_yielded`, `cells_cancelled`, `inner_ops_total`, `output_truncated_cells`, `output_bytes_total`, `spill_to_store_count`, `spill_reads_count`), and `ergonomics` (`alias_rewrites`, `bound_clamps`, `occ_cache_hits`, `occ_cache_misses`, `shell_hints_emitted`, `sandbox_tips_emitted`, `read_many_budget_overflows`, `dedent_edit_hits`, `edit_not_found_count`).
+- **Counters**: `outer_tools` (`calls`, `errors`, `total_duration_ms`, `max_duration_ms`), `inner_ops` (same plus `error_codes`), `code_mode` (`cells_total`, `cells_completed`, `cells_failed`, `cells_yielded`, `cells_cancelled`, `inner_ops_total`, `output_truncated_cells`, `output_bytes_total`, `spill_to_store_count`, `spill_reads_count`), and `ergonomics` (`alias_rewrites`, `bound_clamps`, `occ_cache_hits`, `occ_cache_misses`, `shell_hints_emitted`, `sandbox_tips_emitted`, `dedent_edit_hits`, `edit_not_found_count`).
 - **Top-level derived & summary fields in `TelemetrySnapshot`**: `avg_ops_per_cell`, `output_bytes_total`, `avg_output_bytes_per_cell`, `spill_to_store_count`, `spill_reads_count`, `dedent_edit_hits`, `edit_not_found_count`, `overall_success_rate`, `occ_hit_rate`, `top_error_codes`.
 - **Bounded friction ring**: `recent_friction` (`VecDeque<FrictionEvent>`, capacity `RECENT_FRICTION_CAP = 100`), exposing only `{ ts_ms, principal, tool, code, duration_ms }`.
 - **Admin API**: `GET /api/metrics` returns the snapshot; `POST /api/metrics/reset` clears all counters/events and records a `metrics.reset` audit event.
