@@ -14,6 +14,184 @@ const DIR_OUTLINE_MAX_FILE_BYTES: usize = 256 * 1024;
 const DIR_OUTLINE_WALL_BUDGET: Duration = Duration::from_millis(500);
 const DIR_OUTLINE_MAX_OUTPUT_BYTES: usize = 16 * 1024;
 
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_len<T: serde::Serialize>(value: &T) -> Option<usize> {
+    let mut w = CountingWriter(0);
+    serde_json::to_writer(&mut w, value).ok()?;
+    Some(w.0)
+}
+
+fn is_empty_slice(s: &&[PathBuf]) -> bool {
+    s.is_empty()
+}
+
+#[derive(serde::Serialize)]
+struct DirOutlineFileView<'a> {
+    path: &'a Path,
+    language: &'a str,
+    symbols: &'a [OutlineSymbol],
+    #[serde(skip_serializing_if = "crate::util::is_false")]
+    summary_only: bool,
+}
+
+#[derive(serde::Serialize)]
+struct DirOutlineView<'a, F: serde::Serialize> {
+    path: &'a Path,
+    files: &'a [F],
+    #[serde(skip_serializing_if = "is_empty_slice")]
+    remaining_files: &'a [PathBuf],
+    #[serde(skip_serializing_if = "crate::util::is_false")]
+    truncated: bool,
+}
+
+enum OutlineRead {
+    Bytes(Vec<u8>),
+    TooLarge,
+    Skip,
+}
+
+#[cfg(unix)]
+const O_NONBLOCK: i32 = {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        0x0800
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0004
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+};
+
+#[cfg(unix)]
+const O_NOFOLLOW: i32 = {
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "aarch64", target_arch = "arm")
+    ))]
+    {
+        0x10000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+};
+
+/// Opens a regular file without following a leaf symlink or reparse point, checks size and file
+/// type via the open handle's `metadata()` (avoiding a separate `symlink_metadata` + `fstat`),
+/// and reads at most `DIR_OUTLINE_MAX_FILE_BYTES`.
+fn read_outline_file_no_follow(path: &Path) -> OutlineRead {
+    use std::io::Read;
+    #[cfg(unix)]
+    if O_NOFOLLOW == 0
+        && fs::symlink_metadata(path)
+            .map(|m| crate::policy::is_symlink_or_reparse(&m) || !m.file_type().is_file())
+            .unwrap_or(true)
+    {
+        return OutlineRead::Skip;
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags = O_NOFOLLOW | O_NONBLOCK;
+        if flags != 0 {
+            opts.custom_flags(flags);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let Ok(file) = opts.open(path) else {
+        return OutlineRead::Skip;
+    };
+    let Ok(meta) = file.metadata() else {
+        return OutlineRead::Skip;
+    };
+    if crate::policy::is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
+        return OutlineRead::Skip;
+    }
+    if meta.len() > DIR_OUTLINE_MAX_FILE_BYTES as u64 {
+        return OutlineRead::TooLarge;
+    }
+    let cap = (meta.len() as usize).min(DIR_OUTLINE_MAX_FILE_BYTES + 1);
+    let mut buf = Vec::with_capacity(cap);
+    if file
+        .take(DIR_OUTLINE_MAX_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return OutlineRead::Skip;
+    }
+    if buf.len() > DIR_OUTLINE_MAX_FILE_BYTES {
+        return OutlineRead::TooLarge;
+    }
+    OutlineRead::Bytes(buf)
+}
+
 fn read_sorted_dir_entries(
     dir: &Path,
 ) -> std::io::Result<(Vec<(std::ffi::OsString, fs::DirEntry)>, bool)> {
@@ -256,25 +434,15 @@ pub(super) fn read_directory_outline(
             remaining_files.push(rel_path);
             continue;
         }
-        let Ok(meta) = fs::symlink_metadata(&file_path) else {
-            continue;
+        let buf = match read_outline_file_no_follow(&file_path) {
+            OutlineRead::Bytes(b) => b,
+            OutlineRead::TooLarge => {
+                truncated = true;
+                remaining_files.push(rel_path);
+                continue;
+            }
+            OutlineRead::Skip => continue,
         };
-        if crate::policy::is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
-            continue;
-        }
-        if meta.len() > DIR_OUTLINE_MAX_FILE_BYTES as u64 {
-            truncated = true;
-            remaining_files.push(rel_path);
-            continue;
-        }
-        let Ok(Some(buf)) = changes::bytes_no_follow_leaf(&file_path) else {
-            continue;
-        };
-        if buf.len() > DIR_OUTLINE_MAX_FILE_BYTES {
-            truncated = true;
-            remaining_files.push(rel_path);
-            continue;
-        }
         let Ok(text) = changes::text(&buf) else {
             continue;
         };
@@ -288,19 +456,18 @@ pub(super) fn read_directory_outline(
                          all_remaining: Vec<PathBuf>,
                          truncated: &mut bool|
      -> Vec<PathBuf> {
-        let base_len = serde_json::to_vec(&DirOutline {
-            path: clean_root.clone(),
-            files: files.to_vec(),
-            remaining_files: Vec::new(),
+        let base_len = json_len(&DirOutlineView {
+            path: &clean_root,
+            files,
+            remaining_files: &[],
             truncated: true,
         })
-        .map(|v| v.len())
         .unwrap_or(DIR_OUTLINE_MAX_OUTPUT_BYTES);
         // Account for `,"remaining_files":[]` wrapper added when `kept` becomes non-empty.
         let mut budget = DIR_OUTLINE_MAX_OUTPUT_BYTES.saturating_sub(base_len + 21);
         let mut kept = Vec::new();
         for rem in all_remaining {
-            let cost = serde_json::to_vec(&rem).map(|v| v.len() + 1).unwrap_or(64);
+            let cost = json_len(&rem).map(|len| len + 1).unwrap_or(64);
             if cost > budget {
                 *truncated = true;
                 break;
@@ -312,24 +479,32 @@ pub(super) fn read_directory_outline(
     };
 
     // Pass 1: try full signatures within strict 16 KiB serialized JSON budget.
-    let full_files: Vec<DirOutlineFile> = extracted
+    let full_views: Vec<DirOutlineFileView<'_>> = extracted
         .iter()
-        .map(|(p, language, symbols)| DirOutlineFile {
-            path: p.clone(),
-            language: language.clone(),
-            symbols: symbols.clone(),
+        .map(|(p, language, symbols)| DirOutlineFileView {
+            path: p.as_path(),
+            language: language.as_str(),
+            symbols: symbols.as_slice(),
             summary_only: false,
         })
         .collect();
-    let full_json_len = serde_json::to_vec(&DirOutline {
-        path: clean_root.clone(),
-        files: full_files.clone(),
-        remaining_files: Vec::new(),
+    let full_json_len = json_len(&DirOutlineView {
+        path: &clean_root,
+        files: &full_views,
+        remaining_files: &[],
         truncated,
     })
-    .map(|v| v.len())
     .unwrap_or(usize::MAX);
     if full_json_len <= DIR_OUTLINE_MAX_OUTPUT_BYTES {
+        let full_files: Vec<DirOutlineFile> = extracted
+            .into_iter()
+            .map(|(p, language, symbols)| DirOutlineFile {
+                path: p,
+                language,
+                symbols,
+                summary_only: false,
+            })
+            .collect();
         let kept_rem = fit_remaining(&full_files, remaining_files, &mut truncated);
         return Ok(ReadEntry::DirOutline(DirOutline {
             path: clean_root,
@@ -342,27 +517,24 @@ pub(super) fn read_directory_outline(
     // Pass 2 & 3: degrade to top-level (depth == 0) signatures; spill overflow to remaining_files.
     truncated = true;
     let mut files = Vec::with_capacity(extracted.len());
-    let mut used = serde_json::to_vec(&DirOutline {
-        path: clean_root.clone(),
-        files: Vec::new(),
-        remaining_files: Vec::new(),
+    let mut used = json_len(&DirOutlineView::<DirOutlineFile> {
+        path: &clean_root,
+        files: &[],
+        remaining_files: &[],
         truncated: true,
     })
-    .map(|v| v.len())
     .unwrap_or(128);
     for (p, language, symbols) in extracted {
         let top_level: Vec<OutlineSymbol> = symbols.into_iter().filter(|s| s.depth == 0).collect();
         let entry = DirOutlineFile {
-            path: p.clone(),
+            path: p,
             language,
             symbols: top_level,
             summary_only: true,
         };
-        let cost = serde_json::to_vec(&entry)
-            .map(|v| v.len() + 1)
-            .unwrap_or(usize::MAX);
+        let cost = json_len(&entry).map(|len| len + 1).unwrap_or(usize::MAX);
         if used.saturating_add(cost) > DIR_OUTLINE_MAX_OUTPUT_BYTES {
-            remaining_files.push(p);
+            remaining_files.push(entry.path);
             continue;
         }
         used = used.saturating_add(cost);

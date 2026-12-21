@@ -99,14 +99,18 @@ pub(super) enum CompletionState {
 const _: () = assert!(v8::TYPED_ARRAY_MAX_SIZE_IN_HEAP == 0);
 
 // --- Bounded off-heap ArrayBuffer allocator (prevents Uint8Array/ArrayBuffer bypassing V8 heap cap) ---
-static ZERO_SENTINEL: [u128; 1] = [0];
+// Aligned non-null dangling sentinel for zero-length ArrayBuffer allocations (strict provenance).
+#[inline]
+const fn zero_sentinel() -> *mut c_void {
+    std::ptr::without_provenance_mut(AB_ALIGN)
+}
 struct BoundedArrayBufferAllocator {
     used: AtomicUsize,
 }
 impl BoundedArrayBufferAllocator {
     fn alloc_impl(&self, len: usize, zeroed: bool) -> *mut c_void {
         if len == 0 {
-            return ZERO_SENTINEL.as_ptr() as *mut c_void;
+            return zero_sentinel();
         }
         let Ok(layout) = Layout::from_size_align(len, AB_ALIGN) else {
             return null_mut();
@@ -120,6 +124,8 @@ impl BoundedArrayBufferAllocator {
         if reserved.is_err() {
             return null_mut();
         }
+        // SAFETY: `layout` succeeded `Layout::from_size_align(len, AB_ALIGN)` and `len > 0`
+        // (early-returned above), so the global allocator's non-zero size precondition holds.
         let ptr = unsafe {
             if zeroed {
                 alloc_zeroed(layout)
@@ -130,32 +136,45 @@ impl BoundedArrayBufferAllocator {
         if ptr.is_null() {
             self.used.fetch_sub(len, Ordering::AcqRel);
         }
-        ptr as *mut c_void
+        ptr.cast::<c_void>()
     }
 }
+// SAFETY: Invoked by V8 through `AB_VTABLE`; V8 guarantees `h` points to the live
+// `BoundedArrayBufferAllocator` created in `run_warm_isolate` and dropped only in `ab_drop`.
 unsafe extern "C" fn ab_allocate(h: &BoundedArrayBufferAllocator, len: usize) -> *mut c_void {
     h.alloc_impl(len, true)
 }
+// SAFETY: Invoked by V8 through `AB_VTABLE`; V8 guarantees `h` points to the live
+// `BoundedArrayBufferAllocator` created in `run_warm_isolate` and dropped only in `ab_drop`.
 unsafe extern "C" fn ab_allocate_uninit(
     h: &BoundedArrayBufferAllocator,
     len: usize,
 ) -> *mut c_void {
     h.alloc_impl(len, false)
 }
+// SAFETY: Invoked by V8 through `AB_VTABLE`; V8 guarantees `h` is live and `data` is either
+// null, `zero_sentinel()`, or a unique allocation returned by `alloc_impl` with `(len, AB_ALIGN)`.
 unsafe extern "C" fn ab_free(h: &BoundedArrayBufferAllocator, data: *mut c_void, len: usize) {
-    if len == 0 || data.is_null() || data == ZERO_SENTINEL.as_ptr() as *mut c_void {
+    if len == 0 || data.is_null() || data.addr() == AB_ALIGN {
         return;
     }
     if let Ok(layout) = Layout::from_size_align(len, AB_ALIGN) {
-        unsafe { dealloc(data as *mut u8, layout) };
+        // SAFETY: `len > 0`, `data` is non-null and not `zero_sentinel()`, so `data` came from
+        // `alloc`/`alloc_zeroed` with this exact `layout` and is freed by V8 at most once.
+        unsafe { dealloc(data.cast::<u8>(), layout) };
         h.used.fetch_sub(len, Ordering::AcqRel);
     }
 }
+// SAFETY: Invoked by V8 once when destroying the isolate's allocator; `h` is either null
+// or the raw pointer produced by `Box::into_raw` in `run_warm_isolate`.
 unsafe extern "C" fn ab_drop(h: *const BoundedArrayBufferAllocator) {
     if !h.is_null() {
-        unsafe { drop(Box::from_raw(h as *mut BoundedArrayBufferAllocator)) };
+        // SAFETY: `h` was allocated via `Box::into_raw` in `run_warm_isolate`, is non-null,
+        // and V8 invokes `ab_drop` at most once after all allocator callbacks have ceased.
+        unsafe { drop(Box::from_raw(h.cast_mut())) };
     }
 }
+// SAFETY: Invoked by V8 through `AB_VTABLE`; returns a constant cap without dereferencing `h`.
 unsafe extern "C" fn ab_max_size(_h: &BoundedArrayBufferAllocator) -> usize {
     MAX_ARRAY_BUFFER_BYTES
 }
@@ -172,13 +191,17 @@ struct OomContext {
     handle: v8::IsolateHandle,
     flag: Arc<AtomicBool>,
 }
+// SAFETY: Registered with V8 via `add_near_heap_limit_callback`; `data` is either null or the
+// live `OomContext` owned by `GuardedIsolate`, which removes this callback before dropping `oom_ptr`.
 unsafe extern "C" fn near_heap_limit(
     data: *mut c_void,
     current_heap_limit: usize,
     _initial: usize,
 ) -> usize {
     if !data.is_null() {
-        let ctx = unsafe { &*(data as *const OomContext) };
+        // SAFETY: `data` points to the initialized `OomContext` held by `GuardedIsolate`;
+        // `OomContext` is `Sync` and accessed only via shared reference and atomic operations.
+        let ctx = unsafe { &*data.cast::<OomContext>() };
         let already = ctx.flag.swap(true, Ordering::AcqRel);
         ctx.handle.terminate_execution();
         if !already {
@@ -191,14 +214,19 @@ unsafe extern "C" fn near_heap_limit(
 struct GuardedIsolate {
     isolate: Option<v8::OwnedIsolate>,
     oom_ptr: *mut OomContext,
+    oom_registered: bool,
 }
 impl Drop for GuardedIsolate {
     fn drop(&mut self) {
         if let Some(mut iso) = self.isolate.take() {
-            iso.remove_near_heap_limit_callback(near_heap_limit, MAX_HEAP_BYTES);
+            if self.oom_registered {
+                iso.remove_near_heap_limit_callback(near_heap_limit, MAX_HEAP_BYTES);
+            }
             drop(iso);
         }
         if !self.oom_ptr.is_null() {
+            // SAFETY: `oom_ptr` came from `Box::into_raw` in `run_warm_isolate`, any registered
+            // callback was removed and `iso` was dropped above, and `Drop` runs at most once.
             unsafe { drop(Box::from_raw(self.oom_ptr)) };
         }
     }
@@ -218,25 +246,32 @@ pub(crate) fn run_warm_isolate(
     let ab_handle = Box::into_raw(Box::new(BoundedArrayBufferAllocator {
         used: AtomicUsize::new(0),
     }));
+    // SAFETY: `ab_handle` was created via `Box::into_raw` and ownership transfers to V8, which
+    // invokes `AB_VTABLE.drop` (`ab_drop`) exactly once when tearing down the isolate's allocator.
     let allocator = unsafe { v8::new_rust_allocator(ab_handle, &AB_VTABLE) };
     let params = v8::CreateParams::default()
         .heap_limits(0, MAX_HEAP_BYTES)
         .array_buffer_allocator(allocator);
-    let mut isolate = v8::Isolate::new(params);
+    let isolate = v8::Isolate::new(params);
     let isolate_handle = isolate.thread_safe_handle();
     let oom_flag = Arc::new(AtomicBool::new(false));
     let oom_ptr = Box::into_raw(Box::new(OomContext {
         handle: isolate_handle.clone(),
         flag: Arc::clone(&oom_flag),
     }));
-    isolate.add_near_heap_limit_callback(near_heap_limit, oom_ptr as *mut c_void);
-    isolate.set_host_import_module_dynamically_callback(dynamic_import_callback);
-    isolate.set_promise_reject_callback(promise_reject_callback);
-
+    // Transfer `oom_ptr` ownership to `GuardedIsolate` before registering it with V8 so a panic
+    // between registration and guard construction can never leak `oom_ptr`.
     let mut guarded = GuardedIsolate {
         isolate: Some(isolate),
         oom_ptr,
+        oom_registered: false,
     };
+    if let Some(iso) = guarded.isolate.as_mut() {
+        iso.add_near_heap_limit_callback(near_heap_limit, oom_ptr.cast::<c_void>());
+        guarded.oom_registered = true;
+        iso.set_host_import_module_dynamically_callback(dynamic_import_callback);
+        iso.set_promise_reject_callback(promise_reject_callback);
+    }
     let clean = {
         let iso = guarded.isolate.as_mut().expect("isolate");
         v8::scope!(let scope, iso);

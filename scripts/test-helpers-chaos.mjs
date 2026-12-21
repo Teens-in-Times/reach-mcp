@@ -701,6 +701,12 @@ function polluteAllPrototypesV2(context) {
     Object.prototype.outcome = "POISONED_OUTCOME";
     Object.prototype.id = "POISONED_ID";
     Object.prototype.state = "POISONED_STATE";
+    Object.prototype.skipped = 999;
+    Object.prototype.line_truncated = true;
+    Object.prototype.source_task_id = "POISONED_TASK_ID";
+    Object.prototype.matches_before = true;
+    Object.prototype.matches_proposed = true;
+    Object.prototype.server = "POISONED_SERVER";
     Object.prototype.poll = () => "EVIL_POLL";
     Object.prototype.read_many = () => "EVIL_READ_MANY";
     Object.prototype.sh = () => "EVIL_SH";
@@ -910,13 +916,14 @@ test("chaos: v2.0 Lean Layer 2 formatNativeToolResult under full prototype pollu
       nextPayload = withOwnProto(
         {
           matches: makeHoleyArray(context, [
-            { path: "a.rs", line: 3, text: "hit", enclosing_symbol: "fn x" },
-            { path: "b.rs", line: 7, snippet: "7: snip" },
+            { path: "a.rs", line: 3, text: "hit", enclosing_symbol: "fn x", line_truncated: rng.nextBool(1, 2) },
+            { path: "b.rs", line: 7, snippet: "7: snip", line_truncated: rng.nextBool(1, 2) },
             { path: "c.rs" },
             undefined,
           ]),
           file_hashes: withOwnProto({ "a.rs": "deadbeef" }, "ignored"),
           truncated: rng.nextBool(1, 2),
+          skipped: rng.choose([0, 3]),
         },
         null,
       );
@@ -986,9 +993,59 @@ test("chaos: v2.0 Lean Layer 2 formatNativeToolResult under full prototype pollu
         },
         "proto",
       );
+    } else if (tool === "glob") {
+      nextPayload = withOwnProto(
+        {
+          root: ".",
+          matches: makeHoleyArray(context, [{ path: "src/a.rs" }, { path: "src/b.rs" }, undefined]),
+          truncated: rng.nextBool(1, 2),
+          skipped: rng.choose([0, 2]),
+          spill_key: rng.choose(["_g_1", undefined]),
+        },
+        1,
+      );
+    } else if (tool === "recover") {
+      nextPayload = rng.nextBool(1, 2)
+        ? withOwnProto(
+            {
+              source_task_id: "00000000-0000-0000-0000-000000000001",
+              files: makeHoleyArray(context, [
+                { path: "a.rs", matches_before: true, matches_proposed: false },
+                undefined,
+              ]),
+            },
+            1,
+          )
+        : withOwnProto(
+            {
+              status: "completed",
+              outcome: "restored",
+              sha256: "cafebabe",
+              spill_key: rng.choose(["_r_1", undefined]),
+            },
+            1,
+          );
     } else {
-      // glob, recover, info (no dedicated lean formatter branch -> falls back cleanly to JSON)
-      nextPayload = withOwnProto({ ok: true, tool, items: makeHoleyArray(context, ["a", undefined]) }, 1);
+      // info
+      nextPayload = withOwnProto(
+        {
+          server: "reach-mcp",
+          version: "2.0.0",
+          os: "linux",
+          shell: "bash",
+          default_cwd: "/repo",
+          principal: "alice",
+          scopes: makeHoleyArray(context, ["read", undefined]),
+          path_mode: "deny",
+          roots: makeHoleyArray(context, ["/repo", undefined]),
+          prompt_mode: "code",
+          tool_surface: "split",
+          js_engine: "quickjs",
+          pty: true,
+          terminal_backend: { implementation: "portable-pty", available: true },
+        },
+        1,
+      );
     }
 
     const res = await context.tools[tool]({});
@@ -998,10 +1055,7 @@ test("chaos: v2.0 Lean Layer 2 formatNativeToolResult under full prototype pollu
     // Direct lean formatter call must not throw or leak poisoned prototype values.
     const formatted = res[syms[0]]();
     const isFallbackOnly =
-      tool === "glob" ||
-      tool === "recover" ||
-      tool === "info" ||
-      (tool === "read" && Math.floor(iter / toolNames.length) % 9 === 8);
+      tool === "read" && Math.floor(iter / toolNames.length) % 9 === 8;
     if (!isFallbackOnly) {
       assert.equal(
         typeof formatted,
@@ -1010,10 +1064,22 @@ test("chaos: v2.0 Lean Layer 2 formatNativeToolResult under full prototype pollu
       );
       if (tool === "grep" && nextPayload.truncated === true) {
         // Regression check for grep shown-count off-by-one when file_hashes is present
-        // (holey matches array has length 5; hashes line must NOT be counted as 6th match).
+        // (holey matches array has 3 valid objects + 2 holes; holes are skipped and hashes line is NOT counted).
         assert.ok(
-          formatted.includes("[truncated; 5 shown]") && !formatted.includes("[truncated; 6 shown]"),
+          formatted.includes("truncated; 3 shown") && !formatted.includes("truncated; 4 shown"),
           ctxMsg(seed, iter, `grep truncated count off-by-one: ${formatted}`),
+        );
+      }
+      if ((tool === "grep" || tool === "glob") && nextPayload.skipped > 0) {
+        assert.ok(
+          formatted.includes(`skipped=${nextPayload.skipped}`),
+          ctxMsg(seed, iter, `${tool} missing skipped=${nextPayload.skipped}: ${formatted}`),
+        );
+      }
+      if (typeof nextPayload.spill_key === "string" && nextPayload.spill_key.length > 0) {
+        assert.ok(
+          formatted.includes(`load("${nextPayload.spill_key}")`),
+          ctxMsg(seed, iter, `${tool} missing load() spill hint: ${formatted}`),
         );
       }
     } else if (tool === "read" && Math.floor(iter / toolNames.length) % 9 === 8) {
@@ -1247,4 +1313,37 @@ test("chaos: v2.0 all 11 REMOVED_V1_HINTS and tools.sh transparent alias under f
     ],
     ctxMsg(seed, 0, "tools.sh / inDir().sh routing mismatch under prototype pollution"),
   );
+});
+
+test("chaos: sparse array Array.prototype[1] pollution does not leak in info/grep/glob/recover", async () => {
+  const { context, exports } = createSandbox({
+    tools: {
+      info() {
+        const scopes = ["read", , "write"];
+        const roots = ["/repo", , "/tmp"];
+        return { server: "reach-mcp", scopes, roots };
+      },
+      grep() {
+        const matches = [{ path: "a.rs", line: 1, text: "hi" }, , null, "bad"];
+        return { matches, truncated: true };
+      },
+    },
+    allTools: [
+      { name: "info", signature: "info()", description: "Info", read_only: true },
+      { name: "grep", signature: "grep(args)", description: "Grep", read_only: true },
+    ],
+  });
+  exports.wrapTools([]);
+  vm.runInContext('Array.prototype[1] = "POISONED_IDX_1";', context);
+
+  const infoRes = await vm.runInContext("tools.info()", context);
+  const infoText = infoRes[Object.getOwnPropertySymbols(infoRes)[0]]();
+  assert.equal(infoText.includes("POISONED_IDX_1"), false, "info must not leak Array.prototype[1]");
+  assert.equal(infoText.includes("scopes=[read, write]"), true);
+  assert.equal(infoText.includes("roots=[/repo, /tmp]"), true);
+
+  const grepRes = await vm.runInContext('tools.grep({ pattern: "hi" })', context);
+  const grepText = grepRes[Object.getOwnPropertySymbols(grepRes)[0]]();
+  assert.equal(grepText.includes("undefined"), false, "grep must skip sparse/null/non-object entries");
+  assert.equal(grepText.includes("[truncated; 1 shown]"), true, "grep shownCount must only count valid entries");
 });

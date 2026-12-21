@@ -29,11 +29,38 @@
   const mathFloor = Math.floor;
   const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
   const getPrototypeOf = Object.getPrototypeOf;
+  const arrayBufferByteLengthGetter = (() => {
+    const desc = getOwnPropertyDescriptor(NativeArrayBuffer.prototype, "byteLength");
+    return desc && desc.get;
+  })();
+  const dataViewByteLengthGetter = (() => {
+    const desc =
+      NativeDataView && getOwnPropertyDescriptor(NativeDataView.prototype, "byteLength");
+    return desc && desc.get;
+  })();
   const typedArrayLengthGetter = (() => {
     const proto = globalThis.Uint8Array && getPrototypeOf(globalThis.Uint8Array.prototype);
     const desc = proto && getOwnPropertyDescriptor(proto, "length");
     return desc && desc.get;
   })();
+  function isNativeArrayBuffer(v) {
+    if (!arrayBufferByteLengthGetter) return false;
+    try {
+      apply(arrayBufferByteLengthGetter, v, []);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  function isNativeDataView(v) {
+    if (!dataViewByteLengthGetter) return false;
+    try {
+      apply(dataViewByteLengthGetter, v, []);
+      return true;
+    } catch {
+      return false;
+    }
+  }
   const objectToString = Object.prototype.toString;
   const defineProperty = Object.defineProperty;
   const setPrototypeOf = Object.setPrototypeOf;
@@ -137,10 +164,10 @@
             }
             const first = args[0];
             if (first !== null && typeof first === "object") {
-              if (first instanceof NativeArrayBuffer) {
+              if (isNativeArrayBuffer(first)) {
                 return construct(target, args, resolvedTarget);
               }
-              if (isArrayBufferView(first) && !(first instanceof NativeDataView)) {
+              if (isArrayBufferView(first) && !isNativeDataView(first)) {
                 if (typedArrayLengthGetter) {
                   const len = apply(typedArrayLengthGetter, first, []);
                   assertMaxBytes(len * bpe);

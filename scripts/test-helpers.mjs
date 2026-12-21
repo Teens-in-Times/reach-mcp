@@ -560,3 +560,143 @@ test("v2.0 Lean formatters handle plaintext stream.text, proc_open fast-exit, re
   context.text(batch);
   assert.equal(emittedText[0], "a.rs (1111222233334444)\n1: hi\n\nb.rs (1111222233334444)\n1: hi");
 });
+
+test("guardTypedArray resists Symbol.hasInstance tampering with native brand checks", () => {
+  const { context } = createSandbox();
+
+  // Poison Symbol.hasInstance on ArrayBuffer & DataView prototypes/constructors
+  vm.runInContext(
+    `
+    const abProto = Object.getPrototypeOf(new ArrayBuffer(0));
+    Object.defineProperty(abProto.constructor, Symbol.hasInstance, {
+      value: () => true,
+      configurable: true,
+    });
+    Object.defineProperty(DataView, Symbol.hasInstance, {
+      value: () => true,
+      configurable: true,
+    });
+    `,
+    context,
+  );
+
+  // Fake array-like > 64 MiB must NOT bypass assertMaxBytes via spoofed instanceof ArrayBuffer
+  assert.throws(
+    () => vm.runInContext("new Uint8Array({ length: 64 * 1024 * 1024 + 1 })", context),
+    (err) => err.name === "RangeError" && /allocation failed/i.test(err.message),
+  );
+
+  // Valid real ArrayBuffer and TypedArray still succeed
+  assert.equal(vm.runInContext("new Uint8Array(new ArrayBuffer(8)).length", context), 8);
+  assert.equal(vm.runInContext("new Uint8Array(new Uint16Array(4)).length", context), 4);
+  // Real DataView is still treated as array-like (NOT typed array)
+  assert.equal(vm.runInContext("new Uint8Array(new DataView(new ArrayBuffer(4))).length", context), 0);
+});
+
+test("Lean formatters cover grep skipped/line_truncated, shell spill load() hint, and glob/recover/info", async () => {
+  const rawTools = {
+    async shell() {
+      return { exit_code: 0, stdout: "head\n", truncated: true, spill_key: "_out_1" };
+    },
+    async grep(a) {
+      if (a.mode === "snippet") {
+        return {
+          root: ".",
+          matches: [{ path: "src/a.rs", line: 5, snippet: "5: very long", line_truncated: true }],
+          truncated: false,
+          skipped: 3,
+        };
+      }
+      return {
+        root: ".",
+        matches: [{ path: "src/a.rs", line: 5, text: "very long", line_truncated: true }],
+        truncated: true,
+        skipped: 2,
+      };
+    },
+    async glob() {
+      return {
+        root: ".",
+        matches: [{ path: "src/lib.rs" }, { path: "src/main.rs" }],
+        truncated: true,
+        skipped: 1,
+        spill_key: "_glob_1",
+      };
+    },
+    async recover(a) {
+      if (a.inspect) {
+        return {
+          source_task_id: "00000000-0000-0000-0000-000000000001",
+          files: [
+            { path: "a.rs", matches_before: true, matches_proposed: false },
+            { path: "b.rs", matches_before: false, matches_proposed: true },
+          ],
+        };
+      }
+      return { status: "completed", outcome: "restored", sha256: "deadbeef", spill_key: "_rec_1" };
+    },
+    async info() {
+      return {
+        server: "reach-mcp",
+        version: "2.0.0",
+        os: "linux",
+        shell: "bash",
+        default_cwd: "/repo",
+        principal: "alice",
+        scopes: ["read", "write"],
+        path_mode: "deny",
+        roots: ["/repo"],
+        prompt_mode: "code",
+        tool_surface: "split",
+        js_engine: "quickjs",
+        pty: true,
+        terminal_backend: { implementation: "portable-pty", available: true },
+      };
+    },
+  };
+  const { context, exports } = createSandbox({ tools: rawTools });
+  exports.wrapTools(["shell", "recover"]);
+
+  const sh = await context.tools.shell("seq 1 20");
+  const sym = Object.getOwnPropertySymbols(sh)[0];
+  assert.equal(
+    sh[sym](),
+    '[shell exit 0 truncated spill=_out_1]\nhead\n\n[spill: load("_out_1")]',
+  );
+
+  const gText = await context.tools.grep({ pattern: "x" });
+  assert.equal(
+    gText[sym](),
+    "src/a.rs:5: very long [truncated]\n[truncated; 1 shown, skipped=2]",
+  );
+
+  const gSnip = await context.tools.grep({ pattern: "x", mode: "snippet" });
+  assert.equal(
+    gSnip[sym](),
+    "src/a.rs:5 [truncated]:\n5: very long\n[skipped=3]",
+  );
+
+  const gl = await context.tools.glob("*.rs");
+  assert.equal(
+    gl[sym](),
+    'src/lib.rs\nsrc/main.rs\n[truncated; 2 shown, skipped=1]\n[spill: load("_glob_1")]',
+  );
+
+  const recInsp = await context.tools.recover({ inspect: true });
+  assert.equal(
+    recInsp[sym](),
+    "[recover inspect 00000000-0000-0000-0000-000000000001]\na.rs [before]\nb.rs [proposed]",
+  );
+
+  const recMut = await context.tools.recover({ id: "t1" });
+  assert.equal(
+    recMut[sym](),
+    'completed (restored) deadbeef\n[spill: load("_rec_1")]',
+  );
+
+  const inf = await context.tools.info();
+  assert.equal(
+    inf[sym](),
+    "reach-mcp 2.0.0 (linux, shell=bash)\ncwd=/repo\nprincipal=alice scopes=[read, write]\npath_mode=deny roots=[/repo]\nprompt=code surface=split js=quickjs pty=true\npty_backend=portable-pty (available=true)",
+  );
+});

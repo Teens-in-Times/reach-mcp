@@ -11,7 +11,9 @@ use crate::{
     util::lock_or_recover,
 };
 use serde::Deserialize;
-use serde_json::{Value as JsonValue, value::RawValue};
+#[cfg(test)]
+use serde_json::Value as JsonValue;
+use serde_json::value::RawValue;
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -131,9 +133,7 @@ pub(super) struct NestedToolCall {
 }
 
 fn failure_code_and_recovery(f: &Failure) -> (Option<String>, Option<String>) {
-    let code = serde_json::to_value(f.code)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_owned));
+    let code = Some(f.code.as_str().to_owned());
     let recovery = (!f.recovery.is_empty()).then(|| f.recovery.clone());
     (code, recovery)
 }
@@ -188,14 +188,60 @@ pub(super) fn track_durable_task(
     Some((tid, synth))
 }
 
-async fn deliver_tool_reply(call: &NestedToolCall, reply: crate::results::Reply) {
-    let encoded_json = if reply.images().is_empty() {
-        serde_json::to_string(&reply)
+struct ReplySlotGuard<'a> {
+    reply_slots: &'a Semaphore,
+    inflight_replies: &'a Mutex<HashMap<String, usize>>,
+    call_id: &'a str,
+    armed: bool,
+}
+
+impl ReplySlotGuard<'_> {
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ReplySlotGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Some(n) = lock_or_recover(self.inflight_replies).remove(self.call_id)
+        {
+            self.reply_slots.add_permits(n);
+        }
+    }
+}
+
+fn encode_image_reply(img: &crate::image::Image) -> serde_json::Result<String> {
+    let base = serde_json::to_string(img)?;
+    let base_bytes = base.len();
+    let budget_bytes = common::MAX_TOOL_REPLY_BYTES
+        .min(common::MAX_CELL_IMAGE_B64_BYTES)
+        .saturating_sub(base_bytes)
+        .saturating_sub(64 * 1024);
+    let charge = img.data.len().saturating_add(64);
+    let omit_data = common::MAX_CELL_IMAGES == 0 || charge > budget_bytes;
+
+    let mut buf = base.into_bytes();
+    debug_assert_eq!(buf.last(), Some(&b'}'));
+    if buf.last() == Some(&b'}') {
+        buf.pop();
+    }
+    if omit_data {
+        buf.extend_from_slice(br#","data_omitted":true}"#);
     } else {
-        serde_json::to_value(&reply).and_then(|mut value| {
-            inject_reply_images(&reply, &mut value);
-            serde_json::to_string(&value)
-        })
+        buf.reserve(img.data.len() + 12);
+        buf.extend_from_slice(br#","data":"#);
+        serde_json::to_writer(&mut buf, img.data.as_str())?;
+        buf.push(b'}');
+    }
+    String::from_utf8(buf)
+        .map_err(|e| serde_json::Error::io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
+}
+
+async fn deliver_tool_reply(call: &NestedToolCall, reply: crate::results::Reply) {
+    let encoded_json = match &reply {
+        crate::results::Reply::Read(crate::files::ReadEntry::Image(img)) => encode_image_reply(img),
+        _ => serde_json::to_string(&reply),
     };
     let json_str = match encoded_json {
         Ok(s) => s,
@@ -268,10 +314,14 @@ async fn deliver_tool_reply(call: &NestedToolCall, reply: crate::results::Reply)
     };
     lock_or_recover(&call.inflight_replies).insert(call.id.clone(), kib);
     permit.forget();
-    if !call.tx.send_response(call.id.clone(), raw_val).await
-        && let Some(n) = lock_or_recover(&call.inflight_replies).remove(&call.id)
-    {
-        call.reply_slots.add_permits(n);
+    let guard = ReplySlotGuard {
+        reply_slots: &call.reply_slots,
+        inflight_replies: &call.inflight_replies,
+        call_id: &call.id,
+        armed: true,
+    };
+    if call.tx.send_response(call.id.clone(), raw_val).await {
+        guard.disarm();
     }
 }
 
@@ -421,6 +471,7 @@ pub(super) async fn execute_nested_tool_call(
     }
 }
 
+#[cfg(test)]
 fn inject_image_fields(
     obj: &mut serde_json::Map<String, JsonValue>,
     img: &crate::image::Image,
@@ -495,6 +546,7 @@ pub(super) fn reply_failure_meta(
     }
 }
 
+#[cfg(test)]
 pub(super) fn inject_reply_images(reply: &crate::results::Reply, value: &mut JsonValue) {
     let base_bytes = serde_json::to_string(value).map_or(0, |s| s.len());
     let budget_bytes = common::MAX_TOOL_REPLY_BYTES

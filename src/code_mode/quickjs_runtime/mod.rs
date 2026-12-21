@@ -171,8 +171,14 @@ fn run_quickjs_cell(
         let tracker_ref = Rc::clone(&unhandled_rejections);
         rt.set_host_promise_rejection_tracker(Some(Box::new(
             move |ctx, promise, reason, is_handled| {
+                if !promise.is_object() {
+                    return;
+                }
+                // SAFETY: `promise.is_object()` guarantees `promise` is a heap-allocated JS
+                // object (a Promise), so `JS_VALUE_GET_PTR` extracts a valid object pointer
+                // without misinterpreting primitive/tag bits.
                 let key =
-                    unsafe { rquickjs::qjs::JS_VALUE_GET_PTR(promise.as_raw()) } as usize as u64;
+                    unsafe { rquickjs::qjs::JS_VALUE_GET_PTR(promise.as_raw()) }.addr() as u64;
                 if is_handled {
                     if let Ok(mut ur) = tracker_ref.try_borrow_mut() {
                         ur.mark_handled(key);

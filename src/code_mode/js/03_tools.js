@@ -163,6 +163,13 @@
     return apply(arrJoin, chunks, [""]);
   }
 
+  function formatSpillHint(r) {
+    const spillKey = own(r, "spill_key");
+    return typeof spillKey === "string" && spillKey.length > 0
+      ? `[spill: load(${jsonStringify(spillKey)})]`
+      : undefined;
+  }
+
   function formatNativeToolResult(toolName, r) {
     if (!r || typeof r !== "object") return undefined;
     if (toolName === "shell") {
@@ -196,6 +203,8 @@
       const err = own(r, "error");
       const errMsg = own(err, "message");
       if (typeof errMsg === "string" && errMsg.length > 0) out += `\n[error] ${errMsg}`;
+      const spillHint = formatSpillHint(r);
+      if (spillHint) out += `\n${spillHint}`;
       return out;
     }
     if (toolName === "read") {
@@ -307,21 +316,47 @@
       }
       return undefined;
     }
+    const gMatches = toolName === "glob" ? own(r, "matches") : undefined;
+    if (toolName === "glob" && isArray(gMatches)) {
+      const lines = newArr();
+      for (let i = 0; i < gMatches.length; i++) {
+        const m = own(gMatches, i);
+        if (m && typeof m === "object") {
+          const p = own(m, "path");
+          if (p !== undefined && p !== null) pushNull(lines, NativeString(p));
+        }
+      }
+      const shownCount = lines.length;
+      const skipped = own(r, "skipped");
+      const hasSkipped = typeof skipped === "number" && skipped > 0;
+      const isTrunc = own(r, "truncated") === true;
+      if (isTrunc || hasSkipped) {
+        const footer = newArr();
+        if (isTrunc) pushNull(footer, `truncated; ${shownCount} shown`);
+        if (hasSkipped) pushNull(footer, `skipped=${skipped}`);
+        pushNull(lines, `[${apply(arrJoin, footer, [", "])}]`);
+      }
+      const spillHint = formatSpillHint(r);
+      if (spillHint) pushNull(lines, spillHint);
+      return lines.length > 0 ? apply(arrJoin, lines, ["\n"]) : "[no matches]";
+    }
     const matches = toolName === "grep" ? own(r, "matches") : undefined;
     if (toolName === "grep" && isArray(matches)) {
       const lines = newArr();
       for (let i = 0; i < matches.length; i++) {
-        const m = matches[i];
+        const m = own(matches, i);
+        if (!m || typeof m !== "object") continue;
         const mLine = own(m, "line");
         const mPath = own(m, "path");
         if (mLine !== undefined && mLine !== null) {
           const encl = own(m, "enclosing_symbol");
           const symTag = encl ? ` [${encl}]` : "";
+          const lineTruncTag = own(m, "line_truncated") === true ? " [truncated]" : "";
           const snip = own(m, "snippet");
           if (typeof snip === "string" && snip.length > 0) {
-            pushNull(lines, `${mPath}:${mLine}${symTag}:\n${snip}`);
+            pushNull(lines, `${mPath}:${mLine}${symTag}${lineTruncTag}:\n${snip}`);
           } else {
-            pushNull(lines, `${mPath}:${mLine}${symTag}: ${own(m, "text") || ""}`);
+            pushNull(lines, `${mPath}:${mLine}${symTag}: ${own(m, "text") || ""}${lineTruncTag}`);
           }
         } else {
           pushNull(lines, `${mPath}`);
@@ -340,12 +375,124 @@
           pushNull(lines, `[hashes: ${apply(arrJoin, pairs, [", "])}]`);
         }
       }
-      if (own(r, "truncated") === true) pushNull(lines, `[truncated; ${shownCount} shown]`);
+      const skipped = own(r, "skipped");
+      const hasSkipped = typeof skipped === "number" && skipped > 0;
+      const isTrunc = own(r, "truncated") === true;
+      if (isTrunc || hasSkipped) {
+        const footer = newArr();
+        if (isTrunc) pushNull(footer, `truncated; ${shownCount} shown`);
+        if (hasSkipped) pushNull(footer, `skipped=${skipped}`);
+        pushNull(lines, `[${apply(arrJoin, footer, [", "])}]`);
+      }
+      const spillHint = formatSpillHint(r);
+      if (spillHint) pushNull(lines, spillHint);
       return lines.length > 0 ? apply(arrJoin, lines, ["\n"]) : "[no matches]";
+    }
+    if (toolName === "recover") {
+      const srcTask = own(r, "source_task_id");
+      if (typeof srcTask === "string") {
+        const parts = newArr();
+        pushNull(parts, `[recover inspect ${srcTask}]`);
+        const rFiles = own(r, "files");
+        if (isArray(rFiles)) {
+          for (let i = 0; i < rFiles.length; i++) {
+            const f = own(rFiles, i);
+            if (f && typeof f === "object") {
+              const fPath = own(f, "path");
+              const flags = newArr();
+              if (own(f, "matches_before") === true) pushNull(flags, "before");
+              if (own(f, "matches_proposed") === true) pushNull(flags, "proposed");
+              pushNull(
+                parts,
+                `${fPath !== undefined && fPath !== null ? NativeString(fPath) : ""}${flags.length > 0 ? ` [${apply(arrJoin, flags, [", "])}]` : ""}`,
+              );
+            }
+          }
+        }
+        const spillHint = formatSpillHint(r);
+        if (spillHint) pushNull(parts, spillHint);
+        return apply(arrJoin, parts, ["\n"]);
+      }
+    }
+    if (toolName === "info") {
+      const srv = own(r, "server");
+      if (typeof srv === "string") {
+        const parts = newArr();
+        const ver = own(r, "version");
+        const os = own(r, "os");
+        const sh = own(r, "shell");
+        const envMeta = newArr();
+        if (typeof os === "string" && os.length > 0) pushNull(envMeta, os);
+        if (typeof sh === "string" && sh.length > 0) pushNull(envMeta, `shell=${sh}`);
+        pushNull(
+          parts,
+          `${srv}${typeof ver === "string" && ver.length > 0 ? ` ${ver}` : ""}${envMeta.length > 0 ? ` (${apply(arrJoin, envMeta, [", "])})` : ""}`,
+        );
+        const cwd = own(r, "default_cwd");
+        if (typeof cwd === "string" && cwd.length > 0) pushNull(parts, `cwd=${cwd}`);
+        const principal = own(r, "principal");
+        const scopes = own(r, "scopes");
+        const authMeta = newArr();
+        if (typeof principal === "string" && principal.length > 0) {
+          pushNull(authMeta, `principal=${principal}`);
+        }
+        if (isArray(scopes) && scopes.length > 0) {
+          const cleanScopes = newArr();
+          for (let i = 0; i < scopes.length; i++) {
+            const s = own(scopes, i);
+            if (typeof s === "string") pushNull(cleanScopes, s);
+          }
+          if (cleanScopes.length > 0) {
+            pushNull(authMeta, `scopes=[${apply(arrJoin, cleanScopes, [", "])}]`);
+          }
+        }
+        if (authMeta.length > 0) pushNull(parts, apply(arrJoin, authMeta, [" "]));
+        const pathMode = own(r, "path_mode");
+        const roots = own(r, "roots");
+        const pathMeta = newArr();
+        if (typeof pathMode === "string" && pathMode.length > 0) {
+          pushNull(pathMeta, `path_mode=${pathMode}`);
+        }
+        if (isArray(roots) && roots.length > 0) {
+          const cleanRoots = newArr();
+          for (let i = 0; i < roots.length; i++) {
+            const rt = own(roots, i);
+            if (typeof rt === "string") pushNull(cleanRoots, rt);
+          }
+          if (cleanRoots.length > 0) {
+            pushNull(pathMeta, `roots=[${apply(arrJoin, cleanRoots, [", "])}]`);
+          }
+        }
+        if (pathMeta.length > 0) pushNull(parts, apply(arrJoin, pathMeta, [" "]));
+        const runMeta = newArr();
+        const pm = own(r, "prompt_mode");
+        if (typeof pm === "string" && pm.length > 0) pushNull(runMeta, `prompt=${pm}`);
+        const ts = own(r, "tool_surface");
+        if (typeof ts === "string" && ts.length > 0) pushNull(runMeta, `surface=${ts}`);
+        const je = own(r, "js_engine");
+        if (typeof je === "string" && je.length > 0) pushNull(runMeta, `js=${je}`);
+        const ptyFlag = own(r, "pty");
+        if (typeof ptyFlag === "boolean") pushNull(runMeta, `pty=${ptyFlag}`);
+        if (runMeta.length > 0) pushNull(parts, apply(arrJoin, runMeta, [" "]));
+        const tb = own(r, "terminal_backend");
+        if (tb && typeof tb === "object") {
+          const impl = own(tb, "implementation");
+          const avail = own(tb, "available");
+          if (typeof impl === "string" || typeof avail === "boolean") {
+            pushNull(
+              parts,
+              `pty_backend=${typeof impl === "string" ? impl : "unknown"}${typeof avail === "boolean" ? ` (available=${avail})` : ""}`,
+            );
+          }
+        }
+        const spillHint = formatSpillHint(r);
+        if (spillHint) pushNull(parts, spillHint);
+        return apply(arrJoin, parts, ["\n"]);
+      }
     }
     const rStatus = own(r, "status");
     if (
-      (toolName === "edit" || toolName === "write" || toolName === "delete" || toolName === "rename" || toolName === "apply_patch") &&
+      (toolName === "edit" || toolName === "write" || toolName === "delete" || toolName === "rename" || toolName === "apply_patch" || toolName === "recover") &&
       typeof rStatus === "string"
     ) {
       const rOutcome = own(r, "outcome");
@@ -373,6 +520,8 @@
       if (typeof rErrMsg === "string" && rErrMsg.length > 0) {
         pushNull(parts, `[error] ${rErrMsg}`);
       }
+      const spillHint = formatSpillHint(r);
+      if (spillHint) pushNull(parts, spillHint);
       return apply(arrJoin, parts, ["\n"]);
     }
     if (toolName === "proc_open" || toolName === "proc_read" || toolName === "proc_send") {

@@ -23,7 +23,7 @@ pub(super) fn format_signature(
             }
             Some(OperationKind::Shell) => {
                 return format!(
-                    "{js_name}(a:string|string[]|{{command?:string;argv?:string[];stdin?:string;shell?:string;env?:Record<string,string>;timeout_s?:number;quiet?:boolean;raw_ansi?:boolean}}):Promise<{ts_ret}>"
+                    "{js_name}(a:string|string[]|{{command?:string;argv?:string[];stdin?:string;shell?:ShellKind;env?:Record<string,string>;timeout_s?:number;quiet?:boolean;raw_ansi?:boolean}}):Promise<{ts_ret}>"
                 );
             }
             Some(OperationKind::Edit) => {
@@ -31,17 +31,17 @@ pub(super) fn format_signature(
             }
             Some(OperationKind::ProcOpen) => {
                 return format!(
-                    "{js_name}(a:{{command?:string;argv?:string[];pty?:boolean;rows?:number;cols?:number;shell?:string;env?:Record<string,string>}}):Promise<{ts_ret}>"
+                    "{js_name}(a:{{command?:string;argv?:string[];pty?:boolean;rows?:number;cols?:number;shell?:ShellKind;env?:Record<string,string>}}):Promise<{ts_ret}>"
                 );
             }
             Some(OperationKind::ProcRead) => {
                 return format!(
-                    "{js_name}(a:{{id:string;wait_ms?:number;view?:\"screen\"|\"stream\"|\"both\";cursor?:number;since_screen?:string;scrollback?:number;limit?:number;encoding?:\"text\"|\"base64\"}}):Promise<{ts_ret}>"
+                    "{js_name}(a:{{id:string;wait_ms?:number;view?:\"screen\"|\"stream\"|\"both\";cursor?:number;since_screen?:string;expected_screen?:string;start_row?:number;rows?:number;scrollback?:number;limit?:number;encoding?:\"text\"|\"base64\"}}):Promise<{ts_ret}>"
                 );
             }
             Some(OperationKind::ProcSend) => {
                 return format!(
-                    "{js_name}(a:{{id:string;text?:string;key?:string;ctrl?:boolean;alt?:boolean;eof?:boolean;resize?:{{cols:number;rows:number}};wait_ms?:number;encoding?:\"text\"|\"base64\"}}):Promise<{ts_ret}>"
+                    "{js_name}(a:{{id:string;text?:string;key?:string;ctrl?:boolean;alt?:boolean;eof?:boolean;resize?:{{cols:number;rows:number}};wait_ms?:number;encoding?:\"text\"|\"base64\"/*more: help()*/}}):Promise<{ts_ret}>"
                 );
             }
             _ => {}
@@ -197,6 +197,7 @@ fn field_sort_key(name: &str, is_required: bool) -> (u8, usize, &str) {
 #[derive(Default, Clone, Copy)]
 pub(super) struct AliasNeeds {
     err: bool,
+    shell_kind: bool,
     read_opts: bool,
     file_entry: bool,
     file_edit: bool,
@@ -217,6 +218,7 @@ impl AliasNeeds {
                 .filter(|s| !s.cold)
                 .any(|s| s.ts_signature.contains(needle))
         };
+        let shell_kind = has_sig("ShellKind");
         let read_opts = has_sig("ReadOpts");
         let file_entry = has_sig("FileEntry");
         let file_edit = has_sig("FileEdit");
@@ -225,7 +227,7 @@ impl AliasNeeds {
         let err_ctx = shell_res || has_sig("ErrCtx");
         let file_res = mut_res || has_sig("FileRes");
         let proc_rec = has_sig("ProcRec");
-        let proc_read = has_sig("ProcReadRes");
+        let proc_read = proc_rec || has_sig("ProcReadRes");
         let proc_io = proc_rec || proc_read || has_sig("ProcScreen") || has_sig("ProcStream");
         let err = file_entry
             || file_res
@@ -236,6 +238,7 @@ impl AliasNeeds {
             || has_sig("Err");
         Self {
             err,
+            shell_kind,
             read_opts,
             file_entry,
             file_edit,
@@ -254,15 +257,18 @@ impl AliasNeeds {
         if self.err && !skip.err {
             out.push_str("type Err={code:string;message:string;recovery:string};\n");
         }
+        if self.shell_kind && !skip.shell_kind {
+            out.push_str("type ShellKind=\"auto\"|\"pwsh\"|\"powershell\"|\"cmd\"|\"bash\";\n");
+        }
         if self.read_opts && !skip.read_opts {
             out.push_str("type ReadOpts={offset?:number;limit?:number;tail?:boolean;depth?:number;outline?:boolean;symbol?:string;diff?:boolean;since_sha256?:string;raw?:boolean};\n");
         }
         if self.file_entry && !skip.file_entry {
-            out.push_str("type FileEntry={path:string;sha256?:string;bytes?:number;total_lines?:number;text?:string;next_offset?:number;encoding?:string;line_endings?:string;long_lines_truncated?:boolean;unchanged?:boolean;diff?:string;from_sha256?:string;language?:string;symbols?:any[];files?:any[];remaining_files?:string[];entries?:any[];metadata_only?:boolean;mime_type?:string;width?:number;height?:number;truncated?:boolean;error?:Err};\n");
+            out.push_str("type FileEntry={path:string;sha256?:string;bytes?:number;total_lines?:number;text?:string;next_offset?:number;encoding?:string;line_endings?:string;long_lines_truncated?:boolean;unchanged?:boolean;diff?:string;from_sha256?:string;language?:string;symbols?:any[];files?:any[];remaining_files?:string[];entries?:any[];metadata_only?:boolean;mime_type?:string;width?:number;height?:number;data?:string;data_omitted?:boolean;truncated?:boolean;error?:Err};\n");
         }
         if self.file_edit && !skip.file_edit {
             out.push_str("type EditOp={old_string?:string;start_line?:number;end_line?:number;symbol?:string;new_string:string;replace_all?:boolean};\n");
-            out.push_str("type FileEdit={path:string;old_string?:string;start_line?:number;end_line?:number;symbol?:string;new_string?:string;replace_all?:boolean;edits?:EditOp[];expected_sha256?:string};\n");
+            out.push_str("type FileEdit=Partial<EditOp>&{path:string;edits?:EditOp[];expected_sha256?:string};\n");
         }
         if self.err_ctx && !skip.err_ctx {
             out.push_str("type ErrCtx={path:string;sha256:string;line:number;start_line:number;snippet:string};\n");
@@ -280,11 +286,11 @@ impl AliasNeeds {
             out.push_str("type ProcScreen={version:string;rows:number;cols:number;cursor:[number,number];cursor_visible:boolean;alternate_screen?:boolean;start_row:number;lines:string[];next_row?:number;scrollback?:string[]};\n");
             out.push_str("type ProcStream={text?:string;data_base64?:string;next_cursor:number;oldest_cursor:number;end_cursor:number;gap?:{from:number;to:number};has_more?:boolean};\n");
         }
-        if self.proc_rec && !skip.proc_rec {
-            out.push_str("type ProcRec={id:string;pty?:boolean;cwd:string;program:string;state:string;pid?:number;exit_code?:number;rows?:number;cols?:number;screen?:ProcScreen;stream?:ProcStream;error?:Err};\n");
-        }
         if self.proc_read && !skip.proc_read {
             out.push_str("type ProcReadRes={id:string;pty?:boolean;state:string;exit_code?:number;screen?:ProcScreen;stream?:ProcStream;error?:Err};\n");
+        }
+        if self.proc_rec && !skip.proc_rec {
+            out.push_str("type ProcRec=ProcReadRes&{cwd:string;program:string;pid?:number;rows?:number;cols?:number};\n");
         }
     }
 }

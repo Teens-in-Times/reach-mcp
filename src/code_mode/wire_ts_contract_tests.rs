@@ -119,7 +119,27 @@ fn extract_alias_fields(ts_block: &str, alias_name: &str) -> BTreeMap<String, bo
         .strip_prefix(&prefix)
         .and_then(|s| s.strip_suffix(';'))
         .unwrap_or_else(|| panic!("malformed alias declaration for `{alias_name}`: {line}"));
-    parse_ts_object_fields(body)
+    resolve_ts_type_fields(ts_block, body)
+}
+
+fn resolve_ts_type_fields(ts_block: &str, expr: &str) -> BTreeMap<String, bool> {
+    let mut fields = BTreeMap::new();
+    for raw_part in expr.split('&') {
+        let part = raw_part.trim();
+        if part.starts_with('{') && part.ends_with('}') {
+            fields.extend(parse_ts_object_fields(part));
+        } else if let Some(inner) = part
+            .strip_prefix("Partial<")
+            .and_then(|s| s.strip_suffix('>'))
+        {
+            for (k, _) in extract_alias_fields(ts_block, inner.trim()) {
+                fields.insert(k, true);
+            }
+        } else {
+            fields.extend(extract_alias_fields(ts_block, part));
+        }
+    }
+    fields
 }
 
 fn assert_wire_matches_ts(type_name: &str, value: &Value, ts_fields: &BTreeMap<String, bool>) {
@@ -214,9 +234,28 @@ fn wire_file_entry_matches_ts_declaration() {
         resized: true,
         data: "base64data".into(),
     });
+    let image_val = serde_json::to_value(&image).unwrap();
+    assert_wire_matches_ts("FileEntry::Image", &image_val, &ts_fields);
+    assert_eq!(ts_fields.get("data"), Some(&true));
+    assert_eq!(ts_fields.get("data_omitted"), Some(&true));
+    let mut image_with_data = image_val.clone();
+    image_with_data
+        .as_object_mut()
+        .unwrap()
+        .insert("data".into(), Value::String("base64data".into()));
     assert_wire_matches_ts(
-        "FileEntry::Image",
-        &serde_json::to_value(&image).unwrap(),
+        "FileEntry::Image (injected data)",
+        &image_with_data,
+        &ts_fields,
+    );
+    let mut image_omitted = image_val;
+    image_omitted
+        .as_object_mut()
+        .unwrap()
+        .insert("data_omitted".into(), Value::Bool(true));
+    assert_wire_matches_ts(
+        "FileEntry::Image (injected data_omitted)",
+        &image_omitted,
         &ts_fields,
     );
 

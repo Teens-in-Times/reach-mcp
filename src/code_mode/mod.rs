@@ -490,6 +490,25 @@ impl CodeMode {
                 },
             );
         }
+        // Roll back the `cells` entry if `execute` is cancelled, returns early, or panics
+        // before ownership is handed off to `run_cell_actor`.
+        struct CellInsertGuard<'a> {
+            cells: &'a Mutex<HashMap<String, CellHandle>>,
+            cell_id: String,
+            active: bool,
+        }
+        impl Drop for CellInsertGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    lock_or_recover(self.cells).remove(&self.cell_id);
+                }
+            }
+        }
+        let mut cell_guard = CellInsertGuard {
+            cells: &self.cells,
+            cell_id: cell_id.clone(),
+            active: true,
+        };
 
         let initial_store = snapshot_store(&self.stores, &store_key);
 
@@ -497,7 +516,7 @@ impl CodeMode {
         let terminated_flag = Arc::new(AtomicBool::new(false));
         let yield_queued = Arc::new(AtomicBool::new(false));
         let (event_tx, event_rx) = tokio_mpsc::unbounded_channel();
-        let cmd_tx = match self
+        let cmd_tx = self
             .backend
             .spawn(
                 principal.credential_id.clone(),
@@ -513,14 +532,7 @@ impl CodeMode {
                 Arc::clone(&yield_queued),
                 event_tx,
             )
-            .await
-        {
-            Ok(sender) => sender,
-            Err(err) => {
-                lock_or_recover(&self.cells).remove(&cell_id);
-                return Err(err);
-            }
-        };
+            .await?;
 
         let (reply_tx, reply_rx) = oneshot::channel();
         let now = tokio::time::Instant::now();
@@ -553,6 +565,7 @@ impl CodeMode {
             stores: Arc::clone(&self.stores),
             global_tool_slots: Arc::clone(&self.global_tool_slots),
         }));
+        cell_guard.active = false;
 
         reply_rx.await.map_err(|_| {
             Failure::new(
