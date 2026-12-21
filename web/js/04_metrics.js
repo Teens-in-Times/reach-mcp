@@ -235,10 +235,17 @@ function renderMetrics(m) {
   }
 }
 
+let metricsSeq = 0;
+
 async function refreshMetrics() {
+  const seq = ++metricsSeq;
+  const epoch = authEpoch;
   try {
-    renderMetrics(await api('/api/metrics'));
+    const data = await api('/api/metrics');
+    if (seq !== metricsSeq || epoch !== authEpoch || !session) return;
+    renderMetrics(data);
   } catch (err) {
-    if (session) toast(err.message);
+    if (err?.name === 'AbortError' || epoch !== authEpoch) return;
+    if (session) toast(`指标加载失败: ${err.message}`);
   }
 }

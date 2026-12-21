@@ -112,11 +112,50 @@ function createFakeElement(tag, id, htmlSinkCalls) {
       }
       return null;
     },
-    querySelectorAll() {
-      return [];
+    querySelectorAll(selector) {
+      const sel = String(selector || "").trim();
+      const matchFn = (node) => {
+        if (sel === "dialog") return node.tagName === "DIALOG";
+        const attrMatch = sel.match(/^([a-z]*)?\[([a-z0-9_-]+)(?:="([^"]*)")?\]$/i);
+        if (attrMatch) {
+          const [, tagPart, attrName, attrVal] = attrMatch;
+          if (tagPart && node.tagName !== tagPart.toUpperCase()) return false;
+          if (attrName.startsWith("data-")) {
+            const key = attrName.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+            if (!(key in node.dataset)) return false;
+            return attrVal === undefined ? true : String(node.dataset[key]) === attrVal;
+          }
+          return attrVal === undefined ? Boolean(node[attrName]) : String(node[attrName]) === attrVal;
+        }
+        return node.tagName === sel.toUpperCase();
+      };
+      const out = [];
+      const walk = (n) => {
+        if (!n || !Array.isArray(n.children)) return;
+        for (const c of n.children) {
+          if (matchFn(c)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(el);
+      return out;
     },
-    closest() {
-      return null;
+    closest(selector) {
+      const sel = String(selector || "").trim();
+      const attrMatch = sel.match(/^([a-z]*)?\[([a-z0-9_-]+)(?:="([^"]*)")?\]$/i);
+      if (attrMatch) {
+        const [, tagPart, attrName, attrVal] = attrMatch;
+        if (tagPart && el.tagName !== tagPart.toUpperCase()) return null;
+        if (attrName.startsWith("data-")) {
+          const key = attrName.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+          if (!(key in el.dataset)) return null;
+          return attrVal === undefined || String(el.dataset[key]) === attrVal ? el : null;
+        }
+        return attrVal === undefined
+          ? (el[attrName] ? el : null)
+          : (String(el[attrName]) === attrVal ? el : null);
+      }
+      return el.tagName === sel.toUpperCase() ? el : null;
     },
     focus() {},
     reset() {},
@@ -1092,4 +1131,224 @@ test("renderDiagnostics shows engine-neutral 活跃 Cell and v2.0 tool surface l
   const zeroDiag = allText(ui.byId.get("diagnostics"));
   assert.match(zeroDiag, /活跃 Cell: 0/);
   assert.match(zeroDiag, /工具面: 4-tool 拆分面/);
+});
+
+test("T2-1: in-flight /api/state response after locked() does not reopen workspace or rewrite csrf", async () => {
+  let resolveState;
+  const ui = createUISandbox({
+    initialSession: { reach_session: "sess-1", reach_csrf: "csrf-1" },
+    fetchHandler: async (url) => {
+      if (url === "/api/state") {
+        return new Promise((resolve) => {
+          resolveState = () =>
+            resolve({
+              ok: true,
+              status: 200,
+              text: async () =>
+                JSON.stringify({
+                  os: "linux",
+                  default_cwd: "/work",
+                  local_mcp: "http://127.0.0.1:8787/mcp",
+                  version: "2.0.2",
+                  active_tasks: 0,
+                  active_terminals: 0,
+                  csrf: "stale-csrf",
+                  clients: [],
+                  tasks: [],
+                  terminals: [],
+                }),
+            });
+        });
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify({}) };
+    },
+  });
+
+  await flushAsync();
+  ui.run(`locked('已退出')`);
+  assert.equal(ui.byId.get("workspace").hidden, true);
+  assert.equal(ui.byId.get("locked").hidden, false);
+  assert.equal(ui.sessionStorage.getItem("reach_csrf"), null);
+
+  resolveState();
+  await flushAsync();
+
+  assert.equal(ui.byId.get("workspace").hidden, true);
+  assert.equal(ui.byId.get("locked").hidden, false);
+  assert.equal(ui.sessionStorage.getItem("reach_csrf"), null);
+});
+
+test("T2-2: refresh({ force: true }) queues a follow-up fetch when a poll is already in flight", async () => {
+  let stateCalls = 0;
+  let releaseFirst;
+  const ui = createUISandbox({
+    initialSession: { reach_session: "sess-1", reach_csrf: "csrf-1" },
+    fetchHandler: async (url) => {
+      if (url === "/api/state") {
+        stateCalls += 1;
+        const callNum = stateCalls;
+        if (callNum === 1) {
+          return new Promise((resolve) => {
+            releaseFirst = () =>
+              resolve({
+                ok: true,
+                status: 200,
+                text: async () =>
+                  JSON.stringify({
+                    os: "linux",
+                    default_cwd: "/work",
+                    local_mcp: "http://127.0.0.1:8787/mcp",
+                    version: "2.0.2",
+                    active_tasks: 1,
+                    active_terminals: 0,
+                    clients: [],
+                    tasks: [],
+                    terminals: [],
+                  }),
+              });
+          });
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              os: "linux",
+              default_cwd: "/work",
+              local_mcp: "http://127.0.0.1:8787/mcp",
+              version: "2.0.2",
+              active_tasks: 0,
+              active_terminals: 0,
+              clients: [],
+              tasks: [],
+              terminals: [],
+            }),
+        };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ outer_tools: {}, inner_ops: {} }) };
+    },
+  });
+
+  await flushAsync();
+  assert.equal(stateCalls, 1);
+
+  const forcedPromise = ui.run(`refresh({ force: true })`);
+  releaseFirst();
+  await forcedPromise;
+  await flushAsync();
+
+  assert.equal(stateCalls, 2);
+  assert.equal(String(ui.byId.get("task-count").textContent), "0");
+});
+
+test("T2-3: out-of-order /api/metrics does not overwrite newer result and errors show toast", async () => {
+  const resolvers = [];
+  const ui = createUISandbox({
+    initialSession: { reach_session: "sess-1", reach_csrf: "csrf-1" },
+    fetchHandler: async (url) => {
+      if (url === "/api/metrics") {
+        return new Promise((resolve) => {
+          resolvers.push(resolve);
+        });
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            os: "linux",
+            default_cwd: "/work",
+            local_mcp: "http://127.0.0.1:8787/mcp",
+            version: "2.0.2",
+            active_tasks: 0,
+            active_terminals: 0,
+            clients: [],
+            tasks: [],
+            terminals: [],
+          }),
+      };
+    },
+  });
+
+  await flushAsync();
+  // First metrics call started by bootstrap refresh()
+  const p2 = ui.run(`refreshMetrics()`);
+  assert.ok(resolvers.length >= 2);
+
+  // Resolve newer call first with uptime 2000ms
+  resolvers[1]({
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify({ uptime_ms: 2000, outer_tools: {}, inner_ops: {} }),
+  });
+  await p2;
+  await flushAsync();
+  assert.match(ui.byId.get("metrics-uptime").textContent, /2\.0 s/);
+
+  // Resolve older call later with uptime 9000ms; must be ignored
+  resolvers[0]({
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify({ uptime_ms: 9000, outer_tools: {}, inner_ops: {} }),
+  });
+  await flushAsync();
+  assert.match(ui.byId.get("metrics-uptime").textContent, /2\.0 s/);
+
+  // Metrics failure surfaces toast instead of being swallowed
+  const uiErr = createUISandbox({
+    initialSession: { reach_session: "sess-1", reach_csrf: "csrf-1" },
+    fetchHandler: async (url) => {
+      if (url === "/api/metrics") {
+        return {
+          ok: false,
+          status: 500,
+          text: async () => JSON.stringify({ error: "boom" }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            os: "linux",
+            default_cwd: "/work",
+            local_mcp: "http://127.0.0.1:8787/mcp",
+            version: "2.0.2",
+            active_tasks: 0,
+            active_terminals: 0,
+            clients: [],
+            tasks: [],
+            terminals: [],
+          }),
+      };
+    },
+  });
+  await flushAsync();
+  assert.equal(uiErr.byId.get("toast").hidden, false);
+  assert.match(uiErr.byId.get("toast").textContent, /指标加载失败/);
+});
+
+test("T2-7: renderTerminals disables close button and shows 关闭中 when state is closing", async () => {
+  const ui = createUISandbox();
+  await flushAsync();
+
+  ui.run(`renderTerminals({
+    clients: [{ principal: 'alice', label: 'Alice' }],
+    terminals: [{
+      id: 'p_closing123',
+      owner: 'alice',
+      pty: true,
+      cwd: '/work',
+      program: 'bash',
+      state: 'closing',
+      rows: 24,
+      cols: 80,
+    }],
+  })`);
+
+  const rows = findByClass(ui.byId.get("terminals"), "task");
+  assert.equal(rows.length, 1);
+  const btn = findByTag(rows[0], "button")[0];
+  assert.equal(btn.disabled, true);
+  assert.equal(btn.textContent, "关闭中");
 });

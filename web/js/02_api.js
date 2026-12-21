@@ -1,4 +1,16 @@
+let authEpoch = 0;
+let activePollAbort = null;
+
+function resetPollState() {
+  authEpoch += 1;
+  if (activePollAbort) {
+    activePollAbort.abort();
+    activePollAbort = null;
+  }
+}
+
 function locked(message) {
+  resetPollState();
   for (const dialog of document.querySelectorAll('dialog')) {
     if (dialog.open) {
       try {
@@ -15,13 +27,14 @@ function locked(message) {
   if (message) $('login-message').textContent = message;
 }
 
-async function api(path, body) {
+async function api(path, body, signal) {
   const options = {
     credentials: 'same-origin',
     mode: 'same-origin',
     redirect: 'error',
     headers: {},
   };
+  if (signal) options.signal = signal;
   if (session) {
     options.headers['X-Reach-Session'] = session;
   }
@@ -44,7 +57,7 @@ async function api(path, body) {
     }
   }
   if (!response.ok) {
-    if (response.status === 401) locked(data.error);
+    if (response.status === 401 && !signal?.aborted) locked(data.error);
     throw new Error(data.error || '请求失败');
   }
   return data;
@@ -63,6 +76,7 @@ async function bootstrapAuth() {
   if (ticket) {
     try {
       const data = await api('/api/login', { ticket });
+      resetPollState();
       saveStoredAuth(data.session, data.csrf);
     } catch (err) {
       locked(err.message);

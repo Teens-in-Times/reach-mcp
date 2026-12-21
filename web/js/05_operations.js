@@ -87,8 +87,8 @@ function renderTerminals(s) {
         statusLabel: stateLabel,
         action: 'close-terminal',
         id: termId,
-        canAct: active && Boolean(termId),
-        actLabel: '关闭',
+        canAct: active && t.state !== 'closing' && Boolean(termId),
+        actLabel: t.state === 'closing' ? '关闭中' : '关闭',
       })
     );
   }
@@ -162,20 +162,42 @@ function render(s) {
   renderTasks(s);
 }
 
-async function refresh() {
-  if (refreshing) return;
+let refreshQueued = false;
+
+async function refresh({ force = true } = {}) {
+  if (refreshing) {
+    if (force) refreshQueued = true;
+    return;
+  }
   refreshing = true;
+  const epoch = authEpoch;
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  activePollAbort = controller;
+  const signal = controller?.signal;
   try {
-    const state = await api('/api/state');
+    const state = await api('/api/state', undefined, signal);
+    if (epoch !== authEpoch || !session) return;
     render(state);
+    const seq = ++metricsSeq;
     try {
-      renderMetrics(await api('/api/metrics'));
-    } catch {
-      // Keep console responsive even if metrics endpoint transiently fails.
+      const metrics = await api('/api/metrics', undefined, signal);
+      if (seq !== metricsSeq || epoch !== authEpoch || !session) return;
+      renderMetrics(metrics);
+    } catch (err) {
+      if (err?.name === 'AbortError' || epoch !== authEpoch) return;
+      if (session) toast(`指标加载失败: ${err.message}`);
     }
   } catch (err) {
+    if (err?.name === 'AbortError' || epoch !== authEpoch) return;
     if (session) toast(err.message);
   } finally {
+    if (activePollAbort === controller) activePollAbort = null;
     refreshing = false;
+    if (refreshQueued && session && epoch === authEpoch) {
+      refreshQueued = false;
+      await refresh({ force: false });
+    } else {
+      refreshQueued = false;
+    }
   }
 }

@@ -101,8 +101,24 @@ struct IpRateLimiter {
     seq: u64,
 }
 
+fn normalize_rate_limit_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => std::net::IpAddr::V4(v4),
+        std::net::IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            std::net::IpAddr::V6(std::net::Ipv6Addr::new(
+                seg[0], seg[1], seg[2], seg[3], 0, 0, 0, 0,
+            ))
+        }
+    }
+}
+
 impl IpRateLimiter {
     fn check(&mut self, ip: std::net::IpAddr, now_inst: Instant, limit: usize) -> Option<u64> {
+        if limit == 0 {
+            return Some(60);
+        }
+        let ip = normalize_rate_limit_ip(ip);
         self.seq = self.seq.wrapping_add(1);
         let seq = self.seq;
         if let Some(bucket) = self.buckets.get_mut(&ip) {
@@ -143,14 +159,10 @@ impl IpRateLimiter {
                 !b.hits.is_empty()
             });
         }
-        if self.buckets.len() >= MAX_LOGIN_IP_BUCKETS
-            && let Some(lru_ip) = self
-                .buckets
-                .iter()
-                .min_by_key(|(_, b)| b.last_seq)
-                .map(|(k, _)| *k)
-        {
-            self.buckets.remove(&lru_ip);
+        if self.buckets.len() >= MAX_LOGIN_IP_BUCKETS {
+            // Fail closed when all buckets are still active so spoofed/distributed IPs
+            // cannot evict active rate-limit records.
+            return Some(60);
         }
         let mut hits = VecDeque::new();
         hits.push_back(now_inst);
@@ -787,8 +799,33 @@ mod login_rate_limit_tests {
         assert!(limiter.check(attacker, now, 1).is_some());
 
         let newcomer = IpAddr::V4(Ipv4Addr::new(198, 51, 200, 1));
-        assert!(limiter.check(newcomer, now, 1).is_none());
+        assert!(limiter.check(newcomer, now, 1).is_some());
         assert_eq!(limiter.len(), MAX_LOGIN_IP_BUCKETS);
         assert!(limiter.check(attacker, now, 1).is_some());
+    }
+
+    #[test]
+    fn login_ip_limiter_rejects_zero_limit_and_normalizes_ipv6_slash64() {
+        let mut limiter = IpRateLimiter::default();
+        let now = Instant::now();
+        let ipv6_a = IpAddr::V6(std::net::Ipv6Addr::new(
+            0x2001, 0x0db8, 0xabcd, 0x0012, 0, 0, 0, 1,
+        ));
+        let ipv6_b = IpAddr::V6(std::net::Ipv6Addr::new(
+            0x2001, 0x0db8, 0xabcd, 0x0012, 0xffff, 0, 0, 0x99,
+        ));
+        let ipv6_other = IpAddr::V6(std::net::Ipv6Addr::new(
+            0x2001, 0x0db8, 0xabcd, 0x0013, 0, 0, 0, 1,
+        ));
+
+        assert_eq!(limiter.check(ipv6_a, now, 0), Some(60));
+        assert_eq!(limiter.len(), 0);
+
+        assert!(limiter.check(ipv6_a, now, 2).is_none());
+        assert!(limiter.check(ipv6_b, now, 2).is_none());
+        assert!(limiter.check(ipv6_b, now, 2).is_some());
+        assert_eq!(limiter.len(), 1);
+        assert!(limiter.check(ipv6_other, now, 2).is_none());
+        assert_eq!(limiter.len(), 2);
     }
 }

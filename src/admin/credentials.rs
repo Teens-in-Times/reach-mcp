@@ -271,6 +271,7 @@ fn resolve_path_policy(
 fn mutate_credential_store<T>(
     auth_file: &std::path::Path,
     auth_cache: &auth::CachedStore,
+    base_policy: Option<&crate::policy::BasePolicy>,
     mutate: impl FnOnce(&mut Store) -> std::result::Result<T, ApiError>,
 ) -> std::result::Result<T, ApiError> {
     let _lock = auth::acquire_file_lock(auth_file, "Credential store is busy").map_err(|e| {
@@ -288,18 +289,23 @@ fn mutate_credential_store<T>(
     let out = mutate(&mut store)?;
     store.save(auth_file).map_err(internal)?;
     auth_cache.invalidate();
+    if let Some(bp) = base_policy {
+        bp.invalidate_roots();
+    }
     Ok(out)
 }
 
 pub(super) async fn issue(State(admin): State<Admin>, Json(input): Json<Issue>) -> ApiResult {
-    if input.label.trim().is_empty()
-        || input.label.len() > 100
+    let trimmed_label = input.label.trim();
+    if trimmed_label.is_empty()
+        || trimmed_label.chars().count() > 100
+        || input.label.len() > 400
         || input.ttl_hours == 0
         || input.ttl_hours > 87600
     {
         return Err(fail(
             StatusCode::BAD_REQUEST,
-            "Use a name and a lifetime between 1 hour and 10 years",
+            "Use a name (up to 100 characters / 400 UTF-8 bytes) and a lifetime between 1 hour and 10 years",
         ));
     }
     let prompt_mode = parse_optional_prompt_mode(input.mode.as_deref())?;
@@ -326,7 +332,7 @@ pub(super) async fn issue(State(admin): State<Admin>, Json(input): Json<Issue>) 
                     )
                 })
                 .transpose()?;
-            mutate_credential_store(&auth_file, &auth_cache, |store| {
+            mutate_credential_store(&auth_file, &auth_cache, None, |store| {
                 let principal = input
                     .principal
                     .as_deref()
@@ -396,7 +402,7 @@ pub(super) async fn rotate(
     let target_id = id.clone();
     let (new, token, policy) = tokio::task::spawn_blocking(
         move || -> std::result::Result<(String, String, IssuedPolicy), ApiError> {
-            let out = mutate_credential_store(&auth_file, &auth_cache, |store| {
+            mutate_credential_store(&auth_file, &auth_cache, Some(&base_policy), |store| {
                 let now = auth::now();
                 let old = store
                     .credentials
@@ -446,9 +452,7 @@ pub(super) async fn rotate(
                     .expect("old credential")
                     .revoked = true;
                 Ok((new, token, policy))
-            })?;
-            base_policy.invalidate_roots();
-            Ok(out)
+            })
         },
     )
     .await
@@ -569,7 +573,7 @@ pub(super) async fn update_roots(
                 None
             };
             let explicit_path_mode = input.path_mode.is_some();
-            let out = mutate_credential_store(&auth_file, &auth_cache, |store| {
+            mutate_credential_store(&auth_file, &auth_cache, Some(&base_policy), |store| {
                 let (next_pm, next_roots, next_denied, existing_cwd) = {
                     let cred = store
                         .credentials
@@ -655,9 +659,7 @@ pub(super) async fn update_roots(
                     mode: cred.mode,
                     surface: cred.surface,
                 })
-            })?;
-            base_policy.invalidate_roots();
-            Ok(out)
+            })
         })
         .await
         .map_err(internal)??;
@@ -680,16 +682,14 @@ pub(super) async fn revoke(State(admin): State<Admin>, Path(id): Path<String>) -
     let base_policy = admin.hand.base_policy.clone();
     let target_id = id.clone();
     tokio::task::spawn_blocking(move || -> std::result::Result<(), ApiError> {
-        mutate_credential_store(&auth_file, &auth_cache, |store| {
+        mutate_credential_store(&auth_file, &auth_cache, Some(&base_policy), |store| {
             store
                 .credentials
                 .get_mut(&target_id)
                 .ok_or_else(|| fail(StatusCode::NOT_FOUND, "Credential not found"))?
                 .revoked = true;
             Ok(())
-        })?;
-        base_policy.invalidate_roots();
-        Ok(())
+        })
     })
     .await
     .map_err(internal)??;

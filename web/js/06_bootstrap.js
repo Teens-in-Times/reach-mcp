@@ -77,6 +77,7 @@ function bindEvents() {
         '将清空内存中的工具调用计数、耗时分布、纠偏统计与最近摩擦事件。不会影响运行中的任务或客户端凭证。',
         async () => {
           const data = await api('/api/metrics/reset', {});
+          metricsSeq += 1;
           if (data?.metrics) renderMetrics(data.metrics);
           toast('指标已重置');
         }
@@ -99,10 +100,10 @@ bindEvents();
 
 (async () => {
   if (await bootstrapAuth()) {
-    await refresh();
+    await refresh({ force: true });
   }
 })();
 
 setInterval(() => {
-  if (session && csrf && !document.hidden) refresh();
+  if (session && csrf && !document.hidden) refresh({ force: false });
 }, 5000);
