@@ -82,9 +82,10 @@ fn is_windows_reserved_device(name: &str) -> bool {
 #[cfg_attr(not(windows), allow(dead_code))]
 fn validate_windows_component(name: &str, is_verbatim: bool) -> Result<()> {
     if name.contains(':') {
-        return Err(Failure::invalid(
-            "Path component must not contain ':' (NTFS alternate data streams are forbidden)",
-        ));
+        let (preview, _) = crate::util::truncate_chars(name, 32);
+        return Err(Failure::invalid(format!(
+            "Path component '{preview}' must not contain ':' (NTFS alternate data streams are forbidden; if this is a Windows drive like 'D:', check for accidental double-joined absolute paths — pass absolute paths as-is or use relative paths with cwd)"
+        )));
     }
     if !is_verbatim && has_trailing_dot_or_space(name) {
         return Err(Failure::invalid(
@@ -952,10 +953,17 @@ mod tests {
         assert!(validate_windows_component("console.txt", false).is_ok());
         assert!(validate_windows_component("com10.log", false).is_ok());
 
-        // NTFS Alternate Data Streams (`:`).
+        // NTFS Alternate Data Streams (`:`) and accidental double-joined drive letters.
         assert!(validate_windows_component("file.txt:stream", false).is_err());
         assert!(validate_windows_component("file.txt::$DATA", false).is_err());
         assert!(validate_windows_component("file.txt:stream", true).is_err());
+        let drive_err = validate_windows_component("D:", false).unwrap_err();
+        assert_eq!(drive_err.code, Code::InvalidArguments);
+        assert!(
+            drive_err.message.contains("'D:'") && drive_err.message.contains("double-joined"),
+            "expected actionable double-join hint, got: {}",
+            drive_err.message
+        );
 
         // Trailing dot or space (non-verbatim rejected, verbatim allowed).
         assert!(validate_windows_component("file.", false).is_err());

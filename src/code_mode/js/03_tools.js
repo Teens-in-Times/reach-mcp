@@ -904,6 +904,9 @@
               if (prop === "sh" && apply(hasOwn, target, ["shell"])) {
                 return reflectGet(target, "shell", target);
               }
+              if (prop === "help") {
+                return helpImpl;
+              }
               if (scopedDir !== null && prop === "inDir") {
                 return nestedInDir;
               }
@@ -966,7 +969,7 @@
     return out;
   }
 
-  globalThis.help = function help(nameOrPrefix) {
+  function helpImpl(nameOrPrefix) {
     const list = isArray(globalThis.ALL_TOOLS) ? globalThis.ALL_TOOLS : [];
     const raw =
       nameOrPrefix === undefined || nameOrPrefix === null
@@ -1014,4 +1017,6 @@
       return `No tool matching ${jsonStringify(raw)}. Available: ${names}`;
     }
     return apply(arrJoin, apply(arrMap, matches, [formatToolDoc]), ["\n\n"]);
-  };
+  }
+
+  globalThis.help = helpImpl;

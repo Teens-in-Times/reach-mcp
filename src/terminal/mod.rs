@@ -732,4 +732,68 @@ mod unit_tests {
 
         let _ = mgr.close("alice", rec.terminal_id);
     }
+
+    #[tokio::test]
+    async fn proc_read_waits_briefly_for_exit_state_after_eof_on_fast_exit() {
+        let d = tempfile::tempdir().unwrap();
+        let mgr = Terminals::open(d.path()).unwrap();
+        #[cfg(windows)]
+        let open_args: ProcOpenArgs = serde_json::from_value(serde_json::json!({
+            "argv": [
+                "powershell.exe",
+                "-NoLogo",
+                "-NoProfile",
+                "-Command",
+                "while (($l = [Console]::In.ReadLine()) -ne $null) { [Console]::Out.WriteLine('BYE:' + $l); [Console]::Out.Flush(); if ($l -eq 'QUIT') { exit 0 } }"
+            ],
+            "pty": false
+        }))
+        .unwrap();
+        #[cfg(not(windows))]
+        let open_args: ProcOpenArgs = serde_json::from_value(serde_json::json!({
+            "argv": ["sh", "-c", "while IFS= read -r l; do printf 'BYE:%s\\n' \"$l\"; if [ \"$l\" = QUIT ]; then exit 0; fi; done"],
+            "pty": false
+        }))
+        .unwrap();
+
+        let rec = mgr.create("alice", d.path(), open_args).unwrap();
+        let pid = rec.proc_id();
+        let sent = mgr
+            .send(
+                "alice",
+                serde_json::from_value(serde_json::json!({
+                    "id": pid,
+                    "text": "QUIT\n",
+                    "wait_ms": 5000
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let out = sent
+            .stream
+            .as_ref()
+            .and_then(|s| s.text.as_deref())
+            .unwrap_or("");
+        assert!(out.contains("BYE:QUIT"), "expected BYE:QUIT, got {out:?}");
+
+        let after = mgr
+            .read(
+                "alice",
+                serde_json::from_value(serde_json::json!({
+                    "id": pid,
+                    "view": "stream",
+                    "wait_ms": 2000
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            after.state,
+            State::Exited,
+            "proc_read after EOF should converge to Exited in a single call"
+        );
+        assert_eq!(after.exit_code, Some(0));
+    }
 }

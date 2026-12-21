@@ -106,6 +106,7 @@ impl Terminals {
         let deadline = tokio::time::Instant::now()
             + Duration::from_millis(a.wait_ms.map(|n| n.get()).unwrap_or(0));
         let mut drain_deadline: Option<tokio::time::Instant> = None;
+        let mut exit_grace_deadline: Option<tokio::time::Instant> = None;
         loop {
             let notified = s.changed.notified();
             tokio::pin!(notified);
@@ -159,16 +160,25 @@ impl Terminals {
                 (screen, stream, changed)
             };
             let now_inst = tokio::time::Instant::now();
-            // If the process already exited but pipe/PTY reader threads are still flushing buffered
-            // bytes, allow a short drain grace window before returning empty output.
+            // Case 1: Process already exited while pipe/PTY reader threads are still flushing
+            // buffered bytes -> allow up to 500ms drain grace before returning empty output.
+            // Case 2: Pipe/PTY output hit EOF while child-waiter thread is still flipping
+            // `r.state` from active -> Exited -> allow up to 150ms grace (bounded by caller's
+            // `wait_ms` deadline) so a single `proc_read` observes `exited` + `exit_code`.
+            let waiting_for_exit_state =
+                r.output_closed && r.state.active() && !changed && deadline > now_inst;
             let effective_deadline = if !r.state.active() && !r.output_closed && !changed {
                 *drain_deadline
                     .get_or_insert_with(|| deadline.max(now_inst + Duration::from_millis(500)))
+            } else if waiting_for_exit_state {
+                *exit_grace_deadline
+                    .get_or_insert_with(|| deadline.min(now_inst + Duration::from_millis(150)))
             } else {
                 deadline
             };
+            let done_output = r.output_closed && !waiting_for_exit_state;
             if changed
-                || r.output_closed
+                || done_output
                 || now_inst >= effective_deadline
                 || ct.is_some_and(CancellationToken::is_cancelled)
             {

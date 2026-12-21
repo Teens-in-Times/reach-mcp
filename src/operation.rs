@@ -648,7 +648,7 @@ operations! {
         Shell(ShellArgs) => "shell", "exec", false, "Run a command to completion (string or argv[]) with clean output, live tail on yield, quiet/auto-spill, and cell-cancel kill.";
         ProcOpen(crate::types::ProcOpenArgs) => "proc_open", "exec", false, "Launch a cell-independent persistent process (pty:false piped daemon/build or pty:true interactive PTY); returns id p_<uuid>.";
         ProcRead(crate::types::ProcReadArgs) => "proc_read", "read", true, "Read incremental output, VT screen, or scrollback from a persistent process p_<uuid>.";
-        ProcSend(crate::types::ProcSendArgs) => "proc_send", "exec", false, "Send text, keys/modifiers, EOF, or PTY resize to p_<uuid>, with optional wait_ms to read the response in one call.";
+        ProcSend(crate::types::ProcSendArgs) => "proc_send", "exec", false, "Send text, keys/modifiers, EOF, or PTY resize to p_<uuid>; optional wait_ms returns and consumes new output in one call (advances the incremental cursor).";
         Recover(RecoverArgs) => "recover", "write", false, "Inspect or restore a journaled file commit (defaults to latest commit when last:true or id omitted).";
         Info(Empty) => "info", "", true, "Report runtime capabilities, scopes, effective default_cwd, and terminal backend diagnostics.";
     }

@@ -700,3 +700,29 @@ test("Lean formatters cover grep skipped/line_truncated, shell spill load() hint
     "reach-mcp 2.0.0 (linux, shell=bash)\ncwd=/repo\nprincipal=alice scopes=[read, write]\npath_mode=deny roots=[/repo]\nprompt=code surface=split js=quickjs pty=true\npty_backend=portable-pty (available=true)",
   );
 });
+
+test("tools.help transparently forwards to help() even under global tampering", async () => {
+  const { context, exports } = createSandbox({
+    tools: { async read() { return {}; } },
+    allTools: [
+      {
+        name: "read",
+        signature: "read(a)",
+        description: "Read a file",
+        params: [["path", "Target path"]],
+        cold: false,
+      },
+    ],
+  });
+  exports.wrapTools([]);
+  const doc1 = context.tools.help("read");
+  const doc2 = await context.tools.help?.("read");
+  const docAll = context.tools.help();
+  assert.match(doc1, /tools\.read\(a\)/);
+  assert.equal(doc2, doc1);
+  assert.match(docAll, /read: Read a file/);
+
+  // Tampering globalThis.help must not break tools.help
+  context.help = () => "TAMPERED";
+  assert.equal(context.tools.help("read"), doc1);
+});
