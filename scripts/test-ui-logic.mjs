@@ -1352,3 +1352,96 @@ test("T2-7: renderTerminals disables close button and shows 关闭中 when state
   assert.equal(btn.disabled, true);
   assert.equal(btn.textContent, "关闭中");
 });
+
+test("R1-E-1: stale 401 from previous authEpoch does not lock newly logged-in session", async () => {
+  let resolveStale;
+  const ui = createUISandbox({
+    initialSession: { reach_admin_session: "old-sess", reach_admin_csrf: "old-csrf" },
+    fetchHandler: (path) => {
+      if (path === "/api/metrics") {
+        return new Promise((resolve) => {
+          resolveStale = () =>
+            resolve({
+              ok: false,
+              status: 401,
+              text: async () => JSON.stringify({ error: "expired old session" }),
+            });
+        });
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            os: "linux",
+            default_cwd: "/work",
+            local_mcp: "http://127.0.0.1:8787/mcp",
+            version: "2.0.2",
+            active_tasks: 0,
+            active_terminals: 0,
+            clients: [],
+            tasks: [],
+            terminals: [],
+          }),
+      };
+    },
+  });
+  await flushAsync();
+  ui.run("void refreshMetrics();");
+  // Simulate re-login advancing authEpoch while old /api/metrics request is still in flight.
+  ui.run("resetPollState(); saveStoredAuth('new-sess', 'new-csrf'); $('workspace').hidden = false; $('locked').hidden = true;");
+  assert.equal(typeof resolveStale, "function");
+  resolveStale();
+  await flushAsync();
+  assert.equal(ui.byId.get("locked").hidden, true);
+  assert.equal(ui.byId.get("workspace").hidden, false);
+});
+
+test("R1-E-2: resetPollState clears refreshing so post-relogin refresh executes immediately", async () => {
+  let resolveOld;
+  let stateCalls = 0;
+  const ui = createUISandbox({
+    initialSession: { reach_admin_session: "s1", reach_admin_csrf: "c1" },
+    fetchHandler: (path) => {
+      if (path === "/api/state") {
+        stateCalls += 1;
+        if (stateCalls === 1) {
+          return new Promise((resolve) => {
+            resolveOld = () =>
+              resolve({
+                ok: true,
+                status: 200,
+                text: async () => JSON.stringify({ clients: [], tasks: [], terminals: [] }),
+              });
+          });
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              os: "linux",
+              default_cwd: "/work",
+              local_mcp: "http://127.0.0.1:8787/mcp",
+              version: "2.0.2",
+              active_tasks: 0,
+              active_terminals: 0,
+              clients: [],
+              tasks: [],
+              terminals: [],
+            }),
+        };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify({}) };
+    },
+  });
+  await flushAsync();
+  assert.equal(stateCalls, 1);
+  // Relogin while first refresh() is still pending.
+  ui.run("resetPollState(); saveStoredAuth('s2', 'c2');");
+  await ui.run("refresh({ force: true })");
+  assert.equal(stateCalls, 2);
+  // Resolving stale request afterward must not corrupt state.
+  resolveOld();
+  await flushAsync();
+});

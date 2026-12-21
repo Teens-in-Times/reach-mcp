@@ -684,17 +684,24 @@ pub(crate) async fn run_sh(
         let _ = h.await;
     }
 
-    let drain_grace = Duration::from_secs(2);
-    if tokio::time::timeout(drain_grace, out_handle).await.is_err() {
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let (out_res, err_res) = tokio::join!(
+        tokio::time::timeout_at(drain_deadline, out_handle),
+        tokio::time::timeout_at(drain_deadline, err_handle),
+    );
+    if out_res.is_err() || err_res.is_err() {
         drain_stop.store(true, std::sync::atomic::Ordering::Release);
-        if let Some(raw) = *lock_or_recover(&out_slot) {
-            cancel_pipe_io(raw);
+        if out_res.is_err() {
+            let slot = lock_or_recover(&out_slot);
+            if let Some(raw) = *slot {
+                cancel_pipe_io(raw);
+            }
         }
-    }
-    if tokio::time::timeout(drain_grace, err_handle).await.is_err() {
-        drain_stop.store(true, std::sync::atomic::Ordering::Release);
-        if let Some(raw) = *lock_or_recover(&err_slot) {
-            cancel_pipe_io(raw);
+        if err_res.is_err() {
+            let slot = lock_or_recover(&err_slot);
+            if let Some(raw) = *slot {
+                cancel_pipe_io(raw);
+            }
         }
     }
     let mut out_buf = std::mem::replace(&mut *lock_or_recover(&out_acc), StreamBuf::new());

@@ -194,19 +194,34 @@ impl Output {
             ));
         }
         let actual = cursor.max(self.start);
-        let b: Vec<_> = self
-            .bytes
-            .iter()
-            .skip((actual - self.start) as usize)
-            .take(limit)
-            .copied()
-            .collect();
+        let skip = (actual - self.start) as usize;
+        let b: Vec<_> = self.bytes.iter().skip(skip).take(limit).copied().collect();
         let (text, data_base64, consumed) = match encoding {
             crate::types::OutputEncoding::Text => {
                 let more_follows = actual + (b.len() as u64) < self.end;
+                let mut extended: Option<Vec<u8>> = None;
                 let slice = if (more_follows && b.len() > 3) || allow_defer_utf8_tail {
                     let trimmed = crate::jobs::trim_incomplete_utf8_tail(&b);
-                    if trimmed.is_empty() && !allow_defer_utf8_tail {
+                    if trimmed.is_empty() && more_follows {
+                        // Limit (< 4) split a multi-byte UTF-8 sequence that is already complete
+                        // in the ring; extend by up to 3 bytes so the cursor cannot stall.
+                        let ext: Vec<u8> = self
+                            .bytes
+                            .iter()
+                            .skip(skip)
+                            .take(limit.saturating_add(3))
+                            .copied()
+                            .collect();
+                        let ext_ref = extended.insert(ext);
+                        let ext_trimmed = crate::jobs::trim_incomplete_utf8_tail(ext_ref);
+                        if !ext_trimmed.is_empty() {
+                            ext_trimmed
+                        } else if !allow_defer_utf8_tail {
+                            b.as_slice()
+                        } else {
+                            trimmed
+                        }
+                    } else if trimmed.is_empty() && !allow_defer_utf8_tail {
                         b.as_slice()
                     } else {
                         trimmed

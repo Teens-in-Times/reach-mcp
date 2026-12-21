@@ -409,12 +409,13 @@ pub fn extract_error_context(
             continue;
         };
         let path_wire = files::wire_path(&canon_cwd, &canon);
-        let meta_overhead = path_wire.as_os_str().as_encoded_bytes().len() + short.len() + 64;
-        if out.is_empty() && snippet.len() + meta_overhead > MAX_TOTAL_BYTES {
+        let path_json_len = json_escaped_len(&path_wire.to_string_lossy());
+        let meta_overhead = path_json_len + short.len() + 64;
+        if out.is_empty() && json_escaped_len(&snippet) + meta_overhead > MAX_TOTAL_BYTES {
             let cap = MAX_TOTAL_BYTES.saturating_sub(meta_overhead);
-            snippet = truncate_bytes_with_ellipsis(&snippet, cap);
+            snippet = truncate_json_bytes_with_ellipsis(&snippet, cap);
         }
-        let entry_cost = snippet.len() + meta_overhead;
+        let entry_cost = json_escaped_len(&snippet) + meta_overhead;
         if used_bytes + entry_cost > MAX_TOTAL_BYTES {
             continue;
         }
@@ -430,6 +431,43 @@ pub fn extract_error_context(
     out
 }
 
+fn json_escaped_len(s: &str) -> usize {
+    let mut len = 2usize; // surrounding quotes
+    for ch in s.chars() {
+        len += match ch {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        };
+    }
+    len
+}
+
+fn truncate_json_bytes_with_ellipsis(s: &str, max_json_bytes: usize) -> String {
+    if json_escaped_len(s) <= max_json_bytes {
+        return s.to_owned();
+    }
+    if max_json_bytes <= 5 {
+        return String::new();
+    }
+    let budget = max_json_bytes.saturating_sub(5); // quotes (2) + "..." (3)
+    let mut used = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let ch_len = match ch {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        };
+        if used + ch_len > budget {
+            break;
+        }
+        used += ch_len;
+        end = idx + ch.len_utf8();
+    }
+    format!("{}...", &s[..end])
+}
+
 fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     let mut end = max_bytes.min(s.len());
     while end > 0 && !s.is_char_boundary(end) {
@@ -438,17 +476,6 @@ fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     end
 }
 
-fn truncate_bytes_with_ellipsis(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
-    }
-    const ELLIPSIS: &str = "...";
-    let end = floor_char_boundary(s, max_bytes.saturating_sub(ELLIPSIS.len()));
-    let mut out = String::with_capacity(end + ELLIPSIS.len());
-    out.push_str(&s[..end]);
-    out.push_str(ELLIPSIS);
-    out
-}
 
 struct BoundedWriter {
     buf: String,

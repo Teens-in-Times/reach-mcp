@@ -130,6 +130,109 @@ pub(crate) fn spill_text_entry(
     Some((key, raw, bytes))
 }
 
+pub(crate) struct SpillCommit {
+    pub key: String,
+    pub val: common::SharedRawJson,
+    pub bytes: usize,
+    evicted: Vec<SpillEntry>,
+}
+
+pub(crate) fn spill_text_entry_reversible(
+    stores: &Arc<Mutex<StoreRegistry>>,
+    store_key: &str,
+    text: &str,
+) -> Option<SpillCommit> {
+    let mut slice = truncate_utf8(text, MAX_SPILL_BYTES);
+    let mut json_str = serde_json::to_string(slice).ok()?;
+    if json_str.len() > MAX_SPILL_BYTES {
+        let mut lo = 0usize;
+        let mut hi = slice.len();
+        let mut best = 0usize;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let cand = truncate_utf8(slice, mid);
+            if serde_json::to_string(cand)
+                .map(|s| s.len() <= MAX_SPILL_BYTES)
+                .unwrap_or(false)
+            {
+                best = cand.len();
+                lo = mid.saturating_add(1);
+            } else if mid == 0 {
+                break;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        slice = truncate_utf8(slice, best);
+        json_str = serde_json::to_string(slice).ok()?;
+    }
+    let raw = Arc::new(RawValue::from_string(json_str).ok()?);
+    let bytes = raw.get().len();
+
+    let mut reg = lock_or_recover(stores);
+    reg.global_seq += 1;
+    let gseq = reg.global_seq;
+    if !reg.buckets.contains_key(store_key)
+        && reg.buckets.len() >= MAX_STORE_BUCKETS_GLOBAL
+        && let Some(oldest_bucket) = reg
+            .buckets
+            .iter()
+            .min_by_key(|(_, b)| b.last_touched)
+            .map(|(k, _)| k.clone())
+    {
+        reg.buckets.remove(&oldest_bucket);
+    }
+    let bucket = reg.buckets.entry(store_key.to_owned()).or_default();
+    bucket.last_touched = gseq;
+    bucket.prune_expired_spills();
+    let mut evicted = Vec::new();
+    while bucket.spills.len() >= MAX_SPILL_SLOTS {
+        if let Some(old) = bucket.spills.pop_front() {
+            evicted.push(old);
+        }
+    }
+    bucket.spill_seq += 1;
+    let key = format!("_out_{}", bucket.spill_seq);
+    bucket.spills.push_back(SpillEntry {
+        key: key.clone(),
+        value: Arc::clone(&raw),
+        bytes,
+        created_at: Instant::now(),
+    });
+    Some(SpillCommit {
+        key,
+        val: raw,
+        bytes,
+        evicted,
+    })
+}
+
+pub(crate) fn rollback_spill_commit(
+    stores: &Arc<Mutex<StoreRegistry>>,
+    store_key: &str,
+    commit: SpillCommit,
+) {
+    let mut reg = lock_or_recover(stores);
+    if let Some(bucket) = reg.buckets.get_mut(store_key) {
+        let before = bucket.spills.len();
+        bucket.spills.retain(|e| e.key != commit.key);
+        if bucket.spills.len() < before
+            && commit
+                .key
+                .strip_prefix("_out_")
+                .and_then(|n| n.parse::<u64>().ok())
+                == Some(bucket.spill_seq)
+        {
+            bucket.spill_seq = bucket.spill_seq.saturating_sub(1);
+        }
+        for old in commit.evicted.into_iter().rev() {
+            if bucket.spills.len() < MAX_SPILL_SLOTS {
+                bucket.spills.push_front(old);
+            }
+        }
+    }
+}
+
 pub(crate) fn spill_text(
     stores: &Arc<Mutex<StoreRegistry>>,
     store_key: &str,

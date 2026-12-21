@@ -226,7 +226,7 @@ impl Jobs {
         if cancelled {
             let mut rollback = next;
             rollback.phase = Phase::Queued;
-            let _ = self.persist_delta(&rollback);
+            self.persist_delta(&rollback)?;
             drop(_persist);
             t.changed.notify_waiters();
             return Ok(false);

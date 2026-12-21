@@ -221,6 +221,11 @@ fn run_quickjs_cell(
     };
 
     context.with(|ctx| {
+        if let Ok(slice_fn) = ctx.eval::<Function<'_>, _>("String.prototype.slice") {
+            let _ = ctx.store_userdata(convert::OriginalStringSlice(
+                rquickjs::Persistent::save(&ctx, slice_fn),
+            ));
+        }
         let host = CellHostState::new(
             spec.enabled_tools,
             spec.stored_values,

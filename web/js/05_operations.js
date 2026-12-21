@@ -164,8 +164,6 @@ function render(s) {
   renderTasks(s);
 }
 
-let refreshQueued = false;
-
 async function refresh({ force = true } = {}) {
   if (refreshing) {
     if (force) refreshQueued = true;
@@ -194,12 +192,14 @@ async function refresh({ force = true } = {}) {
     if (session) toast(err.message);
   } finally {
     if (activePollAbort === controller) activePollAbort = null;
-    refreshing = false;
-    if (refreshQueued && session && epoch === authEpoch) {
-      refreshQueued = false;
-      await refresh({ force: false });
-    } else {
-      refreshQueued = false;
+    if (epoch === authEpoch) {
+      refreshing = false;
+      if (refreshQueued && session) {
+        refreshQueued = false;
+        await refresh({ force: false });
+      } else {
+        refreshQueued = false;
+      }
     }
   }
 }

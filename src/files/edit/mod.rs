@@ -859,6 +859,7 @@ mod line_prefix_tests {
         );
     }
 
+    #[cfg(feature = "ast")]
     #[test]
     fn mixed_batch_edits_re_resolves_symbol_after_line_insertion() {
         let src = "fn alpha() {\n    let x = 1;\n}\n\nfn beta() -> i32 {\n    1\n}\n\nfn gamma() -> i32 {\n    2\n}\n";

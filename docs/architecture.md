@@ -109,8 +109,9 @@ Module layout:
 - `src/http/`: `middleware`, `mod`
 - `src/jobs/`: `mod`, `output`, `record`, `registry`, `store`, `streams`, `tests`
 - `src/outline/`: `ast`, `mod`
+- `src/policy/`: `mod`, `windows`, `tests`
 - `src/process/`: `mod`, `pwsh_pool`, `sh`, `tunnel`
-- `src/terminal/`: `mod`, `protocol`, `queue`, `record`, `session/{io,mod,ops}`
+- `src/terminal/`: `mod`, `protocol`, `queue`, `record`, `session/{io,mod,ops,setup}`
 - `src/windows_pty/`: `conpty`, `mod`, `piped`
 - `web/`: `index.html`, `js/{01_state,02_api,03_credentials,04_metrics,05_operations,06_bootstrap}.js`, `css/{01_tokens,02_layout,03_components,04_metrics}.css`
 
@@ -137,7 +138,7 @@ OS sandbox; untrusted execution requires separate OS users, containers, or VMs.
 
 ## CI & architecture fitness gates
 
-- `tests/arch_fitness.rs`: enforces acyclic top-level module DAG, production line budgets (`PROD_LINE_BUDGET = 850`, `LEGACY_LINE_WHITELIST = &[]`, 0 production `.unwrap()`), no hardcoded `MUTATING_OR_EXEC_TOOLS` in `src/code_mode/js/03_tools.js`, and clean `src/windows_pty` dependency boundaries.
+- `tests/arch_fitness.rs`: enforces acyclic top-level module DAG, production line budgets (`PROD_LINE_BUDGET = 850` for `.rs` and `src/code_mode/js/*.js`, `LEGACY_LINE_WHITELIST = &[]`, 0 production `.unwrap()` / `.unwrap_unchecked(` including `src/windows_pty`), no hardcoded `MUTATING_OR_EXEC_TOOLS` in `src/code_mode/js/03_tools.js`, and clean `src/windows_pty` dependency boundaries.
 - `tests/v2_core_contract.rs`: verifies v2.0 static prompt byte budgets, 3/4-tool outer surfaces, `c_*`/`p_*` ID validation, dual-form `inputs`, Write OCC, Edit Dedent & atomic `files[]`, Read `diff`/`outline`/`metadata_only`, `shell`/`sh` alias, same-cell `_out_N` spill, and `proc_*` contracts.
 - `src/chaos_tests.rs` (`src/chaos_tests/*_tests.rs`): deterministic Rust chaos/property tests.
 - `scripts/test-helpers.mjs` & `scripts/test-helpers-chaos.mjs`: unit and chaos tests for `src/code_mode/js/*.js`.

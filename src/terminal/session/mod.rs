@@ -52,7 +52,7 @@ pub(super) struct Session {
     pub(super) exited_signal: (Mutex<bool>, Condvar),
     pub(super) last_wait_cursor: Mutex<u64>,
     pub(super) last_wait_screen: Mutex<Option<String>>,
-    pub(super) last_conpty_ended_cr: AtomicBool,
+    pub(super) last_conpty_ended_cr: Mutex<bool>,
     pub(super) root: PathBuf,
     pub(super) lifecycle: Mutex<()>,
 }
@@ -129,7 +129,7 @@ impl Session {
             exited_signal: (Mutex::new(false), Condvar::new()),
             last_wait_cursor: Mutex::new(0),
             last_wait_screen: Mutex::new(None),
-            last_conpty_ended_cr: AtomicBool::new(false),
+            last_conpty_ended_cr: Mutex::new(false),
             root,
             lifecycle: Mutex::new(()),
         })

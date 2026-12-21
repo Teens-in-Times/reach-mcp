@@ -133,15 +133,23 @@ fn acquire_file_lock_waits_and_acquires_after_release() {
     let guard = acquire_file_lock(&target, "busy").unwrap();
     assert!(lock_path_for(&target).exists());
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(0);
+    let acquired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let acquired_bg = std::sync::Arc::clone(&acquired);
     let target_clone = target.clone();
     let handle = std::thread::spawn(move || {
         ready_tx.send(()).unwrap();
         let _g = acquire_file_lock(&target_clone, "busy").unwrap();
+        acquired_bg.store(true, std::sync::atomic::Ordering::SeqCst);
     });
     ready_rx.recv().unwrap();
-    std::thread::yield_now();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert!(
+        !acquired.load(std::sync::atomic::Ordering::SeqCst),
+        "second acquirer must block while first lock guard is held"
+    );
     drop(guard);
     handle.join().unwrap();
+    assert!(acquired.load(std::sync::atomic::Ordering::SeqCst));
 }
 
 #[test]

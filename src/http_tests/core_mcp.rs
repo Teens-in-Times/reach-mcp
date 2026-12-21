@@ -225,7 +225,7 @@ async fn v041_shell_exit_not_mcp_error_terminal_scope_relative_cwd_and_roots_hin
     std::fs::create_dir_all(f.root.path().join("sub")).unwrap();
     std::fs::write(f.root.path().join("sub/hello.txt"), "hi-sub\n").unwrap();
 
-    // Default coding-agent scopes (without `terminal`) omit proc_open from Exec description.
+    // Default coding-agent scopes expose proc_open via exec, never legacy v1 terminal_open.
     let mut store = Store::load(&f.auth).unwrap();
     let (coder_id, coder_bal) = store
         .issue(

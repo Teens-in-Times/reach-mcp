@@ -4,7 +4,7 @@ use crate::{
     audit::telemetry::CellOutcome,
     code_mode::{
         common, output,
-        store::spill_text_entry,
+        store::{SpillCommit, rollback_spill_commit, spill_text_entry, spill_text_entry_reversible},
         types::{
             CellOutput, CellStatus, CellSummary, MAX_IMAGES_PER_RESPONSE, MAX_RECENT_CLOSED_CELLS,
             PendingObserver, encode_cell_status,
@@ -21,11 +21,7 @@ use tokio::sync::oneshot;
 
 const LIVE_TAIL_DELTA_BYTES: usize = 1024;
 
-struct PendingSpill {
-    key: String,
-    val: common::SharedRawJson,
-    bytes: usize,
-}
+type PendingSpill = SpillCommit;
 
 fn drain_raw_snapshot(out: &mut output::OutputBuffer) -> (Vec<common::OutputItem>, bool) {
     let (mut raw_items, first_trunc) = out.drain(usize::MAX / 4, None);
@@ -53,35 +49,14 @@ fn drain_snapshot_with_deferred_spill(
     let mut working: VecDeque<common::OutputItem> = raw_items.iter().cloned().collect();
     let mut pending: Option<PendingSpill> = None;
     let mut cb = |raw: &str| {
-        let (key, val, bytes) = spill_text_entry(stores, store_key, raw)?;
-        pending = Some(PendingSpill {
-            key: key.clone(),
-            val,
-            bytes,
-        });
+        let commit = spill_text_entry_reversible(stores, store_key, raw)?;
+        let key = commit.key.clone();
+        pending = Some(commit);
         Some(key)
     };
     let (items, truncated) =
         output::drain_budgeted(&mut working, max_tokens, runtime_truncated, Some(&mut cb));
     (items, truncated, pending)
-}
-
-fn rollback_spill_entry(
-    stores: &Arc<std::sync::Mutex<crate::code_mode::store::StoreRegistry>>,
-    store_key: &str,
-    key: &str,
-) {
-    let mut reg = lock_or_recover(stores);
-    if let Some(bucket) = reg.buckets.get_mut(store_key) {
-        let before = bucket.spills.len();
-        bucket.spills.retain(|e| e.key != key);
-        if bucket.spills.len() < before
-            && key.strip_prefix("_out_").and_then(|n| n.parse::<u64>().ok())
-                == Some(bucket.spill_seq)
-        {
-            bucket.spill_seq = bucket.spill_seq.saturating_sub(1);
-        }
-    }
 }
 
 pub(super) fn items_byte_len(items: &[common::OutputItem]) -> usize {
@@ -202,16 +177,13 @@ impl CellActor {
             }
             Err(_) => {
                 if let Some(pending) = pending_spill {
-                    rollback_spill_entry(&self.stores, &self.store_key, &pending.key);
-                }
-                if !self.cell_id_delivered {
-                    return false;
+                    rollback_spill_commit(&self.stores, &self.store_key, pending);
                 }
                 self.out.restore_front(raw_items);
                 if runtime_truncated {
                     self.out.mark_truncated();
                 }
-                true
+                self.cell_id_delivered
             }
         }
     }
@@ -293,16 +265,13 @@ impl CellActor {
             }
             Err(_) => {
                 if let Some(pending) = pending_spill {
-                    rollback_spill_entry(&self.stores, &self.store_key, &pending.key);
-                }
-                if !self.cell_id_delivered {
-                    return true;
+                    rollback_spill_commit(&self.stores, &self.store_key, pending);
                 }
                 self.out.restore_front(raw_items);
                 if runtime_truncated {
                     self.out.mark_truncated();
                 }
-                false
+                !self.cell_id_delivered
             }
         }
     }
@@ -422,7 +391,7 @@ mod tests {
         assert!(get_spill(&stores, "cred-rb", "_out_1").is_some());
 
         // Simulate failed delivery: rollback spill and restore original untruncated snapshot.
-        rollback_spill_entry(&stores, "cred-rb", &pending.key);
+        rollback_spill_commit(&stores, "cred-rb", pending);
         out.restore_front(raw_items);
         if runtime_truncated {
             out.mark_truncated();

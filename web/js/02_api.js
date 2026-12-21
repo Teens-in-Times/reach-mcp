@@ -1,8 +1,11 @@
 let authEpoch = 0;
 let activePollAbort = null;
+let refreshQueued = false;
 
 function resetPollState() {
   authEpoch += 1;
+  refreshing = false;
+  refreshQueued = false;
   if (activePollAbort) {
     activePollAbort.abort();
     activePollAbort = null;
@@ -28,6 +31,7 @@ function locked(message) {
 }
 
 async function api(path, body, signal) {
+  const reqEpoch = authEpoch;
   const options = {
     credentials: 'same-origin',
     mode: 'same-origin',
@@ -57,7 +61,9 @@ async function api(path, body, signal) {
     }
   }
   if (!response.ok) {
-    if (response.status === 401 && !signal?.aborted) locked(data.error);
+    if (response.status === 401 && !signal?.aborted && reqEpoch === authEpoch) {
+      locked(data.error);
+    }
     throw new Error(data.error || '请求失败');
   }
   return data;

@@ -302,25 +302,22 @@ impl Terminals {
         let mut conpty_newline_rewritten = false;
         let normalized = if a.has_input() {
             let mut n = a.normalize_input()?;
+            let mut prev_cr_guard = lock_or_recover(&s.last_conpty_ended_cr);
             if let Some(ref text) = n.text {
-                let prev_cr = s.last_conpty_ended_cr.load(Ordering::Acquire);
                 let (rewritten, next_cr) = normalize_windows_conpty_text_stateful(
                     cfg!(windows),
                     is_pty,
                     n.paste,
                     text,
-                    prev_cr,
+                    *prev_cr_guard,
                 );
                 if let Some(rewritten) = rewritten {
                     n.text = Some(rewritten);
                     conpty_newline_rewritten = true;
                 }
-                s.last_conpty_ended_cr.store(
-                    if n.key.is_some() { false } else { next_cr },
-                    Ordering::Release,
-                );
+                *prev_cr_guard = if n.key.is_some() { false } else { next_cr };
             } else {
-                s.last_conpty_ended_cr.store(false, Ordering::Release);
+                *prev_cr_guard = false;
             }
             Some(n)
         } else {
