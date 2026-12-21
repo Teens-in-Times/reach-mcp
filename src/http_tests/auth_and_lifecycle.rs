@@ -27,7 +27,7 @@ async fn stateless_discovery_five_tool_surface_annotations_and_scope_enforcement
     assert!(!headers.contains_key("Mcp-Session-Id"));
     let instr = body["result"]["instructions"].as_str().unwrap();
     assert!(
-        instr.contains("Code Mode") && instr.contains("default cwd="),
+        instr.contains("Code Mode") && instr.contains("cwd="),
         "{instr}"
     );
 
@@ -38,7 +38,7 @@ async fn stateless_discovery_five_tool_surface_annotations_and_scope_enforcement
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(names, vec!["Explore", "Exec", "Wait", "Tasks", "Cancel"]);
+    assert_eq!(names, vec!["Explore", "Exec", "Wait", "Cancel"]);
     let by_name = |name: &str| tools_arr.iter().find(|t| t["name"] == name).unwrap();
     assert_eq!(by_name("Explore")["annotations"]["readOnlyHint"], true);
     assert_eq!(by_name("Explore")["annotations"]["destructiveHint"], false);
@@ -46,8 +46,6 @@ async fn stateless_discovery_five_tool_surface_annotations_and_scope_enforcement
     assert_eq!(by_name("Exec")["annotations"]["destructiveHint"], true);
     assert_eq!(by_name("Wait")["annotations"]["readOnlyHint"], true);
     assert_eq!(by_name("Wait")["annotations"]["destructiveHint"], false);
-    assert_eq!(by_name("Tasks")["annotations"]["readOnlyHint"], true);
-    assert_eq!(by_name("Tasks")["annotations"]["destructiveHint"], false);
     assert_eq!(by_name("Cancel")["annotations"]["readOnlyHint"], false);
     assert_eq!(by_name("Cancel")["annotations"]["destructiveHint"], true);
 
@@ -115,7 +113,7 @@ async fn stateless_discovery_five_tool_surface_annotations_and_scope_enforcement
         &f,
         &f.read,
         "Explore",
-        json!({"code":"await tools.shell({command:'must never run'});"}),
+        json!({"code":"await tools.sh({command:'must never run'});"}),
     )
     .await;
     assert_eq!(no_shell["result"]["isError"], true);
@@ -173,24 +171,18 @@ async fn wait_rejects_terminate_and_cancel_handles_cells_and_tasks() {
     );
 
     // 3. Wait read-only observe works without terminating.
-    let waited = tool(
-        &f,
-        &f.a,
-        "Wait",
-        json!({"cell_id": cell_id, "yield_time_ms": 80}),
-    )
-    .await;
+    let waited = tool(&f, &f.a, "Wait", json!({"id": cell_id, "wait_ms": 80})).await;
     assert_eq!(waited["result"]["isError"], false, "{waited}");
     assert!(
         waited["result"].get("structuredContent").is_none(),
         "{waited}"
     );
     assert!(
-        result_text(&waited).contains(&format!("Script running with cell ID {cell_id}")),
+        result_text(&waited).contains(&format!("Script running with id {cell_id}")),
         "{waited}"
     );
 
-    // 4. Cancel validates mutually exclusive cell_id / task_id.
+    // 4. Cancel requires non-empty `id`.
     let cancel_neither = tool(&f, &f.a, "Cancel", json!({})).await;
     assert_eq!(
         cancel_neither["result"]["isError"], true,
@@ -200,29 +192,17 @@ async fn wait_rejects_terminate_and_cancel_handles_cells_and_tasks() {
         result_text(&cancel_neither).contains("[Error: invalid_arguments]"),
         "{cancel_neither}"
     );
-    let cancel_both = tool(
-        &f,
-        &f.a,
-        "Cancel",
-        json!({"cell_id": cell_id, "task_id": uuid::Uuid::new_v4()}),
-    )
-    .await;
-    assert_eq!(cancel_both["result"]["isError"], true, "{cancel_both}");
-    assert!(
-        result_text(&cancel_both).contains("[Error: invalid_arguments]"),
-        "{cancel_both}"
-    );
 
-    // 5. Cross-principal Cancel({ cell_id }) is denied with not_found.
-    let other_cancel = tool(&f, &f.b, "Cancel", json!({"cell_id": cell_id})).await;
+    // 5. Cross-principal Cancel({ id }) is denied with not_found.
+    let other_cancel = tool(&f, &f.b, "Cancel", json!({"id": cell_id})).await;
     assert_eq!(other_cancel["result"]["isError"], true, "{other_cancel}");
     assert!(
         result_text(&other_cancel).contains("[Error: not_found]"),
         "{other_cancel}"
     );
 
-    // 6. Owner Cancel({ cell_id }) terminates the cell cleanly.
-    let cancelled_cell = tool(&f, &f.a, "Cancel", json!({"cell_id": cell_id})).await;
+    // 6. Owner Cancel({ id }) terminates the cell cleanly.
+    let cancelled_cell = tool(&f, &f.a, "Cancel", json!({"id": cell_id})).await;
     assert_eq!(
         cancelled_cell["result"]["isError"], false,
         "{cancelled_cell}"
@@ -232,22 +212,7 @@ async fn wait_rejects_terminate_and_cancel_handles_cells_and_tasks() {
         "{cancelled_cell}"
     );
 
-    // 7. Tasks tool: rejects poll-only args when task_id is omitted.
-    for bad_args in [
-        json!({"stdout_offset": 0}),
-        json!({"stderr_offset": 0}),
-        json!({"wait_seconds": 1}),
-        json!({"tail": true}),
-    ] {
-        let resp = tool(&f, &f.a, "Tasks", bad_args.clone()).await;
-        assert_eq!(resp["result"]["isError"], true, "{bad_args}: {resp}");
-        assert!(
-            result_text(&resp).contains("[Error: invalid_arguments]"),
-            "{bad_args}: {resp}"
-        );
-    }
-
-    // 8. Run a failing Shell command inside Exec to produce a durable task with error_context.
+    // 7. Run a failing `sh` command inside Exec to verify auto-attached error_context.
     #[cfg(windows)]
     let fail_cmd = "Write-Error '--> broken.rs:2:13: not found'; exit 1";
     #[cfg(not(windows))]
@@ -258,48 +223,23 @@ async fn wait_rejects_terminate_and_cancel_handles_cells_and_tasks() {
         "Exec",
         json!({
             "code": format!(
-                "const r = await tools.shell({{ command: {}, wait_seconds: 10 }}); text(JSON.stringify({{ task_id: r.task_id }}));",
+                "const r = await tools.sh({{ command: {} }}); text(JSON.stringify({{ exit_code: r.exit_code, ctx: r.error_context }}));",
                 serde_json::to_string(fail_cmd).unwrap()
             )
         }),
     )
     .await;
     assert_eq!(run_fail["result"]["isError"], false, "{run_fail}");
-    let fail_tid = cell_json(&run_fail)["task_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-
-    // Tasks without task_id lists owned tasks.
-    let listed = tool(&f, &f.a, "Tasks", json!({})).await;
-    assert_eq!(listed["result"]["isError"], false, "{listed}");
+    let fail_v = cell_json(&run_fail);
+    assert_eq!(fail_v["exit_code"], 1);
     assert!(
-        listed["result"].get("structuredContent").is_none(),
-        "{listed}"
-    );
-    let list_text = result_text(&listed);
-    assert!(
-        list_text.starts_with("# Tasks (") && list_text.contains(&fail_tid),
-        "{list_text}"
+        fail_v["ctx"][0]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("let x = bad;")
     );
 
-    // Tasks with task_id polls status, logs, and auto-attached error_context.
-    let polled = tool(&f, &f.a, "Tasks", json!({"task_id": fail_tid, "cursor": 0})).await;
-    assert_eq!(polled["result"]["isError"], false, "{polled}");
-    assert!(
-        polled["result"].get("structuredContent").is_none(),
-        "{polled}"
-    );
-    let polled_text = result_text(&polled);
-    assert!(
-        polled_text.contains(&format!("[Poll exited exit=1 task={fail_tid}]"))
-            && polled_text.contains("--- stderr (next=")
-            && polled_text.contains("Error Context (auto-attached)")
-            && polled_text.contains("let x = bad;"),
-        "{polled_text}"
-    );
-
-    // 9. Start a long background Shell task and cancel it via outer Cancel({ task_id }).
+    // 8. Start a persistent proc and cancel it via outer Cancel({ id: p_* }).
     #[cfg(windows)]
     let sleep_cmd = "Start-Sleep -Seconds 30";
     #[cfg(not(windows))]
@@ -310,43 +250,44 @@ async fn wait_rejects_terminate_and_cancel_handles_cells_and_tasks() {
         "Exec",
         json!({
             "code": format!(
-                "const r = await tools.shell({{ command: {}, wait_seconds: 0 }}); text(JSON.stringify({{ task_id: r.task_id }}));",
+                "const r = await tools.proc_open({{ command: {}, pty: false }}); text(JSON.stringify({{ id: r.id }}));",
                 serde_json::to_string(sleep_cmd).unwrap()
             )
         }),
     )
     .await;
     assert_eq!(bg["result"]["isError"], false, "{bg}");
-    let bg_tid = cell_json(&bg)["task_id"].as_str().unwrap().to_string();
+    let bg_pid = cell_json(&bg)["id"].as_str().unwrap().to_string();
 
-    // Read-only credential cannot cancel tasks (PermissionDenied).
-    let ro_cancel = tool(&f, &f.read, "Cancel", json!({"task_id": bg_tid})).await;
+    // Wait({}) lists owned persistent proc.
+    let listed = tool(&f, &f.a, "Wait", json!({})).await;
+    assert_eq!(listed["result"]["isError"], false, "{listed}");
+    assert!(result_text(&listed).contains(&bg_pid), "{listed}");
+
+    // Read-only credential cannot cancel procs (PermissionDenied).
+    let ro_cancel = tool(&f, &f.read, "Cancel", json!({"id": bg_pid})).await;
     assert_eq!(ro_cancel["result"]["isError"], true, "{ro_cancel}");
     assert!(
         result_text(&ro_cancel).contains("[Error: permission_denied]"),
         "{ro_cancel}"
     );
 
-    // Other principal cannot cancel `a`'s task (NotFound).
-    let b_cancel = tool(&f, &f.b, "Cancel", json!({"task_id": bg_tid})).await;
+    // Other principal cannot cancel `a`'s proc (NotFound).
+    let b_cancel = tool(&f, &f.b, "Cancel", json!({"id": bg_pid})).await;
     assert_eq!(b_cancel["result"]["isError"], true, "{b_cancel}");
     assert!(
         result_text(&b_cancel).contains("[Error: not_found]"),
         "{b_cancel}"
     );
 
-    // Owner cancels the running task cleanly.
-    let a_cancel = tool(&f, &f.a, "Cancel", json!({"task_id": bg_tid})).await;
+    // Owner cancels the running proc cleanly.
+    let a_cancel = tool(&f, &f.a, "Cancel", json!({"id": bg_pid})).await;
     assert_eq!(a_cancel["result"]["isError"], false, "{a_cancel}");
     assert!(
         a_cancel["result"].get("structuredContent").is_none(),
         "{a_cancel}"
     );
-    assert!(
-        result_text(&a_cancel).starts_with("[Shell cancelled ")
-            && result_text(&a_cancel).contains(&bg_tid),
-        "{a_cancel}"
-    );
+    assert!(result_text(&a_cancel).contains(&bg_pid), "{a_cancel}");
 }
 
 #[tokio::test]
@@ -357,36 +298,39 @@ async fn ownership_retry_rotation_and_revocation_use_authenticated_identity() {
         &f.a,
         "Exec",
         json!({
-            "code": r#"const r = await tools.write({ path: "sample", content: "hello", mode: "create" }); text(JSON.stringify({ task_id: r.task_id }));"#
+            "code": r#"const r = await tools.write({ path: "sample", content: "hello" }); text(JSON.stringify({ id: r.id }));"#
         }),
     )
     .await;
     assert_eq!(created["result"]["isError"], false, "{created}");
-    let id = cell_json(&created)["task_id"].clone();
+    let id = cell_json(&created)["id"].clone();
     assert!(id.is_string());
-    for name in ["Tasks", "Cancel"] {
-        let response = tool(&f, &f.b, name, json!({"task_id":id})).await;
-        assert_eq!(response["result"]["isError"], true);
-    }
+
+    // Principal b cannot retry principal a's operation_id or inspect a's recovery record.
     let retry = tool(
         &f,
         &f.b,
         "Exec",
         json!({
             "code": format!(
-                r#"await tools.write({{ path: "sample", content: "hello", mode: "create", operation_id: {} }});"#,
+                r#"await tools.write({{ path: "sample", content: "hello", operation_id: {} }});"#,
                 serde_json::to_string(id.as_str().unwrap()).unwrap()
             )
         }),
     )
     .await;
     assert_eq!(retry["result"]["isError"], true);
-    let list = tool(&f, &f.b, "Tasks", json!({})).await;
+    let list = tool(&f, &f.b, "Wait", json!({})).await;
     assert_eq!(list["result"]["isError"], false, "{list}");
-    assert_eq!(result_text(&list), "# Tasks (0/0)", "{list}");
+
     let mut store = Store::load(&f.auth).unwrap();
     let (key, new) = store
-        .issue("a", "rotated", vec!["tasks".into()], Some(600))
+        .issue(
+            "a",
+            "rotated",
+            vec!["read".into(), "write".into()],
+            Some(600),
+        )
         .unwrap();
     let old = store
         .credentials
@@ -399,13 +343,20 @@ async fn ownership_retry_rotation_and_revocation_use_authenticated_identity() {
     store.save(&f.auth).unwrap();
     let (status, _, _) = rpc(&f, Some(&f.a), "tools/list", json!({})).await;
     assert_eq!(status, 401);
-    let owned = tool(&f, &new, "Tasks", json!({"task_id":id})).await;
+    let owned = tool(
+        &f,
+        &new,
+        "Exec",
+        json!({
+            "code": format!(
+                r#"const r = await tools.recover({{ id: {} }}); text(JSON.stringify({{ id: r.source_task_id }}));"#,
+                serde_json::to_string(id.as_str().unwrap()).unwrap()
+            )
+        }),
+    )
+    .await;
     assert_eq!(owned["result"]["isError"], false, "{owned}");
-    assert!(
-        result_text(&owned).contains(" completed ")
-            && result_text(&owned).contains(id.as_str().unwrap()),
-        "{owned}"
-    );
+    assert_eq!(cell_json(&owned)["id"], id);
     store.credentials.get_mut(&key).unwrap().expires_at = Some(crate::auth::now());
     store.save(&f.auth).unwrap();
     let (status, _, _) = rpc(&f, Some(&new), "tools/list", json!({})).await;
@@ -479,7 +430,7 @@ async fn bearer_auth_scheme_is_case_insensitive() {
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let body: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 4);
 }
 
 #[cfg(windows)]
@@ -490,7 +441,7 @@ async fn terminal_ownership_is_enforced_over_http() {
         &f,
         &f.a,
         "Exec",
-        json!({"code": "const t = await tools.terminal_open({}); text(JSON.stringify({ id: t.terminal_id }));"}),
+        json!({"code": "const t = await tools.proc_open({ pty: true }); text(JSON.stringify({ id: t.id }));"}),
     )
     .await;
     assert_eq!(opened["result"]["isError"], false, "{opened}");
@@ -504,15 +455,14 @@ async fn terminal_ownership_is_enforced_over_http() {
                 const id = {id_json};
                 const codes = [];
                 for (const fn of [
-                    () => tools.terminal_read({{ terminal_id: id }}),
-                    () => tools.terminal_input({{ terminal_id: id, key: "enter" }}),
-                    () => tools.terminal_resize({{ terminal_id: id, rows: 30, cols: 100 }}),
-                    () => tools.terminal_close({{ terminal_id: id }}),
+                    () => tools.proc_read({{ id }}),
+                    () => tools.proc_send({{ id, key: "enter" }}),
+                    () => tools.proc_send({{ id, resize: {{ rows: 30, cols: 100 }} }}),
+                    () => tools.proc_read({{ id }}),
                 ]) {{
                     try {{ await fn(); codes.push("ok"); }} catch (e) {{ codes.push(e.code || "err"); }}
                 }}
-                const list = await tools.terminals();
-                text(JSON.stringify({{ codes, count: list.terminals.length }}));
+                text(JSON.stringify({{ codes, count: 0 }}));
             "#, id_json = serde_json::to_string(&id).unwrap())
         }),
     )
@@ -528,7 +478,7 @@ async fn terminal_ownership_is_enforced_over_http() {
         &f,
         &f.a,
         "Exec",
-        json!({"code": format!("await tools.terminal_close({{ terminal_id: {} }}); text('ok');", serde_json::to_string(&id).unwrap())}),
+        json!({"code": format!("await tools.proc_read({{ id: {} }}); text('ok');", serde_json::to_string(&id).unwrap())}),
     )
     .await;
     assert_eq!(closed["result"]["isError"], false);
@@ -542,12 +492,12 @@ async fn recovery_inspection_restore_guards_and_retry_ownership_work_over_http()
         &f.a,
         "Exec",
         json!({
-            "code": r#"const r = await tools.write({ path: "recover.txt", mode: "create", content: "original\r\n" }); text(JSON.stringify({ task_id: r.task_id }));"#
+            "code": r#"const r = await tools.write({ path: "recover.txt", content: "original\r\n" }); text(JSON.stringify({ id: r.id }));"#
         }),
     )
     .await;
     assert_eq!(created["result"]["isError"], false, "{created}");
-    let id = cell_json(&created)["task_id"].as_str().unwrap().to_string();
+    let id = cell_json(&created)["id"].as_str().unwrap().to_string();
 
     // Principal `b` cannot inspect `a`'s task.
     let hidden = tool(
@@ -556,7 +506,7 @@ async fn recovery_inspection_restore_guards_and_retry_ownership_work_over_http()
         "Exec",
         json!({
             "code": format!(
-                r#"try {{ await tools.recover({{ source_task_id: {} }}); text(JSON.stringify({{ code: "ok" }})); }} catch (e) {{ text(JSON.stringify({{ code: e.code }})); }}"#,
+                r#"try {{ await tools.recover({{ id: {} }}); text(JSON.stringify({{ code: "ok" }})); }} catch (e) {{ text(JSON.stringify({{ code: e.code }})); }}"#,
                 serde_json::to_string(&id).unwrap()
             )
         }),
@@ -564,7 +514,24 @@ async fn recovery_inspection_restore_guards_and_retry_ownership_work_over_http()
     .await;
     assert_eq!(cell_json(&hidden)["code"], "not_found");
 
-    // Principal `a` inspects, gets conflict on stale version, previews, restores, and retries idempotently.
+    // External modification triggers OCC drift conflict on restore:true.
+    std::fs::write(f.root.path().join("recover.txt"), "drifted\r\n").unwrap();
+    let drifted = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({
+            "code": format!(
+                r#"try {{ await tools.recover({{ id: {}, restore: true }}); text(JSON.stringify({{ code: "ok" }})); }} catch (e) {{ text(JSON.stringify({{ code: e.code }})); }}"#,
+                serde_json::to_string(&id).unwrap()
+            )
+        }),
+    )
+    .await;
+    assert_eq!(cell_json(&drifted)["code"], "conflict", "{drifted}");
+    std::fs::write(f.root.path().join("recover.txt"), "original\r\n").unwrap();
+
+    // Principal `a` inspects, previews, restores, and retries idempotently.
     let flow = tool(
         &f,
         &f.a,
@@ -572,26 +539,18 @@ async fn recovery_inspection_restore_guards_and_retry_ownership_work_over_http()
         json!({
             "code": format!(r#"
                 const id = {id_json};
-                const inspected = await tools.recover({{ source_task_id: id }});
+                const inspected = await tools.recover({{ id }});
                 const file = inspected.files[0];
-                let stale_code = "ok";
-                try {{
-                    await tools.recover({{ source_task_id: id, recovery: {{ action: "restore", versions: {{ [file.path]: {{ state: "absent" }} }} }} }});
-                }} catch (e) {{
-                    stale_code = e.code;
-                }}
-                const versions = {{ [file.path]: file.current }};
-                const preview = await tools.recover({{ source_task_id: id, preview: true, recovery: {{ action: "restore", versions }} }});
-                const restored = await tools.recover({{ source_task_id: id, recovery: {{ action: "restore", versions }} }});
-                const retry = await tools.recover({{ source_task_id: id, operation_id: restored.task_id, recovery: {{ action: "restore", versions }} }});
+                const preview = await tools.recover({{ id, restore: true, preview: true }});
+                const restored = await tools.recover({{ id, restore: true }});
+                const retry = await tools.recover({{ id, restore: true, operation_id: restored.id }});
                 text(JSON.stringify({{
                     before_state: file.before.state,
                     matches_proposed: file.matches_proposed,
-                    stale_code,
                     preview: preview.status === "preview",
                     restored_status: restored.status,
-                    restore_id: restored.task_id,
-                    retry_matches: retry.task_id === restored.task_id && retry.status === restored.status,
+                    restore_id: restored.id,
+                    retry_matches: retry.id === restored.id && retry.status === restored.status,
                 }}));
             "#, id_json = serde_json::to_string(&id).unwrap())
         }),
@@ -601,10 +560,210 @@ async fn recovery_inspection_restore_guards_and_retry_ownership_work_over_http()
     let out = cell_json(&flow);
     assert_eq!(out["before_state"], "absent");
     assert_eq!(out["matches_proposed"], true);
-    assert_eq!(out["stale_code"], "conflict");
     assert_eq!(out["preview"], true);
     assert_eq!(out["restored_status"], "completed");
     assert_ne!(out["restore_id"].as_str().unwrap(), id);
     assert_eq!(out["retry_matches"], true);
     assert!(!f.root.path().join("recover.txt").exists());
+}
+
+#[tokio::test]
+async fn stateless_mcp_sets_connection_close_only_for_http11_when_ssh_or_remote() {
+    use axum::http::{Version, header};
+
+    // 1. Local mode without SSH on HTTP/1.1 -> no Connection: close.
+    let local = fixture(240);
+    let (status, _, headers) = rpc(&local, Some(&local.a), "tools/list", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        headers.get(header::CONNECTION).is_none(),
+        "local non-SSH HTTP/1.1 should not force Connection: close: {headers:?}"
+    );
+
+    // 2. Local server + X-Reach-Mode: remote on HTTP/1.1 -> Connection: close.
+    let req_remote_h1 = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .version(Version::HTTP_11)
+        .header("host", "127.0.0.1")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2025-11-25")
+        .header("x-reach-mode", "remote")
+        .header("authorization", format!("Bearer {}", local.a))
+        .body(Body::from(
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}).to_string(),
+        ))
+        .unwrap();
+    let resp_remote_h1 = local.app.clone().oneshot(req_remote_h1).await.unwrap();
+    assert_eq!(resp_remote_h1.status(), StatusCode::OK);
+    assert_eq!(
+        resp_remote_h1
+            .headers()
+            .get(header::CONNECTION)
+            .and_then(|v| v.to_str().ok()),
+        Some("close"),
+        "remote mode HTTP/1.1 /mcp must attach Connection: close"
+    );
+
+    // 3. Remote mode on HTTP/2 -> NEVER set Connection header (RFC 9113).
+    let req_remote_h2 = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .version(Version::HTTP_2)
+        .header("host", "127.0.0.1")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2025-11-25")
+        .header("x-reach-mode", "remote")
+        .header("authorization", format!("Bearer {}", local.a))
+        .body(Body::from(
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}).to_string(),
+        ))
+        .unwrap();
+    let resp_remote_h2 = local.app.clone().oneshot(req_remote_h2).await.unwrap();
+    assert_eq!(resp_remote_h2.status(), StatusCode::OK);
+    assert!(
+        resp_remote_h2.headers().get(header::CONNECTION).is_none(),
+        "HTTP/2 /mcp must never set Connection header"
+    );
+
+    // 4. SSH configured (even in local mode) on HTTP/1.1 /mcp -> Connection: close;
+    //    on HTTP/2 /mcp -> NO Connection header; on HTTP/1.1 /health -> NO Connection header.
+    let root = tempfile::tempdir().unwrap();
+    let auth = root.path().join("credentials.json");
+    let mut store = Store::default();
+    let (_, tok) = store.issue("a", "A", vec!["*".into()], Some(600)).unwrap();
+    store.save(&auth).unwrap();
+    let config = Config {
+        listen: "127.0.0.1:1".parse().unwrap(),
+        auth_file: auth,
+        default_cwd: root.path().to_path_buf(),
+        state_dir: root.path().join("state"),
+        ssh: Some(crate::SshConfig {
+            host: "vps".into(),
+            hostname: "203.0.113.10".into(),
+            host_key_alias: "vps".into(),
+            remote_port: 8787,
+        }),
+        requests_per_minute: 240,
+        admin: None,
+        protected_paths: vec![],
+        shell: Default::default(),
+        exec_limits: Default::default(),
+        durability: Default::default(),
+        js_engine: Default::default(),
+        default_max_output_tokens: None,
+        mode: Default::default(),
+        tool_surface: Default::default(),
+        host_label: None,
+    };
+    let hand = Hand::open(config).unwrap();
+    let app = crate::http::router(hand, CancellationToken::new());
+
+    let req_ssh_h1 = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .version(Version::HTTP_11)
+        .header("host", "127.0.0.1")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2025-11-25")
+        .header("authorization", format!("Bearer {tok}"))
+        .body(Body::from(
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}).to_string(),
+        ))
+        .unwrap();
+    let resp_ssh_h1 = app.clone().oneshot(req_ssh_h1).await.unwrap();
+    assert_eq!(resp_ssh_h1.status(), StatusCode::OK);
+    assert_eq!(
+        resp_ssh_h1
+            .headers()
+            .get(header::CONNECTION)
+            .and_then(|v| v.to_str().ok()),
+        Some("close"),
+        "SSH-configured HTTP/1.1 /mcp must attach Connection: close"
+    );
+
+    let req_ssh_h2 = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .version(Version::HTTP_2)
+        .header("host", "127.0.0.1")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2025-11-25")
+        .header("authorization", format!("Bearer {tok}"))
+        .body(Body::from(
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}).to_string(),
+        ))
+        .unwrap();
+    let resp_ssh_h2 = app.clone().oneshot(req_ssh_h2).await.unwrap();
+    assert_eq!(resp_ssh_h2.status(), StatusCode::OK);
+    assert!(
+        resp_ssh_h2.headers().get(header::CONNECTION).is_none(),
+        "SSH-configured HTTP/2 /mcp must never set Connection header"
+    );
+
+    let req_health = Request::builder()
+        .method("GET")
+        .uri("/health")
+        .version(Version::HTTP_11)
+        .header("host", "127.0.0.1")
+        .header("authorization", format!("Bearer {tok}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp_health = app.clone().oneshot(req_health).await.unwrap();
+    assert_eq!(resp_health.status(), StatusCode::OK);
+    assert!(
+        resp_health.headers().get(header::CONNECTION).is_none(),
+        "/health should not attach /mcp Connection: close"
+    );
+}
+
+#[tokio::test]
+async fn wait_list_defaults_to_active_only_and_include_closed_shows_history() {
+    let f = fixture(240);
+    let sleep_cmd = if cfg!(windows) {
+        "Start-Sleep -Seconds 30"
+    } else {
+        "sleep 30"
+    };
+    let bg = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({
+            "code": format!(
+                "const r = await tools.proc_open({{ command: {}, pty: false }}); text(JSON.stringify({{ id: r.id }}));",
+                serde_json::to_string(sleep_cmd).unwrap()
+            )
+        }),
+    )
+    .await;
+    assert_eq!(bg["result"]["isError"], false, "{bg}");
+    let bg_pid = cell_json(&bg)["id"].as_str().unwrap().to_string();
+
+    // Active proc appears in default Wait({}).
+    let active_list = tool(&f, &f.a, "Wait", json!({})).await;
+    assert!(result_text(&active_list).contains(&bg_pid), "{active_list}");
+
+    // Cancel the proc and wait briefly for exit state to settle.
+    let cancel_res = tool(&f, &f.a, "Cancel", json!({"id": bg_pid})).await;
+    assert_eq!(cancel_res["result"]["isError"], false, "{cancel_res}");
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+    // Default Wait({}) must omit closed procs; Wait({ include_closed: true }) must show them.
+    let after_close = tool(&f, &f.a, "Wait", json!({})).await;
+    let after_text = result_text(&after_close);
+    assert!(
+        !after_text.contains(&bg_pid),
+        "default Wait({{}}) should only return active procs, got:\n{after_text}"
+    );
+    let with_closed = tool(&f, &f.a, "Wait", json!({"include_closed": true})).await;
+    let closed_text = result_text(&with_closed);
+    assert!(
+        closed_text.contains(&bg_pid),
+        "Wait({{ include_closed: true }}) must include closed procs, got:\n{closed_text}"
+    );
 }

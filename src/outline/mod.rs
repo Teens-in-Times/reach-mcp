@@ -46,6 +46,27 @@ impl ParsedOutline {
     }
 }
 
+pub fn is_supported_path(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let builtin = matches!(ext.as_str(), "md" | "markdown" | "toml");
+    #[cfg(feature = "ast")]
+    {
+        builtin
+            || matches!(
+                ext.as_str(),
+                "rs" | "py" | "pyi" | "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs"
+            )
+    }
+    #[cfg(not(feature = "ast"))]
+    {
+        builtin
+    }
+}
+
 pub fn extract(path: &Path, source: &str) -> Result<ParsedOutline> {
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let ext = path

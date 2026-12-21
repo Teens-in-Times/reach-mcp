@@ -234,6 +234,7 @@ fn execute_single_update(
                             path: change.path.clone(),
                             before: Some(after.to_vec()),
                             after: Some(before.to_vec()),
+                            matched_by: None,
                         };
                         let mut h = Some(Locked::open(&revert)?);
                         let mut _m = false;
@@ -280,6 +281,7 @@ fn execute_single_create(
                             path: change.path.clone(),
                             before: Some(after.to_vec()),
                             after: None,
+                            matched_by: None,
                         };
                         let mut h = Locked::open(&revert)?;
                         h.discard_created(strict)

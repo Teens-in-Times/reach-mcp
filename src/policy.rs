@@ -46,7 +46,7 @@ fn is_verbatim_path(path: &Path) -> bool {
     )
 }
 
-fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+pub(crate) fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

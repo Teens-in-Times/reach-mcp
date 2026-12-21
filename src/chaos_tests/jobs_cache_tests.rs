@@ -146,6 +146,7 @@ fn snapshot_cache_latest_survives_full_bytes_lru_eviction() {
 #[test]
 fn snapshot_cache_latest_per_owner_cap_and_isolation_property() {
     let dir = tempfile::tempdir().expect("tempdir creation failed");
+    let dir_canon = std::fs::canonicalize(dir.path()).expect("canonicalize tempdir");
     let seed = 0x2026_1220_0005_0001u64;
     let mut rng = Rng::new(seed);
     let cache = SnapshotCache::default();
@@ -155,7 +156,7 @@ fn snapshot_cache_latest_per_owner_cap_and_isolation_property() {
     // Seed owner_b with a small baseline that must remain untouched by owner_a's flood.
     let mut owner_b_entries = Vec::new();
     for iter in 0..16usize {
-        let path = dir.path().join(format!("beta_{iter}.txt"));
+        let path = dir_canon.join(format!("beta_{iter}.txt"));
         let (_, sha) = make_snapshot_bytes(seed, owner_b, iter, 0);
         cache.record_read_sha256_canonical(owner_b, &path, &sha);
         owner_b_entries.push((path, sha));
@@ -165,7 +166,7 @@ fn snapshot_cache_latest_per_owner_cap_and_isolation_property() {
     let active_count = 8usize;
     let mut active_paths = Vec::new();
     for iter in 0..active_count {
-        let path = dir.path().join(format!("active_a_{iter}.txt"));
+        let path = dir_canon.join(format!("active_a_{iter}.txt"));
         let (bytes, sha) = make_snapshot_bytes(seed, owner_a, iter, 0);
         cache.insert_canonical(owner_a, &path, &sha, bytes);
         active_paths.push((path, sha));
@@ -175,7 +176,7 @@ fn snapshot_cache_latest_per_owner_cap_and_isolation_property() {
     let total_alpha = SNAPSHOT_MAX_LATEST_PER_OWNER + 128;
     let mut all_alpha = active_paths.clone();
     for iter in active_count..total_alpha {
-        let path = dir.path().join(format!("alpha_occ_{iter}.txt"));
+        let path = dir_canon.join(format!("alpha_occ_{iter}.txt"));
         let (_, sha) = make_snapshot_bytes(seed, owner_a, iter, 0);
         if rng.gen_bool(1, 2) {
             cache.record_read_sha256_canonical(owner_a, &path, &sha);
@@ -223,7 +224,7 @@ fn snapshot_cache_latest_per_owner_cap_and_isolation_property() {
     }
 
     // Invalidating owner_a's path must not affect owner_b's latest SHA for the same path.
-    let shared_path = dir.path().join("shared_occ.txt");
+    let shared_path = dir_canon.join("shared_occ.txt");
     let sha_a = hash(b"owner_a_content");
     let sha_b = hash(b"owner_b_content");
     cache.record_read_sha256_canonical(owner_a, &shared_path, &sha_a);
@@ -247,13 +248,14 @@ fn snapshot_cache_latest_per_owner_cap_and_isolation_property() {
 #[test]
 fn snapshot_cache_concurrent_interleavings_preserve_monotonicity_and_caps() {
     let dir = tempfile::tempdir().expect("tempdir creation failed");
+    let dir_canon = std::fs::canonicalize(dir.path()).expect("canonicalize tempdir");
     let base_seed = 0xcafe_babe_0005_0002u64;
     let cache = Arc::new(SnapshotCache::default());
     let owners = ["alice", "bob", "carol"];
     let path_count = 96usize;
     let paths: Arc<Vec<PathBuf>> = Arc::new(
         (0..path_count)
-            .map(|i| dir.path().join(format!("conc_{i}.rs")))
+            .map(|i| dir_canon.join(format!("conc_{i}.rs")))
             .collect(),
     );
 
@@ -270,7 +272,7 @@ fn snapshot_cache_concurrent_interleavings_preserve_monotonicity_and_caps() {
 
     // Dedicated monotonic single-writer path per owner.
     let mono_owner = "monotonic_writer";
-    let mono_path = Arc::new(dir.path().join("monotonic.txt"));
+    let mono_path = Arc::new(dir_canon.join("monotonic.txt"));
     let mono_shas: Arc<Vec<String>> = Arc::new(
         (0..200usize)
             .map(|v| hash(format!("mono_v={v}").as_bytes()))

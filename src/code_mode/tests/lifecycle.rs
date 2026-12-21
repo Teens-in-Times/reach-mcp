@@ -28,7 +28,7 @@ async fn yield_wait_uniform_error_and_exit_preserve_store() {
                     text("step2");
                 "#
                 .into(),
-                yield_time_ms: Some(5000),
+                yield_ms: Some(5000),
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -50,9 +50,10 @@ async fn yield_wait_uniform_error_and_exit_preserve_store() {
         .wait(
             &other,
             WaitArgs {
-                cell_id: "cell-doesnotexist".into(),
-                yield_time_ms: Some(100),
+                id: Some("cell-doesnotexist".into()),
+                wait_ms: Some(100),
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -66,9 +67,10 @@ async fn yield_wait_uniform_error_and_exit_preserve_store() {
         .wait(
             &p,
             WaitArgs {
-                cell_id: first.cell_id,
-                yield_time_ms: Some(5000),
+                id: Some(first.cell_id),
+                wait_ms: Some(5000),
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -93,7 +95,7 @@ async fn yield_wait_uniform_error_and_exit_preserve_store() {
                     text("after");
                 "#
                 .into(),
-                yield_time_ms: None,
+                yield_ms: None,
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -113,7 +115,7 @@ async fn yield_wait_uniform_error_and_exit_preserve_store() {
             true,
             ExecArgs {
                 code: r#"text(load("early"));"#.into(),
-                yield_time_ms: None,
+                yield_ms: None,
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -142,10 +144,8 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
             p.clone(),
             false,
             ExecArgs {
-                code: format!(
-                    r#"await tools.shell({{ command: {sleep_cmd:?}, operation_id: null, wait_seconds: 30 }});"#
-                ),
-                yield_time_ms: Some(300),
+                code: format!(r#"await tools.shell({{ command: {sleep_cmd:?}, timeout_s: 30 }});"#),
+                yield_ms: Some(300),
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -181,7 +181,7 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
             true,
             ExecArgs {
                 code: "while (true) {}".into(),
-                yield_time_ms: Some(300_000),
+                yield_ms: Some(300_000),
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -218,12 +218,12 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
                 code: format!(
                     r#"
                         yield_control();
-                        tools.shell({{ command: {sleep_cmd:?}, wait_seconds: 30 }});
+                        tools.sh({{ command: {sleep_cmd:?}, timeout_s: 30 }});
                         await new Promise(r => setTimeout(r, 300));
                         text("done_without_await");
                     "#
                 ),
-                yield_time_ms: Some(5000),
+                yield_ms: Some(5000),
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -249,9 +249,10 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
         .wait(
             &p,
             WaitArgs {
-                cell_id: faf.cell_id,
-                yield_time_ms: Some(1000),
+                id: Some(faf.cell_id),
+                wait_ms: Some(1000),
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -269,7 +270,7 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
             true,
             ExecArgs {
                 code: r#"text({ toJSON() { exit(); return "late"; } });"#.into(),
-                yield_time_ms: None,
+                yield_ms: None,
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -286,8 +287,8 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
         .hand
         .execute_for_cancellable(
             &p,
-            "Shell",
-            serde_json::json!({ "command": sleep_cmd, "wait_seconds": 30 }),
+            "Sh",
+            serde_json::json!({ "command": sleep_cmd, "timeout_s": 30 }),
             cancel_flag,
             None,
             None,
@@ -427,15 +428,14 @@ async fn phase2_shell_wait_inheritance_background_footnote_and_config_default_to
         "explicit max_output_tokens=1000 should override config default"
     );
 
-    // 2. Shell wait_seconds inheritance from yield_time_ms + background footnote
+    // 2. v2.0 `sh` always awaits completion cleanly (no background footnote) and yields cleanly on slow runs.
     let env = TestEnv::new();
     let p = env.issue("shell_p2", &["*"]);
 
     #[cfg(unix)]
-    let sleep_2s = r#"await tools.shell({ argv: ["sh", "-c", "sleep 2; echo done_ok"] })"#;
+    let sleep_2s = r#"await tools.sh({ argv: ["sh", "-c", "sleep 1; echo done_ok"] })"#;
     #[cfg(windows)]
-    let sleep_2s =
-        r#"await tools.shell({ command: "Start-Sleep -Seconds 2; Write-Output done_ok" })"#;
+    let sleep_2s = r#"await tools.sh({ command: "Start-Sleep -Seconds 1; Write-Output done_ok" })"#;
 
     let completed = env
         .hand
@@ -445,136 +445,22 @@ async fn phase2_shell_wait_inheritance_background_footnote_and_config_default_to
             p.clone(),
             false,
             ExecArgs {
-                code: format!(
-                    "const r = {sleep_2s}; text(r.status, r.exit_code, r.stdout?.trim());"
-                ),
-                yield_time_ms: Some(6500),
+                code: format!("const r = {sleep_2s}; text(r.exit_code, r.stdout?.trim());"),
+                yield_ms: Some(6500),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
-    assert_eq!(completed.status, CellStatus::Completed);
+    assert_eq!(completed.status, CellStatus::Completed, "{completed:?}");
     let (rendered_ok, _) = completed.render();
     assert!(
-        rendered_ok.contains("exited 0 done_ok"),
-        "expected inherited wait_seconds to wait >2s and complete: {rendered_ok}"
+        rendered_ok.contains("0 done_ok"),
+        "expected sh to await completion: {rendered_ok}"
     );
     assert!(
         !rendered_ok.contains("[note: Shell task"),
-        "completed shell should have 0-byte footnote overhead: {rendered_ok}"
-    );
-
-    #[cfg(unix)]
-    let slow_cmd =
-        r#"await tools.shell({ argv: ["sh", "-c", "sleep 5; echo late"], wait_seconds: 1 })"#;
-    #[cfg(windows)]
-    let slow_cmd = r#"await tools.shell({ command: "Start-Sleep -Seconds 5; Write-Output late", wait_seconds: 1 })"#;
-
-    let bg = env
-        .hand
-        .code_mode
-        .execute(
-            Arc::new(env.hand.clone()),
-            p.clone(),
-            false,
-            ExecArgs {
-                code: format!("const r = {slow_cmd}; text('st=' + r.status);"),
-                yield_time_ms: Some(5000),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(bg.status, CellStatus::Completed);
-    let (rendered_bg, _) = bg.render();
-    assert!(rendered_bg.contains("st=running"), "{rendered_bg}");
-    assert!(
-        rendered_bg.contains("[note: Shell task ")
-            && rendered_bg
-                .contains("is still running in background; inspect via Tasks({ task_id: \""),
-        "expected background shell footnote: {rendered_bg}"
-    );
-
-    // If the same cell cancels the background shell task, the footnote is NOT appended.
-    let cancelled_bg = env
-        .hand
-        .code_mode
-        .execute(
-            Arc::new(env.hand.clone()),
-            p.clone(),
-            false,
-            ExecArgs {
-                code: format!("const r = {slow_cmd}; await tools.cancel({{ task_id: r.task_id }}); text('cancelled');"),
-                yield_time_ms: Some(5000),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(cancelled_bg.status, CellStatus::Completed);
-    let (rendered_cancel, _) = cancelled_bg.render();
-    assert!(
-        !rendered_cancel.contains("[note: Shell task"),
-        "cancelled shell should not emit background footnote: {rendered_cancel}"
-    );
-
-    // If a cell fails after starting a background shell, it still emits the background footnote.
-    let failed_bg = env
-        .hand
-        .code_mode
-        .execute(
-            Arc::new(env.hand.clone()),
-            p.clone(),
-            false,
-            ExecArgs {
-                code: format!("const r = {slow_cmd}; throw new Error('boom');"),
-                yield_time_ms: Some(5000),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(failed_bg.status, CellStatus::Failed);
-    let (rendered_fail, _) = failed_bg.render();
-    assert!(
-        rendered_fail.contains("[note: Shell task ")
-            && rendered_fail.contains("is still running in background"),
-        "failed cell should still report running background shell: {rendered_fail}"
-    );
-
-    // If a background shell finishes naturally before the cell completes (without being polled),
-    // the footnote reports `finished in background` rather than stale `is still running`.
-    #[cfg(unix)]
-    let quick_bg_cmd = r#"await tools.shell({ argv: ["sh", "-c", "sleep 0.2; echo quick_done"], wait_seconds: 0 })"#;
-    #[cfg(windows)]
-    let quick_bg_cmd = r#"await tools.shell({ command: "Start-Sleep -Milliseconds 200; Write-Output quick_done", wait_seconds: 0 })"#;
-
-    #[cfg(unix)]
-    let quick_bg_wait_ms = 1200;
-    #[cfg(windows)]
-    let quick_bg_wait_ms = 3000;
-
-    let finished_bg = env
-        .hand
-        .code_mode
-        .execute(
-            Arc::new(env.hand.clone()),
-            p.clone(),
-            false,
-            ExecArgs {
-                code: format!("const r = {quick_bg_cmd}; await new Promise(res => setTimeout(res, {quick_bg_wait_ms})); text('done');"),
-                yield_time_ms: Some(8000),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(finished_bg.status, CellStatus::Completed);
-    let (rendered_fin, _) = finished_bg.render();
-    assert!(
-        rendered_fin.contains("finished in background; inspect via Tasks({ task_id: \""),
-        "expected accurate finished-in-background footnote: {rendered_fin}"
+        "completed sh should have 0-byte footnote overhead: {rendered_ok}"
     );
 }
 
@@ -583,6 +469,7 @@ fn p1_16_reply_failure_meta_terminal_replies_and_fallbacks() {
     let make_record =
         |state: crate::terminal::State, error: Option<Failure>| crate::terminal::Record {
             terminal_id: uuid::Uuid::nil(),
+            pty: true,
             owner: "test".into(),
             cwd: PathBuf::from("/tmp"),
             program: "sh".into(),
@@ -600,11 +487,13 @@ fn p1_16_reply_failure_meta_terminal_replies_and_fallbacks() {
             fingerprint: String::new(),
             close_reason: None,
             caller_id: false,
+            screen: None,
+            stream: None,
         };
 
     let sample_err = Failure::new(Code::Internal, "no pty", "Install a PTY backend.");
     assert_eq!(
-        reply_failure_meta(&crate::results::Reply::TerminalOpen(make_record(
+        reply_failure_meta(&crate::results::Reply::ProcOpen(make_record(
             crate::terminal::State::Interrupted,
             Some(sample_err.clone()),
         ))),
@@ -613,39 +502,27 @@ fn p1_16_reply_failure_meta_terminal_replies_and_fallbacks() {
             Some("Install a PTY backend.".to_string())
         )
     );
+    // Crash-recovered Interrupted proc with error == None falls back to "interrupted".
     assert_eq!(
-        reply_failure_meta(&crate::results::Reply::TerminalClose(make_record(
-            crate::terminal::State::Interrupted,
-            Some(sample_err.clone()),
-        ))),
-        (
-            Some("internal".to_string()),
-            Some("Install a PTY backend.".to_string())
-        )
-    );
-    // Crash-recovered Interrupted terminal with error == None falls back to "interrupted".
-    assert_eq!(
-        reply_failure_meta(&crate::results::Reply::TerminalOpen(make_record(
+        reply_failure_meta(&crate::results::Reply::ProcOpen(make_record(
             crate::terminal::State::Interrupted,
             None,
         ))),
         (Some("interrupted".to_string()), None)
     );
+    // ProcSend with explicit error vs Delivery::Unknown fallback.
     assert_eq!(
-        reply_failure_meta(&crate::results::Reply::TerminalClose(make_record(
-            crate::terminal::State::Interrupted,
-            None,
-        ))),
-        (Some("interrupted".to_string()), None)
-    );
-    // TerminalInput with explicit error vs Delivery::Unknown fallback.
-    assert_eq!(
-        reply_failure_meta(&crate::results::Reply::TerminalInput(
-            crate::terminal::InputReceipt {
-                terminal_id: uuid::Uuid::nil(),
-                input_id: uuid::Uuid::nil(),
-                delivery: crate::terminal::Delivery::Unknown,
+        reply_failure_meta(&crate::results::Reply::ProcSend(
+            crate::terminal::SendReceipt {
+                id: format!("p_{}", uuid::Uuid::nil()),
+                delivery: Some(crate::terminal::Delivery::Unknown),
+                resized: false,
+                eof_sent: false,
                 error: Some(sample_err),
+                state: None,
+                exit_code: None,
+                screen: None,
+                stream: None,
             }
         )),
         (
@@ -654,12 +531,17 @@ fn p1_16_reply_failure_meta_terminal_replies_and_fallbacks() {
         )
     );
     assert_eq!(
-        reply_failure_meta(&crate::results::Reply::TerminalInput(
-            crate::terminal::InputReceipt {
-                terminal_id: uuid::Uuid::nil(),
-                input_id: uuid::Uuid::nil(),
-                delivery: crate::terminal::Delivery::Unknown,
+        reply_failure_meta(&crate::results::Reply::ProcSend(
+            crate::terminal::SendReceipt {
+                id: format!("p_{}", uuid::Uuid::nil()),
+                delivery: Some(crate::terminal::Delivery::Unknown),
+                resized: false,
+                eof_sent: false,
                 error: None,
+                state: None,
+                exit_code: None,
+                screen: None,
+                stream: None,
             }
         )),
         (Some("delivery_unknown".to_string()), None)
@@ -695,7 +577,7 @@ async fn p2_15_quickjs_yield_control_inside_timer_after_sync_yield() {
                     });
                 "#
                 .into(),
-                yield_time_ms: Some(2000),
+                yield_ms: Some(2000),
                 ..Default::default()
             },
         )
@@ -711,9 +593,10 @@ async fn p2_15_quickjs_yield_control_inside_timer_after_sync_yield() {
         .wait(
             &p,
             WaitArgs {
-                cell_id: first.cell_id.clone(),
-                yield_time_ms: Some(2000),
+                id: Some(first.cell_id.clone()),
+                wait_ms: Some(2000),
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -732,9 +615,10 @@ async fn p2_15_quickjs_yield_control_inside_timer_after_sync_yield() {
         .wait(
             &p,
             WaitArgs {
-                cell_id: first.cell_id,
-                yield_time_ms: Some(2000),
+                id: Some(first.cell_id),
+                wait_ms: Some(2000),
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -761,11 +645,12 @@ fn p2_17_ts_schema_alignment_for_recover_info_shell_mut() {
         .find(|s| s.op_name == "Recover")
         .expect("Recover spec");
     assert!(
-        recover.ts_signature.contains(
-            "MutRes|{source_task_id:string;files:{path:string;before:any;proposed:any;current:any;matches_before:boolean;matches_proposed:boolean}[];recorded_receipt?:any}"
-        ),
-        "unexpected Recover TS: {}",
-        recover.ts_signature
+        recover.ts_signature.contains("recover(")
+            && recover.ts_signature.contains("MutRes")
+            && recover.full_ts_signature.contains("restore?:boolean"),
+        "unexpected Recover TS: {} / {}",
+        recover.ts_signature,
+        recover.full_ts_signature
     );
 
     let info = specs
@@ -774,9 +659,9 @@ fn p2_17_ts_schema_alignment_for_recover_info_shell_mut() {
         .expect("Info spec");
     for needle in [
         "stateless_http:boolean",
-        "alternate_screen:boolean",
-        "process_tree_owned_before_start:boolean",
-        "error?:string",
+        "js_engine:string",
+        "pty:boolean",
+        "terminal_backend:",
     ] {
         assert!(
             info.ts_signature.contains(needle),
@@ -786,33 +671,21 @@ fn p2_17_ts_schema_alignment_for_recover_info_shell_mut() {
     }
 
     let exec_desc = render_tool_description("Exec", &specs, false);
-    let shell_line = exec_desc
+    let sh_line = exec_desc
         .lines()
         .find(|l| l.starts_with("type ShellRes="))
         .expect("ShellRes line");
     assert!(
-        shell_line.contains("status:\"queued\"|\"running\"|\"exited\";"),
-        "ShellRes status should be narrowed: {shell_line}"
+        sh_line.contains("exit_code?:number;") && sh_line.contains("spill_key?:string"),
+        "ShellRes should declare v2.0 shape: {sh_line}"
     );
-    for forbidden in ["\"timed_out\"", "\"cancelled\"", "\"failed\""] {
-        assert!(
-            !shell_line.contains(forbidden),
-            "ShellRes must not contain {forbidden}: {shell_line}"
-        );
-    }
 
     let mut_line = exec_desc
         .lines()
         .find(|l| l.starts_with("type MutRes="))
         .expect("MutRes line");
     assert!(
-        mut_line.contains("status:\"preview\"|\"queued\"|\"running\"|\"completed\";"),
-        "MutRes status should be narrowed: {mut_line}"
+        mut_line.contains("status:string;") && mut_line.contains("id?:string;"),
+        "MutRes should declare v2.0 shape: {mut_line}"
     );
-    for forbidden in ["\"failed\"", "\"cancelled\""] {
-        assert!(
-            !mut_line.contains(forbidden),
-            "MutRes must not contain {forbidden}: {mut_line}"
-        );
-    }
 }

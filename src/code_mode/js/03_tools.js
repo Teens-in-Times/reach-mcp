@@ -1,10 +1,9 @@
-  // Deterministic `tools` Proxy (single-arg shortcuts + unknown-tool guidance) and `inDir(dir)`.
+  // Deterministic `tools` Proxy (single-arg shortcuts, v2.0 migration hints, Lean Layer 2 formatter) and `inDir(dir)`.
   const WINDOWS_ABS_RE = /^[A-Za-z]:[\\/]/;
   const FILE_URI_RE = /^file:\/\//i;
   const MULTI_SLASH_RE = /\/{2,}/g;
   const CWD_TOOLS = new NativeSet([
     "read",
-    "read_many",
     "glob",
     "grep",
     "write",
@@ -13,10 +12,25 @@
     "delete",
     "rename",
     "shell",
-    "tasks",
     "recover",
-    "terminal_open",
+    "proc_open",
   ]);
+  const REMOVED_V1_HINTS = setPrototypeOf(
+    {
+      read_many: "tools.read_many was removed in v2.0. Use Promise.all(paths.map(p => tools.read(p))).",
+      poll: "tools.poll was removed in v2.0. tools.shell() awaits completion; for yielded cells or persistent procs use outer Wait({ id }) or tools.proc_read({ id }).",
+      tasks: "tools.tasks was removed in v2.0. Use outer Wait({}) to list active cells and persistent procs.",
+      cancel: "tools.cancel was removed in v2.0. Use outer Cancel({ id }) for yielded cells (c_*) or persistent procs (p_*).",
+      input: "tools.input was removed in v2.0. Pass stdin to tools.shell({ command, stdin }) or use tools.proc_send({ id, text }) on a persistent proc.",
+      terminal_open: "tools.terminal_open was removed in v2.0. Use tools.proc_open({ pty: true, ... }).",
+      terminal_read: "tools.terminal_read was removed in v2.0. Use tools.proc_read({ id, ... }).",
+      terminal_input: "tools.terminal_input was removed in v2.0. Use tools.proc_send({ id, text, key, wait_ms }).",
+      terminal_resize: "tools.terminal_resize was removed in v2.0. Use tools.proc_send({ id, resize: { cols, rows } }).",
+      terminal_close: "tools.terminal_close was removed in v2.0. Use outer Cancel({ id }).",
+      terminals: "tools.terminals was removed in v2.0. Use outer Wait({}) to list active cells and persistent procs.",
+    },
+    null,
+  );
   const TOOL_ALIASES = setPrototypeOf(
     {
       ls: ["read", "glob"],
@@ -39,7 +53,6 @@
       glob_files: ["glob"],
       globfiles: ["glob"],
       bash: ["shell"],
-      sh: ["shell"],
       exec: ["shell"],
       run: ["shell"],
       cmd: ["shell"],
@@ -63,6 +76,409 @@
     null,
   );
   const DIR_LIST_ALIASES = new NativeSet(["ls", "dir", "list", "readdir"]);
+
+  function own(obj, key) {
+    return obj && typeof obj === "object" && apply(hasOwn, obj, [key]) ? obj[key] : undefined;
+  }
+
+  function newArr() {
+    return setPrototypeOf([], null);
+  }
+
+  function pushNull(arr, val) {
+    arr[arr.length] = val;
+  }
+
+  function decodeBase64Utf8(b64) {
+    if (!b64) return "";
+    let bin;
+    try {
+      bin = atob(b64);
+    } catch (e) {
+      if (
+        e &&
+        e.name === "RangeError" &&
+        typeof e.message === "string" &&
+        apply(strIncludes, e.message, ["exceeds maximum length"])
+      ) {
+        return "[stream too large to decode]";
+      }
+      return b64;
+    }
+    const len = bin.length;
+    const chunks = newArr();
+    let buf = "";
+    let i = 0;
+    while (i < len) {
+      const b0 = apply(strCharCodeAt, bin, [i++]);
+      if (b0 < 0x80) {
+        buf += apply(strFromCharCode, NativeString, [b0]);
+      } else if ((b0 & 0xe0) === 0xc0 && i < len) {
+        const b1 = apply(strCharCodeAt, bin, [i]);
+        if ((b1 & 0xc0) === 0x80) {
+          i++;
+          const cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f);
+          buf += cp >= 0x80 ? apply(strFromCharCode, NativeString, [cp]) : "\uFFFD";
+        } else {
+          buf += "\uFFFD";
+        }
+      } else if ((b0 & 0xf0) === 0xe0 && i + 1 < len) {
+        const b1 = apply(strCharCodeAt, bin, [i]);
+        const b2 = apply(strCharCodeAt, bin, [i + 1]);
+        if ((b1 & 0xc0) === 0x80 && (b2 & 0xc0) === 0x80) {
+          i += 2;
+          const cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f);
+          buf += cp >= 0x800 && (cp < 0xd800 || cp > 0xdfff)
+            ? apply(strFromCharCode, NativeString, [cp])
+            : "\uFFFD";
+        } else {
+          buf += "\uFFFD";
+        }
+      } else if ((b0 & 0xf8) === 0xf0 && i + 2 < len) {
+        const b1 = apply(strCharCodeAt, bin, [i]);
+        const b2 = apply(strCharCodeAt, bin, [i + 1]);
+        const b3 = apply(strCharCodeAt, bin, [i + 2]);
+        if ((b1 & 0xc0) === 0x80 && (b2 & 0xc0) === 0x80 && (b3 & 0xc0) === 0x80) {
+          i += 3;
+          const cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
+          if (cp >= 0x10000 && cp <= 0x10ffff) {
+            const u = cp - 0x10000;
+            buf += apply(strFromCharCode, NativeString, [0xd800 | (u >> 10), 0xdc00 | (u & 0x3ff)]);
+          } else {
+            buf += "\uFFFD";
+          }
+        } else {
+          buf += "\uFFFD";
+        }
+      } else {
+        buf += "\uFFFD";
+      }
+      if (buf.length >= 4096) {
+        pushNull(chunks, buf);
+        buf = "";
+      }
+    }
+    if (chunks.length === 0) return buf;
+    if (buf.length > 0) pushNull(chunks, buf);
+    return apply(arrJoin, chunks, [""]);
+  }
+
+  function formatNativeToolResult(toolName, r) {
+    if (!r || typeof r !== "object") return undefined;
+    if (toolName === "shell") {
+      const flags = newArr();
+      const exitCode = own(r, "exit_code");
+      if (exitCode !== undefined && exitCode !== null) pushNull(flags, `exit ${exitCode}`);
+      if (own(r, "truncated") === true) pushNull(flags, "truncated");
+      const spillKey = own(r, "spill_key");
+      if (typeof spillKey === "string" && spillKey.length > 0) pushNull(flags, `spill=${spillKey}`);
+      let out = `[shell ${apply(arrJoin, flags, [" "])}]`;
+      const stdout = own(r, "stdout");
+      if (typeof stdout === "string" && stdout.length > 0) out += `\n${stdout}`;
+      const stderr = own(r, "stderr");
+      if (typeof stderr === "string" && stderr.length > 0) out += `\n[stderr]\n${stderr}`;
+      const errCtx = own(r, "error_context");
+      if (isArray(errCtx) && errCtx.length > 0) {
+        for (let i = 0; i < errCtx.length; i++) {
+          const ctx = errCtx[i];
+          if (ctx && typeof ctx === "object") {
+            const cPath = own(ctx, "path") || "";
+            const cLine = own(ctx, "line") || "";
+            const cSha = own(ctx, "sha256");
+            out += `\n[context ${cPath}:${cLine}${cSha ? ` (${cSha})` : ""}]`;
+            const cSnip = own(ctx, "snippet");
+            if (typeof cSnip === "string" && cSnip.length > 0) out += `\n${cSnip}`;
+          }
+        }
+      }
+      const hint = own(r, "hint");
+      if (typeof hint === "string" && hint.length > 0) out += `\n[hint] ${hint}`;
+      const err = own(r, "error");
+      const errMsg = own(err, "message");
+      if (typeof errMsg === "string" && errMsg.length > 0) out += `\n[error] ${errMsg}`;
+      return out;
+    }
+    if (toolName === "read") {
+      const rPath = own(r, "path") || "";
+      const rSha = own(r, "sha256");
+      const rText = own(r, "text");
+      if (typeof rText === "string") {
+        const meta = newArr();
+        if (rSha) pushNull(meta, rSha);
+        const nextOff = own(r, "next_offset");
+        if (typeof nextOff === "number") pushNull(meta, `next_offset=${nextOff}`);
+        if (own(r, "long_lines_truncated") === true) pushNull(meta, "long_lines_truncated");
+        const hdr = `${rPath}${meta.length > 0 ? ` (${apply(arrJoin, meta, [", "])})` : ""}`;
+        return `${hdr}\n${rText}`;
+      }
+      const rDiff = own(r, "diff");
+      if (typeof rDiff === "string") {
+        return `${rPath} [diff${rSha ? ` ${rSha}` : ""}]\n${rDiff}`;
+      }
+      if (own(r, "unchanged") === true) {
+        return `${rPath} [unchanged${rSha ? ` ${rSha}` : ""}]`;
+      }
+      if (own(r, "metadata_only") === true) {
+        const meta = newArr();
+        if (rSha) pushNull(meta, rSha);
+        const bytes = own(r, "bytes");
+        if (typeof bytes === "number") pushNull(meta, `${bytes}B`);
+        const totalLines = own(r, "total_lines");
+        if (typeof totalLines === "number") pushNull(meta, `${totalLines}L`);
+        const enc = own(r, "encoding");
+        if (enc) pushNull(meta, enc);
+        const le = own(r, "line_endings");
+        if (le) pushNull(meta, le);
+        return `${rPath} [metadata${meta.length > 0 ? ` ${apply(arrJoin, meta, [" "])}` : ""}]`;
+      }
+      const mimeType = own(r, "mime_type");
+      if (typeof mimeType === "string") {
+        const meta = newArr();
+        pushNull(meta, mimeType);
+        const w = own(r, "width");
+        const h = own(r, "height");
+        if (typeof w === "number" && typeof h === "number") pushNull(meta, `${w}x${h}`);
+        const bytes = own(r, "bytes");
+        if (typeof bytes === "number") pushNull(meta, `${bytes}B`);
+        if (rSha) pushNull(meta, rSha);
+        if (own(r, "data_omitted") === true) pushNull(meta, "data_omitted");
+        return `${rPath} [image ${apply(arrJoin, meta, [" "])}]`;
+      }
+      const entries = own(r, "entries");
+      if (isArray(entries)) {
+        const lines = newArr();
+        pushNull(lines, `${rPath || "."} [dir: ${entries.length} entries${own(r, "truncated") === true ? ", truncated" : ""}]`);
+        for (let i = 0; i < entries.length; i++) {
+          const e = entries[i];
+          if (own(e, "directory")) {
+            pushNull(lines, `${own(e, "name")}/`);
+          } else {
+            const eb = own(e, "bytes");
+            pushNull(lines, `${own(e, "name")}${typeof eb === "number" ? ` (${eb}B)` : ""}`);
+          }
+        }
+        return apply(arrJoin, lines, ["\n"]);
+      }
+      const files = own(r, "files");
+      if (isArray(files)) {
+        const lines = newArr();
+        pushNull(lines, `${rPath || "."} [dir_outline: ${files.length} files${own(r, "truncated") === true ? ", truncated" : ""}]`);
+        for (let i = 0; i < files.length; i++) {
+          const f = files[i];
+          const fLang = own(f, "language");
+          pushNull(lines, `${own(f, "path")}${fLang ? ` (${fLang})` : ""}`);
+          const fSyms = own(f, "symbols");
+          if (isArray(fSyms)) {
+            for (let j = 0; j < fSyms.length; j++) {
+              const sym = fSyms[j];
+              const sig = own(sym, "signature");
+              const sl = own(sym, "start_line");
+              const el = own(sym, "end_line");
+              const span = typeof el === "number" && el !== sl ? `L${sl}-${el}` : `L${sl}`;
+              const depth = typeof own(sym, "depth") === "number" ? own(sym, "depth") : 0;
+              let pad = "  ";
+              for (let d = 0; d < depth && d < 6; d++) pad += "  ";
+              pushNull(lines, `${pad}${span} ${own(sym, "kind")} ${own(sym, "name")}${sig ? `: ${sig}` : ""}`);
+            }
+          }
+        }
+        const rem = own(r, "remaining_files");
+        if (isArray(rem) && rem.length > 0) {
+          pushNull(lines, `remaining (${rem.length}): ${apply(arrJoin, rem, [", "])}`);
+        }
+        return apply(arrJoin, lines, ["\n"]);
+      }
+      const symbols = own(r, "symbols");
+      if (isArray(symbols)) {
+        const lines = newArr();
+        pushNull(lines, `${rPath} [outline${rSha ? ` ${rSha}` : ""}${own(r, "truncated") === true ? ", truncated" : ""}]`);
+        for (let i = 0; i < symbols.length; i++) {
+          const sym = symbols[i];
+          const sig = own(sym, "signature");
+          const sl = own(sym, "start_line");
+          const el = own(sym, "end_line");
+          const span = typeof el === "number" && el !== sl ? `L${sl}-${el}` : `L${sl}`;
+          const depth = typeof own(sym, "depth") === "number" ? own(sym, "depth") : 0;
+          let pad = "";
+          for (let d = 0; d < depth && d < 6; d++) pad += "  ";
+          pushNull(lines, `${pad}${span} ${own(sym, "kind")} ${own(sym, "name")}${sig ? `: ${sig}` : ""}`);
+        }
+        return apply(arrJoin, lines, ["\n"]);
+      }
+      return undefined;
+    }
+    const matches = toolName === "grep" ? own(r, "matches") : undefined;
+    if (toolName === "grep" && isArray(matches)) {
+      const lines = newArr();
+      for (let i = 0; i < matches.length; i++) {
+        const m = matches[i];
+        const mLine = own(m, "line");
+        const mPath = own(m, "path");
+        if (mLine !== undefined && mLine !== null) {
+          const encl = own(m, "enclosing_symbol");
+          const symTag = encl ? ` [${encl}]` : "";
+          const snip = own(m, "snippet");
+          if (typeof snip === "string" && snip.length > 0) {
+            pushNull(lines, `${mPath}:${mLine}${symTag}:\n${snip}`);
+          } else {
+            pushNull(lines, `${mPath}:${mLine}${symTag}: ${own(m, "text") || ""}`);
+          }
+        } else {
+          pushNull(lines, `${mPath}`);
+        }
+      }
+      const fh = own(r, "file_hashes");
+      if (fh && typeof fh === "object") {
+        const fhKeys = objectKeys(fh);
+        if (fhKeys.length > 0) {
+          const pairs = newArr();
+          for (let i = 0; i < fhKeys.length; i++) {
+            const k = fhKeys[i];
+            pushNull(pairs, `${k}=${fh[k]}`);
+          }
+          pushNull(lines, `[hashes: ${apply(arrJoin, pairs, [", "])}]`);
+        }
+      }
+      if (own(r, "truncated") === true) pushNull(lines, `[truncated; ${lines.length} shown]`);
+      return lines.length > 0 ? apply(arrJoin, lines, ["\n"]) : "[no matches]";
+    }
+    const rStatus = own(r, "status");
+    if (
+      (toolName === "edit" || toolName === "write" || toolName === "delete" || toolName === "rename" || toolName === "apply_patch") &&
+      typeof rStatus === "string"
+    ) {
+      const rOutcome = own(r, "outcome");
+      const rSha = own(r, "sha256");
+      const hdr = `${rStatus}${rOutcome ? ` (${rOutcome})` : ""}${rSha ? ` ${rSha}` : ""}${own(r, "recovery_available") === true ? " [recovery]" : ""}`;
+      const parts = newArr();
+      pushNull(parts, hdr);
+      const rFiles = own(r, "files");
+      if (isArray(rFiles) && rFiles.length > 0) {
+        for (let i = 0; i < rFiles.length; i++) {
+          const f = rFiles[i];
+          const fm = own(f, "matched_by");
+          const fs = own(f, "sha256");
+          pushNull(parts, `${own(f, "path")} [${own(f, "outcome")}${fm ? `/${fm}` : ""}${fs ? ` ${fs}` : ""}]`);
+          const fDiff = own(f, "diff");
+          if (typeof fDiff === "string" && fDiff.length > 0) pushNull(parts, fDiff);
+          if (own(f, "diff_truncated") === true) pushNull(parts, "[diff truncated]");
+          const fErrMsg = own(own(f, "error"), "message");
+          if (typeof fErrMsg === "string" && fErrMsg.length > 0) {
+            pushNull(parts, `[error] ${fErrMsg}`);
+          }
+        }
+      }
+      const rErrMsg = own(own(r, "error"), "message");
+      if (typeof rErrMsg === "string" && rErrMsg.length > 0) {
+        pushNull(parts, `[error] ${rErrMsg}`);
+      }
+      return apply(arrJoin, parts, ["\n"]);
+    }
+    if (toolName === "proc_open" || toolName === "proc_read" || toolName === "proc_send") {
+      const hdrTags = newArr();
+      pushNull(hdrTags, own(r, "id") || "proc");
+      const state = own(r, "state");
+      if (state) pushNull(hdrTags, state);
+      if (own(r, "pty") === true) {
+        const rows = own(r, "rows");
+        const cols = own(r, "cols");
+        pushNull(hdrTags, typeof rows === "number" && typeof cols === "number" ? `pty ${rows}x${cols}` : "pty");
+      }
+      const pid = own(r, "pid");
+      if (typeof pid === "number") pushNull(hdrTags, `pid=${pid}`);
+      const delivery = own(r, "delivery");
+      if (delivery && delivery !== state) pushNull(hdrTags, delivery);
+      if (own(r, "resized") === true) pushNull(hdrTags, "resized");
+      if (own(r, "eof_sent") === true) pushNull(hdrTags, "eof");
+      const exitCode = own(r, "exit_code");
+      if (exitCode !== undefined && exitCode !== null) pushNull(hdrTags, `exit=${exitCode}`);
+      const stream = own(r, "stream");
+      if (stream && typeof stream === "object") {
+        const nextC = own(stream, "next_cursor");
+        const endC = own(stream, "end_cursor");
+        if (typeof nextC === "number" && typeof endC === "number") {
+          pushNull(hdrTags, `cursor=${nextC}/${endC}`);
+        }
+      }
+      const parts = newArr();
+      pushNull(parts, `[${apply(arrJoin, hdrTags, [" "])}]`);
+      let hasBody = false;
+      const screen = own(r, "screen");
+      if (screen && typeof screen === "object") {
+        const sb = own(screen, "scrollback");
+        if (isArray(sb) && sb.length > 0) {
+          pushNull(parts, `--- scrollback (${sb.length} lines) ---`);
+          pushNull(parts, apply(arrJoin, sb, ["\n"]));
+          hasBody = true;
+        }
+        const scLines = own(screen, "lines");
+        if (isArray(scLines)) {
+          let lastNonEmpty = scLines.length;
+          while (lastNonEmpty > 0 && typeof scLines[lastNonEmpty - 1] === "string" && apply(strTrim, scLines[lastNonEmpty - 1], []).length === 0) {
+            lastNonEmpty--;
+          }
+          const trimmedLines = newArr();
+          for (let i = 0; i < lastNonEmpty; i++) pushNull(trimmedLines, scLines[i]);
+          if (trimmedLines.length > 0) {
+            pushNull(parts, apply(arrJoin, trimmedLines, ["\n"]));
+            hasBody = true;
+          }
+        }
+      }
+      if (stream && typeof stream === "object") {
+        const streamText = own(stream, "text");
+        const dataB64 = own(stream, "data_base64");
+        let decoded = "";
+        if (typeof streamText === "string") {
+          decoded = streamText;
+        } else if (typeof dataB64 === "string") {
+          decoded = decodeBase64Utf8(dataB64);
+        }
+        if (decoded.length > 0) {
+          pushNull(parts, decoded);
+          hasBody = true;
+        }
+        const meta = newArr();
+        const gap = own(stream, "gap");
+        if (gap && typeof gap === "object") {
+          pushNull(meta, `gap=${own(gap, "from")}..${own(gap, "to")}`);
+        }
+        if (own(stream, "has_more") === true) pushNull(meta, "has_more");
+        if (meta.length > 0) {
+          pushNull(parts, `[stream next=${own(stream, "next_cursor")} end=${own(stream, "end_cursor")} ${apply(arrJoin, meta, [" "])}]`);
+          hasBody = true;
+        }
+      }
+      const errMsg = own(own(r, "error"), "message");
+      if (typeof errMsg === "string" && errMsg.length > 0) {
+        pushNull(parts, `[error] ${errMsg}`);
+        hasBody = true;
+      }
+      if (!hasBody && toolName === "proc_read") {
+        pushNull(parts, "[unchanged]");
+      }
+      return apply(arrJoin, parts, ["\n"]);
+    }
+    return undefined;
+  }
+
+  function attachLeanFormatter(toolName, res) {
+    if (res && typeof res === "object" && !isArray(res)) {
+      try {
+        defineProperty(res, LEAN_FORMAT_SYM, {
+          value: function () {
+            return formatNativeToolResult(toolName, this);
+          },
+          enumerable: false,
+          writable: false,
+          configurable: false,
+        });
+      } catch {
+        // Frozen or non-extensible object: skip tagging cleanly.
+      }
+    }
+    return res;
+  }
 
   function isAbsPath(p) {
     return (
@@ -176,6 +592,9 @@
     function unknownToolError(prop) {
       const propStr = NativeString(prop);
       const lower = apply(strToLowerCase, propStr, []);
+      if (REMOVED_V1_HINTS[lower]) {
+        return new NativeTypeError(REMOVED_V1_HINTS[lower]);
+      }
       const targets = TOOL_ALIASES[lower];
       if (targets) {
         const available = [];
@@ -218,7 +637,10 @@
           `Unknown tool tools.${propStr}. ${targetList} is not available in this cell. Available tools: ${availSummary}`,
         );
       }
-      if (apply(setHas, MUTATING_OR_EXEC_TOOLS, [lower])) {
+      if (
+        apply(setHas, MUTATING_OR_EXEC_TOOLS, [lower]) ||
+        (lower === "sh" && apply(setHas, MUTATING_OR_EXEC_TOOLS, ["shell"]))
+      ) {
         if (isReadOnlyCell()) {
           return new NativeTypeError(
             isUnifiedSurface
@@ -243,18 +665,18 @@
         if (typeof payload === "string") {
           payload = { path: payload };
         } else if (isArray(payload)) {
-          if (!apply(hasOwn, rawMap, ["read_many"])) {
-            throw new NativeTypeError(
-              "tools.read(string[]) requires tools.read_many, which is unavailable or not permitted in this cell",
-            );
-          }
-          targetName = "read_many";
-          payload = { paths: payload };
+          throw new NativeTypeError(
+            "tools.read(string[]) was removed in v2.0. Use Promise.all(paths.map(p => tools.read(p))).",
+          );
         }
       } else if (toolName === "glob" && typeof payload === "string") {
         payload = { pattern: payload };
-      } else if (toolName === "shell" && typeof payload === "string") {
-        payload = { command: payload };
+      } else if (toolName === "shell") {
+        if (typeof payload === "string") {
+          payload = { command: payload };
+        } else if (isArray(payload)) {
+          payload = { argv: payload };
+        }
       } else if (toolName === "delete" && typeof payload === "string") {
         payload = { path: payload };
       } else if (
@@ -299,7 +721,10 @@
         }
       }
 
-      return apply(rawMap[targetName], undefined, payload === undefined ? [] : [payload]);
+      const promise = apply(rawMap[targetName], undefined, payload === undefined ? [] : [payload]);
+      return apply(promiseThen, apply(promiseResolve, NativePromise, [promise]), [
+        (res) => attachLeanFormatter(targetName, res),
+      ]);
     }
 
     function createToolsView(scopedDir) {
@@ -325,6 +750,9 @@
             get(target, prop) {
               if (typeof prop === "symbol" || apply(hasOwn, target, [prop])) {
                 return reflectGet(target, prop, target);
+              }
+              if (prop === "sh" && apply(hasOwn, target, ["shell"])) {
+                return reflectGet(target, "shell", target);
               }
               if (scopedDir !== null && prop === "inDir") {
                 return nestedInDir;
@@ -414,9 +842,10 @@
       return apply(arrJoin, sections, ["\n\n"]);
     }
     const lowerRaw = apply(strToLowerCase, raw, []);
-    const q = apply(strStartsWith, lowerRaw, ["tools."])
+    let q = apply(strStartsWith, lowerRaw, ["tools."])
       ? apply(strSlice, lowerRaw, [6])
       : lowerRaw;
+    if (q === "sh") q = "shell";
     let matches = apply(arrFilter, list, [
       (t) => apply(strToLowerCase, NativeString(t.name), []) === q,
     ]);

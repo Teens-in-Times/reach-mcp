@@ -1,3 +1,5 @@
+use super::output::Data;
+use super::record::CommandOutput;
 use super::*;
 use crate::{
     changes,

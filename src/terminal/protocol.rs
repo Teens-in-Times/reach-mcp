@@ -1,7 +1,7 @@
 use super::session::Session;
 use crate::{
     error::{Failure, Result},
-    types::{InputArgs, Key},
+    types::{Key, ProcSendArgs},
     util::lock_or_recover,
 };
 use serde::Serialize;
@@ -18,6 +18,7 @@ pub(super) struct NormalizedInput {
     pub(super) text: Option<String>,
     pub(super) paste: bool,
     pub(super) key: Option<KeyAction>,
+    pub(super) eof: bool,
 }
 
 pub(super) fn parse_key(raw: &str) -> Result<KeyAction> {
@@ -83,19 +84,70 @@ pub(super) fn parse_key(raw: &str) -> Result<KeyAction> {
     Err(Failure::invalid(format!("Unknown terminal key: {raw}")))
 }
 
-impl InputArgs {
-    pub(super) fn normalize(&self) -> Result<NormalizedInput> {
-        match (&self.text, &self.key) {
-            (None, None) => Err(Failure::invalid("Provide either `text` or `key`")),
-            (None, Some(_)) if self.paste => Err(Failure::invalid(
-                "`paste: true` is only allowed with `text`",
-            )),
-            (text, key) => Ok(NormalizedInput {
-                text: text.clone(),
-                paste: self.paste,
-                key: key.as_deref().map(parse_key).transpose()?,
-            }),
+impl ProcSendArgs {
+    pub(super) fn has_input(&self) -> bool {
+        self.text.is_some() || self.key.is_some() || self.eof
+    }
+
+    pub(super) fn normalize_input(&self) -> Result<NormalizedInput> {
+        if self.ctrl && self.alt {
+            return Err(Failure::invalid(
+                "Cannot combine `ctrl: true` and `alt: true`",
+            ));
         }
+        if self.text.is_none() && self.paste {
+            return Err(Failure::invalid(
+                "`paste: true` is only allowed with `text`",
+            ));
+        }
+        let mut text = self.text.clone();
+        let key = match self.key.as_deref() {
+            Some(k) if self.ctrl => {
+                let lower = k.trim().to_ascii_lowercase();
+                if lower.starts_with("ctrl+") || lower.starts_with("ctrl_") {
+                    Some(parse_key(&lower)?)
+                } else {
+                    Some(parse_key(&format!("ctrl+{lower}"))?)
+                }
+            }
+            Some(k) if self.alt => {
+                let trimmed = k.trim();
+                if trimmed.len() >= 4 && trimmed.as_bytes()[..3].eq_ignore_ascii_case(b"alt") {
+                    Some(parse_key(trimmed)?)
+                } else {
+                    Some(parse_key(&format!("alt+{trimmed}"))?)
+                }
+            }
+            Some(k) => Some(parse_key(k)?),
+            None if self.ctrl || self.alt => {
+                let Some(t) = text.take() else {
+                    return Err(Failure::invalid(
+                        "`ctrl`/`alt` modifiers require `key` or single-character `text`",
+                    ));
+                };
+                if self.paste {
+                    return Err(Failure::invalid(
+                        "`paste: true` cannot be combined with `ctrl`/`alt` modifiers on `text`",
+                    ));
+                }
+                let trimmed = t.trim();
+                if self.ctrl {
+                    Some(parse_key(&format!(
+                        "ctrl+{}",
+                        trimmed.to_ascii_lowercase()
+                    ))?)
+                } else {
+                    Some(parse_key(&format!("alt+{trimmed}"))?)
+                }
+            }
+            None => None,
+        };
+        Ok(NormalizedInput {
+            text,
+            paste: self.paste,
+            key,
+            eof: self.eof,
+        })
     }
 }
 
@@ -170,7 +222,7 @@ pub(super) fn encode(input: &NormalizedInput, s: &Session) -> Result<Vec<u8>> {
         }
     }
     if out.len() > 8192 {
-        return Err(Failure::invalid("Terminal input exceeds 8 KiB"));
+        return Err(Failure::invalid("Process input exceeds 8 KiB"));
     }
     Ok(out)
 }

@@ -2,7 +2,7 @@ use super::{Context, blocking, schedule::Work};
 use crate::{
     error::{Code, Failure, Result},
     jobs::Jobs,
-    operation::{RecoverArgs, RecoveryAction},
+    operation::RecoverArgs,
     policy::Policy,
     results,
 };
@@ -16,7 +16,7 @@ pub(super) fn ended_task(jobs: &Jobs, owner: &str, id: Uuid) -> Result<()> {
         return Err(Failure::new(
             Code::InvalidState,
             "Recovery source task is still active",
-            "Wait for its confirmed outcome or cancel a queued task first.",
+            "Wait for its confirmed outcome before recovering.",
         ));
     }
     if matches!(r.phase, crate::jobs::Phase::Expired { .. }) {
@@ -31,20 +31,57 @@ pub(super) fn ended_task(jobs: &Jobs, owner: &str, id: Uuid) -> Result<()> {
 
 impl Context<'_> {
     pub(crate) async fn recover(self, a: RecoverArgs) -> Result<results::RecoveryReply> {
-        if matches!(a.recovery, RecoveryAction::Inspect) {
-            ended_task(&self.hand.jobs, &self.principal.id, a.source_task_id)?;
+        if a.last && a.id.is_some() {
+            return Err(Failure::invalid(
+                "Provide either `id` or `last: true`, not both",
+            ));
+        }
+        let source_id = match a.id {
+            Some(id) => id,
+            None => self
+                .hand
+                .jobs
+                .latest_recovery_task(&self.principal.id)
+                .ok_or_else(|| {
+                    Failure::new(
+                        Code::NotFound,
+                        "No recoverable file commit found for this principal",
+                        "Run a file mutation first or pass an explicit `id`.",
+                    )
+                })?,
+        };
+        if !a.restore {
+            ended_task(&self.hand.jobs, &self.principal.id, source_id)?;
+            let can_read = self.principal.allows("Read");
             let jobs = self.hand.jobs.clone();
             let config = self.hand.config.clone();
             let base_policy = self.hand.base_policy.clone();
             let principal = self.principal.clone();
+            let work_for_scrub = Work::Recover { args: a, source_id };
             blocking(move || {
                 let policy = Policy::with_base(&base_policy, &config, &principal)?;
-                crate::journal::inspect(
+                let mut inspection = crate::journal::inspect(
                     &jobs.recovery_root(),
-                    a.source_task_id,
+                    source_id,
                     &principal.id,
                     &policy,
-                )
+                )?;
+                if !can_read {
+                    let redact = |v: &mut crate::journal::Version| {
+                        if let crate::journal::Version::Present { sha256 } = v {
+                            *sha256 = "redacted".into();
+                        }
+                    };
+                    for f in &mut inspection.files {
+                        redact(&mut f.before);
+                        redact(&mut f.proposed);
+                        redact(&mut f.current);
+                    }
+                    if let Some(ref mut receipt) = inspection.recorded_receipt {
+                        super::files::scrub_write_only_receipt(receipt, &work_for_scrub, false);
+                    }
+                }
+                Ok(inspection)
             })
             .await
             .map(results::RecoveryReply::Inspection)
@@ -52,12 +89,11 @@ impl Context<'_> {
             self.hand
                 .submit_with_cancel_ct(
                     self.principal,
-                    Work::Recover(a),
+                    Work::Recover { args: a, source_id },
                     self.cancel.clone(),
                     self.request_ct.clone(),
                     self.internal_task_id,
                     self.default_cwd.map(Path::to_path_buf),
-                    None,
                 )
                 .await
                 .map(results::RecoveryReply::Mutation)

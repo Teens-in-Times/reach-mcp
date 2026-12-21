@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     changes,
     error::Code,
-    operation::{GlobArgs, GrepArgs, ReadArgs, ReadManyArgs},
+    operation::{GlobArgs, GrepArgs, ReadArgs},
     policy::Policy,
 };
 use std::{fs, path::Path};

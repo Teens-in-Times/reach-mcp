@@ -6,7 +6,7 @@ use crate::{
     error::{Code, Failure, Result},
     files as file_ops,
     jobs::{Completion, Jobs},
-    operation::{DeleteArgs, GlobArgs, GrepArgs, Mutation, ReadArgs, ReadManyArgs, WriteMode},
+    operation::{DeleteArgs, GlobArgs, GrepArgs, Mutation, ReadArgs},
     policy::{BasePolicy, Policy},
     results::{MutationReply, TaskOutput},
 };
@@ -23,29 +23,6 @@ impl Context<'_> {
             file_ops::read_one_with_cache(cwd, &a, policy, &principal.id, Some(&snapshots))
         })
         .await
-    }
-
-    pub(crate) async fn read_many(self, a: ReadManyArgs) -> Result<file_ops::ReadBatch> {
-        let snapshots = self.hand.snapshots.clone();
-        let telemetry = self.hand.audit.telemetry().clone();
-        let req_cwd = a.cwd.clone();
-        let batch = self
-            .with_policy_cwd(req_cwd, move |cwd, policy, principal| {
-                file_ops::read_many_with_cache(cwd, &a, policy, &principal.id, Some(&snapshots))
-            })
-            .await?;
-        let overflowed = batch.files.iter().any(|entry| {
-            matches!(
-                entry,
-                file_ops::ReadEntry::Error(pf)
-                    if pf.error.code == Code::CapacityExceeded
-                        && pf.error.message.starts_with("Batch output budget reached")
-            )
-        });
-        if overflowed {
-            telemetry.record_read_many_budget_overflow();
-        }
-        Ok(batch)
     }
 
     pub(crate) async fn glob(self, a: GlobArgs) -> Result<file_ops::SearchResult> {
@@ -70,6 +47,8 @@ impl Context<'_> {
         {
             return self.delete_empty_dir(a.clone()).await;
         }
+        let is_edit = matches!(&m, Mutation::Edit(_));
+        let is_write = matches!(&m, Mutation::Write(_));
         let implicit_occ_hit = if let Some((req_cwd, raw_path)) = implicit_occ_target(&m) {
             let config = self.hand.config.clone();
             let base_policy = self.hand.base_policy.clone();
@@ -88,10 +67,15 @@ impl Context<'_> {
                     &principal,
                     Some(&policy),
                 )?;
-                Ok(
-                    lookup_implicit_occ(&raw_path, &cwd, &policy, &principal.id, &snapshots)
-                        .is_some(),
+                Ok(lookup_implicit_occ(
+                    &raw_path,
+                    &cwd,
+                    &policy,
+                    &principal.id,
+                    &snapshots,
+                    is_write,
                 )
+                .is_some())
             })
             .await
             .ok()
@@ -108,7 +92,6 @@ impl Context<'_> {
                 self.request_ct.clone(),
                 self.internal_task_id,
                 self.default_cwd.map(Path::to_path_buf),
-                self.default_shell_wait_secs,
             )
             .await;
         let failed = res.is_err()
@@ -121,6 +104,9 @@ impl Context<'_> {
             Some(true) => telemetry.record_occ_cache_hit(),
             Some(false) if failed => telemetry.record_occ_cache_miss(),
             _ => {}
+        }
+        if is_edit {
+            record_edit_telemetry(&telemetry, &res);
         }
         res
     }
@@ -160,6 +146,49 @@ impl Context<'_> {
     }
 }
 
+fn record_edit_telemetry(
+    telemetry: &crate::audit::telemetry::Telemetry,
+    res: &Result<MutationReply>,
+) {
+    match res {
+        Ok(reply) => {
+            let receipt = match reply {
+                MutationReply::Preview(_) => None,
+                MutationReply::Task(report) => match &report.phase {
+                    crate::jobs::Phase::Completed {
+                        result: TaskOutput::Files(r),
+                    } if r.success => Some(r),
+                    crate::jobs::Phase::Failed { error, .. } => {
+                        if is_edit_not_found_error(error) {
+                            telemetry.record_edit_not_found();
+                        }
+                        None
+                    }
+                    _ => None,
+                },
+            };
+            if let Some(rec) = receipt {
+                for f in &rec.files {
+                    if f.matched_by.as_deref() == Some("dedent") {
+                        telemetry.record_dedent_edit_hit();
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            if is_edit_not_found_error(err) {
+                telemetry.record_edit_not_found();
+            }
+        }
+    }
+}
+
+fn is_edit_not_found_error(err: &Failure) -> bool {
+    err.code == Code::NotFound
+        || (err.code == Code::Conflict
+            && (err.message.contains("not found") || err.message.contains("did not match")))
+}
+
 pub(super) fn validate_mutation_targets(work: &Work, cwd: &Path, policy: &Policy) -> Result<()> {
     if let Work::Mutation(m) = work {
         for path in m.targets() {
@@ -172,11 +201,16 @@ pub(super) fn validate_mutation_targets(work: &Work, cwd: &Path, policy: &Policy
 fn implicit_occ_target(m: &Mutation) -> Option<(Option<&Path>, &str)> {
     match m {
         Mutation::Edit(a) if a.expected_sha256.is_none() => {
-            Some((a.cwd.as_deref(), a.path.as_str()))
+            if let Some(p) = a.path.as_deref() {
+                Some((a.cwd.as_deref(), p))
+            } else {
+                a.files
+                    .as_ref()
+                    .and_then(|fs| fs.iter().find(|f| f.expected_sha256.is_none()))
+                    .map(|f| (a.cwd.as_deref(), f.path.as_str()))
+            }
         }
-        Mutation::Write(a)
-            if a.expected_sha256.is_none() && !matches!(a.mode, Some(WriteMode::Create)) =>
-        {
+        Mutation::Write(a) if a.expected_sha256.is_none() => {
             Some((a.cwd.as_deref(), a.path.as_str()))
         }
         Mutation::Delete(a) if !a.empty_dir && a.expected_sha256.is_none() => {
@@ -195,9 +229,13 @@ fn lookup_implicit_occ(
     policy: &Policy,
     owner: &str,
     snapshots: &file_ops::SnapshotCache,
+    require_exists: bool,
 ) -> Option<String> {
     let resolved = file_ops::resolve(cwd, raw_path);
     let canon = policy.check_canonical_no_follow_leaf(&resolved).ok()?;
+    if require_exists && std::fs::symlink_metadata(&canon).is_err() {
+        return None;
+    }
     snapshots.latest_sha256_canonical(owner, &canon)
 }
 
@@ -209,31 +247,53 @@ fn with_implicit_occ<'a>(
     snapshots: &file_ops::SnapshotCache,
 ) -> std::borrow::Cow<'a, Work> {
     match work {
-        Work::Mutation(Mutation::Edit(a)) if a.expected_sha256.is_none() => {
-            if let Some(sha) = lookup_implicit_occ(&a.path, cwd, policy, owner, snapshots) {
+        Work::Mutation(Mutation::Edit(a)) => {
+            if let Some(ref p) = a.path {
+                if a.expected_sha256.is_none()
+                    && let Some(sha) = lookup_implicit_occ(p, cwd, policy, owner, snapshots, false)
+                {
+                    let mut cloned = a.clone();
+                    cloned.expected_sha256 = Some(sha);
+                    return std::borrow::Cow::Owned(Work::Mutation(Mutation::Edit(cloned)));
+                }
+            } else if let Some(ref files) = a.files {
+                let mut changed = false;
                 let mut cloned = a.clone();
-                cloned.expected_sha256 = Some(sha);
-                return std::borrow::Cow::Owned(Work::Mutation(Mutation::Edit(cloned)));
+                if let Some(ref mut list) = cloned.files {
+                    for spec in list.iter_mut() {
+                        if spec.expected_sha256.is_none()
+                            && let Some(sha) = lookup_implicit_occ(
+                                &spec.path, cwd, policy, owner, snapshots, false,
+                            )
+                        {
+                            spec.expected_sha256 = Some(sha);
+                            changed = true;
+                        }
+                    }
+                }
+                let _ = files;
+                if changed {
+                    return std::borrow::Cow::Owned(Work::Mutation(Mutation::Edit(cloned)));
+                }
             }
         }
-        Work::Mutation(Mutation::Write(a))
-            if a.expected_sha256.is_none() && !matches!(a.mode, Some(WriteMode::Create)) =>
-        {
-            if let Some(sha) = lookup_implicit_occ(&a.path, cwd, policy, owner, snapshots) {
+        Work::Mutation(Mutation::Write(a)) if a.expected_sha256.is_none() => {
+            // Only inject cached OCC when the file still exists; allow recreating externally deleted files.
+            if let Some(sha) = lookup_implicit_occ(&a.path, cwd, policy, owner, snapshots, true) {
                 let mut cloned = a.clone();
                 cloned.expected_sha256 = Some(sha);
                 return std::borrow::Cow::Owned(Work::Mutation(Mutation::Write(cloned)));
             }
         }
         Work::Mutation(Mutation::Delete(a)) if !a.empty_dir && a.expected_sha256.is_none() => {
-            if let Some(sha) = lookup_implicit_occ(&a.path, cwd, policy, owner, snapshots) {
+            if let Some(sha) = lookup_implicit_occ(&a.path, cwd, policy, owner, snapshots, false) {
                 let mut cloned = a.clone();
                 cloned.expected_sha256 = Some(sha);
                 return std::borrow::Cow::Owned(Work::Mutation(Mutation::Delete(cloned)));
             }
         }
         Work::Mutation(Mutation::Rename(a)) if a.expected_sha256.is_none() => {
-            if let Some(sha) = lookup_implicit_occ(&a.from, cwd, policy, owner, snapshots) {
+            if let Some(sha) = lookup_implicit_occ(&a.from, cwd, policy, owner, snapshots, false) {
                 let mut cloned = a.clone();
                 cloned.expected_sha256 = Some(sha);
                 return std::borrow::Cow::Owned(Work::Mutation(Mutation::Rename(cloned)));
@@ -359,6 +419,7 @@ fn delete_empty_dir_blocking(
             diff_truncated: false,
             added_lines: 0,
             removed_lines: 0,
+            matched_by: None,
         }],
         error: None,
         cwd: Some(cwd),
@@ -406,26 +467,46 @@ fn enrich_conflict_for(
     if err.code != Code::Conflict {
         return err;
     }
-    let (target_path, expected) = match work {
-        Work::Mutation(Mutation::Edit(a)) => (Some(a.path.as_str()), a.expected_sha256.as_deref()),
-        Work::Mutation(Mutation::Write(a)) => (Some(a.path.as_str()), a.expected_sha256.as_deref()),
+    let mut candidates: Vec<(&str, &str)> = Vec::new();
+    match work {
+        Work::Mutation(Mutation::Edit(a)) => {
+            if let (Some(p), Some(exp)) = (a.path.as_deref(), a.expected_sha256.as_deref()) {
+                candidates.push((p, exp));
+            } else if let Some(files) = a.files.as_deref() {
+                for f in files {
+                    if let Some(exp) = f.expected_sha256.as_deref() {
+                        candidates.push((f.path.as_str(), exp));
+                    }
+                }
+            }
+        }
+        Work::Mutation(Mutation::Write(a)) => {
+            if let Some(exp) = a.expected_sha256.as_deref() {
+                candidates.push((a.path.as_str(), exp));
+            }
+        }
         Work::Mutation(Mutation::Delete(a)) => {
-            (Some(a.path.as_str()), a.expected_sha256.as_deref())
+            if let Some(exp) = a.expected_sha256.as_deref() {
+                candidates.push((a.path.as_str(), exp));
+            }
         }
         Work::Mutation(Mutation::Rename(a)) => {
-            (Some(a.from.as_str()), a.expected_sha256.as_deref())
+            if let Some(exp) = a.expected_sha256.as_deref() {
+                candidates.push((a.from.as_str(), exp));
+            }
         }
-        _ => (None, None),
-    };
-    if let (Some(path), Some(expected)) = (target_path, expected)
-        && file_ops::SnapshotCache::is_valid_prefix(expected)
-    {
+        _ => {}
+    }
+    for (path, expected) in candidates {
+        if !file_ops::SnapshotCache::is_valid_prefix(expected) {
+            continue;
+        }
         let resolved = file_ops::resolve(cwd, path);
-        if let Ok(canon) = policy.check_canonical(&resolved)
-            && let Ok(meta) = std::fs::metadata(&canon)
-            && meta.is_file()
+        if let Ok(canon) = policy.check_canonical_no_follow_leaf(&resolved)
+            && let Ok(meta) = std::fs::symlink_metadata(&canon)
+            && meta.file_type().is_file()
             && meta.len() <= file_ops::SnapshotCache::MAX_SINGLE_FILE as u64
-            && let Ok(Some(current)) = changes::bytes(&canon)
+            && let Ok(Some(current)) = changes::bytes_no_follow_leaf(&canon)
             && !file_ops::hash(&current).starts_with(&expected.trim().to_ascii_lowercase())
             && let Some(diff) = crate::context::conflict_diff_canonical(
                 snapshots, owner, &canon, expected, &current,
@@ -434,6 +515,7 @@ fn enrich_conflict_for(
             err.recovery = format!(
                 "Changes since your expected version (use current v= above to reconcile without re-reading):\n{diff}"
             );
+            break;
         }
     }
     err
@@ -471,6 +553,9 @@ fn scrub_write_only_error(mut err: Failure, work: &Work) -> Failure {
             } else if matches!(work, Work::Mutation(Mutation::ApplyPatch(_))) {
                 err.message = "Patch context did not match current file".into();
                 err.recovery = "Verify expected_sha256 and patch context before retrying.".into();
+            } else if matches!(work, Work::Recover { .. }) {
+                err.message = "File conflict against current workspace state".into();
+                err.recovery = "Verify expected_sha256 and current state before retrying.".into();
             }
         }
         Code::AmbiguousMatch => {
@@ -491,12 +576,24 @@ fn scrub_write_only_error(mut err: Failure, work: &Work) -> Failure {
     err
 }
 
-pub(super) fn scrub_write_only_receipt(receipt: &mut crate::changes::Receipt, is_preview: bool) {
+pub(super) fn scrub_write_only_receipt(
+    receipt: &mut crate::changes::Receipt,
+    work: &Work,
+    is_preview: bool,
+) {
+    if let Some(err) = receipt.error.take() {
+        receipt.error = Some(scrub_write_only_error(err, work));
+    }
     for f in &mut receipt.files {
         f.diff.clear();
         f.diff_truncated = false;
+        f.before_sha256 = None;
+        f.sha256 = None;
+        f.matched_by = None;
+        if let Some(err) = f.error.take() {
+            f.error = Some(scrub_write_only_error(err, work));
+        }
         if is_preview {
-            f.before_sha256 = None;
             f.added_lines = 0;
             f.removed_lines = 0;
         }
@@ -562,14 +659,13 @@ pub(super) fn execute_mutation_blocking(
         &changes,
         jobs.durability(),
     )?;
-    // A successful commit persisted its manifest, so recovery is inspectable now.
     tracked
         .recovery_bytes
         .store(committed.disk_bytes, Ordering::Release);
     tracked.recovery.store(true, Ordering::Release);
     let mut out_receipt = committed.receipt.clone();
     if !can_read {
-        scrub_write_only_receipt(&mut out_receipt, false);
+        scrub_write_only_receipt(&mut out_receipt, work, false);
     }
     let output = TaskOutput::Files(out_receipt);
     sync_snapshots_after_commit(snapshots, owner, &changes, &committed.receipt);
@@ -581,8 +677,15 @@ pub(super) fn execute_mutation_blocking(
     } else if committed.receipt.success {
         Ok(Completion::Completed { result: output })
     } else {
+        let commit_err = committed.receipt.error.map(|e| {
+            if can_read {
+                e
+            } else {
+                scrub_write_only_error(e, work)
+            }
+        });
         Ok(Completion::Failed {
-            error: committed.receipt.error.unwrap_or_else(|| {
+            error: commit_err.unwrap_or_else(|| {
                 Failure::new(
                     Code::Io,
                     "File commit failed",

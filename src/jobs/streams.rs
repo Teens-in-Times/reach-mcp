@@ -164,7 +164,7 @@ impl Jobs {
             Failure::new(
                 Code::InvalidState,
                 "Pipe stdin is not available",
-                "Use keep_stdin when submitting Shell and wait for process startup; read task state before retrying input.",
+                "Use proc_open({ command, pty }) and proc_send for interactive stdin.",
             )
         })?;
         if !text.is_empty() {
@@ -245,7 +245,7 @@ impl Jobs {
         };
         if tool != Kind::Shell {
             return Err(Failure::invalid(
-                "stdout/stderr polling options only apply to Shell tasks; omit them when calling Tasks({ task_id }) for file mutation outcomes",
+                "stdout/stderr polling options only apply to shell executions; omit them for file mutation records",
             ));
         }
         let paths = self.logs(id);

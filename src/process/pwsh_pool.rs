@@ -1,12 +1,15 @@
+#[cfg(windows)]
 use super::*;
+#[cfg(not(windows))]
+use crate::config::ShellKind;
 
 #[cfg(windows)]
 mod win {
     use super::*;
     use std::io::{Read, Write};
     use std::os::windows::io::AsRawHandle;
-    use std::sync::Mutex;
-    use std::time::Instant;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     const PWSH_IDLE_TTL: Duration = Duration::from_secs(90);
 

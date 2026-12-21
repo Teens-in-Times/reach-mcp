@@ -133,6 +133,25 @@ fn spawn_worker_stdin_thread(
                             },
                         );
                     }
+                    Ok(Some((
+                        ParentMsg::InjectSpill {
+                            cell_seq,
+                            key,
+                            value,
+                            bytes,
+                        },
+                        _,
+                    ))) => {
+                        dispatch_if_active_cell(
+                            &in_ctrl,
+                            cell_seq,
+                            RuntimeCommand::InjectSpill {
+                                key,
+                                value: Arc::new(value),
+                                bytes,
+                            },
+                        );
+                    }
                     Ok(Some((ParentMsg::Terminate, _))) | Ok(None) | Err(_) => {
                         let mut c = lock_or_recover(&in_ctrl);
                         c.shutdown = true;
@@ -208,6 +227,7 @@ fn runtime_event_to_worker_msg(ev: RuntimeEvent) -> WorkerMsg {
         RuntimeEvent::Result {
             stored_writes,
             error_text,
+            spill_reads,
         } => WorkerMsg::Result {
             stored_writes: stored_writes
                 .into_iter()
@@ -224,6 +244,7 @@ fn runtime_event_to_worker_msg(ev: RuntimeEvent) -> WorkerMsg {
                 })
                 .collect(),
             error_text,
+            spill_reads,
         },
         RuntimeEvent::ThreadPanicked => WorkerMsg::ThreadPanicked,
         RuntimeEvent::WorkerFailed(message) => WorkerMsg::Fatal { message },

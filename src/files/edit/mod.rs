@@ -1,13 +1,17 @@
 mod matching;
 
 #[cfg(test)]
-use matching::{MAX_RECOVERY_SNIPPET_BYTES, has_line_number_prefix, try_trimmed_line_edit};
+use matching::{
+    MAX_RECOVERY_SNIPPET_BYTES, has_line_number_prefix, is_dedent_allowed_path,
+    try_dedent_unique_edit, try_trimmed_line_edit,
+};
 use matching::{adapt_crlf, apply_single_edit};
 
 use super::resolve;
 use crate::{
     changes,
     error::{Code, Failure, Result},
+    operation::{EditOp, FileEditSpec},
     policy::Policy,
 };
 use std::path::Path;
@@ -17,43 +21,27 @@ pub fn plan_write(
     args: &crate::operation::WriteArgs,
     policy: &Policy,
 ) -> Result<Vec<changes::Change>> {
-    use crate::operation::WriteMode;
     let path = resolve(cwd, &args.path);
     let path = policy.check_canonical_no_follow_leaf(&path)?;
     let content = &args.content;
-    let (expected, append) = match (args.mode, args.expected_sha256.as_deref()) {
-        (None, None) | (Some(WriteMode::Create), None) => (None, false),
-        (None, Some(hash)) | (Some(WriteMode::Replace), Some(hash)) => (Some(hash), false),
-        (Some(WriteMode::Append), Some(hash)) => (Some(hash), true),
-        (Some(WriteMode::Create), Some(_)) => {
-            return Err(Failure::invalid(
-                "mode \"create\" cannot be combined with expected_sha256",
-            ));
-        }
-        (Some(WriteMode::Replace | WriteMode::Append), None) => {
-            return Err(Failure::new(
-                Code::InvalidArguments,
-                "mode \"replace\" and mode \"append\" require expected_sha256",
-                "Omit mode to auto-create/replace files already read or written in this session, or pass expected_sha256 from tools.read.",
-            ));
-        }
-    };
     if content.len() > changes::MAX_FILE {
         return Err(Failure::invalid("Content exceeds 16 MiB"));
     }
     changes::text(content.as_bytes())?;
     let before = changes::bytes_no_follow_leaf(&path)?;
-    if let Some(expected) = expected {
+    if let Some(expected) = args.expected_sha256.as_deref() {
         let old = before
             .as_ref()
-            .ok_or_else(|| Failure::conflict("replace/append requires an existing file"))?;
+            .ok_or_else(|| Failure::conflict("expected_sha256 requires an existing file"))?;
         changes::text(old)?;
         changes::verify(expected, old)?;
     } else if before.is_some() {
-        return Err(Failure::conflict("create refuses an existing file"));
+        return Err(Failure::conflict(
+            "File already exists; read it first or pass expected_sha256 to overwrite/append",
+        ));
     }
-    let after = if append {
-        let mut b = before.clone().expect("existing append target");
+    let after = if args.append {
+        let mut b = before.clone().unwrap_or_default();
         b.extend_from_slice(content.as_bytes());
         b
     } else {
@@ -66,13 +54,14 @@ pub fn plan_write(
         path,
         before,
         after: Some(after),
+        matched_by: None,
     }])
 }
 
 fn check_regular_source(op: &str, path: &Path, expected_sha256: Option<&str>) -> Result<Vec<u8>> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
+            if crate::policy::is_symlink_or_reparse(&meta) {
                 return Err(Failure::new(
                     Code::PermissionDenied,
                     format!("{op} target is a symbolic link"),
@@ -136,6 +125,7 @@ pub fn plan_delete(
         path,
         before: Some(before),
         after: None,
+        matched_by: None,
     }])
 }
 
@@ -151,7 +141,7 @@ pub fn plan_rename(
     let before = check_regular_source("Rename", &from, args.expected_sha256.as_deref())?;
     match std::fs::symlink_metadata(&to) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() {
+            if crate::policy::is_symlink_or_reparse(&meta) {
                 return Err(Failure::new(
                     Code::PermissionDenied,
                     "Rename destination is a symbolic link",
@@ -167,7 +157,7 @@ pub fn plan_rename(
                 && cf == ct
             {
                 return Err(Failure::invalid(
-                    "Rename source and destination refer to the same file (case-only renames require two steps or Shell)",
+                    "Rename source and destination refer to the same file (case-only renames require two steps or sh)",
                 ));
             }
             return Err(Failure::conflict(
@@ -182,11 +172,13 @@ pub fn plan_rename(
             path: to,
             before: None,
             after: Some(before.clone()),
+            matched_by: None,
         },
         changes::Change {
             path: from,
             before: Some(before),
             after: None,
+            matched_by: None,
         },
     ])
 }
@@ -255,11 +247,7 @@ fn tag_err(display_label: &str, mut err: Failure, idx: Option<usize>) -> Failure
     err
 }
 
-fn parse_op_line_range(
-    op: &crate::operation::EditOp,
-    display_label: &str,
-    idx: usize,
-) -> Result<(usize, usize)> {
+fn parse_op_line_range(op: &EditOp, display_label: &str, idx: usize) -> Result<(usize, usize)> {
     let s = op
         .start_line
         .ok_or_else(|| {
@@ -305,7 +293,7 @@ fn validate_symbol_arg(
 fn resolve_batch_symbols(
     path: &Path,
     body_str: &str,
-    edits: &[crate::operation::EditOp],
+    edits: &[EditOp],
     default_replace_all: bool,
     display_label: &str,
 ) -> Result<Vec<Option<(usize, usize)>>> {
@@ -346,7 +334,7 @@ fn resolve_batch_symbols(
 
 fn apply_batch_line_range_edits(
     body_str: &str,
-    edits: &[crate::operation::EditOp],
+    edits: &[EditOp],
     resolved_symbols: &[Option<(usize, usize)>],
     display_label: &str,
 ) -> Result<String> {
@@ -448,26 +436,35 @@ fn apply_batch_line_range_edits(
 }
 
 fn apply_batch_mixed_edits(
+    path: &Path,
     body_str: &str,
-    edits: &[crate::operation::EditOp],
+    edits: &[EditOp],
     resolved_symbols: &[Option<(usize, usize)>],
     default_replace_all: bool,
     display_label: &str,
     before_bytes: &[u8],
-) -> Result<String> {
+) -> Result<(String, Option<&'static str>)> {
     let mut current = body_str.to_owned();
+    let mut matched_by: Option<&'static str> = None;
     for (idx, op) in edits.iter().enumerate() {
         let op_range = op.start_line.is_some() || op.end_line.is_some();
         let sym_range = resolved_symbols.get(idx).copied().flatten();
         current = match (&op.old_string, op_range, sym_range) {
-            (Some(old), false, None) => apply_single_edit(
-                &current,
-                old,
-                &op.new_string,
-                op.replace_all || default_replace_all,
-                before_bytes,
-            )
-            .map_err(|err| tag_err(display_label, err, Some(idx)))?,
+            (Some(old), false, None) => {
+                let (next, mb) = apply_single_edit(
+                    path,
+                    &current,
+                    old,
+                    &op.new_string,
+                    op.replace_all || default_replace_all,
+                    before_bytes,
+                )
+                .map_err(|err| tag_err(display_label, err, Some(idx)))?;
+                if mb.is_some() {
+                    matched_by = mb;
+                }
+                next
+            }
             (None, true, None) => {
                 let (s, e) = parse_op_line_range(op, display_label, idx)?;
                 apply_line_range_edit(&current, s, e, &op.new_string)
@@ -493,19 +490,27 @@ fn apply_batch_mixed_edits(
             ));
         }
     }
-    Ok(current)
+    Ok((current, matched_by))
 }
 
-pub fn plan_edit(
+struct SingleFileEdit<'a> {
+    path: &'a str,
+    old_string: Option<&'a str>,
+    start_line: Option<crate::operation::Number<1, 4294967295>>,
+    end_line: Option<crate::operation::Number<1, 4294967295>>,
+    symbol: Option<&'a str>,
+    new_string: Option<&'a str>,
+    edits: Option<&'a [EditOp]>,
+    expected_sha256: Option<&'a str>,
+    replace_all: bool,
+}
+
+fn plan_single_file_edit(
     cwd: &Path,
-    args: &crate::operation::EditArgs,
-    policy: &crate::policy::Policy,
-) -> crate::error::Result<Vec<crate::changes::Change>> {
-    use crate::{
-        changes::{self, Change},
-        error::{Code, Failure},
-    };
-    let path = resolve(cwd, &args.path);
+    spec: SingleFileEdit<'_>,
+    policy: &Policy,
+) -> Result<changes::Change> {
+    let path = resolve(cwd, spec.path);
     let path = policy.check_canonical_no_follow_leaf(&path)?;
     let display_path = crate::policy::clean_path(&path);
     let display_label = display_path.to_string_lossy();
@@ -520,7 +525,7 @@ pub fn plan_edit(
             None,
         )
     })?;
-    let expected_sha256 = args.expected_sha256.as_deref().ok_or_else(|| {
+    let expected_sha256 = spec.expected_sha256.ok_or_else(|| {
         Failure::invalid(
             "expected_sha256 is required for Edit (or read the file first in this session)",
         )
@@ -531,17 +536,17 @@ pub fn plan_edit(
         Some(stripped) => (stripped, true),
         None => (before_str, false),
     };
-    let has_single_range = args.start_line.is_some() || args.end_line.is_some();
-    let current = match (
-        &args.edits,
-        &args.old_string,
+    let has_single_range = spec.start_line.is_some() || spec.end_line.is_some();
+    let (current, matched_by) = match (
+        spec.edits,
+        spec.old_string,
         has_single_range,
-        &args.symbol,
-        &args.new_string,
+        spec.symbol,
+        spec.new_string,
     ) {
         (Some(edits), None, false, None, None) => {
             let resolved_symbols =
-                resolve_batch_symbols(&path, body_str, edits, args.replace_all, &display_label)?;
+                resolve_batch_symbols(&path, body_str, edits, spec.replace_all, &display_label)?;
             let all_ranges = edits.iter().enumerate().all(|(idx, op)| {
                 op.old_string.is_none()
                     && (op.start_line.is_some()
@@ -549,34 +554,51 @@ pub fn plan_edit(
                         || resolved_symbols[idx].is_some())
             });
             if all_ranges {
-                apply_batch_line_range_edits(body_str, edits, &resolved_symbols, &display_label)?
+                (
+                    apply_batch_line_range_edits(
+                        body_str,
+                        edits,
+                        &resolved_symbols,
+                        &display_label,
+                    )?,
+                    None,
+                )
             } else {
                 apply_batch_mixed_edits(
+                    &path,
                     body_str,
                     edits,
                     &resolved_symbols,
-                    args.replace_all,
+                    spec.replace_all,
                     &display_label,
                     &before,
                 )?
             }
         }
         (None, None, false, Some(symbol), Some(new_string)) => {
-            let query = validate_symbol_arg(symbol, false, false, args.replace_all)
+            let query = validate_symbol_arg(symbol, false, false, spec.replace_all)
                 .map_err(|err| tag_err(&display_label, err, None))?;
             let parsed = crate::outline::extract(&path, body_str)
                 .map_err(|err| tag_err(&display_label, err, None))?;
             let (s, e) = crate::outline::resolve_symbol_in(&path, body_str, &parsed, query)
                 .map_err(|err| tag_err(&display_label, err, None))?;
-            apply_line_range_edit(body_str, s, e, new_string)
-                .map_err(|err| tag_err(&display_label, err, None))?
+            (
+                apply_line_range_edit(body_str, s, e, new_string)
+                    .map_err(|err| tag_err(&display_label, err, None))?,
+                None,
+            )
         }
-        (None, Some(old_string), false, None, Some(new_string)) => {
-            apply_single_edit(body_str, old_string, new_string, args.replace_all, &before)
-                .map_err(|err| tag_err(&display_label, err, None))?
-        }
+        (None, Some(old_string), false, None, Some(new_string)) => apply_single_edit(
+            &path,
+            body_str,
+            old_string,
+            new_string,
+            spec.replace_all,
+            &before,
+        )
+        .map_err(|err| tag_err(&display_label, err, None))?,
         (None, None, true, None, Some(new_string)) => {
-            let s = args
+            let s = spec
                 .start_line
                 .ok_or_else(|| {
                     tag_err(
@@ -586,9 +608,12 @@ pub fn plan_edit(
                     )
                 })?
                 .get() as usize;
-            let e = args.end_line.map(|n| n.get() as usize).unwrap_or(s);
-            apply_line_range_edit(body_str, s, e, new_string)
-                .map_err(|err| tag_err(&display_label, err, None))?
+            let e = spec.end_line.map(|n| n.get() as usize).unwrap_or(s);
+            (
+                apply_line_range_edit(body_str, s, e, new_string)
+                    .map_err(|err| tag_err(&display_label, err, None))?,
+                None,
+            )
         }
         (Some(_), _, _, _, _) => {
             return Err(Failure::invalid(
@@ -596,7 +621,7 @@ pub fn plan_edit(
             ));
         }
         (None, old_opt, range_set, Some(symbol), new_opt) => {
-            validate_symbol_arg(symbol, old_opt.is_some(), range_set, args.replace_all)
+            validate_symbol_arg(symbol, old_opt.is_some(), range_set, spec.replace_all)
                 .map_err(|err| tag_err(&display_label, err, None))?;
             if new_opt.is_none() {
                 return Err(Failure::invalid("Edit with `symbol` requires `new_string`"));
@@ -630,20 +655,84 @@ pub fn plan_edit(
             None,
         ));
     }
-    Ok(vec![Change {
+    Ok(changes::Change {
         path,
         before: Some(before),
         after: Some(after),
-    }])
+        matched_by: matched_by.map(str::to_owned),
+    })
+}
+
+pub fn plan_edit(
+    cwd: &Path,
+    args: &crate::operation::EditArgs,
+    policy: &Policy,
+) -> Result<Vec<changes::Change>> {
+    match (&args.path, &args.files) {
+        (Some(_), Some(_)) => Err(Failure::invalid(
+            "Specify either `path` or `files`, not both",
+        )),
+        (None, None) => Err(Failure::invalid("Edit requires either `path` or `files`")),
+        (Some(path), None) => Ok(vec![plan_single_file_edit(
+            cwd,
+            SingleFileEdit {
+                path: path.as_str(),
+                old_string: args.old_string.as_deref(),
+                start_line: args.start_line,
+                end_line: args.end_line,
+                symbol: args.symbol.as_deref(),
+                new_string: args.new_string.as_deref(),
+                edits: args.edits.as_deref(),
+                expected_sha256: args.expected_sha256.as_deref(),
+                replace_all: args.replace_all,
+            },
+            policy,
+        )?]),
+        (None, Some(files)) => {
+            if args.old_string.is_some()
+                || args.new_string.is_some()
+                || args.edits.is_some()
+                || args.start_line.is_some()
+                || args.end_line.is_some()
+                || args.symbol.is_some()
+                || args.expected_sha256.is_some()
+            {
+                return Err(Failure::invalid(
+                    "Top-level edit fields cannot be combined with `files`",
+                ));
+            }
+            let mut planned = Vec::with_capacity(files.len());
+            for f in files.iter() {
+                let spec: &FileEditSpec = f;
+                planned.push(plan_single_file_edit(
+                    cwd,
+                    SingleFileEdit {
+                        path: spec.path.as_str(),
+                        old_string: spec.old_string.as_deref(),
+                        start_line: spec.start_line,
+                        end_line: spec.end_line,
+                        symbol: spec.symbol.as_deref(),
+                        new_string: spec.new_string.as_deref(),
+                        edits: spec.edits.as_deref(),
+                        expected_sha256: spec.expected_sha256.as_deref(),
+                        replace_all: spec.replace_all || args.replace_all,
+                    },
+                    policy,
+                )?);
+            }
+            Ok(planned)
+        }
+    }
 }
 
 #[cfg(test)]
 mod line_prefix_tests {
     use super::{
         MAX_RECOVERY_SNIPPET_BYTES, apply_single_edit, has_line_number_prefix,
-        try_trimmed_line_edit,
+        is_dedent_allowed_path, try_dedent_unique_edit, try_trimmed_line_edit,
     };
     use crate::error::Code;
+    use std::path::Path;
 
     #[test]
     fn avoids_indented_yaml_false_positives_and_catches_read_prefixes() {
@@ -656,6 +745,54 @@ mod line_prefix_tests {
         assert!(has_line_number_prefix("10: fn foo() {\n11:     bar();"));
         assert!(has_line_number_prefix("  10: fn foo() {\n  11:     bar();"));
         assert!(has_line_number_prefix("10: let x = 1;\n11:"));
+    }
+
+    #[test]
+    fn dedent_allowlist_forbids_indentation_sensitive_and_unknown_files() {
+        for ok in [
+            "a.rs", "a.ts", "a.tsx", "a.go", "a.java", "a.cpp", "a.json", "a.toml", "a.css",
+        ] {
+            assert!(
+                is_dedent_allowed_path(Path::new(ok)),
+                "expected allowed: {ok}"
+            );
+        }
+        for bad in [
+            "a.py", "a.pyi", "a.yaml", "a.yml", "Makefile", "a.mk", "a.haml", "a.pug", "a.sass",
+            "a.nim", "a.hs", "README", "a.txt",
+        ] {
+            assert!(
+                !is_dedent_allowed_path(Path::new(bad)),
+                "expected forbidden: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn dedent_unique_match_reindents_brace_language_and_skips_python() {
+        let rs = "fn outer() {\n    if ok {\n        let a = 1;\n        let b = 2;\n    }\n}\n";
+        let old = "let a = 1;\nlet b = 2;\n";
+        let new = "let a = 10;\nlet b = 20;\n";
+        let (out, mb) =
+            apply_single_edit(Path::new("lib.rs"), rs, old, new, false, rs.as_bytes()).unwrap();
+        assert_eq!(mb, Some("dedent"));
+        assert!(
+            out.contains("        let a = 10;\n        let b = 20;\n"),
+            "{out}"
+        );
+
+        // Strictly forbidden on .py!
+        let py = "def outer():\n    if ok:\n        a = 1\n        b = 2\n";
+        assert!(
+            try_dedent_unique_edit(
+                Path::new("app.py"),
+                py,
+                "a = 1\nb = 2\n",
+                "a = 10\nb = 20\n",
+                false
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -680,19 +817,6 @@ mod line_prefix_tests {
     }
 
     #[test]
-    fn trimmed_line_edit_preserves_indentation_and_newline_semantics() {
-        let body = "    let x = 1;  \n";
-        assert!(try_trimmed_line_edit(body, "let x = 1;", "let x = 2;", false).is_none());
-
-        let no_nl = "let x = 1;  ";
-        assert!(try_trimmed_line_edit(no_nl, "let x = 1;\n", "let x = 2;\n", false).is_none());
-        let ok = try_trimmed_line_edit(no_nl, "let x = 1;", "let x = 2;", false)
-            .unwrap()
-            .unwrap();
-        assert_eq!(ok, "let x = 2;");
-    }
-
-    #[test]
     fn not_found_recovery_includes_bounded_snippet_and_wire_sha256() {
         let long_line = format!("fn target_fn() {{ let msg = \"{}\"; }}", "中".repeat(120));
         let mut content = String::new();
@@ -705,6 +829,7 @@ mod line_prefix_tests {
             content.push('\n');
         }
         let err = apply_single_edit(
+            Path::new("target.rs"),
             &content,
             "fn target_fn() { let msg = \"wrong\"; }",
             "fn target_fn() {}",

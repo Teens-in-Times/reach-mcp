@@ -110,7 +110,7 @@ fn result_text(resp: &Value) -> &str {
 fn yielded_cell_id(resp: &Value) -> String {
     let txt = result_text(resp);
     let rest = txt
-        .strip_prefix("Script running with cell ID ")
+        .strip_prefix("Script running with id ")
         .unwrap_or_else(|| panic!("expected yielded cell header, got: {txt}"));
     rest.split('.')
         .next()

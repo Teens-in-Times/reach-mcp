@@ -400,8 +400,8 @@ test("chaos: INPUTS / inputs strict proxy and alias invariants under prototype p
 test("chaos: wrapTools mutating guards, split vs unified surface, inDir nesting, and prototype pollution", () => {
   const seed = 0x7001_5eed_0000_0003n;
   const rng = new SplitMix64(seed);
-  const allReadTools = ["read", "read_many", "glob", "grep", "info"];
-  const allMutatingTools = ["write", "edit", "apply_patch", "delete", "rename", "shell", "terminal_open"];
+  const allReadTools = ["read", "glob", "grep", "info"];
+  const allMutatingTools = ["write", "edit", "apply_patch", "delete", "rename", "shell", "proc_open"];
   const relSegments = ["sub", "./nested", "a//b", "pkg_1", "src", "."];
 
   for (let iter = 0; iter < 50; iter++) {

@@ -1,20 +1,45 @@
-//! Per-credential deterministic LRU `store()` / `load()` registry for Code Mode.
+//! Per-credential deterministic LRU `store()` / `load()` registry + isolated `_out_N` Spill-to-Store ring.
 use crate::{
     code_mode::{common, types::MAX_STORE_BUCKETS_GLOBAL},
     util::lock_or_recover,
 };
+use serde_json::value::RawValue;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
-/// Deterministic LRU bucket for `store()` / `load()`.
+pub(super) fn is_spill_key(key: &str) -> bool {
+    key.starts_with("_out_")
+}
+
+pub(crate) const MAX_SPILL_SLOTS: usize = 4;
+pub(crate) const MAX_SPILL_BYTES: usize = 1024 * 1024;
+pub(crate) const SPILL_TTL: Duration = Duration::from_secs(600);
+
+pub(super) struct SpillEntry {
+    pub(super) key: String,
+    pub(super) value: common::SharedRawJson,
+    pub(super) bytes: usize,
+    pub(super) created_at: Instant,
+}
+
+/// Deterministic LRU bucket for `store()` / `load()` plus an isolated 4-slot `_out_N` spill ring.
 #[derive(Default)]
 pub(super) struct StoreBucket {
     pub(super) entries: HashMap<String, StoredEntry>,
     pub(super) total_bytes: usize,
     pub(super) seq: u64,
     pub(super) last_touched: u64,
+    pub(super) spills: VecDeque<SpillEntry>,
+    pub(super) spill_seq: u64,
+}
+
+impl StoreBucket {
+    fn prune_expired_spills(&mut self) {
+        self.spills.retain(|e| e.created_at.elapsed() <= SPILL_TTL);
+    }
 }
 
 pub(super) struct StoredEntry {
@@ -24,12 +49,88 @@ pub(super) struct StoredEntry {
 }
 
 #[derive(Default)]
-pub(super) struct StoreRegistry {
+pub struct StoreRegistry {
     /// Keyed by `principal.credential_id` so distinct credentials sharing the same `principal.id`
     /// never cross-contaminate `store()`/`load()`, while a single read-write credential shares
     /// `store()`/`load()` seamlessly between its `Explore` and `Exec` calls.
     pub(super) buckets: HashMap<String, StoreBucket>,
     pub(super) global_seq: u64,
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Spill raw output text into this credential's isolated `_out_N` FIFO ring (max 4 slots,
+/// 1 MiB per slot, 10 min TTL). Returns `(key, raw_json, bytes)` for live same-cell injection.
+pub(crate) fn spill_text_entry(
+    stores: &Arc<Mutex<StoreRegistry>>,
+    store_key: &str,
+    text: &str,
+) -> Option<(String, common::SharedRawJson, usize)> {
+    let slice = truncate_utf8(text, MAX_SPILL_BYTES);
+    let json_str = serde_json::to_string(slice).ok()?;
+    let raw = Arc::new(RawValue::from_string(json_str).ok()?);
+    let bytes = raw.get().len();
+
+    let mut reg = lock_or_recover(stores);
+    reg.global_seq += 1;
+    let gseq = reg.global_seq;
+    if !reg.buckets.contains_key(store_key)
+        && reg.buckets.len() >= MAX_STORE_BUCKETS_GLOBAL
+        && let Some(oldest_bucket) = reg
+            .buckets
+            .iter()
+            .min_by_key(|(_, b)| b.last_touched)
+            .map(|(k, _)| k.clone())
+    {
+        reg.buckets.remove(&oldest_bucket);
+    }
+    let bucket = reg.buckets.entry(store_key.to_owned()).or_default();
+    bucket.last_touched = gseq;
+    bucket.prune_expired_spills();
+    while bucket.spills.len() >= MAX_SPILL_SLOTS {
+        bucket.spills.pop_front();
+    }
+    bucket.spill_seq += 1;
+    let key = format!("_out_{}", bucket.spill_seq);
+    bucket.spills.push_back(SpillEntry {
+        key: key.clone(),
+        value: Arc::clone(&raw),
+        bytes,
+        created_at: Instant::now(),
+    });
+    Some((key, raw, bytes))
+}
+
+pub(crate) fn spill_text(
+    stores: &Arc<Mutex<StoreRegistry>>,
+    store_key: &str,
+    text: &str,
+) -> Option<String> {
+    spill_text_entry(stores, store_key, text).map(|(k, _, _)| k)
+}
+
+pub(crate) fn get_spill(
+    stores: &Arc<Mutex<StoreRegistry>>,
+    store_key: &str,
+    key: &str,
+) -> Option<(common::SharedRawJson, usize)> {
+    let mut reg = lock_or_recover(stores);
+    let bucket = reg.buckets.get_mut(store_key)?;
+    bucket.prune_expired_spills();
+    bucket
+        .spills
+        .iter()
+        .find(|e| e.key == key)
+        .map(|e| (Arc::clone(&e.value), e.bytes))
 }
 
 pub(super) fn snapshot_store(
@@ -41,11 +142,16 @@ pub(super) fn snapshot_store(
     let gseq = reg.global_seq;
     if let Some(bucket) = reg.buckets.get_mut(store_key) {
         bucket.last_touched = gseq;
-        bucket
+        bucket.prune_expired_spills();
+        let mut out: HashMap<String, (common::SharedRawJson, usize)> = bucket
             .entries
             .iter()
             .map(|(k, e)| (k.clone(), (Arc::clone(&e.value), e.bytes)))
-            .collect()
+            .collect();
+        for sp in &bucket.spills {
+            out.insert(sp.key.clone(), (Arc::clone(&sp.value), sp.bytes));
+        }
+        out
     } else {
         HashMap::new()
     }
@@ -62,7 +168,8 @@ pub(super) fn merge_store(
         .into_iter()
         .take(common::MAX_STORE_KEYS_PER_PRINCIPAL * 2)
     {
-        if k.len() > common::MAX_STORE_KEY_BYTES {
+        if k.len() > common::MAX_STORE_KEY_BYTES || k.starts_with("_out_") {
+            // `_out_*` keys belong strictly to the isolated Spill-to-Store ring.
             continue;
         }
         match val_opt {
@@ -152,5 +259,33 @@ pub(super) fn merge_store(
                 seq: eseq,
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod spill_tests {
+    use super::*;
+
+    #[test]
+    fn spill_ring_is_fifo_4_slots_and_isolated_from_manual_store() {
+        let stores = Arc::new(Mutex::new(StoreRegistry::default()));
+        // Fill manual store entry.
+        let raw = Arc::new(RawValue::from_string("\"keep\"".into()).unwrap());
+        merge_store(&stores, "cred-1", vec![("user_key".into(), Some((raw, 6)))]);
+
+        // Spill 5 times -> ring retains only _out_2..=_out_5, never evicting user_key.
+        for i in 1..=5 {
+            let k = spill_text(&stores, "cred-1", &format!("payload-{i}")).unwrap();
+            assert_eq!(k, format!("_out_{i}"));
+        }
+        let snap = snapshot_store(&stores, "cred-1");
+        assert!(
+            snap.contains_key("user_key"),
+            "manual store must be isolated"
+        );
+        assert!(!snap.contains_key("_out_1"), "oldest spill must evict FIFO");
+        for i in 2..=5 {
+            assert!(snap.contains_key(&format!("_out_{i}")));
+        }
     }
 }

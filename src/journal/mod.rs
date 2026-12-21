@@ -253,6 +253,7 @@ pub fn restore_plan(
                 path: target,
                 before,
                 after,
+                matched_by: None,
             });
         }
     }
@@ -265,6 +266,31 @@ pub fn restore_plan(
     }
     changes.sort_by_key(|c| c.after.is_none());
     Ok(changes)
+}
+
+/// Restore a journaled commit without hand-building version maps while preserving OCC
+/// against unexpected external drift.
+pub fn restore_plan_auto(
+    root: &Path,
+    id: Uuid,
+    owner: &str,
+    cwd: &Path,
+    policy: &Policy,
+) -> Result<Vec<Change>> {
+    let m = load(root, id, owner)?;
+    let mut versions = BTreeMap::new();
+    for f in &m.files {
+        let target = policy.check_canonical_no_follow_leaf(&f.path)?;
+        let current = Version::of(changes::bytes_no_follow_leaf(&target)?.as_deref());
+        if current != f.proposed && current != f.before {
+            return Err(Failure::conflict(format!(
+                "Recovery target changed externally since commit: {}",
+                crate::policy::clean_path(&target).display()
+            )));
+        }
+        versions.insert(target, current);
+    }
+    restore_plan(root, id, owner, cwd, &versions, policy)
 }
 
 #[cfg(test)]
@@ -283,6 +309,7 @@ mod tests {
             path: file.clone(),
             before: Some(b"before\r\n".to_vec()),
             after: Some(b"after\r\n".to_vec()),
+            matched_by: None,
         }];
         prepare(&root, id, "owner", &changes).unwrap();
         fs::write(&file, b"partial").unwrap();
@@ -316,6 +343,7 @@ mod tests {
             path: file.clone(),
             before: Some(big),
             after: Some(b"small".to_vec()),
+            matched_by: None,
         }];
         let mut prepared =
             prepare_inner(&root, id, "owner", &changes, Durability::Balanced).unwrap();
@@ -348,6 +376,7 @@ mod tests {
             path: file.clone(),
             before: Some(big),
             after: Some(b"after".to_vec()),
+            matched_by: None,
         }];
         let committed = commit(&root, id, "owner", &changes).unwrap();
         assert!(committed.recording_error.is_none());
@@ -369,6 +398,7 @@ mod tests {
             path: file.clone(),
             before: Some(before.clone()),
             after: Some(b"clean".to_vec()),
+            matched_by: None,
         }];
         let committed =
             commit_with_durability(&root, id, "owner", &changes, Durability::Strict).unwrap();
@@ -392,6 +422,7 @@ mod tests {
             path: file.clone(),
             before: Some(b"before".to_vec()),
             after: Some(b"after".to_vec()),
+            matched_by: None,
         }];
         prepare_inner(&root, id, "owner", &changes, Durability::Strict).unwrap();
         // Append invalid truncated UTF-8 bytes as a torn line 2.
@@ -442,6 +473,7 @@ mod tests {
             path: file.clone(),
             before: Some(b"before".to_vec()),
             after: Some(b"after".to_vec()),
+            matched_by: None,
         }];
         prepare(&root, id, "owner", &changes).unwrap();
         fs::write(&file, b"after").unwrap();
@@ -577,6 +609,7 @@ mod tests {
             path: file.clone(),
             before: Some(b"before".to_vec()),
             after: Some(b"after".to_vec()),
+            matched_by: None,
         }];
         prepare(&root, id, "owner", &changes).unwrap();
         fs::remove_file(&file).unwrap();
@@ -606,6 +639,7 @@ mod tests {
                 path: workspace.join(name),
                 before: Some(format!("before-{name}").into_bytes()),
                 after: Some(format!("after-{name}").into_bytes()),
+                matched_by: None,
             })
             .collect::<Vec<_>>();
         commit_with(&root.join("recovery"), id, "test", &plan, |changes| {
@@ -695,11 +729,13 @@ mod tests {
             path: d.path().join("a.txt"),
             before: Some(b"first-before".to_vec()),
             after: Some(b"first-after".to_vec()),
+            matched_by: None,
         }];
         let second = vec![Change {
             path: d.path().join("b.txt"),
             before: Some(b"second-before".to_vec()),
             after: Some(b"second-after".to_vec()),
+            matched_by: None,
         }];
         prepare(&root, id, "first-owner", &first).unwrap();
         let err = prepare(&root, id, "second-owner", &second).unwrap_err();

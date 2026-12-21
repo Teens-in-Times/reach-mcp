@@ -248,6 +248,7 @@ fn plan_add_file(
         path,
         before,
         after: Some(text.into_bytes()),
+        matched_by: None,
     })
 }
 
@@ -355,11 +356,13 @@ fn plan_update_file(
                 path,
                 before,
                 after: None,
+                matched_by: None,
             },
             Change {
                 path: to,
                 before: None,
                 after,
+                matched_by: None,
             },
         ])
     } else {
@@ -367,6 +370,7 @@ fn plan_update_file(
             path,
             before,
             after,
+            matched_by: None,
         }])
     }
 }
@@ -440,6 +444,7 @@ pub fn plan(cwd: &Path, args: &PatchArgs, policy: &Policy) -> Result<Vec<Change>
                 path,
                 before,
                 after: None,
+                matched_by: None,
             }),
             Kind::Update => changes.extend(plan_update_file(
                 &ctx, &patch, &mut i, name, path, before, &mut seen,

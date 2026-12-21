@@ -90,7 +90,7 @@ async fn default_cwd_preference_matches_initialize_info_and_relative_read() {
             .into_owned();
         let instructions = init_body["result"]["instructions"].as_str().unwrap_or("");
         assert!(
-            instructions.contains(&format!("default cwd={expected_str}")),
+            instructions.contains(&format!("cwd={expected_str}")),
             "expected default cwd={expected_str} in instructions: {instructions}"
         );
         if let Some(secret_dir) = must_not_leak {
@@ -134,7 +134,7 @@ async fn default_cwd_preference_matches_initialize_info_and_relative_read() {
             .unwrap();
         let explore_line1 = explore_desc.lines().next().unwrap_or("");
         assert!(
-            explore_line1.starts_with("Read-only (no write/shell). Env (local Code Mode): ")
+            explore_line1.starts_with("Read-only. Env (local Code Mode): ")
                 && explore_line1.contains(&format!("cwd={expected_str}")),
             "expected Explore line-1 env anchor with cwd={expected_str}, got: {explore_line1}"
         );
@@ -395,7 +395,7 @@ async fn http_per_client_prompt_mode_routing_precedence_and_validation() {
         .as_str()
         .unwrap();
     assert!(
-        code_explore.starts_with("Read-only (no write/shell). Env (local Code Mode): "),
+        code_explore.starts_with("Read-only. Env (local Code Mode): "),
         "{code_explore}"
     );
 
@@ -413,8 +413,7 @@ async fn http_per_client_prompt_mode_routing_precedence_and_validation() {
         .as_str()
         .unwrap();
     assert!(
-        remote_explore
-            .starts_with("Read-only (no write/shell). Env (remote host `lab-win`, NOT client): "),
+        remote_explore.starts_with("Read-only. Env (remote host `lab-win`, NOT client): "),
         "{remote_explore}"
     );
 
@@ -449,7 +448,7 @@ async fn http_per_client_prompt_mode_routing_precedence_and_validation() {
         override_list["result"]["tools"][0]["description"]
             .as_str()
             .unwrap()
-            .starts_with("Read-only (no write/shell). Env (local Code Mode): ")
+            .starts_with("Read-only. Env (local Code Mode): ")
     );
 
     // 4. tools.info() reflects effective prompt_mode & host_label.
@@ -599,7 +598,7 @@ async fn http_tool_surface_precedence_isolation_and_readonly_sandbox_enforcement
     assert_eq!(s, StatusCode::OK);
     assert_eq!(
         tool_names(&list_split),
-        vec!["Explore", "Exec", "Wait", "Tasks", "Cancel"]
+        vec!["Explore", "Exec", "Wait", "Cancel"]
     );
 
     let (s, list_unified) = call_mcp_surface(
@@ -612,10 +611,7 @@ async fn http_tool_surface_precedence_isolation_and_readonly_sandbox_enforcement
     )
     .await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(
-        tool_names(&list_unified),
-        vec!["Exec", "Wait", "Tasks", "Cancel"]
-    );
+    assert_eq!(tool_names(&list_unified), vec!["Exec", "Wait", "Cancel"]);
 
     // 2. 3-tier precedence: X-Reach-Surface > ?surface= > Credential.surface > Config.tool_surface.
     // Query overrides default split -> unified.
@@ -629,10 +625,7 @@ async fn http_tool_surface_precedence_isolation_and_readonly_sandbox_enforcement
     )
     .await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(
-        tool_names(&q_unified),
-        vec!["Exec", "Wait", "Tasks", "Cancel"]
-    );
+    assert_eq!(tool_names(&q_unified), vec!["Exec", "Wait", "Cancel"]);
 
     // Header (`split`) overrides query (`unified`) and credential (`unified`).
     let (s, h_split) = call_mcp_surface(
@@ -647,7 +640,7 @@ async fn http_tool_surface_precedence_isolation_and_readonly_sandbox_enforcement
     assert_eq!(s, StatusCode::OK);
     assert_eq!(
         tool_names(&h_split),
-        vec!["Explore", "Exec", "Wait", "Tasks", "Cancel"]
+        vec!["Explore", "Exec", "Wait", "Cancel"]
     );
 
     // Header `inherit` / `auto` falls through to credential (`unified`).
@@ -661,10 +654,7 @@ async fn http_tool_surface_precedence_isolation_and_readonly_sandbox_enforcement
     )
     .await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(
-        tool_names(&h_inherit),
-        vec!["Exec", "Wait", "Tasks", "Cancel"]
-    );
+    assert_eq!(tool_names(&h_inherit), vec!["Exec", "Wait", "Cancel"]);
 
     // 3. Invalid & duplicate headers/query return 400 after auth (401 before auth).
     let (s, _) = call_mcp_surface(
@@ -744,7 +734,7 @@ async fn http_tool_surface_precedence_isolation_and_readonly_sandbox_enforcement
         json!({
             "name": "Exec",
             "arguments": {
-                "code": "const f = await tools.read({path: 'hello.txt', raw: true}); const sh = await tools.shell({command: 'echo ok-shell'}); const i = await tools.info({}); return {text: f.text.trim(), sh: sh.stdout.trim(), surface: i.tool_surface};"
+                "code": "const f = await tools.read({path: 'hello.txt', raw: true}); const sh = await tools.sh({command: 'echo ok-shell'}); const i = await tools.info({}); return {text: f.text.trim(), sh: sh.stdout.trim(), surface: i.tool_surface};"
             }
         }),
     )
@@ -830,7 +820,7 @@ async fn http_tool_surface_precedence_isolation_and_readonly_sandbox_enforcement
         "tools/call",
         json!({
             "name": "Exec",
-            "arguments": {"code": "return await tools.shell({command: 'echo forbidden'});"}
+            "arguments": {"code": "return await tools.sh({command: 'echo forbidden'});"}
         }),
     )
     .await;

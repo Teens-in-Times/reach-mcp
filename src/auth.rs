@@ -396,14 +396,14 @@ pub struct Principal {
 }
 
 impl Principal {
+    pub fn has_scope(&self, scope: &str) -> bool {
+        scope.is_empty() || self.scopes.iter().any(|s| s == scope || s == "*")
+    }
     pub fn allows(&self, tool: &str) -> bool {
-        let Some(scope) = crate::operation::Operation::scope(tool) else {
+        let Some(kind) = crate::operation::OperationKind::from_name(tool) else {
             return false;
         };
-        if scope.is_empty() {
-            return true;
-        }
-        self.scopes.iter().any(|s| s == scope || s == "*")
+        kind.allows_scopes(&self.scopes)
     }
     #[cfg(test)]
     pub fn full(id: &str) -> Self {

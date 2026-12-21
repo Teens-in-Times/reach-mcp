@@ -456,9 +456,8 @@ impl SnapshotCache {
         st.set_latest_locked(owner, key_path, sha256.to_owned());
     }
 
-    /// Record only the lightweight 64-byte SHA-256 observed on read (e.g. `read_many` budget
-    /// overflow fallback) without polluting the bounded full-bytes `entries` LRU or invalidating
-    /// freshness stamps.
+    /// Record a sha256 observation directly from a canonical path.
+    #[cfg(test)]
     pub fn record_read_sha256_canonical(&self, owner: &str, canon_path: &Path, sha256: &str) {
         let key_path = normalize_cache_path(canon_path);
         let mut st = crate::util::lock_reset_on_poison(&self.inner);

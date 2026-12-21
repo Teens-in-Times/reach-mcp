@@ -6,6 +6,31 @@ use serde_json::json;
 use std::{borrow::Cow, collections::BTreeMap, path::PathBuf};
 use uuid::Uuid;
 
+/// Format a persistent process UUID into the unified `p_<uuid>` ID space.
+pub fn format_proc_id(id: Uuid) -> String {
+    format!("p_{id}")
+}
+
+/// Parse a `p_<uuid>` persistent process ID.
+pub fn parse_proc_id(raw: &str) -> Option<Uuid> {
+    raw.trim()
+        .strip_prefix("p_")
+        .and_then(|s| Uuid::parse_str(s).ok())
+}
+
+/// Parse either `p_<uuid>` or a bare UUID (used by admin routes and flexible internal callers).
+pub fn parse_proc_or_uuid(raw: &str) -> Option<Uuid> {
+    let trimmed = raw.trim();
+    parse_proc_id(trimmed).or_else(|| Uuid::parse_str(trimmed).ok())
+}
+
+/// Returns true if `raw` looks like a Code Mode cell ID (`c_<hex>`).
+pub fn is_cell_id(raw: &str) -> bool {
+    raw.trim()
+        .strip_prefix("c_")
+        .is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// Schema and decoder enforce exactly the same bounds.
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(transparent)]
@@ -42,14 +67,14 @@ impl<const MIN: u64, const MAX: u64> JsonSchema for Number<MIN, MAX> {
             .expect("static integer json schema")
     }
 }
-pub type Wait = Number<0, 300>;
+pub type WaitMs = Number<0, 300_000>;
 pub type Limit = Number<4, 12000>;
 
 pub const DEFAULT_MAX_OUTPUT_TOKENS: usize = 10_000;
 pub const MIN_MAX_OUTPUT_TOKENS: usize = 128;
 pub const MAX_MAX_OUTPUT_TOKENS: usize = 50_000;
 
-/// Which shell implements the Shell tool and default TerminalOpen.
+/// Which shell implements `sh` and default `proc_open`.
 /// `Auto` prefers `pwsh` (PowerShell 7+) on Windows, falling back to `powershell` (5.1)
 /// and then `cmd`; on non-Windows it selects `bash`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -81,10 +106,10 @@ fn default_max_processes() -> u32 {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecLimits {
-    /// Max concurrent processes inside one Shell/Terminal job (fork-bomb guard; 0 disables).
+    /// Max concurrent processes inside one `sh` / `proc` job (fork-bomb guard; 0 disables).
     #[serde(default = "default_max_processes")]
     pub max_processes: u32,
-    /// Optional total memory cap in MiB for one Shell/Terminal job.
+    /// Optional total memory cap in MiB for one `sh` / `proc` job.
     #[serde(default)]
     pub max_memory_mb: Option<u64>,
     /// Windows: drop privileges via `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)` when spawning commands.
@@ -102,10 +127,6 @@ impl Default for ExecLimits {
 }
 
 /// Controls `FlushFileBuffers` / `fsync` timing for task ledger, recovery journal, and file commits.
-/// - `Balanced` (default): writes hit the OS kernel page cache immediately (survives `SIGKILL` /
-///   process crashes with atomic temp-file + `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` on Windows),
-///   skipping synchronous per-write `FlushFileBuffers` / `sync_all()`.
-/// - `Strict`: synchronous `sync_all()` on every durability barrier for abrupt OS power-loss safety.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Durability {
@@ -122,9 +143,6 @@ impl Durability {
 }
 
 /// Embedded JavaScript engine for Code Mode (`Explore` / `Exec`).
-/// - `QuickJs` (default): in-process QuickJS-NG with hard 64 MiB memory limit, zero subprocess/conhost
-///   overhead, and sub-millisecond cold start.
-/// - `V8`: isolated V8 worker subprocess pool for full V8 JIT performance on heavy compute scripts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum JsEngine {
     #[serde(rename = "quickjs", alias = "quick-js", alias = "quick_js")]
@@ -196,16 +214,16 @@ impl PromptMode {
     }
 }
 
-/// Exposed outer MCP tool surface (`split` 5-tool approval surface vs `unified` 4-tool YOLO surface).
+/// Exposed outer MCP tool surface (`split` 4-tool approval surface vs `unified` 3-tool YOLO surface).
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum ToolSurface {
-    /// 5-tool approval surface: Explore (read-only) + Exec + Wait + Tasks + Cancel.
+    /// 4-tool approval surface: Explore (read-only) + Exec + Wait + Cancel.
     #[default]
     Split,
-    /// 4-tool unified surface (recommended for YOLO/auto-approve agents): Exec + Wait + Tasks + Cancel.
+    /// 3-tool unified surface (recommended for YOLO/auto-approve agents): Exec + Wait + Cancel.
     Unified,
 }
 
@@ -232,14 +250,9 @@ impl ToolSurface {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum PathMode {
-    /// Full filesystem access (within OS account permissions), still blocking Reach internal
-    /// private files (`auth_file`, `state_dir`, `tickets_file`, `.lock`, binary/ConPTY) and
-    /// server `config.protected_paths`.
     #[default]
     All,
-    /// Allowlist: only paths inside `roots` are permitted.
     Allow,
-    /// Denylist: full filesystem access EXCEPT `denied_paths` (plus Reach protected files).
     Deny,
 }
 
@@ -319,43 +332,85 @@ pub fn format_mode_tag(mode: PromptMode, host_label: Option<&str>, client_phrase
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct OpenArgs {
-    pub cwd: Option<PathBuf>,
+pub struct ResizeSpec {
+    pub cols: Number<10, 240>,
+    pub rows: Number<2, 120>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProcOpenArgs {
+    /// When false (default), launch a piped persistent process (daemons/servers/long builds).
+    /// When true, launch an interactive PTY (REPLs/TUIs/prompts).
+    #[serde(default)]
+    pub pty: bool,
+    /// Optional shell command string (interpreted by default/selected shell).
+    #[serde(default)]
+    pub command: Option<String>,
+    /// Optional direct executable argv (`[program, ...args]`); mutually exclusive with `command`/`program`.
+    #[serde(default)]
+    pub argv: Option<Vec<String>>,
+    /// Optional executable name (legacy/convenience alternative to `argv[0]`).
+    #[serde(default)]
     pub program: Option<String>,
+    /// Optional arguments for `program`.
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default)]
+    pub cwd: Option<PathBuf>,
+    #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub shell: Option<ShellKind>,
+    #[serde(default)]
     pub rows: Option<Number<2, 120>>,
+    #[serde(default)]
     pub cols: Option<Number<10, 240>>,
-    /// Optional caller-generated retry ID. Reusing it never spawns a second terminal.
+    /// Optional caller-generated retry ID. Reusing it never spawns a second process.
+    #[serde(default)]
     pub operation_id: Option<Uuid>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum View {
     Screen,
     Stream,
     Both,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ReadArgs {
-    pub terminal_id: Uuid,
-    pub cursor: Option<u64>,
+pub struct ProcReadArgs {
+    /// Persistent process ID (`p_<uuid>`).
+    pub id: String,
+    #[serde(default)]
+    pub wait_ms: Option<WaitMs>,
+    #[serde(default)]
     pub view: Option<View>,
+    #[serde(default)]
+    pub cursor: Option<u64>,
+    #[serde(default)]
     pub since_screen: Option<String>,
     /// Require a specific screen version while paging; a changed screen returns conflict.
+    #[serde(default)]
     pub expected_screen: Option<String>,
+    #[serde(default)]
     pub start_row: Option<Number<0, 119>>,
+    #[serde(default)]
     pub rows: Option<Number<1, 120>>,
-    /// Include up to N lines of scrollback history above the active viewport (main screen only).
+    /// Include up to N lines of scrollback history above the active viewport (PTY main screen only).
+    #[serde(default)]
     pub scrollback: Option<Number<1, 500>>,
+    #[serde(default)]
     pub limit: Option<Limit>,
-    pub wait_seconds: Option<Wait>,
+    /// Stream output encoding: `text` (default UTF-8 plaintext) or `base64`.
+    #[serde(default)]
+    pub encoding: OutputEncoding,
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Key {
@@ -387,30 +442,42 @@ pub enum Key {
     F11,
     F12,
 }
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct InputArgs {
-    pub terminal_id: Uuid,
-    /// Literal text to write to the PTY. Can be combined with `key`; when both are provided, `text` is written first followed by `key` in a single write.
+pub struct ProcSendArgs {
+    /// Persistent process ID (`p_<uuid>`).
+    pub id: String,
+    /// Literal text to write to stdin/PTY.
     #[serde(default)]
     pub text: Option<String>,
-    /// Wrap `text` in bracketed paste when supported (only valid with `text`).
+    /// Wrap `text` in bracketed paste when supported (PTY only).
     #[serde(default)]
     pub paste: bool,
-    /// Named key or modifier combo (e.g. `enter`, `esc`, `tab`, `shift+tab`, `up`, `ctrl+c`, `alt+b`, `f1`..`f12`). Can be combined with `text`; when both are provided, `text` is written first followed by `key` in a single write.
+    /// Named key or modifier combo (e.g. `enter`, `esc`, `tab`, `ctrl+c`, `alt+b`, `f1`..`f12`).
     #[serde(default)]
     pub key: Option<String>,
+    /// Apply Ctrl modifier to `key` or single-character `text`.
+    #[serde(default)]
+    pub ctrl: bool,
+    /// Apply Alt modifier to `key` or single-character `text`.
+    #[serde(default)]
+    pub alt: bool,
+    /// Close stdin (EOF) after writing (piped `pty: false` processes only).
+    #[serde(default)]
+    pub eof: bool,
+    /// Resize PTY dimensions (`{ cols, rows }`).
+    #[serde(default)]
+    pub resize: Option<ResizeSpec>,
+    /// Wait up to `wait_ms` after sending and return updated incremental output/screen in the same call.
+    #[serde(default)]
+    pub wait_ms: Option<WaitMs>,
+    /// Optional view (`screen`, `stream`, `both`) when `wait_ms` is set.
+    #[serde(default)]
+    pub view: Option<View>,
+    /// Stream output encoding when `wait_ms` is set: `text` (default UTF-8 plaintext) or `base64`.
+    #[serde(default)]
+    pub encoding: OutputEncoding,
+    #[serde(default)]
     pub input_id: Option<Uuid>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ResizeArgs {
-    pub terminal_id: Uuid,
-    pub rows: Number<2, 120>,
-    pub cols: Number<10, 240>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Id {
-    pub terminal_id: Uuid,
 }

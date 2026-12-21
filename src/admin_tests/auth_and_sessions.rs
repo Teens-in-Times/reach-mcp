@@ -191,20 +191,21 @@ async fn file_capabilities_cannot_read_credentials_or_escape_workspace() {
         .unwrap();
     let read = f
         .hand
-        .execute_for(
-            &p,
-            "ReadMany",
-            json!({"paths":["hello.txt",f.config.auth_file]}),
-        )
+        .execute_for(&p, "Read", json!({"path":"hello.txt"}))
         .await
         .unwrap();
-    let crate::results::Reply::ReadMany(read) = read else {
+    let crate::results::Reply::Read(crate::files::ReadEntry::Text(read_tf)) = read else {
         panic!("wrong reply")
     };
-    assert!(matches!(&read.files[0],crate::files::ReadEntry::Text(f)if f.text.contains("hello")));
-    assert!(
-        matches!(&read.files[1],crate::files::ReadEntry::Error(f)if f.error.code==crate::error::Code::PermissionDenied)
-    );
+    assert!(read_tf.text.contains("hello"));
+    let Err(denied) = f
+        .hand
+        .execute_for(&p, "Read", json!({"path": f.config.auth_file}))
+        .await
+    else {
+        panic!("expected PermissionDenied");
+    };
+    assert_eq!(denied.code, crate::error::Code::PermissionDenied);
     let found = f
         .hand
         .execute_for(&p, "Grep", json!({"pattern":"NEVER_LEAK_PRIVATE_MARKER"}))
@@ -467,11 +468,11 @@ async fn admin_state_exposes_diagnostics_custom_principal_and_terminal_close() {
     assert_eq!(p.id, "shared-team");
     let opened = f
         .hand
-        .execute_for(&p, "TerminalOpen", json!({}))
+        .execute_for(&p, "ProcOpen", json!({"pty": true}))
         .await
         .unwrap();
-    let crate::results::Reply::TerminalOpen(term) = opened else {
-        panic!("expected TerminalOpen")
+    let crate::results::Reply::ProcOpen(term) = opened else {
+        panic!("expected ProcOpen")
     };
     let (s, state, _) = request(
         &f,

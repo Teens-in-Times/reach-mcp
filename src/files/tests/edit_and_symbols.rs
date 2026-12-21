@@ -26,16 +26,14 @@ fn glob_subdir_paths_relative_to_cwd_and_feed_read_many() {
         .collect();
     assert_eq!(paths, vec!["src/admin.rs", "src/sub/deep.rs"]);
 
-    // Feeding glob matches directly to read_many and read_one hits 100% without prefixing.
-    let rm_args: ReadManyArgs = serde_json::from_value(serde_json::json!({
-        "paths": paths,
-        "metadata_only": true
-    }))
-    .unwrap();
-    let batch = read_many(d.path(), &rm_args, &policy).unwrap();
-    assert_eq!(batch.files.len(), 2);
-    for (entry, expected) in batch.files.iter().zip(["src/admin.rs", "src/sub/deep.rs"]) {
-        match entry {
+    // Feeding glob matches directly to read_one hits 100% without prefixing.
+    for (p, expected) in paths.iter().zip(["src/admin.rs", "src/sub/deep.rs"]) {
+        let r_args: ReadArgs = serde_json::from_value(serde_json::json!({
+            "path": p,
+            "metadata_only": true
+        }))
+        .unwrap();
+        match read_one(d.path(), &r_args, &policy).unwrap() {
             ReadEntry::Metadata(m) => {
                 assert_eq!(m.path.to_string_lossy(), expected);
             }
@@ -113,7 +111,7 @@ fn grep_subdir_paths_and_file_hashes_feed_edit_directly() {
             .file_hashes
             .get(p)
             .unwrap_or_else(|| panic!("missing file_hashes entry for {p}: {:?}", res.file_hashes));
-        assert_eq!(h.len(), changes::SHORT_HASH_LEN);
+        assert_eq!(h.len(), changes::WIRE_HASH_LEN);
 
         let r_args: crate::operation::ReadArgs =
             serde_json::from_value(serde_json::json!({ "path": p })).unwrap();
@@ -204,7 +202,7 @@ fn grep_single_file_path_relative_to_cwd_and_hashes() {
         .get("src/sub/foo.rs")
         .expect("file_hashes entry for single-file grep");
     let full = hash(b"fn target_fn() {}\n");
-    assert_eq!(h.as_str(), changes::short_hash(&full));
+    assert_eq!(h.as_str(), changes::wire_hash(&full));
 
     // Single-file grep with `glob: "*.rs"` still matches against filename relative to `root`.
     let glob_filtered: GrepArgs = serde_json::from_value(serde_json::json!({
@@ -257,21 +255,19 @@ fn search_outside_cwd_sibling_dir_and_file_feed_read_and_hashes() {
             "outside-cwd path must be absolute: {p}"
         );
     }
-    let rm_args: ReadManyArgs = serde_json::from_value(serde_json::json!({
-        "paths": glob_paths,
-        "metadata_only": true
-    }))
-    .unwrap();
-    let batch = read_many(&cwd, &rm_args, &policy).unwrap();
-    assert_eq!(batch.files.len(), 2);
-    assert!(
-        batch
-            .files
-            .iter()
-            .all(|e| matches!(e, ReadEntry::Metadata(_))),
-        "all sibling glob paths must be readable: {:?}",
-        batch.files
-    );
+    assert_eq!(glob_paths.len(), 2);
+    for p in &glob_paths {
+        let r_args: ReadArgs = serde_json::from_value(serde_json::json!({
+            "path": p,
+            "metadata_only": true
+        }))
+        .unwrap();
+        let entry = read_one(&cwd, &r_args, &policy).unwrap();
+        assert!(
+            matches!(entry, ReadEntry::Metadata(_)),
+            "all sibling glob paths must be readable: {entry:?}"
+        );
+    }
 
     // 2. Grep in sibling dir populates file_hashes and feeds read_one + plan_edit.
     let grep_args: GrepArgs = serde_json::from_value(serde_json::json!({
@@ -392,6 +388,7 @@ fn search_symlinked_cwd_returns_cwd_relative_paths_and_hashes() {
     assert!(gr.file_hashes.contains_key("src/mod.rs"));
 }
 
+#[cfg(feature = "ast")]
 #[test]
 fn edit_symbol_rust_single_qualified_batch_and_leading_doc_comments() {
     let d = tempfile::tempdir().unwrap();
@@ -478,6 +475,7 @@ impl Foo {
     assert!(after_batch.contains("/// Updated doc"), "{after_batch}");
 }
 
+#[cfg(feature = "ast")]
 #[test]
 fn edit_symbol_python_ts_js_markdown_and_toml() {
     let d = tempfile::tempdir().unwrap();
@@ -560,6 +558,7 @@ fn edit_symbol_python_ts_js_markdown_and_toml() {
     assert!(toml_after.contains("[other]\nkeep = true"), "{toml_after}");
 }
 
+#[cfg(feature = "ast")]
 #[test]
 fn edit_symbol_errors_and_mutual_exclusion() {
     let d = tempfile::tempdir().unwrap();
@@ -649,6 +648,7 @@ impl Beta {
     }
 }
 
+#[cfg(feature = "ast")]
 #[test]
 fn grep_include_symbols_multilang_default_and_unsupported() {
     let d = tempfile::tempdir().unwrap();

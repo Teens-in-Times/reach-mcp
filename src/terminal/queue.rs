@@ -23,7 +23,7 @@ const USER_INPUT_CAPACITY: usize = 32;
 pub(super) const RESPONSE_CAPACITY: usize = 32;
 
 struct InputQueueState {
-    user: VecDeque<(Vec<u8>, Arc<Sent>)>,
+    user: VecDeque<(Vec<u8>, bool, Arc<Sent>)>,
     responses: VecDeque<Vec<u8>>,
     closed: bool,
 }
@@ -40,7 +40,7 @@ impl InputQueue {
             q.closed = true;
             q.responses.clear();
             self.ready.notify_all();
-            q.user.drain(..).map(|(_, sent)| sent).collect()
+            q.user.drain(..).map(|(_, _, sent)| sent).collect()
         };
         for sent in pending {
             let mut delivery = lock_or_recover(&sent.delivery);
@@ -49,8 +49,8 @@ impl InputQueue {
                     Delivery::Unknown,
                     Some(Failure::new(
                         Code::Interrupted,
-                        "Terminal closed before input could be written",
-                        "Inspect the final screen; input may have been partly delivered and must not be blindly resent.",
+                        "Process closed before input could be written",
+                        "Inspect the final output; input may have been partly delivered and must not be blindly resent.",
                     )),
                 );
                 sent.changed.notify_waiters();
@@ -70,6 +70,7 @@ impl InputSender {
     pub(super) fn try_send(
         &self,
         bytes: Vec<u8>,
+        eof: bool,
         sent: Arc<Sent>,
     ) -> std::result::Result<(), TrySendInputError> {
         let mut q = lock_or_recover(&self.0.state);
@@ -79,7 +80,7 @@ impl InputSender {
         if q.user.len() >= USER_INPUT_CAPACITY {
             return Err(TrySendInputError::Full);
         }
-        q.user.push_back((bytes, sent));
+        q.user.push_back((bytes, eof, sent));
         self.0.ready.notify_one();
         Ok(())
     }
@@ -106,7 +107,7 @@ impl ResponseSender {
 }
 
 pub(super) enum Message {
-    Input(Vec<u8>, Arc<Sent>),
+    Input(Vec<u8>, bool, Arc<Sent>),
     Response(Vec<u8>),
 }
 
@@ -116,14 +117,14 @@ impl InputReceiver {
     pub(super) fn recv(&self) -> Option<Message> {
         let mut q = lock_or_recover(&self.0.state);
         loop {
+            if let Some((bytes, eof, sent)) = q.user.pop_front() {
+                return Some(Message::Input(bytes, eof, sent));
+            }
+            if let Some(bytes) = q.responses.pop_front() {
+                return Some(Message::Response(bytes));
+            }
             if q.closed {
                 return None;
-            }
-            if let Some((b, s)) = q.user.pop_front() {
-                return Some(Message::Input(b, s));
-            }
-            if let Some(b) = q.responses.pop_front() {
-                return Some(Message::Response(b));
             }
             q = self.0.ready.wait(q).unwrap_or_else(|e| {
                 self.0.state.clear_poison();
@@ -140,7 +141,7 @@ impl Drop for InputReceiver {
 }
 
 pub(super) fn input_channel() -> (InputSender, ResponseSender, InputReceiver) {
-    let queue = Arc::new(InputQueue {
+    let q = Arc::new(InputQueue {
         state: Mutex::new(InputQueueState {
             user: VecDeque::new(),
             responses: VecDeque::new(),
@@ -149,9 +150,9 @@ pub(super) fn input_channel() -> (InputSender, ResponseSender, InputReceiver) {
         ready: Condvar::new(),
     });
     (
-        InputSender(queue.clone()),
-        ResponseSender(queue.clone()),
-        InputReceiver(queue),
+        InputSender(q.clone()),
+        ResponseSender(q.clone()),
+        InputReceiver(q),
     )
 }
 
@@ -160,13 +161,15 @@ pub(super) fn lookup_input(
     id: Uuid,
     fingerprint: &str,
 ) -> Result<Option<Arc<Sent>>> {
-    let Some(sent) = inputs.get(&id) else {
-        return Ok(None);
-    };
-    if sent.fingerprint != fingerprint {
-        return Err(Failure::conflict("input_id belongs to different bytes"));
+    if let Some(prev) = inputs.get(&id) {
+        if prev.fingerprint != fingerprint {
+            return Err(Failure::conflict(
+                "input_id belongs to different input arguments",
+            ));
+        }
+        return Ok(Some(prev.clone()));
     }
-    Ok(Some(sent.clone()))
+    Ok(None)
 }
 
 pub(super) fn resolve_or_enqueue_input(
@@ -174,61 +177,76 @@ pub(super) fn resolve_or_enqueue_input(
     explicit_id: Option<Uuid>,
     fingerprint: String,
     bytes: Vec<u8>,
+    eof: bool,
 ) -> Result<Arc<Sent>> {
-    let inputs = explicit_id.map(|_| lock_or_recover(&s.inputs));
-    if let (Some(id), Some(ledger)) = (explicit_id, inputs.as_deref()) {
-        if let Some(sent) = lookup_input(ledger, id, &fingerprint)? {
-            return Ok(sent);
-        }
-        if ledger.len() >= 4096 {
-            return Err(Failure::new(
-                Code::CapacityExceeded,
-                "Terminal input retry ledger reached 4096 entries",
-                "Open a new terminal when safe; previous input identities are not forgotten.",
-            ));
-        }
+    let mut inputs = lock_or_recover(&s.inputs);
+    if let Some(explicit) = explicit_id
+        && let Some(prev) = lookup_input(&inputs, explicit, &fingerprint)?
+    {
+        return Ok(prev);
     }
-    let r = lock_or_recover(&s.record);
-    if r.output_expired {
+    if explicit_id.is_some() && inputs.len() >= 4096 {
+        return Err(Failure::new(
+            Code::CapacityExceeded,
+            "Process input retry ledger capacity reached",
+            "Open a new process session if needed.",
+        ));
+    }
+    let (is_active, output_expired) = {
+        let r = lock_or_recover(&s.record);
+        (r.state.active(), r.output_expired)
+    };
+    if output_expired {
         return Err(Failure::new(
             Code::OutputExpired,
-            "Terminal output expired or executor restarted",
-            "Open a new terminal; expired terminals cannot accept input.",
+            "Process output expired or executor restarted",
+            "Open a new process with proc_open.",
         ));
     }
-    if r.state != State::Running {
+    let controls = lock_or_recover(&s.controls);
+    let c = controls.as_ref().ok_or_else(|| {
+        Failure::new(
+            Code::InvalidState,
+            "Process is not accepting input",
+            "Check process state with Wait or proc_read.",
+        )
+    })?;
+    if !is_active {
         return Err(Failure::new(
             Code::InvalidState,
-            "Terminal is not running",
-            "Read terminal state; input was not queued.",
+            "Process is closed",
+            "Start a new process with proc_open.",
         ));
     }
-    drop(r);
     let sent = Arc::new(Sent {
         fingerprint,
         delivery: Mutex::new((Delivery::Queued, None)),
         changed: Notify::new(),
     });
-    let controls = lock_or_recover(&s.controls);
-    let c = controls.as_ref().ok_or_else(|| {
-        Failure::new(Code::InvalidState, "Terminal is closing", "Read its state.")
-    })?;
-    c.sender
-        .try_send(bytes, sent.clone())
-        .map_err(|err| match err {
-            TrySendInputError::Full => Failure::new(
+    match c.sender.try_send(bytes, eof, sent.clone()) {
+        Ok(()) => {}
+        Err(TrySendInputError::Full) => {
+            return Err(Failure::new(
                 Code::CapacityExceeded,
-                "Terminal input queue is full",
-                "Read terminal state and retry later with the same input_id; this call was not queued.",
-            ),
-            TrySendInputError::Disconnected => Failure::new(
+                "Process input queue is full",
+                "Wait for output to drain before sending more input.",
+            ));
+        }
+        Err(TrySendInputError::Disconnected) => {
+            return Err(Failure::new(
                 Code::InvalidState,
-                "Terminal is closing",
-                "Read terminal state; input was not queued.",
-            ),
-        })?;
-    if let (Some(id), Some(mut ledger)) = (explicit_id, inputs) {
-        ledger.insert(id, sent.clone());
+                "Process stdin is closed",
+                "Check process state with Wait or proc_read.",
+            ));
+        }
+    }
+    if let Some(explicit) = explicit_id {
+        inputs.insert(explicit, sent.clone());
     }
     Ok(sent)
+}
+
+#[allow(dead_code)]
+pub(super) fn is_closed_state(state: State) -> bool {
+    !state.active()
 }

@@ -7,7 +7,7 @@ use crate::{
     changes::{self, Change, Outcome, Point},
     error::Code,
     files, journal,
-    operation::{DeleteArgs, EditArgs, PatchArgs, WriteArgs, WriteMode},
+    operation::{DeleteArgs, EditArgs, PatchArgs, WriteArgs},
     policy::Policy,
     types::Version,
 };
@@ -177,7 +177,7 @@ fn randomized_multi_file_mutations_and_occ_monotonicity() {
                     let args = WriteArgs {
                         path: rel.clone(),
                         content: content.clone(),
-                        mode: Some(WriteMode::Create),
+                        append: false,
                         expected_sha256: None,
                         preview: false,
                         cwd: None,
@@ -213,7 +213,7 @@ fn randomized_multi_file_mutations_and_occ_monotonicity() {
                         let stale_write = WriteArgs {
                             path: rel.clone(),
                             content: "should_never_land\n".into(),
-                            mode: Some(WriteMode::Replace),
+                            append: false,
                             expected_sha256: Some(bad_sha.clone()),
                             preview: false,
                             cwd: None,
@@ -260,7 +260,7 @@ fn randomized_multi_file_mutations_and_occ_monotonicity() {
                             let args = WriteArgs {
                                 path: rel.clone(),
                                 content: content.clone(),
-                                mode: Some(WriteMode::Replace),
+                                append: false,
                                 expected_sha256: Some(cur_sha.clone()),
                                 preview: false,
                                 cwd: None,
@@ -298,7 +298,7 @@ fn randomized_multi_file_mutations_and_occ_monotonicity() {
                             let args = WriteArgs {
                                 path: rel.clone(),
                                 content: append.clone(),
-                                mode: Some(WriteMode::Append),
+                                append: true,
                                 expected_sha256: Some(cur_sha.clone()),
                                 preview: false,
                                 cwd: None,
@@ -524,6 +524,7 @@ fn exclusive_multi_file_commit_atomicity_on_validation_and_injection() {
                     path,
                     before: None,
                     after: Some(after),
+                    matched_by: None,
                 });
             } else {
                 let nlines = rng.gen_range(1, 4);
@@ -541,6 +542,7 @@ fn exclusive_multi_file_commit_atomicity_on_validation_and_injection() {
                     path,
                     before: Some(before),
                     after,
+                    matched_by: None,
                 });
             }
         }
@@ -684,6 +686,7 @@ fn journal_before_image_round_trip_restores_entire_tree() {
                             path,
                             before: None,
                             after: Some(after.clone()),
+                            matched_by: None,
                         });
                         next_tree.insert(rel, after);
                     }
@@ -693,6 +696,7 @@ fn journal_before_image_round_trip_restores_entire_tree() {
                                 path,
                                 before: Some(before),
                                 after: None,
+                                matched_by: None,
                             });
                             next_tree.remove(&rel);
                         } else {
@@ -704,6 +708,7 @@ fn journal_before_image_round_trip_restores_entire_tree() {
                                     path,
                                     before: Some(before),
                                     after: Some(after.clone()),
+                                    matched_by: None,
                                 });
                                 next_tree.insert(rel, after);
                             }

@@ -9,12 +9,9 @@ use crate::files::{
     PathFailure, ReadEntry, TextFile, UnchangedFile,
 };
 use crate::image::Image;
-use crate::jobs::{
-    CommandOutput, Data, List, LivePreview, OutputPages, Page, Phase, PollReport, Report, State,
-    Summary, TaskOutput,
-};
+use crate::jobs::{Phase, Report, TaskOutput};
 use crate::operation::{Operation, OperationKind};
-use crate::results::{CancelReply, Info, MutationReply, ShellReply, TasksReply};
+use crate::results::{Info, MutationReply, ShellReply};
 use crate::terminal;
 use crate::types::{OutlineSymbol, PathMode, PromptMode};
 use serde_json::Value;
@@ -153,39 +150,6 @@ fn sample_failure() -> Failure {
     Failure::new(Code::ExecutionFailed, "boom", "retry safely")
 }
 
-fn sample_error_snippet() -> ErrorSnippet {
-    ErrorSnippet {
-        path: PathBuf::from("src/main.rs"),
-        sha256: "0123456789abcdef".into(),
-        line: 42,
-        start_line: 40,
-        snippet: "fn main() {}".into(),
-    }
-}
-
-fn sample_command_output() -> CommandOutput {
-    CommandOutput {
-        exit_code: Some(1),
-        pid: Some(1234),
-        stdout: "hello\n".into(),
-        stderr: "warn\n".into(),
-        stdout_tail: Some("tail out".into()),
-        stderr_tail: Some("tail err".into()),
-        stdout_bytes: 6,
-        stderr_bytes: 5,
-        stdout_stored: 6,
-        stderr_stored: 5,
-        stdout_next_offset: 6,
-        stderr_next_offset: 5,
-        stdout_encoding_errors: false,
-        stderr_encoding_errors: false,
-        output_truncated: true,
-        logs_truncated: false,
-        error_context: vec![sample_error_snippet()],
-        hint: Some("use bash syntax".into()),
-    }
-}
-
 fn sample_file_receipt() -> FileReceipt {
     let full_after = "b".repeat(64);
     FileReceipt {
@@ -198,6 +162,7 @@ fn sample_file_receipt() -> FileReceipt {
         diff_truncated: true,
         added_lines: 1,
         removed_lines: 1,
+        matched_by: None,
     }
 }
 
@@ -334,48 +299,26 @@ fn wire_file_entry_matches_ts_declaration() {
 fn wire_shell_res_matches_ts_declaration() {
     let ts_block = emitted_alias_block();
     let ts_fields = extract_alias_fields(&ts_block, "ShellRes");
-    let tid = Uuid::nil();
 
-    // Completed/exited command with all optional command fields populated.
-    let exited = ShellReply(Report {
-        task_id: tid,
-        tool: OperationKind::Shell,
-        cwd: PathBuf::from("/tmp"),
-        submitted_ms: 100,
-        finished_ms: Some(250),
-        phase: Phase::Failed {
-            error: sample_failure(),
-            result: Some(TaskOutput::Command(Box::new(sample_command_output()))),
-        },
-        live: None,
-        recovery_available: false,
-    });
+    let exited = ShellReply {
+        exit_code: Some(1),
+        stdout: "hello".into(),
+        stderr: "err".into(),
+        spill_key: Some("_out_1".into()),
+        truncated: true,
+        error_context: vec![ErrorSnippet {
+            path: PathBuf::from("src/lib.rs"),
+            sha256: "a".repeat(64),
+            line: 10,
+            start_line: 8,
+            snippet: "fn foo() {}".into(),
+        }],
+        hint: Some("use bash syntax".into()),
+        error: Some(sample_failure()),
+    };
     assert_wire_matches_ts(
-        "ShellRes (failed with command output)",
+        "ShellRes (all optional fields)",
         &serde_json::to_value(&exited).unwrap(),
-        &ts_fields,
-    );
-
-    // Running command with `live` preview populated.
-    let running = ShellReply(Report {
-        task_id: tid,
-        tool: OperationKind::Shell,
-        cwd: PathBuf::from("/tmp"),
-        submitted_ms: 100,
-        finished_ms: None,
-        phase: Phase::Running,
-        live: Some(Box::new(LivePreview {
-            elapsed_ms: 500,
-            stdout_bytes: 12,
-            stderr_bytes: 4,
-            stdout_tail: "working...".into(),
-            stderr_tail: "note".into(),
-        })),
-        recovery_available: false,
-    });
-    assert_wire_matches_ts(
-        "ShellRes (running with live preview)",
-        &serde_json::to_value(&running).unwrap(),
         &ts_fields,
     );
 }
@@ -453,12 +396,13 @@ fn wire_mut_res_matches_ts_declaration() {
 }
 
 #[test]
-fn wire_term_rec_matches_ts_declaration() {
+fn wire_proc_rec_matches_ts_declaration() {
     let ts_block = emitted_alias_block();
-    let ts_fields = extract_alias_fields(&ts_block, "TermRec");
+    let ts_fields = extract_alias_fields(&ts_block, "ProcRec");
 
     let rec = terminal::Record {
         terminal_id: Uuid::nil(),
+        pty: true,
         owner: "local-owner".into(),
         cwd: PathBuf::from("/tmp"),
         program: "bash".into(),
@@ -476,8 +420,83 @@ fn wire_term_rec_matches_ts_declaration() {
         fingerprint: "fp".into(),
         close_reason: Some(terminal::State::Closed),
         caller_id: true,
+        screen: Some(Box::new(crate::terminal_output::Screen {
+            version: "v1".into(),
+            rows: 24,
+            cols: 80,
+            cursor: (0, 0),
+            cursor_visible: true,
+            alternate_screen: true,
+            start_row: 0,
+            lines: vec!["boom".into()],
+            next_row: Some(1),
+            scrollback: vec!["prev".into()],
+        })),
+        stream: Some(Box::new(crate::terminal_output::Stream {
+            text: Some("boom".into()),
+            data_base64: Some("Ym9vbQ==".into()),
+            next_cursor: 4,
+            oldest_cursor: 0,
+            end_cursor: 4,
+            gap: Some(crate::terminal_output::Gap { from: 0, to: 1 }),
+            has_more: true,
+        })),
     };
-    assert_wire_matches_ts("TermRec", &serde_json::to_value(&rec).unwrap(), &ts_fields);
+    assert_wire_matches_ts("ProcRec", &serde_json::to_value(&rec).unwrap(), &ts_fields);
+
+    let screen_fields = extract_alias_fields(&ts_block, "ProcScreen");
+    assert_wire_matches_ts(
+        "ProcScreen",
+        &serde_json::to_value(rec.screen.as_ref().unwrap()).unwrap(),
+        &screen_fields,
+    );
+    let stream_fields = extract_alias_fields(&ts_block, "ProcStream");
+    assert_wire_matches_ts(
+        "ProcStream",
+        &serde_json::to_value(rec.stream.as_ref().unwrap()).unwrap(),
+        &stream_fields,
+    );
+
+    let read_fields = extract_alias_fields(&ts_block, "ProcReadRes");
+    let read_receipt = terminal::ReadReceipt {
+        id: rec.proc_id(),
+        pty: true,
+        state: terminal::State::Exited,
+        exit_code: Some(1),
+        error: Some(sample_failure()),
+        screen: rec.screen.as_deref().cloned(),
+        stream: rec.stream.as_deref().cloned(),
+        terminal: rec,
+    };
+    assert_wire_matches_ts(
+        "ProcReadRes",
+        &serde_json::to_value(&read_receipt).unwrap(),
+        &read_fields,
+    );
+
+    // Zero `any` allowed in proc_open / proc_read / proc_send signatures and aliases.
+    let specs = build_specs(&Operation::definitions());
+    for op in ["ProcOpen", "ProcRead", "ProcSend"] {
+        let sig = &specs
+            .iter()
+            .find(|s| s.op_name == op)
+            .expect("proc spec missing")
+            .ts_signature;
+        assert!(
+            !sig.contains("any"),
+            "{op} TS signature must not contain any: {sig}"
+        );
+    }
+    for alias in ["ProcScreen", "ProcStream", "ProcRec", "ProcReadRes"] {
+        let line = ts_block
+            .lines()
+            .find(|l| l.starts_with(&format!("type {alias}=")))
+            .expect("proc alias missing");
+        assert!(
+            !line.contains("any"),
+            "{alias} TS alias must not contain any: {line}"
+        );
+    }
 }
 
 #[test]
@@ -514,143 +533,22 @@ fn wire_info_matches_ts_declaration() {
 }
 
 #[test]
-fn wire_poll_matches_ts_declaration() {
-    let ts_fields = parse_ts_object_fields(return_ts_type(OperationKind::Poll));
-
-    let poll = PollReport {
-        task: Report {
-            task_id: Uuid::nil(),
-            tool: OperationKind::Shell,
-            cwd: PathBuf::from("/tmp"),
-            submitted_ms: 100,
-            finished_ms: Some(200),
-            phase: Phase::Failed {
-                error: sample_failure(),
-                result: Some(TaskOutput::Command(Box::new(sample_command_output()))),
-            },
-            live: None,
-            recovery_available: false,
-        },
-        output: OutputPages {
-            stdout: Page {
-                data: Data::Text {
-                    text: "out".into(),
-                    encoding_errors: false,
-                },
-                next_offset: 3,
-                available_bytes: 3,
-                total_bytes: Some(10),
-                has_more: true,
-                truncated: Some(true),
-            },
-            stderr: Page {
-                data: Data::Base64 {
-                    data_base64: "ZXJy".into(),
-                },
-                next_offset: 3,
-                available_bytes: 3,
-                total_bytes: Some(3),
-                has_more: false,
-                truncated: Some(false),
-            },
-        },
+fn wire_proc_send_matches_ts_declaration() {
+    let ts_fields = parse_ts_object_fields(return_ts_type(OperationKind::ProcSend));
+    let receipt = terminal::SendReceipt {
+        id: format!("p_{}", Uuid::nil()),
+        delivery: Some(terminal::Delivery::Written),
+        resized: true,
+        eof_sent: true,
+        error: Some(sample_failure()),
+        state: Some(terminal::State::Running),
+        exit_code: Some(0),
+        screen: None,
+        stream: None,
     };
-    assert_wire_matches_ts("Poll", &serde_json::to_value(&poll).unwrap(), &ts_fields);
-}
-
-#[test]
-fn wire_tasks_matches_ts_declaration() {
-    let ts_fields = parse_ts_object_fields(return_ts_type(OperationKind::Tasks));
-    let tid = Uuid::nil();
-
-    let list = TasksReply::List(List {
-        cwd: Some(PathBuf::from("/tmp")),
-        tasks: vec![Summary {
-            task_id: tid,
-            owner: "local".into(),
-            tool: OperationKind::Shell,
-            cwd: PathBuf::from("/tmp"),
-            status: State::Completed,
-            submitted_ms: 10,
-            finished_ms: Some(20),
-        }],
-        total: 1,
-    });
     assert_wire_matches_ts(
-        "TasksReply::List",
-        &serde_json::to_value(&list).unwrap(),
-        &ts_fields,
-    );
-
-    // `TasksReply::Task` serializes `WireTaskReport` (flat task report without internal telemetry).
-    let task = TasksReply::Task(Box::new(Report {
-        task_id: tid,
-        tool: OperationKind::Shell,
-        cwd: PathBuf::from("/tmp"),
-        submitted_ms: 10,
-        finished_ms: Some(20),
-        phase: Phase::Completed {
-            result: TaskOutput::Command(Box::new(sample_command_output())),
-        },
-        live: None,
-        recovery_available: true,
-    }));
-    let tv = serde_json::to_value(&task).unwrap();
-    let obj = tv.as_object().expect("TasksReply::Task must be an object");
-    for required in ["task_id", "tool", "status"] {
-        assert!(
-            obj.contains_key(required),
-            "TasksReply::Task missing required key `{required}`: {tv}"
-        );
-    }
-    assert_eq!(obj["status"], "exited");
-    for internal in ["owner", "submitted_ms", "finished_ms"] {
-        assert!(
-            !obj.contains_key(internal),
-            "TasksReply::Task leaked internal field `{internal}`: {tv}"
-        );
-    }
-}
-
-#[test]
-fn wire_cancel_matches_ts_declaration() {
-    let ts_fields = parse_ts_object_fields(return_ts_type(OperationKind::Cancel));
-
-    let cancel = CancelReply(Report {
-        task_id: Uuid::nil(),
-        tool: OperationKind::Shell,
-        cwd: PathBuf::from("/tmp"),
-        submitted_ms: 100,
-        finished_ms: Some(150),
-        phase: Phase::Cancelled {
-            result: Some(Box::new(sample_command_output())),
-            not_started: true,
-        },
-        live: None,
-        recovery_available: false,
-    });
-    assert_wire_matches_ts(
-        "Cancel (not_started + exit_code)",
-        &serde_json::to_value(&cancel).unwrap(),
-        &ts_fields,
-    );
-
-    let failed_cancel = CancelReply(Report {
-        task_id: Uuid::nil(),
-        tool: OperationKind::Shell,
-        cwd: PathBuf::from("/tmp"),
-        submitted_ms: 100,
-        finished_ms: Some(150),
-        phase: Phase::Failed {
-            error: sample_failure(),
-            result: Some(TaskOutput::Command(Box::new(sample_command_output()))),
-        },
-        live: None,
-        recovery_available: false,
-    });
-    assert_wire_matches_ts(
-        "Cancel (failed with error)",
-        &serde_json::to_value(&failed_cancel).unwrap(),
+        "ProcSend",
+        &serde_json::to_value(&receipt).unwrap(),
         &ts_fields,
     );
 }
@@ -690,13 +588,15 @@ fn wire_edit_symbol_and_grep_symbols_match_ts() {
     assert_eq!(edit_op_fields.get("symbol"), Some(&true));
 
     let specs = build_specs(&Operation::definitions());
+    let file_edit_fields = extract_alias_fields(&ts_block, "FileEdit");
+    assert_eq!(file_edit_fields.get("symbol"), Some(&true));
     let edit_sig = specs
         .iter()
         .find(|s| s.op_name == OperationKind::Edit.as_str())
         .expect("Edit spec missing");
     assert!(
-        edit_sig.ts_signature.contains("symbol?:string"),
-        "Edit TS signature missing symbol?:string: {}",
+        edit_sig.ts_signature.contains("FileEdit"),
+        "Edit TS signature missing FileEdit: {}",
         edit_sig.ts_signature
     );
 

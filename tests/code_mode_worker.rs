@@ -89,7 +89,7 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
     let ro_guide = catalog::guide(&ro, dir.path(), ShellKind::Auto);
     assert!(ro_guide.contains("`Explore`"));
     assert!(!ro_guide.contains("`Exec`"), "{ro_guide}");
-    assert!(ro_guide.contains("Shell requires `exec`"), "{ro_guide}");
+    assert!(ro_guide.contains("shell awaits exit"), "{ro_guide}");
 
     // A2. `inputs` bypass crosses the worker IPC boundary intact (including large backslash-heavy
     // payload that expands ~2x in JSON inside the 32 MiB Init frame).
@@ -114,8 +114,8 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
             ExecArgs {
                 code: r#"text(INPUTS["dir/raw.txt"]); text("heavy_len=" + INPUTS.heavy.length);"#
                     .into(),
-                inputs,
-                yield_time_ms: Some(15_000),
+                inputs: inputs.into(),
+                yield_ms: Some(15_000),
                 ..Default::default()
             },
         )
@@ -147,8 +147,8 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
             true,
             ExecArgs {
                 code: "text(1)".into(),
-                inputs: ctrl_inputs,
-                yield_time_ms: Some(15_000),
+                inputs: ctrl_inputs.into(),
+                yield_ms: Some(15_000),
                 ..Default::default()
             },
         )
@@ -174,7 +174,7 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
                         text("disk=" + r.text.trim());
                     "#
                 ),
-                yield_time_ms: Some(15_000),
+                yield_ms: Some(15_000),
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -201,7 +201,7 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
                     text("loaded=" + load("saved").line + "|engine=" + info.js_engine);
                 "#
                 .into(),
-                yield_time_ms: Some(15_000),
+                yield_ms: Some(15_000),
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -224,7 +224,7 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
             true,
             ExecArgs {
                 code: r#"text("other_saved=" + String(load("saved")));"#.into(),
-                yield_time_ms: Some(15_000),
+                yield_ms: Some(15_000),
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -243,7 +243,7 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
             true,
             ExecArgs {
                 code: r#"const a = new Array(33_000_000).fill(1.5); text(a.length);"#.into(),
-                yield_time_ms: Some(20_000),
+                yield_ms: Some(20_000),
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -276,7 +276,7 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
             true,
             ExecArgs {
                 code: r#"text("still_alive");"#.into(),
-                yield_time_ms: Some(15_000),
+                yield_ms: Some(15_000),
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -299,7 +299,7 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
                     catch (e) { text("ERR:" + e.name); }
                 "#
                 .into(),
-                yield_time_ms: Some(15_000),
+                yield_ms: Some(15_000),
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -323,12 +323,12 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
             ExecArgs {
                 code: format!(
                     r#"
-                        tools.shell({{ command: {sleep_cmd:?}, wait_seconds: 30 }}).catch(() => {{}});
+                        tools.sh({{ command: {sleep_cmd:?} }}).catch(() => {{}});
                         yield_control();
                         while (true) {{}}
                     "#
                 ),
-                yield_time_ms: Some(15_000),
+                yield_ms: Some(15_000),
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -355,6 +355,33 @@ async fn worker_isolates_f10_abort_blocks_rab_runs_tools_images_and_terminates()
     }
     assert_eq!(hand.code_mode.active_count(), 0);
     assert_eq!(hand.jobs.active_count(), 0);
+
+    // G. Same-cell load(r.spill_key) crosses V8 worker IPC via ParentMsg::InjectSpill.
+    #[cfg(windows)]
+    let seq_cmd = "1..20";
+    #[cfg(not(windows))]
+    let seq_cmd = "seq 1 20";
+    let spill_cell = hand
+        .code_mode
+        .execute(
+            std::sync::Arc::new(hand.clone()),
+            rw,
+            false,
+            ExecArgs {
+                code: format!(
+                    r#"const r = await tools.shell({{ command: {seq_cmd:?}, quiet: true }}); const full = load(r.spill_key); text("v8_spill=" + (typeof full === "string" && full.includes("1") && full.includes("20")));"#
+                ),
+                yield_ms: Some(15_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(spill_cell.status, CellStatus::Completed, "{spill_cell:?}");
+    assert!(
+        spill_cell.render().0.contains("v8_spill=true"),
+        "{spill_cell:?}"
+    );
 }
 
 #[tokio::test]
@@ -452,8 +479,9 @@ async fn worker_preserves_inputs_order_flushes_before_yield_and_isolates_credent
                         key: "m_third".into(),
                         value: "3".into(),
                     },
-                ],
-                yield_time_ms: Some(15_000),
+                ]
+                .into(),
+                yield_ms: Some(15_000),
                 ..Default::default()
             },
         )
@@ -481,7 +509,7 @@ async fn worker_preserves_inputs_order_flushes_before_yield_and_isolates_credent
                     text("after_sleep");
                 "#
                 .into(),
-                yield_time_ms: Some(100),
+                yield_ms: Some(100),
                 ..Default::default()
             },
         )
@@ -497,9 +525,10 @@ async fn worker_preserves_inputs_order_flushes_before_yield_and_isolates_credent
         .wait(
             &p1,
             WaitArgs {
-                cell_id: yielded.cell_id,
-                yield_time_ms: Some(15_000),
+                id: Some(yielded.cell_id),
+                wait_ms: Some(15_000),
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -516,7 +545,7 @@ async fn worker_preserves_inputs_order_flushes_before_yield_and_isolates_credent
             false,
             ExecArgs {
                 code: r#"store("token", "cred1_only");"#.into(),
-                yield_time_ms: Some(15_000),
+                yield_ms: Some(15_000),
                 ..Default::default()
             },
         )
@@ -532,7 +561,7 @@ async fn worker_preserves_inputs_order_flushes_before_yield_and_isolates_credent
             false,
             ExecArgs {
                 code: r#"text("p2_token=" + String(load("token")));"#.into(),
-                yield_time_ms: Some(15_000),
+                yield_ms: Some(15_000),
                 ..Default::default()
             },
         )

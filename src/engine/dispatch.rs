@@ -7,6 +7,7 @@ use crate::{
     files as file_ops,
     operation::{Mutation, Operation},
     policy::{BasePolicy, Policy},
+    process::LiveTail,
     results::Reply,
 };
 use serde_json::Value;
@@ -32,22 +33,14 @@ impl crate::operation::Operation {
     pub(crate) async fn dispatch(self, ctx: Context<'_>) -> Result<Reply> {
         match self {
             Self::Read(a) => ctx.read(a).await.map(Reply::Read),
-            Self::ReadMany(a) => ctx.read_many(a).await.map(Reply::ReadMany),
             Self::Glob(a) => ctx.glob(a).await.map(Reply::Glob),
             Self::Grep(a) => ctx.grep(a).await.map(Reply::Grep),
             Self::Shell(a) => ctx.shell(a).await.map(Reply::Shell),
-            Self::Tasks(a) => ctx.tasks(a).await.map(Reply::Tasks),
-            Self::Cancel(a) => ctx.cancel(a).await.map(Reply::Cancel),
-            Self::Poll(a) => ctx.poll(a).await.map(Reply::Poll),
-            Self::Input(a) => ctx.input(a).await.map(Reply::Input),
-            Self::Info(a) => ctx.info(a).await.map(Reply::Info),
-            Self::TerminalOpen(a) => ctx.terminal_open(a).await.map(Reply::TerminalOpen),
-            Self::TerminalRead(a) => ctx.terminal_read(a).await.map(Reply::TerminalRead),
-            Self::TerminalInput(a) => ctx.terminal_input(a).await.map(Reply::TerminalInput),
-            Self::TerminalResize(a) => ctx.terminal_resize(a).await.map(Reply::TerminalResize),
-            Self::TerminalClose(a) => ctx.terminal_close(a).await.map(Reply::TerminalClose),
-            Self::Terminals(a) => ctx.terminals(a).await.map(Reply::Terminals),
+            Self::ProcOpen(a) => ctx.proc_open(a).await.map(Reply::ProcOpen),
+            Self::ProcRead(a) => ctx.proc_read(a).await.map(|r| Reply::ProcRead(Box::new(r))),
+            Self::ProcSend(a) => ctx.proc_send(a).await.map(Reply::ProcSend),
             Self::Recover(a) => ctx.recover(a).await.map(Reply::Recover),
+            Self::Info(a) => ctx.info(a).await.map(Reply::Info),
             Self::Write(a) => ctx.mutation(Mutation::Write(a)).await.map(Reply::Write),
             Self::Edit(a) => ctx.mutation(Mutation::Edit(a)).await.map(Reply::Edit),
             Self::ApplyPatch(a) => ctx
@@ -144,7 +137,7 @@ impl Hand {
         default_cwd: Option<PathBuf>,
         p: &Principal,
     ) -> Result<PathBuf> {
-        let enforce_policy = !p.allows("Shell") && !p.allows("TerminalOpen");
+        let enforce_policy = !p.allows("Shell") && !p.allows("ProcOpen");
         self.resolve_cwd_checked(requested, default_cwd, p, enforce_policy)
             .await
     }
@@ -225,7 +218,7 @@ impl Hand {
         cancel: Arc<AtomicBool>,
         internal_task_id: Option<Uuid>,
         default_cwd: Option<&Path>,
-        default_shell_wait_secs: Option<u64>,
+        live_tail: Option<Arc<LiveTail>>,
     ) -> Result<Reply> {
         let (op, stats) = Operation::decode_str_with_stats(name, args_json)?;
         self.record_normalize_stats(stats);
@@ -235,7 +228,7 @@ impl Hand {
             Some(cancel),
             internal_task_id,
             default_cwd,
-            default_shell_wait_secs,
+            live_tail,
         )
         .await
     }
@@ -261,7 +254,7 @@ impl Hand {
         cancel: Option<Arc<AtomicBool>>,
         internal_task_id: Option<Uuid>,
         default_cwd: Option<&Path>,
-        default_shell_wait_secs: Option<u64>,
+        live_tail: Option<Arc<LiveTail>>,
     ) -> Result<Reply> {
         self.execute_operation_inner(
             p,
@@ -270,7 +263,7 @@ impl Hand {
             None,
             internal_task_id,
             default_cwd,
-            default_shell_wait_secs,
+            live_tail,
         )
         .await
     }
@@ -284,7 +277,7 @@ impl Hand {
         request_ct: Option<tokio_util::sync::CancellationToken>,
         internal_task_id: Option<Uuid>,
         default_cwd: Option<&Path>,
-        default_shell_wait_secs: Option<u64>,
+        live_tail: Option<Arc<LiveTail>>,
     ) -> Result<Reply> {
         let started = std::time::Instant::now();
         let op_name = operation.name();
@@ -298,6 +291,25 @@ impl Hand {
             );
             return Err(err);
         }
+        if let Operation::ProcOpen(ref a) = operation {
+            let required = if a.pty { "terminal" } else { "exec" };
+            let permitted = p.scopes.iter().any(|s| s == "*" || s == required);
+            if !permitted {
+                let err = Failure::new(
+                    Code::PermissionDenied,
+                    format!("proc_open(pty={}) requires `{required}` scope", a.pty),
+                    "Use a credential with the required scope or omit `pty: true`.",
+                );
+                self.audit.telemetry().record_inner_op(
+                    &p.id,
+                    op_name,
+                    false,
+                    started.elapsed().as_millis() as u64,
+                    Some(err.code.as_str()),
+                );
+                return Err(err);
+            }
+        }
         let res = operation
             .dispatch(Context {
                 hand: self,
@@ -306,7 +318,7 @@ impl Hand {
                 request_ct,
                 internal_task_id,
                 default_cwd,
-                default_shell_wait_secs,
+                live_tail,
             })
             .await;
         let (ok, err_code) = match &res {

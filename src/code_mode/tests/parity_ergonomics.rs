@@ -141,23 +141,23 @@ async fn wave2_a2_single_arg_shortcuts_and_read_many_guard() {
             ExecArgs {
                 code: r#"
                     const r1 = await tools.read("a.txt");
-                    const rm = await tools.read(["a.txt", "b.txt"]);
-                    let emptyErr = "";
+                    const rm = await Promise.all(["a.txt", "b.txt"].map(p => tools.read(p)));
+                    let arrErr = "";
                     try {
-                        await tools.read([]);
+                        await tools.read(["a.txt"]);
                     } catch (e) {
-                        emptyErr = e.code || e.message;
+                        arrErr = e.message;
                     }
                     const gl = await tools.glob("*.txt");
-                    const sh = await tools.shell("echo shortcut_ok");
+                    const sh = await tools.sh("echo shortcut_ok");
                     await tools.delete("tmp.txt");
                     await tools.rename("a.txt", "renamed.txt");
                     return {
                         r1: r1.text,
-                        rmCount: rm.files.length,
-                        rm0: rm.files[0].text,
-                        rm1: rm.files[1].text,
-                        emptyErr,
+                        rmCount: rm.length,
+                        rm0: rm[0].text,
+                        rm1: rm[1].text,
+                        arrErr,
                         globCount: gl.matches.length,
                         shellOut: sh.stdout.trim(),
                     };
@@ -173,10 +173,7 @@ async fn wave2_a2_single_arg_shortcuts_and_read_many_guard() {
     assert!(rendered.contains("alpha"), "{rendered}");
     assert!(rendered.contains("beta"), "{rendered}");
     assert!(rendered.contains("\"rmCount\":2"), "{rendered}");
-    assert!(
-        rendered.contains("\"emptyErr\":\"invalid_arguments\""),
-        "{rendered}"
-    );
+    assert!(rendered.contains("Promise.all"), "{rendered}");
     assert!(rendered.contains("\"globCount\":3"), "{rendered}");
     assert!(rendered.contains("shortcut_ok"), "{rendered}");
     assert!(!env.dir.path().join("tmp.txt").exists());
@@ -201,7 +198,7 @@ async fn wave2_a2_single_arg_shortcuts_and_read_many_guard() {
                 source: r#"await tools.read(["a.txt", "b.txt"]);"#.into(),
                 enabled_tools: Arc::new(only_read),
                 stored_values: std::collections::HashMap::new(),
-                inputs: vec![],
+                inputs: Default::default(),
                 tool_surface: crate::types::ToolSurface::Split,
             },
             &enabled_raw,
@@ -222,7 +219,7 @@ async fn wave2_a2_single_arg_shortcuts_and_read_many_guard() {
     backend.shutdown();
     let err_msg = result_err.expect("tools.read(string[]) without read_many must fail");
     assert!(
-        err_msg.contains("TypeError") && err_msg.contains("requires tools.read_many"),
+        err_msg.contains("TypeError") && err_msg.contains("Promise.all"),
         "unexpected error message: {err_msg}"
     );
 }
@@ -410,13 +407,13 @@ async fn explore_glob_subdir_pipes_directly_into_read_many() {
                 code: r#"
 const rsGlob = await tools.glob({ pattern: "**/*.rs", path: "src", limit: 2000, include_ignored: true });
 const rsPaths = rsGlob.matches.map(m => m.path);
-const res = await tools.read_many({ paths: rsPaths, metadata_only: true });
+const resFiles = await Promise.all(rsPaths.map(path => tools.read({ path, metadata_only: true })));
 const grepRes = await tools.grep({ pattern: "export_marker_", path: "src" });
 return {
   rsPaths,
-  okCount: res.files.filter(f => !f.error).length,
-  errCount: res.files.filter(f => f.error).length,
-  readPaths: res.files.map(f => f.path),
+  okCount: resFiles.filter(f => !f.error).length,
+  errCount: resFiles.filter(f => f.error).length,
+  readPaths: resFiles.map(f => f.path),
   grepPaths: grepRes.matches.map(m => m.path),
   grepHashKeys: Object.keys(grepRes.file_hashes || {}).sort(),
 };
@@ -479,7 +476,7 @@ async fn dual_engine_v102_explore_exec_guidance_and_wire_ergonomics() {
                 ExecArgs {
                     code: r#"
                         const msgs = {};
-                        for (const k of ["shell", "write", "bash", "rm"]) {
+                        for (const k of ["sh", "write", "bash", "rm"]) {
                             try { tools[k]; } catch (e) { msgs[k] = e.message; }
                         }
                         const info = await tools.info();
@@ -496,7 +493,7 @@ async fn dual_engine_v102_explore_exec_guidance_and_wire_ergonomics() {
                         }));
                     "#
                     .into(),
-                    yield_time_ms: Some(10_000),
+                    yield_ms: Some(10_000),
                     ..Default::default()
                 },
             )
@@ -511,7 +508,7 @@ async fn dual_engine_v102_explore_exec_guidance_and_wire_ergonomics() {
             OutputItem::Text { text } => serde_json::from_str(text).unwrap(),
             other => panic!("expected text, got {other:?}"),
         };
-        for k in ["shell", "write", "bash", "rm"] {
+        for k in ["sh", "write", "bash", "rm"] {
             let m = v["msgs"][k].as_str().unwrap();
             assert!(
                 m.contains("read-only Explore") && m.contains("Exec"),
@@ -539,11 +536,11 @@ async fn dual_engine_v102_explore_exec_guidance_and_wire_ergonomics() {
                 ExecArgs {
                     code: r#"
                         let msg = "";
-                        try { tools.shell; } catch (e) { msg = e.message; }
+                        try { tools.sh; } catch (e) { msg = e.message; }
                         text(msg);
                     "#
                     .into(),
-                    yield_time_ms: Some(10_000),
+                    yield_ms: Some(10_000),
                     ..Default::default()
                 },
             )
@@ -571,21 +568,21 @@ async fn dual_engine_v102_explore_exec_guidance_and_wire_ergonomics() {
                 false,
                 ExecArgs {
                     code: r#"
-                        const sh = await tools.shell({ command: "echo ok_v102" });
-                        const combined = sh.stdout + sh.stderr;
+                        const sh = await tools.sh({ command: "echo ok_v102" });
+                        const combined = (sh.stdout || "") + (sh.stderr || "");
                         const w1 = await tools.write({ path: "demo.txt", content: "one\n" });
                         const w2 = await tools.write({ path: "demo.txt", content: "two\n" });
                         text(JSON.stringify({
                             stdoutType: typeof sh.stdout,
-                            stderrType: typeof sh.stderr,
-                            stderrSlice: sh.stderr.slice(-10),
+                            stderrType: typeof (sh.stderr || ""),
+                            stderrSlice: (sh.stderr || "").slice(-10),
                             hasUndefined: combined.includes("undefined"),
                             w1Outcome: w1.outcome,
                             w2Outcome: w2.outcome,
                         }));
                     "#
                     .into(),
-                    yield_time_ms: Some(10_000),
+                    yield_ms: Some(10_000),
                     ..Default::default()
                 },
             )

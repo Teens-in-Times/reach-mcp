@@ -24,7 +24,7 @@ async fn unhandled_promise_rejections_fail_cell_unless_handled_or_exited() {
                 false,
                 ExecArgs {
                     code: r#"Promise.reject(new Error("boom_unhandled")); text("ok");"#.to_string(),
-                    yield_time_ms: Some(5000),
+                    yield_ms: Some(5000),
                     ..Default::default()
                 },
             )
@@ -48,7 +48,7 @@ async fn unhandled_promise_rejections_fail_cell_unless_handled_or_exited() {
                 ExecArgs {
                     code: r#"Promise.reject(new Error("first_rej")); Promise.reject(new Error("second_rej"));"#
                         .to_string(),
-                    yield_time_ms: Some(5000),
+                    yield_ms: Some(5000),
                     ..Default::default()
                 },
             )
@@ -72,7 +72,7 @@ async fn unhandled_promise_rejections_fail_cell_unless_handled_or_exited() {
                 ExecArgs {
                     code: r#"const p = Promise.reject(new Error("handled_later")); await Promise.resolve(); p.catch(() => {}); text("caught");"#
                         .to_string(),
-                    yield_time_ms: Some(5000),
+                    yield_ms: Some(5000),
                     ..Default::default()
                 },
             )
@@ -91,7 +91,7 @@ async fn unhandled_promise_rejections_fail_cell_unless_handled_or_exited() {
                 false,
                 ExecArgs {
                     code: r#"Promise.reject(new Error("ignored_on_exit")); exit();"#.to_string(),
-                    yield_time_ms: Some(5000),
+                    yield_ms: Some(5000),
                     ..Default::default()
                 },
             )

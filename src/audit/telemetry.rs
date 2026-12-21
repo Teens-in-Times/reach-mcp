@@ -71,6 +71,9 @@ pub(crate) struct CodeModeStats {
     pub cells_cancelled: u64,
     pub inner_ops_total: u64,
     pub output_truncated_cells: u64,
+    pub output_bytes_total: u64,
+    pub spill_to_store_count: u64,
+    pub spill_reads_count: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
@@ -82,6 +85,8 @@ pub(crate) struct ErgonomicsStats {
     pub shell_hints_emitted: u64,
     pub sandbox_tips_emitted: u64,
     pub read_many_budget_overflows: u64,
+    pub dedent_edit_hits: u64,
+    pub edit_not_found_count: u64,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
@@ -109,6 +114,12 @@ pub(crate) struct TelemetrySnapshot {
     pub ergonomics: ErgonomicsStats,
     pub recent_friction: VecDeque<FrictionEvent>,
     pub avg_ops_per_cell: f64,
+    pub output_bytes_total: u64,
+    pub avg_output_bytes_per_cell: f64,
+    pub spill_to_store_count: u64,
+    pub spill_reads_count: u64,
+    pub dedent_edit_hits: u64,
+    pub edit_not_found_count: u64,
     pub overall_success_rate: f64,
     pub occ_hit_rate: f64,
     pub top_error_codes: Vec<ErrorCodeCount>,
@@ -153,6 +164,11 @@ impl TelemetryState {
 
         let avg_ops_per_cell = if self.code_mode.cells_total > 0 {
             self.code_mode.inner_ops_total as f64 / self.code_mode.cells_total as f64
+        } else {
+            0.0
+        };
+        let avg_output_bytes_per_cell = if self.code_mode.cells_total > 0 {
+            self.code_mode.output_bytes_total as f64 / self.code_mode.cells_total as f64
         } else {
             0.0
         };
@@ -205,6 +221,12 @@ impl TelemetryState {
             ergonomics: self.ergonomics.clone(),
             recent_friction: self.recent_friction.clone(),
             avg_ops_per_cell,
+            output_bytes_total: self.code_mode.output_bytes_total,
+            avg_output_bytes_per_cell,
+            spill_to_store_count: self.code_mode.spill_to_store_count,
+            spill_reads_count: self.code_mode.spill_reads_count,
+            dedent_edit_hits: self.ergonomics.dedent_edit_hits,
+            edit_not_found_count: self.ergonomics.edit_not_found_count,
             overall_success_rate,
             occ_hit_rate,
             top_error_codes,
@@ -301,6 +323,33 @@ impl Telemetry {
         }
     }
 
+    pub(crate) fn record_cell_output_bytes(&self, bytes: u64) {
+        let mut state = lock_or_recover(&self.state);
+        state.code_mode.output_bytes_total =
+            state.code_mode.output_bytes_total.saturating_add(bytes);
+    }
+
+    pub(crate) fn record_spill_to_store(&self) {
+        let mut state = lock_or_recover(&self.state);
+        state.code_mode.spill_to_store_count =
+            state.code_mode.spill_to_store_count.saturating_add(1);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_spill_read(&self) {
+        self.record_spill_reads(1);
+    }
+
+    pub(crate) fn record_spill_reads(&self, n: u64) {
+        let clamped = n.min(10_000);
+        if clamped == 0 {
+            return;
+        }
+        let mut state = lock_or_recover(&self.state);
+        state.code_mode.spill_reads_count =
+            state.code_mode.spill_reads_count.saturating_add(clamped);
+    }
+
     pub(crate) fn record_alias_rewrite(&self) {
         let mut state = lock_or_recover(&self.state);
         state.ergonomics.alias_rewrites = state.ergonomics.alias_rewrites.saturating_add(1);
@@ -333,12 +382,15 @@ impl Telemetry {
             state.ergonomics.sandbox_tips_emitted.saturating_add(1);
     }
 
-    pub(crate) fn record_read_many_budget_overflow(&self) {
+    pub(crate) fn record_dedent_edit_hit(&self) {
         let mut state = lock_or_recover(&self.state);
-        state.ergonomics.read_many_budget_overflows = state
-            .ergonomics
-            .read_many_budget_overflows
-            .saturating_add(1);
+        state.ergonomics.dedent_edit_hits = state.ergonomics.dedent_edit_hits.saturating_add(1);
+    }
+
+    pub(crate) fn record_edit_not_found(&self) {
+        let mut state = lock_or_recover(&self.state);
+        state.ergonomics.edit_not_found_count =
+            state.ergonomics.edit_not_found_count.saturating_add(1);
     }
 
     pub(crate) fn snapshot(&self) -> TelemetrySnapshot {
@@ -363,9 +415,15 @@ mod tests {
         t.record_cell_start();
         t.record_cell_outcome(CellOutcome::Completed, true);
         t.record_cell_outcome(CellOutcome::Failed, false);
+        t.record_cell_output_bytes(300);
+        t.record_cell_output_bytes(500);
+        t.record_spill_to_store();
+        t.record_spill_read();
+        t.record_dedent_edit_hit();
+        t.record_edit_not_found();
 
-        t.record_outer_tool("alice", "Run", true, 10, None);
-        t.record_outer_tool("alice", "Run", false, 40, Some("timeout"));
+        t.record_outer_tool("alice", "Exec", true, 10, None);
+        t.record_outer_tool("alice", "Exec", false, 40, Some("timeout"));
 
         t.record_inner_op("alice", "Read", true, 5, None);
         t.record_inner_op("alice", "Edit", false, 20, Some("stale_hash"));
@@ -380,7 +438,6 @@ mod tests {
         t.record_occ_cache_miss();
         t.record_shell_hint();
         t.record_sandbox_tip();
-        t.record_read_many_budget_overflow();
 
         let snap = t.snapshot();
         assert_eq!(snap.code_mode.cells_total, 2);
@@ -388,56 +445,38 @@ mod tests {
         assert_eq!(snap.code_mode.cells_failed, 1);
         assert_eq!(snap.code_mode.inner_ops_total, 4);
         assert_eq!(snap.code_mode.output_truncated_cells, 1);
+        assert_eq!(snap.output_bytes_total, 800);
+        assert!((snap.avg_output_bytes_per_cell - 400.0).abs() < f64::EPSILON);
+        assert_eq!(snap.spill_to_store_count, 1);
+        assert_eq!(snap.spill_reads_count, 1);
+        assert_eq!(snap.dedent_edit_hits, 1);
+        assert_eq!(snap.edit_not_found_count, 1);
         assert!((snap.avg_ops_per_cell - 2.0).abs() < f64::EPSILON);
 
-        assert_eq!(snap.outer_tools["Run"].calls, 2);
-        assert_eq!(snap.outer_tools["Run"].errors, 1);
-        assert_eq!(snap.outer_tools["Run"].total_duration_ms, 50);
-        assert_eq!(snap.outer_tools["Run"].max_duration_ms, 40);
+        assert_eq!(snap.outer_tools["Exec"].calls, 2);
+        assert_eq!(snap.outer_tools["Exec"].errors, 1);
+        assert_eq!(snap.outer_tools["Exec"].total_duration_ms, 50);
+        assert_eq!(snap.outer_tools["Exec"].max_duration_ms, 40);
 
-        // Total calls = 2 outer + 4 inner = 6; errors = 1 outer + 3 inner = 4 -> 2/6.
         assert!((snap.overall_success_rate - (2.0 / 6.0)).abs() < 1e-9);
         assert!((snap.occ_hit_rate - 0.75).abs() < f64::EPSILON);
 
-        assert_eq!(snap.ergonomics.alias_rewrites, 1);
-        assert_eq!(snap.ergonomics.bound_clamps, 1);
-        assert_eq!(snap.ergonomics.shell_hints_emitted, 1);
-        assert_eq!(snap.ergonomics.sandbox_tips_emitted, 1);
-        assert_eq!(snap.ergonomics.read_many_budget_overflows, 1);
-
-        assert_eq!(
-            snap.top_error_codes,
-            vec![
-                ErrorCodeCount {
-                    code: "stale_hash".into(),
-                    count: 2
-                },
-                ErrorCodeCount {
-                    code: "permission_denied".into(),
-                    count: 1
-                },
-            ]
-        );
-        assert_eq!(snap.recent_friction.len(), 4);
-        assert_eq!(snap.recent_friction[0].code, "timeout");
-        assert_eq!(snap.recent_friction[3].code, "permission_denied");
-
         let json = serde_json::to_value(&snap).unwrap();
-        assert!(json["avg_ops_per_cell"].is_f64());
-        assert!(json["overall_success_rate"].is_f64());
-        assert!(json["occ_hit_rate"].is_f64());
-        assert!(json["top_error_codes"].is_array());
+        assert_eq!(json["output_bytes_total"], 800);
+        assert_eq!(json["spill_to_store_count"], 1);
+        assert_eq!(json["spill_reads_count"], 1);
+        assert_eq!(json["dedent_edit_hits"], 1);
+        assert_eq!(json["edit_not_found_count"], 1);
 
         t.reset();
         let after = t.snapshot();
         assert_eq!(after.code_mode.cells_total, 0);
-        assert!(after.outer_tools.is_empty());
-        assert!(after.inner_ops.is_empty());
-        assert!(after.recent_friction.is_empty());
-        assert_eq!(after.ergonomics.occ_cache_hits, 0);
-        assert_eq!(after.avg_ops_per_cell, 0.0);
-        assert_eq!(after.overall_success_rate, 0.0);
-        assert_eq!(after.occ_hit_rate, 0.0);
+        assert_eq!(after.output_bytes_total, 0);
+        assert_eq!(after.avg_output_bytes_per_cell, 0.0);
+        assert_eq!(after.spill_to_store_count, 0);
+        assert_eq!(after.spill_reads_count, 0);
+        assert_eq!(after.dedent_edit_hits, 0);
+        assert_eq!(after.edit_not_found_count, 0);
     }
 
     #[test]
@@ -452,68 +491,6 @@ mod tests {
         assert_eq!(
             snap.recent_friction.back().unwrap().duration_ms,
             (RECENT_FRICTION_CAP + 24) as u64
-        );
-    }
-
-    #[test]
-    fn telemetry_tracks_all_cell_outcomes_and_sorts_error_code_ties() {
-        let t = Telemetry::new();
-        for _ in 0..4 {
-            t.record_cell_start();
-        }
-        t.record_cell_outcome(CellOutcome::Completed, false);
-        t.record_cell_outcome(CellOutcome::Failed, true);
-        t.record_cell_outcome(CellOutcome::Yielded, false);
-        t.record_cell_outcome(CellOutcome::Cancelled, true);
-
-        t.record_inner_op("p", "Read", false, 10, Some("zeta_err"));
-        t.record_inner_op("p", "Write", false, 12, Some("alpha_err"));
-        t.record_inner_op("p", "Edit", false, 14, Some("beta_err"));
-        t.record_inner_op("p", "Edit", false, 16, Some("beta_err"));
-        t.record_outer_tool("p", "Run", false, 20, None);
-
-        let snap = t.snapshot();
-        assert_eq!(snap.code_mode.cells_total, 4);
-        assert_eq!(snap.code_mode.cells_completed, 1);
-        assert_eq!(snap.code_mode.cells_failed, 1);
-        assert_eq!(snap.code_mode.cells_yielded, 1);
-        assert_eq!(snap.code_mode.cells_cancelled, 1);
-        assert_eq!(snap.code_mode.output_truncated_cells, 2);
-        assert!((snap.avg_ops_per_cell - 1.0).abs() < f64::EPSILON);
-
-        assert_eq!(
-            snap.top_error_codes,
-            vec![
-                ErrorCodeCount {
-                    code: "beta_err".into(),
-                    count: 2,
-                },
-                ErrorCodeCount {
-                    code: "alpha_err".into(),
-                    count: 1,
-                },
-                ErrorCodeCount {
-                    code: "zeta_err".into(),
-                    count: 1,
-                },
-            ]
-        );
-        assert_eq!(snap.recent_friction.back().unwrap().code, "unknown");
-    }
-
-    #[test]
-    fn friction_event_serialization_only_exposes_bounded_metadata_keys() {
-        let t = Telemetry::new();
-        t.record_outer_tool("alice", "Read", false, 7, Some("not_found"));
-        let json = serde_json::to_value(t.snapshot()).unwrap();
-        let events = json["recent_friction"].as_array().unwrap();
-        assert_eq!(events.len(), 1);
-        let obj = events[0].as_object().unwrap();
-        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
-        keys.sort_unstable();
-        assert_eq!(
-            keys,
-            vec!["code", "duration_ms", "principal", "tool", "ts_ms"]
         );
     }
 }

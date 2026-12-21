@@ -49,6 +49,8 @@ pub struct Task {
     /// in `Registry`'s retained counters. Prevents `cleanup_pass()` / `recount_retained()`
     /// from racing with `finish()` between Phase 1 (disk persist) and Phase 2 (registry update).
     pub accounted: AtomicBool,
+    /// Monotonic in-process completion sequence for deterministic tie-breaking in `latest_recovery_task`.
+    pub finished_seq: AtomicU64,
 }
 
 /// RAII guard that finishes an unfinished task with `Completion::Failed` on drop
@@ -180,6 +182,7 @@ pub struct Jobs {
     pub(super) limits: Limits,
     pub mutation_gate: Arc<tokio::sync::Mutex<()>>,
     pub slots: Arc<tokio::sync::Semaphore>,
+    completion_seq: AtomicU64,
 }
 
 fn task(record: Record) -> Arc<Task> {
@@ -212,6 +215,7 @@ fn task(record: Record) -> Arc<Task> {
         log_sizes_known: AtomicBool::new(!is_shell),
         recovery_bytes: AtomicU64::new(0),
         accounted: AtomicBool::new(false),
+        finished_seq: AtomicU64::new(0),
     })
 }
 
@@ -320,6 +324,7 @@ impl Jobs {
             slots: Arc::new(tokio::sync::Semaphore::new(limits.workers)),
             mutation_gate: Arc::new(tokio::sync::Mutex::new(())),
             limits,
+            completion_seq: AtomicU64::new(0),
         };
         jobs.cleanup()?;
         Ok(jobs)
@@ -505,9 +510,11 @@ impl Jobs {
                 (next, owner, finished)
             };
             let persist_res = self.persist_delta(&snapshot);
+            let seq = self.completion_seq.fetch_add(1, Ordering::AcqRel) + 1;
             {
                 let mut r = lock_or_recover(&t.record);
                 r.finished_ms = Some(when);
+                t.finished_seq.store(seq, Ordering::Release);
                 r.phase = match persist_res {
                     Ok(()) => snapshot.phase,
                     Err(e) => {
@@ -587,6 +594,31 @@ impl Jobs {
             return Err(not_found());
         }
         Ok(t)
+    }
+
+    pub fn latest_recovery_task(&self, owner: &str) -> Option<Uuid> {
+        let reg = lock_or_recover(&self.registry);
+        reg.tasks
+            .values()
+            .filter_map(|t| {
+                if !t.recovery.load(Ordering::Acquire) {
+                    return None;
+                }
+                let r = lock_or_recover(&t.record);
+                if r.owner != owner
+                    || !r.phase.is_terminal()
+                    || matches!(r.phase, Phase::Expired { .. })
+                {
+                    return None;
+                }
+                Some((
+                    r.finished_ms.unwrap_or(r.submitted_ms),
+                    t.finished_seq.load(Ordering::Acquire),
+                    r.task_id,
+                ))
+            })
+            .max_by_key(|(when, seq, id)| (*when, *seq, *id))
+            .map(|(_, _, id)| id)
     }
 
     pub fn owned_tool(&self, owner: &str, id: Uuid) -> Option<Kind> {

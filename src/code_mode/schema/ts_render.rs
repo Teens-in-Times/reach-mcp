@@ -16,6 +16,37 @@ pub(super) fn format_signature(
     } else {
         &[]
     };
+    if hoist_common {
+        match kind {
+            Some(OperationKind::Read) => {
+                return format!("{js_name}(a:string|({{path:string}}&ReadOpts)):Promise<{ts_ret}>");
+            }
+            Some(OperationKind::Shell) => {
+                return format!(
+                    "{js_name}(a:string|string[]|{{command?:string;argv?:string[];stdin?:string;shell?:string;env?:Record<string,string>;timeout_s?:number;quiet?:boolean;raw_ansi?:boolean}}):Promise<{ts_ret}>"
+                );
+            }
+            Some(OperationKind::Edit) => {
+                return format!("{js_name}(a:FileEdit|{{files:FileEdit[]}}):Promise<{ts_ret}>");
+            }
+            Some(OperationKind::ProcOpen) => {
+                return format!(
+                    "{js_name}(a:{{command?:string;argv?:string[];pty?:boolean;rows?:number;cols?:number;shell?:string;env?:Record<string,string>}}):Promise<{ts_ret}>"
+                );
+            }
+            Some(OperationKind::ProcRead) => {
+                return format!(
+                    "{js_name}(a:{{id:string;wait_ms?:number;view?:\"screen\"|\"stream\"|\"both\";cursor?:number;since_screen?:string;scrollback?:number;limit?:number;encoding?:\"text\"|\"base64\"}}):Promise<{ts_ret}>"
+                );
+            }
+            Some(OperationKind::ProcSend) => {
+                return format!(
+                    "{js_name}(a:{{id:string;text?:string;key?:string;ctrl?:boolean;alt?:boolean;eof?:boolean;resize?:{{cols:number;rows:number}};wait_ms?:number;encoding?:\"text\"|\"base64\"}}):Promise<{ts_ret}>"
+                );
+            }
+            _ => {}
+        }
+    }
     let has_required = schema
         .get("required")
         .and_then(Value::as_array)
@@ -24,12 +55,6 @@ pub(super) fn format_signature(
                 .filter_map(Value::as_str)
                 .any(|name| !omit.contains(&name))
         });
-    if hoist_common && kind == Some(OperationKind::Read) {
-        return format!("{js_name}(a:{{path:string}}&ReadOpts):Promise<{ts_ret}>");
-    }
-    if hoist_common && kind == Some(OperationKind::ReadMany) {
-        return format!("{js_name}(a:{{paths:string[]}}&ReadOpts):Promise<{ts_ret}>");
-    }
     let ts_param = render_ts_object(
         schema,
         schema,
@@ -91,29 +116,31 @@ fn rank_in(name: &str, list: &[&str]) -> Option<usize> {
 
 fn field_sort_key(name: &str, is_required: bool) -> (u8, usize, &str) {
     const PRIMARY_LOCATORS: &[&str] = &[
+        "id",
         "path",
-        "paths",
+        "files",
         "from",
         "to",
         "pattern",
         "patch",
-        "argv",
         "command",
-        "terminal_id",
-        "task_id",
-        "source_task_id",
+        "argv",
+        "pty",
         "content",
+        "append",
         "expected_sha256",
         "old_string",
         "start_line",
         "end_line",
         "new_string",
         "edits",
-        "mode",
         "glob",
         "text",
         "key",
-        "recovery",
+        "resize",
+        "wait_ms",
+        "last",
+        "restore",
         "rows",
         "cols",
     ];
@@ -124,6 +151,7 @@ fn field_sort_key(name: &str, is_required: bool) -> (u8, usize, &str) {
         "depth",
         "outline",
         "symbol",
+        "diff",
         "since_sha256",
         "metadata_only",
         "raw",
@@ -137,14 +165,13 @@ fn field_sort_key(name: &str, is_required: bool) -> (u8, usize, &str) {
         "replace_all",
         "empty_dir",
         "stdin",
-        "keep_stdin",
-        "wait_seconds",
-        "timeout_seconds",
+        "timeout_s",
+        "quiet",
+        "raw_ansi",
         "shell",
         "env",
-        "stdout_offset",
-        "stderr_offset",
-        "encoding",
+        "ctrl",
+        "alt",
         "eof",
         "paste",
         "view",
@@ -153,8 +180,6 @@ fn field_sort_key(name: &str, is_required: bool) -> (u8, usize, &str) {
         "expected_screen",
         "start_row",
         "scrollback",
-        "program",
-        "args",
         "input_id",
     ];
     if is_required {
@@ -174,14 +199,14 @@ pub(super) struct AliasNeeds {
     err: bool,
     read_opts: bool,
     file_entry: bool,
-    edit_op: bool,
+    file_edit: bool,
     err_ctx: bool,
     file_res: bool,
-    live_preview: bool,
     shell_res: bool,
     mut_res: bool,
-    page: bool,
-    term: bool,
+    proc_io: bool,
+    proc_rec: bool,
+    proc_read: bool,
 }
 
 impl AliasNeeds {
@@ -194,27 +219,33 @@ impl AliasNeeds {
         };
         let read_opts = has_sig("ReadOpts");
         let file_entry = has_sig("FileEntry");
-        let edit_op = has_sig("EditOp");
+        let file_edit = has_sig("FileEdit");
         let shell_res = has_sig("ShellRes");
         let mut_res = has_sig("MutRes");
         let err_ctx = shell_res || has_sig("ErrCtx");
         let file_res = mut_res || has_sig("FileRes");
-        let live_preview = shell_res || has_sig("LivePreview");
-        let page = has_sig("Page");
-        let term = has_sig("TermRec");
-        let err = file_entry || file_res || shell_res || mut_res || term || has_sig("Err");
+        let proc_rec = has_sig("ProcRec");
+        let proc_read = has_sig("ProcReadRes");
+        let proc_io = proc_rec || proc_read || has_sig("ProcScreen") || has_sig("ProcStream");
+        let err = file_entry
+            || file_res
+            || shell_res
+            || mut_res
+            || proc_rec
+            || proc_read
+            || has_sig("Err");
         Self {
             err,
             read_opts,
             file_entry,
-            edit_op,
+            file_edit,
             err_ctx,
             file_res,
-            live_preview,
             shell_res,
             mut_res,
-            page,
-            term,
+            proc_io,
+            proc_rec,
+            proc_read,
         }
     }
 
@@ -224,34 +255,36 @@ impl AliasNeeds {
             out.push_str("type Err={code:string;message:string;recovery:string};\n");
         }
         if self.read_opts && !skip.read_opts {
-            out.push_str("type ReadOpts={offset?:number/*1-based*/;limit?:number;tail?:boolean;depth?:number/*1..=4*/;outline?:boolean;symbol?:string;since_sha256?:string/*diff-read*/;metadata_only?:boolean;raw?:boolean/*no \"N: \"*/;max_image_dim?:number;original_image?:boolean};\n");
+            out.push_str("type ReadOpts={offset?:number;limit?:number;tail?:boolean;depth?:number;outline?:boolean;symbol?:string;diff?:boolean;since_sha256?:string;raw?:boolean};\n");
         }
         if self.file_entry && !skip.file_entry {
-            out.push_str("type FileEntry={path:string;sha256?:string/*16-hex*/;from_sha256?:string;bytes?:number;total_lines?:number;text?:string;next_offset?:number;unchanged?:boolean;metadata_only?:boolean;diff?:string;encoding?:\"utf8_bom\";line_endings?:\"crlf\"|\"mixed\"|\"lone_cr\";language?:string;symbols?:{kind:string;name:string;start_line:number;end_line:number;signature?:string;depth?:number}[];entries?:{name:string;directory:boolean;bytes?:number}[];data?:string;mime_type?:string;width?:number;height?:number;data_omitted?:boolean;truncated?:boolean;long_lines_truncated?:boolean;error?:Err};\n");
+            out.push_str("type FileEntry={path:string;sha256?:string;bytes?:number;total_lines?:number;text?:string;next_offset?:number;encoding?:string;line_endings?:string;long_lines_truncated?:boolean;unchanged?:boolean;diff?:string;from_sha256?:string;language?:string;symbols?:any[];files?:any[];remaining_files?:string[];entries?:any[];metadata_only?:boolean;mime_type?:string;width?:number;height?:number;truncated?:boolean;error?:Err};\n");
         }
-        if self.edit_op && !skip.edit_op {
-            out.push_str("type EditOp={old_string?:string;start_line?:number/*1-based*/;end_line?:number;symbol?:string;new_string:string;replace_all?:boolean};\n");
+        if self.file_edit && !skip.file_edit {
+            out.push_str("type EditOp={old_string?:string;start_line?:number;end_line?:number;symbol?:string;new_string:string;replace_all?:boolean};\n");
+            out.push_str("type FileEdit={path:string;old_string?:string;start_line?:number;end_line?:number;symbol?:string;new_string?:string;replace_all?:boolean;edits?:EditOp[];expected_sha256?:string};\n");
         }
         if self.err_ctx && !skip.err_ctx {
             out.push_str("type ErrCtx={path:string;sha256:string;line:number;start_line:number;snippet:string};\n");
         }
         if self.file_res && !skip.file_res {
-            out.push_str("type FileRes={path:string;sha256?:string;outcome:string;diff?:string;diff_truncated?:boolean;error?:Err};\n");
-        }
-        if self.live_preview && !skip.live_preview {
-            out.push_str("type LivePreview={elapsed_ms:number;stdout_bytes:number;stderr_bytes:number;stdout_tail?:string;stderr_tail?:string};\n");
+            out.push_str("type FileRes={path:string;sha256?:string;outcome:string;matched_by?:string;diff?:string;diff_truncated?:boolean;error?:Err};\n");
         }
         if self.shell_res && !skip.shell_res {
-            out.push_str("type ShellRes={task_id:string;status:\"queued\"|\"running\"|\"exited\";exit_code?:number;stdout:string;stderr:string;stdout_tail?:string;stderr_tail?:string;stdout_bytes:number;stderr_bytes:number;stdout_next_offset:number;stderr_next_offset:number;output_truncated?:boolean;error_context?:ErrCtx[];hint?:string;live?:LivePreview;error?:Err};\n");
+            out.push_str("type ShellRes={exit_code?:number;stdout?:string;stderr?:string;spill_key?:string;truncated?:boolean;error_context?:ErrCtx[];hint?:string;error?:Err};\n");
         }
         if self.mut_res && !skip.mut_res {
-            out.push_str("type MutRes={status:\"preview\"|\"queued\"|\"running\"|\"completed\";task_id?:string;success?:boolean;sha256?:string/*16-hex*/;outcome?:string;recovery_available?:boolean;files?:FileRes[];error?:Err};\n");
+            out.push_str("type MutRes={status:string;id?:string;sha256?:string;outcome?:string;success?:boolean;recovery_available?:boolean;files?:FileRes[];error?:Err};\n");
         }
-        if self.page && !skip.page {
-            out.push_str("type Page={text?:string;data_base64?:string;next_offset:number;available_bytes:number;total_bytes?:number;has_more?:boolean;truncated?:boolean};\n");
+        if self.proc_io && !skip.proc_io {
+            out.push_str("type ProcScreen={version:string;rows:number;cols:number;cursor:[number,number];cursor_visible:boolean;alternate_screen?:boolean;start_row:number;lines:string[];next_row?:number;scrollback?:string[]};\n");
+            out.push_str("type ProcStream={text?:string;data_base64?:string;next_cursor:number;oldest_cursor:number;end_cursor:number;gap?:{from:number;to:number};has_more?:boolean};\n");
         }
-        if self.term && !skip.term {
-            out.push_str("type TermRec={terminal_id:string;cwd:string;program:string;state:string;rows:number;cols:number;exit_code?:number;error?:Err};\n");
+        if self.proc_rec && !skip.proc_rec {
+            out.push_str("type ProcRec={id:string;pty?:boolean;cwd:string;program:string;state:string;pid?:number;exit_code?:number;rows?:number;cols?:number;screen?:ProcScreen;stream?:ProcStream;error?:Err};\n");
+        }
+        if self.proc_read && !skip.proc_read {
+            out.push_str("type ProcReadRes={id:string;pty?:boolean;state:string;exit_code?:number;screen?:ProcScreen;stream?:ProcStream;error?:Err};\n");
         }
     }
 }
@@ -263,34 +296,12 @@ fn semantic_field_type(
     use_aliases: bool,
 ) -> String {
     if use_aliases && kind == Some(OperationKind::Edit) && field_name == "edits" {
-        return "EditOp[]/*1..=50*/".to_string();
+        return "EditOp[]".to_string();
     }
-    match (kind, field_name) {
-        (Some(OperationKind::Shell), "argv") => {
-            return format!("{base_ty}/*direct exec, no shell quoting*/");
-        }
-        (Some(OperationKind::TerminalInput), "key") => {
-            return format!("{base_ty}/*enter|esc|shift+tab|up|f1..f12|ctrl+c|alt+b*/");
-        }
-        (Some(OperationKind::Write), "mode") => {
-            return format!("{base_ty}/*default:create/replace;auto-mkdir*/");
-        }
-        (Some(OperationKind::TerminalRead), "wait_seconds") => {
-            return format!("{base_ty}/*wait if since_screen matches/cursor at end*/");
-        }
-        _ => {}
+    if let (Some(OperationKind::ProcSend), "key") = (kind, field_name) {
+        return format!("{base_ty}/*enter|esc|tab|up|f1..f12|ctrl+c*/");
     }
-    match field_name {
-        "offset" => "number/*1-based*/".to_string(),
-        "start_line" => "number/*1-based*/".to_string(),
-        "depth" => "number/*1..=4*/".to_string(),
-        "context" => "number/*0..=25*/".to_string(),
-        "raw" => "boolean/*no \"N: \"*/".to_string(),
-        "since_sha256" => "string/*diff-read*/".to_string(),
-        "stdin" => "string/*one-shot EOF*/".to_string(),
-        "keep_stdin" => "boolean/*pipe via tools.input*/".to_string(),
-        _ => base_ty,
-    }
+    base_ty
 }
 
 fn render_ts_object(
@@ -412,32 +423,17 @@ fn render_ts_type(
     match kind {
         "string" => "string".to_string(),
         "boolean" => "boolean".to_string(),
-        "integer" => match (schema.get("minimum"), schema.get("maximum")) {
-            (Some(lo), Some(hi)) if hi.as_u64().is_some_and(|v| v < 100) => {
-                format!("number/*{lo}..={hi}*/")
-            }
-            _ => "number".to_string(),
-        },
-        "number" => "number".to_string(),
+        "integer" | "number" => "number".to_string(),
         "null" => "null".to_string(),
         "array" => {
             let item = schema
                 .get("items")
                 .map(|i| render_ts_type(i, root, depth + 1, visiting, use_aliases))
                 .unwrap_or_else(|| "any".to_string());
-            let base = if item.contains('|') {
+            if item.contains('|') {
                 format!("({item})[]")
             } else {
                 format!("{item}[]")
-            };
-            match (schema.get("minItems"), schema.get("maxItems")) {
-                (Some(lo), Some(hi)) if hi.as_u64().is_some_and(|v| v < 100) => {
-                    format!("{base}/*{lo}..={hi}*/")
-                }
-                (None, Some(hi)) if hi.as_u64().is_some_and(|v| v < 100) => {
-                    format!("{base}/*max {hi}*/")
-                }
-                _ => base,
             }
         }
         "object" => render_ts_object(schema, root, depth, visiting, None, &[], use_aliases),

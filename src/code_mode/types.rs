@@ -4,14 +4,18 @@ use crate::{
     auth::Principal,
     code_mode::{CodeMode, common, output},
     error::{Code, Failure, Result},
+    process::{LiveTail, LiveTailSnapshot},
 };
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use std::{
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
@@ -54,6 +58,9 @@ pub trait CodeModeHost: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = Option<Principal>> + Send + 'a>>;
     fn is_task_running(&self, owner: &str, task_id: Uuid) -> bool;
     fn cancel_task(&self, owner: &str, task_id: Uuid);
+    fn load_spill(&self, _store_key: &str, _key: &str) -> Option<(common::SharedRawJson, usize)> {
+        None
+    }
     #[allow(clippy::too_many_arguments)]
     fn execute_for_cancellable_raw<'a>(
         &'a self,
@@ -63,7 +70,7 @@ pub trait CodeModeHost: Send + Sync + 'static {
         cancel: Arc<AtomicBool>,
         internal_task_id: Option<Uuid>,
         default_cwd: Option<&'a Path>,
-        default_shell_wait_secs: Option<u64>,
+        live_tail: Option<Arc<LiveTail>>,
     ) -> Pin<Box<dyn Future<Output = Result<crate::results::Reply>> + Send + 'a>>;
 }
 
@@ -74,46 +81,122 @@ pub struct InputEntry {
     pub value: String,
 }
 
+/// Dual-format inputs wrapper: JSON Schema exposes OpenAI-strict `[{ key, value }]`,
+/// while deserialization ALSO accepts plain JSON objects `{ "k": "v" }` (flagging `from_object`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InputsArg {
+    pub entries: Vec<InputEntry>,
+    pub from_object: bool,
+}
+
+impl From<Vec<InputEntry>> for InputsArg {
+    fn from(entries: Vec<InputEntry>) -> Self {
+        Self {
+            entries,
+            from_object: false,
+        }
+    }
+}
+
+impl Serialize for InputsArg {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.entries.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for InputsArg {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct InputsVisitor;
+        impl<'de> de::Visitor<'de> for InputsVisitor {
+            type Value = InputsArg;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an array of { key, value } entries or a key-value JSON object")
+            }
+            fn visit_seq<A: de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                while let Some(item) = seq.next_element::<InputEntry>()? {
+                    entries.push(item);
+                }
+                Ok(InputsArg {
+                    entries,
+                    from_object: false,
+                })
+            }
+            fn visit_map<A: de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                while let Some((k, v)) = map.next_entry::<String, serde_json::Value>()? {
+                    let value = match v {
+                        serde_json::Value::String(s) => s,
+                        other => other.to_string(),
+                    };
+                    entries.push(InputEntry { key: k, value });
+                }
+                let from_object = !entries.is_empty();
+                Ok(InputsArg {
+                    entries,
+                    from_object,
+                })
+            }
+        }
+        deserializer.deserialize_any(InputsVisitor)
+    }
+}
+
+impl JsonSchema for InputsArg {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        <Vec<InputEntry> as JsonSchema>::schema_name()
+    }
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        <Vec<InputEntry> as JsonSchema>::json_schema(generator)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExecArgs {
-    /// ES module JS.
+    /// Async JS.
     pub code: String,
-    /// Frozen INPUTS pairs.
+    /// Frozen INPUTS (`[{key,value}]` or `{k:v}`).
     #[serde(default)]
-    pub inputs: Vec<InputEntry>,
+    pub inputs: InputsArg,
     /// Default existing working dir.
     #[serde(default)]
     pub cwd: Option<PathBuf>,
-    /// Wait ms before yield (10000, max 300000).
-    #[serde(default)]
-    pub yield_time_ms: Option<u64>,
-    /// Max tokens (10000).
+    /// Yield ms (10000, max 300000).
+    #[serde(default, alias = "yield_time_ms")]
+    pub yield_ms: Option<u64>,
+    /// Max tokens.
     #[serde(default)]
     pub max_output_tokens: Option<usize>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WaitArgs {
-    /// Cell ID.
-    pub cell_id: String,
-    /// Wait ms (10000, max 300000).
-    #[serde(default)]
-    pub yield_time_ms: Option<u64>,
-    /// Max tokens (10000).
+    /// `c_*` or `p_*` ID; omit to list active.
+    #[serde(default, alias = "cell_id")]
+    pub id: Option<String>,
+    /// Wait ms (0..300000).
+    #[serde(default, alias = "yield_time_ms")]
+    pub wait_ms: Option<u64>,
+    /// Max tokens.
     #[serde(default)]
     pub max_output_tokens: Option<usize>,
+    /// Include closed history when listing.
+    #[serde(default)]
+    pub include_closed: bool,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum CellStatus {
-    Yielded,
-    Completed,
-    Failed,
-    Terminated,
-}
+pub use crate::results::{CellStatus, CellSummary};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CellOutput {
@@ -126,16 +209,16 @@ pub struct CellOutput {
     #[serde(default, skip_serializing_if = "crate::util::is_false")]
     pub truncated: bool,
     #[serde(skip)]
-    pub background_shell_tasks: Vec<(String, bool)>,
+    pub live_tail: Option<LiveTailSnapshot>,
 }
 
 impl CellOutput {
-    /// Render the Codex-style concise text header + collected text output, plus separate native image items.
+    /// Render the concise text header + collected text output, plus separate native image items.
     pub fn render(&self) -> (String, Vec<(String, String)>) {
         let header = match self.status {
             CellStatus::Yielded => format!(
-                "Script running with cell ID {}. Call Wait({{ cell_id }}) or Cancel({{ cell_id }}).",
-                self.cell_id
+                "Script running with id {}. Call Wait({{ id: \"{}\" }}) or Cancel({{ id: \"{}\" }}).",
+                self.cell_id, self.cell_id, self.cell_id
             ),
             CellStatus::Completed => "Script succeeded".to_string(),
             CellStatus::Failed => "Script failed".to_string(),
@@ -163,6 +246,25 @@ impl CellOutput {
                 }
             }
         }
+        if self.status == CellStatus::Yielded
+            && let Some(ref lt) = self.live_tail
+        {
+            if let Some(ref delta) = lt.delta {
+                if !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&format!("[live shell delta]\n{delta}"));
+                if !text.ends_with('\n') {
+                    text.push('\n');
+                }
+            }
+            if let Some(ref warn) = lt.idle_warning {
+                if !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&format!("[live shell] {warn}\n"));
+            }
+        }
         if let Some(err) = &self.error {
             if !text.ends_with('\n') {
                 text.push('\n');
@@ -178,27 +280,10 @@ impl CellOutput {
             && self.error.is_none()
             && !self.truncated
         {
-            text.push_str("[no output; call text(...) or console.log(...) to emit results]\n");
+            text.push_str("[no output; return a value or call text(...) / console.log(...)]\n");
         }
         if self.truncated {
             text.push_str("[output truncated to token budget]\n");
-        }
-        if matches!(self.status, CellStatus::Completed | CellStatus::Failed)
-            && !self.background_shell_tasks.is_empty()
-        {
-            if !text.ends_with('\n') {
-                text.push('\n');
-            }
-            for (tid, still_running) in &self.background_shell_tasks {
-                let state = if *still_running {
-                    "is still running in background"
-                } else {
-                    "finished in background"
-                };
-                text.push_str(&format!(
-                    "[note: Shell task {tid} {state}; inspect via Tasks({{ task_id: \"{tid}\" }}) or tools.poll({{ task_id: \"{tid}\", tail: true }})]\n"
-                ));
-            }
         }
         (text.trim_end_matches('\n').to_string(), images)
     }
@@ -220,9 +305,37 @@ pub(super) enum ActorRequest {
     },
 }
 
+pub(super) const MAX_RECENT_CLOSED_CELLS: usize = 32;
+
+pub(super) fn encode_cell_status(s: CellStatus) -> u8 {
+    match s {
+        CellStatus::Yielded => 0,
+        CellStatus::Completed => 1,
+        CellStatus::Failed => 2,
+        CellStatus::Terminated => 3,
+    }
+}
+
+pub(super) fn decode_cell_status(v: u8) -> CellStatus {
+    match v {
+        1 => CellStatus::Completed,
+        2 => CellStatus::Failed,
+        3 => CellStatus::Terminated,
+        _ => CellStatus::Yielded,
+    }
+}
+
 pub(super) struct CellHandle {
     pub(super) owner: String,
+    pub(super) started_at: tokio::time::Instant,
+    pub(super) status: Arc<AtomicU8>,
     pub(super) req_tx: tokio_mpsc::UnboundedSender<ActorRequest>,
+}
+
+impl CellHandle {
+    pub(super) fn status(&self) -> CellStatus {
+        decode_cell_status(self.status.load(Ordering::Acquire))
+    }
 }
 
 pub(super) struct PendingObserver {

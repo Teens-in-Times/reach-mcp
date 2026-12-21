@@ -588,7 +588,7 @@ fn compute_file_hashes(cwd: &Path, root: &Path, kept: &[SearchMatch]) -> BTreeMa
         };
         if let Ok(Some(bytes)) = changes::bytes_no_follow_leaf(&disk_path) {
             let full = crate::util::hash(&bytes);
-            file_hashes.insert(key, changes::short_hash(&full).to_owned());
+            file_hashes.insert(key, changes::wire_hash(&full).to_owned());
         }
     }
     file_hashes

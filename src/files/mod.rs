@@ -9,8 +9,8 @@ mod tests;
 pub use cache::{CachedSnapshot, FileStamp, SnapshotCache};
 pub use edit::{plan_delete, plan_edit, plan_rename, plan_write};
 #[cfg(test)]
-pub use read::{read_many, read_one};
-pub use read::{read_many_with_cache, read_one_with_cache};
+pub use read::read_one;
+pub use read::read_one_with_cache;
 pub use search::{Search, SearchMatch, SearchResult, search};
 
 use crate::error::Failure;
@@ -186,21 +186,34 @@ pub struct MetadataFile {
     pub metadata_only: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirOutlineFile {
+    pub path: PathBuf,
+    pub language: String,
+    pub symbols: Vec<OutlineSymbol>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub summary_only: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirOutline {
+    pub path: PathBuf,
+    pub files: Vec<DirOutlineFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remaining_files: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ReadEntry {
     Metadata(MetadataFile),
     Unchanged(UnchangedFile),
     Diff(DiffFile),
     Outline(OutlineFile),
+    DirOutline(DirOutline),
     Text(TextFile),
     Directory(Directory),
     Image(crate::image::Image),
     Error(PathFailure),
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ReadBatch {
-    pub files: Vec<ReadEntry>,
 }
 
 #[derive(Debug, Clone)]

@@ -758,7 +758,7 @@ async fn http_surface_override_revocation_rotation_and_principal_isolation() {
         .collect();
     assert_eq!(
         names,
-        vec!["Exec", "Wait", "Tasks", "Cancel"],
+        vec!["Exec", "Wait", "Cancel"],
         "seed={seed:#x}: unified full scope tool list mismatch"
     );
 
@@ -840,7 +840,7 @@ async fn http_surface_override_revocation_rotation_and_principal_isolation() {
         json!({
             "name": "Exec",
             "arguments": {
-                "code": r#"const r = await tools.write({ path: "a.txt", content: "hi", mode: "create" }); text(JSON.stringify({ task_id: r.task_id }));"#
+                "code": r#"const r = await tools.write({ path: "a.txt", content: "hi" }); text(JSON.stringify({ task_id: r.id }));"#
             }
         }),
     )
@@ -887,25 +887,25 @@ async fn http_surface_override_revocation_rotation_and_principal_isolation() {
         "seed={seed:#x}: cross-root error leaked secret content"
     );
 
-    // Bob2 cannot inspect or cancel Alice2's task.
-    let (_, b_tasks, _) = send_rpc_with_headers(
+    // Bob2 cannot inspect Alice2's recovery task.
+    let (_, b_rec, _) = send_rpc_with_headers(
         &f.app,
         "/mcp",
         Some(&tok_b_scoped),
         &[],
         "tools/call",
-        json!({"name": "Tasks", "arguments": {"task_id": task_id}}),
+        json!({"name": "Exec", "arguments": {"code": format!("await tools.recover({{ id: {:?} }});", task_id)}}),
     )
     .await;
     assert_eq!(
-        b_tasks["result"]["isError"], true,
-        "seed={seed:#x}: cross-principal Tasks must fail"
+        b_rec["result"]["isError"], true,
+        "seed={seed:#x}: cross-principal Recover must fail: {b_rec}"
     );
 
     // 3. Revocation & rotation take effect immediately via CachedStore.
     let mut store = Store::load(&f.auth_file).expect("reload store");
     let (rot_id, tok_rot) = store
-        .issue("alice2", "Alice2-rot", vec!["tasks".into()], Some(600))
+        .issue("alice2", "Alice2-rot", vec!["write".into()], Some(600))
         .expect("issue rotated");
     store.credentials.get_mut(&id_a).expect("old cred").revoked = true;
     store.save(&f.auth_file).expect("save revoked");
@@ -931,7 +931,7 @@ async fn http_surface_override_revocation_rotation_and_principal_isolation() {
         Some(&tok_rot),
         &[],
         "tools/call",
-        json!({"name": "Tasks", "arguments": {"task_id": task_id}}),
+        json!({"name": "Exec", "arguments": {"code": format!("const r = await tools.recover({{ id: {:?} }}); text(r.source_task_id);", task_id)}}),
     )
     .await;
     assert_eq!(

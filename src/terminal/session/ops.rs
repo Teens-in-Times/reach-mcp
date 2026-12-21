@@ -2,32 +2,74 @@ use super::*;
 
 impl Terminals {
     pub fn list(&self, owner: &str) -> Vec<Record> {
+        self.list_filtered(owner, true)
+    }
+
+    pub fn list_filtered(&self, owner: &str, include_closed: bool) -> Vec<Record> {
         self.try_sweep();
         let sessions = lock_or_recover(&self.sessions);
         let mut r: Vec<_> = sessions
             .values()
             .map(|s| lock_or_recover(&s.record).clone())
-            .filter(|r| r.owner == owner)
+            .filter(|r| r.owner == owner && (include_closed || r.state.active()))
             .collect();
         r.sort_by_key(|r| std::cmp::Reverse(r.created_ms));
         r.truncate(100);
         r
     }
 
-    pub async fn read(&self, owner: &str, a: ReadArgs) -> Result<ReadReceipt> {
+    /// Stateful outer `Wait({ id: "p_*", wait_ms })` reader: tracks last cursor / screen version
+    /// per process so repeated waits block for genuinely new output, screen updates, or exit.
+    pub async fn wait_proc_cancellable(
+        &self,
+        owner: &str,
+        id: &str,
+        wait_ms: Option<u64>,
+        ct: Option<&CancellationToken>,
+    ) -> Result<ReadReceipt> {
+        let tid = parse_proc_or_uuid(id).ok_or_else(unavailable)?;
+        let s = self.get(owner, tid)?;
+        let is_pty = lock_or_recover(&s.record).pty;
+        let (cursor, since_screen) = if is_pty {
+            (None, lock_or_recover(&s.last_wait_screen).clone())
+        } else {
+            (Some(*lock_or_recover(&s.last_wait_cursor)), None)
+        };
+        let read_args = ProcReadArgs {
+            id: id.to_owned(),
+            wait_ms: wait_ms.and_then(|n| crate::types::Number::new(n.min(300_000))),
+            view: Some(if is_pty { View::Screen } else { View::Stream }),
+            cursor,
+            since_screen,
+            encoding: crate::types::OutputEncoding::Text,
+            ..Default::default()
+        };
+        let receipt = self.read_cancellable(owner, read_args, ct).await?;
+        if let Some(ref st) = receipt.stream {
+            *lock_or_recover(&s.last_wait_cursor) = st.next_cursor;
+        }
+        if let Some(ref sc) = receipt.screen {
+            *lock_or_recover(&s.last_wait_screen) = Some(sc.version.clone());
+        }
+        Ok(receipt)
+    }
+
+    pub async fn read(&self, owner: &str, a: ProcReadArgs) -> Result<ReadReceipt> {
         self.read_cancellable(owner, a, None).await
     }
 
     pub async fn read_cancellable(
         &self,
         owner: &str,
-        a: ReadArgs,
+        a: ProcReadArgs,
         ct: Option<&CancellationToken>,
     ) -> Result<ReadReceipt> {
-        let s = self.get(owner, a.terminal_id)?;
+        let tid = parse_proc_or_uuid(&a.id).ok_or_else(unavailable)?;
+        let s = self.get(owner, tid)?;
         s.touch();
         let deadline = tokio::time::Instant::now()
-            + Duration::from_secs(a.wait_seconds.map(|n| n.get()).unwrap_or(0));
+            + Duration::from_millis(a.wait_ms.map(|n| n.get()).unwrap_or(0));
+        let mut drain_deadline: Option<tokio::time::Instant> = None;
         loop {
             let notified = s.changed.notified();
             tokio::pin!(notified);
@@ -35,8 +77,16 @@ impl Terminals {
             let r = lock_or_recover(&s.record).clone();
             let (screen, stream, changed) = {
                 let mut o = lock_or_recover(&s.output);
-                let o=o.as_mut().ok_or_else(||Failure::new(Code::OutputExpired,"Terminal output expired or executor restarted","Use Terminals for lifecycle metadata. A previous PTY is never silently recreated."))?;
-                let view = a.view.as_ref().unwrap_or(&View::Screen);
+                let o = o.as_mut().ok_or_else(|| {
+                    Failure::new(
+                        Code::OutputExpired,
+                        "Process output expired or executor restarted",
+                        "Use Wait({}) for lifecycle metadata. A previous process is never silently recreated.",
+                    )
+                })?;
+                // Default view: Screen for PTY processes, Stream for piped processes.
+                let default_view = if r.pty { View::Screen } else { View::Stream };
+                let view = a.view.as_ref().unwrap_or(&default_view);
                 if a.expected_screen
                     .as_deref()
                     .is_some_and(|v| v != o.screen_version())
@@ -45,7 +95,7 @@ impl Terminals {
                         "Terminal screen changed during pagination; start again at row 0",
                     ));
                 }
-                let screen = if matches!(view, View::Screen | View::Both) {
+                let screen = if r.pty && matches!(view, View::Screen | View::Both) {
                     o.screen(
                         if a.start_row.is_some_and(|n| n.get() > 0) {
                             None
@@ -60,109 +110,226 @@ impl Terminals {
                     None
                 };
                 let cursor = a.cursor.unwrap_or(0);
-                let stream = if matches!(view, View::Stream | View::Both) {
-                    Some(o.stream(cursor, a.limit.map(|n| n.get() as usize).unwrap_or(12000))?)
+                let stream = if !r.pty || matches!(view, View::Stream | View::Both) {
+                    Some(o.stream_encoded(
+                        cursor,
+                        a.limit.map(|n| n.get() as usize).unwrap_or(12000),
+                        a.encoding,
+                    )?)
                 } else {
                     None
                 };
-                let changed =
-                    screen.is_some() || (!matches!(view, View::Screen) && o.end() > cursor);
+                let changed = screen.is_some()
+                    || ((!r.pty || !matches!(view, View::Screen)) && o.end() > cursor);
                 (screen, stream, changed)
+            };
+            let now_inst = tokio::time::Instant::now();
+            // If the process already exited but pipe/PTY reader threads are still flushing buffered
+            // bytes, allow a short drain grace window before returning empty output.
+            let effective_deadline = if !r.state.active() && !r.output_closed && !changed {
+                *drain_deadline
+                    .get_or_insert_with(|| deadline.max(now_inst + Duration::from_millis(500)))
+            } else {
+                deadline
             };
             if changed
                 || r.output_closed
-                || tokio::time::Instant::now() >= deadline
+                || now_inst >= effective_deadline
                 || ct.is_some_and(CancellationToken::is_cancelled)
             {
                 return Ok(ReadReceipt {
-                    terminal: r,
+                    id: r.proc_id(),
+                    pty: r.pty,
+                    state: r.state,
+                    exit_code: r.exit_code,
+                    error: r.error.clone(),
                     screen,
                     stream,
+                    terminal: r,
                 });
             }
             if let Some(ct) = ct {
                 tokio::select! {
-                    _ = tokio::time::timeout_at(deadline, notified) => {}
+                    _ = tokio::time::timeout_at(effective_deadline, notified) => {}
                     _ = ct.cancelled() => {
                         return Ok(ReadReceipt {
-                            terminal: r,
+                            id: r.proc_id(),
+                            pty: r.pty,
+                            state: r.state,
+                            exit_code: r.exit_code,
+                            error: r.error.clone(),
                             screen,
                             stream,
+                            terminal: r,
                         });
                     }
                 }
             } else {
-                let _ = tokio::time::timeout_at(deadline, notified).await;
+                let _ = tokio::time::timeout_at(effective_deadline, notified).await;
             }
         }
     }
 
-    pub async fn input(&self, owner: &str, a: InputArgs) -> Result<InputReceipt> {
-        let s = self.get(owner, a.terminal_id)?;
-        let explicit_id = a.input_id;
-        let id = explicit_id.unwrap_or_else(Uuid::new_v4);
-        let normalized = a.normalize()?;
-        // Hash normalized semantic input before terminal modes encode it; retrying after a
-        // mode change or alias form (e.g. `ctrl+c` vs `ctrl_c`) deduplicates identically.
-        let fingerprint = hash(&serde_json::to_vec(&normalized).expect("terminal input"));
-        let existing = if let Some(explicit) = explicit_id {
-            lookup_input(&lock_or_recover(&s.inputs), explicit, &fingerprint)?
+    pub async fn send(&self, owner: &str, a: ProcSendArgs) -> Result<SendReceipt> {
+        self.send_cancellable(owner, a, None).await
+    }
+
+    pub async fn send_cancellable(
+        &self,
+        owner: &str,
+        a: ProcSendArgs,
+        ct: Option<&CancellationToken>,
+    ) -> Result<SendReceipt> {
+        let tid = parse_proc_or_uuid(&a.id).ok_or_else(unavailable)?;
+        let s = self.get(owner, tid)?;
+        if !a.has_input() && a.resize.is_none() {
+            return Err(Failure::invalid(
+                "Provide `text`, `key`, `eof: true`, or `resize`",
+            ));
+        }
+
+        // Capture cursor/screen before sending so one-shot `wait_ms` returns only new output.
+        let (pre_cursor, pre_screen, is_pty) = {
+            let pty = lock_or_recover(&s.record).pty;
+            let mut o = lock_or_recover(&s.output);
+            let cur = o.as_ref().map(|out| out.end()).unwrap_or(0);
+            let scr = o.as_mut().map(|out| out.screen_version().to_owned());
+            (cur, scr, pty)
+        };
+
+        // Validate all arguments before applying any side effects (such as PTY resize).
+        if a.eof && is_pty {
+            return Err(Failure::invalid(
+                "eof is only supported for pty: false processes; send key `ctrl+d` for PTYs",
+            ));
+        }
+        if a.paste && !is_pty {
+            return Err(Failure::invalid(
+                "`paste: true` is only supported for pty: true processes",
+            ));
+        }
+        if a.resize.is_some() && !is_pty {
+            return Err(Failure::invalid(
+                "`resize` is only supported for pty: true processes",
+            ));
+        }
+        let normalized = if a.has_input() {
+            Some(a.normalize_input()?)
         } else {
             None
         };
-        let sent = if let Some(sent) = existing {
-            sent
-        } else {
-            let bytes = encode(&normalized, &s)?;
-            resolve_or_enqueue_input(&s, explicit_id, fingerprint, bytes)?
-        };
-        s.touch();
-        let notified = sent.changed.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        let queued = matches!(lock_or_recover(&sent.delivery).0, Delivery::Queued);
-        if queued {
-            let _ = tokio::time::timeout(Duration::from_secs(5), notified).await;
-        }
-        let (delivery, error) = lock_or_recover(&sent.delivery).clone();
-        Ok(InputReceipt {
-            terminal_id: a.terminal_id,
-            input_id: id,
-            delivery,
-            error,
-        })
-    }
 
-    pub fn resize(&self, owner: &str, a: ResizeArgs) -> Result<Record> {
-        let s = self.get(owner, a.terminal_id)?;
-        let rows = a.rows.get() as u16;
-        let cols = a.cols.get() as u16;
+        let mut resized = false;
+        if let Some(ref spec) = a.resize {
+            let rows = spec.rows.get() as u16;
+            let cols = spec.cols.get() as u16;
+            {
+                let controls = lock_or_recover(&s.controls);
+                let c = controls.as_ref().ok_or_else(|| {
+                    Failure::new(
+                        Code::InvalidState,
+                        "Process is closed",
+                        "Open a new process when appropriate.",
+                    )
+                })?;
+                c.resize(rows, cols)?;
+            }
+            if let Some(o) = lock_or_recover(&s.output).as_mut() {
+                o.resize(rows, cols);
+            }
+            s.update(|r| {
+                r.rows = rows;
+                r.cols = cols;
+                r.last_client_ms = now();
+            });
+            resized = true;
+        }
+
+        let mut delivery = None;
+        let mut send_error = None;
+        let mut eof_sent = false;
+        if let Some(normalized) = normalized {
+            let explicit_id = a.input_id;
+            let fingerprint = hash(&serde_json::to_vec(&normalized).expect("proc input"));
+            let existing = if let Some(explicit) = explicit_id {
+                lookup_input(&lock_or_recover(&s.inputs), explicit, &fingerprint)?
+            } else {
+                None
+            };
+            let sent = if let Some(sent) = existing {
+                sent
+            } else {
+                let bytes = encode(&normalized, &s)?;
+                resolve_or_enqueue_input(&s, explicit_id, fingerprint, bytes, normalized.eof)?
+            };
+            s.touch();
+            let notified = sent.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let queued = matches!(lock_or_recover(&sent.delivery).0, Delivery::Queued);
+            if queued {
+                let _ = tokio::time::timeout(Duration::from_secs(5), notified).await;
+            }
+            let (d, err) = lock_or_recover(&sent.delivery).clone();
+            eof_sent = normalized.eof && matches!(d, Delivery::Written);
+            delivery = Some(d);
+            send_error = err;
+        }
+
+        let mut state = None;
+        let mut exit_code = None;
+        let mut screen = None;
+        let mut stream = None;
+        if let Some(wait) = a.wait_ms
+            && send_error.is_none()
         {
-            let controls = lock_or_recover(&s.controls);
-            let c = controls.as_ref().ok_or_else(|| {
-                Failure::new(
-                    Code::InvalidState,
-                    "Terminal is closed",
-                    "Open a new terminal when appropriate.",
-                )
-            })?;
-            c.master.resize(size(rows, cols)).map_err(Failure::from)?;
+            let read_args = ProcReadArgs {
+                id: a.id.clone(),
+                view: a
+                    .view
+                    .or(Some(if is_pty { View::Screen } else { View::Stream })),
+                cursor: Some(pre_cursor),
+                limit: None,
+                since_screen: if is_pty { pre_screen } else { None },
+                expected_screen: None,
+                start_row: None,
+                rows: None,
+                scrollback: None,
+                wait_ms: Some(wait),
+                encoding: a.encoding,
+            };
+            match self.read_cancellable(owner, read_args, ct).await {
+                Ok(rr) => {
+                    state = Some(rr.state);
+                    exit_code = rr.exit_code;
+                    screen = rr.screen;
+                    stream = rr.stream;
+                }
+                Err(err) if send_error.is_none() => {
+                    send_error = Some(err);
+                }
+                Err(_) => {}
+            }
         }
-        if let Some(o) = lock_or_recover(&s.output).as_mut() {
-            o.resize(rows, cols);
-        }
-        s.update(|r| {
-            r.rows = rows;
-            r.cols = cols;
-            r.last_client_ms = now();
-        });
-        let r = lock_or_recover(&s.record).clone();
-        Ok(r)
+
+        let proc_id = lock_or_recover(&s.record).proc_id();
+        Ok(SendReceipt {
+            id: proc_id,
+            delivery,
+            resized,
+            eof_sent,
+            error: send_error,
+            state,
+            exit_code,
+            screen,
+            stream,
+        })
     }
 
     pub fn close(&self, owner: &str, id: Uuid) -> Result<Record> {
         let s = self.get(owner, id)?;
         s.close(State::Closed);
+        let _ = s.wait_exited(Duration::from_millis(500));
         let r = lock_or_recover(&s.record).clone();
         Ok(r)
     }
@@ -173,6 +340,7 @@ impl Terminals {
             .cloned()
             .ok_or_else(unavailable)?;
         s.close(State::Closed);
+        let _ = s.wait_exited(Duration::from_millis(500));
         let r = lock_or_recover(&s.record).clone();
         Ok(r)
     }

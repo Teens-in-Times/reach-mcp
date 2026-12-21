@@ -359,6 +359,14 @@ pub(super) async fn authenticate(
         Ok(cwd) => cwd,
         Err(msg) => return reject(StatusCode::BAD_REQUEST, msg, None),
     };
+    let effective_mode = guard.config.resolve_prompt_mode(req_mode, p.prompt_mode);
+    let path = request.uri().path();
+    let is_mcp_path = path == "/mcp" || path.starts_with("/mcp/");
+    // Prevent HTTP/1.1 clients from reusing stale idle connections over long-haul SSH -R tunnels
+    // after multi-minute thinking pauses (never set Connection header on HTTP/2 per RFC 9113).
+    let close_h1_mcp = is_mcp_path
+        && request.version() == axum::http::Version::HTTP_11
+        && (guard.config.ssh.is_some() || effective_mode == crate::config::PromptMode::Remote);
     request.extensions_mut().insert(RequestPromptMode(req_mode));
     request
         .extensions_mut()
@@ -367,7 +375,14 @@ pub(super) async fn authenticate(
         .extensions_mut()
         .insert(RequestDefaultCwd(req_default_cwd));
     request.extensions_mut().insert(p);
-    next.run(request).await
+    let mut response = next.run(request).await;
+    if close_h1_mcp {
+        response.headers_mut().insert(
+            header::CONNECTION,
+            header::HeaderValue::from_static("close"),
+        );
+    }
+    response
 }
 fn accepts_gzip(headers: &axum::http::HeaderMap) -> bool {
     headers

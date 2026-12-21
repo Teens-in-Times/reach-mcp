@@ -19,7 +19,7 @@ async fn limits_termination_shell_cancel_revocation_and_image_validation() {
             true,
             ExecArgs {
                 code: "while (true) {}".into(),
-                yield_time_ms: Some(60),
+                yield_ms: Some(60),
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -49,7 +49,7 @@ async fn limits_termination_shell_cancel_revocation_and_image_validation() {
                     catch (e) { text("AB_ERR:" + e.name); }
                 "#
                 .into(),
-                yield_time_ms: None,
+                yield_ms: None,
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -73,7 +73,7 @@ async fn limits_termination_shell_cancel_revocation_and_image_validation() {
                     catch (e) { text("timers=" + n); }
                 "#
                 .into(),
-                yield_time_ms: None,
+                yield_ms: None,
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -97,7 +97,7 @@ async fn limits_termination_shell_cancel_revocation_and_image_validation() {
                     try { for (let i = 0; i < 70; i++) { store("k" + i, i); n++; } } catch (e) { text("keys=" + n); }
                 "#
                 .into(),
-                yield_time_ms: None,
+                yield_ms: None,
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -121,7 +121,7 @@ async fn limits_termination_shell_cancel_revocation_and_image_validation() {
             true,
             ExecArgs {
                 code: format!(r#"image("data:image/png;base64,{b64}"); text("ok");"#),
-                yield_time_ms: None,
+                yield_ms: None,
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -150,7 +150,7 @@ async fn limits_termination_shell_cancel_revocation_and_image_validation() {
                 true,
                 ExecArgs {
                     code: bad.into(),
-                    yield_time_ms: None,
+                    yield_ms: None,
                     max_output_tokens: None,
                     ..Default::default()
                 },
@@ -176,7 +176,7 @@ async fn limits_termination_shell_cancel_revocation_and_image_validation() {
                     catch (e) { text("REVOKED_OK:" + e.message); }
                 "#
                 .into(),
-                yield_time_ms: Some(30),
+                yield_ms: Some(30),
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -197,9 +197,10 @@ async fn limits_termination_shell_cancel_revocation_and_image_validation() {
         .wait(
             &rev_p,
             WaitArgs {
-                cell_id: running.cell_id,
-                yield_time_ms: Some(3000),
+                id: Some(running.cell_id),
+                wait_ms: Some(3000),
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -222,10 +223,8 @@ async fn limits_termination_shell_cancel_revocation_and_image_validation() {
             p.clone(),
             false,
             ExecArgs {
-                code: format!(
-                    r#"await tools.shell({{ command: {sleep_cmd:?}, wait_seconds: 30 }});"#
-                ),
-                yield_time_ms: Some(300),
+                code: format!(r#"await tools.sh({{ command: {sleep_cmd:?}, timeout_s: 30 }});"#),
+                yield_ms: Some(300),
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -314,7 +313,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
                     content([{ type: "text", text: "c1" }, { type: "text", text: "c2" }]);
                 "#
                 .into(),
-                yield_time_ms: Some(5000),
+                yield_ms: Some(5000),
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -351,7 +350,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
             true,
             ExecArgs {
                 code: r#"import x from "fs"; text(x);"#.into(),
-                yield_time_ms: None,
+                yield_ms: None,
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -371,7 +370,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
             ExecArgs {
                 code: r#"globalThis.keep = new ArrayBuffer(64 * 1024 * 1024); new Uint8Array(16).buffer; text("NO");"#
                     .into(),
-                yield_time_ms: None,
+                yield_ms: None,
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -399,7 +398,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
                     text("rejected=" + rejected);
                 "#
                 .into(),
-                yield_time_ms: Some(5000),
+                yield_ms: Some(5000),
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -422,20 +421,18 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
         resized: false,
         data: "A".repeat(len),
     };
-    let batch_reply = crate::results::Reply::ReadMany(crate::files::ReadBatch {
-        files: vec![
-            crate::files::ReadEntry::Image(make_img(6 * 1024 * 1024)),
-            crate::files::ReadEntry::Image(make_img(6 * 1024 * 1024)),
-            crate::files::ReadEntry::Image(make_img(6 * 1024 * 1024)),
-        ],
-    });
-    let mut val = serde_json::to_value(&batch_reply).unwrap();
-    inject_reply_images(&batch_reply, &mut val);
-    let arr = val["files"].as_array().unwrap();
-    assert!(arr[0].get("data").is_some());
-    assert!(arr[1].get("data").is_some());
-    assert!(arr[2].get("data").is_none());
-    assert_eq!(arr[2]["data_omitted"], JsonValue::Bool(true));
+    let ok_reply =
+        crate::results::Reply::Read(crate::files::ReadEntry::Image(make_img(6 * 1024 * 1024)));
+    let mut ok_val = serde_json::to_value(&ok_reply).unwrap();
+    inject_reply_images(&ok_reply, &mut ok_val);
+    assert!(ok_val.get("data").is_some());
+
+    let huge_reply =
+        crate::results::Reply::Read(crate::files::ReadEntry::Image(make_img(17 * 1024 * 1024)));
+    let mut huge_val = serde_json::to_value(&huge_reply).unwrap();
+    inject_reply_images(&huge_reply, &mut huge_val);
+    assert!(huge_val.get("data").is_none());
+    assert_eq!(huge_val["data_omitted"], JsonValue::Bool(true));
 
     // F3: Single cell launching 32 slow shells cannot starve global_tool_slots (32) for another cell.
     let hog = env
@@ -449,13 +446,13 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
                 code: format!(
                     r#"
                         for (let i = 0; i < 32; i++) {{
-                            tools.shell({{ command: {sleep_cmd:?}, wait_seconds: 30 }}).catch(() => {{}});
+                            tools.sh({{ command: {sleep_cmd:?}, timeout_s: 30 }}).catch(() => {{}});
                         }}
                         yield_control();
                         await new Promise(r => setTimeout(r, 30000));
                     "#
                 ),
-                yield_time_ms: Some(5000),
+                yield_ms: Some(5000),
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -472,7 +469,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
             true,
             ExecArgs {
                 code: r#"const info = await tools.info(); text("ok:" + !!info);"#.into(),
-                yield_time_ms: Some(5000),
+                yield_ms: Some(5000),
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -507,11 +504,11 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
             ExecArgs {
                 code: format!(
                     r#"
-                        for (let i = 0; i < 4; i++) {{
-                            tools.shell({{ command: {sleep_cmd:?}, wait_seconds: 30 }}).catch(() => {{}});
+                        for (let i = 0; i < 8; i++) {{
+                            tools.sh({{ command: {sleep_cmd:?}, timeout_s: 30 }}).catch(() => {{}});
                         }}
                         await new Promise(r => setTimeout(r, 250));
-                        tools.write({{ path: "queued_never_written.txt", mode: "create", content: "nope" }}).catch((e) => {{
+                        tools.write({{ path: "queued_never_written.txt", content: "nope" }}).catch((e) => {{
                             if (String(e).includes("invalid_arguments")) text("BAD_WRITE_ARGS");
                         }});
                         await new Promise(r => setTimeout(r, 100));
@@ -519,7 +516,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
                         await new Promise(r => setTimeout(r, 30000));
                     "#
                 ),
-                yield_time_ms: Some(5000),
+                yield_ms: Some(5000),
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -551,8 +548,8 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
         .hand
         .execute_for_cancellable(
             &term_p,
-            "TerminalOpen",
-            serde_json::json!({}),
+            "ProcOpen",
+            serde_json::json!({ "pty": true }),
             Arc::new(AtomicBool::new(true)),
             None,
             None,
@@ -580,7 +577,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
                     try { await tools.info(); } catch {}
                 "#
                 .into(),
-                yield_time_ms: Some(5000),
+                yield_ms: Some(5000),
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -600,9 +597,10 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
         .wait(
             &rev,
             WaitArgs {
-                cell_id: rev_cell.cell_id,
-                yield_time_ms: Some(5000),
+                id: Some(rev_cell.cell_id),
+                wait_ms: Some(5000),
                 max_output_tokens: None,
+                ..Default::default()
             },
         )
         .await
@@ -638,7 +636,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
             true,
             ExecArgs {
                 code: "while (true) {}".into(),
-                yield_time_ms: Some(5_000),
+                yield_ms: Some(5_000),
                 max_output_tokens: None,
                 ..Default::default()
             },
@@ -688,48 +686,23 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
         "Start-Sleep -Milliseconds 200; [Console]::Error.WriteLine(' --> err.rs:1:13'); exit 1";
     #[cfg(not(windows))]
     let fail_cmd = "sleep 0.2; echo ' --> err.rs:1:13' >&2; exit 1";
-    let started_sh = env
+    let sh_reply = env
         .hand
-        .execute_for(
-            &p,
-            "Shell",
-            serde_json::json!({ "command": fail_cmd, "wait_seconds": 0 }),
-        )
+        .execute_for(&p, "Sh", serde_json::json!({ "command": fail_cmd }))
         .await
         .unwrap();
-    let task_id = serde_json::to_value(&started_sh).unwrap()["task_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let waited = env
-        .hand
-        .inspect_task(&p, uuid::Uuid::parse_str(&task_id).unwrap(), 10)
-        .await
-        .unwrap();
-    let waited_json = serde_json::to_value(&waited).unwrap();
-    assert_eq!(waited_json["status"], "exited", "{waited_json}");
+    let sh_json = serde_json::to_value(&sh_reply).unwrap();
+    assert_eq!(sh_json["exit_code"], 1, "{sh_json}");
     assert!(
-        waited_json.get("submitted_ms").is_none()
-            && waited_json.get("stdout_stored").is_none()
-            && waited_json.get("stderr_stored").is_none(),
-        "Tasks wire projection must omit internal telemetry: {waited_json}"
+        sh_json.get("submitted_ms").is_none()
+            && sh_json.get("stdout_stored").is_none()
+            && sh_json.get("stderr_stored").is_none(),
+        "Sh wire projection must omit internal telemetry: {sh_json}"
     );
-    let ctx = waited_json["error_context"].as_array();
+    let ctx = sh_json["error_context"].as_array();
     assert!(
         ctx.is_some_and(|a| !a.is_empty()),
-        "Tasks report missing error_context after delayed completion: {waited_json}"
-    );
-    let polled = env
-        .hand
-        .execute_for(&p, "Poll", serde_json::json!({ "task_id": task_id }))
-        .await
-        .unwrap();
-    let polled_json = serde_json::to_value(&polled).unwrap();
-    assert!(
-        polled_json["error_context"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty()),
-        "Poll report missing error_context: {polled_json}"
+        "Sh report missing error_context after non-zero exit: {sh_json}"
     );
 
     // Code Mode durable tasks without explicit operation_id (or with null) remain ephemeral
@@ -745,14 +718,14 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
             ExecArgs {
                 code: format!(
                     r#"
-                        const w1 = await tools.write({{ path: "e1.txt", mode: "create", content: "1" }});
-                        const w2 = await tools.write({{ path: "e2.txt", mode: "create", content: "2", operation_id: null }});
-                        const w3 = await tools.write({{ path: "e3.txt", mode: "create", content: "3", operation_id: {id:?} }});
-                        text(JSON.stringify([w1.task_id, w2.task_id, w3.task_id]));
+                        const w1 = await tools.write({{ path: "e1.txt", content: "1" }});
+                        const w2 = await tools.write({{ path: "e2.txt", content: "2", operation_id: null }});
+                        const w3 = await tools.write({{ path: "e3.txt", content: "3", operation_id: {id:?} }});
+                        text(JSON.stringify([w1.id, w2.id, w3.id]));
                     "#,
                     id = explicit_id.to_string(),
                 ),
-                yield_time_ms: Some(5000),
+                yield_ms: Some(5000),
                 max_output_tokens: None,
                 ..Default::default()
             },

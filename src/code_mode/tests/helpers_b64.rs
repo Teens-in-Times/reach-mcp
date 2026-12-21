@@ -23,16 +23,15 @@ fn pragma_removed_and_bom_stripped() {
 
     // Optional args rendered with `a?:` and nested Recover versions not collapsed to `any`.
     let specs = schema::build_specs(&catalog::tools());
-    let tasks = specs.iter().find(|s| s.js_name == "tasks").unwrap();
-    assert!(
-        tasks.ts_signature.starts_with("tasks(a?:"),
-        "{}",
-        tasks.ts_signature
-    );
     let recover = specs.iter().find(|s| s.js_name == "recover").unwrap();
     assert!(recover.cold);
     assert!(
-        recover.full_ts_signature.contains("\"present\""),
+        recover.ts_signature.starts_with("recover(a?:"),
+        "{}",
+        recover.ts_signature
+    );
+    assert!(
+        recover.full_ts_signature.contains("restore?:boolean"),
         "{}",
         recover.full_ts_signature
     );
@@ -208,7 +207,7 @@ async fn dual_engine_atob_btoa_rfc_and_security() {
                         }));
                     "#
                     .into(),
-                    yield_time_ms: Some(10_000),
+                    yield_ms: Some(10_000),
                     ..Default::default()
                 },
             )
@@ -276,8 +275,8 @@ async fn dual_engine_v110_inputs_alias_sandbox_tips_and_read_offset_path() {
                     inputs: vec![InputEntry {
                         key: "hello".into(),
                         value: "world".into(),
-                    }],
-                    yield_time_ms: Some(10_000),
+                    }].into(),
+                    yield_ms: Some(10_000),
                     ..Default::default()
                 },
             )
@@ -318,7 +317,7 @@ async fn dual_engine_v110_inputs_alias_sandbox_tips_and_read_offset_path() {
                 true,
                 ExecArgs {
                     code: "Buffer.from('aGVsbG8=', 'base64').toString('utf8');".into(),
-                    yield_time_ms: Some(10_000),
+                    yield_ms: Some(10_000),
                     ..Default::default()
                 },
             )
@@ -341,7 +340,7 @@ async fn dual_engine_v110_inputs_alias_sandbox_tips_and_read_offset_path() {
                 true,
                 ExecArgs {
                     code: "process.execPath;".into(),
-                    yield_time_ms: Some(10_000),
+                    yield_ms: Some(10_000),
                     ..Default::default()
                 },
             )
@@ -350,7 +349,7 @@ async fn dual_engine_v110_inputs_alias_sandbox_tips_and_read_offset_path() {
         assert_eq!(proc_res.status, CellStatus::Failed, "{engine:?}");
         let proc_err = proc_res.error.as_deref().unwrap_or("");
         assert!(
-            proc_err.contains("tools.info()") && proc_err.contains("tools.shell"),
+            proc_err.contains("tools.info()") && proc_err.contains("tools.sh"),
             "{engine:?}: expected process tip, got: {proc_err}"
         );
     }

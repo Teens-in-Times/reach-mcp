@@ -5,6 +5,7 @@ use crate::operation::OperationKind;
 use serde::Serialize;
 use serde_json::value::RawValue;
 use std::{
+    cell::Cell,
     cmp::Reverse,
     collections::{BinaryHeap, HashMap, HashSet},
     sync::{
@@ -47,6 +48,7 @@ pub(super) struct CellHostState {
     pub(super) stored_writes: HashMap<String, (Option<(SharedRawJson, usize)>, u64)>,
     pub(super) stored_write_seq: u64,
     pub(super) stored_total_bytes: usize,
+    pub(super) spill_reads: Cell<u64>,
     pub(super) enabled_tools: Arc<Vec<ToolSpecEntry>>,
     pub(super) next_tool_call_id: u64,
     pub(super) total_tool_calls: usize,
@@ -74,8 +76,16 @@ impl CellHostState {
         terminated_flag: Arc<AtomicBool>,
         yield_queued: Option<Arc<AtomicBool>>,
     ) -> Self {
-        let initial_store_keys: HashSet<String> = stored_values.keys().cloned().collect();
-        let stored_total_bytes: usize = stored_values.iter().map(|(k, (_, b))| k.len() + *b).sum();
+        let initial_store_keys: HashSet<String> = stored_values
+            .keys()
+            .filter(|k| !super::store::is_spill_key(k))
+            .cloned()
+            .collect();
+        let stored_total_bytes: usize = stored_values
+            .iter()
+            .filter(|(k, _)| !super::store::is_spill_key(k))
+            .map(|(k, (_, b))| k.len() + *b)
+            .sum();
         Self {
             event_sink,
             timer_heap: BinaryHeap::new(),
@@ -84,6 +94,7 @@ impl CellHostState {
             stored_writes: HashMap::new(),
             stored_write_seq: 0,
             stored_total_bytes,
+            spill_reads: Cell::new(0),
             enabled_tools,
             next_tool_call_id: 1,
             total_tool_calls: 0,
@@ -194,6 +205,9 @@ impl CellHostState {
     }
 
     pub(super) fn delete_stored(&mut self, key: String) {
+        if super::store::is_spill_key(&key) {
+            return;
+        }
         if let Some((_, prev_b)) = self.stored_values.remove(&key) {
             self.stored_total_bytes = self.stored_total_bytes.saturating_sub(key.len() + prev_b);
         }
@@ -212,13 +226,23 @@ impl CellHostState {
         val: Box<RawValue>,
         val_bytes: usize,
     ) -> Result<(), String> {
+        if super::store::is_spill_key(&key) {
+            return Err(
+                "store() keys starting with `_out_` are reserved for spilled outputs".to_string(),
+            );
+        }
         let prev_bytes = self
             .stored_values
             .get(&key)
             .map_or(0, |(_, b)| key.len() + *b);
         let next_bytes = self.stored_total_bytes.saturating_sub(prev_bytes) + key.len() + val_bytes;
         let is_new = !self.stored_values.contains_key(&key);
-        if is_new && self.stored_values.len() >= MAX_STORE_KEYS_PER_PRINCIPAL {
+        let manual_keys = self
+            .stored_values
+            .keys()
+            .filter(|k| !super::store::is_spill_key(k))
+            .count();
+        if is_new && manual_keys >= MAX_STORE_KEYS_PER_PRINCIPAL {
             return Err(format!(
                 "store() key limit exceeded ({MAX_STORE_KEYS_PER_PRINCIPAL} keys)"
             ));
@@ -237,9 +261,44 @@ impl CellHostState {
         Ok(())
     }
 
+    /// Inject a freshly created `_out_N` spill slot into the running cell's view so
+    /// `load(r.spill_key)` works immediately in the same cell (bounded to `MAX_SPILL_SLOTS`).
+    pub(super) fn inject_spill(&mut self, key: String, value: SharedRawJson, bytes: usize) {
+        if !super::store::is_spill_key(&key) {
+            return;
+        }
+        self.stored_values.insert(key, (value, bytes));
+        let spill_keys: Vec<(u64, String)> = self
+            .stored_values
+            .keys()
+            .filter(|k| super::store::is_spill_key(k))
+            .map(|k| {
+                (
+                    k.strip_prefix("_out_")
+                        .and_then(|n| n.parse().ok())
+                        .unwrap_or(0),
+                    k.clone(),
+                )
+            })
+            .collect();
+        if spill_keys.len() > super::store::MAX_SPILL_SLOTS {
+            let mut sorted = spill_keys;
+            sorted.sort_by_key(|(n, _)| *n);
+            let drop_count = sorted.len() - super::store::MAX_SPILL_SLOTS;
+            for (_, old_key) in sorted.into_iter().take(drop_count) {
+                self.stored_values.remove(&old_key);
+            }
+        }
+    }
+
     #[inline]
     pub(super) fn load_stored(&self, key: &str) -> Option<SharedRawJson> {
-        self.stored_values.get(key).map(|(v, _)| Arc::clone(v))
+        let hit = self.stored_values.get(key).map(|(v, _)| Arc::clone(v));
+        if hit.is_some() && super::store::is_spill_key(key) {
+            self.spill_reads
+                .set(self.spill_reads.get().saturating_add(1));
+        }
+        hit
     }
 
     pub(super) fn sorted_store_keys(&self) -> Vec<String> {
@@ -380,6 +439,7 @@ impl CellHostState {
         self.event_sink.send(RuntimeEvent::Result {
             stored_writes: ordered,
             error_text,
+            spill_reads: self.spill_reads.get(),
         });
     }
 }

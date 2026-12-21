@@ -214,6 +214,10 @@ test("wrapTools ignores Set.prototype pollution for mutatingOrExecTools", () => 
     () => vm.runInContext("tools.shell", context),
     (err) => err.name === "TypeError" && err.message.includes("read-only Explore cell"),
   );
+  assert.throws(
+    () => vm.runInContext("tools.sh", context),
+    (err) => err.name === "TypeError" && err.message.includes("read-only Explore cell"),
+  );
 });
 
 test("wrapTools omits Explore/Exec advice in unified read-only cells", () => {
@@ -341,4 +345,218 @@ test("btoa and atob handle ASCII, Latin-1, whitespace, invalid inputs, and max l
     () => vm.runInContext('btoa("a".repeat(16 * 1024 * 1024 + 1))', context),
     (err) => err.name === "RangeError" && /maximum length/i.test(err.message),
   );
+});
+
+test("v2.0 migration hints, sh shortcuts, and non-configurable LEAN_FORMAT_SYM", async () => {
+  const seen = [];
+  const rawTools = {
+    shell: async (args) => {
+      seen.push(args);
+      return { exit_code: 0, stdout: "ok\n", stderr: "" };
+    },
+    read: async (args) => {
+      seen.push(args);
+      return { path: "a.rs", lines: "1: hi" };
+    },
+  };
+  const { context, exports } = createSandbox({ tools: rawTools });
+  exports.wrapTools(["shell", "write", "edit", "delete", "rename", "proc_open", "proc_send", "apply_patch", "recover"]);
+
+  // Removed v1 ops throw crisp TypeError with v2 guidance
+  for (const oldName of [
+    "read_many", "poll", "tasks", "cancel", "input",
+    "terminal_open", "terminal_read", "terminal_input",
+    "terminal_resize", "terminal_close", "terminals",
+  ]) {
+    assert.throws(
+      () => vm.runInContext(`tools.${oldName}()`, context),
+      (err) => err.name === "TypeError" && err.message.includes("v2.0"),
+    );
+  }
+
+  // shell primary + transparent sh alias single-arg string & argv[] shortcuts
+  const r1 = await context.tools.shell("git status");
+  const r2 = await context.tools.sh(["cargo", "test"]);
+  assert.equal(JSON.stringify(seen[0]), JSON.stringify({ command: "git status" }));
+  assert.equal(JSON.stringify(seen[1]), JSON.stringify({ argv: ["cargo", "test"] }));
+
+  // LEAN_FORMAT_SYM is non-enumerable, non-configurable, and leaves JSON.stringify intact
+  assert.equal(Object.keys(r1).includes("lean"), false);
+  assert.equal(JSON.stringify(r1), JSON.stringify({ exit_code: 0, stdout: "ok\n", stderr: "" }));
+  const syms = Object.getOwnPropertySymbols(r1);
+  assert.equal(syms.length, 1);
+  const desc = Object.getOwnPropertyDescriptor(r1, syms[0]);
+  assert.equal(desc.enumerable, false);
+  assert.equal(desc.writable, false);
+  assert.equal(desc.configurable, false);
+  assert.equal(r2.exit_code, 0);
+});
+
+test("v2.0 Lean formatters match Rust wire shapes for read (text/outline/dir/unchanged) and grep (files_only)", async () => {
+  const rawTools = {
+    async read(a) {
+      if (a.path === "a.rs") return { path: "a.rs", sha256: "0123456789abcdef", text: "fn main() {}" };
+      if (a.path === "unchanged.rs") return { path: "unchanged.rs", sha256: "0123456789abcdef", unchanged: true };
+      if (a.path === "out.rs") return { path: "out.rs", sha256: "0123456789abcdef", symbols: [{ kind: "fn", name: "foo", start_line: 12, signature: "fn foo()" }] };
+      if (a.path === "src") return { path: "src", files: [{ path: "src/lib.rs", language: "rust", symbols: [{ kind: "fn", name: "bar", start_line: 4, signature: "pub fn bar()" }] }], remaining_files: ["src/extra.rs"], truncated: true };
+      throw new Error("unexpected read " + a.path);
+    },
+    async grep(a) {
+      if (a.files_only) return { root: ".", matches: [{ path: "src/lib.rs" }], truncated: false, skipped: 0 };
+      return { root: ".", matches: [{ path: "src/lib.rs", line: 7, text: "let x = 1;" }], truncated: true, skipped: 0 };
+    },
+  };
+  const { context, exports } = createSandbox({ tools: rawTools });
+  exports.wrapTools([]);
+  const rText = await context.tools.read("a.rs");
+  const sym = Object.getOwnPropertySymbols(rText)[0];
+  assert.ok(sym, "LEAN_FORMAT_SYM must be attached");
+  assert.equal(rText[sym](), "a.rs (0123456789abcdef)\nfn main() {}");
+  const rUnch = await context.tools.read("unchanged.rs");
+  assert.equal(rUnch[sym](), "unchanged.rs [unchanged 0123456789abcdef]");
+  const rOut = await context.tools.read("out.rs");
+  assert.equal(rOut[sym](), "out.rs [outline 0123456789abcdef]\nL12 fn foo: fn foo()");
+  const rDir = await context.tools.read("src");
+  assert.equal(rDir[sym](), "src [dir_outline: 1 files, truncated]\nsrc/lib.rs (rust)\n  L4 fn bar: pub fn bar()\nremaining (1): src/extra.rs");
+  const gFo = await context.tools.grep({ pattern: "x", files_only: true });
+  assert.equal(gFo[sym](), "src/lib.rs");
+  const gNorm = await context.tools.grep({ pattern: "x" });
+  assert.equal(gNorm[sym](), "src/lib.rs:7: let x = 1;\n[truncated; 1 shown]");
+});
+
+test("v2.0 Lean formatters handle proc stream.data_base64 (UTF-8), grep snippet, read entries/metadata, delete/rename errors, and sh error_context", async () => {
+  const rawTools = {
+    async proc_read(a) {
+      if (a.id === "p_piped") {
+        return {
+          id: "p_piped",
+          pty: false,
+          state: "running",
+          stream: {
+            data_base64: Buffer.from("hello 世界\n", "utf8").toString("base64"),
+            next_cursor: 13,
+            oldest_cursor: 0,
+            end_cursor: 20,
+            has_more: true,
+          },
+        };
+      }
+      if (a.id === "p_unchanged") {
+        return { id: "p_unchanged", pty: true, state: "running" };
+      }
+      throw new Error("unexpected proc_read");
+    },
+    async proc_send() {
+      return {
+        id: "p_piped",
+        state: "running",
+        delivery: "sent",
+        stream: {
+          data_base64: Buffer.from("ok!\n", "utf8").toString("base64"),
+          next_cursor: 4,
+          oldest_cursor: 0,
+          end_cursor: 4,
+        },
+      };
+    },
+    async read(a) {
+      if (a.path === "dir_list") {
+        return { path: "dir_list", entries: [{ name: "sub", directory: true }, { name: "a.txt", directory: false, bytes: 42 }], truncated: false };
+      }
+      if (a.path === "meta.txt") {
+        return { path: "meta.txt", sha256: "abcdef0123456789", bytes: 100, total_lines: 5, encoding: "utf-8", line_endings: "lf", metadata_only: true };
+      }
+      throw new Error("unexpected read");
+    },
+    async grep() {
+      return {
+        root: ".",
+        matches: [{ path: "src/lib.rs", line: 10, text: "foo()", snippet: " 9: // c\n10: foo()", enclosing_symbol: "fn bar" }],
+        truncated: false,
+        skipped: 0,
+      };
+    },
+    async delete() {
+      return {
+        status: "failed",
+        files: [{ path: "gone.txt", outcome: "failed", error: { code: "not_found", message: "missing file" } }],
+        error: { code: "not_found", message: "delete failed" },
+      };
+    },
+    async shell() {
+      return {
+        exit_code: 1,
+        stdout: "",
+        stderr: "error[E0425]",
+        error_context: [{ path: "src/main.rs", line: 3, sha256: "0123456789abcdef", snippet: "3: bad();" }],
+      };
+    },
+  };
+  const { context, exports } = createSandbox({ tools: rawTools });
+  exports.wrapTools(["shell", "delete", "proc_send"]);
+
+  const pr = await context.tools.proc_read({ id: "p_piped" });
+  const sym = Object.getOwnPropertySymbols(pr)[0];
+  assert.equal(pr[sym](), "[p_piped running cursor=13/20]\nhello 世界\n\n[stream next=13 end=20 has_more]");
+
+  const prUnch = await context.tools.proc_read({ id: "p_unchanged" });
+  assert.equal(prUnch[sym](), "[p_unchanged running pty]\n[unchanged]");
+
+  const ps = await context.tools.proc_send({ id: "p_piped", text: "hi" });
+  assert.equal(ps[sym](), "[p_piped running sent cursor=4/4]\nok!\n");
+
+  const rDir = await context.tools.read("dir_list");
+  assert.equal(rDir[sym](), "dir_list [dir: 2 entries]\nsub/\na.txt (42B)");
+
+  const rMeta = await context.tools.read("meta.txt");
+  assert.equal(rMeta[sym](), "meta.txt [metadata abcdef0123456789 100B 5L utf-8 lf]");
+
+  const g = await context.tools.grep({ pattern: "foo", context: 1 });
+  assert.equal(g[sym](), "src/lib.rs:10 [fn bar]:\n 9: // c\n10: foo()");
+
+  const del = await context.tools.delete({ path: "gone.txt" });
+  assert.equal(del[sym](), "failed\ngone.txt [failed]\n[error] missing file\n[error] delete failed");
+
+  const shRes = await context.tools.shell("false");
+  assert.equal(shRes[sym](), "[shell exit 1]\n[stderr]\nerror[E0425]\n[context src/main.rs:3 (0123456789abcdef)]\n3: bad();");
+});
+
+test("v2.0 Lean formatters handle plaintext stream.text, proc_open fast-exit, read image, grep hashes, and Promise.all array return", async () => {
+  const rawTools = {
+    async read(a) {
+      if (a.path === "img.png") {
+        return { path: "img.png", sha256: "0123456789abcdef", mime_type: "image/png", width: 100, height: 80, bytes: 1024, data: "AAAA" };
+      }
+      return { path: a.path, sha256: "1111222233334444", text: "1: hi" };
+    },
+    async grep() {
+      return { root: ".", matches: [{ path: "a.rs", line: 1, text: "fn main()" }], file_hashes: { "a.rs": "deadbeef" }, truncated: false, skipped: 0 };
+    },
+    async proc_open() {
+      return { id: "p_crash", pty: false, cwd: ".", program: "cmd", state: "exited", exit_code: 1, stream: { text: "fatal boom\n", next_cursor: 11, oldest_cursor: 0, end_cursor: 11 } };
+    },
+    async proc_read() {
+      return { id: "p_txt", pty: false, state: "running", stream: { text: "plain 中文\n", next_cursor: 13, oldest_cursor: 0, end_cursor: 13 } };
+    },
+  };
+  const { context, exports, emittedText } = createSandbox({ tools: rawTools });
+  exports.wrapTools(["proc_open"]);
+
+  const img = await context.tools.read("img.png");
+  const sym = Object.getOwnPropertySymbols(img)[0];
+  assert.equal(img[sym](), "img.png [image image/png 100x80 1024B 0123456789abcdef]");
+  assert.ok(!img[sym]().includes("AAAA"), "image lean formatter must not dump base64 data");
+
+  const g = await context.tools.grep({ pattern: "main" });
+  assert.equal(g[sym](), "a.rs:1: fn main()\n[hashes: a.rs=deadbeef]");
+
+  const po = await context.tools.proc_open({ command: "bad" });
+  assert.equal(po[sym](), "[p_crash exited exit=1 cursor=11/11]\nfatal boom\n");
+
+  const pr = await context.tools.proc_read({ id: "p_txt" });
+  assert.equal(pr[sym](), "[p_txt running cursor=13/13]\nplain 中文\n");
+
+  const batch = await Promise.all([context.tools.read("a.rs"), context.tools.read("b.rs")]);
+  context.text(batch);
+  assert.equal(emittedText[0], "a.rs (1111222233334444)\n1: hi\n\nb.rs (1111222233334444)\n1: hi");
 });

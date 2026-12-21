@@ -67,6 +67,12 @@ pub(crate) enum ParentMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         recovery: Option<String>,
     },
+    InjectSpill {
+        cell_seq: u64,
+        key: String,
+        value: Box<RawValue>,
+        bytes: usize,
+    },
     Terminate,
 }
 
@@ -103,6 +109,8 @@ pub(super) enum WorkerMsg {
     Result {
         stored_writes: Vec<WireStoredWrite>,
         error_text: Option<String>,
+        #[serde(default)]
+        spill_reads: u64,
     },
     ThreadPanicked,
     Fatal {

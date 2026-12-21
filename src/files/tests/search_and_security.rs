@@ -30,13 +30,13 @@ fn grep_text_anchors_match_non_first_lines_and_metadata_only_rejects_conflicts()
     // `metadata_only: true` must reject `since_sha256`, `outline`, `symbol`, and inline `#Symbol`.
     let sha = "0123456789ab";
     for bad in [
-        serde_json::json!({"paths": ["sample.rs"], "metadata_only": true, "since_sha256": sha}),
-        serde_json::json!({"paths": ["sample.rs"], "metadata_only": true, "outline": true}),
-        serde_json::json!({"paths": ["sample.rs"], "metadata_only": true, "symbol": "target"}),
-        serde_json::json!({"paths": ["sample.rs#target"], "metadata_only": true}),
+        serde_json::json!({"path": "sample.rs", "metadata_only": true, "since_sha256": sha}),
+        serde_json::json!({"path": "sample.rs", "metadata_only": true, "outline": true}),
+        serde_json::json!({"path": "sample.rs", "metadata_only": true, "symbol": "target"}),
+        serde_json::json!({"path": "sample.rs#target", "metadata_only": true}),
     ] {
-        let args: ReadManyArgs = serde_json::from_value(bad.clone()).unwrap();
-        let err = read_many_with_cache(d.path(), &args, &policy, "u1", None).unwrap_err();
+        let args: ReadArgs = serde_json::from_value(bad.clone()).unwrap();
+        let err = read_one_with_cache(d.path(), &args, &policy, "u1", None).unwrap_err();
         assert_eq!(
             err.code,
             Code::InvalidArguments,
@@ -53,26 +53,28 @@ fn short_hash_8_char_prefix_and_full_64_char_semantics() {
     std::fs::write(&fpath, "hello world\n").unwrap();
 
     // #Symbol read also accepts 8-char since_sha256 prefix.
-    let rs_path = d.path().join("lib.rs");
-    std::fs::write(&rs_path, "fn alpha() -> i32 { 1 }\n").unwrap();
-    let rs_read: ReadManyArgs =
-        serde_json::from_value(serde_json::json!({"paths": ["lib.rs"]})).unwrap();
-    let ReadEntry::Text(rs_tf) = &read_many(d.path(), &rs_read, &policy).unwrap().files[0] else {
-        panic!("expected text");
-    };
-    let sym_since: ReadManyArgs = serde_json::from_value(serde_json::json!({
-        "paths": ["lib.rs#alpha"],
-        "since_sha256": &rs_tf.sha256[..8]
-    }))
-    .unwrap();
-    let sym_res = read_many(d.path(), &sym_since, &policy).unwrap();
-    assert!(matches!(sym_res.files[0], ReadEntry::Unchanged(_)));
+    #[cfg(feature = "ast")]
+    {
+        let rs_path = d.path().join("lib.rs");
+        std::fs::write(&rs_path, "fn alpha() -> i32 { 1 }\n").unwrap();
+        let rs_read: ReadArgs =
+            serde_json::from_value(serde_json::json!({"path": "lib.rs"})).unwrap();
+        let ReadEntry::Text(rs_tf) = &read_one(d.path(), &rs_read, &policy).unwrap() else {
+            panic!("expected text");
+        };
+        let sym_since: ReadArgs = serde_json::from_value(serde_json::json!({
+            "path": "lib.rs#alpha",
+            "since_sha256": &rs_tf.sha256[..8]
+        }))
+        .unwrap();
+        let sym_res = read_one(d.path(), &sym_since, &policy).unwrap();
+        assert!(matches!(sym_res, ReadEntry::Unchanged(_)));
+    }
 
-    // Read returns full 64-char sha256; Grep.file_hashes returns 8-char short hash.
-    let r_args: ReadManyArgs =
-        serde_json::from_value(serde_json::json!({"paths": ["ver.txt"]})).unwrap();
-    let r_batch = read_many(d.path(), &r_args, &policy).unwrap();
-    let ReadEntry::Text(tf) = &r_batch.files[0] else {
+    // Read returns 16-char short sha256; Grep.file_hashes returns 8-char short hash.
+    let r_args: ReadArgs = serde_json::from_value(serde_json::json!({"path": "ver.txt"})).unwrap();
+    let r_entry = read_one(d.path(), &r_args, &policy).unwrap();
+    let ReadEntry::Text(tf) = &r_entry else {
         panic!("expected text");
     };
     assert_eq!(tf.sha256.len(), 16);
@@ -82,8 +84,8 @@ fn short_hash_8_char_prefix_and_full_64_char_semantics() {
     let g_args: GrepArgs = serde_json::from_value(serde_json::json!({"pattern": "hello"})).unwrap();
     let g_res = search(d.path(), Search::Grep(&g_args), &policy).unwrap();
     let gh = g_res.file_hashes.get("ver.txt").expect("file_hashes entry");
-    assert_eq!(gh.len(), 8);
-    assert_eq!(gh.as_str(), &tf.sha256[..8]);
+    assert_eq!(gh.len(), 16);
+    assert_eq!(gh.as_str(), tf.sha256.as_str());
 
     // 7-char prefix is rejected by Edit, Write, ApplyPatch, and since_sha256.
     let bad7 = &tf.sha256[..7];
@@ -103,12 +105,12 @@ fn short_hash_8_char_prefix_and_full_64_char_semantics() {
         err.message
     );
 
-    let bad_since: ReadManyArgs = serde_json::from_value(serde_json::json!({
-        "paths": ["ver.txt"],
+    let bad_since: ReadArgs = serde_json::from_value(serde_json::json!({
+        "path": "ver.txt",
         "since_sha256": bad7
     }))
     .unwrap();
-    let err_since = read_many(d.path(), &bad_since, &policy).unwrap_err();
+    let err_since = read_one(d.path(), &bad_since, &policy).unwrap_err();
     assert!(
         err_since.message.contains("8-64"),
         "expected 8-64 error: {}",
@@ -118,13 +120,13 @@ fn short_hash_8_char_prefix_and_full_64_char_semantics() {
     // 8-char, 12-char, and 64-char prefixes are all accepted by since_sha256, Edit, Write, ApplyPatch.
     for len in [8usize, 12, 16, 64] {
         let prefix = &full_ver_sha[..len];
-        let ok_since: ReadManyArgs = serde_json::from_value(serde_json::json!({
-            "paths": ["ver.txt"],
+        let ok_since: ReadArgs = serde_json::from_value(serde_json::json!({
+            "path": "ver.txt",
             "since_sha256": prefix
         }))
         .unwrap();
-        let rb = read_many(d.path(), &ok_since, &policy).unwrap();
-        assert!(matches!(rb.files[0], ReadEntry::Unchanged(_)));
+        let rb = read_one(d.path(), &ok_since, &policy).unwrap();
+        assert!(matches!(rb, ReadEntry::Unchanged(_)));
 
         let ok_edit: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
             "path": "ver.txt",
@@ -143,7 +145,7 @@ fn short_hash_8_char_prefix_and_full_64_char_semantics() {
 
         let ok_write: crate::operation::WriteArgs = serde_json::from_value(serde_json::json!({
             "path": "ver.txt",
-            "mode": "replace", "content": "replaced\n", "expected_sha256": prefix
+            "content": "replaced\n", "expected_sha256": prefix
         }))
         .unwrap();
         assert!(plan_write(d.path(), &ok_write, &policy).is_ok());
@@ -245,11 +247,10 @@ fn stage1_write_args_mode_inference_and_validation() {
     changes::execute(&plan_write(d.path(), &replace, &policy).unwrap(), false).unwrap();
     assert_eq!(fs::read_to_string(d.path().join("w.txt")).unwrap(), "v2\n");
 
-    // Some(Create) + Some(hash) => InvalidArguments
+    // Absent target + expected_sha256 => Conflict (cannot overwrite non-existent file with SHA)
     let bad_create: crate::operation::WriteArgs = serde_json::from_value(serde_json::json!({
         "path": "w2.txt",
         "content": "x",
-        "mode": "create",
         "expected_sha256": &full_h[..16]
     }))
     .unwrap();
@@ -258,22 +259,23 @@ fn stage1_write_args_mode_inference_and_validation() {
             .err()
             .unwrap()
             .code,
-        Code::InvalidArguments
+        Code::Conflict
     );
 
-    // Some(Replace | Append) + None => InvalidArguments
-    for mode in ["replace", "append"] {
-        let bad: crate::operation::WriteArgs = serde_json::from_value(serde_json::json!({
-            "path": "w.txt",
-            "content": "x",
-            "mode": mode
-        }))
-        .unwrap();
-        assert_eq!(
-            plan_write(d.path(), &bad, &policy).err().unwrap().code,
-            Code::InvalidArguments
-        );
-    }
+    // Existing target + append: true without expected_sha256 => Conflict (never blind-overwrite)
+    let bad_append: crate::operation::WriteArgs = serde_json::from_value(serde_json::json!({
+        "path": "w.txt",
+        "content": "x",
+        "append": true
+    }))
+    .unwrap();
+    assert_eq!(
+        plan_write(d.path(), &bad_append, &policy)
+            .err()
+            .unwrap()
+            .code,
+        Code::Conflict
+    );
 }
 
 #[test]
@@ -383,10 +385,10 @@ fn windows_ntfs_junction_does_not_escape_root_or_protected_in_glob_grep_and_read
 
     // Directory Read at depth=1 and depth>1 must not traverse into outside/protected targets.
     for depth in [1u32, 3u32] {
-        let dir_args: ReadManyArgs =
-            serde_json::from_value(serde_json::json!({"paths": ["."], "depth": depth})).unwrap();
-        let batch = read_many(&workspace, &dir_args, &policy).unwrap();
-        let ReadEntry::Directory(listing) = &batch.files[0] else {
+        let dir_args: ReadArgs =
+            serde_json::from_value(serde_json::json!({"path": ".", "depth": depth})).unwrap();
+        let entry = read_one(&workspace, &dir_args, &policy).unwrap();
+        let ReadEntry::Directory(listing) = &entry else {
             panic!("expected directory listing at depth={depth}");
         };
         let names: Vec<&str> = listing.entries.iter().map(|e| e.name.as_str()).collect();
@@ -434,10 +436,10 @@ fn windows_ntfs_junction_does_not_escape_root_or_protected_in_glob_grep_and_read
         "no_denied grep leaked junction target: {grep_paths_nd:?}"
     );
     for depth in [1u32, 3u32] {
-        let dir_args: ReadManyArgs =
-            serde_json::from_value(serde_json::json!({"paths": ["."], "depth": depth})).unwrap();
-        let batch = read_many(&workspace, &dir_args, &policy_no_denied).unwrap();
-        let ReadEntry::Directory(listing) = &batch.files[0] else {
+        let dir_args: ReadArgs =
+            serde_json::from_value(serde_json::json!({"path": ".", "depth": depth})).unwrap();
+        let entry = read_one(&workspace, &dir_args, &policy_no_denied).unwrap();
+        let ReadEntry::Directory(listing) = &entry else {
             panic!("expected directory listing at depth={depth}");
         };
         let names: Vec<&str> = listing.entries.iter().map(|e| e.name.as_str()).collect();
@@ -566,26 +568,26 @@ fn read_many_short_circuits_large_image_when_image_budget_is_zero() {
     img1.resize(8 * 1024 * 1024, 0);
     fs::write(d.path().join("img1.png"), &img1).unwrap();
 
-    // Second image > 1 MiB so it enters `read_file_streaming` and hits the zero-budget short-circuit.
+    // Second image > 8 MiB exceeds the per-read image budget.
     let mut img2 = base_png;
-    img2.resize(2 * 1024 * 1024, 0);
+    img2.resize(9 * 1024 * 1024, 0);
     fs::write(d.path().join("img2.png"), &img2).unwrap();
 
-    let args: ReadManyArgs = serde_json::from_value(serde_json::json!({
-        "paths": ["img1.png", "img2.png"],
+    let args1: ReadArgs = serde_json::from_value(serde_json::json!({
+        "path": "img1.png",
         "original_image": true
     }))
     .unwrap();
-    let batch = read_many(d.path(), &args, &policy).unwrap();
-    assert_eq!(batch.files.len(), 2);
-    assert!(matches!(&batch.files[0], ReadEntry::Image(im) if im.bytes == 8 * 1024 * 1024));
-    match &batch.files[1] {
-        ReadEntry::Error(pf) => {
-            assert_eq!(pf.error.code, Code::CapacityExceeded);
-            assert!(pf.error.message.contains("reached"));
-        }
-        other => panic!("expected CapacityExceeded error for img2, got {other:?}"),
-    }
+    let res1 = read_one(d.path(), &args1, &policy).unwrap();
+    assert!(matches!(&res1, ReadEntry::Image(im) if im.bytes == 8 * 1024 * 1024));
+
+    let args2: ReadArgs = serde_json::from_value(serde_json::json!({
+        "path": "img2.png",
+        "original_image": true
+    }))
+    .unwrap();
+    let err2 = read_one(d.path(), &args2, &policy).unwrap_err();
+    assert_eq!(err2.code, Code::InvalidArguments);
 }
 
 #[test]
