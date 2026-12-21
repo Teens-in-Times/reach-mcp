@@ -124,7 +124,13 @@ jobs:
       - name: Cache Cargo artifacts (V8)
         uses: Swatinem/rust-cache@v2
         with:
-          key: v8
+          key: v8-v2
+
+      - name: Ensure rusty_v8 build script reruns if static lib is missing from cache
+        run: |
+          if [ ! -f target/debug/build/gn_out/obj/librusty_v8.a ]; then
+            rm -rf target/debug/build/v8-* target/debug/.fingerprint/v8-*
+          fi
 
       - name: Clippy (js-v8)
         run: cargo clippy --locked --features js-v8 --all-targets -- -D warnings
