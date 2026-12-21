@@ -77,12 +77,7 @@ async fn resolve_effective_default_cwd(
     tokio::task::spawn_blocking(move || {
         let resolved = crate::policy::Policy::with_base(&base_policy, &cfg, &p_for_cwd)
             .ok()
-            .and_then(|pol| pol.effective_default_cwd_if_allowed(&cfg, &p_for_cwd))
-            .or_else(|| {
-                (p_for_cwd.request_default_cwd.is_none()
-                    && p_for_cwd.path_mode != crate::auth::PathMode::Deny)
-                    .then(|| base_policy.effective_default_cwd(&cfg, &p_for_cwd))
-            });
+            .and_then(|pol| pol.effective_default_cwd_if_allowed(&cfg, &p_for_cwd));
         resolved.map(|d| crate::policy::clean_path(&d))
     })
     .await

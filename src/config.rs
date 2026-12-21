@@ -390,8 +390,8 @@ impl Config {
             ssh.validate()?;
         }
         ensure!(
-            self.requests_per_minute > 0,
-            "requests_per_minute must be positive"
+            (1..=60_000).contains(&self.requests_per_minute),
+            "requests_per_minute must be in 1..=60000"
         );
         if require_compiled_js_engine {
             ensure!(

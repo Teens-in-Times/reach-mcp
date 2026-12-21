@@ -307,6 +307,25 @@ fn stop_daemon_process(pid: u32) -> Result<()> {
             .arg(pid.to_string())
             .status()?;
         anyhow::ensure!(status.success(), "Could not stop daemon PID {pid}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut exited = false;
+        while std::time::Instant::now() < deadline {
+            let alive = std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !alive {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        anyhow::ensure!(
+            exited,
+            "Daemon PID {pid} did not exit within 10s after SIGTERM"
+        );
         println!("Stopped Reach daemon PID {pid}");
     }
     Ok(())
@@ -333,8 +352,18 @@ pub(crate) fn cmd_serve_background(
         args.push(std::ffi::OsString::from("--js-engine"));
         args.push(std::ffi::OsString::from(eng.as_str()));
     }
-    let stdout_log = std::fs::File::create(config.state_dir.join("server.stdout.log"))?;
-    let stderr_log = std::fs::File::create(config.state_dir.join("server.stderr.log"))?;
+    let open_log = |path: PathBuf| -> Result<std::fs::File> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        Ok(opts.open(path)?)
+    };
+    let stdout_log = open_log(config.state_dir.join("server.stdout.log"))?;
+    let stderr_log = open_log(config.state_dir.join("server.stderr.log"))?;
     #[cfg(windows)]
     let child = reach_mcp::spawn_detached_with_stdio(&exe, &args, stdout_log, stderr_log)?;
     #[cfg(not(windows))]
@@ -540,6 +569,12 @@ pub(crate) async fn cmd_serve_foreground(config: Config) -> Result<()> {
     {
         res??;
     }
+    let audit_for_flush = shutdown_hand.audit.clone();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || audit_for_flush.flush()),
+    )
+    .await;
     if let Some(res) = result {
         res?;
     }

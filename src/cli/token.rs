@@ -214,6 +214,11 @@ fn token_issue(config: &Config, store: &mut Store, params: IssueParams) -> Resul
         params.roots,
         params.denied_paths,
     )?;
+    anyhow::ensure!(
+        (1..=87600).contains(&params.ttl_hours),
+        "Invalid --ttl-hours {} (expected 1..=87600)",
+        params.ttl_hours
+    );
     let (id, token) = store.issue(
         &params.principal,
         &params.label,
@@ -455,4 +460,54 @@ fn token_roots(config: &Config, store: &mut Store, params: RootsParams) -> Resul
         serde_json::to_string_pretty(&summary)?
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_issue_rejects_out_of_range_ttl_hours() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = Config {
+            listen: "127.0.0.1:0".parse().expect("addr"),
+            auth_file: dir.path().join("credentials.json"),
+            default_cwd: dir.path().to_path_buf(),
+            state_dir: dir.path().join("state"),
+            ssh: None,
+            requests_per_minute: 240,
+            admin: None,
+            protected_paths: Vec::new(),
+            shell: Default::default(),
+            exec_limits: Default::default(),
+            durability: Default::default(),
+            js_engine: Default::default(),
+            default_max_output_tokens: None,
+            mode: Default::default(),
+            tool_surface: Default::default(),
+            host_label: None,
+        };
+        let mut store = Store::default();
+        for bad_ttl in [0u64, 87601u64] {
+            let err = token_issue(
+                &cfg,
+                &mut store,
+                IssueParams {
+                    principal: "alice".into(),
+                    label: "test".into(),
+                    scopes: vec!["*".into()],
+                    ttl_hours: bad_ttl,
+                    token_file: None,
+                    path_mode: None,
+                    roots: Vec::new(),
+                    denied_paths: Vec::new(),
+                    mode: None,
+                    surface: None,
+                    default_cwd: None,
+                },
+            )
+            .expect_err("out-of-range ttl_hours must fail");
+            assert!(err.to_string().contains("Invalid --ttl-hours"));
+        }
+    }
 }

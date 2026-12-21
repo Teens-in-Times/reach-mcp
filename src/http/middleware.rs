@@ -247,6 +247,22 @@ fn check_window_slot(bucket: &mut VecDeque<Instant>, now: Instant, limit: usize)
 }
 
 const MAX_UNAUTH_IP_BUCKETS: usize = 256;
+const MAX_AUTH_RATE_BUCKETS: usize = 4096;
+const AUTH_RATE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
+
+fn normalize_ip_bucket_key(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => std::net::IpAddr::V4(v4),
+        std::net::IpAddr::V6(v6) => {
+            let octets = v6.octets();
+            let prefix = [
+                octets[0], octets[1], octets[2], octets[3], octets[4], octets[5], octets[6],
+                octets[7], 0, 0, 0, 0, 0, 0, 0, 0,
+            ];
+            std::net::IpAddr::V6(std::net::Ipv6Addr::from(prefix))
+        }
+    }
+}
 
 struct IpBucket {
     hits: VecDeque<Instant>,
@@ -267,9 +283,10 @@ impl IpRateLimiter {
         window: Duration,
         limit: usize,
     ) -> Option<u64> {
+        let key = normalize_ip_bucket_key(ip);
         self.seq = self.seq.wrapping_add(1);
         let seq = self.seq;
-        if let Some(bucket) = self.buckets.get_mut(&ip) {
+        if let Some(bucket) = self.buckets.get_mut(&key) {
             prune_window(&mut bucket.hits, now, window);
             // Refresh LRU recency even on throttled (429) hits so active abusers
             // cannot evict themselves and reset their quota.
@@ -282,19 +299,15 @@ impl IpRateLimiter {
                 !b.hits.is_empty()
             });
         }
-        if self.buckets.len() >= MAX_UNAUTH_IP_BUCKETS
-            && let Some(lru_ip) = self
-                .buckets
-                .iter()
-                .min_by_key(|(_, b)| b.last_seq)
-                .map(|(k, _)| *k)
-        {
-            self.buckets.remove(&lru_ip);
+        // Fail closed when all 256 buckets are still active within the window so
+        // distributed/multi-source floods cannot evict active abusers and reset quotas.
+        if self.buckets.len() >= MAX_UNAUTH_IP_BUCKETS {
+            return Some(60);
         }
         let mut hits = VecDeque::new();
         let res = check_window_slot(&mut hits, now, limit);
         self.buckets.insert(
-            ip,
+            key,
             IpBucket {
                 hits,
                 last_seq: seq,
@@ -318,11 +331,22 @@ fn unauth_limiters() -> &'static Mutex<Vec<UnauthLimiterEntry>> {
 }
 
 fn client_ip(request: &Request) -> std::net::IpAddr {
-    request
+    static WARNED_MISSING_CONNECT_INFO: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    match request
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|ci| ci.0.ip().to_canonical())
-        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+    {
+        Some(ci) => ci.0.ip().to_canonical(),
+        None => {
+            if !WARNED_MISSING_CONNECT_INFO.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "Warning: ConnectInfo missing on HTTP request; falling back to shared 0.0.0.0 rate-limit bucket"
+                );
+            }
+            std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+        }
+    }
 }
 
 fn check_unauth_rate_limit(guard: &Guard, ip: std::net::IpAddr) -> Option<u64> {
@@ -341,15 +365,49 @@ fn check_unauth_rate_limit(guard: &Guard, ip: std::net::IpAddr) -> Option<u64> {
     res
 }
 
+fn last_auth_sweep_map() -> &'static Mutex<Vec<(std::sync::Weak<Mutex<HashMap<String, VecDeque<Instant>>>>, Instant)>> {
+    static SWEEPS: std::sync::OnceLock<
+        Mutex<Vec<(std::sync::Weak<Mutex<HashMap<String, VecDeque<Instant>>>>, Instant)>>,
+    > = std::sync::OnceLock::new();
+    SWEEPS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn should_sweep_auth_limits(
+    limits_arc: &Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
+    current_len: usize,
+    now: Instant,
+) -> bool {
+    let key = Arc::downgrade(limits_arc);
+    let mut sweeps = crate::util::lock_or_recover(last_auth_sweep_map());
+    sweeps.retain(|(weak, _)| weak.strong_count() > 0);
+    if let Some((_, last)) = sweeps.iter_mut().find(|(weak, _)| weak.ptr_eq(&key)) {
+        if current_len >= MAX_AUTH_RATE_BUCKETS
+            || now.saturating_duration_since(*last) >= AUTH_RATE_SWEEP_INTERVAL
+        {
+            *last = now;
+            return true;
+        }
+        return false;
+    }
+    sweeps.push((key, now));
+    current_len >= MAX_AUTH_RATE_BUCKETS
+}
+
 fn check_auth_rate_limit(guard: &Guard, credential_id: &str) -> Option<u64> {
     let now = Instant::now();
     let window = Duration::from_secs(60);
     let mut limits = crate::util::lock_or_recover(&guard.limits);
-    limits.retain(|_, q| {
-        prune_window(q, now, window);
-        !q.is_empty()
-    });
+    if should_sweep_auth_limits(&guard.limits, limits.len(), now) {
+        limits.retain(|_, q| {
+            prune_window(q, now, window);
+            !q.is_empty()
+        });
+    }
+    if !limits.contains_key(credential_id) && limits.len() >= MAX_AUTH_RATE_BUCKETS {
+        return Some(60);
+    }
     let bucket = limits.entry(credential_id.to_owned()).or_default();
+    prune_window(bucket, now, window);
     check_window_slot(bucket, now, guard.config.requests_per_minute as usize)
 }
 
@@ -625,10 +683,27 @@ mod rate_limit_tests {
         // Attacker hits 429 again, refreshing its LRU recency.
         assert!(limiter.check(attacker, now, window, 1).is_some());
 
-        // A new IP arrives and evicts the oldest idle IP (198.51.0.1), NOT the attacker.
+        // A new IP arrives when all 256 buckets are active: fail closed without evicting attacker.
         let newcomer = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
-        assert!(limiter.check(newcomer, now, window, 1).is_none());
+        assert_eq!(limiter.check(newcomer, now, window, 1), Some(60));
         assert_eq!(limiter.len(), MAX_UNAUTH_IP_BUCKETS);
         assert!(limiter.check(attacker, now, window, 1).is_some());
+    }
+
+    #[test]
+    fn unauth_ip_limiter_aggregates_ipv6_by_64_prefix() {
+        use std::net::Ipv6Addr;
+        let mut limiter = IpRateLimiter::default();
+        let now = Instant::now();
+        let window = Duration::from_secs(60);
+        let ip1 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 0, 0, 0, 1));
+        let ip2 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 2, 0xffff, 0xffff, 0xffff, 0xfffe));
+        let other = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 1, 3, 0, 0, 0, 1));
+
+        assert!(limiter.check(ip1, now, window, 1).is_none());
+        assert!(limiter.check(ip2, now, window, 1).is_some());
+        assert_eq!(limiter.len(), 1);
+        assert!(limiter.check(other, now, window, 1).is_none());
+        assert_eq!(limiter.len(), 2);
     }
 }

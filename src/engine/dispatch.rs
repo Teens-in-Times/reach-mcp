@@ -322,6 +322,15 @@ impl Hand {
             })
             .await;
         let (ok, err_code) = match &res {
+            Ok(Reply::Shell(shell)) if shell.failed() => (
+                false,
+                Some(
+                    shell
+                        .error
+                        .as_ref()
+                        .map_or(Code::ExecutionFailed.as_str(), |e| e.code.as_str()),
+                ),
+            ),
             Ok(reply) if reply.execution_failed() => (false, Some(Code::ExecutionFailed.as_str())),
             Ok(_) => (true, None),
             Err(err) => (false, Some(err.code.as_str())),

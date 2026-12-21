@@ -89,7 +89,7 @@ pub(crate) enum TokenCommand {
         /// Client prompt mode override: `auto` (default), `code` (alias `local`), or `remote`.
         #[arg(long = "mode")]
         mode: Option<String>,
-        /// Client tool surface override: `auto`/`inherit` (default), `split` (5-tool), or `unified` (4-tool).
+        /// Client tool surface override: `auto`/`inherit` (default), `split` (4-tool), or `unified` (3-tool).
         #[arg(long = "surface")]
         surface: Option<String>,
         /// Credential default working directory override (`<absolute path>`, `auto`, or `clear`).
