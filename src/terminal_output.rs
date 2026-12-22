@@ -136,6 +136,53 @@ impl Output {
     pub fn end(&self) -> u64 {
         self.end
     }
+    /// Incrementally scan raw buffered bytes starting from `from_cursor` up to `self.end`
+    /// for `needle` (regardless of `stream` page `limit` or base64 output encoding).
+    /// Returns `(matched, next_scan_cursor)` where `next_scan_cursor` keeps a `needle.len() - 1`
+    /// overlap so multi-chunk markers spanning consecutive `push()` calls are never missed.
+    pub fn contains_bytes_from(&self, from_cursor: u64, needle: &[u8]) -> (bool, u64) {
+        if needle.is_empty() {
+            return (false, self.end);
+        }
+        let actual = from_cursor.max(self.start);
+        if actual >= self.end {
+            return (false, self.end);
+        }
+        let skip = (actual - self.start) as usize;
+        let avail = self.bytes.len().saturating_sub(skip);
+        if avail < needle.len() {
+            return (false, actual);
+        }
+        let (first, second) = self.bytes.as_slices();
+        let found = if skip < first.len() {
+            let s1 = &first[skip..];
+            if memchr::memmem::find(s1, needle).is_some() {
+                true
+            } else if !second.is_empty() {
+                let tail_len = s1.len().min(needle.len() - 1);
+                let head_len = second.len().min(needle.len() - 1);
+                let mut bridge = Vec::with_capacity(tail_len + head_len);
+                bridge.extend_from_slice(&s1[s1.len() - tail_len..]);
+                bridge.extend_from_slice(&second[..head_len]);
+                memchr::memmem::find(&bridge, needle).is_some()
+                    || memchr::memmem::find(second, needle).is_some()
+            } else {
+                false
+            }
+        } else {
+            let s2 = &second[skip - first.len()..];
+            memchr::memmem::find(s2, needle).is_some()
+        };
+        if found {
+            (true, self.end)
+        } else {
+            let next_scan = self
+                .end
+                .saturating_sub((needle.len() - 1) as u64)
+                .max(actual);
+            (false, next_scan)
+        }
+    }
     pub fn bracketed_paste(&self) -> bool {
         self.parser.screen().bracketed_paste()
     }

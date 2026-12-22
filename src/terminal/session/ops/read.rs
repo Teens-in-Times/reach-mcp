@@ -1,13 +1,7 @@
 use super::*;
-use crate::terminal_output::{Screen, Stream};
+use crate::terminal_output::Screen;
 
-fn matches_wait_for(needle: &str, screen: Option<&Screen>, stream: Option<&Stream>) -> bool {
-    if stream
-        .and_then(|st| st.text.as_deref())
-        .is_some_and(|t| t.contains(needle))
-    {
-        return true;
-    }
+fn matches_wait_for_screen(needle: &str, screen: Option<&Screen>) -> bool {
     if let Some(sc) = screen {
         if sc.scrollback.iter().any(|l| l.contains(needle)) {
             return true;
@@ -15,7 +9,7 @@ fn matches_wait_for(needle: &str, screen: Option<&Screen>, stream: Option<&Strea
         if sc.lines.iter().any(|l| l.contains(needle)) {
             return true;
         }
-        if sc.lines.join("\n").contains(needle) {
+        if needle.contains('\n') && sc.lines.join("\n").contains(needle) {
             return true;
         }
     }
@@ -63,13 +57,7 @@ impl Terminals {
                 .fetch_max(st.next_cursor, Ordering::AcqRel);
         }
         if let Some(ref sc) = receipt.screen {
-            let end_cur = receipt
-                .stream
-                .as_ref()
-                .map(|st| st.next_cursor)
-                .or_else(|| lock_or_recover(&s.output).as_ref().map(|o| o.end()))
-                .unwrap_or(0);
-            s.advance_last_wait_screen(end_cur, sc.version.clone());
+            s.advance_last_wait_screen(receipt.end_cursor, sc.version.clone());
         }
         Ok(receipt)
     }
@@ -107,8 +95,13 @@ impl Terminals {
             a.settle_ms
                 .map(|n| n.get())
                 .unwrap_or(if is_pty { DEFAULT_PTY_SETTLE_MS } else { 0 });
-        let track_empty_screen =
-            is_pty && wait_ms > 0 && a.since_screen.is_none() && a.start_row.is_none();
+        let track_empty_screen = is_pty
+            && wait_ms > 0
+            && a.since_screen.is_none()
+            && a.start_row.is_none()
+            && a.wait_for.is_none()
+            && a.expected_screen.is_none()
+            && a.scrollback.is_none();
         let effective_since_screen: Option<String> = if let Some(ref since) = a.since_screen {
             Some(since.clone())
         } else if track_empty_screen {
@@ -124,6 +117,8 @@ impl Terminals {
         let mut exit_grace_deadline: Option<tokio::time::Instant> = None;
         let mut settle_deadline: Option<tokio::time::Instant> = None;
         let mut last_seen_end: Option<u64> = None;
+        let mut stream_scan_cursor = cursor;
+        let mut stream_wait_for_matched = false;
         loop {
             let notified = s.changed.notified();
             tokio::pin!(notified);
@@ -140,7 +135,7 @@ impl Terminals {
             let view = a.view.as_ref().unwrap_or(&default_view);
             let want_screen = pty && matches!(view, View::Screen | View::Both);
             let want_stream = !pty || matches!(view, View::Stream | View::Both);
-            let (mut screen, stream, changed, cur_end, wait_for_hit) = {
+            let (mut screen, stream, changed, mut cur_end) = {
                 let mut o = lock_or_recover(&s.output);
                 let o = o.as_mut().ok_or_else(output_expired_err)?;
                 if a.expected_screen
@@ -176,6 +171,17 @@ impl Terminals {
                     None
                 };
                 let cur_end = o.end();
+                if want_stream
+                    && !stream_wait_for_matched
+                    && let Some(needle) = wait_for
+                {
+                    let (hit, next_scan) =
+                        o.contains_bytes_from(stream_scan_cursor, needle.as_bytes());
+                    stream_scan_cursor = next_scan;
+                    if hit {
+                        stream_wait_for_matched = true;
+                    }
+                }
                 let screen_changed =
                     if track_empty_screen && effective_since_screen.is_none() && cur_end == 0 {
                         false
@@ -190,11 +196,16 @@ impl Terminals {
                         } else {
                             cur_end > cursor
                         });
-                let wait_for_hit = wait_for.is_some_and(|needle| {
-                    matches_wait_for(needle, screen.as_ref(), stream.as_ref())
-                });
-                (screen, stream, changed, cur_end, wait_for_hit)
+                (screen, stream, changed, cur_end)
             };
+            let wait_for_hit = wait_for.is_some_and(|needle| {
+                stream_wait_for_matched
+                    || stream
+                        .as_ref()
+                        .and_then(|st| st.text.as_deref())
+                        .is_some_and(|t| t.contains(needle))
+                    || matches_wait_for_screen(needle, screen.as_ref())
+            });
             // Case 1: Process already exited while pipe/PTY reader threads are still flushing
             // buffered bytes -> allow up to 500ms drain grace before returning empty output.
             // Case 2: Pipe/PTY output hit EOF while child-waiter thread is still flipping
@@ -229,8 +240,9 @@ impl Terminals {
                 if let Some(sd) = settle_deadline {
                     effective_deadline = sd;
                 }
-            } else if changed && wait_for.is_none() && settle_deadline.is_some() {
+            } else {
                 settle_deadline = None;
+                last_seen_end = None;
             }
             let should_return = ct_cancelled
                 || done_output
@@ -244,9 +256,14 @@ impl Terminals {
                     let mut o = lock_or_recover(&s.output);
                     if let Some(o) = o.as_mut() {
                         screen = o.screen(None, start_row, max_rows, scrollback)?;
+                        cur_end = o.end();
                     }
                 }
-                if track_empty_screen && let Some(ref sc) = screen {
+                if is_pty
+                    && a.since_screen.is_none()
+                    && a.start_row.is_none()
+                    && let Some(ref sc) = screen
+                {
                     s.advance_last_wait_screen(cur_end, sc.version.clone());
                 }
                 if cursor_omitted && let Some(ref st) = stream {
@@ -263,6 +280,7 @@ impl Terminals {
                     screen,
                     stream,
                     terminal: r,
+                    end_cursor: cur_end,
                 });
             }
             if let Some(ct) = ct {

@@ -391,6 +391,7 @@ pub fn read_one_with_cache(
         } else {
             None
         };
+        let auto_diff = opts.diff && opts.since_sha256.is_none();
         let effective_since = opts.since_sha256.or(auto_since.as_deref());
         if let Some(sym) = requested_symbol {
             let sym_opts = ReadOpts {
@@ -402,6 +403,7 @@ pub fn read_one_with_cache(
                 &canon_path,
                 sym,
                 &sym_opts,
+                auto_diff,
                 cache_ctx,
                 &mut budgets.output,
             );
@@ -414,7 +416,7 @@ pub fn read_one_with_cache(
             metadata_only: false,
             raw: opts.raw,
             since_sha256: effective_since,
-            auto_diff: opts.diff && opts.since_sha256.is_none(),
+            auto_diff,
         };
         if let Some(snap) = lookup_fresh_snapshot(&canon_path, cache_ctx) {
             return read_file_from_snapshot(

@@ -506,6 +506,7 @@ fn wire_proc_rec_matches_ts_declaration() {
         screen: rec.screen.as_deref().cloned(),
         stream: rec.stream.as_deref().cloned(),
         terminal: rec,
+        end_cursor: 0,
     };
     assert_wire_matches_ts(
         "ProcReadRes",

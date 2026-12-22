@@ -358,7 +358,8 @@ impl GrepThread<'_> {
         let mut pending: VecDeque<PendingCtx<'_>> = VecDeque::new();
         let mut file_hits = 0usize;
         let mut capped = false;
-        let mut aborted = false;
+        let mut budget_exhausted = false;
+        let mut scan_aborted = false;
         let mut hit_global_cap = false;
 
         let flush_one = |this: &mut Self,
@@ -397,7 +398,7 @@ impl GrepThread<'_> {
 
         for (i, line) in body.lines().enumerate() {
             if self.should_abort_scan(i) {
-                aborted = true;
+                scan_aborted = true;
                 break;
             }
             let line_no = i + 1;
@@ -414,14 +415,14 @@ impl GrepThread<'_> {
                         break;
                     };
                     if !flush_one(self, m_ln, shown, line_truncated, prev, after) {
-                        aborted = true;
+                        budget_exhausted = true;
                         break;
                     }
                 } else {
                     break;
                 }
             }
-            if aborted {
+            if budget_exhausted {
                 break;
             }
             if !capped && self.is_line_match(line.as_bytes()) {
@@ -455,14 +456,14 @@ impl GrepThread<'_> {
                 before.push_back((line_no, line));
             }
         }
-        if !aborted {
+        if !budget_exhausted {
             while let Some((m_ln, shown, line_truncated, prev, after, _)) = pending.pop_front() {
                 if !flush_one(self, m_ln, shown, line_truncated, prev, after) {
                     return true;
                 }
             }
         }
-        aborted || hit_global_cap
+        budget_exhausted || scan_aborted || hit_global_cap
     }
 
     fn scan_jump_safe(&mut self, body: &str, first_start: usize, rel_path: &Path) -> bool {

@@ -367,10 +367,10 @@ impl Telemetry {
         duration_ms: u64,
         error_code: Option<&str>,
     ) {
+        let mut state = lock_or_recover(&self.state);
         self.counters
             .inner_ops_total
             .fetch_add(1, Ordering::Relaxed);
-        let mut state = lock_or_recover(&self.state);
         state
             .inner_ops
             .entry(op.to_owned())

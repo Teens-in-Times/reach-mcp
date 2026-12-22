@@ -456,29 +456,30 @@
   }
 
   function helpImpl(nameOrPrefix) {
-    const list = isArray(globalThis.ALL_TOOLS) ? globalThis.ALL_TOOLS : [];
+    const list = isArray(globalThis.ALL_TOOLS) ? globalThis.ALL_TOOLS : newArr();
     const raw =
       nameOrPrefix === undefined || nameOrPrefix === null
         ? ""
         : apply(strTrim, NativeString(nameOrPrefix), []);
     if (!raw) {
-      const hot = [];
-      const cold = [];
+      const hot = newArr();
+      const cold = newArr();
       for (let i = 0; i < list.length; i++) {
         const t = own(list, i);
-        if (!t) continue;
+        if (!t || typeof t !== "object") continue;
         const line = `  tools.${own(t, "name")}: ${own(t, "description")}`;
-        if (own(t, "cold") === true) apply(arrPush, cold, [line]);
-        else apply(arrPush, hot, [line]);
+        if (own(t, "cold") === true) pushNull(cold, line);
+        else pushNull(hot, line);
       }
-      const sections = [];
-      if (hot.length > 0) apply(arrPush, sections, [`Tools (call via tools.<name>):\n${apply(arrJoin, hot, ["\n"])}`]);
+      const sections = newArr();
+      if (hot.length > 0) pushNull(sections, `Tools (call via tools.<name>):\n${apply(arrJoin, hot, ["\n"])}`);
       if (cold.length > 0) {
-        apply(arrPush, sections, [`Additional (cold, call via tools.<name>):\n${apply(arrJoin, cold, ["\n"])}`]);
+        pushNull(sections, `Additional (cold, call via tools.<name>):\n${apply(arrJoin, cold, ["\n"])}`);
       }
-      apply(arrPush, sections, [
+      pushNull(
+        sections,
         'Call help("name") or help("prefix") for full TS signature and parameter docs.',
-      ]);
+      );
       return apply(arrJoin, sections, ["\n\n"]);
     }
     const lowerRaw = apply(strToLowerCase, raw, []);
@@ -486,24 +487,33 @@
       ? apply(strSlice, lowerRaw, [6])
       : lowerRaw;
     if (q === "sh") q = "shell";
-    let matches = apply(arrFilter, list, [
-      (t) => apply(strToLowerCase, NativeString(t.name), []) === q,
-    ]);
-    if (matches.length === 0) {
-      matches = apply(arrFilter, list, [
-        (t) => apply(strStartsWith, apply(strToLowerCase, NativeString(t.name), []), [q]),
-      ]);
+    const exact = newArr();
+    const prefixed = newArr();
+    const substr = newArr();
+    const allNames = newArr();
+    for (let i = 0; i < list.length; i++) {
+      const t = own(list, i);
+      if (!t || typeof t !== "object") continue;
+      const rawName = own(t, "name");
+      if (rawName === undefined || rawName === null) continue;
+      const nameStr = NativeString(rawName);
+      pushNull(allNames, nameStr);
+      const lowerName = apply(strToLowerCase, nameStr, []);
+      if (lowerName === q) pushNull(exact, t);
+      else if (apply(strStartsWith, lowerName, [q])) pushNull(prefixed, t);
+      else if (apply(strIncludes, lowerName, [q])) pushNull(substr, t);
     }
+    const matches =
+      exact.length > 0 ? exact : prefixed.length > 0 ? prefixed : substr;
     if (matches.length === 0) {
-      matches = apply(arrFilter, list, [
-        (t) => apply(strIncludes, apply(strToLowerCase, NativeString(t.name), []), [q]),
-      ]);
-    }
-    if (matches.length === 0) {
-      const names = apply(arrJoin, apply(arrMap, list, [(t) => t.name]), [", "]);
+      const names = apply(arrJoin, allNames, [", "]);
       return `No tool matching ${jsonStringify(raw)}. Available: ${names}`;
     }
-    return apply(arrJoin, apply(arrMap, matches, [formatToolDoc]), ["\n\n"]);
+    const docs = newArr();
+    for (let i = 0; i < matches.length; i++) {
+      pushNull(docs, formatToolDoc(own(matches, i)));
+    }
+    return apply(arrJoin, docs, ["\n\n"]);
   }
 
   globalThis.help = helpImpl;

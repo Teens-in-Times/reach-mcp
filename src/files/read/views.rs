@@ -207,6 +207,7 @@ pub(super) fn read_file_symbol(
     canon_path: &Path,
     sym: &str,
     opts: &ReadOpts<'_>,
+    auto_diff: bool,
     cache_ctx: CacheCtx<'_>,
     budget: &mut usize,
 ) -> Result<ReadEntry> {
@@ -222,7 +223,7 @@ pub(super) fn read_file_symbol(
         metadata_only: false,
         raw: opts.raw,
         since_sha256: opts.since_sha256,
-        auto_diff: false,
+        auto_diff,
     };
     read_file_from_snapshot(path, canon_path, snap, from_cache, slice, cache_ctx, budget)
 }

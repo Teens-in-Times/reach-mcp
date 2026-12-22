@@ -657,8 +657,8 @@ async fn v2_read_diff_after_edit_uses_prev_sha256_and_isolates_principals() {
     );
     let from_sha = d12["from_sha256"].as_str().unwrap_or("");
     assert!(
-        v1_sha.starts_with(from_sha) || from_sha.starts_with(&v1_sha),
-        "expected from_sha256 to match v1 sha ({v1_sha}), got {from_sha}: {d12}"
+        !from_sha.is_empty() && (v1_sha.starts_with(from_sha) || from_sha.starts_with(&v1_sha)),
+        "expected non-empty from_sha256 matching v1 sha ({v1_sha}), got {from_sha:?}: {d12}"
     );
 
     // 2. alice write v3 -> write v4 -> read(diff: true) returns v3->v4 diff.

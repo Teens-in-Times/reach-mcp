@@ -404,3 +404,122 @@ async fn pty_escaped_grandchild_converges_output_closed() {
     assert_eq!(rec.state, State::Exited);
     assert!(rec.output_closed);
 }
+
+#[tokio::test]
+async fn wait_for_matches_stream_past_limit_and_with_base64() {
+    let d = tempfile::tempdir().unwrap();
+    let mgr = Terminals::open(d.path()).unwrap();
+    let id = Uuid::new_v4();
+    let ts = now();
+    let record = Record {
+        terminal_id: id,
+        pty: false,
+        owner: "alice".into(),
+        cwd: mgr.root.clone(),
+        program: "test".into(),
+        pid: None,
+        state: State::Running,
+        rows: 24,
+        cols: 80,
+        created_ms: ts,
+        last_client_ms: ts,
+        ended_ms: None,
+        exit_code: None,
+        output_closed: false,
+        output_expired: false,
+        error: None,
+        fingerprint: format!("fp-{id}"),
+        close_reason: None,
+        caller_id: false,
+        screen: None,
+        stream: None,
+    };
+    let s = Session::new(mgr.root.clone(), record, Some(Output::new(24, 80, 32_768)));
+    lock_or_recover(&mgr.sessions).insert(id, s.clone());
+
+    // Push >12 KiB of logs followed by a marker split across two chunks beyond default limit.
+    let s_bg = s.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let pad = vec![b'x'; 13_000];
+        lock_or_recover(&s_bg.output).as_mut().unwrap().push(&pad);
+        s_bg.changed.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        lock_or_recover(&s_bg.output)
+            .as_mut()
+            .unwrap()
+            .push(b"Listening on ");
+        s_bg.changed.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        lock_or_recover(&s_bg.output)
+            .as_mut()
+            .unwrap()
+            .push(b":3000\n");
+        s_bg.changed.notify_waiters();
+    });
+
+    let start = std::time::Instant::now();
+    let res = mgr
+        .read(
+            "alice",
+            ProcReadArgs {
+                id: crate::types::format_proc_id(id),
+                view: Some(View::Stream),
+                limit: crate::types::Number::new(1024),
+                wait_ms: crate::types::Number::new(3000),
+                wait_for: Some("Listening on :3000".into()),
+                encoding: crate::types::OutputEncoding::Base64,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "wait_for past limit + base64 should match promptly, took {elapsed:?}"
+    );
+    assert!(
+        res.stream
+            .as_ref()
+            .and_then(|st| st.data_base64.as_deref())
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn pty_wait_for_already_on_screen_returns_immediately() {
+    let d = tempfile::tempdir().unwrap();
+    let mgr = Terminals::open(d.path()).unwrap();
+    let (id, s) = make_session(&mgr, "alice", true);
+    {
+        let mut out = lock_or_recover(&s.output);
+        let o = out.as_mut().unwrap();
+        o.push(b"READY> ");
+        let ver = o.screen_version().to_owned();
+        let end = o.end();
+        s.advance_last_wait_screen(end, ver);
+    }
+
+    let start = std::time::Instant::now();
+    let res = mgr
+        .read(
+            "alice",
+            ProcReadArgs {
+                id: crate::types::format_proc_id(id),
+                view: Some(View::Screen),
+                wait_ms: crate::types::Number::new(3000),
+                wait_for: Some("READY>".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "wait_for already visible on screen must return immediately, took {elapsed:?}"
+    );
+    let sc = res.screen.expect("expected screen snapshot");
+    assert!(sc.lines.iter().any(|l| l.contains("READY>")));
+}

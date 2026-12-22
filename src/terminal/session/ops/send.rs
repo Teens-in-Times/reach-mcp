@@ -12,8 +12,8 @@ impl Terminals {
         ct: Option<&CancellationToken>,
     ) -> Result<SendReceipt> {
         validate_wait_for(a.wait_for.as_deref())?;
-        if a.wait_for.is_some() && a.wait_ms.is_none() {
-            return Err(Failure::invalid("`wait_for` requires `wait_ms`"));
+        if a.wait_for.is_some() && a.wait_ms.is_none_or(|n| n.get() == 0) {
+            return Err(Failure::invalid("`wait_for` requires `wait_ms` > 0"));
         }
         let tid = parse_proc_or_uuid(&a.id).ok_or_else(unavailable)?;
         let s = match self.get(owner, tid) {
@@ -206,17 +206,15 @@ impl Terminals {
             };
             match self.read_cancellable(owner, read_args, ct).await {
                 Ok(rr) => {
-                    let end_cur = rr
+                    if let Some(ref sc) = rr.screen {
+                        s.advance_last_wait_screen(rr.end_cursor, sc.version.clone());
+                    }
+                    let cursor_end = rr
                         .stream
                         .as_ref()
                         .map(|st| st.next_cursor)
-                        .or_else(|| lock_or_recover(&s.output).as_ref().map(|o| o.end()));
-                    if let Some(ref sc) = rr.screen {
-                        s.advance_last_wait_screen(end_cur.unwrap_or(0), sc.version.clone());
-                    }
-                    if let Some(end) = end_cur {
-                        s.last_wait_cursor.fetch_max(end, Ordering::AcqRel);
-                    }
+                        .unwrap_or(rr.end_cursor);
+                    s.last_wait_cursor.fetch_max(cursor_end, Ordering::AcqRel);
                     state = Some(rr.state);
                     exit_code = rr.exit_code;
                     screen = rr.screen;

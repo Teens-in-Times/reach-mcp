@@ -732,6 +732,30 @@ test("tools.help transparently forwards to help() even under global tampering", 
   // Tampering globalThis.help must not break tools.help
   context.help = () => "TAMPERED";
   assert.equal(context.tools.help("read"), doc1);
+
+  // Prototype pollution on Array.prototype[0] and Symbol.species must not break help()
+  vm.runInContext(
+    `
+    Object.defineProperty(Array.prototype, "0", {
+      set() { throw new Error("setter-pollution"); },
+      configurable: true,
+    });
+    const origCtor = Array.prototype.constructor;
+    Array.prototype.constructor = { [Symbol.species]() { throw new Error("species-pollution"); } };
+    globalThis.__restoreProto = () => {
+      delete Array.prototype["0"];
+      Array.prototype.constructor = origCtor;
+    };
+    `,
+    context,
+  );
+  try {
+    assert.match(context.tools.help(), /Tools \(call via tools\.<name>\):/);
+    assert.equal(context.tools.help("read"), doc1);
+    assert.match(context.tools.help("zzz"), /No tool matching "zzz"/);
+  } finally {
+    vm.runInContext("globalThis.__restoreProto(); delete globalThis.__restoreProto;", context);
+  }
 });
 
 
