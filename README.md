@@ -4,7 +4,7 @@
 
 独立、AI-Native 的 Rust MCP 执行服务：支持 `split`（4 工具审批面）与 `unified`（3 工具 YOLO 单入口）双工具面、统一 `c_*`/`p_*` ID 空间、11 热 + 3 冷原语、Token 节流与 Spill-to-Store 引擎、AST 符号级编辑/搜索、零隐私遥测诊断与 Code Mode，为本地或远程 AI Agent 提供本机文件、Shell、恢复与持久进程/ConPTY 终端能力。
 
-[![Version](https://img.shields.io/badge/Version-2.0.3-24684f?style=flat-square)](Cargo.toml)
+[![Version](https://img.shields.io/badge/Version-2.1.0-24684f?style=flat-square)](Cargo.toml)
 [![Release](https://img.shields.io/github/v/release/Teens-in-Times/reach-mcp?style=flat-square&color=24684f)](https://github.com/Teens-in-Times/reach-mcp/releases)
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-24684f?style=flat-square&logo=rust)](Cargo.toml)
 [![Runtime](https://img.shields.io/badge/Code%20Mode-QuickJS--NG%20%7C%20V8-24684f?style=flat-square)](src/code_mode/mod.rs)

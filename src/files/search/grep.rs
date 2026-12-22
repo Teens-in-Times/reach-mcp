@@ -358,7 +358,8 @@ impl GrepThread<'_> {
         let mut pending: VecDeque<PendingCtx<'_>> = VecDeque::new();
         let mut file_hits = 0usize;
         let mut capped = false;
-        let mut stopped = false;
+        let mut aborted = false;
+        let mut hit_global_cap = false;
 
         let flush_one = |this: &mut Self,
                          line_no: usize,
@@ -396,7 +397,7 @@ impl GrepThread<'_> {
 
         for (i, line) in body.lines().enumerate() {
             if self.should_abort_scan(i) {
-                stopped = true;
+                aborted = true;
                 break;
             }
             let line_no = i + 1;
@@ -413,14 +414,14 @@ impl GrepThread<'_> {
                         break;
                     };
                     if !flush_one(self, m_ln, shown, line_truncated, prev, after) {
-                        stopped = true;
+                        aborted = true;
                         break;
                     }
                 } else {
                     break;
                 }
             }
-            if stopped {
+            if aborted {
                 break;
             }
             if !capped && self.is_line_match(line.as_bytes()) {
@@ -428,8 +429,8 @@ impl GrepThread<'_> {
                     self.job.common.overflow.store(true, Ordering::Relaxed);
                     capped = true;
                 } else if self.local.len() + pending.len() >= self.job.common.max {
-                    stopped = true;
-                    break;
+                    capped = true;
+                    hit_global_cap = true;
                 } else {
                     file_hits += 1;
                     let (shown, line_truncated) = truncate_chars(line, 1500);
@@ -454,14 +455,14 @@ impl GrepThread<'_> {
                 before.push_back((line_no, line));
             }
         }
-        if !stopped {
+        if !aborted {
             while let Some((m_ln, shown, line_truncated, prev, after, _)) = pending.pop_front() {
                 if !flush_one(self, m_ln, shown, line_truncated, prev, after) {
                     return true;
                 }
             }
         }
-        stopped
+        aborted || hit_global_cap
     }
 
     fn scan_jump_safe(&mut self, body: &str, first_start: usize, rel_path: &Path) -> bool {
@@ -756,4 +757,67 @@ pub(super) fn search_grep(
         truncated,
         skipped: job.common.skipped.load(Ordering::Relaxed),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Search, search};
+    use crate::auth::{PathMode, Principal};
+    use crate::operation::GrepArgs;
+    use crate::policy::Policy;
+
+    #[test]
+    fn grep_with_context_flushes_pending_matches_when_global_max_hit() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let auth = state.path().join("credentials.json");
+        std::fs::write(&auth, "{}").unwrap();
+        let file = dir.path().join("hits.txt");
+        std::fs::write(&file, "hit 1\nhit 2\nhit 3\ntail 4\ntail 5\n").unwrap();
+        let cfg = crate::Config {
+            listen: "127.0.0.1:1".parse().unwrap(),
+            auth_file: auth,
+            default_cwd: dir.path().to_path_buf(),
+            state_dir: state.path().to_path_buf(),
+            ssh: None,
+            requests_per_minute: 240,
+            admin: None,
+            protected_paths: vec![],
+            shell: Default::default(),
+            exec_limits: Default::default(),
+            durability: Default::default(),
+            js_engine: Default::default(),
+            default_max_output_tokens: None,
+            mode: Default::default(),
+            tool_surface: Default::default(),
+            host_label: None,
+        };
+        let mut principal = Principal::full("tester");
+        principal.path_mode = PathMode::Allow;
+        principal.roots = vec![dir.path().to_path_buf()];
+        let policy = Policy::new(&cfg, &principal).unwrap();
+        let args: GrepArgs = serde_json::from_value(serde_json::json!({
+            "pattern": "hit",
+            "fixed_strings": true,
+            "case_insensitive": false,
+            "include_ignored": true,
+            "context": 3,
+            "limit": 2
+        }))
+        .unwrap();
+        let res = search(dir.path(), Search::Grep(&args), &policy).unwrap();
+        assert_eq!(
+            res.matches.len(),
+            2,
+            "must not drop pending matches at global max"
+        );
+        assert_eq!(res.matches[0].line, Some(1));
+        assert_eq!(res.matches[1].line, Some(2));
+        assert!(res.truncated);
+        let snip0 = res.matches[0].snippet.as_deref().unwrap_or("");
+        assert!(
+            snip0.contains("tail 4"),
+            "expected after-context on line 1: {snip0}"
+        );
+    }
 }

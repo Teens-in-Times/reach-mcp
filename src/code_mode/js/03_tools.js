@@ -435,16 +435,21 @@
 
   // Synchronous on-demand tool documentation helper backed by `ALL_TOOLS`.
   function formatToolDoc(t) {
-    let out = `tools.${t.signature}\n  ${t.description}`;
-    if (isArray(t.params) && t.params.length > 0) {
+    const sig = own(t, "signature");
+    const desc = own(t, "description");
+    const params = own(t, "params");
+    const name = own(t, "name");
+    let out = `tools.${sig}\n  ${desc}`;
+    if (isArray(params) && params.length > 0) {
       out += "\n  Params:";
-      for (const p of t.params) {
+      for (let j = 0; j < params.length; j++) {
+        const p = own(params, j);
         if (isArray(p) && p.length >= 2) {
-          out += `\n    - ${p[0]}: ${p[1]}`;
+          out += `\n    - ${own(p, 0)}: ${own(p, 1)}`;
         }
       }
     }
-    if (t.name === "proc_send") {
+    if (name === "proc_send") {
       out += '\n  Windows ConPTY note: newlines (\\r\\n / \\n) are converted to \\r unless paste:true; supports settle_ms & wait_for. Example: await tools.proc_send({ id, text: "help\\n", wait_ms: 500 })';
     }
     return out;
@@ -460,9 +465,10 @@
       const hot = [];
       const cold = [];
       for (let i = 0; i < list.length; i++) {
-        const t = list[i];
-        const line = `  tools.${t.name}: ${t.description}`;
-        if (t.cold) apply(arrPush, cold, [line]);
+        const t = own(list, i);
+        if (!t) continue;
+        const line = `  tools.${own(t, "name")}: ${own(t, "description")}`;
+        if (own(t, "cold") === true) apply(arrPush, cold, [line]);
         else apply(arrPush, hot, [line]);
       }
       const sections = [];

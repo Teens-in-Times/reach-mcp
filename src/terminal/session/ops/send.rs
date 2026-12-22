@@ -12,6 +12,9 @@ impl Terminals {
         ct: Option<&CancellationToken>,
     ) -> Result<SendReceipt> {
         validate_wait_for(a.wait_for.as_deref())?;
+        if a.wait_for.is_some() && a.wait_ms.is_none() {
+            return Err(Failure::invalid("`wait_for` requires `wait_ms`"));
+        }
         let tid = parse_proc_or_uuid(&a.id).ok_or_else(unavailable)?;
         let s = match self.get(owner, tid) {
             Ok(s) => s,
@@ -203,13 +206,15 @@ impl Terminals {
             };
             match self.read_cancellable(owner, read_args, ct).await {
                 Ok(rr) => {
+                    let end_cur = rr
+                        .stream
+                        .as_ref()
+                        .map(|st| st.next_cursor)
+                        .or_else(|| lock_or_recover(&s.output).as_ref().map(|o| o.end()));
                     if let Some(ref sc) = rr.screen {
-                        *lock_or_recover(&s.last_wait_screen) = Some(sc.version.clone());
+                        s.advance_last_wait_screen(end_cur.unwrap_or(0), sc.version.clone());
                     }
-                    if let Some(ref st) = rr.stream {
-                        s.last_wait_cursor
-                            .fetch_max(st.next_cursor, Ordering::AcqRel);
-                    } else if let Some(end) = lock_or_recover(&s.output).as_ref().map(|o| o.end()) {
+                    if let Some(end) = end_cur {
                         s.last_wait_cursor.fetch_max(end, Ordering::AcqRel);
                     }
                     state = Some(rr.state);

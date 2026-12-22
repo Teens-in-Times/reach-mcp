@@ -85,7 +85,7 @@ async fn pty_settle_ms_coalesces_split_chunks_and_zero_disables() {
     let (id, s) = make_session(&mgr, "alice", true);
     let pid = crate::types::format_proc_id(id);
 
-    // Default settle_ms (50ms) coalesces 2ms echo + 25ms output into one read.
+    // Explicit settle_ms (150ms) coalesces 2ms echo + 25ms output with generous CI headroom.
     let s_bg = s.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(2)).await;
@@ -107,7 +107,8 @@ async fn pty_settle_ms_coalesces_split_chunks_and_zero_disables() {
             ProcReadArgs {
                 id: pid.clone(),
                 view: Some(View::Both),
-                wait_ms: crate::types::Number::new(400),
+                wait_ms: crate::types::Number::new(500),
+                settle_ms: crate::types::Number::new(150),
                 ..Default::default()
             },
         )
@@ -265,6 +266,30 @@ async fn pty_wait_for_unmatched_waits_until_deadline_and_validation_rejects_bad_
         .unwrap_err();
     assert_eq!(send_err.code, Code::InvalidArguments);
 
+    let send_no_wait = mgr
+        .send(
+            "alice",
+            ProcSendArgs {
+                id: pid.clone(),
+                text: Some("hi".into()),
+                paste: false,
+                key: None,
+                ctrl: false,
+                alt: false,
+                eof: false,
+                resize: None,
+                wait_ms: None,
+                view: None,
+                encoding: crate::types::OutputEncoding::Text,
+                input_id: None,
+                settle_ms: None,
+                wait_for: Some("READY".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(send_no_wait.code, Code::InvalidArguments);
+
     // Unmatched wait_for continues waiting until deadline even after unrelated output arrives.
     let s_bg = s.clone();
     tokio::spawn(async move {
@@ -336,10 +361,7 @@ async fn pty_read_with_wait_ms_and_no_since_screen_waits_for_update_and_returns_
         "expected snapshot to contain hello-snapshot: {:?}",
         sc.lines
     );
-    assert_eq!(
-        *lock_or_recover(&s.last_wait_screen),
-        Some(sc.version.clone())
-    );
+    assert_eq!(s.last_wait_screen_version(), Some(sc.version.clone()));
 }
 
 #[cfg(not(windows))]

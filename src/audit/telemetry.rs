@@ -481,14 +481,14 @@ impl Telemetry {
     }
 
     pub(crate) fn snapshot(&self) -> TelemetrySnapshot {
-        let (code_mode, ergonomics) = self.counters.snapshot();
         let state = lock_or_recover(&self.state);
+        let (code_mode, ergonomics) = self.counters.snapshot();
         state.snapshot(now_ms(), code_mode, ergonomics)
     }
 
     pub(crate) fn reset(&self) {
-        self.counters.reset();
         let mut state = lock_or_recover(&self.state);
+        self.counters.reset();
         *state = TelemetryState::new(now_ms());
     }
 }

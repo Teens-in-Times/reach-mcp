@@ -44,7 +44,7 @@ impl Terminals {
         };
         let is_pty = lock_or_recover(&s.record).pty;
         let (cursor, since_screen) = if is_pty {
-            (None, lock_or_recover(&s.last_wait_screen).clone())
+            (None, s.last_wait_screen_version())
         } else {
             (Some(s.last_wait_cursor.load(Ordering::Acquire)), None)
         };
@@ -63,7 +63,13 @@ impl Terminals {
                 .fetch_max(st.next_cursor, Ordering::AcqRel);
         }
         if let Some(ref sc) = receipt.screen {
-            *lock_or_recover(&s.last_wait_screen) = Some(sc.version.clone());
+            let end_cur = receipt
+                .stream
+                .as_ref()
+                .map(|st| st.next_cursor)
+                .or_else(|| lock_or_recover(&s.output).as_ref().map(|o| o.end()))
+                .unwrap_or(0);
+            s.advance_last_wait_screen(end_cur, sc.version.clone());
         }
         Ok(receipt)
     }
@@ -106,7 +112,7 @@ impl Terminals {
         let effective_since_screen: Option<String> = if let Some(ref since) = a.since_screen {
             Some(since.clone())
         } else if track_empty_screen {
-            lock_or_recover(&s.last_wait_screen).clone()
+            s.last_wait_screen_version()
         } else {
             None
         };
@@ -241,7 +247,7 @@ impl Terminals {
                     }
                 }
                 if track_empty_screen && let Some(ref sc) = screen {
-                    *lock_or_recover(&s.last_wait_screen) = Some(sc.version.clone());
+                    s.advance_last_wait_screen(cur_end, sc.version.clone());
                 }
                 if cursor_omitted && let Some(ref st) = stream {
                     s.last_wait_cursor

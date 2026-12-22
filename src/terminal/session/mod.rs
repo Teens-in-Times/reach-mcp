@@ -56,7 +56,7 @@ pub(super) struct Session {
     pub(super) output_drained: (Mutex<bool>, Condvar),
     pub(super) exited_signal: (Mutex<bool>, Condvar),
     pub(super) last_wait_cursor: AtomicU64,
-    pub(super) last_wait_screen: Mutex<Option<String>>,
+    pub(super) last_wait_screen: Mutex<Option<(u64, String)>>,
     pub(super) last_conpty_ended_cr: Mutex<bool>,
     pub(super) root: PathBuf,
     pub(super) lifecycle: Mutex<()>,
@@ -123,6 +123,22 @@ pub(super) fn size(rows: u16, cols: u16) -> PtySize {
 }
 
 impl Session {
+    pub(super) fn last_wait_screen_version(&self) -> Option<String> {
+        lock_or_recover(&self.last_wait_screen)
+            .as_ref()
+            .map(|(_, ver)| ver.clone())
+    }
+
+    pub(super) fn advance_last_wait_screen(&self, end_cursor: u64, version: String) {
+        let mut guard = lock_or_recover(&self.last_wait_screen);
+        if guard
+            .as_ref()
+            .is_none_or(|(prev_end, _)| end_cursor >= *prev_end)
+        {
+            *guard = Some((end_cursor, version));
+        }
+    }
+
     pub(super) fn new(root: PathBuf, record: Record, output: Option<Output>) -> Arc<Self> {
         Arc::new(Self {
             record: Mutex::new(record),
@@ -671,7 +687,7 @@ impl Terminals {
                     .flatten()
                     .map(Box::new);
                 if let Some(ref sc) = record.screen {
-                    *lock_or_recover(&s.last_wait_screen) = Some(sc.version.clone());
+                    s.advance_last_wait_screen(o.end(), sc.version.clone());
                 }
             } else {
                 record.stream = o
