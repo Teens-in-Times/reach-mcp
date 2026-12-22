@@ -1,0 +1,96 @@
+use super::super::{MAX_FILE_HASHES, SearchMatch};
+use crate::changes;
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+pub(super) fn match_byte_cost(m: &SearchMatch) -> usize {
+    let ctx_bytes = m.snippet.as_ref().map_or(0, String::len);
+    let sym_bytes = m.enclosing_symbol.as_ref().map_or(0, String::len);
+    m.path.as_os_str().len() + m.text.as_ref().map_or(0, String::len) + ctx_bytes + sym_bytes + 48
+}
+
+/// Read from `file` into `buf` starting at `buf.len()` until `target` bytes are in `buf`
+/// or EOF / `hint_len` is reached. Returns `Some(hit_eof)` on success, `None` on I/O error.
+pub(super) fn read_into_buf(
+    file: &mut File,
+    buf: &mut Vec<u8>,
+    target: usize,
+    hint_len: Option<u64>,
+) -> Option<bool> {
+    let mut total = buf.len();
+    if target <= total {
+        return Some(false);
+    }
+    buf.resize(target, 0);
+    let mut hit_eof = false;
+    while total < target {
+        match file.read(&mut buf[total..target]) {
+            Ok(0) => {
+                hit_eof = true;
+                break;
+            }
+            Ok(n) => {
+                total += n;
+                if hint_len.is_some_and(|h| total == h as usize && total < target) {
+                    hit_eof = true;
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    buf.truncate(total);
+    Some(hit_eof)
+}
+
+fn join_relative(base: &Path, rel: &Path) -> PathBuf {
+    // Push component-by-component so POSIX `/` in `rel` becomes native `\` on Windows,
+    // which is required when `base` carries a verbatim `\\?\` prefix.
+    let mut out = base.to_path_buf();
+    for c in rel.components() {
+        out.push(c);
+    }
+    out
+}
+
+pub(super) fn compute_file_hashes(
+    cwd: &Path,
+    root: &Path,
+    kept: &[SearchMatch],
+) -> BTreeMap<String, String> {
+    // Lazy SHA-256: compute short hashes ONLY for the final kept unique files (<= 32)
+    // rather than hashing hundreds of discarded matches across parallel worker threads.
+    let root_is_file = root.is_file();
+    let mut file_hashes = BTreeMap::new();
+    for m in kept {
+        if file_hashes.len() >= MAX_FILE_HASHES {
+            break;
+        }
+        let raw_key = m.path.to_string_lossy();
+        let key = if raw_key.starts_with(r"\\?\") {
+            raw_key.into_owned()
+        } else {
+            raw_key.replace('\\', "/")
+        };
+        if file_hashes.contains_key(&key) {
+            continue;
+        }
+        let disk_path = if root_is_file {
+            root.to_path_buf()
+        } else if m.path.is_absolute() {
+            m.path.clone()
+        } else {
+            join_relative(cwd, &m.path)
+        };
+        if let Ok(Some(bytes)) = changes::bytes_no_follow_leaf(&disk_path) {
+            let full = crate::util::hash(&bytes);
+            file_hashes.insert(key, changes::wire_hash(&full).to_owned());
+        }
+    }
+    file_hashes
+}

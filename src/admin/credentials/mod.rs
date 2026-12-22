@@ -1,14 +1,22 @@
 //! Admin API handlers for credential lifecycle, path policies, and per-credential `default_cwd`.
+mod policy;
+
 use super::{Admin, ApiError, ApiResult, audit, fail, internal};
-use crate::auth::{self, Store};
+use crate::auth;
 use axum::{
     Json,
     extract::{Path, State},
     http::StatusCode,
 };
+use policy::{
+    mutate_credential_store, parse_optional_default_cwd_raw, parse_optional_prompt_mode,
+    parse_optional_tool_surface, parse_update_roots_inputs, resolve_next_default_cwd,
+    resolve_next_path_policy, resolve_path_policy, validate_default_cwd_for_policy,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 fn default_yolo_scopes() -> Vec<String> {
     vec!["*".into()]
@@ -37,97 +45,6 @@ pub(super) struct Issue {
     ttl_hours: u64,
     #[serde(default)]
     remote: bool,
-}
-
-fn parse_optional_prompt_mode(
-    raw: Option<&str>,
-) -> std::result::Result<Option<crate::config::PromptMode>, ApiError> {
-    let Some(raw) = raw.map(str::trim) else {
-        return Ok(None);
-    };
-    if raw.eq_ignore_ascii_case("auto") {
-        return Ok(None);
-    }
-    crate::config::PromptMode::parse(raw)
-        .map(Some)
-        .ok_or_else(|| {
-            fail(
-                StatusCode::BAD_REQUEST,
-                "Invalid prompt mode (use auto, code/local, or remote)",
-            )
-        })
-}
-
-fn parse_optional_tool_surface(
-    raw: Option<&str>,
-) -> std::result::Result<Option<crate::types::ToolSurface>, ApiError> {
-    let Some(raw) = raw.map(str::trim) else {
-        return Ok(None);
-    };
-    if raw.eq_ignore_ascii_case("auto") || raw.eq_ignore_ascii_case("inherit") {
-        return Ok(None);
-    }
-    crate::types::ToolSurface::parse(raw)
-        .map(Some)
-        .ok_or_else(|| {
-            fail(
-                StatusCode::BAD_REQUEST,
-                "Invalid tool surface (use auto, inherit, split, or unified)",
-            )
-        })
-}
-
-fn parse_optional_default_cwd_raw(raw: Option<&str>) -> Option<PathBuf> {
-    let trimmed = raw?.trim();
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("auto")
-        || trimmed.eq_ignore_ascii_case("inherit")
-    {
-        return None;
-    }
-    Some(PathBuf::from(trimmed))
-}
-
-fn validate_default_cwd_for_policy(
-    cwd: &std::path::Path,
-    base_policy: &crate::policy::BasePolicy,
-    config: &crate::Config,
-    path_mode: auth::PathMode,
-    roots: &[PathBuf],
-    denied_paths: &[PathBuf],
-) -> std::result::Result<PathBuf, ApiError> {
-    if !cwd.is_absolute() {
-        return Err(fail(
-            StatusCode::BAD_REQUEST,
-            "default_cwd must be an absolute directory path",
-        ));
-    }
-    let temp_principal = auth::Principal {
-        credential_id: String::new(),
-        id: String::new(),
-        scopes: Vec::new(),
-        path_mode,
-        roots: roots.to_vec(),
-        denied_paths: denied_paths.to_vec(),
-        default_cwd: None,
-        request_default_cwd: None,
-        prompt_mode: None,
-        request_prompt_mode: None,
-        tool_surface: None,
-        request_tool_surface: None,
-    };
-    let pol = crate::policy::Policy::with_base(base_policy, config, &temp_principal)
-        .map_err(|e| fail(StatusCode::BAD_REQUEST, &e.message))?;
-    let canon = pol
-        .check_canonical(cwd)
-        .map_err(|e| fail(StatusCode::BAD_REQUEST, &e.message))?;
-    if !canon.is_dir() {
-        return Err(fail(
-            StatusCode::BAD_REQUEST,
-            "default_cwd must be an existing directory",
-        ));
-    }
-    Ok(crate::policy::clean_path(&canon))
 }
 
 fn endpoint(admin: &Admin, remote: bool) -> String {
@@ -177,122 +94,6 @@ fn issued(id: String, token: String, url: String, policy: IssuedPolicy) -> Json<
             }
         }
     }))
-}
-
-fn validate_roots(roots: Vec<PathBuf>) -> std::result::Result<Vec<PathBuf>, ApiError> {
-    for root in &roots {
-        if !root.is_absolute() || !root.is_dir() {
-            return Err(fail(
-                StatusCode::BAD_REQUEST,
-                "Workspace roots must be existing absolute directories",
-            ));
-        }
-    }
-    Ok(crate::policy::dedupe_roots(roots))
-}
-
-fn validate_denied_paths(paths: Vec<PathBuf>) -> std::result::Result<Vec<PathBuf>, ApiError> {
-    for path in &paths {
-        if !path.is_absolute() {
-            return Err(fail(
-                StatusCode::BAD_REQUEST,
-                "Denied paths must be absolute paths",
-            ));
-        }
-    }
-    Ok(crate::policy::dedupe_roots(paths))
-}
-
-fn resolve_path_policy(
-    requested_mode: Option<auth::PathMode>,
-    roots: Vec<PathBuf>,
-    denied_paths: Vec<PathBuf>,
-) -> std::result::Result<(auth::PathMode, Vec<PathBuf>, Vec<PathBuf>), ApiError> {
-    if !roots.is_empty() && !denied_paths.is_empty() {
-        return Err(fail(
-            StatusCode::BAD_REQUEST,
-            "Cannot combine allowed roots and denied paths on the same credential",
-        ));
-    }
-    let mode = requested_mode.unwrap_or(if !roots.is_empty() {
-        auth::PathMode::Allow
-    } else if !denied_paths.is_empty() {
-        auth::PathMode::Deny
-    } else {
-        auth::PathMode::All
-    });
-    match mode {
-        auth::PathMode::All => {
-            if !roots.is_empty() || !denied_paths.is_empty() {
-                return Err(fail(
-                    StatusCode::BAD_REQUEST,
-                    "Path mode 'all' does not take allowed roots or denied paths",
-                ));
-            }
-            Ok((auth::PathMode::All, Vec::new(), Vec::new()))
-        }
-        auth::PathMode::Allow => {
-            if !denied_paths.is_empty() {
-                return Err(fail(
-                    StatusCode::BAD_REQUEST,
-                    "Path mode 'allow' cannot include denied paths",
-                ));
-            }
-            if roots.is_empty() {
-                return Err(fail(
-                    StatusCode::BAD_REQUEST,
-                    "Provide at least one existing absolute workspace directory",
-                ));
-            }
-            Ok((auth::PathMode::Allow, validate_roots(roots)?, Vec::new()))
-        }
-        auth::PathMode::Deny => {
-            if !roots.is_empty() {
-                return Err(fail(
-                    StatusCode::BAD_REQUEST,
-                    "Path mode 'deny' cannot include allowed roots",
-                ));
-            }
-            if denied_paths.is_empty() {
-                return Err(fail(
-                    StatusCode::BAD_REQUEST,
-                    "Provide at least one absolute path to deny",
-                ));
-            }
-            Ok((
-                auth::PathMode::Deny,
-                Vec::new(),
-                validate_denied_paths(denied_paths)?,
-            ))
-        }
-    }
-}
-
-fn mutate_credential_store<T>(
-    auth_file: &std::path::Path,
-    auth_cache: &auth::CachedStore,
-    base_policy: Option<&crate::policy::BasePolicy>,
-    mutate: impl FnOnce(&mut Store) -> std::result::Result<T, ApiError>,
-) -> std::result::Result<T, ApiError> {
-    let _lock = auth::acquire_file_lock(auth_file, "Credential store is busy").map_err(|e| {
-        if e.to_string().contains("Credential store is busy") {
-            eprintln!("Management lock contended: {e:#}");
-            fail(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Credential store is busy; retry shortly",
-            )
-        } else {
-            internal(e)
-        }
-    })?;
-    let mut store = Store::load(auth_file).map_err(internal)?;
-    let out = mutate(&mut store)?;
-    store.save(auth_file).map_err(internal)?;
-    auth_cache.invalidate();
-    if let Some(bp) = base_policy {
-        bp.invalidate_roots();
-    }
-    Ok(out)
 }
 
 pub(super) async fn issue(State(admin): State<Admin>, Json(input): Json<Issue>) -> ApiResult {
@@ -502,59 +303,14 @@ pub(super) async fn update_roots(
     Path(id): Path<String>,
     Json(input): Json<UpdateRoots>,
 ) -> ApiResult {
-    let mode_update = match input.mode {
-        None => None,
-        Some(None) => Some(None),
-        Some(Some(raw)) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return Err(fail(
-                    StatusCode::BAD_REQUEST,
-                    "Invalid prompt mode (use auto, null, code/local, or remote)",
-                ));
-            }
-            Some(parse_optional_prompt_mode(Some(trimmed))?)
-        }
-    };
-    let surface_update = match input.surface {
-        None => None,
-        Some(None) => Some(None),
-        Some(Some(raw)) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return Err(fail(
-                    StatusCode::BAD_REQUEST,
-                    "Invalid tool surface (use auto, inherit, null, split, or unified)",
-                ));
-            }
-            Some(parse_optional_tool_surface(Some(trimmed))?)
-        }
-    };
-    let default_cwd_update = match input.default_cwd {
-        None => None,
-        Some(None) => Some(None),
-        Some(Some(raw)) => Some(parse_optional_default_cwd_raw(Some(&raw))),
-    };
-    let has_path_update =
-        input.path_mode.is_some() || input.roots.is_some() || input.denied_paths.is_some();
-    if !has_path_update
-        && default_cwd_update.is_none()
-        && mode_update.is_none()
-        && surface_update.is_none()
-    {
-        return Err(fail(
-            StatusCode::BAD_REQUEST,
-            "Provide a path policy, default_cwd, prompt mode, or tool surface update",
-        ));
-    }
+    let parsed = parse_update_roots_inputs(&input)?;
     let auth_file = admin.hand.config.auth_file.clone();
-    let auth_cache = admin.hand.auth_cache.clone();
-    let base_policy = admin.hand.base_policy.clone();
-    let config = admin.hand.config.clone();
-    let target_id = id.clone();
-    let updated =
-        tokio::task::spawn_blocking(move || -> std::result::Result<UpdatedPolicy, ApiError> {
-            let resolved_policy = if has_path_update {
+    let auth_cache = Arc::clone(&admin.hand.auth_cache);
+    let base_policy = Arc::clone(&admin.hand.base_policy);
+    let config = Arc::clone(&admin.hand.config);
+    let (updated, id) = tokio::task::spawn_blocking(
+        move || -> std::result::Result<(UpdatedPolicy, String), ApiError> {
+            let resolved_policy = if parsed.has_path_update {
                 let effective_requested = input.path_mode.or_else(|| {
                     if input.denied_paths.is_some() && input.roots.is_none() {
                         Some(auth::PathMode::Deny)
@@ -573,96 +329,66 @@ pub(super) async fn update_roots(
                 None
             };
             let explicit_path_mode = input.path_mode.is_some();
-            mutate_credential_store(&auth_file, &auth_cache, Some(&base_policy), |store| {
-                let (next_pm, next_roots, next_denied, existing_cwd) = {
-                    let cred = store
-                        .credentials
-                        .get(&target_id)
-                        .filter(|c| !c.revoked)
-                        .ok_or_else(|| {
-                            fail(
-                                StatusCode::NOT_FOUND,
-                                "Credential not found or already revoked",
-                            )
-                        })?;
-                    let current_mode = cred.effective_path_mode();
-                    let (pm, r, d) = if let Some((pm, r, d)) = &resolved_policy {
-                        if !explicit_path_mode && *pm != current_mode {
-                            return Err(fail(
-                                StatusCode::BAD_REQUEST,
-                                "Changing path_mode requires passing 'path_mode' explicitly",
-                            ));
-                        }
-                        (*pm, r.clone(), d.clone())
-                    } else {
-                        (current_mode, cred.roots.clone(), cred.denied_paths.clone())
-                    };
-                    (pm, r, d, cred.default_cwd.clone())
-                };
-                let next_default_cwd = match &default_cwd_update {
-                    Some(None) => None,
-                    Some(Some(raw_cwd)) => Some(validate_default_cwd_for_policy(
-                        raw_cwd,
-                        &base_policy,
-                        &config,
-                        next_pm,
-                        &next_roots,
-                        &next_denied,
-                    )?),
-                    None => {
-                        if resolved_policy.is_some()
-                            && let Some(prev_cwd) = existing_cwd.as_deref()
-                        {
-                            validate_default_cwd_for_policy(
-                                prev_cwd,
-                                &base_policy,
-                                &config,
-                                next_pm,
-                                &next_roots,
-                                &next_denied,
-                            )
-                            .map_err(|_| {
+            let updated =
+                mutate_credential_store(&auth_file, &auth_cache, Some(&base_policy), |store| {
+                    let (next_policy, existing_cwd) = {
+                        let cred = store
+                            .credentials
+                            .get(&id)
+                            .filter(|c| !c.revoked)
+                            .ok_or_else(|| {
                                 fail(
-                                    StatusCode::BAD_REQUEST,
-                                    "Existing default_cwd is no longer allowed by the new path policy; update or clear default_cwd",
+                                    StatusCode::NOT_FOUND,
+                                    "Credential not found or already revoked",
                                 )
                             })?;
-                        }
-                        existing_cwd
+                        let next_policy =
+                            resolve_next_path_policy(cred, resolved_policy, explicit_path_mode)?;
+                        (next_policy, cred.default_cwd.clone())
+                    };
+                    let next_default_cwd = resolve_next_default_cwd(
+                        &parsed.default_cwd_update,
+                        existing_cwd,
+                        &next_policy,
+                        &base_policy,
+                        &config,
+                    )?;
+                    if parsed.default_cwd_update.is_some() {
+                        store
+                            .set_default_cwd(&id, next_default_cwd)
+                            .map_err(internal)?;
                     }
-                };
-                if default_cwd_update.is_some() {
-                    store
-                        .set_default_cwd(&target_id, next_default_cwd.clone())
-                        .map_err(internal)?;
-                }
-                let cred = store
-                    .credentials
-                    .get_mut(&target_id)
-                    .expect("validated credential present");
-                if resolved_policy.is_some() {
-                    cred.path_mode = Some(next_pm);
-                    cred.roots = next_roots;
-                    cred.denied_paths = next_denied;
-                }
-                if let Some(m) = mode_update {
-                    cred.mode = m;
-                }
-                if let Some(s) = surface_update {
-                    cred.surface = s;
-                }
-                Ok(UpdatedPolicy {
-                    path_mode: cred.effective_path_mode(),
-                    roots: cred.roots.clone(),
-                    denied_paths: cred.denied_paths.clone(),
-                    default_cwd: cred.default_cwd.clone(),
-                    mode: cred.mode,
-                    surface: cred.surface,
-                })
-            })
-        })
-        .await
-        .map_err(internal)??;
+                    let cred = store.credentials.get_mut(&id).ok_or_else(|| {
+                        fail(
+                            StatusCode::NOT_FOUND,
+                            "Credential not found or already revoked",
+                        )
+                    })?;
+                    if next_policy.changed {
+                        cred.path_mode = Some(next_policy.path_mode);
+                        cred.roots = next_policy.roots;
+                        cred.denied_paths = next_policy.denied_paths;
+                    }
+                    if let Some(m) = parsed.mode_update {
+                        cred.mode = m;
+                    }
+                    if let Some(s) = parsed.surface_update {
+                        cred.surface = s;
+                    }
+                    Ok(UpdatedPolicy {
+                        path_mode: cred.effective_path_mode(),
+                        roots: cred.roots.clone(),
+                        denied_paths: cred.denied_paths.clone(),
+                        default_cwd: cred.default_cwd.clone(),
+                        mode: cred.mode,
+                        surface: cred.surface,
+                    })
+                })?;
+            Ok((updated, id))
+        },
+    )
+    .await
+    .map_err(internal)??;
     audit(&admin, "credential.roots", &id).await;
     Ok(Json(json!({
         "ok": true,

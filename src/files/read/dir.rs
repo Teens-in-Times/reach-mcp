@@ -355,16 +355,13 @@ pub(super) fn read_directory(
 /// Directory aggregate AST outline (`read({ path: "src", outline: true, depth?: 3 })`).
 /// Walks respecting `.gitignore` with hard caps (80 source files, 256 KiB/file, 500 ms wall,
 /// 16 KiB output), gracefully degrading: full signatures -> depth=0 signatures -> remaining_files.
-pub(super) fn read_directory_outline(
-    path: &Path,
+fn collect_outline_candidates(
     canon_path: &Path,
     depth: usize,
     policy: &Policy,
-    wire_cwd: &WireCwd,
-) -> Result<ReadEntry> {
-    let started = Instant::now();
-    let no_denied = !policy.has_denied_descendant(canon_path);
-
+    no_denied: bool,
+    started: Instant,
+) -> (Vec<PathBuf>, bool) {
     let mut candidate_paths: Vec<PathBuf> = Vec::new();
     let walk_policy = (!no_denied).then(|| policy.clone());
     let mut walk = ignore::WalkBuilder::new(canon_path);
@@ -422,22 +419,32 @@ pub(super) fn read_directory_outline(
         }
         candidate_paths.push(p);
     }
+    (candidate_paths, truncated)
+}
 
-    let mut extracted: Vec<(PathBuf, String, Vec<OutlineSymbol>)> = Vec::new();
+type ExtractedOutline = (PathBuf, String, Vec<OutlineSymbol>);
+
+fn extract_outline_entries(
+    candidate_paths: Vec<PathBuf>,
+    wire_cwd: &WireCwd,
+    started: Instant,
+    truncated: &mut bool,
+) -> (Vec<ExtractedOutline>, Vec<PathBuf>) {
+    let mut extracted: Vec<ExtractedOutline> = Vec::new();
     let mut remaining_files: Vec<PathBuf> = Vec::new();
 
     for file_path in candidate_paths {
         let rel_path = wire_path_canonical_pre(wire_cwd, &file_path);
         if extracted.len() >= DIR_OUTLINE_MAX_FILES || started.elapsed() >= DIR_OUTLINE_WALL_BUDGET
         {
-            truncated = true;
+            *truncated = true;
             remaining_files.push(rel_path);
             continue;
         }
         let buf = match read_outline_file_no_follow(&file_path) {
             OutlineRead::Bytes(b) => b,
             OutlineRead::TooLarge => {
-                truncated = true;
+                *truncated = true;
                 remaining_files.push(rel_path);
                 continue;
             }
@@ -450,34 +457,43 @@ pub(super) fn read_directory_outline(
             extracted.push((rel_path, parsed.language.to_owned(), parsed.symbols));
         }
     }
+    (extracted, remaining_files)
+}
 
-    let clean_root = crate::util::clean_path(path);
-    let fit_remaining = |files: &[DirOutlineFile],
-                         all_remaining: Vec<PathBuf>,
-                         truncated: &mut bool|
-     -> Vec<PathBuf> {
-        let base_len = json_len(&DirOutlineView {
-            path: &clean_root,
-            files,
-            remaining_files: &[],
-            truncated: true,
-        })
-        .unwrap_or(DIR_OUTLINE_MAX_OUTPUT_BYTES);
-        // Account for `,"remaining_files":[]` wrapper added when `kept` becomes non-empty.
-        let mut budget = DIR_OUTLINE_MAX_OUTPUT_BYTES.saturating_sub(base_len + 21);
-        let mut kept = Vec::new();
-        for rem in all_remaining {
-            let cost = json_len(&rem).map(|len| len + 1).unwrap_or(64);
-            if cost > budget {
-                *truncated = true;
-                break;
-            }
-            budget -= cost;
-            kept.push(rem);
+fn fit_remaining_paths(
+    clean_root: &Path,
+    files: &[DirOutlineFile],
+    all_remaining: Vec<PathBuf>,
+    truncated: &mut bool,
+) -> Vec<PathBuf> {
+    let base_len = json_len(&DirOutlineView {
+        path: clean_root,
+        files,
+        remaining_files: &[],
+        truncated: true,
+    })
+    .unwrap_or(DIR_OUTLINE_MAX_OUTPUT_BYTES);
+    // Account for `,"remaining_files":[]` wrapper added when `kept` becomes non-empty.
+    let mut budget = DIR_OUTLINE_MAX_OUTPUT_BYTES.saturating_sub(base_len + 21);
+    let mut kept = Vec::new();
+    for rem in all_remaining {
+        let cost = json_len(&rem).map(|len| len + 1).unwrap_or(64);
+        if cost > budget {
+            *truncated = true;
+            break;
         }
-        kept
-    };
+        budget -= cost;
+        kept.push(rem);
+    }
+    kept
+}
 
+fn render_dir_outline(
+    clean_root: PathBuf,
+    extracted: Vec<ExtractedOutline>,
+    mut remaining_files: Vec<PathBuf>,
+    mut truncated: bool,
+) -> DirOutline {
     // Pass 1: try full signatures within strict 16 KiB serialized JSON budget.
     let full_views: Vec<DirOutlineFileView<'_>> = extracted
         .iter()
@@ -505,13 +521,14 @@ pub(super) fn read_directory_outline(
                 summary_only: false,
             })
             .collect();
-        let kept_rem = fit_remaining(&full_files, remaining_files, &mut truncated);
-        return Ok(ReadEntry::DirOutline(DirOutline {
+        let kept_rem =
+            fit_remaining_paths(&clean_root, &full_files, remaining_files, &mut truncated);
+        return DirOutline {
             path: clean_root,
             files: full_files,
             remaining_files: kept_rem,
             truncated,
-        }));
+        };
     }
 
     // Pass 2 & 3: degrade to top-level (depth == 0) signatures; spill overflow to remaining_files.
@@ -541,11 +558,33 @@ pub(super) fn read_directory_outline(
         files.push(entry);
     }
 
-    let kept_rem = fit_remaining(&files, remaining_files, &mut truncated);
-    Ok(ReadEntry::DirOutline(DirOutline {
+    let kept_rem = fit_remaining_paths(&clean_root, &files, remaining_files, &mut truncated);
+    DirOutline {
         path: clean_root,
         files,
         remaining_files: kept_rem,
         truncated,
-    }))
+    }
+}
+
+pub(super) fn read_directory_outline(
+    path: &Path,
+    canon_path: &Path,
+    depth: usize,
+    policy: &Policy,
+    wire_cwd: &WireCwd,
+) -> Result<ReadEntry> {
+    let started = Instant::now();
+    let no_denied = !policy.has_denied_descendant(canon_path);
+    let (candidate_paths, mut truncated) =
+        collect_outline_candidates(canon_path, depth, policy, no_denied, started);
+    let (extracted, remaining_files) =
+        extract_outline_entries(candidate_paths, wire_cwd, started, &mut truncated);
+    let clean_root = crate::util::clean_path(path);
+    Ok(ReadEntry::DirOutline(render_dir_outline(
+        clean_root,
+        extracted,
+        remaining_files,
+        truncated,
+    )))
 }

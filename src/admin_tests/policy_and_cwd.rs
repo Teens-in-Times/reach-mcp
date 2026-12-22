@@ -496,10 +496,12 @@ async fn admin_default_cwd_lifecycle_validation_hot_update_and_rotate() {
         "PUT",
         &format!("/api/credentials/{id}/roots"),
         Some(json!({"default_cwd": &dir_b})),
-        Some(&cookie),
-        Some(&session),
-        Some(&csrf),
-        None,
+        RequestHeaders {
+            cookie: Some(&cookie),
+            session: Some(&session),
+            csrf: Some(&csrf),
+            origin: None,
+        },
     )
     .await;
     assert_eq!(s, 200, "{upd_raw}");
@@ -564,10 +566,12 @@ async fn admin_default_cwd_lifecycle_validation_hot_update_and_rotate() {
             method,
             &format!("/api/credentials/{id}/roots"),
             Some(json!({"default_cwd": clear_val})),
-            Some(&cookie),
-            Some(&session),
-            Some(&csrf),
-            None,
+            RequestHeaders {
+                cookie: Some(&cookie),
+                session: Some(&session),
+                csrf: Some(&csrf),
+                origin: None,
+            },
         )
         .await;
         assert_eq!(s, 200, "{cleared_raw}");

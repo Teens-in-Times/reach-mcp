@@ -220,10 +220,8 @@ pub(super) fn relative_path<'a>(root: &Path, entry_path: &'a Path) -> &'a Path {
     }
 }
 
-// Short-lived stack return value on the hot walk loop; avoid per-entry heap boxing.
-#[allow(clippy::large_enum_variant)]
 pub(super) enum PreparedEntry {
-    File(DirEntry),
+    File(Box<DirEntry>),
     Control(WalkState),
     LimitHit,
 }
@@ -268,7 +266,7 @@ pub(super) fn prepare_file_entry(
     if common.glob.as_ref().is_some_and(|g| !g.is_match(relative)) {
         return PreparedEntry::Control(WalkState::Continue);
     }
-    PreparedEntry::File(e)
+    PreparedEntry::File(Box::new(e))
 }
 
 struct GlobJob {

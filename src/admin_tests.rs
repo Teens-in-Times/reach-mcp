@@ -167,17 +167,27 @@ fn assert_security_headers(headers: &HeaderMap) {
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Default)]
+struct RequestHeaders<'a> {
+    cookie: Option<&'a str>,
+    session: Option<&'a str>,
+    csrf: Option<&'a str>,
+    origin: Option<&'a str>,
+}
+
 async fn request_with_method(
     f: &Fixture,
     method: &str,
     path: &str,
     body: Option<Value>,
-    cookie: Option<&str>,
-    session: Option<&str>,
-    csrf: Option<&str>,
-    origin: Option<&str>,
+    headers: RequestHeaders<'_>,
 ) -> (StatusCode, String, HeaderMap) {
+    let RequestHeaders {
+        cookie,
+        session,
+        csrf,
+        origin,
+    } = headers;
     let mut req = Request::builder()
         .method(method)
         .uri(path)

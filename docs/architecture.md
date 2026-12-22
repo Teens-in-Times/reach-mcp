@@ -12,7 +12,7 @@ ownership; no MCP session ID supplies authority.
 (14 primitives: **11 hot** + **3 cold**), operation names (including the
 transparent `sh` alias for `shell`), Rust parameter/result types, permissions,
 annotations, and descriptions. Typed `Reply` lives in `src/results.rs`,
-decoding lives in `src/normalize.rs`, lean wire formatting lives in
+decoding lives in `src/normalize/`, lean wire formatting lives in
 `src/format/`, and `Mutation::plan` / `Operation::dispatch` live in
 `src/engine/dispatch.rs`.
 
@@ -72,7 +72,7 @@ TOML (`MAX_EXTRACTED_SYMBOLS = 4096`, `MAX_AST_DEPTH = 64`,
 `PARSE_TIMEOUT = 1500ms`).
 
 - **`read`**: `outline: true` (single file or directory), `symbol: "..."`, `path#SymbolName`, `diff: true`, and `metadata_only: true`.
-- **`edit`**: `symbol` (single and `edits[]` batch), atomic multi-file `files[]` (`1..=25`), and Tier-3 Dedent unique matching (`src/files/edit/matching.rs`) restricted to brace-delimited languages (never indentation-sensitive languages like Python/YAML).
+- **`edit`**: `symbol` (single and `edits[]` batch), atomic multi-file `files[]` (`1..=25`), and Tier-3 Dedent unique matching (`src/files/edit/matching/`) restricted to brace-delimited languages (never indentation-sensitive languages like Python/YAML).
 - **`grep`**: `include_symbols: true` annotates each match with `enclosing_symbol` (capped at `MAX_SYMBOL_FILE_BYTES = 512 KiB`).
 
 ## Zero-privacy in-memory telemetry
@@ -99,21 +99,22 @@ credentials/tokens:
 
 Module layout:
 
-- `src/admin/`: `mod.rs` (router, ticket/cookie/CSRF/CSP middleware, `/api/state`, `/api/tasks/{id}/cancel`, `/api/terminals/{id}/close` accepting `p_*` or UUID), `credentials.rs`, `metrics.rs`
+- `src/admin/`: `mod.rs` (router, ticket/cookie/CSRF/CSP middleware, `/api/state`, `/api/tasks/{id}/cancel`, `/api/terminals/{id}/close` accepting `p_*` or UUID), `credentials/{mod,policy}.rs`, `metrics.rs`, `rate_limit.rs`
 - `src/audit/`: `mod.rs`, `telemetry.rs`
 - `src/cli/`: `args.rs`, `mod.rs`, `serve.rs`, `status.rs`, `token.rs`
-- `src/code_mode/`: `actor`, `common`, `host_bridge`, `js.rs` + `js/{01_guards,02_inputs,03_format,03_tools,04_async,05_base64}.js`, `mod`, `nested_call`, `output`, `quickjs_runtime/{convert,globals,mod}`, `runtime/{globals,mod,values}`, `schema/{mod,ts_render}`, `store`, `types`, `v8_init`, `wire_ts_contract_tests`, `worker/{child,mod,pool/{mod,spawn,transport},protocol}`, `tests/*`
+- `src/code_mode/`: `actor/{delivery,events,mod,payload}`, `backend`, `common`, `finished`, `host_bridge`, `js.rs` + `js/{01_guards,02_inputs,03_format,03_tools,04_async,05_base64}.js`, `mod`, `nested_call`, `output`, `quickjs_runtime/{convert,globals,mod}`, `runtime/{globals,mod,values}`, `schema/{mod,ts_render}`, `store`, `types`, `v8_init`, `wire_ts_contract_tests`, `worker/{child,mod,pool/{mod,spawn,transport},protocol}`, `tests/*`
 - `src/context/`: `conflict`, `mod`
-- `src/engine/`: `dispatch`, `files`, `info`, `mod`, `recover`, `schedule`, `shell`
-- `src/files/`: `cache`, `edit/{batch,matching,mod}`, `mod`, `read/{dir,mod,stream,views}`, `search/{grep,mod}`, `tests/*`
+- `src/engine/`: `dispatch`, `files/{delete_dir,mod}`, `info`, `mod`, `recover`, `schedule`, `shell`
+- `src/files/`: `cache/{lru,mod}`, `edit/{batch,matching/{mod,recovery},mod}`, `mod`, `read/{dir,mod,stream,views}`, `search/{grep/{mod,post,scan},mod}`, `tests/*`
 - `src/format/`: `files`, `mod`, `tasks`
 - `src/http/`: `middleware`, `mod`
 - `src/jobs/`: `mod`, `output`, `record`, `registry`, `store`, `streams`, `tests`
+- `src/normalize/`: `aliases`, `errors`, `mod`, `paths`, `tests`
 - `src/outline/`: `ast`, `mod`
 - `src/patch/`: `apply`, `hunk`, `mod`, `parse`, `unified`
 - `src/policy/`: `mod`, `windows`, `tests`
 - `src/process/`: `mod`, `pwsh_pool`, `sh/{live_tail,mod,unix,windows}`, `tunnel`
-- `src/terminal/`: `mod`, `protocol`, `queue`, `record`, `session/{io,mod,ops/{mod,read,send},setup}`
+- `src/terminal/`: `mod`, `protocol`, `queue`, `record`, `session/{io,mod,ops/{mod,read,send,wait},setup}`
 - `src/windows_pty/`: `conpty`, `mod`, `piped`
 - `web/`: `index.html`, `js/{01_state,02_api,03_credentials,04_metrics,05_operations,06_bootstrap}.js`, `css/{01_tokens,02_layout,03_components,04_metrics}.css`
 
@@ -125,7 +126,7 @@ Module layout:
 ## Durable tasks, file commits & persistent processes
 
 - `jobs` owns explicit task phases, caller-generated `operation_id` idempotency fingerprints (10,000-entry ledger), 4 workers, 32 active/queued global limit (8 per principal), and continuous output draining.
-- `files`/`patch`/`changes`/`journal` enforce SHA-256 optimistic concurrency (plus per-principal implicit `SnapshotCache` OCC in `src/files/cache.rs`), non-sharing Windows handles during commit, before-image journaling, and explicit guarded `recover`.
+- `files`/`patch`/`changes`/`journal` enforce SHA-256 optimistic concurrency (plus per-principal implicit `SnapshotCache` OCC in `src/files/cache/`), non-sharing Windows handles during commit, before-image journaling, and explicit guarded `recover`.
 - `terminal`/`terminal_output`/`windows_pty` manage persistent processes (`p_<uuid>`) in both piped (`pty: false`) and ConPTY (`pty: true`) modes via Microsoft's pinned ConPTY runtime (`scripts/prepare-windows-runtime.ps1`), kill-on-close Job Objects, a 1 MiB byte ring, and VT screen snapshots with `expected_screen` conflict checks.
 
 ## Authentication and deployment boundaries

@@ -441,10 +441,12 @@ async fn metrics_ring_buffer_cap_and_strict_privacy_sentinels() {
         "GET",
         "/api/metrics",
         None,
-        Some(&cookie),
-        Some(&session),
-        None,
-        None,
+        RequestHeaders {
+            cookie: Some(&cookie),
+            session: Some(&session),
+            csrf: None,
+            origin: None,
+        },
     )
     .await;
     assert_eq!(s, 200);
