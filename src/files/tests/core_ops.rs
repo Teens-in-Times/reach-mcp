@@ -879,15 +879,19 @@ fn v212_path_tail_shorthand_and_conflict_validation() {
     assert_eq!(big_tf.total_lines, 5);
     assert_eq!(big_tf.text, "1: l1\n2: l2\n3: l3\n4: l4\n5: l5");
 
-    // Literal file on disk named `app.log:-2` wins over tail shorthand parsing.
-    let literal = d.path().join("app.log:-2");
-    fs::write(&literal, "literal content\n").unwrap();
-    let lit_entry = read_one(d.path(), &tail_args, &policy).unwrap();
-    let ReadEntry::Text(lit_tf) = &lit_entry else {
-        panic!("expected Text for literal file, got {lit_entry:?}");
-    };
-    assert_eq!(lit_tf.text, "1: literal content");
-    fs::remove_file(&literal).unwrap();
+    // Literal file on disk named `app.log:-2` wins over tail shorthand parsing on Unix
+    // (on Windows NTFS, `app.log:-2` is an Alternate Data Stream blocked by Policy).
+    #[cfg(unix)]
+    {
+        let literal = d.path().join("app.log:-2");
+        fs::write(&literal, "literal content\n").unwrap();
+        let lit_entry = read_one(d.path(), &tail_args, &policy).unwrap();
+        let ReadEntry::Text(lit_tf) = &lit_entry else {
+            panic!("expected Text for literal file, got {lit_entry:?}");
+        };
+        assert_eq!(lit_tf.text, "1: literal content");
+        fs::remove_file(&literal).unwrap();
+    }
 
     // Explicit offset, tail:false, or limit with path:-N returns InvalidArguments.
     for bad in [
