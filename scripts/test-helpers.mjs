@@ -416,7 +416,7 @@ test("v2.0 Lean formatters match Rust wire shapes for read (text/outline/dir/unc
   const lean = (v) => formatLean(context, emittedText, v);
   assert.equal(lean(rText), "a.rs (0123456789abcdef)\nfn main() {}");
   const rUnch = await context.tools.read("unchanged.rs");
-  assert.equal(lean(rUnch), "unchanged.rs [unchanged 0123456789abcdef]");
+  assert.equal(lean(rUnch), "unchanged.rs [unchanged 0123456789abcdef; pass since_sha256 to diff against an earlier version]");
   const rOut = await context.tools.read("out.rs");
   assert.equal(lean(rOut), "out.rs [outline 0123456789abcdef]\nL12 fn foo: fn foo()");
   const rDir = await context.tools.read("src");
@@ -726,7 +726,8 @@ test("tools.help transparently forwards to help() even under global tampering", 
   const docAll = context.tools.help();
   assert.match(doc1, /tools\.read\(a\)/);
   assert.equal(doc2, doc1);
-  assert.match(docAll, /read: Read a file/);
+  assert.match(docAll, /Tools \(call via tools\.<name>\):/);
+  assert.match(docAll, /tools\.read: Read a file/);
 
   // Tampering globalThis.help must not break tools.help
   context.help = () => "TAMPERED";

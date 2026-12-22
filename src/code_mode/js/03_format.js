@@ -144,7 +144,7 @@
         return `${rPath} [diff${rSha ? ` ${rSha}` : ""}]\n${rDiff}`;
       }
       if (own(r, "unchanged") === true) {
-        return `${rPath} [unchanged${rSha ? ` ${rSha}` : ""}]`;
+        return `${rPath} [unchanged${rSha ? ` ${rSha}` : ""}; pass since_sha256 to diff against an earlier version]`;
       }
       if (own(r, "metadata_only") === true) {
         const meta = newArr();

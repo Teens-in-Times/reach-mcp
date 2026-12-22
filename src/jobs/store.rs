@@ -320,11 +320,20 @@ impl Jobs {
         ephemeral_evict: Vec<(Uuid, Arc<Task>)>,
         first_err: &mut Option<Failure>,
     ) -> HashSet<Uuid> {
-        // Directly reclaim ephemeral tasks: enqueue `cleanup_pending` and mark `Expired` /
-        // `recovery = false` BEFORE deleting from disk, then evict from memory on success.
+        // Directly reclaim ephemeral tasks: batch-enqueue `cleanup_pending` and mark `Expired` /
+        // `recovery = false` BEFORE deleting from disk, then batch-evict from memory on success.
         let mut just_failed = HashSet::new();
+        if ephemeral_evict.is_empty() {
+            return just_failed;
+        }
+        {
+            let mut pending = lock_or_recover(&self.cleanup_pending);
+            for (id, _) in &ephemeral_evict {
+                pending.insert(*id);
+            }
+        }
+        let mut succeeded_ids = Vec::with_capacity(ephemeral_evict.len());
         for (id, t) in ephemeral_evict {
-            lock_or_recover(&self.cleanup_pending).insert(id);
             {
                 let mut r = lock_or_recover(&t.record);
                 r.phase = Phase::Expired {};
@@ -337,14 +346,23 @@ impl Jobs {
                 remove_file_if_exists(&record_path)
             })();
             match res {
-                Ok(()) => {
-                    lock_or_recover(&self.cleanup_pending).remove(&id);
-                    lock_or_recover(&self.registry).tasks.remove(&id);
-                }
+                Ok(()) => succeeded_ids.push(id),
                 Err(e) => {
                     just_failed.insert(id);
                     first_err.get_or_insert(e);
                 }
+            }
+        }
+        if !succeeded_ids.is_empty() {
+            {
+                let mut pending = lock_or_recover(&self.cleanup_pending);
+                for id in &succeeded_ids {
+                    pending.remove(id);
+                }
+            }
+            let mut reg = lock_or_recover(&self.registry);
+            for id in &succeeded_ids {
+                reg.tasks.remove(id);
             }
         }
         just_failed
@@ -365,31 +383,58 @@ impl Jobs {
                 .filter(|id| !just_failed.contains(id))
                 .collect()
         };
+        if pending_ids.is_empty() {
+            return;
+        }
+        let ephemeral_ids: HashSet<Uuid> = {
+            let reg = lock_or_recover(&self.registry);
+            pending_ids
+                .iter()
+                .copied()
+                .filter(|id| {
+                    reg.tasks
+                        .get(id)
+                        .is_some_and(|t| !lock_or_recover(&t.record).caller_id)
+                })
+                .collect()
+        };
+        let mut removed_ids = Vec::with_capacity(pending_ids.len());
         for id in pending_ids {
             let res = (|| -> Result<()> {
                 self.remove_task_artifacts(id, true, true)?;
-                let is_ephemeral = lock_or_recover(&self.registry)
-                    .tasks
-                    .get(&id)
-                    .is_some_and(|t| !lock_or_recover(&t.record).caller_id);
-                if is_ephemeral {
+                if ephemeral_ids.contains(&id) {
                     let record_path = self.root.join(format!("{id}.json"));
                     remove_file_if_exists(&record_path)?;
-                    if let Some(t) = lock_or_recover(&self.registry).tasks.remove(&id) {
-                        lock_or_recover(&t.record).phase = Phase::Expired {};
-                        t.recovery.store(false, Ordering::Release);
-                        t.changed.notify_waiters();
-                    }
                 }
                 Ok(())
             })();
             match res {
-                Ok(()) => {
-                    lock_or_recover(&self.cleanup_pending).remove(&id);
-                }
+                Ok(()) => removed_ids.push(id),
                 Err(e) => {
                     first_err.get_or_insert(e);
                 }
+            }
+        }
+        if !removed_ids.is_empty() {
+            let mut to_notify = Vec::new();
+            {
+                let mut reg = lock_or_recover(&self.registry);
+                for &id in &removed_ids {
+                    if ephemeral_ids.contains(&id)
+                        && let Some(t) = reg.tasks.remove(&id)
+                    {
+                        lock_or_recover(&t.record).phase = Phase::Expired {};
+                        t.recovery.store(false, Ordering::Release);
+                        to_notify.push(t);
+                    }
+                }
+            }
+            for t in to_notify {
+                t.changed.notify_waiters();
+            }
+            let mut pending = lock_or_recover(&self.cleanup_pending);
+            for id in &removed_ids {
+                pending.remove(id);
             }
         }
     }

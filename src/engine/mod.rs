@@ -100,17 +100,9 @@ impl Hand {
         self.pwsh_pool.warm();
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
+    #[cfg(all(test, windows))]
     pub(crate) fn has_warm_shell_standby(&self) -> bool {
-        #[cfg(windows)]
-        {
-            self.pwsh_pool.has_standby()
-        }
-        #[cfg(not(windows))]
-        {
-            false
-        }
+        self.pwsh_pool.has_standby()
     }
 
     pub fn evict_idle_shell_pool(&self) {

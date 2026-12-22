@@ -1,0 +1,475 @@
+//! Piggyback context helpers that eliminate redundant follow-up Read round-trips:
+//! 1. Auto-attach bounded source snippets + short SHA-256 on non-zero `Shell` exits.
+//! 2. Build bounded, timed unified diffs on `Edit`/`Write` optimistic-concurrency conflicts when
+//!    the caller's expected snapshot is present in the principal+path-scoped `SnapshotCache`.
+mod conflict;
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+use conflict::MAX_CONFLICT_DIFF_BYTES;
+#[cfg(test)]
+pub use conflict::conflict_diff;
+pub use conflict::conflict_diff_canonical;
+
+use crate::{changes, files, policy::Policy};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write,
+    path::{Path, PathBuf},
+    sync::LazyLock,
+};
+
+const MAX_SNIPPETS: usize = 3;
+const MAX_CANDIDATES: usize = 64;
+const CONTEXT_RADIUS: usize = 3;
+const MAX_TOTAL_BYTES: usize = 1_500;
+const MAX_SNIPPET_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_LINE_CHARS: usize = 200;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ErrorSnippet {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub line: usize,
+    pub start_line: usize,
+    pub snippet: String,
+}
+
+static PATTERNS: LazyLock<[Regex; 8]> = LazyLock::new(|| {
+    [
+        // Python tracebacks: File "path/to/file.py", line 42
+        Regex::new(r#"File "([^"\r\n]+)", line (\d+)"#).expect("python error regex"),
+        // Node.js / ESM file:// URLs: `at file:///abs/path/file.mjs:12:5` or `at fn (file:///C:/path/file.mjs:12:5)`
+        Regex::new(r#"(?m)(?:^|[\s(>\["'])(file://(?:localhost)?/(?:[A-Za-z]:)?[^\s"':()<>|?*\[\]]+\.[A-Za-z0-9_]+):(\d+)(?::\d+)?"#)
+            .expect("file url error regex"),
+        // MSVC / MSBuild / TypeScript (`tsc`): path/to/file.ts(42,10) or file.cpp(42)
+        Regex::new(r#"(?m)(?:^|[\s(>\["'])((?:[A-Za-z]:[\\/])?[^\s"':()<>|?*\[\]]+\.[A-Za-z0-9_]+)\((\d+)(?:,\d+)?\)"#)
+            .expect("msvc error regex"),
+        // Rust / Go / TS (`tsc --pretty`) / JS / pytest / gcc / clang / ESLint: `--> path:42:10` or `path:42`
+        Regex::new(r#"(?m)(?:^|[\s(>\["']|-->\s*)((?:[A-Za-z]:[\\/])?[^\s"':()<>|?*\[\]]+\.[A-Za-z0-9_]+):(\d+)(?::\d+)?"#)
+            .expect("colon error regex"),
+        // MSVC / MSBuild / TS absolute paths with single-space segments
+        Regex::new(r#"(?m)(?:^|[\s(>\["'])((?:[A-Za-z]:[\\/]|/)[^\s"':()<>|?*\[\]]+(?: [^\s"':()<>|?*\[\]]+)+\.[A-Za-z0-9_]+)\((\d+)(?:,\d+)?\)"#)
+            .expect("msvc abs spaced error regex"),
+        // MSVC / MSBuild / TS relative paths with single-space segments (anchored)
+        Regex::new(r#"(?m)(?:^[ \t]*|[:(\["'][ \t]*)([^\s"':()<>|?*\[\]]+(?: [^\s"':()<>|?*\[\]]+)+\.[A-Za-z0-9_]+)\((\d+)(?:,\d+)?\)"#)
+            .expect("msvc rel spaced error regex"),
+        // Colon absolute paths with single-space segments
+        Regex::new(r#"(?m)(?:^|[\s(>\["']|-->[ \t]*)((?:[A-Za-z]:[\\/]|/)[^\s"':()<>|?*\[\]]+(?: [^\s"':()<>|?*\[\]]+)+\.[A-Za-z0-9_]+):(\d+)(?::\d+)?"#)
+            .expect("colon abs spaced error regex"),
+        // Colon relative paths with single-space segments (anchored, including Node.js `at <path>:line:col`)
+        Regex::new(r#"(?m)(?:^[ \t]*|-->[ \t]*|[:(\["'][ \t]*|\bat[ \t]+)([^\s"':()<>|?*\[\]]+(?: [^\s"':()<>|?*\[\]]+)+\.[A-Za-z0-9_]+):(\d+)(?::\d+)?"#)
+            .expect("colon rel spaced error regex"),
+    ]
+});
+
+const POSIX_TOOLS: &[&str] = &[
+    "rg", "fd", "jq", "grep", "sed", "awk", "find", "cat", "head", "tail", "wc", "cut", "sort",
+    "uniq", "xargs", "tr", "tee", "diff", "patch", "which",
+];
+
+static ENV_ASSIGN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^[A-Za-z_][A-Za-z0-9_]*="#).expect("env assign regex"));
+
+static PS_TERM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)the term '([^'\r\n]+)' is not recognized"#).expect("ps term regex")
+});
+
+static CMD_NOT_RECOGNIZED_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)['"]([^'"\r\n]+)['"] is not recognized as an internal or external command"#)
+        .expect("cmd not recognized regex")
+});
+
+static POSIX_CMD_NOT_FOUND_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?im)(?:^|:\s*)([A-Za-z0-9_./\\-]+):\s*command not found\b"#)
+        .expect("posix command not found regex")
+});
+
+static POSIX_BARE_NOT_FOUND_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?im)^(?:(?:[A-Za-z]:)?[A-Za-z0-9_./\\-]*[/\\])?(?:sh|dash|ash|zsh|bash)(?:\.exe)?:(?:[^\r\n:]*:)*\s*([A-Za-z0-9_./\\-]+):\s*not found\b"#)
+        .expect("posix bare not found regex")
+});
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_path(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_owned();
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_owned())
+}
+
+fn normalize_raw_path(raw: &str) -> String {
+    if let Some(rest) = raw
+        .strip_prefix("file://localhost/")
+        .or_else(|| raw.strip_prefix("file:///"))
+    {
+        let decoded = percent_decode_path(rest);
+        let bytes = decoded.as_bytes();
+        // Windows drive URL: `file:///C:/path/file.mjs` -> `C:/path/file.mjs`
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            decoded
+        } else {
+            format!("/{decoded}")
+        }
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn find_posix_tool(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'');
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let base = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".EXE"))
+        .unwrap_or(base);
+    POSIX_TOOLS
+        .iter()
+        .copied()
+        .find(|&tool| tool.eq_ignore_ascii_case(base))
+}
+
+fn first_command_token(command: &str) -> Option<&str> {
+    let trimmed = command.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next()
+    } else if let Some(rest) = trimmed.strip_prefix('\'') {
+        rest.split('\'').next()
+    } else {
+        trimmed
+            .split(|c: char| c.is_whitespace() || matches!(c, '|' | ';' | '&'))
+            .next()
+    }
+}
+
+/// Deterministically diagnose high-confidence cross-shell syntax misuse or missing POSIX tools.
+/// Returns `None` on zero/missing exit codes or whenever confidence is not high.
+pub fn diagnose_shell_error(
+    shell: Option<crate::ShellKind>,
+    command: Option<&str>,
+    exit_code: Option<i32>,
+    stderr: &str,
+) -> Option<String> {
+    let code = exit_code?;
+    if code == 0 || stderr.trim().is_empty() {
+        return None;
+    }
+    let stderr_lower = stderr.to_ascii_lowercase();
+
+    // 1. PowerShell 5.1 does not support `&&` / `||` statement separators.
+    if stderr_lower.contains("the token '&&' is not a valid statement separator")
+        || stderr_lower.contains("the token '||' is not a valid statement separator")
+        || stderr_lower.contains("is not a valid statement separator in this version")
+    {
+        let token = if stderr_lower.contains("'||'") && !stderr_lower.contains("'&&'") {
+            "||"
+        } else {
+            "&&"
+        };
+        return Some(format!(
+            "PowerShell 5.1 does not support '{token}'; use ';' or set shell: \"pwsh\" / \"bash\"."
+        ));
+    }
+
+    // 2. PowerShell reserves `<` and `<<` input redirection operators.
+    if stderr_lower.contains("the '<' operator is reserved for future use")
+        || stderr_lower.contains("the '<<' operator is reserved for future use")
+    {
+        return Some(
+            "PowerShell reserves '<'/'<<' redirection; pass stdin: \"...\" or set shell: \"bash\"."
+                .to_owned(),
+        );
+    }
+
+    // 3. PowerShell does not support POSIX leading `VAR=val cmd` environment assignment.
+    let ps_not_found = stderr_lower.contains("is not recognized as the name of a cmdlet")
+        || stderr.contains("CommandNotFoundException");
+    let is_ps_shell = matches!(
+        shell,
+        Some(crate::ShellKind::Powershell | crate::ShellKind::Pwsh)
+    );
+    if !matches!(shell, Some(crate::ShellKind::Bash | crate::ShellKind::Cmd))
+        && (ps_not_found || (is_ps_shell && stderr_lower.contains("is not recognized")))
+    {
+        let term_is_env_assign = PS_TERM_RE
+            .captures_iter(stderr)
+            .filter_map(|c| c.get(1))
+            .any(|m| ENV_ASSIGN_RE.is_match(m.as_str().trim()));
+        let cmd_starts_env_assign = command.is_some_and(|c| ENV_ASSIGN_RE.is_match(c.trim_start()));
+        if term_is_env_assign || cmd_starts_env_assign {
+            return Some(
+                "PowerShell does not support POSIX 'VAR=val cmd' syntax; pass env: { ... } or set shell: \"bash\"."
+                    .to_owned(),
+            );
+        }
+    }
+
+    // 3b. PowerShell aliases `rm` to `Remove-Item`, where POSIX `-f`/`-rf` fails parameter binding.
+    if !matches!(shell, Some(crate::ShellKind::Bash | crate::ShellKind::Cmd))
+        && (stderr_lower.contains("a parameter cannot be found that matches parameter name")
+            || (stderr_lower.contains("parameter name") && stderr_lower.contains("is ambiguous")))
+        && (stderr_lower.contains("remove-item")
+            || command.is_some_and(|c| {
+                c.split_whitespace()
+                    .any(|tok| tok.eq_ignore_ascii_case("rm"))
+            }))
+    {
+        return Some(
+            "PowerShell aliases 'rm' to Remove-Item (not POSIX rm); use tools.delete, argv, or shell: \"bash\"."
+                .to_owned(),
+        );
+    }
+
+    // 4. Missing common POSIX CLI tools (`CommandNotFound`).
+    let has_not_found_marker = stderr_lower.contains("is not recognized")
+        || stderr.contains("CommandNotFoundException")
+        || stderr_lower.contains("not found");
+    if has_not_found_marker {
+        let find_in_regex = |re: &Regex| {
+            re.captures_iter(stderr)
+                .filter_map(|c| c.get(1))
+                .find_map(|m| find_posix_tool(m.as_str()))
+        };
+        let is_single_command = |cmd: &str| {
+            !cmd.contains('|') && !cmd.contains("&&") && !cmd.contains("||") && !cmd.contains(';')
+        };
+        let found_cmd = find_in_regex(&PS_TERM_RE)
+            .or_else(|| find_in_regex(&CMD_NOT_RECOGNIZED_RE))
+            .or_else(|| find_in_regex(&POSIX_CMD_NOT_FOUND_RE))
+            .or_else(|| find_in_regex(&POSIX_BARE_NOT_FOUND_RE))
+            .or_else(|| {
+                if stderr_lower.contains("is not recognized")
+                    || stderr.contains("CommandNotFoundException")
+                    || stderr_lower.contains("command not found")
+                {
+                    command
+                        .filter(|c| is_single_command(c))
+                        .and_then(first_command_token)
+                        .and_then(find_posix_tool)
+                } else {
+                    None
+                }
+            });
+
+        if let Some(cmd) = found_cmd {
+            return Some(if matches!(shell, Some(crate::ShellKind::Bash)) {
+                format!(
+                    "'{cmd}' was not found; consider built-in tools.grep/tools.glob or JS processing."
+                )
+            } else {
+                format!(
+                    "'{cmd}' was not found; consider built-in tools.grep/tools.glob, JS processing, or shell: \"bash\"."
+                )
+            });
+        }
+    }
+
+    None
+}
+
+fn collect_candidate_locations(
+    stdout: &str,
+    stderr: &str,
+    stdout_tail: Option<&str>,
+    stderr_tail: Option<&str>,
+) -> Vec<(String, usize)> {
+    let mut locations: Vec<(String, usize)> = Vec::new();
+    let mut seen_raw: HashSet<(String, usize)> = HashSet::new();
+
+    // Prefer stderr (tail first if truncated, since final errors appear there), then stdout.
+    let sources = [
+        stderr_tail.unwrap_or(""),
+        stderr,
+        stdout_tail.unwrap_or(""),
+        stdout,
+    ];
+    for text in sources {
+        if text.is_empty() || locations.len() >= MAX_CANDIDATES {
+            continue;
+        }
+        let mut found: Vec<(usize, String, usize)> = Vec::new();
+        for re in PATTERNS.iter() {
+            for cap in re.captures_iter(text) {
+                let Some(m) = cap.get(0) else { continue };
+                let raw_path = normalize_raw_path(cap[1].trim());
+                let Ok(line) = cap[2].parse::<usize>() else {
+                    continue;
+                };
+                if line == 0 || raw_path.is_empty() || raw_path.len() > 260 {
+                    continue;
+                }
+                found.push((m.start(), raw_path, line));
+            }
+        }
+        found.sort_by_key(|(pos, _, _)| *pos);
+        for (_, raw_path, line) in found {
+            let key = (raw_path, line);
+            if seen_raw.insert(key.clone()) {
+                locations.push(key);
+            }
+            if locations.len() >= MAX_CANDIDATES {
+                break;
+            }
+        }
+    }
+    locations
+}
+
+fn load_snippet_source(canon: &Path) -> Option<(String, String)> {
+    let meta = std::fs::metadata(canon).ok()?;
+    if !meta.is_file() || meta.len() > MAX_SNIPPET_FILE_BYTES {
+        return None;
+    }
+    let bytes = changes::bytes(canon).ok()??;
+    let text = changes::text(&bytes).ok()?;
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text).to_owned();
+    let full_hash = files::hash(&bytes);
+    let short = changes::wire_hash(&full_hash).to_owned();
+    Some((body, short))
+}
+
+fn format_snippet_window(body: &str, line: usize) -> Option<(usize, String)> {
+    let lines: Vec<&str> = body.lines().collect();
+    if lines.is_empty() || line > lines.len() {
+        return None;
+    }
+    let start = line.saturating_sub(CONTEXT_RADIUS + 1);
+    let end = (line + CONTEXT_RADIUS).min(lines.len());
+    let mut snippet = String::new();
+    for (idx, content) in lines[start..end].iter().enumerate() {
+        let lineno = start + idx + 1;
+        let marker = if lineno == line { '>' } else { ' ' };
+        let (shown, trunc) = crate::util::truncate_chars(content, MAX_LINE_CHARS);
+        let suffix = if trunc { "..." } else { "" };
+        let _ = writeln!(snippet, "{marker} {lineno:>4} | {shown}{suffix}");
+    }
+    Some((start + 1, snippet.trim_end_matches('\n').to_string()))
+}
+
+/// Extract up to 3 bounded, policy-checked source snippets referenced by a failed command's
+/// stderr/stdout. Strictly enforces `policy.check` (granted roots & protected paths) and caps
+/// per-file reads to 2 MiB.
+pub fn extract_error_context(
+    cwd: &Path,
+    policy: &Policy,
+    stdout: &str,
+    stderr: &str,
+    stdout_tail: Option<&str>,
+    stderr_tail: Option<&str>,
+) -> Vec<ErrorSnippet> {
+    let locations = collect_candidate_locations(stdout, stderr, stdout_tail, stderr_tail);
+
+    let mut out = Vec::new();
+    let mut seen_canon: HashSet<(PathBuf, usize)> = HashSet::new();
+    let mut file_cache: HashMap<PathBuf, Option<(String, String)>> = HashMap::new();
+    let mut used_bytes = 0usize;
+    let canon_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+
+    for (raw_path, line) in locations {
+        if out.len() >= MAX_SNIPPETS || used_bytes >= MAX_TOTAL_BYTES {
+            break;
+        }
+        let candidate = files::resolve(cwd, &raw_path);
+        let Ok(canon) = policy.check_canonical(&candidate) else {
+            continue;
+        };
+        if !seen_canon.insert((canon.clone(), line)) {
+            continue;
+        }
+        let cached = file_cache
+            .entry(canon.clone())
+            .or_insert_with(|| load_snippet_source(&canon));
+        let Some((body, short)) = cached.as_ref() else {
+            continue;
+        };
+        let Some((start_line, mut snippet)) = format_snippet_window(body, line) else {
+            continue;
+        };
+        let path_wire = files::wire_path(&canon_cwd, &canon);
+        let path_json_len = json_escaped_len(&path_wire.to_string_lossy());
+        let meta_overhead = path_json_len + short.len() + 64;
+        if out.is_empty() && json_escaped_len(&snippet) + meta_overhead > MAX_TOTAL_BYTES {
+            let cap = MAX_TOTAL_BYTES.saturating_sub(meta_overhead);
+            snippet = truncate_json_bytes_with_ellipsis(&snippet, cap);
+        }
+        let entry_cost = json_escaped_len(&snippet) + meta_overhead;
+        if used_bytes + entry_cost > MAX_TOTAL_BYTES {
+            continue;
+        }
+        used_bytes += entry_cost;
+        out.push(ErrorSnippet {
+            path: path_wire,
+            sha256: short.clone(),
+            line,
+            start_line,
+            snippet,
+        });
+    }
+    out
+}
+
+fn json_escaped_len(s: &str) -> usize {
+    let mut len = 2usize; // surrounding quotes
+    for ch in s.chars() {
+        len += match ch {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        };
+    }
+    len
+}
+
+fn truncate_json_bytes_with_ellipsis(s: &str, max_json_bytes: usize) -> String {
+    if json_escaped_len(s) <= max_json_bytes {
+        return s.to_owned();
+    }
+    if max_json_bytes <= 5 {
+        return String::new();
+    }
+    let budget = max_json_bytes.saturating_sub(5); // quotes (2) + "..." (3)
+    let mut used = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let ch_len = match ch {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        };
+        if used + ch_len > budget {
+            break;
+        }
+        used += ch_len;
+        end = idx + ch.len_utf8();
+    }
+    format!("{}...", &s[..end])
+}

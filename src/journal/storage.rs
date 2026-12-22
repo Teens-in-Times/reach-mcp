@@ -123,9 +123,11 @@ fn ensure_dir_on_not_found<T>(
     }
 }
 
-fn build_entry_and_hashes(change: &Change, inline_before: bool) -> Result<(Entry, HashPair)> {
-    let b_hash = change.before.as_deref().map(hash);
-    let a_hash = change.after.as_deref().map(hash);
+fn build_entry_with_hashes(
+    change: &Change,
+    pair: HashPair,
+    inline_before: bool,
+) -> Result<(Entry, HashPair)> {
     let before_inline = if inline_before {
         match change.before.as_deref() {
             Some(b) => Some(changes::text(b)?.to_owned()),
@@ -134,10 +136,12 @@ fn build_entry_and_hashes(change: &Change, inline_before: bool) -> Result<(Entry
     } else {
         None
     };
-    let before = b_hash
+    let before = pair
+        .0
         .as_ref()
         .map_or(Version::Absent, |s| Version::Present { sha256: s.clone() });
-    let proposed = a_hash
+    let proposed = pair
+        .1
         .as_ref()
         .map_or(Version::Absent, |s| Version::Present { sha256: s.clone() });
     Ok((
@@ -147,8 +151,16 @@ fn build_entry_and_hashes(change: &Change, inline_before: bool) -> Result<(Entry
             proposed,
             before_inline,
         },
-        (b_hash, a_hash),
+        pair,
     ))
+}
+
+fn build_entry_and_hashes(change: &Change, inline_before: bool) -> Result<(Entry, HashPair)> {
+    let pair = (
+        change.before.as_deref().map(hash),
+        change.after.as_deref().map(hash),
+    );
+    build_entry_with_hashes(change, pair, inline_before)
 }
 
 #[cfg(unix)]
@@ -296,13 +308,18 @@ fn write_flat_manifest(root: &Path, id: Uuid, line: &[u8], strict: bool) -> Resu
     Ok(append_handle)
 }
 
+enum FlatAttempt {
+    Ready(Box<PreparedJournal>),
+    Fallback(Option<Vec<HashPair>>),
+}
+
 fn try_prepare_flat(
     root: &Path,
     id: Uuid,
     owner: &str,
     changes: &[Change],
     strict: bool,
-) -> Result<Option<PreparedJournal>> {
+) -> Result<FlatAttempt> {
     let total_before: usize = changes
         .iter()
         .map(|c| c.before.as_ref().map_or(0, Vec::len))
@@ -314,7 +331,7 @@ fn try_prepare_flat(
                 .is_none_or(|b| b.len() <= INLINE_BEFORE_FILE_LIMIT)
         });
     if !can_inline {
-        return Ok(None);
+        return Ok(FlatAttempt::Fallback(None));
     }
 
     let mut files = Vec::with_capacity(changes.len());
@@ -335,17 +352,17 @@ fn try_prepare_flat(
     // Fall back to directory-backed `{id}/{i}.before` when JSON escaping inflates the
     // manifest past half the reader cap, preventing unreadable >2 MiB flat manifests.
     if line.len() > MAX_MANIFEST_BYTES / 2 {
-        return Ok(None);
+        return Ok(FlatAttempt::Fallback(Some(hashes)));
     }
     let f = write_flat_manifest(root, id, &line, strict)?;
     let len = line.len() as u64;
-    Ok(Some(PreparedJournal {
+    Ok(FlatAttempt::Ready(Box::new(PreparedJournal {
         manifest: m,
         hashes,
         handle: Some(f),
         disk_bytes: len,
         manifest_len: len,
-    }))
+    })))
 }
 
 fn prepare_directory(
@@ -354,6 +371,7 @@ fn prepare_directory(
     owner: &str,
     changes: &[Change],
     strict: bool,
+    precomputed_hashes: Option<Vec<HashPair>>,
 ) -> Result<PreparedJournal> {
     struct DirCleanupGuard(Option<PathBuf>);
     impl Drop for DirCleanupGuard {
@@ -368,6 +386,7 @@ fn prepare_directory(
     let mut dir_guard = DirCleanupGuard(Some(directory.clone()));
     let mut files = Vec::with_capacity(changes.len());
     let mut hashes = Vec::with_capacity(changes.len());
+    let mut pre_iter = precomputed_hashes.into_iter().flatten();
     let mut disk_bytes = 0u64;
     for (i, c) in changes.iter().enumerate() {
         if let Some(b) = &c.before {
@@ -381,7 +400,10 @@ fn prepare_directory(
             }
             disk_bytes += b.len() as u64;
         }
-        let (entry, pair) = build_entry_and_hashes(c, false)?;
+        let (entry, pair) = match pre_iter.next() {
+            Some(existing) => build_entry_with_hashes(c, existing, false)?,
+            None => build_entry_and_hashes(c, false)?,
+        };
         hashes.push(pair);
         files.push(entry);
     }
@@ -412,10 +434,11 @@ pub(super) fn prepare_inner(
     durability: Durability,
 ) -> Result<PreparedJournal> {
     let strict = durability.is_strict();
-    if let Some(prepared) = try_prepare_flat(root, id, owner, changes, strict)? {
-        return Ok(prepared);
-    }
-    prepare_directory(root, id, owner, changes, strict)
+    let precomputed = match try_prepare_flat(root, id, owner, changes, strict)? {
+        FlatAttempt::Ready(prepared) => return Ok(*prepared),
+        FlatAttempt::Fallback(hashes) => hashes,
+    };
+    prepare_directory(root, id, owner, changes, strict, precomputed)
 }
 
 #[cfg(test)]

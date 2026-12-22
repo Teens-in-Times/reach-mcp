@@ -259,8 +259,13 @@ impl CellActor {
                         self.record_terminal_outcome(term_status, truncated);
                         return true;
                     }
-                    Err(_) => {
-                        self.rollback_pending_spill(pending_spill, raw_items, runtime_truncated);
+                    Err(failed) => {
+                        self.rollback_pending_spill(
+                            pending_spill,
+                            raw_items,
+                            failed,
+                            runtime_truncated,
+                        );
                     }
                 }
             }
@@ -288,8 +293,13 @@ impl CellActor {
                     tel.record_cell_output_bytes((bytes) as u64);
                     tel.record_cell_outcome(CellOutcome::Yielded, truncated);
                 }
-                Err(_) => {
-                    self.rollback_pending_spill(pending_spill, raw_items, runtime_truncated);
+                Err(failed) => {
+                    self.rollback_pending_spill(
+                        pending_spill,
+                        raw_items,
+                        failed,
+                        runtime_truncated,
+                    );
                 }
             }
         }

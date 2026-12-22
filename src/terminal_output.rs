@@ -1,8 +1,5 @@
 //! A continuously drained, bounded PTY stream and a real VT screen model.
-use crate::{
-    error::{Code, Failure, Result},
-    util::hash,
-};
+use crate::error::{Code, Failure, Result};
 use base64::Engine;
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -149,21 +146,30 @@ impl Output {
         if let Some(version) = &self.version_cache {
             return version.clone();
         }
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+        struct HashWriter(Sha256);
+        impl std::fmt::Write for HashWriter {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                self.0.update(s.as_bytes());
+                Ok(())
+            }
+        }
         let s = self.parser.screen();
         let (rows, cols) = s.size();
-        let version = hash(
-            format!(
-                "{}:{}:{:?}:{}:{}:{}:{}",
-                rows,
-                cols,
-                s.cursor_position(),
-                s.alternate_screen(),
-                s.hide_cursor(),
-                s.scrollback_len(),
-                s.contents()
-            )
-            .as_bytes(),
+        let mut hw = HashWriter(Sha256::new());
+        let _ = write!(
+            hw,
+            "{}:{}:{:?}:{}:{}:{}:",
+            rows,
+            cols,
+            s.cursor_position(),
+            s.alternate_screen(),
+            s.hide_cursor(),
+            s.scrollback_len(),
         );
+        hw.0.update(s.contents().as_bytes());
+        let version = format!("{:x}", hw.0.finalize());
         self.version_cache = Some(version.clone());
         version
     }
@@ -210,32 +216,30 @@ impl Output {
             });
         }
         let skip = (actual - self.start) as usize;
-        let b: Vec<_> = self.bytes.iter().skip(skip).take(limit).copied().collect();
+        let avail = self.bytes.len().saturating_sub(skip);
+        let take = limit.min(avail);
+        let mut b = Vec::with_capacity(take);
+        copy_deque_range(&self.bytes, skip, take, &mut b);
         let (text, data_base64, consumed) = match encoding {
             crate::types::OutputEncoding::Text => {
                 let more_follows = actual + (b.len() as u64) < self.end;
-                let mut extended: Option<Vec<u8>> = None;
                 let slice = if (more_follows && b.len() > 3) || allow_defer_utf8_tail {
-                    let trimmed = crate::jobs::trim_incomplete_utf8_tail(&b);
-                    if trimmed.is_empty() && more_follows {
+                    let trimmed_len = crate::jobs::trim_incomplete_utf8_tail(&b).len();
+                    if trimmed_len == 0 && more_follows {
                         // Limit (< 4) split a multi-byte UTF-8 sequence that is already complete
                         // in the ring; extend by up to 3 bytes so the cursor cannot stall.
-                        let ext: Vec<u8> = self
-                            .bytes
-                            .iter()
-                            .skip(skip)
-                            .take(limit.saturating_add(3))
-                            .copied()
-                            .collect();
-                        let ext_ref = extended.insert(ext);
-                        let ext_trimmed = crate::jobs::trim_incomplete_utf8_tail(ext_ref);
+                        let extra = avail.saturating_sub(b.len()).min(3);
+                        if extra > 0 {
+                            copy_deque_range(&self.bytes, skip + b.len(), extra, &mut b);
+                        }
+                        let ext_trimmed = crate::jobs::trim_incomplete_utf8_tail(&b);
                         if !ext_trimmed.is_empty() {
                             ext_trimmed
                         } else {
-                            trimmed
+                            &b[..trimmed_len]
                         }
                     } else {
-                        trimmed
+                        &b[..trimmed_len]
                     }
                 } else {
                     b.as_slice()
@@ -306,7 +310,10 @@ impl Output {
         scrollback_lines: u16,
     ) -> Result<Option<Screen>> {
         let version = self.screen_version();
-        let (rows, cols, cursor, cursor_visible, alternate_screen, all) = {
+        let mut lines = Vec::new();
+        let mut budget = 32000usize;
+        let mut next = start_row;
+        let (rows, cols, cursor, cursor_visible, alternate_screen) = {
             let s = self.parser.screen();
             let (rows, cols) = s.size();
             if start_row >= rows.get() {
@@ -315,30 +322,26 @@ impl Output {
             if since == Some(version.as_str()) {
                 return Ok(None);
             }
+            for line in s
+                .rows(0, cols.get())
+                .skip(start_row as usize)
+                .take(max_rows as usize)
+            {
+                if line.len() > budget {
+                    break;
+                }
+                budget -= line.len();
+                lines.push(line);
+                next += 1;
+            }
             (
                 rows.get(),
                 cols.get(),
                 s.cursor_position(),
                 !s.hide_cursor(),
                 s.alternate_screen(),
-                s.rows(0, cols.get()).collect::<Vec<_>>(),
             )
         };
-        let mut lines = Vec::new();
-        let mut budget = 32000usize;
-        let mut next = start_row;
-        for line in all
-            .into_iter()
-            .skip(start_row as usize)
-            .take(max_rows as usize)
-        {
-            if line.len() > budget {
-                break;
-            }
-            budget -= line.len();
-            lines.push(line);
-            next += 1;
-        }
         let scrollback = if scrollback_lines > 0 && !alternate_screen {
             self.collect_scrollback(rows, cols, scrollback_lines)
         } else {
@@ -356,6 +359,24 @@ impl Output {
             next_row: (next < rows).then_some(next),
             scrollback,
         }))
+    }
+}
+
+fn copy_deque_range(q: &VecDeque<u8>, start: usize, len: usize, out: &mut Vec<u8>) {
+    if len == 0 || start >= q.len() {
+        return;
+    }
+    let end = start.saturating_add(len).min(q.len());
+    let (front, back) = q.as_slices();
+    let front_len = front.len();
+    if start < front_len {
+        let f_end = end.min(front_len);
+        out.extend_from_slice(&front[start..f_end]);
+        if end > front_len {
+            out.extend_from_slice(&back[..end - front_len]);
+        }
+    } else {
+        out.extend_from_slice(&back[start - front_len..end - front_len]);
     }
 }
 #[cfg(test)]

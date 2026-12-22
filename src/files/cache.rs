@@ -61,13 +61,8 @@ pub struct CachedSnapshot {
 }
 
 impl CachedSnapshot {
-    /// Analyze raw UTF-8 bytes in a single SIMD pass (encoding + line endings + line start offsets).
-    pub fn from_utf8_bytes(
-        bytes: Vec<u8>,
-        precomputed_sha: Option<String>,
-        stamp: Option<FileStamp>,
-    ) -> Result<Self, Failure> {
-        let full_text = crate::changes::text(&bytes)?;
+    fn analyze_utf8(bytes: &[u8]) -> Result<(Encoding, LineEndings, usize, Vec<u32>), Failure> {
+        let full_text = crate::changes::text(bytes)?;
         let (encoding, body_text) = if let Some(stripped) = full_text.strip_prefix('\u{feff}') {
             (Encoding::Utf8Bom, stripped)
         } else {
@@ -104,21 +99,45 @@ impl CachedSnapshot {
             }
         }
         let total_lines = line_offsets.len();
+        Ok((
+            encoding,
+            LineEndings { lf, crlf, lone_cr },
+            total_lines,
+            line_offsets,
+        ))
+    }
+
+    /// Analyze raw UTF-8 bytes in a single SIMD pass (encoding + line endings + line start offsets).
+    pub fn from_utf8_bytes(
+        bytes: Vec<u8>,
+        precomputed_sha: Option<String>,
+        stamp: Option<FileStamp>,
+    ) -> Result<Self, Failure> {
+        let (encoding, line_endings, total_lines, line_offsets) = Self::analyze_utf8(&bytes)?;
         let sha256 = precomputed_sha.unwrap_or_else(|| hash(&bytes));
         Ok(Self {
             bytes: Arc::from(bytes),
             sha256,
             stamp,
             encoding,
-            line_endings: LineEndings { lf, crlf, lone_cr },
+            line_endings,
             total_lines,
             line_offsets,
         })
     }
 
     fn from_raw_bytes(bytes: Vec<u8>, sha256: String, stamp: Option<FileStamp>) -> Self {
-        if let Ok(snap) = Self::from_utf8_bytes(bytes.clone(), Some(sha256.clone()), stamp) {
-            return snap;
+        if let Ok((encoding, line_endings, total_lines, line_offsets)) = Self::analyze_utf8(&bytes)
+        {
+            return Self {
+                bytes: Arc::from(bytes),
+                sha256,
+                stamp,
+                encoding,
+                line_endings,
+                total_lines,
+                line_offsets,
+            };
         }
         Self {
             bytes: Arc::from(bytes),
@@ -136,7 +155,10 @@ impl CachedSnapshot {
     }
 
     pub fn mem_bytes(&self) -> usize {
-        self.bytes.len() + self.line_offsets.len() * std::mem::size_of::<u32>()
+        self.bytes.len()
+            + self.sha256.capacity()
+            + self.line_offsets.capacity() * std::mem::size_of::<u32>()
+            + 128
     }
 }
 
@@ -204,6 +226,11 @@ impl<K, V, const MAX_ENTRIES: usize, const MAX_BYTES: usize>
         evicted_keys
     }
 }
+struct LatestEntry {
+    sha256: String,
+    prev_sha256: Option<String>,
+    seq: u64,
+}
 #[derive(Default)]
 pub(super) struct SnapshotState {
     entries: BoundedLru<
@@ -212,9 +239,9 @@ pub(super) struct SnapshotState {
         { SnapshotCache::MAX_ENTRIES },
         { SnapshotCache::MAX_TOTAL_BYTES },
     >,
-    /// Most-recent `(64-hex SHA-256, monotonic_seq)` read or written per `owner -> normalized_canon_path`.
-    /// Strictly isolated by `owner` (`principal.id`) for automatic implicit OCC protection.
-    latest: std::collections::HashMap<String, std::collections::HashMap<PathBuf, (String, u64)>>,
+    /// Most-recent `(sha256, prev_sha256, monotonic_seq)` read or written per `owner -> normalized_canon_path`.
+    /// Strictly isolated by `owner` (`principal.id`) for automatic implicit OCC protection and auto-diff.
+    latest: std::collections::HashMap<String, std::collections::HashMap<PathBuf, LatestEntry>>,
     owner_last_active: std::collections::HashMap<String, u64>,
     latest_seq: u64,
     outlines: BoundedLru<
@@ -246,7 +273,13 @@ impl SnapshotState {
         }
     }
 
-    fn set_latest_locked(&mut self, owner: &str, key_path: PathBuf, sha256: String) {
+    fn set_latest_locked(
+        &mut self,
+        owner: &str,
+        key_path: PathBuf,
+        sha256: String,
+        record_prev: bool,
+    ) {
         let seq = self.next_seq();
         if !self.latest.contains_key(owner) && self.latest.len() >= SnapshotCache::MAX_OWNERS {
             let victim = self
@@ -286,14 +319,34 @@ impl SnapshotState {
             let victim = owner_map
                 .iter()
                 .filter(|(p, _)| !live_paths.contains(p.as_path()))
-                .min_by_key(|(_, (_, s))| *s)
-                .or_else(|| owner_map.iter().min_by_key(|(_, (_, s))| *s))
+                .min_by_key(|(_, e)| e.seq)
+                .or_else(|| owner_map.iter().min_by_key(|(_, e)| e.seq))
                 .map(|(p, _)| p.clone());
             if let Some(v) = victim {
                 owner_map.remove(&v);
             }
         }
-        owner_map.insert(key_path, (sha256, seq));
+        let prev_sha256 = if record_prev {
+            if let Some(old) = owner_map.get(&key_path) {
+                if old.sha256 != sha256 {
+                    Some(old.sha256.clone())
+                } else {
+                    old.prev_sha256.clone()
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        owner_map.insert(
+            key_path,
+            LatestEntry {
+                sha256,
+                prev_sha256,
+                seq,
+            },
+        );
     }
 
     fn remove_owner_latest_locked(&mut self, owner: &str, key_path: &Path) {
@@ -414,7 +467,7 @@ impl SnapshotCache {
             SnapshotEntry { snap, stamp },
             |entry| entry.snap.mem_bytes(),
         );
-        st.set_latest_locked(owner, key_path, sha256);
+        st.set_latest_locked(owner, key_path, sha256, false);
     }
 
     /// Return the most-recent full 64-hex SHA-256 read or written by `owner` for `canon_path`.
@@ -422,14 +475,31 @@ impl SnapshotCache {
     pub fn latest_sha256_canonical(&self, owner: &str, canon_path: &Path) -> Option<String> {
         let key_path = normalize_cache_path(canon_path);
         let mut st = crate::util::lock_reset_on_poison(&self.inner);
-        let sha = st
-            .latest
-            .get(owner)?
-            .get(&key_path)
-            .map(|(sha, _)| sha.clone())?;
+        let sha = st.latest.get(owner)?.get(&key_path)?.sha256.clone();
         let seq = st.next_seq();
         st.touch_owner_locked(owner, seq);
         Some(sha)
+    }
+
+    /// Return the previous distinct full 64-hex SHA-256 read or written by `owner` for `canon_path`.
+    /// Strictly isolated by `owner` (`principal.id`); never returns another principal's snapshot.
+    pub fn prev_sha256_canonical(&self, owner: &str, canon_path: &Path) -> Option<String> {
+        let key_path = normalize_cache_path(canon_path);
+        let mut st = crate::util::lock_reset_on_poison(&self.inner);
+        let prev = st.latest.get(owner)?.get(&key_path)?.prev_sha256.clone()?;
+        let seq = st.next_seq();
+        st.touch_owner_locked(owner, seq);
+        Some(prev)
+    }
+
+    /// Clear `owner`'s pending `prev_sha256` for `canon_path` once the caller has read or diffed
+    /// the latest version, so a subsequent consecutive `read(diff: true)` reports `unchanged`.
+    pub fn clear_prev_sha256_canonical(&self, owner: &str, canon_path: &Path) {
+        let key_path = normalize_cache_path(canon_path);
+        let mut st = crate::util::lock_reset_on_poison(&self.inner);
+        if let Some(entry) = st.latest.get_mut(owner).and_then(|m| m.get_mut(&key_path)) {
+            entry.prev_sha256 = None;
+        }
     }
 
     /// Remove `owner`'s latest SHA-256 record for `canon_path` (e.g. after deletion or failed
@@ -473,11 +543,11 @@ impl SnapshotCache {
                 SnapshotEntry { snap, stamp: None },
                 |entry| entry.snap.mem_bytes(),
             );
-            st.set_latest_locked(owner, key_path, sha);
+            st.set_latest_locked(owner, key_path, sha, true);
         } else {
             let mut st = crate::util::lock_reset_on_poison(&self.inner);
             st.invalidate_fresh_locked(&key_path);
-            st.set_latest_locked(owner, key_path, sha256.to_owned());
+            st.set_latest_locked(owner, key_path, sha256.to_owned(), true);
         }
     }
 
@@ -494,7 +564,7 @@ impl SnapshotCache {
         let key_path = normalize_cache_path(&canon);
         let mut st = crate::util::lock_reset_on_poison(&self.inner);
         st.invalidate_fresh_locked(&key_path);
-        st.set_latest_locked(owner, key_path, sha256.to_owned());
+        st.set_latest_locked(owner, key_path, sha256.to_owned(), false);
     }
 
     /// Record a sha256 observation directly from a canonical path.
@@ -502,7 +572,7 @@ impl SnapshotCache {
     pub fn record_read_sha256_canonical(&self, owner: &str, canon_path: &Path, sha256: &str) {
         let key_path = normalize_cache_path(canon_path);
         let mut st = crate::util::lock_reset_on_poison(&self.inner);
-        st.set_latest_locked(owner, key_path, sha256.to_owned());
+        st.set_latest_locked(owner, key_path, sha256.to_owned(), false);
     }
 
     /// Clear freshness stamps for `path` across all owners after a file deletion or mutation
@@ -638,7 +708,14 @@ fn normalize_cache_path(p: &Path) -> PathBuf {
 
 #[cfg(target_os = "macos")]
 fn paths_match_for_invalidation(a: &Path, b: &Path) -> bool {
-    a == b || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    if a == b {
+        return true;
+    }
+    let sa = a.to_string_lossy();
+    let sb = b.to_string_lossy();
+    sa.chars()
+        .flat_map(char::to_lowercase)
+        .eq(sb.chars().flat_map(char::to_lowercase))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -708,5 +785,70 @@ mod tests {
             .sum();
         assert_eq!(st.entries.total_bytes, expected_after);
         assert!(!st.latest.contains_key("u-0"));
+    }
+
+    #[test]
+    fn prev_sha256_tracks_distinct_versions_and_isolates_owners() {
+        let cache = SnapshotCache::default();
+        let path = Path::new("/tmp/test-prev-sha.txt");
+        let s1 = format!("{:064x}", 1);
+        let s2 = format!("{:064x}", 2);
+        let s3 = format!("{:064x}", 3);
+
+        // First version has no prev_sha256.
+        cache.insert_canonical("alice", path, &s1, b"v1".to_vec());
+        assert_eq!(
+            cache.latest_sha256_canonical("alice", path),
+            Some(s1.clone())
+        );
+        assert_eq!(cache.prev_sha256_canonical("alice", path), None);
+
+        // Same version must not overwrite prev_sha256.
+        cache.insert_canonical("alice", path, &s1, b"v1".to_vec());
+        assert_eq!(cache.prev_sha256_canonical("alice", path), None);
+
+        // Distinct written second version records s1 as prev_sha256.
+        cache.record_written_canonical("alice", path, &s2, b"v2".to_vec());
+        assert_eq!(
+            cache.latest_sha256_canonical("alice", path),
+            Some(s2.clone())
+        );
+        assert_eq!(cache.prev_sha256_canonical("alice", path), Some(s1.clone()));
+
+        // Re-writing same s2 preserves s1 as prev_sha256.
+        cache.record_written_canonical("alice", path, &s2, b"v2".to_vec());
+        assert_eq!(cache.prev_sha256_canonical("alice", path), Some(s1.clone()));
+
+        // Bob is strictly isolated from Alice's history.
+        assert_eq!(cache.prev_sha256_canonical("bob", path), None);
+        cache.record_written_canonical("bob", path, &s3, b"v3".to_vec());
+        assert_eq!(cache.prev_sha256_canonical("bob", path), None);
+        assert_eq!(cache.prev_sha256_canonical("alice", path), Some(s1));
+
+        // Reading/consuming clears prev_sha256 so consecutive read(diff:true) returns unchanged.
+        cache.clear_prev_sha256_canonical("alice", path);
+        assert_eq!(cache.prev_sha256_canonical("alice", path), None);
+    }
+
+    #[test]
+    fn owner_eviction_clears_prev_sha256() {
+        let cache = SnapshotCache::default();
+        let path = Path::new("/tmp/test-prev-evict.txt");
+        let s1 = format!("{:064x}", 1);
+        let s2 = format!("{:064x}", 2);
+
+        cache.insert_canonical("owner-0", path, &s1, b"v1".to_vec());
+        cache.record_written_canonical("owner-0", path, &s2, b"v2".to_vec());
+        assert_eq!(cache.prev_sha256_canonical("owner-0", path), Some(s1));
+
+        for i in 1..SnapshotCache::MAX_OWNERS {
+            let owner = format!("owner-{i}");
+            let sha = format!("{i:064x}");
+            cache.insert_canonical(&owner, path, &sha, b"x".to_vec());
+        }
+        // Inserting one more owner evicts owner-0 (the least recently active).
+        cache.insert_canonical("owner-64", path, &format!("{:064x}", 64), b"y".to_vec());
+        assert_eq!(cache.prev_sha256_canonical("owner-0", path), None);
+        assert_eq!(cache.latest_sha256_canonical("owner-0", path), None);
     }
 }

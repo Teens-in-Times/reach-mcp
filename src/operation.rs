@@ -69,7 +69,7 @@ args!(ReadArgs {
     /// Directory listing or aggregate outline depth (1..=4; outline defaults to 3).
     #[serde(default)]
     pub depth: Option<Number<1, 4>>,
-    /// Auto-diff against this principal's last-seen snapshot (`unchanged` if identical, compact unified diff if modified).
+    /// Auto-diff against this principal's last-seen snapshot (or the previous distinct snapshot when the latest already matches the current file; `unchanged` if no earlier version is cached).
     #[serde(default)]
     pub diff: bool,
     /// Conditional diff-read against an explicit 8+ hex SHA-256 prefix.

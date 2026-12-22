@@ -363,6 +363,7 @@ fn reindent_replacement(
 
 /// Trailing-whitespace-normalized fallback matching (ignoring trailing ASCII spaces and tabs only,
 /// preserving leading indentation and newline semantics).
+#[cfg(test)]
 pub(super) fn try_trimmed_line_edit(
     text: &str,
     old_string: &str,
@@ -370,6 +371,16 @@ pub(super) fn try_trimmed_line_edit(
     replace_all: bool,
 ) -> Option<Result<String>> {
     let lines = split_line_spans(text);
+    try_trimmed_line_edit_with_spans(text, &lines, old_string, new_string, replace_all)
+}
+
+fn try_trimmed_line_edit_with_spans(
+    text: &str,
+    lines: &[LineSpan<'_>],
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+) -> Option<Result<String>> {
     let old_ends_nl = old_string.ends_with('\n');
     let old_body = old_string
         .strip_suffix("\r\n")
@@ -448,6 +459,7 @@ pub(super) fn try_trimmed_line_edit(
 /// Tier-3 Brace-Language-Only Dedent Unique Match.
 /// Only runs on allowlisted brace/delimited extensions when Tier-1 and Tier-2 found 0 hits,
 /// requires >= 2 non-empty lines in `old_string`, and requires a strictly unique match (`count == 1`).
+#[cfg(test)]
 pub(super) fn try_dedent_unique_edit(
     path: &Path,
     text: &str,
@@ -459,6 +471,20 @@ pub(super) fn try_dedent_unique_edit(
         return None;
     }
     let lines = split_line_spans(text);
+    try_dedent_unique_edit_with_spans(path, text, &lines, old_string, new_string, replace_all)
+}
+
+fn try_dedent_unique_edit_with_spans(
+    path: &Path,
+    text: &str,
+    lines: &[LineSpan<'_>],
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+) -> Option<Result<String>> {
+    if !is_dedent_allowed_path(path) {
+        return None;
+    }
     let old_ends_nl = old_string.ends_with('\n');
     let old_body = old_string
         .strip_suffix("\r\n")
@@ -680,10 +706,20 @@ pub(super) fn apply_single_edit(
     {
         return res.map(|s| (s, None));
     }
-    if let Some(res) = try_trimmed_line_edit(text, old_string, new_string, replace_all) {
+    let line_spans = split_line_spans(text);
+    if let Some(res) =
+        try_trimmed_line_edit_with_spans(text, &line_spans, old_string, new_string, replace_all)
+    {
         return res.map(|s| (s, None));
     }
-    if let Some(res) = try_dedent_unique_edit(path, text, old_string, new_string, replace_all) {
+    if let Some(res) = try_dedent_unique_edit_with_spans(
+        path,
+        text,
+        &line_spans,
+        old_string,
+        new_string,
+        replace_all,
+    ) {
         return res.map(|s| (s, Some("dedent")));
     }
 

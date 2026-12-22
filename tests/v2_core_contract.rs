@@ -538,6 +538,8 @@ async fn v2_shell_primary_sh_alias_same_cell_spill_metadata_and_write_recreate()
         const m = await tools.read({{ path: "meta.txt", metadata_only: true }});
         const hRead = help("read");
         const hSh = help("sh");
+        const hProcRead = help("proc_read");
+        const hProcSend = help("proc_send");
         return JSON.stringify({{
             spillKey: s1.spill_key,
             spilledHas1: typeof spilled === "string" && spilled.includes("1") && spilled.includes("20"),
@@ -545,6 +547,8 @@ async fn v2_shell_primary_sh_alias_same_cell_spill_metadata_and_write_recreate()
             metaOnly: m.metadata_only === true && m.total_lines === 2 && !m.text && typeof m.sha256 === "string",
             helpReadHasMeta: hRead.includes("metadata_only"),
             helpShShowsShell: hSh.includes("tools.shell("),
+            helpProcReadHasSettleAndWaitFor: hProcRead.includes("settle_ms") && hProcRead.includes("wait_for"),
+            helpProcSendHasSettleAndWaitFor: hProcSend.includes("settle_ms") && hProcSend.includes("wait_for"),
         }});
         "#
     );
@@ -574,6 +578,8 @@ async fn v2_shell_primary_sh_alias_same_cell_spill_metadata_and_write_recreate()
     assert_eq!(v["metaOnly"], true, "{v}");
     assert_eq!(v["helpReadHasMeta"], true, "{v}");
     assert_eq!(v["helpShShowsShell"], true, "{v}");
+    assert_eq!(v["helpProcReadHasSettleAndWaitFor"], true, "{v}");
+    assert_eq!(v["helpProcSendHasSettleAndWaitFor"], true, "{v}");
 
     // 2. Write OCC: reading a file caches sha256; if externally deleted, write must cleanly recreate it.
     let target = dir.path().join("recreate.txt");
@@ -592,4 +598,126 @@ async fn v2_shell_primary_sh_alias_same_cell_spill_metadata_and_write_recreate()
     .unwrap();
     assert_eq!(recreated["status"], "completed", "{recreated}");
     assert_eq!(fs::read_to_string(&target).unwrap(), "v2\n");
+}
+
+#[tokio::test]
+async fn v2_read_diff_after_edit_uses_prev_sha256_and_isolates_principals() {
+    let dir = tempfile::tempdir().unwrap();
+    let hand = test_hand(dir.path());
+    let alice = test_principal(dir.path());
+    let bob = Principal {
+        credential_id: "cred-bob".into(),
+        id: "bob".into(),
+        scopes: vec!["*".into()],
+        path_mode: PathMode::default(),
+        roots: vec![dir.path().to_path_buf()],
+        denied_paths: Vec::new(),
+        default_cwd: Some(dir.path().to_path_buf()),
+        request_default_cwd: None,
+        prompt_mode: None,
+        request_prompt_mode: None,
+        tool_surface: None,
+        request_tool_surface: None,
+    };
+
+    let target = dir.path().join("history.txt");
+    fs::write(&target, "line1 v1\nline2\n").unwrap();
+
+    // 1. alice read v1 -> edit to v2 -> immediate read(diff: true) returns v1->v2 diff.
+    let r1 = exec_json(&hand, &alice, "Read", json!({"path": "history.txt"}))
+        .await
+        .unwrap();
+    let v1_sha = r1["sha256"].as_str().unwrap().to_owned();
+    let _ = exec_json(
+        &hand,
+        &alice,
+        "Edit",
+        json!({"path": "history.txt", "old_string": "line1 v1", "new_string": "line1 v2"}),
+    )
+    .await
+    .unwrap();
+    let d12 = exec_json(
+        &hand,
+        &alice,
+        "Read",
+        json!({"path": "history.txt", "diff": true}),
+    )
+    .await
+    .unwrap();
+    assert_ne!(
+        d12.get("unchanged").and_then(Value::as_bool),
+        Some(true),
+        "{d12}"
+    );
+    let d12_txt = d12["diff"].as_str().unwrap_or("");
+    assert!(d12_txt.contains("@@"), "expected unified diff hunk: {d12}");
+    assert!(
+        d12_txt.contains("-line1 v1") && d12_txt.contains("+line1 v2"),
+        "expected v1->v2 diff: {d12}"
+    );
+    let from_sha = d12["from_sha256"].as_str().unwrap_or("");
+    assert!(
+        v1_sha.starts_with(from_sha) || from_sha.starts_with(&v1_sha),
+        "expected from_sha256 to match v1 sha ({v1_sha}), got {from_sha}: {d12}"
+    );
+
+    // 2. alice write v3 -> write v4 -> read(diff: true) returns v3->v4 diff.
+    let _ = exec_json(
+        &hand,
+        &alice,
+        "Write",
+        json!({"path": "history.txt", "content": "line1 v3\nline2\n"}),
+    )
+    .await
+    .unwrap();
+    let _ = exec_json(
+        &hand,
+        &alice,
+        "Write",
+        json!({"path": "history.txt", "content": "line1 v4\nline2\n"}),
+    )
+    .await
+    .unwrap();
+    let d34 = exec_json(
+        &hand,
+        &alice,
+        "Read",
+        json!({"path": "history.txt", "diff": true}),
+    )
+    .await
+    .unwrap();
+    let d34_txt = d34["diff"].as_str().unwrap_or("");
+    assert!(
+        d34_txt.contains("@@") && d34_txt.contains("-line1 v3") && d34_txt.contains("+line1 v4"),
+        "expected v3->v4 diff: {d34}"
+    );
+
+    // 3. Explicit since_sha256 matching current v4 strictly returns unchanged: true.
+    let r4 = exec_json(&hand, &alice, "Read", json!({"path": "history.txt"}))
+        .await
+        .unwrap();
+    let v4_sha = r4["sha256"].as_str().unwrap().to_owned();
+    let unchanged_alice = exec_json(
+        &hand,
+        &alice,
+        "Read",
+        json!({"path": "history.txt", "since_sha256": v4_sha}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unchanged_alice["unchanged"], true, "{unchanged_alice}");
+
+    // 4. Another principal (bob) reads v4 then read(diff: true): must NOT see alice's history diff.
+    let _ = exec_json(&hand, &bob, "Read", json!({"path": "history.txt"}))
+        .await
+        .unwrap();
+    let unchanged_bob = exec_json(
+        &hand,
+        &bob,
+        "Read",
+        json!({"path": "history.txt", "diff": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unchanged_bob["unchanged"], true, "{unchanged_bob}");
 }

@@ -33,8 +33,8 @@ fn markdown_heading_level(trimmed_start: &str) -> Option<usize> {
     }
 }
 
-pub(super) fn anchor_block_end(content: &[Line], anchor_pos: usize) -> usize {
-    let anchor_body = content[anchor_pos].body.as_str();
+pub(super) fn anchor_block_end(content: &[Line<'_>], anchor_pos: usize) -> usize {
+    let anchor_body = content[anchor_pos].body;
     let anchor_trim = anchor_body.trim_start();
     if let Some(level) = markdown_heading_level(anchor_trim) {
         for (pos, line) in content.iter().enumerate().skip(anchor_pos + 1) {
@@ -64,7 +64,7 @@ pub(super) fn anchor_block_end(content: &[Line], anchor_pos: usize) -> usize {
         if t.is_empty() {
             continue;
         }
-        let ind = indent_width(&line.body);
+        let ind = indent_width(line.body);
         if ind > anchor_indent {
             saw_indented = true;
         } else if is_closing_delimiter_line(t) {
@@ -179,7 +179,7 @@ pub(super) fn parse_update_hunk<'a>(patch: &[&'a str], i: &mut usize) -> Result<
 }
 
 pub(super) fn locate_hunk_match(
-    content: &[Line],
+    content: &[Line<'_>],
     cursor: usize,
     hunk: &UpdateHunk<'_>,
     expected_pos: Option<usize>,
@@ -207,9 +207,7 @@ pub(super) fn locate_hunk_match(
             .filter(|(pos, w)| {
                 *pos >= start
                     && pos + hunk.old.len() <= end
-                    && w.iter()
-                        .map(|l| l.body.as_str())
-                        .eq(hunk.old.iter().copied())
+                    && w.iter().map(|l| l.body).eq(hunk.old.iter().copied())
                     && ((!hunk.eof && !hunk.old_no_newline)
                         || pos + hunk.old.len() == content.len())
             })

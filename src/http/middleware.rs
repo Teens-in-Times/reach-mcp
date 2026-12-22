@@ -216,12 +216,37 @@ fn bearer_token(value: &str) -> Option<&str> {
         .then_some(token.trim_start())
 }
 
+struct AuthRateLimiter {
+    buckets: HashMap<String, VecDeque<Instant>>,
+    last_sweep: Instant,
+}
+
+impl AuthRateLimiter {
+    fn new() -> Self {
+        Self {
+            buckets: HashMap::new(),
+            last_sweep: Instant::now(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Guard {
     pub(super) config: Arc<crate::Config>,
     pub(super) auth: Arc<CachedStore>,
-    pub(super) limits: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
-    pub(super) unauth_limits: Arc<Mutex<VecDeque<Instant>>>,
+    limits: Arc<Mutex<AuthRateLimiter>>,
+    unauth_limiter: Arc<Mutex<IpRateLimiter>>,
+}
+
+impl Guard {
+    pub(super) fn new(config: Arc<crate::Config>, auth: Arc<CachedStore>) -> Self {
+        Self {
+            config,
+            auth,
+            limits: Arc::new(Mutex::new(AuthRateLimiter::new())),
+            unauth_limiter: Arc::new(Mutex::new(IpRateLimiter::default())),
+        }
+    }
 }
 
 fn prune_window(bucket: &mut VecDeque<Instant>, now: Instant, window: Duration) {
@@ -250,20 +275,6 @@ const MAX_UNAUTH_IP_BUCKETS: usize = 256;
 const MAX_AUTH_RATE_BUCKETS: usize = 4096;
 const AUTH_RATE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
-fn normalize_ip_bucket_key(ip: std::net::IpAddr) -> std::net::IpAddr {
-    match ip.to_canonical() {
-        std::net::IpAddr::V4(v4) => std::net::IpAddr::V4(v4),
-        std::net::IpAddr::V6(v6) => {
-            let octets = v6.octets();
-            let prefix = [
-                octets[0], octets[1], octets[2], octets[3], octets[4], octets[5], octets[6],
-                octets[7], 0, 0, 0, 0, 0, 0, 0, 0,
-            ];
-            std::net::IpAddr::V6(std::net::Ipv6Addr::from(prefix))
-        }
-    }
-}
-
 struct IpBucket {
     hits: VecDeque<Instant>,
     last_seq: u64,
@@ -283,7 +294,7 @@ impl IpRateLimiter {
         window: Duration,
         limit: usize,
     ) -> Option<u64> {
-        let key = normalize_ip_bucket_key(ip);
+        let key = crate::util::normalize_rate_limit_ip(ip);
         self.seq = self.seq.wrapping_add(1);
         let seq = self.seq;
         if let Some(bucket) = self.buckets.get_mut(&key) {
@@ -322,14 +333,6 @@ impl IpRateLimiter {
     }
 }
 
-type UnauthLimiterEntry = (std::sync::Weak<Mutex<VecDeque<Instant>>>, IpRateLimiter);
-
-fn unauth_limiters() -> &'static Mutex<Vec<UnauthLimiterEntry>> {
-    static LIMITERS: std::sync::OnceLock<Mutex<Vec<UnauthLimiterEntry>>> =
-        std::sync::OnceLock::new();
-    LIMITERS.get_or_init(|| Mutex::new(Vec::new()))
-}
-
 fn client_ip(request: &Request) -> std::net::IpAddr {
     static WARNED_MISSING_CONNECT_INFO: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
@@ -353,62 +356,27 @@ fn check_unauth_rate_limit(guard: &Guard, ip: std::net::IpAddr) -> Option<u64> {
     let now = Instant::now();
     let window = Duration::from_secs(60);
     let limit = guard.config.requests_per_minute.clamp(1, 60) as usize;
-    let key = Arc::downgrade(&guard.unauth_limits);
-    let mut entries = crate::util::lock_or_recover(unauth_limiters());
-    entries.retain(|(weak, _)| weak.strong_count() > 0);
-    if let Some((_, limiter)) = entries.iter_mut().find(|(weak, _)| weak.ptr_eq(&key)) {
-        return limiter.check(ip, now, window, limit);
-    }
-    let mut limiter = IpRateLimiter::default();
-    let res = limiter.check(ip, now, window, limit);
-    entries.push((key, limiter));
-    res
-}
-
-type AuthSweepKey = std::sync::Weak<Mutex<HashMap<String, VecDeque<Instant>>>>;
-type AuthSweepEntry = (AuthSweepKey, Instant);
-type AuthSweepMap = Mutex<Vec<AuthSweepEntry>>;
-
-fn last_auth_sweep_map() -> &'static AuthSweepMap {
-    static SWEEPS: std::sync::OnceLock<AuthSweepMap> = std::sync::OnceLock::new();
-    SWEEPS.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-fn should_sweep_auth_limits(
-    limits_arc: &Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
-    current_len: usize,
-    now: Instant,
-) -> bool {
-    let key = Arc::downgrade(limits_arc);
-    let mut sweeps = crate::util::lock_or_recover(last_auth_sweep_map());
-    sweeps.retain(|(weak, _)| weak.strong_count() > 0);
-    if let Some((_, last)) = sweeps.iter_mut().find(|(weak, _)| weak.ptr_eq(&key)) {
-        if current_len >= MAX_AUTH_RATE_BUCKETS
-            || now.saturating_duration_since(*last) >= AUTH_RATE_SWEEP_INTERVAL
-        {
-            *last = now;
-            return true;
-        }
-        return false;
-    }
-    sweeps.push((key, now));
-    current_len >= MAX_AUTH_RATE_BUCKETS
+    let mut limiter = crate::util::lock_or_recover(&guard.unauth_limiter);
+    limiter.check(ip, now, window, limit)
 }
 
 fn check_auth_rate_limit(guard: &Guard, credential_id: &str) -> Option<u64> {
     let now = Instant::now();
     let window = Duration::from_secs(60);
-    let mut limits = crate::util::lock_or_recover(&guard.limits);
-    if should_sweep_auth_limits(&guard.limits, limits.len(), now) {
-        limits.retain(|_, q| {
+    let mut state = crate::util::lock_or_recover(&guard.limits);
+    if state.buckets.len() >= MAX_AUTH_RATE_BUCKETS
+        || now.saturating_duration_since(state.last_sweep) >= AUTH_RATE_SWEEP_INTERVAL
+    {
+        state.last_sweep = now;
+        state.buckets.retain(|_, q| {
             prune_window(q, now, window);
             !q.is_empty()
         });
     }
-    if !limits.contains_key(credential_id) && limits.len() >= MAX_AUTH_RATE_BUCKETS {
+    if !state.buckets.contains_key(credential_id) && state.buckets.len() >= MAX_AUTH_RATE_BUCKETS {
         return Some(60);
     }
-    let bucket = limits.entry(credential_id.to_owned()).or_default();
+    let bucket = state.buckets.entry(credential_id.to_owned()).or_default();
     prune_window(bucket, now, window);
     check_window_slot(bucket, now, guard.config.requests_per_minute as usize)
 }

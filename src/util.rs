@@ -182,3 +182,19 @@ pub(crate) fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
     }
     bytes
 }
+
+/// Normalize an IP address for rate-limit bucketing: canonicalize IPv4-mapped IPv6
+/// addresses and zero the lower 64 bits of IPv6 addresses to group by `/64` prefix.
+pub(crate) fn normalize_rate_limit_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => std::net::IpAddr::V4(v4),
+        std::net::IpAddr::V6(v6) => {
+            let octets = v6.octets();
+            let prefix = [
+                octets[0], octets[1], octets[2], octets[3], octets[4], octets[5], octets[6],
+                octets[7], 0, 0, 0, 0, 0, 0, 0, 0,
+            ];
+            std::net::IpAddr::V6(std::net::Ipv6Addr::from(prefix))
+        }
+    }
+}

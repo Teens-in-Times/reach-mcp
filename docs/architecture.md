@@ -1,4 +1,4 @@
-# Reach v2.0.3 Architecture
+# Reach v2.1.0 Architecture
 
 Reach is a standalone Rust MCP server with independent HTTP, file mutation, AST
 analysis, command execution, persistent process/PTY, token-throttling, and
@@ -103,15 +103,17 @@ Module layout:
 - `src/audit/`: `mod.rs`, `telemetry.rs`
 - `src/cli/`: `args.rs`, `mod.rs`, `serve.rs`, `status.rs`, `token.rs`
 - `src/code_mode/`: `actor`, `common`, `host_bridge`, `js.rs` + `js/{01_guards,02_inputs,03_format,03_tools,04_async,05_base64}.js`, `mod`, `nested_call`, `output`, `quickjs_runtime/{convert,globals,mod}`, `runtime/{globals,mod,values}`, `schema/{mod,ts_render}`, `store`, `types`, `v8_init`, `wire_ts_contract_tests`, `worker/{child,mod,pool/{mod,spawn,transport},protocol}`, `tests/*`
+- `src/context/`: `conflict`, `mod`
 - `src/engine/`: `dispatch`, `files`, `info`, `mod`, `recover`, `schedule`, `shell`
-- `src/files/`: `cache`, `edit/{matching,mod}`, `mod`, `read/{dir,mod,stream,views}`, `search/{grep,mod}`, `tests/*`
+- `src/files/`: `cache`, `edit/{batch,matching,mod}`, `mod`, `read/{dir,mod,stream,views}`, `search/{grep,mod}`, `tests/*`
 - `src/format/`: `files`, `mod`, `tasks`
 - `src/http/`: `middleware`, `mod`
 - `src/jobs/`: `mod`, `output`, `record`, `registry`, `store`, `streams`, `tests`
 - `src/outline/`: `ast`, `mod`
+- `src/patch/`: `apply`, `hunk`, `mod`, `parse`, `unified`
 - `src/policy/`: `mod`, `windows`, `tests`
-- `src/process/`: `mod`, `pwsh_pool`, `sh`, `tunnel`
-- `src/terminal/`: `mod`, `protocol`, `queue`, `record`, `session/{io,mod,ops,setup}`
+- `src/process/`: `mod`, `pwsh_pool`, `sh/{live_tail,mod,unix,windows}`, `tunnel`
+- `src/terminal/`: `mod`, `protocol`, `queue`, `record`, `session/{io,mod,ops/{mod,read,send},setup}`
 - `src/windows_pty/`: `conpty`, `mod`, `piped`
 - `web/`: `index.html`, `js/{01_state,02_api,03_credentials,04_metrics,05_operations,06_bootstrap}.js`, `css/{01_tokens,02_layout,03_components,04_metrics}.css`
 

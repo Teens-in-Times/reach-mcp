@@ -7,7 +7,10 @@
 use crate::util::{lock_or_recover, now_ms};
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
 pub(crate) const RECENT_FRICTION_CAP: usize = 100;
 
@@ -88,6 +91,79 @@ pub(crate) struct ErgonomicsStats {
     pub edit_not_found_count: u64,
 }
 
+#[derive(Default)]
+struct AtomicCounters {
+    // CodeMode counters (10)
+    cells_total: AtomicU64,
+    cells_completed: AtomicU64,
+    cells_failed: AtomicU64,
+    cells_yielded: AtomicU64,
+    cells_cancelled: AtomicU64,
+    inner_ops_total: AtomicU64,
+    output_truncated_cells: AtomicU64,
+    output_bytes_total: AtomicU64,
+    spill_to_store_count: AtomicU64,
+    spill_reads_count: AtomicU64,
+    // Ergonomics counters (8)
+    alias_rewrites: AtomicU64,
+    bound_clamps: AtomicU64,
+    occ_cache_hits: AtomicU64,
+    occ_cache_misses: AtomicU64,
+    shell_hints_emitted: AtomicU64,
+    sandbox_tips_emitted: AtomicU64,
+    dedent_edit_hits: AtomicU64,
+    edit_not_found_count: AtomicU64,
+}
+
+impl AtomicCounters {
+    fn snapshot(&self) -> (CodeModeStats, ErgonomicsStats) {
+        let code_mode = CodeModeStats {
+            cells_total: self.cells_total.load(Ordering::Relaxed),
+            cells_completed: self.cells_completed.load(Ordering::Relaxed),
+            cells_failed: self.cells_failed.load(Ordering::Relaxed),
+            cells_yielded: self.cells_yielded.load(Ordering::Relaxed),
+            cells_cancelled: self.cells_cancelled.load(Ordering::Relaxed),
+            inner_ops_total: self.inner_ops_total.load(Ordering::Relaxed),
+            output_truncated_cells: self.output_truncated_cells.load(Ordering::Relaxed),
+            output_bytes_total: self.output_bytes_total.load(Ordering::Relaxed),
+            spill_to_store_count: self.spill_to_store_count.load(Ordering::Relaxed),
+            spill_reads_count: self.spill_reads_count.load(Ordering::Relaxed),
+        };
+        let ergonomics = ErgonomicsStats {
+            alias_rewrites: self.alias_rewrites.load(Ordering::Relaxed),
+            bound_clamps: self.bound_clamps.load(Ordering::Relaxed),
+            occ_cache_hits: self.occ_cache_hits.load(Ordering::Relaxed),
+            occ_cache_misses: self.occ_cache_misses.load(Ordering::Relaxed),
+            shell_hints_emitted: self.shell_hints_emitted.load(Ordering::Relaxed),
+            sandbox_tips_emitted: self.sandbox_tips_emitted.load(Ordering::Relaxed),
+            dedent_edit_hits: self.dedent_edit_hits.load(Ordering::Relaxed),
+            edit_not_found_count: self.edit_not_found_count.load(Ordering::Relaxed),
+        };
+        (code_mode, ergonomics)
+    }
+
+    fn reset(&self) {
+        self.cells_total.store(0, Ordering::Relaxed);
+        self.cells_completed.store(0, Ordering::Relaxed);
+        self.cells_failed.store(0, Ordering::Relaxed);
+        self.cells_yielded.store(0, Ordering::Relaxed);
+        self.cells_cancelled.store(0, Ordering::Relaxed);
+        self.inner_ops_total.store(0, Ordering::Relaxed);
+        self.output_truncated_cells.store(0, Ordering::Relaxed);
+        self.output_bytes_total.store(0, Ordering::Relaxed);
+        self.spill_to_store_count.store(0, Ordering::Relaxed);
+        self.spill_reads_count.store(0, Ordering::Relaxed);
+        self.alias_rewrites.store(0, Ordering::Relaxed);
+        self.bound_clamps.store(0, Ordering::Relaxed);
+        self.occ_cache_hits.store(0, Ordering::Relaxed);
+        self.occ_cache_misses.store(0, Ordering::Relaxed);
+        self.shell_hints_emitted.store(0, Ordering::Relaxed);
+        self.sandbox_tips_emitted.store(0, Ordering::Relaxed);
+        self.dedent_edit_hits.store(0, Ordering::Relaxed);
+        self.edit_not_found_count.store(0, Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub(crate) struct FrictionEvent {
     pub ts_ms: u64,
@@ -128,8 +204,6 @@ struct TelemetryState {
     started_at_ms: u64,
     outer_tools: BTreeMap<String, ToolStats>,
     inner_ops: BTreeMap<String, InnerOpStats>,
-    code_mode: CodeModeStats,
-    ergonomics: ErgonomicsStats,
     recent_friction: VecDeque<FrictionEvent>,
 }
 
@@ -139,8 +213,6 @@ impl TelemetryState {
             started_at_ms,
             outer_tools: BTreeMap::new(),
             inner_ops: BTreeMap::new(),
-            code_mode: CodeModeStats::default(),
-            ergonomics: ErgonomicsStats::default(),
             recent_friction: VecDeque::new(),
         }
     }
@@ -158,16 +230,21 @@ impl TelemetryState {
         });
     }
 
-    fn snapshot(&self, now: u64) -> TelemetrySnapshot {
+    fn snapshot(
+        &self,
+        now: u64,
+        code_mode: CodeModeStats,
+        ergonomics: ErgonomicsStats,
+    ) -> TelemetrySnapshot {
         let uptime_ms = now.saturating_sub(self.started_at_ms);
 
-        let avg_ops_per_cell = if self.code_mode.cells_total > 0 {
-            self.code_mode.inner_ops_total as f64 / self.code_mode.cells_total as f64
+        let avg_ops_per_cell = if code_mode.cells_total > 0 {
+            code_mode.inner_ops_total as f64 / code_mode.cells_total as f64
         } else {
             0.0
         };
-        let avg_output_bytes_per_cell = if self.code_mode.cells_total > 0 {
-            self.code_mode.output_bytes_total as f64 / self.code_mode.cells_total as f64
+        let avg_output_bytes_per_cell = if code_mode.cells_total > 0 {
+            code_mode.output_bytes_total as f64 / code_mode.cells_total as f64
         } else {
             0.0
         };
@@ -188,12 +265,11 @@ impl TelemetryState {
             0.0
         };
 
-        let occ_total = self
-            .ergonomics
+        let occ_total = ergonomics
             .occ_cache_hits
-            .saturating_add(self.ergonomics.occ_cache_misses);
+            .saturating_add(ergonomics.occ_cache_misses);
         let occ_hit_rate = if occ_total > 0 {
-            self.ergonomics.occ_cache_hits as f64 / occ_total as f64
+            ergonomics.occ_cache_hits as f64 / occ_total as f64
         } else {
             0.0
         };
@@ -211,21 +287,27 @@ impl TelemetryState {
             .collect();
         top_error_codes.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.code.cmp(&b.code)));
 
+        let output_bytes_total = code_mode.output_bytes_total;
+        let spill_to_store_count = code_mode.spill_to_store_count;
+        let spill_reads_count = code_mode.spill_reads_count;
+        let dedent_edit_hits = ergonomics.dedent_edit_hits;
+        let edit_not_found_count = ergonomics.edit_not_found_count;
+
         TelemetrySnapshot {
             started_at_ms: self.started_at_ms,
             uptime_ms,
             outer_tools: self.outer_tools.clone(),
             inner_ops: self.inner_ops.clone(),
-            code_mode: self.code_mode.clone(),
-            ergonomics: self.ergonomics.clone(),
+            code_mode,
+            ergonomics,
             recent_friction: self.recent_friction.clone(),
             avg_ops_per_cell,
-            output_bytes_total: self.code_mode.output_bytes_total,
+            output_bytes_total,
             avg_output_bytes_per_cell,
-            spill_to_store_count: self.code_mode.spill_to_store_count,
-            spill_reads_count: self.code_mode.spill_reads_count,
-            dedent_edit_hits: self.ergonomics.dedent_edit_hits,
-            edit_not_found_count: self.ergonomics.edit_not_found_count,
+            spill_to_store_count,
+            spill_reads_count,
+            dedent_edit_hits,
+            edit_not_found_count,
             overall_success_rate,
             occ_hit_rate,
             top_error_codes,
@@ -235,6 +317,7 @@ impl TelemetryState {
 
 #[derive(Clone)]
 pub(crate) struct Telemetry {
+    counters: Arc<AtomicCounters>,
     state: Arc<Mutex<TelemetryState>>,
 }
 
@@ -247,6 +330,7 @@ impl Default for Telemetry {
 impl Telemetry {
     pub(crate) fn new() -> Self {
         Self {
+            counters: Arc::new(AtomicCounters::default()),
             state: Arc::new(Mutex::new(TelemetryState::new(now_ms()))),
         }
     }
@@ -283,8 +367,10 @@ impl Telemetry {
         duration_ms: u64,
         error_code: Option<&str>,
     ) {
+        self.counters
+            .inner_ops_total
+            .fetch_add(1, Ordering::Relaxed);
         let mut state = lock_or_recover(&self.state);
-        state.code_mode.inner_ops_total = state.code_mode.inner_ops_total.saturating_add(1);
         state
             .inner_ops
             .entry(op.to_owned())
@@ -296,42 +382,45 @@ impl Telemetry {
     }
 
     pub(crate) fn record_cell_start(&self) {
-        let mut state = lock_or_recover(&self.state);
-        state.code_mode.cells_total = state.code_mode.cells_total.saturating_add(1);
+        self.counters.cells_total.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn record_cell_outcome(&self, outcome: CellOutcome, output_truncated: bool) {
-        let mut state = lock_or_recover(&self.state);
         match outcome {
             CellOutcome::Completed => {
-                state.code_mode.cells_completed = state.code_mode.cells_completed.saturating_add(1);
+                self.counters
+                    .cells_completed
+                    .fetch_add(1, Ordering::Relaxed);
             }
             CellOutcome::Failed => {
-                state.code_mode.cells_failed = state.code_mode.cells_failed.saturating_add(1);
+                self.counters.cells_failed.fetch_add(1, Ordering::Relaxed);
             }
             CellOutcome::Yielded => {
-                state.code_mode.cells_yielded = state.code_mode.cells_yielded.saturating_add(1);
+                self.counters.cells_yielded.fetch_add(1, Ordering::Relaxed);
             }
             CellOutcome::Cancelled => {
-                state.code_mode.cells_cancelled = state.code_mode.cells_cancelled.saturating_add(1);
+                self.counters
+                    .cells_cancelled
+                    .fetch_add(1, Ordering::Relaxed);
             }
         }
         if output_truncated {
-            state.code_mode.output_truncated_cells =
-                state.code_mode.output_truncated_cells.saturating_add(1);
+            self.counters
+                .output_truncated_cells
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 
     pub(crate) fn record_cell_output_bytes(&self, bytes: u64) {
-        let mut state = lock_or_recover(&self.state);
-        state.code_mode.output_bytes_total =
-            state.code_mode.output_bytes_total.saturating_add(bytes);
+        self.counters
+            .output_bytes_total
+            .fetch_add(bytes, Ordering::Relaxed);
     }
 
     pub(crate) fn record_spill_to_store(&self) {
-        let mut state = lock_or_recover(&self.state);
-        state.code_mode.spill_to_store_count =
-            state.code_mode.spill_to_store_count.saturating_add(1);
+        self.counters
+            .spill_to_store_count
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -344,60 +433,61 @@ impl Telemetry {
         if clamped == 0 {
             return;
         }
-        let mut state = lock_or_recover(&self.state);
-        state.code_mode.spill_reads_count =
-            state.code_mode.spill_reads_count.saturating_add(clamped);
+        self.counters
+            .spill_reads_count
+            .fetch_add(clamped, Ordering::Relaxed);
     }
 
     pub(crate) fn record_alias_rewrite(&self) {
-        let mut state = lock_or_recover(&self.state);
-        state.ergonomics.alias_rewrites = state.ergonomics.alias_rewrites.saturating_add(1);
+        self.counters.alias_rewrites.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn record_bound_clamp(&self) {
-        let mut state = lock_or_recover(&self.state);
-        state.ergonomics.bound_clamps = state.ergonomics.bound_clamps.saturating_add(1);
+        self.counters.bound_clamps.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn record_occ_cache_hit(&self) {
-        let mut state = lock_or_recover(&self.state);
-        state.ergonomics.occ_cache_hits = state.ergonomics.occ_cache_hits.saturating_add(1);
+        self.counters.occ_cache_hits.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn record_occ_cache_miss(&self) {
-        let mut state = lock_or_recover(&self.state);
-        state.ergonomics.occ_cache_misses = state.ergonomics.occ_cache_misses.saturating_add(1);
+        self.counters
+            .occ_cache_misses
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn record_shell_hint(&self) {
-        let mut state = lock_or_recover(&self.state);
-        state.ergonomics.shell_hints_emitted =
-            state.ergonomics.shell_hints_emitted.saturating_add(1);
+        self.counters
+            .shell_hints_emitted
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn record_sandbox_tip(&self) {
-        let mut state = lock_or_recover(&self.state);
-        state.ergonomics.sandbox_tips_emitted =
-            state.ergonomics.sandbox_tips_emitted.saturating_add(1);
+        self.counters
+            .sandbox_tips_emitted
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn record_dedent_edit_hit(&self) {
-        let mut state = lock_or_recover(&self.state);
-        state.ergonomics.dedent_edit_hits = state.ergonomics.dedent_edit_hits.saturating_add(1);
+        self.counters
+            .dedent_edit_hits
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn record_edit_not_found(&self) {
-        let mut state = lock_or_recover(&self.state);
-        state.ergonomics.edit_not_found_count =
-            state.ergonomics.edit_not_found_count.saturating_add(1);
+        self.counters
+            .edit_not_found_count
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn snapshot(&self) -> TelemetrySnapshot {
+        let (code_mode, ergonomics) = self.counters.snapshot();
         let state = lock_or_recover(&self.state);
-        state.snapshot(now_ms())
+        state.snapshot(now_ms(), code_mode, ergonomics)
     }
 
     pub(crate) fn reset(&self) {
+        self.counters.reset();
         let mut state = lock_or_recover(&self.state);
         *state = TelemetryState::new(now_ms());
     }

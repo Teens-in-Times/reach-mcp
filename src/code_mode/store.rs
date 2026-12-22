@@ -57,15 +57,27 @@ pub struct StoreRegistry {
     pub(super) global_seq: u64,
 }
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
+/// Return the longest UTF-8 character-aligned prefix of `text` whose JSON string encoding
+/// (including surrounding quotes and escapes) fits within `max_json_bytes`.
+fn truncate_json_string_prefix(text: &str, max_json_bytes: usize) -> &str {
+    if max_json_bytes < 2 {
+        return "";
     }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
+    let mut used = 2usize; // opening and closing quotes
+    let mut end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let ch_len = match ch {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0c' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        };
+        if used.saturating_add(ch_len) > max_json_bytes {
+            break;
+        }
+        used += ch_len;
+        end = idx + ch.len_utf8();
     }
-    &s[..end]
+    &text[..end]
 }
 
 /// Spill raw output text into this credential's isolated `_out_N` FIFO ring (max 4 slots,
@@ -75,28 +87,8 @@ pub(crate) fn spill_text_entry(
     store_key: &str,
     text: &str,
 ) -> Option<(String, common::SharedRawJson, usize)> {
-    let mut slice = truncate_utf8(text, MAX_SPILL_BYTES);
-    let mut json_str = serde_json::to_string(slice).ok()?;
-    if json_str.len() > MAX_SPILL_BYTES {
-        let mut lo = 0usize;
-        let mut hi = slice.len();
-        let mut best = 0usize;
-        while lo < hi {
-            let mid = lo + (hi - lo).div_ceil(2);
-            let cand = truncate_utf8(slice, mid);
-            if serde_json::to_string(cand)
-                .map(|j| j.len() <= MAX_SPILL_BYTES)
-                .unwrap_or(false)
-            {
-                best = cand.len();
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        slice = truncate_utf8(slice, best);
-        json_str = serde_json::to_string(slice).ok()?;
-    }
+    let slice = truncate_json_string_prefix(text, MAX_SPILL_BYTES);
+    let json_str = serde_json::to_string(slice).ok()?;
     let raw = Arc::new(RawValue::from_string(json_str).ok()?);
     let bytes = raw.get().len();
 
@@ -142,30 +134,8 @@ pub(crate) fn spill_text_entry_reversible(
     store_key: &str,
     text: &str,
 ) -> Option<SpillCommit> {
-    let mut slice = truncate_utf8(text, MAX_SPILL_BYTES);
-    let mut json_str = serde_json::to_string(slice).ok()?;
-    if json_str.len() > MAX_SPILL_BYTES {
-        let mut lo = 0usize;
-        let mut hi = slice.len();
-        let mut best = 0usize;
-        while lo <= hi {
-            let mid = lo + (hi - lo) / 2;
-            let cand = truncate_utf8(slice, mid);
-            if serde_json::to_string(cand)
-                .map(|s| s.len() <= MAX_SPILL_BYTES)
-                .unwrap_or(false)
-            {
-                best = cand.len();
-                lo = mid.saturating_add(1);
-            } else if mid == 0 {
-                break;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        slice = truncate_utf8(slice, best);
-        json_str = serde_json::to_string(slice).ok()?;
-    }
+    let slice = truncate_json_string_prefix(text, MAX_SPILL_BYTES);
+    let json_str = serde_json::to_string(slice).ok()?;
     let raw = Arc::new(RawValue::from_string(json_str).ok()?);
     let bytes = raw.get().len();
 
@@ -409,6 +379,43 @@ mod spill_tests {
         assert!(!snap.contains_key("_out_1"), "oldest spill must evict FIFO");
         for i in 2..=5 {
             assert!(snap.contains_key(&format!("_out_{i}")));
+        }
+    }
+
+    #[test]
+    fn truncate_json_string_prefix_matches_serde_json_exactly() {
+        let samples = [
+            "plain ascii text 0123456789",
+            "中文测试边界与多字节字符😀🚀✨",
+            "\"quotes\" and \\backslashes\\ and \n\r\t\x08\x0c",
+            "\x00\x01\x07\x0b\x1b\x1f control chars \x7f DEL",
+            "mix: 中文\"\\\n\x00😀end",
+        ];
+        for sample in samples {
+            let full_json_len = serde_json::to_string(sample).unwrap().len();
+            for max_json_bytes in 0..=(full_json_len + 2) {
+                let prefix = truncate_json_string_prefix(sample, max_json_bytes);
+                let actual_len = serde_json::to_string(prefix).unwrap().len();
+                assert!(
+                    actual_len <= max_json_bytes.max(2),
+                    "sample={sample:?} max={max_json_bytes} prefix={prefix:?} actual_len={actual_len}"
+                );
+                if max_json_bytes >= 2 {
+                    assert!(actual_len <= max_json_bytes);
+                    // Must be maximal: adding the next char (if any) would exceed max_json_bytes.
+                    if prefix.len() < sample.len() {
+                        let next_ch = sample[prefix.len()..].chars().next().unwrap();
+                        let extended = &sample[..prefix.len() + next_ch.len_utf8()];
+                        let ext_len = serde_json::to_string(extended).unwrap().len();
+                        assert!(
+                            ext_len > max_json_bytes,
+                            "prefix not maximal: sample={sample:?} max={max_json_bytes} ext_len={ext_len}"
+                        );
+                    }
+                } else {
+                    assert_eq!(prefix, "");
+                }
+            }
         }
     }
 }

@@ -16,7 +16,7 @@ use ignore::{DirEntry, ParallelVisitor, ParallelVisitorBuilder, WalkState};
 use memchr::memmem;
 use regex::bytes::RegexBuilder;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fs::File,
     io::Read,
     path::{Path, PathBuf},
@@ -165,32 +165,6 @@ fn read_into_buf(
     Some(hit_eof)
 }
 
-fn format_context_snippet(
-    all_lines: &[&str],
-    match_idx: usize,
-    shown: &str,
-    context: usize,
-) -> String {
-    let b_start = match_idx.saturating_sub(context);
-    let a_end = (match_idx + 1 + context).min(all_lines.len());
-    let max_ln = a_end;
-    let width = max_ln.to_string().len();
-    let mut buf = String::new();
-    for (off, raw_l) in all_lines[b_start..match_idx].iter().enumerate() {
-        let l = truncate_chars(raw_l, 500).0;
-        let ln = b_start + off + 1;
-        let _ = std::fmt::Write::write_fmt(&mut buf, format_args!(" {ln:>width$}: {l}\n"));
-    }
-    let match_ln = match_idx + 1;
-    let _ = std::fmt::Write::write_fmt(&mut buf, format_args!(">{match_ln:>width$}: {shown}"));
-    for (off, raw_l) in all_lines[(match_idx + 1)..a_end].iter().enumerate() {
-        let l = truncate_chars(raw_l, 500).0;
-        let ln = match_ln + off + 1;
-        let _ = std::fmt::Write::write_fmt(&mut buf, format_args!("\n {ln:>width$}: {l}"));
-    }
-    buf
-}
-
 enum HitAction {
     Continue,
     FileCapReached,
@@ -327,7 +301,6 @@ impl GrepThread<'_> {
         line_no: usize,
         line: &str,
         file_hits: &mut usize,
-        context_lines: Option<(&[&str], usize)>,
     ) -> HitAction {
         if self.job.max_per_file.is_some_and(|cap| *file_hits >= cap) {
             self.job.common.overflow.store(true, Ordering::Relaxed);
@@ -338,15 +311,12 @@ impl GrepThread<'_> {
         }
         *file_hits += 1;
         let (shown, line_truncated) = truncate_chars(line, 1500);
-        let snippet = context_lines.map(|(all_lines, idx)| {
-            format_context_snippet(all_lines, idx, &shown, self.job.context)
-        });
         if !self.record_match(SearchMatch {
             path: rel_path.to_path_buf(),
             line: Some(line_no),
             text: Some(shown),
             line_truncated: line_truncated.then_some(true),
-            snippet,
+            snippet: None,
             enclosing_symbol: None,
         }) {
             return HitAction::StopWalk;
@@ -375,23 +345,123 @@ impl GrepThread<'_> {
     }
 
     fn scan_with_context(&mut self, body: &str, rel_path: &Path) -> bool {
-        let all_lines: Vec<&str> = body.lines().collect();
+        let context = self.job.context;
+        let mut before: VecDeque<(usize, &str)> = VecDeque::with_capacity(context);
+        type PendingCtx<'a> = (
+            usize,
+            String,
+            bool,
+            Vec<(usize, &'a str)>,
+            Vec<(usize, &'a str)>,
+            usize,
+        );
+        let mut pending: VecDeque<PendingCtx<'_>> = VecDeque::new();
         let mut file_hits = 0usize;
-        for (i, line) in all_lines.iter().enumerate() {
+        let mut capped = false;
+        let mut stopped = false;
+
+        let flush_one = |this: &mut Self,
+                         line_no: usize,
+                         shown: String,
+                         line_truncated: bool,
+                         prev: Vec<(usize, &str)>,
+                         after: Vec<(usize, &str)>|
+         -> bool {
+            let max_ln = after.last().map_or(line_no, |(ln, _)| *ln);
+            let width = max_ln.to_string().len();
+            let mut snippet = String::new();
+            for (ln, raw_l) in prev {
+                let l = truncate_chars(raw_l, 500).0;
+                let _ =
+                    std::fmt::Write::write_fmt(&mut snippet, format_args!(" {ln:>width$}: {l}\n"));
+            }
+            let _ = std::fmt::Write::write_fmt(
+                &mut snippet,
+                format_args!(">{line_no:>width$}: {shown}"),
+            );
+            for (ln, raw_l) in after {
+                let l = truncate_chars(raw_l, 500).0;
+                let _ =
+                    std::fmt::Write::write_fmt(&mut snippet, format_args!("\n {ln:>width$}: {l}"));
+            }
+            this.record_match(SearchMatch {
+                path: rel_path.to_path_buf(),
+                line: Some(line_no),
+                text: Some(shown),
+                line_truncated: line_truncated.then_some(true),
+                snippet: Some(snippet),
+                enclosing_symbol: None,
+            })
+        };
+
+        for (i, line) in body.lines().enumerate() {
             if self.should_abort_scan(i) {
-                return true;
+                stopped = true;
+                break;
             }
-            if !self.is_line_match(line.as_bytes()) {
-                continue;
+            let line_no = i + 1;
+            for item in &mut pending {
+                if item.5 > 0 {
+                    item.4.push((line_no, line));
+                    item.5 -= 1;
+                }
             }
-            match self.record_line_hit(rel_path, i + 1, line, &mut file_hits, Some((&all_lines, i)))
-            {
-                HitAction::Continue => {}
-                HitAction::FileCapReached => break,
-                HitAction::StopWalk => return true,
+            while let Some(front) = pending.front() {
+                if front.5 == 0 {
+                    let Some((m_ln, shown, line_truncated, prev, after, _)) = pending.pop_front()
+                    else {
+                        break;
+                    };
+                    if !flush_one(self, m_ln, shown, line_truncated, prev, after) {
+                        stopped = true;
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if stopped {
+                break;
+            }
+            if !capped && self.is_line_match(line.as_bytes()) {
+                if self.job.max_per_file.is_some_and(|cap| file_hits >= cap) {
+                    self.job.common.overflow.store(true, Ordering::Relaxed);
+                    capped = true;
+                } else if self.local.len() + pending.len() >= self.job.common.max {
+                    stopped = true;
+                    break;
+                } else {
+                    file_hits += 1;
+                    let (shown, line_truncated) = truncate_chars(line, 1500);
+                    let prev: Vec<(usize, &str)> = before.iter().copied().collect();
+                    pending.push_back((
+                        line_no,
+                        shown,
+                        line_truncated,
+                        prev,
+                        Vec::with_capacity(context),
+                        context,
+                    ));
+                }
+            }
+            if capped && pending.is_empty() {
+                break;
+            }
+            if context > 0 {
+                if before.len() == context {
+                    before.pop_front();
+                }
+                before.push_back((line_no, line));
             }
         }
-        false
+        if !stopped {
+            while let Some((m_ln, shown, line_truncated, prev, after, _)) = pending.pop_front() {
+                if !flush_one(self, m_ln, shown, line_truncated, prev, after) {
+                    return true;
+                }
+            }
+        }
+        stopped
     }
 
     fn scan_jump_safe(&mut self, body: &str, first_start: usize, rel_path: &Path) -> bool {
@@ -420,7 +490,7 @@ impl GrepThread<'_> {
                     line_end_nl
                 };
             let line_str = &body[line_start..line_end];
-            match self.record_line_hit(rel_path, cursor_line, line_str, &mut file_hits, None) {
+            match self.record_line_hit(rel_path, cursor_line, line_str, &mut file_hits) {
                 HitAction::Continue => {}
                 HitAction::FileCapReached => break,
                 HitAction::StopWalk => return true,
@@ -444,7 +514,7 @@ impl GrepThread<'_> {
             if !self.is_line_match(line.as_bytes()) {
                 continue;
             }
-            match self.record_line_hit(rel_path, i + 1, line, &mut file_hits, None) {
+            match self.record_line_hit(rel_path, i + 1, line, &mut file_hits) {
                 HitAction::Continue => {}
                 HitAction::FileCapReached => break,
                 HitAction::StopWalk => return true,

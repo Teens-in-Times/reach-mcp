@@ -222,6 +222,7 @@ pub(super) fn read_file_symbol(
         metadata_only: false,
         raw: opts.raw,
         since_sha256: opts.since_sha256,
+        auto_diff: false,
     };
     read_file_from_snapshot(path, canon_path, snap, from_cache, slice, cache_ctx, budget)
 }

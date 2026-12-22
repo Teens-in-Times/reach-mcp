@@ -68,6 +68,7 @@ impl<const MIN: u64, const MAX: u64> JsonSchema for Number<MIN, MAX> {
     }
 }
 pub type WaitMs = Number<0, 300_000>;
+pub type SettleMs = Number<0, 2_000>;
 pub type Limit = Number<4, 12000>;
 
 pub const DEFAULT_MAX_OUTPUT_TOKENS: usize = 10_000;
@@ -410,6 +411,12 @@ pub struct ProcReadArgs {
     /// Stream output encoding: `text` (default UTF-8 plaintext) or `base64`.
     #[serde(default)]
     pub encoding: OutputEncoding,
+    /// Quiet-window coalescing delay in ms, 0..=2000; defaults to 50ms for pty:true, 0ms for pty:false; pass 0 to disable.
+    #[serde(default)]
+    pub settle_ms: Option<SettleMs>,
+    /// Optional non-empty substring <=256 bytes matched against stream delta or screen text; returns immediately on match skipping remaining settle_ms.
+    #[serde(default)]
+    pub wait_for: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -481,4 +488,10 @@ pub struct ProcSendArgs {
     pub encoding: OutputEncoding,
     #[serde(default)]
     pub input_id: Option<Uuid>,
+    /// Quiet-window coalescing delay in ms, 0..=2000; defaults to 50ms for pty:true, 0ms for pty:false; pass 0 to disable.
+    #[serde(default)]
+    pub settle_ms: Option<SettleMs>,
+    /// Optional non-empty substring <=256 bytes matched against stream delta or screen text; returns immediately on match skipping remaining settle_ms.
+    #[serde(default)]
+    pub wait_for: Option<String>,
 }

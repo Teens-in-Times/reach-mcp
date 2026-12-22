@@ -190,6 +190,33 @@ pub(super) fn read_file_from_snapshot(
     if let Some(prefix) = slice.since_sha256 {
         let lower = prefix.trim().to_ascii_lowercase();
         if sha256.starts_with(&lower) {
+            if slice.auto_diff
+                && let Some(prev) = cache_ctx
+                    .cache
+                    .and_then(|c| c.prev_sha256_canonical(cache_ctx.owner, canon_path))
+                && prev != *sha256
+            {
+                // Caller explicitly requested `diff: true` against the prior version;
+                // allow the full remaining budget so small files still return their diff
+                // instead of silently falling back to `unchanged: true`.
+                if let Some(diff_file) = try_build_cached_diff(
+                    path, canon_path, &snap, full_text, &prev, cache_ctx, *budget,
+                ) {
+                    *budget = budget.saturating_sub(diff_file.diff.len() + 64);
+                    if let Some(c) = cache_ctx.cache {
+                        if !already_cached {
+                            c.insert_snapshot_canonical(
+                                cache_ctx.owner,
+                                canon_path,
+                                Arc::clone(&snap),
+                            );
+                        } else {
+                            c.clear_prev_sha256_canonical(cache_ctx.owner, canon_path);
+                        }
+                    }
+                    return Ok(ReadEntry::Diff(diff_file));
+                }
+            }
             if !already_cached && let Some(c) = cache_ctx.cache {
                 c.insert_snapshot_canonical(cache_ctx.owner, canon_path, Arc::clone(&snap));
             }

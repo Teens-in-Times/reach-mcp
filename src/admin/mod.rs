@@ -101,24 +101,12 @@ struct IpRateLimiter {
     seq: u64,
 }
 
-fn normalize_rate_limit_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
-    match ip.to_canonical() {
-        std::net::IpAddr::V4(v4) => std::net::IpAddr::V4(v4),
-        std::net::IpAddr::V6(v6) => {
-            let seg = v6.segments();
-            std::net::IpAddr::V6(std::net::Ipv6Addr::new(
-                seg[0], seg[1], seg[2], seg[3], 0, 0, 0, 0,
-            ))
-        }
-    }
-}
-
 impl IpRateLimiter {
     fn check(&mut self, ip: std::net::IpAddr, now_inst: Instant, limit: usize) -> Option<u64> {
         if limit == 0 {
             return Some(60);
         }
-        let ip = normalize_rate_limit_ip(ip);
+        let ip = crate::util::normalize_rate_limit_ip(ip);
         self.seq = self.seq.wrapping_add(1);
         let seq = self.seq;
         if let Some(bucket) = self.buckets.get_mut(&ip) {

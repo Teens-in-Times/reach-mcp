@@ -173,6 +173,11 @@ impl Registry {
     }
 }
 
+/// Fixed lock ordering (must be respected across all `Jobs` methods to prevent deadlocks):
+/// - `cleanup_lock -> cleanup_pending / registry / t.record`
+/// - `registry -> t.record`
+/// - `t.persist_lock -> t.record`
+/// - Never nest `registry -> cleanup_pending`.
 pub struct Jobs {
     pub(in crate::jobs) root: PathBuf,
     pub(in crate::jobs) recovery_root: PathBuf,

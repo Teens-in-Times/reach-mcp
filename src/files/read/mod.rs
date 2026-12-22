@@ -35,6 +35,7 @@ struct FileSliceOpts<'a> {
     metadata_only: bool,
     raw: bool,
     since_sha256: Option<&'a str>,
+    auto_diff: bool,
 }
 
 impl FileSliceOpts<'_> {
@@ -46,6 +47,7 @@ impl FileSliceOpts<'_> {
             metadata_only: true,
             raw: false,
             since_sha256: None,
+            auto_diff: false,
         }
     }
 }
@@ -412,6 +414,7 @@ pub fn read_one_with_cache(
             metadata_only: false,
             raw: opts.raw,
             since_sha256: effective_since,
+            auto_diff: opts.diff && opts.since_sha256.is_none(),
         };
         if let Some(snap) = lookup_fresh_snapshot(&canon_path, cache_ctx) {
             return read_file_from_snapshot(

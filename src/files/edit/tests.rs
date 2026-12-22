@@ -1,0 +1,160 @@
+use super::matching::{
+    MAX_RECOVERY_SNIPPET_BYTES, apply_single_edit, has_line_number_prefix, is_dedent_allowed_path,
+    try_dedent_unique_edit, try_trimmed_line_edit,
+};
+use crate::error::Code;
+use std::path::Path;
+
+#[test]
+fn avoids_indented_yaml_false_positives_and_catches_read_prefixes() {
+    assert!(!has_line_number_prefix("  80: http"));
+    assert!(!has_line_number_prefix("  80: http\n  443: https"));
+    assert!(!has_line_number_prefix("80: http\n443: https"));
+    assert!(!has_line_number_prefix("let x = 1;"));
+
+    assert!(has_line_number_prefix("1: let x = 1;"));
+    assert!(has_line_number_prefix("10: fn foo() {\n11:     bar();"));
+    assert!(has_line_number_prefix("  10: fn foo() {\n  11:     bar();"));
+    assert!(has_line_number_prefix("10: let x = 1;\n11:"));
+}
+
+#[test]
+fn dedent_allowlist_forbids_indentation_sensitive_and_unknown_files() {
+    for ok in [
+        "a.rs", "a.ts", "a.tsx", "a.go", "a.java", "a.cpp", "a.json", "a.toml", "a.css",
+    ] {
+        assert!(
+            is_dedent_allowed_path(Path::new(ok)),
+            "expected allowed: {ok}"
+        );
+    }
+    for bad in [
+        "a.py", "a.pyi", "a.yaml", "a.yml", "Makefile", "a.mk", "a.haml", "a.pug", "a.sass",
+        "a.nim", "a.hs", "README", "a.txt",
+    ] {
+        assert!(
+            !is_dedent_allowed_path(Path::new(bad)),
+            "expected forbidden: {bad}"
+        );
+    }
+}
+
+#[test]
+fn dedent_unique_match_reindents_brace_language_and_skips_python() {
+    let rs = "fn outer() {\n    if ok {\n        let a = 1;\n        let b = 2;\n    }\n}\n";
+    let old = "let a = 1;\nlet b = 2;\n";
+    let new = "let a = 10;\nlet b = 20;\n";
+    let (out, mb) =
+        apply_single_edit(Path::new("lib.rs"), rs, old, new, false, rs.as_bytes()).unwrap();
+    assert_eq!(mb, Some("dedent"));
+    assert!(
+        out.contains("        let a = 10;\n        let b = 20;\n"),
+        "{out}"
+    );
+
+    // Strictly forbidden on .py!
+    let py = "def outer():\n    if ok:\n        a = 1\n        b = 2\n";
+    assert!(
+        try_dedent_unique_edit(
+            Path::new("app.py"),
+            py,
+            "a = 1\nb = 2\n",
+            "a = 10\nb = 20\n",
+            false
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn trimmed_line_edit_rejects_multiple_hits_even_with_replace_all_and_caps_at_five_lines() {
+    let body = (1..=7)
+        .map(|_| "    let dup = 1;   ")
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    for replace_all in [false, true] {
+        let err = try_trimmed_line_edit(&body, "    let dup = 1;", "    let dup = 2;", replace_all)
+            .expect("should match via trailing-whitespace normalization")
+            .unwrap_err();
+        assert_eq!(err.code, Code::AmbiguousMatch);
+        assert!(
+            err.message.contains("7 times (lines 1, 2, 3, 4, 5, ...)"),
+            "{}",
+            err.message
+        );
+    }
+}
+
+#[test]
+fn not_found_recovery_includes_bounded_snippet_and_wire_sha256() {
+    let long_line = format!("fn target_fn() {{ let msg = \"{}\"; }}", "中".repeat(120));
+    let mut content = String::new();
+    for i in 1..=25 {
+        if i == 15 {
+            content.push_str(&long_line);
+        } else {
+            content.push_str(&format!("fn filler_{i:02}() {{ let v = {i}; }}"));
+        }
+        content.push('\n');
+    }
+    let err = apply_single_edit(
+        Path::new("target.rs"),
+        &content,
+        "fn target_fn() { let msg = \"wrong\"; }",
+        "fn target_fn() {}",
+        false,
+        content.as_bytes(),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, Code::Conflict);
+    let full_hash = crate::files::hash(content.as_bytes());
+    let expected_sha = crate::changes::wire_hash(&full_hash);
+    assert!(
+        err.recovery.contains(&format!("sha256: {expected_sha}")),
+        "{}",
+        err.recovery
+    );
+    assert!(err.recovery.contains("lines 11-"), "{}", err.recovery);
+    assert!(
+        err.recovery.len() <= MAX_RECOVERY_SNIPPET_BYTES,
+        "recovery exceeded 1500 bytes: {}",
+        err.recovery.len()
+    );
+}
+
+#[cfg(feature = "ast")]
+#[test]
+fn mixed_batch_edits_re_resolves_symbol_after_line_insertion() {
+    let src = "fn alpha() {\n    let x = 1;\n}\n\nfn beta() -> i32 {\n    1\n}\n\nfn gamma() -> i32 {\n    2\n}\n";
+    let edits = vec![
+        crate::operation::EditOp {
+            old_string: Some("    let x = 1;\n".to_owned()),
+            start_line: None,
+            end_line: None,
+            symbol: None,
+            new_string: "    let x = 1;\n    let y = 2;\n    let z = 3;\n    let _ = (x, y, z);\n"
+                .to_owned(),
+            replace_all: false,
+        },
+        crate::operation::EditOp {
+            old_string: None,
+            start_line: None,
+            end_line: None,
+            symbol: Some("beta".to_owned()),
+            new_string: "fn beta() -> i32 {\n    42\n}\n".to_owned(),
+            replace_all: false,
+        },
+    ];
+    let (out, _) = super::batch::apply_batch_mixed_edits(
+        Path::new("lib.rs"),
+        src,
+        &edits,
+        false,
+        "lib.rs",
+        src.as_bytes(),
+    )
+    .expect("mixed batch edit should succeed");
+    let expected = "fn alpha() {\n    let x = 1;\n    let y = 2;\n    let z = 3;\n    let _ = (x, y, z);\n}\n\nfn beta() -> i32 {\n    42\n}\n\nfn gamma() -> i32 {\n    2\n}\n";
+    assert_eq!(out, expected);
+}

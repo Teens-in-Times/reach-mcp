@@ -200,6 +200,7 @@ impl RuntimeBackend {
 
 /// Owned by `Hand`; manages active JS cells and per-credential `store()`/`load()` state.
 pub struct CodeMode {
+    // Lock discipline: single-lock critical sections only; no lock nesting.
     cells: Arc<Mutex<HashMap<String, CellHandle>>>,
     recent_closed: Arc<Mutex<VecDeque<(String, CellSummary)>>>,
     stores: Arc<Mutex<StoreRegistry>>,

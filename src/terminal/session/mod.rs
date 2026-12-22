@@ -32,7 +32,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -40,6 +40,11 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+// Lock order within a `Session`:
+// - `lifecycle -> save_lock -> record`
+// - `lifecycle -> controls`
+// - `lifecycle -> inputs -> sent.delivery`
+// - `last_conpty_ended_cr -> inputs -> record / controls -> InputQueue::state`
 pub(super) struct Session {
     pub(super) record: Mutex<Record>,
     pub(super) save_lock: Mutex<()>,
@@ -50,7 +55,7 @@ pub(super) struct Session {
     pub(super) changed: Notify,
     pub(super) output_drained: (Mutex<bool>, Condvar),
     pub(super) exited_signal: (Mutex<bool>, Condvar),
-    pub(super) last_wait_cursor: Mutex<u64>,
+    pub(super) last_wait_cursor: AtomicU64,
     pub(super) last_wait_screen: Mutex<Option<String>>,
     pub(super) last_conpty_ended_cr: Mutex<bool>,
     pub(super) root: PathBuf,
@@ -84,9 +89,11 @@ impl Default for Limits {
     }
 }
 
+// Lock order across `Terminals` and `Session`:
+// - `sweep_lock -> sessions -> tombstones`
+// - `sessions -> s.record`
 pub struct Terminals {
     pub(super) root: PathBuf,
-    // Lock order: always acquire `sessions` before `tombstones`.
     pub(super) sessions: Mutex<HashMap<Uuid, Arc<Session>>>,
     pub(super) tombstones: Mutex<HashMap<Uuid, ExpiredTerminalTombstone>>,
     sweep_lock: Mutex<()>,
@@ -127,7 +134,7 @@ impl Session {
             changed: Notify::new(),
             output_drained: (Mutex::new(false), Condvar::new()),
             exited_signal: (Mutex::new(false), Condvar::new()),
-            last_wait_cursor: Mutex::new(0),
+            last_wait_cursor: AtomicU64::new(0),
             last_wait_screen: Mutex::new(None),
             last_conpty_ended_cr: Mutex::new(false),
             root,
@@ -520,6 +527,10 @@ impl Terminals {
                 "Retry proc_open with valid arguments.",
             )
         })?);
+        let rows = a.rows.map(|n| n.get() as u16).unwrap_or(24);
+        let cols = a.cols.map(|n| n.get() as u16).unwrap_or(100);
+        let (program, pty_command) = self.resolve_open_command(cwd, &a)?;
+        let output = Output::new(rows, cols, self.limits.output_bytes);
         let mut sessions = lock_or_recover(&self.sessions);
         if self.stopped.load(Ordering::SeqCst) {
             return Err(Failure::new(
@@ -559,11 +570,6 @@ impl Terminals {
             return Err(cancel_err());
         }
         self.check_quota(&sessions, tombstone_count, owner)?;
-        let rows = a.rows.map(|n| n.get() as u16).unwrap_or(24);
-        let cols = a.cols.map(|n| n.get() as u16).unwrap_or(100);
-
-        let (program, pty_command) = self.resolve_open_command(cwd, &a)?;
-
         let record = Record {
             terminal_id: id,
             pty: a.pty,
@@ -587,11 +593,7 @@ impl Terminals {
             screen: None,
             stream: None,
         };
-        let s = Session::new(
-            self.root.clone(),
-            record,
-            Some(Output::new(rows, cols, self.limits.output_bytes)),
-        );
+        let s = Session::new(self.root.clone(), record, Some(output));
         sessions.insert(id, s.clone());
         drop(sessions);
 
@@ -654,30 +656,31 @@ impl Terminals {
             s.close(State::Closed);
             return Err(cancel_err());
         }
-        let mut record = lock_or_recover(&s.record).clone();
-        if !record.state.active() {
+        if !lock_or_recover(&s.record).state.active() {
             let _ = s.wait_output_drained(Duration::from_millis(500));
-            record = lock_or_recover(&s.record).clone();
-            if let Some(o) = lock_or_recover(&s.output).as_mut()
-                && o.end() > 0
-            {
-                if record.pty {
-                    record.screen = o
-                        .screen(None, 0, record.rows.min(120), 0)
-                        .ok()
-                        .flatten()
-                        .map(Box::new);
-                    if let Some(ref sc) = record.screen {
-                        *lock_or_recover(&s.last_wait_screen) = Some(sc.version.clone());
-                    }
-                } else {
-                    record.stream = o
-                        .stream_encoded(0, 12000, crate::types::OutputEncoding::Text)
-                        .ok()
-                        .map(Box::new);
-                    if let Some(ref st) = record.stream {
-                        *lock_or_recover(&s.last_wait_cursor) = st.next_cursor;
-                    }
+        }
+        let mut record = lock_or_recover(&s.record).clone();
+        if !record.state.active()
+            && let Some(o) = lock_or_recover(&s.output).as_mut()
+            && o.end() > 0
+        {
+            if record.pty {
+                record.screen = o
+                    .screen(None, 0, record.rows.min(120), 0)
+                    .ok()
+                    .flatten()
+                    .map(Box::new);
+                if let Some(ref sc) = record.screen {
+                    *lock_or_recover(&s.last_wait_screen) = Some(sc.version.clone());
+                }
+            } else {
+                record.stream = o
+                    .stream_encoded(0, 12000, crate::types::OutputEncoding::Text)
+                    .ok()
+                    .map(Box::new);
+                if let Some(ref st) = record.stream {
+                    s.last_wait_cursor
+                        .fetch_max(st.next_cursor, Ordering::AcqRel);
                 }
             }
         }

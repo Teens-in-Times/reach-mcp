@@ -20,8 +20,7 @@ use rmcp::{
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
-    collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
@@ -575,12 +574,7 @@ impl ServerHandler for Hand {
 }
 
 pub fn router(hand: Hand, stop: CancellationToken) -> Router {
-    let guard = Guard {
-        auth: hand.auth_cache.clone(),
-        config: hand.config.clone(),
-        limits: Arc::new(Mutex::new(HashMap::new())),
-        unauth_limits: Arc::new(Mutex::new(VecDeque::new())),
-    };
+    let guard = Guard::new(hand.config.clone(), hand.auth_cache.clone());
     let service: StreamableHttpService<Hand, LocalSessionManager> = StreamableHttpService::new(
         move || Ok(hand.clone()),
         Default::default(),

@@ -6,8 +6,8 @@ use crate::{
         common, output,
         store::{SpillCommit, rollback_spill_commit, spill_text_entry_reversible},
         types::{
-            CellOutput, CellStatus, CellSummary, MAX_RECENT_CLOSED_CELLS, PendingObserver,
-            encode_cell_status,
+            BYTES_PER_TOKEN, CellOutput, CellStatus, CellSummary, MAX_IMAGES_PER_RESPONSE,
+            MAX_RECENT_CLOSED_CELLS, PendingObserver, encode_cell_status,
         },
     },
     process::{LiveTail, LiveTailSnapshot},
@@ -27,13 +27,52 @@ fn drain_raw_snapshot(out: &mut output::OutputBuffer) -> (Vec<common::OutputItem
     out.drain_raw()
 }
 
-fn drain_snapshot_with_deferred_spill(
+fn fits_budget_without_mutation(raw_items: &[common::OutputItem], max_tokens: usize) -> bool {
+    let max_bytes = max_tokens.saturating_mul(BYTES_PER_TOKEN);
+    let mut total_text_bytes = 0usize;
+    let mut images = 0usize;
+    for item in raw_items {
+        match item {
+            common::OutputItem::Text { text } => {
+                total_text_bytes = total_text_bytes
+                    .saturating_add(text.len())
+                    .saturating_add(usize::from(!text.ends_with('\n')));
+                if total_text_bytes > max_bytes {
+                    return false;
+                }
+            }
+            common::OutputItem::Image { .. } => {
+                images += 1;
+                if images > MAX_IMAGES_PER_RESPONSE {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Apply token/image budgeting with deferred spill without cloning `raw_items` on the common
+/// in-budget path. Returns `(items_to_send, truncated, pending_spill, rollback_original)`:
+/// - `rollback_original == None` means `items_to_send` is the unmodified `raw_items` and can be
+///   recovered directly from `Err(failed_output.items)` on a failed `oneshot::send`.
+/// - `rollback_original == Some(orig)` means truncation/spill ran and `orig` holds the lossless
+///   pre-truncation snapshot for rollback.
+fn prepare_delivery_snapshot(
     stores: &Arc<std::sync::Mutex<crate::code_mode::store::StoreRegistry>>,
     store_key: &str,
-    raw_items: &[common::OutputItem],
+    raw_items: Vec<common::OutputItem>,
     runtime_truncated: bool,
     max_tokens: usize,
-) -> (Vec<common::OutputItem>, bool, Option<PendingSpill>) {
+) -> (
+    Vec<common::OutputItem>,
+    bool,
+    Option<PendingSpill>,
+    Option<Vec<common::OutputItem>>,
+) {
+    if fits_budget_without_mutation(&raw_items, max_tokens) {
+        return (raw_items, runtime_truncated, None, None);
+    }
     let mut working: VecDeque<common::OutputItem> = raw_items.iter().cloned().collect();
     let mut pending: Option<PendingSpill> = None;
     let mut cb = |raw: &str| {
@@ -44,6 +83,24 @@ fn drain_snapshot_with_deferred_spill(
     };
     let (items, truncated) =
         output::drain_budgeted(&mut working, max_tokens, runtime_truncated, Some(&mut cb));
+    (items, truncated, pending, Some(raw_items))
+}
+
+#[cfg(test)]
+fn drain_snapshot_with_deferred_spill(
+    stores: &Arc<std::sync::Mutex<crate::code_mode::store::StoreRegistry>>,
+    store_key: &str,
+    raw_items: &[common::OutputItem],
+    runtime_truncated: bool,
+    max_tokens: usize,
+) -> (Vec<common::OutputItem>, bool, Option<PendingSpill>) {
+    let (items, truncated, pending, _) = prepare_delivery_snapshot(
+        stores,
+        store_key,
+        raw_items.to_vec(),
+        runtime_truncated,
+        max_tokens,
+    );
     (items, truncated, pending)
 }
 
@@ -73,14 +130,14 @@ impl CellActor {
         Vec<common::OutputItem>,
         bool,
         Option<PendingSpill>,
-        Vec<common::OutputItem>,
+        Option<Vec<common::OutputItem>>,
         bool,
     ) {
         let (raw_items, runtime_truncated) = drain_raw_snapshot(&mut self.out);
-        let (items, truncated, pending_spill) = drain_snapshot_with_deferred_spill(
+        let (items, truncated, pending_spill, rollback_items) = prepare_delivery_snapshot(
             &self.stores,
             &self.store_key,
-            &raw_items,
+            raw_items,
             runtime_truncated,
             max_tokens,
         );
@@ -88,7 +145,7 @@ impl CellActor {
             items,
             truncated,
             pending_spill,
-            raw_items,
+            rollback_items,
             runtime_truncated,
         )
     }
@@ -102,13 +159,15 @@ impl CellActor {
     pub(super) fn rollback_pending_spill(
         &mut self,
         pending: Option<PendingSpill>,
-        raw_items: Vec<common::OutputItem>,
+        rollback_items: Option<Vec<common::OutputItem>>,
+        failed_output: CellOutput,
         runtime_truncated: bool,
     ) {
         if let Some(p) = pending {
             rollback_spill_commit(&self.stores, &self.store_key, p);
         }
-        self.out.restore_front(raw_items);
+        let restore = rollback_items.unwrap_or(failed_output.items);
+        self.out.restore_front(restore);
         if runtime_truncated {
             self.out.mark_truncated();
         }
@@ -163,14 +222,8 @@ impl CellActor {
         if obs.reply.is_closed() {
             return self.cell_id_delivered;
         }
-        let (raw_items, runtime_truncated) = drain_raw_snapshot(&mut self.out);
-        let (items, truncated, pending_spill) = drain_snapshot_with_deferred_spill(
-            &self.stores,
-            &self.store_key,
-            &raw_items,
-            runtime_truncated,
-            obs.max_tokens,
-        );
+        let (items, truncated, pending_spill, rollback_items, runtime_truncated) =
+            self.drain_snapshot_deferred(obs.max_tokens);
         let bytes = items_byte_len(&items);
         let live_tail = self.snapshot_live_tail();
         match obs.reply.send(CellOutput {
@@ -183,23 +236,20 @@ impl CellActor {
             live_tail,
         }) {
             Ok(()) => {
-                if let Some(pending) = pending_spill {
-                    self.commit_spill(pending);
-                }
+                self.commit_pending_spill(pending_spill);
                 self.cell_id_delivered = true;
                 let tel = self.hand.audit().telemetry();
                 tel.record_cell_output_bytes((bytes) as u64);
                 tel.record_cell_outcome(CellOutcome::Yielded, truncated);
                 true
             }
-            Err(_) => {
-                if let Some(pending) = pending_spill {
-                    rollback_spill_commit(&self.stores, &self.store_key, pending);
-                }
-                self.out.restore_front(raw_items);
-                if runtime_truncated {
-                    self.out.mark_truncated();
-                }
+            Err(failed_output) => {
+                self.rollback_pending_spill(
+                    pending_spill,
+                    rollback_items,
+                    failed_output,
+                    runtime_truncated,
+                );
                 self.cell_id_delivered
             }
         }
@@ -251,14 +301,8 @@ impl CellActor {
         }
         let term_status = term.status;
         let term_error = term.error.clone();
-        let (raw_items, runtime_truncated) = drain_raw_snapshot(&mut self.out);
-        let (items, truncated, pending_spill) = drain_snapshot_with_deferred_spill(
-            &self.stores,
-            &self.store_key,
-            &raw_items,
-            runtime_truncated,
-            obs.max_tokens,
-        );
+        let (items, truncated, pending_spill, rollback_items, runtime_truncated) =
+            self.drain_snapshot_deferred(obs.max_tokens);
         let bytes = items_byte_len(&items);
         match obs.reply.send(CellOutput {
             cell_id: self.cell_id.clone(),
@@ -270,9 +314,7 @@ impl CellActor {
             live_tail: None,
         }) {
             Ok(()) => {
-                if let Some(pending) = pending_spill {
-                    self.commit_spill(pending);
-                }
+                self.commit_pending_spill(pending_spill);
                 self.hand
                     .audit()
                     .telemetry()
@@ -280,14 +322,13 @@ impl CellActor {
                 self.record_terminal_outcome(term_status, truncated);
                 true
             }
-            Err(_) => {
-                if let Some(pending) = pending_spill {
-                    rollback_spill_commit(&self.stores, &self.store_key, pending);
-                }
-                self.out.restore_front(raw_items);
-                if runtime_truncated {
-                    self.out.mark_truncated();
-                }
+            Err(failed_output) => {
+                self.rollback_pending_spill(
+                    pending_spill,
+                    rollback_items,
+                    failed_output,
+                    runtime_truncated,
+                );
                 !self.cell_id_delivered
             }
         }
@@ -300,30 +341,34 @@ impl CellActor {
         if let Some(obs) = self.observer.take()
             && !obs.reply.is_closed()
         {
-            let (items, truncated, pending_spill, raw_items, runtime_truncated) =
+            let (items, truncated, pending_spill, rollback_items, runtime_truncated) =
                 self.drain_snapshot_deferred(obs.max_tokens);
             let bytes = items_byte_len(&items);
             was_truncated = truncated;
-            if obs
-                .reply
-                .send(CellOutput {
-                    cell_id: self.cell_id.clone(),
-                    status: CellStatus::Terminated,
-                    wall_time_ms: obs.started.elapsed().as_millis() as u64,
-                    items,
-                    error: Some("Cell exceeded maximum 10-minute lifetime".to_string()),
-                    truncated,
-                    live_tail: None,
-                })
-                .is_ok()
-            {
-                self.commit_pending_spill(pending_spill);
-                self.hand
-                    .audit()
-                    .telemetry()
-                    .record_cell_output_bytes((bytes) as u64);
-            } else {
-                self.rollback_pending_spill(pending_spill, raw_items, runtime_truncated);
+            match obs.reply.send(CellOutput {
+                cell_id: self.cell_id.clone(),
+                status: CellStatus::Terminated,
+                wall_time_ms: obs.started.elapsed().as_millis() as u64,
+                items,
+                error: Some("Cell exceeded maximum 10-minute lifetime".to_string()),
+                truncated,
+                live_tail: None,
+            }) {
+                Ok(()) => {
+                    self.commit_pending_spill(pending_spill);
+                    self.hand
+                        .audit()
+                        .telemetry()
+                        .record_cell_output_bytes((bytes) as u64);
+                }
+                Err(failed_output) => {
+                    self.rollback_pending_spill(
+                        pending_spill,
+                        rollback_items,
+                        failed_output,
+                        runtime_truncated,
+                    );
+                }
             }
         }
         let final_status = self
@@ -357,29 +402,34 @@ impl CellActor {
         }
         let mut was_truncated = false;
         if let Some(reply) = reply {
-            let (items, truncated, pending_spill, raw_items, runtime_truncated) =
+            let (items, truncated, pending_spill, rollback_items, runtime_truncated) =
                 self.drain_snapshot_deferred(max_tokens);
             let bytes = items_byte_len(&items);
             was_truncated = truncated;
-            if reply
-                .send(CellOutput {
-                    cell_id: self.cell_id.clone(),
-                    status,
-                    wall_time_ms: 0,
-                    items,
-                    error,
-                    truncated,
-                    live_tail: None,
-                })
-                .is_ok()
-            {
-                self.commit_pending_spill(pending_spill);
-                self.hand
-                    .audit()
-                    .telemetry()
-                    .record_cell_output_bytes((bytes) as u64);
-            } else {
-                self.rollback_pending_spill(pending_spill, raw_items, runtime_truncated);
+            match reply.send(CellOutput {
+                cell_id: self.cell_id.clone(),
+                status,
+                wall_time_ms: 0,
+                items,
+                error,
+                truncated,
+                live_tail: None,
+            }) {
+                Ok(()) => {
+                    self.commit_pending_spill(pending_spill);
+                    self.hand
+                        .audit()
+                        .telemetry()
+                        .record_cell_output_bytes((bytes) as u64);
+                }
+                Err(failed_output) => {
+                    self.rollback_pending_spill(
+                        pending_spill,
+                        rollback_items,
+                        failed_output,
+                        runtime_truncated,
+                    );
+                }
             }
         }
         self.record_terminal_outcome(status, was_truncated);

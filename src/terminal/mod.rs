@@ -305,6 +305,8 @@ mod unit_tests {
                     scrollback: None,
                     wait_ms: Some(crate::types::Number::new(1000).unwrap()),
                     encoding: crate::types::OutputEncoding::Text,
+                    settle_ms: None,
+                    wait_for: None,
                 },
             )
             .await

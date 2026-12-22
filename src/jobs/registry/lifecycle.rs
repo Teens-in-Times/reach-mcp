@@ -70,11 +70,11 @@ impl Jobs {
         })
     }
 
-    fn has_reclaimable_entries(&self, reg: &Registry) -> bool {
+    fn has_reclaimable_entries(&self, reg: &Registry, has_pending: bool) -> bool {
         let retention_ms = self.limits.retention.as_millis() as u64;
         let now_ms = now();
         self.cleanup_running.load(Ordering::Acquire)
-            || !lock_or_recover(&self.cleanup_pending).is_empty()
+            || has_pending
             || reg.retained_count > self.limits.retained
             || reg.retained_log_bytes > self.limits.log_bytes
             || reg.retained_recovery_bytes > self.limits.recovery_bytes
@@ -98,6 +98,7 @@ impl Jobs {
         let id = spec.id.or(spec.internal_id).unwrap_or_else(Uuid::new_v4);
         let mut retried_cleanup = false;
         let r = loop {
+            let has_pending = !lock_or_recover(&self.cleanup_pending).is_empty();
             let mut reg = lock_or_recover(&self.registry);
             while reg.pending.contains(&id) {
                 reg = self.persist_cv.wait(reg).unwrap_or_else(|e| e.into_inner());
@@ -123,7 +124,7 @@ impl Jobs {
                 && reg.active_total < self.limits.active
                 && owned < self.limits.per_owner
                 && !retried_cleanup
-                && self.has_reclaimable_entries(&reg)
+                && self.has_reclaimable_entries(&reg, has_pending)
             {
                 retried_cleanup = true;
                 drop(reg);

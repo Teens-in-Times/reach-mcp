@@ -445,7 +445,7 @@
       }
     }
     if (t.name === "proc_send") {
-      out += '\n  Windows ConPTY note: trailing \\n is converted to \\r; example: await tools.proc_send({ id, text: "help\\n", wait_ms: 500 })';
+      out += '\n  Windows ConPTY note: newlines (\\r\\n / \\n) are converted to \\r unless paste:true; supports settle_ms & wait_for. Example: await tools.proc_send({ id, text: "help\\n", wait_ms: 500 })';
     }
     return out;
   }
@@ -461,14 +461,14 @@
       const cold = [];
       for (let i = 0; i < list.length; i++) {
         const t = list[i];
-        const line = `  ${t.name}: ${t.description}`;
+        const line = `  tools.${t.name}: ${t.description}`;
         if (t.cold) apply(arrPush, cold, [line]);
         else apply(arrPush, hot, [line]);
       }
       const sections = [];
-      if (hot.length > 0) apply(arrPush, sections, [`Tools:\n${apply(arrJoin, hot, ["\n"])}`]);
+      if (hot.length > 0) apply(arrPush, sections, [`Tools (call via tools.<name>):\n${apply(arrJoin, hot, ["\n"])}`]);
       if (cold.length > 0) {
-        apply(arrPush, sections, [`Additional (cold):\n${apply(arrJoin, cold, ["\n"])}`]);
+        apply(arrPush, sections, [`Additional (cold, call via tools.<name>):\n${apply(arrJoin, cold, ["\n"])}`]);
       }
       apply(arrPush, sections, [
         'Call help("name") or help("prefix") for full TS signature and parameter docs.',

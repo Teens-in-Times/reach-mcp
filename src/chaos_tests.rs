@@ -6,9 +6,11 @@
 
 mod code_mode_js_tests;
 mod fs_journal_tests;
+mod http_adversarial_tests;
 mod jobs_cache_tests;
-mod policy_http_tests;
+mod policy_isolation_tests;
 mod prng_tests;
 mod v2_edit_proc_tests;
-mod v2_spill_lean_tests;
+mod v2_lean_wire_tests;
+mod v2_spill_ring_tests;
 mod vt_output_tests;

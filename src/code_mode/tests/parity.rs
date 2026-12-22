@@ -614,11 +614,14 @@ async fn stage2_help_invalid_args_signature_print_empty_hint_and_yield_message()
     };
     let all = hv["all"].as_str().unwrap();
     assert!(
-        all.contains("Tools:") && all.contains("Additional (cold):"),
+        all.contains("Tools (call via tools.<name>):")
+            && all.contains("Additional (cold, call via tools.<name>):"),
         "{all}"
     );
     assert!(
-        all.contains("recover") && all.contains("info") && all.contains("apply_patch"),
+        all.contains("tools.recover:")
+            && all.contains("tools.info:")
+            && all.contains("tools.apply_patch:"),
         "{all}"
     );
     let rec = hv["rec"].as_str().unwrap();
