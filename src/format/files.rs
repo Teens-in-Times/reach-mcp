@@ -90,7 +90,11 @@ fn render_dir_outline(out: &mut String, d: &DirOutline) {
 }
 
 fn render_read_text(out: &mut String, f: &TextFile) {
-    let mut meta = vec![format!("{} lines", f.total_lines)];
+    let mut meta = if f.eof {
+        vec!["eof".to_string(), format!("total_lines={}", f.total_lines)]
+    } else {
+        vec![format!("{} lines", f.total_lines)]
+    };
     if let Some(next) = f.next_offset {
         meta.push(format!("next_offset={next}"));
     }

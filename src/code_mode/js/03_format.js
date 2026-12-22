@@ -133,11 +133,17 @@
       if (typeof rText === "string") {
         const meta = newArr();
         if (rSha) pushNull(meta, rSha);
+        const isEof = own(r, "eof") === true;
+        if (isEof) {
+          pushNull(meta, "eof");
+          const totalLines = own(r, "total_lines");
+          if (typeof totalLines === "number") pushNull(meta, `total_lines=${totalLines}`);
+        }
         const nextOff = own(r, "next_offset");
         if (typeof nextOff === "number") pushNull(meta, `next_offset=${nextOff}`);
         if (own(r, "long_lines_truncated") === true) pushNull(meta, "long_lines_truncated");
         const hdr = `${rPath}${meta.length > 0 ? ` (${apply(arrJoin, meta, [", "])})` : ""}`;
-        return `${hdr}\n${rText}`;
+        return isEof && rText.length === 0 ? hdr : `${hdr}\n${rText}`;
       }
       const rDiff = own(r, "diff");
       if (typeof rDiff === "string") {

@@ -26,7 +26,7 @@
       terminal_read: "tools.terminal_read was removed in v2.0. Use tools.proc_read({ id, ... }).",
       terminal_input: "tools.terminal_input was removed in v2.0. Use tools.proc_send({ id, text, key, wait_ms }).",
       terminal_resize: "tools.terminal_resize was removed in v2.0. Use tools.proc_send({ id, resize: { cols, rows } }).",
-      terminal_close: "tools.terminal_close was removed in v2.0. Use outer Cancel({ id }).",
+      terminal_close: "tools.terminal_close was removed in v2.0. Use tools.proc_send({ id, close: true }) or outer Cancel({ id }).",
       terminals: "tools.terminals was removed in v2.0. Use outer Wait({}) to list active cells and persistent procs.",
     },
     null,
@@ -79,7 +79,7 @@
   const MKDIR_ALIASES = new NativeSet(["mkdir", "makedirs", "create_dir"]);
   const TOOL_EXAMPLES = setPrototypeOf(
     {
-      read: 'await tools.read("src/main.rs:1-80") // or { path, diff: true } / { path, outline: true }',
+      read: 'await tools.read("src/main.rs:1-80") // or { path, diff: true } / { path, outline: true }; return PNG/JPEG/GIF/WebP to render',
       glob: 'await tools.glob("src/**/*.rs")',
       grep: 'await tools.grep({ pattern: "fn main", path: "src", context: 2 })',
       write: 'await tools.write({ path: "dir/file.txt", content: "hello\\n" }) // auto-creates parent dirs',
@@ -89,7 +89,7 @@
       shell: 'await tools.shell("cargo test") // or ["git", "status"]',
       proc_open: 'await tools.proc_open({ command: "python -i", pty: false }) // pty:true only for TUI',
       proc_read: 'await tools.proc_read({ id, wait_ms: 2000, wait_for: ">>>", view: "stream" })',
-      proc_send: 'await tools.proc_send({ id, text: "help\\n", wait_ms: 2000, wait_for: ">>>" })',
+      proc_send: 'await tools.proc_send({ id, text: "help\\n", wait_ms: 2000, wait_for: ">>>" }) // or { id, close: true }',
       apply_patch: 'await tools.apply_patch({ patch: INPUTS.p })',
       recover: 'await tools.recover({ last: true, restore: true })',
       info: "await tools.info()",
@@ -503,7 +503,7 @@
       out += `\n  Example: ${example}`;
     }
     if (name === "proc_send") {
-      out += "\n  Windows ConPTY note: newlines (\\r\\n / \\n) are converted to \\r unless paste:true; supports settle_ms & wait_for.";
+      out += "\n  Note: close:true terminates the p_* process tree (mutually exclusive with input/resize/wait). Windows ConPTY: newlines (\\r\\n / \\n) are converted to \\r unless paste:true; supports settle_ms & wait_for.";
     }
     return out;
   }

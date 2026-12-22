@@ -801,3 +801,168 @@ async fn v211_same_path_files_edit_implicit_occ_and_help_examples_e2e() {
         "let z = 30;\n"
     );
 }
+
+#[tokio::test]
+async fn v212_auto_images_media_early_check_read_eof_tail_occ_and_proc_close_e2e() {
+    let dir = tempfile::tempdir().unwrap();
+    let auth_path = dir.path().join(".reach-data/auth.json");
+    fs::create_dir_all(auth_path.parent().unwrap()).unwrap();
+    let mut store = reach_mcp::auth::Store::default();
+    let (_, tok) = store
+        .issue("alice", "Alice", vec!["*".into()], Some(600))
+        .unwrap();
+    store.save(&auth_path).unwrap();
+    let mut p = store.authenticate(&tok).unwrap();
+    p.roots = vec![dir.path().to_path_buf()];
+    p.default_cwd = Some(dir.path().to_path_buf());
+    let hand = std::sync::Arc::new(test_hand(dir.path()));
+
+    // Create two tiny valid PNGs
+    for name in ["a.png", "b.png"] {
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]));
+        img.save_with_format(dir.path().join(name), image::ImageFormat::Png)
+            .unwrap();
+    }
+
+    // Create a >16 MiB sparse file with MP4 ftyp header
+    {
+        use std::io::Write;
+        let mp4 = dir.path().join("big.mp4");
+        let mut f = fs::File::create(&mp4).unwrap();
+        f.write_all(b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2")
+            .unwrap();
+        f.set_len(17 * 1024 * 1024).unwrap();
+    }
+
+    // Create a 3-line text file
+    fs::write(dir.path().join("lines.txt"), "l1\nl2\nl3\n").unwrap();
+
+    // 1. Default yield_ms is 15_000
+    assert_eq!(reach_mcp::code_mode::schema::DEFAULT_YIELD_TIME_MS, 15_000);
+
+    // 2. Top-level return of single image & Promise.all batch auto-emits native image items
+    let single_out = hand
+        .code_mode
+        .execute(
+            hand.clone(),
+            p.clone(),
+            false,
+            ExecArgs {
+                code: r#"return await tools.read("a.png");"#.to_owned(),
+                yield_ms: Some(15_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let (single_text, single_imgs) = single_out.render();
+    assert_eq!(
+        single_imgs.len(),
+        1,
+        "expected 1 auto-emitted image: {single_text}"
+    );
+    assert_eq!(single_imgs[0].1, "image/png");
+    assert!(single_text.contains("a.png"), "{single_text}");
+
+    let batch_out = hand
+        .code_mode
+        .execute(
+            hand.clone(),
+            p.clone(),
+            false,
+            ExecArgs {
+                code: r#"return await Promise.all([tools.read("a.png"), tools.read("b.png")]);"#
+                    .to_owned(),
+                yield_ms: Some(15_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let (batch_text, batch_imgs) = batch_out.render();
+    assert_eq!(
+        batch_imgs.len(),
+        2,
+        "expected 2 auto-emitted images: {batch_text}"
+    );
+    assert!(
+        batch_text.contains("a.png") && batch_text.contains("b.png"),
+        "{batch_text}"
+    );
+
+    // 3. >16 MiB MP4 early unsupported media error + read eof + path:-N + OCC hints + proc_send close
+    #[cfg(windows)]
+    let sleep_cmd = "Start-Sleep -Seconds 60";
+    #[cfg(not(windows))]
+    let sleep_cmd = "sleep 60";
+
+    let code = format!(
+        r#"
+        let mp4Err = "";
+        try {{
+            await tools.read("big.mp4");
+        }} catch (e) {{
+            mp4Err = String(e.message || e);
+        }}
+
+        const eofRead = await tools.read({{ path: "lines.txt", offset: 99 }});
+        const tailRead = await tools.read("lines.txt:-2");
+
+        // OCC missing hash hint on unread file
+        await tools.write({{ path: "unread_occ.txt", content: "v1\n" }});
+        let conflictErr = "";
+        try {{
+            await tools.edit({{ path: "unread_occ.txt", old_string: "v1", new_string: "v2", expected_sha256: "00000000" }});
+        }} catch (e) {{
+            conflictErr = String(e.message || e);
+        }}
+
+        // proc_send({{ id, close: true }}) terminates process tree inside the same Cell
+        const opened = await tools.proc_open({{ command: {sleep_cmd:?}, pty: false }});
+        let mutexErr = "";
+        try {{
+            await tools.proc_send({{ id: opened.id, close: true, text: "hi" }});
+        }} catch (e) {{
+            mutexErr = String(e.message || e);
+        }}
+        const closed = await tools.proc_send({{ id: opened.id, close: true }});
+
+        return JSON.stringify({{
+            mp4Unsupported: mp4Err.includes("Unsupported binary/media") && mp4Err.includes("MP4"),
+            eofOk: eofRead.eof === true && eofRead.text === "" && eofRead.total_lines === 3,
+            tailOk: tailRead.text.includes("l2") && tailRead.text.includes("l3") && !tailRead.text.includes("l1"),
+            conflictHintOk: conflictErr.includes("omit expected_sha256"),
+            mutexRejected: mutexErr.length > 0,
+            closedState: closed.state,
+        }});
+        "#
+    );
+
+    let out = hand
+        .code_mode
+        .execute(
+            hand.clone(),
+            p.clone(),
+            false,
+            ExecArgs {
+                code,
+                yield_ms: Some(15_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let rendered = out.render().0;
+    let body = rendered
+        .split_once("Output:\n")
+        .map(|(_, b)| b)
+        .unwrap_or(&rendered);
+    let v: Value =
+        serde_json::from_str(body.trim()).unwrap_or_else(|e| panic!("bad json {e}: {rendered}"));
+    assert_eq!(v["mp4Unsupported"], true, "{v}");
+    assert_eq!(v["eofOk"], true, "{v}");
+    assert_eq!(v["tailOk"], true, "{v}");
+    assert_eq!(v["conflictHintOk"], true, "{v}");
+    assert_eq!(v["mutexRejected"], true, "{v}");
+    assert_eq!(v["closedState"], "closed", "{v}");
+}

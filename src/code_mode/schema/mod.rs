@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::fmt::Write;
 use std::path::Path;
 
-pub const DEFAULT_YIELD_TIME_MS: u64 = 10_000;
+pub const DEFAULT_YIELD_TIME_MS: u64 = 15_000;
 pub const MAX_YIELD_TIME_MS: u64 = 300_000;
 pub use crate::types::{DEFAULT_MAX_OUTPUT_TOKENS, MAX_MAX_OUTPUT_TOKENS, MIN_MAX_OUTPUT_TOKENS};
 
@@ -315,7 +315,7 @@ pub fn render_tool_description_with_env_and_mode(
     if has_read || has_grep {
         let mut parts = Vec::new();
         if has_read {
-            parts.push("read: path:L1-L2, #Sym, dir/file outline, diff:true, Promise.all batch");
+            parts.push("read: path:L1-L2/-N, #Sym, dir/file outline, diff:true, Promise.all batch");
         }
         if has_grep {
             parts.push("grep(context): snippet+file_hashes");
@@ -330,7 +330,7 @@ pub fn render_tool_description_with_env_and_mode(
     };
     let mut out = format!(
         concat!(
-            "{env_line}Async JS (top-level await & return, Promise.all; no Node/fs/Buffer/process/import). tools.* return typed objects; top-level return auto-renders text (or text()/console.log); store/load/store_keys across {store_scope}; help(name?).\n",
+            "{env_line}Async JS (top-level await & return, Promise.all; no Node/fs/Buffer/process/import). tools.* return typed objects; top-level return auto-renders text/images (or text()/image()/console.log); store/load/store_keys across {store_scope}; help(name?).\n",
             "{read_tips}{rw_tips}```ts\n",
         ),
         env_line = env_line,

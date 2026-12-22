@@ -339,7 +339,11 @@
       let allLean = true;
       const parts = setPrototypeOf([], null);
       for (let i = 0; i < v.length; i++) {
-        const el = v[i];
+        if (!apply(hasOwn, v, [i])) {
+          allLean = false;
+          break;
+        }
+        const el = own(v, i);
         const elFmt = el && typeof el === "object" ? apply(weakMapGet, leanFormatters, [el]) : undefined;
         if (typeof elFmt !== "function") {
           allLean = false;

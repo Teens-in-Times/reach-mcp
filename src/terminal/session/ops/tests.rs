@@ -253,6 +253,7 @@ async fn pty_wait_for_unmatched_waits_until_deadline_and_validation_rejects_bad_
                 ctrl: false,
                 alt: false,
                 eof: false,
+                close: false,
                 resize: None,
                 wait_ms: None,
                 view: None,
@@ -277,6 +278,7 @@ async fn pty_wait_for_unmatched_waits_until_deadline_and_validation_rejects_bad_
                 ctrl: false,
                 alt: false,
                 eof: false,
+                close: false,
                 resize: None,
                 wait_ms: None,
                 view: None,
@@ -621,4 +623,116 @@ async fn pty_read_trims_trailing_blanks_by_default_and_preserves_explicit_slice(
         .await
         .unwrap();
     assert_eq!(rows_only.screen.expect("rows_only").lines.len(), 20);
+}
+
+#[tokio::test]
+async fn proc_send_close_mutual_exclusion_and_sovereignty() {
+    let d = tempfile::tempdir().unwrap();
+    let mgr = Terminals::open(d.path()).unwrap();
+    let (id, s) = make_session(&mgr, "alice", false);
+    let pid = crate::types::format_proc_id(id);
+
+    let invalid_combos: Vec<serde_json::Value> = vec![
+        serde_json::json!({ "id": pid, "close": true, "text": "hi" }),
+        serde_json::json!({ "id": pid, "close": true, "key": "enter" }),
+        serde_json::json!({ "id": pid, "close": true, "eof": true }),
+        serde_json::json!({ "id": pid, "close": true, "resize": { "cols": 80, "rows": 24 } }),
+        serde_json::json!({ "id": pid, "close": true, "paste": true }),
+        serde_json::json!({ "id": pid, "close": true, "wait_for": "ready" }),
+        serde_json::json!({ "id": pid, "close": true, "wait_ms": 100 }),
+        serde_json::json!({ "id": pid, "close": true, "input_id": Uuid::new_v4() }),
+        serde_json::json!({ "id": pid, "close": true, "ctrl": true }),
+        serde_json::json!({ "id": pid, "close": true, "alt": true }),
+        serde_json::json!({ "id": pid, "close": true, "view": "screen" }),
+        serde_json::json!({ "id": pid, "close": true, "encoding": "base64" }),
+        serde_json::json!({ "id": pid, "close": true, "settle_ms": 100 }),
+    ];
+    for combo in invalid_combos {
+        let args: ProcSendArgs = serde_json::from_value(combo.clone()).unwrap();
+        let err = mgr.send("alice", args).await.unwrap_err();
+        assert_eq!(
+            err.code,
+            Code::InvalidArguments,
+            "expected InvalidArguments for {combo}, got {err:?}"
+        );
+    }
+    // Session must remain running after rejected combinations.
+    assert_eq!(lock_or_recover(&s.record).state, State::Running);
+
+    // Cross-owner sovereignty: bob cannot close alice's process.
+    let bob_args: ProcSendArgs = serde_json::from_value(serde_json::json!({
+        "id": pid,
+        "close": true
+    }))
+    .unwrap();
+    let bob_err = mgr.send("bob", bob_args).await.unwrap_err();
+    assert_ne!(bob_err.code, Code::InvalidArguments);
+    assert_eq!(lock_or_recover(&s.record).state, State::Running);
+
+    // Owner close succeeds and repeat close is idempotent.
+    let close_args: ProcSendArgs = serde_json::from_value(serde_json::json!({
+        "id": pid,
+        "close": true
+    }))
+    .unwrap();
+    let first = mgr.send("alice", close_args.clone()).await.unwrap();
+    assert_eq!(first.id, pid);
+    assert!(
+        matches!(first.state, Some(State::Closing | State::Closed)),
+        "expected Closing or Closed, got {:?}",
+        first.state
+    );
+    assert!(first.delivery.is_none());
+    assert!(!first.resized);
+    assert!(!first.eof_sent);
+
+    let second = mgr.send("alice", close_args.clone()).await.unwrap();
+    assert_eq!(second.id, pid);
+    assert!(
+        matches!(second.state, Some(State::Closing | State::Closed)),
+        "expected Closing or Closed on repeat close, got {:?}",
+        second.state
+    );
+
+    // Tombstone close also remains idempotent and owner-scoped.
+    let mut rec = lock_or_recover(&s.record).clone();
+    rec.state = State::Closed;
+    lock_or_recover(&mgr.sessions).remove(&id);
+    lock_or_recover(&mgr.tombstones).insert(id, ExpiredTerminalTombstone::from_record(rec));
+    let from_tombstone = mgr.send("alice", close_args.clone()).await.unwrap();
+    assert_eq!(from_tombstone.id, pid);
+    assert_eq!(from_tombstone.state, Some(State::Closed));
+    assert!(mgr.send("bob", close_args).await.is_err());
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn proc_send_close_terminates_live_process() {
+    let d = tempfile::tempdir().unwrap();
+    let mgr = Terminals::open(d.path()).unwrap();
+    let open_args: ProcOpenArgs = serde_json::from_value(serde_json::json!({
+        "command": "sleep 60",
+        "pty": false
+    }))
+    .unwrap();
+    let rec = mgr.create("alice", d.path(), open_args).unwrap();
+    let pid = rec.proc_id();
+    assert_eq!(rec.state, State::Running);
+
+    let close_args: ProcSendArgs = serde_json::from_value(serde_json::json!({
+        "id": pid,
+        "close": true
+    }))
+    .unwrap();
+    let receipt = mgr.send("alice", close_args).await.unwrap();
+    assert_eq!(receipt.id, pid);
+    assert_eq!(receipt.state, Some(State::Closed));
+
+    let after = mgr.list_filtered("alice", true);
+    let entry = after
+        .iter()
+        .find(|r| r.terminal_id == rec.terminal_id)
+        .expect("closed record still present");
+    assert_eq!(entry.state, State::Closed);
+    assert!(!entry.state.active());
 }

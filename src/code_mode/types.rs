@@ -171,7 +171,7 @@ pub struct ExecArgs {
     /// Default existing working dir.
     #[serde(default)]
     pub cwd: Option<PathBuf>,
-    /// Yield ms (10000, max 300000).
+    /// Yield ms (15000, max 300000).
     #[serde(default, alias = "yield_time_ms")]
     pub yield_ms: Option<u64>,
     /// Max tokens.

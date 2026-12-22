@@ -605,3 +605,106 @@ async fn dual_engine_v102_explore_exec_guidance_and_wire_ergonomics() {
         assert_eq!(ev["w2Outcome"], "applied", "{engine:?}: {ev}");
     }
 }
+
+#[tokio::test]
+async fn top_level_return_auto_emits_single_and_batch_images() {
+    #[cfg_attr(not(feature = "js-v8"), allow(unused_mut))]
+    let mut engines = vec![crate::JsEngine::QuickJs];
+    #[cfg(feature = "js-v8")]
+    engines.push(crate::JsEngine::V8);
+
+    for engine in engines {
+        let env = TestEnv::with_engine(engine);
+        let p = env.issue("img-auto", &["read"]);
+        let img_a = env.dir.path().join("a.png");
+        let img_b = env.dir.path().join("b.png");
+        image::RgbImage::from_pixel(2, 2, image::Rgb([255, 0, 0]))
+            .save_with_format(&img_a, image::ImageFormat::Png)
+            .unwrap();
+        image::RgbImage::from_pixel(2, 2, image::Rgb([0, 255, 0]))
+            .save_with_format(&img_b, image::ImageFormat::Png)
+            .unwrap();
+
+        // Single image return
+        let r1 = env
+            .hand
+            .code_mode
+            .execute(
+                Arc::new(env.hand.clone()),
+                p.clone(),
+                true,
+                ExecArgs {
+                    code: r#"return await tools.read("a.png");"#.into(),
+                    yield_ms: Some(10_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status, CellStatus::Completed, "{engine:?}: {r1:?}");
+        let img_count_1 = r1
+            .items
+            .iter()
+            .filter(
+                |it| matches!(it, OutputItem::Image { mime_type, .. } if mime_type == "image/png"),
+            )
+            .count();
+        let text_count_1 = r1
+            .items
+            .iter()
+            .filter(|it| matches!(it, OutputItem::Text { text } if text.contains("a.png") && text.contains("image/png")))
+            .count();
+        assert_eq!(
+            img_count_1, 1,
+            "{engine:?}: expected 1 auto-emitted image in {:?}",
+            r1.items
+        );
+        assert_eq!(
+            text_count_1, 1,
+            "{engine:?}: expected lean text metadata in {:?}",
+            r1.items
+        );
+
+        // Promise.all multi-image return
+        let r2 = env
+            .hand
+            .code_mode
+            .execute(
+                Arc::new(env.hand.clone()),
+                p,
+                true,
+                ExecArgs {
+                    code:
+                        r#"return await Promise.all([tools.read("a.png"), tools.read("b.png")]);"#
+                            .into(),
+                    yield_ms: Some(10_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status, CellStatus::Completed, "{engine:?}: {r2:?}");
+        let img_count_2 = r2
+            .items
+            .iter()
+            .filter(
+                |it| matches!(it, OutputItem::Image { mime_type, .. } if mime_type == "image/png"),
+            )
+            .count();
+        let text_count_2 = r2
+            .items
+            .iter()
+            .filter(|it| matches!(it, OutputItem::Text { text } if text.contains("a.png") && text.contains("b.png")))
+            .count();
+        assert_eq!(
+            img_count_2, 2,
+            "{engine:?}: expected 2 auto-emitted images in {:?}",
+            r2.items
+        );
+        assert_eq!(
+            text_count_2, 1,
+            "{engine:?}: expected combined lean text metadata in {:?}",
+            r2.items
+        );
+    }
+}

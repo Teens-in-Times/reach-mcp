@@ -41,7 +41,7 @@ pub(super) fn format_signature(
             }
             Some(OperationKind::ProcSend) => {
                 return format!(
-                    "{js_name}(a:{{id:string;text?:string;key?:string;ctrl?:boolean;alt?:boolean;eof?:boolean;resize?:{{cols:number;rows:number}};wait_ms?:number;wait_for?:string/*more: help()*/}}):Promise<{ts_ret}>"
+                    "{js_name}(a:{{id:string;text?:string;key?:string;ctrl?:boolean;alt?:boolean;eof?:boolean;close?:boolean;resize?:{{cols:number;rows:number}};wait_ms?:number;wait_for?:string/*more: help()*/}}):Promise<{ts_ret}>"
                 );
             }
             _ => {}
@@ -174,6 +174,7 @@ fn field_sort_key(name: &str, is_required: bool) -> (u8, usize, &str) {
         "ctrl",
         "alt",
         "eof",
+        "close",
         "paste",
         "view",
         "cursor",
@@ -265,7 +266,7 @@ impl AliasNeeds {
             out.push_str("type ReadOpts={offset?:number;limit?:number;tail?:boolean;depth?:number;outline?:boolean;symbol?:string;diff?:boolean;since_sha256?:string;raw?:boolean};\n");
         }
         if self.file_entry && !skip.file_entry {
-            out.push_str("type FileEntry={path:string;sha256?:string;bytes?:number;total_lines?:number;text?:string;next_offset?:number;encoding?:string;line_endings?:string;long_lines_truncated?:boolean;unchanged?:boolean;diff?:string;from_sha256?:string;language?:string;symbols?:any[];files?:any[];remaining_files?:string[];entries?:any[];metadata_only?:boolean;mime_type?:string;width?:number;height?:number;data?:string;data_omitted?:boolean;truncated?:boolean;error?:Err};\n");
+            out.push_str("type FileEntry={path:string;sha256?:string;bytes?:number;total_lines?:number;text?:string;next_offset?:number;eof?:boolean;encoding?:string;line_endings?:string;long_lines_truncated?:boolean;unchanged?:boolean;diff?:string;from_sha256?:string;language?:string;symbols?:any[];files?:any[];remaining_files?:string[];entries?:any[];metadata_only?:boolean;mime_type?:string;width?:number;height?:number;data?:string;data_omitted?:boolean;truncated?:boolean;error?:Err};\n");
         }
         if self.file_edit && !skip.file_edit {
             out.push_str("type EditOp={old_string?:string;start_line?:number;end_line?:number;symbol?:string;new_string:string;replace_all?:boolean};\n");

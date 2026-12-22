@@ -275,10 +275,14 @@ pub fn verify(expected: &str, bytes: &[u8]) -> Result<()> {
         && expected.bytes().all(|b| b.is_ascii_hexdigit())
         && actual.starts_with(&expected.to_ascii_lowercase());
     if !matches {
-        return Err(Failure::conflict(format!(
-            "File version changed since it was read (current v={})",
-            short_hash(&actual)
-        )));
+        return Err(Failure::new(
+            Code::Conflict,
+            format!(
+                "File version changed since it was read (current v={})",
+                short_hash(&actual)
+            ),
+            "Read the current file to refresh the cached SHA-256 (then omit expected_sha256), or pass its current SHA-256 explicitly.",
+        ));
     }
     Ok(())
 }

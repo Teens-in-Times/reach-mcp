@@ -32,6 +32,87 @@ pub(super) fn is_likely_image(bytes: &[u8], complete: bool) -> bool {
     true
 }
 
+pub(super) fn is_valid_utf8_no_nul(bytes: &[u8], complete: bool) -> bool {
+    if memchr::memchr(0, bytes).is_some() {
+        return false;
+    }
+    let check = if complete {
+        bytes
+    } else {
+        crate::util::trim_incomplete_utf8_tail(bytes)
+    };
+    std::str::from_utf8(check).is_ok()
+}
+
+pub(super) fn detect_unsupported_media_or_binary(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.is_empty() || crate::image::detect_mime(&bytes[..bytes.len().min(16)]).is_some() {
+        return None;
+    }
+    let head = &bytes[..bytes.len().min(512)];
+    if head.len() >= 12 && &head[4..8] == b"ftyp" {
+        return Some(match &head[8..12] {
+            b"qt  " => "MOV/QuickTime video",
+            b"M4A " | b"M4B " => "M4A/ISOBMFF audio",
+            b"heic" | b"heix" | b"avif" | b"mif1" => "HEIC/AVIF image",
+            _ => "MP4/ISOBMFF media",
+        });
+    }
+    if head.starts_with(b"\x1a\x45\xdf\xa3") {
+        return Some("WebM/MKV video");
+    }
+    if head.len() >= 12 && head.starts_with(b"RIFF") {
+        match &head[8..12] {
+            b"AVI " => return Some("AVI video"),
+            b"WAVE" => return Some("WAV audio"),
+            _ => {}
+        }
+    }
+    let is_id3v2 = head.len() >= 10
+        && head.starts_with(b"ID3")
+        && head[3] < 0xff
+        && head[4] < 0xff
+        && head[6..10].iter().all(|&b| b & 0x80 == 0);
+    if is_id3v2 || (head.len() >= 2 && head[0] == 0xff && (head[1] & 0xe0) == 0xe0) {
+        return Some("MP3/MPEG audio");
+    }
+    if head.starts_with(b"OggS") {
+        return Some("Ogg media");
+    }
+    if head.starts_with(b"fLaC") {
+        return Some("FLAC audio");
+    }
+    if head.starts_with(b"PK\x03\x04")
+        || head.starts_with(b"PK\x05\x06")
+        || head.starts_with(b"PK\x07\x08")
+    {
+        return Some("ZIP archive");
+    }
+    if head.starts_with(b"%PDF-") {
+        return Some("PDF document");
+    }
+    if head.starts_with(b"\x1f\x8b") {
+        return Some("GZIP archive");
+    }
+    if memchr::memchr(0, head).is_some() {
+        return Some(if head.starts_with(b"BM") {
+            "BMP image"
+        } else {
+            "binary data"
+        });
+    }
+    None
+}
+
+pub(super) fn unsupported_media_error(detected: &str) -> Failure {
+    Failure::new(
+        Code::UnsupportedEncoding,
+        format!(
+            "Unsupported binary/media file ({detected}); read supports UTF-8 text (<=16 MiB) and PNG/JPEG/GIF/WebP images (<=32 MiB)"
+        ),
+        "Use a dedicated media or archive tool, or inspect metadata via shell.",
+    )
+}
+
 pub(super) fn load_image_with_budget(
     path: PathBuf,
     raw: Vec<u8>,

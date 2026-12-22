@@ -2,7 +2,10 @@ use super::super::{
     CachedSnapshot, Encoding, FileStamp, LineEndings, MetadataFile, ReadEntry, SnapshotCache,
     TextFile, UnchangedFile,
 };
-use super::views::{is_likely_image, load_image_with_budget, try_build_cached_diff};
+use super::views::{
+    detect_unsupported_media_or_binary, is_likely_image, is_valid_utf8_no_nul,
+    load_image_with_budget, try_build_cached_diff, unsupported_media_error,
+};
 use super::{
     CacheCtx, FileSliceOpts, ReadBudgets, batch_image_budget_reached, lookup_fresh_snapshot,
     meta_stamp, open_file_for_read, validate_since_sha256, verified_non_racy_stamp,
@@ -61,10 +64,11 @@ struct SlicedLines {
     next: usize,
     long_lines_truncated: bool,
     formatted_budget_used: usize,
+    eof: bool,
 }
 
 fn slice_snapshot_lines(
-    path: &Path,
+    _path: &Path,
     snap: &CachedSnapshot,
     body_text: &str,
     slice: FileSliceOpts<'_>,
@@ -75,6 +79,7 @@ fn slice_snapshot_lines(
     let mut next = slice.offset;
     let mut long_lines_truncated = false;
     let mut formatted_budget_used = 0usize;
+    let mut eof = false;
 
     if slice.tail {
         if total_lines > 0 && slice.limit > 0 {
@@ -104,46 +109,40 @@ fn slice_snapshot_lines(
             }
         }
         next = total_lines + 1;
-    } else {
-        if slice.offset > total_lines.max(1) {
-            return Err(Failure::invalid(format!(
-                "{}: offset {} exceeds {total_lines} lines",
-                crate::util::clean_path(path).display(),
-                slice.offset
-            )));
-        }
-        if total_lines > 0 && slice.limit > 0 {
-            let start_byte = snap
-                .line_offsets
-                .get(slice.offset - 1)
-                .copied()
-                .map(|v| v as usize)
-                .unwrap_or(body_text.len());
-            let mut cur_line = slice.offset;
-            if start_byte < body_text.len() || (total_lines == 1 && body_text.is_empty()) {
-                let text_slice = &body_text[start_byte..];
-                if text_slice.is_empty() {
-                    // BOM-only file: 1 empty line
-                    let row = format_line(cur_line, String::new(), slice.raw);
+    } else if slice.offset > total_lines.max(1) {
+        next = total_lines + 1;
+        eof = true;
+    } else if total_lines > 0 && slice.limit > 0 {
+        let start_byte = snap
+            .line_offsets
+            .get(slice.offset - 1)
+            .copied()
+            .map(|v| v as usize)
+            .unwrap_or(body_text.len());
+        let mut cur_line = slice.offset;
+        if start_byte < body_text.len() || (total_lines == 1 && body_text.is_empty()) {
+            let text_slice = &body_text[start_byte..];
+            if text_slice.is_empty() {
+                // BOM-only file: 1 empty line
+                let row = format_line(cur_line, String::new(), slice.raw);
+                formatted_budget_used += row.len() + 32;
+                lines.push(row);
+                next = cur_line + 1;
+            } else {
+                for raw_line in text_slice.split_inclusive('\n') {
+                    if lines.len() >= slice.limit {
+                        break;
+                    }
+                    let (shown, was_trunc) = truncate_chars(strip_line_ending(raw_line), 2000);
+                    let row = format_line(cur_line, shown, slice.raw);
+                    if formatted_budget_used + row.len() + 32 > budget && !lines.is_empty() {
+                        break;
+                    }
+                    long_lines_truncated |= was_trunc;
                     formatted_budget_used += row.len() + 32;
                     lines.push(row);
                     next = cur_line + 1;
-                } else {
-                    for raw_line in text_slice.split_inclusive('\n') {
-                        if lines.len() >= slice.limit {
-                            break;
-                        }
-                        let (shown, was_trunc) = truncate_chars(strip_line_ending(raw_line), 2000);
-                        let row = format_line(cur_line, shown, slice.raw);
-                        if formatted_budget_used + row.len() + 32 > budget && !lines.is_empty() {
-                            break;
-                        }
-                        long_lines_truncated |= was_trunc;
-                        formatted_budget_used += row.len() + 32;
-                        lines.push(row);
-                        next = cur_line + 1;
-                        cur_line += 1;
-                    }
+                    cur_line += 1;
                 }
             }
         }
@@ -154,6 +153,7 @@ fn slice_snapshot_lines(
         next,
         long_lines_truncated,
         formatted_budget_used,
+        eof,
     })
 }
 
@@ -264,6 +264,7 @@ pub(super) fn read_file_from_snapshot(
         text: sliced.lines.join("\n"),
         next_offset: (!slice.tail && sliced.next <= total_lines).then_some(sliced.next),
         long_lines_truncated: sliced.long_lines_truncated,
+        eof: sliced.eof,
     }))
 }
 
@@ -427,7 +428,23 @@ fn read_large_file_streaming(
         return Ok(img);
     }
     if meta_len > changes::MAX_FILE as u64 {
+        if !slice.metadata_only {
+            let peek = reader.fill_buf()?;
+            if !is_valid_utf8_no_nul(peek, false)
+                && let Some(detected) = detect_unsupported_media_or_binary(peek)
+            {
+                return Err(unsupported_media_error(detected));
+            }
+        }
         return Err(Failure::invalid("File exceeds 16 MiB"));
+    }
+    if !slice.metadata_only {
+        let peek = reader.fill_buf()?;
+        if !is_valid_utf8_no_nul(peek, false)
+            && let Some(detected) = detect_unsupported_media_or_binary(peek)
+        {
+            return Err(unsupported_media_error(detected));
+        }
     }
 
     let mut stats = scan_large_stream(reader, slice, budgets.output)?;
@@ -458,23 +475,23 @@ fn read_large_file_streaming(
         }
     }
 
-    if slice.tail {
+    let eof = if slice.tail {
         let (selected, used, tail_trunc) =
             select_tail_lines(stats.tail_ring.into_iter(), slice.raw, budgets.output);
         stats.long_lines_truncated |= tail_trunc;
         budgets.output = budgets.output.saturating_sub(used);
         stats.lines = selected;
         stats.next = stats.total_lines + 1;
+        false
     } else if slice.offset > stats.total_lines.max(1) {
-        return Err(Failure::invalid(format!(
-            "{}: offset {} exceeds {} lines",
-            crate::util::clean_path(path).display(),
-            slice.offset,
-            stats.total_lines
-        )));
+        stats.lines.clear();
+        stats.next = stats.total_lines + 1;
+        stats.long_lines_truncated = false;
+        true
     } else {
         budgets.output = budgets.output.saturating_sub(stats.formatted_budget_used);
-    }
+        false
+    };
 
     Ok(ReadEntry::Text(TextFile {
         path: crate::util::clean_path(path),
@@ -485,6 +502,7 @@ fn read_large_file_streaming(
         text: stats.lines.join("\n"),
         next_offset: (!slice.tail && stats.next <= stats.total_lines).then_some(stats.next),
         long_lines_truncated: stats.long_lines_truncated,
+        eof,
     }))
 }
 
@@ -531,6 +549,12 @@ pub(super) fn read_file_streaming(
                     image_opts,
                     &mut budgets.image,
                 );
+            }
+            if !slice.metadata_only
+                && changes::text(&buf).is_err()
+                && let Some(detected) = detect_unsupported_media_or_binary(&buf)
+            {
+                return Err(unsupported_media_error(detected));
             }
             let after_stamp = file.metadata().ok().and_then(|m| meta_stamp(&m));
             let stamp = verified_non_racy_stamp(read_start, before_stamp, after_stamp);

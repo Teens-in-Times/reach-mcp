@@ -1,8 +1,153 @@
+  const MAX_AUTO_IMAGES = 8;
+  const MAX_AUTO_IMAGE_SCAN_LEN = 4096;
+  const NativeTypeErrorProto = NativeTypeError.prototype;
+
+  function isNativeTypeErrorInstance(e) {
+    if (!e || typeof e !== "object") return false;
+    try {
+      let proto = getPrototypeOf(e);
+      let depth = 0;
+      while (proto !== null && depth < 16) {
+        if (proto === NativeTypeErrorProto) return true;
+        proto = getPrototypeOf(proto);
+        depth++;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  }
+
+  function isSupportedImageMime(mime) {
+    return (
+      mime === "image/png" ||
+      mime === "image/jpeg" ||
+      mime === "image/gif" ||
+      mime === "image/webp"
+    );
+  }
+
+  function snapshotAutoImage(v) {
+    if (!v || typeof v !== "object") return null;
+    try {
+      if (own(v, "data_omitted") === true) return null;
+      const rawMime = own(v, "mime_type");
+      if (typeof rawMime !== "string") return null;
+      const mime = apply(strToLowerCase, apply(strTrim, rawMime, []), []);
+      if (!isSupportedImageMime(mime)) return null;
+      const rawData = own(v, "data");
+      if (typeof rawData !== "string" || apply(strTrim, rawData, []).length === 0) return null;
+      const rawPath = own(v, "path");
+      const path = typeof rawPath === "string" && rawPath.length > 0 ? rawPath : "";
+      return setPrototypeOf({ el: v, data: rawData, mime_type: mime, path }, null);
+    } catch {
+      return null;
+    }
+  }
+
+  function formatSingleReturnImage(snap) {
+    const el = own(snap, "el");
+    const elFmt = el && typeof el === "object" ? apply(weakMapGet, leanFormatters, [el]) : undefined;
+    if (typeof elFmt === "function") {
+      try {
+        const lean = apply(elFmt, el, []);
+        if (typeof lean === "string") return lean;
+      } catch {
+        // fall through to concise placeholder
+      }
+    }
+    const path = own(snap, "path");
+    const mime = own(snap, "mime_type");
+    return (path.length > 0 ? path + " " : "") + `[image ${mime}]`;
+  }
+
   function emitReturnValue(value) {
     if (explicitOutputCalled || value === undefined) {
       return;
     }
-    return emitSingleValue(value);
+    const imgs = newArr();
+    const summaryParts = newArr();
+    const isArrVal = isArray(value);
+    if (isArrVal) {
+      const len = value.length;
+      if (len > MAX_AUTO_IMAGE_SCAN_LEN) {
+        return emitSingleValue(value);
+      }
+      for (let i = 0; i < len; i++) {
+        let hasIdx = false;
+        let el;
+        try {
+          hasIdx = apply(hasOwn, value, [i]);
+          if (!hasIdx) continue;
+          el = own(value, i);
+        } catch {
+          return emitSingleValue(value);
+        }
+        const snap = snapshotAutoImage(el);
+        if (snap !== null) {
+          pushNull(imgs, snap);
+          pushNull(summaryParts, formatSingleReturnImage(snap));
+        } else {
+          pushNull(summaryParts, formatArg(el));
+        }
+      }
+    } else {
+      const snap = snapshotAutoImage(value);
+      if (snap !== null) {
+        pushNull(imgs, snap);
+        pushNull(summaryParts, formatSingleReturnImage(snap));
+      }
+    }
+    if (imgs.length === 0) {
+      return emitSingleValue(value);
+    }
+    let emitted = 0;
+    let omittedByCap = 0;
+    let skippedInvalid = 0;
+    let stoppedMsg = "";
+    let stopped = false;
+    for (let i = 0; i < imgs.length; i++) {
+      if (stopped || emitted >= MAX_AUTO_IMAGES) {
+        omittedByCap++;
+        continue;
+      }
+      const snap = own(imgs, i);
+      const payload = setPrototypeOf(
+        { data: own(snap, "data"), mime_type: own(snap, "mime_type") },
+        null,
+      );
+      try {
+        apply(emitImage, undefined, [payload]);
+        emitted++;
+      } catch (e) {
+        let msg = "limit reached";
+        try {
+          const em = e && typeof e === "object" ? own(e, "message") : undefined;
+          msg = typeof em === "string" ? em : NativeString(e);
+        } catch {
+          msg = "limit reached";
+        }
+        if (isNativeTypeErrorInstance(e)) {
+          skippedInvalid++;
+          continue;
+        }
+        stopped = true;
+        omittedByCap++;
+        stoppedMsg = msg;
+      }
+    }
+    let summary = isArrVal
+      ? apply(arrJoin, summaryParts, ["\n\n"])
+      : own(summaryParts, 0);
+    if (skippedInvalid > 0) {
+      summary += `\n[${skippedInvalid} invalid image(s) skipped during auto-emit]`;
+    }
+    if (stopped) {
+      summary += `\n[auto-image stopped after ${emitted}/${imgs.length}: ${stoppedMsg}]`;
+    } else if (omittedByCap > 0) {
+      summary += `\n[${omittedByCap} additional image(s) omitted; auto-emit cap is ${MAX_AUTO_IMAGES} per return]`;
+    }
+    return emitText(summary);
   }
 
   function as_settled(promises) {

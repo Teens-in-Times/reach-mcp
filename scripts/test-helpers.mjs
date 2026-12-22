@@ -896,3 +896,350 @@ test("help(name) includes Example for all 14 tools and mkdir aliases give friend
     (err) => err.name === "TypeError" && /tools\.shell/.test(err.message) && !/tools\.write/.test(err.message),
   );
 });
+
+test("emitReturnValue auto-emits images for single/multi/mixed returns, caps at 8, degrades on error, and resists prototype pollution", async () => {
+  const makeImg = (name, b64 = "AAAA", extra = {}) => ({
+    path: name,
+    sha256: "0123456789abcdef",
+    mime_type: "image/png",
+    width: 10,
+    height: 10,
+    bytes: 42,
+    data: b64,
+    ...extra,
+  });
+
+  // 1. Single image return emits image + lean text metadata
+  {
+    const { context, exports, emittedText, emittedImages } = createSandbox({
+      tools: { async read() { return makeImg("a.png", "iVBORw=="); } },
+      allTools: [{ name: "read", signature: "read(a)", description: "Read", params: [], read_only: true }],
+    });
+    exports.wrapTools([]);
+    const img = await context.tools.read("a.png");
+    exports.emitReturnValue(img);
+    assert.equal(emittedImages.length, 1);
+    assert.deepEqual(JSON.parse(JSON.stringify(emittedImages[0])), [
+      { data: "iVBORw==", mime_type: "image/png" },
+    ]);
+    assert.equal(emittedText.length, 1);
+    assert.equal(emittedText[0], "a.png [image image/png 10x10 42B 0123456789abcdef]");
+    assert.match(context.tools.help("read"), /PNG\/JPEG\/GIF\/WebP/);
+  }
+
+  // 2. Promise.all multi-image return emits all images + combined text metadata
+  {
+    const { context, exports, emittedText, emittedImages } = createSandbox({
+      tools: {
+        async read(a) {
+          return makeImg(a.path, a.path === "a.png" ? "AAA=" : "BBB=");
+        },
+      },
+    });
+    exports.wrapTools([]);
+    const batch = await Promise.all([context.tools.read("a.png"), context.tools.read("b.png")]);
+    exports.emitReturnValue(batch);
+    assert.equal(emittedImages.length, 2);
+    assert.deepEqual(
+      emittedImages.map((args) => args[0].data),
+      ["AAA=", "BBB="],
+    );
+    assert.equal(emittedText.length, 1);
+    assert.equal(
+      emittedText[0],
+      "a.png [image image/png 10x10 42B 0123456789abcdef]\n\nb.png [image image/png 10x10 42B 0123456789abcdef]",
+    );
+  }
+
+  // 3. Mixed array emits only valid image entries and keeps text output
+  {
+    const { context, exports, emittedText, emittedImages } = createSandbox({
+      tools: {
+        async read(a) {
+          if (a.path === "a.png") return makeImg("a.png", "IMG1");
+          return { path: "note.txt", sha256: "1111222233334444", text: "hi" };
+        },
+      },
+    });
+    exports.wrapTools([]);
+    const mixed = await Promise.all([context.tools.read("a.png"), context.tools.read("note.txt")]);
+    exports.emitReturnValue(mixed);
+    assert.equal(emittedImages.length, 1);
+    assert.equal(emittedImages[0][0].data, "IMG1");
+    assert.equal(emittedText.length, 1);
+    assert.ok(emittedText[0].includes("a.png"));
+    assert.ok(emittedText[0].includes("note.txt"));
+  }
+
+  // 4. Exceeding 8 images stops cleanly at 8 and appends omission note
+  {
+    const { exports, emittedText, emittedImages } = createSandbox();
+    const ten = Array.from({ length: 10 }, (_, i) => makeImg(`img_${i}.png`, `DATA_${i}`));
+    exports.emitReturnValue(ten);
+    assert.equal(emittedImages.length, 8);
+    assert.equal(emittedText.length, 1);
+    assert.match(emittedText[0], /2 additional image\(s\) omitted; auto-emit cap is 8/);
+  }
+
+  // 5. emitImage throwing payload limit error degrades gracefully without failing cell
+  {
+    const emittedText = [];
+    const emittedImages = [];
+    const context = vm.createContext({
+      text(v) { emittedText.push(v); return v; },
+      image(arg) {
+        if (emittedImages.length === 1) {
+          throw new Error("image() payload exceeds 8 MiB limit");
+        }
+        emittedImages.push(arg);
+        return arg;
+      },
+      content() {},
+      tools: {},
+      ALL_TOOLS: [],
+      setTimeout,
+    });
+    const exports = vm.runInContext(loadConcatenatedHelpers(), context, { filename: "helpers.js" });
+    exports.emitReturnValue([makeImg("1.png", "ONE"), makeImg("2.png", "TWO"), makeImg("3.png", "THREE")]);
+    assert.equal(emittedImages.length, 1);
+    assert.equal(emittedText.length, 1);
+    assert.match(emittedText[0], /auto-image stopped after 1\/3: image\(\) payload exceeds 8 MiB limit/);
+  }
+
+  // 6. data_omitted: true never triggers emitImage and never crashes
+  {
+    const { exports, emittedText, emittedImages } = createSandbox();
+    exports.emitReturnValue(makeImg("omitted.png", "AAAA", { data_omitted: true }));
+    assert.equal(emittedImages.length, 0);
+    assert.equal(emittedText.length, 1);
+  }
+
+  // 7. Explicit text(img) does NOT trigger emitImage (keeps pure text semantics)
+  {
+    const { context, exports, emittedText, emittedImages } = createSandbox({
+      tools: { async read() { return makeImg("explicit.png", "AAAA"); } },
+    });
+    exports.wrapTools([]);
+    const img = await context.tools.read("explicit.png");
+    context.text(img);
+    exports.emitReturnValue(img);
+    assert.equal(emittedImages.length, 0);
+    assert.equal(emittedText.length, 1);
+    assert.equal(emittedText[0], "explicit.png [image image/png 10x10 42B 0123456789abcdef]");
+  }
+
+  // 8. Prototype pollution immunity including sparse array holes
+  {
+    const { context, exports, emittedImages } = createSandbox();
+    vm.runInContext(
+      `
+      Object.prototype.mime_type = "image/png";
+      Object.prototype.data = "POLLUTED";
+      Array.prototype[1] = { mime_type: "image/png", data: "SPARSE_HOLE" };
+      `,
+      context,
+    );
+    try {
+      // Plain object without own mime_type/data must NOT trigger emitImage
+      exports.emitReturnValue(vm.runInContext("({ path: 'plain.txt' })", context));
+      assert.equal(emittedImages.length, 0);
+
+      // Sparse array with hole at index 1 must NOT emit polluted Array.prototype[1]
+      const sparse = vm.runInContext("const a = []; a[0] = { mime_type: 'image/png', data: 'REAL0' }; a[2] = { mime_type: 'image/png', data: 'REAL2' }; a;", context);
+      exports.emitReturnValue(sparse);
+      assert.equal(emittedImages.length, 2);
+      assert.deepEqual(
+        emittedImages.map((args) => args[0].data),
+        ["REAL0", "REAL2"],
+      );
+    } finally {
+      vm.runInContext("delete Object.prototype.mime_type; delete Object.prototype.data; delete Array.prototype[1];", context);
+    }
+  }
+});
+
+test("read formatter renders eof metadata cleanly and resists Object.prototype pollution", async () => {
+  let nextResult = {};
+  const { context, exports, emittedText } = createSandbox({
+    tools: {
+      async read() {
+        return nextResult;
+      },
+    },
+    allTools: [
+      { name: "read", signature: "read(a)", description: "Read", params: [], read_only: true },
+    ],
+  });
+  exports.wrapTools([]);
+
+  nextResult = {
+    path: "src/short.txt",
+    sha256: "abcdef0123456789",
+    total_lines: 2,
+    text: "",
+    eof: true,
+  };
+  const eofEntry = await context.tools.read({ path: "src/short.txt", offset: 99 });
+  assert.equal(
+    formatLean(context, emittedText, eofEntry),
+    "src/short.txt (abcdef0123456789, eof, total_lines=2)",
+  );
+
+  // Normal entry must not pick up polluted Object.prototype.eof or total_lines
+  vm.runInContext(
+    `
+    Object.prototype.eof = true;
+    Object.prototype.total_lines = 999;
+    globalThis.__restoreEofPoll = () => {
+      delete Object.prototype.eof;
+      delete Object.prototype.total_lines;
+    };
+    `,
+    context,
+  );
+  try {
+    nextResult = {
+      path: "src/normal.txt",
+      sha256: "1234567890abcdef",
+      text: "1: hello",
+    };
+    const normalEntry = await context.tools.read("src/normal.txt");
+    assert.equal(
+      formatLean(context, emittedText, normalEntry),
+      "src/normal.txt (1234567890abcdef)\n1: hello",
+    );
+  } finally {
+    vm.runInContext("globalThis.__restoreEofPoll(); delete globalThis.__restoreEofPoll;", context);
+  }
+});
+
+
+test("emitReturnValue R1 hardening: MIME whitelist, single-pass getter snapshot, and per-image TypeError isolation", () => {
+  // 1. Unsupported MIME (image/svg+xml) and whitespace-only data are ignored while valid PNG still emits
+  {
+    const { exports, emittedText, emittedImages } = createSandbox();
+    exports.emitReturnValue([
+      { mime_type: "image/svg+xml", data: "PHN2Zz48L3N2Zz4=", path: "icon.svg" },
+      { mime_type: "image/png", data: "   ", path: "blank.png" },
+      { mime_type: " IMAGE/PNG ", data: "REAL_PNG", path: "ok.png" },
+    ]);
+    assert.equal(emittedImages.length, 1);
+    assert.deepEqual(JSON.parse(JSON.stringify(emittedImages[0])), [
+      { data: "REAL_PNG", mime_type: "image/png" },
+    ]);
+    assert.equal(emittedText.length, 1);
+    assert.ok(emittedText[0].includes("ok.png [image image/png]"));
+  }
+
+  // 2. Single-pass snapshot: getters on mime_type / data are read at most once
+  {
+    const { exports, emittedImages } = createSandbox();
+    let mimeReads = 0;
+    let dataReads = 0;
+    const tricky = {
+      get mime_type() {
+        mimeReads++;
+        return mimeReads === 1 ? "image/png" : Symbol("poison");
+      },
+      get data() {
+        dataReads++;
+        return dataReads === 1 ? "ONCE_DATA" : "SECOND_DATA";
+      },
+      path: "once.png",
+    };
+    exports.emitReturnValue(tricky);
+    assert.equal(mimeReads, 1);
+    assert.equal(dataReads, 1);
+    assert.equal(emittedImages.length, 1);
+    assert.equal(emittedImages[0][0].data, "ONCE_DATA");
+  }
+
+  // 3. Per-image TypeError skips bad image without blocking subsequent valid images
+  {
+    const emittedText = [];
+    const emittedImages = [];
+    const context = vm.createContext({
+      text(v) { emittedText.push(v); return v; },
+      image(arg) {
+        if (arg.data === "BAD_B64") {
+          throw vm.runInContext('new TypeError("invalid base64")', context);
+        }
+        emittedImages.push(arg);
+        return arg;
+      },
+      content() {},
+      tools: {},
+      ALL_TOOLS: [],
+      setTimeout,
+    });
+    const exports = vm.runInContext(loadConcatenatedHelpers(), context, { filename: "helpers.js" });
+    exports.emitReturnValue([
+      { mime_type: "image/png", data: "BAD_B64", path: "bad.png" },
+      { mime_type: "image/png", data: "GOOD_B64", path: "good.png" },
+    ]);
+    assert.equal(emittedImages.length, 1);
+    assert.equal(emittedImages[0].data, "GOOD_B64");
+    assert.match(emittedText[0], /1 invalid image\(s\) skipped during auto-emit/);
+  }
+});
+
+test("emitReturnValue R2 hardening: huge sparse array fast fallback, throwing getter fallback, and Symbol.hasInstance immunity", () => {
+  // 1. Huge sparse array falls back immediately without scanning 1e8 holes
+  {
+    const { exports, emittedImages, emittedText } = createSandbox();
+    const huge = [];
+    huge[1e8] = 1;
+    // Just verify it does not hang; JSON.stringify on 1e8 sparse array is slow, so use 5000 (>4096 cap)
+    const sparse = [];
+    sparse[5000] = { mime_type: "image/png", data: "TOO_FAR" };
+    exports.emitReturnValue(sparse);
+    assert.equal(emittedImages.length, 0);
+    assert.equal(emittedText.length, 1);
+  }
+
+  // 2. Throwing getter on mime_type falls back gracefully without uncaught throw
+  {
+    const { exports, emittedImages, emittedText } = createSandbox();
+    const throwing = {
+      get mime_type() {
+        throw new Error("getter boom");
+      },
+      toString() {
+        return "[safe-fallback]";
+      },
+    };
+    exports.emitReturnValue(throwing);
+    assert.equal(emittedImages.length, 0);
+    assert.equal(emittedText.length, 1);
+    assert.equal(emittedText[0], "[safe-fallback]");
+  }
+
+  // 3. Symbol.hasInstance tampering on TypeError cannot hijack per-image TypeError isolation
+  {
+    const emittedText = [];
+    const emittedImages = [];
+    const context = vm.createContext({
+      text(v) { emittedText.push(v); return v; },
+      image(arg) {
+        if (arg.data === "BAD") {
+          throw vm.runInContext('new TypeError("bad img")', context);
+        }
+        emittedImages.push(arg);
+        return arg;
+      },
+      content() {},
+      tools: {},
+      ALL_TOOLS: [],
+      setTimeout,
+    });
+    const exports = vm.runInContext(loadConcatenatedHelpers(), context, { filename: "helpers.js" });
+    vm.runInContext("Object.defineProperty(TypeError, Symbol.hasInstance, { value: () => false, configurable: true });", context);
+    exports.emitReturnValue([
+      { mime_type: "image/png", data: "BAD", path: "bad.png" },
+      { mime_type: "image/png", data: "OK", path: "ok.png" },
+    ]);
+    assert.equal(emittedImages.length, 1);
+    assert.equal(emittedImages[0].data, "OK");
+    assert.match(emittedText[0], /1 invalid image\(s\) skipped during auto-emit/);
+  }
+});

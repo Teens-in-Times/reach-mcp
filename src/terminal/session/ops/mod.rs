@@ -8,6 +8,11 @@ use super::*;
 pub(super) const DEFAULT_PTY_SETTLE_MS: u64 = 50;
 pub(super) const MAX_WAIT_FOR_BYTES: usize = 256;
 
+pub(super) enum CloseTarget {
+    Session(Arc<Session>),
+    Tombstone(Box<Record>),
+}
+
 pub(super) fn output_expired_err() -> Failure {
     Failure::new(
         Code::OutputExpired,
@@ -55,15 +60,22 @@ impl Terminals {
         r
     }
 
-    pub fn close(&self, owner: &str, id: Uuid) -> Result<Record> {
-        let s = match self.get(owner, id) {
-            Ok(s) => s,
+    pub(super) fn lookup_for_close(&self, owner: &str, id: Uuid) -> Result<CloseTarget> {
+        match self.get(owner, id) {
+            Ok(s) => Ok(CloseTarget::Session(s)),
             Err(e) => {
                 if let Ok(t) = self.get_tombstone(owner, id) {
-                    return Ok(t.record);
+                    return Ok(CloseTarget::Tombstone(Box::new(t.record)));
                 }
-                return Err(e);
+                Err(e)
             }
+        }
+    }
+
+    pub fn close(&self, owner: &str, id: Uuid) -> Result<Record> {
+        let s = match self.lookup_for_close(owner, id)? {
+            CloseTarget::Session(s) => s,
+            CloseTarget::Tombstone(rec) => return Ok(*rec),
         };
         s.close(State::Closed);
         let _ = s.wait_exited(Duration::from_millis(500));

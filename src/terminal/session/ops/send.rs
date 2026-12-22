@@ -11,6 +11,55 @@ impl Terminals {
         a: ProcSendArgs,
         ct: Option<&CancellationToken>,
     ) -> Result<SendReceipt> {
+        if a.close {
+            if a.text.is_some()
+                || a.key.is_some()
+                || a.eof
+                || a.resize.is_some()
+                || a.paste
+                || a.wait_for.is_some()
+                || a.wait_ms.is_some()
+                || a.input_id.is_some()
+                || a.ctrl
+                || a.alt
+                || a.view.is_some()
+                || a.settle_ms.is_some()
+                || !matches!(a.encoding, crate::types::OutputEncoding::Text)
+            {
+                return Err(Failure::invalid(
+                    "`close: true` cannot be combined with `text`, `key`, `ctrl`, `alt`, `eof`, `resize`, `paste`, `view`, `encoding`, `wait_for`, `wait_ms`, `settle_ms`, or `input_id`",
+                ));
+            }
+            let tid = parse_proc_or_uuid(&a.id).ok_or_else(unavailable)?;
+            let rec = match self.lookup_for_close(owner, tid)? {
+                CloseTarget::Tombstone(rec) => *rec,
+                CloseTarget::Session(s) => tokio::task::spawn_blocking(move || -> Record {
+                    s.close(State::Closed);
+                    let _ = s.wait_exited(Duration::from_millis(500));
+                    lock_or_recover(&s.record).clone()
+                })
+                .await
+                .map_err(|e| {
+                    Failure::new(
+                        Code::Internal,
+                        format!("close task failed: {e}"),
+                        "Retry proc_send close.",
+                    )
+                })?,
+            };
+            return Ok(SendReceipt {
+                id: rec.proc_id(),
+                delivery: None,
+                resized: false,
+                eof_sent: false,
+                error: rec.error,
+                state: Some(rec.state),
+                exit_code: rec.exit_code,
+                screen: None,
+                stream: None,
+                conpty_newline_rewritten: false,
+            });
+        }
         validate_wait_for(a.wait_for.as_deref())?;
         if a.wait_for.is_some() && a.wait_ms.is_none_or(|n| n.get() == 0) {
             return Err(Failure::invalid("`wait_for` requires `wait_ms` > 0"));
@@ -27,7 +76,7 @@ impl Terminals {
         };
         if !a.has_input() && a.resize.is_none() {
             return Err(Failure::invalid(
-                "Provide `text`, `key`, `eof: true`, or `resize`",
+                "Provide `text`, `key`, `eof: true`, `close: true`, or `resize`",
             ));
         }
 

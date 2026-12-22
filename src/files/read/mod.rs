@@ -22,6 +22,7 @@ use views::{read_file_outline, read_file_symbol};
 enum PathSpec {
     Plain,
     Range(usize, Option<usize>),
+    Tail(usize),
     Symbol(String),
 }
 
@@ -116,7 +117,15 @@ fn split_path_spec(cwd: &Path, raw: &str, policy: &Policy) -> (PathBuf, PathSpec
         && !prefix.is_empty()
         && !(prefix.len() == 1 && prefix.as_bytes()[0].is_ascii_alphabetic())
     {
-        if let Some((a, b)) = suffix.split_once('-') {
+        if let Some(tail_str) = suffix.strip_prefix('-') {
+            if !tail_str.is_empty()
+                && tail_str.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(n) = tail_str.parse::<usize>()
+                && n >= 1
+            {
+                return (resolve(cwd, prefix), PathSpec::Tail(n.min(2000)));
+            }
+        } else if let Some((a, b)) = suffix.split_once('-') {
             if let (Ok(start), Ok(end)) = (a.parse::<usize>(), b.parse::<usize>())
                 && start >= 1
                 && end >= start
@@ -203,7 +212,7 @@ fn lookup_fresh_snapshot(
 struct ReadOpts<'a> {
     offset: Option<usize>,
     limit: Option<usize>,
-    tail: bool,
+    tail: Option<bool>,
     depth: Option<usize>,
     diff: bool,
     since_sha256: Option<&'a str>,
@@ -247,31 +256,54 @@ impl<'a> ReadOpts<'a> {
 }
 
 fn resolve_range(
-    inline_range: Option<(usize, Option<usize>)>,
+    spec: &PathSpec,
     defaults: ReadDefaults,
     opts: &ReadOpts<'_>,
 ) -> (usize, usize, bool) {
-    (
-        inline_range.map(|(s, _)| s).unwrap_or(defaults.offset),
-        inline_range.and_then(|(_, l)| l).unwrap_or(defaults.limit),
-        opts.tail && opts.offset.is_none() && inline_range.is_none(),
-    )
+    match spec {
+        PathSpec::Tail(n) => (1, *n, true),
+        PathSpec::Range(s, l) => (*s, l.unwrap_or(defaults.limit), false),
+        PathSpec::Plain | PathSpec::Symbol(_) => (
+            defaults.offset,
+            defaults.limit,
+            opts.tail.unwrap_or(false) && opts.offset.is_none(),
+        ),
+    }
 }
 
-fn validate_opts(cwd: &Path, raw_path: &str, a: &ReadOpts<'_>, policy: &Policy) -> Result<()> {
+fn validate_opts(a: &ReadOpts<'_>, spec: &PathSpec) -> Result<()> {
     if a.metadata_only
         && (a.diff
             || a.since_sha256.is_some()
             || a.outline
             || a.symbol.is_some()
-            || matches!(
-                split_path_spec(cwd, raw_path, policy).1,
-                PathSpec::Symbol(_)
-            ))
+            || matches!(spec, PathSpec::Symbol(_)))
     {
         return Err(Failure::invalid(
             "`metadata_only: true` cannot be combined with `diff`, `since_sha256`, `outline`, or `symbol`/`#Symbol`",
         ));
+    }
+    if matches!(spec, PathSpec::Tail(_)) {
+        if a.offset.is_some() {
+            return Err(Failure::invalid(
+                "Cannot combine `path:-N` tail shorthand with explicit `offset`",
+            ));
+        }
+        if a.tail == Some(false) {
+            return Err(Failure::invalid(
+                "Cannot combine `path:-N` tail shorthand with `tail: false`",
+            ));
+        }
+        if a.limit.is_some() {
+            return Err(Failure::invalid(
+                "Cannot combine `path:-N` tail shorthand with explicit `limit`",
+            ));
+        }
+        if a.symbol.is_some() || a.outline || a.metadata_only || a.diff {
+            return Err(Failure::invalid(
+                "Cannot combine `path:-N` tail shorthand with `symbol`, `outline`, `metadata_only`, or `diff`",
+            ));
+        }
     }
     validate_since_sha256(a.since_sha256)
 }
@@ -329,18 +361,17 @@ pub fn read_one_with_cache(
     cache: Option<&SnapshotCache>,
 ) -> Result<ReadEntry> {
     let opts = ReadOpts::from_read(a);
-    validate_opts(cwd, &a.path, &opts, policy)?;
+    let (path, spec) = split_path_spec(cwd, &a.path, policy);
+    validate_opts(&opts, &spec)?;
     let wire_cwd = WireCwd::new(cwd);
     let cache_ctx = CacheCtx { owner, cache };
     let mut budgets = ReadBudgets::new();
     let defaults = opts.defaults();
-    let (path, spec) = split_path_spec(cwd, &a.path, policy);
-    let (inline_range, inline_symbol) = match spec {
-        PathSpec::Plain => (None, None),
-        PathSpec::Range(s, l) => (Some((s, l)), None),
-        PathSpec::Symbol(sym) => (None, Some(sym)),
+    let inline_symbol = match &spec {
+        PathSpec::Symbol(sym) => Some(sym.as_str()),
+        PathSpec::Plain | PathSpec::Range(_, _) | PathSpec::Tail(_) => None,
     };
-    let requested_symbol = inline_symbol.as_deref().or(opts.symbol);
+    let requested_symbol = inline_symbol.or(opts.symbol);
     let res = (|| -> Result<ReadEntry> {
         let canon_path = policy.check_canonical(&path)?;
         if canon_path.is_dir() {
@@ -354,7 +385,7 @@ pub fn read_one_with_cache(
                     &wire_cwd,
                 );
             }
-            let (offset, limit, _) = resolve_range(inline_range, defaults, &opts);
+            let (offset, limit, _) = resolve_range(&spec, defaults, &opts);
             return read_directory(
                 &path,
                 &canon_path,
@@ -408,7 +439,7 @@ pub fn read_one_with_cache(
                 &mut budgets.output,
             );
         }
-        let (offset, limit, tail) = resolve_range(inline_range, defaults, &opts);
+        let (offset, limit, tail) = resolve_range(&spec, defaults, &opts);
         let slice = FileSliceOpts {
             offset,
             limit,

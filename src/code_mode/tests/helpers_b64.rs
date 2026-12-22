@@ -261,14 +261,13 @@ async fn dual_engine_v110_inputs_alias_sandbox_tips_and_read_offset_path() {
                         let missingErr = "";
                         try { inputs.nope; } catch (e) { missingErr = e.message; }
                         const shadow = (() => { const inputs = "local"; return inputs; })();
-                        let readErr = "";
-                        try { await tools.read({ path: "short.txt", offset: 99 }); } catch (e) { readErr = e.message; }
+                        const eofRead = await tools.read({ path: "short.txt", offset: 99 });
                         text(JSON.stringify({
                             same: inputs.hello === INPUTS.hello && inputs.hello === "world",
                             nonEnum: Object.getOwnPropertyDescriptor(globalThis, "inputs").enumerable === false,
                             missingErr,
                             shadow,
-                            readErr,
+                            eofRead,
                         }));
                     "#
                     .into(),
@@ -301,10 +300,17 @@ async fn dual_engine_v110_inputs_alias_sandbox_tips_and_read_offset_path() {
             "{engine:?}: {v}"
         );
         assert_eq!(v["shadow"], "local", "{engine:?}: {v}");
-        let read_err = v["readErr"].as_str().unwrap();
+        let eof_read = &v["eofRead"];
+        assert_eq!(eof_read["eof"], true, "{engine:?}: {eof_read}");
+        assert_eq!(eof_read["text"], "", "{engine:?}: {eof_read}");
+        assert_eq!(eof_read["total_lines"], 2, "{engine:?}: {eof_read}");
         assert!(
-            read_err.contains("short.txt") && read_err.contains("offset 99 exceeds 2 lines"),
-            "{engine:?}: expected path & offset in read error, got: {read_err}"
+            eof_read.get("next_offset").is_none(),
+            "{engine:?}: {eof_read}"
+        );
+        assert!(
+            eof_read["sha256"].as_str().is_some_and(|s| !s.is_empty()),
+            "{engine:?}: {eof_read}"
         );
 
         // 2. Buffer ReferenceError appends atob()/btoa() guidance.

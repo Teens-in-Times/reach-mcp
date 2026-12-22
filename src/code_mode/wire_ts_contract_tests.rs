@@ -200,6 +200,7 @@ fn wire_file_entry_matches_ts_declaration() {
         text: "1: fn main() {}".into(),
         next_offset: Some(11),
         long_lines_truncated: true,
+        eof: true,
     });
     assert_wire_matches_ts(
         "FileEntry::Text",
@@ -738,5 +739,27 @@ fn v211_hot_signatures_hoist_wait_for_and_tips_document_auto_mkdir() {
     assert!(
         desc.contains("write auto-mkdir;"),
         "MUTATION_TIP must mention write auto-mkdir: {desc}"
+    );
+}
+
+#[test]
+fn v212_default_yield_15s_and_proc_send_close_signature() {
+    assert_eq!(DEFAULT_YIELD_TIME_MS, 15_000);
+    let specs = build_specs(&Operation::definitions());
+    let proc_send = specs
+        .iter()
+        .find(|s| s.op_name == "ProcSend")
+        .expect("ProcSend spec");
+    assert!(
+        proc_send
+            .ts_signature
+            .contains("eof?:boolean;close?:boolean;"),
+        "proc_send hot sig must expose close?:boolean after eof?:boolean: {}",
+        proc_send.ts_signature
+    );
+    assert!(
+        proc_send.full_ts_signature.contains("close?:boolean"),
+        "proc_send full_ts_signature must include close?:boolean: {}",
+        proc_send.full_ts_signature
     );
 }

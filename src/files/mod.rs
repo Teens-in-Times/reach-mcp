@@ -123,6 +123,8 @@ pub struct TextFile {
     pub next_offset: Option<usize>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub long_lines_truncated: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub eof: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirectoryEntry {

@@ -382,7 +382,7 @@ async fn http_implicit_occ_cross_principal_strict_isolation() {
         b_no_read["msg"]
             .as_str()
             .unwrap_or("")
-            .contains("expected_sha256 is required"),
+            .contains("Read the file first in this session (then omit expected_sha256 to use the cached SHA-256), or pass expected_sha256 explicitly."),
         "{b_no_read}"
     );
     assert_eq!(std::fs::read_to_string(&shared).unwrap(), "v1\ncommon\n");

@@ -741,3 +741,249 @@ fn read_gif_text_since_sha_validation_cache_cross_owner_and_grep_empty() {
     let found = search(d.path(), Search::Grep(&g_empty), &policy).unwrap();
     assert!(found.matches.is_empty());
 }
+
+#[test]
+fn unsupported_media_large_and_small_files_rejected_early() {
+    let d = tempfile::tempdir().unwrap();
+    let policy = Policy::unrestricted_for_test(d.path());
+
+    // >16 MiB sparse file with MP4 ftyp header returns clear media format error (not generic "exceeds 16 MiB").
+    let big_mp4 = d.path().join("clip.mp4");
+    {
+        let mut f = fs::File::create(&big_mp4).unwrap();
+        use std::io::Write;
+        f.write_all(&[
+            0, 0, 0, 0x18, b'f', b't', b'y', b'p', b'i', b's', b'o', b'm', 0, 0, 0, 0,
+        ])
+        .unwrap();
+        f.set_len(17 * 1024 * 1024).unwrap();
+    }
+    let mp4_args: ReadArgs =
+        serde_json::from_value(serde_json::json!({ "path": "clip.mp4" })).unwrap();
+    let err = read_one(d.path(), &mp4_args, &policy).unwrap_err();
+    assert_eq!(err.code, Code::UnsupportedEncoding);
+    assert!(
+        err.message.contains("MP4/ISOBMFF media") && err.message.contains("PNG/JPEG/GIF/WebP"),
+        "unexpected error: {}",
+        err.message
+    );
+
+    // >16 MiB plain text file still reports "File exceeds 16 MiB".
+    let big_txt = d.path().join("big.log");
+    {
+        let mut f = fs::File::create(&big_txt).unwrap();
+        use std::io::Write;
+        f.write_all(&[b'a'; 512]).unwrap();
+        f.set_len(17 * 1024 * 1024).unwrap();
+    }
+    let txt_args: ReadArgs =
+        serde_json::from_value(serde_json::json!({ "path": "big.log" })).unwrap();
+    let err = read_one(d.path(), &txt_args, &policy).unwrap_err();
+    assert!(
+        err.message.contains("File exceeds 16 MiB"),
+        "unexpected error: {}",
+        err.message
+    );
+
+    // <=16 MiB ZIP/PDF/WebM/MP3 headers with non-UTF-8/NUL bytes give clear media format error.
+    let small_zip = d.path().join("archive.zip");
+    fs::write(&small_zip, b"PK\x03\x04\x14\x00\x00\x00\x08\x00").unwrap();
+    let zip_args: ReadArgs =
+        serde_json::from_value(serde_json::json!({ "path": "archive.zip" })).unwrap();
+    let err = read_one(d.path(), &zip_args, &policy).unwrap_err();
+    assert_eq!(err.code, Code::UnsupportedEncoding);
+    assert!(
+        err.message.contains("ZIP archive"),
+        "unexpected error: {}",
+        err.message
+    );
+
+    // Valid PNG still reads normally.
+    let tiny_png = d.path().join("ok.png");
+    let img = image::RgbImage::from_pixel(1, 1, image::Rgb([255, 0, 0]));
+    img.save_with_format(&tiny_png, image::ImageFormat::Png)
+        .unwrap();
+    let png_args: ReadArgs =
+        serde_json::from_value(serde_json::json!({ "path": "ok.png" })).unwrap();
+    let entry = read_one(d.path(), &png_args, &policy).unwrap();
+    assert!(matches!(entry, ReadEntry::Image(i) if i.mime_type == "image/png"));
+}
+
+#[test]
+fn v212_read_out_of_bounds_returns_eof_and_caches_real_sha256() {
+    let d = tempfile::tempdir().unwrap();
+    let policy = Policy::unrestricted_for_test(d.path());
+    let cache = SnapshotCache::default();
+    let file = d.path().join("short.txt");
+    let body = "alpha\nbeta\n";
+    fs::write(&file, body).unwrap();
+    let expected_full_sha = hash(body.as_bytes());
+    let expected_wire_sha = changes::wire_hash(&expected_full_sha).to_owned();
+
+    // offset == 0 is still rejected by ReadArgs deserialization.
+    let zero_err = serde_json::from_value::<ReadArgs>(serde_json::json!({
+        "path": "short.txt",
+        "offset": 0
+    }));
+    assert!(zero_err.is_err(), "offset=0 must still be rejected");
+
+    // Out-of-bounds offset returns eof=true, text="", real total_lines & sha256, next_offset=None.
+    let args: ReadArgs = serde_json::from_value(serde_json::json!({
+        "path": "short.txt",
+        "offset": 99
+    }))
+    .unwrap();
+    let entry = read_one_with_cache(d.path(), &args, &policy, "u1", Some(&cache)).unwrap();
+    let ReadEntry::Text(tf) = &entry else {
+        panic!("expected ReadEntry::Text, got {entry:?}");
+    };
+    assert!(tf.eof);
+    assert_eq!(tf.text, "");
+    assert_eq!(tf.total_lines, 2);
+    assert_eq!(tf.next_offset, None);
+    assert_eq!(tf.sha256, expected_wire_sha);
+
+    // SnapshotCache must store the real file SHA-256 even when returning eof=true.
+    let canon = fs::canonicalize(&file).unwrap();
+    assert_eq!(
+        cache.latest_sha256_canonical("u1", &canon).as_deref(),
+        Some(expected_full_sha.as_str())
+    );
+}
+
+#[test]
+fn v212_path_tail_shorthand_and_conflict_validation() {
+    let d = tempfile::tempdir().unwrap();
+    let policy = Policy::unrestricted_for_test(d.path());
+    let log = d.path().join("app.log");
+    fs::write(&log, "l1\nl2\nl3\nl4\nl5\n").unwrap();
+
+    // Normal path:-2 reads the last 2 lines.
+    let tail_args: ReadArgs =
+        serde_json::from_value(serde_json::json!({"path": "app.log:-2"})).unwrap();
+    let entry = read_one(d.path(), &tail_args, &policy).unwrap();
+    let ReadEntry::Text(tf) = &entry else {
+        panic!("expected Text, got {entry:?}");
+    };
+    assert_eq!(tf.text, "4: l4\n5: l5");
+    assert_eq!(tf.next_offset, None);
+    assert!(!tf.eof);
+
+    // Oversized :-99999 clamps to 2000 without error.
+    let big_tail: ReadArgs =
+        serde_json::from_value(serde_json::json!({"path": "app.log:-99999"})).unwrap();
+    let big_entry = read_one(d.path(), &big_tail, &policy).unwrap();
+    let ReadEntry::Text(big_tf) = &big_entry else {
+        panic!("expected Text, got {big_entry:?}");
+    };
+    assert_eq!(big_tf.total_lines, 5);
+    assert_eq!(big_tf.text, "1: l1\n2: l2\n3: l3\n4: l4\n5: l5");
+
+    // Literal file on disk named `app.log:-2` wins over tail shorthand parsing.
+    let literal = d.path().join("app.log:-2");
+    fs::write(&literal, "literal content\n").unwrap();
+    let lit_entry = read_one(d.path(), &tail_args, &policy).unwrap();
+    let ReadEntry::Text(lit_tf) = &lit_entry else {
+        panic!("expected Text for literal file, got {lit_entry:?}");
+    };
+    assert_eq!(lit_tf.text, "1: literal content");
+    fs::remove_file(&literal).unwrap();
+
+    // Explicit offset, tail:false, or limit with path:-N returns InvalidArguments.
+    for bad in [
+        serde_json::json!({"path": "app.log:-2", "offset": 1}),
+        serde_json::json!({"path": "app.log:-2", "tail": false}),
+        serde_json::json!({"path": "app.log:-2", "limit": 3}),
+    ] {
+        let args: ReadArgs = serde_json::from_value(bad.clone()).unwrap();
+        let err = read_one(d.path(), &args, &policy).unwrap_err();
+        assert_eq!(err.code, Code::InvalidArguments, "payload={bad}");
+    }
+}
+
+#[test]
+fn v212_occ_error_hints_guide_cached_and_explicit_sha256() {
+    let d = tempfile::tempdir().unwrap();
+    let policy = Policy::unrestricted_for_test(d.path());
+    let f = d.path().join("occ.txt");
+    fs::write(&f, "hello\n").unwrap();
+
+    let edit_args: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+        "path": "occ.txt",
+        "old_string": "hello",
+        "new_string": "world"
+    }))
+    .unwrap();
+    let missing_err = plan_edit(d.path(), &edit_args, &policy).err().unwrap();
+    assert_eq!(
+        missing_err.message,
+        "Read the file first in this session (then omit expected_sha256 to use the cached SHA-256), or pass expected_sha256 explicitly."
+    );
+
+    let conflict_err = changes::verify("00000000", b"hello\n").unwrap_err();
+    assert_eq!(conflict_err.code, Code::Conflict);
+    assert_eq!(
+        conflict_err.recovery,
+        "Read the current file to refresh the cached SHA-256 (then omit expected_sha256), or pass its current SHA-256 explicitly."
+    );
+}
+
+#[test]
+fn v212_r1_valid_utf8_text_with_media_prefixes_not_misclassified_and_tail_conflicts() {
+    use std::io::Write;
+    let d = tempfile::tempdir().unwrap();
+    let policy = Policy::unrestricted_for_test(d.path());
+
+    // >1 MiB valid UTF-8 text starting with ID3 / RIFF must NOT be rejected as binary/media.
+    let id3_txt = d.path().join("id3_large.csv");
+    {
+        let mut f = fs::File::create(&id3_txt).unwrap();
+        f.write_all(b"ID3001,name,value\n").unwrap();
+        let line = b"RIFF format notes and normal utf8 text line\n";
+        for _ in 0..30_000 {
+            f.write_all(line).unwrap();
+        }
+    }
+    let args: ReadArgs =
+        serde_json::from_value(serde_json::json!({ "path": "id3_large.csv", "limit": 2 })).unwrap();
+    let entry = read_one(d.path(), &args, &policy).unwrap();
+    match entry {
+        ReadEntry::Text(t) => assert!(t.text.contains("ID3001,name,value"), "{}", t.text),
+        other => panic!("expected Text entry, got {other:?}"),
+    }
+
+    // >16 MiB valid UTF-8 text starting with ID3 must return "File exceeds 16 MiB", not UnsupportedEncoding.
+    let big_id3 = d.path().join("big_id3.txt");
+    {
+        let mut f = fs::File::create(&big_id3).unwrap();
+        let chunk = b"ID3001,name,value\n".repeat(4096);
+        let mut written = 0usize;
+        while written <= 16 * 1024 * 1024 + 64 {
+            f.write_all(&chunk).unwrap();
+            written += chunk.len();
+        }
+    }
+    let big_args: ReadArgs =
+        serde_json::from_value(serde_json::json!({ "path": "big_id3.txt" })).unwrap();
+    let err = read_one(d.path(), &big_args, &policy).unwrap_err();
+    assert_eq!(err.code, Code::InvalidArguments, "{err:?}");
+    assert!(err.message.contains("16 MiB"), "{err:?}");
+
+    // path:-+5 must not be parsed as Tail(5), and path:-2 with outline/symbol/metadata_only/diff must fail.
+    let sample = d.path().join("sample.txt");
+    fs::write(&sample, "a\nb\nc\n").unwrap();
+    let plus_args: ReadArgs =
+        serde_json::from_value(serde_json::json!({ "path": "sample.txt:-+2" })).unwrap();
+    assert!(read_one(d.path(), &plus_args, &policy).is_err());
+
+    for combo in [
+        serde_json::json!({ "path": "sample.txt:-2", "outline": true }),
+        serde_json::json!({ "path": "sample.txt:-2", "symbol": "foo" }),
+        serde_json::json!({ "path": "sample.txt:-2", "metadata_only": true }),
+        serde_json::json!({ "path": "sample.txt:-2", "diff": true }),
+    ] {
+        let a: ReadArgs = serde_json::from_value(combo.clone()).unwrap();
+        let err = read_one(d.path(), &a, &policy).unwrap_err();
+        assert_eq!(err.code, Code::InvalidArguments, "combo={combo}: {err:?}");
+    }
+}

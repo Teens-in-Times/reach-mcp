@@ -1,4 +1,4 @@
-# Reach v2.1.1 Architecture
+# Reach v2.1.2 Architecture
 
 Reach is a standalone Rust MCP server with independent HTTP, file mutation, AST
 analysis, command execution, persistent process/PTY, token-throttling, and
@@ -17,7 +17,7 @@ decoding lives in `src/normalize.rs`, lean wire formatting lives in
 `src/engine/dispatch.rs`.
 
 - **11 hot primitives**: `read` (line ranges, `#Symbol`, `diff: true`, file/dir
-  AST `outline: true`, images, directory listings; plus cold/extended
+  AST `outline: true`, images (auto-rendered on top-level `return` + early unsupported media/binary detection), `path:-N` tail shorthand, graceful out-of-bounds `eof`, directory listings; plus cold/extended
   `metadata_only: true` visible via `tools.help("read")` and omitted from the
   hot `ReadOpts` signature to save prompt budget),
   `glob`, `grep` (with `include_symbols: true`), `write` (implicit OCC without
@@ -26,7 +26,7 @@ decoding lives in `src/normalize.rs`, lean wire formatting lives in
   `delete`, `rename`, `shell` (`sh` alias; awaits exit with ANSI/SGR + `\r`
   cleaning, Head+Tail 64 KiB cap, `quiet`/auto-spill, `LiveTail` on yield, and
   cell-cancel process-tree kill), `proc_open(pty?)`, `proc_read` (`read` scope,
-  plaintext default), and `proc_send(wait_ms?, wait_for?)`.
+  plaintext default), and `proc_send(wait_ms?, wait_for?, close?)` (in-cell process-tree termination; default `yield_ms = 15_000`).
 - **3 cold primitives**: `apply_patch`, streamlined `recover` (defaults to
   latest commit when `last: true` or `id` omitted), and `info`.
 

@@ -474,6 +474,9 @@ pub struct ProcSendArgs {
     /// Close stdin (EOF) after writing (piped `pty: false` processes only).
     #[serde(default)]
     pub eof: bool,
+    /// Close and terminate this `p_*` process tree (mutually exclusive with input/resize/wait fields).
+    #[serde(default)]
+    pub close: bool,
     /// Resize PTY dimensions (`{ cols, rows }`).
     #[serde(default)]
     pub resize: Option<ResizeSpec>,
