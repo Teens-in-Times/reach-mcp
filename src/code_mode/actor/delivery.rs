@@ -1,119 +1,23 @@
-//! Output draining with spill-to-store, live-tail snapshots, observer delivery, and termination.
-use super::CellActor;
+//! Observer delivery, terminal parking, and deferred spill commit/rollback state flow.
+use super::{
+    CellActor,
+    payload::{PendingSpill, drain_raw_snapshot, items_byte_len, prepare_delivery_snapshot},
+};
 use crate::{
     audit::telemetry::CellOutcome,
     code_mode::{
-        common, output,
-        store::{SpillCommit, rollback_spill_commit, spill_text_entry_reversible},
+        common,
+        finished::FinishedCell,
+        store::rollback_spill_commit,
         types::{
-            ActorRequest, BYTES_PER_TOKEN, CellOutput, CellStatus, CellSummary, FinishedCell,
-            MAX_IMAGES_PER_RESPONSE, MAX_RECENT_CLOSED_CELLS, PendingObserver, TerminalState,
-            encode_cell_status,
+            ActorRequest, CellOutput, CellStatus, CellSummary, MAX_RECENT_CLOSED_CELLS,
+            PendingObserver, TerminalState, encode_cell_status,
         },
     },
-    process::{LiveTail, LiveTailSnapshot},
     util::lock_or_recover,
 };
-use std::{
-    collections::VecDeque,
-    sync::{Arc, atomic::Ordering},
-};
+use std::sync::{Arc, atomic::Ordering};
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
-
-const LIVE_TAIL_DELTA_BYTES: usize = 1024;
-
-type PendingSpill = SpillCommit;
-
-fn drain_raw_snapshot(out: &mut output::OutputBuffer) -> (Vec<common::OutputItem>, bool) {
-    out.drain_raw()
-}
-
-fn fits_budget_without_mutation(raw_items: &[common::OutputItem], max_tokens: usize) -> bool {
-    let max_bytes = max_tokens.saturating_mul(BYTES_PER_TOKEN);
-    let mut total_text_bytes = 0usize;
-    let mut images = 0usize;
-    for item in raw_items {
-        match item {
-            common::OutputItem::Text { text } => {
-                total_text_bytes = total_text_bytes
-                    .saturating_add(text.len())
-                    .saturating_add(usize::from(!text.ends_with('\n')));
-                if total_text_bytes > max_bytes {
-                    return false;
-                }
-            }
-            common::OutputItem::Image { .. } => {
-                images += 1;
-                if images > MAX_IMAGES_PER_RESPONSE {
-                    return false;
-                }
-            }
-        }
-    }
-    true
-}
-
-/// Apply token/image budgeting with deferred spill without cloning `raw_items` on the common
-/// in-budget path. Returns `(items_to_send, truncated, pending_spill, rollback_original)`:
-/// - `rollback_original == None` means `items_to_send` is the unmodified `raw_items` and can be
-///   recovered directly from `Err(failed_output.items)` on a failed `oneshot::send`.
-/// - `rollback_original == Some(orig)` means truncation/spill ran and `orig` holds the lossless
-///   pre-truncation snapshot for rollback.
-pub(in crate::code_mode) fn prepare_delivery_snapshot(
-    stores: &Arc<std::sync::Mutex<crate::code_mode::store::StoreRegistry>>,
-    store_key: &str,
-    raw_items: Vec<common::OutputItem>,
-    runtime_truncated: bool,
-    max_tokens: usize,
-) -> (
-    Vec<common::OutputItem>,
-    bool,
-    Option<PendingSpill>,
-    Option<Vec<common::OutputItem>>,
-) {
-    if fits_budget_without_mutation(&raw_items, max_tokens) {
-        return (raw_items, runtime_truncated, None, None);
-    }
-    let mut working: VecDeque<common::OutputItem> = raw_items.iter().cloned().collect();
-    let mut pending: Option<PendingSpill> = None;
-    let mut cb = |raw: &str| {
-        let commit = spill_text_entry_reversible(stores, store_key, raw)?;
-        let key = commit.key.clone();
-        pending = Some(commit);
-        Some(key)
-    };
-    let (items, truncated) =
-        output::drain_budgeted(&mut working, max_tokens, runtime_truncated, Some(&mut cb));
-    (items, truncated, pending, Some(raw_items))
-}
-
-#[cfg(test)]
-fn drain_snapshot_with_deferred_spill(
-    stores: &Arc<std::sync::Mutex<crate::code_mode::store::StoreRegistry>>,
-    store_key: &str,
-    raw_items: &[common::OutputItem],
-    runtime_truncated: bool,
-    max_tokens: usize,
-) -> (Vec<common::OutputItem>, bool, Option<PendingSpill>) {
-    let (items, truncated, pending, _) = prepare_delivery_snapshot(
-        stores,
-        store_key,
-        raw_items.to_vec(),
-        runtime_truncated,
-        max_tokens,
-    );
-    (items, truncated, pending)
-}
-
-pub(in crate::code_mode) fn items_byte_len(items: &[common::OutputItem]) -> usize {
-    items
-        .iter()
-        .map(|i| match i {
-            common::OutputItem::Text { text } => text.len(),
-            common::OutputItem::Image { bytes, .. } => *bytes,
-        })
-        .sum()
-}
 
 impl CellActor {
     fn commit_spill(&self, pending: PendingSpill) {
@@ -171,51 +75,6 @@ impl CellActor {
         self.out.restore_front(restore);
         if runtime_truncated {
             self.out.mark_truncated();
-        }
-    }
-
-    pub(super) fn snapshot_live_tail(&self) -> Option<LiveTailSnapshot> {
-        let tails: Vec<Arc<LiveTail>> = lock_or_recover(&self.active_live_tail).clone();
-        if tails.is_empty() {
-            return None;
-        }
-        let mut combined_delta = String::new();
-        let mut first_warning = None;
-        let mut max_elapsed = 0u64;
-        let mut sum_bytes = 0u64;
-        let per_budget = (LIVE_TAIL_DELTA_BYTES / tails.len()).max(128);
-        for lt in &tails {
-            let snap = lt.read_delta(per_budget);
-            max_elapsed = max_elapsed.max(snap.elapsed_ms);
-            sum_bytes = sum_bytes.saturating_add(snap.total_bytes);
-            if let Some(d) = snap.delta {
-                if !combined_delta.is_empty() {
-                    combined_delta.push('\n');
-                }
-                combined_delta.push_str(&d);
-            }
-            if first_warning.is_none() {
-                first_warning = snap.idle_warning;
-            }
-        }
-        if combined_delta.len() > LIVE_TAIL_DELTA_BYTES {
-            let mut end = LIVE_TAIL_DELTA_BYTES;
-            while end > 0 && !combined_delta.is_char_boundary(end) {
-                end -= 1;
-            }
-            combined_delta.truncate(end);
-        }
-        let delta = (!combined_delta.is_empty()).then_some(combined_delta);
-        let idle_warning = first_warning;
-        if delta.is_some() || idle_warning.is_some() {
-            Some(LiveTailSnapshot {
-                elapsed_ms: max_elapsed,
-                total_bytes: sum_bytes,
-                delta,
-                idle_warning,
-            })
-        } else {
-            None
         }
     }
 
@@ -570,100 +429,5 @@ impl CellActor {
             }
         }
         self.record_terminal_outcome(status, was_truncated);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::code_mode::store::{StoreRegistry, get_spill};
-    use std::sync::Mutex;
-
-    #[test]
-    fn deferred_spill_rollback_preserves_seq_and_raw_snapshot() {
-        let stores = Arc::new(Mutex::new(StoreRegistry::default()));
-        let mut out = output::OutputBuffer::default();
-        let payload = "HEAD_LINE\n".to_string()
-            + &"middle_payload_line_0123456789\n".repeat(40)
-            + "TAIL_LINE";
-        out.push(common::OutputItem::Text {
-            text: payload.clone(),
-        });
-
-        let (raw_items, runtime_truncated) = drain_raw_snapshot(&mut out);
-        assert!(!runtime_truncated);
-        let (items, truncated, pending) = drain_snapshot_with_deferred_spill(
-            &stores,
-            "cred-rb",
-            &raw_items,
-            runtime_truncated,
-            80,
-        );
-        assert!(truncated);
-        let Some(pending) = pending else {
-            panic!("expected pending spill");
-        };
-        assert_eq!(pending.key, "_out_1");
-        assert_eq!(items.len(), 1);
-        assert!(get_spill(&stores, "cred-rb", "_out_1").is_some());
-
-        // Simulate failed delivery: rollback spill and restore original untruncated snapshot.
-        rollback_spill_commit(&stores, "cred-rb", pending);
-        out.restore_front(raw_items);
-        if runtime_truncated {
-            out.mark_truncated();
-        }
-
-        assert!(get_spill(&stores, "cred-rb", "_out_1").is_none());
-        let seq = lock_or_recover(&stores)
-            .buckets
-            .get("cred-rb")
-            .map_or(0, |b| b.spill_seq);
-        assert_eq!(seq, 0);
-
-        let (restored, restored_trunc) = out.drain(usize::MAX / 4, None);
-        assert!(!restored_trunc);
-        assert_eq!(restored.len(), 1);
-        match &restored[0] {
-            common::OutputItem::Text { text } => {
-                assert_eq!(text, &payload);
-                assert!(!text.contains("saved in load(\"_out_"));
-            }
-            _ => panic!("expected text item"),
-        }
-    }
-
-    #[test]
-    fn drain_raw_snapshot_preserves_all_ten_images_and_truncated_flag() {
-        let mut out = crate::code_mode::output::OutputBuffer::default();
-        for i in 0..10 {
-            out.push(common::OutputItem::Image {
-                mime_type: "image/png".to_string(),
-                data: format!("img{i}"),
-                bytes: 4,
-            });
-        }
-        let (items, runtime_truncated) = drain_raw_snapshot(&mut out);
-        assert_eq!(items.len(), 10);
-        assert!(!runtime_truncated);
-        let stores = Arc::new(std::sync::Mutex::new(
-            crate::code_mode::store::StoreRegistry::default(),
-        ));
-        let (delivered, delivered_trunc, _) = drain_snapshot_with_deferred_spill(
-            &stores,
-            "cred-img",
-            &items,
-            runtime_truncated,
-            usize::MAX / 4,
-        );
-        assert_eq!(delivered.len(), 8);
-        assert!(delivered_trunc);
-        out.restore_front(items);
-        if runtime_truncated {
-            out.mark_truncated();
-        }
-        let (restored, restored_trunc) = drain_raw_snapshot(&mut out);
-        assert_eq!(restored.len(), 10);
-        assert!(!restored_trunc);
     }
 }

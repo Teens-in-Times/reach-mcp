@@ -205,31 +205,33 @@ impl Hand {
     ) -> Result<Reply> {
         let (op, stats) = Operation::decode_with_stats(name, args)?;
         self.record_normalize_stats(stats);
-        self.execute_operation_with_cancel(p, op, Some(cancel), internal_task_id, default_cwd, None)
-            .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn execute_for_cancellable_raw(
-        &self,
-        p: &Principal,
-        name: &str,
-        args_json: &str,
-        cancel: Arc<AtomicBool>,
-        internal_task_id: Option<Uuid>,
-        default_cwd: Option<&Path>,
-        live_tail: Option<Arc<LiveTail>>,
-    ) -> Result<Reply> {
-        let (op, stats) = Operation::decode_str_with_stats(name, args_json)?;
-        self.record_normalize_stats(stats);
-        self.execute_operation_with_cancel(
-            p,
-            op,
-            Some(cancel),
+        self.execute_operation_inner(DispatchRequest {
+            principal: p,
+            operation: op,
+            cancel: Some(cancel),
+            request_ct: None,
             internal_task_id,
             default_cwd,
-            live_tail,
-        )
+            live_tail: None,
+        })
+        .await
+    }
+
+    pub(crate) async fn execute_for_cancellable_raw(
+        &self,
+        call: crate::code_mode::CancellableRawCall<'_>,
+    ) -> Result<Reply> {
+        let (op, stats) = Operation::decode_str_with_stats(call.name, call.args_json)?;
+        self.record_normalize_stats(stats);
+        self.execute_operation_inner(DispatchRequest {
+            principal: call.principal,
+            operation: op,
+            cancel: Some(call.cancel),
+            request_ct: None,
+            internal_task_id: call.internal_task_id,
+            default_cwd: call.default_cwd,
+            live_tail: call.live_tail,
+        })
         .await
     }
 
@@ -243,42 +245,28 @@ impl Hand {
         operation: Operation,
         request_ct: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<Reply> {
-        self.execute_operation_inner(p, operation, None, request_ct, None, None, None)
-            .await
-    }
-
-    async fn execute_operation_with_cancel(
-        &self,
-        p: &Principal,
-        operation: Operation,
-        cancel: Option<Arc<AtomicBool>>,
-        internal_task_id: Option<Uuid>,
-        default_cwd: Option<&Path>,
-        live_tail: Option<Arc<LiveTail>>,
-    ) -> Result<Reply> {
-        self.execute_operation_inner(
-            p,
+        self.execute_operation_inner(DispatchRequest {
+            principal: p,
             operation,
-            cancel,
-            None,
-            internal_task_id,
-            default_cwd,
-            live_tail,
-        )
+            cancel: None,
+            request_ct,
+            internal_task_id: None,
+            default_cwd: None,
+            live_tail: None,
+        })
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn execute_operation_inner(
-        &self,
-        p: &Principal,
-        operation: Operation,
-        cancel: Option<Arc<AtomicBool>>,
-        request_ct: Option<tokio_util::sync::CancellationToken>,
-        internal_task_id: Option<Uuid>,
-        default_cwd: Option<&Path>,
-        live_tail: Option<Arc<LiveTail>>,
-    ) -> Result<Reply> {
+    async fn execute_operation_inner(&self, req: DispatchRequest<'_>) -> Result<Reply> {
+        let DispatchRequest {
+            principal: p,
+            operation,
+            cancel,
+            request_ct,
+            internal_task_id,
+            default_cwd,
+            live_tail,
+        } = req;
         let started = std::time::Instant::now();
         let op_name = operation.name();
         if let Err(err) = ensure_allowed(p, op_name) {
@@ -344,4 +332,14 @@ impl Hand {
         );
         res
     }
+}
+
+struct DispatchRequest<'a> {
+    principal: &'a Principal,
+    operation: Operation,
+    cancel: Option<Arc<AtomicBool>>,
+    request_ct: Option<tokio_util::sync::CancellationToken>,
+    internal_task_id: Option<Uuid>,
+    default_cwd: Option<&'a Path>,
+    live_tail: Option<Arc<LiveTail>>,
 }

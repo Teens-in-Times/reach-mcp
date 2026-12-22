@@ -183,24 +183,9 @@ impl crate::code_mode::CodeModeHost for Hand {
 
     fn execute_for_cancellable_raw<'a>(
         &'a self,
-        principal: &'a Principal,
-        name: &'a str,
-        args_json: &'a str,
-        cancel: Arc<AtomicBool>,
-        internal_task_id: Option<Uuid>,
-        default_cwd: Option<&'a Path>,
-        live_tail: Option<Arc<LiveTail>>,
+        call: crate::code_mode::CancellableRawCall<'a>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Reply>> + Send + 'a>> {
-        Box::pin(Hand::execute_for_cancellable_raw(
-            self,
-            principal,
-            name,
-            args_json,
-            cancel,
-            internal_task_id,
-            default_cwd,
-            live_tail,
-        ))
+        Box::pin(Hand::execute_for_cancellable_raw(self, call))
     }
 }
 

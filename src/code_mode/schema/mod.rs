@@ -191,7 +191,7 @@ fn render_cold_index(out: &mut String, specs: &[ToolSpecEntry]) {
     }
 }
 
-const SHELL_TIP: &str = "- shell awaits exit (300s, string|argv[], >64KiB/quiet->load(\"_out_N\")); proc_open: pty:false for daemons/CLI/REPL, pty:true only for TUI; proc_send(wait_ms, wait_for?) returns+consumes reply (Wait/Cancel c_*/p_*).\n";
+const SHELL_TIP: &str = "- shell awaits exit (default 300s, cell<=600s, string|argv[], >64KiB/quiet->load(\"_out_N\")); proc_open: pty:false for daemons/CLI/REPL, pty:true only for TUI; proc_send(wait_ms, wait_for?) returns+consumes reply (Wait/Cancel c_*/p_*).\n";
 const MUTATION_TIP: &str = "- Mutate: cached sha256; write auto-mkdir; edit path or atomic files[]; multiline/backtick/${} code: put raw text in inputs (multi-key batches multi-file writes)->INPUTS[k].\n";
 
 pub fn render_tool_description(

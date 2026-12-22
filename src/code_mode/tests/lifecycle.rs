@@ -930,7 +930,7 @@ async fn v213_finished_cell_cache_releases_runtime_immediately_and_survives_dela
 
 #[test]
 fn v213_finished_cell_registry_enforces_per_principal_global_and_byte_caps() {
-    use crate::code_mode::types::{
+    use crate::code_mode::finished::{
         FinishedCell, FinishedCellRegistry, MAX_FINISHED_CELLS_GLOBAL,
         MAX_FINISHED_CELLS_PER_PRINCIPAL,
     };

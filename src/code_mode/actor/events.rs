@@ -1,5 +1,5 @@
 //! Runtime event handling, nested tool call dispatch, and actor request observation.
-use super::{CellActor, delivery::items_byte_len};
+use super::{CellActor, payload::items_byte_len};
 use crate::{
     audit::telemetry::CellOutcome,
     code_mode::{

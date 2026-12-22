@@ -360,7 +360,7 @@ pub(super) fn qjs_to_raw_json<'js>(
     {
         return Err(Exception::throw_type(
             ctx,
-            &format!("serialized JS value exceeds {max_bytes}-byte limit ({utf16_len}+ bytes)"),
+            &host_bridge::serialized_value_too_large_error(max_bytes, utf16_len, true),
         ));
     }
     let cstr = js_str.to_cstring()?;
@@ -368,10 +368,7 @@ pub(super) fn qjs_to_raw_json<'js>(
     if bytes.len() > max_bytes {
         return Err(Exception::throw_type(
             ctx,
-            &format!(
-                "serialized JS value exceeds {max_bytes}-byte limit ({} bytes)",
-                bytes.len()
-            ),
+            &host_bridge::serialized_value_too_large_error(max_bytes, bytes.len(), false),
         ));
     }
     let json = String::from_utf8_lossy(bytes).into_owned();
@@ -392,7 +389,7 @@ pub(super) fn get_qjs_string_prop<'js>(
             ctx,
             s,
             max_bytes,
-            &format!("`{name}` exceeds {max_bytes}-byte limit"),
+            &host_bridge::prop_too_large_error(name, max_bytes),
         )?;
         Ok(Some(rust_s))
     } else {
@@ -404,22 +401,8 @@ pub(super) fn parse_qjs_image_object<'js>(
     ctx: &Ctx<'js>,
     obj: &Object<'js>,
 ) -> Result<OutputItem, QjsError> {
-    let image_url = get_qjs_string_prop(ctx, obj, "image_url", MAX_SINGLE_IMAGE_B64_BYTES + 64)?;
-    if image_url.is_some() {
-        return host_bridge::parse_image_fields(image_url, None, None, None)
-            .map_err(|e| Exception::throw_type(ctx, &e));
-    }
-    let data = get_qjs_string_prop(ctx, obj, "data", MAX_SINGLE_IMAGE_B64_BYTES)?;
-    if data.as_deref().is_none_or(|d| d.trim().is_empty()) {
-        return host_bridge::parse_image_fields(None, data, None, None)
-            .map_err(|e| Exception::throw_type(ctx, &e));
-    }
-    let mime_type = get_qjs_string_prop(ctx, obj, "mime_type", 128)?;
-    let mime_type_camel = if mime_type.is_none() {
-        get_qjs_string_prop(ctx, obj, "mimeType", 128)?
-    } else {
-        None
-    };
-    host_bridge::parse_image_fields(None, data, mime_type, mime_type_camel)
-        .map_err(|e| Exception::throw_type(ctx, &e))
+    host_bridge::parse_image_object_with(
+        |name, max| get_qjs_string_prop(ctx, obj, name, max),
+        |e| Exception::throw_type(ctx, &e),
+    )
 }

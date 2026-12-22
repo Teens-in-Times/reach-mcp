@@ -625,3 +625,42 @@ pub(super) fn serialize_all_tools(enabled: &[ToolSpecEntry]) -> Result<String, S
         .collect();
     serde_json::to_string(&arr).map_err(|e| e.to_string())
 }
+
+#[inline]
+pub(super) fn prop_too_large_error(name: &str, max_bytes: usize) -> String {
+    format!("`{name}` exceeds {max_bytes}-byte limit")
+}
+
+#[inline]
+pub(super) fn serialized_value_too_large_error(
+    max_bytes: usize,
+    actual: usize,
+    approx: bool,
+) -> String {
+    if approx {
+        format!("serialized JS value exceeds {max_bytes}-byte limit ({actual}+ bytes)")
+    } else {
+        format!("serialized JS value exceeds {max_bytes}-byte limit ({actual} bytes)")
+    }
+}
+
+pub(super) fn parse_image_object_with<E>(
+    mut get_prop: impl FnMut(&str, usize) -> Result<Option<String>, E>,
+    map_err: impl FnOnce(String) -> E,
+) -> Result<OutputItem, E> {
+    let image_url = get_prop("image_url", MAX_SINGLE_IMAGE_B64_BYTES + 64)?;
+    if image_url.is_some() {
+        return parse_image_fields(image_url, None, None, None).map_err(map_err);
+    }
+    let data = get_prop("data", MAX_SINGLE_IMAGE_B64_BYTES)?;
+    if data.as_deref().is_none_or(|d| d.trim().is_empty()) {
+        return parse_image_fields(None, data, None, None).map_err(map_err);
+    }
+    let mime_type = get_prop("mime_type", 128)?;
+    let mime_type_camel = if mime_type.is_none() {
+        get_prop("mimeType", 128)?
+    } else {
+        None
+    };
+    parse_image_fields(None, data, mime_type, mime_type_camel).map_err(map_err)
+}

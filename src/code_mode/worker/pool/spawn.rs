@@ -54,7 +54,7 @@ pub(super) fn spawn_and_warm_worker(exe: &Path, pool_weak: Weak<WorkerPool>) -> 
     thread::Builder::new()
         .name("reach-cm-r".to_string())
         .spawn(move || {
-            run_reader_thread(
+            run_reader_thread(super::transport::ReaderThreadArgs {
                 stdout,
                 ready_tx,
                 attach_rx,
@@ -66,7 +66,7 @@ pub(super) fn spawn_and_warm_worker(exe: &Path, pool_weak: Weak<WorkerPool>) -> 
                 stderr_handle,
                 pool_weak,
                 created_at,
-            );
+            });
         })
         .context("spawn worker reader thread")?;
 

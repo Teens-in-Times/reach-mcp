@@ -11,7 +11,9 @@
 compile_error!("At least one of Cargo features `js-quickjs` or `js-v8` must be enabled");
 
 mod actor;
+mod backend;
 pub(crate) mod common;
+mod finished;
 mod host_bridge;
 mod js;
 mod nested_call;
@@ -55,16 +57,19 @@ pub use schema::{
     render_wait_description, render_wait_description_for_surface,
 };
 pub use types::{
-    CellOutput, CellStatus, CellSummary, CodeModeHost, ExecArgs, InputEntry, InputsArg, WaitArgs,
+    CancellableRawCall, CellOutput, CellStatus, CellSummary, CodeModeHost, ExecArgs, InputEntry,
+    InputsArg, WaitArgs,
 };
 #[cfg(feature = "js-v8")]
 pub use worker::{WORKER_ARG, run_worker};
 
 use actor::{
     CellActorArgs,
-    delivery::{items_byte_len, prepare_delivery_snapshot},
+    payload::{items_byte_len, prepare_delivery_snapshot},
     run_cell_actor,
 };
+use backend::RuntimeBackend;
+use finished::{FINISHED_CELL_TTL, FinishedCellRegistry};
 #[cfg(test)]
 use output::drain_budgeted;
 #[cfg(test)]
@@ -73,135 +78,9 @@ use store::{StoreRegistry, snapshot_store};
 #[cfg(test)]
 use types::MAX_STORE_BUCKETS_GLOBAL;
 use types::{
-    ActorRequest, CachedSpecs, CellHandle, FINISHED_CELL_TTL, FinishedCellRegistry,
-    MAX_ACTIVE_CELLS_GLOBAL, MAX_ACTIVE_CELLS_PER_PRINCIPAL, MAX_CELL_LIFETIME,
-    MAX_INFLIGHT_TOOLS_GLOBAL, PendingObserver, cell_missing, scopes_mask,
+    ActorRequest, CachedSpecs, CellHandle, MAX_ACTIVE_CELLS_GLOBAL, MAX_ACTIVE_CELLS_PER_PRINCIPAL,
+    MAX_CELL_LIFETIME, MAX_INFLIGHT_TOOLS_GLOBAL, PendingObserver, cell_missing, scopes_mask,
 };
-
-enum RuntimeBackend {
-    #[cfg(feature = "js-quickjs")]
-    QuickJs,
-    #[cfg(feature = "js-v8")]
-    V8Worker(Arc<worker::WorkerPool>),
-    #[cfg(all(test, feature = "js-v8"))]
-    V8InProcess,
-}
-
-impl RuntimeBackend {
-    fn for_engine(engine: JsEngine) -> Self {
-        match engine {
-            JsEngine::QuickJs => {
-                #[cfg(feature = "js-quickjs")]
-                {
-                    Self::QuickJs
-                }
-                #[cfg(all(not(feature = "js-quickjs"), feature = "js-v8"))]
-                {
-                    Self::for_v8_default()
-                }
-            }
-            JsEngine::V8 => {
-                #[cfg(feature = "js-v8")]
-                {
-                    Self::for_v8_default()
-                }
-                #[cfg(all(not(feature = "js-v8"), feature = "js-quickjs"))]
-                {
-                    Self::QuickJs
-                }
-            }
-        }
-    }
-
-    #[cfg(feature = "js-v8")]
-    fn for_v8_default() -> Self {
-        #[cfg(test)]
-        {
-            Self::V8InProcess
-        }
-        #[cfg(not(test))]
-        {
-            Self::V8Worker(worker::WorkerPool::new(None, 4))
-        }
-    }
-
-    fn engine(&self) -> JsEngine {
-        match self {
-            #[cfg(feature = "js-quickjs")]
-            Self::QuickJs => JsEngine::QuickJs,
-            #[cfg(feature = "js-v8")]
-            Self::V8Worker(_) => JsEngine::V8,
-            #[cfg(all(test, feature = "js-v8"))]
-            Self::V8InProcess => JsEngine::V8,
-        }
-    }
-
-    fn evict_idle(&self) {
-        match self {
-            #[cfg(feature = "js-quickjs")]
-            Self::QuickJs => {}
-            #[cfg(feature = "js-v8")]
-            Self::V8Worker(pool) => pool.evict_idle(),
-            #[cfg(all(test, feature = "js-v8"))]
-            Self::V8InProcess => {}
-        }
-    }
-
-    fn shutdown(&self) {
-        match self {
-            #[cfg(feature = "js-quickjs")]
-            Self::QuickJs => {}
-            #[cfg(feature = "js-v8")]
-            Self::V8Worker(pool) => pool.shutdown(),
-            #[cfg(all(test, feature = "js-v8"))]
-            Self::V8InProcess => {}
-        }
-    }
-
-    async fn spawn(
-        &self,
-        owner: String,
-        spec: common::RuntimeSpec,
-        enabled_tools_raw: &RawValue,
-        terminated_flag: Arc<AtomicBool>,
-        yield_queued: Arc<AtomicBool>,
-        event_tx: tokio_mpsc::UnboundedSender<common::RuntimeEvent>,
-    ) -> Result<common::RuntimeSender> {
-        let _ = (&owner, enabled_tools_raw);
-        match self {
-            #[cfg(feature = "js-quickjs")]
-            Self::QuickJs => {
-                quickjs_runtime::spawn_runtime(spec, terminated_flag, yield_queued, event_tx)
-                    .map_err(|msg| {
-                        Failure::new(Code::Internal, msg, "Retry or inspect executor logs.")
-                    })
-            }
-            #[cfg(feature = "js-v8")]
-            Self::V8Worker(pool) => {
-                worker::spawn_worker(
-                    pool,
-                    owner,
-                    spec,
-                    enabled_tools_raw,
-                    terminated_flag,
-                    yield_queued,
-                    event_tx,
-                )
-                .await
-            }
-            #[cfg(all(test, feature = "js-v8"))]
-            Self::V8InProcess => {
-                let (tx, isolate) =
-                    runtime::spawn_runtime(spec, terminated_flag, yield_queued, event_tx)
-                        .await
-                        .map_err(|msg| {
-                            Failure::new(Code::Internal, msg, "Retry or inspect executor logs.")
-                        })?;
-                Ok(common::RuntimeSender::V8InProcess { tx, isolate })
-            }
-        }
-    }
-}
 
 /// Owned by `Hand`; manages active JS cells and per-credential `store()`/`load()` state.
 pub struct CodeMode {

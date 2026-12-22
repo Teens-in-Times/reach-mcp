@@ -87,14 +87,14 @@ impl Context<'_> {
             .map(results::RecoveryReply::Inspection)
         } else {
             self.hand
-                .submit_with_cancel_ct(
-                    self.principal,
-                    Work::Recover { args: a, source_id },
-                    self.cancel.clone(),
-                    self.request_ct.clone(),
-                    self.internal_task_id,
-                    self.default_cwd.map(Path::to_path_buf),
-                )
+                .submit_with_cancel_ct(super::schedule::SubmitWorkArgs {
+                    principal: self.principal,
+                    work: Work::Recover { args: a, source_id },
+                    cancel: self.cancel.clone(),
+                    request_ct: self.request_ct.clone(),
+                    internal_task_id: self.internal_task_id,
+                    default_cwd: self.default_cwd.map(Path::to_path_buf),
+                })
                 .await
                 .map(results::RecoveryReply::Mutation)
         }

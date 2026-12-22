@@ -1,15 +1,17 @@
 //! Cell actor lifecycle, event-loop dispatch, spill-to-store, live tail, and structured cleanup guard.
 pub(super) mod delivery;
 mod events;
+pub(super) mod payload;
 
 use crate::{
     auth::Principal,
     code_mode::{
         common,
+        finished::FinishedCellRegistry,
         output::OutputBuffer,
         store::StoreRegistry,
         types::{
-            ActorRequest, CellHandle, CellStatus, CellSummary, CodeModeHost, FinishedCellRegistry,
+            ActorRequest, CellHandle, CellStatus, CellSummary, CodeModeHost,
             MAX_INFLIGHT_TOOLS_PER_CELL, PendingObserver, TaskTracker, TerminalState,
         },
     },

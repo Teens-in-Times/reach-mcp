@@ -109,20 +109,33 @@ pub(super) struct CellFrameOutcome {
     pub(super) want_reuse: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct CellFrameCtx<'a> {
+    pub(super) event_tx: &'a tokio_mpsc::UnboundedSender<RuntimeEvent>,
+    pub(super) reader_terminated: &'a Arc<AtomicBool>,
+    pub(super) yield_queued: &'a Arc<AtomicBool>,
+    pub(super) cell_active: &'a Arc<AtomicBool>,
+    pub(super) reader_stopper: &'a Arc<dyn Fn() + Send + Sync>,
+    pub(super) reuse_cmd_tx: &'a tokio_mpsc::Sender<WriterCmd>,
+    pub(super) pool_weak: &'a Weak<WorkerPool>,
+    pub(super) created_at: Instant,
+}
+
 pub(super) fn drive_cell_frames(
     stdout: &mut BufReader<std::fs::File>,
     read_buf: &mut Vec<u8>,
-    event_tx: &tokio_mpsc::UnboundedSender<RuntimeEvent>,
-    reader_terminated: &Arc<AtomicBool>,
-    yield_queued: &Arc<AtomicBool>,
-    cell_active: &Arc<AtomicBool>,
-    reader_stopper: &Arc<dyn Fn() + Send + Sync>,
-    reuse_cmd_tx: &tokio_mpsc::Sender<WriterCmd>,
-    pool_weak: &Weak<WorkerPool>,
-    created_at: Instant,
+    ctx: &CellFrameCtx<'_>,
     cells_used: &mut usize,
 ) -> CellFrameOutcome {
+    let CellFrameCtx {
+        event_tx,
+        reader_terminated,
+        yield_queued,
+        cell_active,
+        reader_stopper,
+        reuse_cmd_tx,
+        pool_weak,
+        created_at,
+    } = *ctx;
     let mut saw_terminal = false;
     let mut protocol_err: Option<String> = None;
     let mut want_reuse = false;
@@ -307,19 +320,32 @@ impl Drop for StopperWatchdog {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct ReuseWaitCtx<'a> {
+    pub(super) pool_weak: &'a Weak<WorkerPool>,
+    pub(super) reuse_cmd_tx: &'a tokio_mpsc::Sender<WriterCmd>,
+    pub(super) reuse_attach_tx: &'a std_mpsc::SyncSender<Option<AttachPayload>>,
+    pub(super) reader_stopper: &'a Arc<dyn Fn() + Send + Sync>,
+    pub(super) reuse_is_alive: &'a Arc<dyn Fn() -> bool + Send + Sync>,
+    pub(super) owner: String,
+    pub(super) cells_used: usize,
+    pub(super) created_at: Instant,
+}
+
 pub(super) fn await_reuse_ready(
     stdout: &mut BufReader<std::fs::File>,
     read_buf: &mut Vec<u8>,
-    pool_weak: &Weak<WorkerPool>,
-    reuse_cmd_tx: &tokio_mpsc::Sender<WriterCmd>,
-    reuse_attach_tx: &std_mpsc::SyncSender<Option<AttachPayload>>,
-    reader_stopper: &Arc<dyn Fn() + Send + Sync>,
-    reuse_is_alive: &Arc<dyn Fn() -> bool + Send + Sync>,
-    owner: String,
-    cells_used: usize,
-    created_at: Instant,
+    ctx: ReuseWaitCtx<'_>,
 ) -> bool {
+    let ReuseWaitCtx {
+        pool_weak,
+        reuse_cmd_tx,
+        reuse_attach_tx,
+        reader_stopper,
+        reuse_is_alive,
+        owner,
+        cells_used,
+        created_at,
+    } = ctx;
     let Ok(wd) = StopperWatchdog::start(WORKER_READY_TIMEOUT, reader_stopper) else {
         reader_stopper();
         return false;
@@ -359,20 +385,34 @@ pub(super) fn await_reuse_ready(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn run_reader_thread(
-    stdout: std::fs::File,
-    ready_tx: std_mpsc::SyncSender<std::result::Result<(), String>>,
-    attach_rx: std_mpsc::Receiver<Option<AttachPayload>>,
-    reuse_attach_tx: std_mpsc::SyncSender<Option<AttachPayload>>,
-    reuse_cmd_tx: tokio_mpsc::Sender<WriterCmd>,
-    reader_stopper: Arc<dyn Fn() + Send + Sync>,
-    reuse_is_alive: Arc<dyn Fn() -> bool + Send + Sync>,
-    waiter: Box<dyn FnOnce() -> Option<i32> + Send>,
-    stderr_handle: thread::JoinHandle<Vec<u8>>,
-    pool_weak: Weak<WorkerPool>,
-    created_at: Instant,
-) {
+pub(super) struct ReaderThreadArgs {
+    pub(super) stdout: std::fs::File,
+    pub(super) ready_tx: std_mpsc::SyncSender<std::result::Result<(), String>>,
+    pub(super) attach_rx: std_mpsc::Receiver<Option<AttachPayload>>,
+    pub(super) reuse_attach_tx: std_mpsc::SyncSender<Option<AttachPayload>>,
+    pub(super) reuse_cmd_tx: tokio_mpsc::Sender<WriterCmd>,
+    pub(super) reader_stopper: Arc<dyn Fn() + Send + Sync>,
+    pub(super) reuse_is_alive: Arc<dyn Fn() -> bool + Send + Sync>,
+    pub(super) waiter: Box<dyn FnOnce() -> Option<i32> + Send>,
+    pub(super) stderr_handle: thread::JoinHandle<Vec<u8>>,
+    pub(super) pool_weak: Weak<WorkerPool>,
+    pub(super) created_at: Instant,
+}
+
+pub(super) fn run_reader_thread(args: ReaderThreadArgs) {
+    let ReaderThreadArgs {
+        stdout,
+        ready_tx,
+        attach_rx,
+        reuse_attach_tx,
+        reuse_cmd_tx,
+        reader_stopper,
+        reuse_is_alive,
+        waiter,
+        stderr_handle,
+        pool_weak,
+        created_at,
+    } = args;
     let mut stdout = BufReader::with_capacity(PIPE_BUF_CAP, stdout);
     let mut read_buf = Vec::with_capacity(4096);
 
@@ -412,19 +452,17 @@ pub(super) fn run_reader_thread(
             cell_active,
         } = payload;
 
-        let outcome = drive_cell_frames(
-            &mut stdout,
-            &mut read_buf,
-            &event_tx,
-            &reader_terminated,
-            &yield_queued,
-            &cell_active,
-            &reader_stopper,
-            &reuse_cmd_tx,
-            &pool_weak,
+        let frame_ctx = CellFrameCtx {
+            event_tx: &event_tx,
+            reader_terminated: &reader_terminated,
+            yield_queued: &yield_queued,
+            cell_active: &cell_active,
+            reader_stopper: &reader_stopper,
+            reuse_cmd_tx: &reuse_cmd_tx,
+            pool_weak: &pool_weak,
             created_at,
-            &mut cells_used,
-        );
+        };
+        let outcome = drive_cell_frames(&mut stdout, &mut read_buf, &frame_ctx, &mut cells_used);
 
         last_event_tx = Some(event_tx);
         last_terminated = Some(reader_terminated);
@@ -448,14 +486,16 @@ pub(super) fn run_reader_thread(
         if !await_reuse_ready(
             &mut stdout,
             &mut read_buf,
-            &pool_weak,
-            &reuse_cmd_tx,
-            &reuse_attach_tx,
-            &reader_stopper,
-            &reuse_is_alive,
-            owner,
-            cells_used,
-            created_at,
+            ReuseWaitCtx {
+                pool_weak: &pool_weak,
+                reuse_cmd_tx: &reuse_cmd_tx,
+                reuse_attach_tx: &reuse_attach_tx,
+                reader_stopper: &reader_stopper,
+                reuse_is_alive: &reuse_is_alive,
+                owner,
+                cells_used,
+                created_at,
+            },
         ) {
             break;
         }

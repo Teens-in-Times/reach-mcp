@@ -1,7 +1,7 @@
 use super::{
     Hand, blocking, cancelled_failure, cancelled_not_started,
     files::{
-        execute_mutation_blocking, plan_work_checked, scrub_write_only_receipt,
+        MutationExecCtx, execute_mutation_blocking, plan_work_checked, scrub_write_only_receipt,
         validate_mutation_targets,
     },
     is_cancel_set,
@@ -117,28 +117,29 @@ impl Hand {
         .map(MutationReply::Preview)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn submit_with_cancel_ct(
         &self,
-        p: &Principal,
-        mut work: Work,
-        cancel: Option<Arc<AtomicBool>>,
-        request_ct: Option<tokio_util::sync::CancellationToken>,
-        internal_task_id: Option<Uuid>,
-        default_cwd: Option<PathBuf>,
+        args: SubmitWorkArgs<'_>,
     ) -> Result<MutationReply> {
+        let SubmitWorkArgs {
+            principal: p,
+            mut work,
+            cancel,
+            request_ct,
+            internal_task_id,
+            default_cwd,
+        } = args;
         let (req_cwd, id, preview, wait) = work.options();
         if preview {
             return self
                 .preview_work(p.clone(), work, req_cwd, default_cwd)
                 .await;
         }
-        let config = self.config.clone();
-        let base_policy = self.base_policy.clone();
+        let config = Arc::clone(&self.config);
+        let base_policy = Arc::clone(&self.base_policy);
         let principal = p.clone();
-        let jobs = self.jobs.clone();
-        let owner = p.id.clone();
-        let snapshots = self.snapshots.clone();
+        let jobs = Arc::clone(&self.jobs);
+        let snapshots = Arc::clone(&self.snapshots);
         enum SubmitOutcome {
             Done(Box<crate::jobs::Report>),
             Pending(Arc<crate::jobs::Task>),
@@ -160,7 +161,7 @@ impl Hand {
             )?;
             validate_mutation_targets(&work, &cwd, &policy)?;
             if let Work::Recover { source_id, .. } = &work {
-                ended_task(&jobs, &owner, *source_id)?;
+                ended_task(&jobs, &principal.id, *source_id)?;
             }
             let fast_permit = jobs.slots.clone().try_acquire_owned().ok();
             let (fast_permit, fast_gate) = match fast_permit {
@@ -172,7 +173,7 @@ impl Hand {
             };
             let start_running = fast_permit.is_some();
             let (task, created) = jobs.start_owned_with_spec(crate::jobs::StartTaskSpec {
-                owner: &owner,
+                owner: &principal.id,
                 tool: work.kind(),
                 cwd: &cwd,
                 args: &work,
@@ -194,9 +195,16 @@ impl Hand {
                     let report = jobs.finish_and_snapshot(&task, cancelled_not_started());
                     return Ok(SubmitOutcome::Done(Box::new(report)));
                 }
-                let completion = execute_mutation_blocking(
-                    &jobs, &task, &owner, &work, &cwd, &policy, &snapshots, can_read,
-                )
+                let completion = execute_mutation_blocking(MutationExecCtx {
+                    jobs: &jobs,
+                    tracked: &task,
+                    owner: &principal.id,
+                    work: &work,
+                    cwd: &cwd,
+                    policy: &policy,
+                    snapshots: &snapshots,
+                    can_read,
+                })
                 .unwrap_or_else(|error| Completion::Failed {
                     error,
                     result: None,
@@ -208,9 +216,9 @@ impl Hand {
                 task.cancel.cancel();
             }
             tokio::spawn(run_work(WorkerArgs {
-                jobs: jobs.clone(),
-                task: task.clone(),
-                owner,
+                jobs,
+                task: Arc::clone(&task),
+                owner: principal.id,
                 work,
                 cwd,
                 policy,
@@ -337,9 +345,16 @@ async fn run_work(args: WorkerArgs) {
     let j = jobs.clone();
     let tracked = task.clone();
     let completion = blocking(move || {
-        execute_mutation_blocking(
-            &j, &tracked, &owner, &work, &cwd, &policy, &snapshots, can_read,
-        )
+        execute_mutation_blocking(MutationExecCtx {
+            jobs: &j,
+            tracked: &tracked,
+            owner: &owner,
+            work: &work,
+            cwd: &cwd,
+            policy: &policy,
+            snapshots: &snapshots,
+            can_read,
+        })
     })
     .await;
     finish_blocking(
@@ -351,4 +366,13 @@ async fn run_work(args: WorkerArgs) {
         }),
     )
     .await;
+}
+
+pub(super) struct SubmitWorkArgs<'a> {
+    pub(super) principal: &'a Principal,
+    pub(super) work: Work,
+    pub(super) cancel: Option<Arc<AtomicBool>>,
+    pub(super) request_ct: Option<tokio_util::sync::CancellationToken>,
+    pub(super) internal_task_id: Option<Uuid>,
+    pub(super) default_cwd: Option<PathBuf>,
 }

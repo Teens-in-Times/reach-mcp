@@ -413,15 +413,15 @@ pub(super) async fn execute_nested_tool_call(
 
     let res = call
         .hand
-        .execute_for_cancellable_raw(
-            &p,
-            &call.op_name,
-            call.input.get(),
-            Arc::clone(&call.cancelled),
+        .execute_for_cancellable_raw(crate::code_mode::CancellableRawCall {
+            principal: &p,
+            name: &call.op_name,
+            args_json: call.input.get(),
+            cancel: Arc::clone(&call.cancelled),
             internal_task_id,
-            call.default_cwd.as_deref(),
+            default_cwd: call.default_cwd.as_deref(),
             live_tail,
-        )
+        })
         .await;
     drop(_live_tail_guard);
     drop(_input_res);

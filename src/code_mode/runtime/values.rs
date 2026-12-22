@@ -101,7 +101,7 @@ fn get_v8_string_prop(
         return Ok(None);
     };
     if s.utf8_length(&tc) > max_bytes {
-        return Err(format!("`{name}` exceeds {max_bytes}-byte limit"));
+        return Err(host_bridge::prop_too_large_error(name, max_bytes));
     }
     Ok(Some(s.to_rust_string_lossy(&tc)))
 }
@@ -110,20 +110,10 @@ fn parse_image_object(
     scope: &mut v8::PinScope<'_, '_>,
     obj: v8::Local<'_, v8::Object>,
 ) -> Result<OutputItem, String> {
-    let image_url = get_v8_string_prop(scope, obj, "image_url", MAX_SINGLE_IMAGE_B64_BYTES + 64)?;
-    if image_url.is_some() {
-        return host_bridge::parse_image_fields(image_url, None, None, None);
-    }
-    let data = get_v8_string_prop(scope, obj, "data", MAX_SINGLE_IMAGE_B64_BYTES)?;
-    if data.as_deref().is_none_or(|d| d.trim().is_empty()) {
-        return host_bridge::parse_image_fields(None, data, None, None);
-    }
-    let mime = get_v8_string_prop(scope, obj, "mime_type", 128)?;
-    let mime_camel = match mime {
-        None => get_v8_string_prop(scope, obj, "mimeType", 128)?,
-        Some(_) => None,
-    };
-    host_bridge::parse_image_fields(None, data, mime, mime_camel)
+    host_bridge::parse_image_object_with(
+        |name, max| get_v8_string_prop(scope, obj, name, max),
+        |e| e,
+    )
 }
 
 v8_cb!(pub(super) content_callback(scope, args, _retval) {
@@ -459,8 +449,8 @@ pub(super) fn v8_to_raw_json<'a>(
     };
     let len = s.utf8_length(scope);
     if len > max_bytes {
-        return Err(format!(
-            "serialized JS value exceeds {max_bytes}-byte limit ({len} bytes)"
+        return Err(host_bridge::serialized_value_too_large_error(
+            max_bytes, len, false,
         ));
     }
     host_bridge::validate_store_json(s.to_rust_string_lossy(scope), max_bytes).map(Some)
