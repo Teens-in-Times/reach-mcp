@@ -966,3 +966,62 @@ async fn v212_auto_images_media_early_check_read_eof_tail_occ_and_proc_close_e2e
     assert_eq!(v["mutexRejected"], true, "{v}");
     assert_eq!(v["closedState"], "closed", "{v}");
 }
+
+#[tokio::test]
+async fn v213_finished_yielded_cell_survives_delayed_wait_and_frees_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let auth_path = dir.path().join(".reach-data/auth.json");
+    fs::create_dir_all(auth_path.parent().unwrap()).unwrap();
+    let mut store = reach_mcp::auth::Store::default();
+    let (_, tok) = store
+        .issue("alice", "Alice", vec!["*".into()], Some(600))
+        .unwrap();
+    store.save(&auth_path).unwrap();
+    let mut p = store.authenticate(&tok).unwrap();
+    p.roots = vec![dir.path().to_path_buf()];
+    p.default_cwd = Some(dir.path().to_path_buf());
+    let hand = std::sync::Arc::new(test_hand(dir.path()));
+
+    let yielded = hand
+        .code_mode
+        .execute(
+            hand.clone(),
+            p.clone(),
+            false,
+            ExecArgs {
+                code: r#"
+                    yield_control();
+                    await new Promise(r => setTimeout(r, 60));
+                    return "v213_cached_final_result";
+                "#
+                .into(),
+                yield_ms: Some(5_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(yielded.status, reach_mcp::code_mode::CellStatus::Yielded);
+    let cid = yielded.cell_id.clone();
+
+    // Active cell slot & JS runtime/V8 worker must be released as soon as the cell completes.
+    let mut freed = false;
+    for _ in 0..80 {
+        if hand.code_mode.active_count() == 0 {
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(freed, "finished yielded cell must release active_count");
+
+    // Delayed Wait still retrieves the full final output cleanly.
+    let done = hand
+        .code_mode
+        .wait_cell(&p, &cid, Some(2_000), None)
+        .await
+        .unwrap();
+    assert_eq!(done.status, reach_mcp::code_mode::CellStatus::Completed);
+    let rendered = done.render().0;
+    assert!(rendered.contains("v213_cached_final_result"), "{rendered}");
+}

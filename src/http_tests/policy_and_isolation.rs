@@ -536,8 +536,8 @@ async fn p0_tool_responses_omit_structured_content_across_all_outer_tools() {
         &f.a,
         "Exec",
         json!({
-            "code": "text('p0-yielded'); await new Promise(r => setTimeout(r, 15000));",
-            "yield_ms": 100
+            "code": "text('p0-yielded'); yield_control(); await new Promise(r => setTimeout(r, 15000));",
+            "yield_ms": 5000
         }),
     )
     .await;

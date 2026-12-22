@@ -60,7 +60,11 @@ pub use types::{
 #[cfg(feature = "js-v8")]
 pub use worker::{WORKER_ARG, run_worker};
 
-use actor::{CellActorArgs, run_cell_actor};
+use actor::{
+    CellActorArgs,
+    delivery::{items_byte_len, prepare_delivery_snapshot},
+    run_cell_actor,
+};
 #[cfg(test)]
 use output::drain_budgeted;
 #[cfg(test)]
@@ -69,8 +73,9 @@ use store::{StoreRegistry, snapshot_store};
 #[cfg(test)]
 use types::MAX_STORE_BUCKETS_GLOBAL;
 use types::{
-    ActorRequest, CachedSpecs, CellHandle, MAX_ACTIVE_CELLS_GLOBAL, MAX_ACTIVE_CELLS_PER_PRINCIPAL,
-    MAX_CELL_LIFETIME, MAX_INFLIGHT_TOOLS_GLOBAL, PendingObserver, cell_missing, scopes_mask,
+    ActorRequest, CachedSpecs, CellHandle, FINISHED_CELL_TTL, FinishedCellRegistry,
+    MAX_ACTIVE_CELLS_GLOBAL, MAX_ACTIVE_CELLS_PER_PRINCIPAL, MAX_CELL_LIFETIME,
+    MAX_INFLIGHT_TOOLS_GLOBAL, PendingObserver, cell_missing, scopes_mask,
 };
 
 enum RuntimeBackend {
@@ -202,6 +207,7 @@ impl RuntimeBackend {
 pub struct CodeMode {
     // Lock discipline: single-lock critical sections only; no lock nesting.
     cells: Arc<Mutex<HashMap<String, CellHandle>>>,
+    finished_cells: Arc<Mutex<FinishedCellRegistry>>,
     recent_closed: Arc<Mutex<VecDeque<(String, CellSummary)>>>,
     stores: Arc<Mutex<StoreRegistry>>,
     global_tool_slots: Arc<Semaphore>,
@@ -211,6 +217,8 @@ pub struct CodeMode {
     default_max_output_tokens: usize,
     #[cfg(test)]
     cell_lifetime_override: Mutex<Option<Duration>>,
+    #[cfg(test)]
+    finished_cell_ttl_override: Mutex<Option<Duration>>,
 }
 
 impl Default for CodeMode {
@@ -257,6 +265,8 @@ impl CodeMode {
 
     pub fn evict_idle(&self) {
         self.backend.evict_idle();
+        let ttl = self.finished_cell_ttl();
+        lock_or_recover(&self.finished_cells).prune_expired(tokio::time::Instant::now(), ttl);
     }
 
     /// Spill oversized text into this principal's isolated `_out_N` FIFO ring.
@@ -273,6 +283,7 @@ impl CodeMode {
         let all_specs = schema::build_specs(crate::operation::tool_definitions());
         Self {
             cells: Arc::new(Mutex::new(HashMap::new())),
+            finished_cells: Arc::new(Mutex::new(FinishedCellRegistry::default())),
             recent_closed: Arc::new(Mutex::new(VecDeque::new())),
             stores: Arc::new(Mutex::new(StoreRegistry::default())),
             global_tool_slots: Arc::new(Semaphore::new(MAX_INFLIGHT_TOOLS_GLOBAL)),
@@ -282,6 +293,8 @@ impl CodeMode {
             default_max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS,
             #[cfg(test)]
             cell_lifetime_override: Mutex::new(None),
+            #[cfg(test)]
+            finished_cell_ttl_override: Mutex::new(None),
         }
     }
 
@@ -326,12 +339,25 @@ impl CodeMode {
         *lock_or_recover(&self.cell_lifetime_override) = Some(lifetime);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_finished_cell_ttl_for_test(&self, ttl: Duration) {
+        *lock_or_recover(&self.finished_cell_ttl_override) = Some(ttl);
+    }
+
     fn cell_lifetime(&self) -> Duration {
         #[cfg(test)]
         if let Some(d) = *lock_or_recover(&self.cell_lifetime_override) {
             return d;
         }
         MAX_CELL_LIFETIME
+    }
+
+    fn finished_cell_ttl(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(d) = *lock_or_recover(&self.finished_cell_ttl_override) {
+            return d;
+        }
+        FINISHED_CELL_TTL
     }
 
     pub fn active_count(&self) -> usize {
@@ -379,6 +405,7 @@ impl CodeMode {
     /// Terminate all currently active JS cells and idle warm workers (called on graceful shutdown).
     pub fn shutdown(&self) {
         self.backend.shutdown();
+        lock_or_recover(&self.finished_cells).clear();
         let handles: Vec<tokio_mpsc::UnboundedSender<ActorRequest>> = {
             let mut map = lock_or_recover(&self.cells);
             map.drain().map(|(_, h)| h.req_tx).collect()
@@ -548,6 +575,7 @@ impl CodeMode {
             reply: reply_tx,
         };
         let cell_lifetime = self.cell_lifetime();
+        let finished_cell_ttl = self.finished_cell_ttl();
         tokio::spawn(run_cell_actor(CellActorArgs {
             cell_id: cell_id.clone(),
             hand,
@@ -563,7 +591,9 @@ impl CodeMode {
             req_rx,
             initial_observer,
             cell_lifetime,
+            finished_cell_ttl,
             cells: Arc::clone(&self.cells),
+            finished_cells: Arc::clone(&self.finished_cells),
             recent_closed: Arc::clone(&self.recent_closed),
             cell_status,
             started_at,
@@ -608,6 +638,48 @@ impl CodeMode {
             .await
     }
 
+    fn consume_finished_cell(
+        &self,
+        principal: &Principal,
+        cell_id: &str,
+        max_tokens: usize,
+    ) -> Result<CellOutput> {
+        let ttl = self.finished_cell_ttl();
+        let fc = {
+            let mut reg = lock_or_recover(&self.finished_cells);
+            reg.take_owned(
+                &principal.credential_id,
+                cell_id,
+                tokio::time::Instant::now(),
+                ttl,
+            )
+        }
+        .ok_or_else(|| cell_missing(cell_id))?;
+        let (items, truncated, pending_spill, _) = prepare_delivery_snapshot(
+            &self.stores,
+            &fc.owner,
+            fc.raw_items,
+            fc.runtime_truncated,
+            max_tokens,
+        );
+        let bytes = items_byte_len(&items);
+        if let Some(ref audit) = fc.audit {
+            if pending_spill.is_some() {
+                audit.telemetry().record_spill_to_store();
+            }
+            audit.telemetry().record_cell_output_bytes(bytes as u64);
+        }
+        Ok(CellOutput {
+            cell_id: fc.cell_id,
+            status: fc.status,
+            wall_time_ms: 0,
+            items,
+            error: fc.error,
+            truncated,
+            live_tail: None,
+        })
+    }
+
     pub async fn wait_cell(
         &self,
         principal: &Principal,
@@ -615,36 +687,47 @@ impl CodeMode {
         wait_ms: Option<u64>,
         max_output_tokens: Option<usize>,
     ) -> Result<CellOutput> {
-        let req_tx = self.lookup_owned_cell(principal, cell_id)?;
         let max_tokens = max_output_tokens
             .unwrap_or(self.default_max_output_tokens)
             .clamp(schema::MIN_MAX_OUTPUT_TOKENS, schema::MAX_MAX_OUTPUT_TOKENS);
         let yield_ms = wait_ms
             .unwrap_or(DEFAULT_YIELD_TIME_MS)
             .clamp(1, schema::MAX_YIELD_TIME_MS);
-        let (reply_tx, reply_rx) = oneshot::channel();
-        req_tx
-            .send(ActorRequest::Observe {
-                yield_time: Duration::from_millis(yield_ms),
-                max_tokens,
-                reply: reply_tx,
-            })
-            .map_err(|_| cell_missing(cell_id))?;
-        reply_rx.await.map_err(|_| cell_missing(cell_id))
+        if let Ok(req_tx) = self.lookup_owned_cell(principal, cell_id) {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if req_tx
+                .send(ActorRequest::Observe {
+                    yield_time: Duration::from_millis(yield_ms),
+                    max_tokens,
+                    reply: reply_tx,
+                })
+                .is_ok()
+                && let Ok(out) = reply_rx.await
+            {
+                return Ok(out);
+            }
+        }
+        self.consume_finished_cell(principal, cell_id, max_tokens)
     }
 
     /// Terminate an active yielded cell and cancel its pending nested tasks, strictly verifying
     /// principal ownership with a uniform error hint.
     pub async fn cancel_cell(&self, principal: &Principal, cell_id: &str) -> Result<CellOutput> {
-        let req_tx = self.lookup_owned_cell(principal, cell_id)?;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        req_tx
-            .send(ActorRequest::Terminate {
-                max_tokens: self.default_max_output_tokens,
-                reply: Some(reply_tx),
-            })
-            .map_err(|_| cell_missing(cell_id))?;
-        reply_rx.await.map_err(|_| cell_missing(cell_id))
+        let max_tokens = self.default_max_output_tokens;
+        if let Ok(req_tx) = self.lookup_owned_cell(principal, cell_id) {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if req_tx
+                .send(ActorRequest::Terminate {
+                    max_tokens,
+                    reply: Some(reply_tx),
+                })
+                .is_ok()
+                && let Ok(out) = reply_rx.await
+            {
+                return Ok(out);
+            }
+        }
+        self.consume_finished_cell(principal, cell_id, max_tokens)
     }
 
     pub(super) fn is_read_only_op(&self, op_name: &str) -> bool {

@@ -1,5 +1,5 @@
 //! Cell actor lifecycle, event-loop dispatch, spill-to-store, live tail, and structured cleanup guard.
-mod delivery;
+pub(super) mod delivery;
 mod events;
 
 use crate::{
@@ -9,9 +9,8 @@ use crate::{
         output::OutputBuffer,
         store::StoreRegistry,
         types::{
-            ActorRequest, CellHandle, CellStatus, CellSummary, CodeModeHost,
-            MAX_INFLIGHT_TOOLS_PER_CELL, PendingObserver, TERMINAL_GRACE_TTL, TaskTracker,
-            TerminalState,
+            ActorRequest, CellHandle, CellStatus, CellSummary, CodeModeHost, FinishedCellRegistry,
+            MAX_INFLIGHT_TOOLS_PER_CELL, PendingObserver, TaskTracker, TerminalState,
         },
     },
     process::LiveTail,
@@ -91,7 +90,9 @@ pub(super) struct CellActorArgs {
     pub(super) req_rx: tokio_mpsc::UnboundedReceiver<ActorRequest>,
     pub(super) initial_observer: PendingObserver,
     pub(super) cell_lifetime: Duration,
+    pub(super) finished_cell_ttl: Duration,
     pub(super) cells: Arc<Mutex<HashMap<String, CellHandle>>>,
+    pub(super) finished_cells: Arc<Mutex<FinishedCellRegistry>>,
     pub(super) recent_closed: Arc<Mutex<VecDeque<(String, CellSummary)>>>,
     pub(super) cell_status: Arc<AtomicU8>,
     pub(super) started_at: tokio::time::Instant,
@@ -109,6 +110,8 @@ struct CellActor {
     allowed_mask: u64,
     cmd_tx: common::RuntimeSender,
     yield_queued: Arc<AtomicBool>,
+    finished_cells: Arc<Mutex<FinishedCellRegistry>>,
+    finished_cell_ttl: Duration,
     recent_closed: Arc<Mutex<VecDeque<(String, CellSummary)>>>,
     cell_status: Arc<AtomicU8>,
     started_at: tokio::time::Instant,
@@ -166,6 +169,8 @@ impl CellActor {
             allowed_mask: args.allowed_mask,
             cmd_tx: args.cmd_tx,
             yield_queued: args.yield_queued,
+            finished_cells: args.finished_cells,
+            finished_cell_ttl: args.finished_cell_ttl,
             recent_closed: args.recent_closed,
             cell_status: args.cell_status,
             started_at: args.started_at,
@@ -198,13 +203,6 @@ impl CellActor {
         }
     }
 
-    fn effective_deadline(&self) -> tokio::time::Instant {
-        self.terminal
-            .as_ref()
-            .map(|t| (t.at + TERMINAL_GRACE_TTL).min(self.hard_deadline))
-            .unwrap_or(self.hard_deadline)
-    }
-
     async fn run(
         mut self,
         mut event_rx: tokio_mpsc::UnboundedReceiver<common::RuntimeEvent>,
@@ -223,11 +221,15 @@ impl CellActor {
             if self.try_deliver_terminal() {
                 break;
             }
+            if self.terminal.is_some() {
+                self.park_terminal_and_drain(&mut req_rx);
+                break;
+            }
 
             let now = tokio::time::Instant::now();
-            let effective_deadline = self.effective_deadline();
+            let effective_deadline = self.hard_deadline;
             if now >= effective_deadline {
-                self.handle_deadline_expired();
+                self.handle_deadline_expired(&mut req_rx);
                 break;
             }
 

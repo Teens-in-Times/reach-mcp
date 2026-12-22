@@ -709,3 +709,283 @@ fn p2_17_ts_schema_alignment_for_recover_info_shell_mut() {
         "MutRes should declare v2.0 shape: {mut_line}"
     );
 }
+
+#[tokio::test]
+async fn v213_finished_cell_cache_releases_runtime_immediately_and_survives_delayed_wait() {
+    let env = TestEnv::new();
+    let alice = env.issue("alice", &["read"]);
+    let bob = env.issue("bob", &["read"]);
+
+    // 1. Yielded cell finishes while no observer is attached -> active_count drops to 0
+    //    immediately (runtime/worker released), yet delayed Wait still retrieves full output.
+    let yielded = env
+        .hand
+        .code_mode
+        .execute(
+            Arc::new(env.hand.clone()),
+            alice.clone(),
+            true,
+            ExecArgs {
+                code: r#"
+                    yield_control();
+                    await new Promise(r => setTimeout(r, 40));
+                    text("delayed_ok:" + "x".repeat(400));
+                "#
+                .into(),
+                yield_ms: Some(5000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(yielded.status, CellStatus::Yielded);
+    let cid = yielded.cell_id.clone();
+
+    // Wait until the actor parks the finished cell and frees its active slot.
+    let mut freed = false;
+    for _ in 0..60 {
+        if env.hand.code_mode.active_count() == 0 {
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        freed,
+        "finished yielded cell must release active_count immediately without waiting for Wait"
+    );
+
+    // Cross-principal Wait and Cancel must fail uniformly and NOT consume Alice's cached result.
+    let bob_wait = env
+        .hand
+        .code_mode
+        .wait_cell(&bob, &cid, Some(500), None)
+        .await
+        .unwrap_err();
+    assert_eq!(bob_wait.code, Code::NotFound);
+    let bob_cancel = env
+        .hand
+        .code_mode
+        .cancel_cell(&bob, &cid)
+        .await
+        .unwrap_err();
+    assert_eq!(bob_cancel.code, Code::NotFound);
+
+    // Wait({ include_closed: false }) stays active-only; include_closed: true shows completed.
+    assert!(
+        env.hand
+            .code_mode
+            .list_cells(&alice.credential_id, false)
+            .is_empty()
+    );
+    let closed = env.hand.code_mode.list_cells(&alice.credential_id, true);
+    assert!(
+        closed
+            .iter()
+            .any(|s| s.id == cid && s.status == CellStatus::Completed),
+        "expected {cid} in include_closed list: {closed:?}"
+    );
+
+    // Delayed Wait retrieves the full output cleanly (and consumes it one-shot).
+    let done = env
+        .hand
+        .code_mode
+        .wait_cell(&alice, &cid, Some(1000), None)
+        .await
+        .unwrap();
+    assert_eq!(done.status, CellStatus::Completed);
+    let rendered = done.render().0;
+    assert!(rendered.contains("delayed_ok:"), "{rendered}");
+
+    // Second Wait returns NotFound (consumed).
+    let second = env
+        .hand
+        .code_mode
+        .wait_cell(&alice, &cid, Some(500), None)
+        .await
+        .unwrap_err();
+    assert_eq!(second.code, Code::NotFound);
+
+    // 2. Cancel on an already-finished unclaimed cell returns its terminal output and consumes it.
+    let yielded2 = env
+        .hand
+        .code_mode
+        .execute(
+            Arc::new(env.hand.clone()),
+            alice.clone(),
+            true,
+            ExecArgs {
+                code: r#"yield_control(); await new Promise(r => setTimeout(r, 30)); text("cancel_reads_cached");"#.into(),
+                yield_ms: Some(5000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    for _ in 0..60 {
+        if env.hand.code_mode.active_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(env.hand.code_mode.active_count(), 0);
+    let cancelled_done = env
+        .hand
+        .code_mode
+        .cancel_cell(&alice, &yielded2.cell_id)
+        .await
+        .unwrap();
+    assert_eq!(cancelled_done.status, CellStatus::Completed);
+    assert!(cancelled_done.render().0.contains("cancel_reads_cached"));
+    assert_eq!(
+        env.hand
+            .code_mode
+            .cancel_cell(&alice, &yielded2.cell_id)
+            .await
+            .unwrap_err()
+            .code,
+        Code::NotFound
+    );
+
+    // 3. TTL expiry + evict_idle() prunes unclaimed finished cells cleanly.
+    env.hand
+        .code_mode
+        .set_finished_cell_ttl_for_test(Duration::from_millis(60));
+    let yielded3 = env
+        .hand
+        .code_mode
+        .execute(
+            Arc::new(env.hand.clone()),
+            alice.clone(),
+            true,
+            ExecArgs {
+                code: r#"yield_control(); await new Promise(r => setTimeout(r, 20)); text("will_expire");"#.into(),
+                yield_ms: Some(5000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    for _ in 0..60 {
+        if env.hand.code_mode.active_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    env.hand.code_mode.evict_idle();
+    let expired = env
+        .hand
+        .code_mode
+        .wait_cell(&alice, &yielded3.cell_id, Some(500), None)
+        .await
+        .unwrap_err();
+    assert_eq!(expired.code, Code::NotFound);
+
+    // 4. Hard-deadline timeout while unattached parks the Terminated error so Wait sees it.
+    let short_env = TestEnv::new();
+    short_env
+        .hand
+        .code_mode
+        .set_cell_lifetime_for_test(Duration::from_millis(150));
+    let sp = short_env.issue("short", &["read"]);
+    let y_timeout = short_env
+        .hand
+        .code_mode
+        .execute(
+            Arc::new(short_env.hand.clone()),
+            sp.clone(),
+            true,
+            ExecArgs {
+                code: r#"text("before_timeout"); yield_control(); await new Promise(r => setTimeout(r, 10000));"#.into(),
+                yield_ms: Some(5000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(y_timeout.status, CellStatus::Yielded);
+    for _ in 0..60 {
+        if short_env.hand.code_mode.active_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(short_env.hand.code_mode.active_count(), 0);
+    let timed_out = short_env
+        .hand
+        .code_mode
+        .wait_cell(&sp, &y_timeout.cell_id, Some(500), None)
+        .await
+        .unwrap();
+    assert_eq!(timed_out.status, CellStatus::Terminated);
+    assert!(
+        timed_out
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("10-minute")),
+        "{timed_out:?}"
+    );
+}
+
+#[test]
+fn v213_finished_cell_registry_enforces_per_principal_global_and_byte_caps() {
+    use crate::code_mode::types::{
+        FinishedCell, FinishedCellRegistry, MAX_FINISHED_CELLS_GLOBAL,
+        MAX_FINISHED_CELLS_PER_PRINCIPAL,
+    };
+    let mut reg = FinishedCellRegistry::default();
+    let ttl = Duration::from_secs(900);
+    let now = tokio::time::Instant::now();
+
+    // Per-principal cap (32) evicts oldest for that owner while keeping other principals intact.
+    for i in 0..(MAX_FINISHED_CELLS_PER_PRINCIPAL + 4) {
+        reg.insert(
+            FinishedCell {
+                owner: "alice".into(),
+                cell_id: format!("c_a_{i}"),
+                status: CellStatus::Completed,
+                error: None,
+                raw_items: Vec::new(),
+                runtime_truncated: false,
+                approx_bytes: 16,
+                finished_at: now,
+                audit: None,
+            },
+            ttl,
+        );
+    }
+    assert_eq!(reg.len(), MAX_FINISHED_CELLS_PER_PRINCIPAL);
+    assert!(reg.take_owned("alice", "c_a_0", now, ttl).is_none());
+    assert!(
+        reg.take_owned(
+            "alice",
+            &format!("c_a_{}", MAX_FINISHED_CELLS_PER_PRINCIPAL + 3),
+            now,
+            ttl
+        )
+        .is_some()
+    );
+
+    // Global cap (128) across multiple principals.
+    reg.clear();
+    for p in 0..6 {
+        for i in 0..MAX_FINISHED_CELLS_PER_PRINCIPAL {
+            reg.insert(
+                FinishedCell {
+                    owner: format!("u_{p}"),
+                    cell_id: format!("c_{p}_{i}"),
+                    status: CellStatus::Completed,
+                    error: None,
+                    raw_items: Vec::new(),
+                    runtime_truncated: false,
+                    approx_bytes: 16,
+                    finished_at: now,
+                    audit: None,
+                },
+                ttl,
+            );
+        }
+    }
+    assert_eq!(reg.len(), MAX_FINISHED_CELLS_GLOBAL);
+}

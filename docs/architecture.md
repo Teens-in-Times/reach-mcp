@@ -1,4 +1,4 @@
-# Reach v2.1.2 Architecture
+# Reach v2.1.3 Architecture
 
 Reach is a standalone Rust MCP server with independent HTTP, file mutation, AST
 analysis, command execution, persistent process/PTY, token-throttling, and
@@ -26,7 +26,7 @@ decoding lives in `src/normalize.rs`, lean wire formatting lives in
   `delete`, `rename`, `shell` (`sh` alias; awaits exit with ANSI/SGR + `\r`
   cleaning, Head+Tail 64 KiB cap, `quiet`/auto-spill, `LiveTail` on yield, and
   cell-cancel process-tree kill), `proc_open(pty?)`, `proc_read` (`read` scope,
-  plaintext default), and `proc_send(wait_ms?, wait_for?, close?)` (in-cell process-tree termination; default `yield_ms = 15_000`).
+  plaintext default), and `proc_send(wait_ms?, wait_for?, close?)` (in-cell process-tree termination; default `yield_ms = 15_000`; finished yielded cells release their JS runtime/worker immediately and retain results for 15 minutes in a bounded cache).
 - **3 cold primitives**: `apply_patch`, streamlined `recover` (defaults to
   latest commit when `last: true` or `id` omitted), and `info`.
 

@@ -6,8 +6,9 @@ use crate::{
         common, output,
         store::{SpillCommit, rollback_spill_commit, spill_text_entry_reversible},
         types::{
-            BYTES_PER_TOKEN, CellOutput, CellStatus, CellSummary, MAX_IMAGES_PER_RESPONSE,
-            MAX_RECENT_CLOSED_CELLS, PendingObserver, encode_cell_status,
+            ActorRequest, BYTES_PER_TOKEN, CellOutput, CellStatus, CellSummary, FinishedCell,
+            MAX_IMAGES_PER_RESPONSE, MAX_RECENT_CLOSED_CELLS, PendingObserver, TerminalState,
+            encode_cell_status,
         },
     },
     process::{LiveTail, LiveTailSnapshot},
@@ -17,7 +18,7 @@ use std::{
     collections::VecDeque,
     sync::{Arc, atomic::Ordering},
 };
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 
 const LIVE_TAIL_DELTA_BYTES: usize = 1024;
 
@@ -58,7 +59,7 @@ fn fits_budget_without_mutation(raw_items: &[common::OutputItem], max_tokens: us
 ///   recovered directly from `Err(failed_output.items)` on a failed `oneshot::send`.
 /// - `rollback_original == Some(orig)` means truncation/spill ran and `orig` holds the lossless
 ///   pre-truncation snapshot for rollback.
-fn prepare_delivery_snapshot(
+pub(in crate::code_mode) fn prepare_delivery_snapshot(
     stores: &Arc<std::sync::Mutex<crate::code_mode::store::StoreRegistry>>,
     store_key: &str,
     raw_items: Vec<common::OutputItem>,
@@ -104,7 +105,7 @@ fn drain_snapshot_with_deferred_spill(
     (items, truncated, pending)
 }
 
-pub(super) fn items_byte_len(items: &[common::OutputItem]) -> usize {
+pub(in crate::code_mode) fn items_byte_len(items: &[common::OutputItem]) -> usize {
     items
         .iter()
         .map(|i| match i {
@@ -334,9 +335,133 @@ impl CellActor {
         }
     }
 
-    pub(super) fn handle_deadline_expired(&mut self) {
+    /// Park an unclaimed terminal cell into `finished_cells` before closing `req_rx` and removing
+    /// the active `cells` handle, then drain any racing `Observe`/`Terminate` requests cleanly.
+    ///
+    /// Ordering (`finished_cells.insert` -> `req_rx.close` -> `cells.remove` -> `req_rx.try_recv`)
+    /// uses strictly single-lock critical sections while guaranteeing zero race window for
+    /// concurrent `Wait`/`Cancel` callers.
+    pub(super) fn park_terminal_and_drain(
+        &mut self,
+        req_rx: &mut tokio_mpsc::UnboundedReceiver<ActorRequest>,
+    ) {
+        let Some(ref term) = self.terminal else {
+            return;
+        };
+        let status = term.status;
+        let error = term.error.clone();
+        let finished_at = term.at;
+        if !self.cell_id_delivered {
+            req_rx.close();
+            self.record_terminal_outcome(status, false);
+            return;
+        }
+        let (raw_items, runtime_truncated) = drain_raw_snapshot(&mut self.out);
+        let approx_bytes = items_byte_len(&raw_items);
+        let ttl = self.finished_cell_ttl;
+        {
+            let mut reg = lock_or_recover(&self.finished_cells);
+            reg.insert(
+                FinishedCell {
+                    owner: self.store_key.clone(),
+                    cell_id: self.cell_id.clone(),
+                    status,
+                    error,
+                    raw_items,
+                    runtime_truncated,
+                    approx_bytes,
+                    finished_at,
+                    audit: Some(Arc::clone(self.hand.audit())),
+                },
+                ttl,
+            );
+        }
+        req_rx.close();
+        lock_or_recover(&self.guard.cells).remove(&self.cell_id);
+
+        while let Ok(req) = req_rx.try_recv() {
+            let (max_tokens, reply) = match req {
+                ActorRequest::Observe {
+                    max_tokens, reply, ..
+                } => (max_tokens, Some(reply)),
+                ActorRequest::Terminate { max_tokens, reply } => (max_tokens, reply),
+            };
+            let Some(reply) = reply else {
+                continue;
+            };
+            if reply.is_closed() {
+                continue;
+            }
+            let maybe_fc = {
+                let mut reg = lock_or_recover(&self.finished_cells);
+                reg.take_owned(
+                    &self.store_key,
+                    &self.cell_id,
+                    tokio::time::Instant::now(),
+                    ttl,
+                )
+            };
+            let Some(fc) = maybe_fc else {
+                continue;
+            };
+            let (items, truncated, pending_spill, rollback_items) = prepare_delivery_snapshot(
+                &self.stores,
+                &fc.owner,
+                fc.raw_items,
+                fc.runtime_truncated,
+                max_tokens,
+            );
+            let bytes = items_byte_len(&items);
+            match reply.send(CellOutput {
+                cell_id: fc.cell_id.clone(),
+                status: fc.status,
+                wall_time_ms: 0,
+                items,
+                error: fc.error.clone(),
+                truncated,
+                live_tail: None,
+            }) {
+                Ok(()) => {
+                    self.commit_pending_spill(pending_spill);
+                    if let Some(ref audit) = fc.audit {
+                        audit.telemetry().record_cell_output_bytes(bytes as u64);
+                    }
+                    self.record_terminal_outcome(fc.status, truncated);
+                }
+                Err(failed_output) => {
+                    if let Some(p) = pending_spill {
+                        rollback_spill_commit(&self.stores, &fc.owner, p);
+                    }
+                    let restored = rollback_items.unwrap_or(failed_output.items);
+                    let restored_bytes = items_byte_len(&restored);
+                    let mut reg = lock_or_recover(&self.finished_cells);
+                    reg.insert(
+                        FinishedCell {
+                            owner: fc.owner,
+                            cell_id: fc.cell_id,
+                            status: fc.status,
+                            error: fc.error,
+                            raw_items: restored,
+                            runtime_truncated: fc.runtime_truncated,
+                            approx_bytes: restored_bytes,
+                            finished_at: fc.finished_at,
+                            audit: fc.audit,
+                        },
+                        ttl,
+                    );
+                }
+            }
+        }
+        self.record_terminal_outcome(status, false);
+    }
+
+    pub(super) fn handle_deadline_expired(
+        &mut self,
+        req_rx: &mut tokio_mpsc::UnboundedReceiver<ActorRequest>,
+    ) {
         self.abort_tools();
         self.guard.stop_runtime_and_tasks();
+        let mut delivered = false;
         let mut was_truncated = false;
         if let Some(obs) = self.observer.take()
             && !obs.reply.is_closed()
@@ -360,6 +485,7 @@ impl CellActor {
                         .audit()
                         .telemetry()
                         .record_cell_output_bytes((bytes) as u64);
+                    delivered = true;
                 }
                 Err(failed_output) => {
                     self.rollback_pending_spill(
@@ -370,6 +496,17 @@ impl CellActor {
                     );
                 }
             }
+        }
+        if !delivered && self.cell_id_delivered {
+            if self.terminal.is_none() {
+                self.terminal = Some(TerminalState {
+                    status: CellStatus::Terminated,
+                    error: Some("Cell exceeded maximum 10-minute lifetime".to_string()),
+                    at: tokio::time::Instant::now(),
+                });
+            }
+            self.park_terminal_and_drain(req_rx);
+            return;
         }
         let final_status = self
             .terminal
