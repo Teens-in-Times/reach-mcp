@@ -349,12 +349,23 @@ impl Output {
         scrollback.reverse();
         scrollback
     }
+    #[cfg(test)]
     pub fn screen(
         &mut self,
         since: Option<&str>,
         start_row: u16,
         max_rows: u16,
         scrollback_lines: u16,
+    ) -> Result<Option<Screen>> {
+        self.screen_with_options(since, start_row, max_rows, scrollback_lines, false)
+    }
+    pub fn screen_with_options(
+        &mut self,
+        since: Option<&str>,
+        start_row: u16,
+        max_rows: u16,
+        scrollback_lines: u16,
+        trim_trailing_blank: bool,
     ) -> Result<Option<Screen>> {
         let version = self.screen_version();
         let mut lines = Vec::new();
@@ -394,6 +405,17 @@ impl Output {
         } else {
             Vec::new()
         };
+        let next_row = (next < rows).then_some(next);
+        if trim_trailing_blank && start_row == 0 && next_row.is_none() {
+            let last_non_empty_end = lines
+                .iter()
+                .rposition(|l| !l.trim_end().is_empty())
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            let cursor_end = (cursor.0 as usize).saturating_add(1).min(lines.len());
+            let keep = last_non_empty_end.max(cursor_end);
+            lines.truncate(keep);
+        }
         Ok(Some(Screen {
             version,
             rows,
@@ -403,7 +425,7 @@ impl Output {
             alternate_screen,
             start_row,
             lines,
-            next_row: (next < rows).then_some(next),
+            next_row,
             scrollback,
         }))
     }
@@ -541,5 +563,75 @@ mod tests {
             .unwrap();
         assert_eq!(r3.text.as_deref(), Some("\u{FFFD}"));
         assert_eq!(r3.next_cursor, 5);
+    }
+    #[test]
+    fn screen_trim_trailing_blank_preserves_version_interior_blanks_cursor_and_explicit_paging() {
+        let mut o = Output::new(20, 40, 4096);
+        // Blank screen: cursor at (0,0) -> keeps 1 line; version matches untrimmed.
+        let full_blank = o.screen(None, 0, 20, 0).unwrap().unwrap();
+        let trim_blank = o
+            .screen_with_options(None, 0, 20, 0, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(full_blank.version, trim_blank.version);
+        assert_eq!(trim_blank.rows, 20);
+        assert_eq!(trim_blank.cols, 40);
+        assert_eq!(trim_blank.cursor, (0, 0));
+        assert_eq!(trim_blank.lines.len(), 1);
+        assert!(trim_blank.next_row.is_none());
+
+        // Content with interior blank line (row 0 = "first", row 1 = "", row 2 = "third", cursor at row 2).
+        o.push(b"first\r\n\r\nthird");
+        let full = o.screen(None, 0, 20, 0).unwrap().unwrap();
+        let trimmed = o
+            .screen_with_options(None, 0, 20, 0, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(full.version, trimmed.version);
+        assert_eq!(full.lines.len(), 20);
+        assert_eq!(trimmed.lines.len(), 3);
+        assert_eq!(trimmed.lines[0], "first");
+        assert_eq!(trimmed.lines[1], "");
+        assert_eq!(trimmed.lines[2], "third");
+        assert!(
+            o.screen_with_options(Some(&trimmed.version), 0, 20, 0, true)
+                .unwrap()
+                .is_none()
+        );
+
+        // Cursor moved down to blank row 6 -> keeps rows 0..=6 (7 lines).
+        o.push(b"\x1b[7;1H");
+        let cur_trimmed = o
+            .screen_with_options(None, 0, 20, 0, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cur_trimmed.cursor, (6, 0));
+        assert_eq!(cur_trimmed.lines.len(), 7);
+        assert_eq!(cur_trimmed.lines[2], "third");
+        assert_eq!(cur_trimmed.lines[6], "");
+
+        // Explicit slice / paging (trim_trailing_blank = false) keeps exact row count and next_row.
+        let page1 = o
+            .screen_with_options(None, 0, 10, 0, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(page1.lines.len(), 10);
+        assert_eq!(page1.next_row, Some(10));
+        let page2 = o
+            .screen_with_options(None, 10, 10, 0, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(page2.lines.len(), 10);
+        assert!(page2.next_row.is_none());
+
+        // Tall screen (>120 rows) where max_rows=120 leaves next_row=Some(120) must NOT trim.
+        let mut tall = Output::new(130, 40, 4096);
+        tall.push(b"top");
+        let tall_page = tall
+            .screen_with_options(None, 0, 120, 0, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tall_page.lines.len(), 120);
+        assert_eq!(tall_page.next_row, Some(120));
     }
 }

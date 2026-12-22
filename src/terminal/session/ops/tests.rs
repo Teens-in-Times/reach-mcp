@@ -523,3 +523,102 @@ async fn pty_wait_for_already_on_screen_returns_immediately() {
     let sc = res.screen.expect("expected screen snapshot");
     assert!(sc.lines.iter().any(|l| l.contains("READY>")));
 }
+
+#[tokio::test]
+async fn pty_read_trims_trailing_blanks_by_default_and_preserves_explicit_slice() {
+    let d = tempfile::tempdir().unwrap();
+    let mgr = Terminals::open(d.path()).unwrap();
+    let (id, s) = make_session(&mgr, "alice", true);
+    let proc_id = crate::types::format_proc_id(id);
+    {
+        let mut out = lock_or_recover(&s.output);
+        let o = out.as_mut().unwrap();
+        o.resize(20, 60);
+        o.push(b"\x1b[2J\x1b[Hline-one\r\n\r\nline-three");
+    }
+
+    // Default read (no start_row / rows) trims trailing blanks.
+    let def = mgr
+        .read(
+            "alice",
+            ProcReadArgs {
+                id: proc_id.clone(),
+                view: Some(View::Screen),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let sc = def.screen.expect("default screen");
+    assert_eq!(sc.rows, 20);
+    assert_eq!(sc.lines.len(), 3, "expected trimmed lines: {:?}", sc.lines);
+    assert_eq!(sc.lines[0], "line-one");
+    assert_eq!(sc.lines[1], "");
+    assert_eq!(sc.lines[2], "line-three");
+    assert!(sc.next_row.is_none());
+
+    // since_screen with trimmed version reports unchanged (None).
+    let same = mgr
+        .read(
+            "alice",
+            ProcReadArgs {
+                id: proc_id.clone(),
+                view: Some(View::Screen),
+                since_screen: Some(sc.version.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(same.screen.is_none());
+
+    // Explicit rows/start_row preserves exact slice and next_row pagination.
+    let slice = mgr
+        .read(
+            "alice",
+            ProcReadArgs {
+                id: proc_id.clone(),
+                view: Some(View::Screen),
+                start_row: crate::types::Number::new(0),
+                rows: crate::types::Number::new(10),
+                expected_screen: Some(sc.version.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let sl = slice.screen.expect("sliced screen");
+    assert_eq!(sl.lines.len(), 10);
+    assert_eq!(sl.next_row, Some(10));
+    assert_eq!(sl.version, sc.version);
+
+    // Explicit start_row=0 alone (without rows) disables trailing blank trimming.
+    let start_only = mgr
+        .read(
+            "alice",
+            ProcReadArgs {
+                id: proc_id.clone(),
+                view: Some(View::Screen),
+                start_row: crate::types::Number::new(0),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(start_only.screen.expect("start_only").lines.len(), 20);
+
+    // Explicit rows=20 alone (without start_row) disables trailing blank trimming.
+    let rows_only = mgr
+        .read(
+            "alice",
+            ProcReadArgs {
+                id: proc_id,
+                view: Some(View::Screen),
+                rows: crate::types::Number::new(20),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows_only.screen.expect("rows_only").lines.len(), 20);
+}

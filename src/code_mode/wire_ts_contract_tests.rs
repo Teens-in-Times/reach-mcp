@@ -680,3 +680,63 @@ fn wire_edit_symbol_and_grep_symbols_match_ts() {
         &match_fields,
     );
 }
+
+#[test]
+fn v211_hot_signatures_hoist_wait_for_and_tips_document_auto_mkdir() {
+    let specs = build_specs(&Operation::definitions());
+    let proc_read = specs
+        .iter()
+        .find(|s| s.op_name == "ProcRead")
+        .expect("ProcRead spec");
+    assert!(
+        proc_read.ts_signature.contains("wait_for?:string")
+            && proc_read.ts_signature.contains("/*more: help()*/"),
+        "proc_read hot sig must expose wait_for and /*more: help()*/: {}",
+        proc_read.ts_signature
+    );
+    for cold_param in [
+        "since_screen",
+        "expected_screen",
+        "start_row",
+        "rows",
+        "limit",
+        "encoding",
+    ] {
+        assert!(
+            !proc_read.ts_signature.contains(cold_param),
+            "proc_read hot sig should demote {cold_param} to help(): {}",
+            proc_read.ts_signature
+        );
+        assert!(
+            proc_read.full_ts_signature.contains(cold_param),
+            "proc_read full_ts_signature must keep {cold_param}: {}",
+            proc_read.full_ts_signature
+        );
+    }
+
+    let proc_send = specs
+        .iter()
+        .find(|s| s.op_name == "ProcSend")
+        .expect("ProcSend spec");
+    assert!(
+        proc_send.ts_signature.contains("wait_for?:string")
+            && !proc_send.ts_signature.contains("encoding?"),
+        "proc_send hot sig must hoist wait_for and demote encoding: {}",
+        proc_send.ts_signature
+    );
+    assert!(
+        proc_send.full_ts_signature.contains("encoding?"),
+        "proc_send full_ts_signature must keep encoding: {}",
+        proc_send.full_ts_signature
+    );
+
+    let desc = render_tool_description("Exec", &specs, false);
+    assert!(
+        desc.contains("proc_send(wait_ms, wait_for?)"),
+        "SHELL_TIP must mention wait_for?: {desc}"
+    );
+    assert!(
+        desc.contains("write auto-mkdir;"),
+        "MUTATION_TIP must mention write auto-mkdir: {desc}"
+    );
+}

@@ -36,12 +36,12 @@ pub(super) fn format_signature(
             }
             Some(OperationKind::ProcRead) => {
                 return format!(
-                    "{js_name}(a:{{id:string;wait_ms?:number;view?:\"screen\"|\"stream\"|\"both\";cursor?:number;since_screen?:string;expected_screen?:string;start_row?:number;rows?:number;scrollback?:number;limit?:number;encoding?:\"text\"|\"base64\"}}):Promise<{ts_ret}>"
+                    "{js_name}(a:{{id:string;wait_ms?:number;wait_for?:string;view?:\"screen\"|\"stream\"|\"both\";cursor?:number;scrollback?:number/*more: help()*/}}):Promise<{ts_ret}>"
                 );
             }
             Some(OperationKind::ProcSend) => {
                 return format!(
-                    "{js_name}(a:{{id:string;text?:string;key?:string;ctrl?:boolean;alt?:boolean;eof?:boolean;resize?:{{cols:number;rows:number}};wait_ms?:number;encoding?:\"text\"|\"base64\"/*more: help()*/}}):Promise<{ts_ret}>"
+                    "{js_name}(a:{{id:string;text?:string;key?:string;ctrl?:boolean;alt?:boolean;eof?:boolean;resize?:{{cols:number;rows:number}};wait_ms?:number;wait_for?:string/*more: help()*/}}):Promise<{ts_ret}>"
                 );
             }
             _ => {}
@@ -139,6 +139,7 @@ fn field_sort_key(name: &str, is_required: bool) -> (u8, usize, &str) {
         "key",
         "resize",
         "wait_ms",
+        "wait_for",
         "last",
         "restore",
         "rows",

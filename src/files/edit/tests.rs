@@ -158,3 +158,109 @@ fn mixed_batch_edits_re_resolves_symbol_after_line_insertion() {
     let expected = "fn alpha() {\n    let x = 1;\n    let y = 2;\n    let z = 3;\n    let _ = (x, y, z);\n}\n\nfn beta() -> i32 {\n    42\n}\n\nfn gamma() -> i32 {\n    2\n}\n";
     assert_eq!(out, expected);
 }
+
+#[test]
+fn plan_edit_files_merges_same_path_sequentially_and_handles_cross_file_atomicity() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.rs");
+    let b = dir.path().join("b.rs");
+    std::fs::write(&a, "\u{feff}fn a() {\n    let x = 1;\n    let y = 2;\n}\n").unwrap();
+    std::fs::write(&b, "fn b() { let z = 3; }\n").unwrap();
+
+    let sha_a = crate::files::hash(&std::fs::read(&a).unwrap());
+    let sha_b = crate::files::hash(&std::fs::read(&b).unwrap());
+    let policy = crate::policy::Policy::unrestricted_for_test(dir.path());
+
+    // Multiple edits to same path (including `./a.rs` vs `a.rs`), one depending on previous,
+    // plus a second file `b.rs`, plus dedent fallback on one step.
+    let args: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+        "files": [
+            { "path": "./a.rs", "old_string": "let x = 1;", "new_string": "let x = 10;", "expected_sha256": sha_a },
+            { "path": "b.rs", "old_string": "let z = 3;", "new_string": "let z = 30;", "expected_sha256": sha_b },
+            { "path": "a.rs", "old_string": "let x = 10;\nlet y = 2;\n", "new_string": "let x = 100;\nlet y = 200;\n", "expected_sha256": sha_a }
+        ]
+    }))
+    .unwrap();
+
+    let planned = super::plan_edit(dir.path(), &args, &policy).expect("merged plan should succeed");
+    assert_eq!(
+        planned.len(),
+        2,
+        "must produce exactly 1 Change per unique path"
+    );
+    assert_eq!(planned[0].matched_by.as_deref(), Some("dedent"));
+
+    // Verify changes::validate accepts the merged change set and execute commits cleanly.
+    crate::changes::validate(&planned).expect("merged changes must pass changes::validate");
+    let receipt = crate::changes::execute(&planned, false).expect("execute should succeed");
+    assert!(receipt.success);
+
+    let final_a = std::fs::read(&a).unwrap();
+    assert!(
+        final_a.starts_with(b"\xEF\xBB\xBF"),
+        "UTF-8 BOM must be preserved"
+    );
+    let final_a_str = std::str::from_utf8(&final_a[3..]).unwrap();
+    assert_eq!(
+        final_a_str,
+        "fn a() {\n    let x = 100;\n    let y = 200;\n}\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&b).unwrap(),
+        "fn b() { let z = 30; }\n"
+    );
+}
+
+#[test]
+fn plan_edit_files_same_path_error_is_atomic_and_rejects_wrong_expected_sha256() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.rs");
+    let b = dir.path().join("b.rs");
+    let orig_a = "let a = 1;\nlet b = 2;\n";
+    let orig_b = "let c = 3;\n";
+    std::fs::write(&a, orig_a).unwrap();
+    std::fs::write(&b, orig_b).unwrap();
+
+    let sha_a = crate::files::hash(orig_a.as_bytes());
+    let sha_b = crate::files::hash(orig_b.as_bytes());
+    let policy = crate::policy::Policy::unrestricted_for_test(dir.path());
+
+    // Second edit to a.rs fails -> entire batch fails with file path and files[2] index, 0 disk writes.
+    let bad_match: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+        "files": [
+            { "path": "b.rs", "old_string": "let c = 3;", "new_string": "let c = 33;", "expected_sha256": sha_b },
+            { "path": "a.rs", "old_string": "let a = 1;", "new_string": "let a = 11;", "expected_sha256": sha_a },
+            { "path": "a.rs", "old_string": "does_not_exist", "new_string": "nope" }
+        ]
+    }))
+    .unwrap();
+    let err = super::plan_edit(dir.path(), &bad_match, &policy)
+        .err()
+        .expect("should fail on missing old_string");
+    assert_eq!(err.code, Code::Conflict);
+    assert!(
+        err.message.contains("a.rs") && err.message.contains("files[2]"),
+        "expected path and files[2] index in error: {}",
+        err.message
+    );
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), orig_a);
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), orig_b);
+
+    // Subsequent entry with an explicitly wrong expected_sha256 must fail with Conflict.
+    let wrong_sha: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+        "files": [
+            { "path": "a.rs", "old_string": "let a = 1;", "new_string": "let a = 11;", "expected_sha256": sha_a },
+            { "path": "a.rs", "old_string": "let b = 2;", "new_string": "let b = 22;", "expected_sha256": "deadbeefdeadbeef" }
+        ]
+    }))
+    .unwrap();
+    let err2 = super::plan_edit(dir.path(), &wrong_sha, &policy)
+        .err()
+        .expect("wrong sha256 on second entry must fail");
+    assert_eq!(err2.code, Code::Conflict);
+    assert!(
+        err2.message.contains("files[1]"),
+        "expected files[1] in error: {}",
+        err2.message
+    );
+}

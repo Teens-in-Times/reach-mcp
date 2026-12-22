@@ -76,6 +76,26 @@
     null,
   );
   const DIR_LIST_ALIASES = new NativeSet(["ls", "dir", "list", "readdir"]);
+  const MKDIR_ALIASES = new NativeSet(["mkdir", "makedirs", "create_dir"]);
+  const TOOL_EXAMPLES = setPrototypeOf(
+    {
+      read: 'await tools.read("src/main.rs:1-80") // or { path, diff: true } / { path, outline: true }',
+      glob: 'await tools.glob("src/**/*.rs")',
+      grep: 'await tools.grep({ pattern: "fn main", path: "src", context: 2 })',
+      write: 'await tools.write({ path: "dir/file.txt", content: "hello\\n" }) // auto-creates parent dirs',
+      edit: 'await tools.edit({ files: [{ path: "a.rs", old_string: "old", new_string: "new" }] }) // or single-file edits[]',
+      delete: 'await tools.delete("tmp/old.txt") // or { path: "tmp/empty", empty_dir: true }',
+      rename: 'await tools.rename("old.txt", "sub/new.txt") // auto-creates parent dirs',
+      shell: 'await tools.shell("cargo test") // or ["git", "status"]',
+      proc_open: 'await tools.proc_open({ command: "python -i", pty: false }) // pty:true only for TUI',
+      proc_read: 'await tools.proc_read({ id, wait_ms: 2000, wait_for: ">>>", view: "stream" })',
+      proc_send: 'await tools.proc_send({ id, text: "help\\n", wait_ms: 2000, wait_for: ">>>" })',
+      apply_patch: 'await tools.apply_patch({ patch: INPUTS.p })',
+      recover: 'await tools.recover({ last: true, restore: true })',
+      info: "await tools.info()",
+    },
+    null,
+  );
 
 
   function isAbsPath(p) {
@@ -192,6 +212,35 @@
       const lower = apply(strToLowerCase, propStr, []);
       if (REMOVED_V1_HINTS[lower]) {
         return new NativeTypeError(REMOVED_V1_HINTS[lower]);
+      }
+      if (apply(setHas, MKDIR_ALIASES, [lower])) {
+        const hasWrite = apply(hasOwn, rawMap, ["write"]);
+        const hasShell = apply(hasOwn, rawMap, ["shell"]);
+        if (hasWrite && hasShell) {
+          return new NativeTypeError(
+            `Unknown tool tools.${propStr}. No mkdir tool is needed: tools.write automatically creates parent directories; to create an empty directory, use tools.shell.`,
+          );
+        }
+        if (hasWrite) {
+          return new NativeTypeError(
+            `Unknown tool tools.${propStr}. No mkdir tool is needed: tools.write automatically creates parent directories.`,
+          );
+        }
+        if (hasShell) {
+          return new NativeTypeError(
+            `Unknown tool tools.${propStr}. No mkdir tool is available; to create an empty directory, use tools.shell.`,
+          );
+        }
+        if (isReadOnlyCell()) {
+          return new NativeTypeError(
+            isUnifiedSurface
+              ? `Unknown tool tools.${propStr}. tools.write (auto-creates parent dirs) and tools.shell are not available in this read-only cell under current scopes. Available here: ${availSummary}`
+              : `Unknown tool tools.${propStr}. tools.write (auto-creates parent dirs) and tools.shell are not available in this read-only Explore cell; use the Exec tool if permitted. Available here: ${availSummary}`,
+          );
+        }
+        return new NativeTypeError(
+          `Unknown tool tools.${propStr}. tools.write (auto-creates parent dirs) and tools.shell are not available under current scopes. Available here: ${availSummary}`,
+        );
       }
       const targets = TOOL_ALIASES[lower];
       if (targets) {
@@ -449,8 +498,12 @@
         }
       }
     }
+    const example = typeof name === "string" ? own(TOOL_EXAMPLES, name) : undefined;
+    if (typeof example === "string") {
+      out += `\n  Example: ${example}`;
+    }
     if (name === "proc_send") {
-      out += '\n  Windows ConPTY note: newlines (\\r\\n / \\n) are converted to \\r unless paste:true; supports settle_ms & wait_for. Example: await tools.proc_send({ id, text: "help\\n", wait_ms: 500 })';
+      out += "\n  Windows ConPTY note: newlines (\\r\\n / \\n) are converted to \\r unless paste:true; supports settle_ms & wait_for.";
     }
     return out;
   }

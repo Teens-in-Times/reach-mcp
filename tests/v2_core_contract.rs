@@ -721,3 +721,83 @@ async fn v2_read_diff_after_edit_uses_prev_sha256_and_isolates_principals() {
     .unwrap();
     assert_eq!(unchanged_bob["unchanged"], true, "{unchanged_bob}");
 }
+
+#[tokio::test]
+async fn v211_same_path_files_edit_implicit_occ_and_help_examples_e2e() {
+    let dir = tempfile::tempdir().unwrap();
+    let auth_path = dir.path().join(".reach-data/auth.json");
+    fs::create_dir_all(auth_path.parent().unwrap()).unwrap();
+    let mut store = reach_mcp::auth::Store::default();
+    let (_, tok) = store
+        .issue("alice", "Alice", vec!["*".into()], Some(600))
+        .unwrap();
+    store.save(&auth_path).unwrap();
+    let mut p = store.authenticate(&tok).unwrap();
+    p.roots = vec![dir.path().to_path_buf()];
+    p.default_cwd = Some(dir.path().to_path_buf());
+    let hand = std::sync::Arc::new(test_hand(dir.path()));
+    fs::write(dir.path().join("a.rs"), "let x = 1;\nlet y = 2;\n").unwrap();
+    fs::write(dir.path().join("b.rs"), "let z = 3;\n").unwrap();
+
+    let code = r#"
+        await Promise.all([tools.read("a.rs"), tools.read("b.rs")]);
+        const res = await tools.edit({
+            files: [
+                { path: "./a.rs", old_string: "let x = 1;", new_string: "let x = 10;" },
+                { path: "b.rs", old_string: "let z = 3;", new_string: "let z = 30;" },
+                { path: "a.rs", old_string: "let y = 2;", new_string: "let y = 20;" },
+            ],
+        });
+        let mkdirErr = "";
+        try {
+            tools.mkdir("sub");
+        } catch (e) {
+            mkdirErr = String(e.message || e);
+        }
+        const hProcSend = help("proc_send");
+        const hWrite = help("write");
+        return JSON.stringify({
+            status: res.status,
+            fileCount: Array.isArray(res.files) ? res.files.length : -1,
+            mkdirHasWriteAndShell: mkdirErr.includes("tools.write") && mkdirErr.includes("tools.shell"),
+            helpProcSendHasExample: hProcSend.includes("Example: await tools.proc_send("),
+            helpWriteHasAutoMkdir: hWrite.includes("Example: await tools.write(") && hWrite.includes("auto-creates parent dirs"),
+        });
+    "#
+    .to_owned();
+
+    let out = hand
+        .code_mode
+        .execute(
+            hand.clone(),
+            p.clone(),
+            false,
+            ExecArgs {
+                code,
+                yield_ms: Some(15_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let rendered = out.render().0;
+    let body = rendered
+        .split_once("Output:\n")
+        .map(|(_, b)| b)
+        .unwrap_or(&rendered);
+    let v: Value =
+        serde_json::from_str(body.trim()).unwrap_or_else(|e| panic!("bad json {e}: {rendered}"));
+    assert_eq!(v["status"], "completed", "{v}");
+    assert_eq!(v["fileCount"], 2, "{v}");
+    assert_eq!(v["mkdirHasWriteAndShell"], true, "{v}");
+    assert_eq!(v["helpProcSendHasExample"], true, "{v}");
+    assert_eq!(v["helpWriteHasAutoMkdir"], true, "{v}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.rs")).unwrap(),
+        "let x = 10;\nlet y = 20;\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("b.rs")).unwrap(),
+        "let z = 30;\n"
+    );
+}

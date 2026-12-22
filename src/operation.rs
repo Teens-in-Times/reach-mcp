@@ -96,6 +96,7 @@ args!(ReadArgs {
 });
 
 args!(WriteArgs {
+    /// Target file path (missing parent directories are created automatically).
     pub path: String,
     pub content: String,
     /// When true, append `content` to an existing file (or create if absent) instead of replacing.

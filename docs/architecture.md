@@ -1,4 +1,4 @@
-# Reach v2.1.0 Architecture
+# Reach v2.1.1 Architecture
 
 Reach is a standalone Rust MCP server with independent HTTP, file mutation, AST
 analysis, command execution, persistent process/PTY, token-throttling, and
@@ -22,11 +22,11 @@ decoding lives in `src/normalize.rs`, lean wire formatting lives in
   hot `ReadOpts` signature to save prompt budget),
   `glob`, `grep` (with `include_symbols: true`), `write` (implicit OCC without
   `WriteMode`), `edit` (single-file `old_string`/lines/`symbol`/`edits[]` or
-  atomic `files[]` 1..=25 files, plus brace-language Tier-3 Dedent fallback),
+  atomic `files[]` 1..=25 entries with automatic sequential same-path merging, plus brace-language Tier-3 Dedent fallback),
   `delete`, `rename`, `shell` (`sh` alias; awaits exit with ANSI/SGR + `\r`
   cleaning, Head+Tail 64 KiB cap, `quiet`/auto-spill, `LiveTail` on yield, and
   cell-cancel process-tree kill), `proc_open(pty?)`, `proc_read` (`read` scope,
-  plaintext default), and `proc_send(wait_ms?)`.
+  plaintext default), and `proc_send(wait_ms?, wait_for?)`.
 - **3 cold primitives**: `apply_patch`, streamlined `recover` (defaults to
   latest commit when `last: true` or `id` omitted), and `info`.
 

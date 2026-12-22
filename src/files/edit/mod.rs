@@ -16,7 +16,8 @@ use crate::{
     operation::{EditOp, FileEditSpec},
     policy::Policy,
 };
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 pub fn plan_write(
     cwd: &Path,
@@ -203,6 +204,159 @@ struct SingleFileEdit<'a> {
     replace_all: bool,
 }
 
+fn merge_matched_by(
+    prev: Option<&'static str>,
+    next: Option<&'static str>,
+) -> Option<&'static str> {
+    match (prev, next) {
+        (Some("dedent"), _) | (_, Some("dedent")) => Some("dedent"),
+        (_, Some(m)) => Some(m),
+        (Some(m), None) => Some(m),
+        (None, None) => None,
+    }
+}
+
+fn encode_with_bom(body: &str, has_bom: bool) -> Vec<u8> {
+    if has_bom {
+        let mut with_bom = String::with_capacity(body.len().saturating_add(3));
+        with_bom.push('\u{feff}');
+        with_bom.push_str(body);
+        with_bom.into_bytes()
+    } else {
+        body.as_bytes().to_vec()
+    }
+}
+
+fn apply_edit_spec_to_body(
+    path: &Path,
+    display_label: &str,
+    body_str: &str,
+    before_bytes: &[u8],
+    spec: &SingleFileEdit<'_>,
+) -> Result<(String, Option<&'static str>)> {
+    let has_single_range = spec.start_line.is_some() || spec.end_line.is_some();
+    match (
+        spec.edits,
+        spec.old_string,
+        has_single_range,
+        spec.symbol,
+        spec.new_string,
+    ) {
+        (Some(edits), None, false, None, None) => {
+            let all_ranges = edits.iter().all(|op| {
+                op.old_string.is_none()
+                    && (op.start_line.is_some() || op.end_line.is_some() || op.symbol.is_some())
+            });
+            if all_ranges {
+                let resolved_symbols =
+                    resolve_batch_symbols(path, body_str, edits, spec.replace_all, display_label)?;
+                Ok((
+                    apply_batch_line_range_edits(
+                        body_str,
+                        edits,
+                        &resolved_symbols,
+                        display_label,
+                    )?,
+                    None,
+                ))
+            } else {
+                apply_batch_mixed_edits(
+                    path,
+                    body_str,
+                    edits,
+                    spec.replace_all,
+                    display_label,
+                    before_bytes,
+                )
+            }
+        }
+        (None, None, false, Some(symbol), Some(new_string)) => {
+            let query = validate_symbol_arg(symbol, false, false, spec.replace_all)
+                .map_err(|err| tag_err(display_label, err, None))?;
+            let parsed = crate::outline::extract(path, body_str)
+                .map_err(|err| tag_err(display_label, err, None))?;
+            let (s, e) = crate::outline::resolve_symbol_in(path, body_str, &parsed, query)
+                .map_err(|err| tag_err(display_label, err, None))?;
+            Ok((
+                apply_line_range_edit(body_str, s, e, new_string)
+                    .map_err(|err| tag_err(display_label, err, None))?,
+                None,
+            ))
+        }
+        (None, Some(old_string), false, None, Some(new_string)) => apply_single_edit(
+            path,
+            body_str,
+            old_string,
+            new_string,
+            spec.replace_all,
+            before_bytes,
+        )
+        .map_err(|err| tag_err(display_label, err, None)),
+        (None, None, true, None, Some(new_string)) => {
+            let s = spec
+                .start_line
+                .ok_or_else(|| {
+                    tag_err(
+                        display_label,
+                        Failure::invalid("start_line is required when end_line is set"),
+                        None,
+                    )
+                })?
+                .get() as usize;
+            let e = spec.end_line.map(|n| n.get() as usize).unwrap_or(s);
+            Ok((
+                apply_line_range_edit(body_str, s, e, new_string)
+                    .map_err(|err| tag_err(display_label, err, None))?,
+                None,
+            ))
+        }
+        (Some(_), _, _, _, _) => Err(tag_err(
+            display_label,
+            Failure::invalid(
+                "Specify either `edits` or single-edit fields (`old_string`/`start_line`/`symbol`+`new_string`), not both",
+            ),
+            None,
+        )),
+        (None, old_opt, range_set, Some(symbol), new_opt) => {
+            validate_symbol_arg(symbol, old_opt.is_some(), range_set, spec.replace_all)
+                .map_err(|err| tag_err(display_label, err, None))?;
+            if new_opt.is_none() {
+                return Err(tag_err(
+                    display_label,
+                    Failure::invalid("Edit with `symbol` requires `new_string`"),
+                    None,
+                ));
+            }
+            unreachable!("covered by symbol edit arm above");
+        }
+        (_, Some(_), true, _, _) => Err(tag_err(
+            display_label,
+            Failure::invalid("Specify either `old_string` or `start_line`/`end_line`, not both"),
+            None,
+        )),
+        _ => Err(tag_err(
+            display_label,
+            Failure::invalid(
+                "Edit requires (`old_string`, `start_line`, or `symbol`) + `new_string`, or `edits`",
+            ),
+            None,
+        )),
+    }
+}
+
+fn validate_body_bounds(display_label: &str, body: &str, has_bom: bool) -> Result<()> {
+    changes::text(body.as_bytes()).map_err(|err| tag_err(display_label, err, None))?;
+    let total_bytes = body.len().saturating_add(if has_bom { 3 } else { 0 });
+    if total_bytes > changes::MAX_FILE {
+        return Err(tag_err(
+            display_label,
+            Failure::invalid("Result exceeds 16 MiB"),
+            None,
+        ));
+    }
+    Ok(())
+}
+
 fn plan_single_file_edit(
     cwd: &Path,
     spec: SingleFileEdit<'_>,
@@ -234,133 +388,24 @@ fn plan_single_file_edit(
         Some(stripped) => (stripped, true),
         None => (before_str, false),
     };
-    let has_single_range = spec.start_line.is_some() || spec.end_line.is_some();
-    let (current, matched_by) = match (
-        spec.edits,
-        spec.old_string,
-        has_single_range,
-        spec.symbol,
-        spec.new_string,
-    ) {
-        (Some(edits), None, false, None, None) => {
-            let all_ranges = edits.iter().all(|op| {
-                op.old_string.is_none()
-                    && (op.start_line.is_some() || op.end_line.is_some() || op.symbol.is_some())
-            });
-            if all_ranges {
-                let resolved_symbols = resolve_batch_symbols(
-                    &path,
-                    body_str,
-                    edits,
-                    spec.replace_all,
-                    &display_label,
-                )?;
-                (
-                    apply_batch_line_range_edits(
-                        body_str,
-                        edits,
-                        &resolved_symbols,
-                        &display_label,
-                    )?,
-                    None,
-                )
-            } else {
-                apply_batch_mixed_edits(
-                    &path,
-                    body_str,
-                    edits,
-                    spec.replace_all,
-                    &display_label,
-                    &before,
-                )?
-            }
-        }
-        (None, None, false, Some(symbol), Some(new_string)) => {
-            let query = validate_symbol_arg(symbol, false, false, spec.replace_all)
-                .map_err(|err| tag_err(&display_label, err, None))?;
-            let parsed = crate::outline::extract(&path, body_str)
-                .map_err(|err| tag_err(&display_label, err, None))?;
-            let (s, e) = crate::outline::resolve_symbol_in(&path, body_str, &parsed, query)
-                .map_err(|err| tag_err(&display_label, err, None))?;
-            (
-                apply_line_range_edit(body_str, s, e, new_string)
-                    .map_err(|err| tag_err(&display_label, err, None))?,
-                None,
-            )
-        }
-        (None, Some(old_string), false, None, Some(new_string)) => apply_single_edit(
-            &path,
-            body_str,
-            old_string,
-            new_string,
-            spec.replace_all,
-            &before,
-        )
-        .map_err(|err| tag_err(&display_label, err, None))?,
-        (None, None, true, None, Some(new_string)) => {
-            let s = spec
-                .start_line
-                .ok_or_else(|| {
-                    tag_err(
-                        &display_label,
-                        Failure::invalid("start_line is required when end_line is set"),
-                        None,
-                    )
-                })?
-                .get() as usize;
-            let e = spec.end_line.map(|n| n.get() as usize).unwrap_or(s);
-            (
-                apply_line_range_edit(body_str, s, e, new_string)
-                    .map_err(|err| tag_err(&display_label, err, None))?,
-                None,
-            )
-        }
-        (Some(_), _, _, _, _) => {
-            return Err(Failure::invalid(
-                "Specify either `edits` or single-edit fields (`old_string`/`start_line`/`symbol`+`new_string`), not both",
-            ));
-        }
-        (None, old_opt, range_set, Some(symbol), new_opt) => {
-            validate_symbol_arg(symbol, old_opt.is_some(), range_set, spec.replace_all)
-                .map_err(|err| tag_err(&display_label, err, None))?;
-            if new_opt.is_none() {
-                return Err(Failure::invalid("Edit with `symbol` requires `new_string`"));
-            }
-            unreachable!("covered by symbol edit arm above");
-        }
-        (_, Some(_), true, _, _) => {
-            return Err(Failure::invalid(
-                "Specify either `old_string` or `start_line`/`end_line`, not both",
-            ));
-        }
-        _ => {
-            return Err(Failure::invalid(
-                "Edit requires (`old_string`, `start_line`, or `symbol`) + `new_string`, or `edits`",
-            ));
-        }
-    };
-    let after = if has_bom {
-        let mut with_bom = String::with_capacity(current.len().saturating_add(3));
-        with_bom.push('\u{feff}');
-        with_bom.push_str(&current);
-        with_bom.into_bytes()
-    } else {
-        current.into_bytes()
-    };
-    changes::text(&after).map_err(|err| tag_err(&display_label, err, None))?;
-    if after.len() > changes::MAX_FILE {
-        return Err(tag_err(
-            &display_label,
-            Failure::invalid("Result exceeds 16 MiB"),
-            None,
-        ));
-    }
+    let (current, matched_by) =
+        apply_edit_spec_to_body(&path, &display_label, body_str, &before, &spec)?;
+    validate_body_bounds(&display_label, &current, has_bom)?;
+    let after = encode_with_bom(&current, has_bom);
     Ok(changes::Change {
         path,
         before: Some(before),
         after: Some(after),
         matched_by: matched_by.map(str::to_owned),
     })
+}
+
+struct PlannedFile {
+    path: PathBuf,
+    before: Vec<u8>,
+    has_bom: bool,
+    current_body: String,
+    matched_by: Option<&'static str>,
 }
 
 pub fn plan_edit(
@@ -401,26 +446,104 @@ pub fn plan_edit(
                     "Top-level edit fields cannot be combined with `files`",
                 ));
             }
-            let mut planned = Vec::with_capacity(files.len());
-            for f in files.iter() {
+            let mut planned: Vec<PlannedFile> = Vec::with_capacity(files.len());
+            let mut index_by_key: HashMap<String, usize> = HashMap::with_capacity(files.len());
+            for (file_idx, f) in files.iter().enumerate() {
                 let spec: &FileEditSpec = f;
-                planned.push(plan_single_file_edit(
-                    cwd,
-                    SingleFileEdit {
-                        path: spec.path.as_str(),
-                        old_string: spec.old_string.as_deref(),
-                        start_line: spec.start_line,
-                        end_line: spec.end_line,
-                        symbol: spec.symbol.as_deref(),
-                        new_string: spec.new_string.as_deref(),
-                        edits: spec.edits.as_deref(),
-                        expected_sha256: spec.expected_sha256.as_deref(),
-                        replace_all: spec.replace_all || args.replace_all,
-                    },
-                    policy,
-                )?);
+                let resolved = resolve(cwd, &spec.path);
+                let path = policy.check_canonical_no_follow_leaf(&resolved)?;
+                let display_path = crate::policy::clean_path(&path);
+                let entry_label = format!("{} files[{file_idx}]", display_path.to_string_lossy());
+                let key = changes::normalize_target_key(&path);
+                let single = SingleFileEdit {
+                    path: spec.path.as_str(),
+                    old_string: spec.old_string.as_deref(),
+                    start_line: spec.start_line,
+                    end_line: spec.end_line,
+                    symbol: spec.symbol.as_deref(),
+                    new_string: spec.new_string.as_deref(),
+                    edits: spec.edits.as_deref(),
+                    expected_sha256: spec.expected_sha256.as_deref(),
+                    replace_all: spec.replace_all || args.replace_all,
+                };
+                if let Some(&slot) = index_by_key.get(&key) {
+                    let entry = &mut planned[slot];
+                    if let Some(expected) = single.expected_sha256
+                        && let Err(before_err) = changes::verify(expected, &entry.before)
+                    {
+                        if before_err.code != Code::Conflict {
+                            return Err(tag_err(&entry_label, before_err, None));
+                        }
+                        let intermediate = encode_with_bom(&entry.current_body, entry.has_bom);
+                        if changes::verify(expected, &intermediate).is_err() {
+                            return Err(tag_err(&entry_label, before_err, None));
+                        }
+                    }
+                    let (next_body, mb) = apply_edit_spec_to_body(
+                        &entry.path,
+                        &entry_label,
+                        &entry.current_body,
+                        &entry.before,
+                        &single,
+                    )?;
+                    validate_body_bounds(&entry_label, &next_body, entry.has_bom)?;
+                    entry.current_body = next_body;
+                    entry.matched_by = merge_matched_by(entry.matched_by, mb);
+                } else {
+                    let before = changes::bytes_no_follow_leaf(&path)?.ok_or_else(|| {
+                        tag_err(
+                            &entry_label,
+                            Failure::new(
+                                Code::NotFound,
+                                "Edit target not found",
+                                "Read the target first.",
+                            ),
+                            None,
+                        )
+                    })?;
+                    let expected_sha256 = single.expected_sha256.ok_or_else(|| {
+                        tag_err(
+                            &entry_label,
+                            Failure::invalid(
+                                "expected_sha256 is required for Edit (or read the file first in this session)",
+                            ),
+                            None,
+                        )
+                    })?;
+                    changes::verify(expected_sha256, &before)
+                        .map_err(|err| tag_err(&entry_label, err, None))?;
+                    let before_str =
+                        changes::text(&before).map_err(|err| tag_err(&entry_label, err, None))?;
+                    let (body_str, has_bom) = match before_str.strip_prefix('\u{feff}') {
+                        Some(stripped) => (stripped, true),
+                        None => (before_str, false),
+                    };
+                    let (current_body, matched_by) =
+                        apply_edit_spec_to_body(&path, &entry_label, body_str, &before, &single)?;
+                    validate_body_bounds(&entry_label, &current_body, has_bom)?;
+                    let slot = planned.len();
+                    planned.push(PlannedFile {
+                        path,
+                        before,
+                        has_bom,
+                        current_body,
+                        matched_by,
+                    });
+                    index_by_key.insert(key, slot);
+                }
             }
-            Ok(planned)
+            Ok(planned
+                .into_iter()
+                .map(|entry| {
+                    let after = encode_with_bom(&entry.current_body, entry.has_bom);
+                    changes::Change {
+                        path: entry.path,
+                        before: Some(entry.before),
+                        after: Some(after),
+                        matched_by: entry.matched_by.map(str::to_owned),
+                    }
+                })
+                .collect())
         }
     }
 }

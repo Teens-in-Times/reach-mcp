@@ -378,10 +378,13 @@ async fn fuzz_multifile_atomic_edit_rollback() {
                         } else {
                             format!("batch_{iter}/file_00.rs")
                         };
+                        // Same-path sequential merges are supported since v2.1.1; pass a
+                        // conflicting expected_sha256 to verify atomic rollback on OCC mismatch.
                         json!({
                             "path": dup_target,
                             "old_string": "pub const",
-                            "new_string": "const"
+                            "new_string": "const",
+                            "expected_sha256": "deadbeefdeadbeef"
                         })
                     }
                     2 => json!({

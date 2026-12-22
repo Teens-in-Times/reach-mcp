@@ -60,7 +60,7 @@ fn normalize_windows_target_key(raw: &str) -> String {
     s.to_lowercase()
 }
 
-fn normalize_target_key(path: &Path) -> String {
+pub(crate) fn normalize_target_key(path: &Path) -> String {
     let mut clean = PathBuf::new();
     for part in path.components() {
         match part {

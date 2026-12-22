@@ -682,7 +682,7 @@ impl Terminals {
         {
             if record.pty {
                 record.screen = o
-                    .screen(None, 0, record.rows.min(120), 0)
+                    .screen_with_options(None, 0, record.rows.min(120), 0, true)
                     .ok()
                     .flatten()
                     .map(Box::new);

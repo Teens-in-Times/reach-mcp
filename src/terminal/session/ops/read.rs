@@ -109,6 +109,7 @@ impl Terminals {
         } else {
             None
         };
+        let trim_trailing_blank = a.start_row.is_none() && a.rows.is_none();
         let start_row = a.start_row.map(|n| n.get() as u16).unwrap_or(0);
         let max_rows = a.rows.map(|n| n.get() as u16).unwrap_or(120);
         let scrollback = a.scrollback.map(|n| n.get() as u16).unwrap_or(0);
@@ -147,7 +148,7 @@ impl Terminals {
                     ));
                 }
                 let screen = if want_screen {
-                    o.screen(
+                    o.screen_with_options(
                         if start_row > 0 {
                             None
                         } else {
@@ -156,6 +157,7 @@ impl Terminals {
                         start_row,
                         max_rows,
                         scrollback,
+                        trim_trailing_blank,
                     )?
                 } else {
                     None
@@ -255,7 +257,13 @@ impl Terminals {
                 if a.since_screen.is_none() && screen.is_none() && want_screen {
                     let mut o = lock_or_recover(&s.output);
                     if let Some(o) = o.as_mut() {
-                        screen = o.screen(None, start_row, max_rows, scrollback)?;
+                        screen = o.screen_with_options(
+                            None,
+                            start_row,
+                            max_rows,
+                            scrollback,
+                            trim_trailing_blank,
+                        )?;
                         cur_end = o.end();
                     }
                 }

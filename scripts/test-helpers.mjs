@@ -795,3 +795,104 @@ test("inDir preserves explicit cwd when dir is also passed and shell defaults st
     vm.runInContext('delete Object.prototype.stdout; delete Object.prototype.stderr;', context);
   }
 });
+
+test("help(name) includes Example for all 14 tools and mkdir aliases give friendly guidance under prototype pollution", () => {
+  const toolNames = [
+    "read", "glob", "grep", "write", "edit", "delete", "rename",
+    "shell", "proc_open", "proc_read", "proc_send", "apply_patch", "recover", "info",
+  ];
+  const allTools = toolNames.map((name) => ({
+    name,
+    signature: `${name}(a)`,
+    description: `Desc ${name}`,
+    params: [],
+    cold: name === "apply_patch" || name === "recover" || name === "info",
+    read_only: name === "read" || name === "glob" || name === "grep" || name === "proc_read" || name === "info",
+  }));
+  const { context, exports } = createSandbox({
+    tools: {
+      async read() { return {}; },
+      async write() { return {}; },
+      async shell() { return {}; },
+    },
+    allTools,
+  });
+  exports.wrapTools(["write", "shell"]);
+
+  for (const name of toolNames) {
+    const doc = context.tools.help(name);
+    assert.match(doc, /\n  Example: await tools\./, `missing Example for ${name}: ${doc}`);
+  }
+  assert.match(context.tools.help("proc_send"), /Example: await tools\.proc_send\(.*wait_ms.*wait_for/);
+  assert.match(context.tools.help("proc_read"), /Example: await tools\.proc_read\(.*wait_for/);
+  assert.match(context.tools.help("write"), /auto-creates parent dirs/);
+
+  for (const alias of ["mkdir", "makedirs", "create_dir", "MKDIR"]) {
+    assert.throws(
+      () => context.tools[alias],
+      (err) =>
+        err.name === "TypeError" &&
+        /tools\.write/.test(err.message) &&
+        /parent directories/.test(err.message) &&
+        /tools\.shell/.test(err.message),
+      `expected friendly mkdir hint for ${alias}`,
+    );
+  }
+
+  // Prototype pollution immunity for TOOL_EXAMPLES and MKDIR_ALIASES
+  vm.runInContext(
+    `
+    Object.prototype.custom_tool = "POLLUTED_EXAMPLE";
+    Object.prototype.write = "POLLUTED_WRITE";
+    const origSetHas = Set.prototype.has;
+    Set.prototype.has = () => { throw new Error("set-has-polluted"); };
+    globalThis.__restoreV211 = () => {
+      delete Object.prototype.custom_tool;
+      delete Object.prototype.write;
+      Set.prototype.has = origSetHas;
+    };
+    `,
+    context,
+  );
+  try {
+    assert.match(context.tools.help("write"), /Example: await tools\.write/);
+    assert.throws(
+      () => context.tools.mkdir,
+      (err) => err.name === "TypeError" && /tools\.write/.test(err.message),
+    );
+  } finally {
+    vm.runInContext("globalThis.__restoreV211(); delete globalThis.__restoreV211;", context);
+  }
+
+  // Read-only Explore cell guidance for mkdir
+  const ro = createSandbox({
+    tools: { async read() { return {}; } },
+    allTools: [{ name: "read", signature: "read(a)", description: "Read", params: [], read_only: true }],
+  });
+  ro.exports.wrapTools(["write", "shell"]);
+  assert.throws(
+    () => ro.context.tools.mkdir,
+    (err) => err.name === "TypeError" && /read-only Explore cell/.test(err.message) && /tools\.write/.test(err.message),
+  );
+
+  // Partial-scope cells: write-only does not recommend unavailable shell; shell-only does not recommend unavailable write
+  const writeOnly = createSandbox({
+    tools: { async write() { return {}; } },
+    allTools: [{ name: "write", signature: "write(a)", description: "Write", params: [], read_only: false }],
+  });
+  writeOnly.exports.wrapTools(["write", "shell"]);
+  assert.throws(
+    () => writeOnly.context.tools.mkdir,
+    (err) => err.name === "TypeError" && /tools\.write/.test(err.message) && !/tools\.shell/.test(err.message),
+  );
+
+  const shellOnly = createSandbox({
+    tools: { async shell() { return {}; } },
+    allTools: [{ name: "shell", signature: "shell(a)", description: "Shell", params: [], read_only: false }],
+  });
+  shellOnly.exports.wrapTools(["write", "shell"]);
+  assert.throws(
+    () => shellOnly.context.tools.mkdir,
+    (err) => err.name === "TypeError" && /tools\.shell/.test(err.message) && !/tools\.write/.test(err.message),
+  );
+});
