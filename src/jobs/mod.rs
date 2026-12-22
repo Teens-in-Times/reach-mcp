@@ -19,6 +19,5 @@ pub(crate) use registry::ActiveTaskGuard;
 pub use registry::Limits;
 pub(crate) use registry::StartTaskSpec;
 pub use registry::{Jobs, Task};
-#[cfg(windows)]
 pub(crate) use streams::Stdin;
 pub(crate) use streams::write_stdin_with_deadline;

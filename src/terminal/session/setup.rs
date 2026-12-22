@@ -169,3 +169,31 @@ impl Terminals {
         }
     }
 }
+
+pub(super) fn normalize_open_args(a: &mut ProcOpenArgs) -> Result<()> {
+    if !a.args.is_empty() && a.program.is_none() {
+        return Err(Failure::invalid("`args` requires `program` in proc_open"));
+    }
+    if a.program.is_some() && (a.command.is_some() || a.argv.is_some()) {
+        return Err(Failure::invalid(
+            "Provide only one of `command`, `argv`, or `program`",
+        ));
+    }
+    if a.command.is_some() && a.argv.is_some() {
+        return Err(Failure::invalid(
+            "Provide either `command` or `argv`, not both",
+        ));
+    }
+    if let Some(prog) = a.program.take() {
+        let mut argv = Vec::with_capacity(1 + a.args.len());
+        argv.push(prog);
+        argv.extend(std::mem::take(&mut a.args));
+        a.argv = Some(argv);
+    }
+    if !a.pty && a.command.is_none() && a.argv.is_none() {
+        return Err(Failure::invalid(
+            "Piped proc_open (pty: false) requires `command`, `argv`, or `program`",
+        ));
+    }
+    Ok(())
+}

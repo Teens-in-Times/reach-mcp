@@ -1,7 +1,7 @@
 use super::{
-    Attributes, Job, build_batch_command_line, create_process_ex, is_batch_file, pipe, process_cwd,
-    quote, quote_bat_arg, resolve_executable, resolve_system_cmd_exe, resume_or_terminate,
-    startup_info_ex, try_wait_handle, wide,
+    Attributes, CreateProcessExArgs, Job, build_batch_command_line, create_process_ex,
+    is_batch_file, pipe, process_cwd, quote, quote_bat_arg, resolve_executable,
+    resolve_system_cmd_exe, resume_or_terminate, startup_info_ex, try_wait_handle, wide,
 };
 use anyhow::{Result, ensure};
 use std::{
@@ -393,16 +393,16 @@ fn spawn_piped_in_job_inner(opts: SpawnOptions<'_>) -> Result<PipedProcess> {
         flags |= CREATE_UNICODE_ENVIRONMENT;
     }
     let info = unsafe {
-        create_process_ex(
-            opts.limits.restricted_token,
-            exe_wide.as_ptr(),
-            command_line.as_mut_ptr(),
-            true,
+        create_process_ex(CreateProcessExArgs {
+            restricted_token: opts.limits.restricted_token,
+            exe: exe_wide.as_ptr(),
+            command_line: command_line.as_mut_ptr(),
+            inherit_handles: true,
             flags,
             env_ptr,
-            cwd_wide.as_ptr(),
-            &startup,
-        )?
+            cwd: cwd_wide.as_ptr(),
+            startup: &startup,
+        })?
     };
     let _ = env_block;
     drop(stdin_child);

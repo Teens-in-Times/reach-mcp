@@ -3,17 +3,102 @@ use crate::{
     error::{Code, Failure, Result},
     operation::ShellArgs,
     policy::Policy,
-    process::ShRequest,
+    process::{ShRequest, ShRunOutcome},
     results::ShellReply,
 };
-use std::sync::atomic::Ordering;
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use tokio_util::sync::CancellationToken;
 
 const SH_INLINE_STREAM_LIMIT: usize = 64 * 1024;
 const SH_QUIET_TAIL_LINES: usize = 5;
 
+struct PreparedShell {
+    req: ShRequest,
+    cwd: PathBuf,
+    effective_shell: Option<crate::config::ShellKind>,
+    cmd_text: Option<String>,
+    quiet: bool,
+    raw_ansi: bool,
+    timeout_s: u64,
+}
+
+struct WatcherGuard {
+    ct: CancellationToken,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for WatcherGuard {
+    fn drop(&mut self) {
+        self.ct.cancel();
+        if let Some(h) = self.handle.take() {
+            h.abort();
+        }
+    }
+}
+
+struct FormattedStreams {
+    stdout: String,
+    stderr: String,
+    stdout_tail: Option<String>,
+    stderr_tail: Option<String>,
+    spill_key: Option<String>,
+    truncated: bool,
+}
+
 impl Context<'_> {
     pub(crate) async fn shell(self, a: ShellArgs) -> Result<ShellReply> {
+        let prepared = self.prepare_shell_request(a).await?;
+        let (cancel_ct, _watcher_guard) =
+            spawn_cancel_watcher(self.cancel.clone(), self.request_ct.clone());
+
+        let outcome = crate::process::run_sh(
+            prepared.req,
+            self.hand.config.shell,
+            self.hand.config.exec_limits.clone(),
+            self.hand.pwsh_pool.clone(),
+            cancel_ct,
+            self.live_tail.clone(),
+        )
+        .await
+        .map_err(Failure::from)?;
+        drop(_watcher_guard);
+
+        let streams = self.finalize_shell_streams(&outcome, prepared.quiet, prepared.raw_ansi);
+        let (hint, error_context) = self
+            .collect_failure_diagnostics(
+                &outcome,
+                prepared.effective_shell,
+                prepared.cmd_text.as_deref(),
+                &prepared.cwd,
+                &streams,
+            )
+            .await;
+        let error = map_outcome_error(
+            outcome.timed_out,
+            outcome.cancelled,
+            outcome.io_error,
+            prepared.timeout_s,
+        );
+
+        Ok(ShellReply {
+            exit_code: outcome.exit_code,
+            stdout: streams.stdout,
+            stderr: streams.stderr,
+            spill_key: streams.spill_key,
+            truncated: streams.truncated,
+            error_context,
+            hint,
+            error,
+        })
+    }
+
+    async fn prepare_shell_request(&self, a: ShellArgs) -> Result<PreparedShell> {
         if self
             .cancel
             .as_ref()
@@ -36,7 +121,6 @@ impl Context<'_> {
         let cmd_text = a.command.clone();
         let quiet = a.quiet;
         let raw_ansi = a.raw_ansi;
-
         let req = ShRequest {
             cwd: cwd.clone(),
             command: a.command,
@@ -46,67 +130,23 @@ impl Context<'_> {
             shell: a.shell,
             timeout_s,
         };
-
-        struct WatcherGuard {
-            ct: CancellationToken,
-            handle: Option<tokio::task::JoinHandle<()>>,
-        }
-        impl Drop for WatcherGuard {
-            fn drop(&mut self) {
-                self.ct.cancel();
-                if let Some(h) = self.handle.take() {
-                    h.abort();
-                }
-            }
-        }
-
-        let cancel_ct = CancellationToken::new();
-        let watcher = if self.cancel.is_some() || self.request_ct.is_some() {
-            let ct = cancel_ct.clone();
-            let flag = self.cancel.clone();
-            let req_ct = self.request_ct.clone();
-            Some(tokio::spawn(async move {
-                loop {
-                    if flag.as_ref().is_some_and(|f| f.load(Ordering::Acquire)) {
-                        ct.cancel();
-                        break;
-                    }
-                    tokio::select! {
-                        _ = ct.cancelled() => break,
-                        _ = async {
-                            if let Some(ref r) = req_ct {
-                                r.cancelled().await;
-                            } else {
-                                std::future::pending::<()>().await;
-                            }
-                        } => {
-                            ct.cancel();
-                            break;
-                        }
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
-                    }
-                }
-            }))
-        } else {
-            None
-        };
-        let _watcher_guard = WatcherGuard {
-            ct: cancel_ct.clone(),
-            handle: watcher,
-        };
-
-        let outcome = crate::process::run_sh(
+        Ok(PreparedShell {
             req,
-            self.hand.config.shell,
-            self.hand.config.exec_limits.clone(),
-            self.hand.pwsh_pool.clone(),
-            cancel_ct.clone(),
-            self.live_tail.clone(),
-        )
-        .await
-        .map_err(Failure::from)?;
-        drop(_watcher_guard);
+            cwd,
+            effective_shell,
+            cmd_text,
+            quiet,
+            raw_ansi,
+            timeout_s,
+        })
+    }
 
+    fn finalize_shell_streams(
+        &self,
+        outcome: &ShRunOutcome,
+        quiet: bool,
+        raw_ansi: bool,
+    ) -> FormattedStreams {
         let raw_stdout = String::from_utf8_lossy(&outcome.stdout_raw).into_owned();
         let raw_stderr = String::from_utf8_lossy(&outcome.stderr_raw).into_owned();
 
@@ -151,16 +191,6 @@ impl Context<'_> {
                 truncated = true;
             }
             stdout = last_n_lines(&stdout, SH_QUIET_TAIL_LINES);
-            if stdout.len() > SH_INLINE_STREAM_LIMIT {
-                stdout_tail = Some(tail_utf8(&stdout, SH_INLINE_STREAM_LIMIT));
-                head_tail_truncate(&mut stdout, SH_INLINE_STREAM_LIMIT, spill_key.as_deref());
-                truncated = true;
-            }
-            if stderr.len() > SH_INLINE_STREAM_LIMIT {
-                stderr_tail = Some(tail_utf8(&stderr, SH_INLINE_STREAM_LIMIT));
-                head_tail_truncate(&mut stderr, SH_INLINE_STREAM_LIMIT, spill_key.as_deref());
-                truncated = true;
-            }
             quiet_applied = true;
         }
         if !quiet_applied
@@ -175,85 +205,152 @@ impl Context<'_> {
                 self.hand.audit.telemetry().record_spill_to_store();
                 spill_key = Some(key);
             }
-            if stdout.len() > SH_INLINE_STREAM_LIMIT {
-                stdout_tail = Some(tail_utf8(&stdout, SH_INLINE_STREAM_LIMIT));
-                head_tail_truncate(&mut stdout, SH_INLINE_STREAM_LIMIT, spill_key.as_deref());
-                truncated = true;
-            }
-            if stderr.len() > SH_INLINE_STREAM_LIMIT {
-                stderr_tail = Some(tail_utf8(&stderr, SH_INLINE_STREAM_LIMIT));
-                head_tail_truncate(&mut stderr, SH_INLINE_STREAM_LIMIT, spill_key.as_deref());
-                truncated = true;
-            }
         }
+        apply_inline_stream_limit(
+            &mut stdout,
+            &mut stdout_tail,
+            &mut truncated,
+            spill_key.as_deref(),
+        );
+        apply_inline_stream_limit(
+            &mut stderr,
+            &mut stderr_tail,
+            &mut truncated,
+            spill_key.as_deref(),
+        );
 
-        let mut hint = None;
-        let mut error_context = Vec::new();
-        if !outcome.cancelled && outcome.exit_code.is_some_and(|c| c != 0) {
-            hint = crate::context::diagnose_shell_error(
-                effective_shell,
-                cmd_text.as_deref(),
-                outcome.exit_code,
-                &stderr,
-            );
-            if hint.is_some() {
-                self.hand.audit.telemetry().record_shell_hint();
-            }
-            if self.principal.allows("Read") {
-                let base_policy = self.hand.base_policy.clone();
-                let config = self.hand.config.clone();
-                let principal = self.principal.clone();
-                let out_s = stdout.clone();
-                let err_s = stderr.clone();
-                let out_t = stdout_tail.clone();
-                let err_t = stderr_tail.clone();
-                let cwd_c = cwd.clone();
-                if let Ok(snippets) = blocking(move || {
-                    let policy = Policy::with_base(&base_policy, &config, &principal)?;
-                    Ok(crate::context::extract_error_context(
-                        &cwd_c,
-                        &policy,
-                        &out_s,
-                        &err_s,
-                        out_t.as_deref(),
-                        err_t.as_deref(),
-                    ))
-                })
-                .await
-                {
-                    error_context = snippets;
-                }
-            }
-        }
-
-        let error = if outcome.timed_out {
-            Some(Failure::new(
-                Code::ExecutionFailed,
-                format!("Command timed out after {timeout_s}s"),
-                "Increase timeout_s or use proc_open for long-running processes.",
-            ))
-        } else if outcome.cancelled {
-            Some(Failure::new(
-                Code::Interrupted,
-                "Command cancelled",
-                "Start a new call if the command is still needed.",
-            ))
-        } else {
-            outcome
-                .io_error
-                .map(|io_err| Failure::new(Code::Io, io_err, "Inspect command output or retry."))
-        };
-
-        Ok(ShellReply {
-            exit_code: outcome.exit_code,
+        FormattedStreams {
             stdout,
             stderr,
+            stdout_tail,
+            stderr_tail,
             spill_key,
             truncated,
-            error_context,
-            hint,
-            error,
-        })
+        }
+    }
+
+    async fn collect_failure_diagnostics(
+        &self,
+        outcome: &ShRunOutcome,
+        effective_shell: Option<crate::config::ShellKind>,
+        cmd_text: Option<&str>,
+        cwd: &Path,
+        streams: &FormattedStreams,
+    ) -> (Option<String>, Vec<crate::context::ErrorSnippet>) {
+        if outcome.cancelled || !outcome.exit_code.is_some_and(|c| c != 0) {
+            return (None, Vec::new());
+        }
+        let hint = crate::context::diagnose_shell_error(
+            effective_shell,
+            cmd_text,
+            outcome.exit_code,
+            &streams.stderr,
+        );
+        if hint.is_some() {
+            self.hand.audit.telemetry().record_shell_hint();
+        }
+        let mut error_context = Vec::new();
+        if self.principal.allows("Read") {
+            let base_policy = self.hand.base_policy.clone();
+            let config = self.hand.config.clone();
+            let principal = self.principal.clone();
+            let out_s = streams.stdout.clone();
+            let err_s = streams.stderr.clone();
+            let out_t = streams.stdout_tail.clone();
+            let err_t = streams.stderr_tail.clone();
+            let cwd_c = cwd.to_path_buf();
+            if let Ok(snippets) = blocking(move || {
+                let policy = Policy::with_base(&base_policy, &config, &principal)?;
+                Ok(crate::context::extract_error_context(
+                    &cwd_c,
+                    &policy,
+                    &out_s,
+                    &err_s,
+                    out_t.as_deref(),
+                    err_t.as_deref(),
+                ))
+            })
+            .await
+            {
+                error_context = snippets;
+            }
+        }
+        (hint, error_context)
+    }
+}
+
+fn spawn_cancel_watcher(
+    flag: Option<Arc<AtomicBool>>,
+    req_ct: Option<CancellationToken>,
+) -> (CancellationToken, WatcherGuard) {
+    let cancel_ct = CancellationToken::new();
+    let watcher = if flag.is_some() || req_ct.is_some() {
+        let ct = cancel_ct.clone();
+        Some(tokio::spawn(async move {
+            loop {
+                if flag.as_ref().is_some_and(|f| f.load(Ordering::Acquire)) {
+                    ct.cancel();
+                    break;
+                }
+                tokio::select! {
+                    _ = ct.cancelled() => break,
+                    _ = async {
+                        if let Some(ref r) = req_ct {
+                            r.cancelled().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        ct.cancel();
+                        break;
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
+                }
+            }
+        }))
+    } else {
+        None
+    };
+    let guard = WatcherGuard {
+        ct: cancel_ct.clone(),
+        handle: watcher,
+    };
+    (cancel_ct, guard)
+}
+
+fn apply_inline_stream_limit(
+    stream: &mut String,
+    tail: &mut Option<String>,
+    truncated: &mut bool,
+    spill_key: Option<&str>,
+) {
+    if stream.len() > SH_INLINE_STREAM_LIMIT {
+        *tail = Some(tail_utf8(stream, SH_INLINE_STREAM_LIMIT));
+        head_tail_truncate(stream, SH_INLINE_STREAM_LIMIT, spill_key);
+        *truncated = true;
+    }
+}
+
+fn map_outcome_error(
+    timed_out: bool,
+    cancelled: bool,
+    io_error: Option<String>,
+    timeout_s: u64,
+) -> Option<Failure> {
+    if timed_out {
+        Some(Failure::new(
+            Code::ExecutionFailed,
+            format!("Command timed out after {timeout_s}s"),
+            "Increase timeout_s or use proc_open for long-running processes.",
+        ))
+    } else if cancelled {
+        Some(Failure::new(
+            Code::Interrupted,
+            "Command cancelled",
+            "Start a new call if the command is still needed.",
+        ))
+    } else {
+        io_error.map(|io_err| Failure::new(Code::Io, io_err, "Inspect command output or retry."))
     }
 }
 

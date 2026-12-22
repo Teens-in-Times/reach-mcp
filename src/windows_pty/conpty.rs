@@ -1,6 +1,7 @@
 use super::{
-    Attributes, Job, build_batch_command_line, create_process_ex, is_batch_file, pipe, process_cwd,
-    quote, resolve_executable, resume_or_terminate, startup_info_ex, try_wait_handle, wide,
+    Attributes, CreateProcessExArgs, Job, build_batch_command_line, create_process_ex,
+    is_batch_file, pipe, process_cwd, quote, resolve_executable, resume_or_terminate,
+    startup_info_ex, try_wait_handle, wide,
 };
 use anyhow::{Context, Result, ensure};
 use portable_pty::{
@@ -321,16 +322,16 @@ impl SlavePty for Slave {
         // UTF-16 buffers that outlive the call; `attrs` references live `jobs` and `console.0`
         // handles inside `inner`.
         let info = unsafe {
-            create_process_ex(
-                inner.restricted_token,
-                exe.as_ptr(),
-                command_line.as_mut_ptr(),
-                false,
-                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
-                block.as_ptr(),
-                cwd.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
-                &startup,
-            )?
+            create_process_ex(CreateProcessExArgs {
+                restricted_token: inner.restricted_token,
+                exe: exe.as_ptr(),
+                command_line: command_line.as_mut_ptr(),
+                inherit_handles: false,
+                flags: EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
+                env_ptr: block.as_ptr(),
+                cwd: cwd.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+                startup: &startup,
+            })?
         };
         // SAFETY: `info` holds freshly created owned process and thread handles from
         // `create_process_ex`, and the child was already assigned to `inner.job`.

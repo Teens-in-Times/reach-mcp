@@ -190,33 +190,36 @@ pub(super) fn startup_info_ex(attrs: &Attributes, stdio: [HANDLE; 3]) -> STARTUP
     startup
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct CreateProcessExArgs<'a> {
+    pub(super) restricted_token: bool,
+    pub(super) exe: *const u16,
+    pub(super) command_line: *mut u16,
+    pub(super) inherit_handles: bool,
+    pub(super) flags: u32,
+    pub(super) env_ptr: *const u16,
+    pub(super) cwd: *const u16,
+    pub(super) startup: &'a STARTUPINFOEXW,
+}
+
 pub(super) unsafe fn create_process_ex(
-    restricted_token: bool,
-    exe: *const u16,
-    command_line: *mut u16,
-    inherit_handles: bool,
-    flags: u32,
-    env_ptr: *const u16,
-    cwd: *const u16,
-    startup: &STARTUPINFOEXW,
+    args: CreateProcessExArgs<'_>,
 ) -> Result<PROCESS_INFORMATION> {
     let mut info: PROCESS_INFORMATION = unsafe { mem::zeroed() };
-    let inherit = i32::from(inherit_handles);
-    let create_err = if restricted_token {
+    let inherit = i32::from(args.inherit_handles);
+    let create_err = if args.restricted_token {
         let token = create_restricted_primary_token()?;
         let created = unsafe {
             CreateProcessAsUserW(
                 token.as_raw_handle() as _,
-                exe,
-                command_line,
+                args.exe,
+                args.command_line,
                 ptr::null(),
                 ptr::null(),
                 inherit,
-                flags,
-                env_ptr as _,
-                cwd,
-                &startup.StartupInfo,
+                args.flags,
+                args.env_ptr as _,
+                args.cwd,
+                &args.startup.StartupInfo,
                 &mut info,
             )
         };
@@ -224,15 +227,15 @@ pub(super) unsafe fn create_process_ex(
     } else {
         let created = unsafe {
             CreateProcessW(
-                exe,
-                command_line,
+                args.exe,
+                args.command_line,
                 ptr::null(),
                 ptr::null(),
                 inherit,
-                flags,
-                env_ptr as _,
-                cwd,
-                &startup.StartupInfo,
+                args.flags,
+                args.env_ptr as _,
+                args.cwd,
+                &args.startup.StartupInfo,
                 &mut info,
             )
         };

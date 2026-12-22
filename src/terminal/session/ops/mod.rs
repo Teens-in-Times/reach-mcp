@@ -2,8 +2,10 @@ mod read;
 mod send;
 #[cfg(test)]
 mod tests;
+mod wait;
 
 use super::*;
+use crate::terminal_output::{Screen, Stream};
 
 pub(super) const DEFAULT_PTY_SETTLE_MS: u64 = 50;
 pub(super) const MAX_WAIT_FOR_BYTES: usize = 256;
@@ -28,6 +30,25 @@ pub(super) fn validate_wait_for(w: Option<&str>) -> Result<Option<&str>> {
             "`wait_for` must be a non-empty string of at most {MAX_WAIT_FOR_BYTES} bytes"
         ))),
         Some(s) => Ok(Some(s)),
+    }
+}
+
+pub(super) fn advance_wait_progress(
+    s: &Session,
+    end_cursor: u64,
+    screen: Option<&Screen>,
+    stream: Option<&Stream>,
+    use_end_cursor_fallback: bool,
+) {
+    if let Some(sc) = screen {
+        s.advance_last_wait_screen(end_cursor, sc.version.clone());
+    }
+    if use_end_cursor_fallback {
+        let cursor_end = stream.map(|st| st.next_cursor).unwrap_or(end_cursor);
+        s.last_wait_cursor.fetch_max(cursor_end, Ordering::AcqRel);
+    } else if let Some(st) = stream {
+        s.last_wait_cursor
+            .fetch_max(st.next_cursor, Ordering::AcqRel);
     }
 }
 
@@ -58,6 +79,19 @@ impl Terminals {
         r.sort_by_key(|r| std::cmp::Reverse(r.created_ms));
         r.truncate(100);
         r
+    }
+
+    pub(super) fn get_live_or_expired(&self, owner: &str, id: &str) -> Result<Arc<Session>> {
+        let tid = parse_proc_or_uuid(id).ok_or_else(unavailable)?;
+        match self.get(owner, tid) {
+            Ok(s) => Ok(s),
+            Err(e) => {
+                if self.get_tombstone(owner, tid).is_ok() {
+                    return Err(output_expired_err());
+                }
+                Err(e)
+            }
+        }
     }
 
     pub(super) fn lookup_for_close(&self, owner: &str, id: Uuid) -> Result<CloseTarget> {

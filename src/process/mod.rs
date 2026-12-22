@@ -4,7 +4,7 @@ mod tunnel;
 
 pub(crate) use pwsh_pool::PwshPool;
 pub use sh::{LiveTail, LiveTailSnapshot};
-pub(crate) use sh::{ShRequest, run_sh};
+pub(crate) use sh::{ShRequest, ShRunOutcome, run_sh};
 #[cfg(test)]
 use tunnel::ssh_tunnel_args;
 pub use tunnel::{TunnelSnapshot, TunnelStatus, tunnel};

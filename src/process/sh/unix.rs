@@ -1,6 +1,9 @@
 //! Unix / non-Windows `sh` process execution with PGID cleanup and async stream draining.
 use super::super::{PwshPool, inject_default_utf8_env, tree};
-use super::{LiveTail, ShRequest, ShRunOutcome, StreamBuf};
+use super::{
+    LiveTail, ShRequest, ShRunOutcome, StreamAccumulators, StreamBuf, abort_stdin_task,
+    record_chunk, spawn_stdin_task,
+};
 use crate::{
     config::{ExecLimits, ShellKind},
     util::lock_or_recover,
@@ -31,12 +34,7 @@ async fn drain_async(
         };
         match r {
             Ok(0) => break,
-            Ok(n) => {
-                if let Some(lt) = live_tail.as_deref() {
-                    lt.push_stream(&chunk[..n], is_stderr);
-                }
-                lock_or_recover(&acc).push(&chunk[..n]);
-            }
+            Ok(n) => record_chunk(live_tail.as_deref(), &acc, &chunk[..n], is_stderr),
             Err(e) => {
                 lock_or_recover(&acc).err = Some(e.to_string());
                 break;
@@ -91,31 +89,16 @@ pub(crate) async fn run_sh(
         .context("Failed to spawn command")?;
 
     let mut owner = tree::attach(&child)?;
-    let stdin_task = match (req.stdin, child.stdin.take()) {
-        (Some(payload), Some(pipe)) => {
-            let mut stdin = pipe;
-            Some(tokio::spawn(async move {
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-                let _ = crate::jobs::write_stdin_with_deadline(
-                    &mut stdin,
-                    payload.as_bytes(),
-                    deadline,
-                )
-                .await;
-            }))
-        }
-        _ => None,
-    };
+    let stdin_task = spawn_stdin_task(req.stdin, child.stdin.take());
 
     let drain_cancel = CancellationToken::new();
-    let out_acc = Arc::new(Mutex::new(StreamBuf::new()));
-    let err_acc = Arc::new(Mutex::new(StreamBuf::new()));
+    let accs = StreamAccumulators::new();
     let out_handle = child.stdout.take().map(|r| {
         tokio::spawn(drain_async(
             r,
             live_tail.clone(),
             drain_cancel.clone(),
-            Arc::clone(&out_acc),
+            Arc::clone(&accs.stdout),
             false,
         ))
     });
@@ -124,7 +107,7 @@ pub(crate) async fn run_sh(
             r,
             live_tail,
             drain_cancel.clone(),
-            Arc::clone(&err_acc),
+            Arc::clone(&accs.stderr),
             true,
         ))
     });
@@ -169,10 +152,7 @@ pub(crate) async fn run_sh(
             None
         }
     };
-    if let Some(h) = stdin_task {
-        h.abort();
-        let _ = h.await;
-    }
+    abort_stdin_task(stdin_task).await;
 
     let drain_grace = Duration::from_secs(2);
     if let Some(h) = out_handle
@@ -185,19 +165,5 @@ pub(crate) async fn run_sh(
     {
         drain_cancel.cancel();
     }
-    let mut out_buf = std::mem::replace(&mut *lock_or_recover(&out_acc), StreamBuf::new());
-    let mut err_buf = std::mem::replace(&mut *lock_or_recover(&err_acc), StreamBuf::new());
-    let io_error = out_buf.err.take().or_else(|| err_buf.err.take());
-    let stdout_bytes = out_buf.total;
-    let stderr_bytes = err_buf.total;
-    Ok(ShRunOutcome {
-        exit_code,
-        timed_out,
-        cancelled,
-        stdout_raw: out_buf.into_bytes(),
-        stderr_raw: err_buf.into_bytes(),
-        stdout_bytes,
-        stderr_bytes,
-        io_error,
-    })
+    Ok(accs.finish(exit_code, timed_out, cancelled))
 }

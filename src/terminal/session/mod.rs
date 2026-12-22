@@ -164,22 +164,23 @@ impl Session {
         self.output_drained.1.notify_all();
     }
 
-    pub(super) fn wait_output_drained(&self, timeout: Duration) -> bool {
-        let mut done = lock_or_recover(&self.output_drained.0);
+    fn wait_flag(signal: &(Mutex<bool>, Condvar), timeout: Duration) -> bool {
+        let mut done = lock_or_recover(&signal.0);
         if *done {
             return true;
         }
-        let res = self
-            .output_drained
-            .1
-            .wait_timeout_while(done, timeout, |d| !*d);
+        let res = signal.1.wait_timeout_while(done, timeout, |d| !*d);
         done = res
             .unwrap_or_else(|e| {
-                self.output_drained.0.clear_poison();
+                signal.0.clear_poison();
                 e.into_inner()
             })
             .0;
         *done
+    }
+
+    pub(super) fn wait_output_drained(&self, timeout: Duration) -> bool {
+        Self::wait_flag(&self.output_drained, timeout)
     }
 
     pub(super) fn mark_exited(&self) {
@@ -189,21 +190,7 @@ impl Session {
     }
 
     pub(super) fn wait_exited(&self, timeout: Duration) -> bool {
-        let mut done = lock_or_recover(&self.exited_signal.0);
-        if *done {
-            return true;
-        }
-        let res = self
-            .exited_signal
-            .1
-            .wait_timeout_while(done, timeout, |d| !*d);
-        done = res
-            .unwrap_or_else(|e| {
-                self.exited_signal.0.clear_poison();
-                e.into_inner()
-            })
-            .0;
-        *done
+        Self::wait_flag(&self.exited_signal, timeout)
     }
 
     pub(super) fn touch(&self) {
@@ -509,30 +496,7 @@ impl Terminals {
                 "Reconnect after the executor restarts.",
             ));
         }
-        if !a.args.is_empty() && a.program.is_none() {
-            return Err(Failure::invalid("`args` requires `program` in proc_open"));
-        }
-        if a.program.is_some() && (a.command.is_some() || a.argv.is_some()) {
-            return Err(Failure::invalid(
-                "Provide only one of `command`, `argv`, or `program`",
-            ));
-        }
-        if a.command.is_some() && a.argv.is_some() {
-            return Err(Failure::invalid(
-                "Provide either `command` or `argv`, not both",
-            ));
-        }
-        if let Some(prog) = a.program.take() {
-            let mut argv = Vec::with_capacity(1 + a.args.len());
-            argv.push(prog);
-            argv.extend(std::mem::take(&mut a.args));
-            a.argv = Some(argv);
-        }
-        if !a.pty && a.command.is_none() && a.argv.is_none() {
-            return Err(Failure::invalid(
-                "Piped proc_open (pty: false) requires `command`, `argv`, or `program`",
-            ));
-        }
+        setup::normalize_open_args(&mut a)?;
         a.cwd = None;
         let caller_id = a.operation_id.is_some();
         let id = a.operation_id.take().unwrap_or_else(Uuid::new_v4);

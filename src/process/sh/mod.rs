@@ -14,10 +14,12 @@ pub(crate) use unix::run_sh;
 #[cfg(windows)]
 pub(crate) use windows::run_sh;
 
-use crate::{config::ShellKind, jobs::trim_incomplete_utf8_tail};
+use crate::{config::ShellKind, jobs::trim_incomplete_utf8_tail, util::lock_or_recover};
 use std::{
     collections::{BTreeMap, VecDeque},
     path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 
 pub(super) const MAX_CAPTURE_BYTES: usize = 1024 * 1024; // 1 MiB per stream (matches Spill-to-Store cap)
@@ -140,5 +142,76 @@ impl StreamBuf {
         out.extend_from_slice(t1);
         out.extend_from_slice(t2);
         out
+    }
+}
+
+pub(super) struct StreamAccumulators {
+    pub(super) stdout: Arc<Mutex<StreamBuf>>,
+    pub(super) stderr: Arc<Mutex<StreamBuf>>,
+}
+
+impl StreamAccumulators {
+    pub(super) fn new() -> Self {
+        Self {
+            stdout: Arc::new(Mutex::new(StreamBuf::new())),
+            stderr: Arc::new(Mutex::new(StreamBuf::new())),
+        }
+    }
+
+    pub(super) fn finish(
+        self,
+        exit_code: Option<i32>,
+        timed_out: bool,
+        cancelled: bool,
+    ) -> ShRunOutcome {
+        let mut out_buf = std::mem::replace(&mut *lock_or_recover(&self.stdout), StreamBuf::new());
+        let mut err_buf = std::mem::replace(&mut *lock_or_recover(&self.stderr), StreamBuf::new());
+        let io_error = out_buf.err.take().or_else(|| err_buf.err.take());
+        let stdout_bytes = out_buf.total;
+        let stderr_bytes = err_buf.total;
+        ShRunOutcome {
+            exit_code,
+            timed_out,
+            cancelled,
+            stdout_raw: out_buf.into_bytes(),
+            stderr_raw: err_buf.into_bytes(),
+            stdout_bytes,
+            stderr_bytes,
+            io_error,
+        }
+    }
+}
+
+pub(super) fn record_chunk(
+    live_tail: Option<&LiveTail>,
+    acc: &Mutex<StreamBuf>,
+    bytes: &[u8],
+    is_stderr: bool,
+) {
+    if let Some(lt) = live_tail {
+        lt.push_stream(bytes, is_stderr);
+    }
+    lock_or_recover(acc).push(bytes);
+}
+
+pub(super) fn spawn_stdin_task(
+    payload: Option<String>,
+    stdin: Option<crate::jobs::Stdin>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    match (payload, stdin) {
+        (Some(payload), Some(mut stdin)) => Some(tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let _ =
+                crate::jobs::write_stdin_with_deadline(&mut stdin, payload.as_bytes(), deadline)
+                    .await;
+        })),
+        _ => None,
+    }
+}
+
+pub(super) async fn abort_stdin_task(task: Option<tokio::task::JoinHandle<()>>) {
+    if let Some(h) = task {
+        h.abort();
+        let _ = h.await;
     }
 }

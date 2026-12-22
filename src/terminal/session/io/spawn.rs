@@ -1,6 +1,97 @@
 use super::*;
 use std::collections::BTreeMap;
 
+/// Registers `controls` on `s` and transitions `Starting -> Running` under `lifecycle`.
+/// Returns `true` if the session was already cancelled/closed and must be closed after spawn.
+fn activate_session(s: &Session, pid: Option<u32>, controls: Controls) -> bool {
+    *lock_or_recover(&s.controls) = Some(controls);
+    let mut should_close = false;
+    s.update(|r| {
+        r.pid = pid;
+        if r.state == State::Starting {
+            r.state = State::Running;
+        } else {
+            should_close = true;
+        }
+    });
+    should_close
+}
+
+/// Shared rollback when spawning the exit-watcher thread fails.
+fn finalize_exit_thread_spawn_failure(
+    s: &Session,
+    err: std::io::Error,
+    mark_output_closed: bool,
+) -> Failure {
+    let controls = lock_or_recover(&s.controls).take();
+    drop(controls);
+    s.update(|r| {
+        r.state = State::Interrupted;
+        r.ended_ms = Some(now());
+        if mark_output_closed {
+            r.output_closed = true;
+        }
+    });
+    if mark_output_closed {
+        s.mark_output_drained();
+        s.mark_exited();
+    }
+    err.into()
+}
+
+#[cfg(not(windows))]
+fn spawn_piped_io_pair(
+    s: &Arc<Session>,
+    stdin: std::process::ChildStdin,
+    stdout: std::process::ChildStdout,
+    stderr: std::process::ChildStderr,
+    stop_reading: &Arc<AtomicBool>,
+) -> Result<InputSender> {
+    let (sender, _responses, receiver) = input_channel();
+    let open_streams = Arc::new(AtomicUsize::new(2));
+    spawn_piped_stream_thread_unix(
+        "reach-piped-stdout",
+        Arc::clone(s),
+        stdout,
+        Arc::clone(&open_streams),
+        Arc::clone(stop_reading),
+    )?;
+    spawn_piped_stream_thread_unix(
+        "reach-piped-stderr",
+        Arc::clone(s),
+        stderr,
+        open_streams,
+        Arc::clone(stop_reading),
+    )?;
+    spawn_input_thread(Box::new(stdin), receiver)?;
+    Ok(sender)
+}
+
+#[cfg(windows)]
+fn spawn_piped_io_pair(
+    s: &Arc<Session>,
+    stdin: std::fs::File,
+    stdout: std::fs::File,
+    stderr: std::fs::File,
+) -> Result<InputSender> {
+    let (sender, _responses, receiver) = input_channel();
+    let open_streams = Arc::new(AtomicUsize::new(2));
+    spawn_piped_stream_thread(
+        "reach-piped-stdout",
+        Arc::clone(s),
+        Box::new(stdout),
+        Arc::clone(&open_streams),
+    )?;
+    spawn_piped_stream_thread(
+        "reach-piped-stderr",
+        Arc::clone(s),
+        Box::new(stderr),
+        open_streams,
+    )?;
+    spawn_input_thread(Box::new(stdin), receiver)?;
+    Ok(sender)
+}
+
 pub(in crate::terminal::session) fn spawn(
     s: Arc<Session>,
     command: CommandBuilder,
@@ -27,12 +118,12 @@ pub(in crate::terminal::session) fn spawn(
     #[cfg(not(windows))]
     let poll_fd = pair.master.as_raw_fd().and_then(unix_kill::dup_fd);
     spawn_output_thread(
-        s.clone(),
+        Arc::clone(&s),
         reader,
         #[cfg(not(windows))]
         poll_fd,
         responses,
-        stop_reading.clone(),
+        Arc::clone(&stop_reading),
     )?;
     if let Err(e) = spawn_input_thread(writer, receiver) {
         stop_reading.store(true, Ordering::Release);
@@ -66,44 +157,39 @@ pub(in crate::terminal::session) fn spawn(
         let killer: Box<dyn portable_pty::ChildKiller + Send + Sync> =
             Box::new(unix_kill::UnixPtyKiller::new(
                 pgid,
-                fg_pgid.clone(),
-                exited.clone(),
+                Arc::clone(&fg_pgid),
+                Arc::clone(&exited),
                 child.clone_killer(),
             ));
         (pgid, fg_pgid, exited, killer)
     };
     #[cfg(windows)]
     let killer = child.clone_killer();
-    *lock_or_recover(&s.controls) = Some(Controls {
-        sender,
-        backend: BackendControls::Pty {
-            master: pair.master,
-            killer,
-            #[cfg(not(windows))]
-            fg_pgid: fg_pgid.clone(),
+    let should_close = activate_session(
+        &s,
+        pid,
+        Controls {
+            sender,
+            backend: BackendControls::Pty {
+                master: pair.master,
+                killer,
+                #[cfg(not(windows))]
+                fg_pgid: Arc::clone(&fg_pgid),
+            },
         },
-    });
-    let mut should_close = false;
-    s.update(|r| {
-        r.pid = pid;
-        if r.state == State::Starting {
-            r.state = State::Running;
-        } else {
-            should_close = true;
-        }
-    });
+    );
     drop(lifecycle);
     let child_cell = Arc::new(std::sync::Mutex::new(Some(child)));
     if let Err(err) = spawn_exit_thread(
-        s.clone(),
-        child_cell.clone(),
-        stop_reading.clone(),
+        Arc::clone(&s),
+        Arc::clone(&child_cell),
+        Arc::clone(&stop_reading),
         #[cfg(not(windows))]
         pgid,
         #[cfg(not(windows))]
-        fg_pgid.clone(),
+        Arc::clone(&fg_pgid),
         #[cfg(not(windows))]
-        exited.clone(),
+        Arc::clone(&exited),
     ) {
         stop_reading.store(true, Ordering::Release);
         #[cfg(not(windows))]
@@ -123,11 +209,7 @@ pub(in crate::terminal::session) fn spawn(
             let _ = c.kill();
             let _ = c.wait();
         }
-        s.update(|r| {
-            r.state = State::Interrupted;
-            r.ended_ms = Some(now());
-        });
-        return Err(err.into());
+        return Err(finalize_exit_thread_spawn_failure(&s, err, false));
     }
     if should_close {
         s.close(State::Interrupted);
@@ -188,61 +270,39 @@ pub(in crate::terminal::session) fn spawn_piped(
         .take()
         .ok_or_else(|| Failure::new(Code::Internal, "missing stderr pipe", "Retry proc_open."))?;
 
-    let (sender, _responses, receiver) = input_channel();
-    let open_streams = Arc::new(AtomicUsize::new(2));
     let stop_reading = Arc::new(AtomicBool::new(false));
-    let init_res = (|| -> Result<()> {
-        spawn_piped_stream_thread_unix(
-            "reach-piped-stdout",
-            s.clone(),
-            stdout,
-            open_streams.clone(),
-            stop_reading.clone(),
-        )?;
-        spawn_piped_stream_thread_unix(
-            "reach-piped-stderr",
-            s.clone(),
-            stderr,
-            open_streams,
-            stop_reading.clone(),
-        )?;
-        spawn_input_thread(Box::new(stdin), receiver)?;
-        Ok(())
-    })();
-    if let Err(err) = init_res {
-        stop_reading.store(true, Ordering::Release);
-        if pgid > 0 {
-            let _ = unix_kill::send_pgid(pgid, unix_kill::SIGKILL);
+    let sender = match spawn_piped_io_pair(&s, stdin, stdout, stderr, &stop_reading) {
+        Ok(sender) => sender,
+        Err(err) => {
+            stop_reading.store(true, Ordering::Release);
+            if pgid > 0 {
+                let _ = unix_kill::send_pgid(pgid, unix_kill::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
         }
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(err);
-    }
+    };
 
-    *lock_or_recover(&s.controls) = Some(Controls {
-        sender,
-        backend: BackendControls::Piped {
-            pgid,
-            exited: exited.clone(),
-            escalating: Arc::new(AtomicBool::new(false)),
+    let should_close = activate_session(
+        &s,
+        pid,
+        Controls {
+            sender,
+            backend: BackendControls::Piped {
+                pgid,
+                exited: Arc::clone(&exited),
+                escalating: Arc::new(AtomicBool::new(false)),
+            },
         },
-    });
-    let mut should_close = false;
-    s.update(|r| {
-        r.pid = pid;
-        if r.state == State::Starting {
-            r.state = State::Running;
-        } else {
-            should_close = true;
-        }
-    });
+    );
     drop(lifecycle);
 
-    let exit_session = s.clone();
     let child_cell = Arc::new(std::sync::Mutex::new(Some(child)));
-    let exit_child = child_cell.clone();
-    let exit_exited = exited.clone();
-    let exit_stop_reading = stop_reading.clone();
+    let exit_session = Arc::clone(&s);
+    let exit_child = Arc::clone(&child_cell);
+    let exit_exited = Arc::clone(&exited);
+    let exit_stop_reading = Arc::clone(&stop_reading);
     if let Err(err) = std::thread::Builder::new()
         .name("reach-piped-exit".into())
         .spawn(move || {
@@ -281,14 +341,7 @@ pub(in crate::terminal::session) fn spawn_piped(
             let _ = c.kill();
             let _ = c.wait();
         }
-        s.update(|r| {
-            r.state = State::Interrupted;
-            r.ended_ms = Some(now());
-            r.output_closed = true;
-        });
-        s.mark_output_drained();
-        s.mark_exited();
-        return Err(err.into());
+        return Err(finalize_exit_thread_spawn_failure(&s, err, true));
     }
     if should_close {
         s.close(State::Interrupted);
@@ -332,7 +385,7 @@ pub(in crate::terminal::session) fn spawn_piped(
         .map_err(Failure::from)?
     };
     let pid = Some(spawned.pid);
-    let job = spawned.job.clone();
+    let job = spawned.job;
     let Some(stdin) = spawned.stdin else {
         let _ = job.terminate();
         return Err(Failure::new(
@@ -342,46 +395,28 @@ pub(in crate::terminal::session) fn spawn_piped(
         ));
     };
 
-    let (sender, _responses, receiver) = input_channel();
-    let open_streams = Arc::new(AtomicUsize::new(2));
-    let init_res = (|| -> Result<()> {
-        spawn_piped_stream_thread(
-            "reach-piped-stdout",
-            s.clone(),
-            Box::new(spawned.stdout),
-            open_streams.clone(),
-        )?;
-        spawn_piped_stream_thread(
-            "reach-piped-stderr",
-            s.clone(),
-            Box::new(spawned.stderr),
-            open_streams,
-        )?;
-        spawn_input_thread(Box::new(stdin), receiver)?;
-        Ok(())
-    })();
-    if let Err(err) = init_res {
-        let _ = job.terminate();
-        return Err(err);
-    }
-
-    *lock_or_recover(&s.controls) = Some(Controls {
-        sender,
-        backend: BackendControls::Piped { job: job.clone() },
-    });
-    let mut should_close = false;
-    s.update(|r| {
-        r.pid = pid;
-        if r.state == State::Starting {
-            r.state = State::Running;
-        } else {
-            should_close = true;
+    let sender = match spawn_piped_io_pair(&s, stdin, spawned.stdout, spawned.stderr) {
+        Ok(sender) => sender,
+        Err(err) => {
+            let _ = job.terminate();
+            return Err(err);
         }
-    });
+    };
+
+    let should_close = activate_session(
+        &s,
+        pid,
+        Controls {
+            sender,
+            backend: BackendControls::Piped {
+                job: Arc::clone(&job),
+            },
+        },
+    );
     drop(lifecycle);
 
-    let exit_session = s.clone();
-    let exit_job = job.clone();
+    let exit_session = Arc::clone(&s);
+    let exit_job = Arc::clone(&job);
     let process = spawned.process;
     if let Err(err) = std::thread::Builder::new()
         .name("reach-piped-exit".into())
@@ -399,16 +434,7 @@ pub(in crate::terminal::session) fn spawn_piped(
         })
     {
         let _ = job.terminate();
-        let controls = lock_or_recover(&s.controls).take();
-        drop(controls);
-        s.update(|r| {
-            r.state = State::Interrupted;
-            r.ended_ms = Some(now());
-            r.output_closed = true;
-        });
-        s.mark_exited();
-        s.mark_output_drained();
-        return Err(err.into());
+        return Err(finalize_exit_thread_spawn_failure(&s, err, true));
     }
     if should_close {
         s.close(State::Interrupted);
