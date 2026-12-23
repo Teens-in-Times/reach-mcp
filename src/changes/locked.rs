@@ -98,24 +98,41 @@ impl Locked {
         validate_regular_handle(&file, &change.path)?;
         #[cfg(not(windows))]
         lock_exclusive(&file, &change.path)?;
+        let read_res = (|| -> Result<Option<u32>> {
+            #[cfg(not(windows))]
+            let orig_mode = if change.before.is_some() {
+                use std::os::unix::fs::PermissionsExt;
+                Some(file.metadata()?.permissions().mode())
+            } else {
+                None
+            };
+            #[cfg(windows)]
+            let orig_mode = None;
+            let cap = change.before.as_ref().map_or(0, Vec::len).min(MAX_FILE + 1);
+            let mut current = Vec::with_capacity(cap);
+            (&mut file)
+                .take(MAX_FILE as u64 + 1)
+                .read_to_end(&mut current)?;
+            if change.before.as_ref().is_some_and(|b| *b != current) {
+                return Err(Failure::conflict(format!(
+                    "File changed during preparation: {}",
+                    change.path.display()
+                )));
+            }
+            Ok(orig_mode)
+        })();
         #[cfg(not(windows))]
-        let orig_mode = if change.before.is_some() {
-            use std::os::unix::fs::PermissionsExt;
-            Some(file.metadata()?.permissions().mode())
-        } else {
-            None
+        let orig_mode = match read_res {
+            Ok(m) => m,
+            Err(e) => {
+                // Explicit LOCK_UN releases flock even if a concurrent fork() duplicated this fd
+                // prior to execve().
+                let _ = fs2::FileExt::unlock(&file);
+                return Err(e);
+            }
         };
-        let cap = change.before.as_ref().map_or(0, Vec::len).min(MAX_FILE + 1);
-        let mut current = Vec::with_capacity(cap);
-        (&mut file)
-            .take(MAX_FILE as u64 + 1)
-            .read_to_end(&mut current)?;
-        if change.before.as_ref().is_some_and(|b| *b != current) {
-            return Err(Failure::conflict(format!(
-                "File changed during preparation: {}",
-                change.path.display()
-            )));
-        }
+        #[cfg(windows)]
+        let _ = read_res?;
         if let Some(g) = create_guard.as_mut() {
             g.disarm();
         }
@@ -192,6 +209,7 @@ impl Locked {
             }
             lock_exclusive(&file, &self.path)?;
             guard.disarm();
+            let _ = fs2::FileExt::unlock(&self.file);
             self.file = file;
             self.deleted = false;
             if strict {
@@ -203,6 +221,10 @@ impl Locked {
 }
 impl Drop for Locked {
     fn drop(&mut self) {
+        #[cfg(not(windows))]
+        // Explicit LOCK_UN releases flock on the open file description immediately even if
+        // a concurrent thread's pre-exec fork() transiently duplicated this O_CLOEXEC fd.
+        let _ = fs2::FileExt::unlock(&self.file);
         let _ = &self.path;
     }
 }
