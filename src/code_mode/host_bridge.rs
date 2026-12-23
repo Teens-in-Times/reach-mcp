@@ -617,3 +617,34 @@ pub(super) fn parse_image_object_with<E>(
     };
     parse_image_fields(None, data, mime_type, mime_type_camel).map_err(map_err)
 }
+
+#[cfg(test)]
+mod streaming_budget_tests {
+    use super::*;
+
+    #[test]
+    fn streaming_text_cap_bounds_emitted_bytes_and_marks_truncated() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut host = CellHostState::new(
+            Arc::new(Vec::new()),
+            HashMap::new(),
+            EventSink::Channel(tx),
+            Arc::new(AtomicBool::new(false)),
+            None,
+        );
+        host.emitted_text_bytes = MAX_STREAMING_TEXT_BYTES - 10;
+        assert_eq!(host.take_text_budget(), Some(10));
+        host.emit_text("0123456789abcdef".to_string(), false);
+        assert_eq!(host.emitted_text_bytes, MAX_STREAMING_TEXT_BYTES);
+        assert!(host.truncation_notified);
+        assert_eq!(host.take_text_budget(), None);
+        host.emit_text("overflow".to_string(), false);
+        let mut text_chunks = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let RuntimeEvent::Output(OutputItem::Text { text }) = ev {
+                text_chunks.push(text);
+            }
+        }
+        assert_eq!(text_chunks, vec!["0123456789"]);
+    }
+}

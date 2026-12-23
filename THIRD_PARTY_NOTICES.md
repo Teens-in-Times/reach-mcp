@@ -42,7 +42,7 @@ OpenAI, Apache-2.0): https://github.com/openai/codex
 
 Specifically, the following modules adapt patterns from `openai/codex` under
 Apache-2.0 (see `NOTICE` and file headers):
-- `src/code_mode/output/collection.rs` & `render.rs`: Open -> HeadTail 4 KiB
+- `src/code_mode/output/{mod.rs,collection.rs,render.rs}`: Open -> HeadTail 4 KiB
   chunked rolling text retention, positioned `OutputGap` notices with >4
   auto-merge, and zero-copy image placeholder rendering (fused with Reach's
   `_out_N` Spill-to-Store ring).

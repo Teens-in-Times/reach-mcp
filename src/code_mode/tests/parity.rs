@@ -543,14 +543,14 @@ async fn dual_engine_parity_and_v072_ergonomics() {
                 p.clone(),
                 true,
                 ExecArgs {
-                    code: r#"text("host_survived_qjs_oom");"#.into(),
+                    code: r#"text("host_survived_v8_oom");"#.into(),
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
         assert_eq!(alive.status, CellStatus::Completed, "{alive:?}");
-        assert!(alive.render().0.contains("host_survived_qjs_oom"));
+        assert!(alive.render().0.contains("host_survived_v8_oom"));
 
         // Non-interrupt uncatchable InternalError (`string too long`) must preserve its
         // InternalError message instead of misreporting termination.

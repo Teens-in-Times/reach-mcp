@@ -226,13 +226,13 @@ mod v8_chaos {
     };
     use std::sync::Arc;
 
-    struct QjsTestEnv {
+    struct V8TestEnv {
         _dir: tempfile::TempDir,
         hand: Hand,
         auth_file: std::path::PathBuf,
     }
 
-    impl QjsTestEnv {
+    impl V8TestEnv {
         fn new() -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
             let auth_file = dir.path().join("auth.json");
@@ -319,9 +319,9 @@ mod v8_chaos {
     async fn v8_prototype_pollution_circular_oversized_and_isolation() {
         let seed = 0x91c4_1500_0000_0003_u64;
         let mut rng = Rng::new(seed);
-        let env = QjsTestEnv::new();
-        let ro_principal = env.issue("qjs-ro", &["read"]);
-        let rw_principal = env.issue("qjs-rw", &["read", "write", "exec"]);
+        let env = V8TestEnv::new();
+        let ro_principal = env.issue("v8-ro", &["read"]);
+        let rw_principal = env.issue("v8-rw", &["read", "write", "exec"]);
 
         // 1. Aggressive prototype pollution in cell 1 must NOT affect cell 2 or break guards.
         let polluted = env

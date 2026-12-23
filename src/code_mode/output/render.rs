@@ -154,7 +154,9 @@ enum PlaceholderItem {
 /// Render a collected observation within `max_tokens` (text) and `MAX_RENDER_IMAGES` (images)
 /// independently, preserving interleaved source order and avoiding image payload copies during
 /// budgeting. When text exceeds `max_bytes`, spills retained text to `_out_N` (if `spill` is
-/// provided) and keeps ~60% head + ~40% tail.
+/// provided) and keeps ~60% head + ~40% tail. Omission metadata notices are always preserved for
+/// observability (on the over-budget path their byte length is subtracted from `text_budget` via
+/// `saturating_sub`).
 pub(crate) fn render_collected(
     collected: CollectedOutput,
     max_tokens: usize,

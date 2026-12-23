@@ -10,7 +10,7 @@
   const reflectGet = Reflect.get;
 
   // Reject resizable ArrayBuffers (`maxByteLength`) and oversized single ArrayBuffer/TypedArray
-  // allocations (> 64 MiB) with a clean catchable RangeError across both V8 and V8.
+  // allocations (> 64 MiB) with a clean catchable RangeError in V8.
   const MAX_AB_BYTES = 64 * 1024 * 1024;
   const NativeArrayBuffer = globalThis.ArrayBuffer;
   const NativeDataView = globalThis.DataView;
@@ -150,8 +150,7 @@
   defineLocked(globalThis, "ArrayBuffer", GuardedArrayBuffer);
 
   // Guard single-allocation TypedArrays (> 64 MiB) so V8 surfaces a clean catchable
-  // RangeError identical to V8's BoundedArrayBufferAllocator (cumulative allocations remain
-  // enforced by the native C/V8 memory ceiling).
+  // RangeError before hitting the BoundedArrayBufferAllocator memory ceiling.
   function guardTypedArray(taName) {
     const NativeTA = globalThis[taName];
     if (typeof NativeTA !== "function") return;

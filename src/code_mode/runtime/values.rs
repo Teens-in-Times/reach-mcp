@@ -142,24 +142,28 @@ v8_cb!(pub(super) content_callback(scope, args, _retval) {
             let Some(remain) = scope.get_slot_mut::<RuntimeState>().and_then(|s| s.host.take_text_budget()) else {
                 return;
             };
-            tc!(tc = scope);
-            let Some(k) = v8::String::new(&tc, "text") else {
-                return;
+            let extracted = {
+                tc!(tc = scope);
+                let Some(k) = v8::String::new(&tc, "text") else {
+                    return;
+                };
+                let val = obj.get(&tc, k.into());
+                if tc.has_terminated() || !tc.can_continue() {
+                    tc.rethrow();
+                    return;
+                }
+                if tc.has_caught() {
+                    Err(extract_catch!(tc))
+                } else if let Some(s) = val.and_then(|v| v8::Local::<v8::String>::try_from(v).ok()) {
+                    Ok(copy_v8_string_truncated(&mut tc, s, remain))
+                } else {
+                    Err(host_bridge::CONTENT_TEXT_ERROR.to_string())
+                }
             };
-            let val = obj.get(&tc, k.into());
-            if tc.has_terminated() || !tc.can_continue() {
-                tc.rethrow();
-                return;
-            }
-            if tc.has_caught() {
-                let err = extract_catch!(tc);
-                return throw_error(&mut tc, &err);
-            }
-            if let Some(s) = val.and_then(|v| v8::Local::<v8::String>::try_from(v).ok()) {
-                let (text, cut) = copy_v8_string_truncated(&mut tc, s, remain);
-                emit_text(&mut tc, text, cut);
-            } else {
-                throw_error(&mut tc, host_bridge::CONTENT_TEXT_ERROR);
+            match extracted {
+                Ok((text, cut)) => emit_text(scope, text, cut),
+                Err(e) if !e.is_empty() => throw_error(scope, &e),
+                Err(_) => {}
             }
         }
         "image" => match parse_image_object(scope, obj) {

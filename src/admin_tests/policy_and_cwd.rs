@@ -68,6 +68,7 @@ async fn admin_default_yolo_path_modes_prompt_mode_hot_update_and_rotate() {
     assert_eq!(s, 200);
     assert_eq!(state["server_mode"], "auto");
     assert_eq!(state["effective_mode"], "code");
+    assert_eq!(state["js_engine"], "v8");
     assert!(state["host_label"].as_str().is_some_and(|s| !s.is_empty()));
     let client_row = state["clients"]
         .as_array()

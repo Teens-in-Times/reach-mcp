@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const PROD_LINE_BUDGET: usize = 850;
+const PROD_LINE_BUDGET: usize = 700;
 
 /// Legacy files temporarily allowed above `PROD_LINE_BUDGET`.
 /// Each entry stores `(path_relative_to_src, max_allowed_prod_lines)`.

@@ -420,12 +420,23 @@ fn syntax(
         .or_else(|| s.get("anyOf"))
         .and_then(Value::as_array)
     {
-        return variants
+        let mut saw_null = false;
+        let parts: Vec<String> = variants
             .iter()
-            .filter(|v| v.get("type").and_then(Value::as_str) != Some("null"))
+            .filter(|v| {
+                if v.get("type").and_then(Value::as_str) == Some("null") {
+                    saw_null = true;
+                    false
+                } else {
+                    true
+                }
+            })
             .map(|v| syntax(v, root, depth + 1, visiting, remaining_refs))
-            .collect::<Vec<_>>()
-            .join("|");
+            .collect();
+        if parts.is_empty() {
+            return if saw_null { "null" } else { "value" }.into();
+        }
+        return parts.join("|");
     }
     let kind = s
         .get("type")

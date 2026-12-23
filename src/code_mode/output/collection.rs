@@ -417,12 +417,28 @@ impl BoundedOutput {
     pub(crate) fn push(&mut self, item: OutputItem) {
         if let Err(loss) = self.media.admit(&item) {
             self.push_retained(RetainedItem::Gap(loss));
-            if let Retention::HeadTail(split) = &mut self.state
-                && let Some(slot) = split.tail.back_mut()
-                && matches!(slot, RetainedItem::Gap(omitted) if *omitted == loss)
-                && self.media.admit(&item).is_ok()
-            {
-                *slot = RetainedItem::retain(item);
+            if let Retention::HeadTail(split) = &mut self.state {
+                let can_retry = matches!(
+                    split.tail.back(),
+                    Some(RetainedItem::Gap(omitted))
+                        if omitted.text_bytes >= loss.text_bytes
+                            && omitted.text_items >= loss.text_items
+                            && omitted.image_items >= loss.image_items
+                );
+                if can_retry && self.media.admit(&item).is_ok() {
+                    let drop_gap = if let Some(RetainedItem::Gap(omitted)) = split.tail.back_mut() {
+                        omitted.text_bytes -= loss.text_bytes;
+                        omitted.text_items -= loss.text_items;
+                        omitted.image_items -= loss.image_items;
+                        omitted.is_empty()
+                    } else {
+                        false
+                    };
+                    if drop_gap {
+                        split.tail.pop_back();
+                    }
+                    self.push_retained(RetainedItem::retain(item));
+                }
             }
             return;
         }

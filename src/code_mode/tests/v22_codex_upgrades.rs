@@ -413,3 +413,57 @@ async fn v8_runtime_reentrant_exit_guards_null_proto_iterator_and_streaming_head
 
     cm.shutdown();
 }
+
+#[test]
+fn ts_renderer_control_char_const_respects_6x_escape_budget() {
+    let ctrl = "\u{0001}".repeat(12_000);
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "big_ctrl": { "const": ctrl }
+        }
+    });
+    let rendered = format_signature_for_test("ctrl_test", &schema, false);
+    assert!(
+        rendered.contains("big_ctrl?:any"),
+        "control-char const exceeding 6x budget must degrade to any: {rendered}"
+    );
+}
+
+#[tokio::test]
+async fn v8_content_text_non_string_throws_catchable_type_error() {
+    let env = TestEnv::new();
+    let cm = &env.hand.code_mode;
+    let principal = env.issue("u1", &["read"]);
+    let res = cm
+        .execute(
+            Arc::new(env.hand.clone()),
+            principal,
+            false,
+            ExecArgs {
+                code: r#"
+                    let caught = "none";
+                    try {
+                        content({ type: "text", text: 123 });
+                    } catch (e) {
+                        caught = String(e);
+                    }
+                    return caught;
+                "#
+                .to_string(),
+                yield_ms: Some(5_000),
+                max_output_tokens: None,
+                cwd: None,
+                inputs: Default::default(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status, CellStatus::Completed);
+    let (out, _) = res.render();
+    assert!(
+        out.contains("text ContentBlock requires string"),
+        "expected catchable TypeError from content({{type:'text', text:123}}), got: {out}"
+    );
+    cm.shutdown();
+}

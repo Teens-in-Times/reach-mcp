@@ -349,7 +349,10 @@ impl RenderState {
 
 /// Conservative upper bound on `Value::to_string()` byte length so adversarial `const`/`enum`
 /// literals never allocate beyond the remaining work state.
-fn json_literal_upper_bound(value: &Value, remaining: usize) -> Option<usize> {
+fn json_literal_upper_bound(value: &Value, remaining: usize, depth: usize) -> Option<usize> {
+    if depth > 32 {
+        return None;
+    }
     match value {
         Value::Null => (4 <= remaining).then_some(4),
         Value::Bool(b) => {
@@ -371,7 +374,7 @@ fn json_literal_upper_bound(value: &Value, remaining: usize) -> Option<usize> {
                 return None;
             }
             for item in items {
-                let n = json_literal_upper_bound(item, remaining.saturating_sub(total))?;
+                let n = json_literal_upper_bound(item, remaining.saturating_sub(total), depth + 1)?;
                 total = total.saturating_add(n).saturating_add(1);
                 if total > remaining {
                     return None;
@@ -390,7 +393,7 @@ fn json_literal_upper_bound(value: &Value, remaining: usize) -> Option<usize> {
                 if total > remaining {
                     return None;
                 }
-                let vb = json_literal_upper_bound(v, remaining.saturating_sub(total))?;
+                let vb = json_literal_upper_bound(v, remaining.saturating_sub(total), depth + 1)?;
                 total = total.saturating_add(vb).saturating_add(1);
                 if total > remaining {
                     return None;
@@ -520,10 +523,10 @@ fn render_ts_type(
     }
     if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
         if let Some(raw_ptr) = reference.strip_prefix('#') {
-            if !state.consume_ref() || !state.visiting.insert(reference.to_string()) {
+            let decoded = percent_decode_uri_fragment(raw_ptr);
+            if !state.consume_ref() || !state.visiting.insert(decoded.clone()) {
                 return "any".to_string();
             }
-            let decoded = percent_decode_uri_fragment(raw_ptr);
             let target = if decoded.is_empty() {
                 Some(root)
             } else {
@@ -532,13 +535,13 @@ fn render_ts_type(
             let rendered = target
                 .map(|t| render_ts_type(t, root, depth, state, use_aliases))
                 .unwrap_or_else(|| "any".to_string());
-            state.visiting.remove(reference);
+            state.visiting.remove(&decoded);
             return rendered;
         }
         return "any".to_string();
     }
     if let Some(c) = schema.get("const") {
-        let Some(bound) = json_literal_upper_bound(c, state.remaining_work_bytes) else {
+        let Some(bound) = json_literal_upper_bound(c, state.remaining_work_bytes, 0) else {
             return "any".to_string();
         };
         if !state.consume_work(bound) {
@@ -552,7 +555,7 @@ fn render_ts_type(
         }
         let mut parts = Vec::with_capacity(values.len());
         for v in values {
-            let Some(bound) = json_literal_upper_bound(v, state.remaining_work_bytes) else {
+            let Some(bound) = json_literal_upper_bound(v, state.remaining_work_bytes, 0) else {
                 return "any".to_string();
             };
             if !state.consume_work(bound + 1) {

@@ -154,23 +154,8 @@ fn spawn_worker_stdin_thread(
                     }
                     Ok(Some((ParentMsg::Terminate { cell_seq }, _))) => {
                         let mut c = lock_or_recover(&in_ctrl);
-                        if let Some(target_seq) = cell_seq
-                            && !c
-                                .command_tx
-                                .as_ref()
-                                .is_some_and(|(active_seq, _)| *active_seq == target_seq)
-                        {
+                        if !apply_terminate_control(&mut c, cell_seq) {
                             continue;
-                        }
-                        c.shutdown = true;
-                        if let Some(f) = c.terminated.as_ref() {
-                            f.store(true, Ordering::SeqCst);
-                        }
-                        if let Some(h) = c.isolate_handle.as_ref() {
-                            h.terminate_execution();
-                        }
-                        if let Some((_, tx)) = c.command_tx.as_ref() {
-                            let _ = tx.send(RuntimeCommand::Terminate);
                         }
                         break;
                     }
@@ -475,4 +460,65 @@ pub fn run_worker() -> Result<()> {
 
     // Exit immediately so the stdin reader thread parked in read() cannot keep the worker alive.
     std::process::exit(0);
+}
+
+fn apply_terminate_control(c: &mut ActiveCellCtrl, cell_seq: Option<u64>) -> bool {
+    if let Some(target_seq) = cell_seq
+        && !c
+            .command_tx
+            .as_ref()
+            .is_some_and(|(active_seq, _)| *active_seq == target_seq)
+    {
+        return false;
+    }
+    c.shutdown = true;
+    if let Some(f) = c.terminated.as_ref() {
+        f.store(true, Ordering::SeqCst);
+    }
+    if let Some(h) = c.isolate_handle.as_ref() {
+        h.terminate_execution();
+    }
+    if let Some((_, tx)) = c.command_tx.as_ref() {
+        let _ = tx.send(RuntimeCommand::Terminate);
+    }
+    true
+}
+
+#[cfg(test)]
+mod terminate_control_tests {
+    use super::*;
+
+    #[test]
+    fn targeted_terminate_is_fail_closed_when_idle_or_mismatched() {
+        let (tx, rx) = std_mpsc::channel();
+        let term = Arc::new(AtomicBool::new(false));
+        let mut idle = ActiveCellCtrl {
+            command_tx: None,
+            isolate_handle: None,
+            terminated: Some(Arc::clone(&term)),
+            shutdown: false,
+        };
+        assert!(!apply_terminate_control(&mut idle, Some(5)));
+        assert!(!idle.shutdown);
+        assert!(!term.load(Ordering::SeqCst));
+
+        idle.command_tx = Some((7, tx));
+        assert!(!apply_terminate_control(&mut idle, Some(5)));
+        assert!(!idle.shutdown);
+        assert!(rx.try_recv().is_err());
+
+        assert!(apply_terminate_control(&mut idle, Some(7)));
+        assert!(idle.shutdown);
+        assert!(term.load(Ordering::SeqCst));
+        assert!(matches!(rx.try_recv(), Ok(RuntimeCommand::Terminate)));
+
+        let mut global = ActiveCellCtrl {
+            command_tx: None,
+            isolate_handle: None,
+            terminated: None,
+            shutdown: false,
+        };
+        assert!(apply_terminate_control(&mut global, None));
+        assert!(global.shutdown);
+    }
 }

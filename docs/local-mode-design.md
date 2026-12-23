@@ -46,7 +46,7 @@ Options:
   --scopes <SCOPES>         Comma-separated scopes (default: `read,write,exec,tasks`).
   --read-only               Shorthand for `--scopes read` (exposes only `Explore` + `Wait`).
   --no-shell                Shorthand for `--scopes read,write,tasks` (ideal when IDE already provides a terminal).
-  --js-engine <ENGINE>      Code Mode JS runtime: `quickjs` (default) or `v8`.
+  --js-engine <ENGINE>      Code Mode JS runtime: `v8` (default; legacy `quickjs` alias maps to `v8`).
   --shell <SHELL>           Shell override: `auto` (default), `pwsh`, `powershell`, `cmd`, `bash`.
   --shared                  Attach to / auto-start a single per-user shared local Hub over Named Pipe / UDS.
   --state-dir <DIR>         Persist tasks & recovery journal to an explicit directory instead of ephemeral temp state.
@@ -90,10 +90,10 @@ Options:
                     │                │ Unix: $XDG_RUNTIME_DIR/reach-local.sock (0600)
                     ▼                ▼
        In-process `Hand`         ┌───────────────────────────────────────┐
-       · V8 (~0.3ms,     │    Single Per-User Reach Local Hub    │
-         ~10–15 MB RAM, 0 pool)  │  · Shared SnapshotCache & AST Cache   │
-       · Or lazy V8 (0 idle at   │  · Shared lazy JS / Pwsh pools        │
-         boot, 1 warm on demand) │  · Strict per-connection Principal,   │
+       · Lazy V8 WorkerPool      │    Single Per-User Reach Local Hub    │
+         (0 idle at boot,        │  · Shared SnapshotCache & AST Cache   │
+         1 warm on demand)       │  · Shared lazy JS / Pwsh pools        │
+                                 │  · Strict per-connection Principal,   │
        · Ephemeral temp state    │    roots, scopes & store() isolation  │
          cleaned on EOF          │  · Ref-counted: exits 5 min after     │
                                  │    last client disconnects            │
@@ -104,8 +104,7 @@ Options:
 
 - **Best for**: 1–3 local windows, simplest deployment, zero background daemon state.
 - **Engine defaults**:
-  - `--js-engine v8` (default): in-process V8 with hard `64 MiB` allocator cap and interrupt handler. **1 OS process, 0 worker subprocesses, 0 `conhost.exe`, ~10–15 MB RAM, < 10 ms MCP startup.**
-  - `--js-engine v8`: lazy `WorkerPool` starting with `min_idle = 0` (spawns 1 `DETACHED_PROCESS` worker only upon first `Explore`/`Exec`, evicts back to `0` after 90s idle).
+  - `--js-engine v8` (default): lazy `WorkerPool` starting with `min_idle = 0` (spawns 1 `DETACHED_PROCESS` isolated V8 worker only upon first `Explore`/`Exec`, with hard `64 MiB` V8 allocator cap and 384 MiB Job Object ceiling, evicting back to `0` after 90s idle).
 - **Shell pool**: `PwshPool` strictly lazy (`0` at startup, evicted after 60–90s idle).
 - **State**: Ephemeral directory `%TEMP%\reach-local-<pid>-<rand>` (or in-memory ring for short-lived tasks), deleted on clean shutdown; optional `--state-dir` enables persistent recovery across restarts.
 
