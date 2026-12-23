@@ -1,4 +1,4 @@
-# Reach v2.1.3 Architecture
+# Reach v2.1.4 Architecture
 
 Reach is a standalone Rust MCP server with independent HTTP, file mutation, AST
 analysis, command execution, persistent process/PTY, token-throttling, and
