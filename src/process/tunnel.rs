@@ -79,8 +79,26 @@ fn is_windows_drive_path(token: &str) -> bool {
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
 }
 
+fn is_unc_path(token: &str) -> bool {
+    if let Some(rest) = token.strip_prefix("\\\\") {
+        let mut parts = rest.split('\\');
+        return parts.next().is_some_and(|s| !s.is_empty())
+            && parts.next().is_some_and(|s| !s.is_empty());
+    }
+    if let Some(rest) = token.strip_prefix("//") {
+        let mut parts = rest.split('/');
+        return parts.next().is_some_and(|s| !s.is_empty())
+            && parts.next().is_some_and(|s| !s.is_empty());
+    }
+    false
+}
+
 fn is_unix_abs_path(token: &str) -> bool {
     token.len() > 1 && token.starts_with('/') && !token.starts_with("//")
+}
+
+fn is_path_like(token: &str) -> bool {
+    is_windows_drive_path(token) || is_unc_path(token) || is_unix_abs_path(token)
 }
 
 fn is_user_at_host(token: &str) -> bool {
@@ -95,15 +113,71 @@ fn is_user_at_host(token: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
         && host
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '[' | ']'))
+}
+
+fn redact_quoted_paths(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len());
+    let mut chars = msg.char_indices().peekable();
+    while let Some((start, ch)) = chars.next() {
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            let mut end_idx = None;
+            for (idx, c) in chars.by_ref() {
+                if c == quote {
+                    end_idx = Some(idx);
+                    break;
+                }
+            }
+            if let Some(end) = end_idx {
+                let inner = &msg[start + 1..end];
+                if is_path_like(inner) {
+                    out.push(quote);
+                    out.push_str("<path>");
+                    out.push(quote);
+                } else {
+                    out.push_str(&msg[start..=end]);
+                }
+            } else {
+                out.push_str(&msg[start..]);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn sanitize_token_core(core: &str) -> std::borrow::Cow<'_, str> {
+    if is_path_like(core) {
+        return std::borrow::Cow::Borrowed("<path>");
+    }
+    if is_user_at_host(core) {
+        return std::borrow::Cow::Borrowed("<redacted>");
+    }
+    if let Some((lhs, rhs)) = core.split_once('=') {
+        if is_path_like(rhs) {
+            return std::borrow::Cow::Owned(format!("{lhs}=<path>"));
+        }
+        if is_user_at_host(rhs) {
+            return std::borrow::Cow::Owned(format!("{lhs}=<redacted>"));
+        }
+    }
+    if core.starts_with('-')
+        && core.len() > 2
+        && core.as_bytes()[1].is_ascii_alphabetic()
+        && is_path_like(&core[2..])
+    {
+        return std::borrow::Cow::Owned(format!("{}<path>", &core[..2]));
+    }
+    std::borrow::Cow::Borrowed(core)
 }
 
 fn sanitize_tunnel_error(msg: &str) -> String {
-    let mut out = String::with_capacity(msg.len().min(240));
-    for (i, word) in msg.split_whitespace().enumerate() {
-        if i > 0 {
-            out.push(' ');
-        }
+    let pre = redact_quoted_paths(msg);
+    let mut out = String::with_capacity(pre.len().min(240));
+    let mut prev_was_path = false;
+    for (i, word) in pre.split_whitespace().enumerate() {
         let prefix_len = word
             .find(|c: char| !matches!(c, '(' | '[' | '{' | '"' | '\''))
             .unwrap_or(word.len());
@@ -115,17 +189,31 @@ fn sanitize_tunnel_error(msg: &str) -> String {
         let (prefix, rest) = word.split_at(prefix_len);
         let core_end = suffix_start.saturating_sub(prefix_len).min(rest.len());
         let (core, suffix) = rest.split_at(core_end);
+        // Preserve trailing `]` when part of IPv6 `user@[::1]`.
+        let (core, suffix) = if core.contains("@[") && suffix.starts_with(']') {
+            (&rest[..core_end + 1], &rest[core_end + 1..])
+        } else {
+            (core, suffix)
+        };
         let core_no_dot = core.trim_end_matches('.');
         let trail_dots = &core[core_no_dot.len()..];
-        let replacement = if is_windows_drive_path(core_no_dot) || is_unix_abs_path(core_no_dot) {
-            "<path>"
-        } else if is_user_at_host(core_no_dot) {
-            "<redacted>"
-        } else {
-            core_no_dot
-        };
+        // Collapse unquoted space-containing path continuations like `C:\Program Files\...`.
+        if prev_was_path
+            && prefix.is_empty()
+            && (core_no_dot.contains('/') || core_no_dot.contains('\\'))
+        {
+            out.push_str(trail_dots);
+            out.push_str(suffix);
+            prev_was_path = suffix.is_empty();
+            continue;
+        }
+        if i > 0 {
+            out.push(' ');
+        }
+        let replacement = sanitize_token_core(core_no_dot);
+        prev_was_path = replacement.ends_with("<path>") && suffix.is_empty();
         out.push_str(prefix);
-        out.push_str(replacement);
+        out.push_str(&replacement);
         out.push_str(trail_dots);
         out.push_str(suffix);
     }
@@ -496,5 +584,18 @@ mod tests {
         let snap = status.snapshot();
         assert_eq!(snap.last_error_kind, None);
         assert_eq!(snap.last_error, None);
+    }
+
+    #[test]
+    fn sanitizes_unc_glued_quoted_and_ipv6() {
+        let san = sanitize_tunnel_error(
+            r#"IdentityFile=/home/alice/.ssh/id_rsa \\filesrv\share\key "C:\Program Files\OpenSSH\id_ed25519" alice@[::1]"#,
+        );
+        assert!(!san.contains("/home/alice"), "got: {san}");
+        assert!(!san.contains("filesrv"), "got: {san}");
+        assert!(!san.contains("Program Files"), "got: {san}");
+        assert!(!san.contains("alice@[::1]"), "got: {san}");
+        assert!(san.contains("IdentityFile=<path>"), "got: {san}");
+        assert!(san.contains("<redacted>"), "got: {san}");
     }
 }

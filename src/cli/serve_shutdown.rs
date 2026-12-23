@@ -87,6 +87,68 @@ pub(crate) fn read_shutdown_request_pid(path: &Path) -> io::Result<Option<u32>> 
 
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const O_NONBLOCK: i32 = 0x800;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        const O_NONBLOCK: i32 = 0x4;
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )))]
+        const O_NONBLOCK: i32 = 0;
+
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "aarch64", target_arch = "arm")
+        ))]
+        const O_NOFOLLOW: i32 = 0x10000;
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            not(any(target_arch = "aarch64", target_arch = "arm"))
+        ))]
+        const O_NOFOLLOW: i32 = 0x20000;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        const O_NOFOLLOW: i32 = 0x100;
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )))]
+        const O_NOFOLLOW: i32 = 0;
+
+        let flags = O_NOFOLLOW | O_NONBLOCK;
+        if flags != 0 {
+            opts.custom_flags(flags);
+        }
+    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -101,8 +163,14 @@ pub(crate) fn read_shutdown_request_pid(path: &Path) -> io::Result<Option<u32>> 
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) if is_transient_share_or_lock_err(&e) => return Ok(None),
+        #[cfg(unix)]
+        Err(e) if matches!(e.raw_os_error(), Some(40 | 62)) => return Ok(None),
         Err(e) => return Err(e),
     };
+    #[cfg(unix)]
+    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return Ok(None);
+    }
 
     #[cfg(windows)]
     {
@@ -119,12 +187,15 @@ pub(crate) fn read_shutdown_request_pid(path: &Path) -> io::Result<Option<u32>> 
         }
     }
 
-    let mut buf = Vec::with_capacity(MAX_SHUTDOWN_REQ_BYTES as usize);
-    if let Err(e) = file.take(MAX_SHUTDOWN_REQ_BYTES).read_to_end(&mut buf) {
+    let mut buf = Vec::with_capacity((MAX_SHUTDOWN_REQ_BYTES + 1) as usize);
+    if let Err(e) = file.take(MAX_SHUTDOWN_REQ_BYTES + 1).read_to_end(&mut buf) {
         if is_transient_share_or_lock_err(&e) || e.kind() == io::ErrorKind::NotFound {
             return Ok(None);
         }
         return Err(e);
+    }
+    if buf.len() > MAX_SHUTDOWN_REQ_BYTES as usize {
+        return Ok(None);
     }
     let parsed = std::str::from_utf8(&buf)
         .ok()
@@ -162,7 +233,13 @@ pub(crate) fn spawn_shutdown_req_watcher(
             tokio::select! {
                 _ = stop.cancelled() => break,
                 _ = interval.tick() => {
-                    if check_and_consume_shutdown_request(&state_dir, expected_pid) {
+                    let dir = state_dir.clone();
+                    let triggered = tokio::task::spawn_blocking(move || {
+                        check_and_consume_shutdown_request(&dir, expected_pid)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if triggered {
                         stop.cancel();
                         break;
                     }
@@ -201,6 +278,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = shutdown_req_path(dir.path());
         fs::write(&path, "12345678901234567890\n").expect("write oversized");
+        assert_eq!(read_shutdown_request_pid(&path).expect("read"), None);
+
+        fs::write(&path, "1234            extra_bytes_beyond_limit\n").expect("write padded");
         assert_eq!(read_shutdown_request_pid(&path).expect("read"), None);
         assert!(!check_and_consume_shutdown_request(dir.path(), 1234));
 

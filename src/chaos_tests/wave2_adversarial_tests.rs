@@ -691,3 +691,89 @@ fn wave2_10_patch_fuzzy_preserves_original_context_bytes_and_edge_cases() {
         "a\nb\nc\n"
     );
 }
+
+#[test]
+fn wave2_r1_render_skips_empty_text_without_inflating_newlines() {
+    let collected = CollectedOutput {
+        items: vec![
+            OutputItem::Text {
+                text: String::new(),
+            },
+            OutputItem::Text {
+                text: "a".to_string(),
+            },
+            OutputItem::Text {
+                text: String::new(),
+            },
+            OutputItem::Text {
+                text: "b".to_string(),
+            },
+        ],
+        gaps: vec![],
+    };
+    let (items, truncated) = render_collected(collected, 2, false, None);
+    assert!(
+        !truncated,
+        "empty text items must not inflate byte budget: {items:?}"
+    );
+    let texts: Vec<&str> = items
+        .iter()
+        .filter_map(|i| match i {
+            OutputItem::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, vec!["a", "b"]);
+}
+
+#[tokio::test]
+async fn wave2_r1_guards_survive_throwing_to_string_tag_and_array_getter() {
+    let env = V8Env::new();
+    let cm = &env.hand.code_mode;
+    let principal = env.issue("wave2-r1-guards", &["read"]);
+    let code = r#"
+        const ta = new Uint8Array([1, 2, 3]);
+        Object.defineProperty(ta, Symbol.toStringTag, {
+            get() { throw new Error("boom-tag"); }
+        });
+        text(ta);
+        const arr = [];
+        Object.defineProperty(arr, 0, {
+            enumerable: true,
+            get() { throw new Error("boom-elem"); }
+        });
+        arr.length = 2;
+        arr[1] = 42n;
+        text(arr);
+    "#;
+    let out = cm
+        .execute(
+            Arc::new(env.hand.clone()),
+            principal,
+            false,
+            ExecArgs {
+                code: code.to_string(),
+                yield_ms: Some(5_000),
+                max_output_tokens: None,
+                cwd: None,
+                inputs: Default::default(),
+            },
+        )
+        .await
+        .expect("Exec must not crash on throwing toStringTag or array getter");
+    assert_eq!(out.status, CellStatus::Completed, "err={:?}", out.error);
+    let joined = out
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            OutputItem::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(joined.contains("TypedArray(3) [1, 2, 3]"), "got: {joined}");
+    assert!(
+        joined.contains("[Throws]") && joined.contains("42n"),
+        "got: {joined}"
+    );
+}

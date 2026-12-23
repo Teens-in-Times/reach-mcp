@@ -3,6 +3,130 @@
 //! Windows DACL construction and retry patterns adapted from `openai/codex` (Apache-2.0).
 use std::{fs, io, path::Path};
 
+#[cfg(unix)]
+const UNIX_O_NONBLOCK: i32 = {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        0x800
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x4
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+};
+
+#[cfg(unix)]
+const UNIX_O_NOFOLLOW: i32 = {
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "aarch64", target_arch = "arm")
+    ))]
+    {
+        0x10000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x100
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+};
+
+#[cfg(unix)]
+fn is_unix_eloop(err: &io::Error) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const ELOOP: i32 = 40;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    const ELOOP: i32 = 62;
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    const ELOOP: i32 = -1;
+    err.raw_os_error() == Some(ELOOP)
+}
+
+#[cfg(unix)]
+fn map_unix_open_err(err: io::Error) -> io::Error {
+    if is_unix_eloop(&err) {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Refusing to follow symbolic link",
+        )
+    } else {
+        err
+    }
+}
+
+#[cfg(unix)]
+fn verify_unix_regular_file(file: &fs::File) -> io::Result<()> {
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Target path is not a regular file",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 fn win32_bool(ok: i32) -> io::Result<()> {
     if ok == 0 {
@@ -26,7 +150,7 @@ impl Drop for HandleGuard {
 }
 
 #[cfg(windows)]
-fn verify_not_reparse_point(handle: windows_sys::Win32::Foundation::HANDLE) -> io::Result<()> {
+fn verify_not_reparse_point(handle: windows_sys::Win32::Foundation::HANDLE) -> io::Result<u32> {
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
     };
@@ -39,7 +163,7 @@ fn verify_not_reparse_point(handle: windows_sys::Win32::Foundation::HANDLE) -> i
             "Refusing to operate on a reparse point",
         ));
     }
-    Ok(())
+    Ok(info.dwFileAttributes)
 }
 
 #[cfg(windows)]
@@ -215,9 +339,9 @@ fn create_or_secure_private_dir_windows(path: &Path) -> io::Result<()> {
             PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
         },
         Storage::FileSystem::{
-            CreateDirectoryW, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS,
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-            OPEN_EXISTING, WRITE_DAC,
+            CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, OPEN_EXISTING, WRITE_DAC,
         },
     };
 
@@ -248,7 +372,7 @@ fn create_or_secure_private_dir_windows(path: &Path) -> io::Result<()> {
     let handle = unsafe {
         CreateFileW(
             path_w.as_ptr(),
-            WRITE_DAC,
+            WRITE_DAC | FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null(),
             OPEN_EXISTING,
@@ -260,7 +384,13 @@ fn create_or_secure_private_dir_windows(path: &Path) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     let _handle_guard = HandleGuard(handle);
-    verify_not_reparse_point(handle)?;
+    let attrs = verify_not_reparse_point(handle)?;
+    if (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Private directory target is not a directory",
+        ));
+    }
 
     let acl_ptr = acl_buf.as_ptr().cast::<ACL>();
     // `SetSecurityInfo` returns `WIN32_ERROR` (`u32`) where `0 == ERROR_SUCCESS`, not a BOOL.
@@ -385,34 +515,51 @@ pub(crate) fn open_append_private_file(path: &Path) -> io::Result<fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(path)
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).append(true).mode(0o600);
+        let flags = UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK;
+        if flags != 0 {
+            opts.custom_flags(flags);
+        }
+        let file = opts.open(path).map_err(map_unix_open_err)?;
+        verify_unix_regular_file(&file)?;
+        Ok(file)
     }
     #[cfg(windows)]
     {
         use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
         use windows_sys::Win32::Storage::FileSystem::{
-            FILE_APPEND_DATA, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FILE_APPEND_DATA, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
         };
-        match create_owner_only_file_windows(
-            path,
-            FILE_APPEND_DATA,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-        ) {
-            Ok(file) => Ok(file),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-                let file = fs::OpenOptions::new()
-                    .append(true)
+        let access = FILE_APPEND_DATA | FILE_READ_ATTRIBUTES;
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut backoff = std::time::Duration::from_millis(10);
+        loop {
+            let attempt = match create_owner_only_file_windows(path, access, share) {
+                Ok(file) => Ok(file),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => fs::OpenOptions::new()
+                    .access_mode(access)
                     .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-                    .open(path)?;
-                verify_not_reparse_point(file.as_raw_handle())?;
-                Ok(file)
+                    .share_mode(share)
+                    .open(path),
+                Err(err) => Err(err),
+            };
+            match attempt {
+                Ok(file) => {
+                    verify_not_reparse_point(file.as_raw_handle())?;
+                    return Ok(file);
+                }
+                Err(e)
+                    if is_retryable_windows_open_err(&e)
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(std::time::Duration::from_millis(100));
+                }
+                Err(e) => return Err(e),
             }
-            Err(err) => Err(err),
         }
     }
     #[cfg(not(any(unix, windows)))]
@@ -521,8 +668,20 @@ pub fn acquire_file_lock(path: &Path, busy_context: &'static str) -> anyhow::Res
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
+            let flags = UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK;
+            if flags != 0 {
+                opts.custom_flags(flags);
+            }
         }
-        opts.open(&lock_path)?
+        #[cfg(unix)]
+        let f = {
+            let f = opts.open(&lock_path).map_err(map_unix_open_err)?;
+            verify_unix_regular_file(&f)?;
+            f
+        };
+        #[cfg(not(unix))]
+        let f = opts.open(&lock_path)?;
+        f
     };
     let mut backoff = std::time::Duration::from_millis(10);
     loop {

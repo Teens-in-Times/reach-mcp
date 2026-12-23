@@ -172,7 +172,7 @@ fn decode_and_resize(
     Ok((processed, did_resize))
 }
 
-fn reencode_image(processed: DynamicImage) -> Option<(Vec<u8>, &'static str)> {
+fn reencode_image(processed: DynamicImage) -> std::result::Result<(Vec<u8>, &'static str), String> {
     let has_alpha = processed.color().has_alpha()
         && match processed.as_rgba8() {
             Some(rgba) => rgba.pixels().any(|p| p[3] < 255),
@@ -182,15 +182,16 @@ fn reencode_image(processed: DynamicImage) -> Option<(Vec<u8>, &'static str)> {
     let mime = if has_alpha {
         processed
             .write_to(&mut Cursor::new(&mut encoded), ImageFormat::Png)
-            .ok()?;
+            .map_err(|e| format!("PNG encode error: {e}"))?;
         "image/png"
     } else {
         let rgb = processed.into_rgb8();
         let mut enc = JpegEncoder::new_with_quality(&mut encoded, 88);
-        enc.encode_image(&rgb).ok()?;
+        enc.encode_image(&rgb)
+            .map_err(|e| format!("JPEG encode error: {e}"))?;
         "image/jpeg"
     };
-    Some((encoded, mime))
+    Ok((encoded, mime))
 }
 
 #[cfg(test)]
@@ -274,29 +275,24 @@ pub fn load_bytes_with_options(path: PathBuf, raw: Vec<u8>, opts: Options) -> Re
         let (processed, need_resize_after_orient) =
             run_decoder_guarded(|| decode_and_resize(&out_bytes, opts).map_err(Failure::invalid))?;
         let (nw, nh) = processed.dimensions();
-        match run_decoder_guarded(|| Ok(reencode_image(processed)))? {
-            Some((encoded, cmime))
-                if need_resize
-                    || need_resize_after_orient
-                    || out_bytes.len() > MAX_WIRE_BYTES
-                    || encoded.len() < out_bytes.len() =>
-            {
-                let dims_changed = (nw, nh) != (ow, oh);
-                if dims_changed {
-                    original_width = Some(ow);
-                    original_height = Some(oh);
-                    resized = true;
-                }
-                width = Some(nw);
-                height = Some(nh);
-                out_bytes = encoded;
-                out_mime = cmime.to_owned();
-                reencoded = true;
+        let (encoded, cmime) =
+            run_decoder_guarded(|| reencode_image(processed).map_err(Failure::invalid))?;
+        if need_resize
+            || need_resize_after_orient
+            || out_bytes.len() > MAX_WIRE_BYTES
+            || encoded.len() < out_bytes.len()
+        {
+            let dims_changed = (nw, nh) != (ow, oh);
+            if dims_changed {
+                original_width = Some(ow);
+                original_height = Some(oh);
+                resized = true;
             }
-            None if must_reencode => {
-                return Err(Failure::invalid("Failed to re-encode resized image"));
-            }
-            _ => {}
+            width = Some(nw);
+            height = Some(nh);
+            out_bytes = encoded;
+            out_mime = cmime.to_owned();
+            reencoded = true;
         }
     }
 

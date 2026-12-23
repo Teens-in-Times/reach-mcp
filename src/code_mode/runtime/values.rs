@@ -542,9 +542,8 @@ pub(super) fn value_to_error_text(
     let Ok(mut current_obj) = v8::Local::<v8::Object>::try_from(val) else {
         return out;
     };
-    let mut visited = [0i32; MAX_ERROR_CAUSE_DEPTH + 1];
-    visited[0] = current_obj.get_identity_hash().get();
-    let mut visited_len = 1usize;
+    let mut visited: Vec<v8::Local<'_, v8::Value>> = Vec::with_capacity(MAX_ERROR_CAUSE_DEPTH + 1);
+    visited.push(current_obj.into());
 
     for _ in 0..MAX_ERROR_CAUSE_DEPTH {
         if out.len() >= MAX_ERROR_TEXT_BYTES
@@ -574,18 +573,15 @@ pub(super) fn value_to_error_text(
         }
         let next_obj = v8::Local::<v8::Object>::try_from(cause_val).ok();
         if let Some(obj) = next_obj {
-            let hash = obj.get_identity_hash().get();
-            if visited[..visited_len].contains(&hash) {
+            let obj_val: v8::Local<'_, v8::Value> = obj.into();
+            if visited.iter().any(|seen| seen.same_value(obj_val)) {
                 let marker = "\n[cause: circular]";
                 if out.len() + marker.len() <= MAX_ERROR_TEXT_BYTES {
                     out.push_str(marker);
                 }
                 break;
             }
-            if visited_len < visited.len() {
-                visited[visited_len] = hash;
-                visited_len += 1;
-            }
+            visited.push(obj_val);
         }
         let prefix = "\nCaused by: ";
         let Some(remain) = MAX_ERROR_TEXT_BYTES.checked_sub(out.len() + prefix.len()) else {

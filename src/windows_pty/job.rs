@@ -249,8 +249,16 @@ impl Job {
                 };
                 if raw_member.is_null() {
                     let err = io::Error::last_os_error();
-                    if err.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                    let raw = err.raw_os_error();
+                    if raw == Some(ERROR_INVALID_PARAMETER as i32) {
                         exited_pids.insert(pid);
+                        continue;
+                    }
+                    if raw == Some(ERROR_ACCESS_DENIED as i32)
+                        || err.kind() == io::ErrorKind::PermissionDenied
+                    {
+                        // Process may already be exiting or protected; continue terminating
+                        // remaining members and let `TerminateJobObject` finish cleanup.
                         continue;
                     }
                     return Err(err);

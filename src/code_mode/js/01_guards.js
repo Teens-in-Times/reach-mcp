@@ -327,9 +327,20 @@
   const MAX_FMT_NODES = 64;
   const MAX_TA_PREVIEW = 8;
 
+  function safeObjectToString(v) {
+    try {
+      return apply(objectToString, v, []);
+    } catch {
+      return "[Object]";
+    }
+  }
+
   function formatTypedArraySummary(ta) {
-    const tag = apply(objectToString, ta, []);
-    const typeName = apply(strSlice, tag, [8, -1]);
+    const tag = safeObjectToString(ta);
+    const typeName =
+      typeof tag === "string" && tag.length > 9 && apply(strSlice, tag, [0, 8]) === "[object "
+        ? apply(strSlice, tag, [8, -1])
+        : "TypedArray";
     let len = 0;
     try {
       len = typedArrayLengthGetter ? apply(typedArrayLengthGetter, ta, []) : 0;
@@ -366,7 +377,7 @@
         return formatTypedArraySummary(val);
       }
       if (apply(setHas, seen, [val])) return "[Circular]";
-      if (depth >= MAX_FMT_DEPTH) return apply(objectToString, val, []);
+      if (depth >= MAX_FMT_DEPTH) return safeObjectToString(val);
       if (++nodes > MAX_FMT_NODES) return "[...]";
       apply(setAdd, seen, [val]);
       try {
@@ -375,7 +386,14 @@
           const limit = len < MAX_FMT_NODES ? len : MAX_FMT_NODES;
           const parts = setPrototypeOf([], null);
           for (let i = 0; i < limit; i++) {
-            parts[parts.length] = fmt(reflectGet(val, i, val), depth + 1);
+            let elem;
+            try {
+              elem = reflectGet(val, i, val);
+            } catch {
+              parts[parts.length] = "[Throws]";
+              continue;
+            }
+            parts[parts.length] = fmt(elem, depth + 1);
             if (nodes > MAX_FMT_NODES) break;
           }
           if (len > parts.length) parts[parts.length] = "...";
@@ -406,7 +424,7 @@
     try {
       return fmt(root, 0);
     } catch {
-      return apply(objectToString, root, []);
+      return safeObjectToString(root);
     }
   }
 
@@ -433,7 +451,13 @@
           allLean = false;
           break;
         }
-        const el = own(v, i);
+        let el;
+        try {
+          el = own(v, i);
+        } catch {
+          allLean = false;
+          break;
+        }
         const elFmt = el && typeof el === "object" ? apply(weakMapGet, leanFormatters, [el]) : undefined;
         if (typeof elFmt !== "function") {
           allLean = false;

@@ -261,7 +261,11 @@ pub(crate) fn render_collected(
         let mut rendered = Vec::with_capacity(placeholders.len());
         for ph in placeholders {
             match ph {
-                PlaceholderItem::Text(text) => rendered.push(OutputItem::Text { text }),
+                PlaceholderItem::Text(text) => {
+                    if !text.is_empty() {
+                        rendered.push(OutputItem::Text { text });
+                    }
+                }
                 PlaceholderItem::ImageMarker => {
                     if let Some(img) = img_iter.next() {
                         rendered.push(img);
@@ -292,25 +296,6 @@ pub(crate) fn render_collected(
         None => max_bytes,
     };
     let text_truncated = total_text_bytes > text_budget;
-    if !text_truncated {
-        let mut img_iter = kept_images.into_iter();
-        let mut rendered = Vec::with_capacity(placeholders.len());
-        for ph in placeholders {
-            match ph {
-                PlaceholderItem::Text(text) => rendered.push(OutputItem::Text { text }),
-                PlaceholderItem::ImageMarker => {
-                    if let Some(img) = img_iter.next() {
-                        rendered.push(img);
-                    }
-                }
-            }
-        }
-        let rendered = insert_loss_notices(rendered, remapped_gaps);
-        return (
-            rendered,
-            runtime_truncated || images_truncated || had_collector_gaps,
-        );
-    }
 
     let has_non_empty_text = placeholders
         .iter()
