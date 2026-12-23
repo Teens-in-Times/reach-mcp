@@ -436,6 +436,9 @@ impl BoundedOutput {
                     };
                     if drop_gap {
                         split.tail.pop_back();
+                        if matches!(split.tail.back(), Some(RetainedItem::Gap(_))) {
+                            split.adjacent_gaps = split.adjacent_gaps.saturating_sub(1);
+                        }
                     }
                     self.push_retained(RetainedItem::retain(item));
                 }

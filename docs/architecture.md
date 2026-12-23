@@ -58,7 +58,7 @@ headers/query parameters, empty values, null bytes, or invalid tokens:
 
 ## Token throttling, Spill-to-Store & transport stability
 
-- **Two-layer Lean Wire Format**: `src/format/` and `src/code_mode/output.rs` emit compact wire payloads using workspace-relative short POSIX paths to minimize token footprint.
+- **Two-layer Lean Wire Format**: `src/format/` and `src/code_mode/output/` emit compact wire payloads using workspace-relative short POSIX paths to minimize token footprint.
 - **Isolated 4-slot `_out_N` Spill-to-Store (`src/code_mode/store.rs`)**: Oversized tool/cell outputs and `shell(quiet: true)` streams spill into a per-credential FIFO ring (`MAX_SPILL_SLOTS = 4`, `MAX_SPILL_BYTES = 1 MiB`, `SPILL_TTL = 600s`) isolated from user `store()`/`load()` keys (which reject `_out_*`). `RuntimeCommand::InjectSpill` pushes freshly spilled `_out_N` entries into the currently executing cell so `load("_out_N")` works immediately in the same cell or later cells without re-running.
 - **SSH keep-alive & HTTP/1.1 `Connection: close`**: `src/process/tunnel.rs` runs OpenSSH `-R` tunnels with `TCPKeepAlive=yes`, `ServerAliveInterval=10`, `ServerAliveCountMax=4`, `ConnectTimeout=8`, `ExitOnForwardFailure=yes`, and `Compression=no`. In `src/http/middleware.rs`, remote `/mcp` responses over HTTP/1.1 (`config.ssh.is_some()` or effective mode `remote`) set `Connection: close` (never on HTTP/2 per RFC 9113) to prevent stale idle socket reuse after multi-minute thinking pauses.
 
@@ -140,7 +140,7 @@ OS sandbox; untrusted execution requires separate OS users, containers, or VMs.
 
 ## CI & architecture fitness gates
 
-- `tests/arch_fitness.rs`: enforces acyclic top-level module DAG, production line budgets (`PROD_LINE_BUDGET = 850` for `.rs` and `src/code_mode/js/*.js`, `LEGACY_LINE_WHITELIST = &[]`, 0 production `.unwrap()` / `.unwrap_unchecked(` including `src/windows_pty`), no hardcoded `MUTATING_OR_EXEC_TOOLS` in `src/code_mode/js/03_tools.js`, and clean `src/windows_pty` dependency boundaries.
+- `tests/arch_fitness.rs`: enforces acyclic top-level module DAG, production line budgets (`PROD_LINE_BUDGET = 700` for `.rs` and `src/code_mode/js/*.js`, `LEGACY_LINE_WHITELIST = &[]`, 0 production `.unwrap()` / `.unwrap_unchecked(` including `src/windows_pty`), no hardcoded `MUTATING_OR_EXEC_TOOLS` in `src/code_mode/js/03_tools.js`, and clean `src/windows_pty` dependency boundaries.
 - `tests/v2_core_contract.rs`: verifies v2.0 static prompt byte budgets, 3/4-tool outer surfaces, `c_*`/`p_*` ID validation, dual-form `inputs`, Write OCC, Edit Dedent & atomic `files[]`, Read `diff`/`outline`/`metadata_only`, `shell`/`sh` alias, same-cell `_out_N` spill, and `proc_*` contracts.
 - `src/chaos_tests.rs` (`src/chaos_tests/*_tests.rs`): deterministic Rust chaos/property tests.
 - `scripts/test-helpers.mjs` & `scripts/test-helpers-chaos.mjs`: unit and chaos tests for `src/code_mode/js/*.js`.

@@ -383,22 +383,21 @@ fn syntax(
         return "value".into();
     }
     if let Some(raw_ref) = s.get("$ref").and_then(Value::as_str) {
-        if let Some(ptr) = raw_ref.strip_prefix('#')
-            && *remaining_refs > 0
-            && visiting.insert(raw_ref.to_string())
-        {
-            *remaining_refs -= 1;
+        if let Some(ptr) = raw_ref.strip_prefix('#') {
             let decoded = percent_decode_fragment(ptr);
-            let target = if decoded.is_empty() {
-                Some(root)
-            } else {
-                root.pointer(&decoded)
-            };
-            let out = target
-                .map(|r| syntax(r, root, depth + 1, visiting, remaining_refs))
-                .unwrap_or_else(|| "value".into());
-            visiting.remove(raw_ref);
-            return out;
+            if *remaining_refs > 0 && visiting.insert(decoded.clone()) {
+                *remaining_refs -= 1;
+                let target = if decoded.is_empty() {
+                    Some(root)
+                } else {
+                    root.pointer(&decoded)
+                };
+                let out = target
+                    .map(|r| syntax(r, root, depth + 1, visiting, remaining_refs))
+                    .unwrap_or_else(|| "value".into());
+                visiting.remove(&decoded);
+                return out;
+            }
         }
         return "value".into();
     }

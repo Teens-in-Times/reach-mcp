@@ -104,7 +104,7 @@ Options:
 
 - **Best for**: 1–3 local windows, simplest deployment, zero background daemon state.
 - **Engine defaults**:
-  - `--js-engine v8` (default): lazy `WorkerPool` starting with `min_idle = 0` (spawns 1 `DETACHED_PROCESS` isolated V8 worker only upon first `Explore`/`Exec`, with hard `64 MiB` V8 allocator cap and 384 MiB Job Object ceiling, evicting back to `0` after 90s idle).
+  - `--js-engine v8` (default): lazy `WorkerPool` starting with `min_idle = 0` (spawns 1 `DETACHED_PROCESS` isolated V8 worker only upon first `Explore`/`Exec`, with `128 MiB` V8 heap + `64 MiB` ArrayBuffer cap and 384 MiB Job Object ceiling, evicting back to `0` after 90s idle).
 - **Shell pool**: `PwshPool` strictly lazy (`0` at startup, evicted after 60–90s idle).
 - **State**: Ephemeral directory `%TEMP%\reach-local-<pid>-<rand>` (or in-memory ring for short-lived tasks), deleted on clean shutdown; optional `--state-dir` enables persistent recovery across restarts.
 
