@@ -30,7 +30,10 @@ pub(super) const MAX_WORKER_REUSE_CELLS: usize = 32;
 
 #[cfg(test)]
 mod tests {
-    use super::protocol::{STATUS_BREAKPOINT, STATUS_NO_MEMORY, classify_worker_exit};
+    use super::protocol::{
+        ParentMsg, STATUS_BREAKPOINT, STATUS_NO_MEMORY, WorkerMsg, classify_worker_exit,
+        read_frame_with_buf, write_frame_buf,
+    };
 
     #[test]
     fn classify_worker_exit_prioritizes_oom_over_ipc_protocol_error() {
@@ -49,5 +52,53 @@ mod tests {
 
         let msg_proto = classify_worker_exit(Some(1), "normal stderr", Some("bad json"));
         assert!(msg_proto.contains("IPC protocol error"), "{msg_proto}");
+    }
+
+    #[test]
+    fn worker_protocol_tags_execution_frames_with_cell_seq_and_scoped_terminate() {
+        let mut wire = Vec::new();
+        let mut buf = Vec::new();
+        write_frame_buf(
+            &mut wire,
+            &mut buf,
+            &WorkerMsg::OutputText {
+                cell_seq: 42,
+                text: "ok".into(),
+            },
+        )
+        .expect("write OutputText");
+        write_frame_buf(
+            &mut wire,
+            &mut buf,
+            &WorkerMsg::Ready {
+                protocol: super::PROTOCOL_VERSION,
+                version: env!("CARGO_PKG_VERSION").into(),
+            },
+        )
+        .expect("write Ready");
+
+        let mut cursor = std::io::Cursor::new(wire);
+        let mut rbuf = Vec::new();
+        let (msg1, _) = read_frame_with_buf::<_, WorkerMsg>(&mut cursor, &mut rbuf, 1024)
+            .expect("read 1")
+            .expect("some 1");
+        assert_eq!(msg1.cell_seq(), Some(42));
+        let (msg2, _) = read_frame_with_buf::<_, WorkerMsg>(&mut cursor, &mut rbuf, 1024)
+            .expect("read 2")
+            .expect("some 2");
+        assert_eq!(msg2.cell_seq(), None);
+
+        let term_scoped = serde_json::to_string(&ParentMsg::Terminate { cell_seq: Some(99) })
+            .expect("serialize scoped terminate");
+        let parsed: ParentMsg = serde_json::from_str(&term_scoped).expect("deserialize");
+        assert!(matches!(
+            parsed,
+            ParentMsg::Terminate { cell_seq: Some(99) }
+        ));
+
+        let term_global = serde_json::to_string(&ParentMsg::Terminate { cell_seq: None })
+            .expect("serialize global terminate");
+        let parsed_g: ParentMsg = serde_json::from_str(&term_global).expect("deserialize");
+        assert!(matches!(parsed_g, ParentMsg::Terminate { cell_seq: None }));
     }
 }

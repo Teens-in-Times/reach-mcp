@@ -376,3 +376,12 @@ pub fn render_wait_description_for_surface(_surface: crate::types::ToolSurface) 
 #[cfg(test)]
 #[path = "../wire_ts_contract_tests.rs"]
 mod wire_ts_contract_tests;
+
+#[cfg(test)]
+pub(crate) fn format_signature_for_test(
+    js_name: &str,
+    schema: &serde_json::Value,
+    hoist_common: bool,
+) -> String {
+    ts_render::format_signature(None, js_name, schema, "any", hoist_common)
+}
