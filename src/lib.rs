@@ -21,6 +21,7 @@ pub(crate) mod patch;
 pub mod policy;
 pub mod process;
 pub(crate) mod results;
+pub(crate) mod sleep;
 pub mod terminal;
 pub(crate) mod terminal_output;
 pub mod types;

@@ -441,7 +441,8 @@ impl CodeMode {
         };
         let cell_lifetime = self.cell_lifetime();
         let finished_cell_ttl = self.finished_cell_ttl();
-        tokio::spawn(run_cell_actor(CellActorArgs {
+        let sleep_guard = crate::sleep::acquire();
+        let actor_args = CellActorArgs {
             cell_id: cell_id.clone(),
             hand,
             initial_principal: principal,
@@ -464,7 +465,11 @@ impl CodeMode {
             started_at,
             stores: Arc::clone(&self.stores),
             global_tool_slots: Arc::clone(&self.global_tool_slots),
-        }));
+        };
+        tokio::spawn(async move {
+            let _sleep_guard = sleep_guard;
+            run_cell_actor(actor_args).await;
+        });
         cell_guard.active = false;
 
         reply_rx.await.map_err(|_| {

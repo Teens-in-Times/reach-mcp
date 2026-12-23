@@ -6,7 +6,7 @@ use crate::auth::Principal;
 use anyhow::Result;
 use serde::Serialize;
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{BufWriter, Write},
     path::{Path, PathBuf},
     sync::{
@@ -77,14 +77,7 @@ impl Writer {
     }
 
     fn reopen_append(&mut self) -> Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let file = opts.open(&self.path)?;
+        let file = crate::auth::open_append_private_file(&self.path)?;
         self.bytes = file.metadata()?.len();
         self.file = Some(BufWriter::with_capacity(16 * 1024, file));
         Ok(())

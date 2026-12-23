@@ -1,13 +1,56 @@
-//! Platform-specific atomic owner-only file creation helpers.
-use std::{fs, path::Path};
+//! Platform-specific atomic owner-only file and directory creation helpers.
+//!
+//! Windows DACL construction and retry patterns adapted from `openai/codex` (Apache-2.0).
+use std::{fs, io, path::Path};
 
 #[cfg(windows)]
-fn win32_bool(ok: i32) -> std::io::Result<()> {
+fn win32_bool(ok: i32) -> io::Result<()> {
     if ok == 0 {
-        Err(std::io::Error::last_os_error())
+        Err(io::Error::last_os_error())
     } else {
         Ok(())
     }
+}
+
+#[cfg(windows)]
+struct HandleGuard(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for HandleGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is an owned Win32 handle closed exactly once on drop.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn verify_not_reparse_point(handle: windows_sys::Win32::Foundation::HANDLE) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+    };
+
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    win32_bool(unsafe { GetFileInformationByHandle(handle, &mut info) })?;
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Refusing to operate on a reparse point",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn is_retryable_windows_open_err(err: &io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+    };
+    matches!(
+        err.raw_os_error().map(|c| c as u32),
+        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+    )
 }
 
 #[cfg(windows)]
@@ -17,24 +60,15 @@ struct UserSidBuf {
 }
 
 #[cfg(windows)]
-fn current_user_sid_buf() -> std::io::Result<UserSidBuf> {
+fn current_user_sid_buf() -> io::Result<UserSidBuf> {
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, HANDLE},
+        Foundation::HANDLE,
         Security::{
             GetLengthSid, GetTokenInformation, IsValidSid, PSID, SID, TOKEN_QUERY, TOKEN_USER,
             TokenUser,
         },
         System::Threading::{GetCurrentProcess, OpenProcessToken},
     };
-
-    struct HandleGuard(HANDLE);
-    impl Drop for HandleGuard {
-        fn drop(&mut self) {
-            unsafe {
-                CloseHandle(self.0);
-            }
-        }
-    }
 
     let mut token: HANDLE = std::ptr::null_mut();
     win32_bool(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) })?;
@@ -45,14 +79,12 @@ fn current_user_sid_buf() -> std::io::Result<UserSidBuf> {
         GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
     }
     if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
-        return Err(std::io::Error::other(
-            "GetTokenInformation size query failed",
-        ));
+        return Err(io::Error::other("GetTokenInformation size query failed"));
     }
     let mut token_buf = vec![0u64; (needed as usize).div_ceil(std::mem::size_of::<u64>())];
     let buf_bytes = token_buf.len() * std::mem::size_of::<u64>();
-    let buf_len = u32::try_from(buf_bytes)
-        .map_err(|_| std::io::Error::other("TokenUser buffer size overflow"))?;
+    let buf_len =
+        u32::try_from(buf_bytes).map_err(|_| io::Error::other("TokenUser buffer size overflow"))?;
     win32_bool(unsafe {
         GetTokenInformation(
             token,
@@ -63,36 +95,36 @@ fn current_user_sid_buf() -> std::io::Result<UserSidBuf> {
         )
     })?;
     let valid_len = usize::try_from(needed)
-        .map_err(|_| std::io::Error::other("TokenUser returned size overflow"))?;
+        .map_err(|_| io::Error::other("TokenUser returned size overflow"))?;
     if valid_len < std::mem::size_of::<TOKEN_USER>() || valid_len > buf_bytes {
-        return Err(std::io::Error::other("TokenUser returned invalid size"));
+        return Err(io::Error::other("TokenUser returned invalid size"));
     }
     let user = unsafe { &*(token_buf.as_ptr().cast::<TOKEN_USER>()) };
     let sid: PSID = user.User.Sid;
     if sid.is_null() {
-        return Err(std::io::Error::other("TokenUser SID was null"));
+        return Err(io::Error::other("TokenUser SID was null"));
     }
     let buf_start = token_buf.as_ptr() as usize;
     let sid_addr = sid as usize;
     let sid_offset = sid_addr
         .checked_sub(buf_start)
-        .ok_or_else(|| std::io::Error::other("TokenUser SID outside buffer"))?;
+        .ok_or_else(|| io::Error::other("TokenUser SID outside buffer"))?;
     if sid_offset
         .checked_add(std::mem::size_of::<SID>())
         .is_none_or(|end| end > valid_len)
     {
-        return Err(std::io::Error::other("TokenUser SID header outside buffer"));
+        return Err(io::Error::other("TokenUser SID header outside buffer"));
     }
     if unsafe { IsValidSid(sid) } == 0 {
-        return Err(std::io::Error::other("TokenUser SID failed IsValidSid"));
+        return Err(io::Error::other("TokenUser SID failed IsValidSid"));
     }
     let sid_len = usize::try_from(unsafe { GetLengthSid(sid) })
-        .map_err(|_| std::io::Error::other("TokenUser SID length overflow"))?;
+        .map_err(|_| io::Error::other("TokenUser SID length overflow"))?;
     if sid_offset
         .checked_add(sid_len)
         .is_none_or(|end| end > valid_len)
     {
-        return Err(std::io::Error::other("TokenUser SID extends past buffer"));
+        return Err(io::Error::other("TokenUser SID extends past buffer"));
     }
     Ok(UserSidBuf {
         _buf: token_buf,
@@ -103,10 +135,11 @@ fn current_user_sid_buf() -> std::io::Result<UserSidBuf> {
 #[cfg(windows)]
 fn build_owner_and_system_acl(
     user_sid: windows_sys::Win32::Security::PSID,
-) -> std::io::Result<Vec<u32>> {
+    ace_flags: u32,
+) -> io::Result<Vec<u32>> {
     use windows_sys::Win32::{
         Security::{
-            ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, CreateWellKnownSid,
+            ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAceEx, CreateWellKnownSid,
             EqualSid, GetLengthSid, InitializeAcl, PSID, SECURITY_MAX_SID_SIZE, WinLocalSystemSid,
         },
         Storage::FileSystem::FILE_ALL_ACCESS,
@@ -138,13 +171,139 @@ fn build_owner_and_system_acl(
     let mut acl_buf = vec![0u32; acl_bytes.div_ceil(4)];
     let acl_ptr = acl_buf.as_mut_ptr().cast::<ACL>();
     win32_bool(unsafe { InitializeAcl(acl_ptr, (acl_buf.len() * 4) as u32, ACL_REVISION) })?;
-    win32_bool(unsafe { AddAccessAllowedAce(acl_ptr, ACL_REVISION, FILE_ALL_ACCESS, user_sid) })?;
+    win32_bool(unsafe {
+        AddAccessAllowedAceEx(acl_ptr, ACL_REVISION, ace_flags, FILE_ALL_ACCESS, user_sid)
+    })?;
     if !same_sid {
         win32_bool(unsafe {
-            AddAccessAllowedAce(acl_ptr, ACL_REVISION, FILE_ALL_ACCESS, sys_sid)
+            AddAccessAllowedAceEx(acl_ptr, ACL_REVISION, ace_flags, FILE_ALL_ACCESS, sys_sid)
         })?;
     }
     Ok(acl_buf)
+}
+
+#[cfg(windows)]
+fn init_protected_sd(
+    acl_buf: &mut [u32],
+    sd: &mut windows_sys::Win32::Security::SECURITY_DESCRIPTOR,
+) -> io::Result<windows_sys::Win32::Security::PSECURITY_DESCRIPTOR> {
+    use windows_sys::Win32::Security::{
+        ACL, InitializeSecurityDescriptor, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+        SetSecurityDescriptorControl, SetSecurityDescriptorDacl,
+    };
+    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+
+    let acl_ptr = acl_buf.as_mut_ptr().cast::<ACL>();
+    let sd_ptr: PSECURITY_DESCRIPTOR = (sd as *mut _).cast();
+    win32_bool(unsafe { InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) })?;
+    win32_bool(unsafe { SetSecurityDescriptorDacl(sd_ptr, 1, acl_ptr, 0) })?;
+    win32_bool(unsafe {
+        SetSecurityDescriptorControl(sd_ptr, SE_DACL_PROTECTED, SE_DACL_PROTECTED)
+    })?;
+    Ok(sd_ptr)
+}
+
+#[cfg(windows)]
+fn create_or_secure_private_dir_windows(path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::{
+        Foundation::{ERROR_ALREADY_EXISTS, ERROR_SUCCESS, INVALID_HANDLE_VALUE, WIN32_ERROR},
+        Security::{
+            ACL,
+            Authorization::{SE_FILE_OBJECT, SetSecurityInfo},
+            CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, OBJECT_INHERIT_ACE,
+            PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
+        },
+        Storage::FileSystem::{
+            CreateDirectoryW, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            OPEN_EXISTING, WRITE_DAC,
+        },
+    };
+
+    let user_sid = current_user_sid_buf()?;
+    let mut acl_buf =
+        build_owner_and_system_acl(user_sid.sid, OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)?;
+    let mut sd: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
+    let sd_ptr = init_protected_sd(&mut acl_buf, &mut sd)?;
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd_ptr,
+        bInheritHandle: 0,
+    };
+    let path_w: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    if unsafe { CreateDirectoryW(path_w.as_ptr(), &sa) } != 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error().map(|c| c as u32) != Some(ERROR_ALREADY_EXISTS) {
+        return Err(err);
+    }
+
+    let handle = unsafe {
+        CreateFileW(
+            path_w.as_ptr(),
+            WRITE_DAC,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let _handle_guard = HandleGuard(handle);
+    verify_not_reparse_point(handle)?;
+
+    let acl_ptr = acl_buf.as_ptr().cast::<ACL>();
+    // `SetSecurityInfo` returns `WIN32_ERROR` (`u32`) where `0 == ERROR_SUCCESS`, not a BOOL.
+    let status: WIN32_ERROR = unsafe {
+        SetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            acl_ptr,
+            std::ptr::null(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    Ok(())
+}
+
+/// Ensure `path` exists as a private directory restricted to the current user (Unix `0o700`;
+/// Windows native `CreateDirectoryW` / `SetSecurityInfo` protected DACL for user + SYSTEM).
+pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && !parent.exists()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        create_or_secure_private_dir_windows(path)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        fs::create_dir_all(path)
+    }
 }
 
 #[cfg(windows)]
@@ -152,31 +311,20 @@ fn create_owner_only_file_windows(
     path: &Path,
     desired_access: u32,
     share_mode: u32,
-) -> std::io::Result<fs::File> {
+) -> io::Result<fs::File> {
     use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
     use windows_sys::Win32::{
         Foundation::INVALID_HANDLE_VALUE,
-        Security::{
-            ACL, InitializeSecurityDescriptor, PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
-            SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
-            SetSecurityDescriptorDacl,
+        Security::{SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR},
+        Storage::FileSystem::{
+            CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT,
         },
-        Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL},
     };
 
-    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
-
     let user_sid = current_user_sid_buf()?;
-    let mut acl_buf = build_owner_and_system_acl(user_sid.sid)?;
-    let acl_ptr = acl_buf.as_mut_ptr().cast::<ACL>();
-
+    let mut acl_buf = build_owner_and_system_acl(user_sid.sid, 0)?;
     let mut sd: SECURITY_DESCRIPTOR = unsafe { std::mem::zeroed() };
-    let sd_ptr: PSECURITY_DESCRIPTOR = (&mut sd as *mut SECURITY_DESCRIPTOR).cast();
-    win32_bool(unsafe { InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) })?;
-    win32_bool(unsafe { SetSecurityDescriptorDacl(sd_ptr, 1, acl_ptr, 0) })?;
-    win32_bool(unsafe {
-        SetSecurityDescriptorControl(sd_ptr, SE_DACL_PROTECTED, SE_DACL_PROTECTED)
-    })?;
+    let sd_ptr = init_protected_sd(&mut acl_buf, &mut sd)?;
 
     let sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -195,19 +343,19 @@ fn create_owner_only_file_windows(
             share_mode,
             &sa,
             CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
             std::ptr::null_mut(),
         )
     };
     if handle == INVALID_HANDLE_VALUE {
-        return Err(std::io::Error::last_os_error());
+        return Err(io::Error::last_os_error());
     }
     Ok(unsafe { fs::File::from_raw_handle(handle) })
 }
 
 /// Atomically create a brand-new file restricted to the current user (Unix `0o600`;
-/// Windows protected DACL for current user + SYSTEM with `share_mode(0)`).
-pub fn create_owner_only_file(path: &Path) -> std::io::Result<fs::File> {
+/// Windows protected DACL for current user + SYSTEM with `FILE_FLAG_OPEN_REPARSE_POINT`).
+pub fn create_owner_only_file(path: &Path) -> io::Result<fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -231,10 +379,50 @@ pub fn create_owner_only_file(path: &Path) -> std::io::Result<fs::File> {
     }
 }
 
+/// Open a private file for append (creating with owner-only permissions if missing,
+/// and refusing reparse points on Windows). Read-side callers do not enforce DACL checks.
+pub(crate) fn open_append_private_file(path: &Path) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_APPEND_DATA, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        match create_owner_only_file_windows(
+            path,
+            FILE_APPEND_DATA,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+        ) {
+            Ok(file) => Ok(file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                let file = fs::OpenOptions::new()
+                    .append(true)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                    .open(path)?;
+                verify_not_reparse_point(file.as_raw_handle())?;
+                Ok(file)
+            }
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        fs::OpenOptions::new().create(true).append(true).open(path)
+    }
+}
+
 /// Atomically create a `NamedTempFile` in `parent` with owner-only permissions before writing.
-pub(crate) fn create_owner_only_temp_file(
-    parent: &Path,
-) -> std::io::Result<tempfile::NamedTempFile> {
+pub(crate) fn create_owner_only_temp_file(parent: &Path) -> io::Result<tempfile::NamedTempFile> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -274,6 +462,45 @@ pub fn lock_path_for(path: &Path) -> std::path::PathBuf {
     std::path::PathBuf::from(os)
 }
 
+#[cfg(windows)]
+fn open_lock_file_windows(lock_path: &Path, deadline: std::time::Instant) -> io::Result<fs::File> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    let mut backoff = std::time::Duration::from_millis(10);
+    loop {
+        let attempt = match create_owner_only_file_windows(
+            lock_path,
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            share,
+        ) {
+            Ok(f) => Ok(f),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .share_mode(share)
+                .open(lock_path),
+            Err(e) => Err(e),
+        };
+        match attempt {
+            Ok(file) => {
+                verify_not_reparse_point(file.as_raw_handle())?;
+                return Ok(file);
+            }
+            Err(e) if is_retryable_windows_open_err(&e) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(std::time::Duration::from_millis(100));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Acquire an exclusive advisory lock on `lock_path_for(path)` with bounded exponential backoff.
 pub fn acquire_file_lock(path: &Path, busy_context: &'static str) -> anyhow::Result<fs::File> {
     use anyhow::Context;
@@ -283,15 +510,20 @@ pub fn acquire_file_lock(path: &Path, busy_context: &'static str) -> anyhow::Res
     {
         fs::create_dir_all(parent)?;
     }
-    let mut opts = fs::OpenOptions::new();
-    opts.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let file = opts.open(&lock_path)?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    #[cfg(windows)]
+    let file = open_lock_file_windows(&lock_path, deadline)?;
+    #[cfg(not(windows))]
+    let file = {
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&lock_path)?
+    };
     let mut backoff = std::time::Duration::from_millis(10);
     loop {
         match fs2::FileExt::try_lock_exclusive(&file) {

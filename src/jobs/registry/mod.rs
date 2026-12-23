@@ -61,12 +61,14 @@ pub(crate) struct StartTaskSpec<'a, A: Serialize> {
 pub(crate) struct ActiveTaskGuard {
     jobs: Arc<Jobs>,
     task: Option<Arc<Task>>,
+    _sleep_guard: crate::sleep::SleepGuard,
 }
 impl ActiveTaskGuard {
     pub(crate) fn new(jobs: Arc<Jobs>, task: Arc<Task>) -> Self {
         Self {
             jobs,
             task: Some(task),
+            _sleep_guard: crate::sleep::acquire(),
         }
     }
 }

@@ -50,6 +50,12 @@ Apache-2.0 (see `NOTICE` and file headers):
   optional `--jitless` mode.
 - `src/code_mode/schema/ts_render.rs`: bounded `$ref` expansion, literal work
   budgeting, and percent-decoded JSON Pointer fragment resolution.
+- `src/windows_pty/job.rs`: Windows Job Object kill-on-close process-tree
+  containment pattern.
+- `src/auth/owner_file.rs`: Windows native protected DACL (`CreateDirectoryW` /
+  `SetSecurityInfo`) and transient AV sharing-violation retry patterns.
+- `src/sleep.rs`: Windows `PowerCreateRequest` / `PowerSetRequest`
+  reference-counted active-task sleep inhibition pattern.
 
 # Other Dependencies
 

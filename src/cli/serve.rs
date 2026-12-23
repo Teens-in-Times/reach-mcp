@@ -1,5 +1,7 @@
 //! Server lifecycle, background daemon spawning, Windows ACL/SID helpers, and shutdown.
 use super::args::JsEngineArg;
+#[path = "serve_shutdown.rs"]
+mod serve_shutdown;
 use anyhow::{Context, Result};
 use reach_mcp::{Config, engine::Hand};
 use std::path::{Path, PathBuf};
@@ -26,167 +28,8 @@ fn windows_system32_cmd(name: &str) -> std::process::Command {
     cmd
 }
 
-#[cfg(windows)]
-fn current_user_sid_string() -> Result<String> {
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, HANDLE},
-        Security::{
-            GetSidLengthRequired, GetTokenInformation, IsValidSid, SID, TOKEN_QUERY, TOKEN_USER,
-            TokenUser,
-        },
-        System::Threading::{GetCurrentProcess, OpenProcessToken},
-    };
-    struct HandleGuard(HANDLE);
-    impl Drop for HandleGuard {
-        fn drop(&mut self) {
-            // SAFETY: `self.0` is an owned process token handle obtained from `OpenProcessToken`
-            // and is closed exactly once on drop.
-            unsafe {
-                CloseHandle(self.0);
-            }
-        }
-    }
-    let mut token: HANDLE = std::ptr::null_mut();
-    // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle and `token` is a
-    // valid writable out-pointer.
-    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
-    anyhow::ensure!(
-        ok != 0,
-        "OpenProcessToken failed: {}",
-        std::io::Error::last_os_error()
-    );
-    let _guard = HandleGuard(token);
-
-    let mut needed: u32 = 0;
-    // SAFETY: Passing null buffer with length 0 queries the required byte length into `needed`.
-    unsafe {
-        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
-    }
-    anyhow::ensure!(
-        (needed as usize) >= std::mem::size_of::<TOKEN_USER>(),
-        "GetTokenInformation size query failed"
-    );
-    let mut buf = vec![0u64; (needed as usize).div_ceil(std::mem::size_of::<u64>())];
-    let buf_bytes = buf.len() * std::mem::size_of::<u64>();
-    let buf_len_u32 = u32::try_from(buf_bytes).context("TokenUser buffer length overflow")?;
-    // SAFETY: `buf` is uniquely owned, 8-byte aligned, and provides `buf_len_u32` writable bytes.
-    let ok = unsafe {
-        GetTokenInformation(
-            token,
-            TokenUser,
-            buf.as_mut_ptr().cast(),
-            buf_len_u32,
-            &mut needed,
-        )
-    };
-    anyhow::ensure!(
-        ok != 0,
-        "GetTokenInformation failed: {}",
-        std::io::Error::last_os_error()
-    );
-    let valid_len = usize::try_from(needed)
-        .context("TokenUser returned length overflow")?
-        .min(buf_bytes);
-    anyhow::ensure!(
-        valid_len >= std::mem::size_of::<TOKEN_USER>(),
-        "GetTokenInformation returned truncated TOKEN_USER buffer"
-    );
-    // SAFETY: `buf` is 8-byte aligned and contains at least `size_of::<TOKEN_USER>()` initialized
-    // bytes written by `GetTokenInformation`.
-    let user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
-    let sid_raw = user.User.Sid;
-    anyhow::ensure!(!sid_raw.is_null(), "TokenUser SID was null");
-
-    let buf_start = buf.as_ptr() as usize;
-    let sid_addr = sid_raw as usize;
-    anyhow::ensure!(
-        sid_addr >= buf_start,
-        "TokenUser SID pointer precedes token buffer"
-    );
-    let sid_offset = sid_addr - buf_start;
-    anyhow::ensure!(
-        sid_offset
-            .checked_add(std::mem::size_of::<SID>())
-            .is_some_and(|end| end <= valid_len),
-        "TokenUser SID header exceeds token buffer bounds"
-    );
-    // SAFETY: `sid_raw` is non-null and at least `size_of::<SID>()` bytes starting at `sid_raw`
-    // lie within the initialized `buf[..valid_len]` slice.
-    anyhow::ensure!(
-        unsafe { IsValidSid(sid_raw) } != 0,
-        "TokenUser SID failed IsValidSid validation"
-    );
-
-    let sid_ptr = sid_raw.cast::<SID>();
-    // SAFETY: Header bytes within `buf[..valid_len]` were verified above; `read_unaligned` avoids
-    // any alignment assumption beyond byte-level validity.
-    let revision = unsafe { std::ptr::addr_of!((*sid_ptr).Revision).read_unaligned() };
-    let sub_count = unsafe { std::ptr::addr_of!((*sid_ptr).SubAuthorityCount).read_unaligned() };
-    let b = unsafe { std::ptr::addr_of!((*sid_ptr).IdentifierAuthority.Value).read_unaligned() };
-
-    let required_len = usize::try_from(
-        // SAFETY: `GetSidLengthRequired` is a pure calculation on `u8` returning the SID byte size.
-        unsafe { GetSidLengthRequired(sub_count) },
-    )
-    .context("GetSidLengthRequired overflow")?;
-    let sub_bytes = usize::from(sub_count)
-        .checked_mul(std::mem::size_of::<u32>())
-        .context("SID sub-authority length overflow")?;
-    let min_len = std::mem::size_of::<SID>()
-        .saturating_sub(std::mem::size_of::<u32>())
-        .checked_add(sub_bytes)
-        .context("SID length overflow")?;
-    let sid_len = required_len.max(min_len);
-    anyhow::ensure!(
-        sid_offset
-            .checked_add(sid_len)
-            .is_some_and(|end| end <= valid_len),
-        "TokenUser SID sub-authorities exceed token buffer bounds"
-    );
-
-    let auth: u64 = ((b[0] as u64) << 40)
-        | ((b[1] as u64) << 32)
-        | ((b[2] as u64) << 24)
-        | ((b[3] as u64) << 16)
-        | ((b[4] as u64) << 8)
-        | (b[5] as u64);
-    let mut out = format!("S-{revision}-{auth}");
-    // SAFETY: `sid_ptr` points to a validated `SID` header completely inside `buf[..valid_len]`,
-    // and `sub_ptr` addresses the flexible `SubAuthority` array whose `sub_count` elements were
-    // bounds-checked against `valid_len` above.
-    let sub_ptr = unsafe { std::ptr::addr_of!((*sid_ptr).SubAuthority) }.cast::<u32>();
-    for i in 0..usize::from(sub_count) {
-        // SAFETY: `sid_offset + sid_len <= valid_len` guarantees all `sub_count` `u32` entries
-        // starting at `sub_ptr` lie within `buf[..valid_len]`, and `read_unaligned` handles alignment.
-        let sub = unsafe { sub_ptr.add(i).read_unaligned() };
-        out.push('-');
-        out.push_str(&sub.to_string());
-    }
-    Ok(out)
-}
-
 pub(crate) fn secure_directory(path: &Path) -> Result<()> {
-    std::fs::create_dir_all(path)?;
-    #[cfg(windows)]
-    {
-        let sid = current_user_sid_string()?;
-        let status = windows_system32_cmd("icacls.exe")
-            .arg(path)
-            .args([
-                "/inheritance:r",
-                "/grant:r",
-                &format!("*{sid}:(OI)(CI)F"),
-                "*S-1-5-18:(OI)(CI)F",
-            ])
-            .stdout(std::process::Stdio::null())
-            .status()?;
-        anyhow::ensure!(status.success(), "Could not protect private directory");
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
-    }
+    reach_mcp::auth::ensure_private_dir(path)?;
     Ok(())
 }
 
@@ -225,15 +68,28 @@ pub(crate) fn cmd_stop(config: &Config) -> Result<()> {
     let pid_file = config.state_dir.join("daemon.pid");
     let pid = read_pid_file(&pid_file)
         .context("No background daemon recorded for this state directory")?;
-    // Forceful stop matches crash semantics: durable records survive, unfinished
-    // tasks are interrupted on the next start and are never replayed.
-    stop_daemon_process(pid)?;
+    stop_daemon_process(&config.state_dir, pid)?;
     let _ = std::fs::remove_file(&pid_file);
     Ok(())
 }
 
 #[cfg(windows)]
-fn stop_daemon_process(pid: u32) -> Result<()> {
+fn is_windows_daemon_running(pid: u32) -> bool {
+    windows_system32_cmd("tasklist.exe")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .output()
+        .ok()
+        .and_then(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .map(|l| l.trim_start().starts_with('"'))
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn stop_daemon_process(state_dir: &Path, pid: u32) -> Result<()> {
     let listing = windows_system32_cmd("tasklist.exe")
         .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
         .output()?;
@@ -255,10 +111,22 @@ fn stop_daemon_process(pid: u32) -> Result<()> {
     if row.to_ascii_lowercase().starts_with(&expected_csv)
         || row.to_ascii_lowercase().starts_with("\"reach.exe\"")
     {
+        // Ask the daemon to shut down gracefully (flush audit, close SSH -R, clean workers).
+        if serve_shutdown::write_shutdown_request(state_dir, pid).is_ok() {
+            let deadline = std::time::Instant::now() + serve_shutdown::GRACEFUL_STOP_WAIT;
+            while std::time::Instant::now() < deadline {
+                if !is_windows_daemon_running(pid) {
+                    println!("Stopped Reach daemon PID {pid}");
+                    return Ok(());
+                }
+                std::thread::sleep(serve_shutdown::SHUTDOWN_POLL_INTERVAL);
+            }
+        }
         let out = windows_system32_cmd("taskkill.exe")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .output()?;
         anyhow::ensure!(out.status.success(), "Could not stop daemon PID {pid}");
+        let _ = std::fs::remove_file(serve_shutdown::shutdown_req_path(state_dir));
         println!("Stopped Reach daemon PID {pid}");
     } else if row.starts_with('"') {
         anyhow::bail!("PID {pid} now belongs to another program; inspect daemon.pid");
@@ -269,7 +137,7 @@ fn stop_daemon_process(pid: u32) -> Result<()> {
 }
 
 #[cfg(not(windows))]
-fn stop_daemon_process(pid: u32) -> Result<()> {
+fn stop_daemon_process(_state_dir: &Path, pid: u32) -> Result<()> {
     let expected_name = std::env::current_exe()
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -507,6 +375,9 @@ pub(crate) async fn cmd_serve_foreground(config: Config) -> Result<()> {
         path: pid_file,
         pid: my_pid,
     };
+    #[cfg(windows)]
+    let shutdown_req_watcher =
+        serve_shutdown::spawn_shutdown_req_watcher(config.state_dir.clone(), my_pid, stop.clone());
     let tunnel = config.ssh.clone().map(|ssh| {
         tokio::spawn(reach_mcp::process::tunnel(
             ssh,
@@ -552,6 +423,8 @@ pub(crate) async fn cmd_serve_foreground(config: Config) -> Result<()> {
         jobs.shutdown();
     }
     maintenance.await?;
+    #[cfg(windows)]
+    let _ = shutdown_req_watcher.await;
     if !subsystems_shut_down {
         tokio::task::spawn_blocking(move || terminals.shutdown()).await?;
     }
@@ -597,29 +470,4 @@ pub(crate) fn open_browser(url: &str) -> Result<()> {
         std::process::Command::new("xdg-open").arg(url).spawn()?;
     }
     Ok(())
-}
-
-#[cfg(all(test, windows))]
-mod tests {
-    use super::current_user_sid_string;
-
-    #[test]
-    fn windows_current_user_sid_string_is_valid_sid() {
-        let sid = current_user_sid_string().expect("current_user_sid_string must succeed");
-        assert!(
-            sid.starts_with("S-1-"),
-            "unexpected Windows user SID format: {sid:?}"
-        );
-        let parts: Vec<&str> = sid.split('-').collect();
-        assert!(
-            parts.len() >= 4,
-            "SID must include sub-authorities: {sid:?}"
-        );
-        for part in &parts[1..] {
-            assert!(
-                part.parse::<u64>().is_ok(),
-                "non-numeric SID segment {part:?} in {sid:?}"
-            );
-        }
-    }
 }
