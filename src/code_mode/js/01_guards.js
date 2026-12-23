@@ -406,11 +406,11 @@
         const keys = objectKeys(val);
         const parts = setPrototypeOf([], null);
         for (let i = 0; i < keys.length; i++) {
-          const k = keys[i];
-          if (nodes > MAX_FMT_NODES) {
+          if (i >= MAX_FMT_NODES || nodes > MAX_FMT_NODES) {
             parts[parts.length] = "...";
             break;
           }
+          const k = keys[i];
           let propVal;
           try {
             propVal = reflectGet(val, k, val);

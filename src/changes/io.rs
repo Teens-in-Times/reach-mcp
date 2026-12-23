@@ -183,6 +183,26 @@ fn open_raw_read(path: &Path, no_follow_leaf: bool) -> std::io::Result<File> {
 
 pub(crate) fn open_regular_read(path: &Path, no_follow_leaf: bool) -> std::io::Result<File> {
     let file = open_raw_read(path, no_follow_leaf)?;
+    #[cfg(windows)]
+    if no_follow_leaf {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+        };
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "Target path is a symbolic link or reparse point: {}",
+                    path.display()
+                ),
+            ));
+        }
+    }
     validate_regular_handle(&file, path)?;
     Ok(file)
 }
