@@ -13,7 +13,7 @@ Local agents running directly on the user's machine have fundamentally different
 
 1. **Zero ceremony**: A local user should be able to enable Reach Code Mode with **one JSON block** in their MCP client config—no `reach init`, no Bearer tokens, no ports, no SSH, no `config.json`.
 2. **Stdio-first lifecycle**: Local MCP hosts spawn one stdio server child process per IDE window/session and terminate it by closing `stdin` (EOF).
-3. **Multi-window memory discipline**: Opening 4–6 local IDE windows must **not** multiply background worker pools or `conhost.exe` instances. Total memory per standalone `reach local` process should stay around **~10–20 MB** (QuickJS-NG default) or **~15–35 MB** (V8 lazy mode).
+3. **Multi-window memory discipline**: Opening 4–6 local IDE windows must **not** multiply background worker pools or `conhost.exe` instances. Total memory per standalone `reach local` process should stay around **~10–20 MB** (V8 default) or **~15–35 MB** (V8 lazy mode).
 4. **Pure, trustworthy boundaries**: Keep Reach strictly as a high-speed local hand + Code Mode sandbox. **Explicitly out of scope**: proxying/aggregating arbitrary third-party MCP servers (whose `readOnlyHint` annotations are untrusted and would blur Reach's clean `Explore` vs `Exec` approval boundary).
 
 ---
@@ -90,7 +90,7 @@ Options:
                     │                │ Unix: $XDG_RUNTIME_DIR/reach-local.sock (0600)
                     ▼                ▼
        In-process `Hand`         ┌───────────────────────────────────────┐
-       · QuickJS-NG (~0.3ms,     │    Single Per-User Reach Local Hub    │
+       · V8 (~0.3ms,     │    Single Per-User Reach Local Hub    │
          ~10–15 MB RAM, 0 pool)  │  · Shared SnapshotCache & AST Cache   │
        · Or lazy V8 (0 idle at   │  · Shared lazy JS / Pwsh pools        │
          boot, 1 warm on demand) │  · Strict per-connection Principal,   │
@@ -104,7 +104,7 @@ Options:
 
 - **Best for**: 1–3 local windows, simplest deployment, zero background daemon state.
 - **Engine defaults**:
-  - `--js-engine quickjs` (default): in-process QuickJS-NG with hard `64 MiB` allocator cap and interrupt handler. **1 OS process, 0 worker subprocesses, 0 `conhost.exe`, ~10–15 MB RAM, < 10 ms MCP startup.**
+  - `--js-engine v8` (default): in-process V8 with hard `64 MiB` allocator cap and interrupt handler. **1 OS process, 0 worker subprocesses, 0 `conhost.exe`, ~10–15 MB RAM, < 10 ms MCP startup.**
   - `--js-engine v8`: lazy `WorkerPool` starting with `min_idle = 0` (spawns 1 `DETACHED_PROCESS` worker only upon first `Explore`/`Exec`, evicts back to `0` after 90s idle).
 - **Shell pool**: `PwshPool` strictly lazy (`0` at startup, evicted after 60–90s idle).
 - **State**: Ephemeral directory `%TEMP%\reach-local-<pid>-<rand>` (or in-memory ring for short-lived tasks), deleted on clean shutdown; optional `--state-dir` enables persistent recovery across restarts.

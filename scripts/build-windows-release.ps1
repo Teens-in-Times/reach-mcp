@@ -14,7 +14,7 @@ try {
     $portable=Join-Path $destinationPath "reach-v$version-windows-x86_64"
     New-Item -ItemType Directory -Path $portable | Out-Null
     Copy-Item -LiteralPath (Join-Path $metadata.target_directory 'release\reach.exe') -Destination $portable
-    foreach($name in @('README.md','LICENSE','THIRD_PARTY_NOTICES.md','config.example.json')) {
+    foreach($name in @('README.md','LICENSE','NOTICE','THIRD_PARTY_NOTICES.md','config.example.json')) {
         Copy-Item -LiteralPath (Join-Path $root $name) -Destination $portable
     }
     $docs=Join-Path $portable 'docs'

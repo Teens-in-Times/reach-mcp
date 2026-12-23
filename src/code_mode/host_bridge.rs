@@ -30,6 +30,9 @@ pub(super) const CONTENT_ARG_ERROR: &str = "content() expects a ContentBlock";
 pub(super) const CONTENT_OBJECT_ERROR: &str = "content() expects a ContentBlock object";
 pub(super) const CONTENT_TEXT_ERROR: &str = "text ContentBlock requires string `text`";
 pub(super) const MAX_TIMEOUT_DELAY_MS: f64 = 600_000.0;
+/// Generous per-cell streaming text ceiling so rolling HeadTail captures 50+ MiB logs
+/// while infinite tight loops cannot flood the unbounded worker->actor IPC channel.
+const MAX_STREAMING_TEXT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Single source of truth for non-read-only JS tool names passed to `helpers.js`'s `wrapTools(...)`.
 pub(super) fn non_read_only_js_tools() -> Vec<&'static str> {
@@ -55,6 +58,7 @@ pub(super) struct CellHostState {
     pub(super) next_timeout_id: u64,
     pub(super) total_timeouts: usize,
     pub(super) pending_tool_input_bytes: usize,
+    pub(super) emitted_text_bytes: usize,
     pub(super) emitted_images: usize,
     pub(super) emitted_image_bytes: usize,
     pub(super) truncation_notified: bool,
@@ -99,6 +103,7 @@ impl CellHostState {
             next_timeout_id: 1,
             total_timeouts: 0,
             pending_tool_input_bytes: 0,
+            emitted_text_bytes: 0,
             emitted_images: 0,
             emitted_image_bytes: 0,
             truncation_notified: false,
@@ -135,7 +140,9 @@ impl CellHostState {
         if self.exit_requested {
             0
         } else {
-            MAX_SINGLE_TEXT_BYTES
+            MAX_STREAMING_TEXT_BYTES
+                .saturating_sub(self.emitted_text_bytes)
+                .min(MAX_SINGLE_TEXT_BYTES)
         }
     }
 
@@ -159,7 +166,15 @@ impl CellHostState {
         if text.is_empty() && was_truncated {
             return;
         }
-        let cut = truncate_utf8_in_place(&mut text, MAX_SINGLE_TEXT_BYTES);
+        let remain = MAX_STREAMING_TEXT_BYTES
+            .saturating_sub(self.emitted_text_bytes)
+            .min(MAX_SINGLE_TEXT_BYTES);
+        if remain == 0 {
+            self.mark_truncated();
+            return;
+        }
+        let cut = truncate_utf8_in_place(&mut text, remain);
+        self.emitted_text_bytes = self.emitted_text_bytes.saturating_add(text.len());
         self.event_sink
             .send(RuntimeEvent::Output(OutputItem::Text { text }));
         if cut {

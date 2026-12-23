@@ -27,7 +27,7 @@ pub(super) fn spawn_writer_thread(
                         }
                     }
                     WriterCmd::Msg(msg) => {
-                        let is_term = matches!(msg, ParentMsg::Terminate { .. });
+                        let is_term = matches!(msg, ParentMsg::Terminate { cell_seq: None });
                         let ok = encode_frame_into(&mut frame_buf, &msg, MAX_IPC_FRAME_BYTES)
                             .and_then(|()| stdin.write_all(&frame_buf))
                             .is_ok();
@@ -567,5 +567,62 @@ pub(super) fn run_reader_thread(args: ReaderThreadArgs) {
         if let Some(tx) = last_event_tx {
             let _ = tx.send(RuntimeEvent::WorkerFailed(msg));
         }
+    }
+}
+
+#[cfg(test)]
+mod seq_mismatch_tests {
+    use super::*;
+    use crate::code_mode::worker::protocol::write_frame_buf;
+    use std::io::{Seek, SeekFrom};
+
+    #[test]
+    fn drive_cell_frames_rejects_mismatched_cell_seq_and_disables_reuse() {
+        let mut f = tempfile::tempfile().expect("tempfile");
+        let mut wbuf = Vec::new();
+        write_frame_buf(
+            &mut f,
+            &mut wbuf,
+            &WorkerMsg::OutputText {
+                cell_seq: 99,
+                text: "stale".into(),
+            },
+        )
+        .expect("write frame");
+        f.seek(SeekFrom::Start(0)).expect("seek");
+
+        let mut stdout = BufReader::new(f);
+        let mut read_buf = Vec::new();
+        let (event_tx, mut event_rx) = tokio_mpsc::unbounded_channel();
+        let (cmd_tx, _cmd_rx) = tokio_mpsc::channel(4);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_clone = Arc::clone(&stopped);
+        let stopper: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            stopped_clone.store(true, Ordering::SeqCst);
+        });
+        let ctx = CellFrameCtx {
+            worker_gen: 7,
+            active_cell_seq: 42,
+            event_tx: &event_tx,
+            reader_terminated: &Arc::new(AtomicBool::new(false)),
+            yield_queued: &Arc::new(AtomicBool::new(false)),
+            cell_active: &Arc::new(AtomicBool::new(true)),
+            reader_stopper: &stopper,
+            reuse_cmd_tx: &cmd_tx,
+            pool_weak: &Weak::new(),
+            created_at: Instant::now(),
+        };
+        let mut cells_used = 0usize;
+        let outcome = drive_cell_frames(&mut stdout, &mut read_buf, &ctx, &mut cells_used);
+        assert!(outcome.saw_terminal);
+        assert!(!outcome.want_reuse);
+        assert!(stopped.load(Ordering::SeqCst));
+        let err = outcome.protocol_err.expect("expected protocol_err");
+        assert!(
+            err.contains("gen=7") && err.contains("cell_seq mismatch"),
+            "{err}"
+        );
+        let ev = event_rx.try_recv().expect("expected WorkerFailed event");
+        assert!(matches!(ev, RuntimeEvent::WorkerFailed(m) if m.contains("cell_seq mismatch")));
     }
 }

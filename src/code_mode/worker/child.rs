@@ -155,9 +155,10 @@ fn spawn_worker_stdin_thread(
                     Ok(Some((ParentMsg::Terminate { cell_seq }, _))) => {
                         let mut c = lock_or_recover(&in_ctrl);
                         if let Some(target_seq) = cell_seq
-                            && c.command_tx
+                            && !c
+                                .command_tx
                                 .as_ref()
-                                .is_some_and(|(active_seq, _)| *active_seq != target_seq)
+                                .is_some_and(|(active_seq, _)| *active_seq == target_seq)
                         {
                             continue;
                         }

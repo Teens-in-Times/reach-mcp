@@ -61,7 +61,7 @@ fn rolling_head_tail_50mib_spam_keeps_head_tail_images_and_supports_spill_rollba
         .sum();
     assert!(
         total_omitted > 47 * 1024 * 1024,
-        "expected >48 MiB omitted, got {total_omitted}"
+        "expected >47 MiB omitted, got {total_omitted}"
     );
     let retained_text_bytes: usize = raw
         .collected
@@ -177,6 +177,23 @@ fn output_gap_auto_merges_over_four_positions_and_respects_utf8_boundaries() {
     );
     assert!(notices[0].contains("across this observation, omitted 600 text bytes"));
     assert!(notices[0].contains("discarded 6 text segments, 1 images"));
+    let non_notice: String = rendered
+        .iter()
+        .filter_map(|it| match it {
+            OutputItem::Text { text }
+                if !text.contains("Code Mode session output limit reached") =>
+            {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    for i in 0..6usize {
+        assert!(
+            non_notice.contains(&format!("段落{i}🚀内容")),
+            "missing segment {i}: {non_notice}"
+        );
+    }
 }
 
 #[test]
@@ -269,7 +286,10 @@ fn schema_ts_renderer_handles_cycles_diamonds_budgets_empty_enum_tuples_and_nume
     assert!(full_sig.contains("allow_all?:any"), "{full_sig}");
     assert!(full_sig.contains("deny_all?:never"), "{full_sig}");
     assert!(full_sig.contains("pair?:[string,number]"), "{full_sig}");
-    assert!(full_sig.contains("&"), "{full_sig}");
+    assert!(
+        full_sig.contains("inter?:{a?:string}&{b?:number}"),
+        "{full_sig}"
+    );
     assert!(full_sig.contains("bounded?:number/*1..100*/"), "{full_sig}");
     assert!(full_sig.contains("\"\"?:string"), "{full_sig}");
     assert!(full_sig.contains("huge_const?:any"), "{full_sig}");

@@ -473,7 +473,7 @@ async fn dual_engine_parity_and_v072_ergonomics() {
         assert_eq!(v3["keys"], serde_json::json!(["b"]), "{v3}");
 
         // UX-2: Compile-time SyntaxError includes user line number and offending source snippet
-        // on both QuickJS and V8 (e.g. unescaped `${{ a.b }}` inside a template literal).
+        // on V8 (e.g. unescaped `${{ a.b }}` inside a template literal).
         let syn = env
             .hand
             .code_mode

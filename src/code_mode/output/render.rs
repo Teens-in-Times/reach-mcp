@@ -244,30 +244,35 @@ pub(crate) fn render_collected(
             }
         }
     }
-    let trimmed = combined.trim_end_matches('\n');
-    let text_truncated = trimmed.len() > max_bytes;
-    let final_text = if text_truncated {
-        let spill_key = spill.and_then(|f| f(trimmed));
-        truncate_head_tail(trimmed, max_bytes, spill_key.as_deref())
-    } else {
-        trimmed.to_owned()
-    };
-
-    let mut items = Vec::with_capacity(1 + kept_images.len() + usize::from(had_collector_gaps));
-    if !final_text.is_empty() {
-        items.push(OutputItem::Text { text: final_text });
-    }
-    items.extend(kept_images);
-    if had_collector_gaps {
+    let gap_notice = if had_collector_gaps {
         let mut total = OutputOmission::default();
         for gap in remapped_gaps {
             total.combine(gap.omitted);
         }
-        if !total.is_empty() {
-            items.push(OutputItem::Text {
-                text: format_gap_notice("across this observation, ", total),
-            });
-        }
+        (!total.is_empty()).then(|| format_gap_notice("across this observation, ", total))
+    } else {
+        None
+    };
+    let text_budget = match &gap_notice {
+        Some(notice) => max_bytes.saturating_sub(notice.len()),
+        None => max_bytes,
+    };
+    let trimmed = combined.trim_end_matches('\n');
+    let text_truncated = trimmed.len() > text_budget;
+    let final_text = if text_truncated {
+        let spill_key = spill.and_then(|f| f(trimmed));
+        truncate_head_tail(trimmed, text_budget, spill_key.as_deref())
+    } else {
+        trimmed.to_owned()
+    };
+
+    let mut items = Vec::with_capacity(1 + kept_images.len() + usize::from(gap_notice.is_some()));
+    if !final_text.is_empty() {
+        items.push(OutputItem::Text { text: final_text });
+    }
+    items.extend(kept_images);
+    if let Some(notice) = gap_notice {
+        items.push(OutputItem::Text { text: notice });
     }
     (
         items,

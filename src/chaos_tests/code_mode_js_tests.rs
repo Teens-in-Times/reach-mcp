@@ -1,5 +1,5 @@
 //! Deterministic chaos and fuzz tests for Code Mode JS expression wrapping
-//! and the QuickJS-NG sandbox runtime.
+//! and the V8 sandbox runtime.
 
 use super::prng_tests::Rng;
 use crate::code_mode::common::{
@@ -380,7 +380,7 @@ mod v8_chaos {
             c_txt.contains(r#""hasPwn":false"#)
                 && c_txt.contains(r#""hasSecret":false"#)
                 && c_txt.contains(r#""pushWorks":true"#),
-            "[seed=0x{seed:x}, iter=1] state leaked across QuickJS cells: {c_txt}"
+            "[seed=0x{seed:x}, iter=1] state leaked across V8 cells: {c_txt}"
         );
 
         // 3. Circular object output and storage handling.

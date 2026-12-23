@@ -1,4 +1,6 @@
-//! Process-wide V8 platform initialization (modeled after OpenAI Codex `code-mode-runtime`).
+//! Process-wide V8 platform initialization and optional `--jitless` mode.
+// Adapted in part from openai/codex (codex-rs/code-mode-runtime/src/v8_init.rs),
+// Copyright 2025 OpenAI, licensed under Apache-2.0; modified for Reach.
 use std::sync::OnceLock;
 
 /// Process-wide V8 JIT execution mode (set once before `v8::V8::initialize()`).

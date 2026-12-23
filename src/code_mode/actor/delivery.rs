@@ -386,8 +386,9 @@ impl CellActor {
             None => (CellStatus::Terminated, None),
         };
         let mut was_truncated = false;
+        let reply_open = reply.as_ref().is_some_and(|r| !r.is_closed());
         if let Some(prev) = self.observer.take() {
-            if reply.is_none() && !prev.reply.is_closed() {
+            if !reply_open && !prev.reply.is_closed() {
                 let (items, truncated, pending_spill, rollback_snapshot, runtime_truncated) =
                     self.drain_snapshot_deferred(prev.max_tokens);
                 let bytes = items_byte_len(&items);
@@ -429,7 +430,7 @@ impl CellActor {
                 });
             }
         }
-        if let Some(reply) = reply {
+        if reply_open && let Some(reply) = reply {
             let (items, truncated, pending_spill, rollback_items, runtime_truncated) =
                 self.drain_snapshot_deferred(max_tokens);
             let bytes = items_byte_len(&items);

@@ -322,6 +322,31 @@ pub fn guide_with_mode_and_surface(
     out
 }
 
+fn percent_decode_fragment(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        };
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
+}
+
 fn fields(
     schema: &Value,
     root: &Value,
@@ -363,10 +388,11 @@ fn syntax(
             && visiting.insert(raw_ref.to_string())
         {
             *remaining_refs -= 1;
-            let target = if ptr.is_empty() {
+            let decoded = percent_decode_fragment(ptr);
+            let target = if decoded.is_empty() {
                 Some(root)
             } else {
-                root.pointer(ptr)
+                root.pointer(&decoded)
             };
             let out = target
                 .map(|r| syntax(r, root, depth + 1, visiting, remaining_refs))

@@ -263,7 +263,7 @@ async fn fuzz_spill_ring_interleaved_with_user_store_and_manual_out_key() {
         let op = rng.next_usize(4);
         match op {
             0 => {
-                // User store() via QuickJS cell
+                // User store() via V8 cell
                 let k = format!("ukey_{}", rng.next_usize(6));
                 let v = format!("val_{iter}_{}", rng.ascii_ident(3, 8));
                 let code = format!(
@@ -317,7 +317,7 @@ async fn fuzz_spill_ring_interleaved_with_user_store_and_manual_out_key() {
                 };
                 ring.push_back((spill_key.clone(), payload));
 
-                // Verify user keys, live spills, and evicted slot absence in a QuickJS cell,
+                // Verify user keys, live spills, and evicted slot absence in a V8 cell,
                 // and other credential cannot read this credential's spill unless it has its own.
                 let mut checks = Vec::new();
                 if let Some(evk) = evicted_key {
@@ -363,7 +363,7 @@ async fn fuzz_spill_ring_interleaved_with_user_store_and_manual_out_key() {
                     "[seed=0x{seed:x}, iter={iter}] store/spill invariant failed: {rendered}"
                 );
 
-                // Cross-credential check in QuickJS for `other_p`
+                // Cross-credential check in V8 for `other_p`
                 let other_expected = other_ring
                     .iter()
                     .find(|(k, _)| k == &spill_key)
@@ -396,7 +396,7 @@ async fn fuzz_spill_ring_interleaved_with_user_store_and_manual_out_key() {
                 assert_eq!(
                     got_val.as_str().map(str::to_owned),
                     other_expected,
-                    "[seed=0x{seed:x}, iter={iter}] cross-cred QuickJS leak on {spill_key}"
+                    "[seed=0x{seed:x}, iter={iter}] cross-cred V8 leak on {spill_key}"
                 );
             }
             _ => {

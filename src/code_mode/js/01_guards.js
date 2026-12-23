@@ -1,4 +1,4 @@
-// Built-in runtime helpers executed inside each fresh JS cell sandbox (V8 & V8).
+// Built-in runtime helpers executed inside each fresh JS cell sandbox (V8).
 // Inspired by OpenAI Codex code-mode-runtime's settled/content helpers.
 (() => {
   const emitBlock = globalThis.content;

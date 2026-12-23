@@ -461,6 +461,7 @@ async fn state(State(admin): State<Admin>, request: Request) -> ApiResult {
         "shell": admin.hand.config.shell.resolve().as_str(),
         "available_shells": crate::config::detected_shells().names(),
         "terminal_backend": crate::terminal::backend(),
+        "js_engine": admin.hand.config.js_engine.as_str(),
         "default_cwd": admin.hand.config.default_cwd,
         "server_mode": admin.hand.config.mode.as_str(),
         "effective_mode": admin.hand.config.resolve_prompt_mode(None, None).as_str(),

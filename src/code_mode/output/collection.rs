@@ -54,7 +54,7 @@ impl RetainedItem {
         if suffix.is_empty() {
             return Self::Gap(OutputOmission {
                 text_bytes: omitted as u64,
-                text_items: 1,
+                text_items: u64::from(prefix_len == 0),
                 image_items: 0,
             });
         }
@@ -95,7 +95,7 @@ impl RetainedItem {
             Self::Content(OutputItem::Image { .. }) => loss.image_items = 1,
             Self::Partial(text) => {
                 loss.text_bytes = text.omitted.saturating_add(text.bytes as u64);
-                loss.text_items = 1;
+                loss.text_items = u64::from(!text.continues_prefix);
             }
             Self::Gap(omitted) => loss = *omitted,
         }

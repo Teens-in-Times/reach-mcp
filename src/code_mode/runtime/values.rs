@@ -80,7 +80,8 @@ v8_cb!(pub(super) image_callback(scope, args, _retval) {
     }
     match parse_image_value(scope, args.get(0)) {
         Ok(item) => emit_image(scope, item),
-        Err(e) => throw_error(scope, &e),
+        Err(e) if !e.is_empty() => throw_error(scope, &e),
+        Err(_) => {}
     }
 });
 
@@ -129,7 +130,12 @@ v8_cb!(pub(super) content_callback(scope, args, _retval) {
     };
     let kind = match get_v8_string_prop(scope, obj, "type", 64) {
         Ok(k) => k.unwrap_or_default(),
-        Err(e) => return throw_error(scope, &e),
+        Err(e) => {
+            if !e.is_empty() {
+                throw_error(scope, &e);
+            }
+            return;
+        }
     };
     match kind.as_str() {
         "text" => {
@@ -158,7 +164,8 @@ v8_cb!(pub(super) content_callback(scope, args, _retval) {
         }
         "image" => match parse_image_object(scope, obj) {
             Ok(item) => emit_image(scope, item),
-            Err(e) => throw_error(scope, &e),
+            Err(e) if !e.is_empty() => throw_error(scope, &e),
+            Err(_) => {}
         },
         other => throw_error(scope, &host_bridge::format_content_block_error(other)),
     }

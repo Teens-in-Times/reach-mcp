@@ -1,3 +1,7 @@
+//! Compact TypeScript declaration rendering for Code Mode tool schemas with bounded `$ref`
+//! expansion and literal work budgets.
+// Adapted in part from openai/codex (codex-rs/code-mode/src/json_schema_types.rs),
+// Copyright 2025 OpenAI, licensed under Apache-2.0; modified for Reach.
 use crate::operation::OperationKind;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -357,7 +361,8 @@ fn json_literal_upper_bound(value: &Value, remaining: usize) -> Option<usize> {
             (len <= remaining).then_some(len)
         }
         Value::String(s) => {
-            let bound = s.len().saturating_mul(2).saturating_add(2);
+            // Control bytes (0x00..=0x1F) escape to `\u00xx` (6 bytes each in JSON).
+            let bound = s.len().saturating_mul(6).saturating_add(2);
             (bound <= remaining).then_some(bound)
         }
         Value::Array(items) => {
@@ -380,7 +385,7 @@ fn json_literal_upper_bound(value: &Value, remaining: usize) -> Option<usize> {
                 return None;
             }
             for (k, v) in map {
-                let kb = k.len().saturating_mul(2).saturating_add(4);
+                let kb = k.len().saturating_mul(6).saturating_add(4);
                 total = total.saturating_add(kb);
                 if total > remaining {
                     return None;
@@ -425,15 +430,22 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn format_numeric_bounds(schema: &Value, use_aliases: bool) -> String {
+fn format_numeric_bounds(schema: &Value, state: &mut RenderState, use_aliases: bool) -> String {
     if use_aliases {
         return "number".to_string();
     }
-    match (schema.get("minimum"), schema.get("maximum")) {
-        (Some(min), Some(max)) => format!("number/*{min}..{max}*/"),
-        (Some(min), None) => format!("number/*>={min}*/"),
-        (None, Some(max)) => format!("number/*<={max}*/"),
-        (None, None) => "number".to_string(),
+    let min = schema.get("minimum").and_then(Value::as_number);
+    let max = schema.get("maximum").and_then(Value::as_number);
+    let rendered = match (min, max) {
+        (Some(lo), Some(hi)) => format!("number/*{lo}..{hi}*/"),
+        (Some(lo), None) => format!("number/*>={lo}*/"),
+        (None, Some(hi)) => format!("number/*<={hi}*/"),
+        (None, None) => return "number".to_string(),
+    };
+    if state.consume_work(rendered.len()) {
+        rendered
+    } else {
+        "number".to_string()
     }
 }
 
@@ -554,8 +566,9 @@ fn render_ts_type(
         let mut parts: Vec<String> = Vec::new();
         for v in variants {
             let p = render_ts_type(v, root, depth + 1, state, use_aliases);
-            if !parts.contains(&p) {
-                parts.push(p);
+            let wrapped = if p.contains('|') { format!("({p})") } else { p };
+            if !parts.contains(&wrapped) {
+                parts.push(wrapped);
             }
         }
         return if parts.is_empty() {
@@ -570,8 +583,10 @@ fn render_ts_type(
         .and_then(Value::as_array)
     {
         let mut parts: Vec<String> = Vec::new();
+        let mut saw_null = false;
         for v in variants {
             if v.get("type").and_then(Value::as_str) == Some("null") {
+                saw_null = true;
                 continue;
             }
             let p = render_ts_type(v, root, depth + 1, state, use_aliases);
@@ -580,7 +595,7 @@ fn render_ts_type(
             }
         }
         return if parts.is_empty() {
-            "any".to_string()
+            if saw_null { "null" } else { "any" }.to_string()
         } else {
             parts.join("|")
         };
@@ -600,14 +615,28 @@ fn render_ts_type(
     match kind {
         "string" => "string".to_string(),
         "boolean" => "boolean".to_string(),
-        "integer" | "number" => format_numeric_bounds(schema, use_aliases),
+        "integer" | "number" => format_numeric_bounds(schema, state, use_aliases),
         "null" => "null".to_string(),
         "array" => {
             if let Some(prefix) = schema.get("prefixItems").and_then(Value::as_array) {
-                let elems: Vec<String> = prefix
-                    .iter()
-                    .map(|p| render_ts_type(p, root, depth + 1, state, use_aliases))
-                    .collect();
+                let mut elems = Vec::with_capacity(prefix.len());
+                for p in prefix {
+                    if !state.consume_work(4) {
+                        return "any[]".to_string();
+                    }
+                    elems.push(render_ts_type(p, root, depth + 1, state, use_aliases));
+                }
+                if let Some(rest) = schema.get("items")
+                    && rest != false
+                {
+                    let rest_ty = render_ts_type(rest, root, depth + 1, state, use_aliases);
+                    let rest_elem = if rest_ty.contains('|') || rest_ty.contains('&') {
+                        format!("...({rest_ty})[]")
+                    } else {
+                        format!("...{rest_ty}[]")
+                    };
+                    elems.push(rest_elem);
+                }
                 return format!("[{}]", elems.join(","));
             }
             let item = schema
