@@ -10,12 +10,39 @@ use crate::code_mode::{common::OutputItem, types::BYTES_PER_TOKEN};
 #[cfg(test)]
 use std::collections::VecDeque;
 
-fn omission_marker(omitted: usize, spill_key: Option<&str>) -> String {
-    match spill_key {
-        Some(k) => format!(
-            "\n... [{omitted} bytes omitted -> saved in load(\"{k}\"); filter in JS without re-running] ...\n"
-        ),
-        None => format!("\n... [{omitted} bytes omitted to fit output token budget] ...\n"),
+fn approx_lines(s: &str) -> usize {
+    if s.is_empty() {
+        0
+    } else {
+        s.bytes().filter(|&b| b == b'\n').count() + usize::from(!s.ends_with('\n'))
+    }
+}
+
+fn omission_marker(
+    omitted_bytes: usize,
+    omitted_lines: usize,
+    spill_key: Option<&str>,
+    include_meta: bool,
+) -> String {
+    if include_meta {
+        let approx_tokens = omitted_bytes.div_ceil(BYTES_PER_TOKEN);
+        match spill_key {
+            Some(k) => format!(
+                "\n... [{omitted_bytes} bytes omitted (~{approx_tokens} tokens, {omitted_lines} lines) -> saved in load(\"{k}\"); filter in JS without re-running] ...\n"
+            ),
+            None => format!(
+                "\n... [{omitted_bytes} bytes omitted to fit output token budget (~{approx_tokens} tokens, {omitted_lines} lines)] ...\n"
+            ),
+        }
+    } else {
+        match spill_key {
+            Some(k) => format!(
+                "\n... [{omitted_bytes} bytes omitted -> saved in load(\"{k}\"); filter in JS without re-running] ...\n"
+            ),
+            None => {
+                format!("\n... [{omitted_bytes} bytes omitted to fit output token budget] ...\n")
+            }
+        }
     }
 }
 
@@ -28,7 +55,16 @@ pub(crate) fn truncate_head_tail(s: &str, max_bytes: usize, spill_key: Option<&s
     if s.len() <= max_bytes {
         return s.to_owned();
     }
-    let max_marker_len = omission_marker(s.len(), spill_key).len();
+    let total_lines = approx_lines(s);
+    let meta_marker_len = omission_marker(s.len(), total_lines, spill_key, true).len();
+    let (include_meta, max_marker_len) = if max_bytes >= meta_marker_len + 2 {
+        (true, meta_marker_len)
+    } else {
+        (
+            false,
+            omission_marker(s.len(), total_lines, spill_key, false).len(),
+        )
+    };
     if max_bytes < max_marker_len + 2 {
         let end = floor_char_boundary(s, max_bytes);
         return s[..end].to_owned();
@@ -58,8 +94,10 @@ pub(crate) fn truncate_head_tail(s: &str, max_bytes: usize, spill_key: Option<&s
         None => raw_tail_start,
     };
     let tail_start = tail_start.max(head_end);
-    let omitted = tail_start - head_end;
-    let marker = omission_marker(omitted, spill_key);
+    let omitted_slice = &s[head_end..tail_start];
+    let omitted = omitted_slice.len();
+    let omitted_lines = approx_lines(omitted_slice);
+    let marker = omission_marker(omitted, omitted_lines, spill_key, include_meta);
     let mut out = String::with_capacity(head_end + marker.len() + (s.len() - tail_start));
     out.push_str(&s[..head_end]);
     out.push_str(&marker);
@@ -172,15 +210,18 @@ pub(crate) fn render_collected(
     let mut kept_images = Vec::new();
     let mut old_to_new = Vec::with_capacity(collected.items.len() + 1);
     let mut total_text_bytes = 0usize;
+    let mut prev_text_needs_nl = false;
     let mut images_truncated = false;
 
     for item in collected.items {
         old_to_new.push(placeholders.len());
         match item {
             OutputItem::Text { text } => {
-                total_text_bytes = total_text_bytes
-                    .saturating_add(text.len())
-                    .saturating_add(usize::from(!text.ends_with('\n')));
+                if prev_text_needs_nl {
+                    total_text_bytes = total_text_bytes.saturating_add(1);
+                }
+                total_text_bytes = total_text_bytes.saturating_add(text.len());
+                prev_text_needs_nl = !text.ends_with('\n');
                 placeholders.push(PlaceholderItem::Text(text));
             }
             img @ OutputItem::Image { .. } => {
@@ -236,19 +277,10 @@ pub(crate) fn render_collected(
     }
 
     // Over-budget path: combine retained text for lossless Spill-to-Store + head/tail truncation,
-    // keeping images zero-copy in `kept_images`.
-    let mut combined = String::with_capacity(total_text_bytes);
-    for ph in placeholders {
-        if let PlaceholderItem::Text(text) = ph {
-            combined.push_str(&text);
-            if !text.ends_with('\n') {
-                combined.push('\n');
-            }
-        }
-    }
+    // keeping images zero-copy in `kept_images` and preserving user trailing newlines.
     let gap_notice = if had_collector_gaps {
         let mut total = OutputOmission::default();
-        for gap in remapped_gaps {
+        for gap in &remapped_gaps {
             total.combine(gap.omitted);
         }
         (!total.is_empty()).then(|| format_gap_notice("across this observation, ", total))
@@ -259,14 +291,55 @@ pub(crate) fn render_collected(
         Some(notice) => max_bytes.saturating_sub(notice.len()),
         None => max_bytes,
     };
-    let trimmed = combined.trim_end_matches('\n');
-    let text_truncated = trimmed.len() > text_budget;
-    let final_text = if text_truncated {
-        let spill_key = spill.and_then(|f| f(trimmed));
-        truncate_head_tail(trimmed, text_budget, spill_key.as_deref())
-    } else {
-        trimmed.to_owned()
-    };
+    let text_truncated = total_text_bytes > text_budget;
+    if !text_truncated {
+        let mut img_iter = kept_images.into_iter();
+        let mut rendered = Vec::with_capacity(placeholders.len());
+        for ph in placeholders {
+            match ph {
+                PlaceholderItem::Text(text) => rendered.push(OutputItem::Text { text }),
+                PlaceholderItem::ImageMarker => {
+                    if let Some(img) = img_iter.next() {
+                        rendered.push(img);
+                    }
+                }
+            }
+        }
+        let rendered = insert_loss_notices(rendered, remapped_gaps);
+        return (
+            rendered,
+            runtime_truncated || images_truncated || had_collector_gaps,
+        );
+    }
+
+    let has_non_empty_text = placeholders
+        .iter()
+        .any(|p| matches!(p, PlaceholderItem::Text(t) if !t.is_empty()));
+    if !has_non_empty_text {
+        let mut items = Vec::with_capacity(kept_images.len() + usize::from(gap_notice.is_some()));
+        items.extend(kept_images);
+        if let Some(notice) = gap_notice {
+            items.push(OutputItem::Text { text: notice });
+        }
+        return (
+            items,
+            runtime_truncated || images_truncated || had_collector_gaps,
+        );
+    }
+
+    let mut combined = String::with_capacity(total_text_bytes);
+    let mut prev_nl = false;
+    for ph in placeholders {
+        if let PlaceholderItem::Text(text) = ph {
+            if prev_nl {
+                combined.push('\n');
+            }
+            prev_nl = !text.ends_with('\n');
+            combined.push_str(&text);
+        }
+    }
+    let spill_key = spill.and_then(|f| f(&combined));
+    let final_text = truncate_head_tail(&combined, text_budget, spill_key.as_deref());
 
     let mut items = Vec::with_capacity(1 + kept_images.len() + usize::from(gap_notice.is_some()));
     if !final_text.is_empty() {

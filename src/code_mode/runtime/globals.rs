@@ -31,6 +31,7 @@ pub(super) fn install_cell_wrappers<'s>(
     {
         tc!(tc = scope);
         tc.set_verbose(false);
+        tc.set_capture_message(false);
         let mutating = host_bridge::non_read_only_js_tools();
         let mutating_arr = v8::Array::new(&tc, mutating.len() as i32);
         for (i, name) in mutating.iter().enumerate() {
@@ -58,6 +59,7 @@ pub(super) fn install_cell_wrappers<'s>(
     }
     tc!(tc = scope);
     tc.set_verbose(false);
+    tc.set_capture_message(false);
     let recv = v8::undefined(&tc).into();
     hooks
         .install_inputs
@@ -99,6 +101,7 @@ pub(super) fn install_base_globals<'s>(
     }
     tc!(tc = scope);
     tc.set_verbose(false);
+    tc.set_capture_message(false);
     let src = v8::String::new(&tc, HELPERS_JS).ok_or("alloc helpers.js")?;
     let ret = v8::Script::compile(&tc, src, None)
         .ok_or("compile helpers.js")?

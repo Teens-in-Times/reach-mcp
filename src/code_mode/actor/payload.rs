@@ -25,16 +25,19 @@ fn fits_budget_without_mutation(raw: &output::RawSnapshot, max_tokens: usize) ->
     }
     let max_bytes = max_tokens.saturating_mul(BYTES_PER_TOKEN);
     let mut total_text_bytes = 0usize;
+    let mut prev_text_needs_nl = false;
     let mut images = 0usize;
     for item in &raw.collected.items {
         match item {
             common::OutputItem::Text { text } => {
-                total_text_bytes = total_text_bytes
-                    .saturating_add(text.len())
-                    .saturating_add(usize::from(!text.ends_with('\n')));
+                if prev_text_needs_nl {
+                    total_text_bytes = total_text_bytes.saturating_add(1);
+                }
+                total_text_bytes = total_text_bytes.saturating_add(text.len());
                 if total_text_bytes > max_bytes {
                     return false;
                 }
+                prev_text_needs_nl = !text.ends_with('\n');
             }
             common::OutputItem::Image { .. } => {
                 images += 1;

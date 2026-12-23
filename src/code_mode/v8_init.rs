@@ -72,4 +72,13 @@ mod tests {
         ensure_initialized().expect("first V8 init");
         ensure_initialized().expect("idempotent V8 init");
     }
+
+    #[test]
+    fn v8_sandbox_symbol_is_linked_and_queried() {
+        unsafe extern "C" {
+            fn v8__V8__IsSandboxEnabled() -> bool;
+        }
+        let sandboxed = unsafe { v8__V8__IsSandboxEnabled() };
+        let _ = sandboxed;
+    }
 }

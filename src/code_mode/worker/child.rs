@@ -221,7 +221,16 @@ impl WorkerOutputBatcher {
 
 fn runtime_event_to_worker_msg(cell_seq: u64, ev: RuntimeEvent) -> WorkerMsg {
     match ev {
-        RuntimeEvent::Output(OutputItem::Text { .. }) => unreachable!(),
+        RuntimeEvent::Output(OutputItem::Text { text }) => {
+            debug_assert!(
+                false,
+                "text output should be batched before runtime_event_to_worker_msg"
+            );
+            WorkerMsg::OutputBatch {
+                cell_seq,
+                items: vec![OutputItem::Text { text }],
+            }
+        }
         RuntimeEvent::Output(OutputItem::Image {
             data,
             mime_type,

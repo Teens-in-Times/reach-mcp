@@ -551,8 +551,9 @@ impl CodeMode {
             .unwrap_or(self.default_max_output_tokens)
             .clamp(schema::MIN_MAX_OUTPUT_TOKENS, schema::MAX_MAX_OUTPUT_TOKENS);
         let yield_ms = wait_ms
+            .map(|n| if n > 0 { n.max(250) } else { 0 })
             .unwrap_or(DEFAULT_YIELD_TIME_MS)
-            .clamp(1, schema::MAX_YIELD_TIME_MS);
+            .min(schema::MAX_YIELD_TIME_MS);
         if let Ok(req_tx) = self.lookup_owned_cell(principal, cell_id) {
             let (reply_tx, reply_rx) = oneshot::channel();
             if req_tx

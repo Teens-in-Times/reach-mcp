@@ -505,6 +505,9 @@
     if (name === "proc_send") {
       out += "\n  Note: close:true terminates the p_* process tree (mutually exclusive with input/resize/wait). Windows ConPTY: newlines (\\r\\n / \\n) are converted to \\r unless paste:true; supports settle_ms & wait_for.";
     }
+    if (name === "shell" || name === "proc_open") {
+      out += "\n  Windows PowerShell: use -LiteralPath for paths with brackets/special chars; avoid cross-shell delete/edit; use Start-Process -WindowStyle Hidden for detached GUI/background commands.";
+    }
     return out;
   }
 

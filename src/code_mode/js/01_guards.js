@@ -322,9 +322,100 @@
     return res;
   };
 
+  const setDelete = NativeSet.prototype.delete;
+  const MAX_FMT_DEPTH = 4;
+  const MAX_FMT_NODES = 64;
+  const MAX_TA_PREVIEW = 8;
+
+  function formatTypedArraySummary(ta) {
+    const tag = apply(objectToString, ta, []);
+    const typeName = apply(strSlice, tag, [8, -1]);
+    let len = 0;
+    try {
+      len = typedArrayLengthGetter ? apply(typedArrayLengthGetter, ta, []) : 0;
+    } catch {
+      return `${typeName}(detached)`;
+    }
+    const previewCount = len < MAX_TA_PREVIEW ? len : MAX_TA_PREVIEW;
+    const preview = setPrototypeOf([], null);
+    for (let i = 0; i < previewCount; i++) {
+      const item = reflectGet(ta, i, ta);
+      preview[preview.length] = typeof item === "bigint" ? `${NativeString(item)}n` : NativeString(item);
+    }
+    const suffix = len > MAX_TA_PREVIEW ? ", ..." : "";
+    return `${typeName}(${len}) [${apply(arrJoin, preview, [", "])}${suffix}]`;
+  }
+
+  function safeFormatObject(root) {
+    const seen = new NativeSet();
+    let nodes = 0;
+    function fmt(val, depth) {
+      if (val === null || val === undefined) return NativeString(val);
+      const t = typeof val;
+      if (t === "string") return jsonStringify(val);
+      if (t === "bigint") return `${NativeString(val)}n`;
+      if (t !== "object") return NativeString(val);
+      if (isArrayBufferView(val)) {
+        if (isNativeDataView(val)) {
+          try {
+            return `DataView(${apply(dataViewByteLengthGetter, val, [])})`;
+          } catch {
+            return "DataView(detached)";
+          }
+        }
+        return formatTypedArraySummary(val);
+      }
+      if (apply(setHas, seen, [val])) return "[Circular]";
+      if (depth >= MAX_FMT_DEPTH) return apply(objectToString, val, []);
+      if (++nodes > MAX_FMT_NODES) return "[...]";
+      apply(setAdd, seen, [val]);
+      try {
+        if (isArray(val)) {
+          const len = val.length;
+          const limit = len < MAX_FMT_NODES ? len : MAX_FMT_NODES;
+          const parts = setPrototypeOf([], null);
+          for (let i = 0; i < limit; i++) {
+            parts[parts.length] = fmt(reflectGet(val, i, val), depth + 1);
+            if (nodes > MAX_FMT_NODES) break;
+          }
+          if (len > parts.length) parts[parts.length] = "...";
+          return `[${apply(arrJoin, parts, [", "])}]`;
+        }
+        const keys = objectKeys(val);
+        const parts = setPrototypeOf([], null);
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          if (nodes > MAX_FMT_NODES) {
+            parts[parts.length] = "...";
+            break;
+          }
+          let propVal;
+          try {
+            propVal = reflectGet(val, k, val);
+          } catch {
+            parts[parts.length] = `${k}: [Throws]`;
+            continue;
+          }
+          parts[parts.length] = `${k}: ${fmt(propVal, depth + 1)}`;
+        }
+        return `{ ${apply(arrJoin, parts, [", "])} }`;
+      } finally {
+        apply(setDelete, seen, [val]);
+      }
+    }
+    try {
+      return fmt(root, 0);
+    } catch {
+      return apply(objectToString, root, []);
+    }
+  }
+
   function formatArg(v) {
     if (typeof v === "string") return v;
     if (v === null || v === undefined || typeof v !== "object") return NativeString(v);
+    if (isArrayBufferView(v) && !isNativeDataView(v)) {
+      return formatTypedArraySummary(v);
+    }
     const vFmt = apply(weakMapGet, leanFormatters, [v]);
     if (typeof vFmt === "function") {
       try {
@@ -366,13 +457,9 @@
       const s = jsonStringify(v);
       if (s !== undefined) return s;
     } catch {
-      // circular object or non-JSON-serializable value; fall through to String coercion
+      // circular object, BigInt, or non-JSON-serializable value; fall through to safeFormatObject
     }
-    try {
-      return NativeString(v);
-    } catch {
-      return apply(objectToString, v, []);
-    }
+    return safeFormatObject(v);
   }
 
   function formatArgs(args) {

@@ -489,15 +489,18 @@ pub(super) fn raw_json_to_v8<'s>(
     v8::String::new(scope, raw_json).and_then(|js| v8::json::parse(scope, js))
 }
 
-pub(super) fn value_to_error_text(
+const MAX_ERROR_CAUSE_DEPTH: usize = 4;
+
+fn format_single_error_value(
     scope: &mut v8::PinScope<'_, '_>,
     val: v8::Local<'_, v8::Value>,
-) -> String {
+    max_bytes: usize,
+) -> Option<String> {
     if scope.is_execution_terminating() {
-        return host_bridge::TERMINATED_ERROR_TEXT.to_string();
+        return Some(host_bridge::TERMINATED_ERROR_TEXT.to_string());
     }
     if is_exit_requested(scope) {
-        return String::new();
+        return Some(String::new());
     }
     tc!(tc = scope);
     let stack = v8::Local::<v8::Object>::try_from(val)
@@ -505,23 +508,108 @@ pub(super) fn value_to_error_text(
         .and_then(|o| v8::String::new(&tc, "stack").and_then(|k| o.get(&tc, k.into())));
     if tc.has_terminated() || !tc.can_continue() {
         tc.rethrow();
-        return host_bridge::TERMINATED_ERROR_TEXT.to_string();
+        return Some(host_bridge::TERMINATED_ERROR_TEXT.to_string());
     }
-    if let Some(s) = stack.and_then(|v| v8::Local::<v8::String>::try_from(v).ok()) {
-        return copy_v8_string_truncated(&mut tc, s, MAX_ERROR_TEXT_BYTES).0;
+    if tc.has_caught() {
+        tc.reset();
+    } else if let Some(s) = stack.and_then(|v| v8::Local::<v8::String>::try_from(v).ok()) {
+        return Some(copy_v8_string_truncated(&mut tc, s, max_bytes).0);
     }
     if is_exit_requested(&tc) {
-        return String::new();
+        return Some(String::new());
     }
     let s = val.to_string(&tc);
     if tc.has_terminated() || !tc.can_continue() {
         tc.rethrow();
-        return host_bridge::TERMINATED_ERROR_TEXT.to_string();
+        return Some(host_bridge::TERMINATED_ERROR_TEXT.to_string());
     }
-    s.map_or_else(
-        || "JavaScript error".to_string(),
-        |s| copy_v8_string_truncated(&mut tc, s, MAX_ERROR_TEXT_BYTES).0,
-    )
+    if tc.has_caught() {
+        tc.reset();
+        return None;
+    }
+    s.map(|s| copy_v8_string_truncated(&mut tc, s, max_bytes).0)
+}
+
+pub(super) fn value_to_error_text(
+    scope: &mut v8::PinScope<'_, '_>,
+    val: v8::Local<'_, v8::Value>,
+) -> String {
+    let mut out = format_single_error_value(scope, val, MAX_ERROR_TEXT_BYTES)
+        .unwrap_or_else(|| "JavaScript error".to_string());
+    if scope.is_execution_terminating() || is_exit_requested(scope) {
+        return out;
+    }
+    let Ok(mut current_obj) = v8::Local::<v8::Object>::try_from(val) else {
+        return out;
+    };
+    let mut visited = [0i32; MAX_ERROR_CAUSE_DEPTH + 1];
+    visited[0] = current_obj.get_identity_hash().get();
+    let mut visited_len = 1usize;
+
+    for _ in 0..MAX_ERROR_CAUSE_DEPTH {
+        if out.len() >= MAX_ERROR_TEXT_BYTES
+            || scope.is_execution_terminating()
+            || is_exit_requested(scope)
+        {
+            break;
+        }
+        let cause = {
+            tc!(tc = scope);
+            let val = v8::String::new(&tc, "cause").and_then(|k| current_obj.get(&tc, k.into()));
+            if tc.has_terminated() || !tc.can_continue() {
+                tc.rethrow();
+                return host_bridge::TERMINATED_ERROR_TEXT.to_string();
+            }
+            if tc.has_caught() {
+                tc.reset();
+                break;
+            }
+            val
+        };
+        let Some(cause_val) = cause else {
+            break;
+        };
+        if cause_val.is_null_or_undefined() {
+            break;
+        }
+        let next_obj = v8::Local::<v8::Object>::try_from(cause_val).ok();
+        if let Some(obj) = next_obj {
+            let hash = obj.get_identity_hash().get();
+            if visited[..visited_len].contains(&hash) {
+                let marker = "\n[cause: circular]";
+                if out.len() + marker.len() <= MAX_ERROR_TEXT_BYTES {
+                    out.push_str(marker);
+                }
+                break;
+            }
+            if visited_len < visited.len() {
+                visited[visited_len] = hash;
+                visited_len += 1;
+            }
+        }
+        let prefix = "\nCaused by: ";
+        let Some(remain) = MAX_ERROR_TEXT_BYTES.checked_sub(out.len() + prefix.len()) else {
+            break;
+        };
+        if remain == 0 {
+            break;
+        }
+        let cause_text = format_single_error_value(scope, cause_val, remain)
+            .unwrap_or_else(|| "JavaScript error".to_string());
+        if scope.is_execution_terminating() {
+            return host_bridge::TERMINATED_ERROR_TEXT.to_string();
+        }
+        if !cause_text.is_empty() {
+            out.push_str(prefix);
+            out.push_str(&cause_text);
+            host_bridge::truncate_utf8_in_place(&mut out, MAX_ERROR_TEXT_BYTES);
+        }
+        match next_obj {
+            Some(obj) => current_obj = obj,
+            None => break,
+        }
+    }
+    out
 }
 
 pub(super) fn throw_error(scope: &mut v8::PinScope<'_, '_>, msg: &str) {

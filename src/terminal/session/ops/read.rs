@@ -22,7 +22,10 @@ impl Terminals {
         };
         let read_args = ProcReadArgs {
             id: id.to_owned(),
-            wait_ms: wait_ms.and_then(|n| crate::types::Number::new(n.min(300_000))),
+            wait_ms: wait_ms.and_then(|n| {
+                let clamped = if n > 0 { n.max(250) } else { 0 };
+                crate::types::Number::new(clamped.min(300_000))
+            }),
             view: Some(if is_pty { View::Screen } else { View::Stream }),
             cursor,
             since_screen,
