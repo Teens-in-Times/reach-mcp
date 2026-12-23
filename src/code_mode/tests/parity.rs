@@ -336,12 +336,7 @@ async fn v070_cell_cwd_metadata_only_delete_rename_and_error_dedup() {
 
 #[tokio::test]
 async fn dual_engine_parity_and_v072_ergonomics() {
-    let engines = [
-        #[cfg(feature = "js-quickjs")]
-        crate::JsEngine::QuickJs,
-        #[cfg(feature = "js-v8")]
-        crate::JsEngine::V8,
-    ];
+    let engines = [crate::JsEngine::V8];
     assert!(!engines.is_empty());
 
     // Schema declarations include array bounds and `js_engine` in Info.
@@ -503,10 +498,9 @@ async fn dual_engine_parity_and_v072_ergonomics() {
         );
     }
 
-    // QuickJS-NG 64 MiB catchable OOM isolation: host stays healthy and serves next cell.
-    #[cfg(feature = "js-quickjs")]
+    // V8 64 MiB TypedArray/ArrayBuffer cap isolation: host stays healthy and serves next cell.
     {
-        let env = TestEnv::with_engine(crate::JsEngine::QuickJs);
+        let env = TestEnv::with_engine(crate::JsEngine::V8);
         let p = env.issue("oom", &["read"]);
         let oom = env
             .hand
@@ -531,10 +525,14 @@ async fn dual_engine_parity_and_v072_ergonomics() {
             .unwrap();
         assert_eq!(oom.status, CellStatus::Failed, "{oom:?}");
         assert!(
-            oom.error
-                .as_deref()
-                .is_some_and(|e| e.to_ascii_lowercase().contains("memory")),
-            "expected memory error on QuickJS 64 MiB limit, got: {oom:?}"
+            oom.error.as_deref().is_some_and(|e| {
+                let l = e.to_ascii_lowercase();
+                l.contains("memory")
+                    || l.contains("allocation")
+                    || l.contains("arraybuffer")
+                    || l.contains("rangeerror")
+            }),
+            "expected memory/allocation error on V8 64 MiB cap, got: {oom:?}"
         );
 
         let alive = env

@@ -1,5 +1,4 @@
 //! Integration test exercising the real `reach __v8-worker` subprocess backend.
-#![cfg(feature = "js-v8")]
 use base64::Engine;
 use reach_mcp::{
     Config, ShellKind,

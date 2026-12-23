@@ -568,10 +568,9 @@ fn p1_16_reply_failure_meta_terminal_replies_and_fallbacks() {
     );
 }
 
-#[cfg(feature = "js-quickjs")]
 #[tokio::test]
-async fn p2_15_quickjs_yield_control_inside_timer_after_sync_yield() {
-    let env = TestEnv::with_engine(JsEngine::QuickJs);
+async fn p2_15_v8_yield_control_inside_timer_after_sync_yield() {
+    let env = TestEnv::with_engine(JsEngine::V8);
     let p = env.issue("p2-15", &["read"]);
 
     let first = env
@@ -650,11 +649,10 @@ async fn p2_15_quickjs_yield_control_inside_timer_after_sync_yield() {
 
 #[test]
 fn p2_16_engine_name_matches_active_backend() {
-    for requested in [JsEngine::QuickJs, JsEngine::V8] {
-        let cm = CodeMode::new_with_engine(requested);
-        let expected = RuntimeBackend::for_engine(requested).engine().as_str();
-        assert_eq!(cm.engine_name(), expected);
-    }
+    let requested = JsEngine::V8;
+    let cm = CodeMode::new_with_engine(requested);
+    let expected = RuntimeBackend::for_engine(requested).engine().as_str();
+    assert_eq!(cm.engine_name(), expected);
 }
 
 #[test]

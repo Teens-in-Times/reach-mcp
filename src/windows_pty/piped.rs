@@ -308,7 +308,6 @@ pub(crate) fn spawn_piped_in_job_extra(
 
 /// Like `spawn_piped_in_job`, but starts with a clean environment containing only `env` and
 /// `DETACHED_PROCESS` (no hidden `conhost.exe` attached to non-console pipe-only workers).
-#[cfg(feature = "js-v8")]
 pub(crate) fn spawn_piped_in_job_clean(
     program: &str,
     args: CommandLine<'_>,

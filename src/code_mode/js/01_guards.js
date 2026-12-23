@@ -1,4 +1,4 @@
-// Built-in runtime helpers executed inside each fresh JS cell sandbox (QuickJS-NG & V8).
+// Built-in runtime helpers executed inside each fresh JS cell sandbox (V8 & V8).
 // Inspired by OpenAI Codex code-mode-runtime's settled/content helpers.
 (() => {
   const emitBlock = globalThis.content;
@@ -10,7 +10,7 @@
   const reflectGet = Reflect.get;
 
   // Reject resizable ArrayBuffers (`maxByteLength`) and oversized single ArrayBuffer/TypedArray
-  // allocations (> 64 MiB) with a clean catchable RangeError across both V8 and QuickJS-NG.
+  // allocations (> 64 MiB) with a clean catchable RangeError across both V8 and V8.
   const MAX_AB_BYTES = 64 * 1024 * 1024;
   const NativeArrayBuffer = globalThis.ArrayBuffer;
   const NativeDataView = globalThis.DataView;
@@ -149,7 +149,7 @@
   }
   defineLocked(globalThis, "ArrayBuffer", GuardedArrayBuffer);
 
-  // Guard single-allocation TypedArrays (> 64 MiB) so QuickJS-NG surfaces a clean catchable
+  // Guard single-allocation TypedArrays (> 64 MiB) so V8 surfaces a clean catchable
   // RangeError identical to V8's BoundedArrayBufferAllocator (cumulative allocations remain
   // enforced by the native C/V8 memory ceiling).
   function guardTypedArray(taName) {

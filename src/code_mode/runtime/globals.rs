@@ -215,7 +215,7 @@ fn compile_cell_script<'s>(
     source_text: &str,
 ) -> Result<v8::Local<'s, v8::Script>, String> {
     if let Some(expr_fn) = wrap_cell_expression_fn(source_text) {
-        tc!(tc = scope);
+        tc!(immut tc = scope);
         if let Some(src) = v8::String::new(&tc, &format!("{expr_fn}()")) {
             let origin = make_cell_origin(&tc)?;
             if let Some(script) = v8::Script::compile(&tc, src, Some(&origin)) {
@@ -378,7 +378,7 @@ pub(super) fn resolve_tool(
     Ok(())
 }
 
-v8_cb!(tool_callback(scope, args, retval) {
+v8_cb!(tool_callback(scope, args, mut retval) {
     let Some(idx) = args
         .data()
         .int32_value(scope)

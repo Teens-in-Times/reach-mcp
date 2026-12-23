@@ -3,12 +3,7 @@ use super::harness::TestEnv;
 
 #[tokio::test]
 async fn unhandled_promise_rejections_fail_cell_unless_handled_or_exited() {
-    let engines = [
-        #[cfg(feature = "js-quickjs")]
-        JsEngine::QuickJs,
-        #[cfg(feature = "js-v8")]
-        JsEngine::V8,
-    ];
+    let engines = [JsEngine::V8];
 
     for engine in engines {
         let env = TestEnv::with_engine(engine);
@@ -151,12 +146,7 @@ async fn p1_15_unhandled_rejections_overflow_and_reentrant_handling() {
 
     // 2. End-to-end JS tests on enabled engines: >64 parallel rejections all handled later succeed;
     // leaving 1 unhandled still fails.
-    let engines = [
-        #[cfg(feature = "js-quickjs")]
-        JsEngine::QuickJs,
-        #[cfg(feature = "js-v8")]
-        JsEngine::V8,
-    ];
+    let engines = [JsEngine::V8];
     for engine in engines {
         let env = TestEnv::with_engine(engine);
         let p = env.issue("p1-15", &["read"]);

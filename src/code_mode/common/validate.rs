@@ -15,7 +15,6 @@ pub(crate) const MAX_CELL_IMAGES: usize = 16;
 pub(crate) const MAX_TOOL_REPLY_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_PENDING_HOST_BYTES_PER_CELL: usize = 16 * 1024 * 1024;
 
-#[cfg(feature = "js-v8")]
 pub(crate) const MAX_ARRAY_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_NESTED_TOOL_CALLS: usize = 500;
 pub(crate) const MAX_PENDING_TIMEOUTS: usize = 256;

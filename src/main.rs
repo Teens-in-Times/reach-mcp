@@ -5,7 +5,6 @@ use anyhow::{Context, Result};
 fn main() -> Result<()> {
     // Intercept the hidden V8 worker BEFORE initializing Tokio or parsing config/CLI
     // flags so worker processes never read credentials, touch state, or open sockets.
-    #[cfg(feature = "js-v8")]
     if std::env::args_os()
         .nth(1)
         .is_some_and(|a| a == reach_mcp::code_mode::WORKER_ARG)

@@ -30,7 +30,11 @@ fn test_hand(dir: &Path) -> Hand {
     let mut cfg: Config = serde_json::from_value(json!({"listen": "127.0.0.1:0", "auth_file": dir.join(".reach-data/auth.json"), "default_cwd": dir, "state_dir": dir.join(".reach-data")})).expect("config via serde");
     cfg.state_dir = dir.join(".reach-data");
     cfg.default_cwd = dir.to_path_buf();
-    Hand::open(cfg).expect("open Hand")
+    let mut hand = Hand::open(cfg).expect("open Hand");
+    hand.code_mode = std::sync::Arc::new(reach_mcp::code_mode::CodeMode::with_worker_exe(
+        std::path::PathBuf::from(env!("CARGO_BIN_EXE_reach")),
+    ));
+    hand
 }
 
 async fn exec_json(hand: &Hand, p: &Principal, name: &str, args: Value) -> Result<Value, String> {

@@ -6,12 +6,7 @@ use serde_json::Value as JsonValue;
 
 #[tokio::test]
 async fn recursion_exception_store_yield_and_dual_engine_security_regressions() {
-    let engines = [
-        #[cfg(feature = "js-quickjs")]
-        crate::JsEngine::QuickJs,
-        #[cfg(feature = "js-v8")]
-        crate::JsEngine::V8,
-    ];
+    let engines = [crate::JsEngine::V8];
     assert!(!engines.is_empty());
 
     // Schema & catalog updates: engine-neutral runtime guide + new fields.
@@ -82,10 +77,9 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
         assert!(ok.render().0.contains("after_recursion_ok"));
     }
 
-    // 2. QuickJS exception formatting must never mutually recurse on adversarial error objects.
-    #[cfg(feature = "js-quickjs")]
+    // 2. V8 exception formatting must never mutually recurse on adversarial error objects.
     {
-        let env = TestEnv::with_engine(crate::JsEngine::QuickJs);
+        let env = TestEnv::with_engine(crate::JsEngine::V8);
         let p = env.issue("qjs-exc", &["read"]);
         let cases = [
             "const o = { toString() { throw o; } }; throw o;",

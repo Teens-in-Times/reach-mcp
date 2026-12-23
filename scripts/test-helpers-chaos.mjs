@@ -1041,7 +1041,7 @@ test("chaos: v2.0 Lean Layer 2 formatNativeToolResult under full prototype pollu
           roots: makeHoleyArray(context, ["/repo", undefined]),
           prompt_mode: "code",
           tool_surface: "split",
-          js_engine: "quickjs",
+          js_engine: "v8",
           pty: true,
           terminal_backend: { implementation: "portable-pty", available: true },
         },

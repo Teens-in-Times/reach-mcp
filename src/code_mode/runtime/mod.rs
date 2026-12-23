@@ -24,9 +24,12 @@ pub(crate) use test_support::spawn_runtime;
 const MAX_HEAP_BYTES: usize = 128 * 1024 * 1024;
 const AB_ALIGN: usize = 16;
 macro_rules! tc {
+    (immut $tc:ident = $scope:expr) => {
+        let $tc = std::pin::pin!(v8::TryCatch::new($scope));
+        let $tc = $tc.init();
+    };
     ($tc:ident = $scope:expr) => {
         let $tc = std::pin::pin!(v8::TryCatch::new($scope));
-        #[allow(unused_mut)]
         let mut $tc = $tc.init();
     };
 }
@@ -45,11 +48,18 @@ macro_rules! extract_catch {
 }
 
 macro_rules! v8_cb {
+    ($vis:vis $name:ident ($scope:ident, $args:ident, mut $retval:ident) $body:block) => {
+        $vis fn $name<'a>(
+            $scope: &mut v8::PinScope<'a, '_>,
+            $args: v8::FunctionCallbackArguments<'a>,
+            mut $retval: v8::ReturnValue<'a, v8::Value>,
+        ) $body
+    };
     ($vis:vis $name:ident ($scope:ident, $args:ident, $retval:ident) $body:block) => {
         $vis fn $name<'a>(
             $scope: &mut v8::PinScope<'a, '_>,
             $args: v8::FunctionCallbackArguments<'a>,
-            #[allow(unused_mut)] mut $retval: v8::ReturnValue<'a, v8::Value>,
+            $retval: v8::ReturnValue<'a, v8::Value>,
         ) $body
     };
 }

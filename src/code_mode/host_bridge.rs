@@ -486,49 +486,6 @@ pub(super) fn truncate_utf8_in_place(s: &mut String, max_bytes: usize) -> bool {
 }
 
 #[inline]
-#[cfg(feature = "js-quickjs")]
-pub(super) fn is_oom_message(msg: &str) -> bool {
-    msg.to_ascii_lowercase().contains("out of memory")
-}
-
-#[inline]
-#[cfg(feature = "js-quickjs")]
-pub(super) fn finalize_error_text(text: &str) -> String {
-    if is_oom_message(text) {
-        OOM_ERROR_TEXT.to_string()
-    } else {
-        truncate_utf8(text, MAX_ERROR_TEXT_BYTES).0
-    }
-}
-
-#[cfg(feature = "js-quickjs")]
-pub(super) fn format_js_error_header(name: &str, msg: &str) -> String {
-    if msg.is_empty() {
-        if name == "AggregateError" {
-            "AggregateError: All promises were rejected".to_string()
-        } else {
-            name.to_string()
-        }
-    } else {
-        format!("{name}: {msg}")
-    }
-}
-
-#[cfg(feature = "js-quickjs")]
-pub(super) fn format_error_with_stack(header: &str, stack: Option<String>) -> String {
-    match stack {
-        Some(s) if !s.trim().is_empty() => {
-            if s.starts_with(header) || header.is_empty() {
-                s
-            } else {
-                format!("{header}\n{}", s.trim_end())
-            }
-        }
-        _ => header.to_string(),
-    }
-}
-
-#[inline]
 pub(super) fn clamp_timeout_delay_ms(n: f64) -> u64 {
     if n.is_finite() && n > 0.0 {
         n.trunc().min(MAX_TIMEOUT_DELAY_MS) as u64

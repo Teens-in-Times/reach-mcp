@@ -15,16 +15,13 @@ pub(crate) struct Args {
 
 #[derive(Clone, Copy, ValueEnum)]
 pub(crate) enum JsEngineArg {
-    #[value(name = "quickjs", alias = "quick-js", alias = "quick_js")]
-    QuickJs,
-    #[value(name = "v8")]
+    #[value(name = "v8", alias = "quickjs", alias = "quick-js", alias = "quick_js")]
     V8,
 }
 
 impl From<JsEngineArg> for reach_mcp::JsEngine {
     fn from(v: JsEngineArg) -> Self {
         match v {
-            JsEngineArg::QuickJs => reach_mcp::JsEngine::QuickJs,
             JsEngineArg::V8 => reach_mcp::JsEngine::V8,
         }
     }
@@ -35,7 +32,7 @@ pub(crate) enum Command {
     Serve {
         #[arg(long)]
         background: bool,
-        /// Override Code Mode JavaScript engine (`quickjs` default, or `v8`).
+        /// Code Mode JavaScript engine (`v8`; legacy `quickjs` alias maps to `v8`).
         #[arg(long, value_enum)]
         js_engine: Option<JsEngineArg>,
     },

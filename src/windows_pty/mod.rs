@@ -5,7 +5,6 @@ mod conpty;
 mod piped;
 
 pub use conpty::{System, capabilities};
-#[cfg(feature = "js-v8")]
 pub(crate) use piped::spawn_piped_in_job_clean;
 pub(crate) use piped::{
     CommandLine, PipedProcess, is_process_alive, set_inheritable, spawn_piped_in_job,

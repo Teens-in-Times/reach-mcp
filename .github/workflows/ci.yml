@@ -44,72 +44,6 @@ jobs:
           fi
 
   rust-linux:
-    name: Rust (Linux, QuickJS)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain (clippy)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Clippy (default features)
-        run: cargo clippy --locked --all-targets -- -D warnings
-
-      - name: Test (default features)
-        run: cargo test --locked
-
-      - name: Test architecture fitness
-        run: cargo test --locked --test arch_fitness
-
-      - name: Clippy (no default features, js-quickjs only)
-        run: cargo clippy --locked --no-default-features --features js-quickjs --all-targets -- -D warnings
-
-      - name: Test lib & arch_fitness (no default features, js-quickjs only)
-        run: cargo test --locked --no-default-features --features js-quickjs --lib --test arch_fitness
-
-  rust-windows:
-    name: Rust (Windows, ConPTY + QuickJS + V8)
-    runs-on: windows-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain (clippy)
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
-      - name: Cache Cargo artifacts (Windows, QuickJS + V8)
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: windows-v8
-
-      - name: Prepare Microsoft ConPTY runtime
-        shell: pwsh
-        run: pwsh -File scripts/prepare-windows-runtime.ps1 -Destination target/debug/deps
-
-      - name: Clippy (Windows, default features)
-        run: cargo clippy --locked --all-targets -- -D warnings
-
-      - name: Test (Windows, ConPTY PTY + background stdio)
-        run: cargo test --locked
-
-      - name: Test code_mode_worker (Windows, js-v8)
-        run: cargo test --locked --features js-v8 --test code_mode_worker
-
-      - name: Test v2_core_contract (Windows, js-v8)
-        run: cargo test --locked --features js-v8 --test v2_core_contract
-
-      - name: Test dual_engine lib tests (Windows, js-v8)
-        run: cargo test --locked --features js-v8 --lib dual_engine
-
-  rust-v8-check:
     name: Rust (Linux, V8)
     runs-on: ubuntu-latest
     steps:
@@ -124,7 +58,7 @@ jobs:
       - name: Cache Cargo artifacts (V8)
         uses: Swatinem/rust-cache@v2
         with:
-          key: v8-v2
+          key: linux-v8-v3
 
       - name: Ensure rusty_v8 build script reruns if static lib is missing from cache
         run: |
@@ -132,20 +66,44 @@ jobs:
             rm -rf target/debug/build/v8-* target/debug/.fingerprint/v8-*
           fi
 
-      - name: Clippy (js-v8)
-        run: cargo clippy --locked --features js-v8 --all-targets -- -D warnings
+      - name: Clippy (default features)
+        run: cargo clippy --locked --all-targets -- -D warnings
 
-      - name: Clippy (no default features, js-v8 only)
-        run: cargo clippy --locked --no-default-features --features js-v8 --all-targets -- -D warnings
+      - name: Test (default features)
+        run: cargo test --locked
 
-      - name: Test code_mode_worker (js-v8)
-        run: cargo test --locked --features js-v8 --test code_mode_worker
+      - name: Test architecture fitness
+        run: cargo test --locked --test arch_fitness
 
-      - name: Test v2_core_contract (js-v8)
-        run: cargo test --locked --features js-v8 --test v2_core_contract
+      - name: Clippy (no default features, pure V8 without AST)
+        run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
 
-      - name: Test dual_engine lib tests (js-v8)
-        run: cargo test --locked --features js-v8 --lib dual_engine
+      - name: Test lib, arch_fitness & worker (no default features, pure V8 without AST)
+        run: cargo test --locked --no-default-features --lib --test arch_fitness --test code_mode_worker
 
-      - name: Test code_mode_worker (no default features, js-v8 only)
-        run: cargo test --locked --no-default-features --features js-v8 --test code_mode_worker
+  rust-windows:
+    name: Rust (Windows, ConPTY + V8)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts (Windows, V8)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-v8-v3
+
+      - name: Prepare Microsoft ConPTY runtime
+        shell: pwsh
+        run: pwsh -File scripts/prepare-windows-runtime.ps1 -Destination target/debug/deps
+
+      - name: Clippy (Windows, default features)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test (Windows, ConPTY PTY + V8 worker + contracts)
+        run: cargo test --locked

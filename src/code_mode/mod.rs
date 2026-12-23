@@ -1,4 +1,4 @@
-//! OpenAI Codex-style Code Mode runtime for Reach (default QuickJS-NG, optional V8 worker).
+//! OpenAI Codex-style Code Mode runtime for Reach (V8 worker isolate engine).
 //!
 //! Each `Explore` / `Exec` call runs raw ES module JavaScript in a fresh isolated JS sandbox with:
 //! - top-level `await` and concurrent `Promise.all` nested tool calls routed through `Hand`
@@ -7,8 +7,6 @@
 //! - `yield_control()` and `yield_ms` yielding random `c_<hex>` IDs resumed via `Wait`
 //! - `exit()` early successful termination, `setTimeout`/`clearTimeout`, `text`/`image`/`content`
 //! - `as_settled`/`stream_settled` promise combinators and `ALL_TOOLS` metadata
-#[cfg(not(any(feature = "js-quickjs", feature = "js-v8")))]
-compile_error!("At least one of Cargo features `js-quickjs` or `js-v8` must be enabled");
 
 mod actor;
 mod backend;
@@ -18,16 +16,11 @@ mod host_bridge;
 mod js;
 mod nested_call;
 pub(crate) mod output;
-#[cfg(feature = "js-quickjs")]
-pub(crate) mod quickjs_runtime;
-#[cfg(feature = "js-v8")]
 pub(crate) mod runtime;
 pub mod schema;
 pub(crate) mod store;
 mod types;
-#[cfg(feature = "js-v8")]
 mod v8_init;
-#[cfg(feature = "js-v8")]
 pub mod worker;
 
 use crate::{
@@ -60,7 +53,6 @@ pub use types::{
     CancellableRawCall, CellOutput, CellStatus, CellSummary, CodeModeHost, ExecArgs, InputEntry,
     InputsArg, WaitArgs,
 };
-#[cfg(feature = "js-v8")]
 pub use worker::{WORKER_ARG, run_worker};
 
 use actor::{
@@ -117,17 +109,11 @@ impl CodeMode {
 
     /// Construct a `CodeMode` service backed by an explicit `reach` worker executable path
     /// (useful for integration tests invoking `CARGO_BIN_EXE_reach`).
-    #[cfg(feature = "js-v8")]
     pub fn with_worker_exe(exe: PathBuf) -> Self {
         Self::with_backend(RuntimeBackend::V8Worker(worker::WorkerPool::new(
             Some(exe),
             2,
         )))
-    }
-
-    #[cfg(not(feature = "js-v8"))]
-    pub fn with_worker_exe(_exe: PathBuf) -> Self {
-        Self::new_with_engine(JsEngine::QuickJs)
     }
 
     pub fn engine_name(&self) -> &'static str {

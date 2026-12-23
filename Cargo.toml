@@ -2,13 +2,11 @@
 name = "reach-mcp"
 version = "2.1.4"
 edition = "2024"
-license = "MIT"
+license = "Apache-2.0"
 description = "Independent native remote hand for an MCP client"
 
 [features]
-default = ["ast", "js-quickjs"]
-js-quickjs = ["dep:rquickjs"]
-js-v8 = ["dep:v8", "dep:deno_core_icudata"]
+default = ["ast"]
 ast = [
     "dep:tree-sitter",
     "dep:tree-sitter-rust",
@@ -22,7 +20,7 @@ anyhow = "1"
 base64 = "0.22"
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
-deno_core_icudata = { version = "0.78", optional = true }
+deno_core_icudata = "0.78"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 fs2 = "0.4"
 globset = "0.4"
@@ -46,8 +44,7 @@ tree-sitter-python = { version = "0.23", optional = true }
 tree-sitter-typescript = { version = "0.23", optional = true }
 tree-sitter-javascript = { version = "0.23", optional = true }
 uuid = { version = "1", features = ["v4", "serde"] }
-rquickjs = { version = "0.15", features = ["loader", "array-buffer", "properties"], optional = true }
-v8 = { version = "158.1", optional = true }
+v8 = "158.1"
 schemars = { version = "1.2.3", features = ["derive", "uuid1"] }
 portable-pty = "0.9.0"
 vt100 = "0.18.1"

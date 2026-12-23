@@ -1,10 +1,8 @@
 //! JavaScript cell source wrapping and comment/semicolon stripping helpers.
-#[cfg(any(test, feature = "js-quickjs", feature = "js-v8"))]
 fn is_js_line_terminator(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
 
-#[cfg(any(test, feature = "js-quickjs", feature = "js-v8"))]
 fn skip_leading_ws_and_comments(mut s: &str) -> &str {
     loop {
         s = s.trim_start();
@@ -33,7 +31,6 @@ fn skip_leading_ws_and_comments(mut s: &str) -> &str {
     }
 }
 
-#[cfg(any(test, feature = "js-quickjs", feature = "js-v8"))]
 fn leading_ident(s: &str) -> (&str, &str) {
     let end = s
         .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
@@ -43,7 +40,6 @@ fn leading_ident(s: &str) -> (&str, &str) {
 
 /// Strip trailing whitespace, trailing `//` / `/* */` comments, and at most one
 /// trailing `;`, while respecting strings and template literals.
-#[cfg(any(test, feature = "js-quickjs", feature = "js-v8"))]
 fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
     let bytes = source.as_bytes();
     let len = bytes.len();
@@ -183,7 +179,6 @@ fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
     }
 }
 
-#[cfg(any(test, feature = "js-quickjs", feature = "js-v8"))]
 pub(crate) fn wrap_cell_expression_fn(source: &str) -> Option<String> {
     let head = skip_leading_ws_and_comments(source);
     if head.is_empty() {
@@ -227,15 +222,12 @@ pub(crate) fn wrap_cell_expression_fn(source: &str) -> Option<String> {
     ))
 }
 
-#[cfg(any(test, feature = "js-quickjs", feature = "js-v8"))]
 pub(crate) fn wrap_cell_statement_fn(source: &str) -> String {
     format!("(async () => {{\n\"use strict\";\n{source}\n}})")
 }
 
-#[cfg(any(test, feature = "js-quickjs", feature = "js-v8"))]
 pub(crate) const CELL_WRAPPER_HEADER_LINES: usize = 2;
 
-#[cfg(any(test, feature = "js-quickjs", feature = "js-v8"))]
 pub(crate) fn format_syntax_error_with_location(
     base_error: &str,
     source: &str,
@@ -269,34 +261,6 @@ pub(crate) fn format_syntax_error_with_location(
         out.push('^');
     }
     out
-}
-
-#[cfg(any(test, feature = "js-quickjs"))]
-pub(crate) fn parse_quickjs_syntax_location(stack: &str) -> Option<(usize, Option<usize>)> {
-    // QuickJS stack frames look like `    at <input> (eval_script:3:12)` or `    at eval_script:3`
-    for line in stack.lines() {
-        let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix("at ") else {
-            continue;
-        };
-        let target = if let Some(start) = rest.rfind('(') {
-            rest[start + 1..].trim_end_matches(')')
-        } else {
-            rest
-        };
-        let mut parts = target.rsplit(':');
-        let last = parts.next()?.trim();
-        let Ok(first_num) = last.parse::<usize>() else {
-            continue;
-        };
-        if let Some(prev) = parts.next()
-            && let Ok(line_num) = prev.trim().parse::<usize>()
-        {
-            return Some((line_num, Some(first_num)));
-        }
-        return Some((first_num, None));
-    }
-    None
 }
 
 #[cfg(test)]
@@ -387,19 +351,5 @@ mod tests {
             super::format_syntax_error_with_location("SyntaxError: bad", &long_line, 3, Some(200));
         let snippet_line = long_fmt.lines().nth(2).expect("snippet line").trim_start();
         assert!(snippet_line.len() <= 200, "len={}", snippet_line.len());
-    }
-
-    #[test]
-    fn parse_quickjs_syntax_location_handles_line_and_col() {
-        let stack = "SyntaxError: bad\n    at <input> (eval_script:4:12)";
-        assert_eq!(
-            super::parse_quickjs_syntax_location(stack),
-            Some((4, Some(12)))
-        );
-        let stack_no_col = "SyntaxError: bad\n    at eval_script:3";
-        assert_eq!(
-            super::parse_quickjs_syntax_location(stack_no_col),
-            Some((3, None))
-        );
     }
 }

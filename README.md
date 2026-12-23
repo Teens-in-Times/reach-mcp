@@ -7,9 +7,9 @@
 [![Version](https://img.shields.io/badge/Version-2.1.4-24684f?style=flat-square)](Cargo.toml)
 [![Release](https://img.shields.io/github/v/release/Teens-in-Times/reach-mcp?style=flat-square&color=24684f)](https://github.com/Teens-in-Times/reach-mcp/releases)
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-24684f?style=flat-square&logo=rust)](Cargo.toml)
-[![Runtime](https://img.shields.io/badge/Code%20Mode-QuickJS--NG%20%7C%20V8-24684f?style=flat-square)](src/code_mode/mod.rs)
+[![Runtime](https://img.shields.io/badge/Code%20Mode-V8-24684f?style=flat-square)](src/code_mode/mod.rs)
 [![Platform](https://img.shields.io/badge/Primary-Windows%20x86__64-24684f?style=flat-square)](THIRD_PARTY_NOTICES.md)
-[![License](https://img.shields.io/badge/License-MIT-4e5b54?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/License-Apache--2.0-4e5b54?style=flat-square)](LICENSE)
 
 </div>
 
@@ -17,7 +17,7 @@
 
 Reach 不嵌套第二个 Agent，也不依赖外部 Python 或 Node.js 运行时。**调用方客户端负责用户审批；Reach 负责鉴权、路径策略、确定性入参归一化、隐式乐观锁、持久化恢复与进程树清理。**
 
-默认内嵌进程内 **QuickJS-NG**（亚毫秒级冷启动、无子进程开销），并支持按需编译启用 **V8** 隔离工作进程池；传输层采用 **Streamable HTTP**（本地回环或内置 SSH 反向隧道），Windows 为首要执行目标。
+内置 **V8** 隔离工作进程池（`reach __v8-worker` 子进程隔离 + 复用）；传输层采用 **Streamable HTTP**（本地回环或内置 SSH 反向隧道），Windows 为首要执行目标。
 
 ---
 
@@ -67,7 +67,7 @@ flowchart TB
     end
 
     subgraph L3["L3 — 执行与发现层"]
-        CM["code_mode (QuickJS-NG / V8 · store/_out_N Spill · schema/ts_render · js/01..05.js)"]
+        CM["code_mode (V8 Worker Pool · store/_out_N Spill · schema/ts_render · js/01..05.js)"]
         ENG["engine/{dispatch,files,info,recover,schedule,shell}"]
         CAT["catalog (11 热 + 3 冷原语目录与引导提示)"]
     end
@@ -151,27 +151,20 @@ return { hits: hits.matches.length, exit_code: build.exit_code, failedLines };
 ### 从源码构建
 
 ```powershell
-# 默认构建（features: ast, js-quickjs — 体积小、零子进程开销、亚毫秒级冷启动）
+# 默认构建（features: ast — 内置 V8 隔离工作进程池 + tree-sitter AST 大纲）
 cargo build --release --locked
 
-# 启用可选 V8 引擎（需同时开启 js-v8；编译更慢、二进制更大，但重计算脚本享有完整 JIT 性能）
-# cargo build --release --locked --features js-v8
-
-# 仅保留 QuickJS-NG（移除 tree-sitter AST，仍保留 Markdown / TOML 大纲）
-# cargo build --release --locked --no-default-features --features js-quickjs
+# 纯 V8 构建（移除 tree-sitter AST，仍保留 Markdown / TOML 大纲）
+# cargo build --release --locked --no-default-features
 
 # 放置微软签名 ConPTY 运行库到输出目录（使用持久 PTY 终端时需要）
 ./scripts/prepare-windows-runtime.ps1 -Destination ./target/release
 ```
 
-### QuickJS-NG vs V8 权衡
+### V8 隔离工作进程架构
 
-| 维度 | `quickjs`（默认，`js-quickjs`） | `v8`（可选，`--features js-v8`） |
-| :--- | :--- | :--- |
-| 运行方式 | 进程内独立 OS 线程 | 独立 `reach __v8-worker` 子进程池（24 MiB IPC 帧上限） |
-| 冷启动与开销 | 亚毫秒级，零子进程/conhost 开销 | 需启动隔离工作进程，但支持复用 |
-| 内存与沙箱限制 | 64 MiB 堆上限 / 512 KiB 栈上限 / 禁用 `import` | 128 MiB 堆 + 64 MiB 固定 `ArrayBuffer` / Windows Job 384 MiB 上限 / 禁用 `import`、`Atomics`、`SharedArrayBuffer`、`Wasm` |
-| 适用场景 | 绝大多数文件编排、AST 查询与日常 Shell 自动化 | 超大 JSON 处理或计算密集型 JS 脚本 |
+- **运行方式**：独立 `reach __v8-worker` 子进程池（24 MiB IPC 帧上限），支持热进程复用与崩溃隔离。
+- **内存与沙箱限制**：128 MiB 堆 + 64 MiB 固定 `ArrayBuffer` 上限；Windows Job Object 384 MiB 内存上限与 `ActiveProcessLimit=1`；禁用 `import`、`Atomics`、`SharedArrayBuffer`、`WebAssembly`。
 
 ---
 
@@ -283,7 +276,7 @@ Reach 拒绝直接绑定 `0.0.0.0`。要让云端或远端 VPS 上的 Agent 操�
 | `admin` | `null` | `{ listen, tickets_file }`；监听地址须为独立回环端口（`init` 默认 `127.0.0.1:42374`） |
 | `ssh` | `null`（未启用须显式为 `null`） | 可选反向隧道 `{ host, hostname, host_key_alias, remote_port }` |
 | `shell` | `"auto"` | `auto`（Windows 依次 `pwsh` → `powershell` → `cmd`，其他平台 `bash`）或显式指定 |
-| `js_engine` | `"quickjs"` | Code Mode 引擎：`quickjs`（默认）或 `v8`（需编译开启 `js-v8`；可用 `serve --js-engine` 覆盖） |
+| `js_engine` | `"v8"` | Code Mode 引擎：统一为 `v8`（旧配置中的 `"quickjs"` 会平滑兼容为 `"v8"` 并输出弃用提示） |
 | `durability` | `"balanced"` | `balanced`（原子落盘跳过逐次 `fsync`）或 `strict`（每次落盘屏障 `sync_all`） |
 | `default_max_output_tokens` | `null`（即 `10000`） | Code Mode 默认输出 token 预算（`128..=50000`，约 4 字节/token） |
 | `requests_per_minute` | `240` | 单客户端每分钟请求上限（未鉴权失败请求使用独立限流桶） |
@@ -298,7 +291,7 @@ Reach 拒绝直接绑定 `0.0.0.0`。要让云端或远端 VPS 上的 Agent 操�
 # 服务管理
 reach init --directory <NEW_ABS_DIR> --cwd <ABS_DIR> [--listen 127.0.0.1:42373] [--admin-listen 127.0.0.1:42374] [--no-admin]
 reach --config <CONFIG> check                                # 校验配置、凭证文件与目录
-reach --config <CONFIG> serve [--background] [--js-engine quickjs|v8]
+reach --config <CONFIG> serve [--background] [--js-engine v8]
 reach --config <CONFIG> status                               # 查看运行状态、提示词模式与隧道状态（别名 doctor）
 reach --config <CONFIG> ui [--no-open]                       # 打开或打印管理台一次性登录链接
 reach --config <CONFIG> stop                                 # 校验 daemon.pid 并停止进程树
@@ -352,4 +345,4 @@ node --test scripts/test-ui-logic.mjs
 
 - [架构说明](docs/architecture.md) · [配置示例](config.example.json) · [第三方声明（ConPTY / V8 / Codex）](THIRD_PARTY_NOTICES.md)
 - Code Mode 设计致敬 [openai/codex](https://github.com/openai/codex)（`codex-rs/code-mode*`，Apache-2.0）。
-- 本项目基于 [MIT License](LICENSE) 开源。
+- 本项目基于 [Apache License 2.0](LICENSE) 开源（详见 [NOTICE](NOTICE) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。

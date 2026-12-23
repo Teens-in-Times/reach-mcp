@@ -1,11 +1,7 @@
-//! Engine-agnostic Code Mode types, quotas, validators, and host<->JS channel definitions.
-//! Shared between the default QuickJS-NG backend (`js-quickjs`) and optional V8 backend (`js-v8`).
+//! Code Mode types, quotas, validators, and host<->V8 channel definitions.
 mod js_wrap;
 mod validate;
 
-#[cfg(feature = "js-quickjs")]
-pub(crate) use js_wrap::parse_quickjs_syntax_location;
-#[cfg(any(test, feature = "js-quickjs", feature = "js-v8"))]
 pub(crate) use js_wrap::{
     format_syntax_error_with_location, wrap_cell_expression_fn, wrap_cell_statement_fn,
 };
@@ -14,7 +10,7 @@ pub(crate) use validate::*;
 use super::schema::ToolSpecEntry;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-#[cfg(any(feature = "js-quickjs", all(test, feature = "js-v8")))]
+#[cfg(test)]
 use std::sync::mpsc as std_mpsc;
 use std::{
     collections::HashMap,
@@ -86,9 +82,8 @@ pub(crate) enum RuntimeEvent {
 }
 
 pub(crate) enum EventSink {
-    #[cfg(any(test, feature = "js-quickjs"))]
+    #[cfg(test)]
     Channel(tokio_mpsc::UnboundedSender<RuntimeEvent>),
-    #[cfg(feature = "js-v8")]
     Callback(Box<dyn FnMut(Option<RuntimeEvent>) + Send>),
 }
 
@@ -96,20 +91,18 @@ impl EventSink {
     #[inline]
     pub(crate) fn send(&mut self, ev: RuntimeEvent) {
         match self {
-            #[cfg(any(test, feature = "js-quickjs"))]
+            #[cfg(test)]
             Self::Channel(tx) => {
                 let _ = tx.send(ev);
             }
-            #[cfg(feature = "js-v8")]
             Self::Callback(cb) => cb(Some(ev)),
         }
     }
 
-    #[cfg(feature = "js-v8")]
     #[inline]
     pub(crate) fn flush(&mut self) {
         match self {
-            #[cfg(any(test, feature = "js-quickjs"))]
+            #[cfg(test)]
             Self::Channel(_) => {}
             Self::Callback(cb) => cb(None),
         }
@@ -126,19 +119,13 @@ pub(crate) struct RuntimeSpec {
 
 #[derive(Clone)]
 pub(crate) enum RuntimeSender {
-    #[cfg(feature = "js-quickjs")]
-    QuickJs {
-        tx: std_mpsc::Sender<RuntimeCommand>,
-        interrupt: Arc<AtomicBool>,
-    },
-    #[cfg(feature = "js-v8")]
     V8Worker {
         tx: tokio_mpsc::Sender<super::worker::WriterCmd>,
         stopper: Arc<dyn Fn() + Send + Sync>,
         cell_active: Arc<AtomicBool>,
         cell_seq: u64,
     },
-    #[cfg(all(test, feature = "js-v8"))]
+    #[cfg(test)]
     V8InProcess {
         tx: std_mpsc::Sender<RuntimeCommand>,
         isolate: v8::IsolateHandle,
@@ -146,19 +133,15 @@ pub(crate) enum RuntimeSender {
 }
 
 impl RuntimeSender {
-    #[cfg(any(feature = "js-quickjs", all(test, feature = "js-v8")))]
+    #[cfg(test)]
     fn sync_tx(&self) -> &std_mpsc::Sender<RuntimeCommand> {
         match self {
-            #[cfg(feature = "js-quickjs")]
-            Self::QuickJs { tx, .. } => tx,
-            #[cfg(all(test, feature = "js-v8"))]
+            #[cfg(test)]
             Self::V8InProcess { tx, .. } => tx,
-            #[cfg(feature = "js-v8")]
             Self::V8Worker { .. } => unreachable!("V8Worker handled by caller"),
         }
     }
 
-    #[cfg(feature = "js-v8")]
     fn to_parent_msg(cell_seq: u64, cmd: RuntimeCommand) -> super::worker::ParentMsg {
         match cmd {
             RuntimeCommand::ToolResponse { id, value } => super::worker::ParentMsg::ToolResponse {
@@ -192,7 +175,6 @@ impl RuntimeSender {
 
     async fn send_cmd(&self, cmd: RuntimeCommand) -> bool {
         match self {
-            #[cfg(feature = "js-v8")]
             Self::V8Worker {
                 tx,
                 cell_active,
@@ -208,14 +190,13 @@ impl RuntimeSender {
                 .await
                 .is_ok()
             }
-            #[cfg(any(feature = "js-quickjs", all(test, feature = "js-v8")))]
+            #[cfg(test)]
             other => other.sync_tx().send(cmd).is_ok(),
         }
     }
 
     fn send_cmd_nonblocking(&self, cmd: RuntimeCommand) {
         match self {
-            #[cfg(feature = "js-v8")]
             Self::V8Worker {
                 tx,
                 cell_active,
@@ -236,7 +217,7 @@ impl RuntimeSender {
                     });
                 }
             }
-            #[cfg(any(feature = "js-quickjs", all(test, feature = "js-v8")))]
+            #[cfg(test)]
             other => {
                 let _ = other.sync_tx().send(cmd);
             }
@@ -302,12 +283,6 @@ impl RuntimeSender {
     /// Forcefully terminate the underlying JS execution without blocking on channel capacity.
     pub(crate) fn terminate(&self) {
         match self {
-            #[cfg(feature = "js-quickjs")]
-            Self::QuickJs { tx, interrupt } => {
-                interrupt.store(true, std::sync::atomic::Ordering::SeqCst);
-                let _ = tx.send(RuntimeCommand::Terminate);
-            }
-            #[cfg(feature = "js-v8")]
             Self::V8Worker {
                 tx,
                 stopper,
@@ -323,7 +298,7 @@ impl RuntimeSender {
                     ));
                 }
             }
-            #[cfg(all(test, feature = "js-v8"))]
+            #[cfg(test)]
             Self::V8InProcess { tx, isolate } => {
                 isolate.terminate_execution();
                 let _ = tx.send(RuntimeCommand::Terminate);

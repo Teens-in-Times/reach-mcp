@@ -218,8 +218,7 @@ fn fuzz_contains_reserved_serde_key_no_panic() {
     ));
 }
 
-#[cfg(feature = "js-quickjs")]
-mod quickjs_chaos {
+mod v8_chaos {
     use super::super::prng_tests::Rng;
     use crate::code_mode::{CellStatus, ExecArgs};
     use crate::{
@@ -250,7 +249,7 @@ mod quickjs_chaos {
                 shell: ShellKind::Auto,
                 exec_limits: Default::default(),
                 durability: Default::default(),
-                js_engine: JsEngine::QuickJs,
+                js_engine: JsEngine::V8,
                 default_max_output_tokens: None,
                 mode: Default::default(),
                 tool_surface: Default::default(),
@@ -317,7 +316,7 @@ mod quickjs_chaos {
     }
 
     #[tokio::test]
-    async fn quickjs_prototype_pollution_circular_oversized_and_isolation() {
+    async fn v8_prototype_pollution_circular_oversized_and_isolation() {
         let seed = 0x91c4_1500_0000_0003_u64;
         let mut rng = Rng::new(seed);
         let env = QjsTestEnv::new();

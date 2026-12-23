@@ -559,7 +559,7 @@ fn wire_info_matches_ts_declaration() {
         host_label: Some("dev-box".into()),
         principal: "local".into(),
         scopes: vec!["read".into(), "write".into()],
-        js_engine: "quickjs",
+        js_engine: "v8",
         stateless_http: false,
         pty: true,
         terminal_backend: terminal::Backend {

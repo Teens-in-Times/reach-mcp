@@ -241,7 +241,7 @@ v8_cb!(pub(super) store_callback(scope, args, _retval) {
     }
 });
 
-v8_cb!(pub(super) store_keys_callback(scope, _args, retval) {
+v8_cb!(pub(super) store_keys_callback(scope, _args, mut retval) {
     let keys = scope
         .get_slot::<RuntimeState>()
         .map(|s| s.host.sorted_store_keys())
@@ -255,14 +255,14 @@ v8_cb!(pub(super) store_keys_callback(scope, _args, retval) {
     retval.set(arr.into());
 });
 
-v8_cb!(pub(super) perf_now_callback(scope, _args, retval) {
+v8_cb!(pub(super) perf_now_callback(scope, _args, mut retval) {
     let ms = scope
         .get_slot::<RuntimeState>()
         .map_or(0.0, |s| s.host.elapsed_ms());
     retval.set(v8::Number::new(scope, ms).into());
 });
 
-v8_cb!(pub(super) load_callback(scope, args, retval) {
+v8_cb!(pub(super) load_callback(scope, args, mut retval) {
     let key = match read_store_key(scope, args.get(0), "load") {
         StoreKey::Ok(k) => k,
         StoreKey::TooLong => return retval.set(v8::undefined(scope).into()),
@@ -306,7 +306,7 @@ pub(super) fn try_coerce_number(
     Some(num)
 }
 
-v8_cb!(pub(super) set_timeout_callback(scope, args, retval) {
+v8_cb!(pub(super) set_timeout_callback(scope, args, mut retval) {
     let Ok(cb) = v8::Local::<v8::Function>::try_from(args.get(0)) else {
         return throw_error(scope, host_bridge::SET_TIMEOUT_CALLBACK_ERROR);
     };

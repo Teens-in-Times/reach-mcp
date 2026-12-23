@@ -102,7 +102,7 @@ Module layout:
 - `src/admin/`: `mod.rs` (router, ticket/cookie/CSRF/CSP middleware, `/api/state`, `/api/tasks/{id}/cancel`, `/api/terminals/{id}/close` accepting `p_*` or UUID), `credentials/{mod,policy}.rs`, `metrics.rs`, `rate_limit.rs`
 - `src/audit/`: `mod.rs`, `telemetry.rs`
 - `src/cli/`: `args.rs`, `mod.rs`, `serve.rs`, `status.rs`, `token.rs`
-- `src/code_mode/`: `actor/{delivery,events,mod,payload}`, `backend`, `common`, `finished`, `host_bridge`, `js.rs` + `js/{01_guards,02_inputs,03_format,03_tools,04_async,05_base64}.js`, `mod`, `nested_call`, `output`, `quickjs_runtime/{convert,globals,mod}`, `runtime/{globals,mod,values}`, `schema/{mod,ts_render}`, `store`, `types`, `v8_init`, `wire_ts_contract_tests`, `worker/{child,mod,pool/{mod,spawn,transport},protocol}`, `tests/*`
+- `src/code_mode/`: `actor/{delivery,events,mod,payload}`, `backend`, `common`, `finished`, `host_bridge`, `js.rs` + `js/{01_guards,02_inputs,03_format,03_tools,04_async,05_base64}.js`, `mod`, `nested_call`, `output`, `runtime/{globals,mod,values}`, `schema/{mod,ts_render}`, `store`, `types`, `v8_init`, `wire_ts_contract_tests`, `worker/{child,mod,pool/{mod,spawn,transport},protocol}`, `tests/*`
 - `src/context/`: `conflict`, `mod`
 - `src/engine/`: `dispatch`, `files/{delete_dir,mod}`, `info`, `mod`, `recover`, `schedule`, `shell`
 - `src/files/`: `cache/{lru,mod}`, `edit/{batch,matching/{mod,recovery},mod}`, `mod`, `read/{dir,mod,stream,views}`, `search/{grep/{mod,post,scan},mod}`, `tests/*`
@@ -118,10 +118,9 @@ Module layout:
 - `src/windows_pty/`: `conpty`, `mod`, `piped`
 - `web/`: `index.html`, `js/{01_state,02_api,03_credentials,04_metrics,05_operations,06_bootstrap}.js`, `css/{01_tokens,02_layout,03_components,04_metrics}.css`
 
-## Code Mode runtimes (`js-quickjs` vs `js-v8`)
+## Code Mode runtime (V8)
 
-- **QuickJS-NG (`js-quickjs`, default)**: in-process dedicated OS thread, 64 MiB heap limit, 512 KiB stack limit, `import` disabled, sub-millisecond cold start.
-- **V8 (`js-v8`, optional)**: isolated `reach __v8-worker` subprocess pool (24 MiB IPC frame limit), 128 MiB heap + 64 MiB fixed `ArrayBuffer` cap, `import`/`Atomics`/`SharedArrayBuffer`/`WebAssembly` disabled, Windows Job Object limits (`KILL_ON_JOB_CLOSE`, `ActiveProcessLimit=1`, 384 MiB memory cap).
+- **V8 (`reach __v8-worker`)**: isolated subprocess pool (24 MiB IPC frame limit), 128 MiB heap + 64 MiB fixed `ArrayBuffer` cap, `import`/`Atomics`/`SharedArrayBuffer`/`WebAssembly` disabled, Windows Job Object limits (`KILL_ON_JOB_CLOSE`, `ActiveProcessLimit=1`, 384 MiB memory cap). Legacy `config.json` files specifying `"js_engine": "quickjs"` smoothly map to `"v8"` with a stderr deprecation warning.
 
 ## Durable tasks, file commits & persistent processes
 

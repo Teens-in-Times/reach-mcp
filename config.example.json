@@ -13,7 +13,7 @@
   "mode": "auto",
   "tool_surface": "split",
   "durability": "balanced",
-  "js_engine": "quickjs",
+  "js_engine": "v8",
   "default_max_output_tokens": 4000,
   "host_label": "workstation",
   "shell": "auto",

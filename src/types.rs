@@ -144,28 +144,25 @@ impl Durability {
 }
 
 /// Embedded JavaScript engine for Code Mode (`Explore` / `Exec`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, JsonSchema)]
 pub enum JsEngine {
-    #[serde(rename = "quickjs", alias = "quick-js", alias = "quick_js")]
-    QuickJs,
+    #[default]
     #[serde(rename = "v8")]
     V8,
 }
 
-#[allow(clippy::derivable_impls)]
-impl Default for JsEngine {
-    fn default() -> Self {
-        #[cfg(feature = "js-quickjs")]
-        {
-            Self::QuickJs
-        }
-        #[cfg(all(not(feature = "js-quickjs"), feature = "js-v8"))]
-        {
-            Self::V8
-        }
-        #[cfg(not(any(feature = "js-quickjs", feature = "js-v8")))]
-        {
-            Self::QuickJs
+impl<'de> Deserialize<'de> for JsEngine {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        match raw.as_str() {
+            "v8" => Ok(Self::V8),
+            "quickjs" | "quick-js" | "quick_js" => {
+                eprintln!(
+                    "reach: warning: \"js_engine\": \"{raw}\" is deprecated (QuickJS-NG was removed); using \"v8\""
+                );
+                Ok(Self::V8)
+            }
+            other => Err(serde::de::Error::unknown_variant(other, &["v8"])),
         }
     }
 }
@@ -173,16 +170,12 @@ impl Default for JsEngine {
 impl JsEngine {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::QuickJs => "quickjs",
             Self::V8 => "v8",
         }
     }
 
     pub fn is_compiled(self) -> bool {
-        match self {
-            Self::QuickJs => cfg!(feature = "js-quickjs"),
-            Self::V8 => cfg!(feature = "js-v8"),
-        }
+        true
     }
 }
 

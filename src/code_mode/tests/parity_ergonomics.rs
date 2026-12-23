@@ -454,12 +454,7 @@ return {
 
 #[tokio::test]
 async fn dual_engine_v102_explore_exec_guidance_and_wire_ergonomics() {
-    let engines = [
-        #[cfg(feature = "js-quickjs")]
-        crate::JsEngine::QuickJs,
-        #[cfg(feature = "js-v8")]
-        crate::JsEngine::V8,
-    ];
+    let engines = [crate::JsEngine::V8];
     for engine in engines {
         let env = TestEnv::with_engine(engine);
         let full = env.issue("v102-full", &["*"]);
@@ -608,10 +603,7 @@ async fn dual_engine_v102_explore_exec_guidance_and_wire_ergonomics() {
 
 #[tokio::test]
 async fn top_level_return_auto_emits_single_and_batch_images() {
-    #[cfg_attr(not(feature = "js-v8"), allow(unused_mut))]
-    let mut engines = vec![crate::JsEngine::QuickJs];
-    #[cfg(feature = "js-v8")]
-    engines.push(crate::JsEngine::V8);
+    let engines = [crate::JsEngine::V8];
 
     for engine in engines {
         let env = TestEnv::with_engine(engine);

@@ -653,7 +653,7 @@ test("Lean formatters cover grep skipped/line_truncated, shell spill load() hint
         roots: ["/repo"],
         prompt_mode: "code",
         tool_surface: "split",
-        js_engine: "quickjs",
+        js_engine: "v8",
         pty: true,
         terminal_backend: { implementation: "portable-pty", available: true },
       };
@@ -703,7 +703,7 @@ test("Lean formatters cover grep skipped/line_truncated, shell spill load() hint
   const inf = await context.tools.info();
   assert.equal(
     lean(inf),
-    "reach-mcp 2.0.0 (linux, shell=bash)\ncwd=/repo\nprincipal=alice scopes=[read, write]\npath_mode=deny roots=[/repo]\nprompt=code surface=split js=quickjs pty=true\npty_backend=portable-pty (available=true)",
+    "reach-mcp 2.0.0 (linux, shell=bash)\ncwd=/repo\nprincipal=alice scopes=[read, write]\npath_mode=deny roots=[/repo]\nprompt=code surface=split js=v8 pty=true\npty_backend=portable-pty (available=true)",
   );
 });
 
