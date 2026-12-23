@@ -55,15 +55,8 @@ pub(super) fn format_signature(
                 .filter_map(Value::as_str)
                 .any(|name| !omit.contains(&name))
         });
-    let ts_param = render_ts_object(
-        schema,
-        schema,
-        0,
-        &mut BTreeSet::new(),
-        kind,
-        omit,
-        hoist_common,
-    );
+    let mut state = RenderState::default();
+    let ts_param = render_ts_object(schema, schema, 0, &mut state, kind, omit, hoist_common);
     if ts_param == "{}" {
         format!("{js_name}():Promise<{ts_ret}>")
     } else if !has_required {
@@ -312,15 +305,150 @@ fn semantic_field_type(
     base_ty
 }
 
+const MAX_REF_EXPANSIONS: usize = 32;
+const MAX_RENDER_WORK_BYTES: usize = 64 * 1024;
+
+struct RenderState {
+    visiting: BTreeSet<String>,
+    remaining_ref_expansions: usize,
+    remaining_work_bytes: usize,
+}
+
+impl Default for RenderState {
+    fn default() -> Self {
+        Self {
+            visiting: BTreeSet::new(),
+            remaining_ref_expansions: MAX_REF_EXPANSIONS,
+            remaining_work_bytes: MAX_RENDER_WORK_BYTES,
+        }
+    }
+}
+
+impl RenderState {
+    fn consume_ref(&mut self) -> bool {
+        if self.remaining_ref_expansions == 0 {
+            return false;
+        }
+        self.remaining_ref_expansions -= 1;
+        true
+    }
+
+    fn consume_work(&mut self, bytes: usize) -> bool {
+        if bytes > self.remaining_work_bytes {
+            self.remaining_work_bytes = 0;
+            return false;
+        }
+        self.remaining_work_bytes -= bytes;
+        true
+    }
+}
+
+/// Conservative upper bound on `Value::to_string()` byte length so adversarial `const`/`enum`
+/// literals never allocate beyond the remaining work state.
+fn json_literal_upper_bound(value: &Value, remaining: usize) -> Option<usize> {
+    match value {
+        Value::Null => (4 <= remaining).then_some(4),
+        Value::Bool(b) => {
+            let n = if *b { 4 } else { 5 };
+            (n <= remaining).then_some(n)
+        }
+        Value::Number(n) => {
+            let len = n.to_string().len();
+            (len <= remaining).then_some(len)
+        }
+        Value::String(s) => {
+            let bound = s.len().saturating_mul(2).saturating_add(2);
+            (bound <= remaining).then_some(bound)
+        }
+        Value::Array(items) => {
+            let mut total = 2usize;
+            if total > remaining {
+                return None;
+            }
+            for item in items {
+                let n = json_literal_upper_bound(item, remaining.saturating_sub(total))?;
+                total = total.saturating_add(n).saturating_add(1);
+                if total > remaining {
+                    return None;
+                }
+            }
+            Some(total)
+        }
+        Value::Object(map) => {
+            let mut total = 2usize;
+            if total > remaining {
+                return None;
+            }
+            for (k, v) in map {
+                let kb = k.len().saturating_mul(2).saturating_add(4);
+                total = total.saturating_add(kb);
+                if total > remaining {
+                    return None;
+                }
+                let vb = json_literal_upper_bound(v, remaining.saturating_sub(total))?;
+                total = total.saturating_add(vb).saturating_add(1);
+                if total > remaining {
+                    return None;
+                }
+            }
+            Some(total)
+        }
+    }
+}
+
+fn percent_decode_uri_fragment(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn format_numeric_bounds(schema: &Value, use_aliases: bool) -> String {
+    if use_aliases {
+        return "number".to_string();
+    }
+    match (schema.get("minimum"), schema.get("maximum")) {
+        (Some(min), Some(max)) => format!("number/*{min}..{max}*/"),
+        (Some(min), None) => format!("number/*>={min}*/"),
+        (None, Some(max)) => format!("number/*<={max}*/"),
+        (None, None) => "number".to_string(),
+    }
+}
+
 fn render_ts_object(
     schema: &Value,
     root: &Value,
     depth: usize,
-    visiting: &mut BTreeSet<String>,
+    state: &mut RenderState,
     kind: Option<OperationKind>,
     omit_fields: &[&str],
     use_aliases: bool,
 ) -> String {
+    if !state.consume_work(2) {
+        return "any".to_string();
+    }
     if schema
         .get("properties")
         .and_then(Value::as_object)
@@ -332,17 +460,21 @@ fn render_ts_object(
         }
         let mut fields = Vec::with_capacity(entries.len());
         for (name, prop_schema, is_req) in entries {
+            if !state.consume_work(name.len() + 3) {
+                return "any".to_string();
+            }
             let opt = if is_req { "" } else { "?" };
-            let key = if name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+            let key = if !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
                 && !name.as_bytes().first().is_some_and(u8::is_ascii_digit)
             {
                 name.clone()
             } else {
                 serde_json::to_string(name).unwrap_or_else(|_| name.clone())
             };
-            let base_ty = render_ts_type(prop_schema, root, depth + 1, visiting, use_aliases);
+            let base_ty = render_ts_type(prop_schema, root, depth + 1, state, use_aliases);
             let ty = semantic_field_type(kind, name, base_ty, use_aliases);
             fields.push(format!("{key}{opt}:{ty}"));
         }
@@ -354,7 +486,7 @@ fn render_ts_object(
         let v = if add == true {
             "any".to_string()
         } else {
-            render_ts_type(add, root, depth + 1, visiting, use_aliases)
+            render_ts_type(add, root, depth + 1, state, use_aliases)
         };
         return format!("Record<string,{v}>");
     }
@@ -365,35 +497,72 @@ fn render_ts_type(
     schema: &Value,
     root: &Value,
     depth: usize,
-    visiting: &mut BTreeSet<String>,
+    state: &mut RenderState,
     use_aliases: bool,
 ) -> String {
-    if depth > 6 {
+    if depth > 6 || !state.consume_work(4) {
         return "any".to_string();
     }
+    if let Some(b) = schema.as_bool() {
+        return if b { "any" } else { "never" }.to_string();
+    }
     if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
-        if let Some(ptr) = reference.strip_prefix('#') {
-            if !visiting.insert(reference.to_string()) {
+        if let Some(raw_ptr) = reference.strip_prefix('#') {
+            if !state.consume_ref() || !state.visiting.insert(reference.to_string()) {
                 return "any".to_string();
             }
-            let rendered = root
-                .pointer(ptr)
-                .map(|target| render_ts_type(target, root, depth, visiting, use_aliases))
+            let decoded = percent_decode_uri_fragment(raw_ptr);
+            let target = if decoded.is_empty() {
+                Some(root)
+            } else {
+                root.pointer(&decoded)
+            };
+            let rendered = target
+                .map(|t| render_ts_type(t, root, depth, state, use_aliases))
                 .unwrap_or_else(|| "any".to_string());
-            visiting.remove(reference);
+            state.visiting.remove(reference);
             return rendered;
         }
         return "any".to_string();
     }
     if let Some(c) = schema.get("const") {
+        let Some(bound) = json_literal_upper_bound(c, state.remaining_work_bytes) else {
+            return "any".to_string();
+        };
+        if !state.consume_work(bound) {
+            return "any".to_string();
+        }
         return c.to_string();
     }
     if let Some(values) = schema.get("enum").and_then(Value::as_array) {
-        return values
-            .iter()
-            .map(Value::to_string)
-            .collect::<Vec<_>>()
-            .join("|");
+        if values.is_empty() {
+            return "never".to_string();
+        }
+        let mut parts = Vec::with_capacity(values.len());
+        for v in values {
+            let Some(bound) = json_literal_upper_bound(v, state.remaining_work_bytes) else {
+                return "any".to_string();
+            };
+            if !state.consume_work(bound + 1) {
+                return "any".to_string();
+            }
+            parts.push(v.to_string());
+        }
+        return parts.join("|");
+    }
+    if let Some(variants) = schema.get("allOf").and_then(Value::as_array) {
+        let mut parts: Vec<String> = Vec::new();
+        for v in variants {
+            let p = render_ts_type(v, root, depth + 1, state, use_aliases);
+            if !parts.contains(&p) {
+                parts.push(p);
+            }
+        }
+        return if parts.is_empty() {
+            "any".to_string()
+        } else {
+            parts.join("&")
+        };
     }
     if let Some(variants) = schema
         .get("oneOf")
@@ -405,7 +574,7 @@ fn render_ts_type(
             if v.get("type").and_then(Value::as_str) == Some("null") {
                 continue;
             }
-            let p = render_ts_type(v, root, depth + 1, visiting, use_aliases);
+            let p = render_ts_type(v, root, depth + 1, state, use_aliases);
             if !parts.contains(&p) {
                 parts.push(p);
             }
@@ -431,20 +600,27 @@ fn render_ts_type(
     match kind {
         "string" => "string".to_string(),
         "boolean" => "boolean".to_string(),
-        "integer" | "number" => "number".to_string(),
+        "integer" | "number" => format_numeric_bounds(schema, use_aliases),
         "null" => "null".to_string(),
         "array" => {
+            if let Some(prefix) = schema.get("prefixItems").and_then(Value::as_array) {
+                let elems: Vec<String> = prefix
+                    .iter()
+                    .map(|p| render_ts_type(p, root, depth + 1, state, use_aliases))
+                    .collect();
+                return format!("[{}]", elems.join(","));
+            }
             let item = schema
                 .get("items")
-                .map(|i| render_ts_type(i, root, depth + 1, visiting, use_aliases))
+                .map(|i| render_ts_type(i, root, depth + 1, state, use_aliases))
                 .unwrap_or_else(|| "any".to_string());
-            if item.contains('|') {
+            if item.contains('|') || item.contains('&') {
                 format!("({item})[]")
             } else {
                 format!("{item}[]")
             }
         }
-        "object" => render_ts_object(schema, root, depth, visiting, None, &[], use_aliases),
+        "object" => render_ts_object(schema, root, depth, state, None, &[], use_aliases),
         _ => "any".to_string(),
     }
 }

@@ -31,13 +31,25 @@ SOFTWARE.
 Reach embeds the V8 JavaScript engine via the `v8` crate (`denoland/rusty_v8`, MIT;
 upstream V8 by Google Inc., BSD-3-Clause) and `deno_core_icudata` (MIT / Unicode License).
 
-# Design Attribution
+# Design Attribution & Adapted Components
 
-Reach's Code Mode runtime architecture (fresh per-cell V8 ES module isolates,
-`tools.*` async dispatch, `// @exec:` pragma, `store()`/`load()` session state,
+Reach's Code Mode runtime architecture (fresh per-cell V8 isolates,
+`tools.*` async dispatch, `store()`/`load()` session state,
 `yield_control()`/`Wait` cell lifecycle, `as_settled`/`stream_settled`, and
-TypeScript tool declaration rendering) is inspired by `openai/codex`
-(`codex-rs/code-mode*`, Apache-2.0): https://github.com/openai/codex
+TypeScript tool declaration rendering) is inspired by and incorporates
+algorithms adapted from `openai/codex` (`codex-rs/code-mode*`, Copyright 2025
+OpenAI, Apache-2.0): https://github.com/openai/codex
+
+Specifically, the following modules adapt patterns from `openai/codex` under
+Apache-2.0 (see `NOTICE` and file headers):
+- `src/code_mode/output/collection.rs` & `render.rs`: Open -> HeadTail 4 KiB
+  chunked rolling text retention, positioned `OutputGap` notices with >4
+  auto-merge, and zero-copy image placeholder rendering (fused with Reach's
+  `_out_N` Spill-to-Store ring).
+- `src/code_mode/v8_init.rs`: process-wide V8 platform initialization and
+  optional `--jitless` mode.
+- `src/code_mode/schema/ts_render.rs`: bounded `$ref` expansion, literal work
+  budgeting, and percent-decoded JSON Pointer fragment resolution.
 
 # Other Dependencies
 

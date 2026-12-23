@@ -215,9 +215,21 @@ pub fn exposes_with_surface(p: &Principal, surface: crate::types::ToolSurface, n
 
 pub fn signature_for_tool(tool: &Tool) -> String {
     let schema = Value::Object((*tool.input_schema).clone());
-    let f = fields(&schema, &schema, 0);
+    let f = fields(
+        &schema,
+        &schema,
+        0,
+        &mut std::collections::BTreeSet::new(),
+        &mut 32,
+    );
     let body = if f.is_empty() && (schema.get("oneOf").is_some() || schema.get("anyOf").is_some()) {
-        syntax(&schema, &schema, 0)
+        syntax(
+            &schema,
+            &schema,
+            0,
+            &mut std::collections::BTreeSet::new(),
+            &mut 32,
+        )
     } else {
         f
     };
@@ -310,7 +322,13 @@ pub fn guide_with_mode_and_surface(
     out
 }
 
-fn fields(schema: &Value, root: &Value, depth: usize) -> String {
+fn fields(
+    schema: &Value,
+    root: &Value,
+    depth: usize,
+    visiting: &mut std::collections::BTreeSet<String>,
+    remaining_refs: &mut usize,
+) -> String {
     let required = schema.get("required").and_then(Value::as_array);
     schema
         .get("properties")
@@ -322,29 +340,49 @@ fn fields(schema: &Value, root: &Value, depth: usize) -> String {
             format!(
                 "{name}{}:{}",
                 if optional { "?" } else { "" },
-                syntax(s, root, depth + 1)
+                syntax(s, root, depth + 1, visiting, remaining_refs)
             )
         })
         .collect::<Vec<_>>()
         .join(",")
 }
 
-fn syntax(s: &Value, root: &Value, depth: usize) -> String {
+fn syntax(
+    s: &Value,
+    root: &Value,
+    depth: usize,
+    visiting: &mut std::collections::BTreeSet<String>,
+    remaining_refs: &mut usize,
+) -> String {
     if depth > 8 {
         return "value".into();
     }
-    if let Some(reference) = s
-        .get("$ref")
-        .and_then(Value::as_str)
-        .and_then(|r| r.strip_prefix('#'))
-        .and_then(|r| root.pointer(r))
-    {
-        return syntax(reference, root, depth + 1);
+    if let Some(raw_ref) = s.get("$ref").and_then(Value::as_str) {
+        if let Some(ptr) = raw_ref.strip_prefix('#')
+            && *remaining_refs > 0
+            && visiting.insert(raw_ref.to_string())
+        {
+            *remaining_refs -= 1;
+            let target = if ptr.is_empty() {
+                Some(root)
+            } else {
+                root.pointer(ptr)
+            };
+            let out = target
+                .map(|r| syntax(r, root, depth + 1, visiting, remaining_refs))
+                .unwrap_or_else(|| "value".into());
+            visiting.remove(raw_ref);
+            return out;
+        }
+        return "value".into();
     }
     if let Some(v) = s.get("const") {
         return v.to_string();
     }
     if let Some(values) = s.get("enum").and_then(Value::as_array) {
+        if values.is_empty() {
+            return "never".into();
+        }
         return values
             .iter()
             .map(Value::to_string)
@@ -359,7 +397,7 @@ fn syntax(s: &Value, root: &Value, depth: usize) -> String {
         return variants
             .iter()
             .filter(|v| v.get("type").and_then(Value::as_str) != Some("null"))
-            .map(|v| syntax(v, root, depth + 1))
+            .map(|v| syntax(v, root, depth + 1, visiting, remaining_refs))
             .collect::<Vec<_>>()
             .join("|");
     }
@@ -374,19 +412,22 @@ fn syntax(s: &Value, root: &Value, depth: usize) -> String {
         .unwrap_or("value");
     match kind {
         "object" => {
-            let fields = fields(s, root, depth);
+            let fields = fields(s, root, depth, visiting, remaining_refs);
             if fields.is_empty()
                 && let Some(props) = s.get("additionalProperties")
                 && props != false
             {
-                return format!("{{key:{}}}", syntax(props, root, depth + 1));
+                return format!(
+                    "{{key:{}}}",
+                    syntax(props, root, depth + 1, visiting, remaining_refs)
+                );
             }
             format!("{{{fields}}}")
         }
         "array" => format!(
             "{}[]",
             s.get("items")
-                .map(|v| syntax(v, root, depth + 1))
+                .map(|v| syntax(v, root, depth + 1, visiting, remaining_refs))
                 .unwrap_or_else(|| "value".into())
         ),
         "string" if s.get("format").and_then(Value::as_str) == Some("uuid") => "uuid".into(),
