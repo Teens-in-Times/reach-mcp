@@ -385,18 +385,50 @@ impl CellActor {
             Some(term) => (term.status, term.error.clone()),
             None => (CellStatus::Terminated, None),
         };
-        if let Some(prev) = self.observer.take() {
-            let _ = prev.reply.send(CellOutput {
-                cell_id: self.cell_id.clone(),
-                status,
-                wall_time_ms: prev.started.elapsed().as_millis() as u64,
-                items: Vec::new(),
-                error: error.clone(),
-                truncated: false,
-                live_tail: None,
-            });
-        }
         let mut was_truncated = false;
+        if let Some(prev) = self.observer.take() {
+            if reply.is_none() && !prev.reply.is_closed() {
+                let (items, truncated, pending_spill, rollback_snapshot, runtime_truncated) =
+                    self.drain_snapshot_deferred(prev.max_tokens);
+                let bytes = items_byte_len(&items);
+                was_truncated = truncated;
+                match prev.reply.send(CellOutput {
+                    cell_id: self.cell_id.clone(),
+                    status,
+                    wall_time_ms: prev.started.elapsed().as_millis() as u64,
+                    items,
+                    error: error.clone(),
+                    truncated,
+                    live_tail: None,
+                }) {
+                    Ok(()) => {
+                        self.commit_pending_spill(pending_spill);
+                        self.hand
+                            .audit()
+                            .telemetry()
+                            .record_cell_output_bytes((bytes) as u64);
+                    }
+                    Err(failed_output) => {
+                        self.rollback_pending_spill(
+                            pending_spill,
+                            rollback_snapshot,
+                            failed_output,
+                            runtime_truncated,
+                        );
+                    }
+                }
+            } else {
+                let _ = prev.reply.send(CellOutput {
+                    cell_id: self.cell_id.clone(),
+                    status,
+                    wall_time_ms: prev.started.elapsed().as_millis() as u64,
+                    items: Vec::new(),
+                    error: error.clone(),
+                    truncated: false,
+                    live_tail: None,
+                });
+            }
+        }
         if let Some(reply) = reply {
             let (items, truncated, pending_spill, rollback_items, runtime_truncated) =
                 self.drain_snapshot_deferred(max_tokens);

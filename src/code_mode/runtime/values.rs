@@ -93,7 +93,11 @@ fn get_v8_string_prop(
     tc!(tc = scope);
     let k = v8::String::new(&tc, name).ok_or("alloc property key")?;
     let val = obj.get(&tc, k.into());
-    if tc.has_caught() || tc.has_terminated() {
+    if tc.has_terminated() || !tc.can_continue() {
+        tc.rethrow();
+        return Err(String::new());
+    }
+    if tc.has_caught() {
         return Err(extract_catch!(tc));
     }
     let Some(val) = val else { return Ok(None) };
@@ -137,7 +141,11 @@ v8_cb!(pub(super) content_callback(scope, args, _retval) {
                 return;
             };
             let val = obj.get(&tc, k.into());
-            if tc.has_caught() || tc.has_terminated() {
+            if tc.has_terminated() || !tc.can_continue() {
+                tc.rethrow();
+                return;
+            }
+            if tc.has_caught() {
                 let err = extract_catch!(tc);
                 return throw_error(&mut tc, &err);
             }
@@ -338,12 +346,16 @@ v8_cb!(pub(super) set_timeout_callback(scope, args, mut retval) {
 });
 
 v8_cb!(pub(super) clear_timeout_callback(scope, args, _retval) {
-    if args.length() == 0 || args.get(0).is_null_or_undefined() {
+    if args.length() == 0 || args.get(0).is_null_or_undefined() || is_exit_requested(scope) {
         return;
     }
-    if let Some(id) = try_coerce_number(scope, args.get(0))
+    let id = try_coerce_number(scope, args.get(0))
         .flatten()
-        .and_then(host_bridge::parse_timeout_id)
+        .and_then(host_bridge::parse_timeout_id);
+    if is_exit_requested(scope) {
+        return;
+    }
+    if let Some(id) = id
         && let Some(state) = scope.get_slot_mut::<RuntimeState>()
     {
         state.pending_timeouts.remove(&id);

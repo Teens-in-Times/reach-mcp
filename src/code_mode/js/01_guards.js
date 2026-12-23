@@ -309,7 +309,7 @@
       return res;
     }
     const iter = apply(iterate, value, []);
-    const blocks = { [iteratorKey]: () => iter };
+    const blocks = setPrototypeOf({ [iteratorKey]: () => iter }, null);
     for (const block of blocks) {
       emitBlock(block);
       explicitOutputCalled = true;

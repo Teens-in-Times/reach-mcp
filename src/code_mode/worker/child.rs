@@ -21,7 +21,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc as std_mpsc,
     },
     thread,
@@ -152,7 +152,28 @@ fn spawn_worker_stdin_thread(
                             },
                         );
                     }
-                    Ok(Some((ParentMsg::Terminate, _))) | Ok(None) | Err(_) => {
+                    Ok(Some((ParentMsg::Terminate { cell_seq }, _))) => {
+                        let mut c = lock_or_recover(&in_ctrl);
+                        if let Some(target_seq) = cell_seq
+                            && c.command_tx
+                                .as_ref()
+                                .is_some_and(|(active_seq, _)| *active_seq != target_seq)
+                        {
+                            continue;
+                        }
+                        c.shutdown = true;
+                        if let Some(f) = c.terminated.as_ref() {
+                            f.store(true, Ordering::SeqCst);
+                        }
+                        if let Some(h) = c.isolate_handle.as_ref() {
+                            h.terminate_execution();
+                        }
+                        if let Some((_, tx)) = c.command_tx.as_ref() {
+                            let _ = tx.send(RuntimeCommand::Terminate);
+                        }
+                        break;
+                    }
+                    Ok(None) | Err(_) => {
                         let mut c = lock_or_recover(&in_ctrl);
                         c.shutdown = true;
                         if let Some(f) = c.terminated.as_ref() {
@@ -187,26 +208,32 @@ impl WorkerOutputBatcher {
         }
     }
 
-    fn flush(&mut self, w: &mut io::StdoutLock<'_>) {
+    fn flush(&mut self, w: &mut io::StdoutLock<'_>, cell_seq: u64) {
         if !self.items.is_empty() {
             let items = std::mem::take(&mut self.items);
             self.bytes = 0;
-            if write_frame_buf(w, &mut self.buf, &WorkerMsg::OutputBatch { items }).is_err() {
+            if write_frame_buf(
+                w,
+                &mut self.buf,
+                &WorkerMsg::OutputBatch { cell_seq, items },
+            )
+            .is_err()
+            {
                 std::process::exit(1);
             }
         }
     }
 
-    fn push_text(&mut self, w: &mut io::StdoutLock<'_>, text: String) {
+    fn push_text(&mut self, w: &mut io::StdoutLock<'_>, cell_seq: u64, text: String) {
         self.bytes += text.len();
         self.items.push(OutputItem::Text { text });
         if self.items.len() >= OUTPUT_BATCH_MAX_ITEMS || self.bytes >= OUTPUT_BATCH_MAX_BYTES {
-            self.flush(w);
+            self.flush(w, cell_seq);
         }
     }
 }
 
-fn runtime_event_to_worker_msg(ev: RuntimeEvent) -> WorkerMsg {
+fn runtime_event_to_worker_msg(cell_seq: u64, ev: RuntimeEvent) -> WorkerMsg {
     match ev {
         RuntimeEvent::Output(OutputItem::Text { .. }) => unreachable!(),
         RuntimeEvent::Output(OutputItem::Image {
@@ -214,21 +241,28 @@ fn runtime_event_to_worker_msg(ev: RuntimeEvent) -> WorkerMsg {
             mime_type,
             bytes,
         }) => WorkerMsg::OutputImage {
+            cell_seq,
             data,
             mime_type,
             bytes,
         },
-        RuntimeEvent::OutputTruncated => WorkerMsg::OutputTruncated,
-        RuntimeEvent::YieldRequested => WorkerMsg::YieldRequested,
+        RuntimeEvent::OutputTruncated => WorkerMsg::OutputTruncated { cell_seq },
+        RuntimeEvent::YieldRequested => WorkerMsg::YieldRequested { cell_seq },
         RuntimeEvent::ToolCall {
             id, op_name, input, ..
-        } => WorkerMsg::ToolCall { id, op_name, input },
-        RuntimeEvent::ToolAck { id } => WorkerMsg::ToolAck { id },
+        } => WorkerMsg::ToolCall {
+            cell_seq,
+            id,
+            op_name,
+            input,
+        },
+        RuntimeEvent::ToolAck { id } => WorkerMsg::ToolAck { cell_seq, id },
         RuntimeEvent::Result {
             stored_writes,
             error_text,
             spill_reads,
         } => WorkerMsg::Result {
+            cell_seq,
             stored_writes: stored_writes
                 .into_iter()
                 .map(|(k, opt)| {
@@ -251,21 +285,22 @@ fn runtime_event_to_worker_msg(ev: RuntimeEvent) -> WorkerMsg {
     }
 }
 
-fn make_worker_event_sink() -> EventSink {
+fn make_worker_event_sink(active_cell_seq: Arc<AtomicU64>) -> EventSink {
     let mut batcher = WorkerOutputBatcher::new();
     let cell_sink_out = io::stdout();
     EventSink::Callback(Box::new(move |ev: Option<RuntimeEvent>| {
         let mut w = cell_sink_out.lock();
+        let cell_seq = active_cell_seq.load(Ordering::Acquire);
         let Some(ev) = ev else {
-            batcher.flush(&mut w);
+            batcher.flush(&mut w, cell_seq);
             return;
         };
         if let RuntimeEvent::Output(OutputItem::Text { text }) = ev {
-            batcher.push_text(&mut w, text);
+            batcher.push_text(&mut w, cell_seq, text);
             return;
         }
-        batcher.flush(&mut w);
-        let msg = runtime_event_to_worker_msg(ev);
+        batcher.flush(&mut w, cell_seq);
+        let msg = runtime_event_to_worker_msg(cell_seq, ev);
         if write_frame_buf(&mut w, &mut batcher.buf, &msg).is_err() {
             std::process::exit(1);
         }
@@ -276,6 +311,7 @@ fn make_worker_event_sink() -> EventSink {
 fn await_cell_init(
     ctrl: &Mutex<ActiveCellCtrl>,
     term_for_cell: Arc<AtomicBool>,
+    active_cell_seq: &AtomicU64,
     isolate_handle: v8::IsolateHandle,
     init_rx: &std_mpsc::Receiver<ParentMsg>,
     command_tx: std_mpsc::Sender<RuntimeCommand>,
@@ -330,7 +366,7 @@ fn await_cell_init(
                 inputs,
                 tool_surface,
             ),
-            ParentMsg::Terminate => return Ok(None),
+            ParentMsg::Terminate { .. } => return Ok(None),
             _ => return Err("expected Init frame".to_string()),
         };
 
@@ -353,6 +389,7 @@ fn await_cell_init(
         if c.shutdown {
             return Ok(None);
         }
+        active_cell_seq.store(cell_seq, Ordering::Release);
         c.command_tx = Some((cell_seq, command_tx));
     }
 
@@ -383,8 +420,9 @@ pub fn run_worker() -> Result<()> {
 
     for cell_idx in 0..MAX_WORKER_REUSE_CELLS {
         let terminated_flag = Arc::new(AtomicBool::new(false));
+        let active_cell_seq = Arc::new(AtomicU64::new(0));
         let (command_tx, command_rx) = std_mpsc::channel::<RuntimeCommand>();
-        let event_sink = make_worker_event_sink();
+        let event_sink = make_worker_event_sink(Arc::clone(&active_cell_seq));
 
         let ctrl_for_cell = Arc::clone(&ctrl);
         let term_for_cell = Arc::clone(&terminated_flag);
@@ -399,6 +437,7 @@ pub fn run_worker() -> Result<()> {
                     await_cell_init(
                         &ctrl_for_cell,
                         term_for_cell,
+                        &active_cell_seq,
                         isolate_handle,
                         init_rx_ref,
                         command_tx,

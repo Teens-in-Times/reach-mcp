@@ -47,6 +47,7 @@ pub(super) struct WarmWorker {
     attach_tx: Option<std_mpsc::SyncSender<Option<AttachPayload>>>,
     stopper: Arc<dyn Fn() + Send + Sync>,
     is_alive: Arc<dyn Fn() -> bool + Send + Sync>,
+    worker_gen: u64,
     owner: Option<String>,
     cells_used: usize,
     created_at: Instant,
@@ -82,15 +83,26 @@ impl WarmWorker {
         attach_tx
             .send(Some(AttachPayload {
                 owner,
+                cell_seq,
                 event_tx,
                 terminated_flag,
                 yield_queued,
                 cell_active: Arc::clone(&cell_active),
             }))
-            .map_err(|_| internal_failure("V8 worker reader exited before attach"))?;
+            .map_err(|_| {
+                internal_failure(format!(
+                    "V8 worker gen={} reader exited before attach",
+                    self.worker_gen
+                ))
+            })?;
         self.cmd_tx
             .try_send(WriterCmd::RawFrame(init_bytes))
-            .map_err(|_| internal_failure("V8 worker writer exited before Init"))?;
+            .map_err(|_| {
+                internal_failure(format!(
+                    "V8 worker gen={} writer exited before Init",
+                    self.worker_gen
+                ))
+            })?;
         self.armed = false;
         Ok(RuntimeSender::V8Worker {
             tx: self.cmd_tx.clone(),
@@ -108,7 +120,9 @@ impl Drop for WarmWorker {
                 let _ = tx.try_send(None);
             }
             (self.stopper)();
-            let _ = self.cmd_tx.try_send(WriterCmd::Msg(ParentMsg::Terminate));
+            let _ = self
+                .cmd_tx
+                .try_send(WriterCmd::Msg(ParentMsg::Terminate { cell_seq: None }));
         }
     }
 }

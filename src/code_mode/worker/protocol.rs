@@ -73,7 +73,10 @@ pub(crate) enum ParentMsg {
         value: Box<RawValue>,
         bytes: usize,
     },
-    Terminate,
+    Terminate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cell_seq: Option<u64>,
+    },
 }
 
 pub(super) type WireStoredWrite = (String, Option<(Box<RawValue>, usize)>);
@@ -86,27 +89,37 @@ pub(super) enum WorkerMsg {
         version: String,
     },
     OutputBatch {
+        cell_seq: u64,
         items: Vec<OutputItem>,
     },
     OutputText {
+        cell_seq: u64,
         text: String,
     },
     OutputImage {
+        cell_seq: u64,
         data: String,
         mime_type: String,
         bytes: usize,
     },
-    OutputTruncated,
-    YieldRequested,
+    OutputTruncated {
+        cell_seq: u64,
+    },
+    YieldRequested {
+        cell_seq: u64,
+    },
     ToolCall {
+        cell_seq: u64,
         id: String,
         op_name: String,
         input: Box<RawValue>,
     },
     ToolAck {
+        cell_seq: u64,
         id: String,
     },
     Result {
+        cell_seq: u64,
         stored_writes: Vec<WireStoredWrite>,
         error_text: Option<String>,
         #[serde(default)]
@@ -116,6 +129,22 @@ pub(super) enum WorkerMsg {
     Fatal {
         message: String,
     },
+}
+
+impl WorkerMsg {
+    pub(super) fn cell_seq(&self) -> Option<u64> {
+        match self {
+            Self::OutputBatch { cell_seq, .. }
+            | Self::OutputText { cell_seq, .. }
+            | Self::OutputImage { cell_seq, .. }
+            | Self::OutputTruncated { cell_seq }
+            | Self::YieldRequested { cell_seq }
+            | Self::ToolCall { cell_seq, .. }
+            | Self::ToolAck { cell_seq, .. }
+            | Self::Result { cell_seq, .. } => Some(*cell_seq),
+            Self::Ready { .. } | Self::ThreadPanicked | Self::Fatal { .. } => None,
+        }
+    }
 }
 
 pub(crate) enum WriterCmd {

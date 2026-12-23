@@ -169,7 +169,9 @@ impl RuntimeSender {
                     bytes,
                 }
             }
-            RuntimeCommand::Terminate => super::worker::ParentMsg::Terminate,
+            RuntimeCommand::Terminate => super::worker::ParentMsg::Terminate {
+                cell_seq: Some(cell_seq),
+            },
         }
     }
 
@@ -287,14 +289,16 @@ impl RuntimeSender {
                 tx,
                 stopper,
                 cell_active,
-                ..
+                cell_seq,
             } => {
                 // Only kill the subprocess if this cell still owns it (never kill a worker
                 // that has already completed cleanly and returned to the pool).
                 if cell_active.swap(false, std::sync::atomic::Ordering::AcqRel) {
                     stopper();
                     let _ = tx.try_send(super::worker::WriterCmd::Msg(
-                        super::worker::ParentMsg::Terminate,
+                        super::worker::ParentMsg::Terminate {
+                            cell_seq: Some(*cell_seq),
+                        },
                     ));
                 }
             }

@@ -6,6 +6,7 @@ const WORKER_MEMORY_LIMIT_MB: u64 = 384;
 
 static CACHED_EXE: OnceLock<PathBuf> = OnceLock::new();
 pub(super) static NEXT_CELL_SEQ: AtomicU64 = AtomicU64::new(1);
+static NEXT_WORKER_GEN: AtomicU64 = AtomicU64::new(1);
 static CACHED_TEMP_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 pub(super) fn resolve_exe(override_exe: Option<&Path>) -> Result<PathBuf> {
@@ -35,6 +36,7 @@ pub(super) fn spawn_and_warm_worker(exe: &Path, pool_weak: Weak<WorkerPool>) -> 
         waiter,
     } = spawned;
 
+    let worker_gen = NEXT_WORKER_GEN.fetch_add(1, Ordering::Relaxed);
     let created_at = Instant::now();
     let (cmd_tx, cmd_rx) = tokio_mpsc::channel::<WriterCmd>(WORKER_CMD_QUEUE_CAP);
     spawn_writer_thread(stdin, cmd_rx, Arc::clone(&stopper))?;
@@ -65,6 +67,7 @@ pub(super) fn spawn_and_warm_worker(exe: &Path, pool_weak: Weak<WorkerPool>) -> 
                 waiter,
                 stderr_handle,
                 pool_weak,
+                worker_gen,
                 created_at,
             });
         })
@@ -75,6 +78,7 @@ pub(super) fn spawn_and_warm_worker(exe: &Path, pool_weak: Weak<WorkerPool>) -> 
         attach_tx: Some(attach_tx),
         stopper,
         is_alive,
+        worker_gen,
         owner: None,
         cells_used: 0,
         created_at,
@@ -109,7 +113,7 @@ fn spawn_worker_process(exe: &Path) -> Result<SpawnedWorker> {
         CommandLine, is_process_alive, spawn_piped_in_job_clean, wait_process,
     };
     let mut env = std::collections::BTreeMap::new();
-    for key in ["SystemRoot", "SystemDrive", "WINDIR"] {
+    for key in ["SystemRoot", "SystemDrive", "WINDIR", "REACH_V8_JITLESS"] {
         if let Ok(val) = std::env::var(key) {
             env.insert(key.to_string(), val);
         }
@@ -153,10 +157,14 @@ fn spawn_worker_process(exe: &Path) -> Result<SpawnedWorker> {
 fn spawn_worker_process(exe: &Path) -> Result<SpawnedWorker> {
     use std::os::fd::OwnedFd;
     use std::process::{Command, Stdio};
-    let mut child = Command::new(exe)
-        .arg(WORKER_ARG)
+    let mut cmd = Command::new(exe);
+    cmd.arg(WORKER_ARG)
         .env_clear()
-        .current_dir(temp_dir_cached())
+        .current_dir(temp_dir_cached());
+    if let Ok(val) = std::env::var("REACH_V8_JITLESS") {
+        cmd.env("REACH_V8_JITLESS", val);
+    }
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
