@@ -183,7 +183,7 @@ impl CellActor {
             .store(encode_cell_status(status), Ordering::Release);
         self.terminal = Some(TerminalState {
             status,
-            error: error_text,
+            error: error_text.map(|e| crate::code_mode::output::bound_error_text(&e)),
             at: tokio::time::Instant::now(),
         });
     }
@@ -203,7 +203,7 @@ impl CellActor {
             .store(encode_cell_status(CellStatus::Failed), Ordering::Release);
         self.terminal = Some(TerminalState {
             status: CellStatus::Failed,
-            error: Some(msg),
+            error: Some(crate::code_mode::output::bound_error_text(&msg)),
             at: tokio::time::Instant::now(),
         });
     }

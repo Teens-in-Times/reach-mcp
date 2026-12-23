@@ -9,23 +9,24 @@ use crate::{
     process::{LiveTail, LiveTailSnapshot},
     util::lock_or_recover,
 };
-use std::{collections::VecDeque, sync::Arc};
+use std::sync::Arc;
 
 const LIVE_TAIL_DELTA_BYTES: usize = 1024;
 
 pub(super) type PendingSpill = SpillCommit;
 
-pub(super) fn drain_raw_snapshot(
-    out: &mut output::OutputBuffer,
-) -> (Vec<common::OutputItem>, bool) {
+pub(super) fn drain_raw_snapshot(out: &mut output::OutputBuffer) -> output::RawSnapshot {
     out.drain_raw()
 }
 
-fn fits_budget_without_mutation(raw_items: &[common::OutputItem], max_tokens: usize) -> bool {
+fn fits_budget_without_mutation(raw: &output::RawSnapshot, max_tokens: usize) -> bool {
+    if !raw.collected.gaps.is_empty() {
+        return false;
+    }
     let max_bytes = max_tokens.saturating_mul(BYTES_PER_TOKEN);
     let mut total_text_bytes = 0usize;
     let mut images = 0usize;
-    for item in raw_items {
+    for item in &raw.collected.items {
         match item {
             common::OutputItem::Text { text } => {
                 total_text_bytes = total_text_bytes
@@ -46,55 +47,49 @@ fn fits_budget_without_mutation(raw_items: &[common::OutputItem], max_tokens: us
     true
 }
 
-/// Apply token/image budgeting with deferred spill without cloning `raw_items` on the common
+/// Apply token/image budgeting with deferred spill without cloning `raw` on the common
 /// in-budget path. Returns `(items_to_send, truncated, pending_spill, rollback_original)`:
-/// - `rollback_original == None` means `items_to_send` is the unmodified `raw_items` and can be
-///   recovered directly from `Err(failed_output.items)` on a failed `oneshot::send`.
-/// - `rollback_original == Some(orig)` means truncation/spill ran and `orig` holds the lossless
-///   pre-truncation snapshot for rollback.
+/// - `rollback_original == None` means `items_to_send` is the unmodified `raw.collected.items`
+///   (with no collector gaps) and can be recovered from `Err(failed_output.items)` on a failed
+///   `oneshot::send`.
+/// - `rollback_original == Some(orig)` means truncation/spill or gap rendering ran and `orig`
+///   holds the lossless pre-truncation `RawSnapshot` for rollback.
 pub(in crate::code_mode) fn prepare_delivery_snapshot(
     stores: &Arc<std::sync::Mutex<crate::code_mode::store::StoreRegistry>>,
     store_key: &str,
-    raw_items: Vec<common::OutputItem>,
-    runtime_truncated: bool,
+    raw: output::RawSnapshot,
     max_tokens: usize,
 ) -> (
     Vec<common::OutputItem>,
     bool,
     Option<PendingSpill>,
-    Option<Vec<common::OutputItem>>,
+    Option<output::RawSnapshot>,
 ) {
-    if fits_budget_without_mutation(&raw_items, max_tokens) {
-        return (raw_items, runtime_truncated, None, None);
+    if fits_budget_without_mutation(&raw, max_tokens) {
+        return (raw.collected.items, raw.runtime_truncated, None, None);
     }
-    let mut working: VecDeque<common::OutputItem> = raw_items.iter().cloned().collect();
+    let working = raw.collected.clone();
     let mut pending: Option<PendingSpill> = None;
-    let mut cb = |raw: &str| {
-        let commit = spill_text_entry_reversible(stores, store_key, raw)?;
+    let mut cb = |text: &str| {
+        let commit = spill_text_entry_reversible(stores, store_key, text)?;
         let key = commit.key.clone();
         pending = Some(commit);
         Some(key)
     };
     let (items, truncated) =
-        output::drain_budgeted(&mut working, max_tokens, runtime_truncated, Some(&mut cb));
-    (items, truncated, pending, Some(raw_items))
+        output::render_collected(working, max_tokens, raw.runtime_truncated, Some(&mut cb));
+    (items, truncated, pending, Some(raw))
 }
 
 #[cfg(test)]
 fn drain_snapshot_with_deferred_spill(
     stores: &Arc<std::sync::Mutex<crate::code_mode::store::StoreRegistry>>,
     store_key: &str,
-    raw_items: &[common::OutputItem],
-    runtime_truncated: bool,
+    raw: &output::RawSnapshot,
     max_tokens: usize,
 ) -> (Vec<common::OutputItem>, bool, Option<PendingSpill>) {
-    let (items, truncated, pending, _) = prepare_delivery_snapshot(
-        stores,
-        store_key,
-        raw_items.to_vec(),
-        runtime_truncated,
-        max_tokens,
-    );
+    let (items, truncated, pending, _) =
+        prepare_delivery_snapshot(stores, store_key, raw.clone(), max_tokens);
     (items, truncated, pending)
 }
 
@@ -173,15 +168,10 @@ mod tests {
             text: payload.clone(),
         });
 
-        let (raw_items, runtime_truncated) = drain_raw_snapshot(&mut out);
-        assert!(!runtime_truncated);
-        let (items, truncated, pending) = drain_snapshot_with_deferred_spill(
-            &stores,
-            "cred-rb",
-            &raw_items,
-            runtime_truncated,
-            80,
-        );
+        let raw = drain_raw_snapshot(&mut out);
+        assert!(!raw.runtime_truncated);
+        let (items, truncated, pending) =
+            drain_snapshot_with_deferred_spill(&stores, "cred-rb", &raw, 80);
         assert!(truncated);
         let Some(pending) = pending else {
             panic!("expected pending spill");
@@ -192,10 +182,7 @@ mod tests {
 
         // Simulate failed delivery: rollback spill and restore original untruncated snapshot.
         rollback_spill_commit(&stores, "cred-rb", pending);
-        out.restore_front(raw_items);
-        if runtime_truncated {
-            out.mark_truncated();
-        }
+        out.restore_front(raw);
 
         assert!(get_spill(&stores, "cred-rb", "_out_1").is_none());
         let seq = lock_or_recover(&stores)
@@ -226,27 +213,19 @@ mod tests {
                 bytes: 4,
             });
         }
-        let (items, runtime_truncated) = drain_raw_snapshot(&mut out);
-        assert_eq!(items.len(), 10);
-        assert!(!runtime_truncated);
+        let raw = drain_raw_snapshot(&mut out);
+        assert_eq!(raw.collected.items.len(), 10);
+        assert!(!raw.runtime_truncated);
         let stores = Arc::new(std::sync::Mutex::new(
             crate::code_mode::store::StoreRegistry::default(),
         ));
-        let (delivered, delivered_trunc, _) = drain_snapshot_with_deferred_spill(
-            &stores,
-            "cred-img",
-            &items,
-            runtime_truncated,
-            usize::MAX / 4,
-        );
+        let (delivered, delivered_trunc, _) =
+            drain_snapshot_with_deferred_spill(&stores, "cred-img", &raw, usize::MAX / 4);
         assert_eq!(delivered.len(), 8);
         assert!(delivered_trunc);
-        out.restore_front(items);
-        if runtime_truncated {
-            out.mark_truncated();
-        }
-        let (restored, restored_trunc) = drain_raw_snapshot(&mut out);
-        assert_eq!(restored.len(), 10);
-        assert!(!restored_trunc);
+        out.restore_front(raw);
+        let restored = drain_raw_snapshot(&mut out);
+        assert_eq!(restored.collected.items.len(), 10);
+        assert!(!restored.runtime_truncated);
     }
 }

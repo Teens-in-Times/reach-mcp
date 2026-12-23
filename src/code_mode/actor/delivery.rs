@@ -8,6 +8,7 @@ use crate::{
     code_mode::{
         common,
         finished::FinishedCell,
+        output::{CollectedOutput, RawSnapshot},
         store::rollback_spill_commit,
         types::{
             ActorRequest, CellOutput, CellStatus, CellSummary, MAX_RECENT_CLOSED_CELLS,
@@ -35,22 +36,18 @@ impl CellActor {
         Vec<common::OutputItem>,
         bool,
         Option<PendingSpill>,
-        Option<Vec<common::OutputItem>>,
+        Option<RawSnapshot>,
         bool,
     ) {
-        let (raw_items, runtime_truncated) = drain_raw_snapshot(&mut self.out);
-        let (items, truncated, pending_spill, rollback_items) = prepare_delivery_snapshot(
-            &self.stores,
-            &self.store_key,
-            raw_items,
-            runtime_truncated,
-            max_tokens,
-        );
+        let raw = drain_raw_snapshot(&mut self.out);
+        let runtime_truncated = raw.runtime_truncated;
+        let (items, truncated, pending_spill, rollback_snapshot) =
+            prepare_delivery_snapshot(&self.stores, &self.store_key, raw, max_tokens);
         (
             items,
             truncated,
             pending_spill,
-            rollback_items,
+            rollback_snapshot,
             runtime_truncated,
         )
     }
@@ -64,18 +61,21 @@ impl CellActor {
     pub(super) fn rollback_pending_spill(
         &mut self,
         pending: Option<PendingSpill>,
-        rollback_items: Option<Vec<common::OutputItem>>,
+        rollback_snapshot: Option<RawSnapshot>,
         failed_output: CellOutput,
         runtime_truncated: bool,
     ) {
         if let Some(p) = pending {
             rollback_spill_commit(&self.stores, &self.store_key, p);
         }
-        let restore = rollback_items.unwrap_or(failed_output.items);
+        let restore = rollback_snapshot.unwrap_or_else(|| RawSnapshot {
+            collected: CollectedOutput {
+                items: failed_output.items,
+                gaps: Vec::new(),
+            },
+            runtime_truncated,
+        });
         self.out.restore_front(restore);
-        if runtime_truncated {
-            self.out.mark_truncated();
-        }
     }
 
     pub(super) fn deliver_yielded(&mut self, obs: PendingObserver) -> bool {
@@ -215,8 +215,8 @@ impl CellActor {
             self.record_terminal_outcome(status, false);
             return;
         }
-        let (raw_items, runtime_truncated) = drain_raw_snapshot(&mut self.out);
-        let approx_bytes = items_byte_len(&raw_items);
+        let raw = drain_raw_snapshot(&mut self.out);
+        let approx_bytes = raw.approx_bytes();
         let ttl = self.finished_cell_ttl;
         {
             let mut reg = lock_or_recover(&self.finished_cells);
@@ -226,8 +226,7 @@ impl CellActor {
                     cell_id: self.cell_id.clone(),
                     status,
                     error,
-                    raw_items,
-                    runtime_truncated,
+                    raw,
                     approx_bytes,
                     finished_at,
                     audit: Some(Arc::clone(self.hand.audit())),
@@ -263,13 +262,9 @@ impl CellActor {
             let Some(fc) = maybe_fc else {
                 continue;
             };
-            let (items, truncated, pending_spill, rollback_items) = prepare_delivery_snapshot(
-                &self.stores,
-                &fc.owner,
-                fc.raw_items,
-                fc.runtime_truncated,
-                max_tokens,
-            );
+            let fc_runtime_truncated = fc.raw.runtime_truncated;
+            let (items, truncated, pending_spill, rollback_snapshot) =
+                prepare_delivery_snapshot(&self.stores, &fc.owner, fc.raw, max_tokens);
             let bytes = items_byte_len(&items);
             match reply.send(CellOutput {
                 cell_id: fc.cell_id.clone(),
@@ -291,8 +286,14 @@ impl CellActor {
                     if let Some(p) = pending_spill {
                         rollback_spill_commit(&self.stores, &fc.owner, p);
                     }
-                    let restored = rollback_items.unwrap_or(failed_output.items);
-                    let restored_bytes = items_byte_len(&restored);
+                    let restored = rollback_snapshot.unwrap_or_else(|| RawSnapshot {
+                        collected: CollectedOutput {
+                            items: failed_output.items,
+                            gaps: Vec::new(),
+                        },
+                        runtime_truncated: fc_runtime_truncated,
+                    });
+                    let restored_bytes = restored.approx_bytes();
                     let mut reg = lock_or_recover(&self.finished_cells);
                     reg.insert(
                         FinishedCell {
@@ -300,8 +301,7 @@ impl CellActor {
                             cell_id: fc.cell_id,
                             status: fc.status,
                             error: fc.error,
-                            raw_items: restored,
-                            runtime_truncated: fc.runtime_truncated,
+                            raw: restored,
                             approx_bytes: restored_bytes,
                             finished_at: fc.finished_at,
                             audit: fc.audit,

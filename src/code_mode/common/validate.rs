@@ -23,7 +23,6 @@ pub(crate) const MAX_TOOL_INPUT_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_SINGLE_TEXT_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_CELL_TEXT_BYTES: usize = 1024 * 1024;
 pub(crate) const MAX_SINGLE_IMAGE_B64_BYTES: usize = 11 * 1024 * 1024; // ~8 MiB decoded
-pub(crate) const MAX_OUTPUT_ITEMS_PER_CELL: usize = 10_000;
 pub(crate) const MAX_ERROR_TEXT_BYTES: usize = 16 * 1024;
 pub(crate) const ALLOWED_IMAGE_MIMES: &[&str] =
     &["image/png", "image/jpeg", "image/gif", "image/webp"];

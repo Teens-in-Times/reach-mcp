@@ -1,4 +1,4 @@
-//! Shared host-side state, quotas, validation, and formatting unified across V8 and QuickJS-NG.
+//! Host-side cell state, quotas, validation, and formatting for the V8 Code Mode runtime.
 use super::common::*;
 use super::schema::ToolSpecEntry;
 use crate::operation::OperationKind;
@@ -55,8 +55,6 @@ pub(super) struct CellHostState {
     pub(super) next_timeout_id: u64,
     pub(super) total_timeouts: usize,
     pub(super) pending_tool_input_bytes: usize,
-    pub(super) emitted_items: usize,
-    pub(super) emitted_text_bytes: usize,
     pub(super) emitted_images: usize,
     pub(super) emitted_image_bytes: usize,
     pub(super) truncation_notified: bool,
@@ -101,8 +99,6 @@ impl CellHostState {
             next_timeout_id: 1,
             total_timeouts: 0,
             pending_tool_input_bytes: 0,
-            emitted_items: 0,
-            emitted_text_bytes: 0,
             emitted_images: 0,
             emitted_image_bytes: 0,
             truncation_notified: false,
@@ -136,12 +132,10 @@ impl CellHostState {
     }
 
     pub(super) fn remaining_text_budget(&self) -> usize {
-        if self.exit_requested || self.emitted_items >= MAX_OUTPUT_ITEMS_PER_CELL {
+        if self.exit_requested {
             0
         } else {
-            MAX_CELL_TEXT_BYTES
-                .saturating_sub(self.emitted_text_bytes)
-                .min(MAX_SINGLE_TEXT_BYTES)
+            MAX_SINGLE_TEXT_BYTES
         }
     }
 
@@ -165,18 +159,7 @@ impl CellHostState {
         if text.is_empty() && was_truncated {
             return;
         }
-        if self.emitted_items >= MAX_OUTPUT_ITEMS_PER_CELL {
-            self.mark_truncated();
-            return;
-        }
-        let remain = MAX_CELL_TEXT_BYTES.saturating_sub(self.emitted_text_bytes);
-        if remain == 0 {
-            self.mark_truncated();
-            return;
-        }
-        let cut = truncate_utf8_in_place(&mut text, remain);
-        self.emitted_text_bytes += text.len();
-        self.emitted_items += 1;
+        let cut = truncate_utf8_in_place(&mut text, MAX_SINGLE_TEXT_BYTES);
         self.event_sink
             .send(RuntimeEvent::Output(OutputItem::Text { text }));
         if cut {
@@ -191,8 +174,7 @@ impl CellHostState {
         let OutputItem::Image { ref data, .. } = item else {
             return;
         };
-        if self.emitted_items >= MAX_OUTPUT_ITEMS_PER_CELL
-            || self.emitted_images >= MAX_CELL_IMAGES
+        if self.emitted_images >= MAX_CELL_IMAGES
             || self.emitted_image_bytes + data.len() > MAX_CELL_IMAGE_B64_BYTES
         {
             self.mark_truncated();
@@ -200,7 +182,6 @@ impl CellHostState {
         }
         self.emitted_images += 1;
         self.emitted_image_bytes += data.len();
-        self.emitted_items += 1;
         self.event_sink.send(RuntimeEvent::Output(item));
     }
 

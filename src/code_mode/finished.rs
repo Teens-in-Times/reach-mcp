@@ -5,7 +5,7 @@
 //! the final output within `FINISHED_CELL_TTL`.
 use crate::{
     audit::Audit,
-    code_mode::{common, types::CellStatus},
+    code_mode::{output::RawSnapshot, types::CellStatus},
 };
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
@@ -21,8 +21,7 @@ pub(super) struct FinishedCell {
     pub(super) cell_id: String,
     pub(super) status: CellStatus,
     pub(super) error: Option<String>,
-    pub(super) raw_items: Vec<common::OutputItem>,
-    pub(super) runtime_truncated: bool,
+    pub(super) raw: RawSnapshot,
     pub(super) approx_bytes: usize,
     pub(super) finished_at: tokio::time::Instant,
     pub(super) audit: Option<Arc<Audit>>,
@@ -52,7 +51,10 @@ impl FinishedCellRegistry {
 
     pub(super) fn insert(&mut self, cell: FinishedCell, ttl: Duration) {
         self.prune_expired(cell.finished_at, ttl);
-        if let Some(pos) = self.entries.iter().position(|e| e.cell_id == cell.cell_id)
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.cell_id == cell.cell_id && e.owner == cell.owner)
             && let Some(prev) = self.entries.remove(pos)
         {
             self.total_bytes = self.total_bytes.saturating_sub(prev.approx_bytes);

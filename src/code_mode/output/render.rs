@@ -1,0 +1,291 @@
+//! Token-budgeted output rendering, zero-copy image preservation, Spill-to-Store integration,
+//! and positioned omission notices (auto-merging >4 gaps into a single summary).
+// Adapted in part from openai/codex (codex-rs/code-mode-runtime/src/output/output_render.rs),
+// Copyright 2025 OpenAI, licensed under Apache-2.0; fused with Reach _out_N Spill-to-Store.
+use super::{
+    CollectedOutput, MAX_POSITIONED_NOTICES, MAX_RENDER_IMAGES, OutputBoundary, OutputGap,
+    OutputOmission, SpillCallback, ceil_char_boundary, floor_char_boundary,
+};
+use crate::code_mode::{common::OutputItem, types::BYTES_PER_TOKEN};
+#[cfg(test)]
+use std::collections::VecDeque;
+
+fn omission_marker(omitted: usize, spill_key: Option<&str>) -> String {
+    match spill_key {
+        Some(k) => format!(
+            "\n... [{omitted} bytes omitted -> saved in load(\"{k}\"); filter in JS without re-running] ...\n"
+        ),
+        None => format!("\n... [{omitted} bytes omitted to fit output token budget] ...\n"),
+    }
+}
+
+/// Truncate `s` to strictly `<= max_bytes` by keeping ~60% head and ~40% tail
+/// (preferring newline boundaries and strictly respecting UTF-8 char boundaries).
+pub(crate) fn truncate_head_tail(s: &str, max_bytes: usize, spill_key: Option<&str>) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let max_marker_len = omission_marker(s.len(), spill_key).len();
+    if max_bytes < max_marker_len + 2 {
+        let end = floor_char_boundary(s, max_bytes);
+        return s[..end].to_owned();
+    }
+    let content_budget = max_bytes - max_marker_len;
+    let head_budget = (content_budget * 3) / 5;
+    let tail_budget = content_budget - head_budget;
+
+    let raw_head_end = floor_char_boundary(s, head_budget);
+    let head_end = match s[..raw_head_end].rfind('\n') {
+        Some(nl) if nl >= raw_head_end / 2 => nl,
+        _ => raw_head_end,
+    };
+
+    let min_tail_start = s.len().saturating_sub(tail_budget).max(head_end);
+    let raw_tail_start = ceil_char_boundary(s, min_tail_start);
+    let tail_start = match s[raw_tail_start..].find('\n') {
+        Some(rel) => {
+            let candidate = raw_tail_start + rel + 1;
+            let raw_tail_len = s.len().saturating_sub(raw_tail_start);
+            if s.len().saturating_sub(candidate) >= raw_tail_len / 2 {
+                candidate
+            } else {
+                raw_tail_start
+            }
+        }
+        None => raw_tail_start,
+    };
+    let tail_start = tail_start.max(head_end);
+    let omitted = tail_start - head_end;
+    let marker = omission_marker(omitted, spill_key);
+    let mut out = String::with_capacity(head_end + marker.len() + (s.len() - tail_start));
+    out.push_str(&s[..head_end]);
+    out.push_str(&marker);
+    out.push_str(&s[tail_start..]);
+    out
+}
+
+fn format_gap_notice(scope: &str, omission: OutputOmission) -> String {
+    format!(
+        "[Code Mode session output limit reached: {scope}omitted {} text bytes; discarded {} text segments, {} images]",
+        omission.text_bytes, omission.text_items, omission.image_items
+    )
+}
+
+/// Insert up to `MAX_POSITIONED_NOTICES` (4) inline omission notices at exact boundaries;
+/// when more than 4 distinct positions exist, auto-merge into a single observation-wide summary.
+fn insert_loss_notices(mut formatted: Vec<OutputItem>, gaps: Vec<OutputGap>) -> Vec<OutputItem> {
+    if gaps.is_empty() {
+        return formatted;
+    }
+    let mut notices = [((0usize, 0usize), OutputOmission::default()); MAX_POSITIONED_NOTICES + 1];
+    let mut notice_count = 0usize;
+    let mut total = OutputOmission::default();
+    let mut summary_position = (formatted.len(), 0usize);
+
+    for gap in gaps {
+        total.combine(gap.omitted);
+        let item_index = gap.boundary.item_index.min(formatted.len());
+        let text_offset = match formatted.get(item_index) {
+            Some(OutputItem::Text { text }) => {
+                floor_char_boundary(text, gap.boundary.text_offset.min(text.len()))
+            }
+            _ => 0,
+        };
+        let position = if text_offset != 0
+            && let Some(OutputItem::Text { text }) = formatted.get(item_index)
+            && text_offset == text.len()
+        {
+            (item_index + 1, 0)
+        } else {
+            (item_index, text_offset)
+        };
+        if gap.boundary.text_offset != 0 {
+            summary_position = position;
+        }
+        if notice_count == notices.len() {
+            continue;
+        }
+        if let Some((last, omitted)) = notices[..notice_count].last_mut()
+            && *last == position
+        {
+            omitted.combine(gap.omitted);
+        } else {
+            notices[notice_count] = (position, gap.omitted);
+            notice_count += 1;
+        }
+    }
+
+    let scope = if notice_count == notices.len() {
+        notices[0] = (summary_position, total);
+        notice_count = 1;
+        "across this observation, "
+    } else {
+        ""
+    };
+
+    let mut reversed = Vec::with_capacity(formatted.len() + 2 * notice_count);
+    for &((index, offset), omission) in notices[..notice_count].iter().rev() {
+        let after = (index + usize::from(offset != 0)).min(formatted.len());
+        reversed.extend(formatted.drain(after..).rev());
+        if offset != 0
+            && let Some(OutputItem::Text { text }) = formatted.get_mut(index)
+            && offset < text.len()
+        {
+            let tail = text.split_off(offset);
+            reversed.push(OutputItem::Text { text: tail });
+        }
+        reversed.push(OutputItem::Text {
+            text: format_gap_notice(scope, omission),
+        });
+    }
+    reversed.extend(formatted.into_iter().rev());
+    reversed.reverse();
+    reversed
+}
+
+enum PlaceholderItem {
+    Text(String),
+    ImageMarker,
+}
+
+/// Render a collected observation within `max_tokens` (text) and `MAX_RENDER_IMAGES` (images)
+/// independently, preserving interleaved source order and avoiding image payload copies during
+/// budgeting. When text exceeds `max_bytes`, spills retained text to `_out_N` (if `spill` is
+/// provided) and keeps ~60% head + ~40% tail.
+pub(crate) fn render_collected(
+    collected: CollectedOutput,
+    max_tokens: usize,
+    runtime_truncated: bool,
+    spill: SpillCallback<'_>,
+) -> (Vec<OutputItem>, bool) {
+    let max_bytes = max_tokens.saturating_mul(BYTES_PER_TOKEN);
+    let had_collector_gaps = !collected.gaps.is_empty();
+
+    // Step 1: enforce MAX_RENDER_IMAGES while remapping collector gap boundaries and
+    // separating image payloads into a side vec (zero-copy placeholders during text budgeting).
+    let mut placeholders = Vec::with_capacity(collected.items.len());
+    let mut kept_images = Vec::new();
+    let mut old_to_new = Vec::with_capacity(collected.items.len() + 1);
+    let mut total_text_bytes = 0usize;
+    let mut images_truncated = false;
+
+    for item in collected.items {
+        old_to_new.push(placeholders.len());
+        match item {
+            OutputItem::Text { text } => {
+                total_text_bytes = total_text_bytes
+                    .saturating_add(text.len())
+                    .saturating_add(usize::from(!text.ends_with('\n')));
+                placeholders.push(PlaceholderItem::Text(text));
+            }
+            img @ OutputItem::Image { .. } => {
+                if kept_images.len() < MAX_RENDER_IMAGES {
+                    kept_images.push(img);
+                    placeholders.push(PlaceholderItem::ImageMarker);
+                } else {
+                    images_truncated = true;
+                }
+            }
+        }
+    }
+    old_to_new.push(placeholders.len());
+
+    let remapped_gaps: Vec<OutputGap> = collected
+        .gaps
+        .into_iter()
+        .map(|gap| {
+            let new_idx = old_to_new
+                .get(gap.boundary.item_index)
+                .copied()
+                .unwrap_or(placeholders.len());
+            OutputGap {
+                boundary: OutputBoundary {
+                    item_index: new_idx,
+                    text_offset: gap.boundary.text_offset,
+                },
+                omitted: gap.omitted,
+            }
+        })
+        .collect();
+
+    // Fast path: all retained text fits within the token budget -> restore images in exact
+    // interleaved source order and splice positioned collector loss notices.
+    if total_text_bytes <= max_bytes {
+        let mut img_iter = kept_images.into_iter();
+        let mut rendered = Vec::with_capacity(placeholders.len());
+        for ph in placeholders {
+            match ph {
+                PlaceholderItem::Text(text) => rendered.push(OutputItem::Text { text }),
+                PlaceholderItem::ImageMarker => {
+                    if let Some(img) = img_iter.next() {
+                        rendered.push(img);
+                    }
+                }
+            }
+        }
+        let rendered = insert_loss_notices(rendered, remapped_gaps);
+        return (
+            rendered,
+            runtime_truncated || images_truncated || had_collector_gaps,
+        );
+    }
+
+    // Over-budget path: combine retained text for lossless Spill-to-Store + head/tail truncation,
+    // keeping images zero-copy in `kept_images`.
+    let mut combined = String::with_capacity(total_text_bytes);
+    for ph in placeholders {
+        if let PlaceholderItem::Text(text) = ph {
+            combined.push_str(&text);
+            if !text.ends_with('\n') {
+                combined.push('\n');
+            }
+        }
+    }
+    let trimmed = combined.trim_end_matches('\n');
+    let text_truncated = trimmed.len() > max_bytes;
+    let final_text = if text_truncated {
+        let spill_key = spill.and_then(|f| f(trimmed));
+        truncate_head_tail(trimmed, max_bytes, spill_key.as_deref())
+    } else {
+        trimmed.to_owned()
+    };
+
+    let mut items = Vec::with_capacity(1 + kept_images.len() + usize::from(had_collector_gaps));
+    if !final_text.is_empty() {
+        items.push(OutputItem::Text { text: final_text });
+    }
+    items.extend(kept_images);
+    if had_collector_gaps {
+        let mut total = OutputOmission::default();
+        for gap in remapped_gaps {
+            total.combine(gap.omitted);
+        }
+        if !total.is_empty() {
+            items.push(OutputItem::Text {
+                text: format_gap_notice("across this observation, ", total),
+            });
+        }
+    }
+    (
+        items,
+        runtime_truncated || images_truncated || text_truncated || had_collector_gaps,
+    )
+}
+
+/// Convenience wrapper for draining a plain `VecDeque<OutputItem>` within `max_tokens`.
+#[cfg(test)]
+pub(crate) fn drain_budgeted(
+    buffer: &mut VecDeque<OutputItem>,
+    max_tokens: usize,
+    runtime_truncated: bool,
+    spill: SpillCallback<'_>,
+) -> (Vec<OutputItem>, bool) {
+    let collected = CollectedOutput {
+        items: buffer.drain(..).collect(),
+        gaps: Vec::new(),
+    };
+    render_collected(collected, max_tokens, runtime_truncated, spill)
+}

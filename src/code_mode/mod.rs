@@ -520,13 +520,8 @@ impl CodeMode {
             )
         }
         .ok_or_else(|| cell_missing(cell_id))?;
-        let (items, truncated, pending_spill, _) = prepare_delivery_snapshot(
-            &self.stores,
-            &fc.owner,
-            fc.raw_items,
-            fc.runtime_truncated,
-            max_tokens,
-        );
+        let (items, truncated, pending_spill, _) =
+            prepare_delivery_snapshot(&self.stores, &fc.owner, fc.raw, max_tokens);
         let bytes = items_byte_len(&items);
         if let Some(ref audit) = fc.audit {
             if pending_spill.is_some() {
