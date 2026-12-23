@@ -145,7 +145,7 @@ pub(crate) fn validate_regular_handle(file: &File, path: &Path) -> std::io::Resu
     Ok(())
 }
 
-pub(crate) fn open_regular_read(path: &Path, no_follow_leaf: bool) -> std::io::Result<File> {
+fn open_raw_read(path: &Path, no_follow_leaf: bool) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -178,7 +178,11 @@ pub(crate) fn open_regular_read(path: &Path, no_follow_leaf: bool) -> std::io::R
     }
     #[cfg(not(any(windows, unix)))]
     let _ = no_follow_leaf;
-    let file = opts.open(path)?;
+    opts.open(path)
+}
+
+pub(crate) fn open_regular_read(path: &Path, no_follow_leaf: bool) -> std::io::Result<File> {
+    let file = open_raw_read(path, no_follow_leaf)?;
     validate_regular_handle(&file, path)?;
     Ok(file)
 }
@@ -194,7 +198,7 @@ pub fn bytes(path: &Path) -> Result<Option<Vec<u8>>> {
 
 /// Read up to `MAX_FILE` bytes without following a leaf symbolic link or reparse point.
 pub(crate) fn bytes_no_follow_leaf(path: &Path) -> Result<Option<Vec<u8>>> {
-    let mut f = match open_regular_read(path, true) {
+    let mut f = match open_raw_read(path, true) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         #[cfg(unix)]
@@ -217,6 +221,7 @@ pub(crate) fn bytes_no_follow_leaf(path: &Path) -> Result<Option<Vec<u8>>> {
         "Target path is a symbolic link or reparse point",
         "Use its explicit workspace target path instead of a symbolic link.",
     )?;
+    validate_regular_handle(&f, path)?;
     Ok(Some(read_bounded(&mut f)?))
 }
 /// Windows sharing/lock violations mean another handle (typically a Reach commit's

@@ -47,8 +47,25 @@ impl Locked {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            if O_NOFOLLOW != 0 {
-                opts.custom_flags(O_NOFOLLOW);
+            if O_NONBLOCK == 0 && change.before.is_some() {
+                let meta = fs::symlink_metadata(&change.path)?;
+                if meta.file_type().is_symlink() {
+                    return Err(mutation_symlink_denied());
+                }
+                if !meta.file_type().is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "Target path is not a regular file: {}",
+                            change.path.display()
+                        ),
+                    )
+                    .into());
+                }
+            }
+            let flags = O_NONBLOCK | O_NOFOLLOW;
+            if flags != 0 {
+                opts.custom_flags(flags);
             }
         }
         // Declare before `file` so on error `file` drops (releasing OS locks) before removal.

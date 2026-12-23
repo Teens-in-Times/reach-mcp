@@ -98,7 +98,11 @@ fn is_unix_abs_path(token: &str) -> bool {
 }
 
 fn is_path_like(token: &str) -> bool {
-    is_windows_drive_path(token) || is_unc_path(token) || is_unix_abs_path(token)
+    is_windows_drive_path(token)
+        || is_unc_path(token)
+        || is_unix_abs_path(token)
+        || token.starts_with("~/")
+        || token.starts_with("~\\")
 }
 
 fn split_uri_scheme(token: &str) -> Option<(&str, &str)> {
@@ -177,6 +181,9 @@ fn redact_quoted_paths(msg: &str) -> String {
 
 fn redact_cred_token(core: &str) -> Option<String> {
     if let Some((scheme, rest)) = split_uri_scheme(core) {
+        if scheme.eq_ignore_ascii_case("file") {
+            return Some(format!("{scheme}://<path>"));
+        }
         if is_user_at_host(rest) {
             return Some(format!("{scheme}://<redacted>"));
         }
@@ -240,6 +247,8 @@ fn sanitize_tunnel_error(msg: &str) -> String {
         // Collapse unquoted space-containing path continuations like `C:\Program Files\...`.
         if prev_was_path
             && prefix.is_empty()
+            && !is_path_like(core_no_dot)
+            && !core_no_dot.contains('=')
             && (core_no_dot.contains('/') || core_no_dot.contains('\\'))
         {
             out.push_str(trail_dots);
@@ -651,5 +660,14 @@ mod tests {
         assert!(!san.contains("proxy.corp"), "got: {san}");
         assert!(san.contains("ssh://<redacted>"), "got: {san}");
         assert!(san.contains("http://<redacted>"), "got: {san}");
+
+        let san2 = sanitize_tunnel_error(
+            r#"bad key file:///home/alice/.ssh/id_rsa ~/.ssh/id_ed25519 ~\.ssh\config Config=~/.ssh/config"#,
+        );
+        assert!(!san2.contains("alice"), "got: {san2}");
+        assert!(!san2.contains("id_ed25519"), "got: {san2}");
+        assert!(!san2.contains("config"), "got: {san2}");
+        assert!(san2.contains("file://<path>"), "got: {san2}");
+        assert!(san2.contains("Config=<path>"), "got: {san2}");
     }
 }
