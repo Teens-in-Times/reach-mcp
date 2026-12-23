@@ -58,7 +58,7 @@ fn test_policy(root: &Path) -> (tempfile::TempDir, Policy) {
 }
 
 struct V8Env {
-    dir: tempfile::TempDir,
+    _dir: tempfile::TempDir,
     hand: Hand,
     auth_file: PathBuf,
 }
@@ -88,7 +88,7 @@ impl V8Env {
         };
         let hand = Hand::open(cfg).unwrap();
         Self {
-            dir,
+            _dir: dir,
             hand,
             auth_file,
         }
@@ -520,7 +520,7 @@ async fn wave2_08_outer_wait_zero_instant_vs_one_ms_floor_250ms() {
         .terminals
         .create(
             owner,
-            env.dir.path(),
+            env._dir.path(),
             ProcOpenArgs {
                 command: Some("sleep 10".to_owned()),
                 pty: false,

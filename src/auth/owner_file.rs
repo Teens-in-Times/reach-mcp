@@ -270,7 +270,7 @@ fn init_protected_sd(
     const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
 
     let acl_ptr = acl_buf.as_mut_ptr().cast::<ACL>();
-    let sd_ptr: PSECURITY_DESCRIPTOR = (sd as *mut _).cast();
+    let sd_ptr: PSECURITY_DESCRIPTOR = std::ptr::from_mut(sd).cast();
     win32_bool(unsafe { InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) })?;
     win32_bool(unsafe { SetSecurityDescriptorDacl(sd_ptr, 1, acl_ptr, 0) })?;
     win32_bool(unsafe {
