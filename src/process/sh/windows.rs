@@ -178,24 +178,34 @@ pub(crate) async fn run_sh(
     let mut waiter =
         tokio::task::spawn_blocking(move || crate::windows_pty::wait_process(&process));
 
+    const JOB_TERMINATE_GRACE: Duration = Duration::from_millis(400);
     let mut timed_out = false;
     let mut cancelled = false;
     let exit_code = tokio::select! {
         res = &mut waiter => res??,
         _ = cancel.cancelled() => {
             cancelled = true;
-            let _ = job.terminate();
+            let job_w = Arc::clone(&job);
+            let _ = tokio::task::spawn_blocking(move || {
+                job_w.terminate_and_wait(None, JOB_TERMINATE_GRACE)
+            }).await;
             let _ = waiter.await;
             None
         }
         _ = tokio::time::sleep(Duration::from_secs(req.timeout_s)) => {
             timed_out = true;
-            let _ = job.terminate();
+            let job_w = Arc::clone(&job);
+            let _ = tokio::task::spawn_blocking(move || {
+                job_w.terminate_and_wait(None, JOB_TERMINATE_GRACE)
+            }).await;
             let _ = waiter.await;
             None
         }
     };
-    let _ = job.terminate();
+    let job_w = Arc::clone(&job);
+    let _ =
+        tokio::task::spawn_blocking(move || job_w.terminate_and_wait(None, JOB_TERMINATE_GRACE))
+            .await;
     abort_stdin_task(stdin_task).await;
 
     let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);

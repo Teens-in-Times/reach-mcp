@@ -386,8 +386,9 @@ pub(in crate::terminal::session) fn spawn_piped(
     };
     let pid = Some(spawned.pid);
     let job = spawned.job;
+    const JOB_TERMINATE_GRACE: Duration = Duration::from_millis(400);
     let Some(stdin) = spawned.stdin else {
-        let _ = job.terminate();
+        let _ = job.terminate_and_wait(Some(&spawned.process), JOB_TERMINATE_GRACE);
         return Err(Failure::new(
             Code::Internal,
             "missing stdin pipe",
@@ -398,7 +399,7 @@ pub(in crate::terminal::session) fn spawn_piped(
     let sender = match spawn_piped_io_pair(&s, stdin, spawned.stdout, spawned.stderr) {
         Ok(sender) => sender,
         Err(err) => {
-            let _ = job.terminate();
+            let _ = job.terminate_and_wait(Some(&spawned.process), JOB_TERMINATE_GRACE);
             return Err(err);
         }
     };
@@ -423,7 +424,7 @@ pub(in crate::terminal::session) fn spawn_piped(
         .spawn(move || {
             let result = crate::windows_pty::wait_process(&process);
             let controls = lock_or_recover(&exit_session.controls).take();
-            let _ = exit_job.terminate();
+            let _ = exit_job.terminate_and_wait(Some(&process), JOB_TERMINATE_GRACE);
             drop(controls);
             let drained = exit_session.wait_output_drained(Duration::from_millis(500));
             let (code, err) = match result {
@@ -433,7 +434,7 @@ pub(in crate::terminal::session) fn spawn_piped(
             finalize_piped_exit(&exit_session, code, err, drained);
         })
     {
-        let _ = job.terminate();
+        let _ = job.terminate_and_wait(None, JOB_TERMINATE_GRACE);
         return Err(finalize_exit_thread_spawn_failure(&s, err, true));
     }
     if should_close {

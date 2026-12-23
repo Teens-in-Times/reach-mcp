@@ -2,9 +2,11 @@
 //! resolution, piped execution, and redistributable ConPTY).
 #![cfg(windows)]
 mod conpty;
+mod job;
 mod piped;
 
 pub use conpty::{System, capabilities};
+pub(crate) use job::Job;
 pub(crate) use piped::spawn_piped_in_job_clean;
 pub(crate) use piped::{
     CommandLine, PipedProcess, is_process_alive, set_inheritable, spawn_piped_in_job,
@@ -23,7 +25,6 @@ use std::{
     },
     path::{Component, Path, PathBuf},
     ptr,
-    sync::Arc,
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -31,59 +32,8 @@ use windows_sys::Win32::{
         CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
         TOKEN_QUERY,
     },
-    System::{JobObjects::*, Pipes::CreatePipe, Threading::*},
+    System::{Pipes::CreatePipe, Threading::*},
 };
-#[derive(Debug)]
-pub(crate) struct Job(OwnedHandle);
-impl Job {
-    pub(crate) fn with_limits(limits: &crate::types::ExecLimits) -> Result<Arc<Self>> {
-        let handle = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
-        ensure!(
-            !handle.is_null(),
-            "CreateJobObject: {}",
-            io::Error::last_os_error()
-        );
-        let job = Self(unsafe { OwnedHandle::from_raw_handle(handle as _) });
-        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { mem::zeroed() };
-        let mut flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if limits.max_processes > 0 {
-            flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
-            info.BasicLimitInformation.ActiveProcessLimit = limits.max_processes;
-        }
-        if let Some(mb) = limits.max_memory_mb
-            && mb > 0
-        {
-            flags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
-            info.JobMemoryLimit = usize::try_from(mb)
-                .unwrap_or(usize::MAX)
-                .saturating_mul(1024 * 1024);
-        }
-        info.BasicLimitInformation.LimitFlags = flags;
-        ensure!(
-            unsafe {
-                SetInformationJobObject(
-                    handle,
-                    JobObjectExtendedLimitInformation,
-                    &info as *const _ as _,
-                    mem::size_of_val(&info) as _,
-                )
-            } != 0,
-            "SetInformationJobObject: {}",
-            io::Error::last_os_error()
-        );
-        Ok(Arc::new(job))
-    }
-    fn handle(&self) -> HANDLE {
-        self.0.as_raw_handle() as _
-    }
-    pub(crate) fn terminate(&self) -> io::Result<()> {
-        if unsafe { TerminateJobObject(self.handle(), 1) } == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
-        }
-    }
-}
 pub(super) fn create_restricted_primary_token() -> Result<OwnedHandle> {
     let mut current = ptr::null_mut();
     ensure!(

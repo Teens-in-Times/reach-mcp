@@ -180,14 +180,21 @@ pub(super) fn normalize_windows_conpty_text_stateful(
     }
     let strip_leading_lf = prev_ended_cr && text.starts_with('\n');
     let next_ended_cr = text.ends_with('\r');
-    if !strip_leading_lf && !text.contains('\n') {
+    let has_lf = strip_leading_lf || text.contains('\n');
+    let has_bs = text.contains('\x08');
+    if !has_lf && !has_bs {
         return (None, next_ended_cr);
     }
     let src = if strip_leading_lf { &text[1..] } else { text };
-    (
-        Some(src.replace("\r\n", "\r").replace('\n', "\r")),
-        next_ended_cr,
-    )
+    let mut out = if has_lf {
+        src.replace("\r\n", "\r").replace('\n', "\r")
+    } else {
+        src.to_string()
+    };
+    if has_bs {
+        out = out.replace('\x08', "\x7f");
+    }
+    (Some(out), next_ended_cr)
 }
 
 pub(super) fn encode(input: &NormalizedInput, s: &Session) -> Result<Vec<u8>> {
@@ -292,5 +299,29 @@ mod tests {
         let (r4, ended_cr4) = normalize_windows_conpty_text_stateful(true, true, true, "\n", true);
         assert_eq!(r4, None);
         assert!(!ended_cr4);
+    }
+
+    #[test]
+    fn conpty_bs_normalized_only_on_windows_pty_non_paste() {
+        let (win_pty, ended_cr) =
+            normalize_windows_conpty_text_stateful(true, true, false, "ab\x08c", false);
+        assert_eq!(win_pty.as_deref(), Some("ab\x7fc"));
+        assert!(!ended_cr);
+
+        let (win_pty_lf, _) =
+            normalize_windows_conpty_text_stateful(true, true, false, "a\x08\r\nb\x08", false);
+        assert_eq!(win_pty_lf.as_deref(), Some("a\x7f\rb\x7f"));
+
+        let (win_pty_paste, _) =
+            normalize_windows_conpty_text_stateful(true, true, true, "ab\x08c", false);
+        assert_eq!(win_pty_paste, None);
+
+        let (win_pipe, _) =
+            normalize_windows_conpty_text_stateful(true, false, false, "ab\x08c", false);
+        assert_eq!(win_pipe, None);
+
+        let (non_win_pty, _) =
+            normalize_windows_conpty_text_stateful(false, true, false, "ab\x08c", false);
+        assert_eq!(non_win_pty, None);
     }
 }

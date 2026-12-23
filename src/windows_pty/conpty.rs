@@ -173,6 +173,10 @@ fn clamp_coord(size: PtySize) -> COORD {
         Y: size.rows.clamp(1, i16::MAX as u16) as i16,
     }
 }
+const PSEUDOCONSOLE_RESIZE_QUIRK: u32 = 0x2;
+const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
+const JOB_TERMINATE_GRACE: std::time::Duration = std::time::Duration::from_millis(400);
+
 impl PtySystem for System {
     fn openpty(&self, size: PtySize) -> Result<PtyPair> {
         let job = Job::with_limits(&self.limits)?;
@@ -180,18 +184,27 @@ impl PtySystem for System {
         let (reader, output) = pipe()?;
         let mut pc = 0;
         let api = API.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let coord = clamp_coord(size);
+        let input_handle = input.as_raw_handle() as _;
+        let output_handle = output.as_raw_handle() as _;
         // SAFETY: `api.create` is a validated `CreatePseudoConsole` function pointer loaded
         // from kernel32; `input` and `output` are valid live pipe handles for this call;
         // `&mut pc` is a valid writable `HPCON` out-pointer.
-        let result = unsafe {
+        let mut result = unsafe {
             (api.create)(
-                clamp_coord(size),
-                input.as_raw_handle() as _,
-                output.as_raw_handle() as _,
-                0,
+                coord,
+                input_handle,
+                output_handle,
+                PSEUDOCONSOLE_RESIZE_QUIRK,
                 &mut pc,
             )
         };
+        if result == E_INVALIDARG {
+            pc = 0;
+            // SAFETY: Same live handles and out-pointer as above; retry without resize quirk
+            // on Windows builds that reject `PSEUDOCONSOLE_RESIZE_QUIRK` with `E_INVALIDARG`.
+            result = unsafe { (api.create)(coord, input_handle, output_handle, 0, &mut pc) };
+        }
         ensure!(
             result >= 0,
             "CreatePseudoConsole failed: HRESULT {result:#x}"
@@ -351,7 +364,8 @@ struct Process {
 }
 impl ChildKiller for Process {
     fn kill(&mut self) -> io::Result<()> {
-        self.job.terminate()
+        self.job
+            .terminate_and_wait(Some(&self.handle), JOB_TERMINATE_GRACE)
     }
     fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
         Box::new(self.clone())
@@ -368,7 +382,9 @@ impl Child for Process {
         {
             return Err(io::Error::last_os_error());
         }
-        let _ = self.job.terminate();
+        let _ = self
+            .job
+            .terminate_and_wait(Some(&self.handle), JOB_TERMINATE_GRACE);
         self.try_wait()?
             .ok_or_else(|| io::Error::other("Process did not exit"))
     }
