@@ -350,8 +350,12 @@
     const previewCount = len < MAX_TA_PREVIEW ? len : MAX_TA_PREVIEW;
     const preview = setPrototypeOf([], null);
     for (let i = 0; i < previewCount; i++) {
-      const item = reflectGet(ta, i, ta);
-      preview[preview.length] = typeof item === "bigint" ? `${NativeString(item)}n` : NativeString(item);
+      try {
+        const item = reflectGet(ta, i, ta);
+        preview[preview.length] = typeof item === "bigint" ? `${NativeString(item)}n` : NativeString(item);
+      } catch {
+        preview[preview.length] = "[Throws]";
+      }
     }
     const suffix = len > MAX_TA_PREVIEW ? ", ..." : "";
     return `${typeName}(${len}) [${apply(arrJoin, preview, [", "])}${suffix}]`;

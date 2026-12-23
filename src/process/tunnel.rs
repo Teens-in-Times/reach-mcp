@@ -123,7 +123,7 @@ fn is_user_at_host(token: &str) -> bool {
     let Some((userinfo, host_and_path)) = token.rsplit_once('@') else {
         return false;
     };
-    let host = host_and_path.split('/').next().unwrap_or("");
+    let host = host_and_path.split(['/', '?', '#']).next().unwrap_or("");
     let user_ok = match userinfo.split_once(':') {
         Some((user, pass)) => {
             !user.is_empty()
@@ -669,5 +669,14 @@ mod tests {
         assert!(!san2.contains("config"), "got: {san2}");
         assert!(san2.contains("file://<path>"), "got: {san2}");
         assert!(san2.contains("Config=<path>"), "got: {san2}");
+
+        let san3 = sanitize_tunnel_error(
+            "failed https://alice:s3cr3t@prod.example.com?token=abc alice:s3cr3t@proxy.corp:8080#frag",
+        );
+        assert!(!san3.contains("alice"), "got: {san3}");
+        assert!(!san3.contains("s3cr3t"), "got: {san3}");
+        assert!(!san3.contains("prod.example.com"), "got: {san3}");
+        assert!(!san3.contains("proxy.corp"), "got: {san3}");
+        assert!(san3.contains("https://<redacted>"), "got: {san3}");
     }
 }
