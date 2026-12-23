@@ -62,110 +62,12 @@ enum OutlineRead {
     Skip,
 }
 
-#[cfg(unix)]
-const O_NONBLOCK: i32 = {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        0x0800
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        0x0004
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )))]
-    {
-        0
-    }
-};
-
-#[cfg(unix)]
-const O_NOFOLLOW: i32 = {
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(target_arch = "aarch64", target_arch = "arm")
-    ))]
-    {
-        0x10000
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        not(any(target_arch = "aarch64", target_arch = "arm"))
-    ))]
-    {
-        0x20000
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        0x0100
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )))]
-    {
-        0
-    }
-};
-
 /// Opens a regular file without following a leaf symlink or reparse point, checks size and file
 /// type via the open handle's `metadata()` (avoiding a separate `symlink_metadata` + `fstat`),
 /// and reads at most `DIR_OUTLINE_MAX_FILE_BYTES`.
 fn read_outline_file_no_follow(path: &Path) -> OutlineRead {
     use std::io::Read;
-    #[cfg(unix)]
-    if O_NOFOLLOW == 0
-        && fs::symlink_metadata(path)
-            .map(|m| crate::policy::is_symlink_or_reparse(&m) || !m.file_type().is_file())
-            .unwrap_or(true)
-    {
-        return OutlineRead::Skip;
-    }
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let flags = O_NOFOLLOW | O_NONBLOCK;
-        if flags != 0 {
-            opts.custom_flags(flags);
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let Ok(file) = opts.open(path) else {
+    let Ok(file) = changes::open_regular_read(path, true) else {
         return OutlineRead::Skip;
     };
     let Ok(meta) = file.metadata() else {
@@ -366,31 +268,35 @@ fn collect_outline_candidates(
     let walk_policy = (!no_denied).then(|| policy.clone());
     let mut walk = ignore::WalkBuilder::new(canon_path);
     walk.follow_links(false)
-        .require_git(false)
         .max_depth(Some(depth))
-        .sort_by_file_name(|a, b| a.cmp(b))
-        .filter_entry(move |e| {
-            if e.depth() == 0 {
-                return true;
+        .sort_by_file_name(|a, b| a.cmp(b));
+    if super::super::search::is_in_git_repo(canon_path) {
+        walk.require_git(true);
+    } else {
+        walk.require_git(false).parents(false);
+    }
+    walk.filter_entry(move |e| {
+        if e.depth() == 0 {
+            return true;
+        }
+        if e.file_type().is_some_and(|ft| ft.is_dir()) {
+            if is_pruned_dir(e.file_name().to_str().unwrap_or("")) {
+                return false;
             }
-            if e.file_type().is_some_and(|ft| ft.is_dir()) {
-                if is_pruned_dir(e.file_name().to_str().unwrap_or("")) {
-                    return false;
-                }
-                if fs::symlink_metadata(e.path())
-                    .map(|m| crate::policy::is_symlink_or_reparse(&m))
-                    .unwrap_or(true)
-                {
-                    return false;
-                }
-                if let Some(ref wp) = walk_policy
-                    && wp.check_canonical_no_follow_leaf(e.path()).is_err()
-                {
-                    return false;
-                }
+            if fs::symlink_metadata(e.path())
+                .map(|m| crate::policy::is_symlink_or_reparse(&m))
+                .unwrap_or(true)
+            {
+                return false;
             }
-            true
-        });
+            if let Some(ref wp) = walk_policy
+                && wp.check_canonical_no_follow_leaf(e.path()).is_err()
+            {
+                return false;
+            }
+        }
+        true
+    });
 
     const DIR_OUTLINE_MAX_CANDIDATES: usize = 2000;
     let mut truncated = false;

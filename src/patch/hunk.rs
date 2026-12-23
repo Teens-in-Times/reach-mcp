@@ -1,3 +1,5 @@
+// Multi-tier descending hunk matching (exact -> trim_end -> Unicode punctuation)
+// follows the approach in openai/codex (Apache-2.0).
 use super::{Line, unified::parse_hunk_old_start};
 use crate::error::{Code, Failure, Result};
 use std::collections::VecDeque;
@@ -162,7 +164,7 @@ pub(super) fn parse_update_hunk<'a>(patch: &[&'a str], i: &mut usize) -> Result<
     if eof {
         *i += 1;
     }
-    if old.is_empty() {
+    if old.is_empty() && !eof {
         return Err(Failure::invalid(
             "Update requires nonempty context; use Write to replace an empty file",
         ));
@@ -178,6 +180,115 @@ pub(super) fn parse_update_hunk<'a>(patch: &[&'a str], i: &mut usize) -> Result<
     })
 }
 
+#[derive(Clone, Copy)]
+enum MatchTier {
+    Exact,
+    TrimEnd,
+    UnicodePunct,
+}
+
+fn normalize_unicode_punct(s: &str) -> String {
+    s.trim_end_matches([' ', '\t'])
+        .chars()
+        .map(|c| match c {
+            '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+            '\u{2018}'..='\u{201B}' => '\'',
+            '\u{201C}'..='\u{201F}' => '"',
+            '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
+            _ => c,
+        })
+        .collect()
+}
+
+fn lines_match(file_line: &str, hunk_line: &str, tier: MatchTier) -> bool {
+    match tier {
+        MatchTier::Exact => file_line == hunk_line,
+        MatchTier::TrimEnd => {
+            file_line.trim_end_matches([' ', '\t']) == hunk_line.trim_end_matches([' ', '\t'])
+        }
+        MatchTier::UnicodePunct => {
+            normalize_unicode_punct(file_line) == normalize_unicode_punct(hunk_line)
+        }
+    }
+}
+
+fn search_with_tier(
+    content: &[Line<'_>],
+    cursor: usize,
+    hunk: &UpdateHunk<'_>,
+    anchor_pos: Option<usize>,
+    expected_pos: Option<usize>,
+    tier: MatchTier,
+) -> Vec<usize> {
+    let find_in = |start: usize, end: usize, eof_end: usize| -> Vec<usize> {
+        content
+            .windows(hunk.old.len())
+            .enumerate()
+            .filter(|(pos, w)| {
+                *pos >= start
+                    && pos + hunk.old.len() <= end
+                    && w.iter()
+                        .zip(hunk.old.iter())
+                        .all(|(l, h)| lines_match(l.body, h, tier))
+                    && ((!hunk.eof && !hunk.old_no_newline) || pos + hunk.old.len() == eof_end)
+            })
+            .map(|(p, _)| p)
+            .collect()
+    };
+    let search_bounds = |start: usize, end: usize| -> Vec<usize> {
+        let direct = find_in(start, end, content.len());
+        if !direct.is_empty() {
+            return direct;
+        }
+        // Fallback when EOF hunk omits a trailing empty line sentinel present at EOF.
+        if hunk.eof
+            && !hunk.old_no_newline
+            && content.last().is_some_and(|l| l.body.is_empty())
+            && hunk.old.last().is_some_and(|l| !l.is_empty())
+        {
+            let sentinel_end = content.len() - 1;
+            if sentinel_end >= hunk.old.len() {
+                return find_in(start, end.min(sentinel_end), sentinel_end);
+            }
+        }
+        Vec::new()
+    };
+    let scope_by_anchor = |ap: usize, fallback_all: Option<Vec<usize>>| -> Vec<usize> {
+        let scope_end = anchor_block_end(content, ap);
+        let scoped = search_bounds(ap, scope_end);
+        if !scoped.is_empty() {
+            return scoped;
+        }
+        let from_anchor = search_bounds(ap, content.len());
+        if !from_anchor.is_empty() {
+            return from_anchor;
+        }
+        if let Some(all) = fallback_all {
+            all
+        } else if ap > cursor {
+            search_bounds(cursor, content.len())
+        } else {
+            Vec::new()
+        }
+    };
+    if let Some(exp) = expected_pos {
+        let all = search_bounds(cursor, content.len());
+        if all.len() == 1 {
+            all
+        } else if all.len() > 1 && all.contains(&exp) {
+            vec![exp]
+        } else if let Some(ap) = anchor_pos {
+            scope_by_anchor(ap, Some(all))
+        } else {
+            all
+        }
+    } else if let Some(ap) = anchor_pos {
+        scope_by_anchor(ap, None)
+    } else {
+        search_bounds(cursor, content.len())
+    }
+}
+
 pub(super) fn locate_hunk_match(
     content: &[Line<'_>],
     cursor: usize,
@@ -185,6 +296,14 @@ pub(super) fn locate_hunk_match(
     expected_pos: Option<usize>,
     name: &str,
 ) -> Result<usize> {
+    if hunk.old.is_empty() {
+        if hunk.eof {
+            return Ok(content.len());
+        }
+        return Err(Failure::conflict(format!(
+            "Patch context missing in {name}"
+        )));
+    }
     let anchor_pos = if !hunk.anchor.is_empty() {
         let exact: Vec<usize> = (cursor..content.len())
             .filter(|&pos| content[pos].body.trim() == hunk.anchor)
@@ -200,65 +319,118 @@ pub(super) fn locate_hunk_match(
     } else {
         None
     };
-    let find_in = |start: usize, end: usize| -> Vec<usize> {
-        content
-            .windows(hunk.old.len())
-            .enumerate()
-            .filter(|(pos, w)| {
-                *pos >= start
-                    && pos + hunk.old.len() <= end
-                    && w.iter().map(|l| l.body).eq(hunk.old.iter().copied())
-                    && ((!hunk.eof && !hunk.old_no_newline)
-                        || pos + hunk.old.len() == content.len())
+    for tier in [
+        MatchTier::Exact,
+        MatchTier::TrimEnd,
+        MatchTier::UnicodePunct,
+    ] {
+        let found = search_with_tier(content, cursor, hunk, anchor_pos, expected_pos, tier);
+        if found.len() > 1 {
+            return Err(Failure::new(
+                Code::AmbiguousMatch,
+                format!("Patch context matches {} times in {name}", found.len()),
+                "Read again and provide unique context or an explicit End of File marker.",
+            ));
+        }
+        if let [pos] = found.as_slice() {
+            return Ok(*pos);
+        }
+    }
+    Err(Failure::conflict(format!(
+        "Patch context missing in {name}"
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_lines(items: &[&str]) -> Vec<Line<'static>> {
+        items
+            .iter()
+            .map(|&body| Line {
+                body: Box::leak(body.to_owned().into_boxed_str()),
+                ending: "\n",
             })
-            .map(|(p, _)| p)
             .collect()
-    };
-    let scope_by_anchor = |ap: usize, fallback_all: Option<Vec<usize>>| -> Vec<usize> {
-        let scope_end = anchor_block_end(content, ap);
-        let scoped = find_in(ap, scope_end);
-        if !scoped.is_empty() {
-            return scoped;
-        }
-        let from_anchor = find_in(ap, content.len());
-        if !from_anchor.is_empty() {
-            return from_anchor;
-        }
-        if let Some(all) = fallback_all {
-            all
-        } else if ap > cursor {
-            find_in(cursor, content.len())
-        } else {
-            Vec::new()
-        }
-    };
-    let found = if let Some(exp) = expected_pos {
-        let all = find_in(cursor, content.len());
-        if all.len() == 1 {
-            all
-        } else if all.len() > 1 && all.contains(&exp) {
-            vec![exp]
-        } else if let Some(ap) = anchor_pos {
-            scope_by_anchor(ap, Some(all))
-        } else {
-            all
-        }
-    } else if let Some(ap) = anchor_pos {
-        scope_by_anchor(ap, None)
-    } else {
-        find_in(cursor, content.len())
-    };
-    if found.is_empty() {
-        return Err(Failure::conflict(format!(
-            "Patch context missing in {name}"
-        )));
     }
-    if found.len() != 1 {
-        return Err(Failure::new(
-            Code::AmbiguousMatch,
-            format!("Patch context matches {} times in {name}", found.len()),
-            "Read again and provide unique context or an explicit End of File marker.",
-        ));
+
+    fn mk_hunk<'a>(old: Vec<&'a str>, eof: bool) -> UpdateHunk<'a> {
+        UpdateHunk {
+            anchor: "",
+            old_start: None,
+            old,
+            new: vec![],
+            eof,
+            old_no_newline: false,
+            new_no_newline: false,
+        }
     }
-    Ok(found[0])
+
+    #[test]
+    fn python_leading_indent_mismatch_is_rejected() {
+        let content = mk_lines(&["def f():", "    return 1"]);
+        let hunk = mk_hunk(vec!["  return 1"], false);
+        let err = locate_hunk_match(&content, 0, &hunk, None, "a.py").unwrap_err();
+        assert_eq!(err.code, Code::Conflict);
+    }
+
+    #[test]
+    fn trailing_whitespace_matches_tier_2() {
+        let content = mk_lines(&["def f():  \t", "    return 1 \t"]);
+        let hunk = mk_hunk(vec!["def f():", "    return 1"], false);
+        assert_eq!(
+            locate_hunk_match(&content, 0, &hunk, None, "a.py").unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn unicode_punctuation_matches_tier_3() {
+        let content = mk_lines(&["let s = \u{201C}hi\u{201D}; // a\u{2014}b\u{00A0}c"]);
+        let hunk = mk_hunk(vec!["let s = \"hi\"; // a-b c"], false);
+        assert_eq!(
+            locate_hunk_match(&content, 0, &hunk, None, "a.rs").unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn ambiguous_match_at_tier_1_or_2_returns_ambiguous_error() {
+        let content = mk_lines(&["x = 1", "y = 2", "x = 1"]);
+        let hunk = mk_hunk(vec!["x = 1"], false);
+        let err = locate_hunk_match(&content, 0, &hunk, None, "a.py").unwrap_err();
+        assert_eq!(err.code, Code::AmbiguousMatch);
+
+        let content2 = mk_lines(&["x = 1 ", "y = 2", "x = 1\t"]);
+        let err2 = locate_hunk_match(&content2, 0, &hunk, None, "a.py").unwrap_err();
+        assert_eq!(err2.code, Code::AmbiguousMatch);
+    }
+
+    #[test]
+    fn pure_eof_append_allowed_but_non_eof_empty_rejected() {
+        let patch_eof = ["@@", "+tail", "*** End of File", "*** End Patch"];
+        let mut i = 0;
+        let hunk = parse_update_hunk(&patch_eof, &mut i).unwrap();
+        assert!(hunk.eof && hunk.old.is_empty());
+        let content = mk_lines(&["a", "b"]);
+        assert_eq!(
+            locate_hunk_match(&content, 0, &hunk, None, "a.txt").unwrap(),
+            2
+        );
+
+        let patch_non_eof = ["@@", "+tail", "*** End Patch"];
+        let mut j = 0;
+        assert!(parse_update_hunk(&patch_non_eof, &mut j).is_err());
+    }
+
+    #[test]
+    fn eof_trailing_blank_line_sentinel_fallback() {
+        let content = mk_lines(&["a", "b", ""]);
+        let hunk = mk_hunk(vec!["b"], true);
+        assert_eq!(
+            locate_hunk_match(&content, 0, &hunk, None, "a.txt").unwrap(),
+            1
+        );
+    }
 }

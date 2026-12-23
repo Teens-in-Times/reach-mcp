@@ -122,6 +122,10 @@ pub fn search(cwd: &Path, query: Search<'_>, policy: &Policy) -> Result<SearchRe
     }
 }
 
+pub(super) fn is_in_git_repo(root: &Path) -> bool {
+    root.ancestors().any(|dir| dir.join(".git").exists())
+}
+
 pub(super) fn configure_walker(
     root: &Path,
     include_ignored: bool,
@@ -129,15 +133,17 @@ pub(super) fn configure_walker(
     no_denied: bool,
 ) -> WalkBuilder {
     let mut wb = WalkBuilder::new(root);
-    wb.hidden(false)
-        .follow_links(false)
-        .require_git(false)
-        .git_global(false);
+    wb.hidden(false).follow_links(false).git_global(false);
     if include_ignored {
         wb.ignore(false)
             .git_ignore(false)
             .git_exclude(false)
-            .parents(false);
+            .parents(false)
+            .require_git(false);
+    } else if is_in_git_repo(root) {
+        wb.require_git(true);
+    } else {
+        wb.require_git(false).parents(false);
     }
     let pol = policy.clone();
     wb.filter_entry(move |e| {
@@ -470,6 +476,64 @@ mod tests {
         assert!(
             !paths.iter().any(|p| p.contains(".git/")),
             "include_ignored must still prune .git/ internal metadata: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn non_git_root_ignores_ancestor_gitignore_but_respects_local() {
+        let outer = tempfile::tempdir().unwrap();
+        let inner = outer.path().join("project");
+        fs::create_dir_all(&inner).unwrap();
+        // Ancestor .gitignore would hide *.log if parents(true) leaked upward.
+        fs::write(outer.path().join(".gitignore"), "*.log\n").unwrap();
+        fs::write(inner.join(".gitignore"), "*.tmp\n").unwrap();
+        fs::write(inner.join("app.log"), "ok\n").unwrap();
+        fs::write(inner.join("cache.tmp"), "skip\n").unwrap();
+        fs::write(inner.join("main.rs"), "fn main() {}\n").unwrap();
+
+        let state = tempfile::tempdir().unwrap();
+        let auth = state.path().join("credentials.json");
+        fs::write(&auth, "{}").unwrap();
+        let cfg = Config {
+            listen: "127.0.0.1:1".parse().unwrap(),
+            auth_file: auth,
+            default_cwd: inner.clone(),
+            state_dir: state.path().to_path_buf(),
+            ssh: None,
+            requests_per_minute: 240,
+            admin: None,
+            protected_paths: vec![],
+            shell: Default::default(),
+            exec_limits: Default::default(),
+            durability: Default::default(),
+            js_engine: Default::default(),
+            default_max_output_tokens: None,
+            mode: Default::default(),
+            tool_surface: Default::default(),
+            host_label: None,
+        };
+        let mut p = Principal::full("tester");
+        p.path_mode = PathMode::Allow;
+        p.roots = vec![inner.clone()];
+        let policy = Policy::new(&cfg, &p).unwrap();
+
+        let args: GlobArgs = serde_json::from_value(serde_json::json!({
+            "pattern": "**/*"
+        }))
+        .unwrap();
+        let res = search(&inner, Search::Glob(&args), &policy).unwrap();
+        let paths: Vec<String> = res
+            .matches
+            .iter()
+            .map(|m| m.path.to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert!(
+            paths.iter().any(|p| p.ends_with("app.log")),
+            "non-git walk must ignore ancestor .gitignore: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|p| p.ends_with("cache.tmp")),
+            "non-git walk must still respect local .gitignore: {paths:?}"
         );
     }
 }

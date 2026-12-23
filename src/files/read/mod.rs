@@ -98,6 +98,81 @@ fn batch_image_budget_reached() -> Failure {
     )
 }
 
+fn is_windows_drive_prefix(s: &str) -> bool {
+    s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic()
+}
+
+fn parse_pos_usize(s: &str) -> Option<usize> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<usize>().ok().filter(|&n| n >= 1)
+}
+
+fn parse_line_col_token(token: &str) -> Option<usize> {
+    let rest = token.strip_prefix('L')?;
+    if let Some((line_s, col_s)) = rest.split_once('C') {
+        let _col = parse_pos_usize(col_s)?;
+        parse_pos_usize(line_s)
+    } else {
+        parse_pos_usize(rest)
+    }
+}
+
+fn parse_hash_line_spec(fragment: &str) -> Option<PathSpec> {
+    if let Some((start_tok, end_tok)) = fragment.split_once('-') {
+        let start = parse_line_col_token(start_tok)?;
+        let end = parse_line_col_token(end_tok)?;
+        if end < start {
+            return None;
+        }
+        Some(PathSpec::Range(
+            start,
+            Some(end.saturating_sub(start).saturating_add(1).min(2000)),
+        ))
+    } else {
+        Some(PathSpec::Range(parse_line_col_token(fragment)?, None))
+    }
+}
+
+fn parse_colon_spec(cwd: &Path, raw: &str) -> Option<(PathBuf, PathSpec)> {
+    let (prefix, suffix) = raw.rsplit_once(':')?;
+    if prefix.is_empty() || is_windows_drive_prefix(prefix) {
+        return None;
+    }
+    // Match `<path>:<line>:<col>` before single `:N` (e.g. `C:\a.rs:10:3`).
+    if let Some(col) = parse_pos_usize(suffix)
+        && col >= 1
+        && let Some((outer_prefix, line_str)) = prefix.rsplit_once(':')
+        && let Some(line) = parse_pos_usize(line_str)
+    {
+        if outer_prefix.is_empty() || is_windows_drive_prefix(outer_prefix) {
+            return None;
+        }
+        return Some((resolve(cwd, outer_prefix), PathSpec::Range(line, None)));
+    }
+    if let Some(tail_str) = suffix.strip_prefix('-') {
+        if let Some(n) = parse_pos_usize(tail_str) {
+            return Some((resolve(cwd, prefix), PathSpec::Tail(n.min(2000))));
+        }
+    } else if let Some((a, b)) = suffix.split_once('-') {
+        if let (Some(start), Some(end)) = (parse_pos_usize(a), parse_pos_usize(b))
+            && end >= start
+        {
+            return Some((
+                resolve(cwd, prefix),
+                PathSpec::Range(
+                    start,
+                    Some(end.saturating_sub(start).saturating_add(1).min(2000)),
+                ),
+            ));
+        }
+    } else if let Some(start) = parse_pos_usize(suffix) {
+        return Some((resolve(cwd, prefix), PathSpec::Range(start, None)));
+    }
+    None
+}
+
 fn split_path_spec(cwd: &Path, raw: &str, policy: &Policy) -> (PathBuf, PathSpec) {
     let direct = resolve(cwd, raw);
     let bytes = raw.as_bytes();
@@ -112,37 +187,8 @@ fn split_path_spec(cwd: &Path, raw: &str, policy: &Policy) -> (PathBuf, PathSpec
     if policy.check(&direct).is_ok() && direct.exists() {
         return (direct, PathSpec::Plain);
     }
-    if has_range_colon
-        && let Some((prefix, suffix)) = raw.rsplit_once(':')
-        && !prefix.is_empty()
-        && !(prefix.len() == 1 && prefix.as_bytes()[0].is_ascii_alphabetic())
-    {
-        if let Some(tail_str) = suffix.strip_prefix('-') {
-            if !tail_str.is_empty()
-                && tail_str.bytes().all(|b| b.is_ascii_digit())
-                && let Ok(n) = tail_str.parse::<usize>()
-                && n >= 1
-            {
-                return (resolve(cwd, prefix), PathSpec::Tail(n.min(2000)));
-            }
-        } else if let Some((a, b)) = suffix.split_once('-') {
-            if let (Ok(start), Ok(end)) = (a.parse::<usize>(), b.parse::<usize>())
-                && start >= 1
-                && end >= start
-            {
-                return (
-                    resolve(cwd, prefix),
-                    PathSpec::Range(
-                        start,
-                        Some(end.saturating_sub(start).saturating_add(1).min(2000)),
-                    ),
-                );
-            }
-        } else if let Ok(start) = suffix.parse::<usize>()
-            && start >= 1
-        {
-            return (resolve(cwd, prefix), PathSpec::Range(start, None));
-        }
+    if has_range_colon && let Some(parsed) = parse_colon_spec(cwd, raw) {
+        return parsed;
     }
     if has_hash
         && let Some((prefix, sym)) = raw.rsplit_once('#')
@@ -150,10 +196,11 @@ fn split_path_spec(cwd: &Path, raw: &str, policy: &Policy) -> (PathBuf, PathSpec
         && !sym.trim().is_empty()
         && !sym.contains(['/', '\\'])
     {
-        return (
-            resolve(cwd, prefix),
-            PathSpec::Symbol(sym.trim().to_owned()),
-        );
+        let trimmed = sym.trim();
+        if let Some(spec) = parse_hash_line_spec(trimmed) {
+            return (resolve(cwd, prefix), spec);
+        }
+        return (resolve(cwd, prefix), PathSpec::Symbol(trimmed.to_owned()));
     }
     (direct, PathSpec::Plain)
 }
@@ -187,7 +234,7 @@ fn validate_since_sha256(since_sha256: Option<&str>) -> Result<()> {
 }
 
 fn open_file_for_read(canon_path: &Path) -> Result<fs::File> {
-    match fs::File::open(canon_path) {
+    match changes::open_regular_read(canon_path, false) {
         Ok(f) => Ok(f),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Failure::new(
             Code::NotFound,
@@ -482,4 +529,83 @@ pub fn read_one_with_cache(
     let mut entry = res?;
     project_wire_entry(&mut entry, &wire_cwd, &path);
     Ok(entry)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{auth::Principal, config::Config, types::PathMode};
+
+    fn test_policy(root: &Path) -> (tempfile::TempDir, Policy) {
+        let state = tempfile::tempdir().unwrap();
+        let auth = state.path().join("credentials.json");
+        fs::write(&auth, "{}").unwrap();
+        let cfg = Config {
+            listen: "127.0.0.1:1".parse().unwrap(),
+            auth_file: auth,
+            default_cwd: root.to_path_buf(),
+            state_dir: state.path().to_path_buf(),
+            ssh: None,
+            requests_per_minute: 240,
+            admin: None,
+            protected_paths: vec![],
+            shell: Default::default(),
+            exec_limits: Default::default(),
+            durability: Default::default(),
+            js_engine: Default::default(),
+            default_max_output_tokens: None,
+            mode: Default::default(),
+            tool_surface: Default::default(),
+            host_label: None,
+        };
+        let mut p = Principal::full("tester");
+        p.path_mode = PathMode::Allow;
+        p.roots = vec![root.to_path_buf()];
+        let policy = Policy::new(&cfg, &p).unwrap();
+        (state, policy)
+    }
+
+    #[test]
+    fn split_path_spec_line_col_and_drive_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_s, policy) = test_policy(dir.path());
+
+        let (p, spec) = split_path_spec(dir.path(), r"C:\a.rs:10:3", &policy);
+        assert_eq!(p, resolve(dir.path(), r"C:\a.rs"));
+        assert!(matches!(spec, PathSpec::Range(10, None)));
+
+        let (p, spec) = split_path_spec(dir.path(), "src/main.rs:42:7", &policy);
+        assert_eq!(p, dir.path().join("src/main.rs"));
+        assert!(matches!(spec, PathSpec::Range(42, None)));
+
+        let (_p, spec) = split_path_spec(dir.path(), "C:10:3", &policy);
+        assert!(matches!(spec, PathSpec::Plain));
+    }
+
+    #[test]
+    fn split_path_spec_hash_line_col_and_disk_priority() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_s, policy) = test_policy(dir.path());
+
+        let (p, spec) = split_path_spec(dir.path(), "foo.rs#L74C3-L76C9", &policy);
+        assert_eq!(p, dir.path().join("foo.rs"));
+        assert!(matches!(spec, PathSpec::Range(74, Some(3))));
+
+        let (p, spec) = split_path_spec(dir.path(), "foo.rs#L10", &policy);
+        assert_eq!(p, dir.path().join("foo.rs"));
+        assert!(matches!(spec, PathSpec::Range(10, None)));
+
+        let (p, spec) = split_path_spec(dir.path(), "foo.rs#L10-L20", &policy);
+        assert_eq!(p, dir.path().join("foo.rs"));
+        assert!(matches!(spec, PathSpec::Range(10, Some(11))));
+
+        let (p, spec) = split_path_spec(dir.path(), "foo.rs#MyFn", &policy);
+        assert_eq!(p, dir.path().join("foo.rs"));
+        assert!(matches!(spec, PathSpec::Symbol(s) if s == "MyFn"));
+
+        fs::write(dir.path().join("foo#L42"), "literal\n").unwrap();
+        let (p, spec) = split_path_spec(dir.path(), "foo#L42", &policy);
+        assert_eq!(p, dir.path().join("foo#L42"));
+        assert!(matches!(spec, PathSpec::Plain));
+    }
 }
