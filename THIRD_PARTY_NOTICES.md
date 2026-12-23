@@ -56,6 +56,8 @@ Apache-2.0 (see `NOTICE` and file headers):
   `SetSecurityInfo`) and transient AV sharing-violation retry patterns.
 - `src/sleep.rs`: Windows `PowerCreateRequest` / `PowerSetRequest`
   reference-counted active-task sleep inhibition pattern.
+- `src/patch/hunk.rs`: safe 3-tier descending patch matching (exact ->
+  trailing ASCII whitespace -> Unicode punctuation) pattern.
 
 # Other Dependencies
 

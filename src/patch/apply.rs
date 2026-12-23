@@ -170,9 +170,13 @@ pub(super) fn plan_update_file(
         let updated = hunk
             .new
             .iter()
-            .map(|(body, source)| Line {
-                body,
-                ending: source
+            .map(|line| Line {
+                body: line
+                    .context_source
+                    .map(|n| content[pos + n].body)
+                    .unwrap_or(line.body),
+                ending: line
+                    .ending_source
                     .map(|n| content[pos + n].ending)
                     .filter(|s| !s.is_empty())
                     .unwrap_or(ending),

@@ -95,11 +95,17 @@ pub(super) fn extract_anchor(header: &str) -> &str {
     rest
 }
 
+pub(super) struct NewLine<'a> {
+    pub(super) body: &'a str,
+    pub(super) ending_source: Option<usize>,
+    pub(super) context_source: Option<usize>,
+}
+
 pub(super) struct UpdateHunk<'a> {
     pub(super) anchor: &'a str,
     pub(super) old_start: Option<usize>,
     pub(super) old: Vec<&'a str>,
-    pub(super) new: Vec<(&'a str, Option<usize>)>,
+    pub(super) new: Vec<NewLine<'a>>,
     pub(super) eof: bool,
     pub(super) old_no_newline: bool,
     pub(super) new_no_newline: bool,
@@ -111,7 +117,7 @@ pub(super) fn parse_update_hunk<'a>(patch: &[&'a str], i: &mut usize) -> Result<
     let old_start = parse_hunk_old_start(hunk_header);
     *i += 1;
     let mut old: Vec<&'a str> = Vec::new();
-    let mut new: Vec<(&'a str, Option<usize>)> = Vec::new();
+    let mut new: Vec<NewLine<'a>> = Vec::new();
     let mut removed = VecDeque::new();
     let mut last_prefix: Option<&str> = None;
     let mut old_no_newline = false;
@@ -141,7 +147,12 @@ pub(super) fn parse_update_hunk<'a>(patch: &[&'a str], i: &mut usize) -> Result<
         match prefix {
             " " => {
                 removed.clear();
-                new.push((text, Some(old.len())));
+                let idx = old.len();
+                new.push(NewLine {
+                    body: text,
+                    ending_source: Some(idx),
+                    context_source: Some(idx),
+                });
                 old.push(text);
                 last_prefix = Some(" ");
             }
@@ -151,10 +162,11 @@ pub(super) fn parse_update_hunk<'a>(patch: &[&'a str], i: &mut usize) -> Result<
                 last_prefix = Some("-");
             }
             "+" => {
-                new.push((
-                    text,
-                    removed.pop_front().or_else(|| old.len().checked_sub(1)),
-                ));
+                new.push(NewLine {
+                    body: text,
+                    ending_source: removed.pop_front().or_else(|| old.len().checked_sub(1)),
+                    context_source: None,
+                });
                 last_prefix = Some("+");
             }
             _ => return Err(Failure::invalid("Hunk lines require space, + or -")),
