@@ -14,3 +14,4 @@ mod v2_edit_proc_tests;
 mod v2_lean_wire_tests;
 mod v2_spill_ring_tests;
 mod vt_output_tests;
+mod wave2_adversarial_tests;
