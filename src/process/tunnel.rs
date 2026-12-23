@@ -101,16 +101,43 @@ fn is_path_like(token: &str) -> bool {
     is_windows_drive_path(token) || is_unc_path(token) || is_unix_abs_path(token)
 }
 
+fn split_uri_scheme(token: &str) -> Option<(&str, &str)> {
+    let (scheme, rest) = token.split_once("://")?;
+    let first = scheme.as_bytes().first()?;
+    if first.is_ascii_alphabetic()
+        && scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        Some((scheme, rest))
+    } else {
+        None
+    }
+}
+
 fn is_user_at_host(token: &str) -> bool {
-    let Some((user, host)) = token.split_once('@') else {
+    let Some((userinfo, host_and_path)) = token.rsplit_once('@') else {
         return false;
     };
-    !user.is_empty()
+    let host = host_and_path.split('/').next().unwrap_or("");
+    let user_ok = match userinfo.split_once(':') {
+        Some((user, pass)) => {
+            !user.is_empty()
+                && !pass.is_empty()
+                && user
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                && pass.chars().all(|c| !c.is_whitespace() && !c.is_control())
+        }
+        None => {
+            !userinfo.is_empty()
+                && userinfo
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        }
+    };
+    user_ok
         && !host.is_empty()
-        && !host.contains('@')
-        && user
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
         && host
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '[' | ']'))
@@ -148,19 +175,32 @@ fn redact_quoted_paths(msg: &str) -> String {
     out
 }
 
+fn redact_cred_token(core: &str) -> Option<String> {
+    if let Some((scheme, rest)) = split_uri_scheme(core) {
+        if is_user_at_host(rest) {
+            return Some(format!("{scheme}://<redacted>"));
+        }
+        return None;
+    }
+    if is_user_at_host(core) {
+        return Some("<redacted>".to_owned());
+    }
+    None
+}
+
 fn sanitize_token_core(core: &str) -> std::borrow::Cow<'_, str> {
     if is_path_like(core) {
         return std::borrow::Cow::Borrowed("<path>");
     }
-    if is_user_at_host(core) {
-        return std::borrow::Cow::Borrowed("<redacted>");
+    if let Some(redacted) = redact_cred_token(core) {
+        return std::borrow::Cow::Owned(redacted);
     }
     if let Some((lhs, rhs)) = core.split_once('=') {
         if is_path_like(rhs) {
             return std::borrow::Cow::Owned(format!("{lhs}=<path>"));
         }
-        if is_user_at_host(rhs) {
-            return std::borrow::Cow::Owned(format!("{lhs}=<redacted>"));
+        if let Some(redacted) = redact_cred_token(rhs) {
+            return std::borrow::Cow::Owned(format!("{lhs}={redacted}"));
         }
     }
     if core.starts_with('-')
@@ -597,5 +637,19 @@ mod tests {
         assert!(!san.contains("alice@[::1]"), "got: {san}");
         assert!(san.contains("IdentityFile=<path>"), "got: {san}");
         assert!(san.contains("<redacted>"), "got: {san}");
+    }
+
+    #[test]
+    fn sanitizes_uri_and_password_credentials() {
+        let san = sanitize_tunnel_error(
+            "proxy failed: ssh://alice@prod.example.com alice:s3cr3t@prod.example.com http://alice:p@ss@proxy.corp:8080/api",
+        );
+        assert!(!san.contains("alice"), "got: {san}");
+        assert!(!san.contains("s3cr3t"), "got: {san}");
+        assert!(!san.contains("p@ss"), "got: {san}");
+        assert!(!san.contains("prod.example.com"), "got: {san}");
+        assert!(!san.contains("proxy.corp"), "got: {san}");
+        assert!(san.contains("ssh://<redacted>"), "got: {san}");
+        assert!(san.contains("http://<redacted>"), "got: {san}");
     }
 }

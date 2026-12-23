@@ -234,7 +234,7 @@ fn validate_since_sha256(since_sha256: Option<&str>) -> Result<()> {
 }
 
 fn open_file_for_read(canon_path: &Path) -> Result<fs::File> {
-    match changes::open_regular_read(canon_path, false) {
+    match changes::open_regular_read(canon_path, true) {
         Ok(f) => Ok(f),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Failure::new(
             Code::NotFound,

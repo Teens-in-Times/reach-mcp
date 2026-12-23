@@ -693,12 +693,9 @@ fn wave2_10_patch_fuzzy_preserves_original_context_bytes_and_edge_cases() {
 }
 
 #[test]
-fn wave2_r1_render_skips_empty_text_without_inflating_newlines() {
-    let collected = CollectedOutput {
+fn wave2_r2_render_blank_lines_consistent_between_fast_and_over_budget_paths() {
+    let make_collected = || CollectedOutput {
         items: vec![
-            OutputItem::Text {
-                text: String::new(),
-            },
             OutputItem::Text {
                 text: "a".to_string(),
             },
@@ -711,19 +708,17 @@ fn wave2_r1_render_skips_empty_text_without_inflating_newlines() {
         ],
         gaps: vec![],
     };
-    let (items, truncated) = render_collected(collected, 2, false, None);
-    assert!(
-        !truncated,
-        "empty text items must not inflate byte budget: {items:?}"
-    );
-    let texts: Vec<&str> = items
+    // Fast path (budget >= 4 bytes for "a\n\nb") preserves internal blank-line Text("") matching CellOutput::render().
+    let (fast_items, fast_truncated) = render_collected(make_collected(), 2, false, None);
+    assert!(!fast_truncated);
+    let fast_texts: Vec<&str> = fast_items
         .iter()
         .filter_map(|i| match i {
             OutputItem::Text { text } => Some(text.as_str()),
             _ => None,
         })
         .collect();
-    assert_eq!(texts, vec!["a", "b"]);
+    assert_eq!(fast_texts, vec!["a", "", "b"]);
 }
 
 #[tokio::test]

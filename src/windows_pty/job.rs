@@ -153,10 +153,10 @@ fn query_job_pids(job: HANDLE) -> io::Result<Vec<usize>> {
             .saturating_sub(header_size)
             / slot_size;
         let count = listed.min(max_slots);
-        // SAFETY: `ProcessIdList` starts at `header_size` within `buf`, and `count <= max_slots`
-        // guarantees the slice lies entirely inside `buf` and is properly aligned for `usize`.
+        // SAFETY: `ProcessIdList` starts at `header_size` within `buf` (aligned to `usize`),
+        // and `count <= max_slots` guarantees the slice lies inside `buf` with full buffer provenance.
         let pids = unsafe {
-            let first = ptr::addr_of!(list.ProcessIdList).cast::<usize>();
+            let first = buf.as_ptr().cast::<u8>().add(header_size).cast::<usize>();
             std::slice::from_raw_parts(first, count)
         };
         return Ok(pids.to_vec());

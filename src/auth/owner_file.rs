@@ -4,52 +4,21 @@
 use std::{fs, io, path::Path};
 
 #[cfg(unix)]
-const UNIX_O_NONBLOCK: i32 = {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        0x800
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        0x4
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )))]
-    {
-        0
-    }
-};
-
-#[cfg(unix)]
-const UNIX_O_NOFOLLOW: i32 = {
+const UNIX_OPEN_FLAGS: (i32, i32, i32) = {
+    // (O_NONBLOCK, O_NOFOLLOW, ELOOP)
     #[cfg(all(
         any(target_os = "linux", target_os = "android"),
         any(target_arch = "aarch64", target_arch = "arm")
     ))]
     {
-        0x10000
+        (0x800, 0x10000, 40)
     }
     #[cfg(all(
         any(target_os = "linux", target_os = "android"),
         not(any(target_arch = "aarch64", target_arch = "arm"))
     ))]
     {
-        0x20000
+        (0x800, 0x20000, 40)
     }
     #[cfg(any(
         target_os = "macos",
@@ -60,7 +29,7 @@ const UNIX_O_NOFOLLOW: i32 = {
         target_os = "dragonfly"
     ))]
     {
-        0x100
+        (0x4, 0x100, 62)
     }
     #[cfg(not(any(
         target_os = "linux",
@@ -73,35 +42,18 @@ const UNIX_O_NOFOLLOW: i32 = {
         target_os = "dragonfly"
     )))]
     {
-        0
+        (0, 0, -1)
     }
 };
 
 #[cfg(unix)]
+const UNIX_O_NONBLOCK: i32 = UNIX_OPEN_FLAGS.0;
+#[cfg(unix)]
+const UNIX_O_NOFOLLOW: i32 = UNIX_OPEN_FLAGS.1;
+
+#[cfg(unix)]
 fn is_unix_eloop(err: &io::Error) -> bool {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const ELOOP: i32 = 40;
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    const ELOOP: i32 = 62;
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )))]
-    const ELOOP: i32 = -1;
-    err.raw_os_error() == Some(ELOOP)
+    err.raw_os_error() == Some(UNIX_OPEN_FLAGS.2)
 }
 
 #[cfg(unix)]
@@ -555,6 +507,12 @@ pub(crate) fn open_append_private_file(path: &Path) -> io::Result<fs::File> {
                     if is_retryable_windows_open_err(&e)
                         && std::time::Instant::now() < deadline =>
                 {
+                    if e.kind() == io::ErrorKind::PermissionDenied && path.is_dir() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "Refusing to open directory as private file",
+                        ));
+                    }
                     std::thread::sleep(backoff);
                     backoff = (backoff * 2).min(std::time::Duration::from_millis(100));
                 }

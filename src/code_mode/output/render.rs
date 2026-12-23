@@ -261,11 +261,7 @@ pub(crate) fn render_collected(
         let mut rendered = Vec::with_capacity(placeholders.len());
         for ph in placeholders {
             match ph {
-                PlaceholderItem::Text(text) => {
-                    if !text.is_empty() {
-                        rendered.push(OutputItem::Text { text });
-                    }
-                }
+                PlaceholderItem::Text(text) => rendered.push(OutputItem::Text { text }),
                 PlaceholderItem::ImageMarker => {
                     if let Some(img) = img_iter.next() {
                         rendered.push(img);
