@@ -10,20 +10,22 @@ use crate::{
     },
     engine::Hand,
     error::Code,
-    files::{Search, read_one, search},
+    files::{Search, search},
     image::{DEFAULT_MAX_DIM, Image, Options as ImageOptions, load_bytes_with_options},
-    operation::{GrepArgs, PatchArgs, ReadArgs},
+    operation::{GrepArgs, PatchArgs},
     patch,
     policy::Policy,
     results::CellStatus,
-    types::ProcOpenArgs,
 };
+#[cfg(unix)]
+use crate::{files::read_one, operation::ReadArgs, types::ProcOpenArgs};
 const BYTES_PER_TOKEN: usize = 4;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 use std::{
     fs,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
 };
 
 fn test_policy(root: &Path) -> (tempfile::TempDir, Policy) {
