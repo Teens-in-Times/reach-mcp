@@ -485,7 +485,18 @@
       const s = jsonStringify(v);
       if (s !== undefined) return s;
     } catch {
-      // circular object, BigInt, or non-JSON-serializable value; fall through to safeFormatObject
+      // circular object, BigInt, or non-JSON-serializable value; prefer custom own toString if present
+      if (apply(hasOwn, v, ["toString"])) {
+        try {
+          const toStr = reflectGet(v, "toString", v);
+          if (typeof toStr === "function") {
+            const custom = apply(toStr, v, []);
+            if (typeof custom === "string") return custom;
+          }
+        } catch {
+          // fall through to safeFormatObject
+        }
+      }
     }
     return safeFormatObject(v);
   }
