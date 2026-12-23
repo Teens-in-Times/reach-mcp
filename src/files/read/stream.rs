@@ -8,11 +8,11 @@ use super::views::{
 };
 use super::{
     CacheCtx, FileSliceOpts, ReadBudgets, batch_image_budget_reached, lookup_fresh_snapshot,
-    meta_stamp, open_file_for_read, validate_since_sha256, verified_non_racy_stamp,
+    meta_stamp, validate_since_sha256, verified_non_racy_stamp,
 };
 use crate::{
     changes,
-    error::{Failure, Result},
+    error::{Code, Failure, Result},
     util::truncate_chars,
 };
 use sha2::{Digest, Sha256};
@@ -506,6 +506,19 @@ fn read_large_file_streaming(
     }))
 }
 
+fn open_regular_file_for_read(canon_path: &Path) -> Result<fs::File> {
+    match changes::open_regular_read(canon_path, false) {
+        Ok(f) => Ok(f),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Failure::new(
+            Code::NotFound,
+            "File not found",
+            "Check the path or list its parent directory.",
+        )),
+        Err(e) if changes::exclusive(&e) => Err(changes::exclusively_held()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub(super) fn read_file_streaming(
     path: &Path,
     canon_path: &Path,
@@ -529,7 +542,7 @@ pub(super) fn read_file_streaming(
         );
     }
 
-    let mut file = open_file_for_read(canon_path)?;
+    let mut file = open_regular_file_for_read(canon_path)?;
     let read_start = SystemTime::now();
     let file_meta = file.metadata()?;
     let mut meta_len = file_meta.len();
@@ -574,7 +587,7 @@ pub(super) fn read_file_streaming(
             );
         }
         // File grew concurrently past 1 MiB: reopen for streaming pass and refresh metadata.
-        file = open_file_for_read(canon_path)?;
+        file = open_regular_file_for_read(canon_path)?;
         meta_len = file.metadata()?.len();
     }
 

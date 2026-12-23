@@ -15,7 +15,7 @@ const MAX_IMAGE_DIM: u32 = 16384;
 const MAX_IMAGE_PIXELS: u64 = 64_000_000;
 const MAX_DECODE_ALLOC: u64 = 128 * 1024 * 1024;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Image {
     pub path: PathBuf,
     pub mime_type: String,
@@ -33,6 +33,23 @@ pub struct Image {
     pub resized: bool,
     #[serde(skip)]
     pub data: String,
+}
+
+impl std::fmt::Debug for Image {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Image")
+            .field("path", &self.path)
+            .field("mime_type", &self.mime_type)
+            .field("bytes", &self.bytes)
+            .field("sha256", &self.sha256)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("original_width", &self.original_width)
+            .field("original_height", &self.original_height)
+            .field("resized", &self.resized)
+            .field("data", &format!("<{} b64 bytes>", self.data.len()))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -190,6 +207,36 @@ pub fn load_open_with_options(path: PathBuf, file: std::fs::File, opts: Options)
     load_bytes_with_options(path, raw, opts)
 }
 
+fn run_decoder_guarded<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(res) => res,
+        Err(_) => Err(Failure::invalid(
+            "Image decoder rejected malformed image data",
+        )),
+    }
+}
+
+fn swaps_dimensions(orientation: Orientation) -> bool {
+    matches!(
+        orientation,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    )
+}
+
+fn probe_orientation(bytes: &[u8]) -> Orientation {
+    let Ok(mut reader) = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format() else {
+        return Orientation::NoTransforms;
+    };
+    reader.limits(decode_limits());
+    let Ok(mut decoder) = reader.into_decoder() else {
+        return Orientation::NoTransforms;
+    };
+    decoder.orientation().unwrap_or(Orientation::NoTransforms)
+}
+
 pub fn load_bytes_with_options(path: PathBuf, raw: Vec<u8>, opts: Options) -> Result<Image> {
     if raw.len() > opts.read_cap() {
         return Err(Failure::invalid(if opts.original {
@@ -206,13 +253,14 @@ pub fn load_bytes_with_options(path: PathBuf, raw: Vec<u8>, opts: Options) -> Re
     let mut out_bytes = raw;
     let mut out_mime = orig_mime.to_owned();
 
-    let (ow, oh) = probe_dimensions(&out_bytes)?;
+    let (ow, oh) = run_decoder_guarded(|| probe_dimensions(&out_bytes))?;
 
     let mut width = Some(ow);
     let mut height = Some(oh);
     let mut original_width = None;
     let mut original_height = None;
     let mut resized = false;
+    let mut reencoded = false;
 
     let is_animated =
         orig_mime == "image/gif" || (orig_mime == "image/webp" && is_animated_webp(&out_bytes));
@@ -223,38 +271,40 @@ pub fn load_bytes_with_options(path: PathBuf, raw: Vec<u8>, opts: Options) -> Re
         !opts.original && !skip_reencode_animated && out_bytes.len() > TRANSCODE_THRESHOLD_BYTES;
 
     if must_reencode || need_shrink {
-        match decode_and_resize(&out_bytes, opts) {
-            Ok((processed, need_resize_after_orient)) => {
-                let (nw, nh) = processed.dimensions();
-                match reencode_image(processed) {
-                    Some((encoded, cmime))
-                        if need_resize
-                            || need_resize_after_orient
-                            || out_bytes.len() > MAX_WIRE_BYTES
-                            || encoded.len() < out_bytes.len() =>
-                    {
-                        let dims_changed = (nw, nh) != (ow, oh);
-                        if dims_changed {
-                            original_width = Some(ow);
-                            original_height = Some(oh);
-                            resized = true;
-                        }
-                        width = Some(nw);
-                        height = Some(nh);
-                        out_bytes = encoded;
-                        out_mime = cmime.to_owned();
-                    }
-                    None if must_reencode => {
-                        return Err(Failure::invalid("Failed to re-encode resized image"));
-                    }
-                    _ => {}
+        let (processed, need_resize_after_orient) =
+            run_decoder_guarded(|| decode_and_resize(&out_bytes, opts).map_err(Failure::invalid))?;
+        let (nw, nh) = processed.dimensions();
+        match run_decoder_guarded(|| Ok(reencode_image(processed)))? {
+            Some((encoded, cmime))
+                if need_resize
+                    || need_resize_after_orient
+                    || out_bytes.len() > MAX_WIRE_BYTES
+                    || encoded.len() < out_bytes.len() =>
+            {
+                let dims_changed = (nw, nh) != (ow, oh);
+                if dims_changed {
+                    original_width = Some(ow);
+                    original_height = Some(oh);
+                    resized = true;
                 }
+                width = Some(nw);
+                height = Some(nh);
+                out_bytes = encoded;
+                out_mime = cmime.to_owned();
+                reencoded = true;
             }
-            Err(msg) => {
-                if must_reencode {
-                    return Err(Failure::invalid(msg));
-                }
+            None if must_reencode => {
+                return Err(Failure::invalid("Failed to re-encode resized image"));
             }
+            _ => {}
+        }
+    }
+
+    if !reencoded {
+        let orient = run_decoder_guarded(|| Ok(probe_orientation(&out_bytes)))
+            .unwrap_or(Orientation::NoTransforms);
+        if swaps_dimensions(orient) {
+            std::mem::swap(&mut width, &mut height);
         }
     }
 
@@ -456,5 +506,65 @@ mod tests {
         assert!(img.resized);
         assert_eq!(img.width, Some(200));
         assert_eq!(img.height, Some(400));
+    }
+
+    #[test]
+    fn image_debug_redacts_base64_data() {
+        let img = Image {
+            path: PathBuf::from("secret.png"),
+            mime_type: "image/png".to_owned(),
+            bytes: 12,
+            sha256: "abc".to_owned(),
+            width: Some(10),
+            height: Some(20),
+            original_width: None,
+            original_height: None,
+            resized: false,
+            data: "SUPER_SECRET_BASE64".to_owned(),
+        };
+        let dbg = format!("{img:?}");
+        assert!(dbg.contains("<19 b64 bytes>"), "got: {dbg}");
+        assert!(!dbg.contains("SUPER_SECRET_BASE64"), "leaked data: {dbg}");
+    }
+
+    #[test]
+    fn run_decoder_guarded_catches_panic() {
+        let err = run_decoder_guarded::<()>(|| panic!("boom")).unwrap_err();
+        assert_eq!(err.code, Code::InvalidArguments);
+        assert_eq!(err.message, "Image decoder rejected malformed image data");
+    }
+
+    #[test]
+    fn passthrough_swaps_dimensions_for_exif_orientation_6() {
+        let buf = image::RgbImage::from_fn(200, 100, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 64])
+        });
+        let mut jpeg = Vec::new();
+        let mut enc = JpegEncoder::new_with_quality(&mut jpeg, 80);
+        enc.encode_image(&buf).unwrap();
+        let exif_body: Vec<u8> = vec![
+            b'E', b'x', b'i', b'f', 0, 0, b'M', b'M', 0x00, 0x2a, 0x00, 0x00, 0x00, 0x08, 0x00,
+            0x01, 0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x06, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00,
+        ];
+        let mut with_exif = Vec::with_capacity(jpeg.len() + exif_body.len() + 4);
+        with_exif.extend_from_slice(&jpeg[0..2]);
+        with_exif.extend_from_slice(b"\xff\xe1");
+        with_exif.extend_from_slice(&((exif_body.len() + 2) as u16).to_be_bytes());
+        with_exif.extend_from_slice(&exif_body);
+        with_exif.extend_from_slice(&jpeg[2..]);
+
+        let img = load_bytes_with_options(
+            PathBuf::from("passthrough_exif6.jpg"),
+            with_exif,
+            Options {
+                max_dim: DEFAULT_MAX_DIM,
+                original: true,
+            },
+        )
+        .unwrap();
+        assert!(!img.resized);
+        assert_eq!(img.width, Some(100));
+        assert_eq!(img.height, Some(200));
     }
 }

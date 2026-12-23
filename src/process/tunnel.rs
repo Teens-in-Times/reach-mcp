@@ -15,6 +15,8 @@ pub struct TunnelSnapshot {
     pub state: &'static str,
     pub attempts: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error_kind: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     pub updated_ms: u64,
 }
@@ -25,6 +27,7 @@ impl TunnelStatus {
         Self(Arc::new(std::sync::Mutex::new(TunnelSnapshot {
             state: if enabled { "starting" } else { "disabled" },
             attempts: 0,
+            last_error_kind: None,
             last_error: None,
             updated_ms: crate::jobs::now(),
         })))
@@ -38,11 +41,95 @@ impl TunnelStatus {
         if bump_attempt {
             s.attempts += 1;
         }
-        if last_error.is_some() || state == "connected" {
-            s.last_error = last_error;
+        if let Some(raw) = last_error {
+            s.last_error_kind = Some(classify_tunnel_error(&raw));
+            s.last_error = Some(sanitize_tunnel_error(&raw));
+        } else if state == "connected" {
+            s.last_error_kind = None;
+            s.last_error = None;
         }
         s.updated_ms = crate::jobs::now();
     }
+}
+
+fn classify_tunnel_error(msg: &str) -> &'static str {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("remote port forwarding failed") || lower.contains("address already in use") {
+        "forward_port_busy"
+    } else if lower.contains("remote host identification has changed")
+        || lower.contains("host key verification failed")
+    {
+        "host_key_mismatch"
+    } else if lower.contains("permission denied")
+        || lower.contains("authentication failed")
+        || lower.contains("too many authentication failures")
+    {
+        "auth_failed"
+    } else if lower.contains("connection refused") {
+        "connection_refused"
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        "connection_timed_out"
+    } else {
+        "other"
+    }
+}
+
+fn is_windows_drive_path(token: &str) -> bool {
+    let b = token.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+}
+
+fn is_unix_abs_path(token: &str) -> bool {
+    token.len() > 1 && token.starts_with('/') && !token.starts_with("//")
+}
+
+fn is_user_at_host(token: &str) -> bool {
+    let Some((user, host)) = token.split_once('@') else {
+        return false;
+    };
+    !user.is_empty()
+        && !host.is_empty()
+        && !host.contains('@')
+        && user
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+}
+
+fn sanitize_tunnel_error(msg: &str) -> String {
+    let mut out = String::with_capacity(msg.len().min(240));
+    for (i, word) in msg.split_whitespace().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let prefix_len = word
+            .find(|c: char| !matches!(c, '(' | '[' | '{' | '"' | '\''))
+            .unwrap_or(word.len());
+        let suffix_start = word
+            .rfind(|c: char| !matches!(c, ')' | ']' | '}' | '"' | '\'' | ',' | ';' | ':'))
+            .map_or(prefix_len, |idx| {
+                idx + word[idx..].chars().next().map_or(0, char::len_utf8)
+            });
+        let (prefix, rest) = word.split_at(prefix_len);
+        let core_end = suffix_start.saturating_sub(prefix_len).min(rest.len());
+        let (core, suffix) = rest.split_at(core_end);
+        let core_no_dot = core.trim_end_matches('.');
+        let trail_dots = &core[core_no_dot.len()..];
+        let replacement = if is_windows_drive_path(core_no_dot) || is_unix_abs_path(core_no_dot) {
+            "<path>"
+        } else if is_user_at_host(core_no_dot) {
+            "<redacted>"
+        } else {
+            core_no_dot
+        };
+        out.push_str(prefix);
+        out.push_str(replacement);
+        out.push_str(trail_dots);
+        out.push_str(suffix);
+    }
+    out.chars().take(240).collect()
 }
 
 pub(super) fn ssh_tunnel_args(config: &SshConfig, local_port: u16) -> Vec<String> {
@@ -255,6 +342,7 @@ async fn run_tunnel_attempt(
 }
 
 const TUNNEL_BACKOFF_MAX_SECS: u64 = 60;
+const TUNNEL_STABLE_SECS: u64 = 60;
 const TUNNEL_JITTER_MAX_PCT: u64 = 25;
 
 fn next_backoff_secs(current_secs: u64) -> u64 {
@@ -297,7 +385,7 @@ pub async fn tunnel(
             Ok(Some((msg, forward_busy))) => {
                 eprintln!("SSH transport exited: {msg}");
                 status.set("reconnecting", Some(msg), false);
-                if started.elapsed() >= Duration::from_secs(15) {
+                if started.elapsed() >= Duration::from_secs(TUNNEL_STABLE_SECS) {
                     backoff_secs = 1;
                     fast_retries = 0;
                 } else if forward_busy && fast_retries < MAX_FAST_FORWARD_RETRIES {
@@ -355,5 +443,58 @@ mod tests {
     fn jitter_no_overflow_on_u64_max() {
         let dur = apply_jitter_with_sample(u64::MAX, 255);
         assert!(dur >= Duration::from_millis(u64::MAX));
+    }
+
+    #[test]
+    fn tunnel_stable_window_exceeds_keepalive() {
+        const { assert!(TUNNEL_STABLE_SECS > 40) };
+        assert_eq!(TUNNEL_STABLE_SECS, 60);
+    }
+
+    #[test]
+    fn classifies_tunnel_error_kinds() {
+        assert_eq!(
+            classify_tunnel_error("Error: remote port forwarding failed for listen port 8080"),
+            "forward_port_busy"
+        );
+        assert_eq!(
+            classify_tunnel_error("Permission denied (publickey)."),
+            "auth_failed"
+        );
+        assert_eq!(
+            classify_tunnel_error("Host key verification failed."),
+            "host_key_mismatch"
+        );
+        assert_eq!(
+            classify_tunnel_error("ssh: connect to host example.com port 22: Connection refused"),
+            "connection_refused"
+        );
+        assert_eq!(
+            classify_tunnel_error("Connection timed out"),
+            "connection_timed_out"
+        );
+        assert_eq!(classify_tunnel_error("unexpected EOF"), "other");
+    }
+
+    #[test]
+    fn sanitizes_paths_and_user_at_host() {
+        let raw = "Identity file /home/alice/.ssh/id_ed25519 rejected for alice@prod.example.com and C:\\Users\\alice\\key";
+        let sanitized = sanitize_tunnel_error(raw);
+        assert!(!sanitized.contains("/home/alice"));
+        assert!(!sanitized.contains("alice@prod.example.com"));
+        assert!(!sanitized.contains("C:\\Users\\alice"));
+        assert!(sanitized.contains("<path>"));
+        assert!(sanitized.contains("<redacted>"));
+
+        let status = TunnelStatus::new(true);
+        status.set("reconnecting", Some(raw.to_string()), true);
+        let snap = status.snapshot();
+        assert_eq!(snap.last_error_kind, Some("other"));
+        assert_eq!(snap.last_error.as_deref(), Some(sanitized.as_str()));
+
+        status.set("connected", None, false);
+        let snap = status.snapshot();
+        assert_eq!(snap.last_error_kind, None);
+        assert_eq!(snap.last_error, None);
     }
 }

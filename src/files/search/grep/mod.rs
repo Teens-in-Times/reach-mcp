@@ -14,7 +14,6 @@ use ignore::{DirEntry, ParallelVisitor, ParallelVisitorBuilder, WalkState};
 use memchr::memmem;
 use regex::bytes::RegexBuilder;
 use std::{
-    fs::File,
     io::Read,
     path::Path,
     sync::{
@@ -153,7 +152,7 @@ impl GrepThread<'_> {
         if hint_len.is_some_and(|l| l > MAX_GREP_FILE_BYTES) {
             return false;
         }
-        let Ok(mut f) = File::open(entry.path()) else {
+        let Ok(mut f) = crate::changes::open_regular_read(entry.path(), false) else {
             return false;
         };
         let probe_target = hint_len

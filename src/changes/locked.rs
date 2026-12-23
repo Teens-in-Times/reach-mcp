@@ -33,12 +33,15 @@ impl Locked {
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
-            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_OPEN_REPARSE_POINT, SECURITY_IDENTIFICATION,
+            };
             // DELETE access lets deletion be marked through this same exclusive handle;
             // FILE_FLAG_OPEN_REPARSE_POINT opens the link itself so the handle check below
             // detects symlinks/reparse points without following them.
             opts.share_mode(0)
                 .access_mode(0x80000000 | 0x40000000 | 0x00010000)
+                .security_qos_flags(SECURITY_IDENTIFICATION)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
         #[cfg(unix)]
@@ -75,6 +78,7 @@ impl Locked {
             "Mutation target is a symbolic link or reparse point",
             "Use its explicit workspace target path; link deletion/replacement requires an explicit filesystem command.",
         )?;
+        validate_regular_handle(&file, &change.path)?;
         #[cfg(not(windows))]
         lock_exclusive(&file, &change.path)?;
         #[cfg(not(windows))]

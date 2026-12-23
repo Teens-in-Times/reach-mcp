@@ -121,8 +121,70 @@ pub(super) fn set_delete_disposition(file: &File, delete: bool) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn validate_regular_handle(file: &File, path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, GetFileType};
+        if unsafe { GetFileType(file.as_raw_handle() as _) } != FILE_TYPE_DISK {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Refusing to open non-disk, device, or pipe handle: {}",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Target path is not a regular file: {}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn open_regular_read(path: &Path, no_follow_leaf: bool) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if O_NONBLOCK == 0 {
+            let meta = fs::symlink_metadata(path)?;
+            if !meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("Target path is not a regular file: {}", path.display()),
+                ));
+            }
+        }
+        let flags = O_NONBLOCK | if no_follow_leaf { O_NOFOLLOW } else { 0 };
+        if flags != 0 {
+            opts.custom_flags(flags);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, SECURITY_IDENTIFICATION,
+        };
+        opts.security_qos_flags(SECURITY_IDENTIFICATION);
+        if no_follow_leaf {
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    let _ = no_follow_leaf;
+    let file = opts.open(path)?;
+    validate_regular_handle(&file, path)?;
+    Ok(file)
+}
+
 pub fn bytes(path: &Path) -> Result<Option<Vec<u8>>> {
-    match File::open(path) {
+    match open_regular_read(path, false) {
         Ok(mut f) => Ok(Some(read_bounded(&mut f)?)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) if exclusive(&e) => Err(exclusively_held()),
@@ -132,22 +194,7 @@ pub fn bytes(path: &Path) -> Result<Option<Vec<u8>>> {
 
 /// Read up to `MAX_FILE` bytes without following a leaf symbolic link or reparse point.
 pub(crate) fn bytes_no_follow_leaf(path: &Path) -> Result<Option<Vec<u8>>> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        if O_NOFOLLOW != 0 {
-            opts.custom_flags(O_NOFOLLOW);
-        }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let mut f = match opts.open(path) {
+    let mut f = match open_regular_read(path, true) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         #[cfg(unix)]
@@ -189,6 +236,38 @@ pub(crate) fn exclusively_held() -> Failure {
         "Retry after the commit finishes; inspect Tasks for the owning task.",
     )
 }
+
+#[cfg(unix)]
+pub(super) const O_NONBLOCK: i32 = {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        0x0800
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0004
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+};
 
 #[cfg(unix)]
 pub(super) const O_NOFOLLOW: i32 = {
@@ -423,5 +502,20 @@ mod tests {
         assert_eq!(mode, 0o600, "temp file mode must be 0600, got {mode:#o}");
         drop(file);
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn unix_open_regular_read_rejects_fifo_without_blocking() {
+        let d = tempfile::tempdir().unwrap();
+        let fifo = d.path().join("pipe.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+        let err = open_regular_read(&fifo, false).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let err_no_follow = open_regular_read(&fifo, true).unwrap_err();
+        assert_eq!(err_no_follow.kind(), std::io::ErrorKind::InvalidInput);
     }
 }
