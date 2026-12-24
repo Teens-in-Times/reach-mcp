@@ -674,7 +674,7 @@ async fn in_process_spawn_runtime_drop_cancels_spinning_isolate() {
         tool_surface: crate::config::ToolSurface::Split,
     };
     {
-        let mut fut = Box::pin(spawn_runtime(
+        let mut fut = std::pin::pin!(spawn_runtime(
             spec,
             Arc::clone(&terminated),
             yield_queued,
