@@ -4,7 +4,7 @@
 
 独立、AI-Native 的 Rust MCP 执行服务（Workspace 解耦双 crate 架构：`reach` 纯本地核心 + `reach-connect` / `reach-relay` 独立传输层）：支持 `split`（4 工具审批面）与 `unified`（3 工具 YOLO 单入口）双工具面、统一 `c_*`/`p_*` ID 空间、11 热 + 3 冷原语、Token 节流与 Spill-to-Store 引擎、AST 符号级编辑/搜索、零隐私遥测诊断、Code Mode，以及独立出站代理（Direct / SOCKS5 / HTTP CONNECT 兼容 `mihomo`）、SSH `-R`、双栈 IPv6 `tls-direct`（热重载 + mTLS/SPKI 钉扎）与单端口 443 盲转发中转 `reach-relay`（WSS/TLS-ALPN + `yamux 0.14` + Mode B SPKI 钉扎）。
 
-[![Version](https://img.shields.io/badge/Version-3.0.0-24684f?style=flat-square)](Cargo.toml)
+[![Version](https://img.shields.io/badge/Version-3.1.0-24684f?style=flat-square)](Cargo.toml)
 [![Release](https://img.shields.io/github/v/release/Teens-in-Times/reach-mcp?style=flat-square&color=24684f)](https://github.com/Teens-in-Times/reach-mcp/releases)
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-24684f?style=flat-square&logo=rust)](Cargo.toml)
 [![Runtime](https://img.shields.io/badge/Code%20Mode-V8-24684f?style=flat-square)](crates/reach-core/src/code_mode/mod.rs)
@@ -29,13 +29,13 @@ Reach 不嵌套第二个 Agent，也不依赖外部 Python 或 Node.js 运行时
 
 > **复制发送给 AI：**
 >
-> 请帮我部署 `https://github.com/Teens-in-Times/reach-mcp`（v2.1.4）到本地回环服务：优先从 GitHub Releases 下载最新 `reach-*-windows-x86_64.zip`（或在本机用 `cargo build --release --locked` 构建并运行 `./scripts/prepare-windows-runtime.ps1 -Destination C:\Reach\bin` 放置 ConPTY），放到独立目录（例如 `C:\Reach\bin`），执行 `reach init --directory C:\Reach\private --cwd <我的默认工作目录>`，签发一把默认 YOLO 全权限 + 全目录放行且定位为本机 Code Mode 的密钥（`reach --config C:\Reach\private\config.json token issue --principal local --label "Local Agent" --scopes "*" --path-mode all --mode code --surface unified --default-cwd <我的默认工作目录> --ttl-hours 8760 --token-file C:\Reach\private\local.token`），使用 `serve --background` 后台启动服务，将 `http://127.0.0.1:42373/mcp`（含 `Authorization: Bearer ...` 与 `"X-Reach-Mode": "code"`、`"X-Reach-Surface": "unified"`，按需加 `"X-Reach-Cwd"`）写入我当前 MCP 客户端配置文件（Antigravity 为 `~/.gemini/config/mcp_config.json`），最后运行 `reach status` 并调用一次 `/health` 验证全部绿灯（不要把任何密钥或私有目录提交到 Git）。
+> 请帮我部署 `https://github.com/Teens-in-Times/reach-mcp`（v3.0/v3.1 解耦架构）到本地回环服务：优先从 GitHub Releases 下载最新 `reach-*-windows-x86_64.zip`（或在本机用 `cargo build --release --locked` 构建并运行 `./scripts/prepare-windows-runtime.ps1 -Destination C:\Reach\bin` 放置 ConPTY），放到独立目录（例如 `C:\Reach\bin`），执行 `reach init --directory C:\Reach\private --cwd <我的默认工作目录>`，签发一把默认 YOLO 全权限 + 全目录放行且定位为本机 Code Mode 的密钥（`reach --config C:\Reach\private\config.json token issue --principal local --label "Local Agent" --scopes "*" --path-mode all --mode code --surface unified --default-cwd <我的默认工作目录> --ttl-hours 8760 --token-file C:\Reach\private\local.token`），使用 `reach --config C:\Reach\private\config.json serve --background` 后台启动纯本地执行核心，将 `http://127.0.0.1:42373/mcp`（含 `Authorization: Bearer ...` 与 `"X-Reach-Mode": "code"`、`"X-Reach-Surface": "unified"`，按需加 `"X-Reach-Cwd"`）写入我当前 MCP 客户端配置文件（Antigravity 为 `~/.gemini/config/mcp_config.json`），最后运行 `reach --config C:\Reach\private\config.json status` 并调用一次 `/health` 验证全部绿灯（不要把任何密钥或私有目录提交到 Git）。
 
-### 2. 远程部署版（SSH 反向隧道 · 远程主机操作 + Code Mode）
+### 2. 远程部署版（`reach` 纯本地核心 + `reach-connect` 独立隧道 / `reach-relay` 单端口盲转发）
 
 > **复制发送给 AI：**
 >
-> 请帮我把 `https://github.com/Teens-in-Times/reach-mcp`（v2.1.4）部署为远程受控端并接入我的远端 Agent：先在本机准备 `reach.exe` 与 ConPTY（下载 Release 或 `cargo build --release --locked`），执行 `reach init --directory C:\Reach\private --cwd <本机默认目录>`，确保本机 `~/.ssh/config` 已配置可免密登录目标服务器的别名且已写入 `known_hosts`，在 `C:\Reach\private\config.json` 中配置 `ssh` 段（`host`、`hostname`、`host_key_alias`、`remote_port`，`mode` 保持 `"auto"` 或显式设为 `"remote"`，按需设置 `tool_surface`、`host_label` 并将私有目录与 `.ssh` 加入 `protected_paths`），签发一把 YOLO 全权限 + 全目录放行（或按需 `--path-mode allow/deny`）的远程密钥（`reach --config C:\Reach\private\config.json token issue --principal remote-agent --label "Remote Agent" --scopes "*" --path-mode all --mode remote --surface unified --ttl-hours 8760 --token-file C:\Reach\private\remote.token`），用 `serve --background` 启动守护进程与自动重连的 `-R 127.0.0.1:<remote_port>:127.0.0.1:42373` 反向隧道，再把 `http://127.0.0.1:<remote_port>/mcp` 与 `Authorization: Bearer ...`（若需外网域名转发则配合 Caddy/Nginx 覆盖 `Host` 头为 `127.0.0.1:<remote_port>` 并关闭缓冲）写入远端 Agent 的 MCP 配置，最后通过 `reach status` 和远端对 `/mcp` 的 `initialize` 握手确认隧道在线且提示词正确进入 `remote` 模式。
+> 请帮我按 v3.0/v3.1 解耦架构部署 `https://github.com/Teens-in-Times/reach-mcp` 为远程受控端并接入我的远端 Agent：先在本机准备 `reach.exe`、`reach-connect.exe` 与 ConPTY（下载 Release 或 `cargo build --release --locked`），执行 `reach init --directory C:\Reach\private --cwd <本机默认目录>`，在 `C:\Reach\private\config.json` 中按需设置 `allowed_hosts`（供反代或直连 TLS 域名使用）、`host_label` 与 `protected_paths`（保护私有目录与 `.ssh`），签发一把 `remote` 模式密钥（`reach --config C:\Reach\private\config.json token issue --principal remote-agent --label "Remote Agent" --scopes "*" --path-mode all --mode remote --surface unified --ttl-hours 8760 --token-file C:\Reach\private\remote.token`）并运行 `reach --config C:\Reach\private\config.json serve --background`。然后参考根目录 `connect.example.json` 编写 `C:\Reach\private\connect.json`（支持同一配置并发托管 `ssh` / `tls` / `relay` / `proxy` 四种模式，并可将 `status_file` 指向 `C:\Reach\private\state\connect-status.json` 供本机管理台只读展示；若使用 `tls` 或 `relay`，可用 `reach-connect keygen self-signed` / `keygen ed25519` / `fingerprint` 零 `openssl` 一键生成证书、密钥与 SPKI 指纹），执行 `reach-connect check --config C:\Reach\private\connect.json` 校验后以 `reach-connect serve --config C:\Reach\private\connect.json --background` 启动独立连接器，最后用 `reach-connect status --config C:\Reach\private\connect.json` 与远端 `/mcp` `initialize` 握手确认隧道在线且进入 `remote` 模式。
 
 ---
 
@@ -45,7 +45,7 @@ Reach 不嵌套第二个 Agent，也不依赖外部 Python 或 Node.js 运行时
 - **Token 节流引擎与传输层稳态**：
   - **双层 Lean Wire Format**：精简内外层 JSON 返回体并默认输出工作区相对短 POSIX 路径，显著压低工具回包 token 体积；
   - **独立 4 槽 `_out_N` Spill-to-Store**：超限输出或 `shell(quiet: true)` 结果自动落盘至凭证隔离的 4 槽 FIFO 环（单槽上限 1 MiB、10 分钟 TTL），并通过 `InjectSpill` 实时注入当前运行中的 Cell 视图——在同一 Cell 或后续 Cell 内均可直接 `load("_out_N")` 二次过滤，无需重跑命令；
-  - **长连接防死链接**：内置 SSH 反向隧道启用 `TCPKeepAlive=yes`、`ServerAliveInterval=10`、`ServerAliveCountMax=4`、`ConnectTimeout=8`、`ExitOnForwardFailure=yes` 与 `Compression=no`；远端 `/mcp`（配置 `ssh` 或处于 `remote` 模式）在 HTTP/1.1 下自动返回 `Connection: close`（遵循 RFC 9113 不作用于 HTTP/2），避免 Agent 长时间思考后复用半开死连接。
+  - **长连接防死链接**：独立连接器 `reach-connect` 的 SSH 反向隧道启用 `TCPKeepAlive=yes`、`ServerAliveInterval=10`、`ServerAliveCountMax=4`、`ConnectTimeout=8`、`ExitOnForwardFailure=yes` 与 `Compression=no`；远端 `/mcp`（处于 `remote` 模式）在 HTTP/1.1 下自动返回 `Connection: close`（遵循 RFC 9113 不作用于 HTTP/2），避免 Agent 长时间思考后复用半开死连接。
 - **三级动态路由（`PromptMode` / `ToolSurface` / `default_cwd`）**：单进程同时服务本机与远端客户端，按 **`X-Reach-*` / `?param=` > `Credential.*` > `Config.*`** 三级优先级实时路由（支持 `auto`/`inherit`，重复头/参数或非法值 fail-closed 返回 HTTP 400）；`?cwd=` 支持完整 UTF-8 percent-decoding，且在调用前由 `Policy` 强校验目标目录合法性。
 - **AST 符号级编辑、括号语言 Dedent 自愈与多文件原子编辑**：基于 `tree-sitter`（`ast` 特性默认开启）支持 Rust / Python / TypeScript / TSX / JavaScript / JSX，并内置零依赖 Markdown / TOML 大纲提取：`read` 支持 `diff: true`、单文件与目录级 AST `outline: true` 及 `metadata_only: true`；`edit` 支持 `symbol` 单次/批量编辑、括号类语言 Tier-3 Dedent 缩进自愈，以及 `files[]`（`1..=25` 文件）多文件原子提交。
 - **零隐私 Token 效率与编辑健康度遥测（`/api/metrics`）**：内存中维护聚合计数与有界摩擦事件环（`RECENT_FRICTION_CAP = 100`），**严格排除路径、正文、命令、stdout/stderr、入参与凭证**。`v2.0` 新增 `output_bytes_total`、`avg_output_bytes_per_cell`、`spill_to_store_count`、`spill_reads_count`、`dedent_edit_hits`、`edit_not_found_count`，在 Web 管理台实时展示 6 卡 KPI、Spill 落盘/回读与编辑健康度面板。
@@ -53,45 +53,31 @@ Reach 不嵌套第二个 Agent，也不依赖外部 Python 或 Node.js 运行时
 
 ---
 
-## 架构概览（L0–L4 分层 DAG）
+## 架构概览（双 Crate 零互依赖 + L0–L4 分层 DAG）
 
-`tests/arch_fitness.rs` 强制校验顶层模块无环 DAG（概念分层 L4 → L0）、`windows_pty` 边界、单文件 `<= 850` 生产行（零白名单）与零生产 `.unwrap()`：
+`crates/reach-core/tests/arch_fitness.rs` 强制校验两 crate 绝对零互依赖（`arch_workspace_crates_decoupled`）、顶层模块无环 DAG（L4 → L0）、`windows_pty` 边界、单文件 `<= 700` 生产行（零白名单）与零生产 `.unwrap()`：
 
 ```mermaid
 flowchart TB
-    subgraph L4["L4 — 入口与传输层"]
-        HTTP["http/{mod,middleware} (Streamable HTTP · 三级路由 · H1 Connection:close)"]
-        ADMIN["admin/{mod,credentials,metrics} (Web 管理台 · /api/metrics)"]
-        CLI["cli/{args,mod,serve,status,token}"]
-        MAIN["main"]
+    subgraph CORE["crates/reach-core（bin: reach · 纯本地 MCP 核心）"]
+        C_L4["L4: http/{mod,middleware} · admin/{mod,credentials,metrics,connect_status} · cli/* · main"]
+        C_L3["L3: code_mode (V8 Worker Pool · _out_N Spill) · engine/* · catalog"]
+        C_L2["L2: operation · results · normalize · format (Lean Wire)"]
+        C_L1["L1: policy · auth · audit · files · outline · patch · changes · journal · jobs · process · terminal · windows_pty"]
+        C_L0["L0: types · util · config · error"]
+        C_L4 --> C_L3 --> C_L2 --> C_L1 --> C_L0
     end
 
-    subgraph L3["L3 — 执行与发现层"]
-        CM["code_mode (V8 Worker Pool · store/_out_N Spill · schema/ts_render · js/01..05.js)"]
-        ENG["engine/{dispatch,files,info,recover,schedule,shell}"]
-        CAT["catalog (11 热 + 3 冷原语目录与引导提示)"]
+    subgraph CONN["crates/reach-connect（bins: reach-connect, reach-relay · 零互依赖传输层）"]
+        T_L4["L4: lib · main · runner · bin/reach_relay (单端口 443 盲转发)"]
+        T_L3["L3: ssh (-R 守护 + 进程树隔离) · daemon (serve/stop/status)"]
+        T_L2["L2: config (ssh/tls/relay/proxy 四模式) · relay (WSS/ALPN + yamux + Mode B proxy)"]
+        T_L1["L1: status · status_file (原子快照) · dialer (Direct/SOCKS5/HTTP CONNECT) · tls (热重载 + mTLS/SPKI) · keygen (纯 Rust X.509/Ed25519/PSK)"]
+        T_L0["L0: sanitize · forward · crypto (ring-only)"]
+        T_L4 --> T_L3 --> T_L2 --> T_L1 --> T_L0
     end
 
-    subgraph L2["L2 — 契约与归一化层"]
-        OP["operation (OperationKind SSOT)"]
-        RES["results (Typed Reply)"]
-        NORM["normalize (确定性入参归一化)"]
-        FMT["format/{files,mod,tasks} (Lean Wire Format)"]
-    end
-
-    subgraph L1["L1 — 子系统层"]
-        POL["policy / auth"]
-        AUD["audit/{mod,telemetry} (零隐私遥测)"]
-        FILES["files/{cache,edit/*,read/*,search/*} / outline/{ast,mod} / patch / changes / journal"]
-        JOBS["jobs/* / process/{mod,pwsh_pool,sh,tunnel}"]
-        PTY["terminal/{mod,protocol,queue,record,session/*} / terminal_output / windows_pty"]
-    end
-
-    subgraph L0["L0 — 基础层"]
-        FOUND["types / util / config / error"]
-    end
-
-    L4 --> L3 --> L2 --> L1 --> L0
+    CONN -. "TCP 回环转发 -> 127.0.0.1:42373\n可选只读 connect-status.json 快照" .-> CORE
 ```
 
 ---
@@ -223,35 +209,25 @@ reach --config C:\Reach\private\config.json ui
 Web 管理台支持：
 - 默认勾选 **YOLO 全权限 + 全目录放行** 一键发卡，可配置 `all` / `allow` / `deny` 三态目录策略、`auto` / `code` / `remote` 模式、`auto` / `split` / `unified` 工具面（4-tool / 3-tool）与凭证级 `default_cwd`；
 - 点击「策略」热更新目录白/黑名单、模式、工具面与默认工作目录，或轮换/撤销密钥（即时生效，无需重启）；
-- 实时查看运行诊断（含引擎中性的 `活跃 Cell`）、SSH 隧道健康、**持久进程 / 终端**（统一 `p_*` ID、`[PTY RxC]` / `[PIPE]` 标记与进程树关闭）、最近任务与 **6 卡 AI 诊断与 Token 效率面板**（单 Cell 均出字节、Spill 落盘/回读、Dedent 缩进自愈与 Edit 未命中）。
+- 实时查看运行诊断（含引擎中性的 `活跃 Cell`）、连接器隧道状态（`reach-connect` 只读快照）、**持久进程 / 终端**（统一 `p_*` ID、`[PTY RxC]` / `[PIPE]` 标记与进程树关闭）、最近任务与 **6 卡 AI 诊断与 Token 效率面板**（单 Cell 均出字节、Spill 落盘/回读、Dedent 缩进自愈与 Edit 未命中）。
 
-### 方案三：远程 Agent 接入（内置 SSH 反向隧道）
+### 方案三：远程 Agent 接入（`reach-connect` 四模式统一托管 + `reach-relay` 单端口盲转发）
 
-Reach 拒绝直接绑定 `0.0.0.0`。要让云端或远端 VPS 上的 Agent 操作本机，推荐使用内置 **SSH 反向隧道**：
+`reach` 拒绝直接绑定 `0.0.0.0`，所有远程传输与代理拨号均由零互依赖的 `reach-connect` / `reach-relay` 承担。同一份 `connect.json`（完整示例见 [connect.example.json](connect.example.json)）可并发托管 `ssh`、`tls`、`relay`、`proxy` 四种模式：
 
-1. **配置免密 SSH**：在 `~/.ssh/config` 配好 `BatchMode=yes` 可直连的别名并写入 `known_hosts`，先手动测试 `ssh -N -T reach-relay`。
-2. **在 `config.json` 中启用 `ssh` 段**：
-
-```json
-{
-  "listen": "127.0.0.1:42373",
-  "auth_file": "C:\\Reach\\private\\credentials.json",
-  "default_cwd": "C:\\Workspace",
-  "state_dir": "C:\\Reach\\private\\state",
-  "mode": "auto",
-  "tool_surface": "split",
-  "host_label": "Windows-Workstation",
-  "ssh": {
-    "host": "reach-relay",
-    "hostname": "203.0.113.10",
-    "host_key_alias": "reach-relay",
-    "remote_port": 18080
-  },
-  "protected_paths": ["C:\\Reach\\private", "C:\\Users\\YOUR_USER\\.ssh"]
-}
-```
-
-> `mode: "auto"` 在检测到 `ssh` 配置时自动解析为 `remote`。启动后 Reach 自动维护 `-R 127.0.0.1:18080:127.0.0.1:42373`（仅绑定远端回环，启用 `ServerAliveInterval=10`/`ServerAliveCountMax=4` 心跳与断线退避重连，且远端 `/mcp` HTTP/1.1 返回 `Connection: close` 防死连接）；**Web 管理台 `42374` 永不自动转发**。
+1. **零 `openssl` 一键生成证书/密钥与 SPKI 指纹**（按需）：
+   ```powershell
+   # 生成 Ed25519 节点身份密钥与 tenants.json 片段（供 relay 模式）
+   reach-connect keygen ed25519 --out-key C:\Reach\private\node.key --out-pub C:\Reach\private\node.pub
+   # 或生成纯 Rust X.509 v3 自签证书并直接打印 SPKI SHA-256 指纹（供 tls / relay Mode B）
+   reach-connect keygen self-signed --san node-a.relay.example.com --out-cert C:\Reach\private\cert.pem --out-key C:\Reach\private\key.pem
+   # 对已有证书链提取 SPKI 指纹
+   reach-connect fingerprint --cert C:\Reach\private\fullchain.pem
+   ```
+2. **编写 `connect.json` 并以后台守护进程运行**：
+   - `status_file` 指向 `C:\Reach\private\state\connect-status.json` 时，`reach` 本机 Web 管理台会自动只读展示各端点状态（不含任何密钥或路径，超时 60s 标红 `stale`）；
+   - `reach-connect check --config C:\Reach\private\connect.json` 校验配置，支持 `--from-reach-config` 从旧版 `config.json` 迁移；
+   - `reach-connect serve --config C:\Reach\private\connect.json --background` 启动后台守护进程，`reach-connect status` / `stop` 查询状态或优雅停止；**Web 管理台 `42374` 永不自动转发**。
 
 3. **同进程多客户端路由**：
    - 本机客户端：连 `http://127.0.0.1:42373/mcp`，请求头加 `"X-Reach-Mode": "code"`、`"X-Reach-Surface": "unified"`，可选 `"X-Reach-Cwd": "C:\\ProjectA"`；
@@ -270,11 +246,12 @@ Reach 拒绝直接绑定 `0.0.0.0`。要让云端或远端 VPS 上的 Agent 操�
 | `auth_file` | *必填* | 密钥存储文件绝对路径（仅存 SHA-256；启动时强校验） |
 | `default_cwd` | *必填* | 默认工作目录（已存在的绝对路径） |
 | `state_dir` | *必填* | 任务账本、日志、恢复记录与 PID 目录（绝对路径） |
-| `mode` | `"auto"` | 服务端默认提示词模式：`auto`（有 `ssh` 为 `remote`，否则 `code`）、`code`（别名 `local`）、`remote` |
+| `mode` | `"auto"` | 服务端默认提示词模式：`auto`（默认 `code`）、`code`（别名 `local`）、`remote`（远程客户端可按凭证或 `X-Reach-Mode` 切换） |
 | `tool_surface` | `"split"` | 服务端默认工具面：`split`（4 工具审批面）或 `unified`（3 工具 YOLO 单入口） |
 | `host_label` | `null`（回退 OS 主机名） | `remote` 模式下展示给客户端的主机名标识（1..=64 可打印字符，禁止反引号与控制字符） |
 | `admin` | `null` | `{ listen, tickets_file }`；监听地址须为独立回环端口（`init` 默认 `127.0.0.1:42374`） |
-| `ssh` | `null`（未启用须显式为 `null`） | 可选反向隧道 `{ host, hostname, host_key_alias, remote_port }` |
+| `allowed_hosts` | `[]` | 允许的额外 `Host` 头白名单（供反代域名或 `tls-direct` 场景使用） |
+| `connect_status_file` | `null`（自动探测 `state_dir/connect-status.json`） | 可选 `reach-connect` 只读状态快照绝对路径（管理台 `/api/state` 只读回流，损坏或缺失不影响服务） |
 | `shell` | `"auto"` | `auto`（Windows 依次 `pwsh` → `powershell` → `cmd`，其他平台 `bash`）或显式指定 |
 | `js_engine` | `"v8"` | Code Mode 引擎：统一为 `v8`（旧配置中的 `"quickjs"` 会平滑兼容为 `"v8"` 并输出弃用提示） |
 | `durability` | `"balanced"` | `balanced`（原子落盘跳过逐次 `fsync`）或 `strict`（每次落盘屏障 `sync_all`） |
@@ -302,6 +279,16 @@ reach --config <CONFIG> token issue --principal <P> [--label <L>] [--scopes "*"]
 reach --config <CONFIG> token list
 reach --config <CONFIG> token roots <CRED_ID> [--path-mode all|allow|deny] [--root <DIR> | --add <DIR> | --remove <DIR> | --deny-path <PATH>] [--mode auto|code|remote] [--surface auto|inherit|split|unified] [--default-cwd <ABS_PATH|auto|clear>]
 reach --config <CONFIG> token revoke <CRED_ID>
+
+# 独立连接器（reach-connect）守护进程、密钥与指纹
+reach-connect check --config <CONNECT_JSON> [--from-reach-config <LEGACY_CONFIG>]
+reach-connect serve --config <CONNECT_JSON> [--background] [--status-file <FILE>]
+reach-connect status --config <CONNECT_JSON> [--status-file <FILE>]
+reach-connect stop --config <CONNECT_JSON>
+reach-connect keygen ed25519 --out-key <KEY> [--out-pub <PUB>] [--force]
+reach-connect keygen psk --out <PSK> [--force]
+reach-connect keygen self-signed --san <DNS> --out-cert <CERT> --out-key <KEY> [--days 3650] [--force]
+reach-connect fingerprint --cert <FULLCHAIN_PEM>
 ```
 
 > `token roots` 同时提供 `update` 别名；`--root` 与 `--add`/`--remove`/`--deny-path` 互斥，`--deny-path` 与 `--root`/`--add`/`--remove` 互斥。

@@ -50,6 +50,7 @@ fn test_policy(root: &Path) -> (tempfile::TempDir, Policy) {
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
+        connect_status_file: None,
     };
     let mut p = Principal::full("wave2-tester");
     p.path_mode = PathMode::Allow;
@@ -87,6 +88,7 @@ impl V8Env {
             mode: Default::default(),
             tool_surface: Default::default(),
             host_label: None,
+            connect_status_file: None,
         };
         let hand = Hand::open(cfg).unwrap();
         Self {

@@ -2,10 +2,13 @@
 
 pub mod config;
 pub mod crypto;
+pub mod daemon;
 pub mod dialer;
 pub mod forward;
+pub mod keygen;
 pub mod relay;
 pub mod sanitize;
 pub mod ssh;
 pub mod status;
+pub mod status_file;
 pub mod tls;

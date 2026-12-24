@@ -140,6 +140,7 @@ async fn http_path_mode_all_deny_and_self_protection_enforcement() {
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
+        connect_status_file: None,
     };
     let hand = Hand::open(config).unwrap();
     let f = Fixture {
@@ -260,6 +261,7 @@ async fn http_cleaned_path_uri_tilde_whitespace_still_enforces_policy() {
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
+        connect_status_file: None,
     };
     let hand = Hand::open(config).unwrap();
     let f = Fixture {

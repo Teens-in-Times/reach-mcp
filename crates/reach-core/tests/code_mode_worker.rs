@@ -46,6 +46,7 @@ fn open_worker_hand() -> (tempfile::TempDir, Hand, Principal, Principal) {
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
+        connect_status_file: None,
     };
     let worker_exe = PathBuf::from(env!("CARGO_BIN_EXE_reach"));
     let hand = Hand::open_with_worker(cfg, worker_exe).unwrap();
@@ -437,6 +438,7 @@ async fn worker_preserves_inputs_order_flushes_before_yield_and_isolates_credent
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
+        connect_status_file: None,
     };
     let worker_exe = PathBuf::from(env!("CARGO_BIN_EXE_reach"));
     let hand = Hand::open_with_worker(cfg, worker_exe).unwrap();

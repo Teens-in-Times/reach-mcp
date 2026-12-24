@@ -654,6 +654,7 @@ async fn stateless_mcp_sets_connection_close_only_for_http11_when_ssh_or_remote(
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
+        connect_status_file: None,
     };
     let hand = Hand::open(config).unwrap();
     let app = crate::http::router(hand, CancellationToken::new());
@@ -795,6 +796,7 @@ async fn allowed_hosts_permits_configured_hosts_and_blocks_unauthorized_or_malfo
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
+        connect_status_file: None,
     };
     config.validate().unwrap();
     let hand = Hand::open(config).unwrap();

@@ -24,6 +24,7 @@ fn test_config(project: &Path, state: &Path, auth: &Path) -> crate::Config {
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
+        connect_status_file: None,
     }
 }
 

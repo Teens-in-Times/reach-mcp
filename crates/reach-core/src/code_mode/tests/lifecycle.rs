@@ -384,6 +384,7 @@ async fn phase2_shell_wait_inheritance_background_footnote_and_config_default_to
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
+        connect_status_file: None,
     };
     assert!(make_cfg(Some(127)).validate().is_err());
     assert!(make_cfg(Some(50_001)).validate().is_err());

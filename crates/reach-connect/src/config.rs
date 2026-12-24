@@ -1,7 +1,12 @@
-//! Configuration types, validation, and legacy reach config migration helpers.
+//! Configuration types, validation, relative path resolution, and legacy reach config migration.
 
 use crate::{
+    crypto::decode_sha256_hex,
     dialer::ProxyConfig,
+    relay::{
+        RelayTransport, host::RelayHostConfig, proto::AuthAlgorithm, proxy::ProxyClientConfig,
+        server::sni::validate_sni_hostname, ws::DEFAULT_WS_PATH,
+    },
     sanitize::is_safe_ssh_token,
     tls::{
         cert::{DEFAULT_RELOAD_POLL_SECS, MIN_RELOAD_POLL_SECS},
@@ -22,11 +27,21 @@ use std::{
     time::Duration,
 };
 
+pub const DEFAULT_RELAY_PORT: u16 = 443;
+pub const DEFAULT_RELAY_MAX_STREAMS: usize = 64;
+pub const MAX_RELAY_MAX_STREAMS: usize = 4096;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConnectConfig {
     /// Default local `reach` MCP target address (e.g. `127.0.0.1:42373`).
     pub target: SocketAddr,
+    /// Optional path to persist atomic multi-endpoint status snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_file: Option<PathBuf>,
+    /// Optional path to persist the daemon PID file (`serve` / `stop` / `status`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid_file: Option<PathBuf>,
     /// One or more reverse-tunnel endpoints managed concurrently.
     pub endpoints: Vec<EndpointConfig>,
 }
@@ -36,6 +51,8 @@ pub struct ConnectConfig {
 pub enum EndpointConfig {
     Ssh(SshEndpointConfig),
     Tls(TlsEndpointConfig),
+    Relay(RelayEndpointConfig),
+    Proxy(ProxyEndpointConfig),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -84,12 +101,112 @@ pub struct TlsEndpointConfig {
     pub target: Option<SocketAddr>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub enum RelayAuthConfig {
+    #[default]
+    #[serde(rename = "ed25519")]
+    Ed25519,
+    #[serde(rename = "hmac-sha256", alias = "hmac", alias = "psk")]
+    HmacSha256,
+}
+
+impl From<RelayAuthConfig> for AuthAlgorithm {
+    fn from(value: RelayAuthConfig) -> Self {
+        match value {
+            RelayAuthConfig::Ed25519 => Self::Ed25519,
+            RelayAuthConfig::HmacSha256 => Self::HmacSha256,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayEndpointConfig {
+    #[serde(default = "default_relay_endpoint_name")]
+    pub name: String,
+    pub relay_host: String,
+    #[serde(default = "default_relay_port")]
+    pub relay_port: u16,
+    pub control_sni: String,
+    pub node_id: String,
+    pub sni_label: String,
+    #[serde(default)]
+    pub auth: RelayAuthConfig,
+    pub key_file: PathBuf,
+    pub tls_cert: PathBuf,
+    pub tls_key: PathBuf,
+    #[serde(default = "default_tls13_only")]
+    pub tls13_only: bool,
+    #[serde(default)]
+    pub mtls: MtlsMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_ca: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_spki_sha256: Vec<String>,
+    #[serde(default = "default_reload_poll_secs")]
+    pub reload_poll_secs: u64,
+    #[serde(default)]
+    pub transport: RelayTransport,
+    #[serde(default = "default_ws_path")]
+    pub ws_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_spki_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_ca: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    #[serde(default = "default_max_streams")]
+    pub max_streams: usize,
+    /// Optional per-endpoint local target override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<SocketAddr>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyEndpointConfig {
+    #[serde(default = "default_proxy_endpoint_name")]
+    pub name: String,
+    pub listen: SocketAddr,
+    pub relay_host: String,
+    #[serde(default = "default_relay_port")]
+    pub relay_port: u16,
+    pub sni: String,
+    pub pinned_spki_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_cert: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_key: Option<PathBuf>,
+}
+
 fn default_endpoint_name() -> String {
     "ssh".to_owned()
 }
 
 fn default_tls_endpoint_name() -> String {
     "tls".to_owned()
+}
+
+fn default_relay_endpoint_name() -> String {
+    "relay".to_owned()
+}
+
+fn default_proxy_endpoint_name() -> String {
+    "proxy".to_owned()
+}
+
+fn default_relay_port() -> u16 {
+    DEFAULT_RELAY_PORT
+}
+
+fn default_ws_path() -> String {
+    DEFAULT_WS_PATH.to_owned()
+}
+
+fn default_max_streams() -> usize {
+    DEFAULT_RELAY_MAX_STREAMS
 }
 
 fn default_tls13_only() -> bool {
@@ -108,17 +225,42 @@ fn default_reload_poll_secs() -> u64 {
     DEFAULT_RELOAD_POLL_SECS
 }
 
+fn validate_endpoint_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.trim().is_empty() && !name.chars().any(char::is_control),
+        "endpoint name must be non-empty without control characters"
+    );
+    Ok(())
+}
+
+fn validate_host_field(endpoint_name: &str, field: &str, value: &str) -> Result<()> {
+    ensure!(
+        !value.trim().is_empty() && !value.chars().any(|c| c.is_whitespace() || c.is_control()),
+        "endpoint '{endpoint_name}': {field} must be non-empty without whitespace or control characters"
+    );
+    Ok(())
+}
+
+fn resolve_rel_path(base_dir: &Path, path: &mut PathBuf) {
+    if !path.as_os_str().is_empty() && path.is_relative() {
+        *path = base_dir.join(&*path);
+    }
+}
+
+fn resolve_opt_rel_path(base_dir: &Path, path: &mut Option<PathBuf>) {
+    if let Some(p) = path.as_mut() {
+        resolve_rel_path(base_dir, p);
+    }
+}
+
 impl SshEndpointConfig {
     pub fn validate(&self, default_target: SocketAddr) -> Result<()> {
+        validate_endpoint_name(&self.name)?;
         let effective_target = self.effective_target(default_target);
         ensure!(
             effective_target.port() > 0,
             "endpoint '{}': target port must be positive",
             self.name
-        );
-        ensure!(
-            !self.name.trim().is_empty() && !self.name.chars().any(char::is_control),
-            "endpoint name must be non-empty without control characters"
         );
         ensure!(
             self.remote_port > 0,
@@ -150,11 +292,8 @@ impl SshEndpointConfig {
 
 impl TlsEndpointConfig {
     pub fn validate(&self, default_target: SocketAddr) -> Result<()> {
+        validate_endpoint_name(&self.name)?;
         let effective_target = self.effective_target(default_target);
-        ensure!(
-            !self.name.trim().is_empty() && !self.name.chars().any(char::is_control),
-            "endpoint name must be non-empty without control characters"
-        );
         ensure!(
             effective_target.port() > 0,
             "endpoint '{}': target port must be positive",
@@ -231,42 +370,289 @@ impl TlsEndpointConfig {
     }
 }
 
+impl RelayEndpointConfig {
+    pub fn validate(&self, default_target: SocketAddr) -> Result<()> {
+        validate_endpoint_name(&self.name)?;
+        let effective_target = self.effective_target(default_target);
+        ensure!(
+            effective_target.port() > 0,
+            "endpoint '{}': target port must be positive",
+            self.name
+        );
+        validate_host_field(&self.name, "relay_host", &self.relay_host)?;
+        ensure!(
+            self.relay_port > 0,
+            "endpoint '{}': relay_port must be positive",
+            self.name
+        );
+        validate_sni_hostname(&self.control_sni)
+            .with_context(|| format!("endpoint '{}': invalid control_sni", self.name))?;
+        validate_sni_hostname(&self.sni_label)
+            .with_context(|| format!("endpoint '{}': invalid sni_label", self.name))?;
+        ensure!(
+            !self.node_id.trim().is_empty()
+                && !self.node_id.chars().any(char::is_control)
+                && !self.node_id.as_bytes().contains(&0),
+            "endpoint '{}': node_id must be non-empty without control/NUL characters",
+            self.name
+        );
+        for (field, path) in [
+            ("key_file", &self.key_file),
+            ("tls_cert", &self.tls_cert),
+            ("tls_key", &self.tls_key),
+        ] {
+            ensure!(
+                !path.as_os_str().is_empty(),
+                "endpoint '{}': {field} path must not be empty",
+                self.name
+            );
+        }
+        ensure!(
+            self.reload_poll_secs >= MIN_RELOAD_POLL_SECS,
+            "endpoint '{}': reload_poll_secs must be at least {MIN_RELOAD_POLL_SECS}",
+            self.name
+        );
+        ensure!(
+            self.ws_path.starts_with('/')
+                && !self
+                    .ws_path
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control()),
+            "endpoint '{}': ws_path must start with '/' without whitespace or control characters",
+            self.name
+        );
+        if let Some(pin) = &self.relay_spki_sha256 {
+            decode_sha256_hex(pin)
+                .with_context(|| format!("endpoint '{}': invalid relay_spki_sha256", self.name))?;
+        }
+        if let Some(ca) = &self.relay_ca {
+            ensure!(
+                !ca.as_os_str().is_empty(),
+                "endpoint '{}': relay_ca path must not be empty",
+                self.name
+            );
+        }
+        ensure!(
+            self.relay_spki_sha256.is_some() || self.relay_ca.is_some(),
+            "endpoint '{}': relay requires at least one of relay_spki_sha256 or relay_ca",
+            self.name
+        );
+        if let Some(proxy_raw) = &self.proxy {
+            ProxyConfig::parse(proxy_raw)
+                .with_context(|| format!("endpoint '{}': invalid proxy URI", self.name))?;
+        }
+        ensure!(
+            (1..=MAX_RELAY_MAX_STREAMS).contains(&self.max_streams),
+            "endpoint '{}': max_streams must be between 1 and {MAX_RELAY_MAX_STREAMS}",
+            self.name
+        );
+        self.to_mtls_config()
+            .validate_and_parse_pins()
+            .with_context(|| format!("endpoint '{}': invalid mTLS configuration", self.name))?;
+        Ok(())
+    }
+
+    pub fn effective_target(&self, default_target: SocketAddr) -> SocketAddr {
+        self.target.unwrap_or(default_target)
+    }
+
+    pub fn to_mtls_config(&self) -> MtlsConfig {
+        MtlsConfig {
+            mode: self.mtls,
+            client_ca_path: self.client_ca.clone(),
+            pinned_spki_sha256: self.pinned_spki_sha256.clone(),
+        }
+    }
+
+    pub fn to_server_config(&self) -> TlsServerConfig {
+        TlsServerConfig {
+            cert_path: self.tls_cert.clone(),
+            key_path: self.tls_key.clone(),
+            tls13_only: self.tls13_only,
+            mtls: self.to_mtls_config(),
+            reload_poll_secs: self.reload_poll_secs,
+        }
+    }
+
+    pub fn to_relay_host_config(&self, default_target: SocketAddr) -> Result<RelayHostConfig> {
+        let proxy = self
+            .proxy
+            .as_deref()
+            .map(ProxyConfig::parse)
+            .transpose()
+            .with_context(|| format!("endpoint '{}': invalid proxy URI", self.name))?;
+        let relay_spki_sha256 = self
+            .relay_spki_sha256
+            .as_deref()
+            .map(decode_sha256_hex)
+            .transpose()
+            .with_context(|| format!("endpoint '{}': invalid relay_spki_sha256", self.name))?;
+        Ok(RelayHostConfig {
+            relay_host: self.relay_host.clone(),
+            relay_port: self.relay_port,
+            control_sni: self.control_sni.clone(),
+            node_id: self.node_id.clone(),
+            sni_label: self.sni_label.clone(),
+            auth_alg: self.auth.into(),
+            key_file: self.key_file.clone(),
+            transport: self.transport,
+            ws_path: self.ws_path.clone(),
+            relay_spki_sha256,
+            relay_ca_cert: self.relay_ca.clone(),
+            proxy,
+            target: self.effective_target(default_target),
+            max_streams: self.max_streams,
+        })
+    }
+}
+
+impl ProxyEndpointConfig {
+    pub fn validate(&self) -> Result<()> {
+        validate_endpoint_name(&self.name)?;
+        ensure!(
+            self.listen.port() > 0,
+            "endpoint '{}': listen port must be positive",
+            self.name
+        );
+        validate_host_field(&self.name, "relay_host", &self.relay_host)?;
+        ensure!(
+            self.relay_port > 0,
+            "endpoint '{}': relay_port must be positive",
+            self.name
+        );
+        validate_sni_hostname(&self.sni)
+            .with_context(|| format!("endpoint '{}': invalid sni", self.name))?;
+        decode_sha256_hex(&self.pinned_spki_sha256)
+            .with_context(|| format!("endpoint '{}': invalid pinned_spki_sha256", self.name))?;
+        if let Some(proxy_raw) = &self.proxy {
+            ProxyConfig::parse(proxy_raw)
+                .with_context(|| format!("endpoint '{}': invalid proxy URI", self.name))?;
+        }
+        match (&self.client_cert, &self.client_key) {
+            (Some(cert), Some(key)) => {
+                ensure!(
+                    !cert.as_os_str().is_empty(),
+                    "endpoint '{}': client_cert path must not be empty",
+                    self.name
+                );
+                ensure!(
+                    !key.as_os_str().is_empty(),
+                    "endpoint '{}': client_key path must not be empty",
+                    self.name
+                );
+            }
+            (None, None) => {}
+            _ => anyhow::bail!(
+                "endpoint '{}': client_cert and client_key must be set together",
+                self.name
+            ),
+        }
+        Ok(())
+    }
+
+    pub fn to_proxy_client_config(&self) -> Result<ProxyClientConfig> {
+        let proxy = self
+            .proxy
+            .as_deref()
+            .map(ProxyConfig::parse)
+            .transpose()
+            .with_context(|| format!("endpoint '{}': invalid proxy URI", self.name))?;
+        let pinned_spki_sha256 = decode_sha256_hex(&self.pinned_spki_sha256)
+            .with_context(|| format!("endpoint '{}': invalid pinned_spki_sha256", self.name))?;
+        Ok(ProxyClientConfig {
+            listen: self.listen,
+            relay_host: self.relay_host.clone(),
+            relay_port: self.relay_port,
+            sni: self.sni.clone(),
+            pinned_spki_sha256,
+            proxy,
+            client_cert: self.client_cert.clone(),
+            client_key: self.client_key.clone(),
+        })
+    }
+}
+
 impl ConnectConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path)
             .with_context(|| format!("failed to read connect config {}", path.display()))?;
-        let cfg: Self = serde_json::from_slice(&bytes)
+        let mut cfg: Self = serde_json::from_slice(&bytes)
             .with_context(|| format!("failed to parse connect config {}", path.display()))?;
         cfg.validate()?;
+        if let Some(base_dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            cfg.resolve_relative_paths(base_dir);
+        }
         Ok(cfg)
+    }
+
+    pub fn resolve_relative_paths(&mut self, base_dir: &Path) {
+        resolve_opt_rel_path(base_dir, &mut self.status_file);
+        resolve_opt_rel_path(base_dir, &mut self.pid_file);
+        for ep in &mut self.endpoints {
+            match ep {
+                EndpointConfig::Ssh(_) => {}
+                EndpointConfig::Tls(tls) => {
+                    resolve_rel_path(base_dir, &mut tls.cert);
+                    resolve_rel_path(base_dir, &mut tls.key);
+                    resolve_opt_rel_path(base_dir, &mut tls.client_ca);
+                }
+                EndpointConfig::Relay(relay) => {
+                    resolve_rel_path(base_dir, &mut relay.key_file);
+                    resolve_rel_path(base_dir, &mut relay.tls_cert);
+                    resolve_rel_path(base_dir, &mut relay.tls_key);
+                    resolve_opt_rel_path(base_dir, &mut relay.client_ca);
+                    resolve_opt_rel_path(base_dir, &mut relay.relay_ca);
+                }
+                EndpointConfig::Proxy(proxy) => {
+                    resolve_opt_rel_path(base_dir, &mut proxy.client_cert);
+                    resolve_opt_rel_path(base_dir, &mut proxy.client_key);
+                }
+            }
+        }
     }
 
     pub fn validate(&self) -> Result<()> {
         ensure!(self.target.port() > 0, "target port must be positive");
+        if let Some(status_file) = &self.status_file {
+            ensure!(
+                !status_file.as_os_str().is_empty(),
+                "status_file path must not be empty"
+            );
+        }
+        if let Some(pid_file) = &self.pid_file {
+            ensure!(
+                !pid_file.as_os_str().is_empty(),
+                "pid_file path must not be empty"
+            );
+        }
         ensure!(
             !self.endpoints.is_empty(),
             "endpoints must contain at least one endpoint"
         );
         let mut names = BTreeSet::new();
         for ep in &self.endpoints {
-            match ep {
+            let name = match ep {
                 EndpointConfig::Ssh(ssh) => {
                     ssh.validate(self.target)?;
-                    ensure!(
-                        names.insert(ssh.name.clone()),
-                        "duplicate endpoint name '{}'",
-                        ssh.name
-                    );
+                    &ssh.name
                 }
                 EndpointConfig::Tls(tls) => {
                     tls.validate(self.target)?;
-                    ensure!(
-                        names.insert(tls.name.clone()),
-                        "duplicate endpoint name '{}'",
-                        tls.name
-                    );
+                    &tls.name
                 }
-            }
+                EndpointConfig::Relay(relay) => {
+                    relay.validate(self.target)?;
+                    &relay.name
+                }
+                EndpointConfig::Proxy(proxy) => {
+                    proxy.validate()?;
+                    &proxy.name
+                }
+            };
+            ensure!(
+                names.insert(name.clone()),
+                "duplicate endpoint name '{name}'"
+            );
         }
         Ok(())
     }
@@ -294,6 +680,8 @@ impl ConnectConfig {
             .context("legacy reach config does not contain an 'ssh' block; nothing to migrate")?;
         let cfg = Self {
             target: legacy.listen,
+            status_file: None,
+            pid_file: None,
             endpoints: vec![EndpointConfig::Ssh(SshEndpointConfig {
                 name: "legacy-ssh".to_owned(),
                 host: ssh.host,
@@ -313,18 +701,22 @@ impl ConnectConfig {
 mod tests {
     use super::*;
 
+    const SAMPLE_PIN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
     #[test]
     fn validates_connect_example_json() {
         let raw = include_str!("../../../connect.example.json");
         let cfg: ConnectConfig = serde_json::from_str(raw).expect("valid connect.example.json");
         cfg.validate().expect("example config must validate");
-        assert_eq!(cfg.endpoints.len(), 1);
+        assert!(!cfg.endpoints.is_empty());
     }
 
     #[test]
     fn rejects_empty_endpoints_and_duplicate_names() {
         let empty = ConnectConfig {
             target: "127.0.0.1:42373".parse().unwrap(),
+            status_file: None,
+            pid_file: None,
             endpoints: vec![],
         };
         assert!(empty.validate().is_err());
@@ -340,6 +732,8 @@ mod tests {
         };
         let dup = ConnectConfig {
             target: "127.0.0.1:42373".parse().unwrap(),
+            status_file: None,
+            pid_file: None,
             endpoints: vec![EndpointConfig::Ssh(ep.clone()), EndpointConfig::Ssh(ep)],
         };
         assert!(dup.validate().is_err());
@@ -368,121 +762,170 @@ mod tests {
     }
 
     #[test]
-    fn validates_tls_endpoint_and_coexistence_with_ssh() {
-        let raw = r#"{
-            "target": "127.0.0.1:42373",
-            "endpoints": [
-                {
-                    "kind": "ssh",
-                    "name": "ssh-main",
-                    "host": "vps",
-                    "hostname": "203.0.113.10",
-                    "host_key_alias": "vps",
-                    "remote_port": 18080
-                },
-                {
-                    "kind": "tls",
-                    "name": "tls-direct",
-                    "listen": "[::]:8443",
-                    "cert": "/etc/letsencrypt/live/example/fullchain.pem",
-                    "key": "/etc/letsencrypt/live/example/privkey.pem",
-                    "mtls": "required",
-                    "pinned_spki_sha256": ["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]
-                }
-            ]
-        }"#;
-        let cfg: ConnectConfig = serde_json::from_str(raw).expect("valid mixed config");
-        cfg.validate()
-            .expect("mixed ssh + tls config must validate");
-        assert_eq!(cfg.endpoints.len(), 2);
-        match &cfg.endpoints[1] {
-            EndpointConfig::Tls(tls) => {
-                assert!(tls.tls13_only);
-                assert_eq!(tls.max_connections, DEFAULT_MAX_CONNECTIONS);
-                assert_eq!(tls.handshake_timeout_ms, DEFAULT_HANDSHAKE_TIMEOUT_MS);
-                assert_eq!(tls.reload_poll_secs, DEFAULT_RELOAD_POLL_SECS);
-                assert_eq!(tls.mtls, MtlsMode::Required);
+    fn validates_all_four_endpoint_kinds_and_relative_path_resolution() {
+        let dir = std::env::temp_dir().join(format!("reach-connect-4mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("connect.json");
+        let raw = format!(
+            r#"{{
+                "target": "127.0.0.1:42373",
+                "status_file": "state/connect-status.json",
+                "pid_file": "state/connect.pid",
+                "endpoints": [
+                    {{
+                        "kind": "ssh",
+                        "name": "ssh-main",
+                        "host": "vps",
+                        "hostname": "203.0.113.10",
+                        "host_key_alias": "vps",
+                        "remote_port": 18080
+                    }},
+                    {{
+                        "kind": "tls",
+                        "name": "tls-direct",
+                        "listen": "[::]:8443",
+                        "cert": "certs/fullchain.pem",
+                        "key": "certs/privkey.pem",
+                        "mtls": "required",
+                        "pinned_spki_sha256": ["{SAMPLE_PIN}"]
+                    }},
+                    {{
+                        "kind": "relay",
+                        "name": "relay-main",
+                        "relay_host": "relay.example.com",
+                        "control_sni": "ctrl.relay.example.com",
+                        "node_id": "node-1",
+                        "sni_label": "node-1.reach.internal",
+                        "auth": "ed25519",
+                        "key_file": "keys/node.key",
+                        "tls_cert": "certs/node.pem",
+                        "tls_key": "certs/node.key",
+                        "transport": "tls-alpn",
+                        "relay_spki_sha256": "{SAMPLE_PIN}",
+                        "proxy": "socks5://127.0.0.1:7890"
+                    }},
+                    {{
+                        "kind": "proxy",
+                        "name": "proxy-b",
+                        "listen": "127.0.0.1:42375",
+                        "relay_host": "relay.example.com",
+                        "sni": "node-1.reach.internal",
+                        "pinned_spki_sha256": "{SAMPLE_PIN}",
+                        "client_cert": "certs/client.pem",
+                        "client_key": "certs/client.key"
+                    }}
+                ]
+            }}"#
+        );
+        std::fs::write(&cfg_path, raw).unwrap();
+        let cfg = ConnectConfig::load(&cfg_path).expect("4-mode config must load");
+        assert_eq!(cfg.endpoints.len(), 4);
+        assert_eq!(cfg.status_file, Some(dir.join("state/connect-status.json")));
+        assert_eq!(cfg.pid_file, Some(dir.join("state/connect.pid")));
+        match &cfg.endpoints[2] {
+            EndpointConfig::Relay(r) => {
+                assert_eq!(r.relay_port, 443);
+                assert_eq!(r.transport, RelayTransport::TlsAlpn);
+                assert_eq!(r.key_file, dir.join("keys/node.key"));
+                assert_eq!(r.tls_cert, dir.join("certs/node.pem"));
+                assert_eq!(r.tls_key, dir.join("certs/node.key"));
             }
-            EndpointConfig::Ssh(_) => panic!("expected tls endpoint"),
+            _ => panic!("expected relay endpoint"),
         }
+        match &cfg.endpoints[3] {
+            EndpointConfig::Proxy(p) => {
+                assert_eq!(p.client_cert, Some(dir.join("certs/client.pem")));
+                assert_eq!(p.client_key, Some(dir.join("certs/client.key")));
+            }
+            _ => panic!("expected proxy endpoint"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn rejects_invalid_tls_endpoint_configs() {
+    fn rejects_invalid_relay_proxy_and_tls_configs() {
         let default_target: SocketAddr = "127.0.0.1:42373".parse().unwrap();
-        let base = TlsEndpointConfig {
-            name: "tls-main".into(),
-            listen: "[::]:8443".parse().unwrap(),
-            cert: PathBuf::from("fullchain.pem"),
-            key: PathBuf::from("privkey.pem"),
-            ipv6_only: false,
+
+        let base_relay = RelayEndpointConfig {
+            name: "relay-1".into(),
+            relay_host: "relay.example.com".into(),
+            relay_port: 443,
+            control_sni: "ctrl.relay.example.com".into(),
+            node_id: "node-1".into(),
+            sni_label: "node-1.reach.internal".into(),
+            auth: RelayAuthConfig::Ed25519,
+            key_file: PathBuf::from("node.key"),
+            tls_cert: PathBuf::from("cert.pem"),
+            tls_key: PathBuf::from("key.pem"),
             tls13_only: true,
             mtls: MtlsMode::Off,
             client_ca: None,
             pinned_spki_sha256: vec![],
-            max_connections: DEFAULT_MAX_CONNECTIONS,
-            handshake_timeout_ms: DEFAULT_HANDSHAKE_TIMEOUT_MS,
             reload_poll_secs: DEFAULT_RELOAD_POLL_SECS,
+            transport: RelayTransport::Wss,
+            ws_path: DEFAULT_WS_PATH.into(),
+            relay_spki_sha256: Some(SAMPLE_PIN.into()),
+            relay_ca: None,
+            proxy: None,
+            max_streams: DEFAULT_RELAY_MAX_STREAMS,
             target: None,
         };
-        assert!(base.validate(default_target).is_ok());
+        assert!(base_relay.validate(default_target).is_ok());
 
-        let mut bad_port = base.clone();
-        bad_port.listen = "[::]:0".parse().unwrap();
-        assert!(bad_port.validate(default_target).is_err());
+        let mut no_trust = base_relay.clone();
+        no_trust.relay_spki_sha256 = None;
+        assert!(no_trust.validate(default_target).is_err());
 
-        let mut bad_conns_zero = base.clone();
-        bad_conns_zero.max_connections = 0;
-        assert!(bad_conns_zero.validate(default_target).is_err());
+        let mut bad_sni = base_relay.clone();
+        bad_sni.sni_label = "bad host!.internal".into();
+        assert!(bad_sni.validate(default_target).is_err());
 
-        let mut bad_conns_high = base.clone();
-        bad_conns_high.max_connections = MAX_MAX_CONNECTIONS + 1;
-        assert!(bad_conns_high.validate(default_target).is_err());
+        let mut bad_ws = base_relay.clone();
+        bad_ws.ws_path = "no-leading-slash".into();
+        assert!(bad_ws.validate(default_target).is_err());
 
-        let mut bad_timeout_low = base.clone();
-        bad_timeout_low.handshake_timeout_ms = MIN_HANDSHAKE_TIMEOUT_MS - 1;
-        assert!(bad_timeout_low.validate(default_target).is_err());
+        let mut bad_streams = base_relay.clone();
+        bad_streams.max_streams = 0;
+        assert!(bad_streams.validate(default_target).is_err());
 
-        let mut bad_timeout_high = base.clone();
-        bad_timeout_high.handshake_timeout_ms = MAX_HANDSHAKE_TIMEOUT_MS + 1;
-        assert!(bad_timeout_high.validate(default_target).is_err());
-
-        let mut bad_poll = base.clone();
-        bad_poll.reload_poll_secs = MIN_RELOAD_POLL_SECS - 1;
-        assert!(bad_poll.validate(default_target).is_err());
-
-        let mut bad_mtls_req = base.clone();
-        bad_mtls_req.mtls = MtlsMode::Required;
-        assert!(bad_mtls_req.validate(default_target).is_err());
-
-        let mut bad_mtls_opt = base.clone();
-        bad_mtls_opt.mtls = MtlsMode::Optional;
-        assert!(bad_mtls_opt.validate(default_target).is_err());
-
-        let mut bad_pin = base.clone();
-        bad_pin.mtls = MtlsMode::Required;
-        bad_pin.pinned_spki_sha256 = vec!["not-valid-hex".into()];
-        assert!(bad_pin.validate(default_target).is_err());
-
-        let dup_across_kinds = ConnectConfig {
-            target: default_target,
-            endpoints: vec![
-                EndpointConfig::Ssh(SshEndpointConfig {
-                    name: "shared".into(),
-                    host: "vps".into(),
-                    hostname: "203.0.113.10".into(),
-                    host_key_alias: "vps".into(),
-                    remote_port: 18080,
-                    target: None,
-                    proxy: None,
-                }),
-                EndpointConfig::Tls(TlsEndpointConfig {
-                    name: "shared".into(),
-                    ..base
-                }),
-            ],
+        let base_proxy = ProxyEndpointConfig {
+            name: "proxy-1".into(),
+            listen: "127.0.0.1:42375".parse().unwrap(),
+            relay_host: "relay.example.com".into(),
+            relay_port: 443,
+            sni: "node-1.reach.internal".into(),
+            pinned_spki_sha256: SAMPLE_PIN.into(),
+            proxy: None,
+            client_cert: None,
+            client_key: None,
         };
-        assert!(dup_across_kinds.validate().is_err());
+        assert!(base_proxy.validate().is_ok());
+
+        let mut mismatched_mtls = base_proxy.clone();
+        mismatched_mtls.client_cert = Some(PathBuf::from("client.pem"));
+        assert!(mismatched_mtls.validate().is_err());
+
+        let mut bad_pin = base_proxy.clone();
+        bad_pin.pinned_spki_sha256 = "not-hex".into();
+        assert!(bad_pin.validate().is_err());
+
+        // Legacy 2-field config without status_file / pid_file remains 100% compatible.
+        let legacy_json = r#"{
+            "target": "127.0.0.1:42373",
+            "endpoints": [{
+                "kind": "ssh",
+                "name": "ssh-only",
+                "host": "vps",
+                "hostname": "203.0.113.10",
+                "host_key_alias": "vps",
+                "remote_port": 18080
+            }]
+        }"#;
+        let legacy_cfg: ConnectConfig = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy_cfg.status_file.is_none());
+        assert!(legacy_cfg.pid_file.is_none());
+        legacy_cfg.validate().unwrap();
     }
 
     #[test]

@@ -229,6 +229,9 @@ pub struct Config {
     pub tool_surface: ToolSurface,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_label: Option<String>,
+    /// Optional path to `reach-connect` status snapshot JSON (auto-probes `state_dir/connect-status.json` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_status_file: Option<PathBuf>,
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -393,6 +396,13 @@ impl Config {
             ensure!(
                 p.is_absolute(),
                 "protected_paths entry must be absolute: {}",
+                p.display()
+            );
+        }
+        if let Some(p) = &self.connect_status_file {
+            ensure!(
+                p.is_absolute(),
+                "connect_status_file must be absolute: {}",
                 p.display()
             );
         }

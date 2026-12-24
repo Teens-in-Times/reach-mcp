@@ -50,6 +50,7 @@ pub(crate) fn cmd_init(
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
+        connect_status_file: None,
     };
     if let Some(admin) = &c.admin {
         reach_core::admin::prepare(&admin.tickets_file)?;

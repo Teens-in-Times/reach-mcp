@@ -571,6 +571,7 @@ async fn restricted_credential_cwd_outside_root_and_protected_is_denied_over_htt
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
+        connect_status_file: None,
     };
     let hand = Hand::open(config).unwrap();
     let f = Fixture {

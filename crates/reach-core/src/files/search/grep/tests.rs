@@ -29,6 +29,7 @@ fn grep_with_context_flushes_pending_matches_when_global_max_hit() {
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
+        connect_status_file: None,
     };
     let mut principal = Principal::full("tester");
     principal.path_mode = PathMode::Allow;
@@ -92,6 +93,7 @@ fn grep_char_class_range_spanning_newline_has_no_false_positive() {
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
+        connect_status_file: None,
     };
     let mut principal = Principal::full("tester");
     principal.path_mode = PathMode::Allow;
@@ -145,6 +147,7 @@ fn grep_include_symbols_respects_byte_budget() {
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
+        connect_status_file: None,
     };
     let mut principal = Principal::full("tester");
     principal.path_mode = PathMode::Allow;

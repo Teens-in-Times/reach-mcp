@@ -531,6 +531,7 @@ mod tests {
             mode: Default::default(),
             tool_surface: Default::default(),
             host_label: None,
+            connect_status_file: None,
         };
         let hand: Arc<dyn CodeModeHost> = Arc::new(crate::engine::Hand::open(cfg).unwrap());
         let (writer_tx, _writer_rx) = tokio_mpsc::channel(4);

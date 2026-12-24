@@ -20,6 +20,7 @@ fn test_policy(dir: &Path) -> Policy {
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
+        connect_status_file: None,
     };
     let base = BasePolicy::new(&cfg).unwrap();
     let mut p = Principal::full("t");

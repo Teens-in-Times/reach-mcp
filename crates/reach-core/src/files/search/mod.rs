@@ -449,6 +449,7 @@ mod tests {
             mode: Default::default(),
             tool_surface: Default::default(),
             host_label: None,
+            connect_status_file: None,
         };
         let mut p = Principal::full("tester");
         p.path_mode = PathMode::Allow;
@@ -513,6 +514,7 @@ mod tests {
             mode: Default::default(),
             tool_surface: Default::default(),
             host_label: None,
+            connect_status_file: None,
         };
         let mut p = Principal::full("tester");
         p.path_mode = PathMode::Allow;

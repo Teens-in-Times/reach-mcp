@@ -515,6 +515,7 @@ fn v072_search_read_edit_cache_and_batch_fixes() {
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
+        connect_status_file: None,
     };
     let principal = crate::auth::Principal {
         credential_id: "c1".into(),

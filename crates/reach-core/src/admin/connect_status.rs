@@ -1,0 +1,78 @@
+//! Read-only reader for `reach-connect` status snapshot files surfaced in `/api/state`.
+//!
+//! Strictly decoupled from `reach-connect` (zero crate dependency): parses a bounded
+//! (`<= 64 KiB`) JSON snapshot and degrades to `None` on absence, corruption, or I/O error
+//! so `/api/state` never fails.
+
+use crate::{auth, config::Config};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{fs, io::Read as _};
+
+const MAX_CONNECT_STATUS_BYTES: u64 = 64 * 1024;
+const CONNECT_STATUS_STALE_SECS: u64 = 60;
+const EXPECTED_SCHEMA_VERSION: u32 = 1;
+const MAX_ENDPOINTS: usize = 64;
+
+#[derive(Deserialize, Serialize)]
+struct RawConnectEndpoint {
+    name: String,
+    kind: String,
+    state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+    #[serde(default)]
+    reconnects: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    connected_since_unix: Option<u64>,
+    #[serde(default)]
+    updated_at_unix: u64,
+}
+
+#[derive(Deserialize)]
+struct RawConnectSnapshot {
+    version: u32,
+    pid: u32,
+    updated_at_unix: u64,
+    target: String,
+    #[serde(default)]
+    endpoints: Vec<RawConnectEndpoint>,
+}
+
+pub(super) fn read_connect_status(config: &Config) -> Option<Value> {
+    let path = config
+        .connect_status_file
+        .clone()
+        .unwrap_or_else(|| config.state_dir.join("connect-status.json"));
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_CONNECT_STATUS_BYTES {
+        return None;
+    }
+    let file = fs::File::open(&path).ok()?;
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(MAX_CONNECT_STATUS_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if (bytes.len() as u64) > MAX_CONNECT_STATUS_BYTES {
+        return None;
+    }
+    let mut parsed: RawConnectSnapshot = serde_json::from_slice(&bytes).ok()?;
+    if parsed.version != EXPECTED_SCHEMA_VERSION {
+        return None;
+    }
+    if parsed.endpoints.len() > MAX_ENDPOINTS {
+        parsed.endpoints.truncate(MAX_ENDPOINTS);
+    }
+    let now_s = auth::now();
+    let age_secs = now_s.saturating_sub(parsed.updated_at_unix);
+    let stale = age_secs > CONNECT_STATUS_STALE_SECS;
+    Some(json!({
+        "version": parsed.version,
+        "pid": parsed.pid,
+        "updated_at_unix": parsed.updated_at_unix,
+        "age_secs": age_secs,
+        "stale": stale,
+        "target": parsed.target,
+        "endpoints": parsed.endpoints,
+    }))
+}

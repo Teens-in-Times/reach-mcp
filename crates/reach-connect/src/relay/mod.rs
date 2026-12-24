@@ -35,10 +35,12 @@ use crate::{
 pub const RELAY_ALPN: &[u8] = b"reach-relay-v1";
 
 /// Control-plane transport framing mode between host (`reach-connect relay`) and `reach-relay`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum RelayTransport {
     #[default]
+    #[serde(rename = "wss")]
     Wss,
+    #[serde(rename = "tls-alpn", alias = "alpn")]
     TlsAlpn,
 }
 

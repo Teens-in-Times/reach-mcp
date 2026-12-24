@@ -285,3 +285,7 @@ textarea { resize: vertical; line-height: 1.6; }
 }
 
 [hidden] { display: none !important; }
+
+/* Connector status */
+.connect-stale { color: var(--danger); font-weight: 600; }
+.task.connect-ep { grid-template-columns: minmax(140px, 220px) minmax(180px, 1fr) 110px; }

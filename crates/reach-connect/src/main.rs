@@ -1,33 +1,30 @@
-//! `reach-connect` CLI entrypoint: `run`, `ssh`, `tls`, `relay`, `proxy`, `check`, and hidden `__dial`.
+//! `reach-connect` CLI entrypoint: `run`, `serve`, `stop`, `status`, `keygen`, `fingerprint`,
+//! `ssh`, `tls`, `relay`, `proxy`, `check`, and hidden `__dial`.
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
+mod runner;
+
 use reach_connect::{
-    config::{ConnectConfig, EndpointConfig, SshEndpointConfig, TlsEndpointConfig},
-    crypto::decode_sha256_hex,
-    dialer::{Dialer, OutboundDialer, ProxyConfig},
-    forward::copy_split_stdio,
-    relay::{
-        RelayTransport,
-        host::{RelayHostConfig, run_relay_host},
-        proto::AuthAlgorithm,
-        proxy::{ProxyClientConfig, run_proxy_client_on_listener},
-        ws::DEFAULT_WS_PATH,
+    config::{
+        ConnectConfig, EndpointConfig, ProxyEndpointConfig, RelayAuthConfig, RelayEndpointConfig,
+        SshEndpointConfig, TlsEndpointConfig,
     },
-    ssh::{PROXY_ENV_VAR, run_ssh_tunnel},
-    status::ConnectStatus,
+    daemon::{cmd_serve_background, cmd_status, cmd_stop, resolve_pid_file},
+    keygen::{
+        DEFAULT_SELF_SIGNED_DAYS, fingerprint_cert_file, generate_ed25519_keypair, generate_psk,
+        generate_self_signed_cert,
+    },
+    relay::{RelayTransport, ws::DEFAULT_WS_PATH},
+    ssh::PROXY_ENV_VAR,
     tls::{
         cert::DEFAULT_RELOAD_POLL_SECS,
-        listener::{
-            DEFAULT_HANDSHAKE_TIMEOUT_MS, DEFAULT_MAX_CONNECTIONS, prepare_tls_endpoint,
-            run_prepared_tls_endpoint,
-        },
-        mtls::{MtlsConfig, MtlsMode},
-        server::{TlsServerConfig, TlsStreamAcceptor},
+        listener::{DEFAULT_HANDSHAKE_TIMEOUT_MS, DEFAULT_MAX_CONNECTIONS},
+        mtls::MtlsMode,
     },
 };
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
-use tokio_util::sync::CancellationToken;
+use runner::{parse_auth_algorithm, run_dial, run_endpoints};
+use std::{net::SocketAddr, path::PathBuf};
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum CliMtlsMode {
@@ -58,11 +55,77 @@ struct Args {
 }
 
 #[derive(Subcommand)]
+enum KeygenCommand {
+    /// Generate an Ed25519 PKCS#8 private key (`0600`) and optional hex public key.
+    Ed25519 {
+        #[arg(long = "out-key")]
+        out_key: PathBuf,
+        #[arg(long = "out-pub")]
+        out_pub: Option<PathBuf>,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Generate a 32-byte random hex PSK (`0600`) for HMAC-SHA256 relay authentication.
+    Psk {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Generate a pure-Rust RFC 5280 X.509 v3 Ed25519 self-signed certificate and private key PEM.
+    SelfSigned {
+        #[arg(long)]
+        san: String,
+        #[arg(long = "out-cert")]
+        out_cert: PathBuf,
+        #[arg(long = "out-key")]
+        out_key: PathBuf,
+        #[arg(long, default_value_t = DEFAULT_SELF_SIGNED_DAYS)]
+        days: u32,
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Supervise all endpoints declared in a connect.json file.
     Run {
         #[arg(long)]
         config: PathBuf,
+        #[arg(long = "status-file")]
+        status_file: Option<PathBuf>,
+    },
+    /// Run as a managed foreground or detached background daemon using connect.json.
+    Serve {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        background: bool,
+        #[arg(long = "status-file")]
+        status_file: Option<PathBuf>,
+    },
+    /// Stop a background reach-connect daemon referenced by connect.json / pid_file.
+    Stop {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Output JSON daemon liveness and endpoint status snapshot for connect.json.
+    Status {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long = "status-file")]
+        status_file: Option<PathBuf>,
+    },
+    /// Generate Ed25519 keys, PSKs, or self-signed X.509 v3 certificates without OpenSSL.
+    Keygen {
+        #[command(subcommand)]
+        action: KeygenCommand,
+    },
+    /// Print the 64-char lowercase SPKI SHA-256 hex fingerprint of a PEM leaf certificate.
+    Fingerprint {
+        #[arg(long)]
+        cert: PathBuf,
     },
     /// Run a single ad-hoc SSH -R reverse tunnel without writing a config file.
     Ssh {
@@ -191,96 +254,39 @@ enum Command {
     },
 }
 
-async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = sigterm.recv() => {}
-            }
-        } else {
-            let _ = tokio::signal::ctrl_c().await;
+fn run_keygen(action: KeygenCommand) -> Result<()> {
+    match action {
+        KeygenCommand::Ed25519 {
+            out_key,
+            out_pub,
+            force,
+        } => {
+            let res = generate_ed25519_keypair(&out_key, out_pub.as_deref(), force)?;
+            println!("public_key_hex: {}", res.public_key_hex);
+            println!("tenants.json snippet:\n{}", res.tenants_snippet);
+            Ok(())
         }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
-}
-
-async fn run_endpoints(cfg: ConnectConfig) -> Result<()> {
-    let stop = CancellationToken::new();
-    let mut prepared_tls = Vec::new();
-    let mut ssh_endpoints = Vec::new();
-
-    // Prepare all TLS endpoints before spawning so certificate/key/bind errors fail fast.
-    for ep in cfg.endpoints {
-        match ep {
-            EndpointConfig::Ssh(ssh) => ssh_endpoints.push(ssh),
-            EndpointConfig::Tls(tls) => {
-                let name = tls.name.clone();
-                let prepared = prepare_tls_endpoint(
-                    tls.to_server_config(),
-                    tls.to_listener_config(cfg.target),
-                )
-                .with_context(|| format!("failed to initialize TLS endpoint '{name}'"))?;
-                prepared_tls.push((name, prepared));
-            }
+        KeygenCommand::Psk { out, force } => {
+            let hex = generate_psk(&out, force)?;
+            println!(
+                "wrote 32-byte PSK to {} ({} hex chars)",
+                out.display(),
+                hex.len()
+            );
+            Ok(())
         }
-    }
-
-    let mut handles = Vec::with_capacity(ssh_endpoints.len() + prepared_tls.len());
-    for ssh in ssh_endpoints {
-        let status = ConnectStatus::new(ssh.name.clone(), true);
-        let ep_stop = stop.clone();
-        let target = cfg.target;
-        handles.push(tokio::spawn(async move {
-            run_ssh_tunnel(ssh, target, ep_stop, status).await;
-        }));
-    }
-    for (name, (listener, acceptor, listener_cfg)) in prepared_tls {
-        let status = ConnectStatus::new(name, true);
-        let ep_stop = stop.clone();
-        handles.push(tokio::spawn(async move {
-            run_prepared_tls_endpoint(listener, acceptor, listener_cfg, ep_stop, status).await;
-        }));
-    }
-
-    wait_for_shutdown_signal().await;
-    stop.cancel();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    for handle in handles {
-        let _ = tokio::time::timeout_at(deadline, handle).await;
-    }
-    Ok(())
-}
-
-async fn run_dial(proxy_arg: Option<String>, host: String, port: u16) -> Result<()> {
-    let proxy_raw = std::env::var(PROXY_ENV_VAR)
-        .ok()
-        .filter(|v| !v.is_empty())
-        .or(proxy_arg);
-    let proxy = proxy_raw
-        .as_deref()
-        .map(ProxyConfig::parse)
-        .transpose()
-        .context("invalid proxy configuration for __dial")?;
-    let dialer = Dialer::from_proxy(proxy);
-    let stream = dialer.dial(&host, port).await?;
-    let stop = CancellationToken::new();
-    copy_split_stdio(tokio::io::stdin(), tokio::io::stdout(), stream, &stop).await?;
-    Ok(())
-}
-
-fn parse_auth_algorithm(raw: &str) -> Result<AuthAlgorithm> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "ed25519" => Ok(AuthAlgorithm::Ed25519),
-        "hmac-sha256" | "hmac" | "psk" => Ok(AuthAlgorithm::HmacSha256),
-        other => anyhow::bail!(
-            "unsupported auth algorithm '{other}' (expected 'ed25519' or 'hmac-sha256')"
-        ),
+        KeygenCommand::SelfSigned {
+            san,
+            out_cert,
+            out_key,
+            days,
+            force,
+        } => {
+            let res = generate_self_signed_cert(&san, &out_cert, &out_key, days, force)?;
+            println!("san: {}", res.san);
+            println!("spki_sha256: {}", res.spki_sha256_hex);
+            Ok(())
+        }
     }
 }
 
@@ -302,9 +308,41 @@ fn main() -> Result<()> {
 
 async fn async_main(args: Args) -> Result<()> {
     match args.command {
-        Command::Run { config } => {
+        Command::Run {
+            config,
+            status_file,
+        } => {
             let cfg = ConnectConfig::load(&config)?;
-            run_endpoints(cfg).await
+            run_endpoints(cfg, status_file, None).await
+        }
+        Command::Serve {
+            config,
+            background,
+            status_file,
+        } => {
+            let cfg = ConnectConfig::load(&config)?;
+            if background {
+                return cmd_serve_background(&cfg, &config, status_file.as_deref());
+            }
+            let pid_file = resolve_pid_file(&cfg, &config);
+            run_endpoints(cfg, status_file, Some(pid_file)).await
+        }
+        Command::Stop { config } => {
+            let cfg = ConnectConfig::load(&config)?;
+            cmd_stop(&cfg, &config)
+        }
+        Command::Status {
+            config,
+            status_file,
+        } => {
+            let cfg = ConnectConfig::load(&config)?;
+            cmd_status(&cfg, &config, status_file.as_deref())
+        }
+        Command::Keygen { action } => run_keygen(action),
+        Command::Fingerprint { cert } => {
+            let fp = fingerprint_cert_file(&cert)?;
+            println!("{fp}");
+            Ok(())
         }
         Command::Ssh {
             target,
@@ -319,6 +357,8 @@ async fn async_main(args: Args) -> Result<()> {
                 proxy.or_else(|| std::env::var(PROXY_ENV_VAR).ok().filter(|v| !v.is_empty()));
             let cfg = ConnectConfig {
                 target,
+                status_file: None,
+                pid_file: None,
                 endpoints: vec![EndpointConfig::Ssh(SshEndpointConfig {
                     name,
                     host,
@@ -330,7 +370,7 @@ async fn async_main(args: Args) -> Result<()> {
                 })],
             };
             cfg.validate()?;
-            run_endpoints(cfg).await
+            run_endpoints(cfg, None, None).await
         }
         Command::Tls {
             target,
@@ -349,6 +389,8 @@ async fn async_main(args: Args) -> Result<()> {
         } => {
             let cfg = ConnectConfig {
                 target,
+                status_file: None,
+                pid_file: None,
                 endpoints: vec![EndpointConfig::Tls(TlsEndpointConfig {
                     name,
                     listen,
@@ -366,7 +408,7 @@ async fn async_main(args: Args) -> Result<()> {
                 })],
             };
             cfg.validate()?;
-            run_endpoints(cfg).await
+            run_endpoints(cfg, None, None).await
         }
         Command::Relay {
             target,
@@ -391,63 +433,45 @@ async fn async_main(args: Args) -> Result<()> {
             max_streams,
             name,
         } => {
-            let effective_proxy = proxy
-                .or_else(|| std::env::var(PROXY_ENV_VAR).ok().filter(|v| !v.is_empty()))
-                .as_deref()
-                .map(ProxyConfig::parse)
-                .transpose()
-                .context("invalid proxy configuration for relay")?;
-            let relay_spki_sha256 = relay_spki
-                .as_deref()
-                .map(decode_sha256_hex)
-                .transpose()
-                .context("invalid --relay-spki SHA-256 hex digest")?;
-            let auth_alg = parse_auth_algorithm(&auth)?;
-            let tls_server_cfg = TlsServerConfig {
-                cert_path: tls_cert,
-                key_path: tls_key,
-                tls13_only: !tls12,
-                mtls: MtlsConfig {
-                    mode: mtls.into(),
-                    client_ca_path: client_ca,
-                    pinned_spki_sha256: pin_spki,
-                },
-                reload_poll_secs,
-            };
-            let acceptor = Arc::new(TlsStreamAcceptor::new(tls_server_cfg)?);
-            let cfg = RelayHostConfig {
-                relay_host,
-                relay_port,
-                control_sni,
-                node_id,
-                sni_label,
-                auth_alg,
-                key_file,
-                transport,
-                ws_path: DEFAULT_WS_PATH.to_owned(),
-                relay_spki_sha256,
-                relay_ca_cert: relay_ca,
-                proxy: effective_proxy,
-                target,
-                max_streams,
-            };
-            let stop = CancellationToken::new();
-            let reloader = acceptor.spawn_reloader(stop.clone());
-            let status = ConnectStatus::new(name, true);
-            let task_stop = stop.clone();
-            let mut task =
-                tokio::spawn(async move { run_relay_host(cfg, acceptor, task_stop, status).await });
-            let run_result = tokio::select! {
-                res = &mut task => res?,
-                _ = wait_for_shutdown_signal() => {
-                    stop.cancel();
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
-                    Ok(())
+            let effective_proxy =
+                proxy.or_else(|| std::env::var(PROXY_ENV_VAR).ok().filter(|v| !v.is_empty()));
+            let auth_cfg = match parse_auth_algorithm(&auth)? {
+                reach_connect::relay::proto::AuthAlgorithm::Ed25519 => RelayAuthConfig::Ed25519,
+                reach_connect::relay::proto::AuthAlgorithm::HmacSha256 => {
+                    RelayAuthConfig::HmacSha256
                 }
             };
-            stop.cancel();
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), reloader).await;
-            run_result
+            let cfg = ConnectConfig {
+                target,
+                status_file: None,
+                pid_file: None,
+                endpoints: vec![EndpointConfig::Relay(RelayEndpointConfig {
+                    name,
+                    relay_host,
+                    relay_port,
+                    control_sni,
+                    node_id,
+                    sni_label,
+                    auth: auth_cfg,
+                    key_file,
+                    tls_cert,
+                    tls_key,
+                    tls13_only: !tls12,
+                    mtls: mtls.into(),
+                    client_ca,
+                    pinned_spki_sha256: pin_spki,
+                    reload_poll_secs,
+                    transport,
+                    ws_path: DEFAULT_WS_PATH.to_owned(),
+                    relay_spki_sha256: relay_spki,
+                    relay_ca,
+                    proxy: effective_proxy,
+                    max_streams,
+                    target: None,
+                })],
+            };
+            cfg.validate()?;
+            run_endpoints(cfg, None, None).await
         }
         Command::Proxy {
             listen,
@@ -459,40 +483,26 @@ async fn async_main(args: Args) -> Result<()> {
             client_cert,
             client_key,
         } => {
-            let effective_proxy = proxy
-                .or_else(|| std::env::var(PROXY_ENV_VAR).ok().filter(|v| !v.is_empty()))
-                .as_deref()
-                .map(ProxyConfig::parse)
-                .transpose()
-                .context("invalid proxy configuration for proxy")?;
-            let pinned_spki_sha256 =
-                decode_sha256_hex(&pin_spki).context("invalid --pin-spki SHA-256 hex digest")?;
-            let cfg = ProxyClientConfig {
-                listen,
-                relay_host,
-                relay_port,
-                sni,
-                pinned_spki_sha256,
-                proxy: effective_proxy,
-                client_cert,
-                client_key,
+            let effective_proxy =
+                proxy.or_else(|| std::env::var(PROXY_ENV_VAR).ok().filter(|v| !v.is_empty()));
+            let cfg = ConnectConfig {
+                target: "127.0.0.1:42373".parse()?,
+                status_file: None,
+                pid_file: None,
+                endpoints: vec![EndpointConfig::Proxy(ProxyEndpointConfig {
+                    name: "proxy".to_owned(),
+                    listen,
+                    relay_host,
+                    relay_port,
+                    sni,
+                    pinned_spki_sha256: pin_spki,
+                    proxy: effective_proxy,
+                    client_cert,
+                    client_key,
+                })],
             };
-            let listener = tokio::net::TcpListener::bind(cfg.listen)
-                .await
-                .with_context(|| format!("failed to bind proxy listener on {}", cfg.listen))?;
-            let stop = CancellationToken::new();
-            let task_stop = stop.clone();
-            let mut task = tokio::spawn(async move {
-                run_proxy_client_on_listener(listener, cfg, task_stop).await
-            });
-            tokio::select! {
-                res = &mut task => res?,
-                _ = wait_for_shutdown_signal() => {
-                    stop.cancel();
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
-                    Ok(())
-                }
-            }
+            cfg.validate()?;
+            run_endpoints(cfg, None, None).await
         }
         Command::Check {
             config,
@@ -563,66 +573,63 @@ mod tests {
             }
             _ => panic!("expected Command::Tls"),
         }
+    }
 
-        let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let full = Args::try_parse_from([
+    #[test]
+    fn parses_serve_stop_status_keygen_and_fingerprint_subcommands() {
+        let serve = Args::try_parse_from([
             "reach-connect",
-            "tls",
-            "--target",
-            "127.0.0.1:40000",
-            "--listen",
-            "[::1]:9443",
-            "--cert",
-            "cert.pem",
-            "--key",
-            "key.pem",
-            "--ipv6-only",
-            "--tls12",
-            "--mtls",
-            "required",
-            "--client-ca",
-            "ca.pem",
-            "--pin-spki",
-            pin,
-            "--max-conns",
-            "64",
-            "--handshake-timeout-ms",
-            "5000",
-            "--reload-poll-secs",
-            "15",
-            "--name",
-            "prod-tls",
+            "serve",
+            "--config",
+            "connect.json",
+            "--background",
+            "--status-file",
+            "status.json",
         ])
-        .expect("full tls args");
-        match full.command {
-            Command::Tls {
-                target,
-                listen,
-                ipv6_only,
-                tls12,
-                mtls,
-                client_ca,
-                pin_spki,
-                max_conns,
-                handshake_timeout_ms,
-                reload_poll_secs,
-                name,
+        .expect("serve args");
+        assert!(matches!(
+            serve.command,
+            Command::Serve {
+                background: true,
+                status_file: Some(_),
                 ..
-            } => {
-                assert_eq!(target, "127.0.0.1:40000".parse::<SocketAddr>().unwrap());
-                assert_eq!(listen, "[::1]:9443".parse::<SocketAddr>().unwrap());
-                assert!(ipv6_only);
-                assert!(tls12);
-                assert_eq!(MtlsMode::from(mtls), MtlsMode::Required);
-                assert_eq!(client_ca, Some(PathBuf::from("ca.pem")));
-                assert_eq!(pin_spki, vec![pin.to_owned()]);
-                assert_eq!(max_conns, 64);
-                assert_eq!(handshake_timeout_ms, 5000);
-                assert_eq!(reload_poll_secs, 15);
-                assert_eq!(name, "prod-tls");
             }
-            _ => panic!("expected Command::Tls"),
-        }
+        ));
+
+        let stop = Args::try_parse_from(["reach-connect", "stop", "--config", "connect.json"])
+            .expect("stop args");
+        assert!(matches!(stop.command, Command::Stop { .. }));
+
+        let status = Args::try_parse_from(["reach-connect", "status", "--config", "connect.json"])
+            .expect("status args");
+        assert!(matches!(status.command, Command::Status { .. }));
+
+        let kg = Args::try_parse_from([
+            "reach-connect",
+            "keygen",
+            "self-signed",
+            "--san",
+            "node-1.reach.internal",
+            "--out-cert",
+            "cert.pem",
+            "--out-key",
+            "key.pem",
+        ])
+        .expect("keygen self-signed args");
+        assert!(matches!(
+            kg.command,
+            Command::Keygen {
+                action: KeygenCommand::SelfSigned {
+                    days: DEFAULT_SELF_SIGNED_DAYS,
+                    force: false,
+                    ..
+                }
+            }
+        ));
+
+        let fp = Args::try_parse_from(["reach-connect", "fingerprint", "--cert", "fullchain.pem"])
+            .expect("fingerprint args");
+        assert!(matches!(fp.command, Command::Fingerprint { .. }));
     }
 
     #[test]

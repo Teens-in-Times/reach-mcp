@@ -102,6 +102,7 @@ async fn http_default_cwd_four_tier_precedence_and_auto_inherit_fallback() {
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
+        connect_status_file: None,
     };
     let app = crate::http::router(Hand::open(config).unwrap(), CancellationToken::new());
 
@@ -258,6 +259,7 @@ async fn http_default_cwd_percent_encoding_and_400_validation() {
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
+        connect_status_file: None,
     };
     let app = crate::http::router(Hand::open(config).unwrap(), CancellationToken::new());
 
@@ -430,6 +432,7 @@ async fn http_default_cwd_fail_closed_and_zero_path_leakage() {
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
+        connect_status_file: None,
     };
     let app = crate::http::router(Hand::open(config).unwrap(), CancellationToken::new());
 
@@ -588,6 +591,7 @@ async fn http_default_cwd_multi_client_isolation_and_exec_nested_consistency() {
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
+        connect_status_file: None,
     };
     let app = crate::http::router(Hand::open(config).unwrap(), CancellationToken::new());
 

@@ -125,6 +125,63 @@ function renderTasks(s) {
   }
 }
 
+function renderConnect(s) {
+  const section = $('connect-section');
+  const meta = $('connect-meta');
+  const container = $('connect-endpoints');
+  if (!section || !meta || !container) return;
+
+  const c = s.connect;
+  if (!c || typeof c !== 'object') {
+    section.hidden = true;
+    meta.textContent = '';
+    meta.className = 'refresh-note';
+    container.replaceChildren();
+    return;
+  }
+
+  section.hidden = false;
+  const stale = Boolean(c.stale);
+  const ageText = typeof c.age_secs === 'number' ? `${c.age_secs}s 前更新` : '';
+  const pidText = typeof c.pid === 'number' ? `PID ${c.pid}` : '';
+  meta.textContent = [stale ? '快照已过期 (stale)' : '在线快照', pidText, ageText]
+    .filter(Boolean)
+    .join(' · ');
+  meta.className = stale ? 'refresh-note connect-stale' : 'refresh-note';
+
+  container.replaceChildren();
+  const endpoints = Array.isArray(c.endpoints) ? c.endpoints : [];
+  if (!endpoints.length) {
+    container.append(node('div', 'empty', '未配置任何连接器端点。'));
+    return;
+  }
+
+  for (const ep of endpoints) {
+    const row = node('div', 'task connect-ep');
+    const name = ep?.name ? String(ep.name) : 'endpoint';
+    const kind = ep?.kind ? String(ep.kind) : 'unknown';
+    const state = ep?.state ? String(ep.state) : 'unknown';
+    const reconnects = Number.isFinite(Number(ep?.reconnects)) ? Math.max(0, Math.floor(Number(ep.reconnects))) : 0;
+    const detail = ep?.detail ? String(ep.detail) : stale ? '状态快照超时未更新' : '运行正常';
+
+    row.append(node('span', 'task-tool', `${name} [${kind}]`));
+    const info = node('div');
+    info.append(
+      node('div', 'task-place', detail),
+      node('div', 'task-owner', `重连 ${reconnects} 次`)
+    );
+    const statusClass = stale
+      ? 'failed'
+      : state === 'connected'
+        ? 'running'
+        : state === 'stopped'
+          ? 'failed'
+          : '';
+    row.append(info, node('span', `status ${statusClass}`.trim(), state));
+    container.append(row);
+  }
+}
+
 function render(s) {
   snapshot = s;
   if (s.csrf) {
@@ -159,6 +216,7 @@ function render(s) {
   const liveKeys = s.clients.filter(c => !c.revoked && (!c.expires_at || c.expires_at > now));
   $('key-count').textContent = liveKeys.length;
 
+  renderConnect(s);
   renderClients(s, now);
   renderTerminals(s);
   renderTasks(s);

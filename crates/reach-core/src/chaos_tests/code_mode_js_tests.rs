@@ -255,6 +255,7 @@ mod v8_chaos {
                 mode: Default::default(),
                 tool_surface: Default::default(),
                 host_label: None,
+                connect_status_file: None,
             };
             let hand = Hand::open(cfg).expect("open hand");
             Self {

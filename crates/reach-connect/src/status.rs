@@ -5,10 +5,17 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::Notify;
 
 pub const TUNNEL_BACKOFF_MAX_SECS: u64 = 60;
 pub const TUNNEL_STABLE_SECS: u64 = 60;
 pub const TUNNEL_JITTER_MAX_PCT: u64 = 25;
+
+pub(crate) fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -25,48 +32,81 @@ pub struct EndpointSnapshot {
     pub last_error_kind: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connected_since_unix: Option<u64>,
+    pub updated_at_unix: u64,
     pub updated_ms: u64,
 }
 
 #[derive(Clone)]
-pub struct ConnectStatus(Arc<Mutex<EndpointSnapshot>>);
+pub struct ConnectStatus {
+    inner: Arc<Mutex<EndpointSnapshot>>,
+    notify: Option<Arc<Notify>>,
+}
 
 impl ConnectStatus {
     pub fn new(name: impl Into<String>, enabled: bool) -> Self {
-        Self(Arc::new(Mutex::new(EndpointSnapshot {
-            name: name.into(),
-            state: if enabled { "starting" } else { "disabled" },
-            attempts: 0,
-            last_error_kind: None,
-            last_error: None,
-            updated_ms: now_ms(),
-        })))
+        Self::new_inner(name, enabled, None)
+    }
+
+    pub fn with_notifier(name: impl Into<String>, enabled: bool, notify: Arc<Notify>) -> Self {
+        Self::new_inner(name, enabled, Some(notify))
+    }
+
+    fn new_inner(name: impl Into<String>, enabled: bool, notify: Option<Arc<Notify>>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(EndpointSnapshot {
+                name: name.into(),
+                state: if enabled { "starting" } else { "disabled" },
+                attempts: 0,
+                last_error_kind: None,
+                last_error: None,
+                connected_since_unix: None,
+                updated_at_unix: now_unix(),
+                updated_ms: now_ms(),
+            })),
+            notify,
+        }
     }
 
     pub fn snapshot(&self) -> EndpointSnapshot {
-        self.0
+        self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
 
     pub fn set(&self, state: &'static str, last_error: Option<String>, bump_attempt: bool) {
-        let mut s = self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        s.state = state;
-        if bump_attempt {
-            s.attempts += 1;
+        {
+            let mut s = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let now_s = now_unix();
+            s.state = state;
+            if bump_attempt {
+                s.attempts += 1;
+            }
+            if state == "connected" {
+                if s.connected_since_unix.is_none() {
+                    s.connected_since_unix = Some(now_s);
+                }
+            } else {
+                s.connected_since_unix = None;
+            }
+            if let Some(raw) = last_error {
+                s.last_error_kind = Some(classify_tunnel_error(&raw));
+                s.last_error = Some(sanitize_tunnel_error(&raw));
+            } else if state == "connected" {
+                s.last_error_kind = None;
+                s.last_error = None;
+            }
+            s.updated_at_unix = now_s;
+            s.updated_ms = now_ms();
         }
-        if let Some(raw) = last_error {
-            s.last_error_kind = Some(classify_tunnel_error(&raw));
-            s.last_error = Some(sanitize_tunnel_error(&raw));
-        } else if state == "connected" {
-            s.last_error_kind = None;
-            s.last_error = None;
+        if let Some(notify) = &self.notify {
+            notify.notify_one();
         }
-        s.updated_ms = now_ms();
     }
 }
 
@@ -138,6 +178,7 @@ mod tests {
         let snap = status.snapshot();
         assert_eq!(snap.name, "primary");
         assert_eq!(snap.attempts, 1);
+        assert_eq!(snap.connected_since_unix, None);
         assert_eq!(snap.last_error_kind, Some("other"));
         assert_eq!(
             snap.last_error.as_deref(),
@@ -146,7 +187,12 @@ mod tests {
 
         status.set("connected", None, false);
         let snap = status.snapshot();
+        assert!(snap.connected_since_unix.is_some());
         assert_eq!(snap.last_error_kind, None);
         assert_eq!(snap.last_error, None);
+
+        status.set("stopped", None, false);
+        let snap = status.snapshot();
+        assert_eq!(snap.connected_since_unix, None);
     }
 }

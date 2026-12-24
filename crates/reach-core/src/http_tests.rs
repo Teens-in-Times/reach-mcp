@@ -45,6 +45,7 @@ fn fixture(rate: u32) -> Fixture {
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
+        connect_status_file: None,
     };
     let hand = Hand::open(config).unwrap();
     Fixture {

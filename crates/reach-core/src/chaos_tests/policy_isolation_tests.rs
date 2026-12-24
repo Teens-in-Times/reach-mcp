@@ -52,6 +52,7 @@ pub(super) fn make_config(
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
+        connect_status_file: None,
     }
 }
 

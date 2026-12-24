@@ -1,5 +1,6 @@
 //! Optional local-only management. Browser login tickets are issued by the local
 //! OS user through the CLI; MCP credentials never authorize this listener.
+mod connect_status;
 mod credentials;
 mod metrics;
 mod rate_limit;
@@ -470,6 +471,12 @@ async fn state(State(admin): State<Admin>, request: Request) -> ApiResult {
             })
         })
         .collect();
+    let cfg_for_connect = admin.hand.config.clone();
+    let connect =
+        tokio::task::spawn_blocking(move || connect_status::read_connect_status(&cfg_for_connect))
+            .await
+            .ok()
+            .flatten();
     Ok(Json(json!({
         "name": "Reach",
         "version": env!("CARGO_PKG_VERSION"),
@@ -497,6 +504,7 @@ async fn state(State(admin): State<Admin>, request: Request) -> ApiResult {
         "clients": clients,
         "tasks": admin.hand.jobs.summaries(12),
         "terminals": terminals,
+        "connect": connect,
         "csrf": request.extensions().get::<String>()
     })))
 }

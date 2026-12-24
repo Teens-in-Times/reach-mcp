@@ -472,3 +472,164 @@ async fn metrics_ring_buffer_cap_and_strict_privacy_sentinels() {
     assert_eq!(friction.last().unwrap()["code"], "sentinel_tail");
     assert_eq!(friction.last().unwrap()["duration_ms"], 42_424);
 }
+
+#[tokio::test]
+async fn api_state_reads_connect_status_snapshot_and_degrades_safely() {
+    let f = fixture();
+    let (cookie, session, _csrf) = login(&f).await;
+
+    // 1. Missing status file -> connect: null, /api/state still 200.
+    let (s, state, _) = request(
+        &f,
+        "/api/state",
+        None,
+        Some(&cookie),
+        Some(&session),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert!(
+        state["connect"].is_null(),
+        "expected null when status file missing: {state}"
+    );
+
+    // 2. Fresh valid snapshot in auto-probed state_dir/connect-status.json -> stale: false.
+    let status_path = f.config.state_dir.join("connect-status.json");
+    let now_s = crate::auth::now();
+    std::fs::write(
+        &status_path,
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "pid": 4242,
+            "updated_at_unix": now_s,
+            "target": "127.0.0.1:42373",
+            "endpoints": [
+                {
+                    "name": "primary-ssh",
+                    "kind": "ssh",
+                    "state": "connected",
+                    "reconnects": 1,
+                    "connected_since_unix": now_s,
+                    "updated_at_unix": now_s
+                },
+                {
+                    "name": "relay-1",
+                    "kind": "relay",
+                    "state": "reconnecting",
+                    "detail": "connection refused",
+                    "reconnects": 3,
+                    "updated_at_unix": now_s
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (s, state, _) = request(
+        &f,
+        "/api/state",
+        None,
+        Some(&cookie),
+        Some(&session),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert_eq!(state["connect"]["version"], 1);
+    assert_eq!(state["connect"]["pid"], 4242);
+    assert_eq!(state["connect"]["stale"], false);
+    assert_eq!(state["connect"]["endpoints"].as_array().unwrap().len(), 2);
+    assert_eq!(state["connect"]["endpoints"][0]["name"], "primary-ssh");
+    assert_eq!(
+        state["connect"]["endpoints"][1]["detail"],
+        "connection refused"
+    );
+
+    // 3. Stale snapshot (> 60s old) -> stale: true.
+    let old_s = now_s.saturating_sub(120);
+    std::fs::write(
+        &status_path,
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "pid": 4242,
+            "updated_at_unix": old_s,
+            "target": "127.0.0.1:42373",
+            "endpoints": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let (s, state, _) = request(
+        &f,
+        "/api/state",
+        None,
+        Some(&cookie),
+        Some(&session),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert_eq!(state["connect"]["stale"], true);
+    assert!(state["connect"]["age_secs"].as_u64().unwrap() >= 60);
+
+    // 4. Corrupted JSON -> graceful degradation to connect: null without breaking /api/state.
+    std::fs::write(&status_path, b"{not-valid-json").unwrap();
+    let (s, state, _) = request(
+        &f,
+        "/api/state",
+        None,
+        Some(&cookie),
+        Some(&session),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert!(state["connect"].is_null());
+
+    // 5. Oversized file (> 64 KiB) -> graceful degradation to connect: null.
+    std::fs::write(&status_path, vec![b' '; 70 * 1024]).unwrap();
+    let (s, state, _) = request(
+        &f,
+        "/api/state",
+        None,
+        Some(&cookie),
+        Some(&session),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert!(state["connect"].is_null());
+
+    // 6. Wrong schema version -> graceful degradation to connect: null.
+    std::fs::write(
+        &status_path,
+        serde_json::json!({
+            "version": 99,
+            "pid": 1,
+            "updated_at_unix": crate::auth::now(),
+            "target": "127.0.0.1:42373",
+            "endpoints": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (s, state, _) = request(
+        &f,
+        "/api/state",
+        None,
+        Some(&cookie),
+        Some(&session),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert!(state["connect"].is_null());
+}

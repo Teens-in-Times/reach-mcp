@@ -1,5 +1,7 @@
 {
   "target": "127.0.0.1:42373",
+  "status_file": "connect-status.json",
+  "pid_file": "reach-connect.pid",
   "endpoints": [
     {
       "name": "primary-ssh",
@@ -9,6 +11,40 @@
       "host_key_alias": "YOUR_KNOWN_HOST_ENTRY",
       "remote_port": 18080,
       "proxy": "socks5://127.0.0.1:7890"
+    },
+    {
+      "name": "direct-tls",
+      "kind": "tls",
+      "listen": "[::]:8443",
+      "cert": "certs/fullchain.pem",
+      "key": "certs/privkey.pem",
+      "tls13_only": true,
+      "mtls": "off"
+    },
+    {
+      "name": "relay-host",
+      "kind": "relay",
+      "relay_host": "relay.example.com",
+      "relay_port": 443,
+      "control_sni": "ctrl.relay.example.com",
+      "node_id": "node-1",
+      "sni_label": "node-1.reach.internal",
+      "auth": "ed25519",
+      "key_file": "keys/node.key",
+      "tls_cert": "certs/fullchain.pem",
+      "tls_key": "certs/privkey.pem",
+      "transport": "wss",
+      "relay_spki_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "max_streams": 64
+    },
+    {
+      "name": "mode-b-proxy",
+      "kind": "proxy",
+      "listen": "127.0.0.1:42375",
+      "relay_host": "relay.example.com",
+      "relay_port": 443,
+      "sni": "node-1.reach.internal",
+      "pinned_spki_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
     }
   ]
 }

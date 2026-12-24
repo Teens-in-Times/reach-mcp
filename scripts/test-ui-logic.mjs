@@ -243,6 +243,9 @@ function createUISandbox({
     ["strong", "task-count"],
     ["strong", "terminal-count"],
     ["button", "new-client"],
+    ["section", "connect-section"],
+    ["span", "connect-meta"],
+    ["div", "connect-endpoints"],
     ["div", "clients"],
     ["div", "terminals"],
     ["div", "tasks"],
@@ -1444,4 +1447,97 @@ test("R1-E-2: resetPollState clears refreshing so post-relogin refresh executes 
   // Resolving stale request afterward must not corrupt state.
   resolveOld();
   await flushAsync();
+});
+
+test("v3.1 connect status: hides section when connect is null and renders multi-endpoint / stale / XSS safely", () => {
+  const ui = createUISandbox();
+  const baseState = {
+    os: "linux",
+    default_cwd: "/work",
+    local_mcp: "http://127.0.0.1:42373/mcp",
+    version: "3.0.0",
+    active_tasks: 0,
+    active_terminals: 0,
+    clients: [],
+    tasks: [],
+    terminals: [],
+  };
+
+  // 1. connect === null -> hidden and empty
+  ui.run(`render(${JSON.stringify({ ...baseState, connect: null })});`);
+  assert.equal(ui.byId.get("connect-section").hidden, true);
+  assert.equal(ui.byId.get("connect-endpoints").children.length, 0);
+  assert.equal(ui.htmlSinkCalls.length, 0);
+
+  // 2. Multi-endpoint online snapshot with XSS payloads
+  const xssName = '<img src=x onerror="alert(1)">';
+  const xssDetail = '<script>evil()</script> connection reset';
+  const liveSnap = {
+    ...baseState,
+    connect: {
+      version: 1,
+      pid: 4242,
+      updated_at_unix: 1700000000,
+      age_secs: 5,
+      stale: false,
+      target: "127.0.0.1:42373",
+      endpoints: [
+        { name: "hk-relay", kind: "relay", state: "connected", detail: null, reconnects: 1 },
+        { name: xssName, kind: "tls", state: "reconnecting", detail: xssDetail, reconnects: 7 },
+      ],
+    },
+  };
+  ui.run(`render(${JSON.stringify(liveSnap)});`);
+  assert.equal(ui.byId.get("connect-section").hidden, false);
+  assert.match(ui.byId.get("connect-meta").textContent, /在线快照.*PID 4242.*5s/);
+  assert.equal(ui.byId.get("connect-meta").className, "refresh-note");
+  const rows = ui.byId.get("connect-endpoints").children;
+  assert.equal(rows.length, 2);
+  const fullText = allText(ui.byId.get("connect-endpoints"));
+  assert.ok(fullText.includes("hk-relay [relay]"));
+  assert.ok(fullText.includes(`${xssName} [tls]`));
+  assert.ok(fullText.includes(xssDetail));
+  assert.ok(fullText.includes("重连 7 次"));
+  assert.equal(ui.htmlSinkCalls.length, 0, "renderConnect must never touch HTML sinks");
+
+  // 3. Stale snapshot marks warning class and stale text
+  const staleSnap = {
+    ...baseState,
+    connect: {
+      version: 1,
+      pid: 4242,
+      updated_at_unix: 1700000000,
+      age_secs: 185,
+      stale: true,
+      target: "127.0.0.1:42373",
+      endpoints: [
+        { name: "office-ssh", kind: "ssh", state: "connected", detail: null, reconnects: 0 },
+      ],
+    },
+  };
+  ui.run(`render(${JSON.stringify(staleSnap)});`);
+  assert.equal(ui.byId.get("connect-section").hidden, false);
+  assert.match(ui.byId.get("connect-meta").textContent, /stale/);
+  assert.ok(ui.byId.get("connect-meta").className.includes("connect-stale"));
+  assert.ok(allText(ui.byId.get("connect-endpoints")).includes("状态快照超时未更新"));
+  assert.equal(ui.htmlSinkCalls.length, 0);
+
+  // 4. Undefined connect / empty endpoints / XSS in kind & state
+  ui.run(`render(${JSON.stringify({ ...baseState })});`);
+  assert.equal(ui.byId.get("connect-section").hidden, true);
+  ui.run(`render(${JSON.stringify({
+    ...baseState,
+    connect: { version: 1, pid: 1, updated_at_unix: 1, age_secs: 0, stale: false, target: "127.0.0.1:42373", endpoints: [] },
+  })});`);
+  assert.equal(ui.byId.get("connect-section").hidden, false);
+  assert.ok(allText(ui.byId.get("connect-endpoints")).includes("未配置任何连接器端点"));
+  ui.run(`render(${JSON.stringify({
+    ...baseState,
+    connect: {
+      version: 1, pid: 1, updated_at_unix: 1, age_secs: 0, stale: false, target: "127.0.0.1:42373",
+      endpoints: [{ name: "ep", kind: "<svg/onload=alert(1)>", state: "<b onclick=x>", reconnects: -5 }],
+    },
+  })});`);
+  assert.ok(allText(ui.byId.get("connect-endpoints")).includes("重连 0 次"));
+  assert.equal(ui.htmlSinkCalls.length, 0);
 });

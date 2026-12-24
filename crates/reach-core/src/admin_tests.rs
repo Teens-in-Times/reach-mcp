@@ -59,6 +59,7 @@ fn fixture_with_login_limit(login_limit: Option<usize>) -> Fixture {
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
+        connect_status_file: None,
     };
     let hand = Hand::open(config.clone()).unwrap();
     let app = match login_limit {

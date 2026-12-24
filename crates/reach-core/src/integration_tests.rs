@@ -20,6 +20,7 @@ fn setup_with(shell: crate::ShellKind) -> (tempfile::TempDir, engine::Hand) {
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
+        connect_status_file: None,
         default_cwd: root.path().to_owned(),
         state_dir: root.path().join("state"),
         ssh: None,
@@ -381,6 +382,7 @@ async fn restricted_token_and_job_limits_execute_shell_cleanly() {
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
+        connect_status_file: None,
     };
     let hand = engine::Hand::open(config).unwrap();
     let out = hand

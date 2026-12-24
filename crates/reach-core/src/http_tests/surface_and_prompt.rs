@@ -53,6 +53,7 @@ async fn default_cwd_preference_matches_initialize_info_and_relative_read() {
             mode: Default::default(),
             tool_surface: Default::default(),
             host_label: None,
+            connect_status_file: None,
         };
         let hand = Hand::open(config).unwrap();
         let app = crate::http::router(hand, CancellationToken::new());
@@ -302,6 +303,7 @@ async fn http_per_client_prompt_mode_routing_precedence_and_validation() {
         mode: crate::ServerMode::Auto,
         tool_surface: Default::default(),
         host_label: Some("lab-win".into()),
+        connect_status_file: None,
     };
     let hand = Hand::open(config).unwrap();
     let app = crate::http::router(hand, CancellationToken::new());
@@ -546,6 +548,7 @@ async fn http_tool_surface_precedence_isolation_and_readonly_sandbox_enforcement
         mode: crate::ServerMode::Auto,
         tool_surface: crate::ToolSurface::Split,
         host_label: Some("lab-box".into()),
+        connect_status_file: None,
     };
     let hand = Hand::open(config).unwrap();
     let app = crate::http::router(hand, CancellationToken::new());
