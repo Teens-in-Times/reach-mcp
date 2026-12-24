@@ -499,6 +499,24 @@ fn send_result(scope: &mut v8::PinScope<'_, '_>, error_text: Option<String>) {
 mod test_support {
     use super::*;
 
+    struct SpawnCancelGuard {
+        armed: bool,
+        terminated: Arc<AtomicBool>,
+        handle: Arc<std::sync::Mutex<Option<v8::IsolateHandle>>>,
+    }
+
+    impl Drop for SpawnCancelGuard {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            self.terminated.store(true, Ordering::SeqCst);
+            if let Some(h) = crate::util::lock_or_recover(&self.handle).as_ref() {
+                h.terminate_execution();
+            }
+        }
+    }
+
     pub(crate) async fn spawn_runtime(
         spec: RuntimeSpec,
         terminated_flag: Arc<AtomicBool>,
@@ -506,12 +524,21 @@ mod test_support {
         event_tx: tokio::sync::mpsc::UnboundedSender<RuntimeEvent>,
     ) -> Result<(std_mpsc::Sender<RuntimeCommand>, v8::IsolateHandle), String> {
         use std::panic::{AssertUnwindSafe, catch_unwind};
+        let shared_handle: Arc<std::sync::Mutex<Option<v8::IsolateHandle>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let mut cancel_guard = SpawnCancelGuard {
+            armed: true,
+            terminated: Arc::clone(&terminated_flag),
+            handle: Arc::clone(&shared_handle),
+        };
         tokio::task::spawn_blocking(ensure_initialized)
             .await
             .map_err(|e| format!("V8 init task failed: {e}"))??;
         let (command_tx, command_rx) = std_mpsc::channel();
         let (handle_tx, handle_rx) = tokio::sync::oneshot::channel();
         let (mut handle_tx, mut spec) = (Some(handle_tx), Some(spec));
+        let worker_handle_slot = Arc::clone(&shared_handle);
+        let worker_terminated = Arc::clone(&terminated_flag);
         std::thread::Builder::new()
             .name("reach-v8-cell".to_string())
             .spawn(move || {
@@ -522,6 +549,13 @@ mod test_support {
                         Some(yield_queued),
                         command_rx,
                         |iso_handle| {
+                            {
+                                let mut slot = crate::util::lock_or_recover(&worker_handle_slot);
+                                *slot = Some(iso_handle.clone());
+                            }
+                            if worker_terminated.load(Ordering::Acquire) {
+                                return Err("spawn cancelled".to_string());
+                            }
                             let tx = handle_tx
                                 .take()
                                 .ok_or_else(|| "handle_tx taken".to_string())?;
@@ -540,6 +574,7 @@ mod test_support {
         let isolate_handle = handle_rx
             .await
             .map_err(|_| "V8 worker thread exited before initialization".to_string())?;
+        cancel_guard.armed = false;
         Ok((command_tx, isolate_handle))
     }
 }

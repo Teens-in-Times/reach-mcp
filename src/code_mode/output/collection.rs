@@ -405,8 +405,10 @@ impl HeadTailOutput {
             self.middle.combine(item.omission());
         }
         if let Some(suffix) = split_suffix {
-            self.tail
-                .push_front(RetainedItem::Gap(std::mem::take(&mut self.middle)));
+            if !self.middle.is_empty() {
+                self.tail
+                    .push_front(RetainedItem::Gap(std::mem::take(&mut self.middle)));
+            }
             self.tail.push_front(suffix);
             self.cursor = 0;
         }

@@ -388,7 +388,7 @@ impl GrepThread<'_> {
                 self.match_files_only(body, rel_path)
             } else {
                 let local_start = self.local.len();
-                let stopped = if job.context > 0 {
+                let mut stopped = if job.context > 0 {
                     self.scan_with_context(body, &rel_path)
                 } else if job.jump_safe {
                     self.scan_jump_safe(body, first_start, &rel_path)
@@ -412,7 +412,12 @@ impl GrepThread<'_> {
                     }
                     if extra_bytes > 0 {
                         self.local_bytes = self.local_bytes.saturating_add(extra_bytes);
-                        job.shared_bytes.fetch_add(extra_bytes, Ordering::Relaxed);
+                        let prev = job.shared_bytes.fetch_add(extra_bytes, Ordering::Relaxed);
+                        if self.local_bytes >= job.thread_byte_budget
+                            || prev.saturating_add(extra_bytes) >= job.global_byte_budget
+                        {
+                            stopped = true;
+                        }
                     }
                 }
                 if stopped {

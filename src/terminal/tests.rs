@@ -805,3 +805,38 @@ async fn proc_read_waits_briefly_for_exit_state_after_eof_on_fast_exit() {
     );
     assert_eq!(after.exit_code, Some(0));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_pty_normal_exit_eio_not_marked_interrupted() {
+    let d = tempfile::tempdir().unwrap();
+    let mgr = Terminals::open(d.path()).unwrap();
+    let open_args: ProcOpenArgs = serde_json::from_value(serde_json::json!({
+        "argv": ["sh", "-c", "echo ok; exit 0"],
+        "pty": true
+    }))
+    .unwrap();
+    let opened = mgr.create("owner1", d.path(), open_args).unwrap();
+    let rec = mgr
+        .read(
+            "owner1",
+            serde_json::from_value(serde_json::json!({
+                "id": opened.proc_id(),
+                "wait_ms": 5000
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rec.state,
+        State::Exited,
+        "PTY normal exit must be Exited, not Interrupted"
+    );
+    assert_eq!(rec.exit_code, Some(0));
+    assert!(
+        rec.error.is_none(),
+        "expected no error, got: {:?}",
+        rec.error
+    );
+}

@@ -11,6 +11,7 @@ impl Terminals {
         owner: &str,
         id: &str,
         wait_ms: Option<u64>,
+        max_stream_bytes: Option<usize>,
         ct: Option<&CancellationToken>,
     ) -> Result<ReadReceipt> {
         let s = self.get_live_or_expired(owner, id)?;
@@ -19,6 +20,14 @@ impl Terminals {
             (None, s.last_wait_screen_version())
         } else {
             (Some(s.last_wait_cursor.load(Ordering::Acquire)), None)
+        };
+        let limit = if is_pty {
+            None
+        } else {
+            max_stream_bytes.and_then(|b| {
+                let clamped = (b as u64).clamp(1, 65_536);
+                crate::types::Number::new(clamped)
+            })
         };
         let read_args = ProcReadArgs {
             id: id.to_owned(),
@@ -29,6 +38,7 @@ impl Terminals {
             view: Some(if is_pty { View::Screen } else { View::Stream }),
             cursor,
             since_screen,
+            limit,
             encoding: crate::types::OutputEncoding::Text,
             ..Default::default()
         };

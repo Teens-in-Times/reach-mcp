@@ -10,7 +10,6 @@ pub(super) struct Locked {
     pub(super) file: File,
     pub(super) path: PathBuf,
     pub(super) created: bool,
-    #[cfg(not(windows))]
     pub(super) deleted: bool,
     #[cfg(not(windows))]
     pub(super) orig_mode: Option<u32>,
@@ -140,7 +139,6 @@ impl Locked {
             file,
             path: change.path.clone(),
             created: change.before.is_none(),
-            #[cfg(not(windows))]
             deleted: false,
             #[cfg(not(windows))]
             orig_mode,
@@ -164,6 +162,7 @@ impl Locked {
         {
             let _ = strict;
             set_delete_disposition(&self.file, true)?;
+            self.deleted = true;
         }
         #[cfg(not(windows))]
         {
@@ -186,7 +185,11 @@ impl Locked {
         #[cfg(windows)]
         {
             let _ = strict;
+            if !self.deleted {
+                return Ok(());
+            }
             set_delete_disposition(&self.file, false)?;
+            self.deleted = false;
         }
         #[cfg(not(windows))]
         {

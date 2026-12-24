@@ -147,8 +147,8 @@ impl Context<'_> {
         quiet: bool,
         raw_ansi: bool,
     ) -> FormattedStreams {
-        let raw_stdout = String::from_utf8_lossy(&outcome.stdout_raw).into_owned();
-        let raw_stderr = String::from_utf8_lossy(&outcome.stderr_raw).into_owned();
+        let (raw_stdout, _) = crate::jobs::decode_text_bytes(&outcome.stdout_raw);
+        let (raw_stderr, _) = crate::jobs::decode_text_bytes(&outcome.stderr_raw);
 
         let mut stdout = if raw_ansi {
             raw_stdout.clone()

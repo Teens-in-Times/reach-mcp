@@ -844,3 +844,58 @@ fn non_utf8_unix_paths_do_not_collide_in_path_key_or_prefix() {
     assert!(!prefix1.contains(&k2));
     assert!(!prefix1.contains(&k_fffd));
 }
+
+#[cfg(unix)]
+#[test]
+fn denied_paths_symlink_retarget_not_stale_in_cache() {
+    let d = tempfile::tempdir().unwrap();
+    let dir_a = d.path().join("dir_a");
+    let dir_b = d.path().join("dir_b");
+    let state = d.path().join("state");
+    let auth = state.join("creds.json");
+    let link = d.path().join("secret_link");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(&auth, "{}").unwrap();
+    std::os::unix::fs::symlink(&dir_a, &link).unwrap();
+
+    let cfg = test_config(d.path(), &state, &auth);
+    let base = BasePolicy::new(&cfg).unwrap();
+    let mut p = crate::auth::Principal::full("p1");
+    p.path_mode = PathMode::Deny;
+    p.denied_paths = vec![link.clone()];
+    let pol1 = Policy::with_base(&base, &cfg, &p).unwrap();
+    assert!(pol1.check_canonical(&dir_a).is_err());
+
+    // Retarget symlink from dir_a to dir_b without invalidating root_cache.
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&dir_b, &link).unwrap();
+
+    let pol2 = Policy::with_base(&base, &cfg, &p).unwrap();
+    let err = pol2.check_canonical(&dir_b).unwrap_err();
+    assert_eq!(err.code, Code::PermissionDenied);
+}
+
+#[test]
+fn check_canonical_masks_out_of_root_not_a_directory_as_permission_denied() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("workspace");
+    let state = d.path().join("state");
+    let auth = state.join("creds.json");
+    let outside_file = d.path().join("outside.txt");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(&auth, "{}").unwrap();
+    std::fs::write(&outside_file, b"hello").unwrap();
+
+    let pol = test_policy(&root, &state, &auth);
+    let err = pol
+        .check_canonical(&outside_file.join("child"))
+        .unwrap_err();
+    assert_eq!(
+        err.code,
+        Code::PermissionDenied,
+        "out-of-root NotADirectory must not leak as Code::Io"
+    );
+}

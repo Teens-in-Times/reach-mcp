@@ -186,18 +186,18 @@ pub(crate) fn rollback_spill_commit(
     if let Some(bucket) = reg.buckets.get_mut(store_key) {
         let before = bucket.spills.len();
         bucket.spills.retain(|e| e.key != commit.key);
-        if bucket.spills.len() < before
+        let was_latest = bucket.spills.len() < before
             && commit
                 .key
                 .strip_prefix("_out_")
                 .and_then(|n| n.parse::<u64>().ok())
-                == Some(bucket.spill_seq)
-        {
+                == Some(bucket.spill_seq);
+        if was_latest {
             bucket.spill_seq = bucket.spill_seq.saturating_sub(1);
-        }
-        for old in commit.evicted.into_iter().rev() {
-            if bucket.spills.len() < MAX_SPILL_SLOTS {
-                bucket.spills.push_front(old);
+            for old in commit.evicted.into_iter().rev() {
+                if bucket.spills.len() < MAX_SPILL_SLOTS {
+                    bucket.spills.push_front(old);
+                }
             }
         }
     }

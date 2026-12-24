@@ -33,6 +33,7 @@ const OUTPUT_BATCH_MAX_BYTES: usize = 32 * 1024;
 
 #[derive(Default)]
 struct ActiveCellCtrl {
+    pending_cell_seq: Option<u64>,
     command_tx: Option<(u64, std_mpsc::Sender<RuntimeCommand>)>,
     isolate_handle: Option<v8::IsolateHandle>,
     terminated: Option<Arc<AtomicBool>>,
@@ -93,7 +94,14 @@ fn spawn_worker_stdin_thread(
                     &mut buf,
                     MAX_INIT_FRAME_BYTES,
                 ) {
-                    Ok(Some((msg @ ParentMsg::Init { .. }, _))) => {
+                    Ok(Some((msg @ ParentMsg::Init { cell_seq, .. }, _))) => {
+                        {
+                            let mut c = lock_or_recover(&in_ctrl);
+                            if c.shutdown {
+                                break;
+                            }
+                            c.pending_cell_seq = Some(cell_seq);
+                        }
                         if init_tx.send(msg).is_err() {
                             break;
                         }
@@ -384,6 +392,7 @@ fn await_cell_init(
         if c.shutdown {
             return Ok(None);
         }
+        c.pending_cell_seq = None;
         active_cell_seq.store(cell_seq, Ordering::Release);
         c.command_tx = Some((cell_seq, command_tx));
     }
@@ -444,6 +453,7 @@ pub fn run_worker() -> Result<()> {
 
         {
             let mut c = lock_or_recover(&ctrl);
+            c.pending_cell_seq = None;
             c.command_tx = None;
             c.isolate_handle = None;
             c.terminated = None;
@@ -472,13 +482,15 @@ pub fn run_worker() -> Result<()> {
 }
 
 fn apply_terminate_control(c: &mut ActiveCellCtrl, cell_seq: Option<u64>) -> bool {
-    if let Some(target_seq) = cell_seq
-        && !c
+    if let Some(target_seq) = cell_seq {
+        let matches_active = c
             .command_tx
             .as_ref()
-            .is_some_and(|(active_seq, _)| *active_seq == target_seq)
-    {
-        return false;
+            .is_some_and(|(active_seq, _)| *active_seq == target_seq);
+        let matches_pending = c.pending_cell_seq == Some(target_seq);
+        if !matches_active && !matches_pending {
+            return false;
+        }
     }
     c.shutdown = true;
     if let Some(f) = c.terminated.as_ref() {
@@ -502,6 +514,7 @@ mod terminate_control_tests {
         let (tx, rx) = std_mpsc::channel();
         let term = Arc::new(AtomicBool::new(false));
         let mut idle = ActiveCellCtrl {
+            pending_cell_seq: None,
             command_tx: None,
             isolate_handle: None,
             terminated: Some(Arc::clone(&term)),
@@ -522,6 +535,7 @@ mod terminate_control_tests {
         assert!(matches!(rx.try_recv(), Ok(RuntimeCommand::Terminate)));
 
         let mut global = ActiveCellCtrl {
+            pending_cell_seq: None,
             command_tx: None,
             isolate_handle: None,
             terminated: None,
@@ -529,5 +543,24 @@ mod terminate_control_tests {
         };
         assert!(apply_terminate_control(&mut global, None));
         assert!(global.shutdown);
+    }
+
+    #[test]
+    fn apply_terminate_control_matches_pending_init_cell_seq() {
+        let term = Arc::new(AtomicBool::new(false));
+        let mut pending = ActiveCellCtrl {
+            pending_cell_seq: Some(42),
+            command_tx: None,
+            isolate_handle: None,
+            terminated: Some(Arc::clone(&term)),
+            shutdown: false,
+        };
+        assert!(!apply_terminate_control(&mut pending, Some(41)));
+        assert!(!pending.shutdown);
+        assert!(!term.load(Ordering::Acquire));
+
+        assert!(apply_terminate_control(&mut pending, Some(42)));
+        assert!(pending.shutdown);
+        assert!(term.load(Ordering::Acquire));
     }
 }

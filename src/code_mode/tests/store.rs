@@ -571,3 +571,60 @@ fn p1_14_drain_budgeted_implicit_newlines_and_blank_lines() {
         "expected implicit newlines in rendered output, got: {rendered_meta:?}"
     );
 }
+
+#[test]
+fn rollback_spill_commit_after_intervening_spill_preserves_fifo_order() {
+    use crate::code_mode::store::{
+        StoreRegistry, rollback_spill_commit, spill_text_entry, spill_text_entry_reversible,
+    };
+    let stores = Arc::new(std::sync::Mutex::new(StoreRegistry::default()));
+    let key = "cred-fifo";
+    for i in 1..=4 {
+        let (k, _, _) = spill_text_entry(&stores, key, &format!("v{i}")).unwrap();
+        assert_eq!(k, format!("_out_{i}"));
+    }
+    let commit5 = spill_text_entry_reversible(&stores, key, "v5").unwrap();
+    assert_eq!(commit5.key, "_out_5");
+    // _out_1 was evicted when _out_5 entered the 4-entry spill ring.
+
+    // Concurrent spill advances ring to [_out_3, _out_4, _out_5, _out_6].
+    let (k6, _, _) = spill_text_entry(&stores, key, "v6").unwrap();
+    assert_eq!(k6, "_out_6");
+
+    // Rolling back _out_5 must NOT resurrect older _out_1 ahead of _out_3.
+    rollback_spill_commit(&stores, key, commit5);
+    let keys: Vec<String> = {
+        let reg = stores.lock().unwrap();
+        reg.buckets[key]
+            .spills
+            .iter()
+            .map(|e| e.key.clone())
+            .collect()
+    };
+    assert_eq!(keys, vec!["_out_3", "_out_4", "_out_6"]);
+}
+
+#[test]
+fn render_collected_skips_spill_when_budget_too_small_for_marker() {
+    use crate::code_mode::output::{BoundedOutput, render_collected};
+    let mut out = BoundedOutput::default();
+    out.push(OutputItem::Text {
+        text: "x".repeat(2048),
+    });
+    let mut spill_calls = 0usize;
+    let (items, truncated) = render_collected(
+        out.into_collected_output(),
+        8, // 32 bytes: too small for omission_marker + 2 bytes
+        false,
+        Some(&mut |_| {
+            spill_calls += 1;
+            Some("_out_1".to_string())
+        }),
+    );
+    assert!(truncated);
+    assert_eq!(
+        spill_calls, 0,
+        "must not burn a spill slot when marker cannot fit"
+    );
+    assert_eq!(items.len(), 1);
+}

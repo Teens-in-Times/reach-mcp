@@ -611,3 +611,86 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
         );
     }
 }
+
+#[tokio::test]
+async fn throwing_proxy_array_length_and_has_own_handled_safely() {
+    for engine in [crate::JsEngine::V8] {
+        let env = TestEnv::with_engine(engine);
+        let p = env.issue("proxy-err", &["read"]);
+        let res = env
+            .hand
+            .code_mode
+            .execute(
+                Arc::new(env.hand.clone()),
+                p.clone(),
+                false,
+                ExecArgs {
+                    code: r#"
+                    const p1 = new Proxy([], {
+                        get(t, k, r) {
+                            if (k === "length") throw new Error("len boom");
+                            return Reflect.get(t, k, r);
+                        }
+                    });
+                    console.log(p1);
+                    const p2 = new Proxy([1], {
+                        getOwnPropertyDescriptor(t, k) {
+                            if (k === "0") throw new Error("hasOwn boom");
+                            return Reflect.getOwnPropertyDescriptor(t, k);
+                        }
+                    });
+                    console.log(p2);
+                    p1
+                    "#
+                    .into(),
+                    yield_ms: Some(10_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status,
+            CellStatus::Completed,
+            "engine={engine:?} err={:?}",
+            res.error
+        );
+    }
+}
+
+#[tokio::test]
+async fn in_process_spawn_runtime_drop_cancels_spinning_isolate() {
+    use crate::code_mode::common::RuntimeSpec;
+    use crate::code_mode::runtime::spawn_runtime;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let terminated = Arc::new(AtomicBool::new(false));
+    let yield_queued = Arc::new(AtomicBool::new(false));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let spec = RuntimeSpec {
+        source: "while (true) {}".to_string(),
+        enabled_tools: Arc::new(Vec::new()),
+        stored_values: std::collections::HashMap::new(),
+        inputs: Vec::new(),
+        tool_surface: crate::config::ToolSurface::Split,
+    };
+    {
+        let mut fut = Box::pin(spawn_runtime(
+            spec,
+            Arc::clone(&terminated),
+            yield_queued,
+            tx,
+        ));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let poll = fut.as_mut().poll(&mut cx);
+        assert!(
+            poll.is_pending(),
+            "spawn_runtime should yield on first poll"
+        );
+        // Drop fut immediately before handle_rx resolves so SpawnCancelGuard fires.
+    }
+    assert!(
+        terminated.load(Ordering::Acquire),
+        "dropping spawn_runtime future must arm termination flag"
+    );
+}

@@ -196,7 +196,7 @@ fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
                     template_brace_depths.pop();
                     in_template = true;
                 } else {
-                    can_start_regex = true;
+                    can_start_regex = false;
                 }
                 continue;
             }
@@ -236,6 +236,14 @@ fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
                     | "else"
                     | "export"
             );
+            last_code_end = i;
+            last_semi_pos = None;
+            continue;
+        }
+        if matches!(b, b'+' | b'-') && i + 1 < len && bytes[i + 1] == b {
+            // Postfix `++`/`--` ends an expression (`a++ / b` is division), whereas prefix
+            // `++`/`--` expects an operand (`return ++a`).
+            i += 2;
             last_code_end = i;
             last_semi_pos = None;
             continue;
@@ -478,5 +486,23 @@ mod tests {
             wrapped_div.contains("return (\na / b / c\n);"),
             "{wrapped_div}"
         );
+    }
+
+    #[test]
+    fn wrap_cell_expression_handles_postfix_inc_dec_and_template_object_division() {
+        for expr in [
+            "a++ / b;",
+            "a-- / b + c / d;",
+            "++a / b;",
+            "`${{ a: 1 } / 2}`;",
+        ] {
+            let wrapped = wrap_cell_expression_fn(expr)
+                .unwrap_or_else(|| panic!("expected expression wrap for {expr}"));
+            let stripped = expr.trim_end_matches(';');
+            assert!(
+                wrapped.contains(&format!("return (\n{stripped}\n);")),
+                "expr={expr} wrapped={wrapped}"
+            );
+        }
     }
 }

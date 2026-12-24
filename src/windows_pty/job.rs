@@ -231,6 +231,7 @@ impl Job {
         for _ in 0..MAX_WAIT_PASSES {
             let pids = query_job_pids(job)?;
             let mut saw_pending = false;
+            let mut wait_target: Option<(usize, OwnedHandle)> = None;
 
             for pid in pids {
                 if pid == 0 || exited_pids.contains(&pid) {
@@ -296,11 +297,20 @@ impl Job {
                 }
 
                 saw_pending = true;
-                let wait_res = wait_for_handle(member_handle, deadline);
-                // Release the member handle immediately instead of accumulating handles.
+                // Keep only the first member handle to wait on after all members are signaled,
+                // so a slow member never delays TerminateProcess for siblings and handles stay bounded.
+                if wait_target.is_none() {
+                    wait_target = Some((pid, member));
+                } else {
+                    drop(member);
+                }
+            }
+
+            if let Some((wait_pid, member)) = wait_target {
+                let wait_res = wait_for_handle(member.as_raw_handle() as HANDLE, deadline);
                 drop(member);
                 wait_res?;
-                exited_pids.insert(pid);
+                exited_pids.insert(wait_pid);
             }
 
             if !saw_pending {

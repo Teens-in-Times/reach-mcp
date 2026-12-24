@@ -109,3 +109,59 @@ fn grep_char_class_range_spanning_newline_has_no_false_positive() {
         res.matches
     );
 }
+
+#[cfg(feature = "ast")]
+#[test]
+fn grep_include_symbols_respects_byte_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let auth = state.path().join("credentials.json");
+    std::fs::write(&auth, "{}").unwrap();
+    let mut src =
+        String::from("fn very_long_enclosing_symbol_name_for_budget_accounting_check() {\n");
+    for i in 0..400 {
+        src.push_str(&format!("    let hit_{i} = \"needle\";\n"));
+    }
+    src.push_str("}\n");
+    std::fs::write(dir.path().join("big.rs"), src).unwrap();
+
+    let cfg = crate::Config {
+        listen: "127.0.0.1:1".parse().unwrap(),
+        auth_file: auth,
+        default_cwd: dir.path().to_path_buf(),
+        state_dir: state.path().to_path_buf(),
+        ssh: None,
+        requests_per_minute: 240,
+        admin: None,
+        protected_paths: vec![],
+        shell: Default::default(),
+        exec_limits: Default::default(),
+        durability: Default::default(),
+        js_engine: Default::default(),
+        default_max_output_tokens: None,
+        mode: Default::default(),
+        tool_surface: Default::default(),
+        host_label: None,
+    };
+    let mut principal = Principal::full("tester");
+    principal.path_mode = PathMode::Allow;
+    principal.roots = vec![dir.path().to_path_buf()];
+    let policy = Policy::new(&cfg, &principal).unwrap();
+    let args: GrepArgs = serde_json::from_value(serde_json::json!({
+        "pattern": "needle",
+        "fixed_strings": true,
+        "include_ignored": true,
+        "include_symbols": true,
+        "limit": 400
+    }))
+    .unwrap();
+    let res = search(dir.path(), Search::Grep(&args), &policy).unwrap();
+    assert!(!res.matches.is_empty());
+    assert!(
+        res.matches[0]
+            .enclosing_symbol
+            .as_deref()
+            .unwrap_or("")
+            .contains("very_long_enclosing_symbol_name")
+    );
+}

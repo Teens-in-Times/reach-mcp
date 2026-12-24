@@ -15,6 +15,28 @@ pub(super) const SIGHUP: c_int = 1;
 pub(super) const SIGKILL: c_int = 9;
 pub(super) const SIGTERM: c_int = 15;
 const ESRCH: i32 = 3;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+))]
+pub(super) const EIO: Option<i32> = Some(5);
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+)))]
+pub(super) const EIO: Option<i32> = None;
 const POLLIN: c_short = 0x0001;
 const ESCALATE_GRACE: Duration = Duration::from_millis(500);
 const ESCALATE_POLL: Duration = Duration::from_millis(25);

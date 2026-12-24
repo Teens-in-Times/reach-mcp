@@ -448,12 +448,24 @@
       }
     }
     if (isArray(v)) {
-      const len = v.length;
+      let len = 0;
+      try {
+        len = v.length;
+      } catch {
+        len = 0;
+      }
       if (len > 0 && len <= MAX_FMT_NODES) {
         let allLean = true;
         const parts = setPrototypeOf([], null);
         for (let i = 0; i < len; i++) {
-        if (!apply(hasOwn, v, [i])) {
+        let hasIdx = false;
+        try {
+          hasIdx = apply(hasOwn, v, [i]);
+        } catch {
+          allLean = false;
+          break;
+        }
+        if (!hasIdx) {
           allLean = false;
           break;
         }

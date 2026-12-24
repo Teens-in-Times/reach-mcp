@@ -75,6 +75,36 @@ impl Options {
     }
 }
 
+fn is_animated_png(bytes: &[u8]) -> bool {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 8 || &bytes[..8] != PNG_SIG {
+        return false;
+    }
+    let mut offset = 8usize;
+    let mut chunks = 0usize;
+    while offset + 8 <= bytes.len() && chunks < 256 {
+        chunks += 1;
+        let len = u32::from_be_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]) as usize;
+        let chunk_type = &bytes[offset + 4..offset + 8];
+        if chunk_type == b"acTL" {
+            return true;
+        }
+        if chunk_type == b"IDAT" || chunk_type == b"IEND" {
+            return false;
+        }
+        let Some(next) = offset.checked_add(12).and_then(|n| n.checked_add(len)) else {
+            return false;
+        };
+        offset = next;
+    }
+    false
+}
+
 fn is_animated_webp(bytes: &[u8]) -> bool {
     if bytes.len() < 12 || !bytes.starts_with(b"RIFF") || &bytes[8..12] != b"WEBP" {
         return false;
@@ -142,7 +172,7 @@ fn probe_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
 fn decode_and_resize(
     bytes: &[u8],
     opts: Options,
-) -> std::result::Result<(DynamicImage, bool), String> {
+) -> std::result::Result<(DynamicImage, bool, bool), String> {
     let mut reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| format!("Failed to read image format: {e}"))?;
@@ -169,7 +199,7 @@ fn decode_and_resize(
         decoded
     };
     processed.apply_orientation(orientation);
-    Ok((processed, did_resize))
+    Ok((processed, did_resize, swaps_dimensions(orientation)))
 }
 
 fn reencode_image(processed: DynamicImage) -> std::result::Result<(Vec<u8>, &'static str), String> {
@@ -263,8 +293,9 @@ pub fn load_bytes_with_options(path: PathBuf, raw: Vec<u8>, opts: Options) -> Re
     let mut resized = false;
     let mut reencoded = false;
 
-    let is_animated =
-        orig_mime == "image/gif" || (orig_mime == "image/webp" && is_animated_webp(&out_bytes));
+    let is_animated = orig_mime == "image/gif"
+        || (orig_mime == "image/webp" && is_animated_webp(&out_bytes))
+        || (orig_mime == "image/png" && is_animated_png(&out_bytes));
     let need_resize = !opts.original && (ow > opts.max_dim || oh > opts.max_dim);
     let must_reencode = need_resize || out_bytes.len() > MAX_WIRE_BYTES;
     let skip_reencode_animated = is_animated && !need_resize && out_bytes.len() <= MAX_WIRE_BYTES;
@@ -272,7 +303,7 @@ pub fn load_bytes_with_options(path: PathBuf, raw: Vec<u8>, opts: Options) -> Re
         !opts.original && !skip_reencode_animated && out_bytes.len() > TRANSCODE_THRESHOLD_BYTES;
 
     if must_reencode || need_shrink {
-        let (processed, did_resize) =
+        let (processed, did_resize, swapped) =
             run_decoder_guarded(|| decode_and_resize(&out_bytes, opts).map_err(Failure::invalid))?;
         let (nw, nh) = processed.dimensions();
         let (encoded, cmime) =
@@ -283,8 +314,9 @@ pub fn load_bytes_with_options(path: PathBuf, raw: Vec<u8>, opts: Options) -> Re
             || encoded.len() < out_bytes.len()
         {
             if did_resize {
-                original_width = Some(ow);
-                original_height = Some(oh);
+                let (orig_w, orig_h) = if swapped { (oh, ow) } else { (ow, oh) };
+                original_width = Some(orig_w);
+                original_height = Some(orig_h);
                 resized = true;
             }
             width = Some(nw);
@@ -501,6 +533,8 @@ mod tests {
         assert!(img.resized);
         assert_eq!(img.width, Some(200));
         assert_eq!(img.height, Some(400));
+        assert_eq!(img.original_width, Some(1000));
+        assert_eq!(img.original_height, Some(2000));
     }
 
     #[test]
@@ -561,5 +595,39 @@ mod tests {
         assert!(!img.resized);
         assert_eq!(img.width, Some(100));
         assert_eq!(img.height, Some(200));
+    }
+
+    #[test]
+    fn detects_and_preserves_apng_without_flattening_to_static() {
+        // Minimal valid 2x2 PNG with an `acTL` chunk inserted before `IDAT`, padded past TRANSCODE_THRESHOLD_BYTES.
+        let mut base = Vec::new();
+        let dyn_img = DynamicImage::new_rgba8(2, 2);
+        dyn_img
+            .write_to(&mut Cursor::new(&mut base), ImageFormat::Png)
+            .unwrap();
+        let idat_pos = base.windows(4).position(|w| w == b"IDAT").unwrap() - 4;
+        let mut apng = Vec::with_capacity(base.len() + TRANSCODE_THRESHOLD_BYTES + 128);
+        apng.extend_from_slice(&base[..idat_pos]);
+        // Inject acTL chunk (8 bytes data: num_frames=2, num_plays=0)
+        apng.extend_from_slice(&8u32.to_be_bytes());
+        apng.extend_from_slice(b"acTL");
+        apng.extend_from_slice(&2u32.to_be_bytes());
+        apng.extend_from_slice(&0u32.to_be_bytes());
+        apng.extend_from_slice(&0u32.to_be_bytes()); // CRC (not checked by is_animated_png)
+        // Inject large tEXt ancillary chunk before IDAT so size > TRANSCODE_THRESHOLD_BYTES
+        let pad = vec![b'a'; TRANSCODE_THRESHOLD_BYTES + 1024];
+        apng.extend_from_slice(&(pad.len() as u32).to_be_bytes());
+        apng.extend_from_slice(b"tEXt");
+        apng.extend_from_slice(&pad);
+        apng.extend_from_slice(&0u32.to_be_bytes());
+        apng.extend_from_slice(&base[idat_pos..]);
+
+        assert!(is_animated_png(&apng));
+        let img =
+            load_bytes_with_options(PathBuf::from("anim.png"), apng.clone(), Options::default())
+                .unwrap();
+        assert_eq!(img.mime_type, "image/png");
+        assert_eq!(img.bytes, apng.len());
+        assert!(!img.resized);
     }
 }

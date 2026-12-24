@@ -226,6 +226,11 @@ impl Store {
         let parent = path
             .parent()
             .context("Credential file needs a parent directory")?;
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
         fs::create_dir_all(parent)?;
         let mut file = create_owner_only_temp_file(parent)?;
         file.write_all(&serde_json::to_vec_pretty(self)?)?;
@@ -233,12 +238,7 @@ impl Store {
         file.persist(path).map_err(|e| e.error)?;
         #[cfg(unix)]
         {
-            let sync_dir = if parent.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                parent
-            };
-            let _ = fs::File::open(sync_dir).and_then(|dir| dir.sync_all());
+            let _ = fs::File::open(parent).and_then(|dir| dir.sync_all());
         }
         Ok(())
     }

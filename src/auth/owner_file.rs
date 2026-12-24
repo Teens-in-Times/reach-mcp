@@ -609,6 +609,12 @@ fn open_lock_file_windows(lock_path: &Path, deadline: std::time::Instant) -> io:
                 verify_not_reparse_point(file.as_raw_handle())?;
                 return Ok(file);
             }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && lock_path.is_dir() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Lock path must not be a directory",
+                ));
+            }
             Err(e) if is_retryable_windows_open_err(&e) && std::time::Instant::now() < deadline => {
                 std::thread::sleep(backoff);
                 backoff = (backoff * 2).min(std::time::Duration::from_millis(100));

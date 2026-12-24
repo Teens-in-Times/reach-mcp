@@ -441,3 +441,46 @@ fn unix_single_file_create_respects_umask() {
         "single-file create mode ({actual_mode:#o}) must match OS default umask mode ({expected_mode:#o})"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn multi_file_failed_delete_preserves_failed_outcome_on_rollback() {
+    let d = tempfile::tempdir().unwrap();
+    let a = d.path().join("a.txt");
+    let b = d.path().join("b.txt");
+    fs::write(&a, b"orig_a").unwrap();
+    fs::write(&b, b"orig_b").unwrap();
+
+    let changes = vec![
+        Change {
+            path: a.clone(),
+            before: Some(b"orig_a".to_vec()),
+            after: Some(b"new_a".to_vec()),
+            matched_by: None,
+        },
+        Change {
+            path: b.clone(),
+            before: Some(b"orig_b".to_vec()),
+            after: None,
+            matched_by: None,
+        },
+    ];
+    let receipt = execute_with(&changes, false, |point| {
+        if point == Point::Apply(1) {
+            // Replace b with a fresh inode so verify_same_inode fails before delete.
+            let tmp = d.path().join("b_replacement.txt");
+            fs::write(&tmp, b"external_b").unwrap();
+            fs::rename(&tmp, &b).unwrap();
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(!receipt.success);
+    assert_eq!(receipt.files[0].outcome, Outcome::RolledBack);
+    assert_eq!(
+        receipt.files[1].outcome,
+        Outcome::Failed,
+        "failed delete must remain Failed instead of being overwritten to RolledBack"
+    );
+    assert_eq!(fs::read(&a).unwrap(), b"orig_a");
+}

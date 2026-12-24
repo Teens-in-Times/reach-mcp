@@ -466,8 +466,21 @@ impl ServerHandler for Hand {
                             "Inspect your token scopes.",
                         ))
                     } else {
+                        let max_stream_bytes = max_output_tokens.map(|toks| {
+                            let clamped = toks.clamp(
+                                crate::types::MIN_MAX_OUTPUT_TOKENS,
+                                crate::types::MAX_MAX_OUTPUT_TOKENS,
+                            );
+                            clamped.saturating_mul(4).saturating_sub(128).max(64)
+                        });
                         self.terminals
-                            .wait_proc_cancellable(&p.id, &id, wait_ms, Some(&request_ct))
+                            .wait_proc_cancellable(
+                                &p.id,
+                                &id,
+                                wait_ms,
+                                max_stream_bytes,
+                                Some(&request_ct),
+                            )
                             .await
                             .map(|r| {
                                 let (mut text, is_error, images) =

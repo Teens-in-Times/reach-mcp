@@ -202,10 +202,13 @@ pub(crate) async fn run_sh(
             None
         }
     };
-    let job_w = Arc::clone(&job);
-    let _ =
-        tokio::task::spawn_blocking(move || job_w.terminate_and_wait(None, JOB_TERMINATE_GRACE))
-            .await;
+    if !cancelled && !timed_out {
+        let job_w = Arc::clone(&job);
+        let _ = tokio::task::spawn_blocking(move || {
+            job_w.terminate_and_wait(None, JOB_TERMINATE_GRACE)
+        })
+        .await;
+    }
     abort_stdin_task(stdin_task).await;
 
     let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);

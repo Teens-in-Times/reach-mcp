@@ -534,7 +534,7 @@ async fn wave2_08_outer_wait_zero_instant_vs_one_ms_floor_250ms() {
     let _ = env
         .hand
         .terminals
-        .wait_proc_cancellable(owner, &proc_id, Some(0), None)
+        .wait_proc_cancellable(owner, &proc_id, Some(0), None, None)
         .await
         .unwrap();
     let elapsed_zero = t0.elapsed();
@@ -547,7 +547,7 @@ async fn wave2_08_outer_wait_zero_instant_vs_one_ms_floor_250ms() {
     let _ = env
         .hand
         .terminals
-        .wait_proc_cancellable(owner, &proc_id, Some(1), None)
+        .wait_proc_cancellable(owner, &proc_id, Some(1), None, None)
         .await
         .unwrap();
     let elapsed_one = t1.elapsed();
@@ -772,5 +772,119 @@ async fn wave2_r1_guards_survive_throwing_to_string_tag_and_array_getter() {
     assert!(
         joined.contains("[Throws]") && joined.contains("42n"),
         "got: {joined}"
+    );
+}
+
+#[test]
+fn reply_proc_read_execution_failed_on_error_or_interrupted() {
+    let make_receipt = |state, error| crate::terminal::ReadReceipt {
+        id: "p_test".into(),
+        pty: false,
+        state,
+        exit_code: Some(1),
+        screen: None,
+        stream: None,
+        end_cursor: 0,
+        error,
+        terminal: crate::terminal::Record {
+            terminal_id: uuid::Uuid::nil(),
+            pty: false,
+            owner: "o".into(),
+            cwd: std::path::PathBuf::from("."),
+            program: "sh".into(),
+            pid: None,
+            state,
+            rows: 24,
+            cols: 80,
+            created_ms: 0,
+            last_client_ms: 0,
+            ended_ms: None,
+            exit_code: Some(1),
+            output_closed: true,
+            output_expired: false,
+            error: None,
+            fingerprint: String::new(),
+            close_reason: None,
+            caller_id: false,
+            screen: None,
+            stream: None,
+        },
+    };
+    assert!(
+        !crate::results::Reply::ProcRead(Box::new(make_receipt(
+            crate::terminal::State::Exited,
+            None,
+        )))
+        .execution_failed()
+    );
+    assert!(
+        crate::results::Reply::ProcRead(Box::new(make_receipt(
+            crate::terminal::State::Interrupted,
+            None,
+        )))
+        .execution_failed()
+    );
+    assert!(
+        crate::results::Reply::ProcRead(Box::new(make_receipt(
+            crate::terminal::State::Running,
+            Some(crate::error::Failure::new(
+                crate::error::Code::Internal,
+                "boom",
+                "retry",
+            )),
+        )))
+        .execution_failed()
+    );
+}
+
+#[tokio::test]
+async fn wait_proc_cancellable_paginates_without_losing_output_under_max_stream_bytes() {
+    let d = tempfile::tempdir().unwrap();
+    let terms = crate::terminal::Terminals::open(d.path()).unwrap();
+    #[cfg(unix)]
+    let open_args: crate::types::ProcOpenArgs = serde_json::from_value(serde_json::json!({
+        "argv": ["sh", "-c", "sleep 0.2; i=0; while [ $i -lt 40 ]; do printf 'LINE%02d_XXXXXXXXXX\\n' $i; i=$((i+1)); done"],
+        "pty": false
+    }))
+    .unwrap();
+    #[cfg(windows)]
+    let open_args: crate::types::ProcOpenArgs = serde_json::from_value(serde_json::json!({
+        "argv": ["powershell.exe", "-NoProfile", "-Command", "Start-Sleep -Milliseconds 200; 0..39 | ForEach-Object { 'LINE{0:D2}_XXXXXXXXXX' -f $_ }"],
+        "pty": false
+    }))
+    .unwrap();
+    let opened = terms.create("owner1", d.path(), open_args).unwrap();
+    let pid = opened.proc_id();
+
+    let mut collected = String::new();
+    let mut pages = 0usize;
+    for _ in 0..32 {
+        let page = terms
+            .wait_proc_cancellable("owner1", &pid, Some(2000), Some(128), None)
+            .await
+            .unwrap();
+        pages += 1;
+        if let Some(st) = page.stream.as_ref()
+            && let Some(txt) = st.text.as_deref()
+        {
+            collected.push_str(txt);
+        }
+        if page.state == crate::terminal::State::Exited
+            && page
+                .stream
+                .as_ref()
+                .is_none_or(|st| st.next_cursor >= page.end_cursor)
+        {
+            break;
+        }
+    }
+    assert!(pages >= 2, "expected multiple paginated reads, got {pages}");
+    assert!(
+        collected.contains("LINE00_XXXXXXXXXX"),
+        "missing first line: {collected}"
+    );
+    assert!(
+        collected.contains("LINE39_XXXXXXXXXX"),
+        "missing last line: {collected}"
     );
 }

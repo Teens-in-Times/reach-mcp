@@ -319,7 +319,21 @@ pub(crate) fn render_collected(
             combined.push_str(&text);
         }
     }
-    let spill_key = spill.and_then(|f| f(&combined));
+    let can_display_spill_marker = text_truncated
+        && text_budget
+            >= omission_marker(
+                combined.len(),
+                approx_lines(&combined),
+                Some("_out_999999"),
+                false,
+            )
+            .len()
+                + 2;
+    let spill_key = if can_display_spill_marker {
+        spill.and_then(|f| f(&combined))
+    } else {
+        None
+    };
     let final_text = truncate_head_tail(&combined, text_budget, spill_key.as_deref());
 
     let mut items = Vec::with_capacity(1 + kept_images.len() + usize::from(gap_notice.is_some()));

@@ -127,6 +127,7 @@ fn stop_daemon_process(state_dir: &Path, pid: u32) -> Result<()> {
             let deadline = std::time::Instant::now() + serve_shutdown::GRACEFUL_STOP_WAIT;
             while std::time::Instant::now() < deadline {
                 if !is_windows_daemon_running(pid) {
+                    let _ = std::fs::remove_file(serve_shutdown::shutdown_req_path(state_dir));
                     println!("Stopped Reach daemon PID {pid}");
                     return Ok(());
                 }
@@ -188,7 +189,7 @@ fn stop_daemon_process(_state_dir: &Path, pid: u32) -> Result<()> {
             .arg(pid.to_string())
             .status()?;
         anyhow::ensure!(status.success(), "Could not stop daemon PID {pid}");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         let mut exited = false;
         while std::time::Instant::now() < deadline {
             let alive = std::process::Command::new("kill")
@@ -205,7 +206,7 @@ fn stop_daemon_process(_state_dir: &Path, pid: u32) -> Result<()> {
         }
         anyhow::ensure!(
             exited,
-            "Daemon PID {pid} did not exit within 10s after SIGTERM"
+            "Daemon PID {pid} did not exit within 20s after SIGTERM"
         );
         println!("Stopped Reach daemon PID {pid}");
     }
@@ -451,14 +452,23 @@ pub(crate) async fn cmd_serve_foreground(config: Config) -> Result<()> {
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    if let Some(tunnel) = tunnel {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), tunnel).await;
-    }
-    if let Some(admin) = admin_server
-        && let Ok(res) = tokio::time::timeout(std::time::Duration::from_secs(5), admin).await
-    {
-        res??;
-    }
+    let tunnel_fut = async {
+        if let Some(tunnel) = tunnel {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), tunnel).await;
+        }
+    };
+    let admin_fut = async {
+        if let Some(admin) = admin_server
+            && let Ok(res) = tokio::time::timeout(std::time::Duration::from_secs(5), admin).await
+        {
+            return res
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r.map_err(anyhow::Error::from));
+        }
+        Ok(())
+    };
+    let ((), admin_res) = tokio::join!(tunnel_fut, admin_fut);
+    admin_res?;
     let audit_for_flush = shutdown_hand.audit.clone();
     let _ = tokio::time::timeout(
         std::time::Duration::from_secs(2),

@@ -462,7 +462,7 @@ pub(in crate::terminal::session) fn spawn_piped(
     target_os = "macos",
     target_os = "ios"
 ))]
-fn wait_leader_exited_sync(pid: u32) -> std::io::Result<()> {
+pub(super) fn wait_leader_exited_sync(pid: u32) -> std::io::Result<()> {
     use std::ffi::{c_int, c_uint};
     const P_PID: c_uint = 1;
     const WEXITED: c_int = 4;
@@ -502,7 +502,7 @@ fn wait_leader_exited_sync(pid: u32) -> std::io::Result<()> {
         target_os = "ios"
     ))
 ))]
-fn wait_leader_exited_sync(_pid: u32) -> std::io::Result<()> {
+pub(super) fn wait_leader_exited_sync(_pid: u32) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "waitid(WNOWAIT) constants are not configured for this Unix target",

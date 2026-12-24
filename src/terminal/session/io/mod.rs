@@ -144,7 +144,12 @@ pub(super) fn spawn_output_thread(
                         if stop_reading.load(Ordering::Acquire) {
                             return;
                         }
-                        if e.kind() != std::io::ErrorKind::BrokenPipe {
+                        #[cfg(unix)]
+                        let normal_eof = e.kind() == std::io::ErrorKind::BrokenPipe
+                            || (unix_kill::EIO.is_some() && e.raw_os_error() == unix_kill::EIO);
+                        #[cfg(not(unix))]
+                        let normal_eof = e.kind() == std::io::ErrorKind::BrokenPipe;
+                        if !normal_eof {
                             read_session.update(|r| {
                                 r.error = Some(e.into());
                                 if r.state.active() {
@@ -331,27 +336,30 @@ pub(super) fn spawn_exit_thread(
             let Some(mut child) = lock_or_recover(&child_cell).take() else {
                 return;
             };
+            #[cfg(unix)]
+            let controls = {
+                let leader_pid = child.process_id();
+                let pinned =
+                    leader_pid.is_some_and(|pid| spawn::wait_leader_exited_sync(pid).is_ok());
+                let controls = lock_or_recover(&exit_session.controls).take();
+                if let Some(ref c) = controls {
+                    c.refresh_fg_pgid();
+                }
+                if pinned {
+                    if pgid > 0 {
+                        let _ = unix_kill::send_pgid(pgid, unix_kill::SIGKILL);
+                    }
+                    let fg = fg_pgid.load(Ordering::Acquire);
+                    if fg > 0 && fg != pgid {
+                        let _ = unix_kill::send_pgid(fg, unix_kill::SIGKILL);
+                    }
+                }
+                exited.store(true, Ordering::Release);
+                controls
+            };
             let result = child.wait();
-            // Mark exited immediately after wait() returns so any escalation thread
-            // stops racing against PID/PGID reuse.
-            #[cfg(not(windows))]
-            exited.store(true, Ordering::Release);
+            #[cfg(not(unix))]
             let controls = lock_or_recover(&exit_session.controls).take();
-            if let Some(ref c) = controls {
-                c.refresh_fg_pgid();
-            }
-            #[cfg(not(windows))]
-            {
-                // Note: portable_pty::Child does not expose waitid(WNOWAIT); signal the
-                // leader/foreground PGIDs immediately before releasing master/controls.
-                if pgid > 0 {
-                    let _ = unix_kill::send_pgid(pgid, unix_kill::SIGKILL);
-                }
-                let fg = fg_pgid.load(Ordering::Acquire);
-                if fg > 0 && fg != pgid {
-                    let _ = unix_kill::send_pgid(fg, unix_kill::SIGKILL);
-                }
-            }
             drop(controls);
             let drained = exit_session.wait_output_drained(Duration::from_millis(500));
             if !drained {

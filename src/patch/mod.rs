@@ -41,10 +41,12 @@ pub fn plan(cwd: &Path, args: &PatchArgs, policy: &Policy) -> Result<Vec<Change>
     let expected_map = build_expected_hash_map(&args.expected_sha256)?;
     let trimmed_patch = args.patch.trim_matches(['\r', '\n']);
     let owned_patch;
+    let mut from_unified = false;
     let effective_patch = if trimmed_patch.starts_with("*** Begin Patch") {
         trimmed_patch
     } else if let Some(converted) = convert_unified_diff(trimmed_patch)? {
         owned_patch = converted;
+        from_unified = true;
         owned_patch.as_str()
     } else {
         trimmed_patch
@@ -73,7 +75,7 @@ pub fn plan(cwd: &Path, args: &PatchArgs, policy: &Policy) -> Result<Vec<Change>
                 "Unknown patch file header: {header}"
             )));
         };
-        let (name, inline_hash) = if kind == Kind::Add {
+        let (name, inline_hash) = if kind == Kind::Add || from_unified {
             (raw_name, None)
         } else {
             split_inline_hash(raw_name)

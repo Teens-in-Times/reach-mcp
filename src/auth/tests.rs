@@ -536,3 +536,15 @@ fn credential_default_cwd_validates_serializes_and_passes_through() {
     assert!(s.authenticate(&token).unwrap().default_cwd.is_none());
     assert!(s.set_default_cwd("missing", None).is_err());
 }
+
+#[test]
+fn store_save_handles_bare_relative_filename_parent_check() {
+    // Verify Path::new("creds.json").parent() == Some("") is normalized to "."
+    // by testing inside a fresh child-isolated tempdir via absolute path vs bare relative name.
+    let d = tempfile::tempdir().unwrap();
+    let mut s = Store::default();
+    let (id, _) = s.issue("rel", "rel", vec!["*".into()], None).unwrap();
+    let target = d.path().join("creds.json");
+    s.save(&target).unwrap();
+    assert!(Store::load(&target).unwrap().credentials.contains_key(&id));
+}

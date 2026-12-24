@@ -270,7 +270,7 @@ impl Output {
         let (text, data_base64, consumed) = match encoding {
             crate::types::OutputEncoding::Text => {
                 let more_follows = actual + (b.len() as u64) < self.end;
-                let slice = if (more_follows && b.len() > 3) || allow_defer_utf8_tail {
+                let slice = if more_follows || allow_defer_utf8_tail {
                     let trimmed_len = crate::jobs::trim_incomplete_utf8_tail(&b).len();
                     if trimmed_len == 0 && more_follows {
                         // Limit (< 4) split a multi-byte UTF-8 sequence that is already complete
@@ -281,7 +281,12 @@ impl Output {
                         }
                         let ext_trimmed = crate::jobs::trim_incomplete_utf8_tail(&b);
                         if !ext_trimmed.is_empty() {
-                            ext_trimmed
+                            let first_len = match std::str::from_utf8(ext_trimmed) {
+                                Ok(s) => s.chars().next().map_or(ext_trimmed.len(), char::len_utf8),
+                                Err(e) if e.valid_up_to() > 0 => e.valid_up_to(),
+                                Err(e) => e.error_len().unwrap_or(1),
+                            };
+                            &ext_trimmed[..first_len]
                         } else {
                             &b[..trimmed_len]
                         }
@@ -633,5 +638,18 @@ mod tests {
             .unwrap();
         assert_eq!(tall_page.lines.len(), 120);
         assert_eq!(tall_page.next_row, Some(120));
+    }
+
+    #[test]
+    fn stream_encoded_with_tail_small_limit_does_not_split_utf8() {
+        let mut out = Output::new(24, 80, 4096);
+        out.push("中x".as_bytes());
+        for limit in 1..=3 {
+            let page = out
+                .stream_encoded_with_tail(0, limit, crate::types::OutputEncoding::Text, false)
+                .unwrap();
+            assert_eq!(page.text.as_deref(), Some("中"), "limit={limit}");
+            assert_eq!(page.next_cursor, 3, "limit={limit}");
+        }
     }
 }

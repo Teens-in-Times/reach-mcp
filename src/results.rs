@@ -286,9 +286,10 @@ impl Reply {
             | Self::ApplyPatch(r)
             | Self::Delete(r)
             | Self::Rename(r) => r.failed(),
-            Self::Read(_) | Self::Glob(_) | Self::Grep(_) | Self::Info(_) | Self::ProcRead(_) => {
-                false
+            Self::ProcRead(r) => {
+                r.error.is_some() || r.state == crate::terminal::State::Interrupted
             }
+            Self::Read(_) | Self::Glob(_) | Self::Grep(_) | Self::Info(_) => false,
         }
     }
 

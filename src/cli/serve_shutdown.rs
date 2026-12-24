@@ -24,7 +24,7 @@ pub(crate) const SHUTDOWN_REQ_FILE: &str = "shutdown.req";
 pub(crate) const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 #[cfg(windows)]
-pub(crate) const GRACEFUL_STOP_WAIT: Duration = Duration::from_secs(6);
+pub(crate) const GRACEFUL_STOP_WAIT: Duration = Duration::from_secs(20);
 
 #[cfg(any(windows, test))]
 const MAX_SHUTDOWN_REQ_BYTES: u64 = 16;

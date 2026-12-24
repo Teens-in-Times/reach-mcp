@@ -19,13 +19,13 @@ impl Context<'_> {
             crate::auth::PathMode::All | crate::auth::PathMode::Deny => Vec::new(),
         };
         let denied_paths: Vec<PathBuf> = match self.principal.path_mode {
-            crate::auth::PathMode::Deny => self
+            crate::auth::PathMode::Deny | crate::auth::PathMode::Allow => self
                 .principal
                 .denied_paths
                 .iter()
                 .map(|p| crate::policy::clean_path(p))
                 .collect(),
-            crate::auth::PathMode::All | crate::auth::PathMode::Allow => Vec::new(),
+            crate::auth::PathMode::All => Vec::new(),
         };
         let prompt_mode = self
             .hand

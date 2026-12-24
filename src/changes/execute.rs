@@ -335,6 +335,10 @@ fn rollback_multi(
     // Phase 2: restore modified and deleted existing files that were actually attempted.
     for &j in attempted.iter().rev() {
         if let Some(b) = &changes[j].before {
+            if changes[j].after.is_none() && !locked[j].deleted {
+                // Delete step itself failed before removing/marking the file; preserve Failed.
+                continue;
+            }
             let result = before_write(Point::Rollback(j)).and_then(|()| {
                 if changes[j].after.is_none() {
                     #[cfg(windows)]
@@ -343,13 +347,9 @@ fn rollback_multi(
                     }
                     #[cfg(not(windows))]
                     {
-                        if locked[j].deleted {
-                            locked[j]
-                                .undelete(strict)
-                                .and_then(|()| locked[j].store(b, strict))
-                        } else {
-                            Ok(())
-                        }
+                        locked[j]
+                            .undelete(strict)
+                            .and_then(|()| locked[j].store(b, strict))
                     }
                 } else {
                     locked[j].store(b, strict)

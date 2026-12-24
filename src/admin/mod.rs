@@ -55,11 +55,20 @@ pub fn prepare(path: &std::path::Path) -> Result<()> {
 }
 
 fn save_tickets(path: &std::path::Path, tickets: &Tickets) -> Result<()> {
-    let mut temp =
-        auth::create_owner_only_temp_file(path.parent().context("Ticket parent missing")?)?;
+    let parent = path.parent().context("Ticket parent missing")?;
+    let parent = if parent.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        parent
+    };
+    let mut temp = auth::create_owner_only_temp_file(parent)?;
     temp.write_all(&serde_json::to_vec(tickets)?)?;
     temp.as_file().sync_all()?;
     temp.persist(path).map_err(|e| e.error)?;
+    #[cfg(unix)]
+    {
+        let _ = std::fs::File::open(parent).and_then(|dir| dir.sync_all());
+    }
     Ok(())
 }
 
@@ -93,6 +102,7 @@ pub(super) struct Admin {
     pub(super) config: AdminConfig,
     tunnel: crate::process::TunnelStatus,
     sessions: Arc<Mutex<HashMap<String, Session>>>,
+    login_lock: Arc<tokio::sync::Mutex<()>>,
     login_attempts: Arc<Mutex<IpRateLimiter>>,
     login_rate_limit: usize,
 }
@@ -282,17 +292,22 @@ async fn guard(State(admin): State<Admin>, request: Request, next: Next) -> Resp
 
 async fn guard_inner(admin: Admin, mut request: Request, next: Next) -> Response {
     let expected = admin.config.listen.to_string();
-    if request
-        .headers()
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        != Some(expected.as_str())
-    {
+    let mut host_vals = request.headers().get_all(header::HOST).iter();
+    let host_ok = matches!(
+        (host_vals.next(), host_vals.next()),
+        (Some(h), None) if h.to_str().ok() == Some(expected.as_str())
+    );
+    if !host_ok {
         return fail(StatusCode::FORBIDDEN, "Unexpected management host").into_response();
     }
-    if let Some(origin) = request.headers().get(header::ORIGIN)
-        && origin.to_str().ok() != Some(format!("http://{expected}").as_str())
-    {
+    let mut origin_vals = request.headers().get_all(header::ORIGIN).iter();
+    let expected_origin = format!("http://{expected}");
+    let origin_ok = match (origin_vals.next(), origin_vals.next()) {
+        (None, None) => true,
+        (Some(origin), None) => origin.to_str().ok() == Some(expected_origin.as_str()),
+        _ => false,
+    };
+    if !origin_ok {
         return fail(
             StatusCode::FORBIDDEN,
             "Cross-origin management is forbidden",
@@ -360,7 +375,9 @@ async fn login(
             "Login ticket expired or invalid",
         ));
     }
-    // Prune expired sessions and verify capacity BEFORE consuming the on-disk ticket.
+    // Serialize capacity check + ticket consumption + session insert so concurrent
+    // logins at MAX_SESSIONS - 1 cannot burn a valid one-time ticket before returning 429.
+    let _login_guard = admin.login_lock.lock().await;
     {
         let mut sessions = crate::util::lock_or_recover(&admin.sessions);
         ensure_session_capacity(&mut sessions, auth::now())?;
@@ -565,6 +582,7 @@ fn router_inner(
         config,
         tunnel,
         sessions: Arc::new(Mutex::new(HashMap::new())),
+        login_lock: Arc::new(tokio::sync::Mutex::new(())),
         login_attempts: Arc::new(Mutex::new(IpRateLimiter::default())),
         login_rate_limit,
     };

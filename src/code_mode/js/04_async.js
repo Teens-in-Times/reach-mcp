@@ -69,7 +69,12 @@
     const summaryParts = newArr();
     const isArrVal = isArray(value);
     if (isArrVal) {
-      const len = value.length;
+      let len;
+      try {
+        len = value.length;
+      } catch {
+        return emitSingleValue(value);
+      }
       if (len > MAX_AUTO_IMAGE_SCAN_LEN) {
         return emitSingleValue(value);
       }

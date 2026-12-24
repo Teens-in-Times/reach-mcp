@@ -756,3 +756,38 @@ fn append_to_empty_file_preserves_trailing_newline() {
     let after = String::from_utf8(plan_res[0].after.clone().unwrap()).unwrap();
     assert_eq!(after, "first\nsecond\n");
 }
+
+#[test]
+fn unified_diff_preserves_filename_ending_in_at_hex() {
+    let d = tempfile::tempdir().unwrap();
+    let f = d.path().join("report @deadbeef");
+    fs::write(
+        &f,
+        "old line
+",
+    )
+    .unwrap();
+    let p = Policy::unrestricted_for_test(d.path());
+    let patch = "--- a/report @deadbeef
++++ b/report @deadbeef
+@@ -1,1 +1,1 @@
+-old line
++new line
+";
+    let sha = crate::files::hash(b"old line\n");
+    let args: PatchArgs = serde_json::from_value(
+        json!({ "patch": patch, "expected_sha256": { "report @deadbeef": sha } }),
+    )
+    .unwrap();
+    let changes = plan(d.path(), &args, &p).unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].path.file_name().unwrap(), "report @deadbeef");
+    assert_eq!(
+        changes[0].after.as_deref(),
+        Some(
+            b"new line
+"
+            .as_slice()
+        )
+    );
+}
