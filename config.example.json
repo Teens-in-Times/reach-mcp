@@ -3,12 +3,7 @@
   "auth_file": "C:\\Reach\\private\\credentials.json",
   "default_cwd": "C:\\Workspace",
   "state_dir": "C:\\Reach\\private\\state",
-  "ssh": {
-    "host": "your-ssh-config-alias",
-    "hostname": "YOUR_SERVER_IP",
-    "host_key_alias": "YOUR_KNOWN_HOST_ENTRY",
-    "remote_port": 18080
-  },
+  "allowed_hosts": [],
   "requests_per_minute": 240,
   "mode": "auto",
   "tool_surface": "split",

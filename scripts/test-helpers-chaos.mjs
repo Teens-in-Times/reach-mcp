@@ -6,7 +6,7 @@ import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const JS_DIR = path.resolve(__dirname, "..", "src", "code_mode", "js");
+const JS_DIR = path.resolve(__dirname, "..", "crates", "reach-core", "src", "code_mode", "js");
 const MODULE_FILES = [
   "01_guards.js",
   "02_inputs.js",

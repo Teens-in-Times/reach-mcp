@@ -40,7 +40,7 @@ jobs:
             $ver = $env:GITHUB_REF_NAME
           } else {
             $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
-            $pkg = $metadata.packages | Where-Object { $_.name -eq 'reach-mcp' }
+            $pkg = $metadata.packages | Where-Object { $_.name -eq 'reach-core' }
             $ver = "v$($pkg.version)"
           }
           Write-Output "version=$ver" >> $env:GITHUB_OUTPUT
@@ -55,11 +55,12 @@ jobs:
           $stageDir = Join-Path $outDir "reach-$version-windows-x86_64"
           New-Item -ItemType Directory -Force -Path $stageDir, (Join-Path $stageDir 'docs') | Out-Null
 
-          cargo build --locked --release
+          cargo build --workspace --locked --release
           if ($LASTEXITCODE -ne 0) { throw 'Windows release build failed' }
 
           Copy-Item -LiteralPath 'target/release/reach.exe' -Destination $stageDir
-          foreach ($f in @('README.md', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'config.example.json')) {
+          Copy-Item -LiteralPath 'target/release/reach-connect.exe' -Destination $stageDir
+          foreach ($f in @('README.md', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'config.example.json', 'connect.example.json')) {
             Copy-Item -LiteralPath $f -Destination $stageDir
           }
           Copy-Item -LiteralPath 'docs/architecture.md' -Destination (Join-Path $stageDir 'docs')
@@ -97,7 +98,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VER="${GITHUB_REF_NAME}"
           else
-            VER="v$(cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; print(next(p['version'] for p in json.load(sys.stdin)['packages'] if p['name']=='reach-mcp'))")"
+            VER="v$(cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; print(next(p['version'] for p in json.load(sys.stdin)['packages'] if p['name']=='reach-core'))")"
           fi
           echo "version=${VER}" >> "${GITHUB_OUTPUT}"
           echo "Release version: ${VER}"
@@ -109,10 +110,10 @@ jobs:
           STAGE="dist/reach-${VERSION}-linux-x86_64"
           mkdir -p "${STAGE}/docs"
 
-          cargo build --locked --release
+          cargo build --workspace --locked --release
 
-          cp target/release/reach "${STAGE}/"
-          cp README.md LICENSE NOTICE THIRD_PARTY_NOTICES.md config.example.json "${STAGE}/"
+          cp target/release/reach target/release/reach-connect "${STAGE}/"
+          cp README.md LICENSE NOTICE THIRD_PARTY_NOTICES.md config.example.json connect.example.json "${STAGE}/"
           cp docs/architecture.md "${STAGE}/docs/"
           tar -czf "dist/reach-${VERSION}-linux-x86_64.tar.gz" -C dist "reach-${VERSION}-linux-x86_64"
 

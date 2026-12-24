@@ -5,16 +5,17 @@ $destinationPath=[IO.Path]::GetFullPath($Destination)
 if(Test-Path -LiteralPath $destinationPath){throw 'Destination must be a new directory'}
 Push-Location $root
 try {
-    & cargo build --locked --release
+    & cargo build --workspace --locked --release
     if($LASTEXITCODE -ne 0){throw 'Release build failed'}
     $metadata=(& cargo metadata --no-deps --format-version 1 | ConvertFrom-Json)
     if($LASTEXITCODE -ne 0){throw 'Cargo metadata failed'}
-    $package=$metadata.packages | Where-Object {$_.name -eq 'reach-mcp'}
+    $package=$metadata.packages | Where-Object {$_.name -eq 'reach-core'}
     $version=$package.version
     $portable=Join-Path $destinationPath "reach-v$version-windows-x86_64"
     New-Item -ItemType Directory -Path $portable | Out-Null
     Copy-Item -LiteralPath (Join-Path $metadata.target_directory 'release\reach.exe') -Destination $portable
-    foreach($name in @('README.md','LICENSE','NOTICE','THIRD_PARTY_NOTICES.md','config.example.json')) {
+    Copy-Item -LiteralPath (Join-Path $metadata.target_directory 'release\reach-connect.exe') -Destination $portable
+    foreach($name in @('README.md','LICENSE','NOTICE','THIRD_PARTY_NOTICES.md','config.example.json','connect.example.json')) {
         Copy-Item -LiteralPath (Join-Path $root $name) -Destination $portable
     }
     $docs=Join-Path $portable 'docs'

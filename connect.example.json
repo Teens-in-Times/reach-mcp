@@ -1,0 +1,14 @@
+{
+  "target": "127.0.0.1:42373",
+  "endpoints": [
+    {
+      "name": "primary-ssh",
+      "kind": "ssh",
+      "host": "your-ssh-config-alias",
+      "hostname": "YOUR_SERVER_IP",
+      "host_key_alias": "YOUR_KNOWN_HOST_ENTRY",
+      "remote_port": 18080,
+      "proxy": "socks5://127.0.0.1:7890"
+    }
+  ]
+}
