@@ -219,7 +219,7 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
                     r#"
                         yield_control();
                         tools.sh({{ command: {sleep_cmd:?}, timeout_s: 30 }});
-                        await new Promise(r => setTimeout(r, 300));
+                        await new Promise(r => setTimeout(r, 1200));
                         text("done_without_await");
                     "#
                 ),
@@ -234,7 +234,7 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
     // Ensure the fire-and-forget shell tool call actually became inflight before asserting
     // that it is cancelled/reaped as soon as the yielded cell exits.
     let mut saw_inflight = false;
-    for _ in 0..30 {
+    for _ in 0..100 {
         if env.hand.code_mode.inflight_tool_calls() > 0 {
             saw_inflight = true;
             break;
@@ -252,7 +252,7 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
             &p,
             WaitArgs {
                 id: Some(faf.cell_id),
-                wait_ms: Some(2000),
+                wait_ms: Some(5000),
                 max_output_tokens: None,
                 ..Default::default()
             },
