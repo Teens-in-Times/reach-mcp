@@ -408,3 +408,36 @@ fn normalize_windows_target_key_handles_non_ascii_verbatim_paths() {
     let _ = normalize_target_key(Path::new(r"\\?\a中"));
     let _ = normalize_target_key(Path::new(r"\\?\ab中"));
 }
+
+#[cfg(unix)]
+#[test]
+fn unix_single_file_create_respects_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let probe = d.path().join("probe.txt");
+    let probe_file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&probe)
+        .unwrap();
+    let expected_mode = probe_file.metadata().unwrap().permissions().mode() & 0o777;
+    drop(probe_file);
+
+    let created = d.path().join("created.txt");
+    let report = execute(
+        &[Change {
+            path: created.clone(),
+            before: None,
+            after: Some(b"hello".to_vec()),
+            matched_by: None,
+        }],
+        false,
+    )
+    .unwrap();
+    assert!(report.success);
+    let actual_mode = fs::metadata(&created).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        actual_mode, expected_mode,
+        "single-file create mode ({actual_mode:#o}) must match OS default umask mode ({expected_mode:#o})"
+    );
+}

@@ -378,8 +378,20 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::create_dir_all(path)?;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if !path.as_os_str().is_empty() {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(path)?;
+        }
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "private directory path must not be a symlink",
+            ));
+        }
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))
     }
     #[cfg(not(any(unix, windows)))]

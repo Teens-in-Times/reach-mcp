@@ -49,6 +49,7 @@ fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
 
     let mut template_brace_depths: Vec<usize> = Vec::new();
     let mut in_template = false;
+    let mut can_start_regex = true;
 
     while i < len {
         if in_template {
@@ -63,12 +64,14 @@ fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
                 in_template = false;
                 last_code_end = i;
                 last_semi_pos = None;
+                can_start_regex = false;
             } else if b == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
                 i += 2;
                 in_template = false;
                 template_brace_depths.push(1);
                 last_code_end = i;
                 last_semi_pos = None;
+                can_start_regex = true;
             } else {
                 let Some(ch) = source[i..].chars().next() else {
                     break;
@@ -102,6 +105,48 @@ fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
             i += ch.len_utf8();
             continue;
         }
+        if b == b'/' && can_start_regex {
+            i += 1;
+            let mut in_class = false;
+            let mut closed = false;
+            while i < len {
+                let rb = bytes[i];
+                if rb == b'\\' {
+                    i += 1;
+                    if let Some(esc) = source[i..].chars().next() {
+                        i += esc.len_utf8();
+                    }
+                } else if rb == b'[' {
+                    in_class = true;
+                    i += 1;
+                } else if rb == b']' {
+                    in_class = false;
+                    i += 1;
+                } else if rb == b'/' && !in_class {
+                    i += 1;
+                    closed = true;
+                    break;
+                } else {
+                    let Some(rc) = source[i..].chars().next() else {
+                        break;
+                    };
+                    if is_js_line_terminator(rc) {
+                        return None;
+                    }
+                    i += rc.len_utf8();
+                }
+            }
+            if !closed {
+                return None;
+            }
+            while i < len && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            last_code_end = i;
+            last_semi_pos = None;
+            can_start_regex = false;
+            continue;
+        }
         if b == b'\'' || b == b'"' {
             let quote = b;
             i += 1;
@@ -124,6 +169,7 @@ fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
             }
             last_code_end = i;
             last_semi_pos = None;
+            can_start_regex = false;
             continue;
         }
         if b == b'`' {
@@ -139,6 +185,7 @@ fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
                 i += 1;
                 last_code_end = i;
                 last_semi_pos = None;
+                can_start_regex = true;
                 continue;
             } else if b == b'}' {
                 *depth -= 1;
@@ -148,6 +195,8 @@ fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
                 if *depth == 0 {
                     template_brace_depths.pop();
                     in_template = true;
+                } else {
+                    can_start_regex = true;
                 }
                 continue;
             }
@@ -156,8 +205,62 @@ fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
             last_semi_pos = Some(i);
             i += 1;
             last_code_end = i;
+            can_start_regex = true;
             continue;
         }
+        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+            let start = i;
+            i += 1;
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
+                i += 1;
+            }
+            let word = &source[start..i];
+            can_start_regex = matches!(
+                word,
+                "return"
+                    | "throw"
+                    | "case"
+                    | "default"
+                    | "delete"
+                    | "void"
+                    | "typeof"
+                    | "yield"
+                    | "await"
+                    | "in"
+                    | "instanceof"
+                    | "of"
+                    | "new"
+                    | "do"
+                    | "else"
+                    | "export"
+            );
+            last_code_end = i;
+            last_semi_pos = None;
+            continue;
+        }
+        can_start_regex = matches!(
+            b,
+            b'(' | b'['
+                | b'{'
+                | b','
+                | b':'
+                | b'?'
+                | b'='
+                | b'!'
+                | b'&'
+                | b'|'
+                | b'^'
+                | b'~'
+                | b'+'
+                | b'-'
+                | b'*'
+                | b'%'
+                | b'<'
+                | b'>'
+                | b'/'
+        );
         i += ch.len_utf8();
         last_code_end = i;
         last_semi_pos = None;
@@ -351,5 +454,29 @@ mod tests {
             super::format_syntax_error_with_location("SyntaxError: bad", &long_line, 3, Some(200));
         let snippet_line = long_fmt.lines().nth(2).expect("snippet line").trim_start();
         assert!(snippet_line.len() <= 200, "len={}", snippet_line.len());
+    }
+
+    #[test]
+    fn wrap_cell_expression_handles_regex_literals_and_division() {
+        let wrapped_quote = wrap_cell_expression_fn(r#"s.replace(/"/g, "");"#)
+            .expect("should wrap expression containing quote inside regex literal");
+        assert!(
+            wrapped_quote.contains("return (\ns.replace(/\"/g, \"\")\n);"),
+            "{wrapped_quote}"
+        );
+
+        let wrapped_comment_like = wrap_cell_expression_fn(r#"s.match(/\/\*foo/)"#)
+            .expect("should wrap expression containing escaped /* inside regex literal");
+        assert!(
+            wrapped_comment_like.contains("return (\ns.match(/\\/\\*foo/)\n);"),
+            "{wrapped_comment_like}"
+        );
+
+        let wrapped_div = wrap_cell_expression_fn("a / b / c;")
+            .expect("should not misparse division chain as regex literal");
+        assert!(
+            wrapped_div.contains("return (\na / b / c\n);"),
+            "{wrapped_div}"
+        );
     }
 }

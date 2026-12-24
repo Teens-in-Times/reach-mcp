@@ -257,12 +257,11 @@ impl CellActor {
             }
 
             tokio::select! {
-                biased;
                 event = event_rx.recv(), if self.terminal.is_none() => {
                     self.handle_runtime_event(event).await;
                 }
                 req = req_rx.recv() => {
-                    if self.handle_actor_request(req) {
+                    if self.handle_actor_request(req, &mut req_rx) {
                         break;
                     }
                 }

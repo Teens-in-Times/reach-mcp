@@ -447,10 +447,12 @@
         // fall through to JSON.stringify
       }
     }
-    if (isArray(v) && v.length > 0) {
-      let allLean = true;
-      const parts = setPrototypeOf([], null);
-      for (let i = 0; i < v.length; i++) {
+    if (isArray(v)) {
+      const len = v.length;
+      if (len > 0 && len <= MAX_FMT_NODES) {
+        let allLean = true;
+        const parts = setPrototypeOf([], null);
+        for (let i = 0; i < len; i++) {
         if (!apply(hasOwn, v, [i])) {
           allLean = false;
           break;
@@ -480,6 +482,7 @@
         }
       }
       if (allLean) return apply(arrJoin, parts, ["\n\n"]);
+      }
     }
     try {
       const s = jsonStringify(v);

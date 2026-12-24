@@ -656,7 +656,7 @@ impl Policy {
         validate_windows_component(&leaf.to_string_lossy(), is_verbatim_path(path))?;
         let canon_parent = self.check_canonical(parent)?;
         let candidate = canon_parent.join(leaf);
-        match std::fs::symlink_metadata(&candidate) {
+        let resolved = match std::fs::symlink_metadata(&candidate) {
             Ok(meta) => {
                 if is_symlink_or_reparse(&meta) {
                     return Err(Failure::new(
@@ -665,12 +665,17 @@ impl Policy {
                         "Use a direct path inside a granted workspace rather than a symlink.",
                     ));
                 }
+                match std::fs::canonicalize(&candidate) {
+                    Ok(canon) => canon,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => candidate,
+                    Err(e) => return Err(e.into()),
+                }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => candidate,
             Err(e) => return Err(e.into()),
-        }
-        self.check_normalized_access(&candidate)?;
-        Ok(candidate)
+        };
+        self.check_normalized_access(&resolved)?;
+        Ok(resolved)
     }
     /// True if any denied path lies strictly inside `canon_dir` (which has already passed `check_canonical`).
     /// When false, non-symlink descendants of `canon_dir` cannot hit any denied path or escape the root.

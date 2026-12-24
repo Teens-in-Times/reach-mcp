@@ -708,3 +708,51 @@ fn non_eof_hunk_with_no_newline_marker_fails_closed() {
     let err = plan(d.path(), &args, &p).err().unwrap();
     assert_eq!(err.code, Code::InvalidArguments);
 }
+
+#[test]
+fn convert_unified_delete_rejects_truncated_and_unexpected_lines() {
+    let d = tempfile::tempdir().unwrap();
+    let f = d.path().join("gone.txt");
+    fs::write(&f, "only_one\ntwo\n").unwrap();
+    let p = Policy::unrestricted_for_test(d.path());
+    let sha = crate::files::hash(b"only_one\ntwo\n");
+
+    let truncated = "--- a/gone.txt\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-only_one\n";
+    let args: PatchArgs = serde_json::from_value(json!({
+        "patch": truncated,
+        "expected_sha256": { "gone.txt": sha }
+    }))
+    .unwrap();
+    assert_eq!(
+        plan(d.path(), &args, &p).err().unwrap().code,
+        Code::InvalidArguments
+    );
+
+    let unexpected = "--- a/gone.txt\n+++ /dev/null\ngarbage line before hunk\n";
+    let args2: PatchArgs = serde_json::from_value(json!({
+        "patch": unexpected,
+        "expected_sha256": { "gone.txt": sha }
+    }))
+    .unwrap();
+    assert_eq!(
+        plan(d.path(), &args2, &p).err().unwrap().code,
+        Code::InvalidArguments
+    );
+}
+
+#[test]
+fn append_to_empty_file_preserves_trailing_newline() {
+    let d = tempfile::tempdir().unwrap();
+    let f = d.path().join("empty.txt");
+    fs::write(&f, "").unwrap();
+    let p = Policy::unrestricted_for_test(d.path());
+    let patch = "*** Begin Patch\n*** Update File: empty.txt\n@@\n+first\n+second\n*** End of File\n*** End Patch\n";
+    let args: PatchArgs = serde_json::from_value(json!({
+        "patch": patch,
+        "expected_sha256": { "empty.txt": crate::files::hash(b"") }
+    }))
+    .unwrap();
+    let plan_res = plan(d.path(), &args, &p).unwrap();
+    let after = String::from_utf8(plan_res[0].after.clone().unwrap()).unwrap();
+    assert_eq!(after, "first\nsecond\n");
+}

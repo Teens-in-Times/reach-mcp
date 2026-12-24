@@ -14,12 +14,12 @@ pub(super) fn match_byte_cost(m: &SearchMatch) -> usize {
 }
 
 /// Read from `file` into `buf` starting at `buf.len()` until `target` bytes are in `buf`
-/// or EOF / `hint_len` is reached. Returns `Some(hit_eof)` on success, `None` on I/O error.
+/// or EOF is reached. Returns `Some(hit_eof)` on success, `None` on I/O error.
 pub(super) fn read_into_buf(
     file: &mut File,
     buf: &mut Vec<u8>,
     target: usize,
-    hint_len: Option<u64>,
+    _hint_len: Option<u64>,
 ) -> Option<bool> {
     let mut total = buf.len();
     if target <= total {
@@ -35,10 +35,6 @@ pub(super) fn read_into_buf(
             }
             Ok(n) => {
                 total += n;
-                if hint_len.is_some_and(|h| total == h as usize && total < target) {
-                    hit_eof = true;
-                    break;
-                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return None,

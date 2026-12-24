@@ -378,6 +378,7 @@ impl CellActor {
         &mut self,
         max_tokens: usize,
         reply: Option<oneshot::Sender<CellOutput>>,
+        req_rx: &mut tokio_mpsc::UnboundedReceiver<ActorRequest>,
     ) {
         self.abort_tools();
         self.guard.stop_runtime_and_tasks();
@@ -385,6 +386,7 @@ impl CellActor {
             Some(term) => (term.status, term.error.clone()),
             None => (CellStatus::Terminated, None),
         };
+        let mut delivered = false;
         let mut was_truncated = false;
         let reply_open = reply.as_ref().is_some_and(|r| !r.is_closed());
         if let Some(prev) = self.observer.take() {
@@ -408,6 +410,7 @@ impl CellActor {
                             .audit()
                             .telemetry()
                             .record_cell_output_bytes((bytes) as u64);
+                        delivered = true;
                     }
                     Err(failed_output) => {
                         self.rollback_pending_spill(
@@ -440,7 +443,7 @@ impl CellActor {
                 status,
                 wall_time_ms: 0,
                 items,
-                error,
+                error: error.clone(),
                 truncated,
                 live_tail: None,
             }) {
@@ -450,6 +453,7 @@ impl CellActor {
                         .audit()
                         .telemetry()
                         .record_cell_output_bytes((bytes) as u64);
+                    delivered = true;
                 }
                 Err(failed_output) => {
                     self.rollback_pending_spill(
@@ -461,6 +465,196 @@ impl CellActor {
                 }
             }
         }
+        if !delivered && self.cell_id_delivered {
+            if self.terminal.is_none() {
+                self.terminal = Some(TerminalState {
+                    status,
+                    error,
+                    at: tokio::time::Instant::now(),
+                });
+            }
+            self.park_terminal_and_drain(req_rx);
+            return;
+        }
         self.record_terminal_outcome(status, was_truncated);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{CellActor, CellActorArgs};
+    use super::*;
+    use crate::code_mode::{
+        finished::FinishedCellRegistry,
+        store::StoreRegistry,
+        types::{CodeModeHost, PendingObserver},
+    };
+    use std::{
+        collections::{HashMap, VecDeque},
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, AtomicU8},
+        },
+        time::Duration,
+    };
+    use tokio::sync::Semaphore;
+
+    fn make_actor_with_output(
+        cell_id: &str,
+        cell_id_delivered: bool,
+        text: &str,
+    ) -> (
+        CellActor,
+        tokio_mpsc::UnboundedReceiver<ActorRequest>,
+        oneshot::Receiver<CellOutput>,
+        Arc<Mutex<FinishedCellRegistry>>,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let auth_file = dir.path().join("auth.json");
+        crate::auth::Store::default().save(&auth_file).unwrap();
+        let cfg = crate::Config {
+            listen: "127.0.0.1:42373".parse().unwrap(),
+            auth_file: auth_file.clone(),
+            default_cwd: dir.path().to_path_buf(),
+            state_dir: dir.path().join("state"),
+            ssh: None,
+            requests_per_minute: 240,
+            admin: None,
+            protected_paths: vec![],
+            shell: crate::ShellKind::Auto,
+            exec_limits: Default::default(),
+            durability: Default::default(),
+            js_engine: Default::default(),
+            default_max_output_tokens: None,
+            mode: Default::default(),
+            tool_surface: Default::default(),
+            host_label: None,
+        };
+        let hand: Arc<dyn CodeModeHost> = Arc::new(crate::engine::Hand::open(cfg).unwrap());
+        let (writer_tx, _writer_rx) = tokio_mpsc::channel(4);
+        let cmd_tx = common::RuntimeSender::V8Worker {
+            tx: writer_tx,
+            stopper: Arc::new(|| {}),
+            cell_active: Arc::new(AtomicBool::new(true)),
+            cell_seq: 1,
+        };
+        let (_event_tx, event_rx) = tokio_mpsc::unbounded_channel();
+        let (_req_tx, req_rx) = tokio_mpsc::unbounded_channel();
+        let (obs_tx, obs_rx) = oneshot::channel();
+        let finished_cells = Arc::new(Mutex::new(FinishedCellRegistry::default()));
+        let principal = crate::auth::Principal {
+            credential_id: "cred-1".into(),
+            id: "dev".into(),
+            scopes: vec!["read".into()],
+            path_mode: crate::auth::PathMode::All,
+            roots: vec![],
+            denied_paths: vec![],
+            prompt_mode: None,
+            request_prompt_mode: None,
+            tool_surface: None,
+            request_tool_surface: None,
+            default_cwd: None,
+            request_default_cwd: None,
+        };
+        let (mut actor, _event_rx, req_rx) = CellActor::new(CellActorArgs {
+            cell_id: cell_id.into(),
+            hand,
+            initial_principal: principal,
+            read_only: true,
+            cell_cwd: None,
+            store_key: "dev".into(),
+            allowed_mask: 0,
+            cmd_tx,
+            terminated_flag: Arc::new(AtomicBool::new(false)),
+            yield_queued: Arc::new(AtomicBool::new(false)),
+            event_rx,
+            req_rx,
+            initial_observer: PendingObserver {
+                deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                started: tokio::time::Instant::now(),
+                max_tokens: 4096,
+                reply: obs_tx,
+            },
+            cell_lifetime: Duration::from_secs(60),
+            finished_cell_ttl: Duration::from_secs(60),
+            cells: Arc::new(Mutex::new(HashMap::new())),
+            finished_cells: Arc::clone(&finished_cells),
+            recent_closed: Arc::new(Mutex::new(VecDeque::new())),
+            cell_status: Arc::new(AtomicU8::new(0)),
+            started_at: tokio::time::Instant::now(),
+            stores: Arc::new(Mutex::new(StoreRegistry::default())),
+            global_tool_slots: Arc::new(Semaphore::new(4)),
+        });
+        actor.cell_id_delivered = cell_id_delivered;
+        actor.out.push(common::OutputItem::Text {
+            text: text.to_string(),
+        });
+        (actor, req_rx, obs_rx, finished_cells, dir)
+    }
+
+    #[tokio::test]
+    async fn handle_terminate_parks_buffered_output_when_prev_observer_dropped() {
+        let (mut actor, mut req_rx, obs_rx, finished_cells, _dir) =
+            make_actor_with_output("cell-park-prev", true, "saved-prev-output");
+        drop(obs_rx);
+        actor.handle_terminate(4096, None, &mut req_rx);
+
+        let fc = lock_or_recover(&finished_cells)
+            .take_owned(
+                "dev",
+                "cell-park-prev",
+                tokio::time::Instant::now(),
+                Duration::from_secs(60),
+            )
+            .expect("buffered output must be parked in finished_cells");
+        assert_eq!(fc.status, CellStatus::Terminated);
+        assert!(fc.raw.collected.items.iter().any(|item| matches!(
+            item,
+            common::OutputItem::Text { text } if text == "saved-prev-output"
+        )));
+    }
+
+    #[tokio::test]
+    async fn handle_terminate_parks_buffered_output_when_reply_dropped() {
+        let (mut actor, mut req_rx, obs_rx, finished_cells, _dir) =
+            make_actor_with_output("cell-park-reply", true, "saved-reply-output");
+        let (reply_tx, reply_rx) = oneshot::channel();
+        drop(obs_rx);
+        drop(reply_rx);
+        actor.handle_terminate(4096, Some(reply_tx), &mut req_rx);
+
+        let fc = lock_or_recover(&finished_cells)
+            .take_owned(
+                "dev",
+                "cell-park-reply",
+                tokio::time::Instant::now(),
+                Duration::from_secs(60),
+            )
+            .expect("buffered output must be parked in finished_cells");
+        assert_eq!(fc.status, CellStatus::Terminated);
+        assert!(fc.raw.collected.items.iter().any(|item| matches!(
+            item,
+            common::OutputItem::Text { text } if text == "saved-reply-output"
+        )));
+    }
+
+    #[tokio::test]
+    async fn handle_terminate_does_not_park_when_cell_id_undelivered() {
+        let (mut actor, mut req_rx, obs_rx, finished_cells, _dir) =
+            make_actor_with_output("cell-no-park", false, "ephemeral-output");
+        drop(obs_rx);
+        actor.handle_terminate(4096, None, &mut req_rx);
+
+        assert!(
+            lock_or_recover(&finished_cells)
+                .take_owned(
+                    "dev",
+                    "cell-no-park",
+                    tokio::time::Instant::now(),
+                    Duration::from_secs(60),
+                )
+                .is_none()
+        );
     }
 }

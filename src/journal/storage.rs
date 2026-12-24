@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 pub(super) const INLINE_BEFORE_FILE_LIMIT: usize = 256 * 1024;
 const INLINE_BEFORE_TOTAL_LIMIT: usize = 512 * 1024;
-const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Entry {
@@ -73,6 +73,13 @@ pub(super) fn encode_json_line(value: &impl Serialize) -> Result<Vec<u8>> {
 pub(super) fn persist_manifest_dir(root: &Path, m: &Manifest, strict: bool) -> Result<u64> {
     let dir = root.join(m.task_id.to_string());
     let bytes = encode_json_line(m)?;
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(Failure::new(
+            Code::InvalidState,
+            "Recovery manifest exceeds size limit",
+            "Inspect the returned per-file receipt before repeating any action.",
+        ));
+    }
     let len = bytes.len() as u64;
     let (tmp, mut f) = changes::create_temp_file(&dir)?;
     let write_res = f
@@ -384,6 +391,10 @@ fn prepare_directory(
     let directory = root.join(id.to_string());
     ensure_dir_on_not_found(root, || fs::create_dir(&directory))?;
     let mut dir_guard = DirCleanupGuard(Some(directory.clone()));
+    #[cfg(not(windows))]
+    if strict {
+        File::open(root)?.sync_all()?;
+    }
     let mut files = Vec::with_capacity(changes.len());
     let mut hashes = Vec::with_capacity(changes.len());
     let mut pre_iter = precomputed_hashes.into_iter().flatten();

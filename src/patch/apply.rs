@@ -128,7 +128,7 @@ pub(super) fn plan_update_file(
     } else {
         (original, false)
     };
-    let mut trailing = original.ends_with('\n');
+    let mut trailing = original.is_empty() || original.ends_with('\n');
     let mut content = lines(original);
     let default_ending = content
         .iter()

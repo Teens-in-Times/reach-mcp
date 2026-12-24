@@ -272,18 +272,17 @@ pub fn load_bytes_with_options(path: PathBuf, raw: Vec<u8>, opts: Options) -> Re
         !opts.original && !skip_reencode_animated && out_bytes.len() > TRANSCODE_THRESHOLD_BYTES;
 
     if must_reencode || need_shrink {
-        let (processed, need_resize_after_orient) =
+        let (processed, did_resize) =
             run_decoder_guarded(|| decode_and_resize(&out_bytes, opts).map_err(Failure::invalid))?;
         let (nw, nh) = processed.dimensions();
         let (encoded, cmime) =
             run_decoder_guarded(|| reencode_image(processed).map_err(Failure::invalid))?;
         if need_resize
-            || need_resize_after_orient
+            || did_resize
             || out_bytes.len() > MAX_WIRE_BYTES
             || encoded.len() < out_bytes.len()
         {
-            let dims_changed = (nw, nh) != (ow, oh);
-            if dims_changed {
+            if did_resize {
                 original_width = Some(ow);
                 original_height = Some(oh);
                 resized = true;

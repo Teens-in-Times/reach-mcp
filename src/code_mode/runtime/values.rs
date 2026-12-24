@@ -291,10 +291,16 @@ v8_cb!(pub(super) load_callback(scope, args, mut retval) {
         .get_slot::<RuntimeState>()
         .and_then(|s| s.host.load_stored(&key));
     match found {
-        Some(v) => match raw_json_to_v8(scope, v.get()) {
-            Some(js) => retval.set(js),
-            None => throw_error(scope, "failed to deserialize stored value"),
-        },
+        Some(v) => {
+            tc!(tc = scope);
+            match raw_json_to_v8(&mut tc, v.get()) {
+                Some(js) => retval.set(js),
+                None if tc.has_caught() => {
+                    tc.rethrow();
+                }
+                None => throw_error(&mut tc, "failed to deserialize stored value"),
+            }
+        }
         None => retval.set(v8::undefined(scope).into()),
     }
 });

@@ -103,7 +103,7 @@ fn try_atomic_single_create(
             change.path.display()
         )));
     }
-    let (temp_path, mut guard) = write_sibling_temp(parent, after, None, strict)?;
+    let (temp_path, mut guard) = write_sibling_temp_for_create(parent, after, strict)?;
     match fs::hard_link(&temp_path, &change.path) {
         Ok(()) => {
             *mutated = true;

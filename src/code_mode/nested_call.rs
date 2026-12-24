@@ -312,7 +312,9 @@ async fn deliver_tool_reply(call: &NestedToolCall, reply: crate::results::Reply)
             return;
         }
     };
-    lock_or_recover(&call.inflight_replies).insert(call.id.clone(), kib);
+    if let Some(prev_kib) = lock_or_recover(&call.inflight_replies).insert(call.id.clone(), kib) {
+        call.reply_slots.add_permits(prev_kib);
+    }
     permit.forget();
     let guard = ReplySlotGuard {
         reply_slots: &call.reply_slots,
@@ -426,7 +428,10 @@ pub(super) async fn execute_nested_tool_call(
     drop(_live_tail_guard);
     drop(_input_res);
     if let Some(tid) = tracked_task_id {
-        lock_or_recover(&call.tasks).ids.retain(|x| *x != tid);
+        let mut st = lock_or_recover(&call.tasks);
+        if let Some(pos) = st.ids.iter().position(|x| *x == tid) {
+            st.ids.remove(pos);
+        }
     }
 
     let audit_ok = match &res {

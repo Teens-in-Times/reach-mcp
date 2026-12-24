@@ -57,3 +57,55 @@ fn grep_with_context_flushes_pending_matches_when_global_max_hit() {
         "expected after-context on line 1: {snip0}"
     );
 }
+
+#[test]
+fn grep_char_class_range_spanning_newline_has_no_false_positive() {
+    assert!(!super::is_jump_safe(r"a[\t-\f]b", false));
+    assert!(!super::is_jump_safe(r"a[\x09-\x0c]b", false));
+    assert!(!super::is_jump_safe("a[\t- ]b", false));
+    assert!(super::is_jump_safe(r"a[0-9]b", false));
+    assert!(super::is_jump_safe(r"a[a-zA-Z0-9_-]b", false));
+    assert!(super::is_jump_safe(r"a\[0-9\]b", false));
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let auth = state.path().join("credentials.json");
+    std::fs::write(&auth, "{}").unwrap();
+    let file = dir.path().join("nl.txt");
+    std::fs::write(&file, "a\nb\n").unwrap();
+    let cfg = crate::Config {
+        listen: "127.0.0.1:1".parse().unwrap(),
+        auth_file: auth,
+        default_cwd: dir.path().to_path_buf(),
+        state_dir: state.path().to_path_buf(),
+        ssh: None,
+        requests_per_minute: 240,
+        admin: None,
+        protected_paths: vec![],
+        shell: Default::default(),
+        exec_limits: Default::default(),
+        durability: Default::default(),
+        js_engine: Default::default(),
+        default_max_output_tokens: None,
+        mode: Default::default(),
+        tool_surface: Default::default(),
+        host_label: None,
+    };
+    let mut principal = Principal::full("tester");
+    principal.path_mode = PathMode::Allow;
+    principal.roots = vec![dir.path().to_path_buf()];
+    let policy = Policy::new(&cfg, &principal).unwrap();
+    let args: GrepArgs = serde_json::from_value(serde_json::json!({
+        "pattern": r"a[\t-\f]b",
+        "fixed_strings": false,
+        "case_insensitive": false,
+        "include_ignored": true
+    }))
+    .unwrap();
+    let res = search(dir.path(), Search::Grep(&args), &policy).unwrap();
+    assert!(
+        res.matches.is_empty(),
+        "newline-spanning character-class range must not match across lines: {:?}",
+        res.matches
+    );
+}

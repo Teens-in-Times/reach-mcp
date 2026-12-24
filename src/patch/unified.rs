@@ -419,9 +419,13 @@ fn convert_unified_delete(lines: &[&str], i: &mut usize, old_path: &str, out: &m
             *i += 1;
             continue;
         }
-        *i += 1;
+        if l.is_empty() {
+            *i += 1;
+            continue;
+        }
+        return false;
     }
-    true
+    !rem_old.is_some_and(|r| r > 0)
 }
 
 fn convert_unified_update(

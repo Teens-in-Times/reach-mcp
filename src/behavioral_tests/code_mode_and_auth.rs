@@ -574,6 +574,37 @@ async fn deferred_virtual_exec_cwd_scaffolds_without_blind_mkdir() {
     assert!(scaffold["out"].as_str().unwrap().contains("scaffold-ok"));
     assert!(app_dir.join("src").join("hello.txt").is_file());
 
+    // 1b. Exact L95 absolute-path variant: nonexistent Exec.cwd + absolute path in tools.write + shell.
+    let abs_app = h.root.join("trace-lens-abs");
+    assert!(!abs_app.exists());
+    let abs_file_json = serde_json::to_string(&abs_app.join("src").join("gen.txt")).unwrap();
+    let abs_scaffold = h
+        .exec_json(
+            &full,
+            false,
+            ExecArgs {
+                cwd: Some(abs_app.clone()),
+                code: format!(
+                    r#"
+                    const w = await tools.write({{ path: {abs_file_json}, content: "abs-ok\n" }});
+                    const sh = await tools.shell({{ command: "echo abs-shell-ok" }});
+                    text(JSON.stringify({{ outcome: w.outcome, exit: sh.exit_code, out: sh.stdout.trim() }}));
+                "#
+                ),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(abs_scaffold["outcome"], "applied");
+    assert_eq!(abs_scaffold["exit"], 0);
+    assert!(
+        abs_scaffold["out"]
+            .as_str()
+            .unwrap()
+            .contains("abs-shell-ok")
+    );
+    assert!(abs_app.join("src").join("gen.txt").is_file());
+
     // 2. Relative nonexistent Exec.cwd works too, and write preview never creates directories.
     let preview_dir = h.root.join("preview-only");
     let prev = h

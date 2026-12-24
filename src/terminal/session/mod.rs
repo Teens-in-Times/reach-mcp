@@ -11,7 +11,7 @@ pub(super) use setup::{
 };
 
 use super::{
-    protocol::{encode, normalize_windows_conpty_text_stateful},
+    protocol::encode,
     queue::{
         InputReceiver, InputSender, Message, ResponseSender, Sent, input_channel, lookup_input,
         resolve_or_enqueue_input,

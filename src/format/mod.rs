@@ -350,4 +350,63 @@ mod tests {
             "{rendered}"
         );
     }
+
+    #[test]
+    fn render_grep_includes_enclosing_symbol_when_present() {
+        use crate::files::{SearchMatch, SearchResult};
+        use std::collections::BTreeMap;
+
+        let res_none = SearchResult {
+            root: PathBuf::from("."),
+            matches: vec![SearchMatch {
+                path: PathBuf::from("src/lib.rs"),
+                line: Some(12),
+                text: Some("let x = 1;".to_string()),
+                line_truncated: None,
+                snippet: None,
+                enclosing_symbol: None,
+            }],
+            file_hashes: BTreeMap::new(),
+            truncated: false,
+            skipped: 0,
+        };
+        assert_eq!(
+            files::render_grep(&res_none),
+            "# Grep . (1 matches)\nsrc/lib.rs:12: let x = 1;"
+        );
+
+        let res_sym = SearchResult {
+            root: PathBuf::from("."),
+            matches: vec![
+                SearchMatch {
+                    path: PathBuf::from("src/lib.rs"),
+                    line: Some(12),
+                    text: Some("let x = 1;".to_string()),
+                    line_truncated: None,
+                    snippet: None,
+                    enclosing_symbol: Some("fn alpha".to_string()),
+                },
+                SearchMatch {
+                    path: PathBuf::from("src/lib.rs"),
+                    line: Some(25),
+                    text: Some("let y = 2;".to_string()),
+                    line_truncated: None,
+                    snippet: Some(">25: let y = 2;".to_string()),
+                    enclosing_symbol: Some("fn beta".to_string()),
+                },
+            ],
+            file_hashes: BTreeMap::new(),
+            truncated: false,
+            skipped: 0,
+        };
+        let rendered = files::render_grep(&res_sym);
+        assert!(
+            rendered.contains("src/lib.rs:12 [fn alpha]: let x = 1;"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("src/lib.rs:25 [fn beta]:\n>25: let y = 2;"),
+            "{rendered}"
+        );
+    }
 }

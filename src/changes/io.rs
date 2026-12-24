@@ -22,15 +22,21 @@ pub(crate) fn fast_temp_path(dir: &Path) -> PathBuf {
 }
 
 pub(crate) fn create_temp_file(dir: &Path) -> std::io::Result<(PathBuf, File)> {
+    create_temp_file_inner(dir, true)
+}
+
+fn create_temp_file_inner(dir: &Path, private: bool) -> std::io::Result<(PathBuf, File)> {
     for attempt in 0..16 {
         let path = fast_temp_path(dir);
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
-        {
+        if private {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
+        #[cfg(not(unix))]
+        let _ = private;
         match opts.open(&path) {
             Ok(file) => return Ok((path, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 15 => continue,
@@ -491,13 +497,32 @@ pub(crate) fn atomic_replace_existing(
     }
 }
 
+#[cfg(unix)]
+pub(super) fn write_sibling_temp_for_create(
+    parent: &Path,
+    bytes: &[u8],
+    strict: bool,
+) -> Result<(PathBuf, TempPathGuard)> {
+    write_sibling_temp_inner(parent, bytes, None, strict, false)
+}
+
 pub(super) fn write_sibling_temp(
     parent: &Path,
     bytes: &[u8],
     perms: Option<fs::Permissions>,
     strict: bool,
 ) -> Result<(PathBuf, TempPathGuard)> {
-    let (temp_path, mut temp_file) = create_temp_file(parent)?;
+    write_sibling_temp_inner(parent, bytes, perms, strict, true)
+}
+
+fn write_sibling_temp_inner(
+    parent: &Path,
+    bytes: &[u8],
+    perms: Option<fs::Permissions>,
+    strict: bool,
+    private: bool,
+) -> Result<(PathBuf, TempPathGuard)> {
+    let (temp_path, mut temp_file) = create_temp_file_inner(parent, private)?;
     let guard = TempPathGuard::new(temp_path.clone());
     let res = (|| -> std::io::Result<()> {
         if let Some(perms) = perms {

@@ -284,24 +284,32 @@ fn build_conpty_command_line(resolved: &Path, argv: &[OsString]) -> Result<(Path
     );
     Ok((exe_path, command_line))
 }
-fn build_conpty_env_block(cmd: &CommandBuilder) -> Result<Vec<u16>> {
-    let mut env: Vec<_> = cmd.iter_full_env_as_str().collect();
-    env.sort_by_key(|(k, _)| k.to_uppercase());
+fn build_env_block_from_pairs<'a>(
+    pairs: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<Vec<u16>> {
+    let mut merged: std::collections::BTreeMap<String, (&'a str, &'a str)> =
+        std::collections::BTreeMap::new();
+    for (k, v) in pairs {
+        ensure!(
+            !k.is_empty() && !k.contains(['=', '\0']) && !v.contains('\0'),
+            "Invalid environment variable"
+        );
+        merged.insert(k.to_uppercase(), (k, v));
+    }
     let mut block = Vec::new();
-    if env.is_empty() {
+    if merged.is_empty() {
         block.push(0);
     } else {
-        for (k, v) in env {
-            ensure!(
-                !k.is_empty() && !k.contains(['=', '\0']) && !v.contains('\0'),
-                "Invalid environment variable"
-            );
+        for (_, (k, v)) in merged {
             block.extend(OsString::from(format!("{k}={v}")).encode_wide());
             block.push(0);
         }
     }
     block.push(0);
     Ok(block)
+}
+fn build_conpty_env_block(cmd: &CommandBuilder) -> Result<Vec<u16>> {
+    build_env_block_from_pairs(cmd.iter_full_env_as_str())
 }
 impl SlavePty for Slave {
     fn spawn_command(&self, cmd: CommandBuilder) -> Result<Box<dyn Child + Send + Sync>> {
@@ -393,5 +401,28 @@ impl Child for Process {
     }
     fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
         Some(self.handle.as_raw_handle())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_env_block_from_pairs;
+
+    #[test]
+    fn env_block_deduplicates_case_insensitively_keeping_last() {
+        let block = build_env_block_from_pairs([
+            ("Path", r"C:\old"),
+            ("FOO", "1"),
+            ("path", r"C:\new"),
+            ("foo", "2"),
+        ])
+        .expect("valid env block");
+        let entries: Vec<String> = String::from_utf16(&block)
+            .expect("valid utf16")
+            .split('\0')
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(entries, vec!["foo=2", r"path=C:\new"]);
     }
 }

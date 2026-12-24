@@ -102,6 +102,9 @@ fn read_sorted_dir_entries(
         .map(|res| res.map(|e| (e.file_name(), e)))
         .collect::<std::io::Result<_>>()?;
     let capped = entries.len() > 4000;
+    if capped {
+        entries.truncate(4000);
+    }
     entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     Ok((entries, capped))
 }
@@ -268,6 +271,7 @@ fn collect_outline_candidates(
     let walk_policy = (!no_denied).then(|| policy.clone());
     let mut walk = ignore::WalkBuilder::new(canon_path);
     walk.follow_links(false)
+        .git_global(false)
         .max_depth(Some(depth))
         .sort_by_file_name(|a, b| a.cmp(b));
     if super::super::search::is_in_git_repo(canon_path) {

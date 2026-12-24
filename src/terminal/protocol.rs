@@ -168,6 +168,7 @@ pub(super) fn normalize_windows_conpty_text(
 /// Stateful Windows ConPTY 4-condition narrow guardrail:
 /// tracks whether the previous chunk ended with `\r` so a `\r\n` split across
 /// consecutive `proc_send` calls coalesces into a single `\r` instead of `\r\r`.
+#[cfg(test)]
 pub(super) fn normalize_windows_conpty_text_stateful(
     is_windows: bool,
     is_pty: bool,
@@ -175,15 +176,29 @@ pub(super) fn normalize_windows_conpty_text_stateful(
     text: &str,
     prev_ended_cr: bool,
 ) -> (Option<String>, bool) {
+    let (out, next_ended_cr, _) =
+        normalize_windows_conpty_text_detailed(is_windows, is_pty, paste, text, prev_ended_cr);
+    (out, next_ended_cr)
+}
+
+/// Same as `normalize_windows_conpty_text_stateful`, plus whether a newline (`\n`/`\r\n`)
+/// was actually rewritten (false when only `\x08` Backspace was rewritten).
+pub(super) fn normalize_windows_conpty_text_detailed(
+    is_windows: bool,
+    is_pty: bool,
+    paste: bool,
+    text: &str,
+    prev_ended_cr: bool,
+) -> (Option<String>, bool, bool) {
     if !is_windows || !is_pty || paste {
-        return (None, false);
+        return (None, false, false);
     }
     let strip_leading_lf = prev_ended_cr && text.starts_with('\n');
     let next_ended_cr = text.ends_with('\r');
     let has_lf = strip_leading_lf || text.contains('\n');
     let has_bs = text.contains('\x08');
     if !has_lf && !has_bs {
-        return (None, next_ended_cr);
+        return (None, next_ended_cr, false);
     }
     let src = if strip_leading_lf { &text[1..] } else { text };
     let mut out = if has_lf {
@@ -194,7 +209,7 @@ pub(super) fn normalize_windows_conpty_text_stateful(
     if has_bs {
         out = out.replace('\x08', "\x7f");
     }
-    (Some(out), next_ended_cr)
+    (Some(out), next_ended_cr, has_lf)
 }
 
 pub(super) fn encode(input: &NormalizedInput, s: &Session) -> Result<Vec<u8>> {
@@ -307,6 +322,16 @@ mod tests {
             normalize_windows_conpty_text_stateful(true, true, false, "ab\x08c", false);
         assert_eq!(win_pty.as_deref(), Some("ab\x7fc"));
         assert!(!ended_cr);
+
+        let (bs_only, _, nl_bs_only) =
+            super::normalize_windows_conpty_text_detailed(true, true, false, "ab\x08c", false);
+        assert_eq!(bs_only.as_deref(), Some("ab\x7fc"));
+        assert!(!nl_bs_only);
+
+        let (nl_and_bs, _, nl_both) =
+            super::normalize_windows_conpty_text_detailed(true, true, false, "a\x08\r\nb", false);
+        assert_eq!(nl_and_bs.as_deref(), Some("a\x7f\rb"));
+        assert!(nl_both);
 
         let (win_pty_lf, _) =
             normalize_windows_conpty_text_stateful(true, true, false, "a\x08\r\nb\x08", false);

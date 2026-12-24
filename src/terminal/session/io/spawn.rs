@@ -309,12 +309,24 @@ pub(in crate::terminal::session) fn spawn_piped(
             let Some(mut child) = lock_or_recover(&exit_child).take() else {
                 return;
             };
-            let result = child.wait();
-            exit_exited.store(true, Ordering::Release);
-            let controls = lock_or_recover(&exit_session.controls).take();
             if pgid > 0 {
-                let _ = unix_kill::send_pgid(pgid, unix_kill::SIGKILL);
+                match wait_leader_exited_sync(child.id()) {
+                    Ok(()) => {
+                        let _ = unix_kill::send_pgid(pgid, unix_kill::SIGKILL);
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "reach-mcp: wait_leader_exited_sync failed for piped pid={}: {e}; skipping pgid kill",
+                            child.id()
+                        );
+                    }
+                }
             }
+            // Mark exited before reaping `child` so concurrent `close()` cannot signal
+            // a recycled PGID between `child.wait()` and `exit_exited.store(true)`.
+            exit_exited.store(true, Ordering::Release);
+            let result = child.wait();
+            let controls = lock_or_recover(&exit_session.controls).take();
             drop(controls);
             let drained = exit_session.wait_output_drained(Duration::from_millis(500));
             if !drained {
@@ -418,13 +430,14 @@ pub(in crate::terminal::session) fn spawn_piped(
 
     let exit_session = Arc::clone(&s);
     let exit_job = Arc::clone(&job);
-    let process = spawned.process;
+    let process = Arc::new(spawned.process);
+    let exit_process = Arc::clone(&process);
     if let Err(err) = std::thread::Builder::new()
         .name("reach-piped-exit".into())
         .spawn(move || {
-            let result = crate::windows_pty::wait_process(&process);
+            let result = crate::windows_pty::wait_process(&exit_process);
             let controls = lock_or_recover(&exit_session.controls).take();
-            let _ = exit_job.terminate_and_wait(Some(&process), JOB_TERMINATE_GRACE);
+            let _ = exit_job.terminate_and_wait(Some(&exit_process), JOB_TERMINATE_GRACE);
             drop(controls);
             let drained = exit_session.wait_output_drained(Duration::from_millis(500));
             let (code, err) = match result {
@@ -434,11 +447,64 @@ pub(in crate::terminal::session) fn spawn_piped(
             finalize_piped_exit(&exit_session, code, err, drained);
         })
     {
-        let _ = job.terminate_and_wait(None, JOB_TERMINATE_GRACE);
+        let _ = job.terminate_and_wait(Some(&process), JOB_TERMINATE_GRACE);
         return Err(finalize_exit_thread_spawn_failure(&s, err, true));
     }
     if should_close {
         s.close(State::Interrupted);
     }
     Ok(())
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+fn wait_leader_exited_sync(pid: u32) -> std::io::Result<()> {
+    use std::ffi::{c_int, c_uint};
+    const P_PID: c_uint = 1;
+    const WEXITED: c_int = 4;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const WNOWAIT: c_int = 0x0100_0000;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    const WNOWAIT: c_int = 0x0000_0020;
+
+    #[repr(C, align(8))]
+    struct RawSigInfo([u64; 16]);
+
+    unsafe extern "C" {
+        fn waitid(idtype: c_uint, id: c_uint, infop: *mut RawSigInfo, options: c_int) -> c_int;
+    }
+
+    let mut info = RawSigInfo([0u64; 16]);
+    loop {
+        // SAFETY: `info` is 8-byte aligned and 128 bytes wide (>= POSIX siginfo_t).
+        let rc = unsafe { waitid(P_PID, pid, &mut info, WEXITED | WNOWAIT) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))
+))]
+fn wait_leader_exited_sync(_pid: u32) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "waitid(WNOWAIT) constants are not configured for this Unix target",
+    ))
 }

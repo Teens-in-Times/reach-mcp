@@ -210,8 +210,19 @@ fn render_grep_match_line(
     m: &SearchMatch,
     file_hashes: &BTreeMap<String, String>,
 ) {
+    let sym = m.enclosing_symbol.as_deref().filter(|s| !s.is_empty());
     if let Some(snippet) = m.snippet.as_deref() {
-        let _ = writeln!(out, "{snippet}");
+        match (m.line, sym) {
+            (Some(line), Some(sym)) => {
+                let _ = writeln!(out, "{path}:{line} [{sym}]:\n{snippet}");
+            }
+            (None, Some(sym)) => {
+                let _ = writeln!(out, "[{sym}]:\n{snippet}");
+            }
+            (_, None) => {
+                let _ = writeln!(out, "{snippet}");
+            }
+        }
         return;
     }
     match (m.line, m.text.as_deref()) {
@@ -221,7 +232,11 @@ fn render_grep_match_line(
             } else {
                 ""
             };
-            let _ = writeln!(out, "{path}:{line}: {text}{trunc}");
+            if let Some(sym) = sym {
+                let _ = writeln!(out, "{path}:{line} [{sym}]: {text}{trunc}");
+            } else {
+                let _ = writeln!(out, "{path}:{line}: {text}{trunc}");
+            }
         }
         _ => {
             if let Some(h) = file_hashes.get(path) {

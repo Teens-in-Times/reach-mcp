@@ -68,6 +68,12 @@ impl<K, V, const MAX_ENTRIES: usize, const MAX_BYTES: usize>
         if let Some(pos) = self.items.iter().position(|(k, _)| matches_key(k)) {
             if let Some((k, old)) = self.items.remove(pos) {
                 self.total_bytes = self.total_bytes.saturating_sub(cost_of(&old));
+                while self.total_bytes + cost > MAX_BYTES && !self.items.is_empty() {
+                    if let Some((evicted_key, evicted)) = self.items.pop_front() {
+                        self.total_bytes = self.total_bytes.saturating_sub(cost_of(&evicted));
+                        evicted_keys.push(evicted_key);
+                    }
+                }
                 self.total_bytes += cost;
                 self.items.push_back((k, value));
             }
@@ -93,7 +99,7 @@ pub(super) fn normalize_cache_path(p: &Path) -> PathBuf {
         crate::util::clean_path(p)
             .to_string_lossy()
             .replace('/', "\\")
-            .to_ascii_lowercase(),
+            .to_lowercase(),
     )
 }
 #[cfg(not(windows))]

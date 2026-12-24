@@ -112,12 +112,18 @@ fn check_canonical_no_follow_leaf_refuses_leaf_symlink_and_allows_regular_or_mis
     symlink(&regular, &leaf_link).unwrap();
 
     let p = test_policy(&project, &state, &auth);
-    // Existing regular file passes.
-    assert!(p.check_canonical_no_follow_leaf(&regular).is_ok());
-    // Non-existent leaf inside valid parent passes.
-    assert!(
+    // Existing regular file passes and returns canonicalized leaf path.
+    assert_eq!(
+        p.check_canonical_no_follow_leaf(&regular).unwrap(),
+        std::fs::canonicalize(&regular).unwrap()
+    );
+    // Non-existent leaf inside valid parent passes and returns canonical parent joined with leaf.
+    assert_eq!(
         p.check_canonical_no_follow_leaf(&project.join("brand_new.txt"))
-            .is_ok()
+            .unwrap(),
+        std::fs::canonicalize(&project)
+            .unwrap()
+            .join("brand_new.txt")
     );
     // Leaf symlink (even pointing inside the same workspace) is refused.
     let err = p.check_canonical_no_follow_leaf(&leaf_link).unwrap_err();

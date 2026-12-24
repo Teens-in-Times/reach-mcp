@@ -209,7 +209,11 @@ impl CellActor {
     }
 
     /// Returns `true` when the actor loop should break.
-    pub(super) fn handle_actor_request(&mut self, req: Option<ActorRequest>) -> bool {
+    pub(super) fn handle_actor_request(
+        &mut self,
+        req: Option<ActorRequest>,
+        req_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ActorRequest>,
+    ) -> bool {
         match req {
             Some(ActorRequest::Observe {
                 yield_time,
@@ -217,7 +221,7 @@ impl CellActor {
                 reply,
             }) => self.handle_observe(yield_time, max_tokens, reply),
             Some(ActorRequest::Terminate { max_tokens, reply }) => {
-                self.handle_terminate(max_tokens, reply);
+                self.handle_terminate(max_tokens, reply, req_rx);
                 true
             }
             None => {

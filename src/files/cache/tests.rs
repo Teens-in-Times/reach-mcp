@@ -124,3 +124,37 @@ fn owner_eviction_clears_prev_sha256() {
     assert_eq!(cache.prev_sha256_canonical("owner-0", path), None);
     assert_eq!(cache.latest_sha256_canonical("owner-0", path), None);
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_normalize_cache_path_uses_unicode_lowercase() {
+    let upper = Path::new(r"C:\Proj\ÜBER.TXT");
+    let lower = Path::new(r"c:\proj\über.txt");
+    assert_eq!(normalize_cache_path(upper), normalize_cache_path(lower));
+
+    let cache = SnapshotCache::default();
+    let sha = format!("{:064x}", 7);
+    cache.insert_canonical("owner", upper, &sha, b"data".to_vec());
+    assert_eq!(cache.latest_sha256_canonical("owner", lower), Some(sha));
+}
+
+#[test]
+fn bounded_lru_upsert_evicts_on_existing_key_growth() {
+    let mut lru: BoundedLru<&'static str, Vec<u8>, 4, 10> = BoundedLru::default();
+    assert!(
+        lru.upsert(|k| *k == "a", || "a", vec![0; 4], Vec::len)
+            .is_empty()
+    );
+    assert!(
+        lru.upsert(|k| *k == "b", || "b", vec![0; 4], Vec::len)
+            .is_empty()
+    );
+    assert_eq!(lru.total_bytes, 8);
+
+    // Growing "a" from 4 to 7 bytes makes total 4 + 7 = 11 > 10, so "b" must be evicted.
+    let evicted = lru.upsert(|k| *k == "a", || "a", vec![1; 7], Vec::len);
+    assert_eq!(evicted, vec!["b"]);
+    assert_eq!(lru.total_bytes, 7);
+    assert_eq!(lru.items.len(), 1);
+    assert_eq!(lru.items[0].0, "a");
+}

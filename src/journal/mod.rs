@@ -4,8 +4,8 @@ mod storage;
 
 pub use storage::remove;
 use storage::{
-    FinishDelta, Phase, PreparedJournal, encode_json_line, load, persist_manifest_dir,
-    prepare_inner,
+    FinishDelta, MAX_MANIFEST_BYTES, Phase, PreparedJournal, encode_json_line, load,
+    persist_manifest_dir, prepare_inner,
 };
 #[cfg(test)]
 use storage::{INLINE_BEFORE_FILE_LIMIT, flat_path, manifest_path, prepare};
@@ -109,6 +109,13 @@ fn finish_commit(
             let line = encode_json_line(&FinishDelta {
                 finished: receipt.clone(),
             })?;
+            if prepared.manifest_len.saturating_add(line.len() as u64) > MAX_MANIFEST_BYTES as u64 {
+                return Err(Failure::new(
+                    Code::InvalidState,
+                    "Recovery manifest exceeds size limit",
+                    "Inspect the returned per-file receipt before repeating any action.",
+                ));
+            }
             handle.write_all(&line)?;
             if strict {
                 handle.sync_all()?;

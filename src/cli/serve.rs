@@ -136,7 +136,9 @@ fn stop_daemon_process(state_dir: &Path, pid: u32) -> Result<()> {
         let out = windows_system32_cmd("taskkill.exe")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .output()?;
-        anyhow::ensure!(out.status.success(), "Could not stop daemon PID {pid}");
+        if !out.status.success() && is_windows_daemon_running(pid) {
+            anyhow::bail!("Could not stop daemon PID {pid}");
+        }
         let _ = std::fs::remove_file(serve_shutdown::shutdown_req_path(state_dir));
         println!("Stopped Reach daemon PID {pid}");
     } else if row.starts_with('"') {
@@ -407,8 +409,12 @@ pub(crate) async fn cmd_serve_foreground(config: Config) -> Result<()> {
                     .into_make_service_with_connect_info::<std::net::SocketAddr>(),
             )
             .with_graceful_shutdown(async move {
-                wait_for_shutdown_signal().await;
-                server_stop.cancel();
+                tokio::select! {
+                    () = wait_for_shutdown_signal() => {
+                        server_stop.cancel();
+                    }
+                    () = server_stop.cancelled() => {}
+                }
             })
             .into_future()
         );

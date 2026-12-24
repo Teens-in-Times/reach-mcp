@@ -30,6 +30,69 @@ mod tests;
 
 use post::{compute_file_hashes, match_byte_cost, read_into_buf};
 
+/// Returns true if a regex character class `[...]` contains a range or nested class that could
+/// match `\n` (`0x0A`) or `\r` (`0x0D`), while keeping common printable ASCII ranges like
+/// `[0-9]` and `[a-z]` on the fast jump-ahead path.
+fn has_unsafe_char_class_range(pattern: &str) -> bool {
+    let bytes = pattern.as_bytes();
+    let mut i = 0;
+    let mut in_class = false;
+    let mut at_class_start = false;
+    let mut prev_printable: Option<u8> = None;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            prev_printable = None;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if !in_class {
+            if b == b'[' {
+                in_class = true;
+                at_class_start = true;
+                prev_printable = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b']' && !at_class_start {
+            in_class = false;
+            prev_printable = None;
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            // Nested character class / set operator (e.g. `[[a-z]--[b]]`): bail out conservatively.
+            return true;
+        }
+        if b == b'-' && !at_class_start && i + 1 < bytes.len() && bytes[i + 1] != b']' {
+            let next = bytes[i + 1];
+            let next_safe = !matches!(next, b'\\' | b'[' | b'-') && (0x20..=0x7e).contains(&next);
+            let prev_safe = prev_printable.is_some_and(|p| (0x20..=0x7e).contains(&p));
+            if !(prev_safe && next_safe) {
+                return true;
+            }
+            prev_printable = None;
+            i += 2;
+            continue;
+        }
+        if at_class_start && b == b'^' {
+            return true;
+        }
+        at_class_start = false;
+        prev_printable = (0x20..=0x7e).contains(&b).then_some(b);
+        i += 1;
+    }
+    in_class
+}
+
 fn is_jump_safe(pattern: &str, fixed_strings: bool) -> bool {
     if pattern.is_empty() || pattern.contains(['\n', '\r']) {
         return false;
@@ -38,10 +101,10 @@ fn is_jump_safe(pattern: &str, fixed_strings: bool) -> bool {
         return true;
     }
     const UNSAFE_SUBSTRINGS: &[&str] = &[
-        "^", "$", "\\A", "\\z", "\\Z", "\\n", "\\r", "\\s", "\\W", "\\D", "[^", "(?", "[[:", "\\p",
-        "\\P", "\\x", "\\u", "\\U", "\\b", "\\B",
+        "^", "$", "\\A", "\\z", "\\Z", "\\n", "\\r", "\\t", "\\v", "\\f", "\\a", "\\0", "\\s",
+        "\\W", "\\D", "[^", "(?", "[[:", "\\p", "\\P", "\\x", "\\u", "\\U", "\\b", "\\B",
     ];
-    !UNSAFE_SUBSTRINGS.iter().any(|s| pattern.contains(s))
+    !UNSAFE_SUBSTRINGS.iter().any(|s| pattern.contains(s)) && !has_unsafe_char_class_range(pattern)
 }
 
 pub(super) struct GrepSpec {
@@ -337,11 +400,19 @@ impl GrepThread<'_> {
                     && scratch.len() <= MAX_SYMBOL_FILE_BYTES
                     && let Ok(parsed) = crate::outline::extract(e.path(), body)
                 {
+                    let mut extra_bytes = 0usize;
                     for m in &mut self.local[local_start..] {
                         if let Some(line) = m.line {
                             m.enclosing_symbol =
                                 crate::outline::enclosing_symbol_at_line(&parsed, line);
+                            if let Some(sym) = m.enclosing_symbol.as_deref() {
+                                extra_bytes = extra_bytes.saturating_add(sym.len());
+                            }
                         }
+                    }
+                    if extra_bytes > 0 {
+                        self.local_bytes = self.local_bytes.saturating_add(extra_bytes);
+                        job.shared_bytes.fetch_add(extra_bytes, Ordering::Relaxed);
                     }
                 }
                 if stopped {

@@ -141,12 +141,23 @@ pub fn hash(bytes: &[u8]) -> String {
 pub const SHORT_HASH_LEN: usize = 8;
 pub const WIRE_HASH_LEN: usize = 16;
 
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 pub fn short_hash(full: &str) -> &str {
-    &full[..full.len().min(SHORT_HASH_LEN)]
+    truncate_utf8_prefix(full, SHORT_HASH_LEN)
 }
 
 pub fn wire_hash(full: &str) -> &str {
-    &full[..full.len().min(WIRE_HASH_LEN)]
+    truncate_utf8_prefix(full, WIRE_HASH_LEN)
 }
 
 /// Trim up to 3 trailing bytes if they form an incomplete UTF-8 sequence split
@@ -196,5 +207,20 @@ pub(crate) fn normalize_rate_limit_ip(ip: std::net::IpAddr) -> std::net::IpAddr 
             ];
             std::net::IpAddr::V6(std::net::Ipv6Addr::from(prefix))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{short_hash, wire_hash};
+
+    #[test]
+    fn hash_truncation_respects_utf8_boundaries() {
+        let s = "abcdef€ghijklmnoé";
+        assert_eq!(short_hash(s), "abcdef");
+        assert!(wire_hash(s).len() <= 16);
+        assert_eq!(wire_hash(s), "abcdef€ghijklm");
+        assert_eq!(short_hash("0123456789abcdef"), "01234567");
+        assert_eq!(wire_hash("0123456789abcdef01"), "0123456789abcdef");
     }
 }

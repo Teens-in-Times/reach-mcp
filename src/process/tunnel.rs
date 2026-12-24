@@ -130,14 +130,14 @@ fn is_user_at_host(token: &str) -> bool {
                 && !pass.is_empty()
                 && user
                     .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '%'))
                 && pass.chars().all(|c| !c.is_whitespace() && !c.is_control())
         }
         None => {
             !userinfo.is_empty()
                 && userinfo
                     .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '%'))
         }
     };
     user_ok
@@ -179,6 +179,15 @@ fn redact_quoted_paths(msg: &str) -> String {
     out
 }
 
+fn redact_query_creds(rest: &str) -> Option<String> {
+    let (base, q) = rest.split_once('?')?;
+    let ql = q.to_ascii_lowercase();
+    ["token=", "key=", "secret=", "pass", "auth=", "sig="]
+        .iter()
+        .any(|p| ql.contains(p))
+        .then(|| format!("{base}?<redacted>"))
+}
+
 fn redact_cred_token(core: &str) -> Option<String> {
     if let Some((scheme, rest)) = split_uri_scheme(core) {
         if scheme.eq_ignore_ascii_case("file") {
@@ -187,7 +196,7 @@ fn redact_cred_token(core: &str) -> Option<String> {
         if is_user_at_host(rest) {
             return Some(format!("{scheme}://<redacted>"));
         }
-        return None;
+        return redact_query_creds(rest).map(|r| format!("{scheme}://{r}"));
     }
     if is_user_at_host(core) {
         return Some("<redacted>".to_owned());
@@ -520,7 +529,7 @@ pub async fn tunnel(
         let outcome = run_tunnel_attempt(&ssh_args, &stop, &status).await;
         match outcome {
             Ok(Some((msg, forward_busy))) => {
-                eprintln!("SSH transport exited: {msg}");
+                eprintln!("SSH transport exited: {}", sanitize_tunnel_error(&msg));
                 status.set("reconnecting", Some(msg), false);
                 if started.elapsed() >= Duration::from_secs(TUNNEL_STABLE_SECS) {
                     backoff_secs = 1;
@@ -534,7 +543,7 @@ pub async fn tunnel(
             }
             Ok(None) => {}
             Err(msg) => {
-                eprintln!("SSH {msg}");
+                eprintln!("SSH {}", sanitize_tunnel_error(&msg));
                 status.set("reconnecting", Some(msg), false);
             }
         }
@@ -678,5 +687,11 @@ mod tests {
         assert!(!san3.contains("prod.example.com"), "got: {san3}");
         assert!(!san3.contains("proxy.corp"), "got: {san3}");
         assert!(san3.contains("https://<redacted>"), "got: {san3}");
+        let san4 = sanitize_tunnel_error("alice%40corp@bastion.local https://host/a?token=secret1");
+        assert!(
+            !san4.contains("alice%40") && !san4.contains("secret1"),
+            "got: {san4}"
+        );
+        assert!(san4.contains("https://host/a?<redacted>"), "got: {san4}");
     }
 }

@@ -154,16 +154,47 @@ pub(crate) async fn run_sh(
     };
     abort_stdin_task(stdin_task).await;
 
-    let drain_grace = Duration::from_secs(2);
-    if let Some(h) = out_handle
-        && tokio::time::timeout(drain_grace, h).await.is_err()
-    {
-        drain_cancel.cancel();
-    }
-    if let Some(h) = err_handle
-        && tokio::time::timeout(drain_grace, h).await.is_err()
-    {
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let (out_timed_out, err_timed_out) =
+        drain_with_deadline(out_handle, err_handle, drain_deadline).await;
+    if out_timed_out || err_timed_out {
         drain_cancel.cancel();
     }
     Ok(accs.finish(exit_code, timed_out, cancelled))
+}
+
+async fn drain_with_deadline(
+    out_handle: Option<tokio::task::JoinHandle<()>>,
+    err_handle: Option<tokio::task::JoinHandle<()>>,
+    deadline: tokio::time::Instant,
+) -> (bool, bool) {
+    let out_fut = async {
+        match out_handle {
+            Some(h) => tokio::time::timeout_at(deadline, h).await.is_err(),
+            None => false,
+        }
+    };
+    let err_fut = async {
+        match err_handle {
+            Some(h) => tokio::time::timeout_at(deadline, h).await.is_err(),
+            None => false,
+        }
+    };
+    tokio::join!(out_fut, err_fut)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn drain_with_deadline_shares_timeout_concurrently() {
+        let start = tokio::time::Instant::now();
+        let h1 = tokio::spawn(tokio::time::sleep(Duration::from_secs(5)));
+        let h2 = tokio::spawn(tokio::time::sleep(Duration::from_secs(5)));
+        let deadline = start + Duration::from_millis(80);
+        let (t1, t2) = drain_with_deadline(Some(h1), Some(h2), deadline).await;
+        assert!(t1 && t2);
+        assert!(start.elapsed() < Duration::from_millis(150));
+    }
 }

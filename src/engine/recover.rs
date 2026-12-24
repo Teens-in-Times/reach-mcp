@@ -51,6 +51,11 @@ impl Context<'_> {
                 })?,
         };
         if !a.restore {
+            if a.preview || a.operation_id.is_some() {
+                return Err(Failure::invalid(
+                    "`preview` and `operation_id` require `restore: true`",
+                ));
+            }
             ended_task(&self.hand.jobs, &self.principal.id, source_id)?;
             let can_read = self.principal.allows("Read");
             let jobs = self.hand.jobs.clone();

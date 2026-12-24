@@ -253,16 +253,17 @@ async fn enqueue_and_await_input(
         } else {
             let mut effective = normalized.clone();
             let next_cr = if let Some(ref text) = effective.text {
-                let (rewritten, cr_tail) = normalize_windows_conpty_text_stateful(
-                    cfg!(windows),
-                    is_pty,
-                    effective.paste,
-                    text,
-                    *prev_cr_guard,
-                );
+                let (rewritten, cr_tail, newline_rewritten) =
+                    crate::terminal::protocol::normalize_windows_conpty_text_detailed(
+                        cfg!(windows),
+                        is_pty,
+                        effective.paste,
+                        text,
+                        *prev_cr_guard,
+                    );
                 if let Some(rewritten) = rewritten {
                     effective.text = Some(rewritten);
-                    conpty_newline_rewritten = true;
+                    conpty_newline_rewritten = newline_rewritten;
                 }
                 if effective.key.is_some() {
                     false

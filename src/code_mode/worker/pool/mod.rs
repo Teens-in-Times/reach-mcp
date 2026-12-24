@@ -281,14 +281,19 @@ impl WorkerPool {
                 false
             } else {
                 st.drain_expired_limits(&mut evicted, false);
-                if st.idle.len() >= self.max_idle
-                    && let Some(oldest) = st.idle.pop_back()
-                {
-                    // Prefer keeping a same-principal warm worker over an oldest idle worker.
-                    evicted.push(oldest);
+                if self.max_idle == 0 {
+                    evicted.push(warm);
+                    false
+                } else {
+                    if st.idle.len() >= self.max_idle
+                        && let Some(oldest) = st.idle.pop_back()
+                    {
+                        // Prefer keeping a same-principal warm worker over an oldest idle worker.
+                        evicted.push(oldest);
+                    }
+                    st.idle.push_front(warm);
+                    true
                 }
-                st.idle.push_front(warm);
-                true
             }
         };
         drop(rejected);
