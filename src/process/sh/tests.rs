@@ -183,3 +183,38 @@ fn live_tail_splits_stdout_and_stderr_fairly() {
     assert!(delta.contains('a'), "expected stdout bytes in {delta:?}");
     assert!(delta.contains('e'), "expected stderr bytes in {delta:?}");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_run_sh_drop_cancels_drain_guard() {
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cancel = CancellationToken::new();
+    let req = crate::process::sh::ShRequest {
+        command: Some("sleep 30".into()),
+        argv: None,
+        cwd: dir.path().to_path_buf(),
+        env: std::collections::BTreeMap::new(),
+        stdin: None,
+        timeout_s: 30,
+        shell: None,
+    };
+    let limits = crate::types::ExecLimits::default();
+    let fut = crate::process::sh::run_sh(
+        req,
+        crate::types::ShellKind::Auto,
+        limits.clone(),
+        Arc::new(crate::process::pwsh_pool::PwshPool::new(
+            crate::types::ShellKind::Auto,
+            limits,
+        )),
+        cancel,
+        None,
+    );
+    let timed = tokio::time::timeout(std::time::Duration::from_millis(120), fut).await;
+    assert!(
+        timed.is_err(),
+        "expected outer timeout to drop run_sh future"
+    );
+}

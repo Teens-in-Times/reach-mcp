@@ -572,3 +572,49 @@ fn chaos_response_cap_and_empty_operations() {
         "seed={seed:#x} iter=3: zero-cap missing gap"
     );
 }
+
+#[test]
+fn stream_encoded_with_tail_flushes_incomplete_utf8_on_small_limit_without_stall() {
+    let mut out = Output::new(4, 40, 1024);
+    // 2-byte prefix of a 4-byte emoji (incomplete at stream end).
+    out.push(&[0xF0, 0x9F]);
+    let page = out
+        .stream_encoded_with_tail(0, 1, crate::types::OutputEncoding::Text, false)
+        .expect("read incomplete tail with limit=1");
+    assert_eq!(page.text.as_deref(), Some("\u{FFFD}"));
+    assert_eq!(page.next_cursor, 2);
+    assert!(!page.has_more);
+}
+
+#[test]
+fn stream_encoded_with_tail_bounds_lossy_utf8_expansion_without_losing_bytes() {
+    let mut out = Output::new(4, 40, 4096);
+    // 200 raw invalid bytes expand to 600 bytes of U+FFFD if decoded all at once.
+    out.push(&[0xFFu8; 200]);
+    let mut cursor = 0u64;
+    let mut total_replacements = 0usize;
+    let limit = 256usize;
+    for _ in 0..10 {
+        let page = out
+            .stream_encoded_with_tail(cursor, limit, crate::types::OutputEncoding::Text, false)
+            .expect("paginated lossy read");
+        let text = page.text.as_deref().unwrap_or("");
+        assert!(
+            text.len() <= limit,
+            "decoded text len {} exceeded limit {limit}",
+            text.len()
+        );
+        assert!(
+            page.next_cursor > cursor,
+            "cursor stalled at {cursor} (has_more={})",
+            page.has_more
+        );
+        total_replacements += text.chars().filter(|&c| c == '\u{FFFD}').count();
+        cursor = page.next_cursor;
+        if !page.has_more {
+            break;
+        }
+    }
+    assert_eq!(cursor, 200);
+    assert_eq!(total_replacements, 200);
+}

@@ -65,6 +65,11 @@ struct Writer {
 
 impl Writer {
     fn open(path: PathBuf, limit: u64) -> Result<Self> {
+        let rotated = path.with_extension("jsonl.1");
+        let backup = path.with_extension("jsonl.1.bak");
+        if !rotated.exists() && backup.exists() {
+            let _ = std::fs::rename(&backup, &rotated);
+        }
         let mut writer = Self {
             path,
             file: None,
@@ -344,5 +349,21 @@ mod tests {
                 .count();
         assert!(after <= 21, "rotation accumulated history: {after}");
         assert!(!std::path::Path::new(d.path().join("audit.jsonl.2").as_os_str()).exists());
+    }
+
+    #[test]
+    fn audit_open_recovers_orphaned_rotation_backup() {
+        let d = tempfile::tempdir().unwrap();
+        let backup = d.path().join("audit.jsonl.1.bak");
+        let rotated = d.path().join("audit.jsonl.1");
+        std::fs::write(&backup, "{\"archived\":true}\n").unwrap();
+        let audit = Audit::open_with_limit(d.path(), 4096).unwrap();
+        audit.event("test", "live").unwrap();
+        audit.flush();
+        assert!(!backup.exists(), "orphaned .bak should be recovered");
+        assert_eq!(
+            std::fs::read_to_string(&rotated).unwrap(),
+            "{\"archived\":true}\n"
+        );
     }
 }

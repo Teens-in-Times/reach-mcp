@@ -1,4 +1,4 @@
-# Reach (v2.2.2)
+# Reach (v2.2.3)
 
 Standalone Rust MCP server. Do not depend on another executor, agent, or Python runtime.
 

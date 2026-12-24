@@ -249,12 +249,11 @@ pub(super) fn drive_cell_frames(
                     } => {
                         saw_terminal = true;
                         *cells_used += 1;
-                        let clean_result =
-                            error_text.is_none() && !reader_terminated.load(Ordering::Acquire);
-                        if clean_result {
-                            // Disarm cell's stopper before returning to pool so old cell Drop cannot kill us.
-                            cell_active.store(false, Ordering::Release);
-                        }
+                        // Atomically claim ownership of the worker slot against `terminate()`'s
+                        // `cell_active.swap(false, AcqRel)` so old cell Drop cannot kill a reused worker.
+                        let clean_result = error_text.is_none()
+                            && !reader_terminated.load(Ordering::Acquire)
+                            && cell_active.swap(false, Ordering::AcqRel);
                         let writes: Vec<StoredWrite> = stored_writes
                             .into_iter()
                             .map(|(k, opt)| (k, opt.map(|(v, bytes)| (Arc::new(v), bytes))))
@@ -624,5 +623,53 @@ mod seq_mismatch_tests {
         );
         let ev = event_rx.try_recv().expect("expected WorkerFailed event");
         assert!(matches!(ev, RuntimeEvent::WorkerFailed(m) if m.contains("cell_seq mismatch")));
+    }
+
+    #[test]
+    fn drive_cell_frames_refuses_reuse_when_cell_active_already_claimed_by_terminate() {
+        let mut f = tempfile::tempfile().expect("tempfile");
+        let mut frame_buf = Vec::new();
+        write_frame_buf(
+            &mut f,
+            &mut frame_buf,
+            &WorkerMsg::Result {
+                cell_seq: 1,
+                stored_writes: Vec::new(),
+                error_text: None,
+                spill_reads: 0,
+            },
+        )
+        .expect("write frame");
+        f.seek(SeekFrom::Start(0)).expect("seek");
+
+        let mut stdout = BufReader::new(f);
+        let mut read_buf = Vec::new();
+        let (event_tx, _event_rx) = tokio_mpsc::unbounded_channel();
+        let (cmd_tx, _cmd_rx) = tokio_mpsc::channel(4);
+        let stopper: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let pool = WorkerPool::new(Some(PathBuf::from("reach-test")), 2);
+        let pool_weak = Arc::downgrade(&pool);
+        // Simulate terminate() winning `cell_active.swap(false, AcqRel)` right after
+        // reader checked `reader_terminated` (still false here).
+        let cell_active = Arc::new(AtomicBool::new(false));
+        let ctx = CellFrameCtx {
+            worker_gen: 1,
+            active_cell_seq: 1,
+            event_tx: &event_tx,
+            reader_terminated: &Arc::new(AtomicBool::new(false)),
+            yield_queued: &Arc::new(AtomicBool::new(false)),
+            cell_active: &cell_active,
+            reader_stopper: &stopper,
+            reuse_cmd_tx: &cmd_tx,
+            pool_weak: &pool_weak,
+            created_at: Instant::now(),
+        };
+        let mut cells_used = 0usize;
+        let outcome = drive_cell_frames(&mut stdout, &mut read_buf, &ctx, &mut cells_used);
+        assert!(outcome.saw_terminal);
+        assert!(
+            !outcome.want_reuse,
+            "worker must not be returned to pool once terminate() claimed cell_active"
+        );
     }
 }

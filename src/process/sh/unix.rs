@@ -92,6 +92,7 @@ pub(crate) async fn run_sh(
     let stdin_task = spawn_stdin_task(req.stdin, child.stdin.take());
 
     let drain_cancel = CancellationToken::new();
+    let _drain_guard = drain_cancel.clone().drop_guard();
     let accs = StreamAccumulators::new();
     let out_handle = child.stdout.take().map(|r| {
         tokio::spawn(drain_async(

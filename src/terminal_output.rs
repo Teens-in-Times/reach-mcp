@@ -287,6 +287,8 @@ impl Output {
                                 Err(e) => e.error_len().unwrap_or(1),
                             };
                             &ext_trimmed[..first_len]
+                        } else if !allow_defer_utf8_tail {
+                            b.as_slice()
                         } else {
                             &b[..trimmed_len]
                         }
@@ -296,11 +298,8 @@ impl Output {
                 } else {
                     b.as_slice()
                 };
-                (
-                    Some(String::from_utf8_lossy(slice).into_owned()),
-                    None,
-                    slice.len(),
-                )
+                let (decoded, used) = decode_text_bounded(slice, limit);
+                (Some(decoded), None, used)
             }
             crate::types::OutputEncoding::Base64 => (
                 None,
@@ -434,6 +433,41 @@ impl Output {
             scrollback,
         }))
     }
+}
+
+fn decode_text_bounded(slice: &[u8], max_out_bytes: usize) -> (String, usize) {
+    if let Ok(s) = std::str::from_utf8(slice) {
+        return (s.to_owned(), slice.len());
+    }
+    let mut out = String::with_capacity(slice.len().min(max_out_bytes.saturating_add(4)));
+    let mut consumed = 0usize;
+    for chunk in slice.utf8_chunks() {
+        let valid = chunk.valid();
+        if !valid.is_empty() {
+            if out.len().saturating_add(valid.len()) <= max_out_bytes {
+                out.push_str(valid);
+                consumed += valid.len();
+            } else {
+                for ch in valid.chars() {
+                    let n = ch.len_utf8();
+                    if consumed > 0 && out.len().saturating_add(n) > max_out_bytes {
+                        return (out, consumed);
+                    }
+                    out.push(ch);
+                    consumed += n;
+                }
+            }
+        }
+        let invalid = chunk.invalid();
+        if !invalid.is_empty() {
+            if consumed > 0 && out.len().saturating_add(3) > max_out_bytes {
+                return (out, consumed);
+            }
+            out.push('\u{FFFD}');
+            consumed += invalid.len();
+        }
+    }
+    (out, consumed)
 }
 
 fn copy_deque_range(q: &VecDeque<u8>, start: usize, len: usize, out: &mut Vec<u8>) {

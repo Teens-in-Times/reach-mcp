@@ -50,6 +50,7 @@ fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
     let mut template_brace_depths: Vec<usize> = Vec::new();
     let mut in_template = false;
     let mut can_start_regex = true;
+    let mut prev_was_dot = false;
 
     while i < len {
         if in_template {
@@ -65,6 +66,7 @@ fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
                 last_code_end = i;
                 last_semi_pos = None;
                 can_start_regex = false;
+                prev_was_dot = false;
             } else if b == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
                 i += 2;
                 in_template = false;
@@ -72,6 +74,7 @@ fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
                 last_code_end = i;
                 last_semi_pos = None;
                 can_start_regex = true;
+                prev_was_dot = false;
             } else {
                 let Some(ch) = source[i..].chars().next() else {
                     break;
@@ -145,6 +148,7 @@ fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
             last_code_end = i;
             last_semi_pos = None;
             can_start_regex = false;
+            prev_was_dot = false;
             continue;
         }
         if b == b'\'' || b == b'"' {
@@ -170,6 +174,7 @@ fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
             last_code_end = i;
             last_semi_pos = None;
             can_start_regex = false;
+            prev_was_dot = false;
             continue;
         }
         if b == b'`' {
@@ -177,6 +182,7 @@ fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
             in_template = true;
             last_code_end = i;
             last_semi_pos = None;
+            prev_was_dot = false;
             continue;
         }
         if let Some(depth) = template_brace_depths.last_mut() {
@@ -186,6 +192,7 @@ fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
                 last_code_end = i;
                 last_semi_pos = None;
                 can_start_regex = true;
+                prev_was_dot = false;
                 continue;
             } else if b == b'}' {
                 *depth -= 1;
@@ -198,6 +205,7 @@ fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
                 } else {
                     can_start_regex = false;
                 }
+                prev_was_dot = false;
                 continue;
             }
         }
@@ -206,6 +214,7 @@ fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
             i += 1;
             last_code_end = i;
             can_start_regex = true;
+            prev_was_dot = false;
             continue;
         }
         if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
@@ -217,25 +226,35 @@ fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
                 i += 1;
             }
             let word = &source[start..i];
-            can_start_regex = matches!(
-                word,
-                "return"
-                    | "throw"
-                    | "case"
-                    | "default"
-                    | "delete"
-                    | "void"
-                    | "typeof"
-                    | "yield"
-                    | "await"
-                    | "in"
-                    | "instanceof"
-                    | "of"
-                    | "new"
-                    | "do"
-                    | "else"
-                    | "export"
-            );
+            can_start_regex = !prev_was_dot
+                && matches!(
+                    word,
+                    "return"
+                        | "throw"
+                        | "case"
+                        | "default"
+                        | "delete"
+                        | "void"
+                        | "typeof"
+                        | "yield"
+                        | "await"
+                        | "in"
+                        | "instanceof"
+                        | "of"
+                        | "new"
+                        | "do"
+                        | "else"
+                        | "export"
+                );
+            prev_was_dot = false;
+            last_code_end = i;
+            last_semi_pos = None;
+            continue;
+        }
+        if b == b'.' && i + 2 < len && bytes[i + 1] == b'.' && bytes[i + 2] == b'.' {
+            i += 3;
+            can_start_regex = true;
+            prev_was_dot = false;
             last_code_end = i;
             last_semi_pos = None;
             continue;
@@ -244,6 +263,7 @@ fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
             // Postfix `++`/`--` ends an expression (`a++ / b` is division), whereas prefix
             // `++`/`--` expects an operand (`return ++a`).
             i += 2;
+            prev_was_dot = false;
             last_code_end = i;
             last_semi_pos = None;
             continue;
@@ -269,6 +289,7 @@ fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
                 | b'>'
                 | b'/'
         );
+        prev_was_dot = b == b'.';
         i += ch.len_utf8();
         last_code_end = i;
         last_semi_pos = None;
@@ -501,6 +522,26 @@ mod tests {
             let stripped = expr.trim_end_matches(';');
             assert!(
                 wrapped.contains(&format!("return (\n{stripped}\n);")),
+                "expr={expr} wrapped={wrapped}"
+            );
+        }
+    }
+
+    #[test]
+    fn wrap_cell_expression_allows_division_after_keyword_member_property() {
+        for (expr, expected) in [
+            ("({default: 10}).default / 2", "({default: 10}).default / 2"),
+            (
+                "({return: 10}).return / 2; // comment",
+                "({return: 10}).return / 2",
+            ),
+            ("({of: 10})?.of / 2; /* trailing */", "({of: 10})?.of / 2"),
+            ("({await: 10}) . await / 2;", "({await: 10}) . await / 2"),
+        ] {
+            let wrapped = wrap_cell_expression_fn(expr)
+                .unwrap_or_else(|| panic!("expected expression wrap for {expr}"));
+            assert!(
+                wrapped.contains(&format!("return (\n{expected}\n);")),
                 "expr={expr} wrapped={wrapped}"
             );
         }

@@ -294,5 +294,9 @@ pub(super) fn save(root: &Path, r: &Record) -> Result<()> {
     temp.as_file().sync_all()?;
     temp.persist(root.join(format!("{}.json", r.terminal_id)))
         .map_err(|e| Failure::from(e.error))?;
+    #[cfg(unix)]
+    if let Ok(dir) = std::fs::File::open(root) {
+        let _ = dir.sync_all();
+    }
     Ok(())
 }

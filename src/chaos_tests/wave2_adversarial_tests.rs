@@ -849,7 +849,12 @@ async fn wait_proc_cancellable_paginates_without_losing_output_under_max_stream_
     .unwrap();
     #[cfg(windows)]
     let open_args: crate::types::ProcOpenArgs = serde_json::from_value(serde_json::json!({
-        "argv": ["powershell.exe", "-NoProfile", "-Command", "Start-Sleep -Milliseconds 200; 0..39 | ForEach-Object { 'LINE{0:D2}_XXXXXXXXXX' -f $_ }"],
+        "argv": [
+            "powershell.exe",
+            "-NoProfile",
+            "-Command",
+            "Start-Sleep -Milliseconds 200; [Console]::Out.Write(((0..39 | ForEach-Object { 'LINE{0:D2}_XXXXXXXXXX' -f $_ }) -join \"`r`n\") + \"`r`n\")"
+        ],
         "pty": false
     }))
     .unwrap();
@@ -858,7 +863,7 @@ async fn wait_proc_cancellable_paginates_without_losing_output_under_max_stream_
 
     let mut collected = String::new();
     let mut pages = 0usize;
-    for _ in 0..32 {
+    for _ in 0..128 {
         let page = terms
             .wait_proc_cancellable("owner1", &pid, Some(2000), Some(128), None)
             .await

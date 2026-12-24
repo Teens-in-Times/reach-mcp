@@ -51,6 +51,19 @@ fn acquire_instance_lock(state_dir: &Path, busy_msg: &'static str) -> Result<std
     Ok(lock)
 }
 
+fn write_pid_file_atomic(state_dir: &Path, pid_file: &Path, pid: u32) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut tmp = tempfile::NamedTempFile::new_in(state_dir)?;
+    tmp.write_all(pid.to_string().as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(pid_file).map_err(|e| e.error)?;
+    #[cfg(unix)]
+    if let Ok(dir) = std::fs::File::open(state_dir) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
 struct PidFileGuard {
     path: PathBuf,
     pid: u32,
@@ -382,7 +395,7 @@ pub(crate) async fn cmd_serve_foreground(config: Config) -> Result<()> {
     };
     let pid_file = config.state_dir.join("daemon.pid");
     let my_pid = std::process::id();
-    if let Err(err) = std::fs::write(&pid_file, my_pid.to_string()) {
+    if let Err(err) = write_pid_file_atomic(&config.state_dir, &pid_file, my_pid) {
         eprintln!("Warning: failed to write {}: {err}", pid_file.display());
     }
     let _pid_guard = PidFileGuard {

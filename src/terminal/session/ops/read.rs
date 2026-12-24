@@ -123,6 +123,21 @@ impl Terminals {
                     false,
                 );
                 let r = lock_or_recover(&s.record).clone();
+                // Keep `end_cursor` / `stream.has_more` consistent with `r.state`: if more output
+                // landed and the process exited between `sample_output_once` and cloning `r`,
+                // callers checking `state == Exited && next_cursor >= end_cursor` must still see
+                // the unread tail (`has_more = true`).
+                let latest_end = lock_or_recover(&s.output)
+                    .as_ref()
+                    .map_or(sample.cur_end, Output::end)
+                    .max(sample.cur_end);
+                if latest_end > sample.cur_end {
+                    sample.cur_end = latest_end;
+                    if let Some(st) = sample.stream.as_mut() {
+                        st.end_cursor = latest_end;
+                        st.has_more = st.next_cursor < latest_end;
+                    }
+                }
                 return Ok(ReadReceipt {
                     id: r.proc_id(),
                     pty: r.pty,

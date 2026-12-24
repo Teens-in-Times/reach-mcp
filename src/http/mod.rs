@@ -471,7 +471,7 @@ impl ServerHandler for Hand {
                                 crate::types::MIN_MAX_OUTPUT_TOKENS,
                                 crate::types::MAX_MAX_OUTPUT_TOKENS,
                             );
-                            clamped.saturating_mul(4).saturating_sub(128).max(64)
+                            clamped.saturating_mul(4).saturating_sub(256).max(64)
                         });
                         self.terminals
                             .wait_proc_cancellable(
@@ -483,6 +483,7 @@ impl ServerHandler for Hand {
                             )
                             .await
                             .map(|r| {
+                                let is_pty = r.terminal.pty;
                                 let (mut text, is_error, images) =
                                     render_reply_outcome(crate::results::Reply::ProcRead(Box::new(r)));
                                 if let Some(toks) = max_output_tokens {
@@ -497,7 +498,13 @@ impl ServerHandler for Hand {
                                             end -= 1;
                                         }
                                         text.truncate(end);
-                                        text.push_str("\n[truncated to max_output_tokens]");
+                                        if is_pty {
+                                            text.push_str(
+                                                "\n[truncated to max_output_tokens; use proc_read({ id, start_row }) for full screen]",
+                                            );
+                                        } else {
+                                            text.push_str("\n[truncated to max_output_tokens]");
+                                        }
                                     }
                                 }
                                 (text, is_error, images)
