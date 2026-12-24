@@ -58,6 +58,7 @@ pub trait CodeModeHost: Send + Sync + 'static {
         default_cwd: Option<PathBuf>,
         principal: &'a Principal,
         enforce_policy: bool,
+        allow_missing: bool,
     ) -> Pin<Box<dyn Future<Output = Result<PathBuf>> + Send + 'a>>;
     fn refresh_principal<'a>(
         &'a self,

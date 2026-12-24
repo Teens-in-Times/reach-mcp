@@ -77,6 +77,58 @@ impl Hand {
         Ok(())
     }
 
+    fn missing_cwd_error(resolved: &Path, is_non_dir: bool) -> Failure {
+        let display = crate::policy::clean_path(resolved);
+        let recovery = if is_non_dir {
+            "Target path is not a directory; pass its parent directory as cwd."
+        } else {
+            "Pass an existing parent directory as cwd, or create a file under it via tools.write first."
+        };
+        Failure::new(
+            Code::InvalidArguments,
+            format!(
+                "cwd must be an existing directory (resolved: {})",
+                display.display()
+            ),
+            recovery,
+        )
+    }
+
+    fn verify_virtual_cwd(canon: &Path) -> Result<()> {
+        match std::fs::symlink_metadata(canon) {
+            Ok(meta) if meta.is_dir() => return Ok(()),
+            Ok(meta) if crate::policy::is_symlink_or_reparse(&meta) => {
+                if std::fs::metadata(canon).is_ok_and(|m| m.is_dir()) {
+                    return Ok(());
+                }
+                return Err(Self::missing_cwd_error(canon, true));
+            }
+            Ok(_) => return Err(Self::missing_cwd_error(canon, true)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => {
+                return Err(Self::missing_cwd_error(canon, true));
+            }
+            Err(e) => return Err(e.into()),
+        }
+        // Path does not exist yet: walk ancestors to the longest existing one and require
+        // it to be a directory (rejects `existing_file.txt/sub` and missing drive roots).
+        let mut cur = canon.parent();
+        while let Some(anc) = cur {
+            match std::fs::metadata(anc) {
+                Ok(meta) if meta.is_dir() => return Ok(()),
+                Ok(_) => return Err(Self::missing_cwd_error(canon, true)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    cur = anc.parent();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => {
+                    return Err(Self::missing_cwd_error(canon, true));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(Self::missing_cwd_error(canon, false))
+    }
+
     pub(super) fn resolve_cwd_blocking(
         config: &Config,
         base_policy: &BasePolicy,
@@ -84,6 +136,26 @@ impl Hand {
         default_cwd: Option<&Path>,
         p: &Principal,
         policy: Option<&Policy>,
+    ) -> Result<PathBuf> {
+        Self::resolve_cwd_blocking_with_mode(
+            config,
+            base_policy,
+            requested,
+            default_cwd,
+            p,
+            policy,
+            false,
+        )
+    }
+
+    pub(super) fn resolve_cwd_blocking_with_mode(
+        config: &Config,
+        base_policy: &BasePolicy,
+        requested: Option<&Path>,
+        default_cwd: Option<&Path>,
+        p: &Principal,
+        policy: Option<&Policy>,
+        allow_missing: bool,
     ) -> Result<PathBuf> {
         if let Some(d) = default_cwd {
             Self::validate_cwd_component_form(d)?;
@@ -114,21 +186,32 @@ impl Hand {
         };
         if let Some(pol) = policy {
             let canon = pol.check_canonical(&candidate)?;
-            if !canon.is_dir() {
-                return Err(Failure::invalid(format!(
-                    "cwd must be an existing directory (resolved: {})",
-                    crate::policy::clean_path(&canon).display()
-                )));
+            if canon.is_dir() {
+                return Ok(canon);
             }
+            if allow_missing {
+                Self::verify_virtual_cwd(&canon)?;
+                return Ok(canon);
+            }
+            let is_non_dir = std::fs::symlink_metadata(&canon).is_ok();
+            return Err(Self::missing_cwd_error(&canon, is_non_dir));
+        }
+        if candidate.is_dir() {
+            return Ok(std::fs::canonicalize(candidate)?);
+        }
+        if allow_missing {
+            let canon = match crate::policy::normalize(&candidate) {
+                Ok(c) => c,
+                Err(e) if e.code == Code::NotFound => {
+                    return Err(Self::missing_cwd_error(&candidate, false));
+                }
+                Err(e) => return Err(e),
+            };
+            Self::verify_virtual_cwd(&canon)?;
             return Ok(canon);
         }
-        if !candidate.is_dir() {
-            return Err(Failure::invalid(format!(
-                "cwd must be an existing directory (resolved: {})",
-                crate::policy::clean_path(&candidate).display()
-            )));
-        }
-        Ok(std::fs::canonicalize(candidate)?)
+        let is_non_dir = std::fs::symlink_metadata(&candidate).is_ok();
+        Err(Self::missing_cwd_error(&candidate, is_non_dir))
     }
 
     pub(crate) async fn resolve_cwd(
@@ -138,7 +221,7 @@ impl Hand {
         p: &Principal,
     ) -> Result<PathBuf> {
         let enforce_policy = !p.allows("Shell") && !p.allows("ProcOpen");
-        self.resolve_cwd_checked(requested, default_cwd, p, enforce_policy)
+        self.resolve_cwd_checked(requested, default_cwd, p, enforce_policy, false)
             .await
     }
 
@@ -148,6 +231,7 @@ impl Hand {
         default_cwd: Option<PathBuf>,
         p: &Principal,
         enforce_policy: bool,
+        allow_missing: bool,
     ) -> Result<PathBuf> {
         let config = self.config.clone();
         let base_policy = self.base_policy.clone();
@@ -158,13 +242,14 @@ impl Hand {
             } else {
                 None
             };
-            Self::resolve_cwd_blocking(
+            Self::resolve_cwd_blocking_with_mode(
                 &config,
                 &base_policy,
                 requested.as_deref(),
                 default_cwd.as_deref(),
                 &principal,
                 pol.as_ref(),
+                allow_missing,
             )
         })
         .await

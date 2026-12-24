@@ -325,12 +325,17 @@ impl CodeMode {
         .map_err(Failure::invalid)?;
         let cell_cwd = match args.cwd {
             Some(c) => {
+                let allow_missing = !read_only
+                    && (principal.allows("Write")
+                        || principal.allows("Shell")
+                        || principal.allows("ProcOpen"));
                 let _ = hand
                     .resolve_cwd_checked(
                         Some(c.clone()),
                         None,
                         &principal,
                         !principal.allows("Shell") && !principal.allows("ProcOpen"),
+                        allow_missing,
                     )
                     .await?;
                 Some(c)

@@ -530,3 +530,255 @@ async fn schema_and_chained_sha_invariants() {
         b"v2\r\n"
     );
 }
+
+#[tokio::test]
+async fn deferred_virtual_exec_cwd_scaffolds_without_blind_mkdir() {
+    let h = Harness::new();
+    let outside = tempfile::tempdir().unwrap();
+    let full = h.issue(
+        "dev-full",
+        &["read", "write", "exec", "tasks"],
+        vec![h.root.clone()],
+    );
+    let rw_only = h.issue("dev-rw", &["read", "write", "tasks"], vec![h.root.clone()]);
+    let ro = h.issue("dev-ro", &["read", "tasks"], vec![h.root.clone()]);
+
+    // 1. Exact L95 scaffolding flow: nonexistent absolute Exec.cwd + write + immediate read & shell.
+    let app_dir = h.root.join("trace-lens");
+    assert!(!app_dir.exists());
+    let scaffold = h
+        .exec_json(
+            &full,
+            false,
+            ExecArgs {
+                cwd: Some(app_dir.clone()),
+                code: r#"
+                    const w = await tools.write({ path: "src/hello.txt", content: "hi-v221\n" });
+                    const rd = await tools.read({ path: "src/hello.txt", raw: true });
+                    const sh = await tools.shell({ command: "echo scaffold-ok" });
+                    text(JSON.stringify({
+                        outcome: w.outcome,
+                        read: rd.text.trim(),
+                        exit: sh.exit_code,
+                        out: sh.stdout.trim()
+                    }));
+                "#
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(scaffold["outcome"], "applied");
+    assert_eq!(scaffold["read"], "hi-v221");
+    assert_eq!(scaffold["exit"], 0);
+    assert!(scaffold["out"].as_str().unwrap().contains("scaffold-ok"));
+    assert!(app_dir.join("src").join("hello.txt").is_file());
+
+    // 2. Relative nonexistent Exec.cwd works too, and write preview never creates directories.
+    let preview_dir = h.root.join("preview-only");
+    let prev = h
+        .exec_json(
+            &rw_only,
+            false,
+            ExecArgs {
+                cwd: Some(PathBuf::from("preview-only")),
+                code: r#"
+                    const p = await tools.write({ path: "src/a.txt", content: "x\n", preview: true });
+                    text(JSON.stringify({ outcome: p.outcome, sha256: p.sha256 }));
+                "#
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(prev["outcome"], "planned");
+    assert_eq!(prev["sha256"].as_str().unwrap().len(), 16);
+    assert!(!preview_dir.exists(), "preview must not create missing cwd");
+
+    let rel_app = h.root.join("rel-app");
+    let rel_res = h
+        .exec_json(
+            &rw_only,
+            false,
+            ExecArgs {
+                cwd: Some(PathBuf::from("rel-app")),
+                code: r#"
+                    await tools.write({ path: "nested/a.txt", content: "ok\n" });
+                    const rd = await tools.read({ path: "nested/a.txt", raw: true });
+                    text(JSON.stringify({ text: rd.text.trim() }));
+                "#
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(rel_res["text"], "ok");
+    assert!(rel_app.join("nested").join("a.txt").is_file());
+
+    // 3. Typo protection: read/shell under nonexistent Exec.cwd fail cleanly WITHOUT creating dirs.
+    let typo_dir = h.root.join("typo-dir");
+    let typo = h
+        .exec_json(
+            &full,
+            false,
+            ExecArgs {
+                cwd: Some(typo_dir.clone()),
+                code: r#"
+                    let readErr = "", shellErr = "";
+                    try { await tools.read({ path: "a.txt" }); } catch (e) { readErr = String(e.message || e); }
+                    try { await tools.shell({ command: "echo nope" }); } catch (e) { shellErr = String(e.message || e); }
+                    text(JSON.stringify({ readErr, shellErr }));
+                "#
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        typo["readErr"]
+            .as_str()
+            .unwrap()
+            .contains("cwd must be an existing directory"),
+        "{typo}"
+    );
+    assert!(
+        typo["shellErr"]
+            .as_str()
+            .unwrap()
+            .contains("cwd must be an existing directory"),
+        "{typo}"
+    );
+    assert!(
+        !typo_dir.exists(),
+        "typo cwd must never create junk directories on disk"
+    );
+
+    // 4. Fail-closed boundaries: Explore (read_only), read-only principal, file-as-cwd,
+    //    child-under-file, `..` in missing suffix, out-of-roots, and non-Write mutations.
+    let explore_err = h
+        .hand
+        .code_mode
+        .execute(
+            std::sync::Arc::new(h.hand.clone()),
+            full.clone(),
+            true,
+            ExecArgs {
+                cwd: Some(h.root.join("explore-missing")),
+                code: "text(1);".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(explore_err.code, Code::InvalidArguments);
+
+    let ro_err = h
+        .hand
+        .code_mode
+        .execute(
+            std::sync::Arc::new(h.hand.clone()),
+            ro.clone(),
+            false,
+            ExecArgs {
+                cwd: Some(h.root.join("ro-missing")),
+                code: "text(1);".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(ro_err.code, Code::InvalidArguments);
+
+    let plain_file = h.root.join("plain.txt");
+    std::fs::write(&plain_file, "file\n").unwrap();
+    let file_cwd_err = h
+        .hand
+        .code_mode
+        .execute(
+            std::sync::Arc::new(h.hand.clone()),
+            full.clone(),
+            false,
+            ExecArgs {
+                cwd: Some(plain_file.clone()),
+                code: "text(1);".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(file_cwd_err.code, Code::InvalidArguments);
+
+    let under_file_err = h
+        .hand
+        .code_mode
+        .execute(
+            std::sync::Arc::new(h.hand.clone()),
+            full.clone(),
+            false,
+            ExecArgs {
+                cwd: Some(plain_file.join("child")),
+                code: "text(1);".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        under_file_err.code,
+        Code::InvalidArguments | Code::Io
+    ));
+
+    let dotdot_err = h
+        .hand
+        .code_mode
+        .execute(
+            std::sync::Arc::new(h.hand.clone()),
+            full.clone(),
+            false,
+            ExecArgs {
+                cwd: Some(h.root.join("missing").join("..").join("other")),
+                code: "text(1);".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(dotdot_err.code, Code::InvalidArguments);
+
+    let outside_err = h
+        .hand
+        .code_mode
+        .execute(
+            std::sync::Arc::new(h.hand.clone()),
+            rw_only.clone(),
+            false,
+            ExecArgs {
+                cwd: Some(outside.path().join("nope")),
+                code: "text(1);".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(outside_err.code, Code::PermissionDenied);
+
+    let edit_missing = match h
+        .hand
+        .execute_for(
+            &rw_only,
+            "Edit",
+            json!({
+                "cwd": h.root.join("edit-missing"),
+                "path": "a.txt",
+                "old_string": "a",
+                "new_string": "b"
+            }),
+        )
+        .await
+    {
+        Err(e) => e,
+        Ok(_) => panic!("Edit with missing cwd must fail"),
+    };
+    assert_eq!(edit_missing.code, Code::InvalidArguments);
+    assert_eq!(h.hand.code_mode.active_count(), 0);
+}

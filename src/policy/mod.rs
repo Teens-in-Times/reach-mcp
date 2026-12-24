@@ -111,7 +111,7 @@ impl NormalizeState {
     }
 }
 
-fn normalize(path: &Path) -> Result<PathBuf> {
+pub(crate) fn normalize(path: &Path) -> Result<PathBuf> {
     if !path.is_absolute() {
         return Err(Failure::invalid("Filesystem path must be absolute"));
     }

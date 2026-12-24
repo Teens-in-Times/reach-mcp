@@ -87,13 +87,14 @@ impl Hand {
         let snapshots = self.snapshots.clone();
         blocking(move || {
             let policy = Policy::with_base(&base_policy, &config, &principal)?;
-            let cwd = Self::resolve_cwd_blocking(
+            let cwd = Self::resolve_cwd_blocking_with_mode(
                 &config,
                 &base_policy,
                 req_cwd.as_deref(),
                 default_cwd.as_deref(),
                 &principal,
                 Some(&policy),
+                matches!(work, Work::Mutation(Mutation::Write(_))),
             )?;
             validate_mutation_targets(&work, &cwd, &policy)?;
             let can_read = principal.allows("Read");
@@ -151,13 +152,14 @@ impl Hand {
             }
             let can_read = principal.allows("Read");
             let policy = Policy::with_base(&base_policy, &config, &principal)?;
-            let cwd = Self::resolve_cwd_blocking(
+            let cwd = Self::resolve_cwd_blocking_with_mode(
                 &config,
                 &base_policy,
                 req_cwd.as_deref(),
                 default_cwd.as_deref(),
                 &principal,
                 Some(&policy),
+                matches!(work, Work::Mutation(Mutation::Write(_))),
             )?;
             validate_mutation_targets(&work, &cwd, &policy)?;
             if let Work::Recover { source_id, .. } = &work {

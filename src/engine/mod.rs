@@ -134,6 +134,7 @@ impl crate::code_mode::CodeModeHost for Hand {
         default_cwd: Option<PathBuf>,
         principal: &'a Principal,
         enforce_policy: bool,
+        allow_missing: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<PathBuf>> + Send + 'a>> {
         Box::pin(Hand::resolve_cwd_checked(
             self,
@@ -141,6 +142,7 @@ impl crate::code_mode::CodeModeHost for Hand {
             default_cwd,
             principal,
             enforce_policy,
+            allow_missing,
         ))
     }
 

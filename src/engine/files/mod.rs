@@ -57,13 +57,14 @@ impl Context<'_> {
             let raw_path = raw_path.to_owned();
             blocking(move || {
                 let policy = Policy::with_base(&base_policy, &config, &principal)?;
-                let cwd = Hand::resolve_cwd_blocking(
+                let cwd = Hand::resolve_cwd_blocking_with_mode(
                     &config,
                     &base_policy,
                     req_cwd.as_deref(),
                     default_cwd.as_deref(),
                     &principal,
                     Some(&policy),
+                    is_write,
                 )?;
                 Ok(lookup_implicit_occ(
                     &raw_path,
