@@ -1,6 +1,11 @@
 //! Frozen inbound stream termination contract shared by Phase 2 (`tls-direct`)
 //! and Phase 3 (`relay`).
 
+pub mod cert;
+pub mod listener;
+pub mod mtls;
+pub mod server;
+
 use anyhow::{Result, anyhow};
 use ring::rand::SecureRandom as _;
 use rustls::{
@@ -204,3 +209,7 @@ mod tests {
         assert!(!ring_crypto_provider().cipher_suites.is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod phase2_tests;

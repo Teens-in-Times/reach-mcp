@@ -1,6 +1,6 @@
 [package]
 name = "reach-connect"
-version = "2.2.3"
+version = "3.0.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Standalone reverse-tunnel connector for Reach MCP"
@@ -32,3 +32,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 [[bin]]
 name = "reach-connect"
 path = "src/main.rs"
+
+[[bin]]
+name = "reach-relay"
+path = "src/bin/reach_relay.rs"

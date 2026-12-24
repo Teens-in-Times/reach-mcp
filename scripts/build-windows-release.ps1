@@ -15,6 +15,7 @@ try {
     New-Item -ItemType Directory -Path $portable | Out-Null
     Copy-Item -LiteralPath (Join-Path $metadata.target_directory 'release\reach.exe') -Destination $portable
     Copy-Item -LiteralPath (Join-Path $metadata.target_directory 'release\reach-connect.exe') -Destination $portable
+    Copy-Item -LiteralPath (Join-Path $metadata.target_directory 'release\reach-relay.exe') -Destination $portable
     foreach($name in @('README.md','LICENSE','NOTICE','THIRD_PARTY_NOTICES.md','config.example.json','connect.example.json')) {
         Copy-Item -LiteralPath (Join-Path $root $name) -Destination $portable
     }

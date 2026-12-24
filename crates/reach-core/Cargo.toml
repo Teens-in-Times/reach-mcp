@@ -1,6 +1,6 @@
 [package]
 name = "reach-core"
-version = "2.2.3"
+version = "3.0.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Independent native local MCP execution core"

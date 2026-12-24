@@ -60,6 +60,7 @@ jobs:
 
           Copy-Item -LiteralPath 'target/release/reach.exe' -Destination $stageDir
           Copy-Item -LiteralPath 'target/release/reach-connect.exe' -Destination $stageDir
+          Copy-Item -LiteralPath 'target/release/reach-relay.exe' -Destination $stageDir
           foreach ($f in @('README.md', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'config.example.json', 'connect.example.json')) {
             Copy-Item -LiteralPath $f -Destination $stageDir
           }
@@ -112,7 +113,7 @@ jobs:
 
           cargo build --workspace --locked --release
 
-          cp target/release/reach target/release/reach-connect "${STAGE}/"
+          cp target/release/reach target/release/reach-connect target/release/reach-relay "${STAGE}/"
           cp README.md LICENSE NOTICE THIRD_PARTY_NOTICES.md config.example.json connect.example.json "${STAGE}/"
           cp docs/architecture.md "${STAGE}/docs/"
           tar -czf "dist/reach-${VERSION}-linux-x86_64.tar.gz" -C dist "reach-${VERSION}-linux-x86_64"

@@ -59,6 +59,13 @@ Apache-2.0 (see `NOTICE` and file headers):
 - `src/patch/hunk.rs`: safe 3-tier descending patch matching (exact ->
   trailing ASCII whitespace -> Unicode punctuation) pattern.
 
+# Transport & Cryptography (`reach-connect` / `reach-relay`)
+
+The decoupled connector (`reach-connect`) and single-port blind-forwarding relay
+(`reach-relay`) use `ring` (Apache-2.0 AND ISC), `rustls` / `tokio-rustls` /
+`rustls-pki-types` / `rustls-webpki` (Apache-2.0 / MIT / ISC), `subtle`
+(BSD-3-Clause), `socket2` (MIT OR Apache-2.0), and `yamux` (Apache-2.0 OR MIT).
+
 # Other Dependencies
 
 Rust dependencies retain their respective licenses as declared by Cargo.lock

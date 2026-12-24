@@ -4,6 +4,7 @@ pub mod config;
 pub mod crypto;
 pub mod dialer;
 pub mod forward;
+pub mod relay;
 pub mod sanitize;
 pub mod ssh;
 pub mod status;

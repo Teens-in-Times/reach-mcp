@@ -1,13 +1,13 @@
 <div align="center">
 
-# Reach 2.0
+# Reach 3.0
 
-独立、AI-Native 的 Rust MCP 执行服务：支持 `split`（4 工具审批面）与 `unified`（3 工具 YOLO 单入口）双工具面、统一 `c_*`/`p_*` ID 空间、11 热 + 3 冷原语、Token 节流与 Spill-to-Store 引擎、AST 符号级编辑/搜索、零隐私遥测诊断与 Code Mode，为本地或远程 AI Agent 提供本机文件、Shell、恢复与持久进程/ConPTY 终端能力。
+独立、AI-Native 的 Rust MCP 执行服务（Workspace 解耦双 crate 架构：`reach` 纯本地核心 + `reach-connect` / `reach-relay` 独立传输层）：支持 `split`（4 工具审批面）与 `unified`（3 工具 YOLO 单入口）双工具面、统一 `c_*`/`p_*` ID 空间、11 热 + 3 冷原语、Token 节流与 Spill-to-Store 引擎、AST 符号级编辑/搜索、零隐私遥测诊断、Code Mode，以及独立出站代理（Direct / SOCKS5 / HTTP CONNECT 兼容 `mihomo`）、SSH `-R`、双栈 IPv6 `tls-direct`（热重载 + mTLS/SPKI 钉扎）与单端口 443 盲转发中转 `reach-relay`（WSS/TLS-ALPN + `yamux 0.14` + Mode B SPKI 钉扎）。
 
-[![Version](https://img.shields.io/badge/Version-2.1.4-24684f?style=flat-square)](Cargo.toml)
+[![Version](https://img.shields.io/badge/Version-3.0.0-24684f?style=flat-square)](Cargo.toml)
 [![Release](https://img.shields.io/github/v/release/Teens-in-Times/reach-mcp?style=flat-square&color=24684f)](https://github.com/Teens-in-Times/reach-mcp/releases)
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-24684f?style=flat-square&logo=rust)](Cargo.toml)
-[![Runtime](https://img.shields.io/badge/Code%20Mode-V8-24684f?style=flat-square)](src/code_mode/mod.rs)
+[![Runtime](https://img.shields.io/badge/Code%20Mode-V8-24684f?style=flat-square)](crates/reach-core/src/code_mode/mod.rs)
 [![Platform](https://img.shields.io/badge/Primary-Windows%20x86__64-24684f?style=flat-square)](THIRD_PARTY_NOTICES.md)
 [![License](https://img.shields.io/badge/License-Apache--2.0-4e5b54?style=flat-square)](LICENSE)
 
@@ -15,9 +15,9 @@
 
 ---
 
-Reach 不嵌套第二个 Agent，也不依赖外部 Python 或 Node.js 运行时。**调用方客户端负责用户审批；Reach 负责鉴权、路径策略、确定性入参归一化、隐式乐观锁、持久化恢复与进程树清理。**
+Reach 不嵌套第二个 Agent，也不依赖外部 Python 或 Node.js 运行时。**调用方客户端负责用户审批；`reach`（`crates/reach-core`）专注本地鉴权、路径策略、确定性入参归一化、隐式乐观锁、持久化恢复与进程树清理；所有远程连接、代理拨号（`mihomo`）、TLS 终结与中转外包给零互依赖的 `reach-connect` / `reach-relay`（`crates/reach-connect`）。**
 
-内置 **V8** 隔离工作进程池（`reach __v8-worker` 子进程隔离 + 复用）；传输层采用 **Streamable HTTP**（本地回环或内置 SSH 反向隧道），Windows 为首要执行目标。
+内置 **V8** 隔离工作进程池（`reach __v8-worker` 子进程隔离 + 复用）；传输层采用 **Streamable HTTP**，Windows 为首要执行目标。
 
 ---
 

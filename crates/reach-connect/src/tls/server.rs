@@ -1,0 +1,315 @@
+//! `TlsStreamAcceptor` implementing the frozen `StreamAcceptor` contract with
+//! TLS 1.3-by-default, explicitly disabled 0-RTT, and atomic hot reload.
+
+use crate::tls::{
+    AcceptedPeerInfo, BoxStream, StreamAcceptor, accept_tls_stream,
+    cert::{
+        CertStore, DEFAULT_RELOAD_POLL_SECS, FileFingerprint, MIN_RELOAD_POLL_SECS,
+        read_canonical_file, retry_delay_for_failure,
+    },
+    mtls::{MtlsConfig, MtlsMode, build_client_verifier, build_client_verifier_with_ca_bytes},
+    ring_crypto_provider,
+};
+use anyhow::{Result, anyhow, ensure};
+use rustls::{
+    ServerConfig,
+    server::{ClientHello, ResolvesServerCert},
+    sign::CertifiedKey,
+};
+use std::{
+    io,
+    path::PathBuf,
+    sync::{Arc, Mutex, RwLock},
+    time::Duration,
+};
+use tokio_rustls::TlsAcceptor;
+use tokio_util::sync::CancellationToken;
+
+/// Server-side TLS termination configuration.
+#[derive(Debug, Clone)]
+pub struct TlsServerConfig {
+    pub cert_path: PathBuf,
+    pub key_path: PathBuf,
+    /// When `true` (default), allow only TLS 1.3. When `false`, allow TLS 1.3 and TLS 1.2.
+    pub tls13_only: bool,
+    pub mtls: MtlsConfig,
+    /// Periodic certificate/CA reload polling interval in seconds (`>= 5`).
+    pub reload_poll_secs: u64,
+}
+
+impl TlsServerConfig {
+    pub fn new(cert_path: impl Into<PathBuf>, key_path: impl Into<PathBuf>) -> Self {
+        Self {
+            cert_path: cert_path.into(),
+            key_path: key_path.into(),
+            tls13_only: true,
+            mtls: MtlsConfig::default(),
+            reload_poll_secs: DEFAULT_RELOAD_POLL_SECS,
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.cert_path.as_os_str().is_empty(),
+            "TLS cert path must not be empty"
+        );
+        ensure!(
+            !self.key_path.as_os_str().is_empty(),
+            "TLS key path must not be empty"
+        );
+        ensure!(
+            self.reload_poll_secs >= MIN_RELOAD_POLL_SECS,
+            "reload_poll_secs must be at least {MIN_RELOAD_POLL_SECS}"
+        );
+        let _ = self.mtls.validate_and_parse_pins()?;
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct StaticCertResolver(Arc<CertifiedKey>);
+
+impl ResolvesServerCert for StaticCertResolver {
+    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(Arc::clone(&self.0))
+    }
+}
+
+/// Build an immutable `rustls::ServerConfig` using the frozen `ring_crypto_provider()`,
+/// configured protocol versions, mTLS client verifier, and `max_early_data_size = 0` (0-RTT disabled).
+pub fn build_rustls_server_config(
+    cfg: &TlsServerConfig,
+    certified_key: Arc<CertifiedKey>,
+) -> Result<(ServerConfig, Option<FileFingerprint>)> {
+    cfg.validate()?;
+    let provider = ring_crypto_provider();
+    let (client_verifier, ca_fingerprint) = build_client_verifier(&cfg.mtls, &provider)?;
+    let server_config = assemble_server_config(cfg, provider, client_verifier, certified_key)?;
+    Ok((server_config, ca_fingerprint))
+}
+
+fn build_rustls_server_config_with_ca(
+    cfg: &TlsServerConfig,
+    certified_key: Arc<CertifiedKey>,
+    preloaded_ca: Option<(Vec<u8>, FileFingerprint)>,
+) -> Result<(ServerConfig, Option<FileFingerprint>)> {
+    cfg.validate()?;
+    let provider = ring_crypto_provider();
+    let (client_verifier, ca_fingerprint) =
+        build_client_verifier_with_ca_bytes(&cfg.mtls, preloaded_ca, &provider)?;
+    let server_config = assemble_server_config(cfg, provider, client_verifier, certified_key)?;
+    Ok((server_config, ca_fingerprint))
+}
+
+fn assemble_server_config(
+    cfg: &TlsServerConfig,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    client_verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
+    certified_key: Arc<CertifiedKey>,
+) -> Result<ServerConfig> {
+    let versions: &[&rustls::SupportedProtocolVersion] = if cfg.tls13_only {
+        &[&rustls::version::TLS13]
+    } else {
+        &[&rustls::version::TLS13, &rustls::version::TLS12]
+    };
+
+    let mut server_config = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(versions)
+        .map_err(|err| anyhow!("failed to configure TLS protocol versions: {err}"))?
+        .with_client_cert_verifier(client_verifier)
+        .with_cert_resolver(Arc::new(StaticCertResolver(certified_key)));
+
+    // Explicitly disable TLS 1.3 0-RTT early data to prevent replay attacks on L4 tunnels.
+    server_config.max_early_data_size = 0;
+
+    Ok(server_config)
+}
+
+/// Hot-reloadable TLS stream acceptor implementing `crate::tls::StreamAcceptor`.
+///
+/// Rebuilds an immutable `Arc<tokio_rustls::TlsAcceptor>` whenever server certificates
+/// or client CA bundles change on disk, avoiding `ClientCertVerifier::root_hint_subjects`
+/// lifetime pitfalls.
+pub struct TlsStreamAcceptor {
+    cfg: TlsServerConfig,
+    cert_store: Arc<CertStore>,
+    /// Serializes `reload_if_changed` and owns the active CA fingerprint so concurrent
+    /// reload attempts (poll loop vs `SIGHUP` vs direct calls) never interleave.
+    reload_state: Mutex<Option<FileFingerprint>>,
+    acceptor: RwLock<Arc<TlsAcceptor>>,
+}
+
+impl TlsStreamAcceptor {
+    /// Load certificates and mTLS verifiers and construct an initial `TlsStreamAcceptor`.
+    pub fn new(cfg: TlsServerConfig) -> Result<Self> {
+        cfg.validate()?;
+        let cert_store = Arc::new(CertStore::load(&cfg.cert_path, &cfg.key_path)?);
+        let (server_config, ca_fingerprint) =
+            build_rustls_server_config(&cfg, cert_store.current_key())?;
+        let acceptor = Arc::new(TlsAcceptor::from(Arc::new(server_config)));
+        Ok(Self {
+            cfg,
+            cert_store,
+            reload_state: Mutex::new(ca_fingerprint),
+            acceptor: RwLock::new(acceptor),
+        })
+    }
+
+    /// Return a snapshot of the currently active `Arc<TlsAcceptor>`.
+    pub fn current_acceptor(&self) -> Arc<TlsAcceptor> {
+        self.acceptor
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Return a reference to the underlying `CertStore`.
+    pub fn cert_store(&self) -> &Arc<CertStore> {
+        &self.cert_store
+    }
+
+    /// Check server cert/key and optional client CA file for canonical-path or SHA-256 changes.
+    ///
+    /// Serialized across concurrent callers and reads each file at most once per reload.
+    /// Returns `Ok(true)` if an updated `TlsAcceptor` was atomically installed, `Ok(false)` if
+    /// all watched files are unchanged, or `Err` if reload validation failed (preserving the
+    /// previously active `TlsAcceptor` and fingerprints intact).
+    pub fn reload_if_changed(&self) -> Result<bool> {
+        let mut ca_fp_guard = self.reload_state.lock().unwrap_or_else(|e| e.into_inner());
+        let staged_cert = self.cert_store.stage_reload_if_changed()?;
+        let preloaded_ca = match &self.cfg.mtls.client_ca_path {
+            Some(ca_path) if self.cfg.mtls.mode != MtlsMode::Off => {
+                Some(read_canonical_file(ca_path)?)
+            }
+            _ => None,
+        };
+        let ca_changed = match &preloaded_ca {
+            Some((_bytes, next_ca_fp)) => ca_fp_guard.as_ref() != Some(next_ca_fp),
+            None => false,
+        };
+
+        if staged_cert.is_none() && !ca_changed {
+            return Ok(false);
+        }
+
+        let next_key = staged_cert
+            .as_ref()
+            .map(|(k, _)| Arc::clone(k))
+            .unwrap_or_else(|| self.cert_store.current_key());
+
+        let (server_config, next_ca_fp) =
+            build_rustls_server_config_with_ca(&self.cfg, next_key, preloaded_ca)?;
+        let next_acceptor = Arc::new(TlsAcceptor::from(Arc::new(server_config)));
+
+        if let Some((k, fp)) = staged_cert {
+            self.cert_store.commit_staged(k, fp);
+        }
+        *ca_fp_guard = next_ca_fp;
+        *self.acceptor.write().unwrap_or_else(|e| e.into_inner()) = next_acceptor;
+        Ok(true)
+    }
+
+    /// Spawn a background hot-reload watcher using periodic polling (`reload_poll_secs`),
+    /// `2s -> 5s -> 15s` retry backoff on transient ACME/mismatch errors, and `SIGHUP` on Unix.
+    pub fn spawn_reloader(
+        self: &Arc<Self>,
+        stop: CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        let poll_interval = Duration::from_secs(self.cfg.reload_poll_secs);
+        self.spawn_reloader_with_interval(poll_interval, stop)
+    }
+
+    /// Spawn a background hot-reload watcher with an explicit polling interval.
+    pub fn spawn_reloader_with_interval(
+        self: &Arc<Self>,
+        poll_interval: Duration,
+        stop: CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        let acceptor = Arc::clone(self);
+        tokio::spawn(async move {
+            run_reloader_loop(acceptor, poll_interval, stop).await;
+        })
+    }
+}
+
+impl StreamAcceptor for TlsStreamAcceptor {
+    async fn accept(&self, stream: BoxStream) -> io::Result<(BoxStream, AcceptedPeerInfo)> {
+        let acceptor = self.current_acceptor();
+        accept_tls_stream(&acceptor, stream).await
+    }
+}
+
+#[cfg(unix)]
+async fn wait_reload_signal(sighup: Option<&mut tokio::signal::unix::Signal>) {
+    match sighup {
+        Some(sig) => {
+            let _ = sig.recv().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_reload_signal() {
+    std::future::pending::<()>().await;
+}
+
+async fn run_reloader_loop(
+    acceptor: Arc<TlsStreamAcceptor>,
+    poll_interval: Duration,
+    stop: CancellationToken,
+) {
+    #[cfg(unix)]
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+
+    let mut consecutive_failures = 0usize;
+    loop {
+        let wait_dur = if consecutive_failures == 0 {
+            poll_interval
+        } else {
+            retry_delay_for_failure(consecutive_failures, poll_interval)
+        };
+
+        #[cfg(unix)]
+        let triggered = tokio::select! {
+            biased;
+            _ = stop.cancelled() => false,
+            _ = tokio::time::sleep(wait_dur) => true,
+            _ = wait_reload_signal(sighup.as_mut()) => true,
+        };
+
+        #[cfg(not(unix))]
+        let triggered = tokio::select! {
+            biased;
+            _ = stop.cancelled() => false,
+            _ = tokio::time::sleep(wait_dur) => true,
+            _ = wait_reload_signal() => true,
+        };
+
+        if !triggered {
+            break;
+        }
+
+        let acc = Arc::clone(&acceptor);
+        let outcome = tokio::task::spawn_blocking(move || acc.reload_if_changed()).await;
+        match outcome {
+            Ok(Ok(_reloaded)) => {
+                consecutive_failures = 0;
+            }
+            Ok(Err(err)) => {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                let safe = crate::sanitize::sanitize_tunnel_error(&err.to_string());
+                eprintln!(
+                    "reach-connect tls: certificate reload failed (keeping active cert): {safe}"
+                );
+            }
+            Err(join_err) => {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                let safe = crate::sanitize::sanitize_tunnel_error(&join_err.to_string());
+                eprintln!(
+                    "reach-connect tls: certificate reload task failed (keeping active cert): {safe}"
+                );
+            }
+        }
+    }
+}
