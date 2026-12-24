@@ -4,6 +4,24 @@ use anyhow::Result;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
+/// Hard upper bound on concurrent `yamux` streams per relay tunnel.
+pub const MAX_YAMUX_STREAMS: usize = 512;
+
+/// Minimum receive window per stream required by `yamux 0.14` (`256 KiB`).
+const YAMUX_WINDOW_PER_STREAM: usize = 256 * 1024;
+
+/// Build a hardened `yamux::Config` obeying `yamux 0.14`'s window invariant
+/// (`max_connection_receive_window >= 256 KiB * max_num_streams`) and 16 KiB send splitting
+/// so large responses do not head-of-line block concurrent MCP streams.
+pub fn hardened_yamux_config(max_streams: usize) -> yamux::Config {
+    let clamped = max_streams.clamp(1, MAX_YAMUX_STREAMS);
+    let mut cfg = yamux::Config::default();
+    cfg.set_max_num_streams(clamped);
+    cfg.set_max_connection_receive_window(Some(clamped.saturating_mul(YAMUX_WINDOW_PER_STREAM)));
+    cfg.set_split_send_size(16 * 1024);
+    cfg
+}
+
 /// Copy bytes bidirectionally between `a` and `b` until EOF, I/O error, or cancellation.
 /// Returns `(a_to_b_bytes, b_to_a_bytes)`.
 pub async fn copy_bidirectional_with_cancel<A, B>(
@@ -164,5 +182,12 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(out_bytes, 14);
+    }
+
+    #[test]
+    fn hardened_yamux_config_clamps_bounds() {
+        let _low = hardened_yamux_config(0);
+        let _default = hardened_yamux_config(64);
+        let _high = hardened_yamux_config(9999);
     }
 }

@@ -814,6 +814,14 @@ fn arch_workspace_crates_decoupled() {
         "vt100",
         "axum",
         "rmcp",
+        "aws-lc-rs",
+        "aws-lc-sys",
+        "native-tls",
+        "rustls-pemfile",
+        "ed25519-dalek",
+        "hmac",
+        "sha2",
+        "sha1",
     ];
     for forbidden in forbidden_connect_deps {
         assert!(

@@ -5,6 +5,18 @@ members = [
 ]
 resolver = "2"
 
+[workspace.dependencies]
+base64 = { version = "0.22", default-features = false, features = ["std"] }
+ring = "0.17.14"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1.16.0", default-features = false, features = ["std"] }
+rustls-webpki = { version = "0.103.16", default-features = false, features = ["ring", "std"] }
+socket2 = "0.6.1"
+subtle = { version = "2.6.1", default-features = false }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio-util = { version = "0.7.20", features = ["compat"] }
+yamux = "0.14.1"
+
 [profile.release]
 strip = true
 lto = "fat"

@@ -75,6 +75,15 @@ jobs:
       - name: Test reach-connect
         run: cargo test -p reach-connect --locked
 
+      - name: Verify reach-connect dependency purity (ring-only)
+        run: |
+          for forbidden in aws-lc-rs aws-lc-sys native-tls rustls-pemfile ed25519-dalek hmac sha2 sha1 iroh; do
+            if cargo tree --locked -p reach-connect -e normal -i "$forbidden" >/dev/null 2>&1; then
+              echo "Forbidden dependency found in reach-connect default tree: $forbidden" >&2
+              exit 1
+            fi
+          done
+
       - name: Test architecture fitness
         run: cargo test -p reach-core --locked --test arch_fitness
 
@@ -108,5 +117,5 @@ jobs:
       - name: Clippy (Windows, workspace, default features)
         run: cargo clippy --workspace --locked --all-targets -- -D warnings
 
-      - name: Test (Windows, workspace: ConPTY PTY + V8 worker + reach-connect)
+      - name: Test (Windows, Workspace + ConPTY + V8 + reach-connect)
         run: cargo test --workspace --locked
