@@ -23,6 +23,7 @@ struct PreparedShell {
     cwd: PathBuf,
     effective_shell: Option<crate::config::ShellKind>,
     cmd_text: Option<String>,
+    compact_hint: String,
     quiet: bool,
     raw_ansi: bool,
     compact_auto: bool,
@@ -75,7 +76,7 @@ impl Context<'_> {
             prepared.quiet,
             prepared.raw_ansi,
             prepared.compact_auto,
-            prepared.cmd_text.as_deref().unwrap_or(""),
+            &prepared.compact_hint,
         );
         let (hint, error_context) = self
             .collect_failure_diagnostics(
@@ -126,6 +127,9 @@ impl Context<'_> {
             .as_ref()
             .map(|_| a.shell.unwrap_or(self.hand.config.shell).resolve());
         let cmd_text = a.command.clone();
+        let compact_hint = cmd_text
+            .clone()
+            .unwrap_or_else(|| a.argv.as_ref().map(|v| v.join(" ")).unwrap_or_default());
         let quiet = a.quiet;
         let raw_ansi = a.raw_ansi;
         let compact_auto = match a
@@ -157,6 +161,7 @@ impl Context<'_> {
             cwd,
             effective_shell,
             cmd_text,
+            compact_hint,
             quiet,
             raw_ansi,
             compact_auto,

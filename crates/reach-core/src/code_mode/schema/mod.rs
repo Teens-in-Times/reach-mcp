@@ -162,7 +162,10 @@ pub fn build_specs(tools: &[rmcp::model::Tool]) -> Vec<ToolSpecEntry> {
             let schema = Value::Object((*t.input_schema).clone());
             let ts_ret = kind.map_or("any", return_ts_type);
             let ts_signature = format_signature(kind, &js_name, &schema, ts_ret, true);
-            let full_ts_signature = format_signature(kind, &js_name, &schema, ts_ret, false);
+            let mut full_ts_signature = format_signature(kind, &js_name, &schema, ts_ret, false);
+            if matches!(kind, Some(OperationKind::Glob | OperationKind::Grep)) {
+                full_ts_signature.push_str(" // m.path is directly passable to tools.read(m.path)");
+            }
             let params = extract_param_docs(&schema);
             ToolSpecEntry {
                 op_name,
@@ -199,8 +202,8 @@ fn render_cold_index(out: &mut String, specs: &[ToolSpecEntry]) {
     }
 }
 
-const SHELL_TIP: &str = "- shell awaits exit (default 300s, cell<=600s, string|argv[], >64KiB/quiet->load(\"_out_N\")); proc_open: pty:false for daemons/CLI/REPL, pty:true only for TUI; proc_send(wait_ms, wait_for?) returns+consumes reply (Wait/Cancel c_*/p_*).\n";
-const MUTATION_TIP: &str = "- Mutate: cached sha256; write auto-mkdir; edit path or atomic files[]; multiline/backtick/${} code: put raw text in inputs (multi-key batches multi-file writes)->INPUTS[k].\n";
+const SHELL_TIP: &str = "- shell awaits exit (300s, cell<=600s, str|argv[], >64KiB/quiet->load(\"_out_N\")); proc_open: pty:false CLI/REPL, pty:true TUI; proc_send(wait_ms, wait_for?) consumes reply (Wait/Cancel c_*/p_*).\n";
+const MUTATION_TIP: &str = "- Mutate: cached sha256; write auto-mkdir; edit path|files[]; multiline/backtick/${}: raw text via inputs->INPUTS[k].\n";
 
 pub fn render_tool_description(
     tool_name: &str,
@@ -338,7 +341,7 @@ pub fn render_tool_description_with_env_and_mode(
     };
     let mut out = format!(
         concat!(
-            "{env_line}Async JS (top-level await & return, Promise.all; no Node/fs/Buffer/process/import). tools.* return typed objects; top-level return auto-renders text/images (or text()/image()/console.log); store/load/store_keys across {store_scope}; help(name?).\n",
+            "{env_line}Async JS (top-level await & return, Promise.all; no Node/fs/Buffer/process/import). tools.* return typed objects; top-level return auto-renders text/media (or text()/image()/console.log); store/load/store_keys across {store_scope}; help(name?).\n",
             "{read_tips}{rw_tips}```ts\n",
         ),
         env_line = env_line,

@@ -546,6 +546,7 @@ impl CodeMode {
             items,
             error: fc.error,
             truncated,
+            already_finished: false,
             live_tail: None,
         })
     }
@@ -598,7 +599,33 @@ impl CodeMode {
                 return Ok(out);
             }
         }
-        self.consume_finished_cell(principal, cell_id, max_tokens)
+        if let Ok(mut out) = self.consume_finished_cell(principal, cell_id, max_tokens) {
+            out.already_finished = true;
+            return Ok(out);
+        }
+        let closed = lock_or_recover(&self.recent_closed);
+        if let Some((_, summary)) = closed
+            .iter()
+            .rev()
+            .find(|(owner, s)| owner == &principal.credential_id && s.id == cell_id)
+        {
+            return Ok(CellOutput {
+                cell_id: summary.id.clone(),
+                status: summary.status,
+                wall_time_ms: summary.wall_time_ms,
+                items: vec![common::OutputItem::Text {
+                    text: format!(
+                        "Cell {} already finished (already_finished: true, status: {:?}).",
+                        summary.id, summary.status
+                    ),
+                }],
+                error: None,
+                truncated: false,
+                already_finished: true,
+                live_tail: None,
+            });
+        }
+        Err(cell_missing(cell_id))
     }
 
     pub(super) fn is_read_only_op(&self, op_name: &str) -> bool {

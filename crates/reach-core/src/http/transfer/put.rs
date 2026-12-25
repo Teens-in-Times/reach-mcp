@@ -42,6 +42,7 @@ impl Drop for TempCleanup {
     }
 }
 
+#[derive(Clone)]
 enum IfMatchCond {
     Any,
     Weak,
@@ -178,56 +179,63 @@ pub(in crate::http) async fn handle_put_file(
         }
     };
 
-    let policy = match Policy::with_base(&hand.base_policy, &hand.config, &principal) {
-        Ok(p) => p,
-        Err(e) => {
-            hand.audit
-                .try_record(&principal, "TransferWrite", started, false);
-            return failure_to_response(e);
+    let base_policy_c = hand.base_policy.clone();
+    let config_c = hand.config.clone();
+    let principal_c = principal.clone();
+    let telemetry_c = hand.audit.telemetry_arc();
+    let raw_path = q.path.clone();
+    let req_cwd = q.cwd.clone();
+    let if_match_c = if_match.clone();
+    let (resolved, target) = match tokio::task::spawn_blocking(move || {
+        let policy = Policy::with_base(&base_policy_c, &config_c, &principal_c)
+            .map_err(|e| Box::new(failure_to_response(e)))?;
+        let cwd = Hand::resolve_cwd_blocking_with_mode(
+            &config_c,
+            &base_policy_c,
+            req_cwd.as_deref().map(Path::new),
+            None,
+            &principal_c,
+            Some(&policy),
+            true,
+        )
+        .map_err(|e| Box::new(failure_to_response(e)))?;
+        let resolved = file_ops::resolve(&cwd, &raw_path);
+        let target = policy.check_canonical_mutation(&resolved).map_err(|e| {
+            if e.code == crate::error::Code::PermissionDenied
+                && e.message
+                    .starts_with(crate::policy::POLICY_HOOK_DENIED_PREFIX)
+            {
+                telemetry_c.record_policy_hook_denial();
+            }
+            Box::new(failure_to_response(e))
+        })?;
+        if let Ok(meta) = std::fs::symlink_metadata(&target)
+            && (meta.is_dir() || crate::policy::is_symlink_or_reparse(&meta))
+        {
+            return Err(Box::new(json_err(
+                StatusCode::FORBIDDEN,
+                "Target path must not be a directory or symlink",
+            )));
         }
-    };
-    let cwd = match Hand::resolve_cwd_blocking_with_mode(
-        &hand.config,
-        &hand.base_policy,
-        q.cwd.as_deref().map(Path::new),
-        None,
-        &principal,
-        Some(&policy),
-        true,
-    ) {
-        Ok(c) => c,
-        Err(e) => {
-            hand.audit
-                .try_record(&principal, "TransferWrite", started, false);
-            return failure_to_response(e);
+        if let Some(ref cond) = if_match_c {
+            check_if_match_against_disk(cond, &target)?;
         }
-    };
-    let resolved = file_ops::resolve(&cwd, &q.path);
-    let target = match policy.check_canonical_no_follow_leaf(&resolved) {
-        Ok(p) => p,
-        Err(e) => {
-            hand.audit
-                .try_record(&principal, "TransferWrite", started, false);
-            return failure_to_response(e);
-        }
-    };
-    if let Ok(meta) = std::fs::symlink_metadata(&target)
-        && (meta.is_dir() || crate::policy::is_symlink_or_reparse(&meta))
+        Ok::<_, Box<Response>>((resolved, target))
+    })
+    .await
     {
-        hand.audit
-            .try_record(&principal, "TransferWrite", started, false);
-        return json_err(
-            StatusCode::FORBIDDEN,
-            "Target path must not be a directory or symlink",
-        );
-    }
-    if let Some(ref cond) = if_match
-        && let Err(resp) = check_if_match_against_disk(cond, &target)
-    {
-        hand.audit
-            .try_record(&principal, "TransferWrite", started, false);
-        return *resp;
-    }
+        Ok(Ok(pair)) => pair,
+        Ok(Err(resp)) => {
+            hand.audit
+                .try_record(&principal, "TransferWrite", started, false);
+            return *resp;
+        }
+        Err(e) => {
+            hand.audit
+                .try_record(&principal, "TransferWrite", started, false);
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
 
     let Some(parent) = target.parent() else {
         hand.audit
@@ -359,39 +367,51 @@ pub(in crate::http) async fn handle_put_file(
             "Write scope is no longer permitted for PUT /files",
         );
     }
-    let policy = match Policy::with_base(&hand.base_policy, &hand.config, &fresh_principal) {
-        Ok(p) => p,
-        Err(e) => {
-            hand.audit
-                .try_record(&fresh_principal, "TransferWrite", started, false);
-            return failure_to_response(e);
+    let base_policy_c = hand.base_policy.clone();
+    let config_c = hand.config.clone();
+    let fresh_principal_c = fresh_principal.clone();
+    let telemetry_c2 = hand.audit.telemetry_arc();
+    let resolved_c = resolved.clone();
+    let if_match_c = if_match.clone();
+    let target = match tokio::task::spawn_blocking(move || {
+        let policy = Policy::with_base(&base_policy_c, &config_c, &fresh_principal_c)
+            .map_err(|e| Box::new(failure_to_response(e)))?;
+        let target = policy.check_canonical_mutation(&resolved_c).map_err(|e| {
+            if e.code == crate::error::Code::PermissionDenied
+                && e.message
+                    .starts_with(crate::policy::POLICY_HOOK_DENIED_PREFIX)
+            {
+                telemetry_c2.record_policy_hook_denial();
+            }
+            Box::new(failure_to_response(e))
+        })?;
+        if let Ok(meta) = std::fs::symlink_metadata(&target)
+            && (meta.is_dir() || crate::policy::is_symlink_or_reparse(&meta))
+        {
+            return Err(Box::new(json_err(
+                StatusCode::FORBIDDEN,
+                "Target path must not be a directory or symlink",
+            )));
         }
-    };
-    let target = match policy.check_canonical_no_follow_leaf(&resolved) {
-        Ok(p) => p,
+        if let Some(ref cond) = if_match_c {
+            check_if_match_against_disk(cond, &target)?;
+        }
+        Ok::<_, Box<Response>>(target)
+    })
+    .await
+    {
+        Ok(Ok(t)) => t,
+        Ok(Err(resp)) => {
+            hand.audit
+                .try_record(&principal, "TransferWrite", started, false);
+            return *resp;
+        }
         Err(e) => {
             hand.audit
                 .try_record(&principal, "TransferWrite", started, false);
-            return failure_to_response(e);
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
     };
-    if let Ok(meta) = std::fs::symlink_metadata(&target)
-        && (meta.is_dir() || crate::policy::is_symlink_or_reparse(&meta))
-    {
-        hand.audit
-            .try_record(&principal, "TransferWrite", started, false);
-        return json_err(
-            StatusCode::FORBIDDEN,
-            "Target path must not be a directory or symlink",
-        );
-    }
-    if let Some(ref cond) = if_match
-        && let Err(resp) = check_if_match_against_disk(cond, &target)
-    {
-        hand.audit
-            .try_record(&principal, "TransferWrite", started, false);
-        return *resp;
-    }
 
     if let Err(e) = tokio::fs::rename(&tmp_path, &target).await {
         hand.audit

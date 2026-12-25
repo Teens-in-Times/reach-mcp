@@ -88,10 +88,15 @@ impl Context<'_> {
         self,
         a: crate::terminal::ProcReadArgs,
     ) -> Result<crate::terminal::ReadReceipt> {
-        self.hand
+        let receipt = self
+            .hand
             .terminals
             .read_cancellable(&self.principal.id, a, self.request_ct.as_ref())
-            .await
+            .await?;
+        if receipt.dropped_bytes > 0 {
+            self.hand.audit.telemetry().record_proc_cursor_gap();
+        }
+        Ok(receipt)
     }
 
     pub(crate) async fn proc_send(

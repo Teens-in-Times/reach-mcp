@@ -57,6 +57,7 @@ fn finish_commit_reports_durability_lost_when_manifest_write_fails() {
         crash_atomic: false,
         files: vec![],
         error: None,
+        not_found: false,
         cwd: None,
     };
     let commit = finish_commit(&root, &mut prepared, receipt, Durability::Balanced).unwrap();

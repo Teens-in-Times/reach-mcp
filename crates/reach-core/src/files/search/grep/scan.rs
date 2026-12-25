@@ -106,10 +106,14 @@ impl GrepThread<'_> {
                 break;
             }
             if !capped && self.is_line_match(line.as_bytes()) {
-                if self.job.max_per_file.is_some_and(|cap| file_hits >= cap) {
+                if self.job.kind_mask == 0
+                    && self.job.max_per_file.is_some_and(|cap| file_hits >= cap)
+                {
                     self.job.common.overflow.store(true, Ordering::Relaxed);
                     capped = true;
-                } else if self.local.len() + pending.len() >= self.job.common.max {
+                } else if self.job.kind_mask == 0
+                    && self.local.len() + pending.len() >= self.job.common.max
+                {
                     capped = true;
                     hit_global_cap = true;
                 } else {

@@ -58,7 +58,7 @@ pub(super) fn target(
         ));
     }
     let path = cwd.join(relative);
-    let canon = policy.check_canonical_no_follow_leaf(&path)?;
+    let canon = policy.check_canonical_mutation(&path)?;
     if !canon.starts_with(canonical_cwd) {
         return Err(Failure::new(
             Code::PermissionDenied,

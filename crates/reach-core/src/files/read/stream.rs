@@ -39,30 +39,33 @@ fn format_line(line_no: usize, shown: String, raw: bool) -> String {
     }
 }
 
-fn select_tail_lines<I>(ring: I, raw: bool, budget: usize) -> (Vec<String>, usize, bool)
+fn select_tail_lines<I>(ring: I, raw: bool, budget: usize) -> (Vec<String>, usize, bool, bool)
 where
     I: DoubleEndedIterator<Item = (usize, String, bool)> + ExactSizeIterator,
 {
     let mut selected = Vec::with_capacity(ring.len());
     let mut used = 0usize;
     let mut long_lines_truncated = false;
+    let mut budget_truncated = false;
     for (line_no, shown, was_trunc) in ring.rev() {
         let row = format_line(line_no, shown, raw);
-        if used + row.len() + 32 > budget && !selected.is_empty() {
+        if used + row.len() + 1 > budget && !selected.is_empty() {
+            budget_truncated = true;
             break;
         }
-        used += row.len() + 32;
+        used += row.len() + 1;
         long_lines_truncated |= was_trunc;
         selected.push(row);
     }
     selected.reverse();
-    (selected, used, long_lines_truncated)
+    (selected, used, long_lines_truncated, budget_truncated)
 }
 
 struct SlicedLines {
     lines: Vec<String>,
     next: usize,
     long_lines_truncated: bool,
+    budget_truncated: bool,
     formatted_budget_used: usize,
     eof: bool,
 }
@@ -78,6 +81,7 @@ fn slice_snapshot_lines(
     let mut lines: Vec<String> = Vec::new();
     let mut next = slice.offset;
     let mut long_lines_truncated = false;
+    let mut budget_truncated = false;
     let mut formatted_budget_used = 0usize;
     let mut eof = false;
 
@@ -86,7 +90,7 @@ fn slice_snapshot_lines(
             if total_lines == 1 && body_text.is_empty() {
                 // BOM-only file: 1 empty line (matches non-tail behavior)
                 let row = format_line(1, String::new(), slice.raw);
-                formatted_budget_used += row.len() + 32;
+                formatted_budget_used += row.len() + 1;
                 lines.push(row);
             } else {
                 let start_line = total_lines.saturating_sub(slice.limit) + 1;
@@ -104,8 +108,12 @@ fn slice_snapshot_lines(
                     let (shown, was_trunc) = truncate_chars(strip_line_ending(raw_line), 2000);
                     ring.push((lineno, shown, was_trunc));
                 }
-                (lines, formatted_budget_used, long_lines_truncated) =
-                    select_tail_lines(ring.into_iter(), slice.raw, budget);
+                (
+                    lines,
+                    formatted_budget_used,
+                    long_lines_truncated,
+                    budget_truncated,
+                ) = select_tail_lines(ring.into_iter(), slice.raw, budget);
             }
         }
         next = total_lines + 1;
@@ -125,7 +133,7 @@ fn slice_snapshot_lines(
             if text_slice.is_empty() {
                 // BOM-only file: 1 empty line
                 let row = format_line(cur_line, String::new(), slice.raw);
-                formatted_budget_used += row.len() + 32;
+                formatted_budget_used += row.len() + 1;
                 lines.push(row);
                 next = cur_line + 1;
             } else {
@@ -135,11 +143,12 @@ fn slice_snapshot_lines(
                     }
                     let (shown, was_trunc) = truncate_chars(strip_line_ending(raw_line), 2000);
                     let row = format_line(cur_line, shown, slice.raw);
-                    if formatted_budget_used + row.len() + 32 > budget && !lines.is_empty() {
+                    if formatted_budget_used + row.len() + 1 > budget && !lines.is_empty() {
+                        budget_truncated = true;
                         break;
                     }
                     long_lines_truncated |= was_trunc;
-                    formatted_budget_used += row.len() + 32;
+                    formatted_budget_used += row.len() + 1;
                     lines.push(row);
                     next = cur_line + 1;
                     cur_line += 1;
@@ -152,6 +161,7 @@ fn slice_snapshot_lines(
         lines,
         next,
         long_lines_truncated,
+        budget_truncated,
         formatted_budget_used,
         eof,
     })
@@ -264,6 +274,7 @@ pub(super) fn read_file_from_snapshot(
         text: sliced.lines.join("\n"),
         next_offset: (!slice.tail && sliced.next <= total_lines).then_some(sliced.next),
         long_lines_truncated: sliced.long_lines_truncated,
+        truncated: sliced.budget_truncated || (!slice.tail && sliced.next <= total_lines),
         eof: sliced.eof,
     }))
 }
@@ -316,6 +327,7 @@ struct StreamStats {
     tail_ring: VecDeque<(usize, String, bool)>,
     next: usize,
     long_lines_truncated: bool,
+    budget_truncated: bool,
     formatted_budget_used: usize,
 }
 
@@ -387,11 +399,11 @@ fn scan_large_stream(
         } else if !slice_budget_hit && total_lines >= slice.offset && lines.len() < slice.limit {
             let (shown, was_trunc) = truncate_chars(body, 2000);
             let row = format_line(total_lines, shown, slice.raw);
-            if formatted_budget_used + row.len() + 32 > output_budget && !lines.is_empty() {
+            if formatted_budget_used + row.len() + 1 > output_budget && !lines.is_empty() {
                 slice_budget_hit = true;
             } else {
                 long_lines_truncated |= was_trunc;
-                formatted_budget_used += row.len() + 32;
+                formatted_budget_used += row.len() + 1;
                 lines.push(row);
                 next = total_lines + 1;
             }
@@ -408,6 +420,7 @@ fn scan_large_stream(
         tail_ring,
         next,
         long_lines_truncated,
+        budget_truncated: slice_budget_hit,
         formatted_budget_used,
     })
 }
@@ -483,9 +496,10 @@ fn read_large_file_streaming(
     }
 
     let eof = if slice.tail {
-        let (selected, used, tail_trunc) =
+        let (selected, used, tail_trunc, tail_budget_trunc) =
             select_tail_lines(stats.tail_ring.into_iter(), slice.raw, budgets.output);
         stats.long_lines_truncated |= tail_trunc;
+        stats.budget_truncated |= tail_budget_trunc;
         budgets.output = budgets.output.saturating_sub(used);
         stats.lines = selected;
         stats.next = stats.total_lines + 1;
@@ -509,6 +523,7 @@ fn read_large_file_streaming(
         text: stats.lines.join("\n"),
         next_offset: (!slice.tail && stats.next <= stats.total_lines).then_some(stats.next),
         long_lines_truncated: stats.long_lines_truncated,
+        truncated: stats.budget_truncated || (!slice.tail && stats.next <= stats.total_lines),
         eof,
     }))
 }

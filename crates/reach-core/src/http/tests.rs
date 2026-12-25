@@ -1,3 +1,4 @@
+use super::progress::progress_keepalive_loop;
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 

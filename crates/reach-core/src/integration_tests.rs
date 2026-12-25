@@ -12,6 +12,7 @@ fn setup_with(shell: crate::ShellKind) -> (tempfile::TempDir, engine::Hand) {
         requests_per_minute: 240,
         admin: None,
         protected_paths: vec![],
+        protect_sensitive_paths: true,
         shell,
         exec_limits: Default::default(),
         durability: Default::default(),
@@ -370,11 +371,13 @@ async fn restricted_token_and_job_limits_execute_shell_cleanly() {
         requests_per_minute: 240,
         admin: None,
         protected_paths: vec![],
+        protect_sensitive_paths: true,
         shell: Default::default(),
         exec_limits: crate::config::ExecLimits {
             max_processes: 64,
             max_memory_mb: Some(1024),
             restricted_token: true,
+            ..Default::default()
         },
         durability: Default::default(),
         js_engine: Default::default(),

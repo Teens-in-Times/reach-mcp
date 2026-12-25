@@ -460,6 +460,10 @@ async fn git_blame(repo_dir: &Path, policy: &Policy, args: &GitArgs) -> Result<G
             return Err(Failure::invalid("git blame start_line must be >= 1"));
         }
         cmd_args.push(format!("-L{start},+100"));
+    } else if end_line.is_some() {
+        return Err(Failure::invalid(
+            "git blame requires `start_line` when `end_line` is specified",
+        ));
     }
     cmd_args.push("--".to_owned());
     cmd_args.push(path.clone());
@@ -565,12 +569,11 @@ async fn run_git(repo_dir: &Path, args: &[&str]) -> Result<(Vec<u8>, String, i32
     }
     cmd.current_dir(repo_dir)
         .args([
+            "--no-pager",
             "-c",
             "core.fsmonitor=false",
             "-c",
             "core.hooksPath=/dev/null",
-            "-c",
-            "core.pager=cat",
             "-c",
             "diff.external=",
             "-c",

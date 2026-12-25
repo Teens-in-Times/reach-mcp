@@ -146,6 +146,7 @@ fn mixed_batch_edits_re_resolves_symbol_after_line_insertion() {
             replace_all: false,
         },
     ];
+    let mut diags = Vec::new();
     let (out, _) = super::batch::apply_batch_mixed_edits(
         Path::new("lib.rs"),
         src,
@@ -153,8 +154,10 @@ fn mixed_batch_edits_re_resolves_symbol_after_line_insertion() {
         false,
         "lib.rs",
         src.as_bytes(),
+        &mut diags,
     )
-    .expect("mixed batch edit should succeed");
+    .expect("mixed batch edit should succeed")
+    .expect("mixed batch edit should produce updated text");
     let expected = "fn alpha() {\n    let x = 1;\n    let y = 2;\n    let z = 3;\n    let _ = (x, y, z);\n}\n\nfn beta() -> i32 {\n    42\n}\n\nfn gamma() -> i32 {\n    2\n}\n";
     assert_eq!(out, expected);
 }

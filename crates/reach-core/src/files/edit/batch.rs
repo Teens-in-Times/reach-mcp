@@ -1,7 +1,7 @@
 use super::matching::{adapt_crlf, apply_single_edit};
 use crate::{
     changes,
-    error::{Failure, Result},
+    error::{Code, Failure, Result},
     operation::EditOp,
 };
 use std::path::Path;
@@ -70,6 +70,57 @@ pub(super) fn tag_err(display_label: &str, mut err: Failure, idx: Option<usize>)
     err
 }
 
+pub(super) const MAX_BATCH_EDIT_DIAGNOSTICS: usize = 8;
+const MAX_COMBINED_EDIT_ERR_BYTES: usize = 6000;
+
+pub(super) fn is_collectible_edit_error(err: &Failure) -> bool {
+    matches!(
+        err.code,
+        Code::Conflict | Code::AmbiguousMatch | Code::NotFound | Code::InvalidArguments
+    )
+}
+
+pub(super) fn push_or_fail(diagnostics: &mut Vec<Failure>, err: Failure) -> Result<()> {
+    if !is_collectible_edit_error(&err) {
+        return Err(err);
+    }
+    if diagnostics.len() < MAX_BATCH_EDIT_DIAGNOSTICS {
+        diagnostics.push(err);
+    }
+    Ok(())
+}
+
+pub(super) fn combine_edit_diagnostics(mut diags: Vec<Failure>) -> Failure {
+    if diags.len() == 1 {
+        return diags.remove(0);
+    }
+    let primary_code = if diags.iter().any(|d| d.code == Code::Conflict) {
+        Code::Conflict
+    } else if diags.iter().any(|d| d.code == Code::AmbiguousMatch) {
+        Code::AmbiguousMatch
+    } else if diags.iter().any(|d| d.code == Code::NotFound) {
+        Code::NotFound
+    } else {
+        diags[0].code
+    };
+    let total = diags.len();
+    let mut msg =
+        format!("{total} edit error(s) found during atomic precheck (no files were modified):");
+    for (i, d) in diags.iter().take(MAX_BATCH_EDIT_DIAGNOSTICS).enumerate() {
+        let entry = format!("\n  {}. [{}] {}", i + 1, d.code.as_str(), d.message);
+        if msg.len() + entry.len() > MAX_COMBINED_EDIT_ERR_BYTES {
+            msg.push_str("\n  ... (truncated; fix the errors above first)");
+            break;
+        }
+        msg.push_str(&entry);
+    }
+    Failure::new(
+        primary_code,
+        msg,
+        "Fix all reported hunks/files and retry the atomic edit in one call.",
+    )
+}
+
 pub(super) fn parse_op_line_range(
     op: &EditOp,
     display_label: &str,
@@ -123,20 +174,27 @@ pub(super) fn resolve_batch_symbols(
     edits: &[EditOp],
     default_replace_all: bool,
     display_label: &str,
+    diagnostics: &mut Vec<Failure>,
 ) -> Result<Vec<Option<(usize, usize)>>> {
     let mut validated: Vec<Option<&str>> = Vec::with_capacity(edits.len());
     let mut has_symbol = false;
     for (idx, op) in edits.iter().enumerate() {
         if let Some(sym) = op.symbol.as_deref() {
-            let trimmed = validate_symbol_arg(
+            match validate_symbol_arg(
                 sym,
                 op.old_string.is_some(),
                 op.start_line.is_some() || op.end_line.is_some(),
                 op.replace_all || default_replace_all,
-            )
-            .map_err(|err| tag_err(display_label, err, Some(idx)))?;
-            validated.push(Some(trimmed));
-            has_symbol = true;
+            ) {
+                Ok(trimmed) => {
+                    validated.push(Some(trimmed));
+                    has_symbol = true;
+                }
+                Err(err) => {
+                    push_or_fail(diagnostics, tag_err(display_label, err, Some(idx)))?;
+                    validated.push(None);
+                }
+            }
         } else {
             validated.push(None);
         }
@@ -144,14 +202,23 @@ pub(super) fn resolve_batch_symbols(
     if !has_symbol {
         return Ok(vec![None; edits.len()]);
     }
-    let parsed =
-        crate::outline::extract(path, body_str).map_err(|err| tag_err(display_label, err, None))?;
+    let parsed = match crate::outline::extract(path, body_str) {
+        Ok(p) => p,
+        Err(err) => {
+            push_or_fail(diagnostics, tag_err(display_label, err, None))?;
+            return Ok(vec![None; edits.len()]);
+        }
+    };
     let mut resolved = Vec::with_capacity(edits.len());
     for (idx, sym) in validated.into_iter().enumerate() {
         if let Some(q) = sym {
-            let range = crate::outline::resolve_symbol_in(path, body_str, &parsed, q)
-                .map_err(|err| tag_err(display_label, err, Some(idx)))?;
-            resolved.push(Some(range));
+            match crate::outline::resolve_symbol_in(path, body_str, &parsed, q) {
+                Ok(range) => resolved.push(Some(range)),
+                Err(err) => {
+                    push_or_fail(diagnostics, tag_err(display_label, err, Some(idx)))?;
+                    resolved.push(None);
+                }
+            }
         } else {
             resolved.push(None);
         }
@@ -164,19 +231,32 @@ pub(super) fn apply_batch_line_range_edits(
     edits: &[EditOp],
     resolved_symbols: &[Option<(usize, usize)>],
     display_label: &str,
-) -> Result<String> {
+    diagnostics: &mut Vec<Failure>,
+) -> Result<Option<String>> {
+    let before_diags = diagnostics.len();
     let mut ranges: Vec<(usize, usize, usize, &str)> = Vec::with_capacity(edits.len());
     for (idx, op) in edits.iter().enumerate() {
         let (s, e) = match resolved_symbols.get(idx).copied().flatten() {
             Some(range) => range,
-            None => parse_op_line_range(op, display_label, idx)?,
+            None if op.symbol.is_some() => continue,
+            None => match parse_op_line_range(op, display_label, idx) {
+                Ok(r) => r,
+                Err(err) => {
+                    push_or_fail(diagnostics, err)?;
+                    continue;
+                }
+            },
         };
         if e < s {
-            return Err(tag_err(
-                display_label,
-                Failure::invalid(format!("Invalid line range {s}..={e}")),
-                Some(idx),
-            ));
+            push_or_fail(
+                diagnostics,
+                tag_err(
+                    display_label,
+                    Failure::invalid(format!("Invalid line range {s}..={e}")),
+                    Some(idx),
+                ),
+            )?;
+            continue;
         }
         ranges.push((s, e, idx, op.new_string.as_str()));
     }
@@ -217,11 +297,15 @@ pub(super) fn apply_batch_line_range_edits(
     let mut cursor = 0usize;
     for (s, e, idx, new_str) in ranges {
         if s == 0 || e > total {
-            return Err(tag_err(
-                display_label,
-                Failure::invalid(format!("Line range {s}..={e} exceeds {total} lines")),
-                Some(idx),
-            ));
+            push_or_fail(
+                diagnostics,
+                tag_err(
+                    display_label,
+                    Failure::invalid(format!("Line range {s}..={e} exceeds {total} lines")),
+                    Some(idx),
+                ),
+            )?;
+            continue;
         }
         let span_start = line_spans[s - 1].0;
         let (_, span_end, span_had_nl) = line_spans[e - 1];
@@ -258,8 +342,11 @@ pub(super) fn apply_batch_line_range_edits(
         out.push_str(&replacement);
         pos = span_end;
     }
+    if diagnostics.len() > before_diags {
+        return Ok(None);
+    }
     out.push_str(&body_str[pos..]);
-    Ok(out)
+    Ok(Some(out))
 }
 
 pub(super) fn apply_batch_mixed_edits(
@@ -269,33 +356,33 @@ pub(super) fn apply_batch_mixed_edits(
     default_replace_all: bool,
     display_label: &str,
     before_bytes: &[u8],
-) -> Result<(String, Option<&'static str>)> {
+    diagnostics: &mut Vec<Failure>,
+) -> Result<Option<(String, Option<&'static str>)>> {
+    let before_diags = diagnostics.len();
     let mut current = body_str.to_owned();
     let mut matched_by: Option<&'static str> = None;
     for (idx, op) in edits.iter().enumerate() {
         let op_range = op.start_line.is_some() || op.end_line.is_some();
-        current = match (&op.old_string, op_range, op.symbol.as_deref()) {
-            (Some(old), false, None) => {
-                let (next, mb) = apply_single_edit(
-                    path,
-                    &current,
-                    old,
-                    &op.new_string,
-                    op.replace_all || default_replace_all,
-                    before_bytes,
-                )
-                .map_err(|err| tag_err(display_label, err, Some(idx)))?;
-                if mb.is_some() {
-                    matched_by = mb;
-                }
-                next
-            }
-            (None, true, None) => {
-                let (s, e) = parse_op_line_range(op, display_label, idx)?;
+        let step: Result<(String, Option<&'static str>)> = match (
+            &op.old_string,
+            op_range,
+            op.symbol.as_deref(),
+        ) {
+            (Some(old), false, None) => apply_single_edit(
+                path,
+                &current,
+                old,
+                &op.new_string,
+                op.replace_all || default_replace_all,
+                before_bytes,
+            )
+            .map_err(|err| tag_err(display_label, err, Some(idx))),
+            (None, true, None) => parse_op_line_range(op, display_label, idx).and_then(|(s, e)| {
                 apply_line_range_edit(&current, s, e, &op.new_string)
-                    .map_err(|err| tag_err(display_label, err, Some(idx)))?
-            }
-            (None, false, Some(sym)) => {
+                    .map(|next| (next, None))
+                    .map_err(|err| tag_err(display_label, err, Some(idx)))
+            }),
+            (None, false, Some(sym)) => (|| {
                 let query =
                     validate_symbol_arg(sym, false, false, op.replace_all || default_replace_all)
                         .map_err(|err| tag_err(display_label, err, Some(idx)))?;
@@ -304,25 +391,42 @@ pub(super) fn apply_batch_mixed_edits(
                 let (s, e) = crate::outline::resolve_symbol_in(path, &current, &parsed, query)
                     .map_err(|err| tag_err(display_label, err, Some(idx)))?;
                 apply_line_range_edit(&current, s, e, &op.new_string)
-                    .map_err(|err| tag_err(display_label, err, Some(idx)))?
-            }
-            _ => {
-                return Err(tag_err(
-                    display_label,
-                    Failure::invalid(
-                        "Each edit op requires exactly one of `old_string`, `start_line`, or `symbol`",
-                    ),
-                    Some(idx),
-                ));
-            }
-        };
-        if current.len() > changes::MAX_FILE {
-            return Err(tag_err(
+                    .map(|next| (next, None))
+                    .map_err(|err| tag_err(display_label, err, Some(idx)))
+            })(),
+            _ => Err(tag_err(
                 display_label,
-                Failure::invalid("Result exceeds 16 MiB"),
+                Failure::invalid(
+                    "Each edit op requires exactly one of `old_string`, `start_line`, or `symbol`",
+                ),
                 Some(idx),
-            ));
+            )),
+        };
+        match step {
+            Ok((next, mb)) => {
+                if next.len() > changes::MAX_FILE {
+                    push_or_fail(
+                        diagnostics,
+                        tag_err(
+                            display_label,
+                            Failure::invalid("Result exceeds 16 MiB"),
+                            Some(idx),
+                        ),
+                    )?;
+                    continue;
+                }
+                if mb.is_some() {
+                    matched_by = mb;
+                }
+                current = next;
+            }
+            Err(err) => {
+                push_or_fail(diagnostics, err)?;
+            }
         }
     }
-    Ok((current, matched_by))
+    if diagnostics.len() > before_diags {
+        return Ok(None);
+    }
+    Ok(Some((current, matched_by)))
 }

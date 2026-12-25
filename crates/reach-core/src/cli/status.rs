@@ -42,6 +42,7 @@ pub(crate) fn cmd_init(
             })
         },
         protected_paths: vec![directory],
+        protect_sensitive_paths: true,
         shell: Default::default(),
         exec_limits: Default::default(),
         durability: Default::default(),

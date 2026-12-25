@@ -124,7 +124,7 @@ pub(super) fn spawn_output_thread(
                         }
                         let replies = lock_or_recover(&read_session.output)
                             .as_mut()
-                            .map(|o| o.push(&b[..n]))
+                            .map(|o| { read_session.last_output_ms.store(now(), Ordering::Release); o.push(&b[..n]) })
                             .unwrap_or_default();
                         read_session.changed.notify_waiters();
                         for r in replies {
@@ -216,9 +216,10 @@ where
                 match reader.read(&mut b) {
                     Ok(0) => break,
                     Ok(n) => {
-                        let _ = lock_or_recover(&read_session.output)
-                            .as_mut()
-                            .map(|o| o.push(&b[..n]));
+                        let _ = lock_or_recover(&read_session.output).as_mut().map(|o| {
+                            read_session.last_output_ms.store(now(), Ordering::Release);
+                            o.push(&b[..n])
+                        });
                         read_session.changed.notify_waiters();
                     }
                     Err(e) => {
@@ -254,9 +255,10 @@ pub(super) fn spawn_piped_stream_thread(
                 match reader.read(&mut b) {
                     Ok(0) => break,
                     Ok(n) => {
-                        let _ = lock_or_recover(&read_session.output)
-                            .as_mut()
-                            .map(|o| o.push(&b[..n]));
+                        let _ = lock_or_recover(&read_session.output).as_mut().map(|o| {
+                            read_session.last_output_ms.store(now(), Ordering::Release);
+                            o.push(&b[..n])
+                        });
                         read_session.changed.notify_waiters();
                     }
                     Err(e) => {

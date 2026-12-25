@@ -93,6 +93,9 @@ pub(crate) struct ErgonomicsStats {
     pub transfer_downloads: u64,
     pub git_calls: u64,
     pub shell_compact_bytes_saved: u64,
+    pub proc_cursor_gap_events: u64,
+    pub progress_notifications_sent: u64,
+    pub policy_hook_denials: u64,
 }
 
 #[derive(Default)]
@@ -121,6 +124,9 @@ struct AtomicCounters {
     transfer_downloads: AtomicU64,
     git_calls: AtomicU64,
     shell_compact_bytes_saved: AtomicU64,
+    proc_cursor_gap_events: AtomicU64,
+    progress_notifications_sent: AtomicU64,
+    policy_hook_denials: AtomicU64,
 }
 
 impl AtomicCounters {
@@ -150,6 +156,9 @@ impl AtomicCounters {
             transfer_downloads: self.transfer_downloads.load(Ordering::Relaxed),
             git_calls: self.git_calls.load(Ordering::Relaxed),
             shell_compact_bytes_saved: self.shell_compact_bytes_saved.load(Ordering::Relaxed),
+            proc_cursor_gap_events: self.proc_cursor_gap_events.load(Ordering::Relaxed),
+            progress_notifications_sent: self.progress_notifications_sent.load(Ordering::Relaxed),
+            policy_hook_denials: self.policy_hook_denials.load(Ordering::Relaxed),
         };
         (code_mode, ergonomics)
     }
@@ -177,6 +186,9 @@ impl AtomicCounters {
         self.transfer_downloads.store(0, Ordering::Relaxed);
         self.git_calls.store(0, Ordering::Relaxed);
         self.shell_compact_bytes_saved.store(0, Ordering::Relaxed);
+        self.proc_cursor_gap_events.store(0, Ordering::Relaxed);
+        self.progress_notifications_sent.store(0, Ordering::Relaxed);
+        self.policy_hook_denials.store(0, Ordering::Relaxed);
     }
 }
 
@@ -516,6 +528,24 @@ impl Telemetry {
         self.counters
             .shell_compact_bytes_saved
             .fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_proc_cursor_gap(&self) {
+        self.counters
+            .proc_cursor_gap_events
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_progress_notification(&self) {
+        self.counters
+            .progress_notifications_sent
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_policy_hook_denial(&self) {
+        self.counters
+            .policy_hook_denials
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn snapshot(&self) -> TelemetrySnapshot {

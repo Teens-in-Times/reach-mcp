@@ -41,6 +41,7 @@ pub(crate) fn cmd_token(config: &Config, command: TokenCommand) -> Result<()> {
             label,
             scopes,
             ttl_hours,
+            ttl_seconds,
             token_file,
             path_mode,
             roots,
@@ -56,6 +57,7 @@ pub(crate) fn cmd_token(config: &Config, command: TokenCommand) -> Result<()> {
                 label,
                 scopes,
                 ttl_hours,
+                ttl_seconds,
                 token_file,
                 path_mode,
                 roots,
@@ -100,6 +102,7 @@ struct IssueParams {
     label: String,
     scopes: Vec<String>,
     ttl_hours: u64,
+    ttl_seconds: Option<u64>,
     token_file: Option<PathBuf>,
     path_mode: Option<String>,
     roots: Vec<PathBuf>,
@@ -214,16 +217,25 @@ fn token_issue(config: &Config, store: &mut Store, params: IssueParams) -> Resul
         params.roots,
         params.denied_paths,
     )?;
-    anyhow::ensure!(
-        (1..=87600).contains(&params.ttl_hours),
-        "Invalid --ttl-hours {} (expected 1..=87600)",
-        params.ttl_hours
-    );
+    let ttl_secs = if let Some(s) = params.ttl_seconds {
+        anyhow::ensure!(
+            (10..=315_360_000).contains(&s),
+            "Invalid --ttl-seconds {s} (expected 10..=315360000)"
+        );
+        s
+    } else {
+        anyhow::ensure!(
+            (1..=87600).contains(&params.ttl_hours),
+            "Invalid --ttl-hours {} (expected 1..=87600)",
+            params.ttl_hours
+        );
+        params.ttl_hours.checked_mul(3600).context("TTL overflow")?
+    };
     let (id, token) = store.issue(
         &params.principal,
         &params.label,
         params.scopes,
-        Some(params.ttl_hours.checked_mul(3600).context("TTL overflow")?),
+        Some(ttl_secs),
     )?;
     store.set_default_cwd(&id, parsed_default_cwd.clone())?;
     let cred = store.credentials.get_mut(&id).expect("issued credential");
@@ -479,6 +491,7 @@ mod tests {
             requests_per_minute: 240,
             admin: None,
             protected_paths: Vec::new(),
+            protect_sensitive_paths: true,
             shell: Default::default(),
             exec_limits: Default::default(),
             durability: Default::default(),
@@ -499,6 +512,7 @@ mod tests {
                     label: "test".into(),
                     scopes: vec!["*".into()],
                     ttl_hours: bad_ttl,
+                    ttl_seconds: None,
                     token_file: None,
                     path_mode: None,
                     roots: Vec::new(),

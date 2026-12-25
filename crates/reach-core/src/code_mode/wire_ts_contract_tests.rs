@@ -200,6 +200,7 @@ fn wire_file_entry_matches_ts_declaration() {
         text: "1: fn main() {}".into(),
         next_offset: Some(11),
         long_lines_truncated: true,
+        truncated: true,
         eof: true,
     });
     assert_wire_matches_ts(
@@ -233,6 +234,7 @@ fn wire_file_entry_matches_ts_declaration() {
         original_width: Some(1280),
         original_height: Some(960),
         resized: true,
+        download_path: None,
         data: "base64data".into(),
     });
     let image_val = serde_json::to_value(&image).unwrap();
@@ -375,6 +377,7 @@ fn wire_mut_res_matches_ts_declaration() {
         crash_atomic: true,
         files: vec![sample_file_receipt()],
         error: Some(sample_failure()),
+        not_found: false,
         cwd: None,
     });
     assert_wire_matches_ts(
@@ -396,6 +399,7 @@ fn wire_mut_res_matches_ts_declaration() {
                 crash_atomic: true,
                 files: vec![sample_file_receipt()],
                 error: None,
+                not_found: false,
                 cwd: None,
             }),
         },
@@ -422,6 +426,7 @@ fn wire_mut_res_matches_ts_declaration() {
                 crash_atomic: false,
                 files: vec![sample_file_receipt()],
                 error: Some(sample_failure()),
+                not_found: false,
                 cwd: None,
             })),
         },
@@ -507,6 +512,8 @@ fn wire_proc_rec_matches_ts_declaration() {
         screen: rec.screen.as_deref().cloned(),
         stream: rec.stream.as_deref().cloned(),
         terminal: rec,
+        idle_ms: 0,
+        dropped_bytes: 0,
         end_cursor: 0,
     };
     assert_wire_matches_ts(

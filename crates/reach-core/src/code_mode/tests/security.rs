@@ -424,6 +424,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
         original_width: None,
         original_height: None,
         resized: false,
+        download_path: None,
         data: "A".repeat(len),
     };
     let ok_reply =

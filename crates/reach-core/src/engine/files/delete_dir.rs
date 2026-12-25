@@ -35,7 +35,7 @@ pub(super) fn delete_empty_dir_blocking(
         Some(&policy),
     )?;
     let raw_path = strip_trailing_dir_seps(&file_ops::resolve(&cwd, &a.path));
-    let path = policy.check_canonical_no_follow_leaf(&raw_path)?;
+    let path = policy.check_canonical_mutation(&raw_path)?;
     if policy.is_root(&path)? {
         return Err(Failure::new(
             Code::PermissionDenied,
@@ -46,6 +46,17 @@ pub(super) fn delete_empty_dir_blocking(
     let meta = match std::fs::symlink_metadata(&path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if a.if_exists {
+                return Ok(MutationReply::Preview(changes::Receipt {
+                    preview: a.preview,
+                    success: true,
+                    crash_atomic: false,
+                    files: Vec::new(),
+                    error: None,
+                    not_found: true,
+                    cwd: Some(cwd),
+                }));
+            }
             return Err(Failure::new(
                 Code::NotFound,
                 "Directory not found",
@@ -96,6 +107,7 @@ pub(super) fn delete_empty_dir_blocking(
         preview: a.preview,
         success: true,
         crash_atomic: false,
+        not_found: false,
         files: vec![changes::FileReceipt {
             path: crate::policy::clean_path(&path),
             before_sha256: None,

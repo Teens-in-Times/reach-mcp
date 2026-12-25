@@ -1304,3 +1304,98 @@ test("v3.2.0 emitReturnValue auto-emits audio and resource blobs without leaking
   });
   assert.equal(emittedAudio.length, 1);
 });
+
+test("emitReturnValue recursively extracts nested media from plain objects without leaking base64", () => {
+  const emittedImages = [];
+  const emittedAudio = [];
+  const emittedBlobs = [];
+  const emittedText = [];
+  const context = vm.createContext({
+    text(v) { emittedText.push(v); return v; },
+    image(arg) { emittedImages.push(arg); return arg; },
+    __reach_emit_audio(arg) { emittedAudio.push(arg); return arg; },
+    __reach_emit_blob(arg) { emittedBlobs.push(arg); return arg; },
+    content() {},
+    tools: {},
+    ALL_TOOLS: [],
+    setTimeout,
+  });
+  const exports = vm.runInContext(loadConcatenatedHelpers(), context, { filename: "helpers.js" });
+  context.__exports = exports;
+
+  // 1. Nested plain object mixing stats + image + audio + blob (created inside VM realm)
+  vm.runInContext(`__exports.emitReturnValue({
+    qc: { count: 3, ok: true },
+    sheet: {
+      kind: "image",
+      path: "sheet.jpg",
+      mime_type: "image/jpeg",
+      width: 1568,
+      height: 662,
+      bytes: 129217,
+      data: "SECRET_IMG_BASE64_PAYLOAD",
+    },
+    clip: {
+      kind: "audio",
+      path: "voice.mp3",
+      mime_type: "audio/mpeg",
+      bytes: 4096,
+      sha256: "1122334455667788",
+      data: "SECRET_AUDIO_BASE64_PAYLOAD",
+    },
+    nested: {
+      vid: {
+        kind: "blob",
+        path: "D:\\\\dir\\\\中文 clip.mp4",
+        mime_type: "video/mp4",
+        bytes: 8192,
+        sha256: "aabbccddeeff0011",
+        data: "SECRET_BLOB_BASE64_PAYLOAD",
+      },
+    },
+  });`, context);
+
+  assert.equal(emittedImages.length, 1);
+  assert.equal(emittedImages[0].data, "SECRET_IMG_BASE64_PAYLOAD");
+  assert.equal(emittedAudio.length, 1);
+  assert.equal(emittedAudio[0].data, "SECRET_AUDIO_BASE64_PAYLOAD");
+  assert.equal(emittedBlobs.length, 1);
+  assert.equal(emittedBlobs[0].uri, "file:///D:/dir/%E4%B8%AD%E6%96%87%20clip.mp4");
+  assert.equal(emittedBlobs[0].data, "SECRET_BLOB_BASE64_PAYLOAD");
+
+  const joined = emittedText.join("\n");
+  assert.ok(!joined.includes("SECRET_IMG_BASE64_PAYLOAD"), "image base64 leaked");
+  assert.ok(!joined.includes("SECRET_AUDIO_BASE64_PAYLOAD"), "audio base64 leaked");
+  assert.ok(!joined.includes("SECRET_BLOB_BASE64_PAYLOAD"), "blob base64 leaked");
+  assert.match(joined, /sheet\.jpg \[image image\/jpeg, 1568x662, 129217B\]/);
+  assert.match(joined, /voice\.mp3 \[audio audio\/mpeg, 4096B, sha256:11223344\]/);
+
+  // 2. Circular reference must not hang or throw
+  assert.doesNotThrow(() => vm.runInContext(`{
+    const cyc = { label: "loop" };
+    cyc.self = cyc;
+    __exports.emitReturnValue(cyc);
+  }`, context));
+
+  // 3. Quota cap (MAX_AUTO_IMAGES = 8) across nested array without leaking base64
+  const beforeImgs = emittedImages.length;
+  const beforeText = emittedText.length;
+  vm.runInContext(`{
+    const imgs = [];
+    for (let i = 0; i < 12; i++) {
+      imgs.push({
+        kind: "image",
+        path: "img_" + i + ".png",
+        mime_type: "image/png",
+        width: 64,
+        height: 64,
+        bytes: 128,
+        data: "BASE64_QUOTA_" + i + "_SECRET",
+      });
+    }
+    __exports.emitReturnValue({ batch: imgs });
+  }`, context);
+  assert.equal(emittedImages.length - beforeImgs, 8, "auto-emits must cap at MAX_AUTO_IMAGES=8");
+  const batchText = emittedText.slice(beforeText).join("\n");
+  assert.ok(!batchText.includes("BASE64_QUOTA_"), "excess media base64 must not leak into text");
+});

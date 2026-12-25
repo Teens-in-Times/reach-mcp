@@ -469,6 +469,7 @@ fn randomized_multi_file_mutations_and_occ_monotonicity() {
                                     path: rel.clone(),
                                     expected_sha256: Some(cur_sha),
                                     empty_dir: false,
+                                    if_exists: false,
                                     preview: false,
                                     cwd: None,
                                     operation_id: None,

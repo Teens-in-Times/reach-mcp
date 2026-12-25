@@ -42,7 +42,10 @@ pub(super) struct Issue {
     mode: Option<String>,
     #[serde(default)]
     surface: Option<String>,
-    ttl_hours: u64,
+    #[serde(default)]
+    ttl_hours: Option<u64>,
+    #[serde(default)]
+    ttl_seconds: Option<u64>,
     #[serde(default)]
     remote: bool,
 }
@@ -88,15 +91,20 @@ fn issued(id: String, token: String, url: String, policy: IssuedPolicy) -> Json<
 
 pub(super) async fn issue(State(admin): State<Admin>, Json(input): Json<Issue>) -> ApiResult {
     let trimmed_label = input.label.trim();
-    if trimmed_label.is_empty()
-        || trimmed_label.chars().count() > 100
-        || input.label.len() > 400
-        || input.ttl_hours == 0
-        || input.ttl_hours > 87600
-    {
+    let ttl_secs = match (input.ttl_seconds, input.ttl_hours) {
+        (Some(s), None) if (10..=315_360_000).contains(&s) => s,
+        (None, Some(h)) if (1..=87600).contains(&h) => h * 3600,
+        _ => {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                "Provide either ttl_hours (1..=87600) or ttl_seconds (10..=315360000), not both",
+            ));
+        }
+    };
+    if trimmed_label.is_empty() || trimmed_label.chars().count() > 100 || input.label.len() > 400 {
         return Err(fail(
             StatusCode::BAD_REQUEST,
-            "Use a name (up to 100 characters / 400 UTF-8 bytes) and a lifetime between 1 hour and 10 years",
+            "Use a name (up to 100 characters / 400 UTF-8 bytes)",
         ));
     }
     let prompt_mode = parse_optional_prompt_mode(input.mode.as_deref())?;
@@ -136,7 +144,7 @@ pub(super) async fn issue(State(admin): State<Admin>, Json(input): Json<Issue>) 
                         &principal,
                         input.label.trim(),
                         input.scopes,
-                        Some(input.ttl_hours * 3600),
+                        Some(ttl_secs),
                     )
                     .map_err(|_| {
                         fail(

@@ -85,7 +85,7 @@ pub(super) fn read_inline_blob(path: &Path, canon_path: &Path) -> Result<ReadEnt
 
     let (data, bytes, sha256) = read_inline_base64(&mut file, total_bytes, MAX_INLINE_BLOB_BYTES)?;
     let clean = crate::util::clean_path(path);
-    let uri = format!("file://{}", clean.display());
+    let uri = path_to_file_uri(&clean);
     Ok(ReadEntry::Blob(BlobFile {
         kind: "blob".to_owned(),
         path: clean,
@@ -186,5 +186,85 @@ fn media_hint(kind: MediaKind, total_bytes: u64) -> String {
         MediaKind::Video | MediaKind::Binary => {
             "Use transfer({ action: \"download_ticket\", path }) or GET /files?path=... for streaming download, or read(path, { encoding: \"base64\", byte_offset, max_bytes }) for chunked reading.".to_owned()
         }
+    }
+}
+
+/// Converts a local filesystem path into a standards-compliant RFC 8089 `file://` URI
+/// (e.g., `D:\dir\中文 clip.mp4` -> `file:///D:/dir/%E4%B8%AD%E6%96%87%20clip.mp4`,
+/// `/tmp/a b.mp4` -> `file:///tmp/a%20b.mp4`).
+pub(crate) fn path_to_file_uri(path: &Path) -> String {
+    path_str_to_file_uri(&path.to_string_lossy())
+}
+
+pub(crate) fn path_str_to_file_uri(raw: &str) -> String {
+    let mut s = raw.replace('\\', "/");
+    if let Some(rest) = s.strip_prefix("//?/") {
+        if rest
+            .get(..4)
+            .is_some_and(|h| h.eq_ignore_ascii_case("unc/"))
+        {
+            s = format!("//{}", &rest[4..]);
+        } else {
+            s = rest.to_owned();
+        }
+    }
+    if let Some(unc_rest) = s.strip_prefix("//") {
+        let mut out = String::with_capacity(unc_rest.len() + 16);
+        out.push_str("file://");
+        percent_encode_uri_path(unc_rest, false, &mut out);
+        return out;
+    }
+    let bytes = s.as_bytes();
+    let is_win_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let mut out = String::with_capacity(s.len() + 16);
+    if is_win_drive {
+        out.push_str("file:///");
+        percent_encode_uri_path(&s, true, &mut out);
+    } else if s.starts_with('/') {
+        out.push_str("file://");
+        percent_encode_uri_path(&s, false, &mut out);
+    } else {
+        out.push_str("file:///");
+        percent_encode_uri_path(&s, false, &mut out);
+    }
+    out
+}
+
+fn percent_encode_uri_path(s: &str, preserve_drive_colon: bool, out: &mut String) {
+    use std::fmt::Write;
+    for (idx, b) in s.bytes().enumerate() {
+        let keep = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/')
+            || (preserve_drive_colon && idx == 1 && b == b':');
+        if keep {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::path_str_to_file_uri;
+
+    #[test]
+    fn rfc8089_file_uri_handles_windows_posix_spaces_and_unicode() {
+        assert_eq!(
+            path_str_to_file_uri(r"D:\dir\中文 clip.mp4"),
+            "file:///D:/dir/%E4%B8%AD%E6%96%87%20clip.mp4"
+        );
+        assert_eq!(
+            path_str_to_file_uri(r"\\?\C:\Users\my name\clip.mp4"),
+            "file:///C:/Users/my%20name/clip.mp4"
+        );
+        assert_eq!(
+            path_str_to_file_uri("/tmp/a b.mp4"),
+            "file:///tmp/a%20b.mp4"
+        );
+        assert_eq!(
+            path_str_to_file_uri(r"\\server\share\a b.bin"),
+            "file://server/share/a%20b.bin"
+        );
     }
 }

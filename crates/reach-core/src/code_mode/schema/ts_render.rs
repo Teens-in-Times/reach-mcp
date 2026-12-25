@@ -279,14 +279,14 @@ impl AliasNeeds {
             out.push_str("type ShellRes={exit_code?:number;stdout?:string;stderr?:string;spill_key?:string;truncated?:boolean;error_context?:ErrCtx[];hint?:string;error?:Err};\n");
         }
         if self.mut_res && !skip.mut_res {
-            out.push_str("type MutRes={status:string;id?:string;sha256?:string;outcome?:string;success?:boolean;recovery_available?:boolean;files?:FileRes[];error?:Err};\n");
+            out.push_str("type MutRes={status:string;id?:string;sha256?:string;outcome?:string;success?:boolean;not_found?:boolean;recovery_available?:boolean;files?:FileRes[];error?:Err};\n");
         }
         if self.proc_io && !skip.proc_io {
             out.push_str("type ProcScreen={version:string;rows:number;cols:number;cursor:[number,number];cursor_visible:boolean;alternate_screen?:boolean;start_row:number;lines:string[];next_row?:number;scrollback?:string[]};\n");
             out.push_str("type ProcStream={text?:string;data_base64?:string;next_cursor:number;oldest_cursor:number;end_cursor:number;gap?:{from:number;to:number};has_more?:boolean};\n");
         }
         if self.proc_read && !skip.proc_read {
-            out.push_str("type ProcReadRes={id:string;pty?:boolean;state:string;exit_code?:number;screen?:ProcScreen;stream?:ProcStream;error?:Err};\n");
+            out.push_str("type ProcReadRes={id:string;pty?:boolean;state:string;exit_code?:number;screen?:ProcScreen;stream?:ProcStream;idle_ms?:number;dropped_bytes?:number;error?:Err};\n");
         }
         if self.proc_rec && !skip.proc_rec {
             out.push_str("type ProcRec=ProcReadRes&{cwd:string;program:string;pid?:number;rows?:number;cols?:number};\n");

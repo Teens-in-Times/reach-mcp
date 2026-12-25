@@ -15,10 +15,21 @@ pub(super) enum CloseTarget {
     Tombstone(Box<Record>),
 }
 
-pub(super) fn output_expired_err() -> Failure {
+pub(super) fn output_expired_err_for(state: State, idle_s: u64) -> Failure {
+    let msg = match state {
+        State::Interrupted => {
+            "Process output expired (reason: executor_restarted): the Reach server restarted while this process was running.".to_string()
+        }
+        State::IdleExpired => format!(
+            "Process output expired (reason: idle_expired): idle timeout ({idle_s}s) exceeded; adjust exec_limits.terminal_idle_s if longer idle windows are needed."
+        ),
+        _ => {
+            "Process output expired (reason: retention_expired): finished process output buffer was reclaimed after the retention window.".to_string()
+        }
+    };
     Failure::new(
         Code::OutputExpired,
-        "Process output expired or executor restarted",
+        msg,
         "Use Wait({}) for lifecycle metadata. A previous process is never silently recreated.",
     )
 }
@@ -86,8 +97,11 @@ impl Terminals {
         match self.get(owner, tid) {
             Ok(s) => Ok(s),
             Err(e) => {
-                if self.get_tombstone(owner, tid).is_ok() {
-                    return Err(output_expired_err());
+                if let Ok(t) = self.get_tombstone(owner, tid) {
+                    return Err(output_expired_err_for(
+                        t.record.state,
+                        self.limits.idle.as_secs(),
+                    ));
                 }
                 Err(e)
             }

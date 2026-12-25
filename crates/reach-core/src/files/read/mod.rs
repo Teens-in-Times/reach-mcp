@@ -1,5 +1,5 @@
 mod dir;
-mod media;
+pub(crate) mod media;
 mod stream;
 mod views;
 
@@ -28,6 +28,8 @@ enum PathSpec {
 }
 
 const MAX_SINGLE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+const DEFAULT_OUTPUT_BUDGET: usize = 48_000;
+const RAW_OUTPUT_BUDGET: usize = 512 * 1024;
 
 #[derive(Clone, Copy)]
 struct FileSliceOpts<'a> {
@@ -75,9 +77,13 @@ struct ReadBudgets {
 }
 
 impl ReadBudgets {
-    fn new() -> Self {
+    fn new(raw: bool) -> Self {
         Self {
-            output: 48000,
+            output: if raw {
+                RAW_OUTPUT_BUDGET
+            } else {
+                DEFAULT_OUTPUT_BUDGET
+            },
             image: MAX_SINGLE_IMAGE_BYTES,
         }
     }
@@ -293,7 +299,7 @@ impl<'a> ReadOpts<'a> {
     fn defaults(&self) -> ReadDefaults {
         ReadDefaults {
             offset: self.offset.unwrap_or(1),
-            limit: self.limit.unwrap_or(200),
+            limit: self.limit.unwrap_or(if self.raw { 2000 } else { 200 }),
             depth: self.depth.unwrap_or(1),
             image_opts: crate::image::Options {
                 max_dim: self.max_image_dim.unwrap_or(crate::image::DEFAULT_MAX_DIM),
@@ -427,7 +433,7 @@ pub fn read_one_with_cache(
     validate_opts(&opts, &spec)?;
     let wire_cwd = WireCwd::new(cwd);
     let cache_ctx = CacheCtx { owner, cache };
-    let mut budgets = ReadBudgets::new();
+    let mut budgets = ReadBudgets::new(opts.raw);
     let defaults = opts.defaults();
     let inline_symbol = match &spec {
         PathSpec::Symbol(sym) => Some(sym.as_str()),
@@ -614,6 +620,7 @@ mod tests {
             requests_per_minute: 240,
             admin: None,
             protected_paths: vec![],
+            protect_sensitive_paths: true,
             shell: Default::default(),
             exec_limits: Default::default(),
             durability: Default::default(),

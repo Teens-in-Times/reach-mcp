@@ -59,6 +59,7 @@ impl Terminals {
                 view: a
                     .view
                     .or(Some(if is_pty { View::Screen } else { View::Stream })),
+                screen: false,
                 cursor: Some(pre_cursor),
                 limit: None,
                 since_screen: if is_pty { pre_screen } else { None },

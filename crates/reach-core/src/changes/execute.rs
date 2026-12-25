@@ -382,6 +382,7 @@ pub(super) fn execute_inner(
             .map(|(i, c)| c.receipt(preview, precomputed_hashes.and_then(|h| h.get(i))))
             .collect::<Result<_>>()?,
         error: None,
+        not_found: false,
         cwd: None,
     };
     apply_diff_budget(&mut receipt.files);

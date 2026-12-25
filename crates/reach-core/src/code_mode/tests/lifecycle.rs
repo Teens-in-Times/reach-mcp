@@ -376,6 +376,7 @@ async fn phase2_shell_wait_inheritance_background_footnote_and_config_default_to
         requests_per_minute: 240,
         admin: None,
         protected_paths: vec![],
+        protect_sensitive_paths: true,
         shell: ShellKind::Auto,
         exec_limits: Default::default(),
         durability: Default::default(),
@@ -836,11 +837,24 @@ async fn v213_finished_cell_cache_releases_runtime_immediately_and_survives_dela
         .await
         .unwrap();
     assert_eq!(cancelled_done.status, CellStatus::Completed);
+    assert!(cancelled_done.already_finished);
+    assert!(!cancelled_done.is_error());
     assert!(cancelled_done.render().0.contains("cancel_reads_cached"));
+    // Second Cancel on an already-consumed finished cell is idempotent (non-error, already_finished).
+    let cancelled_again = env
+        .hand
+        .code_mode
+        .cancel_cell(&alice, &yielded2.cell_id)
+        .await
+        .unwrap();
+    assert!(cancelled_again.already_finished);
+    assert!(!cancelled_again.is_error());
+    assert_eq!(cancelled_again.status, CellStatus::Completed);
+    // Cached finished output was consumed on the first call, so Wait now returns NotFound.
     assert_eq!(
         env.hand
             .code_mode
-            .cancel_cell(&alice, &yielded2.cell_id)
+            .wait_cell(&alice, &yielded2.cell_id, Some(250), None)
             .await
             .unwrap_err()
             .code,

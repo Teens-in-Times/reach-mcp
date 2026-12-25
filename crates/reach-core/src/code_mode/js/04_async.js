@@ -1,6 +1,10 @@
   const MAX_AUTO_IMAGES = 8;
   const MAX_AUTO_IMAGE_SCAN_LEN = 4096;
+  const MAX_AUTO_MEDIA_DEPTH = 2;
+  const MAX_AUTO_MEDIA_NODES = 1024;
   const NativeTypeErrorProto = NativeTypeError.prototype;
+  const WINDOWS_DRIVE_URI_RE = /^[A-Za-z]:[\\/]/;
+  const BACKSLASH_GLOBAL_RE = /\\/g;
 
   function isNativeTypeErrorInstance(e) {
     if (!e || typeof e !== "object") return false;
@@ -16,6 +20,66 @@
       return false;
     }
     return false;
+  }
+
+  function isPlainObject(v) {
+    if (!v || typeof v !== "object" || isArray(v)) return false;
+    try {
+      const proto = getPrototypeOf(v);
+      return proto === null || proto === ObjectPrototype;
+    } catch {
+      return false;
+    }
+  }
+
+  function encodeUriSegments(normalized) {
+    const parts = newArr();
+    let start = 0;
+    const len = normalized.length;
+    for (let i = 0; i <= len; i++) {
+      if (i === len || normalized[i] === "/") {
+        const seg = apply(strSlice, normalized, [start, i]);
+        let enc = seg;
+        try {
+          enc = NativeEncodeURIComponent(seg);
+        } catch {
+          enc = seg;
+        }
+        pushNull(parts, enc);
+        start = i + 1;
+      }
+    }
+    return apply(arrJoin, parts, ["/"]);
+  }
+
+  function pathToFileUri(rawPath) {
+    if (typeof rawPath !== "string" || rawPath.length === 0) return "reach://blob";
+    let p = rawPath;
+    if (apply(strStartsWith, p, ["\\\\?\\UNC\\"])) {
+      p = "\\\\" + apply(strSlice, p, [8]);
+    } else if (apply(strStartsWith, p, ["\\\\?\\"])) {
+      p = apply(strSlice, p, [4]);
+    }
+    const slash = apply(regexReplace, BACKSLASH_GLOBAL_RE, [p, "/"]);
+    if (apply(strStartsWith, slash, ["//"])) {
+      const rest = apply(strSlice, slash, [2]);
+      const idx = rest.indexOf("/");
+      if (idx > 0) {
+        const host = apply(strSlice, rest, [0, idx]);
+        const tail = apply(strSlice, rest, [idx + 1]);
+        return `file://${host}/${encodeUriSegments(tail)}`;
+      }
+      return `file://${rest}`;
+    }
+    if (apply(regexTest, WINDOWS_DRIVE_URI_RE, [slash])) {
+      const drive = apply(strSlice, slash, [0, 2]);
+      const tail = apply(strSlice, slash, [3]);
+      return `file:///${drive}/${encodeUriSegments(tail)}`;
+    }
+    if (apply(strStartsWith, slash, ["/"])) {
+      return `file:///${encodeUriSegments(apply(strSlice, slash, [1]))}`;
+    }
+    return `file:///${encodeUriSegments(slash)}`;
   }
 
   function isSupportedImageMime(mime) {
@@ -52,19 +116,23 @@
       const path = typeof rawPath === "string" && rawPath.length > 0 ? rawPath : "";
       const rawBytes = own(v, "bytes");
       const bytes = typeof rawBytes === "number" && rawBytes >= 0 ? rawBytes : -1;
+      const rawW = own(v, "width");
+      const width = typeof rawW === "number" && rawW > 0 ? rawW : -1;
+      const rawH = own(v, "height");
+      const height = typeof rawH === "number" && rawH > 0 ? rawH : -1;
       const rawSha = own(v, "sha256");
       const sha8 = typeof rawSha === "string" && rawSha.length > 0 ? apply(strSlice, rawSha, [0, 8]) : "";
       const rawKind = own(v, "kind");
       if (rawKind === "blob") {
         const rawUri = own(v, "uri");
-        const uri = typeof rawUri === "string" && rawUri.length > 0 ? rawUri : (path ? `file://${path}` : "reach://blob");
-        return setPrototypeOf({ el: v, media_kind: "blob", data: rawData, mime_type: mime, path, uri, bytes, sha8 }, null);
+        const uri = typeof rawUri === "string" && rawUri.length > 0 ? rawUri : pathToFileUri(path);
+        return setPrototypeOf({ el: v, media_kind: "blob", data: rawData, mime_type: mime, path, uri, bytes, width, height, sha8 }, null);
       }
       if (isSupportedImageMime(mime)) {
-        return setPrototypeOf({ el: v, media_kind: "image", data: rawData, mime_type: mime, path, uri: "", bytes, sha8 }, null);
+        return setPrototypeOf({ el: v, media_kind: "image", data: rawData, mime_type: mime, path, uri: "", bytes, width, height, sha8 }, null);
       }
       if (rawKind === "audio" && isSupportedAudioMime(mime)) {
-        return setPrototypeOf({ el: v, media_kind: "audio", data: rawData, mime_type: mime, path, uri: "", bytes, sha8 }, null);
+        return setPrototypeOf({ el: v, media_kind: "audio", data: rawData, mime_type: mime, path, uri: "", bytes, width, height, sha8 }, null);
       }
       return null;
     } catch {
@@ -87,59 +155,105 @@
     const mime = own(snap, "mime_type");
     const mk = own(snap, "media_kind") || "image";
     const bytes = own(snap, "bytes");
+    const width = own(snap, "width");
+    const height = own(snap, "height");
     const sha8 = own(snap, "sha8");
     const parts = newArr();
     pushNull(parts, `${mk} ${mime}`);
+    if (typeof width === "number" && width > 0 && typeof height === "number" && height > 0) {
+      pushNull(parts, `${width}x${height}`);
+    }
     if (typeof bytes === "number" && bytes >= 0) pushNull(parts, `${bytes}B`);
     if (typeof sha8 === "string" && sha8.length > 0) pushNull(parts, `sha256:${sha8}`);
     return (path.length > 0 ? path + " " : "") + `[${apply(arrJoin, parts, [", "])}]`;
   }
 
-  function emitReturnValue(value) {
-    if (explicitOutputCalled || value === undefined) {
-      return;
+  function scanMediaTree(node, depth, state) {
+    if (!node || typeof node !== "object") return node;
+    const snap = snapshotAutoImage(node);
+    if (snap !== null) {
+      pushNull(state.imgs, snap);
+      return formatSingleReturnImage(snap);
     }
-    const imgs = newArr();
-    const summaryParts = newArr();
-    const isArrVal = isArray(value);
-    if (isArrVal) {
+    if (depth >= MAX_AUTO_MEDIA_DEPTH || state.nodes >= MAX_AUTO_MEDIA_NODES) {
+      return node;
+    }
+    if (apply(setHas, state.visiting, [node])) {
+      return "[Circular]";
+    }
+    if (isArray(node)) {
       let len;
       try {
-        len = value.length;
+        len = node.length;
       } catch {
-        return emitSingleValue(value);
+        return node;
       }
-      if (len > MAX_AUTO_IMAGE_SCAN_LEN) {
-        return emitSingleValue(value);
-      }
+      if (len > MAX_AUTO_IMAGE_SCAN_LEN) return node;
+      apply(setAdd, state.visiting, [node]);
+      const cloned = [];
+      let changed = false;
       for (let i = 0; i < len; i++) {
+        if (state.nodes >= MAX_AUTO_MEDIA_NODES) {
+          apply(arrPush, cloned, [own(node, i)]);
+          continue;
+        }
         let hasIdx = false;
         let el;
         try {
-          hasIdx = apply(hasOwn, value, [i]);
-          if (!hasIdx) continue;
-          el = own(value, i);
+          hasIdx = apply(hasOwn, node, [i]);
+          if (!hasIdx) {
+            apply(arrPush, cloned, [undefined]);
+            continue;
+          }
+          el = own(node, i);
         } catch {
-          return emitSingleValue(value);
+          apply(setDelete, state.visiting, [node]);
+          return node;
         }
-        const snap = snapshotAutoImage(el);
-        if (snap !== null) {
-          pushNull(imgs, snap);
-          pushNull(summaryParts, formatSingleReturnImage(snap));
-        } else {
-          pushNull(summaryParts, formatArg(el));
+        state.nodes++;
+        const next = scanMediaTree(el, depth + 1, state);
+        if (next !== el) changed = true;
+        apply(arrPush, cloned, [next]);
+      }
+      apply(setDelete, state.visiting, [node]);
+      return changed ? cloned : node;
+    }
+    if (isPlainObject(node)) {
+      let keys;
+      try {
+        keys = objectKeys(node);
+      } catch {
+        return node;
+      }
+      if (keys.length > MAX_AUTO_IMAGE_SCAN_LEN) return node;
+      apply(setAdd, state.visiting, [node]);
+      const cloned = setPrototypeOf({}, null);
+      let changed = false;
+      for (let i = 0; i < keys.length; i++) {
+        const k = own(keys, i);
+        let val;
+        try {
+          val = own(node, k);
+        } catch {
+          apply(setDelete, state.visiting, [node]);
+          return node;
         }
+        if (state.nodes >= MAX_AUTO_MEDIA_NODES) {
+          defineProperty(cloned, k, { value: val, enumerable: true, configurable: true, writable: true });
+          continue;
+        }
+        state.nodes++;
+        const next = scanMediaTree(val, depth + 1, state);
+        if (next !== val) changed = true;
+        defineProperty(cloned, k, { value: next, enumerable: true, configurable: true, writable: true });
       }
-    } else {
-      const snap = snapshotAutoImage(value);
-      if (snap !== null) {
-        pushNull(imgs, snap);
-        pushNull(summaryParts, formatSingleReturnImage(snap));
-      }
+      apply(setDelete, state.visiting, [node]);
+      return changed ? cloned : node;
     }
-    if (imgs.length === 0) {
-      return emitSingleValue(value);
-    }
+    return node;
+  }
+
+  function emitCollectedMedia(imgs, summary) {
     let emitted = 0;
     let omittedByCap = 0;
     let skippedInvalid = 0;
@@ -176,18 +290,75 @@
         stoppedMsg = msg;
       }
     }
-    let summary = isArrVal
-      ? apply(arrJoin, summaryParts, ["\n\n"])
-      : own(summaryParts, 0);
+    let out = summary;
     if (skippedInvalid > 0) {
-      summary += `\n[${skippedInvalid} invalid image(s) skipped during auto-emit]`;
+      out += `\n[${skippedInvalid} invalid image(s) skipped during auto-emit]`;
     }
     if (stopped) {
-      summary += `\n[auto-image stopped after ${emitted}/${imgs.length}: ${stoppedMsg}]`;
+      out += `\n[auto-image stopped after ${emitted}/${imgs.length}: ${stoppedMsg}]`;
     } else if (omittedByCap > 0) {
-      summary += `\n[${omittedByCap} additional image(s) omitted; auto-emit cap is ${MAX_AUTO_IMAGES} per return]`;
+      out += `\n[${omittedByCap} additional image(s) omitted; auto-emit cap is ${MAX_AUTO_IMAGES} per return]`;
     }
-    return emitText(summary);
+    return emitText(out);
+  }
+
+  function emitReturnValue(value) {
+    if (explicitOutputCalled || value === undefined) {
+      return;
+    }
+    const imgs = newArr();
+    const isArrVal = isArray(value);
+    if (isArrVal) {
+      let len;
+      try {
+        len = value.length;
+      } catch {
+        return emitSingleValue(value);
+      }
+      if (len > MAX_AUTO_IMAGE_SCAN_LEN) {
+        return emitSingleValue(value);
+      }
+      const summaryParts = newArr();
+      const state = { imgs, nodes: 0, visiting: new NativeSet() };
+      apply(setAdd, state.visiting, [value]);
+      for (let i = 0; i < len; i++) {
+        let hasIdx = false;
+        let el;
+        try {
+          hasIdx = apply(hasOwn, value, [i]);
+          if (!hasIdx) continue;
+          el = own(value, i);
+        } catch {
+          return emitSingleValue(value);
+        }
+        const snap = snapshotAutoImage(el);
+        if (snap !== null) {
+          pushNull(imgs, snap);
+          pushNull(summaryParts, formatSingleReturnImage(snap));
+        } else {
+          state.nodes++;
+          const sanitized = scanMediaTree(el, 1, state);
+          pushNull(summaryParts, formatArg(sanitized));
+        }
+      }
+      if (imgs.length === 0) {
+        return emitSingleValue(value);
+      }
+      return emitCollectedMedia(imgs, apply(arrJoin, summaryParts, ["\n\n"]));
+    }
+    const topSnap = snapshotAutoImage(value);
+    if (topSnap !== null) {
+      pushNull(imgs, topSnap);
+      return emitCollectedMedia(imgs, formatSingleReturnImage(topSnap));
+    }
+    if (isPlainObject(value)) {
+      const state = { imgs, nodes: 0, visiting: new NativeSet() };
+      const sanitized = scanMediaTree(value, 0, state);
+      if (imgs.length > 0) {
+        return emitCollectedMedia(imgs, formatArg(sanitized));
+      }
+    }
+    return emitSingleValue(value);
   }
 
   function as_settled(promises) {

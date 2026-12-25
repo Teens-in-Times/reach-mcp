@@ -1,5 +1,7 @@
 mod middleware;
+mod progress;
 mod transfer;
+use progress::spawn_progress_keepalive;
 
 #[cfg(test)]
 pub(crate) use middleware::percent_decode_utf8;
@@ -131,66 +133,6 @@ fn reject_duplicate_aliases(
         }
     }
     Ok(())
-}
-
-async fn progress_keepalive_loop<F, Fut>(
-    stop: CancellationToken,
-    ct: CancellationToken,
-    initial_delay: Duration,
-    period: Duration,
-    mut on_tick: F,
-) where
-    F: FnMut(u64) -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    let started_at = Instant::now();
-    tokio::select! {
-        _ = stop.cancelled() => return,
-        _ = ct.cancelled() => return,
-        _ = tokio::time::sleep(initial_delay) => {}
-    }
-    let mut interval = tokio::time::interval(period);
-    loop {
-        tokio::select! {
-            _ = stop.cancelled() => break,
-            _ = ct.cancelled() => break,
-            _ = interval.tick() => {
-                if !on_tick(started_at.elapsed().as_secs()).await {
-                    break;
-                }
-            }
-        }
-    }
-}
-
-/// Emit SSE progress keepalives ONLY when the client supplied a progressToken AND
-/// the operation runs > 2s, preserving fast application/json for quick calls.
-fn spawn_progress_keepalive(
-    ctx: &RequestContext<RoleServer>,
-    op_label: String,
-) -> (CancellationToken, Option<tokio::task::JoinHandle<()>>) {
-    let stop = CancellationToken::new();
-    let handle = ctx.meta.get_progress_token().map(|token| {
-        let stop_inner = stop.clone();
-        let ct_inner = ctx.ct.clone();
-        let peer_inner = ctx.peer.clone();
-        tokio::spawn(async move {
-            progress_keepalive_loop(
-                stop_inner,
-                ct_inner,
-                Duration::from_secs(2),
-                Duration::from_secs(3),
-                |elapsed| {
-                    let param = ProgressNotificationParam::new(token.clone(), elapsed as f64)
-                        .with_message(format!("{op_label} running ({elapsed}s)"));
-                    let peer = peer_inner.clone();
-                    async move { peer.notify_progress(param).await.is_ok() }
-                },
-            )
-            .await;
-        })
-    });
-    (stop, handle)
 }
 
 fn render_cell_outcome(
@@ -466,17 +408,30 @@ impl ServerHandler for Hand {
                 })??;
             }
             let outer_op = self.decode_outer_op(&p, surface, &name, arguments)?;
-            let (progress_stop, progress_task) =
-                spawn_progress_keepalive(&ctx, name.clone());
+            let terms_for_hint = self.terminals.clone();
+            let status_hint: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>> =
+                Some(Arc::new(move || {
+                    let active = terms_for_hint.active_count();
+                    (active > 0).then(|| format!("active_procs={active}"))
+                }));
+            let (progress_stop, progress_task) = spawn_progress_keepalive(
+                &ctx,
+                name.clone(),
+                self.audit.telemetry_arc(),
+                status_hint,
+            );
             let _progress_guard = progress_stop.clone().drop_guard();
             let exec_outcome = match outer_op {
-                OuterOp::Exec { read_only, args } => tokio::select! {
-                    res = self.code_mode.execute(Arc::new(self.clone()), p.clone(), read_only, args) => res.map(|c| render_cell_outcome(c, self.audit.telemetry())),
+                OuterOp::Exec { read_only, args } => {
+                    let effective_ro = read_only || p.is_read_only();
+                    tokio::select! {
+                    res = self.code_mode.execute(Arc::new(self.clone()), p.clone(), effective_ro, args) => res.map(|c| render_cell_outcome(c, self.audit.telemetry())),
                     _ = request_ct.cancelled() => Err(crate::error::Failure::new(
                         crate::error::Code::Interrupted,
                         "Request cancelled by client",
                         "Use Wait({ id }) if the started cell is still running.",
                     )),
+                }
                 },
                 OuterOp::WaitList { include_closed } => {
                     let cells = self.code_mode.list_cells(&p.credential_id, include_closed);

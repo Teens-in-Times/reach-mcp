@@ -495,6 +495,7 @@ fn p1_14_drain_budgeted_implicit_newlines_and_blank_lines() {
         truncated,
         wall_time_ms: 1,
         error: None,
+        already_finished: false,
         live_tail: None,
     };
     let (rendered_empty, _) = out.render();
@@ -563,6 +564,7 @@ fn p1_14_drain_budgeted_implicit_newlines_and_blank_lines() {
         truncated: false,
         wall_time_ms: 1,
         error: None,
+        already_finished: false,
         live_tail: None,
     };
     let (rendered_meta, _) = meta_out.render();

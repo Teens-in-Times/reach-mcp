@@ -66,8 +66,12 @@ pub fn sniff_magic(bytes: &[u8]) -> Option<SniffedMedia> {
             mime_type: "video/x-msvideo",
         });
     }
-    // FLAC: "fLaC"
-    if bytes.len() >= 4 && &bytes[0..4] == b"fLaC" {
+    // FLAC: "fLaC" followed by STREAMINFO metadata block (type 0, length 34 bytes)
+    if bytes.len() >= 8
+        && &bytes[0..4] == b"fLaC"
+        && (bytes[4] & 0x7f) == 0
+        && u32::from_be_bytes([0, bytes[5], bytes[6], bytes[7]]) == 34
+    {
         return Some(SniffedMedia {
             kind: MediaKind::Audio,
             mime_type: "audio/flac",
@@ -488,11 +492,16 @@ mod tests {
             })
         );
         assert_eq!(
-            sniff_magic(b"fLaC\x00\x00"),
+            sniff_magic(b"fLaC\x00\x00\x00\x22"),
             Some(SniffedMedia {
                 kind: MediaKind::Audio,
                 mime_type: "audio/flac"
             })
+        );
+        assert_eq!(sniff_magic(b"fLaC is a lossless codec\n"), None);
+        assert_eq!(
+            sniff_http_content_type(b"fLaC is a lossless codec\n"),
+            "text/plain; charset=utf-8"
         );
         assert_eq!(
             sniff_magic(b"\x00\x00\x00\x18ftypM4A \x00\x00"),

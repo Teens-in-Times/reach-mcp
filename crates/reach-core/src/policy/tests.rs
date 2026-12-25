@@ -16,6 +16,7 @@ fn test_config(project: &Path, state: &Path, auth: &Path) -> crate::Config {
         requests_per_minute: 240,
         admin: None,
         protected_paths: vec![],
+        protect_sensitive_paths: true,
         shell: Default::default(),
         exec_limits: Default::default(),
         durability: Default::default(),

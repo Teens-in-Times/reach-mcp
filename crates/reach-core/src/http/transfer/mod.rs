@@ -107,12 +107,25 @@ pub(super) async fn handle_get_or_head_file(
             .try_record(&principal, "TransferRead", started, false);
         return json_err(StatusCode::FORBIDDEN, "Read scope is required for /files");
     }
-    let resolved = match resolve_file_for_principal(&hand, &principal, &q.path, q.cwd.as_deref()) {
-        Ok(p) => p,
-        Err(resp) => {
+    let hand_c = hand.clone();
+    let principal_c = principal.clone();
+    let raw_path = q.path.clone();
+    let req_cwd = q.cwd.clone();
+    let resolved = match tokio::task::spawn_blocking(move || {
+        resolve_file_for_principal(&hand_c, &principal_c, &raw_path, req_cwd.as_deref())
+    })
+    .await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(resp)) => {
             hand.audit
                 .try_record(&principal, "TransferRead", started, false);
             return *resp;
+        }
+        Err(e) => {
+            hand.audit
+                .try_record(&principal, "TransferRead", started, false);
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
     };
     let is_head = method == Method::HEAD;
@@ -166,13 +179,19 @@ pub(super) async fn handle_transfer_ticket(
             "Issuing credential no longer permitted",
         );
     }
-    let policy = match Policy::with_base(&hand.base_policy, &hand.config, &principal) {
-        Ok(p) => p,
-        Err(e) => return failure_to_response(e),
-    };
-    let canon = match policy.check_canonical(&rec.path) {
-        Ok(p) => p,
-        Err(e) => return failure_to_response(e),
+    let base_policy = hand.base_policy.clone();
+    let config = hand.config.clone();
+    let principal_c = principal.clone();
+    let rec_path = rec.path.clone();
+    let canon = match tokio::task::spawn_blocking(move || {
+        let policy = Policy::with_base(&base_policy, &config, &principal_c)?;
+        policy.check_canonical(&rec_path)
+    })
+    .await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => return failure_to_response(e),
+        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
 
     let started = Instant::now();

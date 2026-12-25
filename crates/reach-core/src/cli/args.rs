@@ -74,6 +74,9 @@ pub(crate) enum TokenCommand {
         scopes: Vec<String>,
         #[arg(long, default_value_t = 720)]
         ttl_hours: u64,
+        /// Optional short-lived TTL in seconds (10..=315360000); overrides `--ttl-hours` when set.
+        #[arg(long)]
+        ttl_seconds: Option<u64>,
         #[arg(long)]
         token_file: Option<PathBuf>,
         /// Filesystem path policy: `all` (default), `allow`, or `deny`.

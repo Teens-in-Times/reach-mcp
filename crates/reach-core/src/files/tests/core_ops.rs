@@ -507,6 +507,7 @@ fn v072_search_read_edit_cache_and_batch_fixes() {
         requests_per_minute: 240,
         admin: None,
         protected_paths: vec![guarded_dir.join("secret.env")],
+        protect_sensitive_paths: true,
         shell: crate::ShellKind::Auto,
         exec_limits: Default::default(),
         durability: Default::default(),

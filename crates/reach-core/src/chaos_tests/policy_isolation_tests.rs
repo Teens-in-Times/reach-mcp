@@ -44,6 +44,7 @@ pub(super) fn make_config(
         requests_per_minute,
         admin,
         protected_paths,
+        protect_sensitive_paths: true,
         shell: Default::default(),
         exec_limits: Default::default(),
         durability: Default::default(),

@@ -122,6 +122,7 @@ fn spawn_worker_process(exe: &Path) -> Result<SpawnedWorker> {
         max_processes: 1,
         max_memory_mb: Some(WORKER_MEMORY_LIMIT_MB),
         restricted_token: false,
+        ..Default::default()
     };
     let exe_str = exe
         .to_str()

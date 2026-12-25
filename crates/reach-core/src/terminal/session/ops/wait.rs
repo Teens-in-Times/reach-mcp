@@ -19,6 +19,8 @@ pub(super) struct WaitConfig<'a> {
     pub(super) expected_screen: Option<&'a str>,
     pub(super) since_screen_omitted: bool,
     pub(super) start_row_omitted: bool,
+    pub(super) screen_requested: bool,
+    pub(super) idle_s: u64,
 }
 
 impl<'a> WaitConfig<'a> {
@@ -26,6 +28,7 @@ impl<'a> WaitConfig<'a> {
         a: &'a ProcReadArgs,
         s: &Session,
         wait_for: Option<&'a str>,
+        idle_s: u64,
     ) -> (Self, tokio::time::Instant) {
         let cursor_omitted = a.cursor.is_none();
         let cursor = a
@@ -66,10 +69,16 @@ impl<'a> WaitConfig<'a> {
             scrollback: a.scrollback.map(|n| n.get() as u16).unwrap_or(0),
             limit: a.limit.map(|n| n.get() as usize).unwrap_or(12000),
             encoding: a.encoding,
-            view: a.view,
+            view: if a.screen && a.view.is_none() {
+                Some(View::Screen)
+            } else {
+                a.view
+            },
             expected_screen: a.expected_screen.as_deref(),
             since_screen_omitted: a.since_screen.is_none(),
             start_row_omitted: a.start_row.is_none(),
+            screen_requested: a.screen,
+            idle_s,
         };
         (cfg, deadline)
     }
@@ -77,8 +86,10 @@ impl<'a> WaitConfig<'a> {
     pub(super) fn wants(&self, pty: bool) -> (bool, bool, View) {
         let default_view = if pty { View::Screen } else { View::Stream };
         let view = self.view.unwrap_or(default_view);
-        let want_screen = pty && matches!(view, View::Screen | View::Both);
-        let want_stream = !pty || matches!(view, View::Stream | View::Both);
+        let want_screen =
+            (pty || self.screen_requested) && matches!(view, View::Screen | View::Both);
+        let want_stream =
+            (!pty && !self.screen_requested) || matches!(view, View::Stream | View::Both);
         (want_screen, want_stream, view)
     }
 }
@@ -257,7 +268,10 @@ pub(super) fn sample_output_once(
 ) -> Result<OutputSample> {
     let (want_screen, want_stream, view) = cfg.wants(pty);
     let mut o = lock_or_recover(&s.output);
-    let o = o.as_mut().ok_or_else(output_expired_err)?;
+    let o = o.as_mut().ok_or_else(|| {
+        let st = lock_or_recover(&s.record).state;
+        output_expired_err_for(st, cfg.idle_s)
+    })?;
     if cfg.expected_screen.is_some_and(|v| v != o.screen_version()) {
         return Err(Failure::conflict(
             "Terminal screen changed during pagination; start again at row 0",

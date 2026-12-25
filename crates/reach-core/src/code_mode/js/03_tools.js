@@ -81,12 +81,12 @@
   const MKDIR_ALIASES = new NativeSet(["mkdir", "makedirs", "create_dir"]);
   const TOOL_EXAMPLES = setPrototypeOf(
     {
-      read: 'await tools.read("src/main.rs:1-80") // or { path, diff: true } / { path, outline: true }; return PNG/JPEG/GIF/WebP to render',
-      glob: 'await tools.glob("src/**/*.rs")',
-      grep: 'await tools.grep({ pattern: "fn main", path: "src", context: 2 })',
+      read: 'await tools.read("src/main.rs:1-80") // or { path, diff: true } / { path, outline: true }; return PNG/JPEG/GIF/WebP to render (auto-resized <=1568px by default; adjust via max_image_dim)',
+      glob: 'await tools.glob("src/**/*.rs") // m.path is directly passable to tools.read(m.path)',
+      grep: 'await tools.grep({ pattern: "fn main", path: "src", fixed_strings: true, context: 2 }) // m.path is directly passable to tools.read(m.path)',
       write: 'await tools.write({ path: "dir/file.txt", content: "hello\\n" }) // auto-creates parent dirs',
-      edit: 'await tools.edit({ files: [{ path: "a.rs", old_string: "old", new_string: "new" }] }) // or single-file edits[]',
-      delete: 'await tools.delete("tmp/old.txt") // or { path: "tmp/empty", empty_dir: true }',
+      edit: 'await tools.edit({ path: "a.rs", old_string: "old", new_string: "new" }) // or { files: [{ path, edits: [{ old_string, new_string }] }] }',
+      delete: 'await tools.delete("tmp/old.txt") // or { path: "tmp/old.txt", if_exists: true } / { path: "tmp/empty", empty_dir: true }',
       rename: 'await tools.rename("old.txt", "sub/new.txt") // auto-creates parent dirs',
       shell: 'await tools.shell("cargo test") // or ["git", "status"]',
       proc_open: 'await tools.proc_open({ command: "python -i", pty: false }) // pty:true only for TUI',
@@ -516,6 +516,12 @@
     }
     if (name === "proc_send") {
       out += "\n  Note: close:true terminates the p_* process tree (mutually exclusive with input/resize/wait). Windows ConPTY: newlines (\\r\\n / \\n) are converted to \\r unless paste:true; supports settle_ms & wait_for.";
+    }
+    if (name === "read") {
+      out += "\n  Note: Images are automatically resized to <=1568px by default (override via max_image_dim); no manual ffmpeg pre-resize needed.";
+    }
+    if (name === "glob" || name === "grep") {
+      out += "\n  Note: m.path is directly passable to tools.read(m.path).";
     }
     if (name === "shell" || name === "proc_open") {
       out += "\n  Windows PowerShell: use -LiteralPath for paths with brackets/special chars; avoid cross-shell delete/edit; use Start-Process -WindowStyle Hidden for detached GUI/background commands.";

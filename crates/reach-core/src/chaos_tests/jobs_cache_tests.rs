@@ -36,6 +36,7 @@ fn file_completion() -> Completion {
             crash_atomic: false,
             files: Vec::new(),
             error: None,
+            not_found: false,
             cwd: None,
         }),
     }

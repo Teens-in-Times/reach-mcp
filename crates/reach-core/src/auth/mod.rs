@@ -142,6 +142,16 @@ impl Principal {
         };
         kind.allows_scopes(&self.scopes)
     }
+
+    /// True when the principal has no mutating, shell, terminal, or recovery scopes.
+    pub fn is_read_only(&self) -> bool {
+        !self.has_scope("*")
+            && !self.has_scope("write")
+            && !self.has_scope("exec")
+            && !self.has_scope("shell")
+            && !self.has_scope("terminal")
+            && !self.has_scope("recover")
+    }
     #[cfg(test)]
     pub fn full(id: &str) -> Self {
         Self {

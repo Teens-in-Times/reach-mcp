@@ -63,10 +63,15 @@ impl Terminals {
         a: ProcReadArgs,
         ct: Option<&CancellationToken>,
     ) -> Result<ReadReceipt> {
+        if a.screen && matches!(a.view, Some(View::Stream)) {
+            return Err(Failure::invalid(
+                "`screen: true` cannot be combined with `view: \"stream\"`",
+            ));
+        }
         let wait_for = validate_wait_for(a.wait_for.as_deref())?;
         let s = self.get_live_or_expired(owner, &a.id)?;
         s.touch();
-        let (cfg, deadline) = WaitConfig::from_args(&a, &s, wait_for);
+        let (cfg, deadline) = WaitConfig::from_args(&a, &s, wait_for, self.limits.idle.as_secs());
         let mut clock = WaitClock::new(deadline);
         let mut matcher = WaitMatchState::new(cfg.cursor);
         loop {
@@ -138,6 +143,12 @@ impl Terminals {
                         st.has_more = st.next_cursor < latest_end;
                     }
                 }
+                let idle_ms = now().saturating_sub(s.last_output_ms.load(Ordering::Acquire));
+                let dropped_bytes = sample
+                    .stream
+                    .as_ref()
+                    .and_then(|st| st.gap.as_ref())
+                    .map_or(0, |g| g.to.saturating_sub(g.from));
                 return Ok(ReadReceipt {
                     id: r.proc_id(),
                     pty: r.pty,
@@ -146,6 +157,8 @@ impl Terminals {
                     error: r.error.clone(),
                     screen: sample.screen,
                     stream: sample.stream,
+                    idle_ms,
+                    dropped_bytes,
                     terminal: r,
                     end_cursor: sample.cur_end,
                 });

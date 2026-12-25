@@ -247,6 +247,7 @@ mod v8_chaos {
                 requests_per_minute: 240,
                 admin: None,
                 protected_paths: vec![],
+                protect_sensitive_paths: true,
                 shell: ShellKind::Auto,
                 exec_limits: Default::default(),
                 durability: Default::default(),

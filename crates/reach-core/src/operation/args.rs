@@ -138,6 +138,9 @@ args!(DeleteArgs {
     /// When true, delete a single empty subdirectory inside a workspace root.
     #[serde(default)]
     pub empty_dir: bool,
+    /// When true, succeed with `not_found: true` (0 changes) instead of returning NotFound if the target does not exist.
+    #[serde(default)]
+    pub if_exists: bool,
     #[serde(default)]
     pub preview: bool,
     pub cwd: Option<PathBuf>,
@@ -336,32 +339,17 @@ args!(RecoverArgs {
 });
 
 args!(TransferArgs {
-    /// Action: `"download_ticket"` | `"stat"` | `"read_chunk"` | `"save"` | `"revoke_ticket"`.
+    /// Action: `"download_ticket"` | `"revoke"` (alias `"revoke_ticket"`) | `"upload_hint"`.
     pub action: String,
-    /// Target file path (required for `download_ticket`, `stat`, `read_chunk`, `save`).
+    /// Target file path (required for `download_ticket` and `upload_hint`).
     #[serde(default)]
     pub path: Option<String>,
-    /// Ticket lifetime in seconds for `download_ticket` (default 120, max 600).
-    #[serde(default)]
-    pub ttl_s: Option<Number<1, 600>>,
-    /// Maximum download uses for `download_ticket` (default 4, max 16).
-    #[serde(default)]
-    pub max_uses: Option<Number<1, 16>>,
-    /// Starting byte offset for `read_chunk` (default 0).
-    #[serde(default)]
-    pub byte_offset: Option<u64>,
-    /// Maximum bytes for `read_chunk` (default 262144, max 2097152).
-    #[serde(default)]
-    pub max_bytes: Option<Number<1, 2097152>>,
-    /// Base64 payload for `save` (up to 16 MiB decoded; requires `write` scope).
-    #[serde(default)]
-    pub data_base64: Option<String>,
-    /// Optional expected SHA-256 hex prefix for OCC guard on `save`.
-    #[serde(default)]
-    pub expected_sha256: Option<String>,
-    /// Ticket ID to revoke for `revoke_ticket`.
+    /// Ticket ID to revoke (required for `revoke` / `revoke_ticket`).
     #[serde(default)]
     pub ticket: Option<String>,
+    /// Ticket lifetime in seconds for `download_ticket` (default 300, max 900).
+    #[serde(default)]
+    pub ttl_s: Option<Number<10, 900>>,
     pub cwd: Option<PathBuf>,
 });
 

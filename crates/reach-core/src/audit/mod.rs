@@ -10,7 +10,7 @@ use std::{
     io::{BufWriter, Write},
     path::{Path, PathBuf},
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
         mpsc::{self, SyncSender, TrySendError},
     },
@@ -161,7 +161,7 @@ pub struct Audit {
     worker: Mutex<Option<JoinHandle<()>>>,
     dropped: AtomicU64,
     last_drop_warn: Mutex<Option<Instant>>,
-    telemetry: Telemetry,
+    telemetry: Arc<Telemetry>,
 }
 
 impl Audit {
@@ -200,11 +200,15 @@ impl Audit {
             worker: Mutex::new(Some(worker)),
             dropped: AtomicU64::new(0),
             last_drop_warn: Mutex::new(None),
-            telemetry: Telemetry::new(),
+            telemetry: Arc::new(Telemetry::new()),
         })
     }
     pub(crate) fn telemetry(&self) -> &Telemetry {
         &self.telemetry
+    }
+
+    pub(crate) fn telemetry_arc(&self) -> Arc<Telemetry> {
+        Arc::clone(&self.telemetry)
     }
     pub fn event(&self, action: &str, target: &str) -> Result<()> {
         let buf = encode_jsonl_row(&EventRow {

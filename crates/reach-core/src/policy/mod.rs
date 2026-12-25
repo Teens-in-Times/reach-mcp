@@ -34,12 +34,15 @@ impl Prefix {
     }
 }
 
+pub const POLICY_HOOK_DENIED_PREFIX: &str = "Sensitive path write blocked by policy hook";
+
 #[derive(Clone)]
 pub struct Policy {
     path_mode: crate::types::PathMode,
     roots: Arc<Vec<Prefix>>,
     display_roots: Arc<Vec<PathBuf>>,
     denied: Arc<Vec<Prefix>>,
+    protect_sensitive_paths: bool,
 }
 
 pub use crate::util::clean_path;
@@ -145,6 +148,7 @@ type CachedPolicy = (Arc<Vec<Prefix>>, Arc<Vec<PathBuf>>, Arc<Vec<Prefix>>);
 pub struct BasePolicy {
     denied: Arc<Vec<Prefix>>,
     root_cache: Arc<Mutex<HashMap<PolicyCacheKey, CachedPolicy>>>,
+    protect_sensitive_paths: bool,
 }
 impl BasePolicy {
     pub fn new(config: &crate::Config) -> Result<Self> {
@@ -172,6 +176,7 @@ impl BasePolicy {
         Ok(Self {
             denied: prefixes,
             root_cache: Arc::new(Mutex::new(HashMap::new())),
+            protect_sensitive_paths: config.protect_sensitive_paths,
         })
     }
 
@@ -398,6 +403,7 @@ impl Policy {
             display_roots: Arc::new(vec![clean_path(&canon)]),
             roots: Arc::new(vec![Prefix::from_path(&canon)]),
             denied: Arc::new(vec![]),
+            protect_sensitive_paths: true,
         }
     }
     pub fn new(config: &crate::Config, p: &crate::auth::Principal) -> Result<Self> {
@@ -441,6 +447,7 @@ impl Policy {
                 roots,
                 display_roots,
                 denied,
+                protect_sensitive_paths: config.protect_sensitive_paths,
             });
         }
         let mut roots = Vec::with_capacity(raw_roots.len());
@@ -482,6 +489,7 @@ impl Policy {
             roots,
             display_roots,
             denied,
+            protect_sensitive_paths: base.protect_sensitive_paths,
         })
     }
     pub fn is_root(&self, path: &Path) -> Result<bool> {
@@ -584,6 +592,21 @@ impl Policy {
         self.check_normalized_access(&resolved)?;
         Ok(resolved)
     }
+    /// Same as `check_canonical_no_follow_leaf`, plus default sensitive-path mutation hook
+    /// (`.git/hooks/*`, `.ssh/id_*`) when `config.protect_sensitive_paths` is enabled.
+    pub fn check_canonical_mutation(&self, path: &Path) -> Result<PathBuf> {
+        let resolved = self.check_canonical_no_follow_leaf(path)?;
+        if self.protect_sensitive_paths
+            && let Some(rule) = sensitive_mutation_rule(&resolved)
+        {
+            return Err(Failure::new(
+                Code::PermissionDenied,
+                format!("{POLICY_HOOK_DENIED_PREFIX} ({rule})"),
+                "Refusing to modify sensitive hooks/keys by default; set protect_sensitive_paths: false in config.json to override.",
+            ));
+        }
+        Ok(resolved)
+    }
     /// True if any denied path lies strictly inside `canon_dir` (which has already passed `check_canonical`).
     /// When false, non-symlink descendants of `canon_dir` cannot hit any denied path or escape the root.
     pub fn has_denied_descendant(&self, canon_dir: &Path) -> bool {
@@ -599,6 +622,42 @@ impl Policy {
             || self.roots.iter().any(|root| root.contains(&key));
         in_roots && !self.denied.iter().any(|denied| denied.contains(&key))
     }
+}
+
+fn comp_eq(a: &str, b: &str) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+fn comp_starts_with(a: &str, prefix: &str) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        a.len() >= prefix.len() && a[..prefix.len()].eq_ignore_ascii_case(prefix)
+    } else {
+        a.starts_with(prefix)
+    }
+}
+
+/// Detect default-protected sensitive mutation targets (`.git/hooks/*`, `.ssh/id_*`).
+fn sensitive_mutation_rule(path: &Path) -> Option<&'static str> {
+    let comps: Vec<String> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    for pair in comps.windows(2) {
+        if comp_eq(&pair[0], ".git") && comp_eq(&pair[1], "hooks") {
+            return Some(".git/hooks/*");
+        }
+        if comp_eq(&pair[0], ".ssh") && comp_starts_with(&pair[1], "id_") {
+            return Some(".ssh/id_*");
+        }
+    }
+    None
 }
 
 #[cfg(test)]

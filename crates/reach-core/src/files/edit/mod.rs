@@ -5,7 +5,7 @@ mod tests;
 
 use batch::{
     apply_batch_line_range_edits, apply_batch_mixed_edits, apply_line_range_edit,
-    resolve_batch_symbols, tag_err, validate_symbol_arg,
+    combine_edit_diagnostics, push_or_fail, resolve_batch_symbols, tag_err, validate_symbol_arg,
 };
 use matching::apply_single_edit;
 
@@ -25,7 +25,7 @@ pub fn plan_write(
     policy: &Policy,
 ) -> Result<Vec<changes::Change>> {
     let path = resolve(cwd, &args.path);
-    let path = policy.check_canonical_no_follow_leaf(&path)?;
+    let path = policy.check_canonical_mutation(&path)?;
     let content = &args.content;
     if content.len() > changes::MAX_FILE {
         return Err(Failure::invalid("Content exceeds 16 MiB"));
@@ -128,8 +128,12 @@ pub fn plan_delete(
         ));
     }
     let path = resolve(cwd, &args.path);
-    let path = policy.check_canonical_no_follow_leaf(&path)?;
-    let before = check_regular_source("Delete", &path, args.expected_sha256.as_deref())?;
+    let path = policy.check_canonical_mutation(&path)?;
+    let before = match check_regular_source("Delete", &path, args.expected_sha256.as_deref()) {
+        Ok(b) => b,
+        Err(e) if args.if_exists && e.code == Code::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
     Ok(vec![changes::Change {
         path,
         before: Some(before),
@@ -145,8 +149,8 @@ pub fn plan_rename(
 ) -> Result<Vec<changes::Change>> {
     let from = resolve(cwd, &args.from);
     let to = resolve(cwd, &args.to);
-    let from = policy.check_canonical_no_follow_leaf(&from)?;
-    let to = policy.check_canonical_no_follow_leaf(&to)?;
+    let from = policy.check_canonical_mutation(&from)?;
+    let to = policy.check_canonical_mutation(&to)?;
     let before = check_regular_source("Rename", &from, args.expected_sha256.as_deref())?;
     match std::fs::symlink_metadata(&to) {
         Ok(meta) => {
@@ -233,7 +237,8 @@ fn apply_edit_spec_to_body(
     body_str: &str,
     before_bytes: &[u8],
     spec: &SingleFileEdit<'_>,
-) -> Result<(String, Option<&'static str>)> {
+    diagnostics: &mut Vec<Failure>,
+) -> Result<Option<(String, Option<&'static str>)>> {
     let has_single_range = spec.start_line.is_some() || spec.end_line.is_some();
     match (
         spec.edits,
@@ -248,17 +253,26 @@ fn apply_edit_spec_to_body(
                     && (op.start_line.is_some() || op.end_line.is_some() || op.symbol.is_some())
             });
             if all_ranges {
-                let resolved_symbols =
-                    resolve_batch_symbols(path, body_str, edits, spec.replace_all, display_label)?;
-                Ok((
-                    apply_batch_line_range_edits(
-                        body_str,
-                        edits,
-                        &resolved_symbols,
-                        display_label,
-                    )?,
-                    None,
-                ))
+                let before_diags = diagnostics.len();
+                let resolved_symbols = resolve_batch_symbols(
+                    path,
+                    body_str,
+                    edits,
+                    spec.replace_all,
+                    display_label,
+                    diagnostics,
+                )?;
+                let applied = apply_batch_line_range_edits(
+                    body_str,
+                    edits,
+                    &resolved_symbols,
+                    display_label,
+                    diagnostics,
+                )?;
+                if diagnostics.len() > before_diags {
+                    return Ok(None);
+                }
+                Ok(applied.map(|s| (s, None)))
             } else {
                 apply_batch_mixed_edits(
                     path,
@@ -267,6 +281,7 @@ fn apply_edit_spec_to_body(
                     spec.replace_all,
                     display_label,
                     before_bytes,
+                    diagnostics,
                 )
             }
         }
@@ -277,11 +292,11 @@ fn apply_edit_spec_to_body(
                 .map_err(|err| tag_err(display_label, err, None))?;
             let (s, e) = crate::outline::resolve_symbol_in(path, body_str, &parsed, query)
                 .map_err(|err| tag_err(display_label, err, None))?;
-            Ok((
+            Ok(Some((
                 apply_line_range_edit(body_str, s, e, new_string)
                     .map_err(|err| tag_err(display_label, err, None))?,
                 None,
-            ))
+            )))
         }
         (None, Some(old_string), false, None, Some(new_string)) => apply_single_edit(
             path,
@@ -291,6 +306,7 @@ fn apply_edit_spec_to_body(
             spec.replace_all,
             before_bytes,
         )
+        .map(Some)
         .map_err(|err| tag_err(display_label, err, None)),
         (None, None, true, None, Some(new_string)) => {
             let s = spec
@@ -304,11 +320,11 @@ fn apply_edit_spec_to_body(
                 })?
                 .get() as usize;
             let e = spec.end_line.map(|n| n.get() as usize).unwrap_or(s);
-            Ok((
+            Ok(Some((
                 apply_line_range_edit(body_str, s, e, new_string)
                     .map_err(|err| tag_err(display_label, err, None))?,
                 None,
-            ))
+            )))
         }
         (Some(_), _, _, _, _) => Err(tag_err(
             display_label,
@@ -363,7 +379,7 @@ fn plan_single_file_edit(
     policy: &Policy,
 ) -> Result<changes::Change> {
     let path = resolve(cwd, spec.path);
-    let path = policy.check_canonical_no_follow_leaf(&path)?;
+    let path = policy.check_canonical_mutation(&path)?;
     let display_path = crate::policy::clean_path(&path);
     let display_label = display_path.to_string_lossy();
     let before = changes::bytes_no_follow_leaf(&path)?.ok_or_else(|| {
@@ -388,8 +404,18 @@ fn plan_single_file_edit(
         Some(stripped) => (stripped, true),
         None => (before_str, false),
     };
-    let (current, matched_by) =
-        apply_edit_spec_to_body(&path, &display_label, body_str, &before, &spec)?;
+    let mut diagnostics = Vec::new();
+    let Some((current, matched_by)) = apply_edit_spec_to_body(
+        &path,
+        &display_label,
+        body_str,
+        &before,
+        &spec,
+        &mut diagnostics,
+    )?
+    else {
+        return Err(combine_edit_diagnostics(diagnostics));
+    };
     validate_body_bounds(&display_label, &current, has_bom)?;
     let after = encode_with_bom(&current, has_bom);
     Ok(changes::Change {
@@ -448,10 +474,11 @@ pub fn plan_edit(
             }
             let mut planned: Vec<PlannedFile> = Vec::with_capacity(files.len());
             let mut index_by_key: HashMap<String, usize> = HashMap::with_capacity(files.len());
+            let mut diagnostics: Vec<Failure> = Vec::new();
             for (file_idx, f) in files.iter().enumerate() {
                 let spec: &FileEditSpec = f;
                 let resolved = resolve(cwd, &spec.path);
-                let path = policy.check_canonical_no_follow_leaf(&resolved)?;
+                let path = policy.check_canonical_mutation(&resolved)?;
                 let display_path = crate::policy::clean_path(&path);
                 let entry_label = format!("{} files[{file_idx}]", display_path.to_string_lossy());
                 let key = changes::normalize_target_key(&path);
@@ -472,65 +499,124 @@ pub fn plan_edit(
                         && let Err(before_err) = changes::verify(expected, &entry.before)
                     {
                         if before_err.code != Code::Conflict {
-                            return Err(tag_err(&entry_label, before_err, None));
+                            push_or_fail(
+                                &mut diagnostics,
+                                tag_err(&entry_label, before_err, None),
+                            )?;
+                            continue;
                         }
                         let intermediate = encode_with_bom(&entry.current_body, entry.has_bom);
                         if changes::verify(expected, &intermediate).is_err() {
-                            return Err(tag_err(&entry_label, before_err, None));
+                            push_or_fail(
+                                &mut diagnostics,
+                                tag_err(&entry_label, before_err, None),
+                            )?;
+                            continue;
                         }
                     }
-                    let (next_body, mb) = apply_edit_spec_to_body(
+                    match apply_edit_spec_to_body(
                         &entry.path,
                         &entry_label,
                         &entry.current_body,
                         &entry.before,
                         &single,
-                    )?;
-                    validate_body_bounds(&entry_label, &next_body, entry.has_bom)?;
-                    entry.current_body = next_body;
-                    entry.matched_by = merge_matched_by(entry.matched_by, mb);
+                        &mut diagnostics,
+                    ) {
+                        Ok(Some((next_body, mb))) => {
+                            if let Err(err) =
+                                validate_body_bounds(&entry_label, &next_body, entry.has_bom)
+                            {
+                                push_or_fail(&mut diagnostics, err)?;
+                                continue;
+                            }
+                            entry.current_body = next_body;
+                            entry.matched_by = merge_matched_by(entry.matched_by, mb);
+                        }
+                        Ok(None) => continue,
+                        Err(err) => {
+                            push_or_fail(&mut diagnostics, err)?;
+                            continue;
+                        }
+                    }
                 } else {
-                    let before = changes::bytes_no_follow_leaf(&path)?.ok_or_else(|| {
-                        tag_err(
-                            &entry_label,
-                            Failure::new(
-                                Code::NotFound,
-                                "Edit target not found",
-                                "Read the target first.",
+                    let Some(before) = changes::bytes_no_follow_leaf(&path)? else {
+                        push_or_fail(
+                            &mut diagnostics,
+                            tag_err(
+                                &entry_label,
+                                Failure::new(
+                                    Code::NotFound,
+                                    "Edit target not found",
+                                    "Read the target first.",
+                                ),
+                                None,
                             ),
-                            None,
-                        )
-                    })?;
-                    let expected_sha256 = single.expected_sha256.ok_or_else(|| {
-                        tag_err(
-                            &entry_label,
-                            Failure::invalid(
-                                "Read the file first in this session (then omit expected_sha256 to use the cached SHA-256), or pass expected_sha256 explicitly.",
+                        )?;
+                        continue;
+                    };
+                    let Some(expected_sha256) = single.expected_sha256 else {
+                        push_or_fail(
+                            &mut diagnostics,
+                            tag_err(
+                                &entry_label,
+                                Failure::invalid(
+                                    "Read the file first in this session (then omit expected_sha256 to use the cached SHA-256), or pass expected_sha256 explicitly.",
+                                ),
+                                None,
                             ),
-                            None,
-                        )
-                    })?;
-                    changes::verify(expected_sha256, &before)
-                        .map_err(|err| tag_err(&entry_label, err, None))?;
-                    let before_str =
-                        changes::text(&before).map_err(|err| tag_err(&entry_label, err, None))?;
+                        )?;
+                        continue;
+                    };
+                    if let Err(err) = changes::verify(expected_sha256, &before) {
+                        push_or_fail(&mut diagnostics, tag_err(&entry_label, err, None))?;
+                        continue;
+                    }
+                    let before_str = match changes::text(&before) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            push_or_fail(&mut diagnostics, tag_err(&entry_label, err, None))?;
+                            continue;
+                        }
+                    };
                     let (body_str, has_bom) = match before_str.strip_prefix('\u{feff}') {
                         Some(stripped) => (stripped, true),
                         None => (before_str, false),
                     };
-                    let (current_body, matched_by) =
-                        apply_edit_spec_to_body(&path, &entry_label, body_str, &before, &single)?;
-                    validate_body_bounds(&entry_label, &current_body, has_bom)?;
-                    let slot = planned.len();
-                    planned.push(PlannedFile {
-                        path,
-                        before,
-                        has_bom,
-                        current_body,
-                        matched_by,
-                    });
-                    index_by_key.insert(key, slot);
+                    match apply_edit_spec_to_body(
+                        &path,
+                        &entry_label,
+                        body_str,
+                        &before,
+                        &single,
+                        &mut diagnostics,
+                    ) {
+                        Ok(Some((current_body, matched_by))) => {
+                            if let Err(err) =
+                                validate_body_bounds(&entry_label, &current_body, has_bom)
+                            {
+                                push_or_fail(&mut diagnostics, err)?;
+                                continue;
+                            }
+                            let slot = planned.len();
+                            planned.push(PlannedFile {
+                                path,
+                                before,
+                                has_bom,
+                                current_body,
+                                matched_by,
+                            });
+                            index_by_key.insert(key, slot);
+                        }
+                        Ok(None) => continue,
+                        Err(err) => {
+                            push_or_fail(&mut diagnostics, err)?;
+                            continue;
+                        }
+                    }
                 }
+            }
+            if !diagnostics.is_empty() {
+                return Err(combine_edit_diagnostics(diagnostics));
             }
             Ok(planned
                 .into_iter()

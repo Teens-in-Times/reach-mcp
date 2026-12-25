@@ -107,6 +107,22 @@ impl Hand {
                 &snapshots,
                 can_read,
             )?;
+            if plan.is_empty()
+                && matches!(
+                    work,
+                    Work::Mutation(Mutation::Delete(ref d)) if d.if_exists
+                )
+            {
+                return Ok(changes::Receipt {
+                    preview: true,
+                    success: true,
+                    crash_atomic: false,
+                    files: Vec::new(),
+                    error: None,
+                    not_found: true,
+                    cwd: Some(cwd),
+                });
+            }
             let mut receipt = changes::execute(&plan, true)?;
             receipt.cwd = Some(cwd);
             if !can_read {

@@ -209,6 +209,8 @@ pub struct CellOutput {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "crate::util::is_false")]
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "crate::util::is_false")]
+    pub already_finished: bool,
     #[serde(skip)]
     pub live_tail: Option<LiveTailSnapshot>,
 }
@@ -216,14 +218,21 @@ pub struct CellOutput {
 impl CellOutput {
     /// Render the concise text header + collected text output, plus separate native image items.
     pub fn render(&self) -> (String, Vec<(String, String)>) {
-        let header = match self.status {
-            CellStatus::Yielded => format!(
-                "Script running with id {}. Call Wait({{ id: \"{}\" }}) or Cancel({{ id: \"{}\" }}).",
-                self.cell_id, self.cell_id, self.cell_id
-            ),
-            CellStatus::Completed => "Script succeeded".to_string(),
-            CellStatus::Failed => "Script failed".to_string(),
-            CellStatus::Terminated => "Script terminated".to_string(),
+        let header = if self.already_finished {
+            format!(
+                "Cell {} already finished (already_finished: true, status: {:?})",
+                self.cell_id, self.status
+            )
+        } else {
+            match self.status {
+                CellStatus::Yielded => format!(
+                    "Script running with id {}. Call Wait({{ id: \"{}\" }}) or Cancel({{ id: \"{}\" }}).",
+                    self.cell_id, self.cell_id, self.cell_id
+                ),
+                CellStatus::Completed => "Script succeeded".to_string(),
+                CellStatus::Failed => "Script failed".to_string(),
+                CellStatus::Terminated => "Script terminated".to_string(),
+            }
         };
         let wall = if self.wall_time_ms < 1000 {
             format!("{}ms", self.wall_time_ms)
@@ -291,7 +300,8 @@ impl CellOutput {
     }
 
     pub fn is_error(&self) -> bool {
-        matches!(self.status, CellStatus::Failed) || self.error.is_some()
+        !self.already_finished
+            && (matches!(self.status, CellStatus::Failed) || self.error.is_some())
     }
 }
 

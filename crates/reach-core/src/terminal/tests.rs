@@ -263,6 +263,7 @@ async fn piped_proc_open_send_eof_and_read_work() {
             ProcReadArgs {
                 id: pid,
                 view: None,
+                screen: false,
                 cursor: Some(0),
                 limit: None,
                 since_screen: None,

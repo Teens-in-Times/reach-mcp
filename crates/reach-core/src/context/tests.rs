@@ -12,6 +12,7 @@ fn test_policy(dir: &Path) -> Policy {
         requests_per_minute: 240,
         admin: None,
         protected_paths: vec![],
+        protect_sensitive_paths: true,
         shell: crate::ShellKind::Auto,
         exec_limits: crate::config::ExecLimits::default(),
         durability: Default::default(),

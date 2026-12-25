@@ -62,7 +62,14 @@ impl Context<'_> {
                 })
                 .await
             }
-            "revoke" => {
+            "revoke" | "revoke_ticket" => {
+                if !self.principal.allows("Read") {
+                    return Err(Failure::new(
+                        Code::PermissionDenied,
+                        "transfer revoke requires read scope",
+                        "Use a credential with read scope to revoke download tickets.",
+                    ));
+                }
                 let ticket = a
                     .ticket
                     .as_deref()
@@ -87,6 +94,13 @@ impl Context<'_> {
                 })
             }
             "upload_hint" => {
+                if !self.principal.allows("Write") {
+                    return Err(Failure::new(
+                        Code::PermissionDenied,
+                        "transfer upload_hint requires write scope",
+                        "Use a credential with write scope to request upload URL hints.",
+                    ));
+                }
                 let raw_path = a
                     .path
                     .as_deref()
@@ -157,6 +171,7 @@ pub(super) fn attach_download_ticket_if_requested(
     credential_id: &str,
 ) {
     let entry_path = match entry {
+        ReadEntry::Image(i) => i.path.to_string_lossy().into_owned(),
         ReadEntry::Audio(a) => a.path.to_string_lossy().into_owned(),
         ReadEntry::Blob(b) => b.path.to_string_lossy().into_owned(),
         ReadEntry::MediaMeta(m) => m.path.to_string_lossy().into_owned(),
@@ -183,6 +198,7 @@ pub(super) fn attach_download_ticket_if_requested(
     };
     let dl = format!("/transfer/{}", rec.ticket);
     match entry {
+        ReadEntry::Image(i) => i.download_path = Some(dl),
         ReadEntry::Audio(a) => a.download_path = Some(dl),
         ReadEntry::Blob(b) => b.download_path = Some(dl),
         ReadEntry::MediaMeta(m) => m.download_path = Some(dl),

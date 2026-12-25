@@ -103,6 +103,9 @@ impl ShellKind {
 fn default_max_processes() -> u32 {
     256
 }
+fn default_terminal_idle_s() -> u64 {
+    1800
+}
 /// Resource and privilege guardrails enforced via native Windows Job Objects / restricted tokens.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -116,6 +119,9 @@ pub struct ExecLimits {
     /// Windows: drop privileges via `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)` when spawning commands.
     #[serde(default)]
     pub restricted_token: bool,
+    /// Idle timeout in seconds for persistent `proc_open` terminals before auto-closing (default 1800, min 10).
+    #[serde(default = "default_terminal_idle_s")]
+    pub terminal_idle_s: u64,
 }
 impl Default for ExecLimits {
     fn default() -> Self {
@@ -123,6 +129,7 @@ impl Default for ExecLimits {
             max_processes: default_max_processes(),
             max_memory_mb: None,
             restricted_token: false,
+            terminal_idle_s: default_terminal_idle_s(),
         }
     }
 }
@@ -384,6 +391,9 @@ pub struct ProcReadArgs {
     pub wait_ms: Option<WaitMs>,
     #[serde(default)]
     pub view: Option<View>,
+    /// Shorthand for clean VT100 screen snapshot (equivalent to `view: "screen"`; conflicts with `view: "stream"`).
+    #[serde(default)]
+    pub screen: bool,
     /// Stream byte offset. Omit to continue incrementally from the last read/send cursor; pass 0 to replay from start.
     #[serde(default)]
     pub cursor: Option<u64>,

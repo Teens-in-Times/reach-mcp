@@ -93,6 +93,7 @@ impl CellActor {
             items,
             error: None,
             truncated,
+            already_finished: false,
             live_tail,
         }) {
             Ok(()) => {
@@ -171,6 +172,7 @@ impl CellActor {
             items,
             error: term_error,
             truncated,
+            already_finished: false,
             live_tail: None,
         }) {
             Ok(()) => {
@@ -273,6 +275,7 @@ impl CellActor {
                 items,
                 error: fc.error.clone(),
                 truncated,
+                already_finished: false,
                 live_tail: None,
             }) {
                 Ok(()) => {
@@ -336,6 +339,7 @@ impl CellActor {
                 items,
                 error: Some("Cell exceeded maximum 10-minute lifetime".to_string()),
                 truncated,
+                already_finished: false,
                 live_tail: None,
             }) {
                 Ok(()) => {
@@ -402,6 +406,7 @@ impl CellActor {
                     items,
                     error: error.clone(),
                     truncated,
+                    already_finished: false,
                     live_tail: None,
                 }) {
                     Ok(()) => {
@@ -429,6 +434,7 @@ impl CellActor {
                     items: Vec::new(),
                     error: error.clone(),
                     truncated: false,
+                    already_finished: false,
                     live_tail: None,
                 });
             }
@@ -445,6 +451,7 @@ impl CellActor {
                 items,
                 error: error.clone(),
                 truncated,
+                already_finished: false,
                 live_tail: None,
             }) {
                 Ok(()) => {
@@ -523,6 +530,7 @@ mod tests {
             requests_per_minute: 240,
             admin: None,
             protected_paths: vec![],
+            protect_sensitive_paths: true,
             shell: crate::ShellKind::Auto,
             exec_limits: Default::default(),
             durability: Default::default(),

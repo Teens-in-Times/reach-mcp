@@ -218,6 +218,7 @@ ${hint}` : base;
         if (typeof w === "number" && typeof h === "number") pushNull(meta, `${w}x${h}`);
         if (typeof bytes === "number") pushNull(meta, `${bytes}B`);
         if (rSha) pushNull(meta, rSha);
+        if (typeof ticket === "string" && ticket.length > 0) pushNull(meta, `ticket:${ticket}`);
         if (own(r, "data_omitted") === true) pushNull(meta, "data_omitted");
         return `${rPath} [image ${apply(arrJoin, meta, [" "])}]`;
       }

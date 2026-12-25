@@ -68,6 +68,8 @@
       return false;
     }
   }
+  const ObjectPrototype = Object.prototype;
+  const NativeEncodeURIComponent = globalThis.encodeURIComponent;
   const objectToString = Object.prototype.toString;
   const defineProperty = Object.defineProperty;
   const setPrototypeOf = Object.setPrototypeOf;

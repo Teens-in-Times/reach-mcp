@@ -213,6 +213,9 @@ pub struct Config {
     pub admin: Option<AdminConfig>,
     #[serde(default)]
     pub protected_paths: Vec<PathBuf>,
+    /// Block mutations on sensitive paths (`.git/hooks/*`, `.ssh/id_*`) by default; set false to override.
+    #[serde(default = "default_protect_sensitive_paths")]
+    pub protect_sensitive_paths: bool,
     #[serde(default)]
     pub shell: ShellKind,
     #[serde(default)]
@@ -256,6 +259,10 @@ impl AdminConfig {
         Ok(())
     }
 }
+fn default_protect_sensitive_paths() -> bool {
+    true
+}
+
 fn rate() -> u32 {
     240
 }

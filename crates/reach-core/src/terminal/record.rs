@@ -276,6 +276,12 @@ pub struct ReadReceipt {
     pub screen: Option<Screen>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream: Option<Stream>,
+    /// Milliseconds elapsed since the last output byte was received from this process.
+    #[serde(default)]
+    pub idle_ms: u64,
+    /// Bytes dropped before the requested cursor due to ring-buffer wraparound (omitted when 0).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub dropped_bytes: u64,
     #[serde(skip)]
     pub terminal: Record,
     #[serde(skip)]
@@ -299,4 +305,8 @@ pub(super) fn save(root: &Path, r: &Record) -> Result<()> {
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
 }

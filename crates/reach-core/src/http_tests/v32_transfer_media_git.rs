@@ -456,21 +456,27 @@ async fn v32_git_ast_grep_and_shell_compact_e2e() {
     }
 
     // 3. Opt-in shell `compact: "auto"` folds repetitive build noise & spills full output
+    let compact_cmd = if cfg!(windows) {
+        r#"1..40 | ForEach-Object { Write-Output "   Compiling crate_$_ v0.1.0" }; Write-Output "    Finished dev profile""#
+    } else {
+        r#"for i in $(seq 1 40); do echo "   Compiling crate_$i v0.1.0"; done; echo "    Finished dev profile""#
+    };
+    let compact_cmd_js = serde_json::to_string(compact_cmd).unwrap();
     let sh_resp = tool(
         &f,
         &f.a,
         "Exec",
         json!({
-            "code": r#"
-                const cmd = "for i in $(seq 1 40); do echo \"   Compiling crate_$i v0.1.0\"; done; echo \"    Finished dev profile\"";
-                const r = await tools.sh({ command: cmd, compact: "auto" });
-                text(JSON.stringify({
+            "code": format!(r#"
+                const cmd = {compact_cmd_js};
+                const r = await tools.sh({{ command: cmd, compact: "auto" }});
+                text(JSON.stringify({{
                     exit_code: r.exit_code,
                     has_folded: r.stdout.includes("Compiling"),
-                    has_load_hint: r.stdout.includes("load(\"_out_"),
+                    has_load_hint: r.stdout.includes('load("_out_'),
                     len: r.stdout.length
-                }));
-            "#
+                }}));
+            "#)
         }),
     )
     .await;
@@ -576,20 +582,26 @@ async fn v32_round1_audit_regressions() {
     assert_eq!(cell_json(&cross_revoke)["revoked"], false, "{cross_revoke}");
 
     // 4. stderr-only shell compact: "auto" appends load("_out_...") hint to stderr.
+    let stderr_cmd = if cfg!(windows) {
+        r#"1..40 | ForEach-Object { [Console]::Error.WriteLine("   Compiling crate_$_ v0.1.0") }; [Console]::Error.WriteLine("    Finished dev profile")"#
+    } else {
+        r#"for i in $(seq 1 40); do echo "   Compiling crate_$i v0.1.0" >&2; done; echo "    Finished dev profile" >&2"#
+    };
+    let stderr_cmd_js = serde_json::to_string(stderr_cmd).unwrap();
     let sh_err = tool(
         &f,
         &f.a,
         "Exec",
         json!({
-            "code": r#"
-                const cmd = "for i in $(seq 1 40); do echo \"   Compiling crate_$i v0.1.0\" >&2; done; echo \"    Finished dev profile\" >&2";
-                const r = await tools.sh({ command: cmd, compact: "auto" });
-                text(JSON.stringify({
+            "code": format!(r#"
+                const cmd = {stderr_cmd_js};
+                const r = await tools.sh({{ command: cmd, compact: "auto" }});
+                text(JSON.stringify({{
                     stdout_empty: r.stdout.length === 0,
-                    err_has_load: r.stderr.includes("load(\"_out_"),
+                    err_has_load: r.stderr.includes('load("_out_'),
                     err_len: r.stderr.length
-                }));
-            "#
+                }}));
+            "#)
         }),
     )
     .await;

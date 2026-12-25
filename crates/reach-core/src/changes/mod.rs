@@ -248,6 +248,8 @@ pub struct Receipt {
     pub files: Vec<FileReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<Failure>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub not_found: bool,
     /// Effective `cwd` for wire path relativization (never persisted in journals or job records).
     #[serde(skip)]
     pub cwd: Option<PathBuf>,

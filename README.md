@@ -1,10 +1,10 @@
 <div align="center">
 
-# Reach 3.0
+# Reach 3.3
 
-独立、AI-Native 的 Rust MCP 执行服务（Workspace 解耦双 crate 架构：`reach` 纯本地核心 + `reach-connect` / `reach-relay` 独立传输层）：支持 `split`（4 工具审批面）与 `unified`（3 工具 YOLO 单入口）双工具面、统一 `c_*`/`p_*` ID 空间、11 热 + 3 冷原语、Token 节流与 Spill-to-Store 引擎、AST 符号级编辑/搜索、零隐私遥测诊断、Code Mode，以及独立出站代理（Direct / SOCKS5 / HTTP CONNECT 兼容 `mihomo`）、SSH `-R`、双栈 IPv6 `tls-direct`（热重载 + mTLS/SPKI 钉扎）与单端口 443 盲转发中转 `reach-relay`（WSS/TLS-ALPN + `yamux 0.14` + Mode B SPKI 钉扎）。
+独立、AI-Native 的 Rust MCP 执行服务（Workspace 解耦双 crate 架构：`reach` 纯本地核心 + `reach-connect` / `reach-relay` 独立传输层）：支持 `split`（4 工具审批面）与 `unified`（3 工具 YOLO 单入口）双工具面、统一 `c_*`/`p_*` ID 空间、11 热 + 5 冷原语（含音频/Blob 原生 MCP 透传、流式 `/files` & `/transfer/{ticket}`、只读 `git`、AST `grep(kind)`、`sh(compact:"auto")`）、Token 节流与 Spill-to-Store 引擎、AST 符号级编辑/搜索、零隐私遥测诊断、Code Mode，以及独立出站代理（Direct / SOCKS5 / HTTP CONNECT 兼容 `mihomo`）、SSH `-R`、双栈 IPv6 `tls-direct`（热重载 + mTLS/SPKI 钉扎）与单端口 443 盲转发中转 `reach-relay`（WSS/TLS-ALPN + `yamux 0.14` 2 MiB BDP 窗口 + Mode B SPKI 钉扎）。
 
-[![Version](https://img.shields.io/badge/Version-3.1.0-24684f?style=flat-square)](Cargo.toml)
+[![Version](https://img.shields.io/badge/Version-3.3.0-24684f?style=flat-square)](Cargo.toml)
 [![Release](https://img.shields.io/github/v/release/Teens-in-Times/reach-mcp?style=flat-square&color=24684f)](https://github.com/Teens-in-Times/reach-mcp/releases)
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-24684f?style=flat-square&logo=rust)](Cargo.toml)
 [![Runtime](https://img.shields.io/badge/Code%20Mode-V8-24684f?style=flat-square)](crates/reach-core/src/code_mode/mod.rs)

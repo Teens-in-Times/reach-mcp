@@ -56,6 +56,7 @@ pub(super) struct Session {
     pub(super) output_drained: (Mutex<bool>, Condvar),
     pub(super) exited_signal: (Mutex<bool>, Condvar),
     pub(super) last_wait_cursor: AtomicU64,
+    pub(super) last_output_ms: AtomicU64,
     pub(super) last_wait_screen: Mutex<Option<(u64, String)>>,
     pub(super) last_conpty_ended_cr: Mutex<bool>,
     pub(super) root: PathBuf,
@@ -140,6 +141,7 @@ impl Session {
     }
 
     pub(super) fn new(root: PathBuf, record: Record, output: Option<Output>) -> Arc<Self> {
+        let initial_out_ms = record.created_ms;
         Arc::new(Self {
             record: Mutex::new(record),
             save_lock: Mutex::new(()),
@@ -151,6 +153,7 @@ impl Session {
             output_drained: (Mutex::new(false), Condvar::new()),
             exited_signal: (Mutex::new(false), Condvar::new()),
             last_wait_cursor: AtomicU64::new(0),
+            last_output_ms: AtomicU64::new(initial_out_ms),
             last_wait_screen: Mutex::new(None),
             last_conpty_ended_cr: Mutex::new(false),
             root,
@@ -268,6 +271,7 @@ impl Terminals {
         Self::with_limits(
             state,
             Limits {
+                idle: Duration::from_secs(exec_limits.terminal_idle_s.max(10)),
                 default_shell,
                 exec_limits,
                 ..Default::default()

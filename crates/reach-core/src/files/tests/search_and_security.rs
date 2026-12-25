@@ -337,6 +337,7 @@ fn windows_ntfs_junction_does_not_escape_root_or_protected_in_glob_grep_and_read
         requests_per_minute: 240,
         admin: None,
         protected_paths: vec![protected.clone()],
+        protect_sensitive_paths: true,
         shell: crate::ShellKind::Auto,
         exec_limits: Default::default(),
         durability: Default::default(),
@@ -414,6 +415,7 @@ fn windows_ntfs_junction_does_not_escape_root_or_protected_in_glob_grep_and_read
     // traversal through j_outside in Glob, Grep, and Read(depth=1 and depth>1).
     let cfg_no_denied = crate::Config {
         protected_paths: vec![],
+        protect_sensitive_paths: true,
         ..cfg
     };
     let policy_no_denied = Policy::new(&cfg_no_denied, &principal).unwrap();

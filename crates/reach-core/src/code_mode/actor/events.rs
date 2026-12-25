@@ -252,6 +252,7 @@ impl CellActor {
                     items,
                     error: term_error,
                     truncated,
+                    already_finished: false,
                     live_tail: None,
                 }) {
                     Ok(()) => {
@@ -289,6 +290,7 @@ impl CellActor {
                 items,
                 error: None,
                 truncated,
+                already_finished: false,
                 live_tail,
             }) {
                 Ok(()) => {

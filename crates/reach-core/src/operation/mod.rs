@@ -350,7 +350,7 @@ operations! {
         ProcSend(crate::types::ProcSendArgs) => "proc_send", "exec", false, "Send text, keys/modifiers, EOF, PTY resize, or close:true (terminate process tree) to p_<uuid>; optional wait_ms returns and consumes new output in one call (advances the incremental cursor).";
         Recover(RecoverArgs) => "recover", "write", false, "Inspect or restore a journaled file commit (defaults to latest commit when last:true or id omitted).";
         Info(Empty) => "info", "", true, "Report runtime capabilities, scopes, effective default_cwd, and terminal backend diagnostics.";
-        Transfer(TransferArgs) => "transfer", "read", true, "Issue/revoke short-lived streaming HTTP download tickets (/transfer/<ticket>), stat/read_chunk binary files, or save base64 payloads.";
+        Transfer(TransferArgs) => "transfer", "read", true, "Issue or revoke short-lived streaming HTTP download tickets (/transfer/<ticket>), or return a PUT /files upload URL hint.";
         Git(GitArgs) => "git", "read", true, "Read-only structured git inspection (status, diff, log, blame) with 15s timeout and non-interactive hardening.";
     }
     mutations {

@@ -103,6 +103,8 @@ pub struct WireMutationReply {
     pub recovery_available: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<WireFileReceipt>>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub not_found: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<Failure>,
 }
@@ -145,6 +147,7 @@ impl MutationReply {
             outcome,
             recovery_available: false,
             files: Some(files),
+            not_found: rec.not_found,
             error: rec.error.clone(),
         }
     }
@@ -156,13 +159,13 @@ impl MutationReply {
             Phase::Completed { .. } => Some(true),
             _ => Some(false),
         };
-        let (files, sha256, outcome) = match phase_files_receipt(&report.phase) {
+        let (files, sha256, outcome, not_found) = match phase_files_receipt(&report.phase) {
             Some(rec) => {
                 let (files, sha256, outcome) =
                     project_wire_files(&rec.files, Some(report.cwd.as_path()));
-                (Some(files), sha256, outcome)
+                (Some(files), sha256, outcome, rec.not_found)
             }
-            None => (None, None, None),
+            None => (None, None, None, false),
         };
         WireMutationReply {
             status,
@@ -172,6 +175,7 @@ impl MutationReply {
             outcome,
             recovery_available: report.recovery_available,
             files,
+            not_found,
             error: phase_error(&report.phase),
         }
     }

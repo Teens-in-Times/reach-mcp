@@ -3,6 +3,8 @@ mod cache;
 mod edit;
 pub(crate) mod git;
 mod read;
+#[cfg(test)]
+pub(crate) use read::media::path_to_file_uri;
 mod search;
 #[cfg(test)]
 mod tests;
@@ -124,6 +126,8 @@ pub struct TextFile {
     pub next_offset: Option<usize>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub long_lines_truncated: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub eof: bool,
 }

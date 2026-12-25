@@ -4,22 +4,49 @@ use anyhow::Result;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
-/// Hard upper bound on concurrent `yamux` streams per relay tunnel.
-pub const MAX_YAMUX_STREAMS: usize = 512;
+/// Hard upper bound on concurrent `yamux` streams per relay tunnel (tightened for 2 MiB BDP windows).
+pub const MAX_YAMUX_STREAMS: usize = 128;
 
 /// Minimum receive window per stream required by `yamux 0.14` (`256 KiB`).
-const YAMUX_WINDOW_PER_STREAM: usize = 256 * 1024;
+pub const MIN_YAMUX_WINDOW_PER_STREAM: usize = 256 * 1024;
 
-/// Build a hardened `yamux::Config` obeying `yamux 0.14`'s window invariant
-/// (`max_connection_receive_window >= 256 KiB * max_num_streams`) and 16 KiB send splitting
-/// so large responses do not head-of-line block concurrent MCP streams.
-pub fn hardened_yamux_config(max_streams: usize) -> yamux::Config {
-    let clamped = max_streams.clamp(1, MAX_YAMUX_STREAMS);
+/// Default BDP receive window per stream (`2 MiB`) for cross-border high-RTT links.
+pub const DEFAULT_YAMUX_WINDOW_PER_STREAM: usize = 2 * 1024 * 1024;
+
+/// Hard upper bound on per-stream receive window (`4 MiB`) to bound per-tunnel memory.
+pub const MAX_YAMUX_WINDOW_PER_STREAM: usize = 4 * 1024 * 1024;
+
+/// Clamp `max_streams` to `[1, MAX_YAMUX_STREAMS]`.
+pub fn clamp_yamux_streams(max_streams: usize) -> usize {
+    max_streams.clamp(1, MAX_YAMUX_STREAMS)
+}
+
+/// Clamp per-stream receive window to `[256 KiB, 4 MiB]`.
+pub fn clamp_yamux_window_per_stream(window_bytes: usize) -> usize {
+    window_bytes.clamp(MIN_YAMUX_WINDOW_PER_STREAM, MAX_YAMUX_WINDOW_PER_STREAM)
+}
+
+/// Build a hardened `yamux::Config` with configurable per-stream receive window
+/// (clamped to `256 KiB..=4 MiB`) and max streams (clamped to `1..=128`), obeying
+/// `yamux 0.14`'s window invariant (`max_connection_receive_window >= 256 KiB * max_num_streams`)
+/// and 16 KiB send splitting so large responses do not head-of-line block concurrent MCP streams.
+pub fn hardened_yamux_config_with_window(
+    max_streams: usize,
+    window_per_stream: usize,
+) -> yamux::Config {
+    let clamped_streams = clamp_yamux_streams(max_streams);
+    let clamped_window = clamp_yamux_window_per_stream(window_per_stream);
     let mut cfg = yamux::Config::default();
-    cfg.set_max_num_streams(clamped);
-    cfg.set_max_connection_receive_window(Some(clamped.saturating_mul(YAMUX_WINDOW_PER_STREAM)));
+    cfg.set_max_connection_receive_window(None);
+    cfg.set_max_num_streams(clamped_streams);
+    cfg.set_max_connection_receive_window(Some(clamped_streams.saturating_mul(clamped_window)));
     cfg.set_split_send_size(16 * 1024);
     cfg
+}
+
+/// Build a hardened `yamux::Config` using the default `2 MiB` per-stream BDP window.
+pub fn hardened_yamux_config(max_streams: usize) -> yamux::Config {
+    hardened_yamux_config_with_window(max_streams, DEFAULT_YAMUX_WINDOW_PER_STREAM)
 }
 
 /// Copy bytes bidirectionally between `a` and `b` until EOF, I/O error, or cancellation.
@@ -186,8 +213,83 @@ mod tests {
 
     #[test]
     fn hardened_yamux_config_clamps_bounds() {
-        let _low = hardened_yamux_config(0);
+        assert_eq!(clamp_yamux_streams(0), 1);
+        assert_eq!(clamp_yamux_streams(64), 64);
+        assert_eq!(clamp_yamux_streams(9999), MAX_YAMUX_STREAMS);
+        assert_eq!(MAX_YAMUX_STREAMS, 128);
+
+        assert_eq!(
+            clamp_yamux_window_per_stream(0),
+            MIN_YAMUX_WINDOW_PER_STREAM
+        );
+        assert_eq!(
+            clamp_yamux_window_per_stream(DEFAULT_YAMUX_WINDOW_PER_STREAM),
+            2 * 1024 * 1024
+        );
+        assert_eq!(
+            clamp_yamux_window_per_stream(64 * 1024 * 1024),
+            MAX_YAMUX_WINDOW_PER_STREAM
+        );
+
+        let _low = hardened_yamux_config_with_window(0, 0);
         let _default = hardened_yamux_config(64);
-        let _high = hardened_yamux_config(9999);
+        let _high = hardened_yamux_config_with_window(9999, 64 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn loopback_yamux_4mib_lossless_stream() {
+        use crate::relay::mux::{drive_mux_client, spawn_mux_server};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const PAYLOAD_LEN: usize = 4 * 1024 * 1024 + 137;
+        let payload: Vec<u8> = (0..PAYLOAD_LEN)
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let stop = CancellationToken::new();
+        let (mux_handle, srv_task) = spawn_mux_server(server_io, 16, stop.clone());
+        let client_stop = stop.clone();
+        let cli_task = tokio::spawn(async move {
+            drive_mux_client(client_io, 16, client_stop, |mut stream| {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32 * 1024];
+                    loop {
+                        let n = match stream.read(&mut buf).await {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(_) => break,
+                        };
+                        if stream.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                    let _ = stream.shutdown().await;
+                });
+            })
+            .await
+        });
+
+        let stream = mux_handle.open_stream().await.expect("open yamux stream");
+        let (mut rd, mut wr) = tokio::io::split(stream);
+        let expected = payload.clone();
+        let writer = tokio::spawn(async move {
+            wr.write_all(&payload).await.expect("write >4 MiB payload");
+            wr.shutdown().await.expect("shutdown writer");
+        });
+        let mut received = Vec::with_capacity(PAYLOAD_LEN);
+        rd.read_to_end(&mut received)
+            .await
+            .expect("read echoed >4 MiB payload");
+        writer.await.expect("writer join");
+        assert_eq!(received.len(), expected.len());
+        assert_eq!(
+            received, expected,
+            "4+ MiB yamux stream must be bit-exact lossless"
+        );
+
+        stop.cancel();
+        let _ = srv_task.await;
+        let _ = cli_task.await;
     }
 }

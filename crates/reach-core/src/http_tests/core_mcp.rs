@@ -563,6 +563,7 @@ async fn restricted_credential_cwd_outside_root_and_protected_is_denied_over_htt
         requests_per_minute: 240,
         admin: None,
         protected_paths: vec![protected.clone()],
+        protect_sensitive_paths: true,
         shell: Default::default(),
         exec_limits: Default::default(),
         durability: Default::default(),

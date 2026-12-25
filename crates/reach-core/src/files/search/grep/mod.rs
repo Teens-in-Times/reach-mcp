@@ -141,7 +141,13 @@ pub(super) fn compile_grep_spec(
         .case_insensitive(a.case_insensitive)
         .size_limit(2 * 1024 * 1024)
         .build()
-        .map_err(|e| Failure::invalid(e.to_string()))?;
+        .map_err(|e| {
+            Failure::new(
+                Code::InvalidArguments,
+                format!("Invalid regex pattern: {e}"),
+                "Pass fixed_strings: true for literal search, or escape regex metacharacters (e.g. \\{).",
+            )
+        })?;
     let jump_safe = is_jump_safe(pattern, a.fixed_strings)
         && (a.fixed_strings
             || (!regex.is_match(b"") && !regex.is_match(b"\n") && !regex.is_match(b"\r")));
@@ -346,12 +352,14 @@ impl GrepThread<'_> {
         line: &str,
         file_hits: &mut usize,
     ) -> HitAction {
-        if self.job.max_per_file.is_some_and(|cap| *file_hits >= cap) {
-            self.job.common.overflow.store(true, Ordering::Relaxed);
-            return HitAction::FileCapReached;
-        }
-        if self.local.len() >= self.job.common.max {
-            return HitAction::StopWalk;
+        if self.job.kind_mask == 0 {
+            if self.job.max_per_file.is_some_and(|cap| *file_hits >= cap) {
+                self.job.common.overflow.store(true, Ordering::Relaxed);
+                return HitAction::FileCapReached;
+            }
+            if self.local.len() >= self.job.common.max {
+                return HitAction::StopWalk;
+            }
         }
         *file_hits += 1;
         let (shown, line_truncated) = truncate_chars(line, 1500);
@@ -457,6 +465,27 @@ impl GrepThread<'_> {
                             job.shared_bytes.fetch_sub(cost, Ordering::Relaxed);
                             job.shared_matches.fetch_sub(1, Ordering::Relaxed);
                         }
+                    }
+                    if let Some(cap) = job.max_per_file {
+                        let limit_idx = local_start.saturating_add(cap);
+                        if self.local.len() > limit_idx {
+                            for removed in self.local.drain(limit_idx..) {
+                                let cost = match_byte_cost(&removed);
+                                self.local_bytes = self.local_bytes.saturating_sub(cost);
+                                job.shared_bytes.fetch_sub(cost, Ordering::Relaxed);
+                                job.shared_matches.fetch_sub(1, Ordering::Relaxed);
+                            }
+                            job.common.overflow.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    if self.local.len() > job.common.max {
+                        for removed in self.local.drain(job.common.max..) {
+                            let cost = match_byte_cost(&removed);
+                            self.local_bytes = self.local_bytes.saturating_sub(cost);
+                            job.shared_bytes.fetch_sub(cost, Ordering::Relaxed);
+                            job.shared_matches.fetch_sub(1, Ordering::Relaxed);
+                        }
+                        stopped = true;
                     }
                 }
                 if job.include_symbols

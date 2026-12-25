@@ -117,6 +117,21 @@ impl Context<'_> {
             Some(false) if failed => telemetry.record_occ_cache_miss(),
             _ => {}
         }
+        if let Err(ref e) = res
+            && e.code == Code::PermissionDenied
+            && e.message
+                .starts_with(crate::policy::POLICY_HOOK_DENIED_PREFIX)
+        {
+            telemetry.record_policy_hook_denial();
+        } else if let Ok(MutationReply::Task(ref report)) = res
+            && let crate::jobs::Phase::Failed { ref error, .. } = report.phase
+            && error.code == Code::PermissionDenied
+            && error
+                .message
+                .starts_with(crate::policy::POLICY_HOOK_DENIED_PREFIX)
+        {
+            telemetry.record_policy_hook_denial();
+        }
         if is_edit {
             record_edit_telemetry(&telemetry, &res);
         }
@@ -542,6 +557,24 @@ pub(super) fn execute_mutation_blocking(ctx: MutationExecCtx<'_>) -> Result<Comp
     } = ctx;
     let id = crate::util::lock_or_recover(&tracked.record).task_id;
     let changes = plan_work_checked(work, cwd, policy, jobs, owner, snapshots, can_read)?;
+    if changes.is_empty()
+        && matches!(
+            work,
+            Work::Mutation(crate::operation::Mutation::Delete(d)) if d.if_exists
+        )
+    {
+        return Ok(Completion::Completed {
+            result: TaskOutput::Files(crate::changes::Receipt {
+                preview: false,
+                success: true,
+                crash_atomic: false,
+                files: Vec::new(),
+                error: None,
+                not_found: true,
+                cwd: None,
+            }),
+        });
+    }
     let committed = crate::journal::commit_with_durability(
         &jobs.recovery_root(),
         id,

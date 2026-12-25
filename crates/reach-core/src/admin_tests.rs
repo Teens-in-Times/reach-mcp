@@ -51,6 +51,7 @@ fn fixture_with_login_limit(login_limit: Option<usize>) -> Fixture {
         requests_per_minute: 240,
         admin: Some(admin.clone()),
         protected_paths: vec![private],
+        protect_sensitive_paths: true,
         shell: Default::default(),
         exec_limits: Default::default(),
         durability: Default::default(),

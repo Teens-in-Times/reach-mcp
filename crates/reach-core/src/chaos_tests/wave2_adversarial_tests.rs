@@ -42,6 +42,7 @@ fn test_policy(root: &Path) -> (tempfile::TempDir, Policy) {
         requests_per_minute: 240,
         admin: None,
         protected_paths: vec![],
+        protect_sensitive_paths: true,
         shell: ShellKind::Auto,
         exec_limits: Default::default(),
         durability: Default::default(),
@@ -80,6 +81,7 @@ impl V8Env {
             requests_per_minute: 240,
             admin: None,
             protected_paths: vec![],
+            protect_sensitive_paths: true,
             shell: ShellKind::Auto,
             exec_limits: Default::default(),
             durability: Default::default(),
@@ -215,6 +217,7 @@ fn wave2_02_image_malformed_all_formats_and_debug_redaction() {
         original_width: None,
         original_height: None,
         resized: false,
+        download_path: None,
         data: secret.clone(),
     };
     let dbg = format!("{img:?}");
@@ -792,6 +795,8 @@ fn reply_proc_read_execution_failed_on_error_or_interrupted() {
         exit_code: Some(1),
         screen: None,
         stream: None,
+        idle_ms: 0,
+        dropped_bytes: 0,
         end_cursor: 0,
         error,
         terminal: crate::terminal::Record {

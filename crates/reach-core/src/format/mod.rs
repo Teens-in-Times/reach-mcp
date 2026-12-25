@@ -105,8 +105,13 @@ pub(super) fn render_image(i: &Image) -> String {
         (_, _, Some(w), Some(h)) => format!(" {w}x{h}"),
         _ => String::new(),
     };
+    let ticket = i
+        .download_path
+        .as_deref()
+        .map(|p| format!(" ticket:{p}"))
+        .unwrap_or_default();
     format!(
-        "[Image {} {}{} {} v={}]",
+        "[Image {} {}{} {} v={}{ticket}]",
         display_path(&i.path),
         i.mime_type,
         dims,

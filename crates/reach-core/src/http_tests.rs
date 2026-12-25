@@ -37,6 +37,7 @@ fn fixture(rate: u32) -> Fixture {
         requests_per_minute: rate,
         admin: None,
         protected_paths: vec![],
+        protect_sensitive_paths: true,
         shell: Default::default(),
         exec_limits: Default::default(),
         durability: Default::default(),
@@ -134,3 +135,4 @@ mod default_cwd;
 mod policy_and_isolation;
 mod surface_and_prompt;
 mod v32_transfer_media_git;
+mod v33_ergonomics_security;
