@@ -4,6 +4,7 @@
 //! heading/section outlines for Markdown and TOML.
 #[cfg(feature = "ast")]
 mod ast;
+pub(crate) mod ast_kind;
 
 #[cfg(feature = "ast")]
 use ast::{Lang, outline_ts};

@@ -69,7 +69,9 @@ fn rolling_head_tail_50mib_spam_keeps_head_tail_images_and_supports_spill_rollba
         .iter()
         .map(|it| match it {
             OutputItem::Text { text } => text.len(),
-            OutputItem::Image { .. } => 0,
+            OutputItem::Image { .. }
+            | OutputItem::Audio { .. }
+            | OutputItem::ResourceBlob { .. } => 0,
         })
         .sum();
     assert!(

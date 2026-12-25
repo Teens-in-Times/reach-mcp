@@ -25,6 +25,7 @@ struct PreparedShell {
     cmd_text: Option<String>,
     quiet: bool,
     raw_ansi: bool,
+    compact_auto: bool,
     timeout_s: u64,
 }
 
@@ -69,7 +70,13 @@ impl Context<'_> {
         .map_err(Failure::from)?;
         drop(_watcher_guard);
 
-        let streams = self.finalize_shell_streams(&outcome, prepared.quiet, prepared.raw_ansi);
+        let streams = self.finalize_shell_streams(
+            &outcome,
+            prepared.quiet,
+            prepared.raw_ansi,
+            prepared.compact_auto,
+            prepared.cmd_text.as_deref().unwrap_or(""),
+        );
         let (hint, error_context) = self
             .collect_failure_diagnostics(
                 &outcome,
@@ -121,6 +128,21 @@ impl Context<'_> {
         let cmd_text = a.command.clone();
         let quiet = a.quiet;
         let raw_ansi = a.raw_ansi;
+        let compact_auto = match a
+            .compact
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            None => false,
+            Some(v) if v.eq_ignore_ascii_case("off") => false,
+            Some(v) if v.eq_ignore_ascii_case("auto") => true,
+            Some(other) => {
+                return Err(Failure::invalid(format!(
+                    "invalid sh `compact` value '{other}'; expected 'auto' or 'off'"
+                )));
+            }
+        };
         let req = ShRequest {
             cwd: cwd.clone(),
             command: a.command,
@@ -137,6 +159,7 @@ impl Context<'_> {
             cmd_text,
             quiet,
             raw_ansi,
+            compact_auto,
             timeout_s,
         })
     }
@@ -146,6 +169,8 @@ impl Context<'_> {
         outcome: &ShRunOutcome,
         quiet: bool,
         raw_ansi: bool,
+        compact_auto: bool,
+        command_hint: &str,
     ) -> FormattedStreams {
         let (raw_stdout, _) = crate::jobs::decode_text_bytes(&outcome.stdout_raw);
         let (raw_stderr, _) = crate::jobs::decode_text_bytes(&outcome.stderr_raw);
@@ -193,7 +218,52 @@ impl Context<'_> {
             stdout = last_n_lines(&stdout, SH_QUIET_TAIL_LINES);
             quiet_applied = true;
         }
+        if !quiet_applied && compact_auto && !outcome.timed_out && !outcome.cancelled {
+            let comp_out =
+                crate::process::compact_shell_output(command_hint, &stdout, outcome.exit_code);
+            let comp_err =
+                crate::process::compact_shell_output(command_hint, &stderr, outcome.exit_code);
+            let saved = comp_out.bytes_saved.saturating_add(comp_err.bytes_saved);
+            if comp_out.compacted || comp_err.compacted {
+                let raw_spill = combine_spill_streams(&raw_stdout, &raw_stderr);
+                if let Some(key) = self
+                    .hand
+                    .code_mode
+                    .spill_text(&self.principal.credential_id, &raw_spill)
+                {
+                    self.hand.audit.telemetry().record_spill_to_store();
+                    spill_key = Some(key);
+                }
+                if comp_out.compacted {
+                    stdout = comp_out.text;
+                    if let Some(ref key) = spill_key {
+                        let hint_line = format!("\n[compacted; full output: load(\"{key}\")]");
+                        if stdout.len() + hint_line.len() < SH_INLINE_STREAM_LIMIT {
+                            stdout.push_str(&hint_line);
+                        }
+                    }
+                }
+                if comp_err.compacted {
+                    stderr = comp_err.text;
+                    if !comp_out.compacted
+                        && let Some(ref key) = spill_key
+                    {
+                        let hint_line = format!("\n[compacted; full output: load(\"{key}\")]");
+                        if stderr.len() + hint_line.len() < SH_INLINE_STREAM_LIMIT {
+                            stderr.push_str(&hint_line);
+                        }
+                    }
+                }
+                if saved > 0 {
+                    self.hand
+                        .audit
+                        .telemetry()
+                        .record_shell_compact_bytes_saved(saved as u64);
+                }
+            }
+        }
         if !quiet_applied
+            && spill_key.is_none()
             && (stdout.len() > SH_INLINE_STREAM_LIMIT || stderr.len() > SH_INLINE_STREAM_LIMIT)
         {
             let raw_spill = combine_spill_streams(&raw_stdout, &raw_stderr);

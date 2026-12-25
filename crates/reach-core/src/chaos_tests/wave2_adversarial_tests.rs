@@ -304,7 +304,9 @@ fn wave2_05_render_interleaved_text_image_9_byte_boundary() {
         .iter()
         .filter_map(|it| match it {
             OutputItem::Text { text } => Some(text.len()),
-            OutputItem::Image { .. } => None,
+            OutputItem::Image { .. }
+            | OutputItem::Audio { .. }
+            | OutputItem::ResourceBlob { .. } => None,
         })
         .sum();
     assert!(
@@ -334,7 +336,9 @@ fn wave2_05_render_truncation_marker_has_meta_and_spill_key() {
     assert!(spilled);
     let text = match &items[0] {
         OutputItem::Text { text } => text,
-        OutputItem::Image { .. } => panic!("expected text"),
+        OutputItem::Image { .. } | OutputItem::Audio { .. } | OutputItem::ResourceBlob { .. } => {
+            panic!("expected text")
+        }
     };
     assert!(text.contains("tokens"), "missing tokens meta: {text}");
     assert!(text.contains("lines"), "missing lines meta: {text}");

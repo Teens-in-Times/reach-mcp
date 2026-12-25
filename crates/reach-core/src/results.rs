@@ -255,6 +255,25 @@ pub fn recovery_failed(r: &RecoveryReply) -> bool {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct TransferReply {
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub download_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_in_s: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoked: Option<bool>,
+}
+
 #[derive(Serialize)]
 #[serde(untagged)]
 pub enum Reply {
@@ -267,6 +286,8 @@ pub enum Reply {
     ProcSend(terminal::SendReceipt),
     Recover(RecoveryReply),
     Info(Info),
+    Transfer(TransferReply),
+    Git(crate::files::git::GitReply),
     Write(MutationReply),
     Edit(MutationReply),
     Delete(MutationReply),
@@ -289,7 +310,12 @@ impl Reply {
             Self::ProcRead(r) => {
                 r.error.is_some() || r.state == crate::terminal::State::Interrupted
             }
-            Self::Read(_) | Self::Glob(_) | Self::Grep(_) | Self::Info(_) => false,
+            Self::Read(_)
+            | Self::Glob(_)
+            | Self::Grep(_)
+            | Self::Info(_)
+            | Self::Transfer(_)
+            | Self::Git(_) => false,
         }
     }
 
@@ -297,6 +323,20 @@ impl Reply {
         match self {
             Self::Read(crate::files::ReadEntry::Image(i)) => vec![i],
             _ => Vec::new(),
+        }
+    }
+
+    pub fn audio(&self) -> Option<&crate::files::AudioFile> {
+        match self {
+            Self::Read(crate::files::ReadEntry::Audio(a)) => Some(a),
+            _ => None,
+        }
+    }
+
+    pub fn blob(&self) -> Option<&crate::files::BlobFile> {
+        match self {
+            Self::Read(crate::files::ReadEntry::Blob(b)) => Some(b),
+            _ => None,
         }
     }
 }

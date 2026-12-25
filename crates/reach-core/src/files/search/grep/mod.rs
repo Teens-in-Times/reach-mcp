@@ -119,6 +119,7 @@ pub(super) struct GrepSpec {
     include_symbols: bool,
     context: usize,
     max_per_file: Option<usize>,
+    kind_mask: u8,
 }
 
 pub(super) fn compile_grep_spec(
@@ -146,6 +147,21 @@ pub(super) fn compile_grep_spec(
             || (!regex.is_match(b"") && !regex.is_match(b"\n") && !regex.is_match(b"\r")));
     let skip_prefilter = !a.fixed_strings
         && (pattern.contains("\\A") || pattern.contains("\\z") || pattern.contains("\\Z"));
+    let kind_mask = match a.kind.as_deref() {
+        Some(list) if !list.is_empty() => {
+            let mut mask = 0u8;
+            for item in list {
+                mask |= crate::outline::ast_kind::parse_kind_mask(item)?;
+            }
+            mask
+        }
+        _ => 0,
+    };
+    if kind_mask != 0 && cfg!(not(feature = "ast")) {
+        return Err(Failure::invalid(
+            "grep `kind` filter requires the `ast` feature (disabled in this build)",
+        ));
+    }
     let literal = if a.fixed_strings && !a.case_insensitive && jump_safe {
         Some(memmem::Finder::new(pattern.as_bytes()).into_owned())
     } else {
@@ -163,6 +179,7 @@ pub(super) fn compile_grep_spec(
         include_symbols: a.include_symbols,
         context: a.context.map(|n| n.get() as usize).unwrap_or(0),
         max_per_file: a.max_per_file.map(|n| n.get() as usize),
+        kind_mask,
     })
 }
 
@@ -176,6 +193,7 @@ pub(super) struct GrepJob {
     pub(super) include_symbols: bool,
     pub(super) context: usize,
     pub(super) max_per_file: Option<usize>,
+    pub(super) kind_mask: u8,
     pub(super) thread_byte_budget: usize,
     pub(super) global_byte_budget: usize,
     pub(super) shared_bytes: AtomicUsize,
@@ -385,6 +403,25 @@ impl GrepThread<'_> {
             let body = text.strip_prefix('\u{feff}').unwrap_or(text);
             let rel_path = posix_rel_path(&wire_path_canonical_pre(&job.common.wire_cwd, e.path()));
             if job.files_only {
+                if job.kind_mask != 0 {
+                    let hit_lines: Vec<usize> = body
+                        .lines()
+                        .enumerate()
+                        .filter_map(|(idx, line)| {
+                            self.is_line_match(line.as_bytes()).then_some(idx + 1)
+                        })
+                        .collect();
+                    let kept = crate::outline::ast_kind::filter_lines_by_kind(
+                        e.path(),
+                        body,
+                        &hit_lines,
+                        job.kind_mask,
+                    );
+                    if kept.is_none_or(|set| set.is_empty()) {
+                        self.scratch = scratch;
+                        return WalkState::Continue;
+                    }
+                }
                 self.match_files_only(body, rel_path)
             } else {
                 let local_start = self.local.len();
@@ -395,6 +432,33 @@ impl GrepThread<'_> {
                 } else {
                     self.scan_line_by_line(body, &rel_path)
                 };
+                if job.kind_mask != 0 && self.local.len() > local_start {
+                    let hit_lines: Vec<usize> = self.local[local_start..]
+                        .iter()
+                        .filter_map(|m| m.line)
+                        .collect();
+                    let allowed = crate::outline::ast_kind::filter_lines_by_kind(
+                        e.path(),
+                        body,
+                        &hit_lines,
+                        job.kind_mask,
+                    );
+                    let mut idx = local_start;
+                    while idx < self.local.len() {
+                        let keep = allowed.as_ref().is_some_and(|set| {
+                            self.local[idx].line.is_some_and(|ln| set.contains(&ln))
+                        });
+                        if keep {
+                            idx += 1;
+                        } else {
+                            let removed = self.local.remove(idx);
+                            let cost = match_byte_cost(&removed);
+                            self.local_bytes = self.local_bytes.saturating_sub(cost);
+                            job.shared_bytes.fetch_sub(cost, Ordering::Relaxed);
+                            job.shared_matches.fetch_sub(1, Ordering::Relaxed);
+                        }
+                    }
+                }
                 if job.include_symbols
                     && self.local.len() > local_start
                     && scratch.len() <= MAX_SYMBOL_FILE_BYTES
@@ -500,6 +564,7 @@ pub(super) fn search_grep(
         include_symbols: spec.include_symbols,
         context: spec.context,
         max_per_file: spec.max_per_file,
+        kind_mask: spec.kind_mask,
         thread_byte_budget: final_budget,
         global_byte_budget,
         shared_bytes: AtomicUsize::new(0),

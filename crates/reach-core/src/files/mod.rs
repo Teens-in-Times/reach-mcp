@@ -1,6 +1,7 @@
 //! File reading, editing, snapshot caching, and parallel workspace search.
 mod cache;
 mod edit;
+pub(crate) mod git;
 mod read;
 mod search;
 #[cfg(test)]
@@ -204,6 +205,97 @@ pub struct DirOutline {
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
 }
+#[derive(Clone, Serialize, Deserialize)]
+pub struct AudioFile {
+    pub kind: String,
+    pub path: PathBuf,
+    pub mime_type: String,
+    pub bytes: usize,
+    pub sha256: String,
+    pub data: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_path: Option<String>,
+}
+impl std::fmt::Debug for AudioFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AudioFile")
+            .field("kind", &self.kind)
+            .field("path", &self.path)
+            .field("mime_type", &self.mime_type)
+            .field("bytes", &self.bytes)
+            .field("sha256", &self.sha256)
+            .field("data_len", &self.data.len())
+            .field("download_path", &self.download_path)
+            .finish()
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct BlobFile {
+    pub kind: String,
+    pub path: PathBuf,
+    pub uri: String,
+    pub mime_type: String,
+    pub bytes: usize,
+    pub sha256: String,
+    pub data: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_path: Option<String>,
+}
+impl std::fmt::Debug for BlobFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlobFile")
+            .field("kind", &self.kind)
+            .field("path", &self.path)
+            .field("uri", &self.uri)
+            .field("mime_type", &self.mime_type)
+            .field("bytes", &self.bytes)
+            .field("sha256", &self.sha256)
+            .field("data_len", &self.data.len())
+            .field("download_path", &self.download_path)
+            .finish()
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaMeta {
+    pub kind: String,
+    pub path: PathBuf,
+    pub mime_type: String,
+    pub total_bytes: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sha256_prefix: String,
+    pub hint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_path: Option<String>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub struct BinaryChunk {
+    pub path: PathBuf,
+    pub mime_type: String,
+    pub total_bytes: u64,
+    pub byte_offset: u64,
+    pub bytes: usize,
+    pub eof: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sha256_prefix: String,
+    pub data_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_path: Option<String>,
+}
+impl std::fmt::Debug for BinaryChunk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BinaryChunk")
+            .field("path", &self.path)
+            .field("mime_type", &self.mime_type)
+            .field("total_bytes", &self.total_bytes)
+            .field("byte_offset", &self.byte_offset)
+            .field("bytes", &self.bytes)
+            .field("eof", &self.eof)
+            .field("sha256_prefix", &self.sha256_prefix)
+            .field("data_base64_len", &self.data_base64.len())
+            .field("download_path", &self.download_path)
+            .finish()
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ReadEntry {
@@ -215,6 +307,10 @@ pub enum ReadEntry {
     Text(TextFile),
     Directory(Directory),
     Image(crate::image::Image),
+    Audio(AudioFile),
+    Blob(BlobFile),
+    MediaMeta(MediaMeta),
+    BinaryChunk(BinaryChunk),
     Error(PathFailure),
 }
 

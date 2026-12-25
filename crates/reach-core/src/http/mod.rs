@@ -1,4 +1,5 @@
 mod middleware;
+mod transfer;
 
 #[cfg(test)]
 pub(crate) use middleware::percent_decode_utf8;
@@ -192,24 +193,74 @@ fn spawn_progress_keepalive(
     (stop, handle)
 }
 
-fn render_cell_outcome(cell: crate::code_mode::CellOutput) -> (String, bool, Vec<ContentBlock>) {
-    let (text, raw_images) = cell.render();
-    let images: Vec<ContentBlock> = raw_images
-        .into_iter()
-        .map(|(data, mime_type)| ContentBlock::image(data, mime_type))
-        .collect();
-    let is_err = cell.is_error();
-    (text, is_err, images)
+fn render_cell_outcome(
+    cell: crate::code_mode::CellOutput,
+    telemetry: &crate::audit::Telemetry,
+) -> (String, bool, Vec<ContentBlock>) {
+    let (text, _) = cell.render();
+    let mut media = Vec::new();
+    for item in &cell.items {
+        match item {
+            crate::code_mode::OutputItem::Image {
+                data, mime_type, ..
+            } => {
+                media.push(ContentBlock::image(data.clone(), mime_type.clone()));
+            }
+            crate::code_mode::OutputItem::Audio {
+                data, mime_type, ..
+            } => {
+                telemetry.record_media_audio_emit();
+                media.push(ContentBlock::audio(data.clone(), mime_type.clone()));
+            }
+            crate::code_mode::OutputItem::ResourceBlob {
+                uri,
+                data,
+                mime_type,
+                ..
+            } => {
+                media.push(ContentBlock::resource(
+                    ResourceContents::BlobResourceContents {
+                        uri: uri.clone(),
+                        mime_type: Some(mime_type.clone()),
+                        blob: data.clone(),
+                        meta: None,
+                    },
+                ));
+            }
+            crate::code_mode::OutputItem::Text { .. } => {}
+        }
+    }
+    (text, cell.is_error(), media)
 }
 
-fn render_reply_outcome(reply: crate::results::Reply) -> (String, bool, Vec<ContentBlock>) {
-    let images: Vec<ContentBlock> = reply
+fn render_reply_outcome(
+    reply: crate::results::Reply,
+    telemetry: &crate::audit::Telemetry,
+) -> (String, bool, Vec<ContentBlock>) {
+    let mut media: Vec<ContentBlock> = reply
         .images()
         .into_iter()
         .map(|i| ContentBlock::image(i.data.clone(), i.mime_type.clone()))
         .collect();
-    let text = crate::format::reply(&reply);
-    (text, reply.execution_failed(), images)
+    if let Some(a) = reply.audio() {
+        telemetry.record_media_audio_emit();
+        media.push(ContentBlock::audio(a.data.clone(), a.mime_type.clone()));
+    }
+    if let Some(b) = reply.blob() {
+        media.push(ContentBlock::resource(
+            ResourceContents::BlobResourceContents {
+                uri: b.uri.clone(),
+                mime_type: Some(b.mime_type.clone()),
+                blob: b.data.clone(),
+                meta: None,
+            },
+        ));
+    }
+    (
+        crate::format::reply(&reply),
+        reply.execution_failed(),
+        media,
+    )
 }
 
 impl Hand {
@@ -420,7 +471,7 @@ impl ServerHandler for Hand {
             let _progress_guard = progress_stop.clone().drop_guard();
             let exec_outcome = match outer_op {
                 OuterOp::Exec { read_only, args } => tokio::select! {
-                    res = self.code_mode.execute(Arc::new(self.clone()), p.clone(), read_only, args) => res.map(render_cell_outcome),
+                    res = self.code_mode.execute(Arc::new(self.clone()), p.clone(), read_only, args) => res.map(|c| render_cell_outcome(c, self.audit.telemetry())),
                     _ = request_ct.cancelled() => Err(crate::error::Failure::new(
                         crate::error::Code::Interrupted,
                         "Request cancelled by client",
@@ -447,7 +498,7 @@ impl ServerHandler for Hand {
                     wait_ms,
                     max_output_tokens,
                 } => tokio::select! {
-                    res = self.code_mode.wait_cell(&p, &id, wait_ms, max_output_tokens) => res.map(render_cell_outcome),
+                    res = self.code_mode.wait_cell(&p, &id, wait_ms, max_output_tokens) => res.map(|c| render_cell_outcome(c, self.audit.telemetry())),
                     _ = request_ct.cancelled() => Err(crate::error::Failure::new(
                         crate::error::Code::Interrupted,
                         "Request cancelled by client",
@@ -485,7 +536,7 @@ impl ServerHandler for Hand {
                             .map(|r| {
                                 let is_pty = r.terminal.pty;
                                 let (mut text, is_error, images) =
-                                    render_reply_outcome(crate::results::Reply::ProcRead(Box::new(r)));
+                                    render_reply_outcome(crate::results::Reply::ProcRead(Box::new(r)), self.audit.telemetry());
                                 if let Some(toks) = max_output_tokens {
                                     let clamped = toks.clamp(
                                         crate::types::MIN_MAX_OUTPUT_TOKENS,
@@ -515,7 +566,7 @@ impl ServerHandler for Hand {
                     .code_mode
                     .cancel_cell(&p, &cell_id)
                     .await
-                    .map(render_cell_outcome),
+                    .map(|c| render_cell_outcome(c, self.audit.telemetry())),
                 OuterOp::CancelProc(uuid) => {
                     let scope_err = if !p.allows("ProcSend") {
                         Some("Closing a persistent process requires `exec` or `terminal` scope")
@@ -552,7 +603,7 @@ impl ServerHandler for Hand {
                                     "Retry Cancel.",
                                 )
                             })?
-                            .map(|rec| render_reply_outcome(crate::results::Reply::ProcOpen(rec)))
+                            .map(|rec| render_reply_outcome(crate::results::Reply::ProcOpen(rec), self.audit.telemetry()))
                     }
                 }
             };
@@ -597,6 +648,8 @@ pub fn router(hand: Hand, stop: CancellationToken) -> Router {
     // Host allowlist & DNS-rebinding defense (including canonical IPv6 equality, duplicate Host
     // rejection, and `@` userinfo rejection) is strictly enforced by the outer `authenticate`
     // middleware across every route before requests reach `/mcp`.
+    let hand_for_files = hand.clone();
+    let hand_for_ticket = hand.clone();
     let service: StreamableHttpService<Hand, LocalSessionManager> = StreamableHttpService::new(
         move || Ok(hand.clone()),
         Default::default(),
@@ -610,6 +663,19 @@ pub fn router(hand: Hand, stop: CancellationToken) -> Router {
     );
     Router::new()
         .nest_service("/mcp", service)
+        .route(
+            "/files",
+            get(transfer::handle_get_or_head_file)
+                .head(transfer::handle_get_or_head_file)
+                .put(transfer::handle_put_file)
+                .with_state(hand_for_files),
+        )
+        .route(
+            "/transfer/{ticket}",
+            get(transfer::handle_transfer_ticket)
+                .head(transfer::handle_transfer_ticket)
+                .with_state(hand_for_ticket),
+        )
         .route(
             "/health",
             get(|| async {

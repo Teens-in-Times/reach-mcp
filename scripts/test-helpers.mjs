@@ -1243,3 +1243,64 @@ test("emitReturnValue R2 hardening: huge sparse array fast fallback, throwing ge
     assert.match(emittedText[0], /1 invalid image\(s\) skipped during auto-emit/);
   }
 });
+
+test("v3.2.0 emitReturnValue auto-emits audio and resource blobs without leaking base64 into text", () => {
+  const emittedText = [];
+  const emittedAudio = [];
+  const emittedBlobs = [];
+  const context = vm.createContext({
+    text(v) { emittedText.push(v); return v; },
+    image() {},
+    __reach_emit_audio(arg) { emittedAudio.push(arg); return arg; },
+    __reach_emit_blob(arg) { emittedBlobs.push(arg); return arg; },
+    content() {},
+    tools: {},
+    ALL_TOOLS: [],
+    setTimeout,
+  });
+  const exports = vm.runInContext(loadConcatenatedHelpers(), context, { filename: "helpers.js" });
+
+  // Audio auto-emit
+  exports.emitReturnValue({
+    kind: "audio",
+    path: "voice.mp3",
+    mime_type: "audio/mpeg",
+    bytes: 142310,
+    sha256: "abcd1234ef567890",
+    data: "SUQzBAAAAA==",
+  });
+  assert.equal(emittedAudio.length, 1);
+  assert.equal(emittedAudio[0].mime_type, "audio/mpeg");
+  assert.equal(emittedAudio[0].data, "SUQzBAAAAA==");
+  assert.equal(emittedText.length, 1);
+  assert.match(emittedText[0], /voice\.mp3 \[audio audio\/mpeg, 142310B, sha256:abcd1234\]/);
+  assert.ok(!emittedText[0].includes("SUQzBAAAAA=="), "base64 must not appear in lean text");
+
+  // Blob auto-emit
+  exports.emitReturnValue({
+    kind: "blob",
+    path: "clip.mp4",
+    uri: "reach://file/clip.mp4",
+    mime_type: "video/mp4",
+    bytes: 2048,
+    sha256: "9988776655443322",
+    data: "AAAAIGZ0eXA=",
+  });
+  assert.equal(emittedBlobs.length, 1);
+  assert.equal(emittedBlobs[0].uri, "reach://file/clip.mp4");
+  assert.equal(emittedBlobs[0].mime_type, "video/mp4");
+  assert.equal(emittedText.length, 2);
+  assert.match(emittedText[1], /clip\.mp4 \[blob video\/mp4, 2048B, sha256:99887766\]/);
+  assert.ok(!emittedText[1].includes("AAAAIGZ0eXA="), "blob base64 must not appear in lean text");
+
+  // data_omitted skips audio emit
+  exports.emitReturnValue({
+    kind: "audio",
+    path: "big.mp3",
+    mime_type: "audio/mpeg",
+    bytes: 9999999,
+    data_omitted: true,
+    data: "SHOULD_NOT_EMIT",
+  });
+  assert.equal(emittedAudio.length, 1);
+});

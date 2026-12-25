@@ -72,6 +72,8 @@ pub fn reply(reply: &Reply) -> String {
         Reply::ProcRead(r) => render_proc_read(r),
         Reply::ProcSend(r) => render_proc_send(r),
         Reply::Info(i) => render_info(i),
+        Reply::Transfer(t) => render_transfer(t),
+        Reply::Git(g) => render_git(g),
         Reply::Recover(r) => render_recovery(r),
         Reply::Write(m)
         | Reply::Edit(m)
@@ -308,6 +310,83 @@ fn render_recovery(r: &RecoveryReply) -> String {
     match r {
         RecoveryReply::Inspection(i) => render_inspection(i),
         RecoveryReply::Mutation(m) => render_mutation(m),
+    }
+}
+
+fn render_transfer(t: &crate::results::TransferReply) -> String {
+    let mut parts = vec![format!("transfer:{}", t.action)];
+    if let Some(ref dl) = t.download_path {
+        parts.push(format!("download_path={dl}"));
+    }
+    if let Some(ref url) = t.url_path {
+        parts.push(format!("url_path={url}"));
+    }
+    if let Some(ref mime) = t.mime_type {
+        parts.push(format!("mime={mime}"));
+    }
+    if let Some(b) = t.bytes {
+        parts.push(format!("bytes={b}"));
+    }
+    if let Some(ttl) = t.expires_in_s {
+        parts.push(format!("expires_in_s={ttl}"));
+    }
+    if let Some(rev) = t.revoked {
+        parts.push(format!("revoked={rev}"));
+    }
+    parts.join(" ")
+}
+
+fn render_git(g: &crate::files::git::GitReply) -> String {
+    use crate::files::git::GitReply;
+    match g {
+        GitReply::Status(s) => format!(
+            "git status ({}) branch={} clean={} staged={} unstaged={} untracked={}{}",
+            s.repo,
+            s.branch,
+            s.clean,
+            s.staged.len(),
+            s.unstaged.len(),
+            s.untracked.len(),
+            if s.truncated { " [truncated]" } else { "" }
+        ),
+        GitReply::Diff(d) => format!(
+            "git diff ({}) files={} +{}/-{}{}
+{}",
+            d.repo,
+            d.files,
+            d.insertions,
+            d.deletions,
+            if d.truncated { " [truncated]" } else { "" },
+            d.diff
+        ),
+        GitReply::Log(l) => {
+            let mut out = format!(
+                "git log ({}) {} commits{}",
+                l.repo,
+                l.commits.len(),
+                if l.truncated { " [truncated]" } else { "" }
+            );
+            for c in &l.commits {
+                let _ = write!(out, "\n{} {} {} {}", c.hash, c.date, c.author, c.subject);
+            }
+            out
+        }
+        GitReply::Blame(b) => {
+            let mut out = format!(
+                "git blame {} ({} spans{})",
+                b.path,
+                b.spans.len(),
+                if b.truncated { ", truncated" } else { "" }
+            );
+            for s in &b.spans {
+                let _ = write!(
+                    out,
+                    "\nL{}-{} {} {}",
+                    s.start_line, s.end_line, s.hash, s.author
+                );
+            }
+            out
+        }
     }
 }
 

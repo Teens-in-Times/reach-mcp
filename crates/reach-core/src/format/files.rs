@@ -164,6 +164,80 @@ pub(super) fn render_read_entry(out: &mut String, entry: &ReadEntry) {
         ReadEntry::Image(i) => {
             let _ = writeln!(out, "{}", render_image(i));
         }
+        ReadEntry::Audio(a) => {
+            let sha = crate::changes::short_hash(&a.sha256);
+            let ticket = a
+                .download_path
+                .as_deref()
+                .map(|p| format!(", ticket:{p}"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "{} [audio {}, {}B, sha256:{sha}{ticket}]",
+                display_path(&a.path),
+                a.mime_type,
+                a.bytes
+            );
+        }
+        ReadEntry::Blob(b) => {
+            let sha = crate::changes::short_hash(&b.sha256);
+            let ticket = b
+                .download_path
+                .as_deref()
+                .map(|p| format!(", ticket:{p}"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "{} [blob {}, {}B, sha256:{sha}{ticket}]",
+                display_path(&b.path),
+                b.mime_type,
+                b.bytes
+            );
+        }
+        ReadEntry::MediaMeta(m) => {
+            let sha = if m.sha256_prefix.is_empty() {
+                String::new()
+            } else {
+                format!(", sha256:{}", m.sha256_prefix)
+            };
+            let ticket = m
+                .download_path
+                .as_deref()
+                .map(|p| format!(", ticket:{p}"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "{} [{} {}, {}B{sha}{ticket}]
+{}",
+                display_path(&m.path),
+                m.kind,
+                m.mime_type,
+                m.total_bytes,
+                m.hint
+            );
+        }
+        ReadEntry::BinaryChunk(c) => {
+            let sha = if c.sha256_prefix.is_empty() {
+                String::new()
+            } else {
+                format!(", sha256:{}", c.sha256_prefix)
+            };
+            let eof = if c.eof { ", eof" } else { "" };
+            let ticket = c
+                .download_path
+                .as_deref()
+                .map(|p| format!(", ticket:{p}"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "{} [binary_chunk {}, {}+{}/{}B{eof}{sha}{ticket}]",
+                display_path(&c.path),
+                c.mime_type,
+                c.byte_offset,
+                c.bytes,
+                c.total_bytes
+            );
+        }
         ReadEntry::Error(e) => {
             let _ = writeln!(
                 out,

@@ -245,6 +245,7 @@ impl CellOutput {
                 } => {
                     images.push((data.clone(), mime_type.clone()));
                 }
+                common::OutputItem::Audio { .. } | common::OutputItem::ResourceBlob { .. } => {}
             }
         }
         if self.status == CellStatus::Yielded

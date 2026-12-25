@@ -186,17 +186,17 @@ impl CellHostState {
         if self.exit_requested {
             return;
         }
-        let OutputItem::Image { ref data, .. } = item else {
+        let Some(data_len) = item.media_b64_len() else {
             return;
         };
         if self.emitted_images >= MAX_CELL_IMAGES
-            || self.emitted_image_bytes + data.len() > MAX_CELL_IMAGE_B64_BYTES
+            || self.emitted_image_bytes + data_len > MAX_CELL_IMAGE_B64_BYTES
         {
             self.mark_truncated();
             return;
         }
         self.emitted_images += 1;
-        self.emitted_image_bytes += data.len();
+        self.emitted_image_bytes += data_len;
         self.event_sink.send(RuntimeEvent::Output(item));
     }
 

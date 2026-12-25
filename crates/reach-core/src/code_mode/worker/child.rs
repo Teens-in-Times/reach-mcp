@@ -249,6 +249,28 @@ fn runtime_event_to_worker_msg(cell_seq: u64, ev: RuntimeEvent) -> WorkerMsg {
             mime_type,
             bytes,
         },
+        RuntimeEvent::Output(OutputItem::Audio {
+            data,
+            mime_type,
+            bytes,
+        }) => WorkerMsg::OutputAudio {
+            cell_seq,
+            data,
+            mime_type,
+            bytes,
+        },
+        RuntimeEvent::Output(OutputItem::ResourceBlob {
+            uri,
+            data,
+            mime_type,
+            bytes,
+        }) => WorkerMsg::OutputBlob {
+            cell_seq,
+            uri,
+            data,
+            mime_type,
+            bytes,
+        },
         RuntimeEvent::OutputTruncated => WorkerMsg::OutputTruncated { cell_seq },
         RuntimeEvent::YieldRequested => WorkerMsg::YieldRequested { cell_seq },
         RuntimeEvent::ToolCall {

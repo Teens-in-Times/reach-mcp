@@ -89,6 +89,10 @@ pub(crate) struct ErgonomicsStats {
     pub sandbox_tips_emitted: u64,
     pub dedent_edit_hits: u64,
     pub edit_not_found_count: u64,
+    pub media_audio_emits: u64,
+    pub transfer_downloads: u64,
+    pub git_calls: u64,
+    pub shell_compact_bytes_saved: u64,
 }
 
 #[derive(Default)]
@@ -113,6 +117,10 @@ struct AtomicCounters {
     sandbox_tips_emitted: AtomicU64,
     dedent_edit_hits: AtomicU64,
     edit_not_found_count: AtomicU64,
+    media_audio_emits: AtomicU64,
+    transfer_downloads: AtomicU64,
+    git_calls: AtomicU64,
+    shell_compact_bytes_saved: AtomicU64,
 }
 
 impl AtomicCounters {
@@ -138,6 +146,10 @@ impl AtomicCounters {
             sandbox_tips_emitted: self.sandbox_tips_emitted.load(Ordering::Relaxed),
             dedent_edit_hits: self.dedent_edit_hits.load(Ordering::Relaxed),
             edit_not_found_count: self.edit_not_found_count.load(Ordering::Relaxed),
+            media_audio_emits: self.media_audio_emits.load(Ordering::Relaxed),
+            transfer_downloads: self.transfer_downloads.load(Ordering::Relaxed),
+            git_calls: self.git_calls.load(Ordering::Relaxed),
+            shell_compact_bytes_saved: self.shell_compact_bytes_saved.load(Ordering::Relaxed),
         };
         (code_mode, ergonomics)
     }
@@ -161,6 +173,10 @@ impl AtomicCounters {
         self.sandbox_tips_emitted.store(0, Ordering::Relaxed);
         self.dedent_edit_hits.store(0, Ordering::Relaxed);
         self.edit_not_found_count.store(0, Ordering::Relaxed);
+        self.media_audio_emits.store(0, Ordering::Relaxed);
+        self.transfer_downloads.store(0, Ordering::Relaxed);
+        self.git_calls.store(0, Ordering::Relaxed);
+        self.shell_compact_bytes_saved.store(0, Ordering::Relaxed);
     }
 }
 
@@ -478,6 +494,28 @@ impl Telemetry {
         self.counters
             .edit_not_found_count
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_media_audio_emit(&self) {
+        self.counters
+            .media_audio_emits
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_transfer_download(&self) {
+        self.counters
+            .transfer_downloads
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_git_call(&self) {
+        self.counters.git_calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_shell_compact_bytes_saved(&self, bytes: u64) {
+        self.counters
+            .shell_compact_bytes_saved
+            .fetch_add(bytes, Ordering::Relaxed);
     }
 
     pub(crate) fn snapshot(&self) -> TelemetrySnapshot {

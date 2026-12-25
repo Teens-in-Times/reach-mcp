@@ -26,6 +26,15 @@ pub(crate) const MAX_SINGLE_IMAGE_B64_BYTES: usize = 11 * 1024 * 1024; // ~8 MiB
 pub(crate) const MAX_ERROR_TEXT_BYTES: usize = 16 * 1024;
 pub(crate) const ALLOWED_IMAGE_MIMES: &[&str] =
     &["image/png", "image/jpeg", "image/gif", "image/webp"];
+pub(crate) const ALLOWED_AUDIO_MIMES: &[&str] = &[
+    "audio/mpeg",
+    "audio/wav",
+    "audio/ogg",
+    "audio/flac",
+    "audio/mp4",
+    "audio/aac",
+    "audio/webm",
+];
 
 pub(crate) fn empty_raw_object() -> Box<RawValue> {
     RawValue::from_string("{}".to_string()).expect("empty object json")
@@ -126,15 +135,11 @@ pub(crate) fn validate_inputs<'a>(
     Ok(())
 }
 
-pub(crate) fn validate_image_item(mime: &str, data: &str) -> Result<OutputItem, String> {
-    let mime_lower = mime.trim().to_ascii_lowercase();
-    if !ALLOWED_IMAGE_MIMES.contains(&mime_lower.as_str()) {
-        return Err(format!(
-            "unsupported image MIME `{mime}` (allowed: png, jpeg, gif, webp)"
-        ));
-    }
+fn validate_base64_8mib(label: &str, data: &str) -> Result<usize, String> {
     if data.is_empty() || data.len() > MAX_SINGLE_IMAGE_B64_BYTES {
-        return Err("image() payload must be non-empty and <= 8 MiB decoded".to_string());
+        return Err(format!(
+            "{label} payload must be non-empty and <= 8 MiB decoded"
+        ));
     }
     let mut decoded_len = 0usize;
     let mut scratch = [0u8; 3072];
@@ -143,17 +148,77 @@ pub(crate) fn validate_image_item(mime: &str, data: &str) -> Result<OutputItem, 
     let total_chunks = chunks.len();
     for (idx, chunk) in chunks.enumerate() {
         if idx + 1 < total_chunks && chunk.ends_with(b"=") {
-            return Err("image() payload is not valid base64".to_string());
+            return Err(format!("{label} payload is not valid base64"));
         }
         let n = base64::engine::general_purpose::STANDARD
             .decode_slice(chunk, &mut scratch)
-            .map_err(|_| "image() payload is not valid base64".to_string())?;
+            .map_err(|_| format!("{label} payload is not valid base64"))?;
         decoded_len += n;
         if decoded_len > 8 * 1024 * 1024 {
-            return Err("image() payload exceeds 8 MiB decoded".to_string());
+            return Err(format!("{label} payload exceeds 8 MiB decoded"));
         }
     }
+    Ok(decoded_len)
+}
+
+pub(crate) fn validate_image_item(mime: &str, data: &str) -> Result<OutputItem, String> {
+    let mime_lower = mime.trim().to_ascii_lowercase();
+    if !ALLOWED_IMAGE_MIMES.contains(&mime_lower.as_str()) {
+        return Err(format!(
+            "unsupported image MIME `{mime}` (allowed: png, jpeg, gif, webp)"
+        ));
+    }
+    let decoded_len = validate_base64_8mib("image()", data)?;
     Ok(OutputItem::Image {
+        data: data.to_string(),
+        mime_type: mime_lower,
+        bytes: decoded_len,
+    })
+}
+
+pub(crate) fn validate_audio_item(mime: &str, data: &str) -> Result<OutputItem, String> {
+    let mime_lower = mime.trim().to_ascii_lowercase();
+    if !ALLOWED_AUDIO_MIMES.contains(&mime_lower.as_str()) {
+        return Err(format!(
+            "unsupported audio MIME `{mime}` (allowed: mpeg, wav, ogg, flac, mp4, aac, webm)"
+        ));
+    }
+    let decoded_len = validate_base64_8mib("audio", data)?;
+    Ok(OutputItem::Audio {
+        data: data.to_string(),
+        mime_type: mime_lower,
+        bytes: decoded_len,
+    })
+}
+
+pub(crate) fn validate_blob_item(uri: &str, mime: &str, data: &str) -> Result<OutputItem, String> {
+    let clean_uri = uri.trim();
+    if clean_uri.is_empty() || clean_uri.len() > 2048 {
+        return Err("blob resource requires a non-empty `uri` <= 2048 bytes".to_string());
+    }
+    let mime_lower = mime.trim().to_ascii_lowercase();
+    let is_rfc6838_part = |part: &str| {
+        !part.is_empty()
+            && part.len() <= 64
+            && part.as_bytes()[0].is_ascii_alphanumeric()
+            && part.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(
+                        b,
+                        b'!' | b'#' | b'$' | b'&' | b'-' | b'^' | b'_' | b'.' | b'+'
+                    )
+            })
+    };
+    let valid_mime = mime_lower.len() <= 128
+        && mime_lower
+            .split_once('/')
+            .is_some_and(|(t, s)| !s.contains('/') && is_rfc6838_part(t) && is_rfc6838_part(s));
+    if !valid_mime {
+        return Err(format!("invalid blob MIME `{mime}`"));
+    }
+    let decoded_len = validate_base64_8mib("blob", data)?;
+    Ok(OutputItem::ResourceBlob {
+        uri: clean_uri.to_string(),
         data: data.to_string(),
         mime_type: mime_lower,
         bytes: decoded_len,

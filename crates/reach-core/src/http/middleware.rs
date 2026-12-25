@@ -436,6 +436,30 @@ pub(super) async fn authenticate(
         return reject(StatusCode::FORBIDDEN, "Invalid local host", None);
     }
     let ip = client_ip(&request);
+    let req_path = request.uri().path();
+    let is_transfer_ticket = req_path
+        .strip_prefix("/transfer/")
+        .is_some_and(|s| !s.is_empty() && !s.contains('/'));
+    let is_files_route = req_path == "/files";
+    if (is_transfer_ticket || is_files_route)
+        && super::transfer::has_forbidden_token_query(request.uri())
+    {
+        return reject(
+            StatusCode::BAD_REQUEST,
+            "Credentials must not be passed in URL query parameters",
+            None,
+        );
+    }
+    if is_transfer_ticket {
+        if let Some(retry_after) = check_unauth_rate_limit(&guard, ip) {
+            return reject(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many transfer requests",
+                Some(retry_after),
+            );
+        }
+        return next.run(request).await;
+    }
     let token = request
         .headers()
         .get(header::AUTHORIZATION)

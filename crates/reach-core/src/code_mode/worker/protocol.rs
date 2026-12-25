@@ -102,6 +102,19 @@ pub(super) enum WorkerMsg {
         mime_type: String,
         bytes: usize,
     },
+    OutputAudio {
+        cell_seq: u64,
+        data: String,
+        mime_type: String,
+        bytes: usize,
+    },
+    OutputBlob {
+        cell_seq: u64,
+        uri: String,
+        data: String,
+        mime_type: String,
+        bytes: usize,
+    },
     OutputTruncated {
         cell_seq: u64,
     },
@@ -137,6 +150,8 @@ impl WorkerMsg {
             Self::OutputBatch { cell_seq, .. }
             | Self::OutputText { cell_seq, .. }
             | Self::OutputImage { cell_seq, .. }
+            | Self::OutputAudio { cell_seq, .. }
+            | Self::OutputBlob { cell_seq, .. }
             | Self::OutputTruncated { cell_seq }
             | Self::YieldRequested { cell_seq }
             | Self::ToolCall { cell_seq, .. }

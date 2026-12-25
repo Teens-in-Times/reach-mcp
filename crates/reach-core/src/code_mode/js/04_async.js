@@ -27,6 +27,18 @@
     );
   }
 
+  function isSupportedAudioMime(mime) {
+    return (
+      mime === "audio/mpeg" ||
+      mime === "audio/wav" ||
+      mime === "audio/ogg" ||
+      mime === "audio/flac" ||
+      mime === "audio/mp4" ||
+      mime === "audio/aac" ||
+      mime === "audio/webm"
+    );
+  }
+
   function snapshotAutoImage(v) {
     if (!v || typeof v !== "object") return null;
     try {
@@ -34,12 +46,27 @@
       const rawMime = own(v, "mime_type");
       if (typeof rawMime !== "string") return null;
       const mime = apply(strToLowerCase, apply(strTrim, rawMime, []), []);
-      if (!isSupportedImageMime(mime)) return null;
       const rawData = own(v, "data");
       if (typeof rawData !== "string" || apply(strTrim, rawData, []).length === 0) return null;
       const rawPath = own(v, "path");
       const path = typeof rawPath === "string" && rawPath.length > 0 ? rawPath : "";
-      return setPrototypeOf({ el: v, data: rawData, mime_type: mime, path }, null);
+      const rawBytes = own(v, "bytes");
+      const bytes = typeof rawBytes === "number" && rawBytes >= 0 ? rawBytes : -1;
+      const rawSha = own(v, "sha256");
+      const sha8 = typeof rawSha === "string" && rawSha.length > 0 ? apply(strSlice, rawSha, [0, 8]) : "";
+      const rawKind = own(v, "kind");
+      if (rawKind === "blob") {
+        const rawUri = own(v, "uri");
+        const uri = typeof rawUri === "string" && rawUri.length > 0 ? rawUri : (path ? `file://${path}` : "reach://blob");
+        return setPrototypeOf({ el: v, media_kind: "blob", data: rawData, mime_type: mime, path, uri, bytes, sha8 }, null);
+      }
+      if (isSupportedImageMime(mime)) {
+        return setPrototypeOf({ el: v, media_kind: "image", data: rawData, mime_type: mime, path, uri: "", bytes, sha8 }, null);
+      }
+      if (rawKind === "audio" && isSupportedAudioMime(mime)) {
+        return setPrototypeOf({ el: v, media_kind: "audio", data: rawData, mime_type: mime, path, uri: "", bytes, sha8 }, null);
+      }
+      return null;
     } catch {
       return null;
     }
@@ -58,7 +85,14 @@
     }
     const path = own(snap, "path");
     const mime = own(snap, "mime_type");
-    return (path.length > 0 ? path + " " : "") + `[image ${mime}]`;
+    const mk = own(snap, "media_kind") || "image";
+    const bytes = own(snap, "bytes");
+    const sha8 = own(snap, "sha8");
+    const parts = newArr();
+    pushNull(parts, `${mk} ${mime}`);
+    if (typeof bytes === "number" && bytes >= 0) pushNull(parts, `${bytes}B`);
+    if (typeof sha8 === "string" && sha8.length > 0) pushNull(parts, `sha256:${sha8}`);
+    return (path.length > 0 ? path + " " : "") + `[${apply(arrJoin, parts, [", "])}]`;
   }
 
   function emitReturnValue(value) {
@@ -117,12 +151,13 @@
         continue;
       }
       const snap = own(imgs, i);
-      const payload = setPrototypeOf(
-        { data: own(snap, "data"), mime_type: own(snap, "mime_type") },
-        null,
-      );
+      const mk = own(snap, "media_kind");
+      const payload = mk === "blob"
+        ? setPrototypeOf({ uri: own(snap, "uri"), data: own(snap, "data"), mime_type: own(snap, "mime_type") }, null)
+        : setPrototypeOf({ data: own(snap, "data"), mime_type: own(snap, "mime_type") }, null);
+      const emitter = mk === "audio" ? emitAudio : (mk === "blob" ? emitBlob : emitImage);
       try {
-        apply(emitImage, undefined, [payload]);
+        apply(emitter, undefined, [payload]);
         emitted++;
       } catch (e) {
         let msg = "limit reached";

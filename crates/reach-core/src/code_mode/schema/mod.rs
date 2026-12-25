@@ -102,6 +102,8 @@ fn cold_summary(op_name: &str) -> Option<&'static str> {
         OperationKind::ApplyPatch => Some("apply_patch"),
         OperationKind::Recover => Some("recover (undo commit)"),
         OperationKind::Info => Some("info (env/scopes/PTY)"),
+        OperationKind::Transfer => Some("transfer"),
+        OperationKind::Git => Some("git"),
         _ => None,
     }
 }
@@ -132,6 +134,12 @@ fn return_ts_type(kind: OperationKind) -> &'static str {
         }
         OperationKind::Info => {
             "{server:string;version:string;os:string;shell:string;available_shells:string[];default_cwd:string;path_mode:string;roots:string[];denied_paths?:string[];prompt_mode:string;tool_surface:string;host_label?:string;principal:string;scopes:string[];js_engine:string;stateless_http:boolean;pty:boolean;terminal_backend:{available:boolean;implementation:string;alternate_screen:boolean;process_tree_owned_before_start:boolean;error?:string}}"
+        }
+        OperationKind::Transfer => {
+            "{action:string;ticket?:string;download_path?:string;url_path?:string;expires_in_s?:number;mime_type?:string;bytes?:number;revoked?:boolean}"
+        }
+        OperationKind::Git => {
+            "{action:string;repo:string;branch?:string;clean?:boolean;staged?:{status:string;path:string}[]|boolean;unstaged?:{status:string;path:string}[];untracked?:string[];unmerged?:{status:string;path:string}[];unified?:number;diff?:string;commits?:{hash:string;author:string;date:string;subject:string}[];spans?:{start_line:number;end_line:number;hash:string;author:string;date:string}[];truncated?:boolean}"
         }
     }
 }

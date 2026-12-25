@@ -7,6 +7,8 @@ pub(super) fn clean_paths(kind: OperationKind, map: &mut Map<String, Value>) {
         OperationKind::Read
         | OperationKind::Glob
         | OperationKind::Grep
+        | OperationKind::Transfer
+        | OperationKind::Git
         | OperationKind::Write
         | OperationKind::Delete => {
             clean_path_field(map, "path");

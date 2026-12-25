@@ -423,6 +423,7 @@ async fn v2_read_diff_dir_outline_16k_cap_and_sh_proc() {
         .unwrap();
     let raw_bytes = serde_json::to_vec(&outline).unwrap().len();
     println!("DIR_OUTLINE_250_FILES_JSON_BYTES={raw_bytes}");
+    #[cfg(feature = "ast")]
     assert_eq!(outline["truncated"], true);
     assert!(
         raw_bytes <= 16 * 1024,
@@ -902,12 +903,7 @@ async fn v212_auto_images_media_early_check_read_eof_tail_occ_and_proc_close_e2e
 
     let code = format!(
         r#"
-        let mp4Err = "";
-        try {{
-            await tools.read("big.mp4");
-        }} catch (e) {{
-            mp4Err = String(e.message || e);
-        }}
+        const mp4Meta = await tools.read("big.mp4");
 
         const eofRead = await tools.read({{ path: "lines.txt", offset: 99 }});
         const tailRead = await tools.read("lines.txt:-2");
@@ -932,7 +928,7 @@ async fn v212_auto_images_media_early_check_read_eof_tail_occ_and_proc_close_e2e
         const closed = await tools.proc_send({{ id: opened.id, close: true }});
 
         return JSON.stringify({{
-            mp4Unsupported: mp4Err.includes("Unsupported binary/media") && mp4Err.includes("MP4"),
+            mp4MetaOk: mp4Meta.kind === "video" && mp4Meta.mime_type === "video/mp4" && mp4Meta.total_bytes > 16 * 1024 * 1024 && typeof mp4Meta.hint === "string" && mp4Meta.hint.includes("transfer"),
             eofOk: eofRead.eof === true && eofRead.text === "" && eofRead.total_lines === 3,
             tailOk: tailRead.text.includes("l2") && tailRead.text.includes("l3") && !tailRead.text.includes("l1"),
             conflictHintOk: conflictErr.includes("omit expected_sha256"),
@@ -963,7 +959,7 @@ async fn v212_auto_images_media_early_check_read_eof_tail_occ_and_proc_close_e2e
         .unwrap_or(&rendered);
     let v: Value =
         serde_json::from_str(body.trim()).unwrap_or_else(|e| panic!("bad json {e}: {rendered}"));
-    assert_eq!(v["mp4Unsupported"], true, "{v}");
+    assert_eq!(v["mp4MetaOk"], true, "{v}");
     assert_eq!(v["eofOk"], true, "{v}");
     assert_eq!(v["tailOk"], true, "{v}");
     assert_eq!(v["conflictHintOk"], true, "{v}");

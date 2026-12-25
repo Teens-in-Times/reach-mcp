@@ -2,9 +2,9 @@ use super::super::{
     CachedSnapshot, Encoding, FileStamp, LineEndings, MetadataFile, ReadEntry, SnapshotCache,
     TextFile, UnchangedFile,
 };
+use super::media::{read_non_text_media_from_bytes, read_non_text_media_from_reader};
 use super::views::{
-    detect_unsupported_media_or_binary, is_likely_image, is_valid_utf8_no_nul,
-    load_image_with_budget, try_build_cached_diff, unsupported_media_error,
+    is_likely_image, is_valid_utf8_no_nul, load_image_with_budget, try_build_cached_diff,
 };
 use super::{
     CacheCtx, FileSliceOpts, ReadBudgets, batch_image_budget_reached, lookup_fresh_snapshot,
@@ -320,11 +320,11 @@ struct StreamStats {
 }
 
 fn scan_large_stream(
-    reader: BufReader<fs::File>,
+    reader: &mut BufReader<fs::File>,
     slice: FileSliceOpts<'_>,
     output_budget: usize,
 ) -> Result<StreamStats> {
-    let mut reader = reader.take(changes::MAX_FILE as u64 + 1);
+    let mut reader = std::io::Read::by_ref(reader).take(changes::MAX_FILE as u64 + 1);
     let mut hasher = Sha256::new();
     let mut raw_line = Vec::with_capacity(256);
     let mut total_bytes = 0usize;
@@ -427,27 +427,34 @@ fn read_large_file_streaming(
     {
         return Ok(img);
     }
+    let peek_head: Vec<u8> = if !slice.metadata_only {
+        let peek = reader.fill_buf()?;
+        let take = peek.len().min(4096);
+        peek[..take].to_vec()
+    } else {
+        Vec::new()
+    };
     if meta_len > changes::MAX_FILE as u64 {
-        if !slice.metadata_only {
-            let peek = reader.fill_buf()?;
-            if !is_valid_utf8_no_nul(peek, false)
-                && let Some(detected) = detect_unsupported_media_or_binary(peek)
-            {
-                return Err(unsupported_media_error(detected));
-            }
+        let head_512 = &peek_head[..peek_head.len().min(512)];
+        if !slice.metadata_only && !is_valid_utf8_no_nul(head_512, false) {
+            let mut inner = reader.into_inner();
+            return read_non_text_media_from_reader(path, &mut inner, meta_len, &peek_head);
         }
         return Err(Failure::invalid("File exceeds 16 MiB"));
     }
-    if !slice.metadata_only {
-        let peek = reader.fill_buf()?;
-        if !is_valid_utf8_no_nul(peek, false)
-            && let Some(detected) = detect_unsupported_media_or_binary(peek)
-        {
-            return Err(unsupported_media_error(detected));
-        }
+    if !slice.metadata_only && !is_valid_utf8_no_nul(&peek_head, false) {
+        let mut inner = reader.into_inner();
+        return read_non_text_media_from_reader(path, &mut inner, meta_len, &peek_head);
     }
 
-    let mut stats = scan_large_stream(reader, slice, budgets.output)?;
+    let mut stats = match scan_large_stream(&mut reader, slice, budgets.output) {
+        Ok(s) => s,
+        Err(e) if e.code == Code::UnsupportedEncoding && !slice.metadata_only => {
+            let mut inner = reader.into_inner();
+            return read_non_text_media_from_reader(path, &mut inner, meta_len, &peek_head);
+        }
+        Err(e) => return Err(e),
+    };
 
     if slice.metadata_only {
         budgets.output = budgets.output.saturating_sub(96);
@@ -565,9 +572,9 @@ pub(super) fn read_file_streaming(
             }
             if !slice.metadata_only
                 && changes::text(&buf).is_err()
-                && let Some(detected) = detect_unsupported_media_or_binary(&buf)
+                && let Some(entry) = read_non_text_media_from_bytes(path, &buf)
             {
-                return Err(unsupported_media_error(detected));
+                return Ok(entry);
             }
             let after_stamp = file.metadata().ok().and_then(|m| meta_stamp(&m));
             let stamp = verified_non_racy_stamp(read_start, before_stamp, after_stamp);

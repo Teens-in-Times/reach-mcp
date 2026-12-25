@@ -214,6 +214,42 @@ pub(super) fn drive_cell_frames(
                             break;
                         }
                     }
+                    WorkerMsg::OutputAudio {
+                        data,
+                        mime_type,
+                        bytes,
+                        ..
+                    } => {
+                        if event_tx
+                            .send(RuntimeEvent::Output(OutputItem::Audio {
+                                data,
+                                mime_type,
+                                bytes,
+                            }))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    WorkerMsg::OutputBlob {
+                        uri,
+                        data,
+                        mime_type,
+                        bytes,
+                        ..
+                    } => {
+                        if event_tx
+                            .send(RuntimeEvent::Output(OutputItem::ResourceBlob {
+                                uri,
+                                data,
+                                mime_type,
+                                bytes,
+                            }))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                     WorkerMsg::OutputTruncated { .. } => {
                         let _ = event_tx.send(RuntimeEvent::OutputTruncated);
                     }

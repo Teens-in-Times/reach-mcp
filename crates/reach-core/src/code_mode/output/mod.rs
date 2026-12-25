@@ -107,7 +107,9 @@ impl RawSnapshot {
             .iter()
             .map(|i| match i {
                 OutputItem::Text { text } => text.len(),
-                OutputItem::Image { data, bytes, .. } => data.len().max(*bytes),
+                OutputItem::Image { data, bytes, .. }
+                | OutputItem::Audio { data, bytes, .. }
+                | OutputItem::ResourceBlob { data, bytes, .. } => data.len().max(*bytes),
             })
             .sum()
     }

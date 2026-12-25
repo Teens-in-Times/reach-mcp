@@ -41,6 +41,8 @@ impl crate::operation::Operation {
             Self::ProcSend(a) => ctx.proc_send(a).await.map(Reply::ProcSend),
             Self::Recover(a) => ctx.recover(a).await.map(Reply::Recover),
             Self::Info(a) => ctx.info(a).await.map(Reply::Info),
+            Self::Transfer(a) => ctx.transfer(a).await.map(Reply::Transfer),
+            Self::Git(a) => ctx.git(a).await.map(Reply::Git),
             Self::Write(a) => ctx.mutation(Mutation::Write(a)).await.map(Reply::Write),
             Self::Edit(a) => ctx.mutation(Mutation::Edit(a)).await.map(Reply::Edit),
             Self::ApplyPatch(a) => ctx
@@ -148,7 +150,7 @@ impl Hand {
         )
     }
 
-    pub(super) fn resolve_cwd_blocking_with_mode(
+    pub(crate) fn resolve_cwd_blocking_with_mode(
         config: &Config,
         base_policy: &BasePolicy,
         requested: Option<&Path>,

@@ -133,3 +133,4 @@ mod core_mcp;
 mod default_cwd;
 mod policy_and_isolation;
 mod surface_and_prompt;
+mod v32_transfer_media_git;

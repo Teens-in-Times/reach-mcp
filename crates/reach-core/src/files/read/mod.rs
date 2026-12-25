@@ -1,4 +1,5 @@
 mod dir;
+mod media;
 mod stream;
 mod views;
 
@@ -389,6 +390,20 @@ fn project_wire_entry(entry: &mut ReadEntry, wire_cwd: &WireCwd, orig_path: &Pat
             i.path = wire_p;
             i.sha256 = changes::wire_hash(&i.sha256).to_owned();
         }
+        ReadEntry::Audio(a) => {
+            a.path = wire_p;
+            a.sha256 = changes::wire_hash(&a.sha256).to_owned();
+        }
+        ReadEntry::Blob(b) => {
+            b.path = wire_p;
+            b.sha256 = changes::wire_hash(&b.sha256).to_owned();
+        }
+        ReadEntry::MediaMeta(m) => {
+            m.path = wire_p;
+        }
+        ReadEntry::BinaryChunk(c) => {
+            c.path = wire_p;
+        }
         ReadEntry::Error(e) => {
             e.path = wire_p;
         }
@@ -421,7 +436,29 @@ pub fn read_one_with_cache(
     let requested_symbol = inline_symbol.or(opts.symbol);
     let res = (|| -> Result<ReadEntry> {
         let canon_path = policy.check_canonical(&path)?;
+        let want_binary = a.binary
+            || a.encoding
+                .as_deref()
+                .is_some_and(|e| e.trim().eq_ignore_ascii_case("base64"));
+        if let Some(enc) = a
+            .encoding
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !enc.eq_ignore_ascii_case("base64")
+            && !enc.eq_ignore_ascii_case("utf-8")
+            && !enc.eq_ignore_ascii_case("utf8")
+        {
+            return Err(Failure::invalid(format!(
+                "unsupported encoding '{enc}'; expected 'utf-8' or 'base64'"
+            )));
+        }
         if canon_path.is_dir() {
+            if want_binary || a.emit_blob {
+                return Err(Failure::invalid(
+                    "`binary`, `encoding: \"base64\"`, and `emit_blob` cannot be used on a directory",
+                ));
+            }
             if opts.outline {
                 let outline_depth = opts.depth.unwrap_or(3);
                 return read_directory_outline(
@@ -442,6 +479,33 @@ pub fn read_one_with_cache(
                 policy,
                 &mut budgets.output,
             );
+        }
+        if (want_binary || a.emit_blob)
+            && (opts.metadata_only
+                || opts.outline
+                || opts.diff
+                || requested_symbol.is_some()
+                || matches!(spec, PathSpec::Tail(_)))
+        {
+            return Err(Failure::invalid(
+                "`binary`, `encoding: \"base64\"`, and `emit_blob` cannot be combined with `metadata_only`, `outline`, `diff`, `symbol`, or `tail`",
+            ));
+        }
+        if want_binary && a.emit_blob {
+            return Err(Failure::invalid(
+                "`binary`/`encoding: \"base64\"` and `emit_blob` are mutually exclusive",
+            ));
+        }
+        if want_binary {
+            return media::read_binary_chunk(
+                &path,
+                &canon_path,
+                a.byte_offset,
+                a.max_bytes.map(|n| n.get() as usize),
+            );
+        }
+        if a.emit_blob {
+            return media::read_inline_blob(&path, &canon_path);
         }
         if opts.metadata_only {
             return read_file_streaming(

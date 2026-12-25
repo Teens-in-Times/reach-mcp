@@ -16,9 +16,22 @@ use std::{path::Path, sync::atomic::Ordering};
 impl Context<'_> {
     pub(crate) async fn read(self, a: ReadArgs) -> Result<file_ops::ReadEntry> {
         let snapshots = self.hand.snapshots.clone();
+        let tickets = self.hand.transfer_tickets.clone();
         let req_cwd = a.cwd.clone();
         self.with_policy_cwd(req_cwd, move |cwd, policy, principal| {
-            file_ops::read_one_with_cache(cwd, &a, policy, &principal.id, Some(&snapshots))
+            let mut entry =
+                file_ops::read_one_with_cache(cwd, &a, policy, &principal.id, Some(&snapshots))?;
+            if a.download_ticket {
+                super::transfer::attach_download_ticket_if_requested(
+                    &mut entry,
+                    cwd,
+                    &a.path,
+                    policy,
+                    &tickets,
+                    &principal.credential_id,
+                );
+            }
+            Ok(entry)
         })
         .await
     }

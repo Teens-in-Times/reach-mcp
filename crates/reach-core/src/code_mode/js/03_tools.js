@@ -11,6 +11,8 @@
     "apply_patch",
     "delete",
     "rename",
+    "transfer",
+    "git",
     "shell",
     "recover",
     "proc_open",
@@ -310,7 +312,17 @@
 
       if (toolName === "read") {
         if (typeof payload === "string") {
-          payload = { path: payload };
+          const merged = setPrototypeOf({}, null);
+          const opts = args.length >= 2 ? args[1] : undefined;
+          if (opts !== null && typeof opts === "object" && !isArray(opts)) {
+            const keys = objectKeys(opts);
+            for (let i = 0; i < keys.length; i++) {
+              const k = keys[i];
+              merged[k] = opts[k];
+            }
+          }
+          merged.path = payload;
+          payload = merged;
         } else if (isArray(payload)) {
           throw new NativeTypeError(
             "tools.read(string[]) was removed in v2.0. Use Promise.all(paths.map(p => tools.read(p))).",

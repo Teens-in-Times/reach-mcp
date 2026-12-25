@@ -3,7 +3,7 @@ mod sh;
 
 pub(crate) use pwsh_pool::PwshPool;
 pub use sh::{LiveTail, LiveTailSnapshot};
-pub(crate) use sh::{ShRequest, ShRunOutcome, run_sh};
+pub(crate) use sh::{ShRequest, ShRunOutcome, compact::compact_shell_output, run_sh};
 
 #[cfg(windows)]
 use crate::config::ShellKind;

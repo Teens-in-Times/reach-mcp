@@ -37,7 +37,9 @@ struct PartialText {
 impl RetainedItem {
     fn retain(mut item: OutputItem) -> Self {
         match &mut item {
-            OutputItem::Image { data, .. } => data.shrink_to_fit(),
+            OutputItem::Image { data, .. }
+            | OutputItem::Audio { data, .. }
+            | OutputItem::ResourceBlob { data, .. } => data.shrink_to_fit(),
             OutputItem::Text { text } if text.len() > MAX_OUTPUT_BYTES => {
                 return Self::Content(item);
             }
@@ -81,7 +83,12 @@ impl RetainedItem {
         match self {
             Self::Content(OutputItem::Text { text }) => text.len(),
             Self::Partial(text) => text.bytes,
-            Self::Content(OutputItem::Image { .. }) | Self::Gap(_) => 0,
+            Self::Content(
+                OutputItem::Image { .. }
+                | OutputItem::Audio { .. }
+                | OutputItem::ResourceBlob { .. },
+            )
+            | Self::Gap(_) => 0,
         }
     }
 
@@ -92,7 +99,11 @@ impl RetainedItem {
                 loss.text_bytes = text.len() as u64;
                 loss.text_items = 1;
             }
-            Self::Content(OutputItem::Image { .. }) => loss.image_items = 1,
+            Self::Content(
+                OutputItem::Image { .. }
+                | OutputItem::Audio { .. }
+                | OutputItem::ResourceBlob { .. },
+            ) => loss.image_items = 1,
             Self::Partial(text) => {
                 loss.text_bytes = text.omitted.saturating_add(text.bytes as u64);
                 loss.text_items = u64::from(!text.continues_prefix);
@@ -166,11 +177,11 @@ struct MediaQuota {
 
 impl MediaQuota {
     fn admit(&mut self, item: &OutputItem) -> Result<(), OutputOmission> {
-        let OutputItem::Image { data, .. } = item else {
+        let Some(data_len) = item.media_b64_len() else {
             return Ok(());
         };
         if self.image_count >= common::MAX_CELL_IMAGES
-            || data.len() > common::MAX_CELL_IMAGE_B64_BYTES.saturating_sub(self.image_bytes)
+            || data_len > common::MAX_CELL_IMAGE_B64_BYTES.saturating_sub(self.image_bytes)
         {
             return Err(OutputOmission {
                 text_bytes: 0,
@@ -179,14 +190,16 @@ impl MediaQuota {
             });
         }
         self.image_count += 1;
-        self.image_bytes += data.len();
+        self.image_bytes += data_len;
         Ok(())
     }
 
     fn release_if_image(&mut self, item: &RetainedItem) {
-        if let RetainedItem::Content(OutputItem::Image { data, .. }) = item {
+        if let RetainedItem::Content(inner) = item
+            && let Some(data_len) = inner.media_b64_len()
+        {
             self.image_count = self.image_count.saturating_sub(1);
-            self.image_bytes = self.image_bytes.saturating_sub(data.len());
+            self.image_bytes = self.image_bytes.saturating_sub(data_len);
         }
     }
 }

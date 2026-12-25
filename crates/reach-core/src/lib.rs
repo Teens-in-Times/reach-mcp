@@ -14,6 +14,7 @@ pub mod http;
 pub(crate) mod image;
 pub(crate) mod jobs;
 pub(crate) mod journal;
+pub(crate) mod media;
 pub(crate) mod normalize;
 pub(crate) mod operation;
 pub(crate) mod outline;
@@ -24,6 +25,7 @@ pub(crate) mod results;
 pub(crate) mod sleep;
 pub mod terminal;
 pub(crate) mod terminal_output;
+pub(crate) mod transfer;
 pub mod types;
 pub(crate) mod util;
 #[cfg(windows)]

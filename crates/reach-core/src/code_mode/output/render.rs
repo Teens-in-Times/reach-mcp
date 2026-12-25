@@ -224,7 +224,9 @@ pub(crate) fn render_collected(
                 prev_text_needs_nl = !text.ends_with('\n');
                 placeholders.push(PlaceholderItem::Text(text));
             }
-            img @ OutputItem::Image { .. } => {
+            img @ (OutputItem::Image { .. }
+            | OutputItem::Audio { .. }
+            | OutputItem::ResourceBlob { .. }) => {
                 if kept_images.len() < MAX_RENDER_IMAGES {
                     kept_images.push(img);
                     placeholders.push(PlaceholderItem::ImageMarker);

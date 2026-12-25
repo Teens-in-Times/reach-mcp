@@ -162,7 +162,10 @@ pub(super) fn normalize_aliases(
         OperationKind::Recover => {
             apply_aliases(map, &[("id", &["source_task_id", "task_id"])], None, stats)?;
         }
-        OperationKind::Info | OperationKind::ApplyPatch => {}
+        OperationKind::Info
+        | OperationKind::ApplyPatch
+        | OperationKind::Transfer
+        | OperationKind::Git => {}
     }
     Ok(())
 }
@@ -283,6 +286,8 @@ pub(super) fn clamp_upper_bounds(
         | OperationKind::ProcOpen
         | OperationKind::Recover
         | OperationKind::Info
+        | OperationKind::Transfer
+        | OperationKind::Git
         | OperationKind::Write
         | OperationKind::Edit
         | OperationKind::ApplyPatch

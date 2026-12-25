@@ -39,7 +39,9 @@ fn fits_budget_without_mutation(raw: &output::RawSnapshot, max_tokens: usize) ->
                 }
                 prev_text_needs_nl = !text.ends_with('\n');
             }
-            common::OutputItem::Image { .. } => {
+            common::OutputItem::Image { .. }
+            | common::OutputItem::Audio { .. }
+            | common::OutputItem::ResourceBlob { .. } => {
                 images += 1;
                 if images > MAX_IMAGES_PER_RESPONSE {
                     return false;
@@ -101,7 +103,9 @@ pub(in crate::code_mode) fn items_byte_len(items: &[common::OutputItem]) -> usiz
         .iter()
         .map(|i| match i {
             common::OutputItem::Text { text } => text.len(),
-            common::OutputItem::Image { bytes, .. } => *bytes,
+            common::OutputItem::Image { bytes, .. }
+            | common::OutputItem::Audio { bytes, .. }
+            | common::OutputItem::ResourceBlob { bytes, .. } => *bytes,
         })
         .sum()
 }

@@ -85,6 +85,44 @@ v8_cb!(pub(super) image_callback(scope, args, _retval) {
     }
 });
 
+v8_cb!(pub(super) audio_callback(scope, args, _retval) {
+    let Some(obj) = (args.length() > 0).then(|| as_plain_object(args.get(0))).flatten() else {
+        return throw_error(scope, "audio emission requires { data, mime_type }");
+    };
+    let res = (|| -> Result<OutputItem, String> {
+        let data = get_v8_string_prop(scope, obj, "data", MAX_SINGLE_IMAGE_B64_BYTES)?
+            .ok_or("audio object requires non-empty `data`")?;
+        let mime = get_v8_string_prop(scope, obj, "mime_type", 128)?
+            .ok_or("audio object requires non-empty `mime_type`")?;
+        validate_audio_item(&mime, &data)
+    })();
+    match res {
+        Ok(item) => emit_image(scope, item),
+        Err(e) if !e.is_empty() => throw_error(scope, &e),
+        Err(_) => {}
+    }
+});
+
+v8_cb!(pub(super) blob_callback(scope, args, _retval) {
+    let Some(obj) = (args.length() > 0).then(|| as_plain_object(args.get(0))).flatten() else {
+        return throw_error(scope, "blob emission requires { uri, data, mime_type }");
+    };
+    let res = (|| -> Result<OutputItem, String> {
+        let uri = get_v8_string_prop(scope, obj, "uri", 2048)?
+            .ok_or("blob object requires non-empty `uri`")?;
+        let data = get_v8_string_prop(scope, obj, "data", MAX_SINGLE_IMAGE_B64_BYTES)?
+            .ok_or("blob object requires non-empty `data`")?;
+        let mime = get_v8_string_prop(scope, obj, "mime_type", 128)?
+            .ok_or("blob object requires non-empty `mime_type`")?;
+        validate_blob_item(&uri, &mime, &data)
+    })();
+    match res {
+        Ok(item) => emit_image(scope, item),
+        Err(e) if !e.is_empty() => throw_error(scope, &e),
+        Err(_) => {}
+    }
+});
+
 fn get_v8_string_prop(
     scope: &mut v8::PinScope<'_, '_>,
     obj: v8::Local<'_, v8::Object>,

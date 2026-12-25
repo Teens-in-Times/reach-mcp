@@ -145,7 +145,9 @@ impl Harness {
             .iter()
             .filter_map(|item| match item {
                 OutputItem::Text { text } => Some(text.as_str()),
-                OutputItem::Image { .. } => None,
+                OutputItem::Image { .. }
+                | OutputItem::Audio { .. }
+                | OutputItem::ResourceBlob { .. } => None,
             })
             .collect::<String>();
         serde_json::from_str(&text)

@@ -762,12 +762,16 @@ fn unsupported_media_large_and_small_files_rejected_early() {
     }
     let mp4_args: ReadArgs =
         serde_json::from_value(serde_json::json!({ "path": "clip.mp4" })).unwrap();
-    let err = read_one(d.path(), &mp4_args, &policy).unwrap_err();
-    assert_eq!(err.code, Code::UnsupportedEncoding);
+    let mp4_entry = read_one(d.path(), &mp4_args, &policy).unwrap();
     assert!(
-        err.message.contains("MP4/ISOBMFF media") && err.message.contains("PNG/JPEG/GIF/WebP"),
-        "unexpected error: {}",
-        err.message
+        matches!(
+            mp4_entry,
+            ReadEntry::MediaMeta(ref m)
+                if m.kind == "video"
+                    && m.mime_type == "video/mp4"
+                    && m.total_bytes == 17 * 1024 * 1024
+        ),
+        "unexpected mp4 entry: {mp4_entry:?}"
     );
 
     // >16 MiB plain text file still reports "File exceeds 16 MiB".
@@ -792,12 +796,14 @@ fn unsupported_media_large_and_small_files_rejected_early() {
     fs::write(&small_zip, b"PK\x03\x04\x14\x00\x00\x00\x08\x00").unwrap();
     let zip_args: ReadArgs =
         serde_json::from_value(serde_json::json!({ "path": "archive.zip" })).unwrap();
-    let err = read_one(d.path(), &zip_args, &policy).unwrap_err();
-    assert_eq!(err.code, Code::UnsupportedEncoding);
+    let zip_entry = read_one(d.path(), &zip_args, &policy).unwrap();
     assert!(
-        err.message.contains("ZIP archive"),
-        "unexpected error: {}",
-        err.message
+        matches!(
+            zip_entry,
+            ReadEntry::MediaMeta(ref m)
+                if m.kind == "binary" && m.mime_type == "application/zip"
+        ),
+        "unexpected zip entry: {zip_entry:?}"
     );
 
     // Valid PNG still reads normally.

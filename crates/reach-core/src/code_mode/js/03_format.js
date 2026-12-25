@@ -167,12 +167,55 @@
       }
       const mimeType = own(r, "mime_type");
       if (typeof mimeType === "string") {
+        const kind = own(r, "kind");
+        const shaShort = typeof rSha === "string" && rSha.length > 0 ? apply(strSlice, rSha, [0, 8]) : "";
+        const shaPref = own(r, "sha256_prefix");
+        const shaTag = shaShort || (typeof shaPref === "string" && shaPref.length > 0 ? apply(strSlice, shaPref, [0, 8]) : "");
+        const ticket = own(r, "download_path");
+        const bytes = own(r, "bytes");
+        const totalBytes = own(r, "total_bytes");
+        if (kind === "audio" && typeof own(r, "data") === "string") {
+          const meta = newArr();
+          pushNull(meta, mimeType);
+          if (typeof bytes === "number") pushNull(meta, `${bytes}B`);
+          if (shaTag) pushNull(meta, `sha256:${shaTag}`);
+          if (typeof ticket === "string" && ticket.length > 0) pushNull(meta, `ticket:${ticket}`);
+          return `${rPath} [audio ${apply(arrJoin, meta, [", "])}]`;
+        }
+        if (kind === "blob" && typeof own(r, "data") === "string") {
+          const meta = newArr();
+          pushNull(meta, mimeType);
+          if (typeof bytes === "number") pushNull(meta, `${bytes}B`);
+          if (shaTag) pushNull(meta, `sha256:${shaTag}`);
+          if (typeof ticket === "string" && ticket.length > 0) pushNull(meta, `ticket:${ticket}`);
+          return `${rPath} [blob ${apply(arrJoin, meta, [", "])}]`;
+        }
+        if (typeof own(r, "data_base64") === "string") {
+          const meta = newArr();
+          pushNull(meta, mimeType);
+          const off = own(r, "byte_offset");
+          if (typeof off === "number" && typeof bytes === "number") pushNull(meta, `${off}+${bytes}/${totalBytes}B`);
+          if (own(r, "eof") === true) pushNull(meta, "eof");
+          if (shaTag) pushNull(meta, `sha256:${shaTag}`);
+          if (typeof ticket === "string" && ticket.length > 0) pushNull(meta, `ticket:${ticket}`);
+          return `${rPath} [binary_chunk ${apply(arrJoin, meta, [", "])}]`;
+        }
+        if (kind === "audio" || kind === "video" || kind === "binary") {
+          const meta = newArr();
+          pushNull(meta, mimeType);
+          if (typeof totalBytes === "number") pushNull(meta, `${totalBytes}B`);
+          if (shaTag) pushNull(meta, `sha256:${shaTag}`);
+          if (typeof ticket === "string" && ticket.length > 0) pushNull(meta, `ticket:${ticket}`);
+          const hint = own(r, "hint");
+          const base = `${rPath} [${kind} ${apply(arrJoin, meta, [", "])}]`;
+          return typeof hint === "string" && hint.length > 0 ? `${base}
+${hint}` : base;
+        }
         const meta = newArr();
         pushNull(meta, mimeType);
         const w = own(r, "width");
         const h = own(r, "height");
         if (typeof w === "number" && typeof h === "number") pushNull(meta, `${w}x${h}`);
-        const bytes = own(r, "bytes");
         if (typeof bytes === "number") pushNull(meta, `${bytes}B`);
         if (rSha) pushNull(meta, rSha);
         if (own(r, "data_omitted") === true) pushNull(meta, "data_omitted");

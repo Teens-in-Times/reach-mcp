@@ -1,5 +1,6 @@
 //! Direct v2.0 `sh` execution: pure await up to `timeout_s`, immediate process-tree kill on
 //! cancellation, and lightweight `LiveTail` incremental delta / idle-stuck reporting.
+pub(crate) mod compact;
 mod live_tail;
 #[cfg(test)]
 mod tests;

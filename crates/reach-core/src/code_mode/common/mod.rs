@@ -18,7 +18,7 @@ use std::{
 };
 use tokio::sync::mpsc as tokio_mpsc;
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum OutputItem {
     Text {
@@ -32,6 +32,70 @@ pub enum OutputItem {
         mime_type: String,
         bytes: usize,
     },
+    Audio {
+        #[serde(default, skip_serializing)]
+        data: String,
+        mime_type: String,
+        bytes: usize,
+    },
+    ResourceBlob {
+        uri: String,
+        #[serde(default, skip_serializing)]
+        data: String,
+        mime_type: String,
+        bytes: usize,
+    },
+}
+
+impl std::fmt::Debug for OutputItem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Text { text } => f.debug_struct("Text").field("text", text).finish(),
+            Self::Image {
+                data,
+                mime_type,
+                bytes,
+            } => f
+                .debug_struct("Image")
+                .field("mime_type", mime_type)
+                .field("bytes", bytes)
+                .field("data_len", &data.len())
+                .finish(),
+            Self::Audio {
+                data,
+                mime_type,
+                bytes,
+            } => f
+                .debug_struct("Audio")
+                .field("mime_type", mime_type)
+                .field("bytes", bytes)
+                .field("data_len", &data.len())
+                .finish(),
+            Self::ResourceBlob {
+                uri,
+                data,
+                mime_type,
+                bytes,
+            } => f
+                .debug_struct("ResourceBlob")
+                .field("uri", uri)
+                .field("mime_type", mime_type)
+                .field("bytes", bytes)
+                .field("data_len", &data.len())
+                .finish(),
+        }
+    }
+}
+
+impl OutputItem {
+    pub(crate) fn media_b64_len(&self) -> Option<usize> {
+        match self {
+            Self::Text { .. } => None,
+            Self::Image { data, .. }
+            | Self::Audio { data, .. }
+            | Self::ResourceBlob { data, .. } => Some(data.len()),
+        }
+    }
 }
 
 pub(crate) type SharedRawJson = Arc<Box<RawValue>>;

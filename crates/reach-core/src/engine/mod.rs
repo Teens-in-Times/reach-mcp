@@ -4,6 +4,7 @@ mod info;
 mod recover;
 mod schedule;
 mod shell;
+mod transfer;
 
 use crate::{
     Config,
@@ -36,6 +37,7 @@ pub struct Hand {
     pub(crate) auth_cache: Arc<CachedStore>,
     pub(crate) snapshots: Arc<file_ops::SnapshotCache>,
     pub(crate) pwsh_pool: Arc<crate::process::PwshPool>,
+    pub(crate) transfer_tickets: Arc<crate::transfer::TransferTicketStore>,
 }
 
 impl Hand {
@@ -86,6 +88,7 @@ impl Hand {
             auth_cache,
             snapshots,
             pwsh_pool,
+            transfer_tickets: Arc::new(crate::transfer::TransferTicketStore::new()),
         })
     }
 

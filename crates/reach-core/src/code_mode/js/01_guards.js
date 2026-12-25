@@ -4,6 +4,10 @@
   const emitBlock = globalThis.content;
   const emitText = globalThis.text;
   const emitImage = globalThis.image;
+  const emitAudio = globalThis.__reach_emit_audio;
+  const emitBlob = globalThis.__reach_emit_blob;
+  delete globalThis.__reach_emit_audio;
+  delete globalThis.__reach_emit_blob;
   const iteratorKey = Symbol.iterator;
   const apply = Reflect.apply;
   const construct = Reflect.construct;

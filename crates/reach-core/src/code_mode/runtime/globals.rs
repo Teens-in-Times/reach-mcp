@@ -1,7 +1,8 @@
 use super::values::{
-    clear_timeout_callback, content_callback, exit_callback, image_callback, load_callback,
-    perf_now_callback, raw_json_to_v8, set_timeout_callback, store_callback, store_keys_callback,
-    text_callback, throw_error, v8_to_raw_json, value_to_error_text, yield_control_callback,
+    audio_callback, blob_callback, clear_timeout_callback, content_callback, exit_callback,
+    image_callback, load_callback, perf_now_callback, raw_json_to_v8, set_timeout_callback,
+    store_callback, store_keys_callback, text_callback, throw_error, v8_to_raw_json,
+    value_to_error_text, yield_control_callback,
 };
 use super::*;
 
@@ -88,6 +89,7 @@ pub(super) fn install_base_globals<'s>(
     }
     bind!(
         "text" => text_callback, "content" => content_callback, "image" => image_callback,
+        "__reach_emit_audio" => audio_callback, "__reach_emit_blob" => blob_callback,
         "store" => store_callback, "load" => load_callback, "store_keys" => store_keys_callback,
         "yield_control" => yield_control_callback, "exit" => exit_callback,
         "setTimeout" => set_timeout_callback, "clearTimeout" => clear_timeout_callback,
