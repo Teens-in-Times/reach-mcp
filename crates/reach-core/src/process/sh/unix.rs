@@ -129,7 +129,10 @@ pub(crate) async fn run_sh(
             match wait_res {
                 Ok(()) => owner.terminate(),
                 Err(e) => {
-                    eprintln!("reach-mcp: wait_leader_exited failed for sh: {e}; falling back to child.wait()");
+                    eprintln!(
+                        "reach-mcp: wait_leader_exited failed for sh: {e}; terminating process group before child.wait()"
+                    );
+                    owner.terminate();
                 }
             }
             let status = child.wait().await.context("Failed waiting for command")?;

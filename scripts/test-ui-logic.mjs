@@ -708,3 +708,76 @@ test("v4.1 UI upgrades: topology map, SVG gauges/charts, structured audit & leve
 
   assert.deepEqual(htmlSinks, []);
 });
+
+test("connect_editor: single-string and multi-pin array SPKI round-trip without clobbering or HTML sinks", async () => {
+  globalThis.__REACH_TEST_MODE__ = true;
+  const { document, byId, htmlSinks } = createFakeDom();
+  globalThis.document = document;
+
+  const { formatSpkiPins, parseSpkiPins, openEndpointModal } = await importWebModule("connect_editor.js");
+
+  assert.equal(formatSpkiPins("pin-a"), "pin-a");
+  assert.equal(formatSpkiPins(["pin-a", " pin-b "]), "pin-a, pin-b");
+  assert.equal(formatSpkiPins(""), "");
+  assert.equal(formatSpkiPins(null), "");
+
+  assert.equal(parseSpkiPins("pin-a"), "pin-a");
+  assert.equal(parseSpkiPins(" pin-a , "), "pin-a");
+  assert.deepEqual(parseSpkiPins("pin-a, pin-b"), ["pin-a", "pin-b"]);
+  assert.deepEqual(parseSpkiPins(["pin-a", "pin-b"]), ["pin-a", "pin-b"]);
+  assert.equal(parseSpkiPins(""), undefined);
+  assert.equal(parseSpkiPins(" , "), undefined);
+
+  const findInput = (node, name) => {
+    if (!node || typeof node !== "object") return null;
+    if (node.tagName === "INPUT" && node.getAttribute("name") === name) return node;
+    for (const child of node.children || []) {
+      const hit = findInput(child, name);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  // Multi-pin array displayed comma-separated and preserved on unmodified submit
+  let savedRelay = null;
+  openEndpointModal(
+    0,
+    {
+      kind: "relay",
+      name: "r1",
+      relay_host: "relay.example.com",
+      relay_port: 443,
+      relay_spki_sha256: ["aaa111", "bbb222"],
+      pinned_spki_sha256: "ccc333",
+    },
+    (_i, ep) => { savedRelay = ep; },
+  );
+  const relayForm = byId.get("endpoint-form");
+  const relayPinInput = findInput(relayForm, "relay_spki_sha256");
+  assert.ok(relayPinInput);
+  assert.equal(relayPinInput.value, "aaa111, bbb222");
+  relayForm.onsubmit({ preventDefault() {} });
+  assert.deepEqual(savedRelay.relay_spki_sha256, ["aaa111", "bbb222"]);
+  assert.equal(savedRelay.pinned_spki_sha256, "ccc333");
+
+  // Single pin string edited to empty is omitted; proxy still omits target
+  let savedProxy = null;
+  openEndpointModal(
+    -1,
+    {
+      kind: "proxy",
+      name: "p1",
+      listen: "127.0.0.1:42375",
+      relay_host: "relay.example.com",
+      relay_port: 443,
+      sni: "n1.internal",
+      pinned_spki_sha256: "",
+      target: "127.0.0.1:42373",
+    },
+    (_i, ep) => { savedProxy = ep; },
+  );
+  byId.get("endpoint-form").onsubmit({ preventDefault() {} });
+  assert.equal("pinned_spki_sha256" in savedProxy, false);
+  assert.equal("target" in savedProxy, false);
+  assert.deepEqual(htmlSinks, []);
+});

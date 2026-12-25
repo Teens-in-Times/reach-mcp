@@ -7,16 +7,95 @@ mod proc_windows;
 
 use crate::{
     config::SshEndpointConfig,
-    sanitize::sanitize_tunnel_error,
+    sanitize::{record_tunnel_stderr_line, sanitize_tunnel_error},
     status::{ConnectStatus, TUNNEL_STABLE_SECS, jittered_backoff, next_backoff_secs},
 };
 use anyhow::{Context, Result, ensure};
 use std::{net::SocketAddr, path::Path, time::Duration};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncRead, BufReader};
 use tokio_util::sync::CancellationToken;
 
 /// Environment variable used to pass the proxy URI to `<self> __dial` without exposing
 /// proxy credentials in OpenSSH `ProxyCommand` command-line arguments.
 pub const PROXY_ENV_VAR: &str = "REACH_CONNECT_PROXY";
+
+/// Alive-mark threshold before reporting `"connected"`. Must exceed `dialer::DIAL_TIMEOUT` (15s)
+/// so a stalled outbound dial cannot falsely flash `"connected"`.
+pub(super) const SSH_ALIVE_MARK_SECS: u64 = 16;
+
+/// Hard per-line cap for draining `ssh` stderr to prevent OOM on newline-less floods.
+pub(super) const MAX_STDERR_LINE_BYTES: usize = 4 * 1024;
+
+pub(super) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+    out: &mut Vec<u8>,
+) -> std::io::Result<usize> {
+    out.clear();
+    let mut total = 0usize;
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            return Ok(total);
+        }
+        let (consume, found_nl, payload) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true, &chunk[..pos]),
+            None => (chunk.len(), false, chunk),
+        };
+        let remaining = max_bytes.saturating_sub(out.len());
+        let to_copy = payload.len().min(remaining);
+        if to_copy > 0 {
+            out.extend_from_slice(&payload[..to_copy]);
+        }
+        total = total.saturating_add(consume);
+        reader.consume(consume);
+        if found_nl {
+            if out.last() == Some(&b'\r') {
+                out.pop();
+            }
+            return Ok(total);
+        }
+    }
+}
+
+pub(super) async fn drain_ssh_stderr<R: AsyncRead + Unpin>(stderr: R) -> (Option<String>, bool) {
+    let mut reader = BufReader::new(stderr);
+    let mut buf = Vec::with_capacity(256);
+    let mut last = None;
+    let mut saw_forward_busy = false;
+    while let Ok(n) = read_bounded_line(&mut reader, MAX_STDERR_LINE_BYTES, &mut buf).await {
+        if n == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&buf);
+        record_tunnel_stderr_line(&line, &mut last, &mut saw_forward_busy);
+    }
+    (last, saw_forward_busy)
+}
+
+fn next_sleep_and_backoff(
+    current_backoff_secs: u64,
+    elapsed: Duration,
+    forward_busy: bool,
+    fast_retries: &mut u32,
+    max_fast_retries: u32,
+) -> (u64, u64) {
+    if elapsed >= Duration::from_secs(TUNNEL_STABLE_SECS) {
+        *fast_retries = 0;
+        // Sleep 1s now AND keep the next failure backoff at 1s so the first failure
+        // after a stable reset sleeps 1s instead of immediately doubling to 2s.
+        (1, 1)
+    } else if forward_busy && *fast_retries < max_fast_retries {
+        *fast_retries += 1;
+        let sleep_secs = current_backoff_secs.min(2);
+        (sleep_secs, next_backoff_secs(sleep_secs))
+    } else {
+        (
+            current_backoff_secs,
+            next_backoff_secs(current_backoff_secs),
+        )
+    }
+}
 
 /// Build a safely quoted OpenSSH `ProxyCommand` invoking `<self_exe> __dial -- %h %p`.
 /// Rejects control characters and unsafe quoting chars; escapes `%` on Unix and rejects `%`
@@ -141,7 +220,8 @@ pub async fn run_ssh_tunnel(
         status.set("connecting", None, true);
         let started = std::time::Instant::now();
         let outcome = run_tunnel_attempt(&ssh_args, config.proxy.as_deref(), &stop, &status).await;
-        match outcome {
+        let elapsed = started.elapsed();
+        let (sleep_secs, next_backoff) = match outcome {
             Ok(Some((msg, forward_busy))) => {
                 eprintln!(
                     "[{}] SSH transport exited: {}",
@@ -149,28 +229,29 @@ pub async fn run_ssh_tunnel(
                     sanitize_tunnel_error(&msg)
                 );
                 status.set("reconnecting", Some(msg), false);
-                if started.elapsed() >= Duration::from_secs(TUNNEL_STABLE_SECS) {
-                    backoff_secs = 1;
-                    fast_retries = 0;
-                } else if forward_busy && fast_retries < MAX_FAST_FORWARD_RETRIES {
-                    fast_retries += 1;
-                    backoff_secs = backoff_secs.min(2);
-                }
+                next_sleep_and_backoff(
+                    backoff_secs,
+                    elapsed,
+                    forward_busy,
+                    &mut fast_retries,
+                    MAX_FAST_FORWARD_RETRIES,
+                )
             }
-            Ok(None) => {}
+            Ok(None) => (backoff_secs, next_backoff_secs(backoff_secs)),
             Err(msg) => {
                 eprintln!("[{}] SSH {}", config.name, sanitize_tunnel_error(&msg));
                 status.set("reconnecting", Some(msg), false);
+                (backoff_secs, next_backoff_secs(backoff_secs))
             }
-        }
+        };
         if stop.is_cancelled() {
             break;
         }
         tokio::select! {
             _ = stop.cancelled() => {}
-            _ = tokio::time::sleep(jittered_backoff(backoff_secs)) => {}
+            _ = tokio::time::sleep(jittered_backoff(sleep_secs)) => {}
         }
-        backoff_secs = next_backoff_secs(backoff_secs);
+        backoff_secs = next_backoff;
     }
     status.set("stopped", None, false);
 }
@@ -290,5 +371,63 @@ mod tests {
                 .is_err()
         );
         assert!(build_proxy_command_for_platform(Path::new(r"C:\trailing\"), true).is_err());
+    }
+
+    #[tokio::test]
+    async fn bounded_stderr_reader_caps_oversized_lines_and_continues() {
+        let mut payload = vec![b'A'; MAX_STDERR_LINE_BYTES + 2048];
+        payload.push(b'\n');
+        payload.extend_from_slice(b"second-line\r\n");
+        let mut reader = BufReader::new(std::io::Cursor::new(payload));
+        let mut buf = Vec::new();
+
+        let n1 = read_bounded_line(&mut reader, MAX_STDERR_LINE_BYTES, &mut buf)
+            .await
+            .unwrap();
+        assert_eq!(n1, MAX_STDERR_LINE_BYTES + 2048 + 1);
+        assert_eq!(buf.len(), MAX_STDERR_LINE_BYTES);
+        assert!(buf.iter().all(|&b| b == b'A'));
+
+        let n2 = read_bounded_line(&mut reader, MAX_STDERR_LINE_BYTES, &mut buf)
+            .await
+            .unwrap();
+        assert_eq!(n2, b"second-line\r\n".len());
+        assert_eq!(buf, b"second-line");
+
+        let n3 = read_bounded_line(&mut reader, MAX_STDERR_LINE_BYTES, &mut buf)
+            .await
+            .unwrap();
+        assert_eq!(n3, 0);
+    }
+
+    #[test]
+    fn backoff_reset_after_stable_window_keeps_first_retry_at_one_second() {
+        let mut fast_retries = 2;
+        // Stable tunnel drops -> sleeps 1s and leaves next backoff at 1s.
+        let (sleep1, next1) = next_sleep_and_backoff(
+            32,
+            Duration::from_secs(TUNNEL_STABLE_SECS),
+            false,
+            &mut fast_retries,
+            3,
+        );
+        assert_eq!(sleep1, 1);
+        assert_eq!(next1, 1);
+        assert_eq!(fast_retries, 0);
+
+        // First failure after the stable reset MUST still sleep 1s (not 2s), then double to 2s.
+        let (sleep2, next2) =
+            next_sleep_and_backoff(next1, Duration::from_secs(1), false, &mut fast_retries, 3);
+        assert_eq!(sleep2, 1);
+        assert_eq!(next2, 2);
+    }
+
+    #[test]
+    fn ssh_alive_mark_exceeds_dial_timeout() {
+        assert!(
+            Duration::from_secs(SSH_ALIVE_MARK_SECS) > crate::dialer::DIAL_TIMEOUT,
+            "SSH_ALIVE_MARK_SECS ({SSH_ALIVE_MARK_SECS}s) must exceed DIAL_TIMEOUT ({:?})",
+            crate::dialer::DIAL_TIMEOUT
+        );
     }
 }

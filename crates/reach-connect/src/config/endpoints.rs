@@ -13,7 +13,49 @@ use std::{net::SocketAddr, path::PathBuf};
 
 pub const DEFAULT_RELAY_PORT: u16 = 443;
 pub const DEFAULT_RELAY_MAX_STREAMS: usize = 64;
-pub const MAX_RELAY_MAX_STREAMS: usize = 4096;
+pub const MAX_RELAY_MAX_STREAMS: usize = crate::forward::MAX_YAMUX_STREAMS;
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StringOrVec {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+fn de_string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<StringOrVec>::deserialize(deserializer)? {
+        None => Ok(Vec::new()),
+        Some(StringOrVec::Single(s)) => Ok(vec![s]),
+        Some(StringOrVec::Multiple(v)) => Ok(v),
+    }
+}
+
+fn de_string_or_vec_nonempty<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match StringOrVec::deserialize(deserializer)? {
+        StringOrVec::Single(s) => Ok(vec![s]),
+        StringOrVec::Multiple(v) if !v.is_empty() => Ok(v),
+        StringOrVec::Multiple(_) => Err(serde::de::Error::custom(
+            "pinned_spki_sha256 array must not be empty",
+        )),
+    }
+}
+
+fn ser_single_or_vec<S>(pins: &[String], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    if pins.len() == 1 {
+        serializer.serialize_str(&pins[0])
+    } else {
+        pins.serialize(serializer)
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -121,6 +163,9 @@ pub struct RelayAdvanced {
     pub max_streams: usize,
     #[serde(default = "default_ws_path")]
     pub ws_path: String,
+    /// Optional per-stream yamux receive window in bytes (`262_144..=4_194_304`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yamux_window_bytes: Option<usize>,
 }
 
 impl Default for RelayAdvanced {
@@ -129,6 +174,7 @@ impl Default for RelayAdvanced {
             reload_poll_secs: DEFAULT_RELOAD_POLL_SECS,
             max_streams: DEFAULT_RELAY_MAX_STREAMS,
             ws_path: DEFAULT_WS_PATH.to_owned(),
+            yamux_window_bytes: None,
         }
     }
 }
@@ -163,8 +209,13 @@ pub struct RelayEndpointConfig {
     pub pinned_spki_sha256: Vec<String>,
     #[serde(default)]
     pub transport: RelayTransport,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub relay_spki_sha256: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "de_string_or_vec",
+        serialize_with = "ser_single_or_vec"
+    )]
+    pub relay_spki_sha256: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_ca: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -186,7 +237,11 @@ pub struct ProxyEndpointConfig {
     #[serde(default = "default_relay_port")]
     pub relay_port: u16,
     pub sni: String,
-    pub pinned_spki_sha256: String,
+    #[serde(
+        deserialize_with = "de_string_or_vec_nonempty",
+        serialize_with = "ser_single_or_vec"
+    )]
+    pub pinned_spki_sha256: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -185,6 +185,11 @@ fn stop_daemon_process(state_dir: &Path, pid: u32) -> Result<()> {
 }
 
 #[cfg(not(windows))]
+fn is_reach_process_name(base: &str, expected_name: &str) -> bool {
+    base == expected_name || base == "reach"
+}
+
+#[cfg(not(windows))]
 fn stop_daemon_process(_state_dir: &Path, pid: u32) -> Result<()> {
     let expected_name = std::env::current_exe()
         .ok()
@@ -201,9 +206,7 @@ fn stop_daemon_process(_state_dir: &Path, pid: u32) -> Result<()> {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| comm.clone());
-        let is_reach = base == expected_name
-            || base == "reach"
-            || base.starts_with("reach-")
+        let is_reach = is_reach_process_name(&base, &expected_name)
             || std::fs::read(format!("/proc/{pid}/cmdline"))
                 .ok()
                 .is_some_and(|raw| {
@@ -213,7 +216,7 @@ fn stop_daemon_process(_state_dir: &Path, pid: u32) -> Result<()> {
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    exe == expected_name || exe == "reach"
+                    is_reach_process_name(&exe, &expected_name)
                 });
         anyhow::ensure!(
             is_reach,
@@ -520,4 +523,19 @@ pub(crate) fn open_browser(url: &str) -> Result<()> {
         std::process::Command::new("xdg-open").arg(url).spawn()?;
     }
     Ok(())
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::is_reach_process_name;
+
+    #[test]
+    fn is_reach_process_name_requires_exact_match() {
+        assert!(is_reach_process_name("reach", "reach"));
+        assert!(is_reach_process_name("reach-custom", "reach-custom"));
+        assert!(is_reach_process_name("reach", "reach-custom"));
+        assert!(!is_reach_process_name("reach-other", "reach"));
+        assert!(!is_reach_process_name("reach-helper", "reach-custom"));
+        assert!(!is_reach_process_name("python3", "reach"));
+    }
 }

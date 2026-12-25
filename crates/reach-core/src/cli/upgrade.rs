@@ -167,19 +167,23 @@ fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
     fs::rename(src, dst)
 }
 
-fn move_aside_file(src: &Path, aside_root: &Path, rel: &str) -> bool {
+fn move_aside_file(src: &Path, aside_root: &Path, rel: &str) -> Result<bool> {
     if !src.exists() {
-        return false;
+        return Ok(false);
     }
     let dest = aside_root.join(rel);
     if let Some(parent) = dest.parent() {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create directory {}", parent.display()))?;
     }
-    if rename_with_retry(src, &dest).is_ok() {
-        return true;
-    }
-    let _ = fs::remove_file(src);
-    false
+    rename_with_retry(src, &dest).with_context(|| {
+        format!(
+            "Failed to move {} aside to {}",
+            src.display(),
+            dest.display()
+        )
+    })?;
+    Ok(true)
 }
 
 /// Core atomic swap transaction (staging -> single-slot `.rollback/` -> swap -> verify -> auto-rollback).
@@ -306,10 +310,12 @@ where
         let _ = stop_services();
         let failed_dir = install_dir.join(ROLLBACK_FAILED_DIR_NAME);
         let _ = fs::create_dir_all(&failed_dir);
-        for rel in &installed {
-            move_aside_file(&install_dir.join(rel), &failed_dir, rel);
-        }
         let mut restore_failures = Vec::new();
+        for rel in &installed {
+            if let Err(me) = move_aside_file(&install_dir.join(rel), &failed_dir, rel) {
+                restore_failures.push(format!("{rel}: {me}"));
+            }
+        }
         for rel in &backed_up {
             let src = rollback_dir.join(rel);
             let dst = install_dir.join(rel);
@@ -377,8 +383,15 @@ where
 
     let mut moved_aside = Vec::new();
     for rel in meta.files.iter().chain(meta.added_files.iter()) {
-        if move_aside_file(&install_dir.join(rel), &failed_dir, rel) {
-            moved_aside.push(rel.clone());
+        match move_aside_file(&install_dir.join(rel), &failed_dir, rel) {
+            Ok(true) => moved_aside.push(rel.clone()),
+            Ok(false) => {}
+            Err(e) => {
+                for m in &moved_aside {
+                    let _ = rename_with_retry(&failed_dir.join(m), &install_dir.join(m));
+                }
+                return Err(e);
+            }
         }
     }
     let mut restored = Vec::new();
@@ -893,5 +906,25 @@ mod tests {
         enc2.finish().unwrap();
         let err = archive::extract_release_archive(&fifo_tgz, &out).expect_err("must reject FIFO");
         assert!(err.to_string().contains("special device/FIFO"));
+    }
+
+    #[test]
+    fn move_aside_file_propagates_error_without_deleting_src() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src = tmp.path().join("reach");
+        fs::write(&src, b"live-binary").expect("write live binary");
+
+        let aside_root = tmp.path().join("aside");
+        let blocking_dir = aside_root.join("reach");
+        fs::create_dir_all(blocking_dir.join("nested")).expect("create non-empty blocking dir");
+
+        let err = move_aside_file(&src, &aside_root, "reach")
+            .expect_err("rename over non-empty directory must fail");
+        assert!(err.to_string().contains("Failed to move"));
+        assert_eq!(
+            fs::read(&src).expect("src must still exist"),
+            b"live-binary",
+            "move_aside_file must never delete src on rename failure"
+        );
     }
 }

@@ -20,7 +20,7 @@ use tokio_util::{
     sync::CancellationToken,
 };
 
-use crate::forward::hardened_yamux_config;
+use crate::forward::{DEFAULT_YAMUX_WINDOW_PER_STREAM, hardened_yamux_config_with_window};
 
 const MUX_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -63,7 +63,23 @@ pub fn spawn_mux_server<S>(
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    let cfg = hardened_yamux_config(max_streams);
+    spawn_mux_server_with_window(stream, max_streams, None, stop)
+}
+
+/// Spawn a server-side `yamux` connection driver with an optional per-stream receive window.
+pub fn spawn_mux_server_with_window<S>(
+    stream: S,
+    max_streams: usize,
+    yamux_window_bytes: Option<usize>,
+    stop: CancellationToken,
+) -> (MuxHandle, tokio::task::JoinHandle<()>)
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let cfg = hardened_yamux_config_with_window(
+        max_streams,
+        yamux_window_bytes.unwrap_or(DEFAULT_YAMUX_WINDOW_PER_STREAM),
+    );
     let mut conn = yamux::Connection::new(stream.compat(), cfg, yamux::Mode::Server);
     let (open_tx, mut open_rx) = mpsc::channel::<OpenRequest>(64);
     let closed = Arc::new(AtomicBool::new(false));
@@ -133,13 +149,31 @@ pub async fn drive_mux_client<S, F>(
     stream: S,
     max_streams: usize,
     stop: CancellationToken,
+    on_stream: F,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    F: FnMut(MuxStream) + Send,
+{
+    drive_mux_client_with_window(stream, max_streams, None, stop, on_stream).await
+}
+
+/// Drive a client-side `yamux` connection with an optional per-stream receive window.
+pub async fn drive_mux_client_with_window<S, F>(
+    stream: S,
+    max_streams: usize,
+    yamux_window_bytes: Option<usize>,
+    stop: CancellationToken,
     mut on_stream: F,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     F: FnMut(MuxStream) + Send,
 {
-    let cfg = hardened_yamux_config(max_streams);
+    let cfg = hardened_yamux_config_with_window(
+        max_streams,
+        yamux_window_bytes.unwrap_or(DEFAULT_YAMUX_WINDOW_PER_STREAM),
+    );
     let mut conn = yamux::Connection::new(stream.compat(), cfg, yamux::Mode::Client);
     let mut exit_err: Option<anyhow::Error> = None;
 

@@ -1,9 +1,10 @@
 //! Anti-DoS guardrails for `reach-relay`: per-IP concurrency, token-bucket rate limit,
-//! IPv4-mapped IPv6 canonicalization, bounded bucket table, and global stream semaphore.
+//! IPv4-mapped IPv6 canonicalization, IPv6 `/64` bucketing, bounded bucket table with
+//! force-prune + LRU idle eviction, pre-auth handshake cap, and global stream semaphore.
 
 use std::{
     collections::HashMap,
-    net::IpAddr,
+    net::{IpAddr, Ipv6Addr},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -11,8 +12,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const STALE_BUCKET_TTL: Duration = Duration::from_secs(120);
 const PRUNE_THRESHOLD: usize = 1024;
+const FULL_EVICT_FAIL_COOLDOWN: Duration = Duration::from_secs(1);
 const PRUNE_COOLDOWN: Duration = Duration::from_secs(1);
 const MAX_BUCKETS: usize = 65_536;
+pub const DEFAULT_MAX_PREAUTH_HANDSHAKES: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct RelayLimitsConfig {
@@ -35,7 +38,13 @@ impl Default for RelayLimitsConfig {
 
 fn canonicalize_ip(ip: IpAddr) -> IpAddr {
     match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let s = v6.segments();
+                IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+            }
+        },
         other => other,
     }
 }
@@ -44,15 +53,26 @@ struct IpBucket {
     active_conns: usize,
     tokens: f64,
     last_refill: Instant,
+    last_seen_seq: u64,
 }
 
 struct LimitsState {
     cfg: RelayLimitsConfig,
     buckets: HashMap<IpAddr, IpBucket>,
     last_prune: Instant,
+    last_full_evict_fail: Option<Instant>,
+    next_seq: u64,
+    max_buckets: usize,
 }
 
 impl LimitsState {
+    fn prune_stale(&mut self, now: Instant) {
+        self.buckets.retain(|_, b| {
+            b.active_conns > 0 || now.duration_since(b.last_refill) < STALE_BUCKET_TTL
+        });
+        self.last_prune = now;
+    }
+
     fn maybe_prune(&mut self, now: Instant) {
         if self.buckets.len() < PRUNE_THRESHOLD {
             return;
@@ -60,10 +80,45 @@ impl LimitsState {
         if now.duration_since(self.last_prune) < PRUNE_COOLDOWN {
             return;
         }
-        self.buckets.retain(|_, b| {
-            b.active_conns > 0 || now.duration_since(b.last_refill) < STALE_BUCKET_TTL
-        });
-        self.last_prune = now;
+        self.prune_stale(now);
+    }
+
+    fn make_room_for_new_ip(&mut self, now: Instant) -> bool {
+        if self.buckets.len() < self.max_buckets {
+            self.last_full_evict_fail = None;
+            return true;
+        }
+        if let Some(failed_at) = self.last_full_evict_fail
+            && now.duration_since(failed_at) < FULL_EVICT_FAIL_COOLDOWN
+        {
+            return false;
+        }
+        // Force-prune stale entries ignoring PRUNE_COOLDOWN.
+        self.prune_stale(now);
+        if self.buckets.len() < self.max_buckets {
+            self.last_full_evict_fail = None;
+            return true;
+        }
+        // Evict the oldest idle bucket (active_conns == 0) by monotonic sequence.
+        let oldest_idle = self
+            .buckets
+            .iter()
+            .filter(|(_, b)| b.active_conns == 0)
+            .min_by_key(|(_, b)| b.last_seen_seq)
+            .map(|(k, _)| *k);
+        if let Some(key) = oldest_idle {
+            self.buckets.remove(&key);
+            self.last_full_evict_fail = None;
+            return true;
+        }
+        self.last_full_evict_fail = Some(now);
+        false
+    }
+
+    fn bump_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        seq
     }
 }
 
@@ -71,6 +126,7 @@ impl LimitsState {
 pub struct RelayLimits {
     state: Arc<Mutex<LimitsState>>,
     global_streams: Arc<Semaphore>,
+    preauth_handshakes: Arc<Semaphore>,
 }
 
 pub struct IpConnPermit {
@@ -86,6 +142,9 @@ impl Drop for IpConnPermit {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(bucket) = guard.buckets.get_mut(&self.ip) {
             bucket.active_conns = bucket.active_conns.saturating_sub(1);
+            if bucket.active_conns == 0 {
+                guard.last_full_evict_fail = None;
+            }
         }
     }
 }
@@ -98,9 +157,28 @@ impl RelayLimits {
                 cfg,
                 buckets: HashMap::new(),
                 last_prune: Instant::now(),
+                last_full_evict_fail: None,
+                next_seq: 0,
+                max_buckets: MAX_BUCKETS,
             })),
             global_streams: Arc::new(Semaphore::new(max_streams)),
+            preauth_handshakes: Arc::new(Semaphore::new(DEFAULT_MAX_PREAUTH_HANDSHAKES)),
         }
+    }
+
+    /// Override the maximum concurrent unauthenticated `control_sni` handshakes.
+    pub fn with_max_preauth_handshakes(mut self, max_preauth: usize) -> Self {
+        self.preauth_handshakes = Arc::new(Semaphore::new(max_preauth.max(1)));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_max_buckets(self, max_buckets: usize) -> Self {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .max_buckets = max_buckets.max(1);
+        self
     }
 
     /// Admit an incoming TCP connection if the source IP is within rate and concurrency limits.
@@ -113,23 +191,26 @@ impl RelayLimits {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.maybe_prune(now);
 
-        if !guard.buckets.contains_key(&ip) && guard.buckets.len() >= MAX_BUCKETS {
+        if !guard.buckets.contains_key(&ip) && !guard.make_room_for_new_ip(now) {
             return None;
         }
 
         let max_conns = guard.cfg.max_conns_per_ip.max(1);
         let rate = guard.cfg.conn_rate_per_sec.max(0.1);
         let burst = guard.cfg.conn_burst.max(1.0);
+        let seq = guard.bump_seq();
 
         let bucket = guard.buckets.entry(ip).or_insert_with(|| IpBucket {
             active_conns: 0,
             tokens: burst,
             last_refill: now,
+            last_seen_seq: seq,
         });
 
         let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
         bucket.tokens = (bucket.tokens + elapsed * rate).min(burst);
         bucket.last_refill = now;
+        bucket.last_seen_seq = seq;
 
         if bucket.active_conns >= max_conns || bucket.tokens < 1.0 {
             return None;
@@ -146,5 +227,80 @@ impl RelayLimits {
     /// Acquire a global forwarding stream permit without blocking.
     pub fn try_acquire_stream(&self) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.global_streams).try_acquire_owned().ok()
+    }
+
+    /// Acquire a pre-auth `control_sni` handshake permit without blocking.
+    pub fn try_acquire_preauth(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.preauth_handshakes)
+            .try_acquire_owned()
+            .ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn ipv6_addresses_share_slash_64_bucket() {
+        let limits = RelayLimits::new(RelayLimitsConfig {
+            max_conns_per_ip: 1,
+            conn_rate_per_sec: 1.0,
+            conn_burst: 5.0,
+            max_global_streams: 4,
+        });
+        let a: IpAddr = "2001:db8:abcd:0012::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:abcd:0012:ffff:ffff:ffff:fffe".parse().unwrap();
+        let other_prefix: IpAddr = "2001:db8:abcd:0013::1".parse().unwrap();
+
+        let _p1 = limits.try_acquire_conn(a).unwrap();
+        assert!(
+            limits.try_acquire_conn(b).is_none(),
+            "same /64 prefix must share bucket"
+        );
+        let _p2 = limits.try_acquire_conn(other_prefix).unwrap();
+    }
+
+    #[test]
+    fn max_buckets_evicts_oldest_idle_instead_of_global_lockout() {
+        let limits = RelayLimits::new(RelayLimitsConfig {
+            max_conns_per_ip: 2,
+            conn_rate_per_sec: 1.0,
+            conn_burst: 5.0,
+            max_global_streams: 4,
+        })
+        .with_max_buckets(2);
+
+        let ip1 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        let ip2 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2));
+        let ip3 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3));
+
+        // ip1 is acquired and released (idle, oldest seq).
+        drop(limits.try_acquire_conn(ip1).unwrap());
+        // ip2 stays active.
+        let p2 = limits.try_acquire_conn(ip2).unwrap();
+
+        // New ip3 evicts idle ip1 instead of rejecting.
+        let _p3 = limits.try_acquire_conn(ip3).unwrap();
+
+        // Both ip2 and ip3 are active, so a 4th IP must be rejected.
+        let ip4 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 4));
+        assert!(limits.try_acquire_conn(ip4).is_none());
+
+        // Releasing ip2 allows ip4 to evict ip2.
+        drop(p2);
+        let _p4 = limits.try_acquire_conn(ip4).unwrap();
+    }
+
+    #[test]
+    fn preauth_semaphore_caps_concurrency() {
+        let limits = RelayLimits::new(RelayLimitsConfig::default()).with_max_preauth_handshakes(2);
+        let p1 = limits.try_acquire_preauth().unwrap();
+        let p2 = limits.try_acquire_preauth().unwrap();
+        assert!(limits.try_acquire_preauth().is_none());
+        drop(p1);
+        let _p3 = limits.try_acquire_preauth().unwrap();
+        drop(p2);
     }
 }

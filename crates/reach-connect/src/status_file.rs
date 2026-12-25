@@ -192,8 +192,59 @@ pub fn read_status_snapshot(path: &Path) -> Result<Option<ConnectStatusSnapshot>
         "status file '{}' exceeds {MAX_STATUS_FILE_BYTES}-byte limit",
         path.display()
     );
-    let file = fs::File::open(path)
-        .with_context(|| format!("failed to open status file '{}'", path.display()))?;
+    let file = {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        ))]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            const O_NOFOLLOW: i32 = 0x0002_0000;
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            const O_NOFOLLOW: i32 = 0x0100;
+            opts.custom_flags(O_NOFOLLOW);
+        }
+        let f = opts
+            .open(path)
+            .with_context(|| format!("failed to open status file '{}'", path.display()))?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            let fmeta = f
+                .metadata()
+                .with_context(|| format!("failed to stat status file '{}'", path.display()))?;
+            ensure!(
+                (fmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0,
+                "status file '{}' changed into a reparse point during open",
+                path.display()
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let fmeta = f.metadata().with_context(|| {
+                format!("failed to stat opened status file '{}'", path.display())
+            })?;
+            ensure!(
+                fmeta.dev() == meta.dev() && fmeta.ino() == meta.ino(),
+                "status file '{}' changed during open (possible symlink swap)",
+                path.display()
+            );
+        }
+        f
+    };
     let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
     file.take(MAX_STATUS_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -299,6 +350,29 @@ mod tests {
                 .all(|e| e.connected_since_unix.is_none() && e.detail.is_none())
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_status_snapshot_rejects_symlink() {
+        let dir = std::env::temp_dir().join(format!(
+            "reach-connect-status-symlink-{}-{}",
+            std::process::id(),
+            STATUS_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real.json");
+        fs::write(
+            &target,
+            r#"{"version":1,"pid":1,"updated_at_unix":0,"target":"x","endpoints":[]}"#,
+        )
+        .unwrap();
+        let link = dir.join("connect-status.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(read_status_snapshot(&link).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

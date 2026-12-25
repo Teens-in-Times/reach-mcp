@@ -134,19 +134,30 @@ impl StreamAcceptor for SimpleTlsAcceptor {
 
 /// `ServerCertVerifier` that strictly enforces leaf-certificate SPKI SHA-256 pinning
 /// (ignoring WebPKI CA chains so opaque `.reach.internal` SNI works safely).
+/// Supports multiple pins for zero-downtime key/certificate rotation.
 #[derive(Debug)]
 pub struct SpkiPinVerifier {
-    expected_spki_sha256: [u8; 32],
+    expected_spki_sha256: Vec<[u8; 32]>,
     algs: rustls::crypto::WebPkiSupportedAlgorithms,
 }
 
 impl SpkiPinVerifier {
     pub fn new(expected_spki_sha256: [u8; 32]) -> Self {
+        Self::from_pins(vec![expected_spki_sha256])
+    }
+
+    pub fn from_pins(expected_spki_sha256: Vec<[u8; 32]>) -> Self {
         let algs = ring_crypto_provider().signature_verification_algorithms;
         Self {
             expected_spki_sha256,
             algs,
         }
+    }
+
+    fn matches_any_pin(&self, actual: &[u8; 32]) -> bool {
+        self.expected_spki_sha256
+            .iter()
+            .fold(false, |matched, pin| matched | ct_eq(actual, pin))
     }
 }
 
@@ -161,7 +172,7 @@ impl ServerCertVerifier for SpkiPinVerifier {
     ) -> std::result::Result<ServerCertVerified, TlsError> {
         let actual = spki_sha256_from_cert_der(end_entity)
             .map_err(|_| TlsError::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
-        if ct_eq(&actual, &self.expected_spki_sha256) {
+        if self.matches_any_pin(&actual) {
             Ok(ServerCertVerified::assertion())
         } else {
             Err(TlsError::InvalidCertificate(
@@ -196,9 +207,23 @@ impl ServerCertVerifier for SpkiPinVerifier {
     }
 }
 
-/// Build a TLS 1.3 `ClientConfig` with either mandatory SPKI pinning or explicit CA roots.
+/// Build a TLS 1.3 `ClientConfig` with either mandatory single SPKI pin or explicit CA roots.
 pub fn build_tls13_client_config(
     pinned_spki_sha256: Option<[u8; 32]>,
+    ca_cert_path: Option<&Path>,
+    client_cert_and_key: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
+    alpn_protocols: Vec<Vec<u8>>,
+) -> Result<Arc<ClientConfig>> {
+    let pins: &[[u8; 32]] = match &pinned_spki_sha256 {
+        Some(pin) => std::slice::from_ref(pin),
+        None => &[],
+    };
+    build_tls13_client_config_multi(pins, ca_cert_path, client_cert_and_key, alpn_protocols)
+}
+
+/// Build a TLS 1.3 `ClientConfig` with either mandatory multi-SPKI pinning or explicit CA roots.
+pub fn build_tls13_client_config_multi(
+    pinned_spki_sha256: &[[u8; 32]],
     ca_cert_path: Option<&Path>,
     client_cert_and_key: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>,
     alpn_protocols: Vec<Vec<u8>>,
@@ -207,10 +232,12 @@ pub fn build_tls13_client_config(
         .with_protocol_versions(&[&rustls::version::TLS13])
         .context("failed to configure TLS 1.3 client protocol version")?;
 
-    let mut cfg = if let Some(pin) = pinned_spki_sha256 {
+    let mut cfg = if !pinned_spki_sha256.is_empty() {
         let with_verifier = builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(SpkiPinVerifier::new(pin)));
+            .with_custom_certificate_verifier(Arc::new(SpkiPinVerifier::from_pins(
+                pinned_spki_sha256.to_vec(),
+            )));
         match client_cert_and_key {
             Some((certs, key)) => with_verifier
                 .with_client_auth_cert(certs, key)

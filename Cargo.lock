@@ -1595,7 +1595,7 @@ dependencies = [
 
 [[package]]
 name = "reach-connect"
-version = "4.0.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1620,7 +1620,7 @@ dependencies = [
 
 [[package]]
 name = "reach-core"
-version = "4.0.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "axum",

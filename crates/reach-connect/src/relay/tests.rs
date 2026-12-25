@@ -541,11 +541,12 @@ async fn end_to_end_wss_yamux_dual_mode_a_and_b_with_spki_pinning() {
         key_file: std::path::PathBuf::new(),
         transport: RelayTransport::Wss,
         ws_path: "/reach-relay-v1".to_owned(),
-        relay_spki_sha256: Some(relay_spki),
+        relay_spki_sha256: vec![relay_spki],
         relay_ca_cert: None,
         proxy: None,
         target: target_addr,
         max_streams: 16,
+        yamux_window_bytes: None,
     };
     let host_stop = stop.clone();
     let epoch_hint = Arc::new(AtomicU64::new(0));
@@ -598,7 +599,7 @@ async fn end_to_end_wss_yamux_dual_mode_a_and_b_with_spki_pinning() {
         relay_host: relay_addr.ip().to_string(),
         relay_port: relay_addr.port(),
         sni: "node1.relay.test".to_owned(),
-        pinned_spki_sha256: host_spki,
+        pinned_spki_sha256: vec![host_spki],
         proxy: None,
         client_cert: None,
         client_key: None,
@@ -624,7 +625,7 @@ async fn end_to_end_wss_yamux_dual_mode_a_and_b_with_spki_pinning() {
         relay_host: relay_addr.ip().to_string(),
         relay_port: relay_addr.port(),
         sni: "node1.relay.test".to_owned(),
-        pinned_spki_sha256: [0xEEu8; 32],
+        pinned_spki_sha256: vec![[0xEEu8; 32]],
         proxy: None,
         client_cert: None,
         client_key: None,
@@ -851,11 +852,12 @@ async fn end_to_end_tls_alpn_and_bad_auth_does_not_evict_active_tunnel() {
         key_file: std::path::PathBuf::new(),
         transport: RelayTransport::TlsAlpn,
         ws_path: "/reach-relay-v1".to_owned(),
-        relay_spki_sha256: Some(relay_spki),
+        relay_spki_sha256: vec![relay_spki],
         relay_ca_cert: None,
         proxy: None,
         target: target_addr,
         max_streams: 8,
+        yamux_window_bytes: None,
     };
     let rogue_cfg = host_cfg.clone();
     let host_stop = stop.clone();
@@ -957,6 +959,7 @@ async fn end_to_end_relay_with_phase2_tls_stream_acceptor_mtls_pinning() {
                 pinned_spki_sha256: vec![hex_encode(&client_spki)],
             },
             reload_poll_secs: 60,
+            alpn_protocols: Vec::new(),
         })
         .expect("Phase 2 TlsStreamAcceptor with SPKI mTLS"),
     );
@@ -1024,11 +1027,12 @@ async fn end_to_end_relay_with_phase2_tls_stream_acceptor_mtls_pinning() {
         key_file: std::path::PathBuf::new(),
         transport: RelayTransport::Wss,
         ws_path: "/reach-relay-v1".to_owned(),
-        relay_spki_sha256: Some(relay_spki),
+        relay_spki_sha256: vec![relay_spki],
         relay_ca_cert: None,
         proxy: None,
         target: target_addr,
         max_streams: 8,
+        yamux_window_bytes: None,
     };
     let status = ConnectStatus::new("syn-host", true);
     let host_status = status.clone();
@@ -1109,4 +1113,139 @@ async fn end_to_end_relay_with_phase2_tls_stream_acceptor_mtls_pinning() {
     let _ = host_task.await;
     let _ = srv_task.await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn spki_pin_verifier_supports_single_multi_mismatch_and_empty_fail_closed() {
+    use crate::{
+        crypto::decode_sha256_hex,
+        keygen::generate_self_signed_cert,
+        relay::SpkiPinVerifier,
+        tls::cert::{parse_pem_certs, read_canonical_file},
+    };
+    use rustls::client::danger::ServerCertVerifier;
+    use rustls_pki_types::{ServerName, UnixTime};
+
+    let dir = std::env::temp_dir().join(format!("reach-multi-spki-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cert_path = dir.join("c.pem");
+    let key_path = dir.join("k.pem");
+    let res =
+        generate_self_signed_cert("multi.reach.internal", &cert_path, &key_path, 7, true).unwrap();
+    let pin = decode_sha256_hex(&res.spki_sha256_hex).unwrap();
+    let other = [0xAAu8; 32];
+    let (bytes, _) = read_canonical_file(&cert_path).unwrap();
+    let certs = parse_pem_certs(&bytes).unwrap();
+    let sn = ServerName::try_from("multi.reach.internal".to_owned()).unwrap();
+
+    let v_single = SpkiPinVerifier::new(pin);
+    assert!(
+        v_single
+            .verify_server_cert(&certs[0], &[], &sn, &[], UnixTime::now())
+            .is_ok()
+    );
+
+    let v_multi = SpkiPinVerifier::from_pins(vec![other, pin]);
+    assert!(
+        v_multi
+            .verify_server_cert(&certs[0], &[], &sn, &[], UnixTime::now())
+            .is_ok()
+    );
+
+    let v_bad = SpkiPinVerifier::from_pins(vec![other, [0xBBu8; 32]]);
+    assert!(
+        v_bad
+            .verify_server_cert(&certs[0], &[], &sn, &[], UnixTime::now())
+            .is_err()
+    );
+
+    let v_empty = SpkiPinVerifier::from_pins(vec![]);
+    assert!(
+        v_empty
+            .verify_server_cert(&certs[0], &[], &sn, &[], UnixTime::now())
+            .is_err()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn auth_err_current_epoch_prefers_structured_and_falls_back_to_legacy() {
+    use crate::relay::{host::extract_conflict_epoch, proto::AuthResult};
+
+    assert_eq!(
+        extract_conflict_epoch(409, Some(42), "epoch conflict: current=7"),
+        Some(42)
+    );
+    assert_eq!(
+        extract_conflict_epoch(409, None, "epoch conflict: current=99"),
+        Some(99)
+    );
+    assert_eq!(extract_conflict_epoch(401, Some(42), "current=42"), None);
+
+    let legacy = AuthResult::AuthErr {
+        code: 401,
+        message: "bad sig".to_owned(),
+        current_epoch: None,
+    };
+    let json = serde_json::to_value(&legacy).unwrap();
+    assert!(json.get("current_epoch").is_none());
+
+    let structured = AuthResult::AuthErr {
+        code: 409,
+        message: "epoch conflict".to_owned(),
+        current_epoch: Some(12),
+    };
+    let parsed: AuthResult =
+        serde_json::from_value(serde_json::to_value(&structured).unwrap()).unwrap();
+    assert_eq!(parsed, structured);
+}
+
+#[tokio::test]
+async fn mode_b_proxy_enforces_semaphore_cap_and_drains_on_stop() {
+    use crate::relay::proxy::run_proxy_client_on_listener_with_limit;
+
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    let stop = CancellationToken::new();
+    let up_stop = stop.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = up_stop.cancelled() => break,
+                Ok((mut s, _)) = upstream.accept() => {
+                    let mut b = [0u8; 16];
+                    let _ = s.read(&mut b).await;
+                }
+            }
+        }
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let cfg = ProxyClientConfig {
+        listen: proxy_addr,
+        relay_host: "127.0.0.1".to_owned(),
+        relay_port: upstream_addr.port(),
+        sni: "node.reach.internal".to_owned(),
+        pinned_spki_sha256: vec![[0x11u8; 32]],
+        proxy: None,
+        client_cert: None,
+        client_key: None,
+    };
+    let p_stop = stop.clone();
+    let task = tokio::spawn(async move {
+        run_proxy_client_on_listener_with_limit(listener, cfg, 2, p_stop).await
+    });
+
+    let _c1 = TcpStream::connect(proxy_addr).await.unwrap();
+    let _c2 = TcpStream::connect(proxy_addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    stop.cancel();
+    let res = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("proxy must drain promptly on stop")
+        .unwrap();
+    assert!(res.is_ok());
 }

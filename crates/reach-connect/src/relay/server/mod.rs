@@ -2,15 +2,18 @@
 
 pub mod auth;
 pub mod limits;
+pub mod reload;
 pub mod router;
 pub mod sni;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use socket2::{Domain, Protocol, Socket, Type};
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::OwnedSemaphorePermit,
+    task::JoinSet,
 };
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
@@ -21,21 +24,34 @@ use crate::{
     relay::{
         RELAY_ALPN, RelayTransport, build_tls13_server_config, configure_tcp_stream,
         load_certs_and_key,
-        mux::spawn_mux_server,
+        mux::spawn_mux_server_with_window,
         proto::{AuthFrame, AuthResult, ChallengeFrame, PROTOCOL_VERSION, read_frame, write_frame},
         server::{
             auth::NodeRegistry,
             limits::{RelayLimits, RelayLimitsConfig},
+            reload::{RelayHotReloader, RelayTlsSource, ReloadableRegistry},
             router::{RelayRouter, RouteConflict},
             sni::{PrefixedStream, peek_client_hello_sni, validate_sni_hostname},
         },
         spawn_ws_keepalive,
         ws::{DEFAULT_WS_PATH, server_handshake},
     },
+    tls::server::TlsStreamAcceptor,
 };
 
 const CONTROL_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bounded shutdown drain window (fits inside `reach-relay`'s 5s exit timeout).
+pub const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Validate a custom WebSocket upgrade path (must start with `/` without whitespace or control chars).
+pub fn validate_ws_path(ws_path: &str) -> Result<String> {
+    ensure!(
+        ws_path.starts_with('/') && !ws_path.chars().any(|c| c.is_whitespace() || c.is_control()),
+        "ws_path must start with '/' without whitespace or control characters"
+    );
+    Ok(ws_path.to_owned())
+}
 
 #[derive(Clone)]
 pub struct RelayServerConfig {
@@ -77,6 +93,37 @@ impl RelayServerConfig {
             limits,
         })
     }
+
+    /// Override and validate `ws_path` (defaults to `DEFAULT_WS_PATH`).
+    pub fn with_ws_path(mut self, ws_path: &str) -> Result<Self> {
+        self.ws_path = validate_ws_path(ws_path)?;
+        Ok(self)
+    }
+}
+
+/// Parameters for launching `reach-relay` with live TLS cert & `nodes.json` hot reload.
+pub struct HotReloadRelayParams {
+    pub control_sni: String,
+    pub tls_acceptor: Arc<TlsStreamAcceptor>,
+    pub registry: Arc<ReloadableRegistry>,
+    pub transport: RelayTransport,
+    pub ws_path: String,
+    pub max_streams_per_node: usize,
+    pub yamux_window_bytes: Option<usize>,
+    pub limits: RelayLimits,
+    pub reload_poll_interval: Duration,
+    pub reload_req_file: Option<PathBuf>,
+}
+
+struct RelayRuntime {
+    control_sni: String,
+    tls_source: RelayTlsSource,
+    registry: Arc<ReloadableRegistry>,
+    transport: RelayTransport,
+    ws_path: String,
+    max_streams_per_node: usize,
+    yamux_window_bytes: Option<usize>,
+    limits: RelayLimits,
 }
 
 /// Bind a dual-stack TCP listener (for IPv6 bind addresses).
@@ -117,13 +164,64 @@ pub async fn run_relay_server_on_listener(
     cfg: RelayServerConfig,
     stop: CancellationToken,
 ) -> Result<()> {
-    let cfg = Arc::new(cfg);
+    let runtime = Arc::new(RelayRuntime {
+        control_sni: cfg.control_sni,
+        tls_source: RelayTlsSource::Static(cfg.tls_acceptor),
+        registry: Arc::new(ReloadableRegistry::from_static(cfg.registry)),
+        transport: cfg.transport,
+        ws_path: cfg.ws_path,
+        max_streams_per_node: cfg.max_streams_per_node,
+        yamux_window_bytes: None,
+        limits: RelayLimits::new(cfg.limits),
+    });
+    run_relay_loop(listener, runtime, stop, SHUTDOWN_DRAIN_TIMEOUT).await
+}
+
+/// Run the blind-forwarding relay server with TLS certificate and `nodes.json` hot reload.
+pub async fn run_relay_server_with_reloader(
+    listener: TcpListener,
+    params: HotReloadRelayParams,
+    stop: CancellationToken,
+) -> Result<()> {
+    let control_sni =
+        validate_sni_hostname(&params.control_sni).context("invalid --control-sni hostname")?;
+    let ws_path = validate_ws_path(&params.ws_path)?;
+    let reloader = Arc::new(RelayHotReloader::new(
+        Arc::clone(&params.tls_acceptor),
+        Arc::clone(&params.registry),
+        params.reload_poll_interval,
+        params.reload_req_file,
+    ));
+    let reload_task = reloader.spawn(stop.clone());
+    let runtime = Arc::new(RelayRuntime {
+        control_sni,
+        tls_source: RelayTlsSource::HotReload(params.tls_acceptor),
+        registry: params.registry,
+        transport: params.transport,
+        ws_path,
+        max_streams_per_node: params.max_streams_per_node,
+        yamux_window_bytes: params.yamux_window_bytes,
+        limits: params.limits,
+    });
+    let res = run_relay_loop(listener, runtime, stop, SHUTDOWN_DRAIN_TIMEOUT).await;
+    let _ = reload_task.await;
+    res
+}
+
+async fn run_relay_loop(
+    listener: TcpListener,
+    runtime: Arc<RelayRuntime>,
+    stop: CancellationToken,
+    drain_timeout: Duration,
+) -> Result<()> {
     let router = RelayRouter::new();
-    let limits = RelayLimits::new(cfg.limits.clone());
+    let mut tasks = JoinSet::new();
 
     loop {
+        while tasks.try_join_next().is_some() {}
         let (tcp, peer_addr) = tokio::select! {
             _ = stop.cancelled() => break,
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
             res = listener.accept() => match res {
                 Ok(pair) => pair,
                 Err(_) => {
@@ -135,27 +233,41 @@ pub async fn run_relay_server_on_listener(
             },
         };
         configure_tcp_stream(&tcp);
-        let Some(conn_permit) = limits.try_acquire_conn(peer_addr.ip()) else {
+        let Some(conn_permit) = runtime.limits.try_acquire_conn(peer_addr.ip()) else {
             drop(tcp);
             continue;
         };
-        let cfg = Arc::clone(&cfg);
+        let rt = Arc::clone(&runtime);
         let router = router.clone();
-        let limits = limits.clone();
         let stop = stop.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let _permit = conn_permit;
-            let _ = handle_connection(tcp, cfg, router, limits, stop).await;
+            let _ = handle_connection(tcp, rt, router, stop).await;
         });
     }
+
+    drain_join_set(&mut tasks, drain_timeout).await;
     Ok(())
+}
+
+async fn drain_join_set<T: 'static>(tasks: &mut JoinSet<T>, drain_timeout: Duration) {
+    if tasks.is_empty() {
+        return;
+    }
+    let drained = tokio::time::timeout(drain_timeout, async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
+    if drained.is_err() {
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+    }
 }
 
 async fn handle_connection(
     mut tcp: TcpStream,
-    cfg: Arc<RelayServerConfig>,
+    rt: Arc<RelayRuntime>,
     router: RelayRouter,
-    limits: RelayLimits,
     stop: CancellationToken,
 ) -> Result<()> {
     let Ok(peek) = peek_client_hello_sni(&mut tcp).await else {
@@ -166,29 +278,50 @@ async fn handle_connection(
         return Ok(());
     };
 
-    if sni == cfg.control_sni {
+    if sni == rt.control_sni {
+        // Dedicated bounded concurrency cap for unauthenticated control_sni handshakes.
+        let Some(preauth_permit) = rt.limits.try_acquire_preauth() else {
+            return Ok(());
+        };
         let prefixed = PrefixedStream::new(peek.raw_buf, tcp);
-        let tls =
-            tokio::time::timeout(CONTROL_HANDSHAKE_TIMEOUT, cfg.tls_acceptor.accept(prefixed))
-                .await??;
-        match cfg.transport {
+        let tls_acceptor = rt.tls_source.current();
+        let tls = tokio::time::timeout(CONTROL_HANDSHAKE_TIMEOUT, tls_acceptor.accept(prefixed))
+            .await??;
+        let registry_snapshot = rt.registry.snapshot();
+        match rt.transport {
             RelayTransport::Wss => {
                 let ws = tokio::time::timeout(
                     CONTROL_HANDSHAKE_TIMEOUT,
-                    server_handshake(tls, &cfg.ws_path),
+                    server_handshake(tls, &rt.ws_path),
                 )
                 .await??;
                 let ka = ws.keepalive();
                 let session_stop = stop.child_token();
                 let ka_task = spawn_ws_keepalive(ka, session_stop.clone());
-                let res = handle_control_session(ws, cfg, router, session_stop.clone()).await;
+                let res = handle_control_session(
+                    ws,
+                    rt,
+                    registry_snapshot,
+                    router,
+                    preauth_permit,
+                    session_stop.clone(),
+                )
+                .await;
                 session_stop.cancel();
                 let _ = ka_task.await;
                 return res;
             }
             RelayTransport::TlsAlpn => {
                 let session_stop = stop.child_token();
-                return handle_control_session(tls, cfg, router, session_stop).await;
+                return handle_control_session(
+                    tls,
+                    rt,
+                    registry_snapshot,
+                    router,
+                    preauth_permit,
+                    session_stop,
+                )
+                .await;
             }
         }
     }
@@ -198,7 +331,7 @@ async fn handle_connection(
         // Unregistered SNI: immediate silent close.
         return Ok(());
     };
-    let Some(_stream_permit) = limits.try_acquire_stream() else {
+    let Some(_stream_permit) = rt.limits.try_acquire_stream() else {
         return Ok(());
     };
     let mut mux_stream =
@@ -231,8 +364,10 @@ async fn handle_connection(
 
 async fn handle_control_session<S>(
     mut stream: S,
-    cfg: Arc<RelayServerConfig>,
+    rt: Arc<RelayRuntime>,
+    registry_snapshot: Arc<NodeRegistry>,
     router: RelayRouter,
+    preauth_permit: OwnedSemaphorePermit,
     session_stop: CancellationToken,
 ) -> Result<()>
 where
@@ -252,10 +387,7 @@ where
     let auth: AuthFrame =
         tokio::time::timeout(CONTROL_HANDSHAKE_TIMEOUT, read_frame(&mut stream)).await??;
 
-    let sni_label = match cfg
-        .registry
-        .authenticate(&cfg.control_sni, &server_nonce, &auth)
-    {
+    let sni_label = match registry_snapshot.authenticate(&rt.control_sni, &server_nonce, &auth) {
         Ok(sni) => sni,
         Err((code, msg)) => {
             let _ = tokio::time::timeout(
@@ -265,6 +397,8 @@ where
                     &AuthResult::AuthErr {
                         code,
                         message: msg.to_owned(),
+                        // Never leak current_epoch before valid signature/HMAC authentication.
+                        current_epoch: None,
                     },
                 ),
             )
@@ -288,6 +422,8 @@ where
                 &AuthResult::AuthErr {
                     code: 409,
                     message: format!("epoch conflict: current={current_epoch}"),
+                    // Only populated AFTER valid authentication.
+                    current_epoch: Some(current_epoch),
                 },
             ),
         )
@@ -313,7 +449,15 @@ where
         return Ok(());
     }
 
-    let (mux, mux_task) = spawn_mux_server(stream, cfg.max_streams_per_node, session_stop.clone());
+    // Release pre-auth handshake slot now that authentication has succeeded.
+    drop(preauth_permit);
+
+    let (mux, mux_task) = spawn_mux_server_with_window(
+        stream,
+        rt.max_streams_per_node,
+        rt.yamux_window_bytes,
+        session_stop.clone(),
+    );
     if !router.attach_if_current(&sni_label, auth.next_epoch, mux, session_stop.clone()) {
         session_stop.cancel();
         let _ = mux_task.await;
@@ -323,4 +467,51 @@ where
     let _ = mux_task.await;
     router.remove_if_current(&sni_label, auth.next_epoch);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_ws_path_enforces_leading_slash_and_no_whitespace() {
+        assert_eq!(
+            validate_ws_path("/reach-relay-v1").unwrap(),
+            "/reach-relay-v1"
+        );
+        assert_eq!(validate_ws_path("/_custom/ws").unwrap(), "/_custom/ws");
+        assert!(validate_ws_path("").is_err());
+        assert!(validate_ws_path("reach-relay-v1").is_err());
+        assert!(validate_ws_path("/bad path").is_err());
+        assert!(validate_ws_path("/bad\npath").is_err());
+    }
+
+    #[tokio::test]
+    async fn join_set_drain_waits_for_finishing_and_aborts_hung_tasks() {
+        // Case 1: task finishes within drain window.
+        let mut quick = JoinSet::new();
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished_clone = Arc::clone(&finished);
+        quick.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            finished_clone.store(true, std::sync::atomic::Ordering::Release);
+        });
+        drain_join_set(&mut quick, Duration::from_secs(1)).await;
+        assert!(finished.load(std::sync::atomic::Ordering::Acquire));
+        assert!(quick.is_empty());
+
+        // Case 2: hung task is aborted after drain timeout.
+        let mut hung = JoinSet::new();
+        let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let completed_clone = Arc::clone(&completed);
+        hung.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            completed_clone.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let start = std::time::Instant::now();
+        drain_join_set(&mut hung, Duration::from_millis(60)).await;
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(!completed.load(std::sync::atomic::Ordering::Acquire));
+        assert!(hung.is_empty());
+    }
 }

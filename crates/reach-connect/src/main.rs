@@ -12,6 +12,7 @@ use reach_connect::{
         TlsEndpointConfig,
     },
     daemon::{cmd_serve_background, cmd_status, cmd_stop},
+    doctor::run_doctor,
     home::ReachHome,
     keygen::{
         DEFAULT_SELF_SIGNED_DAYS, fingerprint_cert_file, generate_ed25519_keypair, generate_psk,
@@ -102,6 +103,12 @@ enum Command {
     Status,
     /// Validate connect.json resolved via REACH_HOME / --config.
     Check,
+    /// Run read-only diagnostics against connect.json endpoints.
+    Doctor {
+        /// Output machine-readable JSON diagnostics.
+        #[arg(long)]
+        json: bool,
+    },
     /// Generate Ed25519 keys, PSKs, or self-signed X.509 v3 certificates without OpenSSL.
     Keygen {
         #[command(subcommand)]
@@ -139,8 +146,8 @@ enum Command {
         relay_port: u16,
         #[arg(long)]
         sni: String,
-        #[arg(long = "pin-spki")]
-        pin_spki: String,
+        #[arg(long = "pin-spki", required = true, action = clap::ArgAction::Append)]
+        pin_spki: Vec<String>,
         #[arg(long)]
         proxy: Option<String>,
         #[arg(long = "client-cert")]
@@ -195,9 +202,9 @@ fn starter_config(kind: InitKind) -> ConnectConfig {
             client_ca: None,
             pinned_spki_sha256: Vec::new(),
             transport: RelayTransport::Wss,
-            relay_spki_sha256: Some(
+            relay_spki_sha256: vec![
                 "0000000000000000000000000000000000000000000000000000000000000000".to_owned(),
-            ),
+            ],
             relay_ca: None,
             proxy: None,
             target: None,
@@ -209,8 +216,9 @@ fn starter_config(kind: InitKind) -> ConnectConfig {
             relay_host: "relay.example.com".to_owned(),
             relay_port: DEFAULT_RELAY_PORT,
             sni: "node-1.reach.internal".to_owned(),
-            pinned_spki_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
-                .to_owned(),
+            pinned_spki_sha256: vec![
+                "0000000000000000000000000000000000000000000000000000000000000000".to_owned(),
+            ],
             proxy: None,
             client_cert: None,
             client_key: None,
@@ -360,6 +368,11 @@ async fn async_main(args: Args) -> Result<()> {
             );
             Ok(())
         }
+        Command::Doctor { json } => {
+            let (_, config_path) =
+                ReachHome::resolve(args.home.as_deref(), args.config.as_deref())?;
+            run_doctor(&config_path, json).await
+        }
         Command::Keygen { action } => run_keygen(action),
         Command::Fingerprint { cert } => {
             let fp = fingerprint_cert_file(&cert)?;
@@ -464,6 +477,30 @@ mod tests {
             .expect("check args");
         assert_eq!(check.config, Some(PathBuf::from("connect.json")));
         assert!(matches!(check.command, Command::Check));
+
+        let doctor =
+            Args::try_parse_from(["reach-connect", "doctor", "--json"]).expect("doctor args");
+        assert!(matches!(doctor.command, Command::Doctor { json: true }));
+
+        let pin1 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let pin2 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let proxy = Args::try_parse_from([
+            "reach-connect",
+            "proxy",
+            "--relay-host",
+            "relay.example.com",
+            "--sni",
+            "n1.reach.internal",
+            "--pin-spki",
+            pin1,
+            "--pin-spki",
+            pin2,
+        ])
+        .expect("proxy multi-pin args");
+        match proxy.command {
+            Command::Proxy { pin_spki, .. } => assert_eq!(pin_spki, vec![pin1, pin2]),
+            _ => panic!("expected Proxy"),
+        }
     }
 
     #[test]

@@ -39,8 +39,15 @@ pub struct AuthFrame {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum AuthResult {
-    AuthOk { accepted_epoch: u64 },
-    AuthErr { code: u16, message: String },
+    AuthOk {
+        accepted_epoch: u64,
+    },
+    AuthErr {
+        code: u16,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        current_epoch: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

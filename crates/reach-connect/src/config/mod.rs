@@ -246,4 +246,114 @@ mod tests {
         let cfg: ConnectConfig = serde_json::from_str(raw).unwrap();
         cfg.validate().unwrap();
     }
+
+    #[test]
+    fn multi_spki_single_array_and_empty_rejection() {
+        let pin1 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let pin2 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+        // Relay single string
+        let relay_single: ConnectConfig = serde_json::from_value(serde_json::json!({
+            "endpoints": [{
+                "kind": "relay",
+                "relay_host": "relay.example.com",
+                "control_sni": "ctrl.relay.example.com",
+                "node_id": "n1",
+                "sni_label": "n1.reach.internal",
+                "key_file": "k", "tls_cert": "c.pem", "tls_key": "k.pem",
+                "relay_spki_sha256": pin1
+            }]
+        }))
+        .unwrap();
+        relay_single.validate().unwrap();
+        let ser_single = serde_json::to_value(&relay_single).unwrap();
+        assert_eq!(ser_single["endpoints"][0]["relay_spki_sha256"], pin1);
+
+        // Relay array of pins
+        let relay_multi: ConnectConfig = serde_json::from_value(serde_json::json!({
+            "endpoints": [{
+                "kind": "relay",
+                "relay_host": "relay.example.com",
+                "control_sni": "ctrl.relay.example.com",
+                "node_id": "n1",
+                "sni_label": "n1.reach.internal",
+                "key_file": "k", "tls_cert": "c.pem", "tls_key": "k.pem",
+                "relay_spki_sha256": [pin1, pin2]
+            }]
+        }))
+        .unwrap();
+        relay_multi.validate().unwrap();
+
+        // Relay empty array without relay_ca must fail validation
+        let relay_empty: ConnectConfig = serde_json::from_value(serde_json::json!({
+            "endpoints": [{
+                "kind": "relay",
+                "relay_host": "relay.example.com",
+                "control_sni": "ctrl.relay.example.com",
+                "node_id": "n1",
+                "sni_label": "n1.reach.internal",
+                "key_file": "k", "tls_cert": "c.pem", "tls_key": "k.pem",
+                "relay_spki_sha256": []
+            }]
+        }))
+        .unwrap();
+        assert!(relay_empty.validate().is_err());
+
+        // Proxy single, array, and empty array rejection
+        let proxy_multi: ConnectConfig = serde_json::from_value(serde_json::json!({
+            "endpoints": [{
+                "kind": "proxy",
+                "listen": "127.0.0.1:42375",
+                "relay_host": "relay.example.com",
+                "sni": "n1.reach.internal",
+                "pinned_spki_sha256": [pin1, pin2]
+            }]
+        }))
+        .unwrap();
+        proxy_multi.validate().unwrap();
+
+        assert!(
+            serde_json::from_value::<ConnectConfig>(serde_json::json!({
+                "endpoints": [{
+                    "kind": "proxy",
+                    "listen": "127.0.0.1:42375",
+                    "relay_host": "relay.example.com",
+                    "sni": "n1.reach.internal",
+                    "pinned_spki_sha256": []
+                }]
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn relay_max_streams_and_yamux_window_bounds() {
+        assert_eq!(MAX_RELAY_MAX_STREAMS, crate::forward::MAX_YAMUX_STREAMS);
+        assert_eq!(MAX_RELAY_MAX_STREAMS, 128);
+        let pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let make = |max_streams: usize, window: Option<usize>| {
+            let mut adv = serde_json::json!({ "max_streams": max_streams });
+            if let Some(w) = window {
+                adv["yamux_window_bytes"] = serde_json::json!(w);
+            }
+            serde_json::from_value::<ConnectConfig>(serde_json::json!({
+                "endpoints": [{
+                    "kind": "relay",
+                    "relay_host": "relay.example.com",
+                    "control_sni": "ctrl.relay.example.com",
+                    "node_id": "n1",
+                    "sni_label": "n1.reach.internal",
+                    "key_file": "k", "tls_cert": "c.pem", "tls_key": "k.pem",
+                    "relay_spki_sha256": pin,
+                    "advanced": adv
+                }]
+            }))
+            .unwrap()
+        };
+        assert!(make(128, Some(262_144)).validate().is_ok());
+        assert!(make(128, Some(4_194_304)).validate().is_ok());
+        assert!(make(129, None).validate().is_err());
+        assert!(make(64, Some(262_143)).validate().is_err());
+        assert!(make(64, Some(4_194_305)).validate().is_err());
+    }
 }

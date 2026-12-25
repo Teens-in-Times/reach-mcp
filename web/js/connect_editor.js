@@ -36,12 +36,28 @@ export function removeEndpointFromConfig(cfg, index) {
   return next;
 }
 
+const SPKI_PIN_KEYS = new Set(["relay_spki_sha256", "pinned_spki_sha256"]);
+
+export function formatSpkiPins(val) {
+  if (Array.isArray(val)) return val.map((s) => String(s).trim()).filter(Boolean).join(", ");
+  return val == null ? "" : String(val).trim();
+}
+
+export function parseSpkiPins(val) {
+  const parts = (Array.isArray(val) ? val : String(val ?? "").split(","))
+    .map((s) => String(s).trim())
+    .filter(Boolean);
+  if (parts.length === 0) return undefined;
+  return parts.length === 1 ? parts[0] : parts;
+}
+
 export function openEndpointModal(index, existing, onSaveEndpoint) {
   const form = $("endpoint-form");
   if (!form) return;
   let draft = existing ? { ...existing } : defaultEndpointTemplate("ssh");
 
   function fieldInput(label, key, type = "text", placeholder = "") {
+    const isPin = SPKI_PIN_KEYS.has(key);
     return el(
       "div",
       "field",
@@ -49,7 +65,7 @@ export function openEndpointModal(index, existing, onSaveEndpoint) {
       el("input", {
         name: key,
         type,
-        value: draft[key] ?? "",
+        value: isPin ? formatSpkiPins(draft[key]) : draft[key] ?? "",
         placeholder,
         onInput: (e) => {
           const val = e.target.value;
@@ -158,6 +174,11 @@ export function openEndpointModal(index, existing, onSaveEndpoint) {
     const cleaned = {};
     for (const [k, v] of Object.entries(draft)) {
       if (draft.kind === "proxy" && k === "target") continue;
+      if (SPKI_PIN_KEYS.has(k)) {
+        const parsed = parseSpkiPins(v);
+        if (parsed !== undefined) cleaned[k] = parsed;
+        continue;
+      }
       if (v !== "" && v !== undefined && v !== null) cleaned[k] = v;
     }
     onSaveEndpoint(index, cleaned);

@@ -1,10 +1,10 @@
 <div align="center">
 
-# Reach 4.0
+# Reach 4.1
 
-独立、AI-Native 的 Rust MCP 执行服务（Workspace 解耦双 crate 架构：`reach` 纯本地核心 + `reach-connect` / `reach-relay` 独立传输层）：统一 `REACH_HOME` 与便携模式（Portable）、极简 v4 `Core + advanced` 配置、一站式 `reach up/down/restart/status/logs/diag/service/tray/upgrade/rollback` 运维工作流、原生 Win32 系统托盘与事务化原子自升级/回滚，配合 Zero-Build ESM 5-Tab 本机 Web 管理台、`split`（4 工具审批面）/ `unified`（3 工具 YOLO 单入口）双工具面、11 热 + 5 冷原语、V8 Code Mode 与四模式独立传输层。
+独立、AI-Native 的 Rust MCP 执行服务（Workspace 解耦双 crate 架构：`reach` 纯本地核心 + `reach-connect` / `reach-relay` 独立传输层）：统一 `REACH_HOME` 与便携模式（Portable）、极简 v4 `Core + advanced` 配置、一站式 `reach up/down/restart/status/logs/diag/service/tray/upgrade/rollback` 运维工作流、原生 Win32 系统托盘与事务化原子自升级/回滚，配合 **Obsidian Indigo** Zero-Build ESM 5-Tab 本机 Web 管理台、`split`（4 工具审批面）/ `unified`（3 工具 YOLO 单入口）双工具面、11 热 + 5 冷原语、V8 Code Mode 与支持热重载 / 多 SPKI 钉扎 / 双钥 `nodes.json` 轮换的四模式独立传输层。
 
-[![Version](https://img.shields.io/badge/Version-4.0.0-24684f?style=flat-square)](crates/reach-core/Cargo.toml)
+[![Version](https://img.shields.io/badge/Version-0.4.1-24684f?style=flat-square)](crates/reach-core/Cargo.toml)
 [![Release](https://img.shields.io/github/v/release/Teens-in-Times/reach-mcp?style=flat-square&color=24684f)](https://github.com/Teens-in-Times/reach-mcp/releases)
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-24684f?style=flat-square&logo=rust)](Cargo.toml)
 [![Runtime](https://img.shields.io/badge/Code%20Mode-V8-24684f?style=flat-square)](crates/reach-core/src/code_mode/mod.rs)
@@ -46,7 +46,8 @@ Reach 不嵌套第二个 Agent，也不依赖外部 Python 或 Node.js 运行时
 - **一站式运维 CLI + 用户级 OS 服务**：`reach up` / `down` / `restart` 自动联动 `reach` 与同目录 `reach-connect`；`reach status [--json]`、`reach diag`、`reach logs [core|connect|audit] [-f]` 提供聚合诊断与轮转日志追踪；`reach service install` 免 UAC / 免 root 注册用户级开机自启（Windows Task Scheduler 同时注册 `ReachCore` 与 `ReachTray`，可用 `--no-tray` 跳过托盘；Linux `systemd --user`；macOS `launchd` LaunchAgent）。
 - **原生 Win32 系统托盘（`reach tray [--background]`）**：纯 `windows-sys 0.61` 原生实现（零 Tauri/Electron/winit 膨胀、零外部 `.ico` 依赖），按 `REACH_HOME` 哈希建立单实例命名互斥锁、监听 `TaskbarCreated` 在 `explorer.exe` 重启后自动恢复图标、每 10 秒后台轮询 `/health` 与 `connect-status.json` 刷新状态提示；左键双击或右键「打开管理台」直接进程内签发一次性登录票据拉起浏览器，右键菜单支持状态摘要气泡、异步启动/重启/停止服务、打开数据目录与退出托盘（不杀后台守护进程）。
 - **事务化原子自升级与单槽回滚（`reach upgrade` / `reach rollback`）**：纯 Rust `zip` + `sha2` + 系统 `curl`（继承系统代理与 OS 根证书，零 `reqwest`/`rustls` 膨胀），强制校验 `SHA256SUMS.txt` 与防 Zip-Slip 路径穿越，优雅停服后将旧文件原子重命名至单槽 `.rollback/`（不堆积历史备份）并写入 `rollback.json`，升级后自动拉起并探测 `/health` 及校验 `reach-connect --version` 一致性——任一步失败自动回滚并恢复旧版本；重启时自动清理残留 `.upgrade-staging/`、`.rollback-failed/` 与 `*.old` 文件。
-- **Zero-Build ESM 5-Tab 管理台**：仅监听本机回环地址，一次性票据 + HttpOnly Cookie + CSRF + 严格 CSP，提供仪表盘、密钥与策略、隧道状态、进程/任务与设置 5 个视图，支持免重启热更新。
+- **Obsidian Indigo Zero-Build ESM 5-Tab 管理台**：仅监听本机回环地址，一次性票据 + HttpOnly Cookie + CSRF + 严格 CSP，侧边栏导航搭配实时链路拓扑图、SVG 仪表盘与柱状图、终端风格结构化日志视图与自定义确认弹窗，支持多 SPKI Pin 编辑器与免重启热更新。
+- **v0.4.1 传输层演进（`reach-connect` / `reach-relay`）**：支持 `SIGHUP` / `relay.reload.req` 零停机证书与 `nodes.json` 热重载、`nodes.json` 双钥宽限期无缝轮换、`relay_spki_sha256` / `pinned_spki_sha256` 多 SPKI 数组零停机钉扎、`AuthErr.current_epoch` 快速恢复、`yamux_window_bytes` BDP 调优、`--ws-path` 对称参数与 `reach-connect doctor [--json]` 诊断子命令。
 - **极简外层工具面与 Token 节流引擎**：默认 `split`（4-tool：`Explore`/`Exec`/`Wait`/`Cancel`）与 `unified`（3-tool YOLO 单入口：`Exec`/`Wait`/`Cancel`），统一 `c_*`/`p_*` ID 空间、11 热 + 5 冷原语（含原生图片/音频/Blob、流式 `/files` & `/transfer/{ticket}`、只读 `git`、AST `grep(kind)`、`sh(compact:"auto")`）、4 槽 `_out_N` Spill-to-Store、括号语言 Tier-3 Dedent 与多文件原子编辑，以及零隐私遥测 `/api/metrics`。
 
 ---
@@ -185,8 +186,9 @@ reach-connect keygen ed25519 --out-key node.key --out-pub node.pub
 reach-connect keygen self-signed --san node-a.relay.example.com --out-cert cert.pem --out-key key.pem
 reach-connect fingerprint --cert fullchain.pem
 
-# 校验 connect.json 后，由 reach up / down / restart 统一启停
+# 校验 connect.json 与运行时健康后，由 reach up / down / restart 统一启停
 reach-connect check
+reach-connect doctor [--json]
 reach restart
 ```
 

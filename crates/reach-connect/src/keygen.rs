@@ -96,7 +96,6 @@ pub fn generate_ed25519_keypair(
         "sni_label": "node-1.reach.internal",
         "auth": "ed25519",
         "key_file": out_pub.map(|p| p.display().to_string()).unwrap_or_else(|| "node.pub".to_owned()),
-        "public_key_hex": public_key_hex,
     }))
     .unwrap_or_default();
 
@@ -492,6 +491,26 @@ mod tests {
         let res = generate_ed25519_keypair(&key_path, Some(&pub_path), false).unwrap();
         assert_eq!(res.public_key_hex.len(), 64);
 
+        let snippet: serde_json::Value = serde_json::from_str(&res.tenants_snippet).unwrap();
+        assert_eq!(
+            snippet.get("node_id").and_then(|v| v.as_str()),
+            Some("node-1")
+        );
+        assert_eq!(
+            snippet.get("sni_label").and_then(|v| v.as_str()),
+            Some("node-1.reach.internal")
+        );
+        assert_eq!(
+            snippet.get("auth").and_then(|v| v.as_str()),
+            Some("ed25519")
+        );
+        assert!(snippet.get("key_file").and_then(|v| v.as_str()).is_some());
+        assert!(
+            snippet.get("public_key_hex").is_none(),
+            "tenants_snippet must not include unused public_key_hex: {}",
+            res.tenants_snippet
+        );
+
         // Must load cleanly into HostAuthKey and ServerAuthKey.
         let _host_key = HostAuthKey::load(AuthAlgorithm::Ed25519, &key_path).unwrap();
         let _server_key = ServerAuthKey::load(AuthAlgorithm::Ed25519, &pub_path).unwrap();
@@ -544,6 +563,7 @@ mod tests {
             key_path: key_path.clone(),
             mtls: MtlsConfig::default(),
             reload_poll_secs: 60,
+            alpn_protocols: vec![],
         })
         .unwrap();
         let pin = decode_sha256_hex(&fp).unwrap();
@@ -579,6 +599,7 @@ mod tests {
             key_path,
             mtls: MtlsConfig::default(),
             reload_poll_secs: 60,
+            alpn_protocols: vec![],
         })
         .unwrap();
         let (c2, s2) = tokio::io::duplex(16 * 1024);

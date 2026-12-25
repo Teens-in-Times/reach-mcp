@@ -597,7 +597,8 @@ impl Policy {
         Ok(resolved)
     }
     /// Same as `check_canonical_no_follow_leaf`, plus default sensitive-path mutation hook
-    /// (`.git/hooks/*`, `.ssh/id_*`) when `config.protect_sensitive_paths` is enabled.
+    /// (`.git/hooks/*`, `.git/config`, `.git/info/attributes`, `.ssh/id_*`, `.ssh/authorized_keys`,
+    /// `.ssh/config`) when `config.protect_sensitive_paths` is enabled.
     pub fn check_canonical_mutation(&self, path: &Path) -> Result<PathBuf> {
         let resolved = self.check_canonical_no_follow_leaf(path)?;
         if self.protect_sensitive_paths
@@ -638,13 +639,16 @@ fn comp_eq(a: &str, b: &str) -> bool {
 
 fn comp_starts_with(a: &str, prefix: &str) -> bool {
     if cfg!(any(windows, target_os = "macos")) {
-        a.len() >= prefix.len() && a[..prefix.len()].eq_ignore_ascii_case(prefix)
+        a.as_bytes()
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
     } else {
         a.starts_with(prefix)
     }
 }
 
-/// Detect default-protected sensitive mutation targets (`.git/hooks/*`, `.ssh/id_*`).
+/// Detect default-protected sensitive mutation targets (`.git/hooks/*`, `.git/config`,
+/// `.git/info/attributes`, `.ssh/id_*`, `.ssh/authorized_keys`, `.ssh/config`).
 fn sensitive_mutation_rule(path: &Path) -> Option<&'static str> {
     let comps: Vec<String> = path
         .components()
@@ -654,11 +658,31 @@ fn sensitive_mutation_rule(path: &Path) -> Option<&'static str> {
         })
         .collect();
     for pair in comps.windows(2) {
-        if comp_eq(&pair[0], ".git") && comp_eq(&pair[1], "hooks") {
-            return Some(".git/hooks/*");
+        if comp_eq(&pair[0], ".git") {
+            if comp_eq(&pair[1], "hooks") {
+                return Some(".git/hooks/*");
+            }
+            if comp_eq(&pair[1], "config") {
+                return Some(".git/config");
+            }
+        } else if comp_eq(&pair[0], ".ssh") {
+            if comp_starts_with(&pair[1], "id_") {
+                return Some(".ssh/id_*");
+            }
+            if comp_eq(&pair[1], "authorized_keys") {
+                return Some(".ssh/authorized_keys");
+            }
+            if comp_eq(&pair[1], "config") {
+                return Some(".ssh/config");
+            }
         }
-        if comp_eq(&pair[0], ".ssh") && comp_starts_with(&pair[1], "id_") {
-            return Some(".ssh/id_*");
+    }
+    for triple in comps.windows(3) {
+        if comp_eq(&triple[0], ".git")
+            && comp_eq(&triple[1], "info")
+            && comp_eq(&triple[2], "attributes")
+        {
+            return Some(".git/info/attributes");
         }
     }
     None

@@ -46,6 +46,14 @@ impl ReachHome {
         self.state_dir().join("connect.shutdown.req")
     }
 
+    pub fn connect_reload_req_file(&self) -> PathBuf {
+        self.state_dir().join("connect.reload.req")
+    }
+
+    pub fn relay_reload_req_file(&self) -> PathBuf {
+        self.state_dir().join("relay.reload.req")
+    }
+
     pub fn connect_log_file(&self) -> PathBuf {
         self.state_dir().join("connect.log")
     }
@@ -249,6 +257,14 @@ mod tests {
         assert_eq!(
             h.connect_shutdown_req_file(),
             os_dir.join("state/connect.shutdown.req")
+        );
+        assert_eq!(
+            h.connect_reload_req_file(),
+            os_dir.join("state/connect.reload.req")
+        );
+        assert_eq!(
+            h.relay_reload_req_file(),
+            os_dir.join("state/relay.reload.req")
         );
         assert_eq!(h.connect_log_file(), os_dir.join("state/connect.log"));
         assert_eq!(

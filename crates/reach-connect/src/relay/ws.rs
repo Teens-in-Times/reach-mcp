@@ -19,7 +19,8 @@ use crate::crypto::{ct_eq, random_bytes, websocket_accept_key};
 
 pub const MAX_WS_HEADER_BYTES: usize = 8 * 1024;
 pub const MAX_WS_FRAME_PAYLOAD: usize = 1024 * 1024;
-const MAX_WS_WR_BUF: usize = MAX_WS_FRAME_PAYLOAD + 64 * 1024;
+const MAX_WS_WRITE_CHUNK: usize = 64 * 1024;
+const MAX_WS_WR_BUF: usize = MAX_WS_WRITE_CHUNK + 64 * 1024;
 const SHRINK_WR_BUF_TO: usize = 64 * 1024;
 pub const WS_PING_INTERVAL: Duration = Duration::from_secs(25);
 pub const WS_PONG_TIMEOUT: Duration = Duration::from_secs(75);
@@ -193,7 +194,6 @@ impl<S> WsStream<S> {
             return Ok(false);
         }
 
-        let mut payload = raw[hdr_len..total_len].to_vec();
         if masked {
             let mask = [
                 raw[mask_start],
@@ -201,10 +201,9 @@ impl<S> WsStream<S> {
                 raw[mask_start + 2],
                 raw[mask_start + 3],
             ];
-            for (i, byte) in payload.iter_mut().enumerate() {
-                *byte ^= mask[i & 3];
-            }
+            xor_mask_in_place(&mut self.rd.raw[hdr_len..total_len], mask);
         }
+        let payload = self.rd.raw[hdr_len..total_len].to_vec();
         self.rd.raw.drain(..total_len);
         self.handle_frame(fin, opcode, &payload)?;
         Ok(true)
@@ -285,6 +284,21 @@ fn invalid_data(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
 
+/// Mask or unmask `data` in place using native-endian `u64` blocks plus tail bytes.
+pub(crate) fn xor_mask_in_place(data: &mut [u8], mask: [u8; 4]) {
+    let mask64 = u64::from_ne_bytes([
+        mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3],
+    ]);
+    let (chunks, rem) = data.as_chunks_mut::<8>();
+    for chunk in chunks {
+        let v = u64::from_ne_bytes(*chunk) ^ mask64;
+        *chunk = v.to_ne_bytes();
+    }
+    for (i, b) in rem.iter_mut().enumerate() {
+        *b ^= mask[i & 3];
+    }
+}
+
 fn encode_frame(role: Role, opcode: u8, payload: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
     out.push(0x80 | opcode);
     let mask_bit = if role == Role::Client { 0x80 } else { 0x00 };
@@ -300,10 +314,9 @@ fn encode_frame(role: Role, opcode: u8, payload: &[u8], out: &mut Vec<u8>) -> io
     if role == Role::Client {
         let mask = random_bytes::<4>().map_err(io::Error::other)?;
         out.extend_from_slice(&mask);
-        out.reserve(payload.len());
-        for (i, b) in payload.iter().enumerate() {
-            out.push(b ^ mask[i & 3]);
-        }
+        let start = out.len();
+        out.extend_from_slice(payload);
+        xor_mask_in_place(&mut out[start..], mask);
     } else {
         out.extend_from_slice(payload);
     }
@@ -329,14 +342,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
         }
         loop {
             if !this.rd.data_queue.is_empty() {
-                let n = this.rd.data_queue.len().min(buf.remaining());
-                for b in this.rd.data_queue.drain(..n) {
-                    buf.put_slice(&[b]);
+                let rem = buf.remaining();
+                let (first, second) = this.rd.data_queue.as_slices();
+                let n1 = first.len().min(rem);
+                buf.put_slice(&first[..n1]);
+                let mut total = n1;
+                if total < rem && !second.is_empty() {
+                    let n2 = second.len().min(rem - total);
+                    buf.put_slice(&second[..n2]);
+                    total += n2;
                 }
+                this.rd.data_queue.drain(..total);
                 return Poll::Ready(Ok(()));
             }
             if this.rd.eof {
-                let _ = this.poll_flush_wr(cx);
+                if !this.wr_buf.is_empty() {
+                    return match this.poll_flush_wr(cx) {
+                        Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+                        Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                        Poll::Pending => Poll::Pending,
+                    };
+                }
                 return Poll::Ready(Ok(()));
             }
             if this.wr_buf.len() >= MAX_WS_WR_BUF {
@@ -393,7 +419,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
                 "WebSocket stream already closed",
             )));
         }
-        let chunk = data.len().min(MAX_WS_FRAME_PAYLOAD);
+        let chunk = data.len().min(MAX_WS_WRITE_CHUNK);
         this.queue_frame(OP_BINARY, &data[..chunk])?;
         let _ = this.poll_flush_wr(cx)?;
         Poll::Ready(Ok(chunk))
@@ -567,4 +593,150 @@ pub async fn server_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     stream.write_all(resp.as_bytes()).await?;
     stream.flush().await?;
     Ok(WsStream::new(stream, Role::Server, leftover))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::{RawWaker, RawWakerVTable, Waker};
+
+    fn noop_waker() -> Waker {
+        fn clone(_: *const ()) -> RawWaker {
+            RawWaker::new(std::ptr::null(), &VTABLE)
+        }
+        fn noop(_: *const ()) {}
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+        // SAFETY: no-op vtable with null pointer.
+        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+    }
+
+    #[test]
+    fn xor_mask_in_place_matches_scalar_across_lengths_and_masks() {
+        let mask = [0xA5, 0x3C, 0x9F, 0x12];
+        for len in [0usize, 1, 3, 7, 8, 15, 65_535, 128 * 1024] {
+            let orig: Vec<u8> = (0..len).map(|i| ((i * 73 + 19) & 0xff) as u8).collect();
+            let mut expected = orig.clone();
+            for (i, b) in expected.iter_mut().enumerate() {
+                *b ^= mask[i & 3];
+            }
+            let mut got = orig.clone();
+            xor_mask_in_place(&mut got, mask);
+            assert_eq!(got, expected, "mismatch for len={len}");
+            // Round-trip restores original bytes
+            xor_mask_in_place(&mut got, mask);
+            assert_eq!(got, orig, "round-trip mismatch for len={len}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_stream_handles_half_packet_and_unaligned_bulk_drain() {
+        let (c_io, s_io) = tokio::io::duplex(256 * 1024);
+        let (c_res, s_res) = tokio::join!(
+            client_handshake(c_io, "host.test", DEFAULT_WS_PATH),
+            server_handshake(s_io, DEFAULT_WS_PATH),
+        );
+        let mut client = c_res.unwrap();
+        let mut server = s_res.unwrap();
+
+        for len in [0usize, 1, 3, 7, 8, 15, 65_535, 128 * 1024] {
+            if len == 0 {
+                continue;
+            }
+            let payload: Vec<u8> = (0..len).map(|i| ((i * 29 + 5) & 0xff) as u8).collect();
+            let expected = payload.clone();
+            let writer = tokio::spawn(async move {
+                client.write_all(&payload).await.unwrap();
+                client.flush().await.unwrap();
+                client
+            });
+            // Read with an intentionally odd-sized buffer to exercise bulk VecDeque wrap/partial drains.
+            let mut received = Vec::with_capacity(len);
+            let mut chunk = vec![0u8; 4099];
+            while received.len() < len {
+                let n = server.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                received.extend_from_slice(&chunk[..n]);
+            }
+            assert_eq!(received, expected, "mismatch for len={len}");
+            client = writer.await.unwrap();
+        }
+    }
+
+    struct PendingOnceWriter {
+        pending_writes_left: usize,
+        written: Vec<u8>,
+        read_data: Vec<u8>,
+        read_pos: usize,
+    }
+
+    impl AsyncRead for PendingOnceWriter {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.read_pos >= self.read_data.len() {
+                return Poll::Ready(Ok(()));
+            }
+            let n = (self.read_data.len() - self.read_pos).min(buf.remaining());
+            buf.put_slice(&self.read_data[self.read_pos..self.read_pos + n]);
+            self.read_pos += n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for PendingOnceWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.pending_writes_left > 0 {
+                self.pending_writes_left -= 1;
+                return Poll::Pending;
+            }
+            self.written.extend_from_slice(data);
+            Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn op_close_does_not_discard_pending_flush() {
+        let mut close_frame = Vec::new();
+        encode_frame(
+            Role::Client,
+            OP_CLOSE,
+            &1000u16.to_be_bytes(),
+            &mut close_frame,
+        )
+        .unwrap();
+        let inner = PendingOnceWriter {
+            pending_writes_left: 1,
+            written: Vec::new(),
+            read_data: close_frame,
+            read_pos: 0,
+        };
+        let mut ws = WsStream::new(inner, Role::Server, Vec::new());
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut out = [0u8; 16];
+        let mut rbuf = ReadBuf::new(&mut out);
+
+        // First poll parses OP_CLOSE, queues reply, hits Pending flush -> must return Pending.
+        assert!(Pin::new(&mut ws).poll_read(&mut cx, &mut rbuf).is_pending());
+        assert!(!ws.wr_buf.is_empty());
+
+        // Second poll flushes the queued OP_CLOSE reply and then signals EOF (Ready(Ok(()))).
+        assert!(Pin::new(&mut ws).poll_read(&mut cx, &mut rbuf).is_ready());
+        assert!(ws.wr_buf.is_empty());
+        assert_eq!(ws.inner.written, vec![0x88, 0x02, 0x03, 0xE8]);
+    }
 }

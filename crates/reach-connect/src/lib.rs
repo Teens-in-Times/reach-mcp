@@ -4,6 +4,7 @@ pub mod config;
 pub mod crypto;
 pub mod daemon;
 pub mod dialer;
+pub mod doctor;
 pub mod forward;
 pub mod home;
 pub mod keygen;

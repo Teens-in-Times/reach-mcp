@@ -4,10 +4,14 @@
 //! establishes inner TLS 1.3 with an opaque routing SNI (e.g. `n-xxx.reach.internal`) and
 //! **mandatory** host leaf SPKI SHA-256 pinning, then performs pure L4 bidirectional forwarding.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use rustls_pki_types::ServerName;
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
-use tokio::net::{TcpListener, TcpStream};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::Semaphore,
+    task::JoinSet,
+};
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
@@ -15,10 +19,14 @@ use crate::{
     dialer::{Dialer, OutboundDialer, ProxyConfig},
     forward::copy_bidirectional_with_cancel,
     relay::{
-        build_tls13_client_config, configure_tcp_stream, load_certs_and_key,
+        build_tls13_client_config_multi, configure_tcp_stream, load_certs_and_key,
         server::sni::validate_sni_hostname,
     },
 };
+
+pub const DEFAULT_PROXY_MAX_CONNECTIONS: usize = 256;
+const PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const PROXY_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone)]
 pub struct ProxyClientConfig {
@@ -26,7 +34,7 @@ pub struct ProxyClientConfig {
     pub relay_host: String,
     pub relay_port: u16,
     pub sni: String,
-    pub pinned_spki_sha256: [u8; 32],
+    pub pinned_spki_sha256: Vec<[u8; 32]>,
     pub proxy: Option<ProxyConfig>,
     pub client_cert: Option<PathBuf>,
     pub client_key: Option<PathBuf>,
@@ -41,13 +49,26 @@ pub async fn run_proxy_client(cfg: ProxyClientConfig, stop: CancellationToken) -
 }
 
 /// Run the Mode B loopback proxy on an already-bound listener (useful in tests).
-const PROXY_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
-
 pub async fn run_proxy_client_on_listener(
     listener: TcpListener,
     cfg: ProxyClientConfig,
     stop: CancellationToken,
 ) -> Result<()> {
+    run_proxy_client_on_listener_with_limit(listener, cfg, DEFAULT_PROXY_MAX_CONNECTIONS, stop)
+        .await
+}
+
+/// Run the Mode B loopback proxy with an explicit concurrent connection cap and graceful drain.
+pub async fn run_proxy_client_on_listener_with_limit(
+    listener: TcpListener,
+    cfg: ProxyClientConfig,
+    max_connections: usize,
+    stop: CancellationToken,
+) -> Result<()> {
+    ensure!(
+        !cfg.pinned_spki_sha256.is_empty(),
+        "proxy endpoint requires at least one pinned_spki_sha256"
+    );
     let validated_sni = validate_sni_hostname(&cfg.sni).context("invalid proxy routing SNI")?;
     let mut cfg = cfg;
     cfg.sni = validated_sni;
@@ -57,33 +78,54 @@ pub async fn run_proxy_client_on_listener(
         _ => anyhow::bail!("--client-cert and --client-key must be provided together"),
     };
     let tls_cfg =
-        build_tls13_client_config(Some(cfg.pinned_spki_sha256), None, client_auth, vec![])?;
+        build_tls13_client_config_multi(&cfg.pinned_spki_sha256, None, client_auth, vec![])?;
     let connector = TlsConnector::from(tls_cfg);
     let dialer = Arc::new(Dialer::from_proxy(cfg.proxy.clone()));
     let cfg = Arc::new(cfg);
+    let semaphore = Arc::new(Semaphore::new(max_connections.max(1)));
+    let mut connections = JoinSet::new();
 
     loop {
         let (local, _) = tokio::select! {
+            biased;
             _ = stop.cancelled() => break,
+            Some(_) = connections.join_next(), if !connections.is_empty() => continue,
             res = listener.accept() => match res {
                 Ok(pair) => pair,
                 Err(_) => {
                     tokio::select! {
+                        biased;
                         _ = stop.cancelled() => break,
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => continue,
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
                     }
                 }
             },
+        };
+        let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+            drop(local);
+            continue;
         };
         configure_tcp_stream(&local);
         let cfg = Arc::clone(&cfg);
         let connector = connector.clone();
         let dialer = Arc::clone(&dialer);
         let conn_stop = stop.child_token();
-        tokio::spawn(async move {
+        connections.spawn(async move {
+            let _permit = permit;
             let _ = handle_proxy_conn(local, cfg, connector, dialer, conn_stop).await;
         });
     }
+
+    // Bounded graceful drain of active connections, then abort stragglers.
+    let drain_deadline = tokio::time::Instant::now() + PROXY_DRAIN_TIMEOUT;
+    while tokio::time::timeout_at(drain_deadline, connections.join_next())
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+    {}
+    connections.abort_all();
+    while connections.join_next().await.is_some() {}
     Ok(())
 }
 

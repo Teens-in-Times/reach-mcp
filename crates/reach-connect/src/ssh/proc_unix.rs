@@ -1,11 +1,11 @@
 //! Unix process-group containment and `waitid(WNOWAIT)` leader tracking for SSH child processes.
 
-use crate::{sanitize::record_tunnel_stderr_line, ssh::PROXY_ENV_VAR, status::ConnectStatus};
-use std::{ffi::c_int, process::Stdio, time::Duration};
-use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    process::Command,
+use crate::{
+    ssh::{PROXY_ENV_VAR, SSH_ALIVE_MARK_SECS, drain_ssh_stderr},
+    status::ConnectStatus,
 };
+use std::{ffi::c_int, process::Stdio, time::Duration};
+use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 const SIGKILL: c_int = 9;
@@ -137,19 +137,12 @@ pub(super) async fn run_attempt(
         .map_err(|error| format!("could not start ssh: {error}"))?;
     let mut owner = GroupOwner::attach(&child);
 
-    let stderr_task = child.stderr.take().map(|err| {
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(err).lines();
-            let mut last = None;
-            let mut saw_forward_busy = false;
-            while let Ok(Some(line)) = reader.next_line().await {
-                record_tunnel_stderr_line(&line, &mut last, &mut saw_forward_busy);
-            }
-            (last, saw_forward_busy)
-        })
-    });
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|err| tokio::spawn(drain_ssh_stderr(err)));
 
-    let alive_mark = tokio::time::sleep(Duration::from_secs(9));
+    let alive_mark = tokio::time::sleep(Duration::from_secs(SSH_ALIVE_MARK_SECS));
     tokio::pin!(alive_mark);
     let mut marked_connected = false;
     let leader_pid = owner.pgid();
@@ -165,14 +158,13 @@ pub(super) async fn run_attempt(
     let exited = loop {
         tokio::select! {
             wait_res = &mut wait_leader => {
-                match wait_res {
-                    Ok(()) => owner.terminate(),
-                    Err(e) => {
-                        eprintln!("reach-connect: wait_leader_exited failed: {e}; falling back to child.wait()");
-                    }
+                if let Err(e) = wait_res {
+                    eprintln!("reach-connect: wait_leader_exited failed: {e}; terminating process group before child.wait()");
                 }
-                let result = child.wait().await;
+                // Always terminate the process group BEFORE child.wait() reaps the leader PID
+                // to prevent signaling a recycled PGID.
                 owner.terminate();
+                let result = child.wait().await;
                 owner.disarm();
                 break Some(result);
             }

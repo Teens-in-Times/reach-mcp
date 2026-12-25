@@ -1,11 +1,11 @@
 //! Windows CREATE_NO_WINDOW + Job Object (KILL_ON_JOB_CLOSE) containment for ssh.exe.
 
-use crate::{sanitize::record_tunnel_stderr_line, ssh::PROXY_ENV_VAR, status::ConnectStatus};
-use std::{process::Stdio, time::Duration};
-use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    process::Command,
+use crate::{
+    ssh::{PROXY_ENV_VAR, SSH_ALIVE_MARK_SECS, drain_ssh_stderr},
+    status::ConnectStatus,
 };
+use std::{process::Stdio, time::Duration};
+use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE},
@@ -126,19 +126,12 @@ pub(super) async fn run_attempt(
         return Err(err);
     }
 
-    let stderr_task = child.stderr.take().map(|err| {
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(err).lines();
-            let mut last = None;
-            let mut saw_forward_busy = false;
-            while let Ok(Some(line)) = reader.next_line().await {
-                record_tunnel_stderr_line(&line, &mut last, &mut saw_forward_busy);
-            }
-            (last, saw_forward_busy)
-        })
-    });
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|err| tokio::spawn(drain_ssh_stderr(err)));
 
-    let alive_mark = tokio::time::sleep(Duration::from_secs(9));
+    let alive_mark = tokio::time::sleep(Duration::from_secs(SSH_ALIVE_MARK_SECS));
     tokio::pin!(alive_mark);
     let mut marked_connected = false;
     let exited = loop {

@@ -147,17 +147,18 @@ async fn verify_repo_within_policy(repo_dir: &Path, policy: &Policy) -> Result<(
     Ok(())
 }
 
-/// Discovers any `filter.<name>.(clean|smudge|process)` config keys in the repo so we can
-/// neutralize them on the CLI with `-c <key>=` before running `status` or `diff`.
+/// Discovers any `filter.<name>.(clean|smudge|process)` and `diff.<driver>.(textconv|command)`
+/// config keys in the repo so we can neutralize them on the CLI with `-c <key>=` before running
+/// `status`, `diff`, or `blame`.
 async fn filter_disable_args(repo_dir: &Path) -> Result<Vec<String>> {
-    let (stdout, _stderr, code, truncated) = run_git(
+    let (stdout, stderr, code, truncated) = run_git(
         repo_dir,
         &[
             "config",
             "--includes",
             "--name-only",
             "--get-regexp",
-            r"^filter\..*\.(clean|smudge|process)$",
+            r"^(filter\..*\.(clean|smudge|process)|diff\..*\.(textconv|command))$",
         ],
     )
     .await?;
@@ -165,11 +166,14 @@ async fn filter_disable_args(repo_dir: &Path) -> Result<Vec<String>> {
         return Err(Failure::new(
             Code::InvalidState,
             "repository filter config exceeded safety cap; refusing to run git",
-            "Inspect repository git config for excessive filter.* entries.",
+            "Inspect repository git config for excessive filter.* or diff.* entries.",
         ));
     }
-    if code != 0 {
+    if code == 1 {
         return Ok(Vec::new());
+    }
+    if code != 0 {
+        return Err(git_failure("config", code, &stderr));
     }
     let mut out = Vec::new();
     for line in String::from_utf8_lossy(&stdout).lines() {
@@ -231,6 +235,10 @@ async fn git_status(repo_dir: &Path, policy: &Policy, args: &GitArgs) -> Result<
         return Err(git_failure("status", code, &stderr));
     }
 
+    Ok(parse_git_status_output(repo_dir, &stdout, truncated))
+}
+
+fn parse_git_status_output(repo_dir: &Path, stdout: &[u8], truncated: bool) -> GitReply {
     let mut records: Vec<&[u8]> = stdout.split(|&b| b == 0).collect();
     // Drop trailing empty element after final NUL, or partial truncated trailing record.
     if truncated && !stdout.ends_with(&[0]) {
@@ -250,19 +258,19 @@ async fn git_status(repo_dir: &Path, policy: &Policy, args: &GitArgs) -> Result<
 
     let mut i = 0;
     while i < records.len() {
-        let rec = String::from_utf8_lossy(records[i]);
+        let raw = records[i];
         i += 1;
-        if let Some(rest) = rec.strip_prefix("## ") {
-            parse_branch_header(rest, &mut branch, &mut ahead, &mut behind);
+        if let Some(rest) = raw.strip_prefix(b"## ") {
+            let rest_str = String::from_utf8_lossy(rest);
+            parse_branch_header(&rest_str, &mut branch, &mut ahead, &mut behind);
             continue;
         }
-        let bytes = rec.as_bytes();
-        if bytes.len() < 4 || bytes[2] != b' ' {
+        if raw.len() < 4 || raw[2] != b' ' {
             continue;
         }
-        let x = bytes[0] as char;
-        let y = bytes[1] as char;
-        let mut path = rec[3..].to_owned();
+        let x = raw[0] as char;
+        let y = raw[1] as char;
+        let mut path = String::from_utf8_lossy(&raw[3..]).into_owned();
         // In -z porcelain v1, renames/copies include a second NUL-delimited original path.
         if matches!(x, 'R' | 'C') && i < records.len() {
             let orig = String::from_utf8_lossy(records[i]);
@@ -297,7 +305,7 @@ async fn git_status(repo_dir: &Path, policy: &Policy, args: &GitArgs) -> Result<
         && untracked.is_empty()
         && unmerged.is_empty()
         && !truncated;
-    Ok(GitReply::Status(GitStatusReply {
+    GitReply::Status(GitStatusReply {
         repo: repo_dir.display().to_string(),
         branch,
         ahead,
@@ -308,7 +316,7 @@ async fn git_status(repo_dir: &Path, policy: &Policy, args: &GitArgs) -> Result<
         untracked,
         unmerged,
         truncated,
-    }))
+    })
 }
 
 fn parse_branch_header(
@@ -445,6 +453,7 @@ async fn git_blame(repo_dir: &Path, policy: &Policy, args: &GitArgs) -> Result<G
     };
     let mut cmd_args = filter_disable_args(repo_dir).await?;
     cmd_args.push("blame".to_owned());
+    cmd_args.push("--no-textconv".to_owned());
     cmd_args.push("--line-porcelain".to_owned());
     let start_line = args.start_line.map(|n| n.get() as usize);
     let end_line = args.end_line.map(|n| n.get() as usize);
@@ -672,3 +681,7 @@ fn git_failure(action: &str, code: i32, stderr: &str) -> Failure {
         "Verify the repository state, ref name, and file path.",
     )
 }
+
+#[cfg(test)]
+#[path = "git_tests.rs"]
+mod tests;

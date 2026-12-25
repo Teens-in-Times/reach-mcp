@@ -2,33 +2,38 @@
 //! Enforces single-instance OS locking on `<REACH_HOME>/state/connect.lock` and
 //! size-based rotating append-only logs (`connect.log` + `connect.log.1`).
 
+mod log_writer;
+mod process;
 #[cfg(windows)]
 mod win_spawn;
 
+pub use log_writer::{DEFAULT_LOG_MAX_BYTES, RotatingLogWriter, open_rotating_log_append};
+pub use process::is_connect_process_alive;
+
 use crate::{
     home::ReachHome,
+    sanitize::sanitize_tunnel_error,
     status::now_unix,
     status_file::{STATUS_STALE_SECS, read_status_snapshot},
 };
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt as _;
+use log_writer::{append_daemon_log_line, rename_with_retry};
+use process::{ProcessOwnership, check_process_ownership};
 use serde_json::json;
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read as _, Write as _},
     path::{Path, PathBuf},
-    process::Command,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
-pub const DEFAULT_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_SHUTDOWN_REQ_BYTES: u64 = 16;
 const STOP_GRACE_WAIT: Duration = Duration::from_secs(10);
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(100);
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(not(windows))]
+const STOP_KILL_WAIT: Duration = Duration::from_secs(5);
 
 static DAEMON_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -37,66 +42,6 @@ fn parent_dir_or_dot(path: &Path) -> PathBuf {
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."))
-}
-
-fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
-    #[cfg(windows)]
-    {
-        for attempt in 0..4u8 {
-            match fs::rename(src, dst) {
-                Ok(()) => return Ok(()),
-                Err(err) if attempt < 3 => {
-                    let kind = err.kind();
-                    if kind == std::io::ErrorKind::PermissionDenied
-                        || kind == std::io::ErrorKind::AlreadyExists
-                        || matches!(err.raw_os_error(), Some(32 | 33))
-                    {
-                        std::thread::sleep(Duration::from_millis(10));
-                        continue;
-                    }
-                    return Err(err);
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        fs::rename(src, dst)
-    }
-    #[cfg(not(windows))]
-    {
-        fs::rename(src, dst)
-    }
-}
-
-/// Rotate `path` -> `path.1` when `>= max_bytes`, then open in append mode (`0600` on Unix).
-/// Never truncates existing crash logs on startup.
-pub fn open_rotating_log_append(path: &Path, max_bytes: u64) -> Result<File> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        ensure!(
-            !meta.file_type().is_symlink(),
-            "refusing to follow symlink for log '{}'",
-            path.display()
-        );
-        if meta.is_file() && meta.len() >= max_bytes {
-            let mut backup = path.as_os_str().to_os_string();
-            backup.push(".1");
-            let backup_path = PathBuf::from(backup);
-            let _ = fs::remove_file(&backup_path);
-            let _ = rename_with_retry(path, &backup_path);
-        }
-    }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create log directory '{}'", parent.display()))?;
-    }
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    opts.open(path)
-        .with_context(|| format!("failed to open rotating log '{}'", path.display()))
 }
 
 pub fn read_pid_file(path: &Path) -> Option<u32> {
@@ -166,6 +111,13 @@ impl DaemonLockGuard {
         {
             use std::os::unix::fs::OpenOptionsExt as _;
             opts.mode(0o600);
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "android",
+                target_os = "macos",
+                target_os = "ios"
+            ))]
+            opts.custom_flags(log_writer::UNIX_O_NOFOLLOW);
         }
         let lock_file = opts
             .open(&lock_path)
@@ -197,136 +149,63 @@ impl Drop for DaemonLockGuard {
 }
 
 /// Probe whether `<REACH_HOME>/state/connect.lock` is currently held by another process.
+/// Rejects symlinks and non-regular files to prevent symlink/TOCTOU attacks.
 pub fn is_lock_held(home: &ReachHome) -> bool {
     let lock_path = home.connect_lock_file();
-    let Ok(f) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
+    let Ok(meta) = fs::symlink_metadata(&lock_path) else {
         return false;
     };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(log_writer::UNIX_O_NOFOLLOW);
+    }
+    let Ok(f) = opts.open(&lock_path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let Ok(fmeta) = f.metadata() else {
+            return false;
+        };
+        if (fmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let Ok(fmeta) = f.metadata() else {
+            return false;
+        };
+        if fmeta.dev() != meta.dev() || fmeta.ino() != meta.ino() {
+            return false;
+        }
+    }
     if f.try_lock_exclusive().is_ok() {
         let _ = f.unlock();
         false
     } else {
         true
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProcessOwnership {
-    NotRunning,
-    Owned,
-    OtherProgram,
-}
-
-#[cfg(windows)]
-fn windows_system32_cmd(name: &str) -> Command {
-    use std::os::windows::process::CommandExt as _;
-    let root = std::env::var_os("SystemRoot")
-        .or_else(|| std::env::var_os("WINDIR"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    let mut cmd = Command::new(root.join("System32").join(name));
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd
-}
-
-#[cfg(windows)]
-fn is_windows_process_running(pid: u32) -> bool {
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, WAIT_TIMEOUT},
-        System::Threading::{
-            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-            WaitForSingleObject,
-        },
-    };
-    let handle = unsafe {
-        OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-            0,
-            pid,
-        )
-    };
-    if handle.is_null() {
-        return false;
-    }
-    let alive = unsafe { WaitForSingleObject(handle, 0) } == WAIT_TIMEOUT;
-    unsafe {
-        CloseHandle(handle);
-    }
-    alive
-}
-
-#[cfg(windows)]
-fn check_process_ownership(pid: u32) -> Result<ProcessOwnership> {
-    if !is_windows_process_running(pid) {
-        return Ok(ProcessOwnership::NotRunning);
-    }
-    let listing = windows_system32_cmd("tasklist.exe")
-        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-        .output()
-        .context("failed to query running process via tasklist.exe")?;
-    let row = String::from_utf8_lossy(&listing.stdout)
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .trim_start()
-        .to_ascii_lowercase();
-    if !row.starts_with('"') {
-        return Ok(ProcessOwnership::NotRunning);
-    }
-    let expected_image = std::env::current_exe()
-        .ok()
-        .and_then(|p| {
-            p.file_name()
-                .map(|n| n.to_string_lossy().to_ascii_lowercase())
-        })
-        .unwrap_or_else(|| "reach-connect.exe".to_owned());
-    let expected_csv = format!("\"{expected_image}\"");
-    if row.starts_with(&expected_csv) || row.starts_with("\"reach-connect.exe\"") {
-        Ok(ProcessOwnership::Owned)
-    } else {
-        Ok(ProcessOwnership::OtherProgram)
-    }
-}
-
-#[cfg(not(windows))]
-fn check_process_ownership(pid: u32) -> Result<ProcessOwnership> {
-    let expected_name = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| "reach-connect".to_owned());
-    let ps_out = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "comm="])
-        .output()
-        .context("failed to query running process via ps")?;
-    let comm = String::from_utf8_lossy(&ps_out.stdout).trim().to_owned();
-    if comm.is_empty() {
-        return Ok(ProcessOwnership::NotRunning);
-    }
-    let base = Path::new(&comm)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| comm.clone());
-    let matches_comm = base == expected_name || base == "reach-connect";
-    let matches_cmdline = fs::read(format!("/proc/{pid}/cmdline"))
-        .ok()
-        .is_some_and(|raw| {
-            let first = raw.split(|&b| b == 0).next().unwrap_or_default();
-            let arg0 = String::from_utf8_lossy(first);
-            let exe = Path::new(arg0.as_ref())
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            exe == expected_name || exe == "reach-connect"
-        });
-    if matches_comm || matches_cmdline {
-        Ok(ProcessOwnership::Owned)
-    } else {
-        Ok(ProcessOwnership::OtherProgram)
-    }
-}
-
-pub fn is_connect_process_alive(pid: u32) -> bool {
-    matches!(check_process_ownership(pid), Ok(ProcessOwnership::Owned))
 }
 
 pub fn write_shutdown_request(req_path: &Path, pid: u32) -> Result<()> {
@@ -367,6 +246,8 @@ pub fn check_and_consume_shutdown_request(req_path: &Path, expected_pid: u32) ->
         {
             use std::os::windows::fs::OpenOptionsExt as _;
             const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            use std::os::windows::fs::MetadataExt as _;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
             let Ok(f) = OpenOptions::new()
                 .read(true)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
@@ -374,6 +255,12 @@ pub fn check_and_consume_shutdown_request(req_path: &Path, expected_pid: u32) ->
             else {
                 return false;
             };
+            let Ok(fmeta) = f.metadata() else {
+                return false;
+            };
+            if (fmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return false;
+            }
             f
         }
         #[cfg(not(windows))]
@@ -449,7 +336,11 @@ fn read_log_tail(log_path: &Path) -> String {
     };
     let lines: Vec<&str> = raw.lines().collect();
     let start = lines.len().saturating_sub(10);
-    lines[start..].join("\n")
+    lines[start..]
+        .iter()
+        .map(|line| sanitize_tunnel_error(line))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub fn cmd_serve_background(home: &ReachHome, config_path: &Path) -> Result<()> {
@@ -482,12 +373,13 @@ pub fn cmd_serve_background(home: &ReachHome, config_path: &Path) -> Result<()> 
 
     #[cfg(not(windows))]
     let mut child = {
-        use std::process::Stdio;
-        Command::new(&exe)
+        use std::{os::unix::process::CommandExt as _, process::Stdio};
+        std::process::Command::new(&exe)
             .args(&child_args)
             .stdin(Stdio::null())
             .stdout(stdout_log)
             .stderr(stderr_log)
+            .process_group(0)
             .spawn()
             .context("failed to spawn background reach-connect process")?
     };
@@ -528,6 +420,10 @@ pub fn cmd_serve_background(home: &ReachHome, config_path: &Path) -> Result<()> 
         );
     }
 
+    append_daemon_log_line(
+        &log_path,
+        &format!("[daemon] started background reach-connect PID {pid}"),
+    );
     println!(
         "reach-connect started in background, PID {pid} (ready). Stop it with: reach-connect --home {} stop",
         home.root().display()
@@ -538,6 +434,7 @@ pub fn cmd_serve_background(home: &ReachHome, config_path: &Path) -> Result<()> 
 pub fn cmd_stop(home: &ReachHome) -> Result<()> {
     let pid_file = home.connect_pid_file();
     let req_path = home.connect_shutdown_req_file();
+    let log_path = home.connect_log_file();
     let Some(pid) = read_pid_file(&pid_file) else {
         println!(
             "reach-connect is not running (no PID file at {})",
@@ -565,9 +462,13 @@ pub fn cmd_stop(home: &ReachHome) -> Result<()> {
         if write_shutdown_request(&req_path, pid).is_ok() {
             let deadline = Instant::now() + STOP_GRACE_WAIT;
             while Instant::now() < deadline {
-                if !is_windows_process_running(pid) {
+                if !process::is_windows_process_running(pid) {
                     let _ = fs::remove_file(&req_path);
                     let _ = fs::remove_file(&pid_file);
+                    append_daemon_log_line(
+                        &log_path,
+                        &format!("[daemon] stopped reach-connect PID {pid}"),
+                    );
                     println!("Stopped reach-connect PID {pid}");
                     return Ok(());
                 }
@@ -580,11 +481,10 @@ pub fn cmd_stop(home: &ReachHome) -> Result<()> {
             println!("Stopped reach-connect PID {pid}");
             return Ok(());
         }
-        // Force-stop entire process tree via taskkill.exe /PID <pid> /T /F so no orphan ssh.exe survives.
-        let _ = windows_system32_cmd("taskkill.exe")
+        let _ = process::windows_system32_cmd("taskkill.exe")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .output();
-        if is_windows_process_running(pid) {
+        if process::is_windows_process_running(pid) {
             use windows_sys::Win32::{
                 Foundation::CloseHandle,
                 System::Threading::{
@@ -604,42 +504,60 @@ pub fn cmd_stop(home: &ReachHome) -> Result<()> {
         let _ = fs::remove_file(&req_path);
         let _ = fs::remove_file(&pid_file);
         ensure!(
-            !is_windows_process_running(pid),
+            !process::is_windows_process_running(pid),
             "could not terminate reach-connect PID {pid}"
+        );
+        append_daemon_log_line(
+            &log_path,
+            &format!("[daemon] stopped reach-connect PID {pid}"),
         );
         println!("Stopped reach-connect PID {pid}");
     }
 
     #[cfg(not(windows))]
     {
-        use std::process::Stdio;
         let _ = fs::remove_file(&req_path);
-        let status = Command::new("kill")
-            .arg(pid.to_string())
-            .status()
-            .context("failed to send SIGTERM to reach-connect")?;
-        ensure!(status.success(), "could not signal reach-connect PID {pid}");
+        if !is_lock_held(home) {
+            let _ = fs::remove_file(&pid_file);
+            println!("reach-connect PID {pid} is not holding daemon lock (removed stale PID file)");
+            return Ok(());
+        }
+        process::send_unix_signal(pid, process::SIGTERM)
+            .with_context(|| format!("could not send SIGTERM to reach-connect PID {pid}"))?;
         let deadline = Instant::now() + STOP_GRACE_WAIT;
         let mut exited = false;
         while Instant::now() < deadline {
-            let alive = Command::new("kill")
-                .args(["-0", &pid.to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-            if !alive {
+            if !process::is_unix_pid_alive(pid) {
                 exited = true;
                 break;
             }
             std::thread::sleep(STOP_POLL_INTERVAL);
         }
+        if !exited {
+            let still_owned = matches!(check_process_ownership(pid), Ok(ProcessOwnership::Owned));
+            if still_owned && is_lock_held(home) {
+                let _ = process::send_unix_signal(pid, process::SIGKILL);
+                let kill_deadline = Instant::now() + STOP_KILL_WAIT;
+                while Instant::now() < kill_deadline {
+                    if !process::is_unix_pid_alive(pid) {
+                        exited = true;
+                        break;
+                    }
+                    std::thread::sleep(STOP_POLL_INTERVAL);
+                }
+            } else {
+                exited = true;
+            }
+        }
         ensure!(
             exited,
-            "reach-connect PID {pid} did not exit within {}s after SIGTERM",
-            STOP_GRACE_WAIT.as_secs()
+            "reach-connect PID {pid} did not exit after SIGTERM and SIGKILL"
         );
         let _ = fs::remove_file(&pid_file);
+        append_daemon_log_line(
+            &log_path,
+            &format!("[daemon] stopped reach-connect PID {pid}"),
+        );
         println!("Stopped reach-connect PID {pid}");
     }
 
@@ -730,34 +648,45 @@ mod tests {
         let _ = fs::remove_dir_all(home.root());
     }
 
+    #[cfg(unix)]
     #[test]
-    fn rotating_log_appends_without_truncating_and_rotates() {
-        let home = temp_home("rotlog");
-        let log = home.connect_log_file();
-        {
-            let mut f = open_rotating_log_append(&log, 64).unwrap();
-            writeln!(f, "line-one").unwrap();
-        }
-        {
-            let mut f = open_rotating_log_append(&log, 64).unwrap();
-            writeln!(f, "line-two").unwrap();
-        }
-        let body = fs::read_to_string(&log).unwrap();
-        assert!(body.contains("line-one") && body.contains("line-two"));
+    fn is_lock_held_rejects_symlink() {
+        let home = temp_home("lock-symlink");
+        fs::create_dir_all(home.state_dir()).unwrap();
+        let target = home.state_dir().join("other.lock");
+        fs::write(&target, "").unwrap();
+        let lock_file = home.connect_lock_file();
+        std::os::unix::fs::symlink(&target, &lock_file).unwrap();
 
-        {
-            let mut f = open_rotating_log_append(&log, 64).unwrap();
-            writeln!(f, "{}", "x".repeat(80)).unwrap();
-        }
-        {
-            let mut f = open_rotating_log_append(&log, 64).unwrap();
-            writeln!(f, "after-rotate").unwrap();
-        }
-        let mut bak = log.as_os_str().to_os_string();
-        bak.push(".1");
-        assert!(PathBuf::from(bak).is_file());
-        let rotated = fs::read_to_string(&log).unwrap();
-        assert!(rotated.contains("after-rotate") && !rotated.contains("line-one"));
+        assert!(
+            !is_lock_held(&home),
+            "is_lock_held must return false for symlinked lock files"
+        );
+        assert!(
+            DaemonLockGuard::acquire(&home).is_err(),
+            "acquire must refuse symlinked lock files"
+        );
+        let _ = fs::remove_dir_all(home.root());
+    }
+
+    #[test]
+    fn read_log_tail_sanitizes_sensitive_tokens() {
+        let home = temp_home("log-tail");
+        let log = home.connect_log_file();
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::write(
+            &log,
+            "ok line\nsocks5://alice:supersecret@127.0.0.1:7890 failed on /home/alice/.ssh/id_ed25519\n",
+        )
+        .unwrap();
+
+        let tail = read_log_tail(&log);
+        assert!(tail.contains("ok line"));
+        assert!(
+            !tail.contains("supersecret"),
+            "tail leaked password: {tail}"
+        );
+        assert!(!tail.contains("/home/alice"), "tail leaked path: {tail}");
         let _ = fs::remove_dir_all(home.root());
     }
 }

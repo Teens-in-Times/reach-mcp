@@ -33,6 +33,8 @@ pub struct TlsServerConfig {
     pub mtls: MtlsConfig,
     /// Periodic certificate/CA reload polling interval in seconds (`>= 5`).
     pub reload_poll_secs: u64,
+    /// Optional ALPN protocol names (applied when non-empty).
+    pub alpn_protocols: Vec<Vec<u8>>,
 }
 
 impl TlsServerConfig {
@@ -42,6 +44,7 @@ impl TlsServerConfig {
             key_path: key_path.into(),
             mtls: MtlsConfig::default(),
             reload_poll_secs: DEFAULT_RELOAD_POLL_SECS,
+            alpn_protocols: Vec::new(),
         }
     }
 
@@ -81,7 +84,12 @@ pub fn build_rustls_server_config(
     cfg.validate()?;
     let provider = ring_crypto_provider();
     let (client_verifier, ca_fingerprint) = build_client_verifier(&cfg.mtls, &provider)?;
-    let server_config = assemble_server_config(provider, client_verifier, certified_key)?;
+    let server_config = assemble_server_config(
+        provider,
+        client_verifier,
+        certified_key,
+        &cfg.alpn_protocols,
+    )?;
     Ok((server_config, ca_fingerprint))
 }
 
@@ -94,7 +102,12 @@ fn build_rustls_server_config_with_ca(
     let provider = ring_crypto_provider();
     let (client_verifier, ca_fingerprint) =
         build_client_verifier_with_ca_bytes(&cfg.mtls, preloaded_ca, &provider)?;
-    let server_config = assemble_server_config(provider, client_verifier, certified_key)?;
+    let server_config = assemble_server_config(
+        provider,
+        client_verifier,
+        certified_key,
+        &cfg.alpn_protocols,
+    )?;
     Ok((server_config, ca_fingerprint))
 }
 
@@ -102,6 +115,7 @@ fn assemble_server_config(
     provider: Arc<rustls::crypto::CryptoProvider>,
     client_verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
     certified_key: Arc<CertifiedKey>,
+    alpn_protocols: &[Vec<u8>],
 ) -> Result<ServerConfig> {
     let mut server_config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -111,6 +125,10 @@ fn assemble_server_config(
 
     // Explicitly disable TLS 1.3 0-RTT early data to prevent replay attacks on L4 tunnels.
     server_config.max_early_data_size = 0;
+
+    if !alpn_protocols.is_empty() {
+        server_config.alpn_protocols = alpn_protocols.to_vec();
+    }
 
     Ok(server_config)
 }
@@ -301,5 +319,56 @@ async fn run_reloader_loop(
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcgen::generate_simple_self_signed;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("reach-tls-srv-{tag}-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn tls_server_config_applies_alpn_and_preserves_on_reload() {
+        let dir = temp_dir("alpn");
+        let cert1 = generate_simple_self_signed(vec!["relay.test".to_owned()]).unwrap();
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        std::fs::write(&cert_path, cert1.cert.pem()).unwrap();
+        std::fs::write(&key_path, cert1.signing_key.serialize_pem()).unwrap();
+
+        let mut cfg = TlsServerConfig::new(&cert_path, &key_path);
+        assert!(cfg.alpn_protocols.is_empty());
+        cfg.alpn_protocols = vec![b"reach-relay/1".to_vec(), b"http/1.1".to_vec()];
+
+        let acceptor = TlsStreamAcceptor::new(cfg.clone()).unwrap();
+        assert_eq!(
+            acceptor.current_acceptor().config().alpn_protocols,
+            vec![b"reach-relay/1".to_vec(), b"http/1.1".to_vec()]
+        );
+        assert!(!acceptor.reload_if_changed().unwrap());
+
+        // Rotate certificate on disk; ALPN list must remain applied.
+        let cert2 = generate_simple_self_signed(vec!["relay.test".to_owned()]).unwrap();
+        std::fs::write(&cert_path, cert2.cert.pem()).unwrap();
+        std::fs::write(&key_path, cert2.signing_key.serialize_pem()).unwrap();
+        assert!(acceptor.reload_if_changed().unwrap());
+        assert_eq!(
+            acceptor.current_acceptor().config().alpn_protocols,
+            vec![b"reach-relay/1".to_vec(), b"http/1.1".to_vec()]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

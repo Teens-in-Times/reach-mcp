@@ -19,12 +19,12 @@ use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    crypto::random_bytes,
+    crypto::{random_bytes, sha256},
     dialer::{Dialer, OutboundDialer, ProxyConfig},
     forward::copy_bidirectional_with_cancel,
     relay::{
-        RELAY_ALPN, RelayTransport, build_tls13_client_config, configure_tcp_stream,
-        mux::drive_mux_client,
+        RELAY_ALPN, RelayTransport, build_tls13_client_config_multi, configure_tcp_stream,
+        mux::drive_mux_client_with_window,
         proto::{
             AuthAlgorithm, AuthResult, ChallengeFrame, HostAuthKey, build_auth_frame, read_frame,
             write_frame,
@@ -52,11 +52,12 @@ pub struct RelayHostConfig {
     pub key_file: PathBuf,
     pub transport: RelayTransport,
     pub ws_path: String,
-    pub relay_spki_sha256: Option<[u8; 32]>,
+    pub relay_spki_sha256: Vec<[u8; 32]>,
     pub relay_ca_cert: Option<PathBuf>,
     pub proxy: Option<ProxyConfig>,
     pub target: SocketAddr,
     pub max_streams: usize,
+    pub yamux_window_bytes: Option<usize>,
 }
 
 impl Default for RelayHostConfig {
@@ -71,13 +72,94 @@ impl Default for RelayHostConfig {
             key_file: PathBuf::new(),
             transport: RelayTransport::Wss,
             ws_path: DEFAULT_WS_PATH.to_owned(),
-            relay_spki_sha256: None,
+            relay_spki_sha256: Vec::new(),
             relay_ca_cert: None,
             proxy: None,
             target: SocketAddr::from(([127, 0, 0, 1], 42373)),
             max_streams: 64,
+            yamux_window_bytes: None,
         }
     }
+}
+
+/// Cached `TlsConnector` keyed by `relay_ca` file SHA-256 fingerprint for TLS 1.3 resumption.
+pub struct CachedTlsConnector {
+    connector: TlsConnector,
+    ca_fingerprint: Option<[u8; 32]>,
+}
+
+impl CachedTlsConnector {
+    pub fn get_or_build(cache: &mut Option<Self>, cfg: &RelayHostConfig) -> Result<TlsConnector> {
+        let ca_fp = if cfg.relay_spki_sha256.is_empty() {
+            match &cfg.relay_ca_cert {
+                Some(path) => {
+                    let bytes = std::fs::read(path).with_context(|| {
+                        format!("failed to read relay CA cert '{}'", path.display())
+                    })?;
+                    Some(sha256(&bytes))
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        if let Some(existing) = cache.as_ref()
+            && existing.ca_fingerprint == ca_fp
+        {
+            return Ok(existing.connector.clone());
+        }
+        let alpn = match cfg.transport {
+            RelayTransport::Wss => vec![b"http/1.1".to_vec()],
+            RelayTransport::TlsAlpn => vec![RELAY_ALPN.to_vec()],
+        };
+        let tls_cfg = build_tls13_client_config_multi(
+            &cfg.relay_spki_sha256,
+            cfg.relay_ca_cert.as_deref(),
+            None,
+            alpn,
+        )?;
+        let connector = TlsConnector::from(tls_cfg);
+        *cache = Some(Self {
+            connector: connector.clone(),
+            ca_fingerprint: ca_fp,
+        });
+        Ok(connector)
+    }
+}
+
+#[derive(Debug)]
+struct EpochConflictError {
+    message: String,
+}
+
+impl std::fmt::Display for EpochConflictError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for EpochConflictError {}
+
+fn is_epoch_conflict(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<EpochConflictError>().is_some()
+}
+
+/// Extract structured `current_epoch` or fall back to legacy `"current=<N>"` parsing.
+pub(crate) fn extract_conflict_epoch(
+    code: u16,
+    current_epoch: Option<u64>,
+    message: &str,
+) -> Option<u64> {
+    if code != 409 {
+        return None;
+    }
+    if current_epoch.is_some() {
+        return current_epoch;
+    }
+    message
+        .split("current=")
+        .nth(1)
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
 }
 
 struct AcceptRateLimiter {
@@ -115,7 +197,9 @@ pub async fn run_relay_host<A: StreamAcceptor>(
 ) -> Result<()> {
     let auth_key = Arc::new(HostAuthKey::load(cfg.auth_alg, &cfg.key_file)?);
     let epoch_hint = Arc::new(AtomicU64::new(0));
+    let mut tls_cache: Option<CachedTlsConnector> = None;
     let mut backoff_secs = 1u64;
+    let mut fast_retry_used = false;
 
     loop {
         if stop.is_cancelled() {
@@ -123,10 +207,11 @@ pub async fn run_relay_host<A: StreamAcceptor>(
         }
         status.set("connecting", None, true);
         let started = Instant::now();
-        match run_single_session(
+        match run_single_session_cached(
             &cfg,
             &auth_key,
             &epoch_hint,
+            &mut tls_cache,
             Arc::clone(&acceptor),
             &stop,
             &status,
@@ -143,15 +228,25 @@ pub async fn run_relay_host<A: StreamAcceptor>(
                 if stop.is_cancelled() {
                     break;
                 }
+                if is_epoch_conflict(&err) && !fast_retry_used {
+                    fast_retry_used = true;
+                    status.set("reconnecting", Some(err.to_string()), false);
+                    continue;
+                }
                 status.set("reconnecting", Some(err.to_string()), false);
             }
         }
-        if started.elapsed() >= Duration::from_secs(TUNNEL_STABLE_SECS) {
-            backoff_secs = 1;
+        let sleep_secs = if started.elapsed() >= Duration::from_secs(TUNNEL_STABLE_SECS) {
+            // First retry after a stable session always starts at 1s (not immediately 2s).
+            backoff_secs = next_backoff_secs(1);
+            fast_retry_used = false;
+            1
         } else {
+            let cur = backoff_secs;
             backoff_secs = next_backoff_secs(backoff_secs);
-        }
-        let sleep_dur = jittered_backoff(backoff_secs);
+            cur
+        };
+        let sleep_dur = jittered_backoff(sleep_secs);
         tokio::select! {
             _ = stop.cancelled() => break,
             _ = tokio::time::sleep(sleep_dur) => {}
@@ -170,6 +265,29 @@ pub async fn run_single_session<A: StreamAcceptor>(
     stop: &CancellationToken,
     status: &ConnectStatus,
 ) -> Result<()> {
+    let mut tls_cache = None;
+    run_single_session_cached(
+        cfg,
+        auth_key,
+        epoch_hint,
+        &mut tls_cache,
+        acceptor,
+        stop,
+        status,
+    )
+    .await
+}
+
+/// Execute a single authenticated relay tunnel session reusing a cached `TlsConnector`.
+pub async fn run_single_session_cached<A: StreamAcceptor>(
+    cfg: &RelayHostConfig,
+    auth_key: &Arc<HostAuthKey>,
+    epoch_hint: &AtomicU64,
+    tls_cache: &mut Option<CachedTlsConnector>,
+    acceptor: Arc<A>,
+    stop: &CancellationToken,
+    status: &ConnectStatus,
+) -> Result<()> {
     let dialer = Dialer::from_proxy(cfg.proxy.clone());
     let tcp = tokio::time::timeout(
         SESSION_HANDSHAKE_TIMEOUT,
@@ -179,21 +297,12 @@ pub async fn run_single_session<A: StreamAcceptor>(
     .context("relay dial timed out")??;
     configure_tcp_stream(&tcp);
 
-    let alpn = match cfg.transport {
-        RelayTransport::Wss => vec![b"http/1.1".to_vec()],
-        RelayTransport::TlsAlpn => vec![RELAY_ALPN.to_vec()],
-    };
-    let tls_cfg = build_tls13_client_config(
-        cfg.relay_spki_sha256,
-        cfg.relay_ca_cert.as_deref(),
-        None,
-        alpn,
-    )?;
+    let connector = CachedTlsConnector::get_or_build(tls_cache, cfg)?;
     let server_name = ServerName::try_from(cfg.control_sni.clone())
         .map_err(|_| anyhow::anyhow!("invalid control_sni for TLS handshake"))?;
     let tls = tokio::time::timeout(
         SESSION_HANDSHAKE_TIMEOUT,
-        TlsConnector::from(tls_cfg).connect(server_name, tcp),
+        connector.connect(server_name, tcp),
     )
     .await
     .context("outer relay TLS 1.3 handshake timed out")?
@@ -221,16 +330,22 @@ pub async fn run_single_session<A: StreamAcceptor>(
             let session_stop = stop.child_token();
             let ka_task = spawn_ws_keepalive(ws.keepalive(), session_stop.clone());
             let target = cfg.target;
-            let res = drive_mux_client(ws, cfg.max_streams, session_stop.clone(), |mux_stream| {
-                spawn_inbound_forward(
-                    mux_stream,
-                    Arc::clone(&acceptor),
-                    target,
-                    Arc::clone(&stream_sem),
-                    Arc::clone(&accept_rl),
-                    session_stop.clone(),
-                );
-            })
+            let res = drive_mux_client_with_window(
+                ws,
+                cfg.max_streams,
+                cfg.yamux_window_bytes,
+                session_stop.clone(),
+                |mux_stream| {
+                    spawn_inbound_forward(
+                        mux_stream,
+                        Arc::clone(&acceptor),
+                        target,
+                        Arc::clone(&stream_sem),
+                        Arc::clone(&accept_rl),
+                        session_stop.clone(),
+                    );
+                },
+            )
             .await;
             session_stop.cancel();
             let _ = ka_task.await;
@@ -248,22 +363,30 @@ pub async fn run_single_session<A: StreamAcceptor>(
             status.set("connected", None, false);
             let session_stop = stop.child_token();
             let target = cfg.target;
-            drive_mux_client(tls, cfg.max_streams, session_stop.clone(), |mux_stream| {
-                spawn_inbound_forward(
-                    mux_stream,
-                    Arc::clone(&acceptor),
-                    target,
-                    Arc::clone(&stream_sem),
-                    Arc::clone(&accept_rl),
-                    session_stop.clone(),
-                );
-            })
-            .await
+            let res = drive_mux_client_with_window(
+                tls,
+                cfg.max_streams,
+                cfg.yamux_window_bytes,
+                session_stop.clone(),
+                |mux_stream| {
+                    spawn_inbound_forward(
+                        mux_stream,
+                        Arc::clone(&acceptor),
+                        target,
+                        Arc::clone(&stream_sem),
+                        Arc::clone(&accept_rl),
+                        session_stop.clone(),
+                    );
+                },
+            )
+            .await;
+            session_stop.cancel();
+            res
         }
     }
 }
 
-async fn perform_control_auth<S>(
+pub(crate) async fn perform_control_auth<S>(
     stream: &mut S,
     cfg: &RelayHostConfig,
     auth_key: &HostAuthKey,
@@ -293,12 +416,16 @@ where
     let result: AuthResult = read_frame(stream).await?;
     match result {
         AuthResult::AuthOk { accepted_epoch } => Ok(accepted_epoch),
-        AuthResult::AuthErr { code, message } => {
-            if code == 409
-                && let Some(raw) = message.split("current=").nth(1)
-                && let Ok(current) = raw.trim().parse::<u64>()
-            {
+        AuthResult::AuthErr {
+            code,
+            message,
+            current_epoch,
+        } => {
+            if let Some(current) = extract_conflict_epoch(code, current_epoch, &message) {
                 epoch_hint.store(current, Ordering::Release);
+                return Err(anyhow::Error::new(EpochConflictError {
+                    message: format!("relay authentication rejected ({code}): {message}"),
+                }));
             }
             bail!("relay authentication rejected ({code}): {message}")
         }

@@ -139,6 +139,7 @@ impl TlsEndpointConfig {
             key_path: self.key.clone(),
             mtls: self.to_mtls_config(),
             reload_poll_secs: self.advanced.reload_poll_secs,
+            alpn_protocols: Vec::new(),
         }
     }
 
@@ -206,7 +207,7 @@ impl RelayEndpointConfig {
             "endpoint '{}': advanced.ws_path must start with '/' without whitespace or control characters",
             self.name
         );
-        if let Some(pin) = &self.relay_spki_sha256 {
+        for pin in &self.relay_spki_sha256 {
             decode_sha256_hex(pin)
                 .with_context(|| format!("endpoint '{}': invalid relay_spki_sha256", self.name))?;
         }
@@ -218,7 +219,7 @@ impl RelayEndpointConfig {
             );
         }
         ensure!(
-            self.relay_spki_sha256.is_some() || self.relay_ca.is_some(),
+            !self.relay_spki_sha256.is_empty() || self.relay_ca.is_some(),
             "endpoint '{}': relay requires at least one of relay_spki_sha256 or relay_ca",
             self.name
         );
@@ -231,6 +232,14 @@ impl RelayEndpointConfig {
             "endpoint '{}': advanced.max_streams must be between 1 and {MAX_RELAY_MAX_STREAMS}",
             self.name
         );
+        if let Some(window) = self.advanced.yamux_window_bytes {
+            use crate::forward::{MAX_YAMUX_WINDOW_PER_STREAM, MIN_YAMUX_WINDOW_PER_STREAM};
+            ensure!(
+                (MIN_YAMUX_WINDOW_PER_STREAM..=MAX_YAMUX_WINDOW_PER_STREAM).contains(&window),
+                "endpoint '{}': advanced.yamux_window_bytes must be between {MIN_YAMUX_WINDOW_PER_STREAM} and {MAX_YAMUX_WINDOW_PER_STREAM}",
+                self.name
+            );
+        }
         self.to_mtls_config()
             .validate_and_parse_pins()
             .with_context(|| format!("endpoint '{}': invalid mTLS configuration", self.name))?;
@@ -255,6 +264,7 @@ impl RelayEndpointConfig {
             key_path: self.tls_key.clone(),
             mtls: self.to_mtls_config(),
             reload_poll_secs: self.advanced.reload_poll_secs,
+            alpn_protocols: Vec::new(),
         }
     }
 
@@ -267,9 +277,9 @@ impl RelayEndpointConfig {
             .with_context(|| format!("endpoint '{}': invalid proxy URI", self.name))?;
         let relay_spki_sha256 = self
             .relay_spki_sha256
-            .as_deref()
-            .map(decode_sha256_hex)
-            .transpose()
+            .iter()
+            .map(|p| decode_sha256_hex(p))
+            .collect::<Result<Vec<_>>>()
             .with_context(|| format!("endpoint '{}': invalid relay_spki_sha256", self.name))?;
         Ok(RelayHostConfig {
             relay_host: self.relay_host.clone(),
@@ -286,6 +296,7 @@ impl RelayEndpointConfig {
             proxy,
             target: self.effective_target(default_target),
             max_streams: self.advanced.max_streams,
+            yamux_window_bytes: self.advanced.yamux_window_bytes,
         })
     }
 }
@@ -306,8 +317,15 @@ impl ProxyEndpointConfig {
         );
         validate_sni_hostname(&self.sni)
             .with_context(|| format!("endpoint '{}': invalid sni", self.name))?;
-        decode_sha256_hex(&self.pinned_spki_sha256)
-            .with_context(|| format!("endpoint '{}': invalid pinned_spki_sha256", self.name))?;
+        ensure!(
+            !self.pinned_spki_sha256.is_empty(),
+            "endpoint '{}': pinned_spki_sha256 must not be empty",
+            self.name
+        );
+        for pin in &self.pinned_spki_sha256 {
+            decode_sha256_hex(pin)
+                .with_context(|| format!("endpoint '{}': invalid pinned_spki_sha256", self.name))?;
+        }
         if let Some(proxy_raw) = &self.proxy {
             ProxyConfig::parse(proxy_raw)
                 .with_context(|| format!("endpoint '{}': invalid proxy URI", self.name))?;
@@ -341,7 +359,11 @@ impl ProxyEndpointConfig {
             .map(ProxyConfig::parse)
             .transpose()
             .with_context(|| format!("endpoint '{}': invalid proxy URI", self.name))?;
-        let pinned_spki_sha256 = decode_sha256_hex(&self.pinned_spki_sha256)
+        let pinned_spki_sha256 = self
+            .pinned_spki_sha256
+            .iter()
+            .map(|p| decode_sha256_hex(p))
+            .collect::<Result<Vec<_>>>()
             .with_context(|| format!("endpoint '{}': invalid pinned_spki_sha256", self.name))?;
         Ok(ProxyClientConfig {
             listen: self.listen,

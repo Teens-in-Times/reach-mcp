@@ -42,6 +42,58 @@ impl Drop for TempCleanup {
     }
 }
 
+#[cfg(unix)]
+const O_NOFOLLOW: i32 = {
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "aarch64", target_arch = "arm")
+    ))]
+    {
+        0x10000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+};
+
+async fn open_temp_file_nofollow(path: &Path) -> std::io::Result<tokio::fs::File> {
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    if O_NOFOLLOW != 0 {
+        opts.custom_flags(O_NOFOLLOW);
+    }
+    opts.open(path).await
+}
+
 #[derive(Clone)]
 enum IfMatchCond {
     Any,
@@ -250,6 +302,31 @@ pub(in crate::http) async fn handle_put_file(
             .try_record(&principal, "TransferWrite", started, false);
         return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }
+    let parent_for_check = parent.to_path_buf();
+    let base_policy_p = hand.base_policy.clone();
+    let config_p = hand.config.clone();
+    let principal_p = principal.clone();
+    let canon_parent = match tokio::task::spawn_blocking(move || {
+        let policy = Policy::with_base(&base_policy_p, &config_p, &principal_p)
+            .map_err(|e| Box::new(failure_to_response(e)))?;
+        policy
+            .check_canonical(&parent_for_check)
+            .map_err(|e| Box::new(failure_to_response(e)))
+    })
+    .await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(resp)) => {
+            hand.audit
+                .try_record(&principal, "TransferWrite", started, false);
+            return *resp;
+        }
+        Err(e) => {
+            hand.audit
+                .try_record(&principal, "TransferWrite", started, false);
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
+    };
 
     let mut rand_suffix = [0u8; 8];
     if let Err(e) = getrandom::fill(&mut rand_suffix) {
@@ -261,15 +338,10 @@ pub(in crate::http) async fn handle_put_file(
         );
     }
     let suffix_hex: String = rand_suffix.iter().map(|b| format!("{b:02x}")).collect();
-    let tmp_path = parent.join(format!(".reach_put_{suffix_hex}.tmp"));
+    let tmp_path = canon_parent.join(format!(".reach_put_{suffix_hex}.tmp"));
     let mut cleanup = TempCleanup::new(tmp_path.clone());
 
-    let mut tmp_file = match tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)
-        .await
-    {
+    let mut tmp_file = match open_temp_file_nofollow(&tmp_path).await {
         Ok(f) => f,
         Err(e) => {
             hand.audit
@@ -435,4 +507,31 @@ pub(in crate::http) async fn handle_put_file(
         })),
     )
         .into_response()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::open_temp_file_nofollow;
+
+    #[tokio::test]
+    async fn open_temp_file_nofollow_refuses_symlink_and_allows_new_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let regular = tmp.path().join("ok.tmp");
+        let _f = open_temp_file_nofollow(&regular)
+            .await
+            .expect("new temp file must open");
+        assert!(regular.is_file());
+
+        let target = tmp.path().join("outside.txt");
+        let link = tmp.path().join("link.tmp");
+        std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+        let err = open_temp_file_nofollow(&link)
+            .await
+            .expect_err("symlink temp file must be refused");
+        assert!(matches!(
+            err.kind(),
+            std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::Other
+        ));
+        assert!(!target.exists());
+    }
 }

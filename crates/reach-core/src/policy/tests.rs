@@ -901,3 +901,44 @@ fn check_canonical_masks_out_of_root_not_a_directory_as_permission_denied() {
         "out-of-root NotADirectory must not leak as Code::Io"
     );
 }
+
+#[test]
+fn sensitive_mutation_rule_covers_git_and_ssh_configs() {
+    for (p, expected) in [
+        ("/repo/.git/hooks/pre-commit", Some(".git/hooks/*")),
+        ("/repo/.git/config", Some(".git/config")),
+        ("/repo/.git/info/attributes", Some(".git/info/attributes")),
+        ("/home/u/.ssh/id_ed25519", Some(".ssh/id_*")),
+        ("/home/u/.ssh/authorized_keys", Some(".ssh/authorized_keys")),
+        ("/home/u/.ssh/config", Some(".ssh/config")),
+        ("/repo/.git/HEAD", None),
+        ("/repo/config", None),
+        ("/home/u/.ssh/known_hosts", None),
+    ] {
+        assert_eq!(
+            sensitive_mutation_rule(Path::new(p)),
+            expected,
+            "unexpected rule for {p}"
+        );
+    }
+
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("ws");
+    let state = d.path().join("state");
+    let auth = state.join("creds.json");
+    std::fs::create_dir_all(root.join(".git/info")).unwrap();
+    std::fs::create_dir_all(root.join(".ssh")).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(&auth, "{}").unwrap();
+    let pol = test_policy(&root, &state, &auth);
+    for rel in [
+        ".git/config",
+        ".git/info/attributes",
+        ".ssh/authorized_keys",
+        ".ssh/config",
+    ] {
+        let err = pol.check_canonical_mutation(&root.join(rel)).unwrap_err();
+        assert_eq!(err.code, Code::PermissionDenied);
+        assert!(err.message.starts_with(POLICY_HOOK_DENIED_PREFIX));
+    }
+}
