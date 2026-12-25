@@ -260,10 +260,10 @@ impl AliasNeeds {
             out.push_str("type ShellKind=\"auto\"|\"pwsh\"|\"powershell\"|\"cmd\"|\"bash\";\n");
         }
         if self.read_opts && !skip.read_opts {
-            out.push_str("type ReadOpts={offset?:number;limit?:number;tail?:boolean;depth?:number;outline?:boolean;symbol?:string;diff?:boolean;since_sha256?:string;raw?:boolean};\n");
+            out.push_str("type ReadOpts={offset?:number;limit?:number;tail?:boolean|number;outline?:boolean;symbol?:string;raw?:boolean};\n");
         }
         if self.file_entry && !skip.file_entry {
-            out.push_str("type FileEntry={path:string;sha256?:string;bytes?:number;total_lines?:number;text?:string;next_offset?:number;eof?:boolean;encoding?:string;line_endings?:string;long_lines_truncated?:boolean;unchanged?:boolean;diff?:string;from_sha256?:string;language?:string;symbols?:any[];files?:any[];remaining_files?:string[];entries?:any[];metadata_only?:boolean;mime_type?:string;width?:number;height?:number;data?:string;data_omitted?:boolean;truncated?:boolean;error?:Err};\n");
+            out.push_str("type FileEntry={path:string;sha256?:string;bytes?:number;total_lines?:number;text?:string;next_offset?:number;eof?:boolean;next_symbols?:string[];encoding?:string;line_endings?:string;long_lines_truncated?:boolean;unchanged?:boolean;diff?:string;from_sha256?:string;language?:string;symbols?:any[];files?:any[];remaining_files?:string[];entries?:any[];metadata_only?:boolean;mime_type?:string;width?:number;height?:number;data?:string;data_omitted?:boolean;truncated?:boolean;error?:Err};\n");
         }
         if self.file_edit && !skip.file_edit {
             out.push_str("type EditOp={old_string?:string;start_line?:number;end_line?:number;symbol?:string;new_string:string;replace_all?:boolean};\n");
@@ -273,7 +273,7 @@ impl AliasNeeds {
             out.push_str("type ErrCtx={path:string;sha256:string;line:number;start_line:number;snippet:string};\n");
         }
         if self.file_res && !skip.file_res {
-            out.push_str("type FileRes={path:string;sha256?:string;outcome:string;matched_by?:string;diff?:string;diff_truncated?:boolean;error?:Err};\n");
+            out.push_str("type FileRes={path:string;sha256?:string;outcome:string;matched_by?:string;diff?:string;diff_truncated?:boolean;total_lines?:number;line_delta?:number;edit_spans?:{start_line:number;end_line:number;delta:number}[];error?:Err};\n");
         }
         if self.shell_res && !skip.shell_res {
             out.push_str("type ShellRes={exit_code?:number;stdout?:string;stderr?:string;spill_key?:string;truncated?:boolean;error_context?:ErrCtx[];hint?:string;error?:Err};\n");

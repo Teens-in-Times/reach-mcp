@@ -416,11 +416,13 @@
       ]);
     }
 
+    let cellCwd = null;
+
     function createToolsView(scopedDir) {
       const wrappedTarget = {};
       for (const name of availNames) {
         wrappedTarget[name] = function (...args) {
-          return invokeTool(name, args, scopedDir);
+          return invokeTool(name, args, scopedDir !== null ? scopedDir : cellCwd);
         };
       }
       freeze(wrappedTarget);
@@ -486,7 +488,27 @@
     });
     defineProperty(globalThis, "inDir", {
       value: function inDir(dir) {
-        return createToolsView(validateDirArg(dir));
+        const d = validateDirArg(dir);
+        return createToolsView(cellCwd !== null && !isAbsPath(d) ? joinDir(cellCwd, d) : d);
+      },
+      writable: false,
+      enumerable: true,
+      configurable: false,
+    });
+    defineProperty(globalThis, "cd", {
+      value: function cd(dir) {
+        if (dir === undefined || dir === null) {
+          return cellCwd || ".";
+        }
+        if (typeof dir !== "string" || apply(strTrim, dir, []).length === 0) {
+          throw new NativeTypeError("cd(dir) requires a non-empty string path");
+        }
+        const trimmed = apply(strTrim, dir, []);
+        if (trimmed === ".") {
+          return cellCwd || ".";
+        }
+        cellCwd = cellCwd !== null && !isAbsPath(trimmed) ? joinDir(cellCwd, trimmed) : trimmed;
+        return cellCwd;
       },
       writable: false,
       enumerable: true,

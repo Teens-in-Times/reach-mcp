@@ -565,6 +565,8 @@ mod tests {
             request_prompt_mode: None,
             tool_surface: None,
             request_tool_surface: None,
+            max_output_tokens: None,
+            request_max_output_tokens: None,
             default_cwd: None,
             request_default_cwd: None,
         };

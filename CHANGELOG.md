@@ -2,6 +2,14 @@
 
 All notable changes to Reach are documented in this file.
 
+## [0.4.2] - 2026-12-26
+
+### Deterministic AI Ergonomics
+- **Three-Layer Auto Output Engine**: Automatic Lean section rendering (`=== <key> ===`) for plain-object returns containing native tool results or >160-char multiline strings; section-aware fair-share water-filling budgeting with 1-line Manifest TOC + `load("_out_N")` spill hint; per-credential & per-request `max_output_tokens` 3-tier override (`X-Reach-Max-Output-Tokens`, `?max_output_tokens=`, CLI, Admin API, Web Console).
+- **Zero-Rework Edit & Persistent OCC**: Principal-scoped persistent OCC read-hash cache (`<state_dir>/read-cache.json`, max 512/owner, 24h TTL, zero file content); 5-minute TTL multi-hunk `edit` draft staging (`draft_id` + map/array `patch` resume with live disk SHA-256 re-verification); post-edit coordinate drift calibration (`total_lines`, `line_delta`, `edit_spans`); binary-safe `delete` + `recover` round-trip.
+- **Spatial & Passive Intelligence**: Flat cell-local `cd(dir)` alongside `Exec({ cwd })`/`inDir(dir)`; passive AST roadmaps (`next_symbols` on partial `read`, `enclosing_symbol` with span on `grep` <= 20 matches, no-op under `--no-default-features`); `glob` newest-first mtime default + size & UTC/relative timestamps (<= 50 matches) + enhanced Windows ADS `:` hint; `grep` deterministic literal fallback on invalid regex syntax; `read({ raw: true })` full 512 KiB budget + forgiving numeric `tail: N`.
+- **Process Resilience & V8 DX**: Activity-aware `shell` timeout `idle_ms` diagnostics; pure-JS `Buffer` shim (`from`, `toString`, `byteLength`, `isBuffer`, `concat`, 64 MiB guard); ±2-line numbered V8 `SyntaxError` source frames with caret pointer.
+
 ## [0.4.1] - 2026-12-26
 
 > **Version note**: Reset pre-1.0 crate and release numbering from `4.0.0` to the `0.4.x` series until formal `1.0.0` GA.

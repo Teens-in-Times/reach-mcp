@@ -92,6 +92,7 @@ impl Context<'_> {
             outcome.cancelled,
             outcome.io_error,
             prepared.timeout_s,
+            outcome.idle_ms,
         );
 
         Ok(ShellReply {
@@ -411,11 +412,19 @@ fn map_outcome_error(
     cancelled: bool,
     io_error: Option<String>,
     timeout_s: u64,
+    idle_ms: u64,
 ) -> Option<Failure> {
     if timed_out {
         Some(Failure::new(
             Code::ExecutionFailed,
-            format!("Command timed out after {timeout_s}s"),
+            format!(
+                "Command timed out after {timeout_s}s (idle_ms={idle_ms}; {})",
+                if idle_ms < 5_000 {
+                    "still producing output"
+                } else {
+                    "silent/possibly hung"
+                }
+            ),
             "Increase timeout_s or use proc_open for long-running processes.",
         ))
     } else if cancelled {

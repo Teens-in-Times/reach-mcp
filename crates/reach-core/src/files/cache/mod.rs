@@ -1,3 +1,4 @@
+mod persist;
 use super::{Encoding, LineEndings};
 use crate::error::Failure;
 use crate::outline::ParsedOutline;
@@ -151,6 +152,7 @@ struct LatestEntry {
     sha256: String,
     prev_sha256: Option<String>,
     seq: u64,
+    updated_unix: u64,
 }
 #[derive(Default)]
 pub(super) struct SnapshotState {
@@ -165,6 +167,7 @@ pub(super) struct SnapshotState {
     latest: std::collections::HashMap<String, std::collections::HashMap<PathBuf, LatestEntry>>,
     owner_last_active: std::collections::HashMap<String, u64>,
     latest_seq: u64,
+    persist: Option<persist::PersistState>,
     outlines: BoundedLru<
         (PathBuf, String, String),
         Arc<ParsedOutline>,
@@ -266,6 +269,7 @@ impl SnapshotState {
                 sha256,
                 prev_sha256,
                 seq,
+                updated_unix: crate::util::now_secs(),
             },
         );
     }
@@ -389,6 +393,9 @@ impl SnapshotCache {
             |entry| entry.snap.mem_bytes(),
         );
         st.set_latest_locked(owner, key_path, sha256, false);
+        let flush = persist::maybe_take_flush_snapshot(&mut st);
+        drop(st);
+        Self::flush_snapshot_opt(flush);
     }
 
     /// Return the most-recent full 64-hex SHA-256 read or written by `owner` for `canon_path`.
@@ -432,6 +439,9 @@ impl SnapshotCache {
         let mut st = crate::util::lock_reset_on_poison(&self.inner);
         st.remove_owner_latest_locked(owner, &key_path);
         st.invalidate_fresh_locked(&key_path);
+        let flush = persist::maybe_take_flush_snapshot(&mut st);
+        drop(st);
+        Self::flush_snapshot_opt(flush);
     }
 
     /// Record a committed write by `owner` at `canon_path`: updates `owner`'s cached snapshot and
@@ -465,10 +475,16 @@ impl SnapshotCache {
                 |entry| entry.snap.mem_bytes(),
             );
             st.set_latest_locked(owner, key_path, sha, true);
+            let flush = persist::maybe_take_flush_snapshot(&mut st);
+            drop(st);
+            Self::flush_snapshot_opt(flush);
         } else {
             let mut st = crate::util::lock_reset_on_poison(&self.inner);
             st.invalidate_fresh_locked(&key_path);
             st.set_latest_locked(owner, key_path, sha256.to_owned(), true);
+            let flush = persist::maybe_take_flush_snapshot(&mut st);
+            drop(st);
+            Self::flush_snapshot_opt(flush);
         }
     }
 
@@ -480,12 +496,21 @@ impl SnapshotCache {
 
     /// Record only the new SHA-256 for a large (`> MAX_SINGLE_FILE`) committed write by `owner`
     /// without cloning large file bytes into `entries`, while invalidating global freshness stamps.
+    fn flush_snapshot_opt(snap: Option<(PathBuf, persist::PersistedReadCache)>) {
+        if let Some((path, data)) = snap {
+            let _ = persist::write_cache_atomic(&path, &data);
+        }
+    }
+
     pub fn record_written_sha256(&self, owner: &str, path: &Path, sha256: &str) {
         let canon = canonicalize_best_effort(path);
         let key_path = normalize_cache_path(&canon);
         let mut st = crate::util::lock_reset_on_poison(&self.inner);
         st.invalidate_fresh_locked(&key_path);
         st.set_latest_locked(owner, key_path, sha256.to_owned(), false);
+        let flush = persist::maybe_take_flush_snapshot(&mut st);
+        drop(st);
+        Self::flush_snapshot_opt(flush);
     }
 
     /// Record a sha256 observation directly from a canonical path.
@@ -494,6 +519,9 @@ impl SnapshotCache {
         let key_path = normalize_cache_path(canon_path);
         let mut st = crate::util::lock_reset_on_poison(&self.inner);
         st.set_latest_locked(owner, key_path, sha256.to_owned(), false);
+        let flush = persist::maybe_take_flush_snapshot(&mut st);
+        drop(st);
+        Self::flush_snapshot_opt(flush);
     }
 
     /// Clear freshness stamps for `path` across all owners after a file deletion or mutation

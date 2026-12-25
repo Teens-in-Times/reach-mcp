@@ -46,6 +46,8 @@ impl PendingContextMatch<'_> {
             line_truncated: self.line_truncated.then_some(true),
             snippet: Some(snippet),
             enclosing_symbol: None,
+            bytes: None,
+            mtime_unix: None,
         }
     }
 }
@@ -65,6 +67,8 @@ impl GrepThread<'_> {
             line_truncated: None,
             snippet: None,
             enclosing_symbol: None,
+            bytes: None,
+            mtime_unix: None,
         }) {
             return self.job.stop();
         }

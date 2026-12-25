@@ -1,4 +1,5 @@
-// Pure native SVG telemetry visualizations (radial gauges, stacked bar, top-tools bar chart).
+// 100% CSP-safe native SVG telemetry visualizations (radial gauges, SVG stacked bar, SVG horizontal bar chart).
+// Zero inline `style` attributes so strict `style-src 'self'` renders every chart proportionally.
 import { el } from "./dom.js";
 import { svgEl } from "./icons.js";
 import { formatDurationMs, formatPercent } from "./state.js";
@@ -10,7 +11,7 @@ function clamp01(v) {
 }
 
 function radialGauge({ title, subtitle, ratio, tone = "accent", hasData = true }) {
-  const r = 24;
+  const r = 25;
   const circ = 2 * Math.PI * r;
   const pct = hasData ? clamp01(ratio) : 0;
   const offset = circ * (1 - pct);
@@ -18,20 +19,20 @@ function radialGauge({ title, subtitle, ratio, tone = "accent", hasData = true }
 
   const svg = svgEl(
     "svg",
-    { class: "gauge-svg", viewBox: "0 0 64 64", role: "img", "aria-label": `${title} ${label}` },
-    svgEl("circle", { class: "gauge-track", cx: "32", cy: "32", r: String(r) }),
+    { class: "gauge-svg", viewBox: "0 0 68 68", role: "img", "aria-label": `${title} ${label}` },
+    svgEl("circle", { class: "gauge-track", cx: "34", cy: "34", r: String(r) }),
     svgEl("circle", {
       class: `gauge-fill ${tone}`,
-      cx: "32",
-      cy: "32",
+      cx: "34",
+      cy: "34",
       r: String(r),
       "stroke-dasharray": circ.toFixed(2),
       "stroke-dashoffset": offset.toFixed(2),
-      transform: "rotate(-90 32 32)",
+      transform: "rotate(-90 34 34)",
     }),
     svgEl(
       "text",
-      { class: "gauge-val", x: "32", y: "36", "text-anchor": "middle" },
+      { class: "gauge-val", x: "34", y: "38", "text-anchor": "middle" },
       label,
     ),
   );
@@ -85,8 +86,9 @@ export function buildCellStackedBar(cm) {
   const cancelled = Math.max(0, Number(cm.cells_cancelled || 0));
   const sum = completed + yielded + failed + cancelled;
 
-  const bar = el("div", "stacked-bar");
+  const rects = [svgEl("rect", { class: "stacked-track", x: "0", y: "0", width: "100", height: "12" })];
   if (sum > 0) {
+    let cursor = 0;
     const segs = [
       ["ok", completed, "完成"],
       ["warn", yielded, "Yielded"],
@@ -95,11 +97,19 @@ export function buildCellStackedBar(cm) {
     ];
     for (const [cls, count, label] of segs) {
       if (count <= 0) continue;
-      const pct = ((count / sum) * 100).toFixed(1);
-      bar.append(el("div", { class: `stacked-seg ${cls}`, style: `width:${pct}%`, title: `${label}: ${count} (${pct}%)` }));
+      const w = (count / sum) * 100;
+      const pctLabel = w.toFixed(1);
+      rects.push(
+        svgEl(
+          "rect",
+          { class: `stacked-seg ${cls}`, x: cursor.toFixed(2), y: "0", width: w.toFixed(2), height: "12" },
+          svgEl("title", {}, `${label}: ${count} (${pctLabel}%)`),
+        ),
+      );
+      cursor += w;
     }
   }
-  return bar;
+  return svgEl("svg", { class: "stacked-svg", viewBox: "0 0 100 12", preserveAspectRatio: "none", "aria-hidden": "true" }, ...rects);
 }
 
 export function buildToolsBarChart(outerEntries, innerEntries, metric = "calls", onChangeMetric) {
@@ -157,16 +167,23 @@ export function buildToolsBarChart(outerEntries, innerEntries, metric = "calls",
 
   const list = el("div", "bar-chart");
   for (const r of top) {
-    const pct = Math.max(3, Math.round((r[key] / maxVal) * 100));
+    const pct = Math.max(2.5, (r[key] / maxVal) * 100);
     const valText = metric === "avg_ms"
       ? `${formatDurationMs(r.avgMs)} · ${r.calls} 次`
       : `${r.calls} 次${r.errors > 0 ? ` (${r.errors} 错)` : ""}`;
+    const dotTone = r.layer === "outer" ? "dot ok" : "dot accent";
+    const barSvg = svgEl(
+      "svg",
+      { class: "bar-svg", viewBox: "0 0 100 10", preserveAspectRatio: "none", "aria-hidden": "true" },
+      svgEl("rect", { class: "bar-svg-track", x: "0", y: "0", width: "100", height: "10", rx: "5" }),
+      svgEl("rect", { class: `bar-svg-fill ${r.layer}`, x: "0", y: "0", width: pct.toFixed(1), height: "10", rx: "5" }),
+    );
     list.append(
       el(
         "div",
         "bar-row",
-        el("div", "bar-label", el("span", { class: "dot", style: `color:var(--${r.layer === "outer" ? "ok-dot" : "accent"})` }), el("code", {}, r.name)),
-        el("div", "bar-track", el("div", { class: `bar-fill ${r.layer}`, style: `width:${pct}%` })),
+        el("div", "bar-label", el("span", dotTone), el("code", {}, r.name)),
+        barSvg,
         el("div", "bar-val", valText),
       ),
     );

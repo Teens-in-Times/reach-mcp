@@ -183,6 +183,13 @@ fn sample_file_receipt() -> FileReceipt {
         added_lines: 1,
         removed_lines: 1,
         matched_by: None,
+        total_lines: Some(10),
+        line_delta: Some(0),
+        edit_spans: Some(vec![crate::changes::EditSpan {
+            start_line: 1,
+            end_line: 1,
+            delta: 0,
+        }]),
     }
 }
 
@@ -202,6 +209,7 @@ fn wire_file_entry_matches_ts_declaration() {
         long_lines_truncated: true,
         truncated: true,
         eof: true,
+        next_symbols: Some(vec!["fn helper (L11-20)".into()]),
     });
     assert_wire_matches_ts(
         "FileEntry::Text",
@@ -681,6 +689,8 @@ fn wire_edit_symbol_and_grep_symbols_match_ts() {
         line_truncated: Some(false),
         snippet: Some(">10: let x = 1;".into()),
         enclosing_symbol: Some("MyStruct::run".into()),
+        bytes: None,
+        mtime_unix: None,
     };
     assert_wire_matches_ts(
         "Grep::SearchMatch",

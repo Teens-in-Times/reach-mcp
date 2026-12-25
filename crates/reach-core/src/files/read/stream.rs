@@ -265,6 +265,17 @@ pub(super) fn read_file_from_snapshot(
         c.insert_snapshot_canonical(cache_ctx.owner, canon_path, Arc::clone(&snap));
     }
 
+    let next_symbols = compute_passive_next_symbols(
+        path,
+        full_text,
+        total_bytes,
+        sliced.eof,
+        slice.raw,
+        slice.tail,
+        sliced.next,
+        total_lines,
+    );
+
     Ok(ReadEntry::Text(TextFile {
         path: crate::util::clean_path(path),
         sha256: sha256.clone(),
@@ -276,6 +287,7 @@ pub(super) fn read_file_from_snapshot(
         long_lines_truncated: sliced.long_lines_truncated,
         truncated: sliced.budget_truncated || (!slice.tail && sliced.next <= total_lines),
         eof: sliced.eof,
+        next_symbols,
     }))
 }
 
@@ -525,6 +537,7 @@ fn read_large_file_streaming(
         long_lines_truncated: stats.long_lines_truncated,
         truncated: stats.budget_truncated || (!slice.tail && stats.next <= stats.total_lines),
         eof,
+        next_symbols: None,
     }))
 }
 
@@ -614,4 +627,36 @@ pub(super) fn read_file_streaming(
     }
 
     read_large_file_streaming(path, file, meta_len, slice, image_opts, budgets)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_passive_next_symbols(
+    #[cfg_attr(not(feature = "ast"), allow(unused_variables))] path: &Path,
+    #[cfg_attr(not(feature = "ast"), allow(unused_variables))] full_text: &str,
+    #[cfg_attr(not(feature = "ast"), allow(unused_variables))] total_bytes: usize,
+    #[cfg_attr(not(feature = "ast"), allow(unused_variables))] eof: bool,
+    #[cfg_attr(not(feature = "ast"), allow(unused_variables))] raw: bool,
+    #[cfg_attr(not(feature = "ast"), allow(unused_variables))] tail: bool,
+    #[cfg_attr(not(feature = "ast"), allow(unused_variables))] next_line: usize,
+    #[cfg_attr(not(feature = "ast"), allow(unused_variables))] total_lines: usize,
+) -> Option<Vec<String>> {
+    #[cfg(feature = "ast")]
+    {
+        if eof
+            || raw
+            || tail
+            || next_line > total_lines
+            || total_bytes > 512 * 1024
+            || !crate::outline::is_supported_path(path)
+        {
+            return None;
+        }
+        let parsed = crate::outline::extract(path, full_text).ok()?;
+        let syms = crate::outline::upcoming_symbols_after(&parsed, next_line, 5);
+        (!syms.is_empty()).then_some(syms)
+    }
+    #[cfg(not(feature = "ast"))]
+    {
+        None
+    }
 }

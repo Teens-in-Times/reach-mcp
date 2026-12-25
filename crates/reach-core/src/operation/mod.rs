@@ -356,7 +356,7 @@ operations! {
     mutations {
         Write(WriteArgs) => "write", "Create, overwrite, or append a UTF-8 file (auto-creates parents; existing files require prior read or expected_sha256).", path=path;
         Edit(EditArgs) => "edit", "Edit one file (old_string, line range, symbol, or edits[]) or 1..25 files atomically via files[] with OCC and brace-language dedent fallback.";
-        Delete(DeleteArgs) => "delete", "Delete one UTF-8 file (journaled) or one empty subdirectory (empty_dir:true).", path=path;
+        Delete(DeleteArgs) => "delete", "Delete one file (UTF-8 or binary, journaled) or one empty subdirectory (empty_dir:true).", path=path;
         Rename(RenameArgs) => "rename", "Rename or move one UTF-8 file (refuses overwriting existing targets; journaled).", path=from;
         ApplyPatch(PatchArgs) => "apply_patch", "Preview or apply a multi-file patch (*** Begin Patch or Unified Diff) with per-file OCC guards.";
     }

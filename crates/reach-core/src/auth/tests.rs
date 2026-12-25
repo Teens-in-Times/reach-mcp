@@ -321,6 +321,7 @@ fn store_validate_enforces_path_mode_invariants_and_absolute_paths() {
         default_cwd: None,
         mode: None,
         surface: None,
+        max_output_tokens: None,
         created_at: 1,
         expires_at: None,
         revoked,

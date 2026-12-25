@@ -143,7 +143,19 @@
         if (typeof nextOff === "number") pushNull(meta, `next_offset=${nextOff}`);
         if (own(r, "long_lines_truncated") === true) pushNull(meta, "long_lines_truncated");
         const hdr = `${rPath}${meta.length > 0 ? ` (${apply(arrJoin, meta, [", "])})` : ""}`;
-        return isEof && rText.length === 0 ? hdr : `${hdr}\n${rText}`;
+        const nextSyms = own(r, "next_symbols");
+        let body = isEof && rText.length === 0 ? hdr : `${hdr}\n${rText}`;
+        if (isArray(nextSyms) && nextSyms.length > 0) {
+          const symsClean = newArr();
+          for (let i = 0; i < nextSyms.length; i++) {
+            const s = own(nextSyms, i);
+            if (typeof s === "string" && s.length > 0) pushNull(symsClean, s);
+          }
+          if (symsClean.length > 0) {
+            body += `\n[next symbols: ${apply(arrJoin, symsClean, [", "])}]`;
+          }
+        }
+        return body;
       }
       const rDiff = own(r, "diff");
       if (typeof rDiff === "string") {
@@ -288,11 +300,48 @@ ${hint}` : base;
     const gMatches = toolName === "glob" ? own(r, "matches") : undefined;
     if (toolName === "glob" && isArray(gMatches)) {
       const lines = newArr();
+      const showGlobMeta = gMatches.length <= 50;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const pad2 = (n) => (n < 10 ? `0${n}` : `${n}`);
       for (let i = 0; i < gMatches.length; i++) {
         const m = own(gMatches, i);
         if (m && typeof m === "object") {
           const p = own(m, "path");
-          if (p !== undefined && p !== null) pushNull(lines, NativeString(p));
+          if (p !== undefined && p !== null) {
+            let line = NativeString(p);
+            if (showGlobMeta) {
+              const mb = own(m, "bytes");
+              const mt = own(m, "mtime_unix");
+              const mParts = newArr();
+              if (typeof mb === "number") {
+                pushNull(
+                  mParts,
+                  mb < 1024 ? `${mb}B` : mb < 1048576 ? `${(mb / 1024).toFixed(1)}KB` : `${(mb / 1048576).toFixed(1)}MB`,
+                );
+              }
+              if (typeof mt === "number" && mt >= 0) {
+                const days = Math.floor(mt / 86400);
+                const rem = mt - days * 86400;
+                const hh = Math.floor(rem / 3600);
+                const mm = Math.floor((rem - hh * 3600) / 60);
+                const z = days + 719468;
+                const era = Math.floor(z / 146097);
+                const doe = z - era * 146097;
+                const yoe = Math.floor((doe - Math.floor(doe / 1460) + Math.floor(doe / 36524) - Math.floor(doe / 146096)) / 365);
+                const y = yoe + era * 400;
+                const doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100));
+                const mp = Math.floor((5 * doy + 2) / 153);
+                const d = doy - Math.floor((153 * mp + 2) / 5) + 1;
+                const mo = mp < 10 ? mp + 3 : mp - 9;
+                const yr = mo <= 2 ? y + 1 : y;
+                const diff = nowSec >= mt ? nowSec - mt : -1;
+                const rel = diff < 0 ? "future" : diff < 60 ? `${diff}s ago` : diff < 3600 ? `${Math.floor(diff / 60)}m ago` : diff < 86400 ? `${Math.floor(diff / 3600)}h ago` : `${Math.floor(diff / 86400)}d ago`;
+                pushNull(mParts, `${yr}-${pad2(mo)}-${pad2(d)} ${pad2(hh)}:${pad2(mm)}Z / ${rel}`);
+              }
+              if (mParts.length > 0) line += `  (${apply(arrJoin, mParts, [", "])})`;
+            }
+            pushNull(lines, line);
+          }
         }
       }
       const shownCount = lines.length;
@@ -312,6 +361,10 @@ ${hint}` : base;
     const matches = toolName === "grep" ? own(r, "matches") : undefined;
     if (toolName === "grep" && isArray(matches)) {
       const lines = newArr();
+      const gNotice = own(r, "notice");
+      if (typeof gNotice === "string" && gNotice.length > 0) {
+        pushNull(lines, gNotice);
+      }
       for (let i = 0; i < matches.length; i++) {
         const m = own(matches, i);
         if (!m || typeof m !== "object") continue;
@@ -475,7 +528,31 @@ ${hint}` : base;
           const f = rFiles[i];
           const fm = own(f, "matched_by");
           const fs = own(f, "sha256");
-          pushNull(parts, `${own(f, "path")} [${own(f, "outcome")}${fm ? `/${fm}` : ""}${fs ? ` ${fs}` : ""}]`);
+          const fTotal = own(f, "total_lines");
+          const fDelta = own(f, "line_delta");
+          const fSpans = own(f, "edit_spans");
+          let cal = "";
+          if (typeof fTotal === "number") {
+            const dStr = typeof fDelta === "number" ? `, ${fDelta >= 0 ? "+" : ""}${fDelta}` : "";
+            cal += ` (total ${fTotal} lines${dStr})`;
+          }
+          if (isArray(fSpans) && fSpans.length > 0) {
+            const spParts = newArr();
+            for (let j = 0; j < fSpans.length; j++) {
+              const sp = own(fSpans, j);
+              if (sp && typeof sp === "object") {
+                const sl = own(sp, "start_line");
+                const el = own(sp, "end_line");
+                const dl = own(sp, "delta");
+                if (typeof sl === "number" && typeof el === "number") {
+                  const ds = typeof dl === "number" ? ` (${dl >= 0 ? "+" : ""}${dl})` : "";
+                  pushNull(spParts, `L${sl}-${el}${ds}`);
+                }
+              }
+            }
+            if (spParts.length > 0) cal += `: ${apply(arrJoin, spParts, [", "])}`;
+          }
+          pushNull(parts, `${own(f, "path")} [${own(f, "outcome")}${fm ? `/${fm}` : ""}${fs ? ` ${fs}` : ""}]${cal}`);
           const fDiff = own(f, "diff");
           if (typeof fDiff === "string" && fDiff.length > 0) pushNull(parts, fDiff);
           if (own(f, "diff_truncated") === true) pushNull(parts, "[diff truncated]");

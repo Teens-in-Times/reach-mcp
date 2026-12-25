@@ -46,6 +46,7 @@ pub(crate) struct ShRunOutcome {
     pub stderr_raw: Vec<u8>,
     pub stdout_bytes: u64,
     pub stderr_bytes: u64,
+    pub idle_ms: u64,
     pub io_error: Option<String>,
 }
 
@@ -149,6 +150,7 @@ impl StreamBuf {
 pub(super) struct StreamAccumulators {
     pub(super) stdout: Arc<Mutex<StreamBuf>>,
     pub(super) stderr: Arc<Mutex<StreamBuf>>,
+    pub(super) last_output_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl StreamAccumulators {
@@ -156,7 +158,15 @@ impl StreamAccumulators {
         Self {
             stdout: Arc::new(Mutex::new(StreamBuf::new())),
             stderr: Arc::new(Mutex::new(StreamBuf::new())),
+            last_output_ms: Arc::new(std::sync::atomic::AtomicU64::new(crate::util::now_ms())),
         }
+    }
+
+    pub(super) fn idle_ms(&self) -> u64 {
+        let last = self
+            .last_output_ms
+            .load(std::sync::atomic::Ordering::Acquire);
+        crate::util::now_ms().saturating_sub(last)
     }
 
     pub(super) fn finish(
@@ -165,6 +175,7 @@ impl StreamAccumulators {
         timed_out: bool,
         cancelled: bool,
     ) -> ShRunOutcome {
+        let idle_ms = self.idle_ms();
         let mut out_buf = std::mem::replace(&mut *lock_or_recover(&self.stdout), StreamBuf::new());
         let mut err_buf = std::mem::replace(&mut *lock_or_recover(&self.stderr), StreamBuf::new());
         let io_error = out_buf.err.take().or_else(|| err_buf.err.take());
@@ -178,6 +189,7 @@ impl StreamAccumulators {
             stderr_raw: err_buf.into_bytes(),
             stdout_bytes,
             stderr_bytes,
+            idle_ms,
             io_error,
         }
     }
@@ -186,9 +198,11 @@ impl StreamAccumulators {
 pub(super) fn record_chunk(
     live_tail: Option<&LiveTail>,
     acc: &Mutex<StreamBuf>,
+    last_output_ms: &std::sync::atomic::AtomicU64,
     bytes: &[u8],
     is_stderr: bool,
 ) {
+    last_output_ms.store(crate::util::now_ms(), std::sync::atomic::Ordering::Release);
     if let Some(lt) = live_tail {
         lt.push_stream(bytes, is_stderr);
     }

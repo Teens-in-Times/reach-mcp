@@ -221,6 +221,9 @@ pub(crate) enum TokenCommand {
         /// Credential default working directory override (`<absolute path>`, `auto`, or `clear`).
         #[arg(long = "default-cwd")]
         default_cwd: Option<String>,
+        /// Optional per-credential max output token budget (`<N>`, `auto`, or `clear`).
+        #[arg(long = "max-output-tokens")]
+        max_output_tokens: Option<String>,
     },
     List,
     Revoke {
@@ -248,6 +251,9 @@ pub(crate) enum TokenCommand {
         /// Update credential default working directory (`<absolute path>`, `auto`, or `clear`).
         #[arg(long = "default-cwd")]
         default_cwd: Option<String>,
+        /// Update per-credential max output token budget (`<N>`, `auto`, or `clear`).
+        #[arg(long = "max-output-tokens")]
+        max_output_tokens: Option<String>,
     },
 }
 
@@ -301,6 +307,27 @@ pub(crate) fn parse_cli_tool_surface(raw: &str) -> Result<Option<reach_core::typ
     reach_core::types::ToolSurface::parse(trimmed)
         .map(Some)
         .with_context(|| format!("Invalid --surface '{raw}' (expected auto, split, or unified)"))
+}
+
+pub(crate) fn parse_cli_max_output_tokens(raw: &str) -> Result<Option<usize>> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("auto")
+        || trimmed.eq_ignore_ascii_case("clear")
+        || trimmed.eq_ignore_ascii_case("inherit")
+    {
+        return Ok(None);
+    }
+    let val: usize = trimmed.parse().with_context(|| {
+        format!("Invalid --max-output-tokens '{raw}' (expected integer or 'auto')")
+    })?;
+    ensure!(
+        (reach_core::types::MIN_MAX_OUTPUT_TOKENS..=reach_core::types::MAX_MAX_OUTPUT_TOKENS)
+            .contains(&val),
+        "Invalid --max-output-tokens {val} (expected {}..={})",
+        reach_core::types::MIN_MAX_OUTPUT_TOKENS,
+        reach_core::types::MAX_MAX_OUTPUT_TOKENS
+    );
+    Ok(Some(val))
 }
 
 pub(crate) fn parse_cli_default_cwd(raw: &str) -> Result<Option<PathBuf>> {

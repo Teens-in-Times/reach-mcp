@@ -4,6 +4,7 @@
 // Copyright 2025 OpenAI, licensed under Apache-2.0; modified for Reach.
 mod collection;
 mod render;
+mod sections;
 
 use crate::code_mode::{
     common::{MAX_CELL_TEXT_BYTES, OutputItem},

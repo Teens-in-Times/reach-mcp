@@ -449,10 +449,13 @@ mod tests {
                 line_truncated: None,
                 snippet: None,
                 enclosing_symbol: None,
+                bytes: None,
+                mtime_unix: None,
             }],
             file_hashes: BTreeMap::new(),
             truncated: false,
             skipped: 0,
+            notice: None,
         };
         assert_eq!(
             files::render_grep(&res_none),
@@ -469,6 +472,8 @@ mod tests {
                     line_truncated: None,
                     snippet: None,
                     enclosing_symbol: Some("fn alpha".to_string()),
+                    bytes: None,
+                    mtime_unix: None,
                 },
                 SearchMatch {
                     path: PathBuf::from("src/lib.rs"),
@@ -477,11 +482,14 @@ mod tests {
                     line_truncated: None,
                     snippet: Some(">25: let y = 2;".to_string()),
                     enclosing_symbol: Some("fn beta".to_string()),
+                    bytes: None,
+                    mtime_unix: None,
                 },
             ],
             file_hashes: BTreeMap::new(),
             truncated: false,
             skipped: 0,
+            notice: None,
         };
         let rendered = files::render_grep(&res_sym);
         assert!(

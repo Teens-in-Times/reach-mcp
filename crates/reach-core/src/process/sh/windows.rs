@@ -52,6 +52,7 @@ fn drain_blocking(
     stop: Arc<std::sync::atomic::AtomicBool>,
     handle_slot: Arc<Mutex<Option<usize>>>,
     acc: Arc<Mutex<StreamBuf>>,
+    last_output_ms: Arc<std::sync::atomic::AtomicU64>,
     is_stderr: bool,
 ) {
     use std::io::Read;
@@ -74,7 +75,13 @@ fn drain_blocking(
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
-                record_chunk(live_tail.as_deref(), &acc, &chunk[..n], is_stderr);
+                record_chunk(
+                    live_tail.as_deref(),
+                    &acc,
+                    &last_output_ms,
+                    &chunk[..n],
+                    is_stderr,
+                );
             }
             Err(e)
                 if e.kind() == std::io::ErrorKind::BrokenPipe || stop.load(Ordering::Acquire) =>
@@ -148,6 +155,8 @@ pub(crate) async fn run_sh(
     let accs = StreamAccumulators::new();
     let out_acc_w = Arc::clone(&accs.stdout);
     let err_acc_w = Arc::clone(&accs.stderr);
+    let out_last = Arc::clone(&accs.last_output_ms);
+    let err_last = Arc::clone(&accs.last_output_ms);
     let out_lt = live_tail.clone();
     let out_stop = Arc::clone(&drain_stop);
     let err_stop = Arc::clone(&drain_stop);
@@ -160,6 +169,7 @@ pub(crate) async fn run_sh(
             out_stop,
             out_slot_w,
             out_acc_w,
+            out_last,
             false,
         )
     });
@@ -170,6 +180,7 @@ pub(crate) async fn run_sh(
             err_stop,
             err_slot_w,
             err_acc_w,
+            err_last,
             true,
         )
     });

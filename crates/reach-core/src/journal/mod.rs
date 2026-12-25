@@ -56,6 +56,7 @@ pub fn commit(root: &Path, id: Uuid, owner: &str, changes: &[Change]) -> Result<
     commit_with_durability(root, id, owner, changes, Durability::Balanced)
 }
 
+#[cfg(test)]
 pub fn commit_with_durability(
     root: &Path,
     id: Uuid,
@@ -63,7 +64,18 @@ pub fn commit_with_durability(
     changes: &[Change],
     durability: Durability,
 ) -> Result<Commit> {
-    changes::validate(changes)?;
+    commit_with_options(root, id, owner, changes, durability, false)
+}
+
+pub fn commit_with_options(
+    root: &Path,
+    id: Uuid,
+    owner: &str,
+    changes: &[Change],
+    durability: Durability,
+    allow_binary_restore: bool,
+) -> Result<Commit> {
+    changes::validate_with_options(changes, allow_binary_restore)?;
     let mut prepared = prepare_inner(root, id, owner, changes, durability).map_err(|e| {
         Failure::new(
             e.code,

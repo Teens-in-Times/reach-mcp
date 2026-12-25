@@ -312,19 +312,28 @@ async fn dual_engine_v110_inputs_alias_sandbox_tips_and_read_offset_path() {
                 ro.clone(),
                 true,
                 ExecArgs {
-                    code: "Buffer.from('aGVsbG8=', 'base64').toString('utf8');".into(),
+                    code: "return Buffer.from('aGVsbG8=', 'base64').toString('utf8');".into(),
                     yield_ms: Some(10_000),
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
-        assert_eq!(buf_res.status, CellStatus::Failed, "{engine:?}");
-        let buf_err = buf_res.error.as_deref().unwrap_or("");
-        assert!(
-            buf_err.contains("atob()/btoa()") && buf_err.contains("Uint8Array"),
-            "{engine:?}: expected Buffer tip, got: {buf_err}"
+        assert_eq!(
+            buf_res.status,
+            CellStatus::Completed,
+            "{engine:?}: {buf_res:?}"
         );
+        let buf_txt = buf_res
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                crate::code_mode::OutputItem::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        assert_eq!(buf_txt.trim(), "hello", "{engine:?}: {buf_res:?}");
 
         // 3. process ReferenceError appends tools.info() / tools.shell() guidance.
         let proc_res = env

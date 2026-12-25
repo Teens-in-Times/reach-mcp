@@ -232,7 +232,7 @@ async fn metrics_end_to_end_telemetry_tracks_hand_ops_code_mode_and_shell_hints(
             p.clone(),
             false,
             crate::code_mode::ExecArgs {
-                code: "return Buffer.from('hi').toString();".into(),
+                code: "return process.exit(1);".into(),
                 inputs: Default::default(),
                 cwd: None,
                 yield_ms: Some(10_000),

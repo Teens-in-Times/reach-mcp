@@ -67,6 +67,12 @@ pub struct WireFileReceipt {
     #[serde(skip_serializing_if = "is_false")]
     pub diff_truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_lines: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_delta: Option<isize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edit_spans: Option<Vec<crate::changes::EditSpan>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<Failure>,
 }
 
@@ -83,6 +89,9 @@ impl WireFileReceipt {
             matched_by: f.matched_by.clone(),
             diff: f.diff.clone(),
             diff_truncated: f.diff_truncated,
+            total_lines: f.total_lines,
+            line_delta: f.line_delta,
+            edit_spans: f.edit_spans.clone(),
             error: f.error.clone(),
         }
     }

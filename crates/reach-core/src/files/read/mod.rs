@@ -299,7 +299,9 @@ impl<'a> ReadOpts<'a> {
     fn defaults(&self) -> ReadDefaults {
         ReadDefaults {
             offset: self.offset.unwrap_or(1),
-            limit: self.limit.unwrap_or(if self.raw { 2000 } else { 200 }),
+            limit: self
+                .limit
+                .unwrap_or(if self.raw { usize::MAX } else { 200 }),
             depth: self.depth.unwrap_or(1),
             image_opts: crate::image::Options {
                 max_dim: self.max_image_dim.unwrap_or(crate::image::DEFAULT_MAX_DIM),

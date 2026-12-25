@@ -110,6 +110,11 @@ fn render_read_text(out: &mut String, f: &TextFile) {
         meta.join(", ")
     );
     push_nonempty_block(out, &f.text);
+    if let Some(syms) = f.next_symbols.as_deref()
+        && !syms.is_empty()
+    {
+        let _ = writeln!(out, "[next symbols: {}]", syms.join(", "));
+    }
 }
 
 fn render_read_directory(out: &mut String, d: &Directory) {
@@ -269,11 +274,58 @@ fn push_search_header(out: &mut String, kind: &str, unit: &str, r: &SearchResult
     out.push_str(")\n");
 }
 
+fn format_utc_and_relative(unix_secs: u64, now_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    // Howard Hinnant civil-from-days algorithm (UTC).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = if m <= 2 { y + 1 } else { y };
+    let rel = if now_secs >= unix_secs {
+        let diff = now_secs - unix_secs;
+        if diff < 60 {
+            format!("{diff}s ago")
+        } else if diff < 3600 {
+            format!("{}m ago", diff / 60)
+        } else if diff < 86_400 {
+            format!("{}h ago", diff / 3600)
+        } else {
+            format!("{}d ago", diff / 86_400)
+        }
+    } else {
+        "future".to_owned()
+    };
+    format!("{yr:04}-{m:02}-{d:02} {hh:02}:{mm:02}Z / {rel}")
+}
+
 pub(super) fn render_glob(r: &SearchResult) -> String {
     let mut out = String::new();
     push_search_header(&mut out, "Glob", "files", r);
+    let show_meta = r.matches.len() <= 50;
+    let now = crate::util::now_secs();
     for m in &r.matches {
-        let _ = writeln!(out, "{}", rel_slash(&m.path));
+        let p = rel_slash(&m.path);
+        if show_meta && (m.bytes.is_some() || m.mtime_unix.is_some()) {
+            let mut parts = Vec::new();
+            if let Some(b) = m.bytes {
+                parts.push(human_bytes(b));
+            }
+            if let Some(ts) = m.mtime_unix {
+                parts.push(format_utc_and_relative(ts, now));
+            }
+            let _ = writeln!(out, "{p}  ({})", parts.join(", "));
+        } else {
+            let _ = writeln!(out, "{p}");
+        }
     }
     out.trim_end_matches('\n').to_owned()
 }
@@ -325,6 +377,11 @@ fn render_grep_match_line(
 pub(super) fn render_grep(r: &SearchResult) -> String {
     let mut out = String::new();
     push_search_header(&mut out, "Grep", "matches", r);
+    if let Some(notice) = r.notice.as_deref()
+        && !notice.is_empty()
+    {
+        let _ = writeln!(out, "{notice}");
+    }
     let has_context = r.matches.iter().any(|m| m.snippet.is_some());
     let mut last_path: Option<&Path> = None;
     for (idx, m) in r.matches.iter().enumerate() {

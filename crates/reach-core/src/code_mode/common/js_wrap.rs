@@ -375,22 +375,30 @@ pub(crate) fn format_syntax_error_with_location(
         Some(c) if c > 0 => format!("{user_line}:{c}"),
         _ => format!("{user_line}"),
     };
-    let Some(raw_line) = lines.get(user_line - 1) else {
+    if user_line > lines.len() {
         return format!("{base_error}\n  at line {loc}");
-    };
-    let raw_line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-    let (snippet, _) = crate::code_mode::common::validate::truncate_utf8(raw_line, 200);
-    let mut out = format!("{base_error}\n  at line {loc}\n  {snippet}");
-    if let Some(c) = col
-        && c > 0
-    {
-        let char_count = snippet.chars().count();
-        let caret_pos = c.saturating_sub(1).min(char_count);
-        out.push_str("\n  ");
-        for _ in 0..caret_pos {
-            out.push(' ');
+    }
+    let start_line = user_line.saturating_sub(2).max(1);
+    let end_line = (user_line + 2).min(lines.len());
+    let width = end_line.to_string().len();
+    let mut out = format!("{base_error}\n  at line {loc}");
+    for ln in start_line..=end_line {
+        let raw_line = lines[ln - 1].strip_suffix('\r').unwrap_or(lines[ln - 1]);
+        let (snippet, _) = crate::code_mode::common::validate::truncate_utf8(raw_line, 200);
+        let marker = if ln == user_line { ">" } else { " " };
+        out.push_str(&format!("\n  {marker} {ln:>width$} | {snippet}"));
+        if ln == user_line
+            && let Some(c) = col
+            && c > 0
+        {
+            let char_count = snippet.chars().count();
+            let caret_pos = c.saturating_sub(1).min(char_count);
+            out.push_str(&format!("\n    {:>width$} | ", ""));
+            for _ in 0..caret_pos {
+                out.push(' ');
+            }
+            out.push('^');
         }
-        out.push('^');
     }
     out
 }
@@ -482,7 +490,7 @@ mod tests {
         let long_fmt =
             super::format_syntax_error_with_location("SyntaxError: bad", &long_line, 3, Some(200));
         let snippet_line = long_fmt.lines().nth(2).expect("snippet line").trim_start();
-        assert!(snippet_line.len() <= 200, "len={}", snippet_line.len());
+        assert!(snippet_line.len() <= 216, "len={}", snippet_line.len());
     }
 
     #[test]

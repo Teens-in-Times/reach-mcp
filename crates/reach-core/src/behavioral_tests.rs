@@ -94,6 +94,8 @@ impl Harness {
             request_prompt_mode: None,
             tool_surface: None,
             request_tool_surface: None,
+            max_output_tokens: None,
+            request_max_output_tokens: None,
             default_cwd: None,
             request_default_cwd: None,
         }
@@ -199,3 +201,6 @@ mod code_mode_and_auth;
 mod files_and_recovery;
 mod occ_and_shell;
 mod search_and_normalize;
+
+mod ws2_ergonomics;
+mod ws3_ergonomics;

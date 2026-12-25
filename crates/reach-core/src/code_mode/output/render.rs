@@ -336,7 +336,8 @@ pub(crate) fn render_collected(
     } else {
         None
     };
-    let final_text = truncate_head_tail(&combined, text_budget, spill_key.as_deref());
+    let final_text = super::sections::budget_sections(&combined, text_budget, spill_key.as_deref())
+        .unwrap_or_else(|| truncate_head_tail(&combined, text_budget, spill_key.as_deref()));
 
     let mut items = Vec::with_capacity(1 + kept_images.len() + usize::from(gap_notice.is_some()));
     if !final_text.is_empty() {

@@ -236,17 +236,21 @@ test("fitness: all web/js/*.js <= 300 lines, all web/css/*.css <= 350 lines, zer
   assert.ok(jsFiles.length >= 10, `expected modular ESM files, found ${jsFiles.length}`);
   assert.ok(cssFiles.length >= 4, `expected modular CSS files, found ${cssFiles.length}`);
   assert.ok(indexHtml.includes('<script type="module" src="/web/js/app.js"></script>'));
+  assert.ok(indexHtml.includes('id="policy-max-output-tokens"'), "policy-dialog must include #policy-max-output-tokens");
+  assert.ok(!/\sstyle\s*=/.test(indexHtml), "index.html must not contain inline style attributes (CSP style-src 'self')");
   assert.ok(!indexHtml.includes("ssh_mcp"));
   assert.ok(!indexHtml.includes("tunnelStateText"));
   assert.ok(!indexHtml.includes('name="remote"'));
 
   const sinkPattern = /\b(innerHTML|outerHTML|insertAdjacentHTML|document\.write|document\.writeln)\b/;
+  const inlineStylePattern = /(\bstyle\s*:|\.style\b|setAttribute\(\s*["']style["'])/;
 
   for (const file of jsFiles) {
     const content = fs.readFileSync(path.join(JS_DIR, file), "utf8");
     const lines = countLines(content);
     assert.ok(lines <= JS_LINE_BUDGET, `web/js/${file} has ${lines} lines (limit ${JS_LINE_BUDGET})`);
     assert.ok(!sinkPattern.test(content), `web/js/${file} contains forbidden HTML sink`);
+    assert.ok(!inlineStylePattern.test(content), `web/js/${file} contains inline style incompatible with CSP style-src 'self'`);
     assert.ok(!content.includes("ssh_mcp"), `web/js/${file} contains legacy ssh_mcp`);
     assert.ok(!content.includes("tunnelStateText"), `web/js/${file} contains legacy tunnelStateText`);
     assert.ok(assetsRs.includes(`"${file}"`), `web/js/${file} must be whitelisted in admin/assets.rs`);
@@ -780,4 +784,12 @@ test("connect_editor: single-string and multi-pin array SPKI round-trip without 
   assert.equal("pinned_spki_sha256" in savedProxy, false);
   assert.equal("target" in savedProxy, false);
   assert.deepEqual(htmlSinks, []);
+});
+
+test("v0.4.2 buildIssuePayload includes optional max_output_tokens when provided", async () => {
+  const { buildIssuePayload } = await importWebModule("tab_credentials.js");
+  const p1 = buildIssuePayload({ label: "agy", max_output_tokens: "2300" });
+  assert.equal(p1.max_output_tokens, 2300);
+  const p2 = buildIssuePayload({ label: "default", max_output_tokens: "" });
+  assert.equal("max_output_tokens" in p2, false);
 });

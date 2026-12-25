@@ -36,6 +36,7 @@ pub struct Hand {
     pub(crate) base_policy: Arc<BasePolicy>,
     pub(crate) auth_cache: Arc<CachedStore>,
     pub(crate) snapshots: Arc<file_ops::SnapshotCache>,
+    pub(crate) edit_drafts: Arc<file_ops::EditDraftStore>,
     pub(crate) pwsh_pool: Arc<crate::process::PwshPool>,
     pub(crate) transfer_tickets: Arc<crate::transfer::TransferTicketStore>,
 }
@@ -69,7 +70,10 @@ impl Hand {
         )?;
         let base_policy = Arc::new(BasePolicy::new(&config)?);
         let auth_cache = Arc::new(CachedStore::new(config.auth_file.clone()));
-        let snapshots = Arc::new(file_ops::SnapshotCache::default());
+        let snapshots = Arc::new(file_ops::SnapshotCache::open_persistent(
+            config.state_dir.join("read-cache.json"),
+        ));
+        let edit_drafts = Arc::new(file_ops::EditDraftStore::default());
         let pwsh_pool = Arc::new(crate::process::PwshPool::new(config.shell, exec_limits));
         Ok(Self {
             config: Arc::new(config),
@@ -80,6 +84,7 @@ impl Hand {
             base_policy,
             auth_cache,
             snapshots,
+            edit_drafts,
             pwsh_pool,
             transfer_tickets: Arc::new(crate::transfer::TransferTicketStore::new()),
         })

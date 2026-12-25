@@ -7,12 +7,14 @@ mod locked;
 
 #[cfg(test)]
 pub(crate) use execute::Point;
+#[cfg(test)]
 pub use execute::execute;
 #[cfg(all(test, unix))]
 use execute::execute_inner;
 pub(crate) use execute::execute_prepared;
 #[cfg(test)]
 pub(crate) use execute::execute_with;
+pub use execute::execute_with_options;
 #[cfg(windows)]
 pub(crate) use io::atomic_replace_existing;
 pub use io::bytes;
@@ -126,6 +128,10 @@ fn windows_file_id(path: &Path) -> Option<(u32, u32, u32)> {
 }
 
 pub fn validate(changes: &[Change]) -> Result<()> {
+    validate_with_options(changes, false)
+}
+
+pub fn validate_with_options(changes: &[Change], allow_binary_restore: bool) -> Result<()> {
     if changes.is_empty()
         || changes.len() > 100
         || changes
@@ -190,8 +196,12 @@ pub fn validate(changes: &[Change]) -> Result<()> {
         {
             return Err(Failure::invalid("File exceeds 16 MiB"));
         }
-        text(c.before.as_deref().unwrap_or_default())?;
-        text(c.after.as_deref().unwrap_or_default())?;
+        if !allow_binary_restore && let Some(after) = c.after.as_deref() {
+            text(after)?;
+            if let Some(before) = c.before.as_deref() {
+                text(before)?;
+            }
+        }
     }
     Ok(())
 }
@@ -238,6 +248,56 @@ pub struct FileReceipt {
     pub removed_lines: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_lines: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_delta: Option<isize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit_spans: Option<Vec<EditSpan>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EditSpan {
+    pub start_line: usize,
+    pub end_line: usize,
+    pub delta: isize,
+}
+
+fn count_lines_utf8(s: &str) -> usize {
+    if s.is_empty() {
+        0
+    } else {
+        s.bytes().filter(|&b| b == b'\n').count() + usize::from(!s.ends_with('\n'))
+    }
+}
+
+fn compute_edit_calibration(before: &str, after: &str) -> (usize, isize, Vec<EditSpan>) {
+    let before_lines = count_lines_utf8(before);
+    let after_lines = count_lines_utf8(after);
+    let total_delta = after_lines as isize - before_lines as isize;
+    let diff = similar::TextDiff::configure()
+        .timeout(Duration::from_millis(80))
+        .diff_lines(before, after);
+    let mut spans = Vec::new();
+    for op in diff.ops() {
+        if matches!(op, similar::DiffOp::Equal { .. }) {
+            continue;
+        }
+        let old_r = op.old_range();
+        let new_r = op.new_range();
+        let start_line = new_r.start + 1;
+        let end_line = new_r.end.max(start_line);
+        let delta = new_r.len() as isize - old_r.len() as isize;
+        spans.push(EditSpan {
+            start_line,
+            end_line,
+            delta,
+        });
+        if spans.len() >= 16 {
+            break;
+        }
+    }
+    (after_lines, total_delta, spans)
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Receipt {
@@ -297,48 +357,72 @@ impl Change {
         preview: bool,
         precomputed: Option<&(Option<String>, Option<String>)>,
     ) -> Result<FileReceipt> {
+        let (total_lines, line_delta, edit_spans) = match (
+            self.before.as_deref().and_then(|b| text(b).ok()),
+            self.after.as_deref().and_then(|a| text(a).ok()),
+        ) {
+            (Some(b), Some(a)) if b != a => {
+                let (tl, ld, spans) = compute_edit_calibration(b, a);
+                (Some(tl), Some(ld), (!spans.is_empty()).then_some(spans))
+            }
+            _ => (None, None, None),
+        };
         let (diff, diff_truncated, added_lines, removed_lines) = if preview {
-            let before = text(self.before.as_deref().unwrap_or_default())?;
-            let after = text(self.after.as_deref().unwrap_or_default())?;
-            let diff = similar::TextDiff::configure()
-                .timeout(Duration::from_millis(100))
-                .diff_lines(before, after);
-            let added_lines = diff
-                .iter_all_changes()
-                .filter(|c| c.tag() == similar::ChangeTag::Insert)
-                .count();
-            let removed_lines = diff
-                .iter_all_changes()
-                .filter(|c| c.tag() == similar::ChangeTag::Delete)
-                .count();
-            // Budget the formatter itself, rather than allocating an arbitrarily large diff.
-            struct Bounded {
-                value: String,
-                truncated: bool,
-            }
-            impl std::fmt::Write for Bounded {
-                fn write_str(&mut self, s: &str) -> std::fmt::Result {
-                    let mut end = s.len().min(12000usize.saturating_sub(self.value.len()));
-                    while !s.is_char_boundary(end) {
-                        end -= 1;
+            let before_raw = self.before.as_deref().unwrap_or_default();
+            let after_raw = self.after.as_deref().unwrap_or_default();
+            match (text(before_raw), text(after_raw)) {
+                (Ok(before), Ok(after)) => {
+                    let diff = similar::TextDiff::configure()
+                        .timeout(Duration::from_millis(100))
+                        .diff_lines(before, after);
+                    let added_lines = diff
+                        .iter_all_changes()
+                        .filter(|c| c.tag() == similar::ChangeTag::Insert)
+                        .count();
+                    let removed_lines = diff
+                        .iter_all_changes()
+                        .filter(|c| c.tag() == similar::ChangeTag::Delete)
+                        .count();
+                    // Budget the formatter itself, rather than allocating an arbitrarily large diff.
+                    struct Bounded {
+                        value: String,
+                        truncated: bool,
                     }
-                    self.value.push_str(&s[..end]);
-                    if end < s.len() {
-                        self.truncated = true;
-                        return Err(std::fmt::Error);
+                    impl std::fmt::Write for Bounded {
+                        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                            let mut end = s.len().min(12000usize.saturating_sub(self.value.len()));
+                            while !s.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            self.value.push_str(&s[..end]);
+                            if end < s.len() {
+                                self.truncated = true;
+                                return Err(std::fmt::Error);
+                            }
+                            Ok(())
+                        }
                     }
-                    Ok(())
+                    let mut shown = Bounded {
+                        value: String::new(),
+                        truncated: false,
+                    };
+                    let _ = std::fmt::write(
+                        &mut shown,
+                        format_args!("{}", diff.unified_diff().context_radius(2)),
+                    );
+                    (shown.value, shown.truncated, added_lines, removed_lines)
                 }
+                _ => (
+                    format!(
+                        "[binary file: {} -> {} bytes]",
+                        before_raw.len(),
+                        after_raw.len()
+                    ),
+                    false,
+                    0,
+                    0,
+                ),
             }
-            let mut shown = Bounded {
-                value: String::new(),
-                truncated: false,
-            };
-            let _ = std::fmt::write(
-                &mut shown,
-                format_args!("{}", diff.unified_diff().context_radius(2)),
-            );
-            (shown.value, shown.truncated, added_lines, removed_lines)
         } else {
             // Real commits record outcomes; the bounded diff belongs to previews only.
             (String::new(), false, 0, 0)
@@ -361,6 +445,9 @@ impl Change {
             added_lines,
             removed_lines,
             matched_by: self.matched_by.clone(),
+            total_lines,
+            line_delta,
+            edit_spans,
         })
     }
 }

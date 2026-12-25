@@ -239,6 +239,8 @@ fn effective_default_cwd_prefers_config_default_when_permitted_by_roots() {
         request_prompt_mode: None,
         tool_surface: None,
         request_tool_surface: None,
+        max_output_tokens: None,
+        request_max_output_tokens: None,
     };
 
     let p = make_principal(vec![root_a.clone(), root_b.clone()]);
@@ -332,6 +334,8 @@ fn effective_default_cwd_scans_roots_skipping_denied_missing_and_invalid_first_r
         request_prompt_mode: None,
         tool_surface: None,
         request_tool_surface: None,
+        max_output_tokens: None,
+        request_max_output_tokens: None,
     };
     assert_eq!(base.effective_default_cwd(&cfg, &p1), good_root);
 
@@ -355,6 +359,8 @@ fn effective_default_cwd_scans_roots_skipping_denied_missing_and_invalid_first_r
         request_prompt_mode: None,
         tool_surface: None,
         request_tool_surface: None,
+        max_output_tokens: None,
+        request_max_output_tokens: None,
     };
     assert!(Policy::with_base(&base, &cfg, &p2).is_err());
     assert_eq!(base.effective_default_cwd(&cfg, &p2), good_root);
@@ -373,6 +379,8 @@ fn effective_default_cwd_scans_roots_skipping_denied_missing_and_invalid_first_r
         request_prompt_mode: None,
         tool_surface: None,
         request_tool_surface: None,
+        max_output_tokens: None,
+        request_max_output_tokens: None,
     };
     assert_eq!(base.effective_default_cwd(&cfg, &p3), missing_root);
 }

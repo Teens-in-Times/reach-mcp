@@ -335,7 +335,7 @@ fn try_prepare_flat(
         && changes.iter().all(|c| {
             c.before
                 .as_ref()
-                .is_none_or(|b| b.len() <= INLINE_BEFORE_FILE_LIMIT)
+                .is_none_or(|b| b.len() <= INLINE_BEFORE_FILE_LIMIT && changes::text(b).is_ok())
         });
     if !can_inline {
         return Ok(FlatAttempt::Fallback(None));

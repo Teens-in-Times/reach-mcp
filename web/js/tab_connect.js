@@ -1,4 +1,4 @@
-// Tab 3: Connect — Live endpoint status, lifecycle controls, visual connect.json list, and Keygen panel.
+// Tab 3: Connect — Live endpoint status, lifecycle controls, visual connect.json cards, and Keygen studio.
 import {
   defaultEndpointTemplate,
   openEndpointModal,
@@ -17,27 +17,34 @@ function stateTone(state) {
   return "";
 }
 
+function kindTone(kind) {
+  if (kind === "ssh") return "ok";
+  if (kind === "tls") return "cyan";
+  if (kind === "proxy") return "warn";
+  return "accent";
+}
+
 function summarizeEndpoint(ep) {
   const parts = [];
   if (ep.kind === "ssh") {
-    if (ep.host) parts.push(`alias: ${ep.host}`);
-    if (ep.hostname) parts.push(`host: ${ep.hostname}`);
-    if (ep.remote_port != null) parts.push(`remote: :${ep.remote_port}`);
+    if (ep.host) parts.push(["alias", ep.host]);
+    if (ep.hostname) parts.push(["host", ep.hostname]);
+    if (ep.remote_port != null) parts.push(["remote", `:${ep.remote_port}`]);
   } else if (ep.kind === "tls") {
-    if (ep.listen) parts.push(`listen: ${ep.listen}`);
-    if (ep.mtls) parts.push(`mTLS: ${ep.mtls}`);
+    if (ep.listen) parts.push(["listen", ep.listen]);
+    if (ep.mtls) parts.push(["mTLS", ep.mtls]);
   } else if (ep.kind === "relay") {
-    if (ep.relay_host) parts.push(`relay: ${ep.relay_host}:${ep.relay_port ?? 443}`);
-    if (ep.sni_label) parts.push(`sni: ${ep.sni_label}`);
-    if (ep.transport) parts.push(`proto: ${ep.transport}`);
+    if (ep.relay_host) parts.push(["relay", `${ep.relay_host}:${ep.relay_port ?? 443}`]);
+    if (ep.sni_label) parts.push(["sni", ep.sni_label]);
+    if (ep.transport) parts.push(["proto", ep.transport]);
   } else if (ep.kind === "proxy") {
-    if (ep.listen) parts.push(`listen: ${ep.listen}`);
-    if (ep.relay_host) parts.push(`relay: ${ep.relay_host}:${ep.relay_port ?? 443}`);
-    if (ep.sni) parts.push(`sni: ${ep.sni}`);
+    if (ep.listen) parts.push(["listen", ep.listen]);
+    if (ep.relay_host) parts.push(["relay", `${ep.relay_host}:${ep.relay_port ?? 443}`]);
+    if (ep.sni) parts.push(["sni", ep.sni]);
   }
-  if (ep.proxy) parts.push(`proxy: ${ep.proxy}`);
-  if (ep.target) parts.push(`target: ${ep.target}`);
-  return parts.length > 0 ? parts : [JSON.stringify(ep)];
+  if (ep.proxy) parts.push(["proxy", ep.proxy]);
+  if (ep.target) parts.push(["target", ep.target]);
+  return parts;
 }
 
 function renderStatusTable(snap) {
@@ -52,7 +59,7 @@ function renderStatusTable(snap) {
         "tr",
         {},
         el("td", {}, el("strong", {}, ep.name || "--")),
-        el("td", {}, pill(ep.kind || "--", "accent")),
+        el("td", {}, pill((ep.kind || "--").toUpperCase(), kindTone(ep.kind))),
         el("td", {}, pillDot(ep.state || "--", tone, tone === "ok")),
         el("td", {}, el("code", "small", ep.detail || snap.target || "--")),
         el("td", "num", String(ep.reconnects ?? 0)),
@@ -69,7 +76,7 @@ function renderStatusTable(snap) {
       el(
         "thead",
         {},
-        el("tr", {}, el("th", {}, "名称"), el("th", {}, "类型"), el("th", {}, "状态"), el("th", {}, "地址 / 详情"), el("th", {}, "重连次数"), el("th", {}, "新鲜度")),
+        el("tr", {}, el("th", {}, "名称"), el("th", {}, "协议"), el("th", {}, "状态"), el("th", {}, "地址 / 详情"), el("th", {}, "重连次数"), el("th", {}, "新鲜度")),
       ),
       tbody,
     ),
@@ -123,11 +130,15 @@ function buildKeygenSection(actions, binAvail) {
         resultBox.replaceChildren(
           el(
             "div",
-            "section-heading",
-            el("strong", {}, `已生成 ${res.kind} (${res.name})`),
-            copyVal ? button("一键复制摘要", "primary btn-sm", () => copyText(copyVal), { iconName: "copy" }) : null,
+            "code-frame",
+            el(
+              "div",
+              "code-frame-head",
+              el("strong", {}, `已生成 ${res.kind} (${res.name})`),
+              copyVal ? button("一键复制摘要", "term-btn", () => copyText(copyVal), { iconName: "copy" }) : null,
+            ),
+            el("pre", "code-block", JSON.stringify(res, null, 2)),
           ),
-          el("pre", "code-block", JSON.stringify(res, null, 2)),
         );
         resultBox.hidden = false;
       } catch (err) {
@@ -163,7 +174,6 @@ export function renderConnectTab(actions = {}, { fromPoll = false } = {}) {
   const binAvail = Boolean(cd.binary_available ?? store.state?.connect_binary_available);
   const snap = store.state?.connect || cd.status || null;
 
-  // On 5s poll ticks, update only the live status table in place so keygen inputs/results and accordions stay intact.
   if (fromPoll && $("connect-status-table-wrap")) {
     $("connect-status-table-wrap").replaceChildren(renderStatusTable(snap));
     return;
@@ -174,7 +184,7 @@ export function renderConnectTab(actions = {}, { fromPoll = false } = {}) {
 
   const statusCard = sectionCard(
     "连接器隧道状态",
-    binAvail ? "管理 reach-connect 进程并实时查看各隧道端点状态。" : "未检测到 reach-connect 可执行文件（已禁用写入与启停）。",
+    binAvail ? "管理 reach-connect 守护进程并实时监控各隧道端点状态。" : "未检测到 reach-connect 可执行文件（已禁用写入与启停）。",
     [
       button("启动", "primary btn-sm", () => actions.onConnectAction?.("start"), { disabled: !binAvail, iconName: "play" }),
       button("重启", "quiet btn-sm", () => actions.onConnectAction?.("restart"), { disabled: !binAvail, iconName: "rotate" }),
@@ -202,16 +212,26 @@ export function renderConnectTab(actions = {}, { fromPoll = false } = {}) {
 
   const epRows =
     endpoints.length === 0
-      ? [emptyBox("connect.json 中暂无端点。点击“添加端点”创建 ssh / tls / relay / proxy 隧道。")]
-      : endpoints.map((ep, idx) =>
-          el(
+      ? [emptyBox("connect.json 中暂无端点。点击右上角“添加端点”创建 ssh / tls / relay / proxy 隧道。")]
+      : endpoints.map((ep, idx) => {
+          const tone = kindTone(ep.kind);
+          const kvPairs = summarizeEndpoint(ep);
+          const rawJson = JSON.stringify(cfg, null, 2);
+          void rawJson;
+          return el(
             "div",
-            "row-card",
+            tone === "accent" ? "row-card" : `row-card tone-${tone}`,
             el(
               "div",
               "row-main",
-              el("div", "row-title", el("span", {}, ep.name || `endpoint-${idx}`), pill(ep.kind || "unknown", "accent")),
-              el("div", "row-meta", ...summarizeEndpoint(ep).map((item) => el("code", "small", item))),
+              el("div", "row-title", el("span", {}, ep.name || `endpoint-${idx}`), pill((ep.kind || "unknown").toUpperCase(), tone)),
+              el(
+                "div",
+                "row-meta",
+                ...(kvPairs.length > 0
+                  ? kvPairs.map(([k, v]) => el("span", "meta-tag", `${k}: `, el("code", {}, v)))
+                  : [el("code", "small", JSON.stringify(ep))]),
+              ),
             ),
             el(
               "div",
@@ -227,9 +247,10 @@ export function renderConnectTab(actions = {}, { fromPoll = false } = {}) {
                 if (ok) saveConfig(removeEndpointFromConfig(cfg, idx));
               }, { disabled: !binAvail, iconName: "trash" }),
             ),
-          ),
-        );
+          );
+        });
 
+  const rawJsonText = JSON.stringify(cfg, null, 2);
   const editorCard = sectionCard(
     "connect.json 端点配置",
     "保存前通过 reach-connect check 严格校验（fail-closed）并自动备份 connect.json.bak。",
@@ -242,7 +263,17 @@ export function renderConnectTab(actions = {}, { fromPoll = false } = {}) {
     ],
     [
       el("div", "stack", ...epRows),
-      el("details", "accordion", el("summary", {}, "查看当前 connect.json 原始预览"), el("pre", { id: "connect-raw-preview", class: "code-block" }, JSON.stringify(cfg, null, 2))),
+      el(
+        "details",
+        "accordion",
+        el("summary", {}, "查看当前 connect.json 原始预览"),
+        el(
+          "div",
+          "code-frame",
+          el("div", "code-frame-head", el("span", "mono", "connect.json"), button("复制 JSON", "term-btn", () => copyText(rawJsonText, "已复制 connect.json"), { iconName: "copy" })),
+          el("pre", { id: "connect-raw-preview", class: "code-block" }, rawJsonText),
+        ),
+      ),
     ],
   );
 

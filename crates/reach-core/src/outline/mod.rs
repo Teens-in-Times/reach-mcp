@@ -142,6 +142,48 @@ pub fn enclosing_symbol_at_line(parsed: &ParsedOutline, line: usize) -> Option<S
         .and_then(|(i, _)| parsed.qualified.get(i).cloned())
 }
 
+/// Return the innermost symbol covering 1-based `line` formatted with its line span,
+/// e.g. `Hand::open (L42-98)`.
+#[cfg(feature = "ast")]
+pub fn enclosing_symbol_with_span(parsed: &ParsedOutline, line: usize) -> Option<String> {
+    if line == 0 {
+        return None;
+    }
+    parsed
+        .symbols
+        .iter()
+        .enumerate()
+        .filter(|(_, sym)| sym.start_line <= line && line <= sym.end_line)
+        .min_by_key(|(_, sym)| (sym.end_line - sym.start_line, std::cmp::Reverse(sym.depth)))
+        .and_then(|(i, sym)| {
+            let qual = parsed.qualified.get(i)?;
+            Some(format!("{qual} (L{}-{})", sym.start_line, sym.end_line))
+        })
+}
+
+/// Return up to `limit` compact upcoming symbol entries starting at or after `next_line`.
+#[cfg(feature = "ast")]
+pub fn upcoming_symbols_after(
+    parsed: &ParsedOutline,
+    next_line: usize,
+    limit: usize,
+) -> Vec<String> {
+    parsed
+        .symbols
+        .iter()
+        .enumerate()
+        .filter(|(_, sym)| sym.start_line >= next_line)
+        .take(limit)
+        .filter_map(|(i, sym)| {
+            let qual = parsed.qualified.get(i)?;
+            Some(format!(
+                "{} {} (L{}-{})",
+                sym.kind, qual, sym.start_line, sym.end_line
+            ))
+        })
+        .collect()
+}
+
 pub fn resolve_symbol_in(
     path: &Path,
     source: &str,

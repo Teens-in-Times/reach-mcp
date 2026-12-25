@@ -1,4 +1,4 @@
-// Tab 2: Credentials — List, search/filter, 3-tier presets, short TTLs, policy edit, and multi-client MCP generator.
+// Tab 2: Credentials — Security identity cards, search/filter, policy edit, and IDE-style MCP config modal.
 import { $, button, closeDialog, confirmAction, copyText, el, emptyBox, openDialog, pill, pillDot, sectionCard, showToast } from "./dom.js";
 import { icon } from "./icons.js";
 import { MCP_CLIENTS, generateMcpConfig } from "./mcp_templates.js";
@@ -21,6 +21,8 @@ export function buildIssuePayload(formData) {
   if (cwd) payload.default_cwd = cwd;
   if (formData.mode && formData.mode !== "auto") payload.mode = formData.mode;
   if (formData.surface && formData.surface !== "auto") payload.surface = formData.surface;
+  const maxTok = String(formData.max_output_tokens ?? "").trim();
+  if (maxTok) payload.max_output_tokens = Number(maxTok);
   return payload;
 }
 
@@ -33,7 +35,7 @@ export function openMcpTemplateDialog({ token, mode = "auto", surface = "auto", 
   let hdrSurface = surface || "auto";
 
   const codePre = el("pre", { id: "mcp-config-output", class: "code-block" });
-  const fileHint = el("span", { id: "mcp-config-filename", class: "muted small" });
+  const fileHint = el("span", { id: "mcp-config-filename", class: "mono" });
   const updateSnippet = () => {
     const out = generateMcpConfig(activeClient, { url: customUrl, token: token || "<YOUR_TOKEN>", mode: hdrMode, surface: hdrSurface });
     fileHint.textContent = `目标文件：${out.filename}`;
@@ -64,9 +66,12 @@ export function openMcpTemplateDialog({ token, mode = "auto", surface = "auto", 
   const nodes = [];
   if (isFresh && token) {
     nodes.push(
-      el("div", "stat-card",
+      el("div", "stack",
         el("span", "meta-label", "一次性明文 Token（关闭弹窗后无法再次查看）"),
-        el("div", "row-title", el("code", { id: "issued-raw-token" }, token), button("复制 Token", "primary btn-sm", () => copyText(token, "已复制明文 Token"), { iconName: "copy" })),
+        el("div", "spotlight-box fresh-token",
+          el("code", { id: "issued-raw-token", class: "spotlight-code" }, token),
+          button("复制 Token", "primary btn-sm", () => copyText(token, "已复制明文 Token"), { iconName: "copy" }),
+        ),
       ),
     );
   }
@@ -77,8 +82,13 @@ export function openMcpTemplateDialog({ token, mode = "auto", surface = "auto", 
       el("div", "field", el("label", { for: "mcp-header-mode" }, "可选 X-Reach-Mode 请求头"), modeSelect),
       el("div", "field", el("label", { for: "mcp-header-surface" }, "可选 X-Reach-Surface 请求头"), surfaceSelect),
     ),
-    el("div", "section-heading", fileHint, button("一键复制配置", "primary btn-sm", () => copyText(codePre.textContent, "已复制客户端配置"), { id: "mcp-config-copy-btn", iconName: "copy" })),
-    codePre,
+    el("div", "code-frame",
+      el("div", "code-frame-head",
+        fileHint,
+        button("一键复制配置", "term-btn", () => copyText(codePre.textContent, "已复制客户端配置"), { id: "mcp-config-copy-btn", iconName: "copy" }),
+      ),
+      codePre,
+    ),
   );
   body.replaceChildren(...nodes);
   updateSnippet();
@@ -97,25 +107,35 @@ export function openPolicyDialog(cred) {
   if ($("policy-default-cwd")) $("policy-default-cwd").value = cred.default_cwd || "";
   if ($("policy-mode")) $("policy-mode").value = cred.mode || "auto";
   if ($("policy-surface")) $("policy-surface").value = cred.surface || "auto";
+  if ($("policy-max-output-tokens")) $("policy-max-output-tokens").value = cred.max_output_tokens ?? "";
   openDialog("policy-dialog");
+}
+
+function metaTag(label, val) {
+  return el("span", "meta-tag", `${label}: `, el("code", {}, val));
 }
 
 function renderCredentialCard(cred, actions) {
   const revoked = Boolean(cred.revoked);
   const presetKey = classifyScopePreset(cred.scopes);
-  const metaPills = [
+  const cardCls = revoked ? "row-card revoked" : presetKey === "full" ? "row-card tone-warn" : "row-card tone-ok";
+
+  const headBadges = [
     revoked ? pill("已吊销", "err") : pillDot("有效", "ok", false),
     pill(`权限：${scopePresetLabel(cred.scopes)}`, presetKey === "full" ? "warn" : presetKey === "write" ? "accent" : ""),
-    pill(`目录：${cred.path_mode || "all"}`),
-    pill(`Mode：${cred.mode || "跟随服务端"}`),
-    pill(`Surface：${cred.surface || "跟随服务端"}`),
-    pill(`到期：${formatTimestamp(cred.expires_at)}`),
   ];
 
-  const subLines = [`Principal: ${cred.principal || "--"}`];
-  if (cred.default_cwd) subLines.push(`default_cwd: ${cred.default_cwd}`);
-  if (cred.path_mode === "allow" && cred.roots?.length) subLines.push(`允许目录: ${cred.roots.join(", ")}`);
-  if (cred.path_mode === "deny" && cred.denied_paths?.length) subLines.push(`禁止目录: ${cred.denied_paths.join(", ")}`);
+  const metaTags = [
+    metaTag("Principal", cred.principal || "--"),
+    metaTag("目录", cred.path_mode || "all"),
+    metaTag("Mode", cred.mode || "跟随服务端"),
+    metaTag("Surface", cred.surface || "跟随服务端"),
+    ...(cred.max_output_tokens ? [metaTag("输出上限", `${cred.max_output_tokens} tok`)] : []),
+    metaTag("到期", formatTimestamp(cred.expires_at)),
+  ];
+  if (cred.default_cwd) metaTags.push(metaTag("CWD", cred.default_cwd));
+  if (cred.path_mode === "allow" && cred.roots?.length) metaTags.push(metaTag("允许", cred.roots.join(", ")));
+  if (cred.path_mode === "deny" && cred.denied_paths?.length) metaTags.push(metaTag("禁止", cred.denied_paths.join(", ")));
 
   const rowActions = [
     button("连接模板", "quiet btn-sm", () => openMcpTemplateDialog({ token: "<YOUR_TOKEN>", mode: cred.mode || "auto", surface: cred.surface || "auto" }), { iconName: "code" }),
@@ -137,11 +157,10 @@ function renderCredentialCard(cred, actions) {
   }
   return el(
     "div",
-    revoked ? "row-card revoked" : "row-card",
+    cardCls,
     el("div", "row-main",
-      el("div", "row-title", el("span", {}, cred.label || cred.id), el("code", "small muted", cred.id)),
-      el("div", "pill-list", ...metaPills),
-      el("div", "row-meta", ...subLines.map((line) => el("span", {}, line))),
+      el("div", "row-title", el("span", {}, cred.label || cred.id), el("code", "row-id-code", cred.id), ...headBadges),
+      el("div", "row-meta", ...metaTags),
     ),
     el("div", "row-actions", ...rowActions),
   );
@@ -213,7 +232,7 @@ export function bindCredentialDialogs(actions = {}) {
     const payload = buildIssuePayload({
       label: $("issue-label")?.value, principal: $("issue-principal")?.value, preset: $("issue-preset")?.value,
       ttl_seconds: $("issue-ttl")?.value, path_mode: $("issue-path-mode")?.value, paths: $("issue-paths")?.value,
-      default_cwd: $("issue-default-cwd")?.value, mode: $("issue-mode")?.value, surface: $("issue-surface")?.value,
+      default_cwd: $("issue-default-cwd")?.value, mode: $("issue-mode")?.value, surface: $("issue-surface")?.value, max_output_tokens: $("issue-max-output-tokens")?.value,
     });
     try {
       const res = await actions.onIssue?.(payload);
@@ -234,6 +253,7 @@ export function bindCredentialDialogs(actions = {}) {
       default_cwd: $("policy-default-cwd")?.value?.trim() || null,
       mode: $("policy-mode")?.value === "auto" ? null : $("policy-mode")?.value,
       surface: $("policy-surface")?.value === "auto" ? null : $("policy-surface")?.value,
+      max_output_tokens: $("policy-max-output-tokens")?.value?.trim() ? Number($("policy-max-output-tokens").value.trim()) : null,
     };
     if (pm === "allow") payload.roots = paths;
     if (pm === "deny") payload.denied_paths = paths;

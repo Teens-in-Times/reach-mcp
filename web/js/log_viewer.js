@@ -1,4 +1,4 @@
-// Enhanced terminal-grade Log Viewer: level colors, line numbers, Audit JSON cards, search highlight, auto-follow & export.
+// Enhanced terminal-grade Log Viewer: window chrome, level colors, line numbers, Audit JSON cards, highlight & export.
 import { $, button, copyText, downloadText, el, pill } from "./dom.js";
 import { store } from "./state.js";
 
@@ -46,11 +46,7 @@ function appendHighlighted(container, text, query) {
 
 function formatAuditEntry(line, query) {
   let obj = null;
-  try {
-    obj = JSON.parse(line);
-  } catch {
-    return null;
-  }
+  try { obj = JSON.parse(line); } catch { return null; }
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
   const ts = obj.ts || obj.timestamp || obj.time || "";
   const action = obj.action || obj.event || obj.op || obj.kind || "audit";
@@ -116,10 +112,7 @@ export function renderLogViewportInto(viewport) {
   for (const r of rows) {
     if (useAudit) {
       const card = formatAuditEntry(r.text, logState.q);
-      if (card) {
-        nodes.push(card);
-        continue;
-      }
+      if (card) { nodes.push(card); continue; }
     }
     const textWrap = el("span", "log-text");
     if (r.level) textWrap.append(el("span", `log-lvl-tag ${r.level}`, r.level.toUpperCase()));
@@ -182,9 +175,7 @@ export function buildLogViewerBody(actions = {}) {
       logState.q = e.target.value;
       renderLogViewportInto($("log-viewport"));
     },
-    onKeydown: (e) => {
-      if (e.key === "Enter") actions.onLoadLogs?.();
-    },
+    onKeydown: (e) => { if (e.key === "Enter") actions.onLoadLogs?.(); },
   });
 
   const viewport = el("div", { id: "log-viewport", class: "log-viewport", role: "log", "aria-live": "off" });
@@ -195,41 +186,22 @@ export function buildLogViewerBody(actions = {}) {
         "div",
         "seg-bar",
         el("button", {
-          type: "button",
-          class: "seg-btn",
-          "aria-pressed": String(logState.structuredAudit),
-          onClick: () => {
-            logState.structuredAudit = true;
-            actions.onReRenderRuntime?.();
-          },
+          type: "button", class: "seg-btn", "aria-pressed": String(logState.structuredAudit),
+          onClick: () => { logState.structuredAudit = true; actions.onReRenderRuntime?.(); },
         }, "结构化视图"),
         el("button", {
-          type: "button",
-          class: "seg-btn",
-          "aria-pressed": String(!logState.structuredAudit),
-          onClick: () => {
-            logState.structuredAudit = false;
-            actions.onReRenderRuntime?.();
-          },
+          type: "button", class: "seg-btn", "aria-pressed": String(!logState.structuredAudit),
+          onClick: () => { logState.structuredAudit = false; actions.onReRenderRuntime?.(); },
         }, "原始 JSONL"),
       )
     : el(
         "div",
         "seg-bar",
         ...LOG_LEVELS.map((lvl) =>
-          el(
-            "button",
-            {
-              type: "button",
-              class: "seg-btn",
-              "aria-pressed": String((logState.level || "all") === lvl.id),
-              onClick: () => {
-                logState.level = lvl.id;
-                actions.onReRenderRuntime?.();
-              },
-            },
-            lvl.label,
-          ),
+          el("button", {
+            type: "button", class: "seg-btn", "aria-pressed": String((logState.level || "all") === lvl.id),
+            onClick: () => { logState.level = lvl.id; actions.onReRenderRuntime?.(); },
+          }, lvl.label),
         ),
       );
 
@@ -268,12 +240,23 @@ export function buildLogViewerBody(actions = {}) {
         const ext = logState.target === "audit" ? "jsonl" : "log";
         downloadText(`reach-${logState.target}.${ext}`, getVisibleEntries(logState).map((r) => r.text).join("\n"));
       }, { iconName: "download" }),
-      button("到底部", "quiet btn-sm", () => {
-        viewport.scrollTop = viewport.scrollHeight;
-      }, { iconName: "arrowDown" }),
+      button("到底部", "quiet btn-sm", () => { viewport.scrollTop = viewport.scrollHeight; }, { iconName: "arrowDown" }),
     ),
   );
 
-  const subbar = el("div", "log-subbar", subLeft, followBtn);
-  return [toolbar, subbar, viewport];
+  const streamExt = isAudit ? "audit.jsonl" : `${logState.target}.log`;
+  const termFrame = el(
+    "div",
+    "term-frame",
+    el(
+      "div",
+      "term-titlebar",
+      el("span", "term-dots", el("span", "term-dot r"), el("span", "term-dot y"), el("span", "term-dot g")),
+      el("span", {}, `reach://state/${streamExt}`),
+      el("span", {}, `tail -n ${logState.lines || 200}`),
+    ),
+    viewport,
+  );
+
+  return [toolbar, el("div", "log-subbar", subLeft, followBtn), termFrame];
 }

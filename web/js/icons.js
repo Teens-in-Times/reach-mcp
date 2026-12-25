@@ -55,6 +55,10 @@ const ICON_PATHS = {
     ["path", { d: "M12 5v14" }],
     ["path", { d: "M19 12l-7 7-7-7" }],
   ],
+  arrowUpRight: [
+    ["path", { d: "M7 17L17 7" }],
+    ["path", { d: "M8 7h9v9" }],
+  ],
   key: [
     ["circle", { cx: "8", cy: "15", r: "4" }],
     ["path", { d: "M10.85 12.15L19 4M18 5l2 2M15 8l2 2" }],

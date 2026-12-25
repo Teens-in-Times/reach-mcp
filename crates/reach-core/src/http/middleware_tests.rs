@@ -72,3 +72,59 @@ fn unauth_ip_limiter_aggregates_ipv6_by_64_prefix() {
     assert!(limiter.check(other, now, window, 1).is_none());
     assert_eq!(limiter.len(), 2);
 }
+
+#[test]
+fn request_max_output_tokens_header_query_and_credential_cap() {
+    use super::super::overrides::extract_request_max_output_tokens;
+    use axum::http::{HeaderMap, HeaderValue, Uri};
+
+    let mut headers = HeaderMap::new();
+    let uri: Uri = "/mcp".parse().unwrap();
+    assert_eq!(extract_request_max_output_tokens(&headers, &uri), Ok(None));
+
+    headers.insert(
+        "x-reach-max-output-tokens",
+        HeaderValue::from_static("2300"),
+    );
+    assert_eq!(
+        extract_request_max_output_tokens(&headers, &uri),
+        Ok(Some(2300))
+    );
+
+    headers.insert(
+        "x-reach-max-output-tokens",
+        HeaderValue::from_static("auto"),
+    );
+    assert_eq!(extract_request_max_output_tokens(&headers, &uri), Ok(None));
+
+    headers.insert("x-reach-max-output-tokens", HeaderValue::from_static("10"));
+    assert!(extract_request_max_output_tokens(&headers, &uri).is_err());
+
+    headers.insert(
+        "x-reach-max-output-tokens",
+        HeaderValue::from_static("not_a_num"),
+    );
+    assert!(extract_request_max_output_tokens(&headers, &uri).is_err());
+
+    let empty = HeaderMap::new();
+    let q_ok: Uri = "/mcp?max_output_tokens=2048".parse().unwrap();
+    assert_eq!(
+        extract_request_max_output_tokens(&empty, &q_ok),
+        Ok(Some(2048))
+    );
+    let q_dup: Uri = "/mcp?max_output_tokens=2048&max_output_tokens=1024"
+        .parse()
+        .unwrap();
+    assert!(extract_request_max_output_tokens(&empty, &q_dup).is_err());
+    let q_bad: Uri = "/mcp?max_output_tokens=9999999".parse().unwrap();
+    assert!(extract_request_max_output_tokens(&empty, &q_bad).is_err());
+
+    let mut p = crate::auth::Principal::full("p1");
+    p.max_output_tokens = Some(2300);
+    p.request_max_output_tokens = Some(8000);
+    assert_eq!(p.effective_max_output_tokens(10_000), 2300);
+    assert_eq!(p.cap_explicit_max_output_tokens(Some(9000)), Some(2300));
+    assert_eq!(p.cap_explicit_max_output_tokens(Some(1024)), Some(1024));
+    p.request_max_output_tokens = Some(1500);
+    assert_eq!(p.effective_max_output_tokens(10_000), 1500);
+}

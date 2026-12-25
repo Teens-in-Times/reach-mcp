@@ -66,6 +66,8 @@ pub struct Credential {
     pub mode: Option<crate::types::PromptMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface: Option<crate::types::ToolSurface>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<usize>,
     pub created_at: u64,
     pub expires_at: Option<u64>,
     #[serde(default)]
@@ -102,6 +104,8 @@ impl Credential {
             request_prompt_mode: None,
             tool_surface: self.surface,
             request_tool_surface: None,
+            max_output_tokens: self.max_output_tokens,
+            request_max_output_tokens: None,
         }
     }
 }
@@ -126,6 +130,8 @@ pub struct Principal {
     pub request_prompt_mode: Option<crate::types::PromptMode>,
     pub tool_surface: Option<crate::types::ToolSurface>,
     pub request_tool_surface: Option<crate::types::ToolSurface>,
+    pub max_output_tokens: Option<usize>,
+    pub request_max_output_tokens: Option<usize>,
 }
 
 impl Principal {
@@ -140,6 +146,27 @@ impl Principal {
     }
 
     /// True when the principal has no mutating, shell, terminal, or recovery scopes.
+    /// Resolve effective default `max_output_tokens`: request override capped by credential cap
+    /// (when set), falling back to credential cap or `server_default`, clamped to global bounds.
+    pub fn effective_max_output_tokens(&self, server_default: usize) -> usize {
+        use crate::types::{MAX_MAX_OUTPUT_TOKENS, MIN_MAX_OUTPUT_TOKENS};
+        let raw = match (self.request_max_output_tokens, self.max_output_tokens) {
+            (Some(req), Some(cap)) => req.min(cap),
+            (Some(req), None) => req,
+            (None, Some(cap)) => cap,
+            (None, None) => server_default,
+        };
+        raw.clamp(MIN_MAX_OUTPUT_TOKENS, MAX_MAX_OUTPUT_TOKENS)
+    }
+
+    /// Cap an explicit per-call `max_output_tokens` at the credential cap when one is configured.
+    pub fn cap_explicit_max_output_tokens(&self, explicit: Option<usize>) -> Option<usize> {
+        match (explicit, self.max_output_tokens) {
+            (Some(v), Some(cap)) => Some(v.min(cap)),
+            (v, _) => v,
+        }
+    }
+
     pub fn is_read_only(&self) -> bool {
         !self.has_scope("*")
             && !self.has_scope("write")
@@ -163,6 +190,8 @@ impl Principal {
             request_prompt_mode: None,
             tool_surface: None,
             request_tool_surface: None,
+            max_output_tokens: None,
+            request_max_output_tokens: None,
         }
     }
 }
@@ -197,6 +226,15 @@ impl Store {
                     cwd.is_absolute(),
                     "Credential '{id}' default_cwd must be absolute: {}",
                     cwd.display()
+                );
+            }
+            if let Some(tokens) = cred.max_output_tokens {
+                ensure!(
+                    (crate::types::MIN_MAX_OUTPUT_TOKENS..=crate::types::MAX_MAX_OUTPUT_TOKENS)
+                        .contains(&tokens),
+                    "Credential '{id}' max_output_tokens {tokens} out of range ({}..={})",
+                    crate::types::MIN_MAX_OUTPUT_TOKENS,
+                    crate::types::MAX_MAX_OUTPUT_TOKENS,
                 );
             }
             match cred.path_mode {
@@ -309,6 +347,7 @@ impl Store {
                 default_cwd: None,
                 mode: None,
                 surface: None,
+                max_output_tokens: None,
                 created_at: now(),
                 expires_at,
                 revoked: false,

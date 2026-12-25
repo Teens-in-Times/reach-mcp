@@ -311,11 +311,13 @@ impl CodeMode {
                 .map(|e| (e.key.as_str(), e.value.as_str())),
         )
         .map_err(Failure::invalid)?;
+        let effective_default =
+            principal.effective_max_output_tokens(self.default_max_output_tokens);
         let parsed = schema::parse_exec_source_with_default(
             &args.code,
             args.yield_ms,
-            args.max_output_tokens,
-            self.default_max_output_tokens,
+            principal.cap_explicit_max_output_tokens(args.max_output_tokens),
+            effective_default,
         )
         .map_err(Failure::invalid)?;
         let cell_cwd = match args.cwd {
@@ -553,8 +555,11 @@ impl CodeMode {
         wait_ms: Option<u64>,
         max_output_tokens: Option<usize>,
     ) -> Result<CellOutput> {
-        let max_tokens = max_output_tokens
-            .unwrap_or(self.default_max_output_tokens)
+        let effective_default =
+            principal.effective_max_output_tokens(self.default_max_output_tokens);
+        let max_tokens = principal
+            .cap_explicit_max_output_tokens(max_output_tokens)
+            .unwrap_or(effective_default)
             .clamp(schema::MIN_MAX_OUTPUT_TOKENS, schema::MAX_MAX_OUTPUT_TOKENS);
         let yield_ms = wait_ms
             .map(|n| if n > 0 { n.max(250) } else { 0 })
@@ -580,7 +585,7 @@ impl CodeMode {
     /// Terminate an active yielded cell and cancel its pending nested tasks, strictly verifying
     /// principal ownership with a uniform error hint.
     pub async fn cancel_cell(&self, principal: &Principal, cell_id: &str) -> Result<CellOutput> {
-        let max_tokens = self.default_max_output_tokens;
+        let max_tokens = principal.effective_max_output_tokens(self.default_max_output_tokens);
         if let Ok(req_tx) = self.lookup_owned_cell(principal, cell_id) {
             let (reply_tx, reply_rx) = oneshot::channel();
             if req_tx

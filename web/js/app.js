@@ -1,6 +1,6 @@
 // Native ESM entrypoint: auth, sidebar 5-tab router, polling, keyboard shortcuts, and action orchestration.
 import { apiRequest, loadStoredSession, loginWithTicket, logoutSession, saveStoredSession, triggerCoreRestartAndWait } from "./api.js";
-import { $, closeDialog, showToast } from "./dom.js";
+import { $, closeDialog, copyText, showToast } from "./dom.js";
 import { icon } from "./icons.js";
 import { TABS, TAB_META, formatClockTime, getEffectiveTheme, initTheme, parseTabFromHash, store, toggleTheme } from "./state.js";
 import { renderConnectTab } from "./tab_connect.js";
@@ -11,12 +11,14 @@ import { renderSettingsTab } from "./tab_settings.js";
 
 const DIALOG_IDS = ["issue-dialog", "token-dialog", "policy-dialog", "endpoint-dialog", "confirm-dialog"];
 
-function syncThemeToggleIcon() {
+function syncChromeIcons() {
   const btn = $("theme-toggle");
-  if (!btn) return;
-  const dark = getEffectiveTheme() === "dark";
-  btn.replaceChildren(icon(dark ? "sun" : "moon", "ico"));
-  btn.title = dark ? "切换到浅色主题" : "切换到深色主题";
+  if (btn) {
+    const dark = getEffectiveTheme() === "dark";
+    btn.replaceChildren(icon(dark ? "sun" : "moon", "ico"));
+    btn.title = dark ? "切换到浅色主题" : "切换到深色主题";
+  }
+  $("topbar-refresh")?.replaceChildren?.(icon("refresh", "ico"));
 }
 
 function updateRestartBanner() {
@@ -40,7 +42,7 @@ function updateChromeMetadata() {
     $("badge-connect").textContent = eps.length > 0 ? `${up}/${eps.length}` : st.connect_binary_available ? "0" : "--";
   }
   if ($("badge-runtime")) $("badge-runtime").textContent = String((st.active_tasks || 0) + (st.active_terminals || 0));
-  if ($("sidebar-version") && st.version) $("sidebar-version").textContent = `v${st.version} 控制中心`;
+  if ($("sidebar-version") && st.version) $("sidebar-version").textContent = `v${st.version} · 本机控制面`;
   if ($("sidebar-host-label")) $("sidebar-host-label").textContent = st.host_label || st.os || "本机节点";
   if (store.lastSyncAt) {
     const ts = formatClockTime(store.lastSyncAt);
@@ -107,24 +109,18 @@ export async function loadState({ fromPoll = false, fetchFn = globalThis.fetch }
 }
 
 async function loadConfigData() {
-  try {
-    store.configData = await apiRequest("/api/config");
-    if (store.activeTab === "settings") renderActiveTab();
-  } catch (err) { showToast(err.message || "读取 config.json 失败", "err"); }
+  try { store.configData = await apiRequest("/api/config"); if (store.activeTab === "settings") renderActiveTab(); }
+  catch (err) { showToast(err.message || "读取 config.json 失败", "err"); }
 }
 
 async function loadConnectData() {
-  try {
-    store.connectData = await apiRequest("/api/connect/config");
-    if (store.activeTab === "connect" || store.activeTab === "overview") renderActiveTab();
-  } catch (err) { showToast(err.message || "读取 connect 状态失败", "err"); }
+  try { store.connectData = await apiRequest("/api/connect/config"); if (store.activeTab === "connect" || store.activeTab === "overview") renderActiveTab(); }
+  catch (err) { showToast(err.message || "读取 connect 状态失败", "err"); }
 }
 
 async function loadMetrics({ silent = false, fromPoll = false } = {}) {
-  try {
-    store.metrics = await apiRequest("/api/metrics");
-    if (store.activeTab === "settings") renderActiveTab({ fromPoll });
-  } catch (err) { if (!silent) showToast(err.message || "读取指标失败", "err"); }
+  try { store.metrics = await apiRequest("/api/metrics"); if (store.activeTab === "settings") renderActiveTab({ fromPoll }); }
+  catch (err) { if (!silent) showToast(err.message || "读取指标失败", "err"); }
 }
 
 async function loadLogs({ silent = false, fromPoll = false } = {}) {
@@ -136,6 +132,13 @@ async function loadLogs({ silent = false, fromPoll = false } = {}) {
     store.logs.entries = Array.isArray(res.lines) ? res.lines : [];
     if (store.activeTab === "runtime") renderActiveTab({ fromPoll });
   } catch (err) { if (!silent) showToast(err.message || "读取日志失败", "err"); }
+}
+
+function refreshCurrentView() {
+  void loadState();
+  if (store.activeTab === "connect") void loadConnectData();
+  if (store.activeTab === "runtime") void loadLogs();
+  if (store.activeTab === "settings") void loadMetrics();
 }
 
 export async function handleCoreRestart({ maxAttempts = 25, delayMs = 600, fetchFn = globalThis.fetch } = {}) {
@@ -156,15 +159,13 @@ async function postAndReload(url, okMsg, alsoConnect = false) {
     if (okMsg) showToast(okMsg, "ok");
     await (alsoConnect ? Promise.all([loadState(), loadConnectData()]) : loadState());
     return res;
-  } catch (err) {
-    showToast(err.message || "操作失败", "err");
-    return null;
-  }
+  } catch (err) { showToast(err.message || "操作失败", "err"); return null; }
 }
 
 const actions = {
   onSelectTab: (tab) => selectTab(tab),
-  onRefresh: () => loadState(),
+  onRefresh: () => refreshCurrentView(),
+  onOpenMcpTemplate: (opts) => openMcpTemplateDialog(opts),
   onRestartCore: () => handleCoreRestart(),
   onConnectAction: (action) => postAndReload(`/api/connect/${action}`, `reach-connect ${action} 已执行`, true),
   onSaveConnectConfig: async (cfg) => {
@@ -212,14 +213,7 @@ const actions = {
 };
 
 function renderActiveTab(opts = {}) {
-  const renderers = {
-    overview: renderOverviewTab,
-    credentials: renderCredentialsTab,
-    connect: renderConnectTab,
-    runtime: renderRuntimeTab,
-    settings: renderSettingsTab,
-  };
-  renderers[store.activeTab]?.(actions, opts);
+  ({ overview: renderOverviewTab, credentials: renderCredentialsTab, connect: renderConnectTab, runtime: renderRuntimeTab, settings: renderSettingsTab })[store.activeTab]?.(actions, opts);
 }
 
 function bindGlobalShortcuts() {
@@ -233,27 +227,21 @@ function bindGlobalShortcuts() {
       return;
     }
     if (typing || e.ctrlKey || e.metaKey || e.altKey || DIALOG_IDS.some((id) => $(id)?.open)) return;
-
     const idx = Number(e.key) - 1;
-    if (idx >= 0 && idx < TABS.length) {
-      e.preventDefault();
-      selectTab(TABS[idx]);
-    } else if (e.key === "/") {
+    if (idx >= 0 && idx < TABS.length) { e.preventDefault(); selectTab(TABS[idx]); }
+    else if (e.key === "/") {
       const target = store.activeTab === "credentials" ? $("cred-search-input") : store.activeTab === "runtime" ? $("log-filter-input") : null;
       if (target) { e.preventDefault(); target.focus(); }
-    } else if (e.key.toLowerCase() === "r") {
-      e.preventDefault();
-      void loadState();
-      if (store.activeTab === "runtime") void loadLogs();
-      if (store.activeTab === "settings") void loadMetrics();
-    }
+    } else if (e.key.toLowerCase() === "r") { e.preventDefault(); refreshCurrentView(); }
   });
 }
 
 export async function bootstrap() {
   initTheme();
-  syncThemeToggleIcon();
-  $("theme-toggle")?.addEventListener("click", () => { toggleTheme(); syncThemeToggleIcon(); });
+  syncChromeIcons();
+  $("theme-toggle")?.addEventListener("click", () => { toggleTheme(); syncChromeIcons(); });
+  $("topbar-refresh")?.addEventListener("click", () => refreshCurrentView());
+  $("locked-copy-cmd")?.addEventListener("click", () => void copyText("reach ui", "已复制登录命令 reach ui"));
   $("logout")?.addEventListener("click", async () => {
     await logoutSession();
     setWorkspaceVisible(false, "已退出登录。如需重新进入，请在本机运行 reach ui。");
@@ -272,13 +260,8 @@ export async function bootstrap() {
     try {
       globalThis.history?.replaceState?.(null, "", "#overview");
       await loginWithTicket(hash.slice("#ticket=".length).trim());
-    } catch (err) {
-      setWorkspaceVisible(false, err.message || "登录链接已失效，请重新运行 reach ui。");
-      return;
-    }
-  } else {
-    loadStoredSession();
-  }
+    } catch (err) { return setWorkspaceVisible(false, err.message || "登录链接已失效，请重新运行 reach ui。"); }
+  } else loadStoredSession();
   if (!store.session) return setWorkspaceVisible(false);
 
   selectTab(parseTabFromHash(globalThis.location?.hash), { updateHash: false });

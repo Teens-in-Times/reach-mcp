@@ -440,7 +440,10 @@ async fn schema_and_chained_sha_invariants() {
     assert!(exec_desc.contains("type MutRes"), "{exec_desc}");
 
     let explore_desc = explore_tool.description.as_deref().unwrap();
-    assert!(explore_desc.contains("depth?:number"), "{explore_desc}");
+    assert!(
+        explore_desc.contains("tail?:boolean|number"),
+        "{explore_desc}"
+    );
     assert!(explore_desc.contains("type FileEntry"), "{explore_desc}");
     assert!(!explore_desc.contains("rel_path"));
     assert!(!explore_desc.contains("type MutRes"));

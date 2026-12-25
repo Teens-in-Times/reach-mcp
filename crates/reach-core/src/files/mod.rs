@@ -10,6 +10,10 @@ mod search;
 mod tests;
 
 pub use cache::{CachedSnapshot, FileStamp, SnapshotCache};
+pub use edit::drafts::{
+    EditDraftStore, StagedPrecheck, format_staged_draft_error, parse_draft_patch,
+    precheck_single_file_edits,
+};
 pub use edit::{plan_delete, plan_edit, plan_rename, plan_write};
 #[cfg(test)]
 pub use read::read_one;
@@ -130,6 +134,8 @@ pub struct TextFile {
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub eof: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_symbols: Option<Vec<String>>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirectoryEntry {

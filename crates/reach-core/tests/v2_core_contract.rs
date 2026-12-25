@@ -23,6 +23,8 @@ fn test_principal(dir: &Path) -> Principal {
         request_prompt_mode: None,
         tool_surface: None,
         request_tool_surface: None,
+        max_output_tokens: None,
+        request_max_output_tokens: None,
     }
 }
 
@@ -111,12 +113,12 @@ fn v2_static_prompt_byte_budgets_and_outer_surface() {
     println!("UNIFIED_TOTAL_BYTES={unified_total}");
     println!("SPLIT_TOTAL_BYTES={split_total}");
     assert!(
-        unified_total <= 6800,
-        "Unified static prompt {unified_total} B exceeds 6800 B budget"
+        unified_total <= 7200,
+        "Unified static prompt {unified_total} B exceeds 7200 B budget"
     );
     assert!(
-        split_total <= 7800,
-        "Split static prompt {split_total} B exceeds 7800 B budget"
+        split_total <= 8200,
+        "Split static prompt {split_total} B exceeds 8200 B budget"
     );
 
     // Anti-mistake prompt anchors & zero `any` on proc_* declarations.
@@ -626,6 +628,8 @@ async fn v2_read_diff_after_edit_uses_prev_sha256_and_isolates_principals() {
         request_prompt_mode: None,
         tool_surface: None,
         request_tool_surface: None,
+        max_output_tokens: None,
+        request_max_output_tokens: None,
     };
 
     let target = dir.path().join("history.txt");

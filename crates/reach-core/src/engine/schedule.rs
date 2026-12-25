@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 /// Scheduling covers journal-backed file mutations and recovery commits.
 #[derive(Clone, Serialize)]
+#[allow(clippy::large_enum_variant)]
 pub(super) enum Work {
     Mutation(Mutation),
     Recover { args: RecoverArgs, source_id: Uuid },
@@ -85,6 +86,7 @@ impl Hand {
         let base_policy = self.base_policy.clone();
         let jobs = self.jobs.clone();
         let snapshots = self.snapshots.clone();
+        let edit_drafts = self.edit_drafts.clone();
         blocking(move || {
             let policy = Policy::with_base(&base_policy, &config, &principal)?;
             let cwd = Self::resolve_cwd_blocking_with_mode(
@@ -98,15 +100,28 @@ impl Hand {
             )?;
             validate_mutation_targets(&work, &cwd, &policy)?;
             let can_read = principal.allows("Read");
-            let plan = plan_work_checked(
-                &work,
-                &cwd,
-                &policy,
-                &jobs,
-                &principal.id,
-                &snapshots,
-                can_read,
-            )?;
+            let plan = match &work {
+                Work::Mutation(Mutation::Edit(args)) if args.draft_id.is_some() => {
+                    let draft_id = args.draft_id.as_deref().unwrap_or_default();
+                    super::files::draft_edit::plan_draft_resume(
+                        args,
+                        draft_id,
+                        &policy,
+                        &principal.id,
+                        &edit_drafts,
+                        can_read,
+                    )?
+                }
+                _ => plan_work_checked(
+                    &work,
+                    &cwd,
+                    &policy,
+                    &jobs,
+                    &principal.id,
+                    &snapshots,
+                    can_read,
+                )?,
+            };
             if plan.is_empty()
                 && matches!(
                     work,
@@ -123,7 +138,8 @@ impl Hand {
                     cwd: Some(cwd),
                 });
             }
-            let mut receipt = changes::execute(&plan, true)?;
+            let mut receipt =
+                changes::execute_with_options(&plan, true, matches!(work, Work::Recover { .. }))?;
             receipt.cwd = Some(cwd);
             if !can_read {
                 scrub_write_only_receipt(&mut receipt, &work, true);
@@ -157,6 +173,7 @@ impl Hand {
         let principal = p.clone();
         let jobs = Arc::clone(&self.jobs);
         let snapshots = Arc::clone(&self.snapshots);
+        let edit_drafts = Arc::clone(&self.edit_drafts);
         enum SubmitOutcome {
             Done(Box<crate::jobs::Report>),
             Pending(Arc<crate::jobs::Task>),
@@ -221,6 +238,7 @@ impl Hand {
                     cwd: &cwd,
                     policy: &policy,
                     snapshots: &snapshots,
+                    edit_drafts: &edit_drafts,
                     can_read,
                 })
                 .unwrap_or_else(|error| Completion::Failed {
@@ -241,6 +259,7 @@ impl Hand {
                 cwd,
                 policy,
                 snapshots,
+                edit_drafts,
                 can_read,
                 fast_permit,
                 fast_gate,
@@ -276,6 +295,7 @@ struct WorkerArgs {
     cwd: PathBuf,
     policy: Policy,
     snapshots: Arc<crate::files::SnapshotCache>,
+    edit_drafts: Arc<crate::files::EditDraftStore>,
     can_read: bool,
     fast_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     fast_gate: Option<tokio::sync::OwnedMutexGuard<()>>,
@@ -290,6 +310,7 @@ async fn run_work(args: WorkerArgs) {
         cwd,
         policy,
         snapshots,
+        edit_drafts,
         can_read,
         fast_permit,
         fast_gate,
@@ -371,6 +392,7 @@ async fn run_work(args: WorkerArgs) {
             cwd: &cwd,
             policy: &policy,
             snapshots: &snapshots,
+            edit_drafts: &edit_drafts,
             can_read,
         })
     })

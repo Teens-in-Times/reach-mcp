@@ -59,7 +59,7 @@ pub(super) fn validate_windows_component(name: &str, is_verbatim: bool) -> Resul
     if name.contains(':') {
         let (preview, _) = crate::util::truncate_chars(name, 32);
         return Err(Failure::invalid(format!(
-            "Path component '{preview}' must not contain ':' (NTFS alternate data streams are forbidden; if this is a Windows drive like 'D:', check for accidental double-joined absolute paths — pass absolute paths as-is or use relative paths with cwd)"
+            "Path component '{preview}' must not contain ':' (NTFS alternate data streams are forbidden; if this is a Windows drive like 'D:', check for accidental double-joined absolute paths — pass absolute paths as-is or use relative paths with cwd; if this was a line-range suffix, use tools.read({{ path, offset, limit }}) or tools.glob({{ pattern, cwd }}))"
         )));
     }
     if !is_verbatim && has_trailing_dot_or_space(name) {

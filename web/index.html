@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Reach · 本机控制中心</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%236366f1'/%3E%3Cstop offset='100%25' stop-color='%230ea5e9'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='9' fill='url(%23g)'/%3E%3Cpath d='M10 22L22 10M12.5 10H22v9.5' fill='none' stroke='%23fff' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='10' cy='22' r='2.4' fill='%23fff'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/web/css/tokens.css">
   <link rel="stylesheet" href="/web/css/layout.css">
   <link rel="stylesheet" href="/web/css/components.css">
@@ -26,19 +27,28 @@
           <span class="eyebrow">YOUR MACHINE, WITHIN REACH</span>
           <div class="locked-badges">
             <span class="local-label">LOCAL ONLY</span>
-            <span class="version-chip">v0.4.1</span>
+            <span class="version-chip">127.0.0.1 LOOPBACK</span>
+            <span class="version-chip">v0.4.2</span>
           </div>
         </div>
       </div>
       <h1>从本机，打开控制中心。</h1>
       <p class="locked-desc">
-        管理平面与 Agent 工具权限严格隔离，仅绑定本机回环地址。
-        请在任意终端运行以下命令获取一次性登录链接：
+        管理平面与 Agent 工具权限严格物理隔离，仅侦听本机回环地址。请在任意本机终端执行以下命令签发一次性登录票据：
       </p>
       <div class="locked-cmd">
-        <code>reach ui</code>
+        <span class="locked-cmd-text">
+          <span class="locked-cmd-prompt">$</span>
+          <code>reach ui</code>
+        </span>
+        <button id="locked-copy-cmd" class="term-btn" type="button">复制命令</button>
       </div>
-      <p class="muted small" id="login-message" aria-live="polite">登录链接有效 3 分钟，使用后立即失效。</p>
+      <p class="muted small" id="login-message" aria-live="polite">登录链接有效 3 分钟，单次兑换后立即销毁。</p>
+      <div class="locked-guarantees">
+        <span class="pill ok">回环隔离</span>
+        <span class="pill accent">180s 单次票据</span>
+        <span class="pill">HttpOnly + CSRF 防护</span>
+      </div>
     </div>
   </section>
 
@@ -54,51 +64,67 @@
             </svg>
           </span>
           <span class="brand-text">
-            <strong>Reach</strong>
+            <span class="brand-title-row">
+              <strong>Reach</strong>
+              <span class="brand-tag">CONSOLE</span>
+            </span>
             <span id="sidebar-version" class="brand-note">本机控制中心</span>
           </span>
         </a>
       </div>
 
       <nav class="nav-list" role="tablist" aria-label="控制台导航">
+        <div class="nav-section-label">核心工作台</div>
+
         <button id="tab-btn-overview" class="nav-item" type="button" role="tab" data-tab="overview" aria-selected="true">
           <span class="nav-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1.5"></rect><rect x="14" y="3" width="7" height="5" rx="1.5"></rect><rect x="14" y="12" width="7" height="9" rx="1.5"></rect><rect x="3" y="16" width="7" height="5" rx="1.5"></rect></svg>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1.5"></rect><rect x="14" y="3" width="7" height="5" rx="1.5"></rect><rect x="14" y="12" width="7" height="9" rx="1.5"></rect><rect x="3" y="16" width="7" height="5" rx="1.5"></rect></svg>
           </span>
           <span class="nav-label">概览</span>
-          <kbd class="nav-kbd">1</kbd>
+          <span class="nav-right"><kbd class="nav-kbd">1</kbd></span>
         </button>
 
         <button id="tab-btn-credentials" class="nav-item" type="button" role="tab" data-tab="credentials" aria-selected="false">
           <span class="nav-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"></circle><path d="M10.85 12.15L19 4"></path><path d="M18 5l2 2"></path><path d="M15 8l2 2"></path></svg>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"></circle><path d="M10.85 12.15L19 4"></path><path d="M18 5l2 2"></path><path d="M15 8l2 2"></path></svg>
           </span>
           <span class="nav-label">客户端密钥</span>
-          <span id="badge-credentials" class="tab-badge">0</span>
+          <span class="nav-right">
+            <span id="badge-credentials" class="tab-badge">0</span>
+            <kbd class="nav-kbd">2</kbd>
+          </span>
         </button>
 
         <button id="tab-btn-connect" class="nav-item" type="button" role="tab" data-tab="connect" aria-selected="false">
           <span class="nav-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="2.5"></circle><circle cx="19" cy="6" r="2.5"></circle><circle cx="19" cy="18" r="2.5"></circle><path d="M7.3 11l9.4-4"></path><path d="M7.3 13l9.4 4"></path></svg>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="2.5"></circle><circle cx="19" cy="6" r="2.5"></circle><circle cx="19" cy="18" r="2.5"></circle><path d="M7.3 11l9.4-4"></path><path d="M7.3 13l9.4 4"></path></svg>
           </span>
           <span class="nav-label">连接器隧道</span>
-          <span id="badge-connect" class="tab-badge">--</span>
+          <span class="nav-right">
+            <span id="badge-connect" class="tab-badge">--</span>
+            <kbd class="nav-kbd">3</kbd>
+          </span>
         </button>
+
+        <div class="nav-section-label">可观测与系统</div>
 
         <button id="tab-btn-runtime" class="nav-item" type="button" role="tab" data-tab="runtime" aria-selected="false">
           <span class="nav-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"></rect><path d="M7 10l3 2.5L7 15"></path><path d="M13 15h4"></path></svg>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"></rect><path d="M7 10l3 2.5L7 15"></path><path d="M13 15h4"></path></svg>
           </span>
           <span class="nav-label">运行与日志</span>
-          <span id="badge-runtime" class="tab-badge">0</span>
+          <span class="nav-right">
+            <span id="badge-runtime" class="tab-badge">0</span>
+            <kbd class="nav-kbd">4</kbd>
+          </span>
         </button>
 
         <button id="tab-btn-settings" class="nav-item" type="button" role="tab" data-tab="settings" aria-selected="false">
           <span class="nav-icon" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 21v-7"></path><path d="M4 10V3"></path><path d="M12 21v-9"></path><path d="M12 8V3"></path><path d="M20 21v-5"></path><path d="M20 12V3"></path><path d="M2 14h4"></path><path d="M10 8h4"></path><path d="M18 16h4"></path></svg>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M4 21v-7"></path><path d="M4 10V3"></path><path d="M12 21v-9"></path><path d="M12 8V3"></path><path d="M20 21v-5"></path><path d="M20 12V3"></path><path d="M2 14h4"></path><path d="M10 8h4"></path><path d="M18 16h4"></path></svg>
           </span>
           <span class="nav-label">配置与指标</span>
-          <kbd class="nav-kbd">5</kbd>
+          <span class="nav-right"><kbd class="nav-kbd">5</kbd></span>
         </button>
       </nav>
 
@@ -122,6 +148,7 @@
       <header class="topbar">
         <div class="topbar-left">
           <h1 id="topbar-title" class="topbar-title">概览</h1>
+          <span class="topbar-divider" aria-hidden="true"></span>
           <span id="topbar-subtitle" class="topbar-sub">Reach Core 与隧道实时拓扑总览</span>
         </div>
         <div class="topbar-right">
@@ -130,6 +157,7 @@
             <span id="topbar-live-text">实时在线</span>
           </span>
           <span class="local-label">LOCAL ONLY</span>
+          <button id="topbar-refresh" class="icon-button" type="button" title="立即刷新当前视图 (R)" aria-label="立即刷新当前视图"></button>
           <button id="theme-toggle" class="icon-button" type="button" title="切换浅色/深色主题" aria-label="切换浅色/深色主题"></button>
           <button id="logout" class="quiet btn-sm" type="button" hidden>退出</button>
         </div>
@@ -190,22 +218,6 @@
         </select>
       </div>
       <div class="field">
-        <label for="issue-path-mode">目录策略 (path_mode)</label>
-        <select id="issue-path-mode" name="path_mode">
-          <option value="all" selected>全目录放行 (all)</option>
-          <option value="allow">白名单目录 (allow)</option>
-          <option value="deny">黑名单目录 (deny)</option>
-        </select>
-      </div>
-      <div class="field">
-        <label for="issue-default-cwd">默认工作目录 (default_cwd，可选)</label>
-        <input id="issue-default-cwd" name="default_cwd" placeholder="留空跟随服务端">
-      </div>
-      <div class="field full" id="issue-paths-wrap" hidden>
-        <label for="issue-paths" id="issue-paths-label">目录列表（每行一个绝对路径）</label>
-        <textarea id="issue-paths" name="paths" class="mono" placeholder="/path/to/workspace"></textarea>
-      </div>
-      <div class="field">
         <label for="issue-mode">提示词模式 (mode)</label>
         <select id="issue-mode" name="mode">
           <option value="auto" selected>跟随服务端</option>
@@ -220,6 +232,26 @@
           <option value="split">split (4 工具)</option>
           <option value="unified">unified (3 工具)</option>
         </select>
+      </div>
+      <div class="field">
+        <label for="issue-path-mode">目录策略 (path_mode)</label>
+        <select id="issue-path-mode" name="path_mode">
+          <option value="all" selected>全目录放行 (all)</option>
+          <option value="allow">白名单目录 (allow)</option>
+          <option value="deny">黑名单目录 (deny)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="issue-max-output-tokens">输出预算上限 (max_output_tokens，可选)</label>
+        <input id="issue-max-output-tokens" name="max_output_tokens" type="number" min="256" max="50000" placeholder="留空跟随服务端 (默认 10000)">
+      </div>
+      <div class="field full">
+        <label for="issue-default-cwd">默认工作目录 (default_cwd，可选)</label>
+        <input id="issue-default-cwd" name="default_cwd" placeholder="留空跟随服务端">
+      </div>
+      <div class="field full" id="issue-paths-wrap" hidden>
+        <label for="issue-paths" id="issue-paths-label">目录列表（每行一个绝对路径）</label>
+        <textarea id="issue-paths" name="paths" class="mono" placeholder="/path/to/workspace"></textarea>
       </div>
       <div class="dialog-foot full">
         <button class="quiet" type="button" data-close-dialog="issue-dialog">取消</button>
@@ -252,8 +284,8 @@
         </select>
       </div>
       <div class="field">
-        <label for="policy-default-cwd">默认工作目录 (default_cwd)</label>
-        <input id="policy-default-cwd" name="default_cwd" placeholder="留空表示跟随服务端">
+        <label for="policy-max-output-tokens">输出预算上限 (max_output_tokens)</label>
+        <input id="policy-max-output-tokens" name="max_output_tokens" type="number" min="256" max="50000" placeholder="留空跟随服务端">
       </div>
       <div class="field full" id="policy-paths-wrap" hidden>
         <label for="policy-paths" id="policy-paths-label">目录列表（每行一个绝对路径）</label>
@@ -274,6 +306,10 @@
           <option value="split">split</option>
           <option value="unified">unified</option>
         </select>
+      </div>
+      <div class="field full">
+        <label for="policy-default-cwd">默认工作目录 (default_cwd)</label>
+        <input id="policy-default-cwd" name="default_cwd" placeholder="留空表示跟随服务端">
       </div>
       <div class="dialog-foot full">
         <button class="quiet" type="button" data-close-dialog="policy-dialog">取消</button>

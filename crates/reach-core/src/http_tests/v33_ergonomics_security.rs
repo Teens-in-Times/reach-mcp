@@ -324,14 +324,10 @@ async fn v33_module_a_and_b_friction_and_security_guardrails() {
         "Exec",
         json!({
             "code": r#"
-                let regexHint = "";
-                try {
-                    await tools.grep({ pattern: "return {", path: "e1.txt" });
-                } catch (e) {
-                    regexHint = String(e.message || e);
-                }
+                const g = await tools.grep({ pattern: "return {", path: "e1.txt" });
+                const regexNotice = String(g.notice || "");
                 const del = await tools.delete({ path: "does_not_exist.txt", if_exists: true });
-                text(JSON.stringify({ regexHint, not_found: del.not_found, status: del.status }));
+                text(JSON.stringify({ regexNotice, not_found: del.not_found, status: del.status }));
             "#
         }),
     )
@@ -339,11 +335,11 @@ async fn v33_module_a_and_b_friction_and_security_guardrails() {
     assert_ne!(ux_res["result"]["isError"], true, "{ux_res}");
     let uv = cell_json(&ux_res);
     assert!(
-        uv["regexHint"]
+        uv["regexNotice"]
             .as_str()
             .unwrap_or("")
-            .contains("fixed_strings: true"),
-        "grep regex error must suggest fixed_strings: {uv}"
+            .contains("auto-matched as literal"),
+        "grep invalid regex must auto-fallback to literal with notice: {uv}"
     );
     assert_eq!(
         uv["not_found"], true,

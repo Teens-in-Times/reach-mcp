@@ -22,6 +22,7 @@ async fn drain_async(
     live_tail: Option<Arc<LiveTail>>,
     cancel: CancellationToken,
     acc: Arc<Mutex<StreamBuf>>,
+    last_output_ms: Arc<std::sync::atomic::AtomicU64>,
     is_stderr: bool,
 ) {
     use tokio::io::AsyncReadExt;
@@ -34,7 +35,13 @@ async fn drain_async(
         };
         match r {
             Ok(0) => break,
-            Ok(n) => record_chunk(live_tail.as_deref(), &acc, &chunk[..n], is_stderr),
+            Ok(n) => record_chunk(
+                live_tail.as_deref(),
+                &acc,
+                &last_output_ms,
+                &chunk[..n],
+                is_stderr,
+            ),
             Err(e) => {
                 lock_or_recover(&acc).err = Some(e.to_string());
                 break;
@@ -100,6 +107,7 @@ pub(crate) async fn run_sh(
             live_tail.clone(),
             drain_cancel.clone(),
             Arc::clone(&accs.stdout),
+            Arc::clone(&accs.last_output_ms),
             false,
         ))
     });
@@ -109,6 +117,7 @@ pub(crate) async fn run_sh(
             live_tail,
             drain_cancel.clone(),
             Arc::clone(&accs.stderr),
+            Arc::clone(&accs.last_output_ms),
             true,
         ))
     });

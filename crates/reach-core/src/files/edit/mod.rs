@@ -1,4 +1,5 @@
 mod batch;
+pub mod drafts;
 mod matching;
 #[cfg(test)]
 mod tests;
@@ -67,7 +68,12 @@ pub fn plan_write(
     }])
 }
 
-fn check_regular_source(op: &str, path: &Path, expected_sha256: Option<&str>) -> Result<Vec<u8>> {
+fn check_regular_source(
+    op: &str,
+    path: &Path,
+    expected_sha256: Option<&str>,
+    require_utf8: bool,
+) -> Result<Vec<u8>> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
             if crate::policy::is_symlink_or_reparse(&meta) {
@@ -110,7 +116,9 @@ fn check_regular_source(op: &str, path: &Path, expected_sha256: Option<&str>) ->
             "Check the path or list its parent directory.",
         )
     })?;
-    changes::text(&old)?;
+    if require_utf8 {
+        changes::text(&old)?;
+    }
     if let Some(expected) = expected_sha256 {
         changes::verify(expected, &old)?;
     }
@@ -129,7 +137,8 @@ pub fn plan_delete(
     }
     let path = resolve(cwd, &args.path);
     let path = policy.check_canonical_mutation(&path)?;
-    let before = match check_regular_source("Delete", &path, args.expected_sha256.as_deref()) {
+    let before = match check_regular_source("Delete", &path, args.expected_sha256.as_deref(), false)
+    {
         Ok(b) => b,
         Err(e) if args.if_exists && e.code == Code::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
@@ -151,7 +160,7 @@ pub fn plan_rename(
     let to = resolve(cwd, &args.to);
     let from = policy.check_canonical_mutation(&from)?;
     let to = policy.check_canonical_mutation(&to)?;
-    let before = check_regular_source("Rename", &from, args.expected_sha256.as_deref())?;
+    let before = check_regular_source("Rename", &from, args.expected_sha256.as_deref(), true)?;
     match std::fs::symlink_metadata(&to) {
         Ok(meta) => {
             if crate::policy::is_symlink_or_reparse(&meta) {

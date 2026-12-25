@@ -1,4 +1,4 @@
-# Reach (v0.4.1)
+# Reach (v0.4.2)
 
 Standalone Rust MCP server workspace (Layout A) split into two strictly decoupled crates with zero mutual dependencies:
 - `crates/reach-core` (lib `reach_core`, bin `reach`): pure-local MCP execution core (no embedded SSH/tunnel code; supports `REACH_HOME` 4-tier discovery & Portable mode, v4 `Core + advanced` config, `allowed_hosts` for reverse proxies, per-credential/per-request `mode: remote`, native Win32 system tray `reach tray`, and transactional self-upgrade/rollback `reach upgrade` / `reach rollback`).
@@ -10,7 +10,7 @@ The calling client owns user approval. `reach` validates authentication, authori
 
 `REACH_HOME` discovery & v4 `Core + advanced` config:
 - 4-tier discovery precedence: (1) explicit `--home` / `--config` CLI flags (`--config` derives `REACH_HOME` from its parent) → (2) `REACH_HOME` env var → (3) Portable auto-detection (`<exe_dir>/reach.portable` or `<exe_dir>/config.json`) → (4) OS user config default (`%LOCALAPPDATA%\reach`, `~/Library/Application Support/reach`, `$XDG_CONFIG_HOME/reach` or `~/.config/reach`).
-- Standard derived layout under `REACH_HOME`: `config.json` (v4 minimal core fields: `listen`, `admin_listen`, `default_cwd`, `shell`, `mode`, `tool_surface`, `host_label`, `allowed_hosts`, `protected_paths`, plus optional nested `advanced` block), `credentials.json`, optional `connect.json`, and `state/` (`core.{pid,lock,log,shutdown.req}`, `connect.{pid,lock,log,shutdown.req}`, `connect-status.json`, `login-tickets.json`, `audit.jsonl`, `tasks/`, `terminals/`, `tray.log`).
+- Standard derived layout under `REACH_HOME`: `config.json` (v4 minimal core fields: `listen`, `admin_listen`, `default_cwd`, `shell`, `mode`, `tool_surface`, `host_label`, `allowed_hosts`, `protected_paths`, plus optional nested `advanced` block), `credentials.json`, optional `connect.json`, and `state/` (`core.{pid,lock,log,shutdown.req}`, `connect.{pid,lock,log,shutdown.req}`, `connect-status.json`, `read-cache.json`, `login-tickets.json`, `audit.jsonl`, `tasks/`, `terminals/`, `tray.log`).
 
 Conceptual layers (`crates/reach-core/tests/arch_fitness.rs` enforces acyclic top-level module DAGs across both crates, `PROD_LINE_BUDGET = 700`, `LEGACY_LINE_WHITELIST = &[]`, 0 production `.unwrap()`, `windows_pty` boundary, and `arch_workspace_crates_decoupled`):
 - `crates/reach-core`: **L0** `types`/`util`/`config`/`error` → **L1** `ops`/`policy`/`auth`/`audit`/`changes`/`files`/`jobs`/`terminal`/`process` (plus `context`/`image`/`journal`/`media`/`outline`/`patch`/`sleep`/`terminal_output`/`transfer`/`windows_pty`) → **L2** `operation`/`results`/`normalize`/`format` → **L3** `code_mode`/`engine`/`catalog` → **L4** `http`/`admin`/`cli` (`args`, `lifecycle`, `logs`, `serve`, `serve_shutdown`, `service`, `status`, `token`, `tray/{mod,state,win32}`, `upgrade`, `upgrade_archive`)/`main`.

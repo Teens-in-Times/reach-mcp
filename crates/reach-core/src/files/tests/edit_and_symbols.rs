@@ -63,7 +63,7 @@ fn glob_subdir_paths_relative_to_cwd_and_feed_read_many() {
 
     // 3. Formatted output does not duplicate the `src/` prefix.
     let rendered = crate::format::reply(&crate::results::Reply::Glob(res));
-    assert!(rendered.contains("\nsrc/admin.rs\n"), "{rendered}");
+    assert!(rendered.contains("\nsrc/admin.rs  ("), "{rendered}");
     assert!(!rendered.contains("src/src/"), "{rendered}");
 }
 
@@ -701,24 +701,22 @@ fn grep_include_symbols_multilang_default_and_unsupported() {
     assert_eq!(sym_for("plain.txt"), None);
     assert_eq!(sym_for("blob.unknown"), None);
 
-    // Default (include_symbols omitted / false): enclosing_symbol is None and omitted from JSON.
+    // v0.4.2 passive AST roadmap: <= 20 matches auto-attach enclosing_symbol on supported languages
+    // under the `ast` feature; unsupported files still omit enclosing_symbol from JSON.
     let default_args: GrepArgs = serde_json::from_value(serde_json::json!({
         "pattern": "SYM_NEEDLE"
     }))
     .unwrap();
     let default_found = search(d.path(), Search::Grep(&default_args), &policy).unwrap();
     assert_eq!(default_found.matches.len(), 6);
-    assert!(
-        default_found
-            .matches
-            .iter()
-            .all(|m| m.enclosing_symbol.is_none())
-    );
     let serialized = serde_json::to_value(&default_found).unwrap();
     for m in serialized["matches"].as_array().unwrap() {
-        assert!(
-            m.get("enclosing_symbol").is_none(),
-            "enclosing_symbol must not be serialized when None: {m}"
-        );
+        let path = m["path"].as_str().unwrap_or("");
+        if path.ends_with("plain.txt") || path.ends_with("blob.unknown") {
+            assert!(
+                m.get("enclosing_symbol").is_none(),
+                "enclosing_symbol must not be serialized when None: {m}"
+            );
+        }
     }
 }

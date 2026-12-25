@@ -36,6 +36,10 @@ pub struct SearchMatch {
     pub snippet: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enclosing_symbol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtime_unix: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,6 +52,8 @@ pub struct SearchResult {
     pub truncated: bool,
     #[serde(default)]
     pub skipped: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 pub enum Search<'a> {
@@ -310,6 +316,17 @@ impl GlobThread<'_> {
             return job.stop();
         }
         let out_path = posix_rel_path(&wire_path_canonical_pre(&job.common.wire_cwd, e.path()));
+        let (bytes, mtime_unix) = match e.metadata() {
+            Ok(meta) => {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs());
+                (Some(meta.len()), mtime)
+            }
+            Err(_) => (None, None),
+        };
         self.local.push(SearchMatch {
             path: out_path,
             line: None,
@@ -317,6 +334,8 @@ impl GlobThread<'_> {
             line_truncated: None,
             snippet: None,
             enclosing_symbol: None,
+            bytes,
+            mtime_unix,
         });
         WalkState::Continue
     }
@@ -386,7 +405,11 @@ fn search_glob(
             "Retry the search operation.",
         )
     })?;
-    matches.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    matches.sort_unstable_by(|a, b| {
+        b.mtime_unix
+            .cmp(&a.mtime_unix)
+            .then_with(|| a.path.cmp(&b.path))
+    });
     let mut truncated = job.common.overflow.load(Ordering::Relaxed);
     // Scale output byte budget with caller's explicit `limit` (capped at 256 KiB) so
     // `limit: 2000` is not artificially truncated at ~240 paths.
@@ -409,6 +432,7 @@ fn search_glob(
         file_hashes: BTreeMap::new(),
         truncated,
         skipped: job.common.skipped.load(Ordering::Relaxed),
+        notice: None,
     })
 }
 

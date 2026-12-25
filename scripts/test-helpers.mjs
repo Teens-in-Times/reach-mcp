@@ -1321,6 +1321,7 @@ test("emitReturnValue recursively extracts nested media from plain objects witho
     setTimeout,
   });
   const exports = vm.runInContext(loadConcatenatedHelpers(), context, { filename: "helpers.js" });
+  exports.wrapTools([]);
   context.__exports = exports;
 
   // 1. Nested plain object mixing stats + image + audio + blob (created inside VM realm)
@@ -1398,4 +1399,52 @@ test("emitReturnValue recursively extracts nested media from plain objects witho
   assert.equal(emittedImages.length - beforeImgs, 8, "auto-emits must cap at MAX_AUTO_IMAGES=8");
   const batchText = emittedText.slice(beforeText).join("\n");
   assert.ok(!batchText.includes("BASE64_QUOTA_"), "excess media base64 must not leak into text");
+});
+
+test("v0.4.2 emitReturnValue renders plain objects with native results or long multiline strings as Lean sections while keeping compact data JSON", async () => {
+  const { context, exports, emittedText } = createSandbox({
+    tools: {
+      read: async (args) => ({ kind: "text", path: args.path, text: "1|hello\n2|world", total_lines: 2, eof: true }),
+    },
+  });
+  exports.wrapTools([]);
+  context.__exports = exports;
+  await vm.runInContext(`(async () => {
+    const r1 = await tools.read({ path: "a.txt" });
+    const r2 = await tools.read({ path: "b.txt" });
+    __exports.emitReturnValue({ first: r1, second: r2, count: 2 });
+  })()`, context);
+  assert.equal(emittedText.length, 1);
+  assert.match(emittedText[0], /^=== first ===\n/);
+  assert.match(emittedText[0], /\n\n=== second ===\n/);
+  assert.match(emittedText[0], /\n\n=== count ===\n2$/);
+
+  emittedText.length = 0;
+  vm.runInContext(`__exports.emitReturnValue({ ok: true, count: 3, ids: [1, 2] })`, context);
+  assert.equal(emittedText.length, 1);
+  assert.equal(emittedText[0], '{"ok":true,"count":3,"ids":[1,2]}');
+
+  emittedText.length = 0;
+  vm.runInContext(`__exports.emitReturnValue({ report: "line1\\n" + "x".repeat(170) + "\\nline3", ok: true })`, context);
+  assert.equal(emittedText.length, 1);
+  assert.equal(emittedText[0], "=== report ===\nline1\n" + "x".repeat(170) + "\nline3\n\n=== ok ===\ntrue");
+});
+
+test("v0.4.2 Buffer shim handles lone surrogates and invalid UTF-8 sequences cleanly", () => {
+  const { context } = createSandbox();
+  const res = vm.runInContext(`(() => {
+    const hi = Array.from(Buffer.from("\\uD800"));
+    const hiFollow = Array.from(Buffer.from("\\uD800A"));
+    const lo = Array.from(Buffer.from("\\uDC00"));
+    const badUtf8 = Buffer.from([0xff, 0xc0, 0x80, 0xf4, 0x90, 0x80, 0x80, 0x41]).toString("utf8");
+    const emoji = Buffer.from("🚀ok").toString("base64");
+    const emojiBack = Buffer.from(emoji, "base64").toString("utf8");
+    return { hi, hiFollow, lo, badUtf8, emojiBack };
+  })()`, context);
+  assert.deepEqual([...res.hi], [0xef, 0xbf, 0xbd]);
+  assert.deepEqual([...res.hiFollow], [0xef, 0xbf, 0xbd, 0x41]);
+  assert.deepEqual([...res.lo], [0xef, 0xbf, 0xbd]);
+  assert.equal(res.badUtf8.endsWith("A"), true);
+  assert.equal(res.badUtf8.includes("\ufffd"), true);
+  assert.equal(res.emojiBack, "🚀ok");
 });

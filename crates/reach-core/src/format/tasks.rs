@@ -72,6 +72,30 @@ fn render_file_receipt(out: &mut String, f: &FileReceipt) {
     if f.added_lines > 0 || f.removed_lines > 0 {
         let _ = write!(out, " (+{}/-{})", f.added_lines, f.removed_lines);
     }
+    if let Some(total) = f.total_lines {
+        if let Some(delta) = f.line_delta {
+            let sign = if delta >= 0 { "+" } else { "" };
+            let _ = write!(out, " (total {total} lines, {sign}{delta})");
+        } else {
+            let _ = write!(out, " (total {total} lines)");
+        }
+    }
+    if let Some(ref spans) = f.edit_spans
+        && !spans.is_empty()
+    {
+        out.push_str(": ");
+        for (i, sp) in spans.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let sign = if sp.delta >= 0 { "+" } else { "" };
+            let _ = write!(
+                out,
+                "L{}-{} ({sign}{})",
+                sp.start_line, sp.end_line, sp.delta
+            );
+        }
+    }
     if let Some(ref matched_by) = f.matched_by {
         let _ = write!(out, " matched_by={matched_by}");
     }

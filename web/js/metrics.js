@@ -1,4 +1,4 @@
-// Complete Telemetry & AI Ergonomics Metrics rendering with native SVG visualizations.
+// Complete Telemetry & AI Ergonomics Metrics rendering with CSP-safe native SVG visualizations.
 import { buildCellStackedBar, buildGaugesRow, buildToolsBarChart } from "./charts.js";
 import { button, confirmAction, el, emptyBox, pill, sectionCard } from "./dom.js";
 import { formatBytes, formatDurationMs, formatPercent, store } from "./state.js";
@@ -158,20 +158,20 @@ export function buildMetricsSection(m, { onReset, onRefresh, onChangeChartMetric
   const ergCard = el(
     "div",
     { id: "metrics-ergonomics", class: "metrics-card" },
-    el("div", "metrics-card-title", "AI 友好度与 v3.2 / v3.3 能力指标"),
+    el("div", "metrics-card-title", "AI 友好度与运行时能力指标"),
     el(
       "div",
-      "pill-list",
+      "erg-grid",
       pill(`别名重写 ${num(erg.alias_rewrites)}`),
       pill(`上限钳位 ${num(erg.bound_clamps)}`),
-      pill(`Dedent 自愈 ${num(erg.dedent_edit_hits)}`),
+      pill(`Dedent 自愈 ${num(erg.dedent_edit_hits)}`, num(erg.dedent_edit_hits) > 0 ? "ok" : ""),
       pill(`Edit 未命中 ${num(erg.edit_not_found_count)}`, num(erg.edit_not_found_count) > 0 ? "warn" : ""),
       pill(`Shell Hint ${num(erg.shell_hints_emitted)}`),
       pill(`Sandbox Tip ${num(erg.sandbox_tips_emitted)}`),
       pill(`音频输出 ${num(erg.media_audio_emits)}`, num(erg.media_audio_emits) > 0 ? "cyan" : ""),
       pill(`流式下载 ${num(erg.transfer_downloads)}`, num(erg.transfer_downloads) > 0 ? "cyan" : ""),
       pill(`Git 只读调用 ${num(erg.git_calls)}`, num(erg.git_calls) > 0 ? "accent" : ""),
-      pill(`Shell 压缩节省 ${formatBytes(erg.shell_compact_bytes_saved)}`),
+      pill(`Shell 压缩节省 ${formatBytes(erg.shell_compact_bytes_saved)}`, num(erg.shell_compact_bytes_saved) > 0 ? "ok" : ""),
       pill(`Proc 游标缺口 ${num(erg.proc_cursor_gap_events)}`, num(erg.proc_cursor_gap_events) > 0 ? "warn" : ""),
       pill(`进度通知 ${num(erg.progress_notifications_sent)}`),
       pill(`策略 Hook 拦截 ${num(erg.policy_hook_denials)}`, num(erg.policy_hook_denials) > 0 ? "err" : ""),

@@ -33,6 +33,7 @@ pub(super) async fn state(State(admin): State<Admin>, request: Request) -> ApiRe
                 "default_cwd": c.default_cwd.as_ref().map(|p| crate::policy::clean_path(p)),
                 "mode": c.mode,
                 "surface": c.surface,
+                "max_output_tokens": c.max_output_tokens,
                 "created_at": c.created_at,
                 "expires_at": c.expires_at,
                 "revoked": c.revoked

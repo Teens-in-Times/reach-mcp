@@ -9,9 +9,10 @@ use axum::{
     http::StatusCode,
 };
 use policy::{
-    mutate_credential_store, parse_optional_default_cwd_raw, parse_optional_prompt_mode,
-    parse_optional_tool_surface, parse_update_roots_inputs, resolve_next_default_cwd,
-    resolve_next_path_policy, resolve_path_policy, validate_default_cwd_for_policy,
+    mutate_credential_store, parse_optional_default_cwd_raw, parse_optional_max_output_tokens,
+    parse_optional_prompt_mode, parse_optional_tool_surface, parse_update_roots_inputs,
+    resolve_next_default_cwd, resolve_next_path_policy, resolve_path_policy,
+    validate_default_cwd_for_policy,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -40,6 +41,8 @@ pub(super) struct Issue {
     mode: Option<String>,
     #[serde(default)]
     surface: Option<String>,
+    #[serde(default)]
+    max_output_tokens: Option<usize>,
     #[serde(default)]
     ttl_hours: Option<u64>,
     #[serde(default)]
@@ -81,6 +84,7 @@ struct IssuedPolicy {
     default_cwd: Option<PathBuf>,
     mode: Option<crate::config::PromptMode>,
     surface: Option<crate::types::ToolSurface>,
+    max_output_tokens: Option<usize>,
 }
 
 fn issued(id: String, token: String, url: String, policy: IssuedPolicy) -> Json<Value> {
@@ -94,6 +98,7 @@ fn issued(id: String, token: String, url: String, policy: IssuedPolicy) -> Json<
         "default_cwd": policy.default_cwd.as_ref().map(|p| crate::policy::clean_path(p)),
         "mode": policy.mode,
         "surface": policy.surface,
+        "max_output_tokens": policy.max_output_tokens,
         "config": {
             "mcpServers": {
                 "reach": {
@@ -129,6 +134,7 @@ pub(super) async fn issue(State(admin): State<Admin>, Json(input): Json<Issue>) 
     let resolved_scopes = resolve_issue_scopes(input.preset.as_deref(), input.scopes)?;
     let prompt_mode = parse_optional_prompt_mode(input.mode.as_deref())?;
     let tool_surface = parse_optional_tool_surface(input.surface.as_deref())?;
+    let max_output_tokens = parse_optional_max_output_tokens(input.max_output_tokens)?;
     let requested_default_cwd = parse_optional_default_cwd_raw(input.default_cwd.as_deref());
     let auth_file = admin.hand.config.auth_file.clone();
     let auth_cache = admin.hand.auth_cache.clone();
@@ -184,6 +190,7 @@ pub(super) async fn issue(State(admin): State<Admin>, Json(input): Json<Issue>) 
                 cred.denied_paths = denied_paths;
                 cred.mode = prompt_mode;
                 cred.surface = tool_surface;
+                cred.max_output_tokens = max_output_tokens;
                 let policy = IssuedPolicy {
                     scopes: cred.scopes.clone(),
                     path_mode: cred.effective_path_mode(),
@@ -192,6 +199,7 @@ pub(super) async fn issue(State(admin): State<Admin>, Json(input): Json<Issue>) 
                     default_cwd: cred.default_cwd.clone(),
                     mode: cred.mode,
                     surface: cred.surface,
+                    max_output_tokens: cred.max_output_tokens,
                 };
                 Ok((id, token, policy))
             })
@@ -253,6 +261,7 @@ pub(super) async fn rotate(
                 new_cred.default_cwd = old.default_cwd;
                 new_cred.mode = old.mode;
                 new_cred.surface = old.surface;
+                new_cred.max_output_tokens = old.max_output_tokens;
                 let policy = IssuedPolicy {
                     scopes: new_cred.scopes.clone(),
                     path_mode: new_cred.effective_path_mode(),
@@ -261,6 +270,7 @@ pub(super) async fn rotate(
                     default_cwd: new_cred.default_cwd.clone(),
                     mode: new_cred.mode,
                     surface: new_cred.surface,
+                    max_output_tokens: new_cred.max_output_tokens,
                 };
                 store
                     .credentials
@@ -302,6 +312,8 @@ pub(super) struct UpdateRoots {
     mode: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     surface: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    max_output_tokens: Option<Option<usize>>,
 }
 
 struct UpdatedPolicy {
@@ -311,6 +323,7 @@ struct UpdatedPolicy {
     default_cwd: Option<PathBuf>,
     mode: Option<crate::config::PromptMode>,
     surface: Option<crate::types::ToolSurface>,
+    max_output_tokens: Option<usize>,
 }
 
 pub(super) async fn update_roots(
@@ -390,6 +403,9 @@ pub(super) async fn update_roots(
                     if let Some(s) = parsed.surface_update {
                         cred.surface = s;
                     }
+                    if let Some(t) = parsed.max_output_tokens_update {
+                        cred.max_output_tokens = t;
+                    }
                     Ok(UpdatedPolicy {
                         path_mode: cred.effective_path_mode(),
                         roots: cred.roots.clone(),
@@ -397,6 +413,7 @@ pub(super) async fn update_roots(
                         default_cwd: cred.default_cwd.clone(),
                         mode: cred.mode,
                         surface: cred.surface,
+                        max_output_tokens: cred.max_output_tokens,
                     })
                 })?;
             Ok((updated, id))
@@ -413,7 +430,8 @@ pub(super) async fn update_roots(
         "denied_paths": updated.denied_paths,
         "default_cwd": updated.default_cwd.as_ref().map(|p| crate::policy::clean_path(p)),
         "mode": updated.mode,
-        "surface": updated.surface
+        "surface": updated.surface,
+        "max_output_tokens": updated.max_output_tokens
     })))
 }
 

@@ -90,3 +90,46 @@ pub(super) fn compute_file_hashes(
     }
     file_hashes
 }
+
+pub(super) fn attach_passive_enclosing_symbols(
+    #[cfg_attr(not(feature = "ast"), allow(unused_variables))] cwd: &Path,
+    #[cfg_attr(not(feature = "ast"), allow(unused_variables))] root: &Path,
+    #[cfg_attr(not(feature = "ast"), allow(unused_variables))] kept: &mut [SearchMatch],
+) {
+    #[cfg(feature = "ast")]
+    {
+        use super::super::MAX_SYMBOL_FILE_BYTES;
+        use std::collections::HashMap;
+        let root_is_file = root.is_file();
+        let mut outlines: HashMap<PathBuf, Option<crate::outline::ParsedOutline>> = HashMap::new();
+        for m in kept.iter_mut() {
+            if m.enclosing_symbol.is_some() {
+                continue;
+            }
+            let Some(line) = m.line else {
+                continue;
+            };
+            let disk_path = if root_is_file {
+                root.to_path_buf()
+            } else if m.path.is_absolute() {
+                m.path.clone()
+            } else {
+                join_relative(cwd, &m.path)
+            };
+            let parsed_opt = outlines.entry(disk_path.clone()).or_insert_with(|| {
+                if !crate::outline::is_supported_path(&disk_path) {
+                    return None;
+                }
+                let bytes = changes::bytes_no_follow_leaf(&disk_path).ok()??;
+                if bytes.len() > MAX_SYMBOL_FILE_BYTES {
+                    return None;
+                }
+                let text = std::str::from_utf8(&bytes).ok()?;
+                crate::outline::extract(&disk_path, text).ok()
+            });
+            if let Some(parsed) = parsed_opt.as_ref() {
+                m.enclosing_symbol = crate::outline::enclosing_symbol_with_span(parsed, line);
+            }
+        }
+    }
+}

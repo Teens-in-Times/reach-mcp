@@ -130,7 +130,7 @@ args!(WriteArgs {
 });
 
 args!(DeleteArgs {
-    /// Path to an existing UTF-8 text file (up to 16 MiB) to delete, or an empty directory when `empty_dir: true`.
+    /// Path to an existing file (UTF-8 or binary, up to 16 MiB) to delete, or an empty directory when `empty_dir: true`.
     pub path: String,
     /// Optional SHA-256 guard (8+ hex prefix or full 64-char) for regular files.
     #[serde(default)]
@@ -228,6 +228,12 @@ args!(EditArgs {
     /// Multi-file atomic edit transaction (1..=25 files; mutually exclusive with top-level `path`).
     #[serde(default)]
     pub files: Option<Sequence<FileEditSpec, 1, 25>>,
+    /// Resume a 5-minute TTL staged multi-hunk edit draft by ID (`ed_...`).
+    #[serde(default)]
+    pub draft_id: Option<String>,
+    /// Patch only failed hunk indices for `draft_id`: object map `{ "<idx>": EditOp }` or array `[{ index, ...EditOp }]`.
+    #[serde(default)]
+    pub patch: Option<serde_json::Value>,
     #[serde(default)]
     pub expected_sha256: Option<String>,
     #[serde(default)]

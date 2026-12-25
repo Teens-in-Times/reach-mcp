@@ -1359,3 +1359,27 @@ test("chaos: sparse array Array.prototype[1] pollution does not leak in info/gre
   assert.equal(grepText.includes("undefined"), false, "grep must skip sparse/null/non-object entries");
   assert.equal(grepText.includes("[truncated; 1 shown]"), true, "grep shownCount must only count valid entries");
 });
+
+test("chaos: v0.4.2 plain-object Lean sections resist prototype pollution and throwing getters", async () => {
+  const { context, exports, emittedText } = createSandbox({
+    tools: {
+      read: async () => ({ kind: "text", path: "p.rs", text: "1|fn main() {}", total_lines: 1, eof: true }),
+    },
+  });
+  exports.wrapTools([]);
+  context.__exports = exports;
+  polluteAllPrototypesV2(context);
+  vm.runInContext(`Object.prototype.polluted = "SHOULD_NOT_APPEAR";`, context);
+  await vm.runInContext(`(async () => {
+    const r = await tools.read({ path: "p.rs" });
+    __exports.emitReturnValue({ file: r, meta: { ok: true } });
+  })()`, context);
+  assert.equal(emittedText.length, 1);
+  assert.match(emittedText[0], /^=== file ===\n/);
+  assert.ok(!emittedText[0].includes("SHOULD_NOT_APPEAR"));
+  assert.ok(!emittedText[0].includes("=== polluted ==="));
+
+  emittedText.length = 0;
+  vm.runInContext(`__exports.emitReturnValue({ ok: 1, get boom() { throw new Error("boom"); } })`, context);
+  assert.equal(emittedText.length, 1);
+});

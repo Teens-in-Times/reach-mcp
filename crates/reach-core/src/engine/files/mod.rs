@@ -1,4 +1,5 @@
 mod delete_dir;
+pub(super) mod draft_edit;
 use delete_dir::delete_empty_dir_blocking;
 
 use super::{Context, Hand, blocking, cancelled_failure, is_cancel_set, schedule::Work};
@@ -484,6 +485,9 @@ pub(super) fn scrub_write_only_receipt(
         f.before_sha256 = None;
         f.sha256 = None;
         f.matched_by = None;
+        f.total_lines = None;
+        f.line_delta = None;
+        f.edit_spans = None;
         if let Some(err) = f.error.take() {
             f.error = Some(scrub_write_only_error(err, work));
         }
@@ -541,6 +545,7 @@ pub(super) struct MutationExecCtx<'a> {
     pub(super) cwd: &'a Path,
     pub(super) policy: &'a Policy,
     pub(super) snapshots: &'a file_ops::SnapshotCache,
+    pub(super) edit_drafts: &'a file_ops::EditDraftStore,
     pub(super) can_read: bool,
 }
 
@@ -553,10 +558,47 @@ pub(super) fn execute_mutation_blocking(ctx: MutationExecCtx<'_>) -> Result<Comp
         cwd,
         policy,
         snapshots,
+        edit_drafts,
         can_read,
     } = ctx;
     let id = crate::util::lock_or_recover(&tracked.record).task_id;
-    let changes = plan_work_checked(work, cwd, policy, jobs, owner, snapshots, can_read)?;
+    let (changes, resumed_draft_id) = match work {
+        Work::Mutation(Mutation::Edit(args)) if args.draft_id.is_some() => {
+            let draft_id = args.draft_id.as_deref().unwrap_or_default().to_owned();
+            let planned = draft_edit::plan_draft_resume(
+                args,
+                &draft_id,
+                policy,
+                owner,
+                edit_drafts,
+                can_read,
+            )?;
+            (planned, Some(draft_id))
+        }
+        _ => {
+            let planned =
+                match plan_work_checked(work, cwd, policy, jobs, owner, snapshots, can_read) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        if let Work::Mutation(m) = work
+                            && let Some(staged_err) = draft_edit::try_stage_partial_edit(
+                                m,
+                                cwd,
+                                policy,
+                                owner,
+                                snapshots,
+                                edit_drafts,
+                                can_read,
+                            )
+                        {
+                            return Err(staged_err);
+                        }
+                        return Err(err);
+                    }
+                };
+            (planned, None)
+        }
+    };
     if changes.is_empty()
         && matches!(
             work,
@@ -575,12 +617,13 @@ pub(super) fn execute_mutation_blocking(ctx: MutationExecCtx<'_>) -> Result<Comp
             }),
         });
     }
-    let committed = crate::journal::commit_with_durability(
+    let committed = crate::journal::commit_with_options(
         &jobs.recovery_root(),
         id,
         owner,
         &changes,
         jobs.durability(),
+        matches!(work, Work::Recover { .. }),
     )?;
     tracked
         .recovery_bytes
@@ -592,6 +635,11 @@ pub(super) fn execute_mutation_blocking(ctx: MutationExecCtx<'_>) -> Result<Comp
     }
     let output = TaskOutput::Files(out_receipt);
     sync_snapshots_after_commit(snapshots, owner, &changes, &committed.receipt);
+    if committed.receipt.success
+        && let Some(draft_id) = resumed_draft_id
+    {
+        edit_drafts.remove_owned(owner, &draft_id);
+    }
     if let Some(error) = committed.recording_error {
         Ok(Completion::Unknown {
             error,

@@ -33,6 +33,14 @@ pub(super) fn normalize_aliases(
 ) -> Result<()> {
     match kind {
         OperationKind::Read => {
+            if let Some(n) = map.get("tail").and_then(|v| v.as_u64())
+                && n >= 1
+            {
+                map.insert("tail".to_owned(), Value::Bool(true));
+                if !map.contains_key("limit") {
+                    map.insert("limit".to_owned(), Value::Number(n.into()));
+                }
+            }
             apply_aliases(
                 map,
                 &[

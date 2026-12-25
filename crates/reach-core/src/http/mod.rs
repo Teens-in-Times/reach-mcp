@@ -1,14 +1,13 @@
 mod middleware;
+mod overrides;
 mod progress;
 mod transfer;
 use progress::spawn_progress_keepalive;
 
+use middleware::{Guard, authenticate, compress_json_response};
 #[cfg(test)]
-pub(crate) use middleware::percent_decode_utf8;
-use middleware::{
-    Guard, RequestDefaultCwd, RequestPromptMode, RequestToolSurface, authenticate,
-    compress_json_response,
-};
+pub(crate) use overrides::percent_decode_utf8;
+use overrides::{RequestDefaultCwd, RequestMaxOutputTokens, RequestPromptMode, RequestToolSurface};
 
 use crate::{auth::Principal, catalog, engine::Hand, operation::CancelArgs};
 use axum::{Router, middleware as axum_middleware, routing::get};
@@ -45,6 +44,9 @@ fn principal(ctx: &RequestContext<RoleServer>) -> Result<Principal, ErrorData> {
     if let Some(req_cwd) = request_default_cwd(ctx) {
         p.request_default_cwd = Some(req_cwd);
     }
+    if let Some(req_tokens) = request_max_output_tokens(ctx) {
+        p.request_max_output_tokens = Some(req_tokens);
+    }
     Ok(p)
 }
 
@@ -67,6 +69,13 @@ fn request_default_cwd(ctx: &RequestContext<RoleServer>) -> Option<std::path::Pa
         .get::<axum::http::request::Parts>()
         .and_then(|p| p.extensions.get::<RequestDefaultCwd>())
         .and_then(|c| c.0.clone())
+}
+
+fn request_max_output_tokens(ctx: &RequestContext<RoleServer>) -> Option<usize> {
+    ctx.extensions
+        .get::<axum::http::request::Parts>()
+        .and_then(|p| p.extensions.get::<RequestMaxOutputTokens>())
+        .and_then(|t| t.0)
 }
 
 async fn resolve_effective_default_cwd(

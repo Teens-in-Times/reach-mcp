@@ -133,8 +133,20 @@ fn try_atomic_single_create(
     }
 }
 
+#[cfg(test)]
 pub fn execute(changes: &[Change], preview: bool) -> Result<Receipt> {
     execute_inner(changes, preview, None, Durability::Balanced, false, |_| {
+        Ok(())
+    })
+}
+
+pub fn execute_with_options(
+    changes: &[Change],
+    preview: bool,
+    allow_binary_restore: bool,
+) -> Result<Receipt> {
+    super::validate_with_options(changes, allow_binary_restore)?;
+    execute_inner(changes, preview, None, Durability::Balanced, true, |_| {
         Ok(())
     })
 }

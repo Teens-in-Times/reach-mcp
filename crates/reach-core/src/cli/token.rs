@@ -1,7 +1,7 @@
 //! Credential management subcommands (`token issue|list|revoke|update`).
 use super::args::{
-    ScopePreset, TokenCommand, parse_cli_default_cwd, parse_cli_path_mode, parse_cli_prompt_mode,
-    parse_cli_tool_surface, parse_ttl_duration,
+    ScopePreset, TokenCommand, parse_cli_default_cwd, parse_cli_max_output_tokens,
+    parse_cli_path_mode, parse_cli_prompt_mode, parse_cli_tool_surface, parse_ttl_duration,
 };
 use anyhow::{Context, Result};
 use reach_core::policy::{dedupe_roots, root_key};
@@ -51,6 +51,7 @@ pub(crate) fn cmd_token(config: &Config, command: TokenCommand) -> Result<()> {
             mode,
             surface,
             default_cwd,
+            max_output_tokens,
         } => token_issue(
             config,
             &mut store,
@@ -69,6 +70,7 @@ pub(crate) fn cmd_token(config: &Config, command: TokenCommand) -> Result<()> {
                 mode,
                 surface,
                 default_cwd,
+                max_output_tokens,
             },
         ),
         TokenCommand::List => token_list(&store),
@@ -83,6 +85,7 @@ pub(crate) fn cmd_token(config: &Config, command: TokenCommand) -> Result<()> {
             mode,
             surface,
             default_cwd,
+            max_output_tokens,
         } => token_roots(
             config,
             &mut store,
@@ -96,6 +99,7 @@ pub(crate) fn cmd_token(config: &Config, command: TokenCommand) -> Result<()> {
                 mode,
                 surface,
                 default_cwd,
+                max_output_tokens,
             },
         ),
     }
@@ -116,6 +120,7 @@ struct IssueParams {
     mode: Option<String>,
     surface: Option<String>,
     default_cwd: Option<String>,
+    max_output_tokens: Option<String>,
 }
 
 struct RootsParams {
@@ -128,6 +133,7 @@ struct RootsParams {
     mode: Option<String>,
     surface: Option<String>,
     default_cwd: Option<String>,
+    max_output_tokens: Option<String>,
 }
 
 fn resolve_issue_policy(
@@ -217,6 +223,10 @@ fn token_issue(config: &Config, store: &mut Store, params: IssueParams) -> Resul
         Some(raw) => parse_cli_default_cwd(raw)?,
         None => None,
     };
+    let parsed_max_output_tokens = match params.max_output_tokens.as_deref() {
+        Some(raw) => parse_cli_max_output_tokens(raw)?,
+        None => None,
+    };
     let (resolved_path_mode, final_roots, final_denied) = resolve_issue_policy(
         &config.default_cwd,
         params.path_mode.as_deref(),
@@ -253,6 +263,7 @@ fn token_issue(config: &Config, store: &mut Store, params: IssueParams) -> Resul
     cred.denied_paths = final_denied;
     cred.mode = parsed_mode;
     cred.surface = parsed_surface;
+    cred.max_output_tokens = parsed_max_output_tokens;
     let scopes_summary = cred.scopes.join(",");
     let mode_summary = parsed_mode.map_or("auto", |m| m.as_str());
     let surface_summary = parsed_surface.map_or("auto", |s| s.as_str());
@@ -294,6 +305,7 @@ fn token_list(store: &Store) -> Result<()> {
                 "mode": c.mode,
                 "surface": c.surface,
                 "default_cwd": c.default_cwd,
+                "max_output_tokens": c.max_output_tokens,
                 "created_at": c.created_at,
                 "expires_at": c.expires_at,
                 "revoked": c.revoked
@@ -417,6 +429,10 @@ fn token_roots(config: &Config, store: &mut Store, params: RootsParams) -> Resul
         Some(raw) => Some(parse_cli_default_cwd(raw)?),
         None => None,
     };
+    let parsed_max_output_tokens = match params.max_output_tokens.as_deref() {
+        Some(raw) => Some(parse_cli_max_output_tokens(raw)?),
+        None => None,
+    };
     {
         let cred = store
             .credentials
@@ -427,17 +443,20 @@ fn token_roots(config: &Config, store: &mut Store, params: RootsParams) -> Resul
             && params.mode.is_none()
             && params.surface.is_none()
             && parsed_default_cwd.is_none()
+            && parsed_max_output_tokens.is_none()
         {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
-                    "path_mode": cred.effective_path_mode(),
-                    "roots": cred.roots,
-                    "denied_paths": cred.denied_paths,
-                    "mode": cred.mode,
-                    "surface": cred.surface,
-                    "default_cwd": cred.default_cwd,
-                }))?
+                            "path_mode": cred.effective_path_mode(),
+                            "roots": cred.roots,
+                            "denied_paths": cred.denied_paths,
+                            "mode": cred.mode,
+                            "surface": cred.surface,
+                            "default_cwd": cred.default_cwd,
+                "max_output_tokens": cred.max_output_tokens,
+                            "max_output_tokens": cred.max_output_tokens,
+                        }))?
             );
             return Ok(());
         }
@@ -461,6 +480,13 @@ fn token_roots(config: &Config, store: &mut Store, params: RootsParams) -> Resul
     }
     if let Some(new_default_cwd) = parsed_default_cwd {
         store.set_default_cwd(&params.id, new_default_cwd)?;
+    }
+    if let Some(new_max_tokens) = parsed_max_output_tokens {
+        store
+            .credentials
+            .get_mut(&params.id)
+            .expect("credential")
+            .max_output_tokens = new_max_tokens;
     }
     let cred = store
         .credentials
@@ -514,6 +540,7 @@ mod tests {
                     mode: None,
                     surface: None,
                     default_cwd: None,
+                    max_output_tokens: None,
                 },
             )
             .expect_err("out-of-range ttl_hours must fail");

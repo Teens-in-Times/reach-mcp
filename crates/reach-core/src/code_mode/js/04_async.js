@@ -2,6 +2,9 @@
   const MAX_AUTO_IMAGE_SCAN_LEN = 4096;
   const MAX_AUTO_MEDIA_DEPTH = 2;
   const MAX_AUTO_MEDIA_NODES = 1024;
+  const MAX_PLAIN_SECTION_KEYS = 256;
+  const MULTILINE_SECTION_MIN_LEN = 160;
+  const SECTION_KEY_NL_RE = /[\r\n]+/g;
   const NativeTypeErrorProto = NativeTypeError.prototype;
   const WINDOWS_DRIVE_URI_RE = /^[A-Za-z]:[\\/]/;
   const BACKSLASH_GLOBAL_RE = /\\/g;
@@ -302,6 +305,59 @@
     return emitText(out);
   }
 
+  function formatPlainObjectSections(obj, origObj, hadMedia) {
+    let keys;
+    try {
+      keys = objectKeys(obj);
+    } catch {
+      return undefined;
+    }
+    if (keys.length === 0 || keys.length > MAX_PLAIN_SECTION_KEYS) {
+      return undefined;
+    }
+    const entries = newArr();
+    let hasRich = false;
+    for (let i = 0; i < keys.length; i++) {
+      const k = own(keys, i);
+      let val;
+      try {
+        val = own(obj, k);
+      } catch {
+        return undefined;
+      }
+      if (!hasRich) {
+        if (val && typeof val === "object" && typeof apply(weakMapGet, leanFormatters, [val]) === "function") {
+          hasRich = true;
+        } else if (typeof val === "string" && val.length > MULTILINE_SECTION_MIN_LEN && apply(strIncludes, val, ["\n"])) {
+          hasRich = true;
+        } else if (hadMedia && origObj && origObj !== obj) {
+          let origVal;
+          try {
+            origVal = own(origObj, k);
+          } catch {
+            origVal = undefined;
+          }
+          if (origVal && typeof origVal === "object" && snapshotAutoImage(origVal) !== null) {
+            hasRich = true;
+          }
+        }
+      }
+      pushNull(entries, setPrototypeOf({ k, val }, null));
+    }
+    if (!hasRich) {
+      return undefined;
+    }
+    const sections = newArr();
+    for (let i = 0; i < entries.length; i++) {
+      const entry = own(entries, i);
+      const safeKey = apply(regexReplace, SECTION_KEY_NL_RE, [own(entry, "k"), " "]);
+      const val = own(entry, "val");
+      const body = typeof val === "string" ? val : formatArg(val);
+      pushNull(sections, `=== ${safeKey} ===\n${body}`);
+    }
+    return apply(arrJoin, sections, ["\n\n"]);
+  }
+
   function emitReturnValue(value) {
     if (explicitOutputCalled || value === undefined) {
       return;
@@ -354,8 +410,12 @@
     if (isPlainObject(value)) {
       const state = { imgs, nodes: 0, visiting: new NativeSet() };
       const sanitized = scanMediaTree(value, 0, state);
+      const sectioned = formatPlainObjectSections(sanitized, value, imgs.length > 0);
       if (imgs.length > 0) {
-        return emitCollectedMedia(imgs, formatArg(sanitized));
+        return emitCollectedMedia(imgs, sectioned !== undefined ? sectioned : formatArg(sanitized));
+      }
+      if (sectioned !== undefined) {
+        return emitText(sectioned);
       }
     }
     return emitSingleValue(value);

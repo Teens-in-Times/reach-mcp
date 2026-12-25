@@ -278,12 +278,14 @@ async fn delete_rename_empty_dir_and_recover_contracts() {
             .code,
         Code::InvalidArguments
     );
-    assert_eq!(
-        h.call_err(&p, "Delete", json!({ "path": "bin.dat" }))
+    let bin_del = reply_json(
+        &h.hand
+            .execute_for(&p, "Delete", json!({ "path": "bin.dat" }))
             .await
-            .code,
-        Code::UnsupportedEncoding
+            .unwrap(),
     );
+    assert_eq!(bin_del["recovery_available"], true);
+    assert!(!h.root.join("bin.dat").exists());
 
     // Delete with 12-char SHA-256 prefix, then Recover inspect + restore exact CRLF+BOM bytes.
     let del_ok = reply_json(

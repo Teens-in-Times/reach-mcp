@@ -42,6 +42,26 @@ pub(super) fn parse_optional_tool_surface(
         })
 }
 
+pub(super) fn parse_optional_max_output_tokens(
+    raw: Option<usize>,
+) -> std::result::Result<Option<usize>, ApiError> {
+    let Some(v) = raw else {
+        return Ok(None);
+    };
+    if (crate::types::MIN_MAX_OUTPUT_TOKENS..=crate::types::MAX_MAX_OUTPUT_TOKENS).contains(&v) {
+        Ok(Some(v))
+    } else {
+        Err(fail(
+            StatusCode::BAD_REQUEST,
+            &format!(
+                "Invalid max_output_tokens (expected {}..={})",
+                crate::types::MIN_MAX_OUTPUT_TOKENS,
+                crate::types::MAX_MAX_OUTPUT_TOKENS
+            ),
+        ))
+    }
+}
+
 pub(super) fn parse_optional_default_cwd_raw(raw: Option<&str>) -> Option<PathBuf> {
     let trimmed = raw?.trim();
     if trimmed.is_empty()
@@ -80,6 +100,8 @@ pub(super) fn validate_default_cwd_for_policy(
         request_prompt_mode: None,
         tool_surface: None,
         request_tool_surface: None,
+        max_output_tokens: None,
+        request_max_output_tokens: None,
     };
     let pol = crate::policy::Policy::with_base(base_policy, config, &temp_principal)
         .map_err(|e| fail(StatusCode::BAD_REQUEST, &e.message))?;
@@ -215,6 +237,7 @@ pub(super) struct ParsedRootsUpdate {
     pub(super) mode_update: Option<Option<crate::config::PromptMode>>,
     pub(super) surface_update: Option<Option<crate::types::ToolSurface>>,
     pub(super) default_cwd_update: Option<Option<PathBuf>>,
+    pub(super) max_output_tokens_update: Option<Option<usize>>,
     pub(super) has_path_update: bool,
 }
 
@@ -254,22 +277,29 @@ pub(super) fn parse_update_roots_inputs(
         Some(None) => Some(None),
         Some(Some(raw)) => Some(parse_optional_default_cwd_raw(Some(raw))),
     };
+    let max_output_tokens_update = match input.max_output_tokens {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(v)) => Some(parse_optional_max_output_tokens(Some(v))?),
+    };
     let has_path_update =
         input.path_mode.is_some() || input.roots.is_some() || input.denied_paths.is_some();
     if !has_path_update
         && default_cwd_update.is_none()
         && mode_update.is_none()
         && surface_update.is_none()
+        && max_output_tokens_update.is_none()
     {
         return Err(fail(
             StatusCode::BAD_REQUEST,
-            "Provide a path policy, default_cwd, prompt mode, or tool surface update",
+            "Provide a path policy, default_cwd, prompt mode, tool surface, or max_output_tokens update",
         ));
     }
     Ok(ParsedRootsUpdate {
         mode_update,
         surface_update,
         default_cwd_update,
+        max_output_tokens_update,
         has_path_update,
     })
 }

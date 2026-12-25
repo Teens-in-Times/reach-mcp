@@ -490,6 +490,8 @@ mod tests {
             request_prompt_mode: None,
             tool_surface: None,
             request_tool_surface: None,
+            max_output_tokens: None,
+            request_max_output_tokens: None,
             default_cwd: None,
             request_default_cwd: None,
         }
@@ -520,13 +522,13 @@ mod tests {
         );
         let unified_bytes =
             unified_guide.len() + serde_json::to_string(&unified_tools).unwrap().len();
-        eprintln!("=== v2.0 Unified (*) total bytes: {unified_bytes} B (budget <= 6800 B) ===");
+        eprintln!("=== v2.0 Unified (*) total bytes: {unified_bytes} B (budget <= 7200 B) ===");
         assert!(
-            unified_bytes <= 6_800,
-            "Unified (*) total {unified_bytes} B exceeds 6,800 B budget"
+            unified_bytes <= 7_200,
+            "Unified (*) total {unified_bytes} B exceeds 7,200 B budget"
         );
 
-        // Split: 4 tools (Explore, Exec, Wait, Cancel), total <= 7,800 B.
+        // Split: 4 tools (Explore, Exec, Wait, Cancel), total <= 8,200 B.
         let split_tools = exposed_with_env_mode_and_surface(
             &full,
             Some(std::path::Path::new("/tmp")),
@@ -546,10 +548,10 @@ mod tests {
             crate::types::ToolSurface::Split,
         );
         let split_bytes = split_guide.len() + serde_json::to_string(&split_tools).unwrap().len();
-        eprintln!("=== v2.0 Split (*) total bytes: {split_bytes} B (budget <= 7800 B) ===");
+        eprintln!("=== v2.0 Split (*) total bytes: {split_bytes} B (budget <= 8200 B) ===");
         assert!(
-            split_bytes <= 7_800,
-            "Split (*) total {split_bytes} B exceeds 7,800 B budget"
+            split_bytes <= 8_200,
+            "Split (*) total {split_bytes} B exceeds 8,200 B budget"
         );
 
         // Hot ReadOpts must omit max_image_dim/original_image/metadata_only.

@@ -66,6 +66,8 @@ fn make_principal(cred_id: &str, user_id: &str, dir: &Path) -> Principal {
         request_prompt_mode: None,
         tool_surface: None,
         request_tool_surface: None,
+        max_output_tokens: None,
+        request_max_output_tokens: None,
     }
 }
 

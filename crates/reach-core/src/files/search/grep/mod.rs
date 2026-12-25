@@ -28,7 +28,7 @@ mod scan;
 #[cfg(test)]
 mod tests;
 
-use post::{compute_file_hashes, match_byte_cost, read_into_buf};
+use post::{attach_passive_enclosing_symbols, compute_file_hashes, match_byte_cost, read_into_buf};
 
 /// Returns true if a regex character class `[...]` contains a range or nested class that could
 /// match `\n` (`0x0A`) or `\r` (`0x0D`), while keeping common printable ASCII ranges like
@@ -120,6 +120,7 @@ pub(super) struct GrepSpec {
     context: usize,
     max_per_file: Option<usize>,
     kind_mask: u8,
+    notice: Option<String>,
 }
 
 pub(super) fn compile_grep_spec(
@@ -128,30 +129,48 @@ pub(super) fn compile_grep_spec(
     max: usize,
 ) -> Result<GrepSpec> {
     let pattern = &a.pattern;
-    let effective_pattern = if a.fixed_strings {
+    let mut fixed_strings = a.fixed_strings;
+    let mut notice: Option<String> = None;
+    let effective_pattern = if fixed_strings {
         regex::escape(pattern)
     } else {
         pattern.clone()
     };
     // Multi-line + CRLF mode ensures line-anchored patterns (`^...`, `...$`) match on
     // every line (both LF and CRLF) during the whole-file fast pre-filter.
-    let regex = RegexBuilder::new(&effective_pattern)
-        .multi_line(true)
-        .crlf(true)
-        .case_insensitive(a.case_insensitive)
-        .size_limit(2 * 1024 * 1024)
-        .build()
-        .map_err(|e| {
-            Failure::new(
+    let build_re = |pat: &str| {
+        RegexBuilder::new(pat)
+            .multi_line(true)
+            .crlf(true)
+            .case_insensitive(a.case_insensitive)
+            .size_limit(2 * 1024 * 1024)
+            .build()
+    };
+    let regex = match build_re(&effective_pattern) {
+        Ok(r) => r,
+        Err(regex::Error::Syntax(_)) if !fixed_strings => {
+            fixed_strings = true;
+            notice = Some("[grep: invalid regex syntax, auto-matched as literal]".to_owned());
+            build_re(&regex::escape(pattern)).map_err(|e| {
+                Failure::new(
+                    Code::InvalidArguments,
+                    format!("Invalid pattern: {e}"),
+                    "Shorten or simplify the search pattern.",
+                )
+            })?
+        }
+        Err(e) => {
+            return Err(Failure::new(
                 Code::InvalidArguments,
                 format!("Invalid regex pattern: {e}"),
                 "Pass fixed_strings: true for literal search, or escape regex metacharacters (e.g. \\{).",
-            )
-        })?;
-    let jump_safe = is_jump_safe(pattern, a.fixed_strings)
-        && (a.fixed_strings
+            ));
+        }
+    };
+    let jump_safe = is_jump_safe(pattern, fixed_strings)
+        && (fixed_strings
             || (!regex.is_match(b"") && !regex.is_match(b"\n") && !regex.is_match(b"\r")));
-    let skip_prefilter = !a.fixed_strings
+    let skip_prefilter = !fixed_strings
         && (pattern.contains("\\A") || pattern.contains("\\z") || pattern.contains("\\Z"));
     let kind_mask = match a.kind.as_deref() {
         Some(list) if !list.is_empty() => {
@@ -168,7 +187,7 @@ pub(super) fn compile_grep_spec(
             "grep `kind` filter requires the `ast` feature (disabled in this build)",
         ));
     }
-    let literal = if a.fixed_strings && !a.case_insensitive && jump_safe {
+    let literal = if fixed_strings && !a.case_insensitive && jump_safe {
         Some(memmem::Finder::new(pattern.as_bytes()).into_owned())
     } else {
         None
@@ -186,6 +205,7 @@ pub(super) fn compile_grep_spec(
         context: a.context.map(|n| n.get() as usize).unwrap_or(0),
         max_per_file: a.max_per_file.map(|n| n.get() as usize),
         kind_mask,
+        notice,
     })
 }
 
@@ -370,6 +390,8 @@ impl GrepThread<'_> {
             line_truncated: line_truncated.then_some(true),
             snippet: None,
             enclosing_symbol: None,
+            bytes: None,
+            mtime_unix: None,
         }) {
             return HitAction::StopWalk;
         }
@@ -642,6 +664,9 @@ pub(super) fn search_grep(
         budget = budget.saturating_sub(size);
         kept.push(m);
     }
+    if !job.files_only && !job.include_symbols && kept.len() <= 20 {
+        attach_passive_enclosing_symbols(cwd, root, &mut kept);
+    }
     let file_hashes = compute_file_hashes(cwd, root, &kept);
     Ok(SearchResult {
         root: crate::util::clean_path(root),
@@ -649,5 +674,6 @@ pub(super) fn search_grep(
         file_hashes,
         truncated,
         skipped: job.common.skipped.load(Ordering::Relaxed),
+        notice: spec.notice,
     })
 }

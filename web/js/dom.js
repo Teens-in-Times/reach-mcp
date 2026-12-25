@@ -72,8 +72,8 @@ export function emptyBox(message) {
 
 export function statCard(label, value, sub = "", opts = {}) {
   const { iconName, tone = "", onClick } = opts || {};
-  const cls = onClick ? "stat-card interactive" : "stat-card";
-  const attrs = onClick ? { class: cls, role: "button", tabindex: "0", onClick } : { class: cls };
+  const classes = ["stat-card", tone ? `tone-${tone}` : "", onClick ? "interactive" : ""].filter(Boolean).join(" ");
+  const attrs = onClick ? { class: classes, role: "button", tabindex: "0", onClick } : { class: classes };
   if (onClick) {
     attrs.onKeydown = (e) => {
       if (e.key === "Enter" || e.key === " ") {
@@ -92,7 +92,14 @@ export function statCard(label, value, sub = "", opts = {}) {
       iconName ? el("span", tone ? `stat-icon ${tone}` : "stat-icon", icon(iconName, "ico")) : null,
     ),
     el("div", "stat-value", String(value)),
-    sub ? el("div", "stat-sub", sub) : null,
+    sub || onClick
+      ? el(
+          "div",
+          "stat-foot",
+          sub ? el("span", "stat-sub", sub) : el("span", "stat-sub", ""),
+          onClick ? el("span", "stat-jump", icon("arrowUpRight", "ico")) : null,
+        )
+      : null,
   );
 }
 
