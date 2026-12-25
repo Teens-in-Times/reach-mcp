@@ -23,6 +23,7 @@ fn setup_with(shell: crate::ShellKind) -> (tempfile::TempDir, engine::Hand) {
             ..crate::config::AdvancedConfig::default()
         },
         home_dir: (root.path().join("state")).clone(),
+        config_file: Default::default(),
         auth_file: root.path().join("credentials.json"),
         state_dir: root.path().join("state"),
         tickets_file: (root.path().join("state")).join("login-tickets.json"),
@@ -378,6 +379,7 @@ async fn restricted_token_and_job_limits_execute_shell_cleanly() {
             ..crate::config::AdvancedConfig::default()
         },
         home_dir: (root.path().join("state")).clone(),
+        config_file: Default::default(),
         auth_file: root.path().join("credentials.json"),
         state_dir: root.path().join("state"),
         tickets_file: (root.path().join("state")).join("login-tickets.json"),

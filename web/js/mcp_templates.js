@@ -83,11 +83,12 @@ export function generateMcpConfig(clientId, options = {}) {
       };
 
     case "codex": {
+      const tomlKey = /^[A-Za-z0-9_-]+$/.test(serverName) ? serverName : JSON.stringify(serverName);
       const headerEntries = Object.entries(headers)
-        .map(([k, v]) => `"${k}" = ${JSON.stringify(v)}`)
+        .map(([k, v]) => `${JSON.stringify(k)} = ${JSON.stringify(v)}`)
         .join(", ");
       const toml = [
-        `[mcp_servers.${serverName}]`,
+        `[mcp_servers.${tomlKey}]`,
         `url = ${JSON.stringify(url)}`,
         `http_headers = { ${headerEntries} }`,
       ].join("\n");

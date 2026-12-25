@@ -19,6 +19,7 @@ fn test_policy(dir: &Path) -> Policy {
             ..crate::config::AdvancedConfig::default()
         },
         home_dir: (dir.join("state")).clone(),
+        config_file: Default::default(),
         auth_file: dir.join("auth.json"),
         state_dir: dir.join("state"),
         tickets_file: (dir.join("state")).join("login-tickets.json"),

@@ -310,6 +310,8 @@ async fn connect_keygen_rejects_traversal_and_never_leaks_private_keys() {
         "a\\b",
         "..",
         "foo.bar",
+        "-foo",
+        "_bar",
         &"x".repeat(49),
     ] {
         let (st, raw, _) = request_with_method(
@@ -584,4 +586,81 @@ async fn static_esm_assets_serve_whitelisted_files_with_strict_headers_and_404_u
         assert_eq!(st, StatusCode::NOT_FOUND, "{missing} should return 404");
         assert_security_headers(&hdrs);
     }
+}
+
+#[tokio::test]
+async fn service_restart_coalesces_concurrent_requests_with_409_conflict() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_hook = Arc::clone(&calls);
+    let f = fixture_with_restart_hook(Arc::new(move || {
+        calls_hook.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }));
+    let (cookie, session, csrf) = login(&f).await;
+    let host = f.admin_listen.to_string();
+    let origin = format!("http://{host}");
+
+    let req1 = send_raw(
+        &f.app,
+        "POST",
+        "/api/service/restart",
+        &host,
+        Some("{}".to_owned()),
+        Some("application/json"),
+        RequestHeaders {
+            cookie: Some(&cookie),
+            session: Some(&session),
+            csrf: Some(&csrf),
+            origin: Some(&origin),
+        },
+    );
+    let req2 = send_raw(
+        &f.app,
+        "POST",
+        "/api/service/restart",
+        &host,
+        Some("{}".to_owned()),
+        Some("application/json"),
+        RequestHeaders {
+            cookie: Some(&cookie),
+            session: Some(&session),
+            csrf: Some(&csrf),
+            origin: Some(&origin),
+        },
+    );
+    let ((st1, _, _), (st2, _, _)) = tokio::join!(req1, req2);
+    let mut statuses = vec![st1, st2];
+    statuses.sort_by_key(|s| s.as_u16());
+    assert_eq!(statuses, vec![StatusCode::ACCEPTED, StatusCode::CONFLICT]);
+
+    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn connect_config_get_reports_symlink_as_nonexistent() {
+    let f = fixture();
+    let (cookie, session, csrf) = login(&f).await;
+    let origin = format!("http://{}", f.admin_listen);
+    let auth_hdrs = RequestHeaders {
+        cookie: Some(&cookie),
+        session: Some(&session),
+        csrf: Some(&csrf),
+        origin: Some(&origin),
+    };
+
+    let home = ReachHome::new(f.config.home_dir.clone());
+    let target = home.root().join("secret.json");
+    std::fs::write(
+        &target,
+        b"{\"target\":\"127.0.0.1:42373\",\"endpoints\":[]}",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&target, home.connect_config_file()).unwrap();
+
+    let (st, raw, _) = request_with_method(&f, "GET", "/api/connect/config", None, auth_hdrs).await;
+    assert_eq!(st, StatusCode::OK);
+    let val: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(val["config_exists"], false);
 }

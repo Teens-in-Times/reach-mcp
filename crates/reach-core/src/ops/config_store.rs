@@ -1,8 +1,13 @@
 //! Atomic `config.json` persistence with backup (`.bak`) and field-level diffing.
 use crate::config::{Config, ReachHome};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
-use std::{fs, io::Write};
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    path::Path,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaveConfigResult {
@@ -65,39 +70,24 @@ pub fn diff_config_fields(old: &Config, new: &Config) -> (Vec<String>, bool) {
     (changed, restart_required)
 }
 
-/// Validate `cfg`, diff against existing `config.json`, back up previous `config.json` -> `config.json.bak`,
-/// and atomically write the updated JSON via temp file + `sync_all` + rename.
-pub fn save_config_atomic(home: &ReachHome, cfg: &Config) -> Result<SaveConfigResult> {
-    cfg.validate_schema()?;
-    fs::create_dir_all(home.root())
-        .with_context(|| format!("Failed to create REACH_HOME {}", home.root().display()))?;
-
-    let target = home.config_file();
-    let (changed_fields, restart_required) = match fs::read(&target) {
-        Ok(bytes) => {
-            if let Ok(existing) = serde_json::from_slice::<Config>(&bytes) {
-                diff_config_fields(&existing, cfg)
-            } else {
-                (vec!["*".to_owned()], true)
-            }
+fn reject_if_symlink(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(
+                !meta.file_type().is_symlink(),
+                "Refusing to operate on symlinked config file {}",
+                path.display()
+            );
+            Ok(())
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (vec!["*".to_owned()], true),
-        Err(e) => return Err(e.into()),
-    };
-
-    if target.is_file() {
-        fs::copy(&target, home.config_backup_file()).with_context(|| {
-            format!(
-                "Failed to back up {} to {}",
-                target.display(),
-                home.config_backup_file().display()
-            )
-        })?;
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
     }
+}
 
-    let payload = serde_json::to_vec_pretty(cfg)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(home.root())
-        .with_context(|| format!("Failed to create temp config in {}", home.root().display()))?;
+fn write_bytes_atomic(dir: &Path, target: &Path, bytes: &[u8]) -> Result<()> {
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("Failed to create temp file in {}", dir.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -105,17 +95,75 @@ pub fn save_config_atomic(home: &ReachHome, cfg: &Config) -> Result<SaveConfigRe
             .as_file()
             .set_permissions(fs::Permissions::from_mode(0o600));
     }
-    tmp.write_all(&payload)?;
-    tmp.write_all(b"\n")?;
+    tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(&target)
+    tmp.persist(target)
         .map_err(|e| e.error)
         .with_context(|| format!("Failed to persist {}", target.display()))?;
     #[cfg(unix)]
-    if let Ok(dir) = fs::File::open(home.root()) {
-        let _ = dir.sync_all();
+    if let Ok(d) = fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+/// Validate `cfg`, diff against existing `config.json`, back up previous `config.json` -> `config.json.bak`,
+/// and atomically write the updated JSON via temp file + `sync_all` + rename under an exclusive lock.
+pub fn save_config_atomic(home: &ReachHome, cfg: &Config) -> Result<SaveConfigResult> {
+    cfg.validate_schema()?;
+    fs::create_dir_all(home.root())
+        .with_context(|| format!("Failed to create REACH_HOME {}", home.root().display()))?;
+
+    let lock_path = home.root().join("config.json.lock");
+    reject_if_symlink(&lock_path)?;
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("Failed to open config lock {}", lock_path.display()))?;
+    lock_file
+        .lock_exclusive()
+        .with_context(|| format!("Failed to lock {}", lock_path.display()))?;
+
+    let target = home.config_file();
+    let backup = home.config_backup_file();
+    reject_if_symlink(&target)?;
+    reject_if_symlink(&backup)?;
+
+    let existing_bytes = match fs::read(&target) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+
+    let (changed_fields, restart_required) = match &existing_bytes {
+        Some(bytes) => {
+            if let Ok(existing) = serde_json::from_slice::<Config>(bytes) {
+                diff_config_fields(&existing, cfg)
+            } else {
+                (vec!["*".to_owned()], true)
+            }
+        }
+        None => (vec!["*".to_owned()], true),
+    };
+
+    if let Some(prev_bytes) = &existing_bytes {
+        write_bytes_atomic(home.root(), &backup, prev_bytes).with_context(|| {
+            format!(
+                "Failed to back up {} to {}",
+                target.display(),
+                backup.display()
+            )
+        })?;
     }
 
+    let mut payload = serde_json::to_vec_pretty(cfg)?;
+    payload.push(b'\n');
+    write_bytes_atomic(home.root(), &target, &payload)?;
+
+    let _ = lock_file.unlock();
     Ok(SaveConfigResult {
         changed_fields,
         restart_required,
@@ -184,5 +232,24 @@ mod tests {
         invalid.advanced.requests_per_minute = 1; // below MIN_REQUESTS_PER_MINUTE (10)
         assert!(save_config_atomic(&home, &invalid).is_err());
         assert_eq!(fs::read(home.config_file()).expect("read after"), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_config_atomic_rejects_symlinked_backup() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let work = tmp.path().join("work");
+        fs::create_dir_all(&work).expect("mkdir work");
+        let home = ReachHome::new(tmp.path().join("home"));
+
+        let initial = Config::for_home(&home, work);
+        save_config_atomic(&home, &initial).expect("initial save");
+
+        let victim = tmp.path().join("victim.txt");
+        fs::write(&victim, "keep-me").expect("write victim");
+        std::os::unix::fs::symlink(&victim, home.config_backup_file()).expect("symlink bak");
+
+        assert!(save_config_atomic(&home, &initial).is_err());
+        assert_eq!(fs::read_to_string(&victim).expect("read victim"), "keep-me");
     }
 }

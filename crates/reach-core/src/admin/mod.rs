@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicBool},
 };
 
 const DEFAULT_API_BODY_LIMIT: usize = 8 * 1024;
@@ -42,6 +42,7 @@ struct Admin {
     login_attempts: Arc<Mutex<IpRateLimiter>>,
     login_rate_limit: usize,
     restart_hook: Option<service_api::RestartHook>,
+    restart_in_flight: Arc<AtomicBool>,
 }
 
 type ApiError = (StatusCode, Json<Value>);
@@ -95,6 +96,7 @@ fn router_inner(
         login_attempts: Arc::new(Mutex::new(IpRateLimiter::default())),
         login_rate_limit,
         restart_hook,
+        restart_in_flight: Arc::new(AtomicBool::new(false)),
     };
 
     let config_routes = Router::new()

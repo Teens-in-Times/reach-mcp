@@ -23,6 +23,7 @@ fn test_config(project: &Path, state: &Path, auth: &Path) -> crate::Config {
             ..crate::config::AdvancedConfig::default()
         },
         home_dir: (state.to_path_buf()).clone(),
+        config_file: Default::default(),
         auth_file: auth.to_path_buf(),
         state_dir: state.to_path_buf(),
         tickets_file: (state.to_path_buf()).join("login-tickets.json"),

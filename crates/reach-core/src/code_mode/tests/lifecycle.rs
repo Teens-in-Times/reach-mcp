@@ -384,6 +384,7 @@ async fn phase2_shell_wait_inheritance_background_footnote_and_config_default_to
             ..crate::config::AdvancedConfig::default()
         },
         home_dir: (dir.path().join("state")).clone(),
+        config_file: Default::default(),
         auth_file: auth_file.clone(),
         state_dir: dir.path().join("state"),
         tickets_file: (dir.path().join("state")).join("login-tickets.json"),

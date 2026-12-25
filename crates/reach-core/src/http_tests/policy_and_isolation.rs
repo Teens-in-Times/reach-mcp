@@ -139,6 +139,7 @@ async fn http_path_mode_all_deny_and_self_protection_enforcement() {
             ..crate::config::AdvancedConfig::default()
         },
         home_dir: (protected_dir.join("state")).clone(),
+        config_file: Default::default(),
         auth_file: auth.clone(),
         state_dir: protected_dir.join("state"),
         tickets_file: (protected_dir.join("state")).join("login-tickets.json"),
@@ -261,6 +262,7 @@ async fn http_cleaned_path_uri_tilde_whitespace_still_enforces_policy() {
             ..crate::config::AdvancedConfig::default()
         },
         home_dir: (outer.path().join("state")).clone(),
+        config_file: Default::default(),
         auth_file: auth.clone(),
         state_dir: outer.path().join("state"),
         tickets_file: (outer.path().join("state")).join("login-tickets.json"),

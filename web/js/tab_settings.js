@@ -3,6 +3,11 @@ import { $, button, el, pill, sectionCard, showToast } from "./dom.js";
 import { buildMetricsSection } from "./metrics.js";
 import { parseLines, store } from "./state.js";
 
+function parseNumberOrDefault(raw, fallback) {
+  if (raw === "" || raw === null || raw === undefined) return fallback;
+  return Number(raw);
+}
+
 export function serializeConfigForm(values) {
   const adminListen = String(values.admin_listen || "").trim();
   const hostLabel = String(values.host_label || "").trim();
@@ -18,10 +23,10 @@ export function serializeConfigForm(values) {
     allowed_hosts: parseLines(values.allowed_hosts || ""),
     protected_paths: parseLines(values.protected_paths || ""),
     advanced: {
-      requests_per_minute: Number(values.requests_per_minute || 600),
-      default_max_output_tokens: Number(values.default_max_output_tokens || 10000),
-      terminal_idle_s: Number(values.terminal_idle_s || 1800),
-      max_processes: Number(values.max_processes || 256),
+      requests_per_minute: parseNumberOrDefault(values.requests_per_minute, 600),
+      default_max_output_tokens: parseNumberOrDefault(values.default_max_output_tokens, 10000),
+      terminal_idle_s: parseNumberOrDefault(values.terminal_idle_s, 1800),
+      max_processes: parseNumberOrDefault(values.max_processes, 256),
       max_memory_mb: maxMemRaw ? Number(maxMemRaw) : null,
       durability: values.durability || "balanced",
       protect_sensitive_paths: Boolean(values.protect_sensitive_paths),
@@ -157,13 +162,19 @@ function buildConfigCard(actions) {
   );
 }
 
-export function renderSettingsTab(actions = {}) {
+export function renderSettingsTab(actions = {}, { fromPoll = false } = {}) {
   const root = $("panel-settings");
   if (!root) return;
-  const configCard = buildConfigCard(actions);
   const metricsCard = buildMetricsSection(store.metrics, {
     onRefresh: actions.onRefreshMetrics,
     onReset: actions.onResetMetrics,
   });
-  root.replaceChildren(configCard, metricsCard);
+  // Preserve mounted #config-form drafts, focus, and <details> state across 5s state polls.
+  if (fromPoll && $("config-form") && $("settings-metrics-wrap")) {
+    $("settings-metrics-wrap").replaceChildren(metricsCard);
+    return;
+  }
+  const configCard = buildConfigCard(actions);
+  const metricsWrap = el("div", { id: "settings-metrics-wrap" }, metricsCard);
+  root.replaceChildren(configCard, metricsWrap);
 }

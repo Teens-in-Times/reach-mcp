@@ -142,17 +142,44 @@ fn query_binary_version(bin: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn move_aside_file(src: &Path, aside_root: &Path, rel: &str) {
+fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        for attempt in 0..10u64 {
+            match fs::rename(src, dst) {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                    ) && attempt < 9 =>
+                {
+                    let delay = (50 * (attempt + 1)).min(250);
+                    std::thread::sleep(Duration::from_millis(delay));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    fs::rename(src, dst)
+}
+
+fn move_aside_file(src: &Path, aside_root: &Path, rel: &str) -> bool {
     if !src.exists() {
-        return;
+        return false;
     }
     let dest = aside_root.join(rel);
     if let Some(parent) = dest.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    if fs::rename(src, &dest).is_err() {
-        let _ = fs::remove_file(src);
+    if rename_with_retry(src, &dest).is_ok() {
+        return true;
     }
+    let _ = fs::remove_file(src);
+    false
 }
 
 /// Core atomic swap transaction (staging -> single-slot `.rollback/` -> swap -> verify -> auto-rollback).
@@ -213,11 +240,12 @@ where
             if let Some(parent) = backup_path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            if let Err(err) = fs::rename(&live_path, &backup_path) {
-                // Restore already moved files before aborting.
+            if let Err(err) = rename_with_retry(&live_path, &backup_path) {
+                // Restore already moved files and remove partial rollback slot before aborting.
                 for prev in &backed_up {
-                    let _ = fs::rename(rollback_dir.join(prev), install_dir.join(prev));
+                    let _ = rename_with_retry(&rollback_dir.join(prev), &install_dir.join(prev));
                 }
+                let _ = fs::remove_dir_all(&rollback_dir);
                 let _ = fs::remove_dir_all(&staging_dir);
                 return Err(err).with_context(|| {
                     format!(
@@ -257,7 +285,7 @@ where
             break;
         }
         mark_executable_if_binary(rel, &src);
-        if let Err(e) = fs::rename(&src, &dst) {
+        if let Err(e) = rename_with_retry(&src, &dst) {
             swap_err = Some(anyhow::Error::from(e).context(format!(
                 "Failed to move staged file '{rel}' into {}",
                 install_dir.display()
@@ -281,16 +309,27 @@ where
         for rel in &installed {
             move_aside_file(&install_dir.join(rel), &failed_dir, rel);
         }
+        let mut restore_failures = Vec::new();
         for rel in &backed_up {
             let src = rollback_dir.join(rel);
             let dst = install_dir.join(rel);
             if let Some(parent) = dst.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            let _ = fs::rename(&src, &dst);
+            if let Err(re) = rename_with_retry(&src, &dst) {
+                restore_failures.push(format!("{rel}: {re}"));
+            }
         }
         restart_previous(install_dir);
-        return Err(err.context("Upgrade failed; automatically rolled back to previous version"));
+        if restore_failures.is_empty() {
+            return Err(
+                err.context("Upgrade failed; automatically rolled back to previous version")
+            );
+        }
+        return Err(err.context(format!(
+            "Upgrade failed; automatic rollback encountered restore errors: {}",
+            restore_failures.join("; ")
+        )));
     }
 
     Ok(meta)
@@ -336,17 +375,39 @@ where
     }
     fs::create_dir_all(&failed_dir)?;
 
+    let mut moved_aside = Vec::new();
     for rel in meta.files.iter().chain(meta.added_files.iter()) {
-        move_aside_file(&install_dir.join(rel), &failed_dir, rel);
+        if move_aside_file(&install_dir.join(rel), &failed_dir, rel) {
+            moved_aside.push(rel.clone());
+        }
     }
+    let mut restored = Vec::new();
     for rel in &meta.files {
         let src = rollback_dir.join(rel);
         let dst = install_dir.join(rel);
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
+        if let Some(parent) = dst.parent()
+            && let Err(e) = fs::create_dir_all(parent)
+        {
+            for r in &restored {
+                let _ = rename_with_retry(&install_dir.join(r), &rollback_dir.join(r));
+            }
+            for m in &moved_aside {
+                let _ = rename_with_retry(&failed_dir.join(m), &install_dir.join(m));
+            }
+            return Err(e.into());
         }
-        fs::rename(&src, &dst)
-            .with_context(|| format!("Failed to restore '{}' from rollback slot", dst.display()))?;
+        if let Err(e) = rename_with_retry(&src, &dst) {
+            for r in &restored {
+                let _ = rename_with_retry(&install_dir.join(r), &rollback_dir.join(r));
+            }
+            for m in &moved_aside {
+                let _ = rename_with_retry(&failed_dir.join(m), &install_dir.join(m));
+            }
+            return Err(e).with_context(|| {
+                format!("Failed to restore '{}' from rollback slot", dst.display())
+            });
+        }
+        restored.push(rel.clone());
     }
     let _ = fs::remove_dir_all(&rollback_dir);
 
@@ -377,19 +438,19 @@ fn verify_and_restart_installed(
         );
     }
 
-    let up_out = hidden_cmd(&reach_bin)
-        .arg("--home")
-        .arg(home.root())
-        .arg("up")
-        .output()
-        .with_context(|| format!("Failed to launch {} up", reach_bin.display()))?;
-    ensure!(
-        up_out.status.success(),
-        "New reach binary failed `reach up`: {}",
-        String::from_utf8_lossy(&up_out.stderr).trim()
-    );
-
     if let Some(cfg) = config {
+        let up_out = hidden_cmd(&reach_bin)
+            .arg("--home")
+            .arg(home.root())
+            .arg("up")
+            .output()
+            .with_context(|| format!("Failed to launch {} up", reach_bin.display()))?;
+        ensure!(
+            up_out.status.success(),
+            "New reach binary failed `reach up`: {}",
+            String::from_utf8_lossy(&up_out.stderr).trim()
+        );
+
         let deadline = Instant::now() + HEALTH_PROBE_TIMEOUT;
         let mut healthy = false;
         while Instant::now() < deadline {
@@ -433,7 +494,7 @@ pub(crate) fn cmd_upgrade(
             let adjacent_sums = parent.join("SHA256SUMS.txt");
             if adjacent_sums.is_file() {
                 let text = fs::read_to_string(&adjacent_sums)?;
-                let sums = archive::parse_sha256sums(&text);
+                let sums = archive::parse_sha256sums(&text)?;
                 let name = local_file
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -446,6 +507,11 @@ pub(crate) fn cmd_upgrade(
                         )
                     })?;
                 archive::verify_file_sha256(&local_file, &expected)?;
+            } else {
+                eprintln!(
+                    "Warning: upgrading from local archive {} without SHA-256 verification (pass --sha256 or place SHA256SUMS.txt beside it).",
+                    local_file.display()
+                );
             }
         }
         _download_guard = None;
@@ -586,7 +652,7 @@ mod tests {
             "# comment\n{actual}  reach-v4.0.0-windows-x86_64.zip\n\
              aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa *other.tar.gz\n"
         );
-        let parsed = archive::parse_sha256sums(&sums_txt);
+        let parsed = archive::parse_sha256sums(&sums_txt).expect("parse sha256sums");
         assert_eq!(
             archive::lookup_sha256_for_asset(&parsed, "reach-v4.0.0-windows-x86_64.zip").as_deref(),
             Some(actual.as_str())
@@ -704,5 +770,128 @@ mod tests {
             fs::read(install_dir.join(bin)).expect("restored v3"),
             b"good-v3"
         );
+    }
+
+    #[test]
+    fn sha256sums_rejects_conflicting_duplicate_entries() {
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let conflict = format!("{a}  reach.zip\n{b}  reach.zip\n");
+        let err = archive::parse_sha256sums(&conflict).expect_err("must reject conflicting digest");
+        assert!(err.to_string().to_ascii_lowercase().contains("conflicting"));
+
+        let same = format!("{a}  reach.zip\n{a}  reach.zip\n");
+        let parsed = archive::parse_sha256sums(&same).expect("identical duplicates allowed");
+        assert_eq!(
+            archive::lookup_sha256_for_asset(&parsed, "reach.zip").as_deref(),
+            Some(a.as_str())
+        );
+    }
+
+    #[test]
+    fn github_repo_tag_and_download_url_validation() {
+        assert!(archive::validate_github_repo("Teens-in-Times/reach-mcp").is_ok());
+        assert!(archive::validate_github_repo("bad/repo/extra").is_err());
+        assert!(archive::validate_github_repo("../evil/repo").is_err());
+        assert!(archive::validate_github_repo("owner/repo?foo=bar").is_err());
+
+        assert!(archive::validate_release_tag("v4.0.0-rc.1").is_ok());
+        assert!(archive::validate_release_tag("v4.0.0/../evil").is_err());
+        assert!(archive::validate_release_tag("").is_err());
+
+        assert!(
+            archive::validate_https_download_url(
+                "https://github.com/owner/repo/releases/download/v4.0.0/reach.zip"
+            )
+            .is_ok()
+        );
+        assert!(
+            archive::validate_https_download_url("http://github.com/owner/repo/reach.zip").is_err()
+        );
+        assert!(
+            archive::validate_https_download_url(
+                "https://github.com/owner/repo/reach.zip\n--output"
+            )
+            .is_err()
+        );
+    }
+
+    fn make_tar_header(name: &str, typeflag: u8, size: usize) -> [u8; 512] {
+        let mut h = [0u8; 512];
+        let nb = name.as_bytes();
+        let copy_len = nb.len().min(100);
+        h[..copy_len].copy_from_slice(&nb[..copy_len]);
+        let size_oct = format!("{size:011o}");
+        h[124..135].copy_from_slice(size_oct.as_bytes());
+        h[156] = typeflag;
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[148..156].fill(b' ');
+        let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+        let cksum = format!("{sum:06o}\0 ");
+        h[148..156].copy_from_slice(cksum.as_bytes());
+        h
+    }
+
+    fn push_tar_entry(raw: &mut Vec<u8>, name: &str, typeflag: u8, data: &[u8]) {
+        raw.extend_from_slice(&make_tar_header(name, typeflag, data.len()));
+        raw.extend_from_slice(data);
+        let rem = data.len() % 512;
+        if rem != 0 {
+            raw.resize(raw.len() + (512 - rem), 0);
+        }
+    }
+
+    #[test]
+    fn tar_gz_supports_pax_and_gnu_longname_and_rejects_fifo() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write as _;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let long_path = format!(
+            "reach-v4.0.0/{}/bin/reach",
+            "deep_nested_segment_0123456789".repeat(4)
+        );
+        let pax_record = format!("path={long_path}\n");
+        let pax_len = pax_record.len() + format!("{}", pax_record.len() + 4).len() + 1;
+        let pax_payload = format!("{pax_len} {pax_record}");
+        assert_eq!(pax_payload.len(), pax_len);
+
+        let mut tar_bytes = Vec::new();
+        push_tar_entry(
+            &mut tar_bytes,
+            "PaxHeaders/entry",
+            b'x',
+            pax_payload.as_bytes(),
+        );
+        push_tar_entry(&mut tar_bytes, "truncated", b'0', b"pax-binary");
+        let gnu_name = format!("{}/helper.txt\0", "gnu_long_dir_0123456789".repeat(5));
+        push_tar_entry(&mut tar_bytes, "././@LongLink", b'L', gnu_name.as_bytes());
+        push_tar_entry(&mut tar_bytes, "short", b'0', b"gnu-data");
+        tar_bytes.resize(tar_bytes.len() + 1024, 0);
+
+        let tgz = tmp.path().join("long.tar.gz");
+        let mut enc = GzEncoder::new(fs::File::create(&tgz).unwrap(), Compression::default());
+        enc.write_all(&tar_bytes).unwrap();
+        enc.finish().unwrap();
+
+        let out = tmp.path().join("out");
+        fs::create_dir_all(&out).unwrap();
+        archive::extract_release_archive(&tgz, &out).expect("extract PAX/GNU longname tar.gz");
+        assert_eq!(fs::read(out.join(&long_path)).unwrap(), b"pax-binary");
+        assert_eq!(
+            fs::read(out.join(gnu_name.trim_end_matches('\0'))).unwrap(),
+            b"gnu-data"
+        );
+
+        // FIFO entry must be rejected fail-closed.
+        let mut fifo_tar = Vec::new();
+        push_tar_entry(&mut fifo_tar, "bad.fifo", b'6', &[]);
+        fifo_tar.resize(fifo_tar.len() + 1024, 0);
+        let fifo_tgz = tmp.path().join("fifo.tar.gz");
+        let mut enc2 = GzEncoder::new(fs::File::create(&fifo_tgz).unwrap(), Compression::default());
+        enc2.write_all(&fifo_tar).unwrap();
+        enc2.finish().unwrap();
+        let err = archive::extract_release_archive(&fifo_tgz, &out).expect_err("must reject FIFO");
+        assert!(err.to_string().contains("special device/FIFO"));
     }
 }

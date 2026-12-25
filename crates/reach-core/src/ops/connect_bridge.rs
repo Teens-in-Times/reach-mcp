@@ -188,9 +188,22 @@ pub fn connect_status(home: &ReachHome) -> ConnectBridgeStatus {
     }
 
     // Fallback: inspect snapshot file directly when binary is unavailable or unconfigured.
-    let status = std::fs::read(home.connect_status_file())
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    let status = (|| {
+        use std::io::Read as _;
+        const MAX_STATUS_BYTES: u64 = 64 * 1024;
+        let path = home.connect_status_file();
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_STATUS_BYTES {
+            return None;
+        }
+        let file = std::fs::File::open(&path).ok()?;
+        let mut buf = Vec::new();
+        file.take(MAX_STATUS_BYTES + 1).read_to_end(&mut buf).ok()?;
+        if (buf.len() as u64) > MAX_STATUS_BYTES {
+            return None;
+        }
+        serde_json::from_slice::<serde_json::Value>(&buf).ok()
+    })();
     let pid = std::fs::read_to_string(home.connect_pid_file())
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok());

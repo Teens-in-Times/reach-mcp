@@ -235,9 +235,40 @@ fn run_init(home: &ReachHome, config_path: &PathBuf, kind: InitKind, force: bool
     }
     let cfg = starter_config(kind);
     cfg.validate()?;
+    if let Ok(meta) = std::fs::symlink_metadata(config_path) {
+        ensure!(
+            !meta.file_type().is_symlink(),
+            "refusing to overwrite symlink {}",
+            config_path.display()
+        );
+    }
     let json = serde_json::to_string_pretty(&cfg)?;
-    std::fs::write(config_path, format!("{json}\n"))
-        .with_context(|| format!("failed to write {}", config_path.display()))?;
+    let parent = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let tmp_path = parent.join(format!(".connect.json.tmp.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_path);
+    let write_res = (|| -> Result<()> {
+        use std::io::Write as _;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(format!("{json}\n").as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp_path, config_path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("failed to write {}", config_path.display()));
+    }
     println!(
         "Initialized starter connect config at {}",
         config_path.display()
@@ -480,6 +511,28 @@ mod tests {
             // With --force succeeds
             run_init(&home, &cfg_path, kind, true).unwrap();
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_init_writes_0600_and_refuses_symlink() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir =
+            std::env::temp_dir().join(format!("reach-connect-init-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = ReachHome::new(dir.clone());
+        let cfg_path = home.connect_config_file();
+        run_init(&home, &cfg_path, InitKind::Ssh, false).expect("init ssh");
+        let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let target = dir.join("other.json");
+        std::fs::write(&target, b"{}").unwrap();
+        let sym_path = dir.join("sym-connect.json");
+        std::os::unix::fs::symlink(&target, &sym_path).unwrap();
+        let err = run_init(&home, &sym_path, InitKind::Ssh, true).expect_err("must refuse symlink");
+        assert!(err.to_string().contains("symlink"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

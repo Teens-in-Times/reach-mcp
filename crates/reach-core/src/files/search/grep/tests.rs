@@ -28,6 +28,7 @@ fn grep_with_context_flushes_pending_matches_when_global_max_hit() {
             ..crate::config::AdvancedConfig::default()
         },
         home_dir: (state.path().to_path_buf()).clone(),
+        config_file: Default::default(),
         auth_file: auth,
         state_dir: state.path().to_path_buf(),
         tickets_file: (state.path().to_path_buf()).join("login-tickets.json"),
@@ -93,6 +94,7 @@ fn grep_char_class_range_spanning_newline_has_no_false_positive() {
             ..crate::config::AdvancedConfig::default()
         },
         home_dir: (state.path().to_path_buf()).clone(),
+        config_file: Default::default(),
         auth_file: auth,
         state_dir: state.path().to_path_buf(),
         tickets_file: (state.path().to_path_buf()).join("login-tickets.json"),
@@ -148,6 +150,7 @@ fn grep_include_symbols_respects_byte_budget() {
             ..crate::config::AdvancedConfig::default()
         },
         home_dir: (state.path().to_path_buf()).clone(),
+        config_file: Default::default(),
         auth_file: auth,
         state_dir: state.path().to_path_buf(),
         tickets_file: (state.path().to_path_buf()).join("login-tickets.json"),

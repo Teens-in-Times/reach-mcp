@@ -47,6 +47,7 @@ export function openEndpointModal(index, existing, onSaveEndpoint) {
       "field",
       el("label", {}, label),
       el("input", {
+        name: key,
         type,
         value: draft[key] ?? "",
         placeholder,
@@ -62,6 +63,7 @@ export function openEndpointModal(index, existing, onSaveEndpoint) {
     const kindSelect = el(
       "select",
       {
+        name: "kind",
         onChange: (e) => {
           draft = defaultEndpointTemplate(e.target.value);
           renderFields();
@@ -74,7 +76,8 @@ export function openEndpointModal(index, existing, onSaveEndpoint) {
       el("div", "field", el("label", {}, "端点类型 (kind)"), kindSelect),
       fieldInput("名称 (name)", "name", "text", "primary-ssh"),
     ];
-    const advFields = [fieldInput("覆盖目标地址 (target，可选)", "target", "text", "127.0.0.1:42373")];
+    // ProxyEndpointConfig rejects `target` under #[serde(deny_unknown_fields)].
+    const advFields = draft.kind === "proxy" ? [] : [fieldInput("覆盖目标地址 (target，可选)", "target", "text", "127.0.0.1:42373")];
 
     if (draft.kind === "ssh") {
       coreFields.push(
@@ -91,7 +94,10 @@ export function openEndpointModal(index, existing, onSaveEndpoint) {
         fieldInput("私钥路径 (key)", "key"),
         fieldInput("mTLS 模式 (off / optional / required)", "mtls"),
       );
-      advFields.push(fieldInput("客户端 CA (client_ca，可选)", "client_ca"));
+      advFields.push(
+        fieldInput("客户端 CA (client_ca，可选)", "client_ca"),
+        fieldInput("客户端 SPKI Pin (pinned_spki_sha256，可选)", "pinned_spki_sha256"),
+      );
     } else if (draft.kind === "relay") {
       coreFields.push(
         fieldInput("中继主机 (relay_host)", "relay_host"),
@@ -99,6 +105,7 @@ export function openEndpointModal(index, existing, onSaveEndpoint) {
         fieldInput("控制面 SNI (control_sni)", "control_sni"),
         fieldInput("节点 ID (node_id)", "node_id"),
         fieldInput("SNI 标签 (sni_label)", "sni_label"),
+        fieldInput("认证方式 (ed25519 / hmac-sha256)", "auth"),
         fieldInput("密钥路径 (key_file)", "key_file"),
         fieldInput("TLS 证书 (tls_cert)", "tls_cert"),
         fieldInput("TLS 私钥 (tls_key)", "tls_key"),
@@ -106,6 +113,10 @@ export function openEndpointModal(index, existing, onSaveEndpoint) {
       advFields.push(
         fieldInput("传输协议 (wss / tls)", "transport"),
         fieldInput("中继 SPKI Pin (relay_spki_sha256)", "relay_spki_sha256"),
+        fieldInput("中继 CA (relay_ca，可选)", "relay_ca"),
+        fieldInput("mTLS 模式 (off / optional / required)", "mtls"),
+        fieldInput("客户端 CA (client_ca，可选)", "client_ca"),
+        fieldInput("客户端 SPKI Pin (pinned_spki_sha256，可选)", "pinned_spki_sha256"),
         fieldInput("出站代理 (proxy，可选)", "proxy"),
       );
     } else if (draft.kind === "proxy") {
@@ -116,7 +127,11 @@ export function openEndpointModal(index, existing, onSaveEndpoint) {
         fieldInput("目标 SNI (sni)", "sni"),
         fieldInput("主机 SPKI Pin (pinned_spki_sha256)", "pinned_spki_sha256"),
       );
-      advFields.push(fieldInput("出站代理 (proxy，可选)", "proxy"));
+      advFields.push(
+        fieldInput("客户端证书 (client_cert，可选)", "client_cert"),
+        fieldInput("客户端私钥 (client_key，可选)", "client_key"),
+        fieldInput("出站代理 (proxy，可选)", "proxy"),
+      );
     }
 
     const advAccordion = el(
@@ -142,6 +157,7 @@ export function openEndpointModal(index, existing, onSaveEndpoint) {
     e.preventDefault();
     const cleaned = {};
     for (const [k, v] of Object.entries(draft)) {
+      if (draft.kind === "proxy" && k === "target") continue;
       if (v !== "" && v !== undefined && v !== null) cleaned[k] = v;
     }
     onSaveEndpoint(index, cleaned);

@@ -441,22 +441,42 @@ pub fn spawn_detached_with_stdio<S: AsRef<OsStr>>(
 
     let startup = startup_info_ex(&attrs, inherited);
 
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    const ERROR_ACCESS_DENIED: i32 = 5;
     let mut info: PROCESS_INFORMATION = unsafe { mem::zeroed() };
-    let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | EXTENDED_STARTUPINFO_PRESENT;
-    let spawned = unsafe {
+    let base_flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | EXTENDED_STARTUPINFO_PRESENT;
+    let mut spawned = unsafe {
         CreateProcessW(
             exe_wide.as_ptr(),
             command_line.as_mut_ptr(),
             ptr::null(),
             ptr::null(),
             1,
-            flags,
+            base_flags | CREATE_BREAKAWAY_FROM_JOB,
             ptr::null(),
             ptr::null(),
             &startup.StartupInfo,
             &mut info,
         )
     };
+    if spawned == 0 && io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED) {
+        // Parent Job Object disallows breakaway; fall back cleanly without CREATE_BREAKAWAY_FROM_JOB.
+        let mut retry_cmd = command_line.clone();
+        spawned = unsafe {
+            CreateProcessW(
+                exe_wide.as_ptr(),
+                retry_cmd.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                1,
+                base_flags,
+                ptr::null(),
+                ptr::null(),
+                &startup.StartupInfo,
+                &mut info,
+            )
+        };
+    }
     if spawned == 0 {
         anyhow::bail!("CreateProcessW: {}", io::Error::last_os_error());
     }

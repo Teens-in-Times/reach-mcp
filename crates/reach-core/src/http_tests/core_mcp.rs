@@ -570,6 +570,7 @@ async fn restricted_credential_cwd_outside_root_and_protected_is_denied_over_htt
             ..crate::config::AdvancedConfig::default()
         },
         home_dir: (root.path().join("state")).clone(),
+        config_file: Default::default(),
         auth_file: auth.clone(),
         state_dir: root.path().join("state"),
         tickets_file: (root.path().join("state")).join("login-tickets.json"),

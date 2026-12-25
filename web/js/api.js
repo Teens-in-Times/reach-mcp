@@ -66,12 +66,14 @@ export async function loginWithTicket(ticket, fetchFn = globalThis.fetch) {
     { method: "POST", body: { ticket } },
     fetchFn,
   );
+  store.authEpoch += 1;
   saveStoredSession(data.session || "");
   store.csrf = data.csrf || "";
   return data;
 }
 
 export async function logoutSession(fetchFn = globalThis.fetch) {
+  store.authEpoch += 1;
   try {
     await apiRequest("/api/logout", { method: "POST", body: {} }, fetchFn);
   } finally {
@@ -87,7 +89,12 @@ export async function triggerCoreRestartAndWait(
 ) {
   store.restarting = true;
   if (onProgress) onProgress("正在发送重启指令...");
-  await apiRequest("/api/service/restart", { method: "POST", body: {} }, fetchFn);
+  try {
+    await apiRequest("/api/service/restart", { method: "POST", body: {} }, fetchFn);
+  } catch (err) {
+    store.restarting = false;
+    throw err;
+  }
   if (onProgress) onProgress("正在等待 Reach Core 重新上线...");
 
   for (let i = 0; i < maxAttempts; i += 1) {

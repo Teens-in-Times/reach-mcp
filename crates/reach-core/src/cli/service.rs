@@ -45,6 +45,54 @@ pub(crate) fn escape_xml(input: &str) -> String {
     out
 }
 
+/// Quote a single Windows CommandLineToArgvW argument, doubling backslashes before quotes
+/// and trailing backslashes before the closing quote (e.g. `C:\Reach\` -> `"C:\Reach\\"`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn quote_windows_arg(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in s.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// Escape an argument for a systemd `ExecStart=` / `ExecStop=` quoted string.
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
+fn escape_systemd_arg(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\r' | '\n' | '\0' => {}
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '%' => out.push_str("%%"),
+            '$' => out.push_str("$$"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Generate Windows Task Scheduler XML for `reach --home <HOME> up` (user-level, no UAC).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn render_windows_core_task_xml(
@@ -54,7 +102,7 @@ pub(crate) fn render_windows_core_task_xml(
 ) -> String {
     let user = escape_xml(user_id);
     let exe = escape_xml(exe_path);
-    let args = escape_xml(&format!("--home \"{home_dir}\" up"));
+    let args = escape_xml(&format!("--home {} up", quote_windows_arg(home_dir)));
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -110,7 +158,7 @@ pub(crate) fn render_windows_tray_task_xml(
 ) -> String {
     let user = escape_xml(user_id);
     let exe = escape_xml(exe_path);
-    let args = escape_xml(&format!("--home \"{home_dir}\" tray"));
+    let args = escape_xml(&format!("--home {} tray", quote_windows_arg(home_dir)));
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -175,6 +223,8 @@ pub(crate) fn render_windows_install_tasks(
 /// Generate a Linux `systemd --user` service unit for `reach`.
 #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 pub(crate) fn render_systemd_user_unit(exe_path: &str, home_dir: &str) -> String {
+    let exe = escape_systemd_arg(exe_path);
+    let home = escape_systemd_arg(home_dir);
     format!(
         "[Unit]\n\
          Description=Reach MCP Core Service\n\
@@ -182,8 +232,8 @@ pub(crate) fn render_systemd_user_unit(exe_path: &str, home_dir: &str) -> String
          \n\
          [Service]\n\
          Type=simple\n\
-         ExecStart=\"{exe_path}\" --home \"{home_dir}\" up --foreground\n\
-         ExecStop=\"{exe_path}\" --home \"{home_dir}\" down\n\
+         ExecStart=\"{exe}\" --home \"{home}\" up --foreground\n\
+         ExecStop=\"{exe}\" --home \"{home}\" down\n\
          Restart=on-failure\n\
          RestartSec=5\n\
          \n\
@@ -421,6 +471,7 @@ fn install_service(home: &ReachHome, no_tray: bool) -> Result<()> {
 
 fn uninstall_service(home: &ReachHome) -> Result<()> {
     let _ = cmd_down(home, false);
+    super::tray::signal_tray_exit(home);
     #[cfg(windows)]
     {
         for task in [WINDOWS_CORE_TASK, WINDOWS_TRAY_TASK] {
@@ -500,6 +551,7 @@ fn start_service() -> Result<()> {
 fn stop_service(home: &ReachHome) -> Result<()> {
     // Always attempt graceful `reach down` first before falling back to OS service stop.
     let _ = cmd_down(home, false);
+    super::tray::signal_tray_exit(home);
     #[cfg(windows)]
     {
         if windows_task_exists(WINDOWS_CORE_TASK) {
@@ -584,5 +636,30 @@ mod tests {
             render_windows_install_tasks(r"PC\alice", r"C:\Reach\reach.exe", r"C:\Reach", true);
         assert_eq!(without_tray.len(), 1);
         assert_eq!(without_tray[0].0, WINDOWS_CORE_TASK);
+    }
+
+    #[test]
+    fn windows_task_xml_escapes_trailing_backslash_and_quotes() {
+        let xml = render_windows_core_task_xml(
+            "DOMAIN\\Alice",
+            r#"C:\Program Files\Reach\reach.exe"#,
+            r#"C:\Users\Alice\Reach\"#,
+        );
+        assert!(xml.contains(r#"&quot;C:\Users\Alice\Reach\\&quot;"#));
+        let tray_xml = render_windows_tray_task_xml(
+            "DOMAIN\\Alice",
+            r#"C:\Program Files\Reach\reach.exe"#,
+            r#"C:\Users\Alice\Reach\"#,
+        );
+        assert!(tray_xml.contains(r#"&quot;C:\Users\Alice\Reach\\&quot;"#));
+    }
+
+    #[test]
+    fn systemd_user_unit_escapes_specifiers_dollars_and_quotes() {
+        let unit = render_systemd_user_unit(
+            "/opt/reach bin/reach",
+            r#"/home/alice/my "reach" %h $HOME\dir"#,
+        );
+        assert!(unit.contains(r#"ExecStart="/opt/reach bin/reach" --home "/home/alice/my \"reach\" %%h $$HOME\\dir" up --foreground"#));
     }
 }

@@ -448,6 +448,7 @@ mod tests {
                 ..crate::config::AdvancedConfig::default()
             },
             home_dir: (state.path().to_path_buf()).clone(),
+            config_file: Default::default(),
             auth_file: auth,
             state_dir: state.path().to_path_buf(),
             tickets_file: (state.path().to_path_buf()).join("login-tickets.json"),
@@ -514,6 +515,7 @@ mod tests {
                 ..crate::config::AdvancedConfig::default()
             },
             home_dir: (state.path().to_path_buf()).clone(),
+            config_file: Default::default(),
             auth_file: auth,
             state_dir: state.path().to_path_buf(),
             tickets_file: (state.path().to_path_buf()).join("login-tickets.json"),

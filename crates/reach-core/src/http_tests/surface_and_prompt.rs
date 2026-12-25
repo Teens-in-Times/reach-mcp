@@ -52,6 +52,7 @@ async fn default_cwd_preference_matches_initialize_info_and_relative_read() {
                 ..crate::config::AdvancedConfig::default()
             },
             home_dir: (case_dir.path().join("state")).clone(),
+            config_file: Default::default(),
             auth_file: auth,
             state_dir: case_dir.path().join("state"),
             tickets_file: (case_dir.path().join("state")).join("login-tickets.json"),
@@ -303,6 +304,7 @@ async fn http_per_client_prompt_mode_routing_precedence_and_validation() {
             ..crate::config::AdvancedConfig::default()
         },
         home_dir: (dir.path().join("state")).clone(),
+        config_file: Default::default(),
         auth_file: auth,
         state_dir: dir.path().join("state"),
         tickets_file: (dir.path().join("state")).join("login-tickets.json"),
@@ -549,6 +551,7 @@ async fn http_tool_surface_precedence_isolation_and_readonly_sandbox_enforcement
             ..crate::config::AdvancedConfig::default()
         },
         home_dir: (state_dir).clone(),
+        config_file: Default::default(),
         auth_file,
         tickets_file: state_dir.join("login-tickets.json"),
         state_dir,

@@ -25,6 +25,7 @@ pub async fn run() -> Result<()> {
             with_connect,
         } => lifecycle::cmd_init(lifecycle::InitOptions {
             cli_home: args.home,
+            cli_config: args.config,
             cwd,
             listen,
             admin_listen,

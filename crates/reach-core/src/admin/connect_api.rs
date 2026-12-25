@@ -3,9 +3,14 @@
 use super::{Admin, ApiError, ApiResult, audit, connect_status, fail, internal};
 use crate::{config::ReachHome, ops::connect_bridge};
 use axum::{Json, extract::State, http::StatusCode};
+use fs2::FileExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{fs, io::Write as _, path::Path};
+use std::{
+    fs::{self, OpenOptions},
+    io::Write as _,
+    path::Path,
+};
 
 const MAX_CONNECT_CONFIG_BYTES: u64 = 64 * 1024;
 const DEFAULT_SELF_SIGNED_DAYS: u32 = 3650;
@@ -30,7 +35,8 @@ pub(super) async fn get_connect_config(State(admin): State<Admin>) -> ApiResult 
     let payload = tokio::task::spawn_blocking(move || {
         let binary_available = connect_bridge::locate_connect_bin().is_some();
         let path = home.connect_config_file();
-        let config_exists = path.is_file();
+        let config_exists =
+            fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
         let config = read_connect_config_json(&path);
         let status = connect_status::read_connect_status(&cfg);
         let bridge = connect_bridge::connect_status(&home);
@@ -77,7 +83,23 @@ fn save_connect_config_atomic(
         ));
     }
 
-    // Write candidate to temp file in state/ and validate via `reach-connect check --config <tmp>`.
+    let lock_path = home.root().join("connect.json.lock");
+    if fs::symlink_metadata(&lock_path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "Refusing symlinked connect.json.lock",
+        ));
+    }
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(internal)?;
+    lock_file.lock_exclusive().map_err(internal)?;
+
+    // Write candidate to temp file in state/, close handle before spawning reach-connect (Windows-safe).
     let mut check_tmp = tempfile::NamedTempFile::new_in(home.state_dir()).map_err(internal)?;
     #[cfg(unix)]
     {
@@ -89,18 +111,40 @@ fn save_connect_config_atomic(
     check_tmp.write_all(&pretty).map_err(internal)?;
     check_tmp.write_all(b"\n").map_err(internal)?;
     check_tmp.as_file().sync_all().map_err(internal)?;
+    let check_path = check_tmp.into_temp_path();
 
-    let check_out = connect_bridge::connect_check_file(check_tmp.path()).map_err(|e| {
+    let check_out = connect_bridge::connect_check_file(&check_path).map_err(|e| {
         fail(
             StatusCode::BAD_REQUEST,
             &format!("connect.json validation failed: {e}"),
         )
     })?;
+    drop(check_path);
 
-    // Validation succeeded: back up existing connect.json -> connect.json.bak and replace atomically.
+    // Validation succeeded: refuse symlinks on connect.json / connect.json.bak and replace atomically.
     let target = home.connect_config_file();
-    if target.is_file() {
-        fs::copy(&target, home.connect_backup_file()).map_err(internal)?;
+    let backup = home.connect_backup_file();
+    if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink())
+        || fs::symlink_metadata(&backup).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "Refusing symlinked connect.json or connect.json.bak",
+        ));
+    }
+    if fs::symlink_metadata(&target).is_ok_and(|m| m.is_file()) {
+        let prev = fs::read(&target).map_err(internal)?;
+        let mut bak_tmp = tempfile::NamedTempFile::new_in(home.root()).map_err(internal)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = bak_tmp
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        bak_tmp.write_all(&prev).map_err(internal)?;
+        bak_tmp.as_file().sync_all().map_err(internal)?;
+        bak_tmp.persist(&backup).map_err(|e| internal(e.error))?;
     }
     let mut dest_tmp = tempfile::NamedTempFile::new_in(home.root()).map_err(internal)?;
     #[cfg(unix)]
@@ -212,6 +256,10 @@ pub(super) struct KeygenRequest {
 pub(super) fn is_valid_key_slug(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 48
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')

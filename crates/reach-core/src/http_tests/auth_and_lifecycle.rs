@@ -653,6 +653,7 @@ async fn stateless_mcp_sets_connection_close_only_for_http11_when_ssh_or_remote(
             ..crate::config::AdvancedConfig::default()
         },
         home_dir: (root.path().join("state")).clone(),
+        config_file: Default::default(),
         auth_file: auth,
         state_dir: root.path().join("state"),
         tickets_file: (root.path().join("state")).join("login-tickets.json"),
@@ -796,6 +797,7 @@ async fn allowed_hosts_permits_configured_hosts_and_blocks_unauthorized_or_malfo
             ..crate::config::AdvancedConfig::default()
         },
         home_dir: (root.path().join("state")).clone(),
+        config_file: Default::default(),
         auth_file: auth,
         state_dir: root.path().join("state"),
         tickets_file: (root.path().join("state")).join("login-tickets.json"),

@@ -514,6 +514,7 @@ fn v072_search_read_edit_cache_and_batch_fixes() {
             ..crate::config::AdvancedConfig::default()
         },
         home_dir: (d.path().join("state")).clone(),
+        config_file: Default::default(),
         auth_file: d.path().join("auth.json"),
         state_dir: d.path().join("state"),
         tickets_file: (d.path().join("state")).join("login-tickets.json"),

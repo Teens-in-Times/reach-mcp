@@ -537,6 +537,7 @@ mod tests {
                 ..crate::config::AdvancedConfig::default()
             },
             home_dir: (dir.path().join("state")).clone(),
+            config_file: Default::default(),
             auth_file: auth_file.clone(),
             state_dir: dir.path().join("state"),
             tickets_file: (dir.path().join("state")).join("login-tickets.json"),

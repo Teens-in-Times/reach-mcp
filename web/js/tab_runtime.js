@@ -73,24 +73,33 @@ function buildTasksTable(tasks, onCancel) {
   );
 }
 
-export function renderRuntimeTab(actions = {}) {
+export function renderRuntimeTab(actions = {}, { fromPoll = false } = {}) {
   const root = $("panel-runtime");
   if (!root) return;
   const st = store.state || {};
   const logState = store.logs;
 
+  // On 5s poll ticks, update only live terminal/task tables so log filter focus and viewport scroll stay intact.
+  if (fromPoll && $("runtime-terminals-wrap") && $("runtime-tasks-wrap")) {
+    if ($("runtime-terminals-pill")) $("runtime-terminals-pill").textContent = `活跃 ${st.active_terminals ?? 0}`;
+    if ($("runtime-tasks-pill")) $("runtime-tasks-pill").textContent = `活跃 ${st.active_tasks ?? 0}`;
+    $("runtime-terminals-wrap").replaceChildren(buildTerminalsTable(st.terminals || [], actions.onCloseTerminal));
+    $("runtime-tasks-wrap").replaceChildren(buildTasksTable(st.tasks || [], actions.onCancelTask));
+    return;
+  }
+
   const terminalsCard = sectionCard(
     "持久进程 / 终端",
     "查看活跃与近期 PTY / 管道子进程，必要时立即终止进程树。",
-    [el("span", "pill", `活跃 ${st.active_terminals ?? 0}`)],
-    [buildTerminalsTable(st.terminals || [], actions.onCloseTerminal)],
+    [el("span", { id: "runtime-terminals-pill", class: "pill" }, `活跃 ${st.active_terminals ?? 0}`)],
+    [el("div", { id: "runtime-terminals-wrap" }, buildTerminalsTable(st.terminals || [], actions.onCloseTerminal))],
   );
 
   const tasksCard = sectionCard(
     "活跃与近期任务",
     "仅展示任务元数据与状态，不暴露命令正文或文件内容。",
-    [el("span", "pill", `活跃 ${st.active_tasks ?? 0}`)],
-    [buildTasksTable(st.tasks || [], actions.onCancelTask)],
+    [el("span", { id: "runtime-tasks-pill", class: "pill" }, `活跃 ${st.active_tasks ?? 0}`)],
+    [el("div", { id: "runtime-tasks-wrap" }, buildTasksTable(st.tasks || [], actions.onCancelTask))],
   );
 
   const targetBtns = LOG_TARGETS.map((item) =>

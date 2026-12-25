@@ -101,6 +101,7 @@ async fn http_default_cwd_four_tier_precedence_and_auto_inherit_fallback() {
             ..crate::config::AdvancedConfig::default()
         },
         home_dir: (state_dir).clone(),
+        config_file: Default::default(),
         auth_file,
         tickets_file: state_dir.join("login-tickets.json"),
         state_dir,
@@ -259,6 +260,7 @@ async fn http_default_cwd_percent_encoding_and_400_validation() {
             ..crate::config::AdvancedConfig::default()
         },
         home_dir: (state_dir).clone(),
+        config_file: Default::default(),
         auth_file,
         tickets_file: state_dir.join("login-tickets.json"),
         state_dir,
@@ -433,6 +435,7 @@ async fn http_default_cwd_fail_closed_and_zero_path_leakage() {
             ..crate::config::AdvancedConfig::default()
         },
         home_dir: (state_dir).clone(),
+        config_file: Default::default(),
         auth_file,
         tickets_file: state_dir.join("login-tickets.json"),
         state_dir,
@@ -593,6 +596,7 @@ async fn http_default_cwd_multi_client_isolation_and_exec_nested_consistency() {
             ..crate::config::AdvancedConfig::default()
         },
         home_dir: (state_dir).clone(),
+        config_file: Default::default(),
         auth_file,
         tickets_file: state_dir.join("login-tickets.json"),
         state_dir,

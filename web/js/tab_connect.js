@@ -130,7 +130,7 @@ function buildKeygenSection(actions, binAvail) {
       el(
         "div",
         "form-grid",
-        el("div", "field", el("label", { for: "keygen-name" }, "名称标识 ([a-zA-Z0-9_-]{1,48})"), nameInput),
+        el("div", "field", el("label", { for: "keygen-name" }, "名称标识 ([a-zA-Z0-9][a-zA-Z0-9_-]{0,47})"), nameInput),
         sanWrap,
         daysWrap,
         el("div", "field", el("label", "checkbox-row", forceInput, el("span", {}, "允许覆盖已有同名文件 (force)"))),
@@ -141,12 +141,19 @@ function buildKeygenSection(actions, binAvail) {
   );
 }
 
-export function renderConnectTab(actions = {}) {
+export function renderConnectTab(actions = {}, { fromPoll = false } = {}) {
   const root = $("panel-connect");
   if (!root) return;
   const cd = store.connectData || {};
   const binAvail = Boolean(cd.binary_available ?? store.state?.connect_binary_available);
-  const snap = cd.status || store.state?.connect || null;
+  const snap = store.state?.connect || cd.status || null;
+
+  // On 5s poll ticks, update only the live status table in place so keygen inputs/results and accordions stay intact.
+  if (fromPoll && $("connect-status-table-wrap")) {
+    $("connect-status-table-wrap").replaceChildren(renderStatusTable(snap));
+    return;
+  }
+
   const cfg = cd.config || { target: store.state?.listen || "127.0.0.1:42373", endpoints: [] };
   const endpoints = Array.isArray(cfg.endpoints) ? cfg.endpoints : [];
 
@@ -158,7 +165,7 @@ export function renderConnectTab(actions = {}) {
       button("重启", "quiet", () => actions.onConnectAction?.("restart"), { disabled: !binAvail }),
       button("停止", "danger", () => actions.onConnectAction?.("stop"), { disabled: !binAvail }),
     ],
-    [renderStatusTable(snap)],
+    [el("div", { id: "connect-status-table-wrap" }, renderStatusTable(snap))],
   );
 
   const saveConfig = async (nextCfg) => {

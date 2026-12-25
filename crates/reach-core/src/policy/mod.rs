@@ -529,7 +529,7 @@ impl Policy {
                 Code::PermissionDenied,
                 "Path is outside granted workspaces or belongs to protected executor data",
                 format!(
-                    "Granted roots: [{granted}]. Use a path inside a granted root, or update path policy via Web UI / `reach token roots`."
+                    "Granted roots: [{granted}]. Use a path inside a granted root, or update path policy via Web UI / `reach token update`."
                 ),
             ));
         }

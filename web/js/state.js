@@ -20,6 +20,7 @@ export const TTL_PRESETS = [
 export const store = {
   session: "",
   csrf: "",
+  authEpoch: 0,
   activeTab: "overview",
   state: null,
   configData: null,

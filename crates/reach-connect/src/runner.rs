@@ -44,6 +44,11 @@ pub(crate) async fn run_endpoints(
     cfg: ConnectConfig,
     managed_home: Option<&ReachHome>,
 ) -> Result<()> {
+    let _lock_guard = match managed_home {
+        Some(home) => Some(DaemonLockGuard::acquire(home)?),
+        None => None,
+    };
+
     let stop = CancellationToken::new();
     let status_file = managed_home.map(ReachHome::connect_status_file);
     let mut registry = StatusRegistry::new(cfg.target.to_string());
@@ -103,11 +108,6 @@ pub(crate) async fn run_endpoints(
             }
         }
     }
-
-    let _lock_guard = match managed_home {
-        Some(home) => Some(DaemonLockGuard::acquire(home)?),
-        None => None,
-    };
 
     #[cfg(windows)]
     let shutdown_watcher = managed_home.map(|home| {

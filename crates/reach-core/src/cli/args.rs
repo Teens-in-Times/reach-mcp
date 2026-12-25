@@ -344,6 +344,7 @@ pub(crate) fn load_and_validate_config(
     let mut config: Config = serde_json::from_slice(&std::fs::read(&config_path)?)
         .with_context(|| format!("Invalid v4 config JSON in {}", config_path.display()))?;
     config.bind_home(&home);
+    config.config_file = config_path.clone();
     config.validate()?;
     Ok((home, config_path, config))
 }

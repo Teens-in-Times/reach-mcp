@@ -463,3 +463,146 @@ test("tabs, runtime log viewer, and all 7 v3.2/v3.3 telemetry metrics render wit
 
   assert.deepEqual(htmlSinks, []);
 });
+
+test("poll preservation: 5s polls update telemetry/status without clobbering form drafts, accordions, keygen, or log scroll", async () => {
+  globalThis.__REACH_TEST_MODE__ = true;
+  const { document, byId, htmlSinks } = createFakeDom();
+  globalThis.document = document;
+
+  const { store } = await importWebModule("state.js");
+  const { renderSettingsTab } = await importWebModule("tab_settings.js");
+  const { renderConnectTab } = await importWebModule("tab_connect.js");
+  const { renderRuntimeTab } = await importWebModule("tab_runtime.js");
+
+  store.state = {
+    listen: "127.0.0.1:42373",
+    connect_binary_available: true,
+    active_tasks: 1,
+    active_terminals: 1,
+    tasks: [{ id: "t1", kind: "shell", owner: "a", state: "running" }],
+    terminals: [{ id: "p_1", program: "bash", owner: "a", pty: true, state: "running", pid: 10 }],
+    connect: { endpoints: [{ name: "ep1", kind: "ssh", state: "connecting", reconnects: 0 }] },
+  };
+  store.configData = { home_dir: "/tmp/h", detected_shells: ["bash"], config: { listen: "127.0.0.1:42373", default_cwd: "/work", advanced: {} } };
+  store.connectData = { binary_available: true, config: { target: "127.0.0.1:42373", endpoints: [] }, status: store.state.connect };
+  store.logs = { target: "core", lines: 200, q: "warn", entries: ["line1", "line2"] };
+
+  // Tab 5: settings form draft + accordion preserved on poll
+  renderSettingsTab({});
+  const listenInput = byId.get("cfg-listen");
+  const accordion = byId.get("cfg-advanced-accordion");
+  listenInput.value = "127.0.0.1:49999";
+  accordion.open = true;
+  renderSettingsTab({}, { fromPoll: true });
+  assert.equal(byId.get("cfg-listen"), listenInput);
+  assert.equal(byId.get("cfg-listen").value, "127.0.0.1:49999");
+  assert.equal(byId.get("cfg-advanced-accordion").open, true);
+
+  // Tab 3: connect status updates in place without clobbering keygen inputs
+  renderConnectTab({});
+  const keygenName = byId.get("keygen-name");
+  keygenName.value = "my-node-draft";
+  store.state.connect = { endpoints: [{ name: "ep1", kind: "ssh", state: "connected", reconnects: 2 }] };
+  renderConnectTab({}, { fromPoll: true });
+  assert.equal(byId.get("keygen-name"), keygenName);
+  assert.equal(byId.get("keygen-name").value, "my-node-draft");
+  assert.ok(collectText(byId.get("connect-status-table-wrap")).includes("connected"));
+
+  // Tab 4: runtime tables update in place without clobbering log filter/scrollTop
+  renderRuntimeTab({});
+  const filterInput = byId.get("log-filter-input");
+  const viewport = byId.get("log-viewport");
+  filterInput.value = "custom-filter";
+  viewport.scrollTop = 95;
+  store.state.active_tasks = 2;
+  renderRuntimeTab({}, { fromPoll: true });
+  assert.equal(byId.get("log-filter-input"), filterInput);
+  assert.equal(byId.get("log-filter-input").value, "custom-filter");
+  assert.equal(byId.get("log-viewport").scrollTop, 95);
+  assert.equal(byId.get("runtime-tasks-pill").textContent, "活跃 2");
+
+  assert.deepEqual(htmlSinks, []);
+});
+
+test("schema & escaping regressions: proxy omits target, TOML escapes serverName, 0 preserved, null denied_paths safe", async () => {
+  globalThis.__REACH_TEST_MODE__ = true;
+  const { document, byId, htmlSinks } = createFakeDom();
+  globalThis.document = document;
+  // Pre-register policy dialog inputs
+  for (const id of ["policy-cred-id", "policy-path-mode", "policy-paths", "policy-paths-wrap", "policy-default-cwd", "policy-mode", "policy-surface"]) {
+    document.createElement("input").setAttribute("id", id);
+  }
+
+  const { generateMcpConfig } = await importWebModule("mcp_templates.js");
+  const { serializeConfigForm } = await importWebModule("tab_settings.js");
+  const { openPolicyDialog } = await importWebModule("tab_credentials.js");
+  const { openEndpointModal } = await importWebModule("connect_editor.js");
+
+  // Codex TOML escaping
+  const codex = generateMcpConfig("codex", { url: "http://127.0.0.1:42373/mcp", serverName: 'my.reach]\n[injected' });
+  const headerLine = codex.content.split("\n")[0];
+  assert.equal(headerLine, '[mcp_servers."my.reach]\\n[injected"]');
+
+  // Numeric 0 preserved in serializeConfigForm
+  const cfgZero = serializeConfigForm({ requests_per_minute: 0, default_max_output_tokens: 0, terminal_idle_s: 0, max_processes: 0 });
+  assert.equal(cfgZero.advanced.requests_per_minute, 0);
+  assert.equal(cfgZero.advanced.default_max_output_tokens, 0);
+  assert.equal(cfgZero.advanced.terminal_idle_s, 0);
+  assert.equal(cfgZero.advanced.max_processes, 0);
+
+  // openPolicyDialog handles null denied_paths without throwing
+  openPolicyDialog({ id: "cred-1", path_mode: "deny", denied_paths: null });
+  assert.equal(byId.get("policy-paths").value, "");
+
+  // proxy endpoint modal must never emit forbidden target field
+  let savedEp = null;
+  openEndpointModal(
+    -1,
+    { kind: "proxy", name: "p1", listen: "127.0.0.1:42375", relay_host: "r.example.com", relay_port: 443, sni: "n1.internal", pinned_spki_sha256: "abc", target: "127.0.0.1:42373" },
+    (_i, ep) => { savedEp = ep; },
+  );
+  byId.get("endpoint-form").onsubmit({ preventDefault() {} });
+  assert.equal("target" in savedEp, false);
+  assert.deepEqual(htmlSinks, []);
+});
+
+test("authEpoch & Core restart UX: stale poll ignored after logout and Core restart locks cleanly", async () => {
+  globalThis.__REACH_TEST_MODE__ = true;
+  const { document, byId } = createFakeDom();
+  globalThis.document = document;
+
+  const { store } = await importWebModule("state.js");
+  const { logoutSession } = await importWebModule("api.js");
+  const { loadState, handleCoreRestart } = await importWebModule("app.js");
+
+  // Stale loadState resolving after logout must not reopen workspace
+  store.session = "sess-1";
+  byId.get("locked").hidden = false;
+  byId.get("workspace").hidden = true;
+  let resolveFetch;
+  const pendingState = loadState({
+    fromPoll: true,
+    fetchFn: () => new Promise((r) => { resolveFetch = r; }),
+  });
+  await logoutSession(async () => ({ ok: true, json: async () => ({}) }));
+  resolveFetch({ ok: true, json: async () => ({ version: "4.0.0" }) });
+  await pendingState;
+  assert.equal(byId.get("workspace").hidden, true);
+  assert.equal(byId.get("locked").hidden, false);
+
+  // handleCoreRestart locks cleanly after /health returns 200 without spamming config errors
+  store.session = "sess-2";
+  store.csrf = "csrf-2";
+  await handleCoreRestart({
+    maxAttempts: 2,
+    delayMs: 1,
+    fetchFn: async (url) => {
+      if (url === "/api/service/restart") return { ok: true, json: async () => ({ status: "restarting" }) };
+      if (url === "/health") return { ok: true, json: async () => ({ status: "ok" }) };
+      throw new Error(`unexpected fetch ${url}`);
+    },
+  });
+  assert.equal(store.session, "");
+  assert.equal(byId.get("locked").hidden, false);
+  assert.ok(byId.get("login-message").textContent.includes("reach ui"));
+});

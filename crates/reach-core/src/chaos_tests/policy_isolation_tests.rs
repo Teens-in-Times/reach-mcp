@@ -50,6 +50,7 @@ pub(super) fn make_config(
             ..crate::config::AdvancedConfig::default()
         },
         home_dir: state_dir.clone(),
+        config_file: Default::default(),
         auth_file,
         state_dir,
         tickets_file: resolved_tickets,

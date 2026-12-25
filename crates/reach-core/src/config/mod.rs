@@ -13,7 +13,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::{
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::LazyLock,
 };
 
@@ -138,6 +138,7 @@ fn detect_windows_bash() -> Option<PathBuf> {
 static DETECTED_SHELLS: LazyLock<DetectedShells> = LazyLock::new(|| {
     #[cfg(windows)]
     {
+        use std::path::Path;
         let dummy = Path::new(".");
         let pwsh_path =
             crate::windows_pty::resolve_executable(Path::new("pwsh.exe"), dummy, None).ok();
@@ -222,6 +223,8 @@ pub struct Config {
     pub state_dir: PathBuf,
     #[serde(skip)]
     pub tickets_file: PathBuf,
+    #[serde(skip)]
+    pub config_file: PathBuf,
 }
 
 fn strip_ipv6_brackets(host: &str) -> &str {
@@ -253,6 +256,7 @@ impl Config {
             auth_file: PathBuf::new(),
             state_dir: PathBuf::new(),
             tickets_file: PathBuf::new(),
+            config_file: PathBuf::new(),
         };
         cfg.bind_home(home);
         cfg
@@ -264,6 +268,7 @@ impl Config {
         self.auth_file = home.credentials_file();
         self.state_dir = home.state_dir();
         self.tickets_file = home.login_tickets_file();
+        self.config_file = home.config_file();
     }
 
     pub fn with_home(mut self, home: &ReachHome) -> Self {

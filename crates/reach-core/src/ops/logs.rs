@@ -17,6 +17,29 @@ pub fn rotated_log_path(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        for attempt in 0..8u64 {
+            match fs::rename(src, dst) {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                    ) && attempt < 7 =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(50 * (attempt + 1)));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    fs::rename(src, dst)
+}
+
 /// Rotate `path` -> `path.1` when `path.len() >= max_bytes`, then open `path` with `append(true)`.
 ///
 /// Never truncates an existing log on startup so crash logs survive daemon restarts.
@@ -38,7 +61,7 @@ pub fn open_rotating_log_append(path: &Path, max_bytes: u64) -> Result<File> {
         if meta.is_file() && meta.len() >= max_bytes {
             let rotated = rotated_log_path(path);
             let _ = fs::remove_file(&rotated);
-            fs::rename(path, &rotated).with_context(|| {
+            rename_with_retry(path, &rotated).with_context(|| {
                 format!(
                     "Failed to rotate {} to {}",
                     path.display(),
@@ -56,6 +79,40 @@ pub fn open_rotating_log_append(path: &Path, max_bytes: u64) -> Result<File> {
     }
     opts.open(path)
         .with_context(|| format!("Failed to open log file {}", path.display()))
+}
+
+fn open_regular_log_no_symlink(path: &Path, lstat: &fs::Metadata) -> Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_ALL);
+    }
+    let file = opts
+        .open(path)
+        .with_context(|| format!("Failed to open log file {}", path.display()))?;
+    let fmeta = file.metadata()?;
+    ensure!(
+        !fmeta.file_type().is_symlink() && fmeta.is_file(),
+        "Refusing to read non-regular log file {}",
+        path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            fmeta.dev() == lstat.dev() && fmeta.ino() == lstat.ino(),
+            "Log file changed unexpectedly while opening {}",
+            path.display()
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = lstat;
+    Ok(file)
 }
 
 /// Read up to the last `max_lines` lines from the trailing `max_bytes` of `path`,
@@ -83,8 +140,7 @@ pub fn tail_log_file(
     if len == 0 {
         return Ok(Vec::new());
     }
-    let mut file =
-        File::open(path).with_context(|| format!("Failed to open log file {}", path.display()))?;
+    let mut file = open_regular_log_no_symlink(path, &meta)?;
     let start = len.saturating_sub(max_bytes as u64);
     if start > 0 {
         file.seek(SeekFrom::Start(start))?;
@@ -93,10 +149,17 @@ pub fn tail_log_file(
     file.take(max_bytes as u64).read_to_end(&mut buf)?;
 
     // When we sought into the middle of the file, drop the leading partial line.
+    // For single-line files larger than max_bytes (no '\n'), align past UTF-8 continuation bytes.
     let slice = if start > 0 {
         match buf.iter().position(|&b| b == b'\n') {
             Some(idx) => &buf[idx + 1..],
-            None => &buf[..],
+            None => {
+                let mut offset = 0;
+                while offset < buf.len() && (buf[offset] & 0b1100_0000) == 0b1000_0000 {
+                    offset += 1;
+                }
+                &buf[offset..]
+            }
         }
     } else {
         &buf[..]
@@ -190,5 +253,21 @@ mod tests {
         let bounded = tail_log_file(&log_path, 10, 30, None).expect("bounded");
         assert!(!bounded.is_empty());
         assert_eq!(bounded.last().map(String::as_str), Some("INFO line 20"));
+    }
+
+    #[test]
+    fn tail_log_file_aligns_utf8_boundary_for_huge_single_line() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let log_path = tmp.path().join("single.log");
+        // Each '中' is 3 UTF-8 bytes; seeking to max_bytes=10 lands mid-character.
+        let single_line = "中".repeat(50);
+        fs::write(&log_path, &single_line).expect("write single line");
+        let lines = tail_log_file(&log_path, 5, 10, None).expect("tail");
+        assert_eq!(lines.len(), 1);
+        assert!(
+            !lines[0].contains('\u{FFFD}'),
+            "must not emit UTF-8 replacement char on mid-char seek: {:?}",
+            lines[0]
+        );
     }
 }

@@ -49,6 +49,7 @@ fn test_policy(root: &Path) -> (tempfile::TempDir, Policy) {
             ..crate::config::AdvancedConfig::default()
         },
         home_dir: (state.path().to_path_buf()).clone(),
+        config_file: Default::default(),
         auth_file: auth,
         state_dir: state.path().to_path_buf(),
         tickets_file: (state.path().to_path_buf()).join("login-tickets.json"),
@@ -88,6 +89,7 @@ impl V8Env {
                 ..crate::config::AdvancedConfig::default()
             },
             home_dir: (dir.path().join("state")).clone(),
+            config_file: Default::default(),
             auth_file: auth_file.clone(),
             state_dir: dir.path().join("state"),
             tickets_file: (dir.path().join("state")).join("login-tickets.json"),

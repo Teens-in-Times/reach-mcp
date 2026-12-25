@@ -67,19 +67,24 @@ function showWorkspace() {
   if ($("logout")) $("logout").hidden = false;
 }
 
-async function loadState() {
+export async function loadState({ fromPoll = false, fetchFn = globalThis.fetch } = {}) {
+  const epoch = store.authEpoch;
   try {
-    store.state = await apiRequest("/api/state");
+    const data = await apiRequest("/api/state", {}, fetchFn);
+    if (epoch !== store.authEpoch) return;
+    store.state = data;
     showWorkspace();
     updateTabBadges();
     updateRestartBanner();
-    renderActiveTab();
+    renderActiveTab({ fromPoll });
   } catch (err) {
+    if (epoch !== store.authEpoch) return;
     if (err.status === 401) {
+      store.authEpoch += 1;
       saveStoredSession("");
       store.csrf = "";
       showLocked("登录已过期，请在本机重新运行 reach ui 获取新链接。");
-    } else {
+    } else if (!fromPoll) {
       showToast(err.message || "加载运行状态失败");
     }
   }
@@ -125,12 +130,15 @@ async function loadLogs() {
   }
 }
 
-async function handleCoreRestart() {
+export async function handleCoreRestart({ maxAttempts = 25, delayMs = 600, fetchFn = globalThis.fetch } = {}) {
   try {
-    await triggerCoreRestartAndWait({ onProgress: (msg) => showToast(msg) });
+    await triggerCoreRestartAndWait({ onProgress: (msg) => showToast(msg), maxAttempts, delayMs }, fetchFn);
+    store.authEpoch += 1;
+    saveStoredSession("");
+    store.csrf = "";
+    store.state = null;
     updateRestartBanner();
-    await loadState();
-    await loadConfigData();
+    showLocked("Reach Core 已重启上线。原内存会话已失效，请在本机重新运行 reach ui 或通过系统托盘打开控制中心。");
   } catch (err) {
     showToast(err.message || "重启失败");
   }
@@ -200,12 +208,12 @@ const actions = {
   },
 };
 
-function renderActiveTab() {
-  if (store.activeTab === "overview") renderOverviewTab(actions);
-  else if (store.activeTab === "credentials") renderCredentialsTab(actions);
-  else if (store.activeTab === "connect") renderConnectTab(actions);
-  else if (store.activeTab === "runtime") renderRuntimeTab(actions);
-  else if (store.activeTab === "settings") renderSettingsTab(actions);
+function renderActiveTab(opts = {}) {
+  if (store.activeTab === "overview") renderOverviewTab(actions, opts);
+  else if (store.activeTab === "credentials") renderCredentialsTab(actions, opts);
+  else if (store.activeTab === "connect") renderConnectTab(actions, opts);
+  else if (store.activeTab === "runtime") renderRuntimeTab(actions, opts);
+  else if (store.activeTab === "settings") renderSettingsTab(actions, opts);
 }
 
 export async function bootstrap() {
@@ -245,7 +253,7 @@ export async function bootstrap() {
   await loadState();
   globalThis.addEventListener?.("hashchange", () => selectTab(parseTabFromHash(globalThis.location?.hash), { updateHash: false }));
   store.pollTimer = setInterval(() => {
-    if (store.session && !store.restarting) void loadState();
+    if (store.session && !store.restarting) void loadState({ fromPoll: true });
   }, 5000);
 }
 

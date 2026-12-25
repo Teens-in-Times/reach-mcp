@@ -326,9 +326,23 @@ pub(crate) fn cmd_serve_background(
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
+    if !ready {
+        let tail = tail_log_file(&log_path, 20, 8192, None)
+            .unwrap_or_default()
+            .join("\n");
+        let detail = tail.trim();
+        anyhow::bail!(
+            "Reach PID {pid} did not become ready on {} within 5s{}",
+            config.listen,
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {detail}")
+            }
+        );
+    }
     println!(
-        "Reach started in background, PID {pid}{} (home: {}).",
-        if ready { " (listening)" } else { "" },
+        "Reach started in background, PID {pid} (listening) (home: {}).",
         home.root().display()
     );
     Ok(())

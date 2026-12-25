@@ -10,6 +10,7 @@ use crate::cli::{args::load_and_validate_config, serve::open_browser, status::cm
 use anyhow::{Context, Result, ensure};
 use reach_core::ReachHome;
 use std::{
+    collections::VecDeque,
     ffi::OsStr,
     os::windows::{ffi::OsStrExt, process::CommandExt},
     path::PathBuf,
@@ -60,16 +61,7 @@ fn wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
-fn copy_utf16_fixed<const N: usize>(dst: &mut [u16; N], text: &str) {
-    dst.fill(0);
-    for (slot, unit) in dst
-        .iter_mut()
-        .take(N.saturating_sub(1))
-        .zip(text.encode_utf16())
-    {
-        *slot = unit;
-    }
-}
+use super::state::copy_utf16_fixed;
 
 struct MutexGuard(HANDLE);
 
@@ -202,6 +194,8 @@ struct PendingBalloon {
     body: String,
 }
 
+const MAX_PENDING_BALLOONS: usize = 8;
+
 struct TrayContext {
     home: ReachHome,
     config_override: Option<PathBuf>,
@@ -209,7 +203,8 @@ struct TrayContext {
     taskbar_created_msg: u32,
     snapshot: Arc<Mutex<TraySnapshot>>,
     busy: Arc<AtomicBool>,
-    pending_balloon: Arc<Mutex<Option<PendingBalloon>>>,
+    closing: Arc<AtomicBool>,
+    pending_balloon: Arc<Mutex<VecDeque<PendingBalloon>>>,
 }
 
 impl TrayContext {
@@ -266,11 +261,19 @@ impl TrayContext {
     }
 
     fn queue_balloon(&self, hwnd: HWND, title: String, body: String) {
-        if let Ok(mut slot) = self.pending_balloon.lock() {
-            *slot = Some(PendingBalloon { title, body });
+        if self.closing.load(Ordering::Acquire) {
+            return;
         }
-        unsafe {
-            PostMessageW(hwnd, WM_TRAY_NOTIFY, 0, 0);
+        if let Ok(mut queue) = self.pending_balloon.lock() {
+            if queue.len() >= MAX_PENDING_BALLOONS {
+                queue.pop_front();
+            }
+            queue.push_back(PendingBalloon { title, body });
+        }
+        if !self.closing.load(Ordering::Acquire) {
+            unsafe {
+                PostMessageW(hwnd, WM_TRAY_NOTIFY, 0, 0);
+            }
         }
     }
 
@@ -308,6 +311,7 @@ impl TrayContext {
         let config_override = self.config_override.clone();
         let snapshot = Arc::clone(&self.snapshot);
         let busy = Arc::clone(&self.busy);
+        let closing = Arc::clone(&self.closing);
         let pending_balloon = Arc::clone(&self.pending_balloon);
         let hwnd_raw = hwnd as usize;
 
@@ -342,16 +346,24 @@ impl TrayContext {
                 Ok(()) => format!("{label}已完成"),
                 Err(e) => format!("{label}失败: {e}"),
             };
-            if let Ok(mut slot) = pending_balloon.lock() {
-                *slot = Some(PendingBalloon {
+            if closing.load(Ordering::Acquire) {
+                return;
+            }
+            if let Ok(mut queue) = pending_balloon.lock() {
+                if queue.len() >= MAX_PENDING_BALLOONS {
+                    queue.pop_front();
+                }
+                queue.push_back(PendingBalloon {
                     title: "Reach 服务".to_owned(),
                     body: msg,
                 });
             }
-            let target_hwnd = hwnd_raw as HWND;
-            unsafe {
-                PostMessageW(target_hwnd, WM_TRAY_REFRESH, 0, 0);
-                PostMessageW(target_hwnd, WM_TRAY_NOTIFY, 0, 0);
+            if !closing.load(Ordering::Acquire) {
+                let target_hwnd = hwnd_raw as HWND;
+                unsafe {
+                    PostMessageW(target_hwnd, WM_TRAY_REFRESH, 0, 0);
+                    PostMessageW(target_hwnd, WM_TRAY_NOTIFY, 0, 0);
+                }
             }
         });
     }
@@ -456,8 +468,13 @@ unsafe extern "system" fn wnd_proc(
                 return 0;
             }
             WM_TRAY_NOTIFY => {
-                let pending = ctx.pending_balloon.lock().ok().and_then(|mut g| g.take());
-                if let Some(b) = pending {
+                let items: Vec<PendingBalloon> = ctx
+                    .pending_balloon
+                    .lock()
+                    .ok()
+                    .map(|mut q| q.drain(..).collect())
+                    .unwrap_or_default();
+                for b in items {
                     ctx.show_balloon(hwnd, &b.title, &b.body);
                 }
                 return 0;
@@ -489,6 +506,7 @@ unsafe extern "system" fn wnd_proc(
                 return 0;
             }
             WM_CLOSE => {
+                ctx.closing.store(true, Ordering::Release);
                 ctx.remove_icon(hwnd);
                 unsafe {
                     DestroyWindow(hwnd);
@@ -496,7 +514,9 @@ unsafe extern "system" fn wnd_proc(
                 return 0;
             }
             WM_DESTROY => {
+                ctx.closing.store(true, Ordering::Release);
                 unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     PostQuitMessage(0);
                 }
                 return 0;
@@ -532,7 +552,7 @@ pub(crate) fn run_tray_foreground(
     config_override: Option<PathBuf>,
 ) -> Result<()> {
     let mutex_name = wide_null(&tray_mutex_name(home.root()));
-    let mutex_handle = unsafe { CreateMutexW(ptr::null(), 1, mutex_name.as_ptr()) };
+    let mutex_handle = unsafe { CreateMutexW(ptr::null(), 0, mutex_name.as_ptr()) };
     ensure!(
         !mutex_handle.is_null(),
         "CreateMutexW failed for Reach tray"
@@ -593,6 +613,7 @@ pub(crate) fn run_tray_foreground(
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(taskbar_msg_name.as_ptr()) };
 
     let snapshot = Arc::new(Mutex::new(initial_snap));
+    let closing = Arc::new(AtomicBool::new(false));
     let ctx = Box::new(TrayContext {
         home: home.clone(),
         config_override: config_override.clone(),
@@ -600,7 +621,8 @@ pub(crate) fn run_tray_foreground(
         taskbar_created_msg,
         snapshot: Arc::clone(&snapshot),
         busy: Arc::new(AtomicBool::new(false)),
-        pending_balloon: Arc::new(Mutex::new(None)),
+        closing: Arc::clone(&closing),
+        pending_balloon: Arc::new(Mutex::new(VecDeque::new())),
     });
     let ctx_raw = Box::into_raw(ctx);
     unsafe {
@@ -608,7 +630,7 @@ pub(crate) fn run_tray_foreground(
         (*ctx_raw).add_icon(hwnd);
     }
 
-    let stop_poller = Arc::new(AtomicBool::new(false));
+    let stop_poller = Arc::clone(&closing);
     let poller_stop = Arc::clone(&stop_poller);
     let poller_home = home.clone();
     let poller_cfg = config_override;
@@ -629,8 +651,10 @@ pub(crate) fn run_tray_foreground(
             if let Ok(mut g) = poller_snap.lock() {
                 *g = snap;
             }
-            unsafe {
-                PostMessageW(hwnd_raw as HWND, WM_TRAY_REFRESH, 0, 0);
+            if !poller_stop.load(Ordering::Acquire) {
+                unsafe {
+                    PostMessageW(hwnd_raw as HWND, WM_TRAY_REFRESH, 0, 0);
+                }
             }
         }
     });
@@ -646,7 +670,6 @@ pub(crate) fn run_tray_foreground(
     stop_poller.store(true, Ordering::Release);
     let _ = poller.join();
     unsafe {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = Box::from_raw(ctx_raw);
     }
     let _ = open_browser; // ensure unused warning cannot trigger if refactored

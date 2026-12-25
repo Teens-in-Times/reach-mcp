@@ -117,14 +117,14 @@ export function openMcpTemplateDialog({ token, mode = "auto", surface = "auto", 
   openDialog("token-dialog");
 }
 
-function openPolicyDialog(cred) {
+export function openPolicyDialog(cred) {
   const idEl = $("policy-cred-id");
   const modeEl = $("policy-path-mode");
   if (!idEl || !modeEl) return;
   idEl.value = cred.id;
   const pm = cred.path_mode || "all";
   modeEl.value = pm;
-  if ($("policy-paths")) $("policy-paths").value = (pm === "deny" ? cred.denied_paths : cred.roots || []).join("\n");
+  if ($("policy-paths")) $("policy-paths").value = ((pm === "deny" ? cred.denied_paths : cred.roots) || []).join("\n");
   if ($("policy-paths-wrap")) $("policy-paths-wrap").hidden = pm === "all";
   if ($("policy-default-cwd")) $("policy-default-cwd").value = cred.default_cwd || "";
   if ($("policy-mode")) $("policy-mode").value = cred.mode || "auto";
@@ -173,9 +173,11 @@ function renderCredentialCard(cred, actions) {
   );
 }
 
-export function renderCredentialsTab(actions = {}) {
+export function renderCredentialsTab(actions = {}, { fromPoll = false } = {}) {
   const root = $("panel-credentials");
   if (!root) return;
+  if (fromPoll && ($("issue-dialog")?.open || $("policy-dialog")?.open || $("token-dialog")?.open)) return;
+  if (fromPoll && root.contains?.(globalThis.document?.activeElement)) return;
   const clients = store.state?.clients || [];
   const body = clients.length === 0 ? [emptyBox("尚未签发客户端密钥。点击右上角“添加客户端”开始配置。")] : [el("div", "stack", ...clients.map((c) => renderCredentialCard(c, actions)))];
   root.replaceChildren(

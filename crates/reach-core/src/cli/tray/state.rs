@@ -88,7 +88,7 @@ pub(crate) fn home_hash_hex(home_root: &Path) -> String {
     let raw = home_root.to_string_lossy();
     let trimmed = raw.trim_end_matches(['/', '\\']);
     let normalized = if cfg!(windows) {
-        trimmed.to_ascii_lowercase()
+        trimmed.to_lowercase()
     } else {
         trimmed.to_owned()
     };
@@ -268,6 +268,22 @@ pub(crate) fn format_status_summary(snap: &TraySnapshot) -> String {
     truncate_utf16(&raw, MAX_BALLOON_UTF16_LEN)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn copy_utf16_fixed<const N: usize>(dst: &mut [u16; N], text: &str) {
+    dst.fill(0);
+    let max_units = N.saturating_sub(1);
+    let mut idx = 0usize;
+    let mut buf = [0u16; 2];
+    for ch in text.chars() {
+        let encoded = ch.encode_utf16(&mut buf);
+        if idx + encoded.len() > max_units {
+            break;
+        }
+        dst[idx..idx + encoded.len()].copy_from_slice(encoded);
+        idx += encoded.len();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,5 +382,21 @@ mod tests {
         assert_eq!(a.len(), "Local\\ReachTray_".len() + 16);
         assert_eq!(a, a_slash);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn copy_utf16_fixed_never_splits_surrogate_pair() {
+        // Buffer of 4 u16 units -> max 3 payload units + NUL.
+        // 'a' (1) + 'b' (1) + U+1F680 rocket (2) would need 4 payload units -> rocket must be omitted.
+        let mut dst = [0u16; 4];
+        copy_utf16_fixed(&mut dst, "ab\u{1F680}z");
+        assert_eq!(dst, [b'a' as u16, b'b' as u16, 0, 0]);
+        assert!(String::from_utf16(&dst[..2]).is_ok());
+
+        // Buffer of 5 u16 units -> max 4 payload units + NUL -> rocket fits intact.
+        let mut dst5 = [0u16; 5];
+        copy_utf16_fixed(&mut dst5, "ab\u{1F680}z");
+        assert_eq!(dst5[4], 0);
+        assert_eq!(String::from_utf16(&dst5[..4]).unwrap(), "ab\u{1F680}");
     }
 }

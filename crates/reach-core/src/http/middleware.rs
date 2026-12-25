@@ -41,10 +41,8 @@ fn extract_request_prompt_mode(
     headers: &axum::http::HeaderMap,
     uri: &axum::http::Uri,
 ) -> std::result::Result<Option<crate::config::PromptMode>, &'static str> {
-    const HEADER_ERR: &str =
-        "Invalid X-Reach-Mode header; expected 'auto', 'code' (or 'local'), or 'remote'";
-    const QUERY_ERR: &str =
-        "Invalid mode query parameter; expected 'auto', 'code' (or 'local'), or 'remote'";
+    const HEADER_ERR: &str = "Invalid X-Reach-Mode header; expected 'auto', 'code', or 'remote'";
+    const QUERY_ERR: &str = "Invalid mode query parameter; expected 'auto', 'code', or 'remote'";
 
     let mut header_values = headers.get_all("x-reach-mode").iter();
     if let Some(first) = header_values.next() {

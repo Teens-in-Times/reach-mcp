@@ -49,7 +49,7 @@ fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
                     let kind = err.kind();
                     if kind == std::io::ErrorKind::PermissionDenied
                         || kind == std::io::ErrorKind::AlreadyExists
-                        || err.raw_os_error() == Some(32)
+                        || matches!(err.raw_os_error(), Some(32 | 33))
                     {
                         std::thread::sleep(Duration::from_millis(10));
                         continue;
@@ -362,8 +362,37 @@ pub fn check_and_consume_shutdown_request(req_path: &Path, expected_pid: u32) ->
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_SHUTDOWN_REQ_BYTES {
         return false;
     }
-    let Ok(file) = File::open(req_path) else {
-        return false;
+    let file = {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            let Ok(f) = OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(req_path)
+            else {
+                return false;
+            };
+            f
+        }
+        #[cfg(not(windows))]
+        {
+            let Ok(f) = File::open(req_path) else {
+                return false;
+            };
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                let Ok(fmeta) = f.metadata() else {
+                    return false;
+                };
+                if fmeta.dev() != meta.dev() || fmeta.ino() != meta.ino() {
+                    return false;
+                }
+            }
+            f
+        }
     };
     let mut buf = Vec::with_capacity((MAX_SHUTDOWN_REQ_BYTES + 1) as usize);
     if file

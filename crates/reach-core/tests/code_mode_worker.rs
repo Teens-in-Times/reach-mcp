@@ -45,6 +45,7 @@ fn open_worker_hand() -> (tempfile::TempDir, Hand, Principal, Principal) {
             ..reach_core::config::AdvancedConfig::default()
         },
         home_dir: (dir.path().join("state")).clone(),
+        config_file: Default::default(),
         auth_file,
         state_dir: dir.path().join("state"),
         tickets_file: (dir.path().join("state")).join("login-tickets.json"),
@@ -438,6 +439,7 @@ async fn worker_preserves_inputs_order_flushes_before_yield_and_isolates_credent
             ..reach_core::config::AdvancedConfig::default()
         },
         home_dir: (dir.path().join("state")).clone(),
+        config_file: Default::default(),
         auth_file,
         state_dir: dir.path().join("state"),
         tickets_file: (dir.path().join("state")).join("login-tickets.json"),

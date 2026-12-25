@@ -192,6 +192,26 @@ fn resolve_effective_args(args: Args) -> Result<EffectiveRelayArgs> {
         conn_burst: args.conn_burst.unwrap_or(adv.conn_burst),
         max_global_streams: args.max_global_streams.unwrap_or(adv.max_global_streams),
     };
+    anyhow::ensure!(
+        (1..=4096).contains(&max_streams_per_node),
+        "max_streams_per_node must be between 1 and 4096"
+    );
+    anyhow::ensure!(
+        limits.max_conns_per_ip >= 1,
+        "max_conns_per_ip must be at least 1"
+    );
+    anyhow::ensure!(
+        limits.max_global_streams >= 1,
+        "max_global_streams must be at least 1"
+    );
+    anyhow::ensure!(
+        limits.conn_rate_per_sec.is_finite() && limits.conn_rate_per_sec > 0.0,
+        "conn_rate_per_sec must be finite and > 0"
+    );
+    anyhow::ensure!(
+        limits.conn_burst.is_finite() && limits.conn_burst >= 1.0,
+        "conn_burst must be finite and >= 1"
+    );
 
     Ok(EffectiveRelayArgs {
         listen,
@@ -296,5 +316,32 @@ mod tests {
         assert_eq!(eff.limits.max_conns_per_ip, 99);
         assert_eq!(eff.limits.max_global_streams, DEFAULT_MAX_GLOBAL_STREAMS);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_effective_args_rejects_invalid_limit_bounds() {
+        let base = |max_streams, max_ip, rate, burst, max_global| Args {
+            config: None,
+            listen: Some("127.0.0.1:4443".parse().unwrap()),
+            control_sni: Some("ctrl.example.com".to_owned()),
+            cert: Some(PathBuf::from("cert.pem")),
+            key: Some(PathBuf::from("key.pem")),
+            nodes: Some(PathBuf::from("nodes.json")),
+            transport: None,
+            max_streams_per_node: Some(max_streams),
+            max_conns_per_ip: Some(max_ip),
+            conn_rate_per_sec: Some(rate),
+            conn_burst: Some(burst),
+            max_global_streams: Some(max_global),
+        };
+        assert!(resolve_effective_args(base(0, 10, 10.0, 10.0, 100)).is_err());
+        assert!(resolve_effective_args(base(4097, 10, 10.0, 10.0, 100)).is_err());
+        assert!(resolve_effective_args(base(64, 0, 10.0, 10.0, 100)).is_err());
+        assert!(resolve_effective_args(base(64, 10, 0.0, 10.0, 100)).is_err());
+        assert!(resolve_effective_args(base(64, 10, f64::NAN, 10.0, 100)).is_err());
+        assert!(resolve_effective_args(base(64, 10, f64::INFINITY, 10.0, 100)).is_err());
+        assert!(resolve_effective_args(base(64, 10, 10.0, 0.5, 100)).is_err());
+        assert!(resolve_effective_args(base(64, 10, 10.0, 10.0, 0)).is_err());
+        assert!(resolve_effective_args(base(64, 10, 10.0, 10.0, 100)).is_ok());
     }
 }

@@ -78,8 +78,9 @@ pub(crate) fn sha256_file_hex(path: &Path) -> Result<String> {
 }
 
 /// Parse standard `SHA256SUMS.txt` (`<64-hex>  <path>` or `<64-hex> *<path>`).
-pub(crate) fn parse_sha256sums(content: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
+/// Fails closed if the same filename appears with conflicting digests.
+pub(crate) fn parse_sha256sums(content: &str) -> Result<HashMap<String, String>> {
+    let mut map: HashMap<String, String> = HashMap::new();
     for raw_line in content.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -102,10 +103,17 @@ pub(crate) fn parse_sha256sums(content: &str) -> HashMap<String, String> {
             .trim_start_matches("./")
             .replace('\\', "/");
         if !name.is_empty() {
-            map.insert(name, hash);
+            if let Some(prev) = map.get(&name) {
+                ensure!(
+                    prev == &hash,
+                    "Conflicting SHA-256 digests in SHA256SUMS.txt for '{name}'"
+                );
+            } else {
+                map.insert(name, hash);
+            }
         }
     }
-    map
+    Ok(map)
 }
 
 /// Look up `asset_name` in parsed `SHA256SUMS.txt` (exact match or basename match).
@@ -233,7 +241,29 @@ fn extract_zip(archive_path: &Path, staging_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Pure-Rust POSIX ustar `.tar.gz` extractor enforcing identical traversal & size budgets.
+const MAX_TAR_META_BYTES: u64 = 64 * 1024;
+
+/// Parse a POSIX PAX extended header payload (`<len> <key>=<value>\n`) and extract `path=...` if present.
+fn parse_pax_path(payload: &[u8]) -> Option<String> {
+    let mut pos = 0usize;
+    while pos < payload.len() {
+        let rest = &payload[pos..];
+        let sp = rest.iter().position(|&b| b == b' ')?;
+        let rec_len: usize = std::str::from_utf8(&rest[..sp]).ok()?.parse().ok()?;
+        if rec_len == 0 || pos + rec_len > payload.len() || sp + 1 >= rec_len {
+            break;
+        }
+        let body = &rest[sp + 1..rec_len];
+        let trimmed = body.strip_suffix(b"\n").unwrap_or(body);
+        if let Some(val) = trimmed.strip_prefix(b"path=") {
+            return Some(String::from_utf8_lossy(val).into_owned());
+        }
+        pos += rec_len;
+    }
+    None
+}
+
+/// Pure-Rust POSIX ustar/PAX/GNU-LongName `.tar.gz` extractor enforcing traversal & size budgets.
 fn extract_tar_gz(archive_path: &Path, staging_dir: &Path) -> Result<()> {
     let file = File::open(archive_path)
         .with_context(|| format!("Failed to open tar.gz archive {}", archive_path.display()))?;
@@ -241,6 +271,7 @@ fn extract_tar_gz(archive_path: &Path, staging_dir: &Path) -> Result<()> {
     let mut header = [0u8; 512];
     let mut file_count = 0usize;
     let mut total_bytes = 0u64;
+    let mut next_path_override: Option<String> = None;
 
     loop {
         let mut read_n = 0usize;
@@ -263,7 +294,7 @@ fn extract_tar_gz(archive_path: &Path, staging_dir: &Path) -> Result<()> {
 
         let name = tar_cstr(&header[0..100]);
         let prefix = tar_cstr(&header[345..500]);
-        let full_raw = if prefix.is_empty() {
+        let ustar_raw = if prefix.is_empty() {
             name
         } else {
             format!("{prefix}/{name}")
@@ -272,38 +303,66 @@ fn extract_tar_gz(archive_path: &Path, staging_dir: &Path) -> Result<()> {
         let typeflag = header[156];
         ensure!(
             size <= MAX_SINGLE_FILE_BYTES,
-            "Archive entry '{full_raw}' exceeds single-file size budget"
+            "Archive entry '{ustar_raw}' exceeds single-file size budget"
         );
 
-        if typeflag == b'2' || typeflag == b'1' {
-            bail!("Archive link entry rejected: '{full_raw}'");
-        }
-        let rel = sanitize_archive_rel_path(&full_raw)?;
-        let out_path = staging_dir.join(&rel);
-        if typeflag == b'5' {
-            fs::create_dir_all(&out_path)?;
-        } else if typeflag == 0 || typeflag == b'0' {
-            total_bytes = total_bytes
-                .checked_add(size)
-                .context("Archive size overflow")?;
-            ensure!(
-                total_bytes <= MAX_ARCHIVE_TOTAL_BYTES,
-                "Archive exceeds total extracted size budget ({MAX_ARCHIVE_TOTAL_BYTES} bytes)"
-            );
-            if let Some(parent) = out_path.parent() {
-                fs::create_dir_all(parent)?;
+        match typeflag {
+            b'x' => {
+                ensure!(size <= MAX_TAR_META_BYTES, "PAX header exceeds size budget");
+                let mut meta = vec![0u8; size as usize];
+                reader.read_exact(&mut meta)?;
+                if let Some(p) = parse_pax_path(&meta) {
+                    next_path_override = Some(p);
+                }
             }
-            let mut out_file = File::create(&out_path)?;
-            let mut limited = (&mut reader).take(size);
-            let copied = io::copy(&mut limited, &mut out_file)?;
-            ensure!(
-                copied == size,
-                "Truncated tar entry payload for '{full_raw}'"
-            );
-        } else {
-            // Skip PAX/extended header payloads cleanly.
-            let mut limited = (&mut reader).take(size);
-            let _ = io::copy(&mut limited, &mut io::sink())?;
+            b'L' => {
+                ensure!(
+                    size <= MAX_TAR_META_BYTES,
+                    "GNU LongName exceeds size budget"
+                );
+                let mut meta = vec![0u8; size as usize];
+                reader.read_exact(&mut meta)?;
+                next_path_override = Some(tar_cstr(&meta));
+            }
+            b'g' => {
+                let mut limited = (&mut reader).take(size);
+                let _ = io::copy(&mut limited, &mut io::sink())?;
+            }
+            b'1' | b'2' => {
+                bail!("Archive link entry rejected: '{ustar_raw}'");
+            }
+            b'3' | b'4' | b'6' => {
+                bail!("Archive special device/FIFO entry rejected: '{ustar_raw}'");
+            }
+            b'5' | 0 | b'0' => {
+                let full_raw = next_path_override.take().unwrap_or(ustar_raw);
+                let rel = sanitize_archive_rel_path(&full_raw)?;
+                let out_path = staging_dir.join(&rel);
+                if typeflag == b'5' {
+                    fs::create_dir_all(&out_path)?;
+                } else {
+                    total_bytes = total_bytes
+                        .checked_add(size)
+                        .context("Archive size overflow")?;
+                    ensure!(
+                        total_bytes <= MAX_ARCHIVE_TOTAL_BYTES,
+                        "Archive exceeds total extracted size budget ({MAX_ARCHIVE_TOTAL_BYTES} bytes)"
+                    );
+                    if let Some(parent) = out_path.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    let mut out_file = File::create(&out_path)?;
+                    let mut limited = (&mut reader).take(size);
+                    let copied = io::copy(&mut limited, &mut out_file)?;
+                    ensure!(
+                        copied == size,
+                        "Truncated tar entry payload for '{full_raw}'"
+                    );
+                }
+            }
+            other => {
+                bail!("Unsupported tar entry type 0x{other:02x} for '{ustar_raw}'");
+            }
         }
         let rem = (size % 512) as usize;
         if rem != 0 {
@@ -320,6 +379,13 @@ fn tar_cstr(bytes: &[u8]) -> String {
 }
 
 fn parse_tar_octal(bytes: &[u8]) -> Result<u64> {
+    if bytes.first().is_some_and(|&b| (b & 0x80) != 0) {
+        let mut val = 0u64;
+        for &b in &bytes[1..] {
+            val = val.checked_shl(8).context("Tar base-256 size overflow")? | u64::from(b);
+        }
+        return Ok(val);
+    }
     let s = tar_cstr(bytes);
     let trimmed = s.trim();
     if trimmed.is_empty() {
@@ -406,14 +472,69 @@ fn expected_asset_name(tag: &str) -> Result<String> {
     }
 }
 
+const MAX_META_DOWNLOAD_BYTES: &str = "2097152";
+const MAX_ASSET_DOWNLOAD_BYTES: &str = "268435456";
+
+pub(crate) fn validate_github_repo(repo: &str) -> Result<()> {
+    let Some((owner, name)) = repo.split_once('/') else {
+        bail!("Invalid GitHub repo '{repo}': expected 'owner/repo'");
+    };
+    let valid_seg = |seg: &str| {
+        !seg.is_empty()
+            && seg.len() <= 100
+            && !seg.starts_with('-')
+            && !seg.contains("..")
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    ensure!(
+        !name.contains('/') && valid_seg(owner) && valid_seg(name),
+        "Invalid GitHub repo '{repo}': expected 'owner/repo'"
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_release_tag(tag: &str) -> Result<()> {
+    ensure!(
+        !tag.is_empty()
+            && tag.len() <= 64
+            && !tag.starts_with('-')
+            && !tag.contains("..")
+            && tag
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphanumeric())
+            && tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+')),
+        "Invalid release version/tag '{tag}'"
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_https_download_url(url: &str) -> Result<()> {
+    ensure!(
+        url.starts_with("https://")
+            && url.len() > "https://".len()
+            && !url
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace()),
+        "Refusing non-HTTPS or malformed download URL: '{url}'"
+    );
+    Ok(())
+}
+
 /// Query GitHub Releases API via system `curl`, download asset + `SHA256SUMS.txt`, and verify SHA-256.
 pub(crate) fn download_and_verify_github_release(
     repo: &str,
     version: Option<&str>,
     download_dir: &Path,
 ) -> Result<DownloadedRelease> {
+    validate_github_repo(repo)?;
     let api_url = match version {
         Some(v) => {
+            validate_release_tag(v)?;
             let tag = if v.starts_with('v') {
                 v.to_owned()
             } else {
@@ -423,14 +544,26 @@ pub(crate) fn download_and_verify_github_release(
         }
         None => format!("https://api.github.com/repos/{repo}/releases/latest"),
     };
+    validate_https_download_url(&api_url)?;
 
     let meta_out = curl_cmd()
         .args([
             "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "60",
+            "--max-filesize",
+            MAX_META_DOWNLOAD_BYTES,
             "-H",
             "Accept: application/vnd.github+json",
             "-H",
             "User-Agent: reach-self-upgrade",
+            "--",
             &api_url,
         ])
         .output()
@@ -443,8 +576,14 @@ pub(crate) fn download_and_verify_github_release(
     );
     let release: GithubRelease = serde_json::from_slice(&meta_out.stdout)
         .context("Invalid JSON from GitHub Releases API")?;
+    validate_release_tag(&release.tag_name)?;
 
     let asset_name = expected_asset_name(&release.tag_name)?;
+    let safe_asset_rel = sanitize_archive_rel_path(&asset_name)?;
+    ensure!(
+        safe_asset_rel.components().count() == 1,
+        "Expected single filename for release asset, got '{asset_name}'"
+    );
     let asset = release
         .assets
         .iter()
@@ -466,13 +605,21 @@ pub(crate) fn download_and_verify_github_release(
             )
         })?;
 
-    let archive_path = download_dir.join(&asset.name);
+    let archive_path = download_dir.join(&safe_asset_rel);
     let sums_path = download_dir.join("SHA256SUMS.txt");
-    curl_download_to(&sums_asset.browser_download_url, &sums_path)?;
-    curl_download_to(&asset.browser_download_url, &archive_path)?;
+    curl_download_to(
+        &sums_asset.browser_download_url,
+        &sums_path,
+        MAX_META_DOWNLOAD_BYTES,
+    )?;
+    curl_download_to(
+        &asset.browser_download_url,
+        &archive_path,
+        MAX_ASSET_DOWNLOAD_BYTES,
+    )?;
 
     let sums_text = fs::read_to_string(&sums_path)?;
-    let sums = parse_sha256sums(&sums_text);
+    let sums = parse_sha256sums(&sums_text)?;
     let expected_sha = lookup_sha256_for_asset(&sums, &asset.name).with_context(|| {
         format!(
             "SHA256SUMS.txt in {} does not contain checksum for '{}' (refusing unverified upgrade)",
@@ -487,10 +634,27 @@ pub(crate) fn download_and_verify_github_release(
     })
 }
 
-fn curl_download_to(url: &str, dest: &Path) -> Result<()> {
+fn curl_download_to(url: &str, dest: &Path, max_filesize: &str) -> Result<()> {
+    validate_https_download_url(url)?;
     let out = curl_cmd()
-        .args(["-fsSL", "-H", "User-Agent: reach-self-upgrade", "-o"])
+        .args([
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "300",
+            "--max-filesize",
+            max_filesize,
+            "-H",
+            "User-Agent: reach-self-upgrade",
+            "-o",
+        ])
         .arg(dest)
+        .arg("--")
         .arg(url)
         .output()
         .with_context(|| format!("Failed to execute curl for {url}"))?;
