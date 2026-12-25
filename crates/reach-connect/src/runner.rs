@@ -3,13 +3,12 @@
 use anyhow::{Context, Result};
 use reach_connect::{
     config::{ConnectConfig, EndpointConfig},
-    daemon::PidFileGuard,
+    daemon::DaemonLockGuard,
     dialer::{Dialer, OutboundDialer, ProxyConfig},
     forward::copy_split_stdio,
+    home::ReachHome,
     relay::{
-        host::run_relay_host,
-        load_certs_and_key,
-        proto::{AuthAlgorithm, HostAuthKey},
+        host::run_relay_host, load_certs_and_key, proto::HostAuthKey,
         proxy::run_proxy_client_on_listener,
     },
     ssh::{PROXY_ENV_VAR, run_ssh_tunnel},
@@ -19,7 +18,7 @@ use reach_connect::{
         server::TlsStreamAcceptor,
     },
 };
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) async fn wait_for_shutdown_signal() {
@@ -43,11 +42,10 @@ pub(crate) async fn wait_for_shutdown_signal() {
 
 pub(crate) async fn run_endpoints(
     cfg: ConnectConfig,
-    status_file_override: Option<PathBuf>,
-    pid_file: Option<PathBuf>,
+    managed_home: Option<&ReachHome>,
 ) -> Result<()> {
     let stop = CancellationToken::new();
-    let status_file = status_file_override.or_else(|| cfg.status_file.clone());
+    let status_file = managed_home.map(ReachHome::connect_status_file);
     let mut registry = StatusRegistry::new(cfg.target.to_string());
 
     let mut ssh_endpoints = Vec::new();
@@ -106,15 +104,18 @@ pub(crate) async fn run_endpoints(
         }
     }
 
-    let _pid_guard = match &pid_file {
-        Some(path) => Some(PidFileGuard::acquire(path.clone())?),
+    let _lock_guard = match managed_home {
+        Some(home) => Some(DaemonLockGuard::acquire(home)?),
         None => None,
     };
 
     #[cfg(windows)]
-    let shutdown_watcher = pid_file.as_ref().map(|path| {
-        let dir = reach_connect::daemon::pid_dir_for(path);
-        reach_connect::daemon::spawn_shutdown_req_watcher(dir, std::process::id(), stop.clone())
+    let shutdown_watcher = managed_home.map(|home| {
+        reach_connect::daemon::spawn_shutdown_req_watcher(
+            home.connect_shutdown_req_file(),
+            std::process::id(),
+            stop.clone(),
+        )
     });
 
     let registry = Arc::new(registry);
@@ -198,14 +199,4 @@ pub(crate) async fn run_dial(proxy_arg: Option<String>, host: String, port: u16)
     let stop = CancellationToken::new();
     copy_split_stdio(tokio::io::stdin(), tokio::io::stdout(), stream, &stop).await?;
     Ok(())
-}
-
-pub(crate) fn parse_auth_algorithm(raw: &str) -> Result<AuthAlgorithm> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "ed25519" => Ok(AuthAlgorithm::Ed25519),
-        "hmac-sha256" | "hmac" | "psk" => Ok(AuthAlgorithm::HmacSha256),
-        other => anyhow::bail!(
-            "unsupported auth algorithm '{other}' (expected 'ed25519' or 'hmac-sha256')"
-        ),
-    }
 }

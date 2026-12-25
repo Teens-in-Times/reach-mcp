@@ -66,10 +66,6 @@ pub struct Credential {
     pub mode: Option<crate::types::PromptMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface: Option<crate::types::ToolSurface>,
-    /// Ignore legacy `profile` field from pre-1.0 `credentials.json` files while keeping
-    /// `deny_unknown_fields` active for genuinely unknown keys; omitted on next save.
-    #[serde(default, skip_serializing, rename = "profile")]
-    _legacy_profile: Option<String>,
     pub created_at: u64,
     pub expires_at: Option<u64>,
     #[serde(default)]
@@ -313,7 +309,6 @@ impl Store {
                 default_cwd: None,
                 mode: None,
                 surface: None,
-                _legacy_profile: None,
                 created_at: now(),
                 expires_at,
                 revoked: false,

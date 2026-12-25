@@ -40,10 +40,7 @@ struct RawConnectSnapshot {
 }
 
 pub(super) fn read_connect_status(config: &Config) -> Option<Value> {
-    let path = config
-        .connect_status_file
-        .clone()
-        .unwrap_or_else(|| config.state_dir.join("connect-status.json"));
+    let path = config.connect_status_file();
     let meta = fs::symlink_metadata(&path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_CONNECT_STATUS_BYTES {
         return None;

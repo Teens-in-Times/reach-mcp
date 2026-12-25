@@ -189,7 +189,7 @@ async fn wave2_a2_single_arg_shortcuts_and_read_many_guard() {
     let enabled_raw =
         serde_json::value::RawValue::from_string(serde_json::to_string(&only_read).unwrap())
             .unwrap();
-    let backend = RuntimeBackend::for_engine(JsEngine::default());
+    let backend = RuntimeBackend::for_v8_default();
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     let _sender = backend
         .spawn(
@@ -454,9 +454,9 @@ return {
 
 #[tokio::test]
 async fn dual_engine_v102_explore_exec_guidance_and_wire_ergonomics() {
-    let engines = [crate::JsEngine::V8];
-    for engine in engines {
-        let env = TestEnv::with_engine(engine);
+    {
+        let engine = "v8";
+        let env = TestEnv::new();
         let full = env.issue("v102-full", &["*"]);
         let write_only = env.issue("v102-wo", &["write"]);
 
@@ -603,10 +603,10 @@ async fn dual_engine_v102_explore_exec_guidance_and_wire_ergonomics() {
 
 #[tokio::test]
 async fn top_level_return_auto_emits_single_and_batch_images() {
-    let engines = [crate::JsEngine::V8];
+    let engines = ["v8"];
 
     for engine in engines {
-        let env = TestEnv::with_engine(engine);
+        let env = TestEnv::new();
         let p = env.issue("img-auto", &["read"]);
         let img_a = env.dir.path().join("a.png");
         let img_b = env.dir.path().join("b.png");

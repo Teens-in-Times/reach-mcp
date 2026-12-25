@@ -157,16 +157,20 @@ impl BasePolicy {
             crate::auth::lock_path_for(&config.auth_file),
             config.state_dir.clone(),
         ];
+        if !config.home_dir.as_os_str().is_empty() {
+            denied.push(config.home_dir.clone());
+            denied.push(config.home_dir.join("config.json"));
+        }
+        if !config.tickets_file.as_os_str().is_empty() {
+            denied.push(config.tickets_file.clone());
+            denied.push(crate::auth::lock_path_for(&config.tickets_file));
+        }
         if let Some(exe_paths) = CURRENT_EXE_PATHS.as_ref() {
             denied.extend(exe_paths.iter().cloned());
         } else {
             denied.extend(exe_denied_paths(std::env::current_exe()?));
         }
         denied.extend(config.protected_paths.iter().cloned());
-        if let Some(admin) = &config.admin {
-            denied.push(admin.tickets_file.clone());
-            denied.push(crate::auth::lock_path_for(&admin.tickets_file));
-        }
         let prefixes = Arc::new(
             denied
                 .iter()
@@ -176,7 +180,7 @@ impl BasePolicy {
         Ok(Self {
             denied: prefixes,
             root_cache: Arc::new(Mutex::new(HashMap::new())),
-            protect_sensitive_paths: config.protect_sensitive_paths,
+            protect_sensitive_paths: config.advanced.protect_sensitive_paths,
         })
     }
 
@@ -447,7 +451,7 @@ impl Policy {
                 roots,
                 display_roots,
                 denied,
-                protect_sensitive_paths: config.protect_sensitive_paths,
+                protect_sensitive_paths: config.advanced.protect_sensitive_paths,
             });
         }
         let mut roots = Vec::with_capacity(raw_roots.len());

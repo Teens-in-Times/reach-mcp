@@ -499,24 +499,24 @@ fn v072_search_read_edit_cache_and_batch_fixes() {
     fs::write(guarded_dir.join("secret.env"), "SECRET=1\n").unwrap();
     let cfg = crate::Config {
         listen: "127.0.0.1:42373".parse().unwrap(),
-        auth_file: d.path().join("auth.json"),
         default_cwd: d.path().to_path_buf(),
-        state_dir: d.path().join("state"),
-        ssh: None,
-        allowed_hosts: vec![],
-        requests_per_minute: 240,
-        admin: None,
-        protected_paths: vec![guarded_dir.join("secret.env")],
-        protect_sensitive_paths: true,
         shell: crate::ShellKind::Auto,
-        exec_limits: Default::default(),
-        durability: Default::default(),
-        js_engine: Default::default(),
-        default_max_output_tokens: None,
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
-        connect_status_file: None,
+        allowed_hosts: vec![],
+        protected_paths: vec![guarded_dir.join("secret.env")],
+        admin_listen: None,
+        advanced: crate::config::AdvancedConfig {
+            requests_per_minute: 240,
+            durability: Default::default(),
+            protect_sensitive_paths: true,
+            ..crate::config::AdvancedConfig::default()
+        },
+        home_dir: (d.path().join("state")).clone(),
+        auth_file: d.path().join("auth.json"),
+        state_dir: d.path().join("state"),
+        tickets_file: (d.path().join("state")).join("login-tickets.json"),
     };
     let principal = crate::auth::Principal {
         credential_id: "c1".into(),

@@ -106,8 +106,8 @@ fn default_max_processes() -> u32 {
 fn default_terminal_idle_s() -> u64 {
     1800
 }
-/// Resource and privilege guardrails enforced via native Windows Job Objects / restricted tokens.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Resource guardrails enforced via native Windows Job Objects and terminal idle reaper.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecLimits {
     /// Max concurrent processes inside one `sh` / `proc` job (fork-bomb guard; 0 disables).
@@ -116,9 +116,6 @@ pub struct ExecLimits {
     /// Optional total memory cap in MiB for one `sh` / `proc` job.
     #[serde(default)]
     pub max_memory_mb: Option<u64>,
-    /// Windows: drop privileges via `CreateRestrictedToken(DISABLE_MAX_PRIVILEGE)` when spawning commands.
-    #[serde(default)]
-    pub restricted_token: bool,
     /// Idle timeout in seconds for persistent `proc_open` terminals before auto-closing (default 1800, min 10).
     #[serde(default = "default_terminal_idle_s")]
     pub terminal_idle_s: u64,
@@ -128,7 +125,6 @@ impl Default for ExecLimits {
         Self {
             max_processes: default_max_processes(),
             max_memory_mb: None,
-            restricted_token: false,
             terminal_idle_s: default_terminal_idle_s(),
         }
     }
@@ -150,49 +146,12 @@ impl Durability {
     }
 }
 
-/// Embedded JavaScript engine for Code Mode (`Explore` / `Exec`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, JsonSchema)]
-pub enum JsEngine {
-    #[default]
-    #[serde(rename = "v8")]
-    V8,
-}
-
-impl<'de> Deserialize<'de> for JsEngine {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        match raw.as_str() {
-            "v8" => Ok(Self::V8),
-            "quickjs" | "quick-js" | "quick_js" => {
-                eprintln!(
-                    "reach: warning: \"js_engine\": \"{raw}\" is deprecated (QuickJS-NG was removed); using \"v8\""
-                );
-                Ok(Self::V8)
-            }
-            other => Err(serde::de::Error::unknown_variant(other, &["v8"])),
-        }
-    }
-}
-
-impl JsEngine {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::V8 => "v8",
-        }
-    }
-
-    pub fn is_compiled(self) -> bool {
-        true
-    }
-}
-
 /// Effective prompt framing sent to an MCP client during `initialize` and `tools/list`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptMode {
     /// Local Code Mode on the client's machine (batch multi-step JS workflows).
     #[default]
-    #[serde(alias = "local")]
     Code,
     /// Remote Host Operation + Code Mode (host is NOT the client machine).
     Remote,
@@ -208,7 +167,7 @@ impl PromptMode {
 
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "code" | "local" => Some(Self::Code),
+            "code" => Some(Self::Code),
             "remote" => Some(Self::Remote),
             _ => None,
         }

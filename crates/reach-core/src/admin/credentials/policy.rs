@@ -18,7 +18,7 @@ pub(super) fn parse_optional_prompt_mode(
         .ok_or_else(|| {
             fail(
                 StatusCode::BAD_REQUEST,
-                "Invalid prompt mode (use auto, code/local, or remote)",
+                "Invalid prompt mode (use auto, code, or remote)",
             )
         })
 }
@@ -29,7 +29,7 @@ pub(super) fn parse_optional_tool_surface(
     let Some(raw) = raw.map(str::trim) else {
         return Ok(None);
     };
-    if raw.eq_ignore_ascii_case("auto") || raw.eq_ignore_ascii_case("inherit") {
+    if raw.eq_ignore_ascii_case("auto") {
         return Ok(None);
     }
     crate::types::ToolSurface::parse(raw)
@@ -37,7 +37,7 @@ pub(super) fn parse_optional_tool_surface(
         .ok_or_else(|| {
             fail(
                 StatusCode::BAD_REQUEST,
-                "Invalid tool surface (use auto, inherit, split, or unified)",
+                "Invalid tool surface (use auto, split, or unified)",
             )
         })
 }

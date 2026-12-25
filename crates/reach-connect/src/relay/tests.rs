@@ -951,7 +951,6 @@ async fn end_to_end_relay_with_phase2_tls_stream_acceptor_mtls_pinning() {
         TlsStreamAcceptor::new(TlsServerConfig {
             cert_path: host_cert_path,
             key_path: host_key_path,
-            tls13_only: true,
             mtls: MtlsConfig {
                 mode: MtlsMode::Required,
                 client_ca_path: None,

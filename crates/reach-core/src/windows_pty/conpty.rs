@@ -159,7 +159,6 @@ struct Inner {
     console: Console,
     size: PtySize,
     job: Arc<Job>,
-    restricted_token: bool,
 }
 // HPCON is stored as an integer; all console mutation is serialized by Inner's Mutex.
 struct Master(Arc<Mutex<Inner>>);
@@ -218,7 +217,6 @@ impl PtySystem for System {
             console,
             size,
             job,
-            restricted_token: self.limits.restricted_token,
         }));
         Ok(PtyPair {
             master: Box::new(Master(inner.clone())),
@@ -344,7 +342,6 @@ impl SlavePty for Slave {
         // handles inside `inner`.
         let info = unsafe {
             create_process_ex(CreateProcessExArgs {
-                restricted_token: inner.restricted_token,
                 exe: exe.as_ptr(),
                 command_line: command_line.as_mut_ptr(),
                 inherit_handles: false,

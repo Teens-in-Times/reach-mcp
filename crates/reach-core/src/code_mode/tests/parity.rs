@@ -336,11 +336,11 @@ async fn v070_cell_cwd_metadata_only_delete_rename_and_error_dedup() {
 
 #[tokio::test]
 async fn dual_engine_parity_and_v072_ergonomics() {
-    let engines = [crate::JsEngine::V8];
+    let engines = ["v8"];
     assert!(!engines.is_empty());
 
     // Schema declarations include array bounds and `js_engine` in Info.
-    let env0 = TestEnv::with_engine(engines[0]);
+    let env0 = TestEnv::new();
     let rw0 = env0.issue("schema", &["read", "write"]);
     let specs_with_term = env0.hand.code_mode.enabled_specs(&rw0, false);
     let exec_desc = render_tool_description("Exec", &specs_with_term, false);
@@ -359,7 +359,7 @@ async fn dual_engine_parity_and_v072_ergonomics() {
     );
 
     for engine in engines {
-        let env = TestEnv::with_engine(engine);
+        let env = TestEnv::new();
         let p = env.issue("parity", &["read", "write"]);
 
         // Cell 1: variadic text(), performance.now(), store/store_keys, structured err.code/recovery, info().js_engine.
@@ -413,7 +413,7 @@ async fn dual_engine_parity_and_v072_ergonomics() {
             OutputItem::Text { text } => serde_json::from_str(text).unwrap(),
             other => panic!("expected text, got {other:?}"),
         };
-        assert_eq!(v1["engine"], engine.as_str(), "{v1}");
+        assert_eq!(v1["engine"], engine, "{v1}");
         assert_eq!(v1["perfOk"], true, "{v1}");
         assert_eq!(v1["keys"], serde_json::json!(["a", "b"]), "{v1}");
         assert_eq!(v1["errCode"], "not_found", "{v1}");
@@ -500,7 +500,7 @@ async fn dual_engine_parity_and_v072_ergonomics() {
 
     // V8 64 MiB TypedArray/ArrayBuffer cap isolation: host stays healthy and serves next cell.
     {
-        let env = TestEnv::with_engine(crate::JsEngine::V8);
+        let env = TestEnv::new();
         let p = env.issue("oom", &["read"]);
         let oom = env
             .hand

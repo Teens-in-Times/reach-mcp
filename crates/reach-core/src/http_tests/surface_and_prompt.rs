@@ -37,24 +37,24 @@ async fn default_cwd_preference_matches_initialize_info_and_relative_read() {
 
         let config = Config {
             listen: "127.0.0.1:1".parse().unwrap(),
-            auth_file: auth,
             default_cwd,
-            state_dir: case_dir.path().join("state"),
-            ssh: None,
-            allowed_hosts: vec![],
-            requests_per_minute: 240,
-            admin: None,
-            protected_paths: protected,
-            protect_sensitive_paths: true,
             shell: Default::default(),
-            exec_limits: Default::default(),
-            durability: Default::default(),
-            js_engine: Default::default(),
-            default_max_output_tokens: None,
             mode: Default::default(),
             tool_surface: Default::default(),
             host_label: None,
-            connect_status_file: None,
+            allowed_hosts: vec![],
+            protected_paths: protected,
+            admin_listen: None,
+            advanced: crate::config::AdvancedConfig {
+                requests_per_minute: 240,
+                durability: Default::default(),
+                protect_sensitive_paths: true,
+                ..crate::config::AdvancedConfig::default()
+            },
+            home_dir: (case_dir.path().join("state")).clone(),
+            auth_file: auth,
+            state_dir: case_dir.path().join("state"),
+            tickets_file: (case_dir.path().join("state")).join("login-tickets.json"),
         };
         let hand = Hand::open(config).unwrap();
         let app = crate::http::router(hand, CancellationToken::new());
@@ -288,24 +288,24 @@ async fn http_per_client_prompt_mode_routing_precedence_and_validation() {
 
     let config = Config {
         listen: "127.0.0.1:1".parse().unwrap(),
-        auth_file: auth,
         default_cwd: dir.path().to_path_buf(),
-        state_dir: dir.path().join("state"),
-        ssh: None,
-        allowed_hosts: vec![],
-        requests_per_minute: 240,
-        admin: None,
-        protected_paths: vec![],
-        protect_sensitive_paths: true,
         shell: Default::default(),
-        exec_limits: Default::default(),
-        durability: Default::default(),
-        js_engine: Default::default(),
-        default_max_output_tokens: None,
-        mode: crate::ServerMode::Auto,
+        mode: crate::types::PromptMode::Code,
         tool_surface: Default::default(),
         host_label: Some("lab-win".into()),
-        connect_status_file: None,
+        allowed_hosts: vec![],
+        protected_paths: vec![],
+        admin_listen: None,
+        advanced: crate::config::AdvancedConfig {
+            requests_per_minute: 240,
+            durability: Default::default(),
+            protect_sensitive_paths: true,
+            ..crate::config::AdvancedConfig::default()
+        },
+        home_dir: (dir.path().join("state")).clone(),
+        auth_file: auth,
+        state_dir: dir.path().join("state"),
+        tickets_file: (dir.path().join("state")).join("login-tickets.json"),
     };
     let hand = Hand::open(config).unwrap();
     let app = crate::http::router(hand, CancellationToken::new());
@@ -444,7 +444,7 @@ async fn http_per_client_prompt_mode_routing_precedence_and_validation() {
         &app,
         "/mcp?mode=remote",
         Some(&tok_remote),
-        Some("local"),
+        Some("code"),
         "tools/list",
         json!({}),
     )
@@ -534,24 +534,24 @@ async fn http_tool_surface_precedence_isolation_and_readonly_sandbox_enforcement
 
     let config = Config {
         listen: "127.0.0.1:42373".parse().unwrap(),
-        auth_file,
         default_cwd: workspace.clone(),
-        state_dir,
-        ssh: None,
-        allowed_hosts: vec![],
-        requests_per_minute: 240,
-        admin: None,
-        protected_paths: vec![],
-        protect_sensitive_paths: true,
         shell: crate::ShellKind::Auto,
-        exec_limits: Default::default(),
-        durability: Default::default(),
-        js_engine: Default::default(),
-        default_max_output_tokens: None,
-        mode: crate::ServerMode::Auto,
+        mode: crate::types::PromptMode::Code,
         tool_surface: crate::ToolSurface::Split,
         host_label: Some("lab-box".into()),
-        connect_status_file: None,
+        allowed_hosts: vec![],
+        protected_paths: vec![],
+        admin_listen: None,
+        advanced: crate::config::AdvancedConfig {
+            requests_per_minute: 240,
+            durability: Default::default(),
+            protect_sensitive_paths: true,
+            ..crate::config::AdvancedConfig::default()
+        },
+        home_dir: (state_dir).clone(),
+        auth_file,
+        tickets_file: state_dir.join("login-tickets.json"),
+        state_dir,
     };
     let hand = Hand::open(config).unwrap();
     let app = crate::http::router(hand, CancellationToken::new());
@@ -652,8 +652,8 @@ async fn http_tool_surface_precedence_isolation_and_readonly_sandbox_enforcement
         vec!["Explore", "Exec", "Wait", "Cancel"]
     );
 
-    // Header `inherit` / `auto` falls through to credential (`unified`).
-    let (s, h_inherit) = call_mcp_surface(
+    // Legacy header `inherit` is rejected in v4 (400 Bad Request).
+    let (s, _) = call_mcp_surface(
         &app,
         "/mcp",
         Some(&tok_unified),
@@ -662,8 +662,7 @@ async fn http_tool_surface_precedence_isolation_and_readonly_sandbox_enforcement
         json!({}),
     )
     .await;
-    assert_eq!(s, StatusCode::OK);
-    assert_eq!(tool_names(&h_inherit), vec!["Exec", "Wait", "Cancel"]);
+    assert_eq!(s, StatusCode::BAD_REQUEST);
 
     // 3. Invalid & duplicate headers/query return 400 after auth (401 before auth).
     let (s, _) = call_mcp_surface(

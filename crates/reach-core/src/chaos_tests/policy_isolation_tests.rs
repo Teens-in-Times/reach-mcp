@@ -8,7 +8,6 @@ use crate::{
     Config,
     audit::telemetry::{CellOutcome, RECENT_FRICTION_CAP},
     auth::{PathMode, Principal, lock_path_for},
-    config::{AdminConfig, ServerMode},
     error::Code,
     policy::{BasePolicy, Policy},
     types::{PromptMode, ToolSurface},
@@ -26,34 +25,34 @@ pub(super) fn make_config(
     protected_paths: Vec<PathBuf>,
     requests_per_minute: u32,
 ) -> Config {
-    let admin = tickets_file.map(|tf| AdminConfig {
-        listen: format!("127.0.0.1:{}", listen_port.saturating_add(1))
+    let admin_listen = tickets_file.as_ref().map(|_| {
+        format!("127.0.0.1:{}", listen_port.saturating_add(1))
             .parse()
-            .expect("valid admin listen addr"),
-        tickets_file: tf,
+            .expect("valid admin listen addr")
     });
+    let resolved_tickets = tickets_file.unwrap_or_else(|| state_dir.join("login-tickets.json"));
     Config {
         listen: format!("127.0.0.1:{listen_port}")
             .parse()
             .expect("valid listen addr"),
-        auth_file,
         default_cwd,
-        state_dir,
-        ssh: None,
-        allowed_hosts: vec![],
-        requests_per_minute,
-        admin,
-        protected_paths,
-        protect_sensitive_paths: true,
         shell: Default::default(),
-        exec_limits: Default::default(),
-        durability: Default::default(),
-        js_engine: Default::default(),
-        default_max_output_tokens: None,
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
-        connect_status_file: None,
+        allowed_hosts: vec![],
+        protected_paths,
+        admin_listen,
+        advanced: crate::config::AdvancedConfig {
+            requests_per_minute,
+            durability: Default::default(),
+            protect_sensitive_paths: true,
+            ..crate::config::AdvancedConfig::default()
+        },
+        home_dir: state_dir.clone(),
+        auth_file,
+        state_dir,
+        tickets_file: resolved_tickets,
     }
 }
 
@@ -178,7 +177,7 @@ fn policy_three_tier_precedence_and_mode_matrix() {
     ];
 
     // 1. Exhaustive 3-tier PromptMode & ToolSurface precedence checks.
-    let server_modes = [ServerMode::Auto, ServerMode::Code, ServerMode::Remote];
+    let server_modes = [PromptMode::Code, PromptMode::Remote];
     let opt_prompt_modes = [None, Some(PromptMode::Code), Some(PromptMode::Remote)];
     let surfaces = [ToolSurface::Split, ToolSurface::Unified];
     let opt_surfaces = [None, Some(ToolSurface::Split), Some(ToolSurface::Unified)];
@@ -198,7 +197,7 @@ fn policy_three_tier_precedence_and_mode_matrix() {
         cfg.mode = sm;
         for &cred_m in &opt_prompt_modes {
             for &req_m in &opt_prompt_modes {
-                let expected = req_m.or(cred_m).unwrap_or_else(|| sm.resolve());
+                let expected = req_m.or(cred_m).unwrap_or(sm);
                 let actual = cfg.resolve_prompt_mode(req_m, cred_m);
                 assert_eq!(
                     actual, expected,

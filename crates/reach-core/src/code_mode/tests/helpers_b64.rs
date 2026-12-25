@@ -39,9 +39,9 @@ fn pragma_removed_and_bom_stripped() {
 
 #[tokio::test]
 async fn dual_engine_atob_btoa_rfc_and_security() {
-    let engines = [crate::JsEngine::V8];
-    for engine in engines {
-        let env = TestEnv::with_engine(engine);
+    {
+        let engine = "v8";
+        let env = TestEnv::new();
         let ro = env.issue("b64-ro", &["read"]);
         let res = env
             .hand
@@ -232,9 +232,9 @@ async fn dual_engine_atob_btoa_rfc_and_security() {
 
 #[tokio::test]
 async fn dual_engine_v110_inputs_alias_sandbox_tips_and_read_offset_path() {
-    let engines = [crate::JsEngine::V8];
-    for engine in engines {
-        let env = TestEnv::with_engine(engine);
+    {
+        let engine = "v8";
+        let env = TestEnv::new();
         std::fs::write(env.dir.path().join("short.txt"), "line1\nline2\n").unwrap();
         let ro = env.issue("v110-ro", &["read"]);
 

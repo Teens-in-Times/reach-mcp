@@ -12,15 +12,15 @@ use std::{
 
 struct StopGuard {
     bin: PathBuf,
-    config: PathBuf,
+    home: PathBuf,
 }
 
 impl Drop for StopGuard {
     fn drop(&mut self) {
         for _ in 0..10 {
             let ok = Command::new(&self.bin)
-                .args(["--config"])
-                .arg(&self.config)
+                .args(["--home"])
+                .arg(&self.home)
                 .arg("stop")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -50,9 +50,9 @@ fn serve_background_does_not_leak_piped_stdio_handles() {
     let listen = format!("127.0.0.1:{port}");
 
     let init = Command::new(&bin)
-        .args(["init", "--directory"])
+        .args(["--home"])
         .arg(&private_dir)
-        .args(["--cwd"])
+        .args(["init", "--cwd"])
         .arg(&workspace)
         .args(["--listen", &listen, "--no-admin"])
         .stdin(Stdio::null())
@@ -64,15 +64,14 @@ fn serve_background_does_not_leak_piped_stdio_handles() {
         String::from_utf8_lossy(&init.stderr)
     );
 
-    let config = private_dir.join("config.json");
     let _guard = StopGuard {
         bin: bin.clone(),
-        config: config.clone(),
+        home: private_dir.clone(),
     };
 
     let mut child = Command::new(&bin)
-        .args(["--config"])
-        .arg(&config)
+        .args(["--home"])
+        .arg(&private_dir)
         .args(["serve", "--background"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -122,8 +121,8 @@ fn serve_background_does_not_leak_piped_stdio_handles() {
     );
 
     let stop = Command::new(&bin)
-        .args(["--config"])
-        .arg(&config)
+        .args(["--home"])
+        .arg(&private_dir)
         .arg("stop")
         .stdin(Stdio::null())
         .output()

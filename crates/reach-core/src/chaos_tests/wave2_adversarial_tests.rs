@@ -34,24 +34,24 @@ fn test_policy(root: &Path) -> (tempfile::TempDir, Policy) {
     fs::write(&auth, "{}").unwrap();
     let cfg = Config {
         listen: "127.0.0.1:1".parse().unwrap(),
-        auth_file: auth,
         default_cwd: root.to_path_buf(),
-        state_dir: state.path().to_path_buf(),
-        ssh: None,
-        allowed_hosts: vec![],
-        requests_per_minute: 240,
-        admin: None,
-        protected_paths: vec![],
-        protect_sensitive_paths: true,
         shell: ShellKind::Auto,
-        exec_limits: Default::default(),
-        durability: Default::default(),
-        js_engine: Default::default(),
-        default_max_output_tokens: None,
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
-        connect_status_file: None,
+        allowed_hosts: vec![],
+        protected_paths: vec![],
+        admin_listen: None,
+        advanced: crate::config::AdvancedConfig {
+            requests_per_minute: 240,
+            durability: Default::default(),
+            protect_sensitive_paths: true,
+            ..crate::config::AdvancedConfig::default()
+        },
+        home_dir: (state.path().to_path_buf()).clone(),
+        auth_file: auth,
+        state_dir: state.path().to_path_buf(),
+        tickets_file: (state.path().to_path_buf()).join("login-tickets.json"),
     };
     let mut p = Principal::full("wave2-tester");
     p.path_mode = PathMode::Allow;
@@ -73,24 +73,24 @@ impl V8Env {
         Store::default().save(&auth_file).unwrap();
         let cfg = Config {
             listen: "127.0.0.1:42399".parse().unwrap(),
-            auth_file: auth_file.clone(),
             default_cwd: dir.path().to_path_buf(),
-            state_dir: dir.path().join("state"),
-            ssh: None,
-            allowed_hosts: vec![],
-            requests_per_minute: 240,
-            admin: None,
-            protected_paths: vec![],
-            protect_sensitive_paths: true,
             shell: ShellKind::Auto,
-            exec_limits: Default::default(),
-            durability: Default::default(),
-            js_engine: Default::default(),
-            default_max_output_tokens: None,
             mode: Default::default(),
             tool_surface: Default::default(),
             host_label: None,
-            connect_status_file: None,
+            allowed_hosts: vec![],
+            protected_paths: vec![],
+            admin_listen: None,
+            advanced: crate::config::AdvancedConfig {
+                requests_per_minute: 240,
+                durability: Default::default(),
+                protect_sensitive_paths: true,
+                ..crate::config::AdvancedConfig::default()
+            },
+            home_dir: (dir.path().join("state")).clone(),
+            auth_file: auth_file.clone(),
+            state_dir: dir.path().join("state"),
+            tickets_file: (dir.path().join("state")).join("login-tickets.json"),
         };
         let hand = Hand::open(cfg).unwrap();
         Self {

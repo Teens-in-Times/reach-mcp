@@ -27,7 +27,10 @@ fn test_principal(dir: &Path) -> Principal {
 }
 
 fn test_hand(dir: &Path) -> Hand {
-    let mut cfg: Config = serde_json::from_value(json!({"listen": "127.0.0.1:0", "auth_file": dir.join(".reach-data/auth.json"), "default_cwd": dir, "state_dir": dir.join(".reach-data")})).expect("config via serde");
+    let mut cfg: Config =
+        serde_json::from_value(json!({"listen": "127.0.0.1:0", "default_cwd": dir}))
+            .expect("config via serde");
+    cfg.auth_file = dir.join(".reach-data/auth.json");
     cfg.state_dir = dir.join(".reach-data");
     cfg.default_cwd = dir.to_path_buf();
     let mut hand = Hand::open(cfg).expect("open Hand");

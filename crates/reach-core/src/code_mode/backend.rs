@@ -2,9 +2,9 @@
 #[cfg(test)]
 use super::runtime;
 use super::{common, worker};
+use crate::error::Result;
 #[cfg(test)]
 use crate::error::{Code, Failure};
-use crate::{config::JsEngine, error::Result};
 use serde_json::value::RawValue;
 use std::sync::{Arc, atomic::AtomicBool};
 use tokio::sync::mpsc as tokio_mpsc;
@@ -16,11 +16,7 @@ pub(super) enum RuntimeBackend {
 }
 
 impl RuntimeBackend {
-    pub(super) fn for_engine(_engine: JsEngine) -> Self {
-        Self::for_v8_default()
-    }
-
-    fn for_v8_default() -> Self {
+    pub(super) fn for_v8_default() -> Self {
         #[cfg(test)]
         {
             Self::V8InProcess
@@ -31,12 +27,8 @@ impl RuntimeBackend {
         }
     }
 
-    pub(super) fn engine(&self) -> JsEngine {
-        match self {
-            Self::V8Worker(_) => JsEngine::V8,
-            #[cfg(test)]
-            Self::V8InProcess => JsEngine::V8,
-        }
+    pub(super) fn engine_name(&self) -> &'static str {
+        "v8"
     }
 
     pub(super) fn evict_idle(&self) {

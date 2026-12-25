@@ -30,24 +30,24 @@ fn open_worker_hand() -> (tempfile::TempDir, Hand, Principal, Principal) {
 
     let cfg = Config {
         listen: "127.0.0.1:42373".parse().unwrap(),
-        auth_file,
         default_cwd: dir.path().to_path_buf(),
-        state_dir: dir.path().join("state"),
-        ssh: None,
-        allowed_hosts: vec![],
-        requests_per_minute: 240,
-        admin: None,
-        protected_paths: vec![],
-        protect_sensitive_paths: true,
         shell: ShellKind::Auto,
-        exec_limits: Default::default(),
-        durability: Default::default(),
-        js_engine: Default::default(),
-        default_max_output_tokens: None,
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
-        connect_status_file: None,
+        allowed_hosts: vec![],
+        protected_paths: vec![],
+        admin_listen: None,
+        advanced: reach_core::config::AdvancedConfig {
+            requests_per_minute: 240,
+            durability: Default::default(),
+            protect_sensitive_paths: true,
+            ..reach_core::config::AdvancedConfig::default()
+        },
+        home_dir: (dir.path().join("state")).clone(),
+        auth_file,
+        state_dir: dir.path().join("state"),
+        tickets_file: (dir.path().join("state")).join("login-tickets.json"),
     };
     let worker_exe = PathBuf::from(env!("CARGO_BIN_EXE_reach"));
     let hand = Hand::open_with_worker(cfg, worker_exe).unwrap();
@@ -423,24 +423,24 @@ async fn worker_preserves_inputs_order_flushes_before_yield_and_isolates_credent
 
     let cfg = Config {
         listen: "127.0.0.1:42373".parse().unwrap(),
-        auth_file,
         default_cwd: dir.path().to_path_buf(),
-        state_dir: dir.path().join("state"),
-        ssh: None,
-        allowed_hosts: vec![],
-        requests_per_minute: 240,
-        admin: None,
-        protected_paths: vec![],
-        protect_sensitive_paths: true,
         shell: ShellKind::Auto,
-        exec_limits: Default::default(),
-        durability: Default::default(),
-        js_engine: Default::default(),
-        default_max_output_tokens: None,
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
-        connect_status_file: None,
+        allowed_hosts: vec![],
+        protected_paths: vec![],
+        admin_listen: None,
+        advanced: reach_core::config::AdvancedConfig {
+            requests_per_minute: 240,
+            durability: Default::default(),
+            protect_sensitive_paths: true,
+            ..reach_core::config::AdvancedConfig::default()
+        },
+        home_dir: (dir.path().join("state")).clone(),
+        auth_file,
+        state_dir: dir.path().join("state"),
+        tickets_file: (dir.path().join("state")).join("login-tickets.json"),
     };
     let worker_exe = PathBuf::from(env!("CARGO_BIN_EXE_reach"));
     let hand = Hand::open_with_worker(cfg, worker_exe).unwrap();

@@ -1,25 +1,11 @@
 {
   "listen": "127.0.0.1:42373",
-  "auth_file": "C:\\Reach\\private\\credentials.json",
+  "admin_listen": "127.0.0.1:42374",
   "default_cwd": "C:\\Workspace",
-  "state_dir": "C:\\Reach\\private\\state",
-  "allowed_hosts": [],
-  "requests_per_minute": 240,
-  "mode": "auto",
-  "tool_surface": "split",
-  "durability": "balanced",
-  "js_engine": "v8",
-  "default_max_output_tokens": 4000,
-  "host_label": "workstation",
   "shell": "auto",
-  "exec_limits": {
-    "max_processes": 256,
-    "max_memory_mb": null,
-    "restricted_token": false
-  },
-  "admin": {
-    "listen": "127.0.0.1:42374",
-    "tickets_file": "C:\\Reach\\private\\login-tickets.json"
-  },
-  "protected_paths": ["C:\\Reach\\private"]
+  "mode": "code",
+  "tool_surface": "split",
+  "host_label": "workstation",
+  "allowed_hosts": [],
+  "protected_paths": []
 }

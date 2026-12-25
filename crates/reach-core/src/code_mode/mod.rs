@@ -25,7 +25,6 @@ pub mod worker;
 
 use crate::{
     auth::Principal,
-    config::JsEngine,
     error::{Code, Failure, Result},
     util::lock_or_recover,
 };
@@ -100,11 +99,7 @@ impl Default for CodeMode {
 
 impl CodeMode {
     pub fn new() -> Self {
-        Self::new_with_engine(JsEngine::default())
-    }
-
-    pub fn new_with_engine(engine: JsEngine) -> Self {
-        Self::with_backend(RuntimeBackend::for_engine(engine))
+        Self::with_backend(RuntimeBackend::for_v8_default())
     }
 
     /// Construct a `CodeMode` service backed by an explicit `reach` worker executable path
@@ -117,7 +112,7 @@ impl CodeMode {
     }
 
     pub fn engine_name(&self) -> &'static str {
-        self.backend.engine().as_str()
+        self.backend.engine_name()
     }
 
     pub fn with_default_max_output_tokens(mut self, tokens: Option<usize>) -> Self {

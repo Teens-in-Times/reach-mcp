@@ -1,7 +1,7 @@
-//! Credential management subcommands (`token issue|list|revoke|roots`).
+//! Credential management subcommands (`token issue|list|revoke|update`).
 use super::args::{
-    TokenCommand, parse_cli_default_cwd, parse_cli_path_mode, parse_cli_prompt_mode,
-    parse_cli_tool_surface,
+    ScopePreset, TokenCommand, parse_cli_default_cwd, parse_cli_path_mode, parse_cli_prompt_mode,
+    parse_cli_tool_surface, parse_ttl_duration,
 };
 use anyhow::{Context, Result};
 use reach_core::policy::{dedupe_roots, root_key};
@@ -39,7 +39,9 @@ pub(crate) fn cmd_token(config: &Config, command: TokenCommand) -> Result<()> {
         TokenCommand::Issue {
             principal,
             label,
+            preset,
             scopes,
+            ttl,
             ttl_hours,
             ttl_seconds,
             token_file,
@@ -55,7 +57,9 @@ pub(crate) fn cmd_token(config: &Config, command: TokenCommand) -> Result<()> {
             IssueParams {
                 principal,
                 label,
+                preset,
                 scopes,
+                ttl,
                 ttl_hours,
                 ttl_seconds,
                 token_file,
@@ -69,7 +73,7 @@ pub(crate) fn cmd_token(config: &Config, command: TokenCommand) -> Result<()> {
         ),
         TokenCommand::List => token_list(&store),
         TokenCommand::Revoke { id } => token_revoke(config, &mut store, id),
-        TokenCommand::Roots {
+        TokenCommand::Update {
             id,
             path_mode,
             roots,
@@ -100,7 +104,9 @@ pub(crate) fn cmd_token(config: &Config, command: TokenCommand) -> Result<()> {
 struct IssueParams {
     principal: String,
     label: String,
-    scopes: Vec<String>,
+    preset: Option<ScopePreset>,
+    scopes: Option<Vec<String>>,
+    ttl: Option<String>,
     ttl_hours: u64,
     ttl_seconds: Option<u64>,
     token_file: Option<PathBuf>,
@@ -217,12 +223,20 @@ fn token_issue(config: &Config, store: &mut Store, params: IssueParams) -> Resul
         params.roots,
         params.denied_paths,
     )?;
+    let scopes = match (params.preset, params.scopes) {
+        (Some(preset), None) => preset.scopes(),
+        (None, Some(s)) => s,
+        (Some(_), Some(_)) => anyhow::bail!("Cannot combine --preset and --scopes"),
+        (None, None) => vec!["*".to_owned()],
+    };
     let ttl_secs = if let Some(s) = params.ttl_seconds {
         anyhow::ensure!(
             (10..=315_360_000).contains(&s),
             "Invalid --ttl-seconds {s} (expected 10..=315360000)"
         );
         s
+    } else if let Some(raw_ttl) = params.ttl.as_deref() {
+        parse_ttl_duration(raw_ttl)?
     } else {
         anyhow::ensure!(
             (1..=87600).contains(&params.ttl_hours),
@@ -231,12 +245,7 @@ fn token_issue(config: &Config, store: &mut Store, params: IssueParams) -> Resul
         );
         params.ttl_hours.checked_mul(3600).context("TTL overflow")?
     };
-    let (id, token) = store.issue(
-        &params.principal,
-        &params.label,
-        params.scopes,
-        Some(ttl_secs),
-    )?;
+    let (id, token) = store.issue(&params.principal, &params.label, scopes, Some(ttl_secs))?;
     store.set_default_cwd(&id, parsed_default_cwd.clone())?;
     let cred = store.credentials.get_mut(&id).expect("issued credential");
     cred.path_mode = Some(resolved_path_mode);
@@ -481,27 +490,10 @@ mod tests {
     #[test]
     fn token_issue_rejects_out_of_range_ttl_hours() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let cfg = Config {
-            listen: "127.0.0.1:0".parse().expect("addr"),
-            auth_file: dir.path().join("credentials.json"),
-            default_cwd: dir.path().to_path_buf(),
-            state_dir: dir.path().join("state"),
-            ssh: None,
-            allowed_hosts: vec![],
-            requests_per_minute: 240,
-            admin: None,
-            protected_paths: Vec::new(),
-            protect_sensitive_paths: true,
-            shell: Default::default(),
-            exec_limits: Default::default(),
-            durability: Default::default(),
-            js_engine: Default::default(),
-            default_max_output_tokens: None,
-            mode: Default::default(),
-            tool_surface: Default::default(),
-            host_label: None,
-            connect_status_file: None,
-        };
+        let home = reach_core::ReachHome::new(dir.path().to_path_buf());
+        let mut cfg = Config::for_home(&home, dir.path().to_path_buf());
+        cfg.listen = "127.0.0.1:0".parse().expect("addr");
+        cfg.admin_listen = None;
         let mut store = Store::default();
         for bad_ttl in [0u64, 87601u64] {
             let err = token_issue(
@@ -510,7 +502,9 @@ mod tests {
                 IssueParams {
                     principal: "alice".into(),
                     label: "test".into(),
-                    scopes: vec!["*".into()],
+                    preset: None,
+                    scopes: Some(vec!["*".into()]),
+                    ttl: None,
                     ttl_hours: bad_ttl,
                     ttl_seconds: None,
                     token_file: None,

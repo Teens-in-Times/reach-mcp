@@ -1,9 +1,12 @@
-//! Server lifecycle, background daemon spawning, Windows ACL/SID helpers, and shutdown.
-use super::args::JsEngineArg;
+//! Core server lifecycle, background daemon spawning with rotating logs, and graceful stop.
 #[path = "serve_shutdown.rs"]
 mod serve_shutdown;
 use anyhow::{Context, Result};
-use reach_core::{Config, engine::Hand};
+use reach_core::{
+    Config, ReachHome,
+    engine::Hand,
+    ops::logs::{DEFAULT_MAX_LOG_BYTES, open_rotating_log_append, tail_log_file},
+};
 use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 
@@ -11,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[cfg(windows)]
-fn windows_system32_exe(name: &str) -> PathBuf {
+pub(crate) fn windows_system32_exe(name: &str) -> PathBuf {
     std::env::var_os("SystemRoot")
         .or_else(|| std::env::var_os("WINDIR"))
         .map(PathBuf::from)
@@ -21,7 +24,7 @@ fn windows_system32_exe(name: &str) -> PathBuf {
 }
 
 #[cfg(windows)]
-fn windows_system32_cmd(name: &str) -> std::process::Command {
+pub(crate) fn windows_system32_cmd(name: &str) -> std::process::Command {
     use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new(windows_system32_exe(name));
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -39,16 +42,25 @@ pub(crate) fn read_pid_file(path: &Path) -> Option<u32> {
         .and_then(|s| s.trim().parse().ok())
 }
 
-fn acquire_instance_lock(state_dir: &Path, busy_msg: &'static str) -> Result<std::fs::File> {
-    std::fs::create_dir_all(state_dir)?;
+fn acquire_core_lock(home: &ReachHome, busy_msg: &'static str) -> Result<std::fs::File> {
+    std::fs::create_dir_all(home.state_dir())?;
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(state_dir.join("instance.lock"))?;
+        .open(home.core_lock_file())?;
     fs2::FileExt::try_lock_exclusive(&lock).context(busy_msg)?;
     Ok(lock)
+}
+
+pub(crate) fn is_core_lock_held(home: &ReachHome) -> bool {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(home.core_lock_file())
+        .ok()
+        .is_some_and(|f| fs2::FileExt::try_lock_exclusive(&f).is_err())
 }
 
 fn write_pid_file_atomic(state_dir: &Path, pid_file: &Path, pid: u32) -> std::io::Result<()> {
@@ -77,13 +89,24 @@ impl Drop for PidFileGuard {
     }
 }
 
-pub(crate) fn cmd_stop(config: &Config) -> Result<()> {
-    let pid_file = config.state_dir.join("daemon.pid");
+pub(crate) fn cmd_stop(home: &ReachHome) -> Result<()> {
+    let pid_file = home.core_pid_file();
     let pid = read_pid_file(&pid_file)
-        .context("No background daemon recorded for this state directory")?;
-    stop_daemon_process(&config.state_dir, pid)?;
+        .context("No background Reach daemon recorded for this REACH_HOME")?;
+    stop_daemon_process(&home.state_dir(), pid)?;
     let _ = std::fs::remove_file(&pid_file);
     Ok(())
+}
+
+/// Stop core if running; returns `Ok(true)` if a running daemon was stopped, `Ok(false)` if not running.
+pub(crate) fn stop_core_if_running(home: &ReachHome) -> Result<bool> {
+    let pid_file = home.core_pid_file();
+    let Some(pid) = read_pid_file(&pid_file) else {
+        return Ok(false);
+    };
+    stop_daemon_process(&home.state_dir(), pid)?;
+    let _ = std::fs::remove_file(&pid_file);
+    Ok(true)
 }
 
 #[cfg(windows)]
@@ -117,7 +140,6 @@ fn stop_daemon_process(state_dir: &Path, pid: u32) -> Result<()> {
     let listing = windows_system32_cmd("tasklist.exe")
         .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
         .output()?;
-    // Locale-independent: a found process is a CSV row beginning with the image name.
     let row = String::from_utf8_lossy(&listing.stdout)
         .lines()
         .next()
@@ -135,7 +157,6 @@ fn stop_daemon_process(state_dir: &Path, pid: u32) -> Result<()> {
     if row.to_ascii_lowercase().starts_with(&expected_csv)
         || row.to_ascii_lowercase().starts_with("\"reach.exe\"")
     {
-        // Ask the daemon to shut down gracefully (flush audit, clean workers).
         if serve_shutdown::write_shutdown_request(state_dir, pid).is_ok() {
             let deadline = std::time::Instant::now() + serve_shutdown::GRACEFUL_STOP_WAIT;
             while std::time::Instant::now() < deadline {
@@ -156,7 +177,7 @@ fn stop_daemon_process(state_dir: &Path, pid: u32) -> Result<()> {
         let _ = std::fs::remove_file(serve_shutdown::shutdown_req_path(state_dir));
         println!("Stopped Reach daemon PID {pid}");
     } else if row.starts_with('"') {
-        anyhow::bail!("PID {pid} now belongs to another program; inspect daemon.pid");
+        anyhow::bail!("PID {pid} now belongs to another program; inspect core.pid");
     } else {
         println!("Daemon PID {pid} is not running");
     }
@@ -176,7 +197,7 @@ fn stop_daemon_process(_state_dir: &Path, pid: u32) -> Result<()> {
     if comm.is_empty() {
         println!("Daemon PID {pid} is not running");
     } else {
-        let base = std::path::Path::new(&comm)
+        let base = Path::new(&comm)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| comm.clone());
@@ -188,7 +209,7 @@ fn stop_daemon_process(_state_dir: &Path, pid: u32) -> Result<()> {
                 .is_some_and(|raw| {
                     let first = raw.split(|&b| b == 0).next().unwrap_or_default();
                     let arg0 = String::from_utf8_lossy(first);
-                    let exe = std::path::Path::new(arg0.as_ref())
+                    let exe = Path::new(arg0.as_ref())
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
@@ -196,7 +217,7 @@ fn stop_daemon_process(_state_dir: &Path, pid: u32) -> Result<()> {
                 });
         anyhow::ensure!(
             is_reach,
-            "PID {pid} now belongs to another program ({comm}); inspect daemon.pid"
+            "PID {pid} now belongs to another program ({comm}); inspect core.pid"
         );
         let status = std::process::Command::new("kill")
             .arg(pid.to_string())
@@ -227,38 +248,32 @@ fn stop_daemon_process(_state_dir: &Path, pid: u32) -> Result<()> {
 }
 
 pub(crate) fn cmd_serve_background(
+    home: &ReachHome,
     config: &Config,
     config_path: &Path,
-    js_engine: Option<JsEngineArg>,
 ) -> Result<()> {
-    let probe = acquire_instance_lock(
-        &config.state_dir,
-        "Another reach owns this state directory; stop it first or inspect daemon.pid",
+    let probe = acquire_core_lock(
+        home,
+        "Another reach instance owns this REACH_HOME; stop it first or inspect state/core.pid",
     )?;
     drop(probe);
     let exe = std::env::current_exe()?;
     let mut args: Vec<std::ffi::OsString> = vec![
-        std::ffi::OsString::from("--config"),
-        config_path.as_os_str().to_os_string(),
-        std::ffi::OsString::from("serve"),
+        std::ffi::OsString::from("--home"),
+        home.root().as_os_str().to_os_string(),
     ];
-    if let Some(eng) = js_engine {
-        let eng: reach_core::JsEngine = eng.into();
-        args.push(std::ffi::OsString::from("--js-engine"));
-        args.push(std::ffi::OsString::from(eng.as_str()));
+    if config_path != home.config_file() {
+        args.push(std::ffi::OsString::from("--config"));
+        args.push(config_path.as_os_str().to_os_string());
     }
-    let open_log = |path: PathBuf| -> Result<std::fs::File> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create(true).write(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        Ok(opts.open(path)?)
-    };
-    let stdout_log = open_log(config.state_dir.join("server.stdout.log"))?;
-    let stderr_log = open_log(config.state_dir.join("server.stderr.log"))?;
+    args.push(std::ffi::OsString::from("serve"));
+
+    let log_path = home.core_log_file();
+    let stdout_log = open_rotating_log_append(&log_path, DEFAULT_MAX_LOG_BYTES)?;
+    let stderr_log = stdout_log
+        .try_clone()
+        .context("Failed to clone core.log handle")?;
+
     #[cfg(windows)]
     let child = reach_core::spawn_detached_with_stdio(&exe, &args, stdout_log, stderr_log)?;
     #[cfg(not(windows))]
@@ -274,9 +289,8 @@ pub(crate) fn cmd_serve_background(
     let pid = child.pid();
     #[cfg(not(windows))]
     let pid = child.id();
-    let pid_file = config.state_dir.join("daemon.pid");
-    // Wait until the child acquires instance.lock, binds sockets, writes daemon.pid,
-    // and accepts a connection (or exits with an error).
+
+    let pid_file = home.core_pid_file();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut ready = false;
     while std::time::Instant::now() < deadline {
@@ -285,9 +299,10 @@ pub(crate) fn cmd_serve_background(
         #[cfg(not(windows))]
         let exited = child.try_wait()?.map(|status| status.to_string());
         if let Some(status) = exited {
-            let err_tail = std::fs::read_to_string(config.state_dir.join("server.stderr.log"))
-                .unwrap_or_default();
-            let detail = err_tail.trim();
+            let tail = tail_log_file(&log_path, 20, 8192, None)
+                .unwrap_or_default()
+                .join("\n");
+            let detail = tail.trim();
             anyhow::bail!(
                 "Reach exited immediately ({status}){}",
                 if detail.is_empty() {
@@ -311,9 +326,9 @@ pub(crate) fn cmd_serve_background(
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     println!(
-        "Reach started in background, PID {pid}{}. Stop it with: reach --config {} stop",
+        "Reach started in background, PID {pid}{} (home: {}).",
         if ready { " (listening)" } else { "" },
-        config_path.display()
+        home.root().display()
     );
     Ok(())
 }
@@ -365,9 +380,8 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
-pub(crate) async fn cmd_serve_foreground(config: Config) -> Result<()> {
-    let _lock =
-        acquire_instance_lock(&config.state_dir, "Another reach owns this state directory")?;
+pub(crate) async fn cmd_serve_foreground(home: &ReachHome, config: Config) -> Result<()> {
+    let _lock = acquire_core_lock(home, "Another reach instance owns this REACH_HOME")?;
     let stop = CancellationToken::new();
     let hand = Hand::open(config.clone())?;
     let jobs = hand.jobs.clone();
@@ -377,9 +391,9 @@ pub(crate) async fn cmd_serve_foreground(config: Config) -> Result<()> {
     let maintenance = spawn_maintenance_task(hand.clone(), stop.clone());
 
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
-    let admin_server = if let Some(admin) = config.admin.clone() {
-        let listener = tokio::net::TcpListener::bind(admin.listen).await?;
-        let router = reach_core::admin::router(hand.clone(), admin);
+    let admin_server = if let Some(admin_listen) = config.admin_listen {
+        let listener = tokio::net::TcpListener::bind(admin_listen).await?;
+        let router = reach_core::admin::router(hand.clone(), admin_listen);
         let shutdown = stop.clone();
         Some(tokio::spawn(async move {
             axum::serve(
@@ -392,9 +406,9 @@ pub(crate) async fn cmd_serve_foreground(config: Config) -> Result<()> {
     } else {
         None
     };
-    let pid_file = config.state_dir.join("daemon.pid");
+    let pid_file = home.core_pid_file();
     let my_pid = std::process::id();
-    if let Err(err) = write_pid_file_atomic(&config.state_dir, &pid_file, my_pid) {
+    if let Err(err) = write_pid_file_atomic(&home.state_dir(), &pid_file, my_pid) {
         eprintln!("Warning: failed to write {}: {err}", pid_file.display());
     }
     let _pid_guard = PidFileGuard {
@@ -403,7 +417,7 @@ pub(crate) async fn cmd_serve_foreground(config: Config) -> Result<()> {
     };
     #[cfg(windows)]
     let shutdown_req_watcher =
-        serve_shutdown::spawn_shutdown_req_watcher(config.state_dir.clone(), my_pid, stop.clone());
+        serve_shutdown::spawn_shutdown_req_watcher(home.state_dir(), my_pid, stop.clone());
     let server_stop = stop.clone();
     let (result, subsystems_shut_down) = {
         use std::future::IntoFuture;

@@ -80,7 +80,7 @@ fn parse_request_tool_surface(
     if trimmed.is_empty() {
         return Err(err_msg);
     }
-    if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("inherit") {
+    if trimmed.eq_ignore_ascii_case("auto") {
         return Ok(None);
     }
     crate::types::ToolSurface::parse(trimmed)
@@ -93,9 +93,9 @@ fn extract_request_tool_surface(
     uri: &axum::http::Uri,
 ) -> std::result::Result<Option<crate::types::ToolSurface>, &'static str> {
     const HEADER_ERR: &str =
-        "Invalid X-Reach-Surface header; expected 'auto', 'inherit', 'split', or 'unified'";
+        "Invalid X-Reach-Surface header; expected 'auto', 'split', or 'unified'";
     const QUERY_ERR: &str =
-        "Invalid surface query parameter; expected 'auto', 'inherit', 'split', or 'unified'";
+        "Invalid surface query parameter; expected 'auto', 'split', or 'unified'";
 
     let mut header_values = headers.get_all("x-reach-surface").iter();
     if let Some(first) = header_values.next() {
@@ -355,7 +355,7 @@ fn client_ip(request: &Request) -> std::net::IpAddr {
 fn check_unauth_rate_limit(guard: &Guard, ip: std::net::IpAddr) -> Option<u64> {
     let now = Instant::now();
     let window = Duration::from_secs(60);
-    let limit = guard.config.requests_per_minute.clamp(1, 60) as usize;
+    let limit = guard.config.advanced.requests_per_minute.clamp(1, 60) as usize;
     let mut limiter = crate::util::lock_or_recover(&guard.unauth_limiter);
     limiter.check(ip, now, window, limit)
 }
@@ -378,7 +378,11 @@ fn check_auth_rate_limit(guard: &Guard, credential_id: &str) -> Option<u64> {
     }
     let bucket = state.buckets.entry(credential_id.to_owned()).or_default();
     prune_window(bucket, now, window);
-    check_window_slot(bucket, now, guard.config.requests_per_minute as usize)
+    check_window_slot(
+        bucket,
+        now,
+        guard.config.advanced.requests_per_minute as usize,
+    )
 }
 
 fn reject(status: StatusCode, message: &str, retry_after: Option<u64>) -> Response {

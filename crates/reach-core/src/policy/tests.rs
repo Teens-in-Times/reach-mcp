@@ -8,24 +8,24 @@ use crate::types::PathMode;
 fn test_config(project: &Path, state: &Path, auth: &Path) -> crate::Config {
     crate::Config {
         listen: "127.0.0.1:1".parse().unwrap(),
-        auth_file: auth.to_path_buf(),
         default_cwd: project.to_path_buf(),
-        state_dir: state.to_path_buf(),
-        ssh: None,
-        allowed_hosts: vec![],
-        requests_per_minute: 240,
-        admin: None,
-        protected_paths: vec![],
-        protect_sensitive_paths: true,
         shell: Default::default(),
-        exec_limits: Default::default(),
-        durability: Default::default(),
-        js_engine: Default::default(),
-        default_max_output_tokens: None,
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
-        connect_status_file: None,
+        allowed_hosts: vec![],
+        protected_paths: vec![],
+        admin_listen: None,
+        advanced: crate::config::AdvancedConfig {
+            requests_per_minute: 240,
+            durability: Default::default(),
+            protect_sensitive_paths: true,
+            ..crate::config::AdvancedConfig::default()
+        },
+        home_dir: (state.to_path_buf()).clone(),
+        auth_file: auth.to_path_buf(),
+        state_dir: state.to_path_buf(),
+        tickets_file: (state.to_path_buf()).join("login-tickets.json"),
     }
 }
 
@@ -282,10 +282,8 @@ fn base_policy_denies_auth_and_admin_ticket_lock_files() {
     std::fs::write(&tickets_file, b"{}").unwrap();
 
     let mut cfg = test_config(&workspace, &state_dir, &auth_file);
-    cfg.admin = Some(crate::config::AdminConfig {
-        listen: "127.0.0.1:2".parse().unwrap(),
-        tickets_file: tickets_file.clone(),
-    });
+    cfg.admin_listen = Some("127.0.0.1:2".parse().unwrap());
+    cfg.tickets_file = tickets_file.clone();
     let pol = Policy::new(&cfg, &crate::auth::Principal::full("a")).unwrap();
     assert_eq!(
         pol.check(&crate::auth::lock_path_for(&auth_file))
@@ -481,11 +479,11 @@ fn path_mode_all_allow_deny_self_protection_and_root_guard() {
     );
     let mut bad_cfg = cfg.clone();
     bad_cfg.host_label = Some("bad`label".into());
-    assert!(bad_cfg.validate_with_options(false).is_err());
+    assert!(bad_cfg.validate().is_err());
     bad_cfg.host_label = Some("line1\nline2".into());
-    assert!(bad_cfg.validate_with_options(false).is_err());
+    assert!(bad_cfg.validate().is_err());
     bad_cfg.host_label = Some("gpu-box_01.local".into());
-    assert!(bad_cfg.validate_with_options(false).is_ok());
+    assert!(bad_cfg.validate().is_ok());
 }
 
 #[test]

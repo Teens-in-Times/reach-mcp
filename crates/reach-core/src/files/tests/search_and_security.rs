@@ -327,27 +327,9 @@ fn windows_ntfs_junction_does_not_escape_root_or_protected_in_glob_grep_and_read
         assert!(status.success(), "mklink /J failed for {}", link.display());
     }
 
-    let cfg = crate::Config {
-        listen: "127.0.0.1:42373".parse().unwrap(),
-        auth_file: state_dir.join("credentials.json"),
-        default_cwd: workspace.clone(),
-        state_dir,
-        ssh: None,
-        allowed_hosts: vec![],
-        requests_per_minute: 240,
-        admin: None,
-        protected_paths: vec![protected.clone()],
-        protect_sensitive_paths: true,
-        shell: crate::ShellKind::Auto,
-        exec_limits: Default::default(),
-        durability: Default::default(),
-        js_engine: Default::default(),
-        default_max_output_tokens: None,
-        mode: Default::default(),
-        tool_surface: Default::default(),
-        host_label: None,
-        connect_status_file: None,
-    };
+    let mut cfg = crate::Config::for_home(&crate::ReachHome::new(state_dir), workspace.clone());
+    cfg.admin_listen = None;
+    cfg.protected_paths = vec![protected.clone()];
     let principal = crate::auth::Principal {
         credential_id: "c1".into(),
         id: "alice".into(),
@@ -415,7 +397,6 @@ fn windows_ntfs_junction_does_not_escape_root_or_protected_in_glob_grep_and_read
     // traversal through j_outside in Glob, Grep, and Read(depth=1 and depth>1).
     let cfg_no_denied = crate::Config {
         protected_paths: vec![],
-        protect_sensitive_paths: true,
         ..cfg
     };
     let policy_no_denied = Policy::new(&cfg_no_denied, &principal).unwrap();

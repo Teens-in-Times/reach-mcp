@@ -368,24 +368,25 @@ async fn phase2_shell_wait_inheritance_background_footnote_and_config_default_to
     Store::default().save(&auth_file).unwrap();
     let make_cfg = |default_max_output_tokens: Option<usize>| Config {
         listen: "127.0.0.1:42373".parse().unwrap(),
-        auth_file: auth_file.clone(),
         default_cwd: dir.path().to_path_buf(),
-        state_dir: dir.path().join("state"),
-        ssh: None,
-        allowed_hosts: vec![],
-        requests_per_minute: 240,
-        admin: None,
-        protected_paths: vec![],
-        protect_sensitive_paths: true,
         shell: ShellKind::Auto,
-        exec_limits: Default::default(),
-        durability: Default::default(),
-        js_engine: JsEngine::default(),
-        default_max_output_tokens,
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
-        connect_status_file: None,
+        allowed_hosts: vec![],
+        protected_paths: vec![],
+        admin_listen: None,
+        advanced: crate::config::AdvancedConfig {
+            requests_per_minute: 240,
+            default_max_output_tokens: default_max_output_tokens.unwrap_or(10_000),
+            durability: Default::default(),
+            protect_sensitive_paths: true,
+            ..crate::config::AdvancedConfig::default()
+        },
+        home_dir: (dir.path().join("state")).clone(),
+        auth_file: auth_file.clone(),
+        state_dir: dir.path().join("state"),
+        tickets_file: (dir.path().join("state")).join("login-tickets.json"),
     };
     assert!(make_cfg(Some(127)).validate().is_err());
     assert!(make_cfg(Some(50_001)).validate().is_err());
@@ -573,7 +574,7 @@ fn p1_16_reply_failure_meta_terminal_replies_and_fallbacks() {
 
 #[tokio::test]
 async fn p2_15_v8_yield_control_inside_timer_after_sync_yield() {
-    let env = TestEnv::with_engine(JsEngine::V8);
+    let env = TestEnv::new();
     let p = env.issue("p2-15", &["read"]);
 
     let first = env
@@ -652,9 +653,8 @@ async fn p2_15_v8_yield_control_inside_timer_after_sync_yield() {
 
 #[test]
 fn p2_16_engine_name_matches_active_backend() {
-    let requested = JsEngine::V8;
-    let cm = CodeMode::new_with_engine(requested);
-    let expected = RuntimeBackend::for_engine(requested).engine().as_str();
+    let cm = CodeMode::new();
+    let expected = RuntimeBackend::for_v8_default().engine_name();
     assert_eq!(cm.engine_name(), expected);
 }
 

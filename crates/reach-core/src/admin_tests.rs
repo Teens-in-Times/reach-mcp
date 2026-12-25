@@ -1,7 +1,6 @@
 use crate::{
-    Config,
+    Config, ReachHome,
     auth::{self, Store},
-    config::AdminConfig,
     engine::Hand,
 };
 use axum::{
@@ -11,12 +10,13 @@ use axum::{
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use std::net::SocketAddr;
 use tower::ServiceExt;
 
 struct Fixture {
     _root: tempfile::TempDir,
     config: Config,
-    admin: AdminConfig,
+    admin_listen: SocketAddr,
     hand: Hand,
     app: Router,
     mcp_token: String,
@@ -29,7 +29,8 @@ fn fixture_with_login_limit(login_limit: Option<usize>) -> Fixture {
     let project = root.path().join("project");
     let private = project.join(".private");
     std::fs::create_dir_all(&private).unwrap();
-    let auth = private.join("credentials.json");
+    let home = ReachHome::new(private.clone());
+    let auth = home.credentials_file();
     let mut store = Store::default();
     let (_, token) = store
         .issue("agent", "Agent", vec!["read".into()], Some(600))
@@ -37,42 +38,21 @@ fn fixture_with_login_limit(login_limit: Option<usize>) -> Fixture {
     store.save(&auth).unwrap();
     std::fs::write(private.join("secret.txt"), "NEVER_LEAK_PRIVATE_MARKER").unwrap();
     std::fs::write(project.join("hello.txt"), "hello").unwrap();
-    let admin = AdminConfig {
-        listen: "127.0.0.1:42374".parse().unwrap(),
-        tickets_file: private.join("login-tickets.json"),
-    };
-    let config = Config {
-        listen: "127.0.0.1:42373".parse().unwrap(),
-        auth_file: auth,
-        default_cwd: project,
-        state_dir: private.join("state"),
-        ssh: None,
-        allowed_hosts: vec![],
-        requests_per_minute: 240,
-        admin: Some(admin.clone()),
-        protected_paths: vec![private],
-        protect_sensitive_paths: true,
-        shell: Default::default(),
-        exec_limits: Default::default(),
-        durability: Default::default(),
-        js_engine: Default::default(),
-        default_max_output_tokens: None,
-        mode: Default::default(),
-        tool_surface: Default::default(),
-        host_label: None,
-        connect_status_file: None,
-    };
+    let admin_listen: SocketAddr = "127.0.0.1:42374".parse().unwrap();
+    let mut config = Config::for_home(&home, project);
+    config.admin_listen = Some(admin_listen);
+    config.protected_paths = vec![private];
     let hand = Hand::open(config.clone()).unwrap();
     let app = match login_limit {
         Some(limit) => {
-            crate::admin::router_for_test_with_login_limit(hand.clone(), admin.clone(), limit)
+            crate::admin::router_for_test_with_login_limit(hand.clone(), admin_listen, limit)
         }
-        None => crate::admin::router(hand.clone(), admin.clone()),
+        None => crate::admin::router(hand.clone(), admin_listen),
     };
     Fixture {
         _root: root,
         config,
-        admin,
+        admin_listen,
         hand,
         app,
         mcp_token: token,
@@ -89,7 +69,7 @@ async fn request(
 ) -> (StatusCode, Value, HeaderMap) {
     let mut req = Request::builder()
         .uri(path)
-        .header("host", f.admin.listen.to_string());
+        .header("host", f.admin_listen.to_string());
     if let Some(c) = cookie {
         req = req.header("cookie", c);
     }
@@ -126,7 +106,7 @@ async fn request(
     )
 }
 async fn login(f: &Fixture) -> (String, String, String) {
-    let url = crate::admin::login_url(&f.admin).unwrap();
+    let url = crate::admin::login_url(f.admin_listen, &f.config.tickets_file).unwrap();
     let ticket = url.split("#ticket=").nth(1).unwrap();
     let (s, b, h) = request(
         f,
@@ -194,7 +174,7 @@ async fn request_with_method(
     let mut req = Request::builder()
         .method(method)
         .uri(path)
-        .header("host", f.admin.listen.to_string());
+        .header("host", f.admin_listen.to_string());
     if let Some(c) = cookie {
         req = req.header("cookie", c);
     }

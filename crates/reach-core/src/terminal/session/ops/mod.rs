@@ -21,7 +21,7 @@ pub(super) fn output_expired_err_for(state: State, idle_s: u64) -> Failure {
             "Process output expired (reason: executor_restarted): the Reach server restarted while this process was running.".to_string()
         }
         State::IdleExpired => format!(
-            "Process output expired (reason: idle_expired): idle timeout ({idle_s}s) exceeded; adjust exec_limits.terminal_idle_s if longer idle windows are needed."
+            "Process output expired (reason: idle_expired): idle timeout ({idle_s}s) exceeded; adjust advanced.terminal_idle_s if longer idle windows are needed."
         ),
         _ => {
             "Process output expired (reason: retention_expired): finished process output buffer was reclaimed after the retention window.".to_string()

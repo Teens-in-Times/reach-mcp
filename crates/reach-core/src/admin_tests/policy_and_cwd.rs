@@ -66,7 +66,7 @@ async fn admin_default_yolo_path_modes_prompt_mode_hot_update_and_rotate() {
     )
     .await;
     assert_eq!(s, 200);
-    assert_eq!(state["server_mode"], "auto");
+    assert_eq!(state["server_mode"], "code");
     assert_eq!(state["effective_mode"], "code");
     assert_eq!(state["js_engine"], "v8");
     assert!(state["host_label"].as_str().is_some_and(|s| !s.is_empty()));
@@ -357,7 +357,7 @@ async fn admin_tool_surface_issue_hot_update_and_rotate() {
     assert_eq!(s, 400);
 
     // 8. Hot-update rotated credential back to "auto", "inherit", and null (all clear override -> None).
-    for clear_val in [json!("auto"), json!("inherit"), json!(null)] {
+    for clear_val in [json!("auto"), json!(null)] {
         let (s, _, _) = request(
             &f,
             &format!("/api/credentials/{rot_id}/roots"),

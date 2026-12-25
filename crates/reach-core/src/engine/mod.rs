@@ -43,41 +43,34 @@ pub struct Hand {
 impl Hand {
     /// Open all stateful subsystems cleanly under one instance with zero global mutable caches.
     pub fn open(config: Config) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            config.js_engine.is_compiled(),
-            "JS engine '{}' is not enabled in this build",
-            config.js_engine.as_str()
-        );
-        let code_mode = crate::code_mode::CodeMode::new_with_engine(config.js_engine)
-            .with_default_max_output_tokens(config.default_max_output_tokens);
+        let code_mode = crate::code_mode::CodeMode::new()
+            .with_default_max_output_tokens(Some(config.advanced.default_max_output_tokens));
         Self::open_inner(config, code_mode)
     }
 
     /// Open `Hand` with an explicit `reach` worker executable path for Code Mode subprocesses.
     pub fn open_with_worker(config: Config, worker_exe: PathBuf) -> anyhow::Result<Self> {
         let code_mode = crate::code_mode::CodeMode::with_worker_exe(worker_exe)
-            .with_default_max_output_tokens(config.default_max_output_tokens);
+            .with_default_max_output_tokens(Some(config.advanced.default_max_output_tokens));
         Self::open_inner(config, code_mode)
     }
 
     fn open_inner(config: Config, code_mode: crate::code_mode::CodeMode) -> anyhow::Result<Self> {
+        let exec_limits = config.exec_limits();
         let jobs = Arc::new(Jobs::open_with_durability(
             &config.state_dir,
-            config.durability,
+            config.advanced.durability,
         )?);
         let audit = Arc::new(Audit::open(&config.state_dir)?);
         let terminals = crate::terminal::Terminals::open_with_config(
             &config.state_dir,
             config.shell,
-            config.exec_limits.clone(),
+            exec_limits.clone(),
         )?;
         let base_policy = Arc::new(BasePolicy::new(&config)?);
         let auth_cache = Arc::new(CachedStore::new(config.auth_file.clone()));
         let snapshots = Arc::new(file_ops::SnapshotCache::default());
-        let pwsh_pool = Arc::new(crate::process::PwshPool::new(
-            config.shell,
-            config.exec_limits.clone(),
-        ));
+        let pwsh_pool = Arc::new(crate::process::PwshPool::new(config.shell, exec_limits));
         Ok(Self {
             config: Arc::new(config),
             jobs,

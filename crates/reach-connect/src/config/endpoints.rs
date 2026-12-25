@@ -1,0 +1,236 @@
+//! Endpoint configuration types and optional Two-Tier `advanced` structs for `reach-connect`.
+
+use crate::{
+    relay::{RelayTransport, proto::AuthAlgorithm, ws::DEFAULT_WS_PATH},
+    tls::{
+        cert::DEFAULT_RELOAD_POLL_SECS,
+        listener::{DEFAULT_HANDSHAKE_TIMEOUT_MS, DEFAULT_MAX_CONNECTIONS},
+        mtls::MtlsMode,
+    },
+};
+use serde::{Deserialize, Serialize};
+use std::{net::SocketAddr, path::PathBuf};
+
+pub const DEFAULT_RELAY_PORT: u16 = 443;
+pub const DEFAULT_RELAY_MAX_STREAMS: usize = 64;
+pub const MAX_RELAY_MAX_STREAMS: usize = 4096;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EndpointConfig {
+    Ssh(SshEndpointConfig),
+    Tls(TlsEndpointConfig),
+    Relay(RelayEndpointConfig),
+    Proxy(ProxyEndpointConfig),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshEndpointConfig {
+    #[serde(default = "default_endpoint_name")]
+    pub name: String,
+    pub host: String,
+    pub hostname: String,
+    pub host_key_alias: String,
+    pub remote_port: u16,
+    /// Optional per-endpoint local target override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<SocketAddr>,
+    /// Optional outbound proxy URI (`socks5://...`, `socks5h://...`, `http://...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+}
+
+/// Optional tuning knobs for direct TLS endpoints.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsAdvanced {
+    #[serde(default = "default_reload_poll_secs")]
+    pub reload_poll_secs: u64,
+    #[serde(default = "default_handshake_timeout_ms")]
+    pub handshake_timeout_ms: u64,
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
+    #[serde(default)]
+    pub ipv6_only: bool,
+}
+
+impl Default for TlsAdvanced {
+    fn default() -> Self {
+        Self {
+            reload_poll_secs: DEFAULT_RELOAD_POLL_SECS,
+            handshake_timeout_ms: DEFAULT_HANDSHAKE_TIMEOUT_MS,
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            ipv6_only: false,
+        }
+    }
+}
+
+impl TlsAdvanced {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TlsEndpointConfig {
+    #[serde(default = "default_tls_endpoint_name")]
+    pub name: String,
+    pub listen: SocketAddr,
+    pub cert: PathBuf,
+    pub key: PathBuf,
+    #[serde(default)]
+    pub mtls: MtlsMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_ca: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_spki_sha256: Vec<String>,
+    /// Optional per-endpoint local target override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "TlsAdvanced::is_default")]
+    pub advanced: TlsAdvanced,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub enum RelayAuthConfig {
+    #[default]
+    #[serde(rename = "ed25519")]
+    Ed25519,
+    #[serde(rename = "hmac-sha256")]
+    HmacSha256,
+}
+
+impl From<RelayAuthConfig> for AuthAlgorithm {
+    fn from(value: RelayAuthConfig) -> Self {
+        match value {
+            RelayAuthConfig::Ed25519 => Self::Ed25519,
+            RelayAuthConfig::HmacSha256 => Self::HmacSha256,
+        }
+    }
+}
+
+/// Optional tuning knobs for outbound relay endpoints.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayAdvanced {
+    #[serde(default = "default_reload_poll_secs")]
+    pub reload_poll_secs: u64,
+    #[serde(default = "default_max_streams")]
+    pub max_streams: usize,
+    #[serde(default = "default_ws_path")]
+    pub ws_path: String,
+}
+
+impl Default for RelayAdvanced {
+    fn default() -> Self {
+        Self {
+            reload_poll_secs: DEFAULT_RELOAD_POLL_SECS,
+            max_streams: DEFAULT_RELAY_MAX_STREAMS,
+            ws_path: DEFAULT_WS_PATH.to_owned(),
+        }
+    }
+}
+
+impl RelayAdvanced {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RelayEndpointConfig {
+    #[serde(default = "default_relay_endpoint_name")]
+    pub name: String,
+    pub relay_host: String,
+    #[serde(default = "default_relay_port")]
+    pub relay_port: u16,
+    pub control_sni: String,
+    pub node_id: String,
+    pub sni_label: String,
+    #[serde(default)]
+    pub auth: RelayAuthConfig,
+    pub key_file: PathBuf,
+    pub tls_cert: PathBuf,
+    pub tls_key: PathBuf,
+    #[serde(default)]
+    pub mtls: MtlsMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_ca: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_spki_sha256: Vec<String>,
+    #[serde(default)]
+    pub transport: RelayTransport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_spki_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_ca: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    /// Optional per-endpoint local target override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "RelayAdvanced::is_default")]
+    pub advanced: RelayAdvanced,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyEndpointConfig {
+    #[serde(default = "default_proxy_endpoint_name")]
+    pub name: String,
+    pub listen: SocketAddr,
+    pub relay_host: String,
+    #[serde(default = "default_relay_port")]
+    pub relay_port: u16,
+    pub sni: String,
+    pub pinned_spki_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_cert: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_key: Option<PathBuf>,
+}
+
+fn default_endpoint_name() -> String {
+    "ssh".to_owned()
+}
+
+fn default_tls_endpoint_name() -> String {
+    "tls".to_owned()
+}
+
+fn default_relay_endpoint_name() -> String {
+    "relay".to_owned()
+}
+
+fn default_proxy_endpoint_name() -> String {
+    "proxy".to_owned()
+}
+
+fn default_relay_port() -> u16 {
+    DEFAULT_RELAY_PORT
+}
+
+fn default_ws_path() -> String {
+    DEFAULT_WS_PATH.to_owned()
+}
+
+fn default_max_streams() -> usize {
+    DEFAULT_RELAY_MAX_STREAMS
+}
+
+fn default_max_connections() -> usize {
+    DEFAULT_MAX_CONNECTIONS
+}
+
+fn default_handshake_timeout_ms() -> u64 {
+    DEFAULT_HANDSHAKE_TIMEOUT_MS
+}
+
+fn default_reload_poll_secs() -> u64 {
+    DEFAULT_RELOAD_POLL_SECS
+}

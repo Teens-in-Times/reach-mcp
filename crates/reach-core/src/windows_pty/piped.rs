@@ -359,7 +359,6 @@ fn spawn_piped_in_job_inner(opts: SpawnOptions<'_>) -> Result<PipedProcess> {
     }
     let info = unsafe {
         create_process_ex(CreateProcessExArgs {
-            restricted_token: opts.limits.restricted_token,
             exe: exe_wide.as_ptr(),
             command_line: command_line.as_mut_ptr(),
             inherit_handles: true,

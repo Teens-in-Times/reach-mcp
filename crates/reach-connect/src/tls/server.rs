@@ -30,8 +30,6 @@ use tokio_util::sync::CancellationToken;
 pub struct TlsServerConfig {
     pub cert_path: PathBuf,
     pub key_path: PathBuf,
-    /// When `true` (default), allow only TLS 1.3. When `false`, allow TLS 1.3 and TLS 1.2.
-    pub tls13_only: bool,
     pub mtls: MtlsConfig,
     /// Periodic certificate/CA reload polling interval in seconds (`>= 5`).
     pub reload_poll_secs: u64,
@@ -42,7 +40,6 @@ impl TlsServerConfig {
         Self {
             cert_path: cert_path.into(),
             key_path: key_path.into(),
-            tls13_only: true,
             mtls: MtlsConfig::default(),
             reload_poll_secs: DEFAULT_RELOAD_POLL_SECS,
         }
@@ -84,7 +81,7 @@ pub fn build_rustls_server_config(
     cfg.validate()?;
     let provider = ring_crypto_provider();
     let (client_verifier, ca_fingerprint) = build_client_verifier(&cfg.mtls, &provider)?;
-    let server_config = assemble_server_config(cfg, provider, client_verifier, certified_key)?;
+    let server_config = assemble_server_config(provider, client_verifier, certified_key)?;
     Ok((server_config, ca_fingerprint))
 }
 
@@ -97,24 +94,17 @@ fn build_rustls_server_config_with_ca(
     let provider = ring_crypto_provider();
     let (client_verifier, ca_fingerprint) =
         build_client_verifier_with_ca_bytes(&cfg.mtls, preloaded_ca, &provider)?;
-    let server_config = assemble_server_config(cfg, provider, client_verifier, certified_key)?;
+    let server_config = assemble_server_config(provider, client_verifier, certified_key)?;
     Ok((server_config, ca_fingerprint))
 }
 
 fn assemble_server_config(
-    cfg: &TlsServerConfig,
     provider: Arc<rustls::crypto::CryptoProvider>,
     client_verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
     certified_key: Arc<CertifiedKey>,
 ) -> Result<ServerConfig> {
-    let versions: &[&rustls::SupportedProtocolVersion] = if cfg.tls13_only {
-        &[&rustls::version::TLS13]
-    } else {
-        &[&rustls::version::TLS13, &rustls::version::TLS12]
-    };
-
     let mut server_config = ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(versions)
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|err| anyhow!("failed to configure TLS protocol versions: {err}"))?
         .with_client_cert_verifier(client_verifier)
         .with_cert_resolver(Arc::new(StaticCertResolver(certified_key)));

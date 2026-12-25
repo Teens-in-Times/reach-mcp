@@ -630,7 +630,7 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
         )
         .await
         .unwrap();
-    let audit_path = env.dir.path().join("state/audit.jsonl");
+    let audit_path = env.hand.config.state_dir.join("audit.jsonl");
     let audit_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let audit_log = loop {
         let content = std::fs::read_to_string(&audit_path).unwrap_or_default();

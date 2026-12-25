@@ -118,7 +118,7 @@ async fn stateless_discovery_five_tool_surface_annotations_and_scope_enforcement
     .await;
     assert_eq!(no_shell["result"]["isError"], true);
     assert!(
-        !std::fs::read_to_string(f.root.path().join("state/audit.jsonl"))
+        !std::fs::read_to_string(f.root.path().join(".reach_home/state/audit.jsonl"))
             .unwrap()
             .contains("must never run")
     );
@@ -638,24 +638,24 @@ async fn stateless_mcp_sets_connection_close_only_for_http11_when_ssh_or_remote(
     store.save(&auth).unwrap();
     let config = Config {
         listen: "127.0.0.1:1".parse().unwrap(),
-        auth_file: auth,
         default_cwd: root.path().to_path_buf(),
-        state_dir: root.path().join("state"),
-        ssh: None,
-        allowed_hosts: vec![],
-        requests_per_minute: 240,
-        admin: None,
-        protected_paths: vec![],
-        protect_sensitive_paths: true,
         shell: Default::default(),
-        exec_limits: Default::default(),
-        durability: Default::default(),
-        js_engine: Default::default(),
-        default_max_output_tokens: None,
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
-        connect_status_file: None,
+        allowed_hosts: vec![],
+        protected_paths: vec![],
+        admin_listen: None,
+        advanced: crate::config::AdvancedConfig {
+            requests_per_minute: 240,
+            durability: Default::default(),
+            protect_sensitive_paths: true,
+            ..crate::config::AdvancedConfig::default()
+        },
+        home_dir: (root.path().join("state")).clone(),
+        auth_file: auth,
+        state_dir: root.path().join("state"),
+        tickets_file: (root.path().join("state")).join("login-tickets.json"),
     };
     let hand = Hand::open(config).unwrap();
     let app = crate::http::router(hand, CancellationToken::new());
@@ -781,24 +781,24 @@ async fn allowed_hosts_permits_configured_hosts_and_blocks_unauthorized_or_malfo
 
     let config = Config {
         listen: "127.0.0.1:1".parse().unwrap(),
-        auth_file: auth,
         default_cwd: root.path().to_path_buf(),
-        state_dir: root.path().join("state"),
-        ssh: None,
-        allowed_hosts: vec!["reach.example.com".into(), "2001:db8::1".into()],
-        requests_per_minute: 240,
-        admin: None,
-        protected_paths: vec![],
-        protect_sensitive_paths: true,
         shell: Default::default(),
-        exec_limits: Default::default(),
-        durability: Default::default(),
-        js_engine: Default::default(),
-        default_max_output_tokens: None,
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
-        connect_status_file: None,
+        allowed_hosts: vec!["reach.example.com".into(), "2001:db8::1".into()],
+        protected_paths: vec![],
+        admin_listen: None,
+        advanced: crate::config::AdvancedConfig {
+            requests_per_minute: 240,
+            durability: Default::default(),
+            protect_sensitive_paths: true,
+            ..crate::config::AdvancedConfig::default()
+        },
+        home_dir: (root.path().join("state")).clone(),
+        auth_file: auth,
+        state_dir: root.path().join("state"),
+        tickets_file: (root.path().join("state")).join("login-tickets.json"),
     };
     config.validate().unwrap();
     let hand = Hand::open(config).unwrap();
@@ -915,12 +915,10 @@ fn config_validates_allowed_hosts_and_accepts_legacy_ssh_block() {
     let store = Store::default();
     store.save(&auth).unwrap();
 
-    // Legacy ssh block deserializes cleanly and is ignored (does not force Remote mode).
+    // Legacy ssh / auth_file / state_dir fields are rejected strictly in v4.
     let legacy_json = json!({
         "listen": "127.0.0.1:42373",
-        "auth_file": auth,
         "default_cwd": root.path(),
-        "state_dir": root.path().join("state"),
         "ssh": {
             "host": "vps",
             "hostname": "203.0.113.10",
@@ -928,13 +926,19 @@ fn config_validates_allowed_hosts_and_accepts_legacy_ssh_block() {
             "remote_port": 18080
         }
     });
-    let cfg: Config = serde_json::from_value(legacy_json).unwrap();
-    assert!(cfg.ssh.is_some());
+    assert!(serde_json::from_value::<Config>(legacy_json).is_err());
+
+    let home = crate::ReachHome::new(root.path().join(".reach_home"));
+    std::fs::create_dir_all(home.root()).unwrap();
+    store.save(&home.credentials_file()).unwrap();
+    let mut cfg: Config = serde_json::from_value(json!({
+        "listen": "127.0.0.1:42373",
+        "default_cwd": root.path()
+    }))
+    .unwrap();
+    cfg.bind_home(&home);
     assert_eq!(cfg.resolve_prompt_mode(None, None), crate::PromptMode::Code);
     cfg.validate().unwrap();
-    // Legacy ssh field is omitted when re-serialized.
-    let reserialized = serde_json::to_value(&cfg).unwrap();
-    assert!(reserialized.get("ssh").is_none());
 
     // Invalid allowed_hosts entries must fail Config::validate().
     for bad in [

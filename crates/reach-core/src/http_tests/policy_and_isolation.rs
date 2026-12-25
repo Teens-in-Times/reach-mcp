@@ -124,24 +124,24 @@ async fn http_path_mode_all_deny_and_self_protection_enforcement() {
 
     let config = Config {
         listen: "127.0.0.1:1".parse().unwrap(),
-        auth_file: auth.clone(),
         default_cwd: workspace.clone(),
-        state_dir: protected_dir.join("state"),
-        ssh: None,
-        allowed_hosts: vec![],
-        requests_per_minute: 240,
-        admin: None,
-        protected_paths: vec![protected_dir.clone()],
-        protect_sensitive_paths: true,
         shell: Default::default(),
-        exec_limits: Default::default(),
-        durability: Default::default(),
-        js_engine: Default::default(),
-        default_max_output_tokens: None,
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
-        connect_status_file: None,
+        allowed_hosts: vec![],
+        protected_paths: vec![protected_dir.clone()],
+        admin_listen: None,
+        advanced: crate::config::AdvancedConfig {
+            requests_per_minute: 240,
+            durability: Default::default(),
+            protect_sensitive_paths: true,
+            ..crate::config::AdvancedConfig::default()
+        },
+        home_dir: (protected_dir.join("state")).clone(),
+        auth_file: auth.clone(),
+        state_dir: protected_dir.join("state"),
+        tickets_file: (protected_dir.join("state")).join("login-tickets.json"),
     };
     let hand = Hand::open(config).unwrap();
     let f = Fixture {
@@ -246,24 +246,24 @@ async fn http_cleaned_path_uri_tilde_whitespace_still_enforces_policy() {
 
     let config = Config {
         listen: "127.0.0.1:1".parse().unwrap(),
-        auth_file: auth.clone(),
         default_cwd: workspace.clone(),
-        state_dir: outer.path().join("state"),
-        ssh: None,
-        allowed_hosts: vec![],
-        requests_per_minute: 240,
-        admin: None,
-        protected_paths: vec![],
-        protect_sensitive_paths: true,
         shell: Default::default(),
-        exec_limits: Default::default(),
-        durability: Default::default(),
-        js_engine: Default::default(),
-        default_max_output_tokens: None,
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
-        connect_status_file: None,
+        allowed_hosts: vec![],
+        protected_paths: vec![],
+        admin_listen: None,
+        advanced: crate::config::AdvancedConfig {
+            requests_per_minute: 240,
+            durability: Default::default(),
+            protect_sensitive_paths: true,
+            ..crate::config::AdvancedConfig::default()
+        },
+        home_dir: (outer.path().join("state")).clone(),
+        auth_file: auth.clone(),
+        state_dir: outer.path().join("state"),
+        tickets_file: (outer.path().join("state")).join("login-tickets.json"),
     };
     let hand = Hand::open(config).unwrap();
     let f = Fixture {

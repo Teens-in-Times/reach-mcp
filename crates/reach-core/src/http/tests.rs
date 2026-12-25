@@ -92,8 +92,7 @@ async fn progress_keepalive_stops_on_disconnect_and_notify_error() {
 fn config_example_json_deserializes_strictly() {
     let raw = include_str!("../../../../config.example.json");
     let cfg: crate::config::Config = serde_json::from_str(raw).unwrap();
-    assert_eq!(cfg.durability, crate::types::Durability::Balanced);
-    assert_eq!(cfg.js_engine, crate::types::JsEngine::V8);
-    assert_eq!(cfg.default_max_output_tokens, Some(4000));
+    assert_eq!(cfg.advanced.durability, crate::types::Durability::Balanced);
+    assert_eq!(cfg.advanced.default_max_output_tokens, 10_000);
     assert_eq!(cfg.host_label.as_deref(), Some("workstation"));
 }

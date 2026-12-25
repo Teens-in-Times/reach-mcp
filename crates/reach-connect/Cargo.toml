@@ -9,6 +9,7 @@ description = "Standalone reverse-tunnel connector for Reach MCP"
 anyhow = "1"
 base64.workspace = true
 clap = { version = "4", features = ["derive"] }
+fs2 = "0.4"
 getrandom = "0.4"
 ring.workspace = true
 rustls.workspace = true
@@ -27,7 +28,7 @@ yamux.workspace = true
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [[bin]]
 name = "reach-connect"

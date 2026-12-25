@@ -1,7 +1,5 @@
 {
   "target": "127.0.0.1:42373",
-  "status_file": "connect-status.json",
-  "pid_file": "reach-connect.pid",
   "endpoints": [
     {
       "name": "primary-ssh",
@@ -18,7 +16,6 @@
       "listen": "[::]:8443",
       "cert": "certs/fullchain.pem",
       "key": "certs/privkey.pem",
-      "tls13_only": true,
       "mtls": "off"
     },
     {
@@ -34,8 +31,7 @@
       "tls_cert": "certs/fullchain.pem",
       "tls_key": "certs/privkey.pem",
       "transport": "wss",
-      "relay_spki_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-      "max_streams": 64
+      "relay_spki_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
     },
     {
       "name": "mode-b-proxy",

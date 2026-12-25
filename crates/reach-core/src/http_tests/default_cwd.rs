@@ -86,24 +86,24 @@ async fn http_default_cwd_four_tier_precedence_and_auto_inherit_fallback() {
 
     let config = Config {
         listen: "127.0.0.1:1".parse().unwrap(),
-        auth_file,
         default_cwd: cfg_dir.clone(),
-        state_dir,
-        ssh: None,
-        allowed_hosts: vec![],
-        requests_per_minute: 240,
-        admin: None,
-        protected_paths: vec![],
-        protect_sensitive_paths: true,
         shell: Default::default(),
-        exec_limits: Default::default(),
-        durability: Default::default(),
-        js_engine: Default::default(),
-        default_max_output_tokens: None,
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
-        connect_status_file: None,
+        allowed_hosts: vec![],
+        protected_paths: vec![],
+        admin_listen: None,
+        advanced: crate::config::AdvancedConfig {
+            requests_per_minute: 240,
+            durability: Default::default(),
+            protect_sensitive_paths: true,
+            ..crate::config::AdvancedConfig::default()
+        },
+        home_dir: (state_dir).clone(),
+        auth_file,
+        tickets_file: state_dir.join("login-tickets.json"),
+        state_dir,
     };
     let app = crate::http::router(Hand::open(config).unwrap(), CancellationToken::new());
 
@@ -244,24 +244,24 @@ async fn http_default_cwd_percent_encoding_and_400_validation() {
 
     let config = Config {
         listen: "127.0.0.1:1".parse().unwrap(),
-        auth_file,
         default_cwd: base_dir,
-        state_dir,
-        ssh: None,
-        allowed_hosts: vec![],
-        requests_per_minute: 240,
-        admin: None,
-        protected_paths: vec![],
-        protect_sensitive_paths: true,
         shell: Default::default(),
-        exec_limits: Default::default(),
-        durability: Default::default(),
-        js_engine: Default::default(),
-        default_max_output_tokens: None,
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
-        connect_status_file: None,
+        allowed_hosts: vec![],
+        protected_paths: vec![],
+        admin_listen: None,
+        advanced: crate::config::AdvancedConfig {
+            requests_per_minute: 240,
+            durability: Default::default(),
+            protect_sensitive_paths: true,
+            ..crate::config::AdvancedConfig::default()
+        },
+        home_dir: (state_dir).clone(),
+        auth_file,
+        tickets_file: state_dir.join("login-tickets.json"),
+        state_dir,
     };
     let app = crate::http::router(Hand::open(config).unwrap(), CancellationToken::new());
 
@@ -418,24 +418,24 @@ async fn http_default_cwd_fail_closed_and_zero_path_leakage() {
 
     let config = Config {
         listen: "127.0.0.1:1".parse().unwrap(),
-        auth_file,
         default_cwd: allow_root.clone(),
-        state_dir,
-        ssh: None,
-        allowed_hosts: vec![],
-        requests_per_minute: 240,
-        admin: None,
-        protected_paths: vec![protected_dir.clone()],
-        protect_sensitive_paths: true,
         shell: Default::default(),
-        exec_limits: Default::default(),
-        durability: Default::default(),
-        js_engine: Default::default(),
-        default_max_output_tokens: None,
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
-        connect_status_file: None,
+        allowed_hosts: vec![],
+        protected_paths: vec![protected_dir.clone()],
+        admin_listen: None,
+        advanced: crate::config::AdvancedConfig {
+            requests_per_minute: 240,
+            durability: Default::default(),
+            protect_sensitive_paths: true,
+            ..crate::config::AdvancedConfig::default()
+        },
+        home_dir: (state_dir).clone(),
+        auth_file,
+        tickets_file: state_dir.join("login-tickets.json"),
+        state_dir,
     };
     let app = crate::http::router(Hand::open(config).unwrap(), CancellationToken::new());
 
@@ -578,24 +578,24 @@ async fn http_default_cwd_multi_client_isolation_and_exec_nested_consistency() {
 
     let config = Config {
         listen: "127.0.0.1:1".parse().unwrap(),
-        auth_file,
         default_cwd: cfg_dir,
-        state_dir,
-        ssh: None,
-        allowed_hosts: vec![],
-        requests_per_minute: 240,
-        admin: None,
-        protected_paths: vec![],
-        protect_sensitive_paths: true,
         shell: Default::default(),
-        exec_limits: Default::default(),
-        durability: Default::default(),
-        js_engine: Default::default(),
-        default_max_output_tokens: None,
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
-        connect_status_file: None,
+        allowed_hosts: vec![],
+        protected_paths: vec![],
+        admin_listen: None,
+        advanced: crate::config::AdvancedConfig {
+            requests_per_minute: 240,
+            durability: Default::default(),
+            protect_sensitive_paths: true,
+            ..crate::config::AdvancedConfig::default()
+        },
+        home_dir: (state_dir).clone(),
+        auth_file,
+        tickets_file: state_dir.join("login-tickets.json"),
+        state_dir,
     };
     let app = crate::http::router(Hand::open(config).unwrap(), CancellationToken::new());
 

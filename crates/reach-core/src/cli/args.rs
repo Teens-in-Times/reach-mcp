@@ -1,66 +1,155 @@
-//! Clap CLI definitions, flag enums, and config-loading helpers.
-use anyhow::{Context, Result};
+//! Clap CLI definitions, flag enums, duration/preset parsers, and `REACH_HOME` config loading.
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
-use reach_core::Config;
+use reach_core::{Config, ReachHome};
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(version, about = "A standalone Rust remote hand for MCP clients")]
+#[command(
+    name = "reach",
+    version,
+    about = "A standalone Rust remote hand for MCP clients",
+    arg_required_else_help = true
+)]
 pub(crate) struct Args {
-    #[arg(long, global = true)]
+    /// Override REACH_HOME directory (default: REACH_HOME env, portable dir, or OS config dir).
+    #[arg(short = 'H', long = "home", global = true)]
+    pub(crate) home: Option<PathBuf>,
+    /// Optional escape hatch: explicit config.json path (derives REACH_HOME from parent dir).
+    #[arg(long = "config", global = true)]
     pub(crate) config: Option<PathBuf>,
     #[command(subcommand)]
-    pub(crate) command: Option<Command>,
+    pub(crate) command: Command,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-pub(crate) enum JsEngineArg {
-    #[value(name = "v8", alias = "quickjs", alias = "quick-js", alias = "quick_js")]
-    V8,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum LogTarget {
+    Core,
+    Connect,
+    Audit,
 }
 
-impl From<JsEngineArg> for reach_core::JsEngine {
-    fn from(v: JsEngineArg) -> Self {
-        match v {
-            JsEngineArg::V8 => reach_core::JsEngine::V8,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum ScopePreset {
+    Full,
+    Write,
+    Read,
+}
+
+impl ScopePreset {
+    pub(crate) fn scopes(self) -> Vec<String> {
+        match self {
+            Self::Full => vec!["*".to_owned()],
+            Self::Write => vec!["read".to_owned(), "write".to_owned()],
+            Self::Read => vec!["read".to_owned()],
         }
     }
 }
 
 #[derive(Subcommand)]
 pub(crate) enum Command {
-    Serve {
-        #[arg(long)]
-        background: bool,
-        /// Code Mode JavaScript engine (`v8`; legacy `quickjs` alias maps to `v8`).
-        #[arg(long, value_enum)]
-        js_engine: Option<JsEngineArg>,
-    },
-    Stop,
+    /// Initialize REACH_HOME with a minimal v4 config.json and credential store.
     Init {
+        /// Default workspace directory (defaults to current working directory).
         #[arg(long)]
-        directory: PathBuf,
-        #[arg(long)]
-        cwd: PathBuf,
+        cwd: Option<PathBuf>,
         #[arg(long, default_value = "127.0.0.1:42373")]
         listen: std::net::SocketAddr,
         #[arg(long, default_value = "127.0.0.1:42374")]
         admin_listen: std::net::SocketAddr,
+        /// Disable local admin UI listener (`admin_listen: null`).
         #[arg(long)]
         no_admin: bool,
+        /// Create `reach.portable` marker in REACH_HOME for portable mode.
+        #[arg(long)]
+        portable: bool,
+        /// Also create a starter `connect.json` in REACH_HOME.
+        #[arg(long)]
+        with_connect: bool,
     },
-    Token {
-        #[command(subcommand)]
-        command: TokenCommand,
+    /// Start Reach (and sibling `reach-connect` when configured).
+    Up {
+        /// Run `reach` in the foreground instead of detaching.
+        #[arg(long)]
+        foreground: bool,
+        /// Only start `reach` core; do not auto-start `reach-connect`.
+        #[arg(long)]
+        core_only: bool,
     },
-    Check,
-    #[command(visible_alias = "doctor")]
-    Status,
+    /// Gracefully stop `reach-connect` (if running) and `reach`.
+    Down {
+        /// Only stop `reach` core; leave `reach-connect` untouched.
+        #[arg(long)]
+        core_only: bool,
+    },
+    /// Restart Reach (`down` + `up` + health probe).
+    Restart {
+        /// Only restart `reach` core; leave `reach-connect` untouched.
+        #[arg(long)]
+        core_only: bool,
+    },
+    /// Low-level core-only server primitive.
+    Serve {
+        #[arg(long)]
+        background: bool,
+    },
+    /// Low-level core-only graceful stop primitive.
+    Stop,
+    /// Aggregated status of Core, Connect, OS Service, and ConPTY runtime.
+    Status {
+        /// Emit machine-readable JSON instead of human-readable summary.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Deep diagnostics (config/connect validation, version match, ConPTY, ports, shells, disk).
+    Diag,
+    /// View trailing lines of core, connect, or audit logs.
+    Logs {
+        #[arg(value_enum, default_value_t = LogTarget::Core)]
+        target: LogTarget,
+        #[arg(short = 'n', long, default_value_t = 100)]
+        lines: usize,
+        /// Continuously follow newly appended log lines.
+        #[arg(short = 'f', long)]
+        follow: bool,
+    },
+    /// Issue a one-time login link for the local management UI.
     Ui {
         #[arg(long)]
         no_open: bool,
     },
+    /// Manage MCP bearer credentials.
+    Token {
+        #[command(subcommand)]
+        command: Box<TokenCommand>,
+    },
+    /// Install, uninstall, control, or inspect the OS background service.
+    Service {
+        #[command(subcommand)]
+        command: ServiceCommand,
+    },
+    /// Validate config.json and credential store.
+    Check,
+    /// Print the exposed MCP tool catalog JSON.
     Catalog,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ServiceCommand {
+    /// Register user-level OS autostart service (no UAC/root required).
+    Install {
+        /// Skip registering the tray autostart hook (Windows).
+        #[arg(long)]
+        no_tray: bool,
+    },
+    /// Remove the user-level OS autostart service.
+    Uninstall,
+    /// Inspect OS service registration status.
+    Status,
+    /// Start the registered OS service.
+    Start,
+    /// Gracefully stop Reach and the registered OS service.
+    Stop,
 }
 
 #[derive(Subcommand)]
@@ -70,11 +159,17 @@ pub(crate) enum TokenCommand {
         principal: String,
         #[arg(long, default_value = "MCP client")]
         label: String,
-        #[arg(long, value_delimiter = ',', default_value = "*")]
-        scopes: Vec<String>,
+        /// Scope preset (`full`, `write`, `read`); overrides default `--scopes`.
+        #[arg(long, value_enum)]
+        preset: Option<ScopePreset>,
+        #[arg(long, value_delimiter = ',')]
+        scopes: Option<Vec<String>>,
+        /// Human-readable TTL duration (e.g. `15m`, `1h`, `24h`, `30d`); overrides `--ttl-hours`.
+        #[arg(long)]
+        ttl: Option<String>,
         #[arg(long, default_value_t = 720)]
         ttl_hours: u64,
-        /// Optional short-lived TTL in seconds (10..=315360000); overrides `--ttl-hours` when set.
+        /// Optional short-lived TTL in seconds (10..=315360000); overrides `--ttl` / `--ttl-hours`.
         #[arg(long)]
         ttl_seconds: Option<u64>,
         #[arg(long)]
@@ -86,10 +181,10 @@ pub(crate) enum TokenCommand {
         roots: Vec<PathBuf>,
         #[arg(long = "deny-path")]
         denied_paths: Vec<PathBuf>,
-        /// Client prompt mode override: `auto` (default), `code` (alias `local`), or `remote`.
+        /// Client prompt mode override: `auto` (default), `code`, or `remote`.
         #[arg(long = "mode")]
         mode: Option<String>,
-        /// Client tool surface override: `auto`/`inherit` (default), `split` (4-tool), or `unified` (3-tool).
+        /// Client tool surface override: `auto` (default), `split` (4-tool), or `unified` (3-tool).
         #[arg(long = "surface")]
         surface: Option<String>,
         /// Credential default working directory override (`<absolute path>`, `auto`, or `clear`).
@@ -100,8 +195,7 @@ pub(crate) enum TokenCommand {
     Revoke {
         id: String,
     },
-    #[command(visible_alias = "update")]
-    Roots {
+    Update {
         id: String,
         /// Switch path policy mode: `all`, `allow`, or `deny`.
         #[arg(long = "path-mode")]
@@ -117,13 +211,40 @@ pub(crate) enum TokenCommand {
         /// Update client prompt mode override (`auto`, `code`, or `remote`).
         #[arg(long = "mode")]
         mode: Option<String>,
-        /// Update client tool surface override (`auto`, `inherit`, `split`, or `unified`).
+        /// Update client tool surface override (`auto`, `split`, or `unified`).
         #[arg(long = "surface")]
         surface: Option<String>,
         /// Update credential default working directory (`<absolute path>`, `auto`, or `clear`).
         #[arg(long = "default-cwd")]
         default_cwd: Option<String>,
     },
+}
+
+pub(crate) fn parse_ttl_duration(raw: &str) -> Result<u64> {
+    let trimmed = raw.trim();
+    ensure!(!trimmed.is_empty(), "Empty --ttl duration");
+    let (num_part, mult) = if let Some(s) = trimmed.strip_suffix('s') {
+        (s, 1u64)
+    } else if let Some(m) = trimmed.strip_suffix('m') {
+        (m, 60u64)
+    } else if let Some(h) = trimmed.strip_suffix('h') {
+        (h, 3600u64)
+    } else if let Some(d) = trimmed.strip_suffix('d') {
+        (d, 86_400u64)
+    } else {
+        bail!("Invalid --ttl '{raw}' (expected suffix s, m, h, or d; e.g. 15m, 1h, 24h, 30d)");
+    };
+    let value: u64 = num_part
+        .parse()
+        .with_context(|| format!("Invalid --ttl number in '{raw}'"))?;
+    let secs = value
+        .checked_mul(mult)
+        .context("--ttl duration overflowed u64")?;
+    ensure!(
+        (10..=315_360_000).contains(&secs),
+        "--ttl must resolve to 10..=315360000 seconds, got {secs}s"
+    );
+    Ok(secs)
 }
 
 pub(crate) fn parse_cli_path_mode(raw: &str) -> Result<reach_core::auth::PathMode> {
@@ -138,19 +259,17 @@ pub(crate) fn parse_cli_prompt_mode(raw: &str) -> Result<Option<reach_core::conf
     }
     reach_core::config::PromptMode::parse(trimmed)
         .map(Some)
-        .with_context(|| format!("Invalid --mode '{raw}' (expected auto, code, local, or remote)"))
+        .with_context(|| format!("Invalid --mode '{raw}' (expected auto, code, or remote)"))
 }
 
 pub(crate) fn parse_cli_tool_surface(raw: &str) -> Result<Option<reach_core::types::ToolSurface>> {
     let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("inherit") {
+    if trimmed.eq_ignore_ascii_case("auto") {
         return Ok(None);
     }
     reach_core::types::ToolSurface::parse(trimmed)
         .map(Some)
-        .with_context(|| {
-            format!("Invalid --surface '{raw}' (expected auto, inherit, split, or unified)")
-        })
+        .with_context(|| format!("Invalid --surface '{raw}' (expected auto, split, or unified)"))
 }
 
 pub(crate) fn parse_cli_default_cwd(raw: &str) -> Result<Option<PathBuf>> {
@@ -161,36 +280,108 @@ pub(crate) fn parse_cli_default_cwd(raw: &str) -> Result<Option<PathBuf>> {
     {
         return Ok(None);
     }
-    anyhow::ensure!(
+    ensure!(
         !trimmed.contains('\0'),
         "Invalid --default-cwd: contains null byte"
     );
     let path = PathBuf::from(trimmed);
-    anyhow::ensure!(
+    ensure!(
         path.is_absolute(),
         "Invalid --default-cwd '{raw}' (expected an absolute path, 'auto', or 'clear')"
     );
     Ok(Some(path))
 }
 
+pub(crate) fn resolve_home_and_config_path(
+    cli_home: Option<&std::path::Path>,
+    cli_config: Option<&std::path::Path>,
+) -> Result<(ReachHome, PathBuf)> {
+    ReachHome::resolve(cli_home, cli_config)
+}
+
 pub(crate) fn load_and_validate_config(
-    raw_config_path: Option<PathBuf>,
-    command: &Command,
-) -> Result<(PathBuf, Config)> {
-    let raw_config_path = raw_config_path.context("--config is required")?;
-    let config_path = std::fs::canonicalize(&raw_config_path)
-        .with_context(|| format!("Cannot resolve config path {}", raw_config_path.display()))?;
-    let mut config: Config = serde_json::from_slice(&std::fs::read(&config_path)?)?;
-    config.warn_if_legacy_ssh();
-    config.protected_paths.push(config_path.clone());
-    if let Command::Serve {
-        js_engine: Some(eng),
-        ..
-    } = command
-    {
-        config.js_engine = (*eng).into();
+    cli_home: Option<&std::path::Path>,
+    cli_config: Option<&std::path::Path>,
+) -> Result<(ReachHome, PathBuf, Config)> {
+    let (home, raw_config_path) = resolve_home_and_config_path(cli_home, cli_config)?;
+    let config_path = std::fs::canonicalize(&raw_config_path).with_context(|| {
+        format!(
+            "Cannot find config at {} (run `reach init` first or pass --home / --config)",
+            raw_config_path.display()
+        )
+    })?;
+    let mut config: Config = serde_json::from_slice(&std::fs::read(&config_path)?)
+        .with_context(|| format!("Invalid v4 config JSON in {}", config_path.display()))?;
+    config.bind_home(&home);
+    config.validate()?;
+    Ok((home, config_path, config))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_reach_requires_subcommand_and_prints_help() {
+        let err = Args::try_parse_from(["reach"]).err().expect("must fail");
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+        );
     }
-    let require_compiled_js = matches!(command, Command::Serve { .. } | Command::Check);
-    config.validate_with_options(require_compiled_js)?;
-    Ok((config_path, config))
+
+    #[test]
+    fn parse_ttl_duration_supports_s_m_h_d_and_bounds() {
+        assert_eq!(parse_ttl_duration("30s").expect("30s"), 30);
+        assert_eq!(parse_ttl_duration("15m").expect("15m"), 900);
+        assert_eq!(parse_ttl_duration("1h").expect("1h"), 3600);
+        assert_eq!(parse_ttl_duration("24h").expect("24h"), 86_400);
+        assert_eq!(parse_ttl_duration("30d").expect("30d"), 2_592_000);
+        assert!(parse_ttl_duration("5s").is_err());
+        assert!(parse_ttl_duration("10w").is_err());
+        assert!(parse_ttl_duration("").is_err());
+    }
+
+    #[test]
+    fn parses_global_home_and_new_subcommands() {
+        let up =
+            Args::try_parse_from(["reach", "-H", "/tmp/rhome", "up", "--core-only"]).expect("up");
+        assert_eq!(up.home, Some(PathBuf::from("/tmp/rhome")));
+        assert!(matches!(
+            up.command,
+            Command::Up {
+                foreground: false,
+                core_only: true
+            }
+        ));
+
+        let tok = Args::try_parse_from([
+            "reach",
+            "token",
+            "issue",
+            "--principal",
+            "alice",
+            "--preset",
+            "write",
+            "--ttl",
+            "24h",
+        ])
+        .expect("token issue");
+        match tok.command {
+            Command::Token { command } => assert!(matches!(
+                *command,
+                TokenCommand::Issue {
+                    preset: Some(ScopePreset::Write),
+                    ttl: Some(_),
+                    ..
+                }
+            )),
+            _ => panic!("expected token command"),
+        }
+
+        // Legacy `doctor`, `token roots`, and `--js-engine` are rejected.
+        assert!(Args::try_parse_from(["reach", "doctor"]).is_err());
+        assert!(Args::try_parse_from(["reach", "token", "roots", "id1"]).is_err());
+        assert!(Args::try_parse_from(["reach", "serve", "--js-engine", "v8"]).is_err());
+    }
 }

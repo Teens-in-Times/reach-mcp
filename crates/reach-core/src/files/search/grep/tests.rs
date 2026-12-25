@@ -13,24 +13,24 @@ fn grep_with_context_flushes_pending_matches_when_global_max_hit() {
     std::fs::write(&file, "hit 1\nhit 2\nhit 3\ntail 4\ntail 5\n").unwrap();
     let cfg = crate::Config {
         listen: "127.0.0.1:1".parse().unwrap(),
-        auth_file: auth,
         default_cwd: dir.path().to_path_buf(),
-        state_dir: state.path().to_path_buf(),
-        ssh: None,
-        allowed_hosts: vec![],
-        requests_per_minute: 240,
-        admin: None,
-        protected_paths: vec![],
-        protect_sensitive_paths: true,
         shell: Default::default(),
-        exec_limits: Default::default(),
-        durability: Default::default(),
-        js_engine: Default::default(),
-        default_max_output_tokens: None,
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
-        connect_status_file: None,
+        allowed_hosts: vec![],
+        protected_paths: vec![],
+        admin_listen: None,
+        advanced: crate::config::AdvancedConfig {
+            requests_per_minute: 240,
+            durability: Default::default(),
+            protect_sensitive_paths: true,
+            ..crate::config::AdvancedConfig::default()
+        },
+        home_dir: (state.path().to_path_buf()).clone(),
+        auth_file: auth,
+        state_dir: state.path().to_path_buf(),
+        tickets_file: (state.path().to_path_buf()).join("login-tickets.json"),
     };
     let mut principal = Principal::full("tester");
     principal.path_mode = PathMode::Allow;
@@ -78,24 +78,24 @@ fn grep_char_class_range_spanning_newline_has_no_false_positive() {
     std::fs::write(&file, "a\nb\n").unwrap();
     let cfg = crate::Config {
         listen: "127.0.0.1:1".parse().unwrap(),
-        auth_file: auth,
         default_cwd: dir.path().to_path_buf(),
-        state_dir: state.path().to_path_buf(),
-        ssh: None,
-        allowed_hosts: vec![],
-        requests_per_minute: 240,
-        admin: None,
-        protected_paths: vec![],
-        protect_sensitive_paths: true,
         shell: Default::default(),
-        exec_limits: Default::default(),
-        durability: Default::default(),
-        js_engine: Default::default(),
-        default_max_output_tokens: None,
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
-        connect_status_file: None,
+        allowed_hosts: vec![],
+        protected_paths: vec![],
+        admin_listen: None,
+        advanced: crate::config::AdvancedConfig {
+            requests_per_minute: 240,
+            durability: Default::default(),
+            protect_sensitive_paths: true,
+            ..crate::config::AdvancedConfig::default()
+        },
+        home_dir: (state.path().to_path_buf()).clone(),
+        auth_file: auth,
+        state_dir: state.path().to_path_buf(),
+        tickets_file: (state.path().to_path_buf()).join("login-tickets.json"),
     };
     let mut principal = Principal::full("tester");
     principal.path_mode = PathMode::Allow;
@@ -133,24 +133,24 @@ fn grep_include_symbols_respects_byte_budget() {
 
     let cfg = crate::Config {
         listen: "127.0.0.1:1".parse().unwrap(),
-        auth_file: auth,
         default_cwd: dir.path().to_path_buf(),
-        state_dir: state.path().to_path_buf(),
-        ssh: None,
-        allowed_hosts: vec![],
-        requests_per_minute: 240,
-        admin: None,
-        protected_paths: vec![],
-        protect_sensitive_paths: true,
         shell: Default::default(),
-        exec_limits: Default::default(),
-        durability: Default::default(),
-        js_engine: Default::default(),
-        default_max_output_tokens: None,
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
-        connect_status_file: None,
+        allowed_hosts: vec![],
+        protected_paths: vec![],
+        admin_listen: None,
+        advanced: crate::config::AdvancedConfig {
+            requests_per_minute: 240,
+            durability: Default::default(),
+            protect_sensitive_paths: true,
+            ..crate::config::AdvancedConfig::default()
+        },
+        home_dir: (state.path().to_path_buf()).clone(),
+        auth_file: auth,
+        state_dir: state.path().to_path_buf(),
+        tickets_file: (state.path().to_path_buf()).join("login-tickets.json"),
     };
     let mut principal = Principal::full("tester");
     principal.path_mode = PathMode::Allow;

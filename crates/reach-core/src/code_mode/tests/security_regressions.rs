@@ -6,11 +6,11 @@ use serde_json::Value as JsonValue;
 
 #[tokio::test]
 async fn recursion_exception_store_yield_and_dual_engine_security_regressions() {
-    let engines = [crate::JsEngine::V8];
+    let engines = ["v8"];
     assert!(!engines.is_empty());
 
     // Schema & catalog updates: engine-neutral runtime guide + new fields.
-    let env0 = TestEnv::with_engine(engines[0]);
+    let env0 = TestEnv::new();
     let rw0 = env0.issue("schema-v072", &["*"]);
     let rw0_guide = crate::catalog::guide(&rw0, env0.dir.path(), ShellKind::Auto);
     assert!(
@@ -40,7 +40,7 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
 
     // 1. Infinite recursion fails cleanly without crashing the host, and next cell still runs.
     for engine in engines {
-        let env = TestEnv::with_engine(engine);
+        let env = TestEnv::new();
         let p = env.issue("rec", &["read", "write"]);
         let rec = env
             .hand
@@ -79,7 +79,7 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
 
     // 2. V8 exception formatting must never mutually recurse on adversarial error objects.
     {
-        let env = TestEnv::with_engine(crate::JsEngine::V8);
+        let env = TestEnv::new();
         let p = env.issue("qjs-exc", &["read"]);
         let cases = [
             "const o = { toString() { throw o; } }; throw o;",
@@ -126,7 +126,7 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
 
     // 3. store(k, undefined) OOM/tombstone fix, 64 deletes + fresh write, and yield_control() coalescing.
     for engine in engines {
-        let env = TestEnv::with_engine(engine);
+        let env = TestEnv::new();
         let p = env.issue("store-yield", &["read", "write"]);
 
         // 3a. Delete 1000 non-existent keys then write "keep" -> "keep" persists.
@@ -273,7 +273,7 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
 
     // 4. Multi-credential isolation (same principal.id, distinct credential_id) + revoked store write.
     for engine in engines {
-        let env = TestEnv::with_engine(engine);
+        let env = TestEnv::new();
         let cred_a = env.issue("shared-user", &["read", "write"]);
         let cred_b = env.issue("shared-user", &["read", "write"]);
         assert_eq!(cred_a.id, cred_b.id);
@@ -430,7 +430,7 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
     // 5. Hanging await fails immediately + dual-engine parity (helpers.js, numeric delay, Symbol keys,
     //    uncatchable exit(), resolve_tool prototype pollution, text()/console.log() alignment).
     for engine in engines {
-        let env = TestEnv::with_engine(engine);
+        let env = TestEnv::new();
         let p = env.issue("parity2", &["read", "write"]);
 
         // 5a. Hanging top-level await fails immediately instead of waiting for the 10-minute cap.
@@ -614,8 +614,9 @@ async fn recursion_exception_store_yield_and_dual_engine_security_regressions() 
 
 #[tokio::test]
 async fn throwing_proxy_array_length_and_has_own_handled_safely() {
-    for engine in [crate::JsEngine::V8] {
-        let env = TestEnv::with_engine(engine);
+    {
+        let engine = "v8";
+        let env = TestEnv::new();
         let p = env.issue("proxy-err", &["read"]);
         let res = env
             .hand

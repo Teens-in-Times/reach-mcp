@@ -1,69 +1,15 @@
-//! Init, catalog, UI, and status/diagnostics subcommands.
-use super::serve::{open_browser, read_pid_file, secure_directory};
+//! Aggregated status (`reach status [--json]`), deep diagnostics (`reach diag`), UI, and catalog.
+use super::{
+    serve::{is_core_lock_held, open_browser, read_pid_file},
+    service::query_service_status,
+};
 use anyhow::{Context, Result};
-use reach_core::{Config, auth::Store};
-use std::path::{Path, PathBuf};
-
-pub(crate) fn cmd_init(
-    directory: PathBuf,
-    cwd: PathBuf,
-    listen: std::net::SocketAddr,
-    admin_listen: std::net::SocketAddr,
-    no_admin: bool,
-) -> Result<()> {
-    anyhow::ensure!(
-        directory.is_absolute() && !directory.exists(),
-        "directory must be an absolute new private directory"
-    );
-    secure_directory(&directory)?;
-    anyhow::ensure!(
-        cwd.is_absolute() && cwd.is_dir(),
-        "cwd must be an existing absolute directory"
-    );
-    let config_file = directory.join("config.json");
-    anyhow::ensure!(!config_file.exists(), "Configuration already exists");
-    let auth = directory.join("credentials.json");
-    anyhow::ensure!(!auth.exists(), "Credential store already exists");
-    Store::default().save(&auth)?;
-    let c = Config {
-        listen,
-        auth_file: auth,
-        default_cwd: cwd,
-        state_dir: directory.join("state"),
-        ssh: None,
-        allowed_hosts: vec![],
-        requests_per_minute: 240,
-        admin: if no_admin {
-            None
-        } else {
-            Some(reach_core::config::AdminConfig {
-                listen: admin_listen,
-                tickets_file: directory.join("login-tickets.json"),
-            })
-        },
-        protected_paths: vec![directory],
-        protect_sensitive_paths: true,
-        shell: Default::default(),
-        exec_limits: Default::default(),
-        durability: Default::default(),
-        js_engine: Default::default(),
-        default_max_output_tokens: None,
-        mode: Default::default(),
-        tool_surface: Default::default(),
-        host_label: None,
-        connect_status_file: None,
-    };
-    if let Some(admin) = &c.admin {
-        reach_core::admin::prepare(&admin.tickets_file)?;
-    }
-    c.validate()?;
-    std::fs::write(&config_file, serde_json::to_vec_pretty(&c)?)?;
-    println!(
-        "Initialized {}. Issue a credential before serving.",
-        config_file.display()
-    );
-    Ok(())
-}
+use reach_core::{
+    Config, ReachHome,
+    auth::Store,
+    ops::connect_bridge::{connect_check_file, connect_status, connect_version},
+};
+use std::path::Path;
 
 pub(crate) fn cmd_catalog() -> Result<()> {
     let p = reach_core::auth::Principal {
@@ -88,11 +34,10 @@ pub(crate) fn cmd_catalog() -> Result<()> {
 }
 
 pub(crate) fn cmd_ui(config: &Config, no_open: bool) -> Result<()> {
-    let admin = config
-        .admin
-        .as_ref()
-        .context("Management listener is disabled")?;
-    let url = reach_core::admin::login_url(admin)?;
+    let admin_listen = config
+        .admin_listen
+        .context("Management listener is disabled (`admin_listen: null`)")?;
+    let url = reach_core::admin::login_url(admin_listen, &config.tickets_file)?;
     if no_open {
         println!("{url}");
     } else {
@@ -143,7 +88,7 @@ fn count_json(dir: &Path) -> usize {
         .unwrap_or(0)
 }
 
-pub(crate) fn print_status(config: &Config) -> Result<()> {
+pub(crate) fn cmd_status(home: &ReachHome, config: &Config, as_json: bool) -> Result<()> {
     let store = Store::load(&config.auth_file)?;
     let now = reach_core::auth::now();
     let active_keys = store
@@ -151,71 +96,165 @@ pub(crate) fn print_status(config: &Config) -> Result<()> {
         .values()
         .filter(|c| !c.revoked && c.expires_at.is_none_or(|t| t > now))
         .count();
-    let pid = read_pid_file(&config.state_dir.join("daemon.pid"));
-    let lock_held = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(config.state_dir.join("instance.lock"))
-        .ok()
-        .is_some_and(|f| fs2::FileExt::try_lock_exclusive(&f).is_err());
+    let pid = read_pid_file(&home.core_pid_file());
+    let lock_held = is_core_lock_held(home);
     let mcp_listening =
         std::net::TcpStream::connect_timeout(&config.listen, std::time::Duration::from_millis(150))
             .is_ok();
-    let admin_listening = config.admin.as_ref().map(|a| {
-        std::net::TcpStream::connect_timeout(&a.listen, std::time::Duration::from_millis(150))
-            .is_ok()
+    let admin_listening = config.admin_listen.map(|addr| {
+        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(150)).is_ok()
     });
     let backend = reach_core::terminal::backend();
     let detected = reach_core::config::detected_shells();
-    let task_count = count_json(&config.state_dir.join("tasks"));
-    let term_count = count_json(&config.state_dir.join("terminals"));
-    let state_bytes = dir_size(&config.state_dir);
-    let report = serde_json::json!({
-        "version": env!("CARGO_PKG_VERSION"),
-        "os": std::env::consts::OS,
-        "daemon": {
-            "pid": pid,
-            "instance_lock_held": lock_held,
-            "mcp_listen": config.listen.to_string(),
-            "mcp_reachable": mcp_listening,
-            "admin_listen": config.admin.as_ref().map(|a| a.listen.to_string()),
-            "admin_reachable": admin_listening,
+    let task_count = count_json(&home.tasks_dir());
+    let term_count = count_json(&home.terminals_dir());
+    let connect = connect_status(home);
+    let service = query_service_status(home);
+
+    if as_json {
+        let report = serde_json::json!({
+            "home": home.root(),
+            "portable": home.is_portable(),
+            "core": {
+                "version": env!("CARGO_PKG_VERSION"),
+                "os": std::env::consts::OS,
+                "running": lock_held || mcp_listening,
+                "pid": pid,
+                "lock_held": lock_held,
+                "mcp_listen": config.listen.to_string(),
+                "mcp_reachable": mcp_listening,
+                "admin_listen": config.admin_listen.map(|a| a.to_string()),
+                "admin_reachable": admin_listening,
+                "default_cwd": config.default_cwd,
+                "shell": config.shell.resolve().as_str(),
+                "available_shells": detected.names(),
+                "mode": config.mode.as_str(),
+                "tool_surface": config.tool_surface.as_str(),
+                "credentials_total": store.credentials.len(),
+                "credentials_active": active_keys,
+                "tasks": task_count,
+                "terminals": term_count,
+            },
+            "connect": connect,
+            "service": service,
+            "terminal_backend": backend,
+        });
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    let core_state = if lock_held || mcp_listening {
+        format!(
+            "running (pid {}, listen {})",
+            pid.map(|p| p.to_string())
+                .unwrap_or_else(|| "unknown".to_owned()),
+            config.listen
+        )
+    } else {
+        format!("stopped (listen {})", config.listen)
+    };
+    let admin_str = match (config.admin_listen, admin_listening) {
+        (Some(a), Some(true)) => format!("{a} (reachable)"),
+        (Some(a), _) => format!("{a} (unreachable)"),
+        (None, _) => "disabled".to_owned(),
+    };
+    let connect_state = if !connect.configured {
+        "not configured".to_owned()
+    } else if connect.running {
+        format!(
+            "running (pid {}, v{})",
+            connect
+                .pid
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "?".to_owned()),
+            connect.version.as_deref().unwrap_or("?")
+        )
+    } else {
+        format!(
+            "stopped (v{})",
+            connect.version.as_deref().unwrap_or("not found")
+        )
+    };
+    println!("REACH_HOME : {}", home.root().display());
+    println!(
+        "Core       : {core_state} | v{} | admin: {admin_str}",
+        env!("CARGO_PKG_VERSION")
+    );
+    println!(
+        "State      : {active_keys}/{} credentials active | {task_count} tasks | {term_count} terminals",
+        store.credentials.len()
+    );
+    println!("Connect    : {connect_state}");
+    println!(
+        "Service    : {} ({})",
+        if service.installed {
+            "installed"
+        } else {
+            "not installed"
         },
-        "shell": {
+        service.manager
+    );
+    println!(
+        "Terminal   : {} (available={})",
+        backend.implementation, backend.available
+    );
+    Ok(())
+}
+
+pub(crate) fn cmd_diag(home: &ReachHome, config: &Config) -> Result<()> {
+    let core_ver = env!("CARGO_PKG_VERSION");
+    let conn_ver = connect_version();
+    let version_match = conn_ver.as_deref().map(|v| v == core_ver);
+    let connect_cfg_path = home.connect_config_file();
+    let connect_check = if connect_cfg_path.is_file() {
+        match connect_check_file(&connect_cfg_path) {
+            Ok(msg) => serde_json::json!({"ok": true, "message": msg}),
+            Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
+        }
+    } else {
+        serde_json::json!({"configured": false})
+    };
+
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let conpty_files = exe_dir.as_ref().map(|d| {
+        serde_json::json!({
+            "conpty_dll": d.join("conpty.dll").is_file(),
+            "openconsole_exe": d.join("x64").join("OpenConsole.exe").is_file(),
+        })
+    });
+
+    let mcp_reachable =
+        std::net::TcpStream::connect_timeout(&config.listen, std::time::Duration::from_millis(150))
+            .is_ok();
+    let admin_reachable = config.admin_listen.map(|a| {
+        std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_millis(150)).is_ok()
+    });
+    let detected = reach_core::config::detected_shells();
+    let state_bytes = dir_size(&home.state_dir());
+
+    let report = serde_json::json!({
+        "home": home.root(),
+        "portable": home.is_portable(),
+        "config_valid": true,
+        "core_version": core_ver,
+        "connect_version": conn_ver,
+        "version_match": version_match,
+        "connect_config": connect_check,
+        "ports": {
+            "mcp_listen": config.listen.to_string(),
+            "mcp_reachable": mcp_reachable,
+            "admin_listen": config.admin_listen.map(|a| a.to_string()),
+            "admin_reachable": admin_reachable,
+        },
+        "shells": {
             "configured": config.shell.as_str(),
             "effective": config.shell.resolve().as_str(),
-            "available": detected.names(),
+            "detected": detected.names(),
         },
-        "prompt_mode": {
-            "configured": config.mode.as_str(),
-            "effective": config.resolve_prompt_mode(None, None).as_str(),
-            "host_label": config.effective_host_label(),
-        },
-        "tool_surface": {
-            "configured": config.tool_surface.as_str(),
-            "effective": config.resolve_tool_surface(None, None).as_str(),
-        },
-        "default_cwd": config.default_cwd,
-        "js_engine": config.js_engine.as_str(),
-        "terminal_backend": backend,
-        "exec_limits": {
-            "max_processes": config.exec_limits.max_processes,
-            "max_memory_mb": config.exec_limits.max_memory_mb,
-            "restricted_token": config.exec_limits.restricted_token,
-        },
-        "credentials": {
-            "total": store.credentials.len(),
-            "active": active_keys,
-            "with_default_cwd": store.credentials.values().filter(|c| c.default_cwd.is_some()).count(),
-        },
-        "ledger": {
-            "tasks": task_count,
-            "tasks_limit": 10000,
-            "tasks_warning": task_count >= 8000,
-            "terminals": term_count,
-            "terminals_limit": 10000,
-            "terminals_warning": term_count >= 8000,
-        },
+        "terminal_backend": reach_core::terminal::backend(),
+        "windows_conpty_runtime": conpty_files,
         "state_dir_bytes": state_bytes,
     });
     println!("{}", serde_json::to_string_pretty(&report)?);

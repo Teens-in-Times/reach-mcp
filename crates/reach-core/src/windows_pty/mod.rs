@@ -1,4 +1,4 @@
-//! Native Windows process-tree isolation (Job Objects, restricted tokens, safe executable
+//! Native Windows process-tree isolation (Job Objects, safe executable
 //! resolution, piped execution, and redistributable ConPTY).
 #![cfg(windows)]
 mod conpty;
@@ -28,46 +28,8 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
-    Security::{
-        CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
-        TOKEN_QUERY,
-    },
     System::{Pipes::CreatePipe, Threading::*},
 };
-pub(super) fn create_restricted_primary_token() -> Result<OwnedHandle> {
-    let mut current = ptr::null_mut();
-    ensure!(
-        unsafe {
-            OpenProcessToken(
-                GetCurrentProcess(),
-                TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY,
-                &mut current,
-            )
-        } != 0,
-        "OpenProcessToken: {}",
-        io::Error::last_os_error()
-    );
-    let current = unsafe { OwnedHandle::from_raw_handle(current as _) };
-    let mut restricted = ptr::null_mut();
-    ensure!(
-        unsafe {
-            CreateRestrictedToken(
-                current.as_raw_handle() as _,
-                DISABLE_MAX_PRIVILEGE,
-                0,
-                ptr::null(),
-                0,
-                ptr::null(),
-                0,
-                ptr::null(),
-                &mut restricted,
-            )
-        } != 0,
-        "CreateRestrictedToken: {}",
-        io::Error::last_os_error()
-    );
-    Ok(unsafe { OwnedHandle::from_raw_handle(restricted as _) })
-}
 pub(crate) fn pipe() -> io::Result<(File, File)> {
     let (mut read, mut write) = (ptr::null_mut(), ptr::null_mut());
     if unsafe { CreatePipe(&mut read, &mut write, ptr::null(), 64 * 1024) } == 0 {
@@ -140,7 +102,6 @@ pub(super) fn startup_info_ex(attrs: &Attributes, stdio: [HANDLE; 3]) -> STARTUP
 }
 
 pub(super) struct CreateProcessExArgs<'a> {
-    pub(super) restricted_token: bool,
     pub(super) exe: *const u16,
     pub(super) command_line: *mut u16,
     pub(super) inherit_handles: bool,
@@ -155,43 +116,22 @@ pub(super) unsafe fn create_process_ex(
 ) -> Result<PROCESS_INFORMATION> {
     let mut info: PROCESS_INFORMATION = unsafe { mem::zeroed() };
     let inherit = i32::from(args.inherit_handles);
-    let create_err = if args.restricted_token {
-        let token = create_restricted_primary_token()?;
-        let created = unsafe {
-            CreateProcessAsUserW(
-                token.as_raw_handle() as _,
-                args.exe,
-                args.command_line,
-                ptr::null(),
-                ptr::null(),
-                inherit,
-                args.flags,
-                args.env_ptr as _,
-                args.cwd,
-                &args.startup.StartupInfo,
-                &mut info,
-            )
-        };
-        (created == 0).then(io::Error::last_os_error)
-    } else {
-        let created = unsafe {
-            CreateProcessW(
-                args.exe,
-                args.command_line,
-                ptr::null(),
-                ptr::null(),
-                inherit,
-                args.flags,
-                args.env_ptr as _,
-                args.cwd,
-                &args.startup.StartupInfo,
-                &mut info,
-            )
-        };
-        (created == 0).then(io::Error::last_os_error)
+    let created = unsafe {
+        CreateProcessW(
+            args.exe,
+            args.command_line,
+            ptr::null(),
+            ptr::null(),
+            inherit,
+            args.flags,
+            args.env_ptr as _,
+            args.cwd,
+            &args.startup.StartupInfo,
+            &mut info,
+        )
     };
-    if let Some(err) = create_err {
-        anyhow::bail!("CreateProcess: {err}");
+    if created == 0 {
+        anyhow::bail!("CreateProcess: {}", io::Error::last_os_error());
     }
     Ok(info)
 }

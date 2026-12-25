@@ -691,15 +691,10 @@ async fn windows_fast_exit_preserves_crash_output_for_piped_and_pty() {
 #[tokio::test]
 async fn windows_conpty_newline_guardrail_live_and_telemetry() {
     let dir = tempfile::tempdir().unwrap();
-    let mut cfg: crate::Config = serde_json::from_value(json!({
-        "listen": "127.0.0.1:0",
-        "auth_file": dir.path().join(".reach-state/auth.json"),
-        "default_cwd": dir.path(),
-        "state_dir": dir.path().join(".reach-state")
-    }))
-    .unwrap();
-    cfg.state_dir = dir.path().join(".reach-state");
-    cfg.default_cwd = dir.path().to_path_buf();
+    let home = crate::ReachHome::new(dir.path().join(".reach-home"));
+    let mut cfg = crate::Config::for_home(&home, dir.path().to_path_buf());
+    cfg.listen = "127.0.0.1:0".parse().unwrap();
+    cfg.admin_listen = None;
     let hand = crate::engine::Hand::open(cfg).unwrap();
     let p = crate::auth::Principal {
         credential_id: "cred-conpty".into(),

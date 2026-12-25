@@ -15,7 +15,6 @@ use crate::{
         types::{BYTES_PER_TOKEN, CellStatus, ExecArgs},
     },
     config::Config,
-    types::JsEngine,
 };
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -216,12 +215,17 @@ fn bound_error_text_prevents_oom_and_preserves_head_and_tail_utf8() {
 }
 
 #[test]
-fn legacy_quickjs_config_deserializes_smoothly_to_v8() {
+fn legacy_js_engine_config_field_is_rejected() {
     for raw_val in ["quickjs", "quick-js", "quick_js", "v8"] {
-        let cfg: Config = serde_json::from_value(json!({ "listen": "127.0.0.1:42373", "auth_file": "auth.json", "default_cwd": ".", "state_dir": "state", "js_engine": raw_val }))
-            .unwrap_or_else(|e| panic!("failed to deserialize js_engine={raw_val}: {e}"));
-        assert_eq!(cfg.js_engine, JsEngine::V8);
-        assert_eq!(serde_json::to_value(cfg.js_engine).unwrap(), json!("v8"));
+        let parsed = serde_json::from_value::<Config>(json!({
+            "listen": "127.0.0.1:42373",
+            "default_cwd": ".",
+            "js_engine": raw_val
+        }));
+        assert!(
+            parsed.is_err(),
+            "legacy js_engine={raw_val} must be rejected"
+        );
     }
 }
 

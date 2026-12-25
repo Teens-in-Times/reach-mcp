@@ -4,24 +4,24 @@ use crate::{Config, auth::Principal, policy::BasePolicy};
 fn test_policy(dir: &Path) -> Policy {
     let cfg = Config {
         listen: "127.0.0.1:42373".parse().unwrap(),
-        auth_file: dir.join("auth.json"),
         default_cwd: dir.to_path_buf(),
-        state_dir: dir.join("state"),
-        ssh: None,
-        allowed_hosts: vec![],
-        requests_per_minute: 240,
-        admin: None,
-        protected_paths: vec![],
-        protect_sensitive_paths: true,
         shell: crate::ShellKind::Auto,
-        exec_limits: crate::config::ExecLimits::default(),
-        durability: Default::default(),
-        js_engine: Default::default(),
-        default_max_output_tokens: None,
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
-        connect_status_file: None,
+        allowed_hosts: vec![],
+        protected_paths: vec![],
+        admin_listen: None,
+        advanced: crate::config::AdvancedConfig {
+            requests_per_minute: 240,
+            durability: Default::default(),
+            protect_sensitive_paths: true,
+            ..crate::config::AdvancedConfig::default()
+        },
+        home_dir: (dir.join("state")).clone(),
+        auth_file: dir.join("auth.json"),
+        state_dir: dir.join("state"),
+        tickets_file: (dir.join("state")).join("login-tickets.json"),
     };
     let base = BasePolicy::new(&cfg).unwrap();
     let mut p = Principal::full("t");

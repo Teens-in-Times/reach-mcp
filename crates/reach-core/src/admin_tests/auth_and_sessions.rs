@@ -23,7 +23,7 @@ async fn local_ticket_is_one_use_and_agent_key_is_not_admin() {
         .0,
         401
     );
-    let url = crate::admin::login_url(&f.admin).unwrap();
+    let url = crate::admin::login_url(f.admin_listen, &f.config.tickets_file).unwrap();
     let ticket = url.split("#ticket=").nth(1).unwrap();
     let body = Some(json!({"ticket":ticket}));
     assert_eq!(
@@ -541,7 +541,7 @@ async fn two_factor_auth_rejects_single_factor_and_survives_cookie_tossing() {
     // Cookie Tossing across multiple Cookie headers still succeeds.
     let req = Request::builder()
         .uri("/api/state")
-        .header("host", f.admin.listen.to_string())
+        .header("host", f.admin_listen.to_string())
         .header("cookie", "reach_admin_42374=forged_header_1")
         .header("cookie", &cookie)
         .header("x-reach-session", &session)
@@ -593,7 +593,7 @@ async fn full_32_sessions_does_not_burn_unused_login_ticket() {
     }
 
     // Issue a 33rd ticket while all 32 session slots are full.
-    let url = crate::admin::login_url(&f.admin).unwrap();
+    let url = crate::admin::login_url(f.admin_listen, &f.config.tickets_file).unwrap();
     let ticket33 = url.split("#ticket=").nth(1).unwrap().to_string();
 
     let (s, _, h) = request(
@@ -722,7 +722,7 @@ async fn error_responses_carry_security_headers_charset_utf8_and_head_supported(
     let bad_ct = Request::builder()
         .method("POST")
         .uri("/api/logout")
-        .header("host", f.admin.listen.to_string())
+        .header("host", f.admin_listen.to_string())
         .header("content-type", "text/plain")
         .header("cookie", &cookie)
         .header("x-reach-session", &session)
@@ -737,7 +737,7 @@ async fn error_responses_carry_security_headers_charset_utf8_and_head_supported(
     let head_req = Request::builder()
         .method("HEAD")
         .uri("/api/state")
-        .header("host", f.admin.listen.to_string())
+        .header("host", f.admin_listen.to_string())
         .header("cookie", &cookie)
         .header("x-reach-session", &session)
         .body(Body::empty())
@@ -750,7 +750,7 @@ async fn error_responses_carry_security_headers_charset_utf8_and_head_supported(
     let utf8_req = Request::builder()
         .method("POST")
         .uri("/api/logout")
-        .header("host", f.admin.listen.to_string())
+        .header("host", f.admin_listen.to_string())
         .header("content-type", "application/json; charset=utf-8")
         .header("cookie", &cookie)
         .header("x-reach-session", &session)

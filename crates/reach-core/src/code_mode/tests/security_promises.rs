@@ -3,10 +3,10 @@ use super::harness::TestEnv;
 
 #[tokio::test]
 async fn unhandled_promise_rejections_fail_cell_unless_handled_or_exited() {
-    let engines = [JsEngine::V8];
+    let engines = ["v8"];
 
     for engine in engines {
-        let env = TestEnv::with_engine(engine);
+        let env = TestEnv::new();
         let p = Principal::full("unhandled_rej");
 
         // 1. Single unhandled rejection fails the cell with formatted error text.
@@ -146,9 +146,9 @@ async fn p1_15_unhandled_rejections_overflow_and_reentrant_handling() {
 
     // 2. End-to-end JS tests on enabled engines: >64 parallel rejections all handled later succeed;
     // leaving 1 unhandled still fails.
-    let engines = [JsEngine::V8];
+    let engines = ["v8"];
     for engine in engines {
-        let env = TestEnv::with_engine(engine);
+        let env = TestEnv::new();
         let p = env.issue("p1-15", &["read"]);
 
         let ok = env

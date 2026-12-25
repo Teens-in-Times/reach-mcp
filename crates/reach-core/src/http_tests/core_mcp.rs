@@ -555,24 +555,24 @@ async fn restricted_credential_cwd_outside_root_and_protected_is_denied_over_htt
 
     let config = Config {
         listen: "127.0.0.1:1".parse().unwrap(),
-        auth_file: auth.clone(),
         default_cwd: root.path().to_path_buf(),
-        state_dir: root.path().join("state"),
-        ssh: None,
-        allowed_hosts: vec![],
-        requests_per_minute: 240,
-        admin: None,
-        protected_paths: vec![protected.clone()],
-        protect_sensitive_paths: true,
         shell: Default::default(),
-        exec_limits: Default::default(),
-        durability: Default::default(),
-        js_engine: Default::default(),
-        default_max_output_tokens: None,
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
-        connect_status_file: None,
+        allowed_hosts: vec![],
+        protected_paths: vec![protected.clone()],
+        admin_listen: None,
+        advanced: crate::config::AdvancedConfig {
+            requests_per_minute: 240,
+            durability: Default::default(),
+            protect_sensitive_paths: true,
+            ..crate::config::AdvancedConfig::default()
+        },
+        home_dir: (root.path().join("state")).clone(),
+        auth_file: auth.clone(),
+        state_dir: root.path().join("state"),
+        tickets_file: (root.path().join("state")).join("login-tickets.json"),
     };
     let hand = Hand::open(config).unwrap();
     let f = Fixture {

@@ -19,7 +19,9 @@ struct Fixture {
 }
 fn fixture(rate: u32) -> Fixture {
     let root = tempfile::tempdir().unwrap();
-    let auth = root.path().join("credentials.json");
+    let home = crate::ReachHome::new(root.path().join(".reach_home"));
+    std::fs::create_dir_all(home.root()).unwrap();
+    let auth = home.credentials_file();
     let mut store = Store::default();
     let (_, a) = store.issue("a", "A", vec!["*".into()], Some(600)).unwrap();
     let (_, b) = store.issue("b", "B", vec!["*".into()], Some(600)).unwrap();
@@ -27,27 +29,10 @@ fn fixture(rate: u32) -> Fixture {
         .issue("reader", "read", vec!["read".into()], Some(600))
         .unwrap();
     store.save(&auth).unwrap();
-    let config = Config {
-        listen: "127.0.0.1:1".parse().unwrap(),
-        auth_file: auth.clone(),
-        default_cwd: root.path().to_path_buf(),
-        state_dir: root.path().join("state"),
-        ssh: None,
-        allowed_hosts: vec![],
-        requests_per_minute: rate,
-        admin: None,
-        protected_paths: vec![],
-        protect_sensitive_paths: true,
-        shell: Default::default(),
-        exec_limits: Default::default(),
-        durability: Default::default(),
-        js_engine: Default::default(),
-        default_max_output_tokens: None,
-        mode: Default::default(),
-        tool_surface: Default::default(),
-        host_label: None,
-        connect_status_file: None,
-    };
+    let mut config = Config::for_home(&home, root.path().to_path_buf());
+    config.listen = "127.0.0.1:1".parse().unwrap();
+    config.admin_listen = None;
+    config.advanced.requests_per_minute = rate;
     let hand = Hand::open(config).unwrap();
     Fixture {
         app: crate::http::router(hand, CancellationToken::new()),

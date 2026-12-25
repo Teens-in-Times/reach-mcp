@@ -62,7 +62,7 @@ impl Context<'_> {
         let outcome = crate::process::run_sh(
             prepared.req,
             self.hand.config.shell,
-            self.hand.config.exec_limits.clone(),
+            self.hand.config.exec_limits(),
             self.hand.pwsh_pool.clone(),
             cancel_ct,
             self.live_tail.clone(),

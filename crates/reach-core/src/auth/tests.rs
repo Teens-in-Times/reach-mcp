@@ -86,27 +86,23 @@ async fn cached_store_reloads_same_length_back_to_back_root_update_without_sleep
 }
 
 #[test]
-fn legacy_profile_field_loads_and_is_stripped_on_save() {
+fn legacy_profile_field_is_rejected_in_v4() {
     let d = tempfile::tempdir().unwrap();
-    let path = d.path().join("credentials.json");
-    let mut s = Store::default();
-    let (id, token) = s
-        .issue("legacy", "L", vec!["read".into()], Some(60))
-        .unwrap();
-    let mut json: serde_json::Value = serde_json::to_value(&s).unwrap();
-    json["credentials"][&id]["profile"] = serde_json::json!("code");
-    fs::write(&path, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
-
-    let loaded = Store::load(&path).unwrap();
-    assert!(loaded.authenticate(&token).is_some());
-    loaded.save(&path).unwrap();
-    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert!(saved["credentials"][&id].get("profile").is_none());
-
-    // Genuinely unknown fields are still rejected.
-    let mut bad = saved;
-    bad["credentials"][&id]["bogus"] = serde_json::json!(true);
-    fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
+    let path = d.path().join("auth.json");
+    let raw = r#"{
+        "version": 1,
+        "credentials": {
+            "cred-legacy": {
+                "principal": "p",
+                "label": "legacy",
+                "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                "scopes": ["files.read"],
+                "profile": "readonly",
+                "created_at": 1
+            }
+        }
+    }"#;
+    std::fs::write(&path, raw).unwrap();
     assert!(Store::load(&path).is_err());
 }
 
@@ -325,7 +321,6 @@ fn store_validate_enforces_path_mode_invariants_and_absolute_paths() {
         default_cwd: None,
         mode: None,
         surface: None,
-        _legacy_profile: None,
         created_at: 1,
         expires_at: None,
         revoked,

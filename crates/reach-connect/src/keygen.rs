@@ -542,7 +542,6 @@ mod tests {
         let acceptor = TlsStreamAcceptor::new(TlsServerConfig {
             cert_path: cert_path.clone(),
             key_path: key_path.clone(),
-            tls13_only: true,
             mtls: MtlsConfig::default(),
             reload_poll_secs: 60,
         })
@@ -578,7 +577,6 @@ mod tests {
         let acceptor2 = TlsStreamAcceptor::new(TlsServerConfig {
             cert_path,
             key_path,
-            tls13_only: true,
             mtls: MtlsConfig::default(),
             reload_poll_secs: 60,
         })

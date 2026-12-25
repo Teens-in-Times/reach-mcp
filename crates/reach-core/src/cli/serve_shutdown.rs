@@ -18,7 +18,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 #[cfg(any(windows, test))]
-pub(crate) const SHUTDOWN_REQ_FILE: &str = "shutdown.req";
+pub(crate) const SHUTDOWN_REQ_FILE: &str = "core.shutdown.req";
 
 #[cfg(windows)]
 pub(crate) const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(250);

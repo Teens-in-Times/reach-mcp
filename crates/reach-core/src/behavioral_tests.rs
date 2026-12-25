@@ -34,24 +34,24 @@ impl Harness {
         Store::default().save(&auth_file).expect("save empty auth");
         let cfg = Config {
             listen: "127.0.0.1:42373".parse().unwrap(),
-            auth_file: auth_file.clone(),
             default_cwd: root.clone(),
-            state_dir: dir.path().join("state"),
-            ssh: None,
-            allowed_hosts: vec![],
-            requests_per_minute: 240,
-            admin: None,
-            protected_paths: vec![],
-            protect_sensitive_paths: true,
             shell: ShellKind::Auto,
-            exec_limits: Default::default(),
-            durability: Default::default(),
-            js_engine: Default::default(),
-            default_max_output_tokens: None,
             mode: Default::default(),
             tool_surface: Default::default(),
             host_label: None,
-            connect_status_file: None,
+            allowed_hosts: vec![],
+            protected_paths: vec![],
+            admin_listen: None,
+            advanced: crate::config::AdvancedConfig {
+                requests_per_minute: 240,
+                durability: Default::default(),
+                protect_sensitive_paths: true,
+                ..crate::config::AdvancedConfig::default()
+            },
+            home_dir: (dir.path().join("state")).clone(),
+            auth_file: auth_file.clone(),
+            state_dir: dir.path().join("state"),
+            tickets_file: (dir.path().join("state")).join("login-tickets.json"),
         };
         let hand = Hand::open(cfg).expect("open hand");
         Self {

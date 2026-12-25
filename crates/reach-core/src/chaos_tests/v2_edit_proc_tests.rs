@@ -48,16 +48,14 @@ fn make_principal(dir: &Path) -> Principal {
 }
 
 fn make_hand(dir: &Path) -> Hand {
-    let auth_path = dir.join(".reach-data/auth.json");
+    let home = crate::ReachHome::new(dir.join(".reach-data"));
     let mut cfg: Config = serde_json::from_value(json!({
         "listen": "127.0.0.1:0",
-        "auth_file": auth_path,
-        "default_cwd": dir,
-        "state_dir": dir.join(".reach-data")
+        "default_cwd": dir
     }))
     .expect("deserialize Config");
+    cfg.bind_home(&home);
     cfg.default_cwd = dir.to_path_buf();
-    cfg.state_dir = dir.join(".reach-data");
     Hand::open(cfg).expect("open Hand")
 }
 
@@ -689,7 +687,7 @@ async fn fuzz_proc_lifecycle_wait_cancel_and_encodings() {
     let (_tmp, dir) = canonical_tempdir();
 
     // Provision an authenticated token + Router backed by Hand so we test real Wait/Cancel MCP routing.
-    let auth_path = dir.join(".reach-data/auth.json");
+    let auth_path = dir.join(".reach-data/credentials.json");
     fs::create_dir_all(auth_path.parent().expect("parent")).expect("mkdir auth");
     let mut store = Store::default();
     let (_, token) = store

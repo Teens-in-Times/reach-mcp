@@ -8,24 +8,24 @@ fn setup_with(shell: crate::ShellKind) -> (tempfile::TempDir, engine::Hand) {
     let root = tempfile::tempdir().unwrap();
     let config = Config {
         listen: "127.0.0.1:0".parse().unwrap(),
-        auth_file: root.path().join("credentials.json"),
-        requests_per_minute: 240,
-        admin: None,
-        protected_paths: vec![],
-        protect_sensitive_paths: true,
+        default_cwd: root.path().to_owned(),
         shell,
-        exec_limits: Default::default(),
-        durability: Default::default(),
-        js_engine: Default::default(),
-        default_max_output_tokens: None,
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
-        connect_status_file: None,
-        default_cwd: root.path().to_owned(),
-        state_dir: root.path().join("state"),
-        ssh: None,
         allowed_hosts: vec![],
+        protected_paths: vec![],
+        admin_listen: None,
+        advanced: crate::config::AdvancedConfig {
+            requests_per_minute: 240,
+            durability: Default::default(),
+            protect_sensitive_paths: true,
+            ..crate::config::AdvancedConfig::default()
+        },
+        home_dir: (root.path().join("state")).clone(),
+        auth_file: root.path().join("credentials.json"),
+        state_dir: root.path().join("state"),
+        tickets_file: (root.path().join("state")).join("login-tickets.json"),
     };
     (root, engine::Hand::open(config).unwrap())
 }
@@ -363,29 +363,24 @@ async fn restricted_token_and_job_limits_execute_shell_cleanly() {
     let root = tempfile::tempdir().unwrap();
     let config = Config {
         listen: "127.0.0.1:0".parse().unwrap(),
-        auth_file: root.path().join("credentials.json"),
         default_cwd: root.path().to_path_buf(),
-        state_dir: root.path().join("state"),
-        ssh: None,
-        allowed_hosts: vec![],
-        requests_per_minute: 240,
-        admin: None,
-        protected_paths: vec![],
-        protect_sensitive_paths: true,
         shell: Default::default(),
-        exec_limits: crate::config::ExecLimits {
-            max_processes: 64,
-            max_memory_mb: Some(1024),
-            restricted_token: true,
-            ..Default::default()
-        },
-        durability: Default::default(),
-        js_engine: Default::default(),
-        default_max_output_tokens: None,
         mode: Default::default(),
         tool_surface: Default::default(),
         host_label: None,
-        connect_status_file: None,
+        allowed_hosts: vec![],
+        protected_paths: vec![],
+        admin_listen: None,
+        advanced: crate::config::AdvancedConfig {
+            requests_per_minute: 240,
+            durability: Default::default(),
+            protect_sensitive_paths: true,
+            ..crate::config::AdvancedConfig::default()
+        },
+        home_dir: (root.path().join("state")).clone(),
+        auth_file: root.path().join("credentials.json"),
+        state_dir: root.path().join("state"),
+        tickets_file: (root.path().join("state")).join("login-tickets.json"),
     };
     let hand = engine::Hand::open(config).unwrap();
     let out = hand

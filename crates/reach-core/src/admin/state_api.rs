@@ -1,0 +1,127 @@
+//! Admin state inspection and task/terminal lifecycle routes.
+use super::{Admin, ApiResult, audit, connect_status, fail, internal};
+use axum::{
+    Json,
+    extract::{Path, Request, State},
+    http::StatusCode,
+};
+use serde_json::json;
+
+pub(super) async fn state(State(admin): State<Admin>, request: Request) -> ApiResult {
+    let store = admin.hand.auth_cache.load().await.map_err(internal)?;
+    let clients: Vec<_> = store
+        .credentials
+        .iter()
+        .map(|(id, c)| {
+            json!({
+                "id": id,
+                "principal": c.principal,
+                "label": c.label,
+                "scopes": c.scopes,
+                "path_mode": c.effective_path_mode(),
+                "roots": c.roots,
+                "denied_paths": c.denied_paths,
+                "default_cwd": c.default_cwd.as_ref().map(|p| crate::policy::clean_path(p)),
+                "mode": c.mode,
+                "surface": c.surface,
+                "created_at": c.created_at,
+                "expires_at": c.expires_at,
+                "revoked": c.revoked
+            })
+        })
+        .collect();
+    let (tasks_used, tasks_limit) = admin.hand.jobs.ledger_stats();
+    let (terms_used, terms_limit) = admin.hand.terminals.ledger_stats();
+    let term_mgr = admin.hand.terminals.clone();
+    let raw_terminals = tokio::task::spawn_blocking(move || term_mgr.all_summaries(12))
+        .await
+        .map_err(internal)?;
+    let terminals: Vec<_> = raw_terminals
+        .into_iter()
+        .map(|t| {
+            json!({
+                "terminal_id": t.terminal_id,
+                "id": t.proc_id(),
+                "owner": t.owner,
+                "pty": t.pty,
+                "cwd": t.cwd,
+                "program": t.program,
+                "state": t.state,
+                "pid": t.pid,
+                "rows": t.rows,
+                "cols": t.cols,
+                "exit_code": t.exit_code,
+                "error": t.error
+            })
+        })
+        .collect();
+    let cfg_for_connect = admin.hand.config.clone();
+    let connect =
+        tokio::task::spawn_blocking(move || connect_status::read_connect_status(&cfg_for_connect))
+            .await
+            .ok()
+            .flatten();
+    Ok(Json(json!({
+        "name": "Reach",
+        "version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "shell": admin.hand.config.shell.resolve().as_str(),
+        "available_shells": crate::config::detected_shells().names(),
+        "terminal_backend": crate::terminal::backend(),
+        "js_engine": admin.hand.code_mode.engine_name(),
+        "default_cwd": admin.hand.config.default_cwd,
+        "server_mode": admin.hand.config.mode.as_str(),
+        "effective_mode": admin.hand.config.resolve_prompt_mode(None, None).as_str(),
+        "tool_surface": admin.hand.config.tool_surface.as_str(),
+        "effective_surface": admin.hand.config.resolve_tool_surface(None, None).as_str(),
+        "host_label": admin.hand.config.effective_host_label(),
+        "local_mcp": format!("http://{}/mcp", admin.hand.config.listen),
+        "active_tasks": admin.hand.jobs.active_count(),
+        "active_terminals": admin.hand.terminals.active_count(),
+        "active_cells": admin.hand.code_mode.active_count(),
+        "ledger": {
+            "tasks": tasks_used,
+            "tasks_limit": tasks_limit,
+            "terminals": terms_used,
+            "terminals_limit": terms_limit
+        },
+        "clients": clients,
+        "tasks": admin.hand.jobs.summaries(12),
+        "terminals": terminals,
+        "connect": connect,
+        "csrf": request.extensions().get::<String>()
+    })))
+}
+
+pub(super) async fn cancel(State(admin): State<Admin>, Path(id): Path<String>) -> ApiResult {
+    let id =
+        uuid::Uuid::parse_str(&id).map_err(|_| fail(StatusCode::BAD_REQUEST, "Invalid task ID"))?;
+    let task = admin
+        .hand
+        .jobs
+        .get(id)
+        .map_err(|_| fail(StatusCode::NOT_FOUND, "Task not found"))?;
+    admin.hand.jobs.cancel(&task).map_err(|_| {
+        fail(
+            StatusCode::BAD_REQUEST,
+            "Running file commits cannot be cancelled",
+        )
+    })?;
+    audit(&admin, "task.cancel", &id.to_string()).await;
+    Ok(Json(json!(admin.hand.jobs.report(&task, 0).await)))
+}
+
+pub(super) async fn close_terminal(
+    State(admin): State<Admin>,
+    Path(id): Path<String>,
+) -> ApiResult {
+    let id = crate::types::parse_proc_or_uuid(&id)
+        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "Invalid terminal ID"))?;
+    let terminals = admin.hand.terminals.clone();
+    let rec = tokio::task::spawn_blocking(move || terminals.admin_close(id))
+        .await
+        .map_err(internal)?
+        .map_err(|_| fail(StatusCode::NOT_FOUND, "Terminal not found"))?;
+    audit(&admin, "terminal.close", &id.to_string()).await;
+    Ok(Json(json!(rec)))
+}

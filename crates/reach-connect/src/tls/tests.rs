@@ -708,14 +708,16 @@ async fn tls12_opt_in_and_client_ca_hot_reload_and_mtls_off_guard() {
     };
     assert!(bad_off.validate_and_parse_pins().is_err());
 
-    // 2. TLS 1.2 opt-in (tls13_only = false) accepts TLS 1.2 clients
-    let mut cfg_tls12 = TlsServerConfig::new(&cert_path, &key_path);
-    cfg_tls12.tls13_only = false;
-    let acc_tls12 = TlsStreamAcceptor::new(cfg_tls12).unwrap();
+    // 2. TLS 1.2 clients are always rejected (TLS 1.3 only is hardcoded in v4)
+    let cfg_tls13 = TlsServerConfig::new(&cert_path, &key_path);
+    let acc_tls13 = TlsStreamAcceptor::new(cfg_tls13).unwrap();
     let tls12_client = build_client_config(&server_ca, None, &[&rustls::version::TLS12]);
-    run_duplex_handshake(&acc_tls12, tls12_client)
-        .await
-        .expect("tls13_only=false must accept TLS 1.2");
+    assert!(
+        run_duplex_handshake(&acc_tls13, tls12_client)
+            .await
+            .is_err(),
+        "TLS 1.2 must always be rejected"
+    );
 
     // 3. Client CA hot reload switches trust anchor atomically
     let (ca1_params, ca1_key, ca1) = generate_ca("Client CA v1");
