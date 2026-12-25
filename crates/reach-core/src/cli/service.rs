@@ -306,9 +306,11 @@ fn register_windows_task(task_name: &str, xml: &str) -> Result<()> {
         tmp.write_all(&unit.to_le_bytes())?;
     }
     tmp.flush()?;
+    // Close the write handle before invoking `schtasks.exe` so Windows does not fail with ERROR_SHARING_VIOLATION.
+    let tmp_path = tmp.into_temp_path();
     let out = super::serve::windows_system32_cmd("schtasks.exe")
         .args(["/Create", "/TN", task_name, "/XML"])
-        .arg(tmp.path())
+        .arg(&tmp_path)
         .arg("/F")
         .output()
         .context("Failed to execute schtasks.exe")?;
