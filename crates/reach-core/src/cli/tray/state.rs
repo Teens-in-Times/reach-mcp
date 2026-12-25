@@ -112,6 +112,12 @@ pub(crate) fn tray_window_title(home_root: &Path) -> String {
     format!("ReachTray_{}", home_hash_hex(home_root))
 }
 
+fn is_healthy_status_line(line: &str) -> bool {
+    // Admin `/health` returns `200 OK`, while unauthenticated MCP `/health` returns `401 Unauthorized`
+    // once the HTTP server & auth middleware are live and serving requests.
+    line.starts_with("HTTP/1.") && (line.contains(" 200") || line.contains(" 401"))
+}
+
 /// Probe Core `/health` via a lightweight loopback HTTP/1.1 GET (no extra HTTP client crate).
 pub(crate) fn probe_core_health(addr: SocketAddr, timeout: Duration) -> bool {
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
@@ -128,9 +134,7 @@ pub(crate) fn probe_core_health(addr: SocketAddr, timeout: Duration) -> bool {
         return false;
     };
     let head = String::from_utf8_lossy(&buf[..n]);
-    head.lines()
-        .next()
-        .is_some_and(|line| line.starts_with("HTTP/1.") && line.contains(" 200"))
+    head.lines().next().is_some_and(is_healthy_status_line)
 }
 
 fn now_unix_secs() -> u64 {
@@ -398,5 +402,16 @@ mod tests {
         copy_utf16_fixed(&mut dst5, "ab\u{1F680}z");
         assert_eq!(dst5[4], 0);
         assert_eq!(String::from_utf16(&dst5[..4]).unwrap(), "ab\u{1F680}");
+    }
+
+    #[test]
+    fn health_status_line_accepts_200_and_401_and_rejects_errors() {
+        assert!(is_healthy_status_line("HTTP/1.1 200 OK"));
+        assert!(is_healthy_status_line("HTTP/1.1 401 Unauthorized"));
+        assert!(!is_healthy_status_line(
+            "HTTP/1.1 500 Internal Server Error"
+        ));
+        assert!(!is_healthy_status_line("HTTP/1.1 404 Not Found"));
+        assert!(!is_healthy_status_line("SSH-2.0-OpenSSH"));
     }
 }
