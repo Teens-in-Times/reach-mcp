@@ -223,22 +223,41 @@ pub fn spawn_detached_with_stdio<S: AsRef<OsStr>>(
     startup.StartupInfo.hStdOutput = inherited[1];
     startup.StartupInfo.hStdError = inherited[2];
 
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    const ERROR_ACCESS_DENIED: i32 = 5;
     let mut info: PROCESS_INFORMATION = unsafe { mem::zeroed() };
-    let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | EXTENDED_STARTUPINFO_PRESENT;
-    let ok = unsafe {
+    let base_flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | EXTENDED_STARTUPINFO_PRESENT;
+    let mut ok = unsafe {
         CreateProcessW(
             exe_wide.as_ptr(),
             cmdline.as_mut_ptr(),
             ptr::null(),
             ptr::null(),
             1,
-            flags,
+            base_flags | CREATE_BREAKAWAY_FROM_JOB,
             ptr::null(),
             ptr::null(),
             &startup.StartupInfo,
             &mut info,
         )
     };
+    if ok == 0 && io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED) {
+        let mut retry_cmd = cmdline.clone();
+        ok = unsafe {
+            CreateProcessW(
+                exe_wide.as_ptr(),
+                retry_cmd.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                1,
+                base_flags,
+                ptr::null(),
+                ptr::null(),
+                &startup.StartupInfo,
+                &mut info,
+            )
+        };
+    }
     if ok == 0 {
         anyhow::bail!("CreateProcessW failed: {}", io::Error::last_os_error());
     }
