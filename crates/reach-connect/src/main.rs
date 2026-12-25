@@ -491,7 +491,7 @@ mod tests {
     #[test]
     fn init_generates_valid_starter_configs_and_refuses_overwrite_without_force() {
         let dir =
-            std::env::temp_dir().join(format!("reach-connect-init-test-{}", std::process::id()));
+            std::env::temp_dir().join(format!("reach-connect-init-starter-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let home = ReachHome::new(dir.clone());
         let cfg_path = home.connect_config_file();
@@ -519,7 +519,7 @@ mod tests {
     fn run_init_writes_0600_and_refuses_symlink() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir =
-            std::env::temp_dir().join(format!("reach-connect-init-test-{}", std::process::id()));
+            std::env::temp_dir().join(format!("reach-connect-init-perms-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let home = ReachHome::new(dir.clone());
         let cfg_path = home.connect_config_file();
