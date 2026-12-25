@@ -151,6 +151,27 @@ pub(crate) fn render_windows_tray_task_xml(
     )
 }
 
+/// Build the list of `(task_name, xml)` definitions registered by `reach service install` on Windows.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn render_windows_install_tasks(
+    user_id: &str,
+    exe_path: &str,
+    home_dir: &str,
+    no_tray: bool,
+) -> Vec<(&'static str, String)> {
+    let mut tasks = vec![(
+        WINDOWS_CORE_TASK,
+        render_windows_core_task_xml(user_id, exe_path, home_dir),
+    )];
+    if !no_tray {
+        tasks.push((
+            WINDOWS_TRAY_TASK,
+            render_windows_tray_task_xml(user_id, exe_path, home_dir),
+        ));
+    }
+    tasks
+}
+
 /// Generate a Linux `systemd --user` service unit for `reach`.
 #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 pub(crate) fn render_systemd_user_unit(exe_path: &str, home_dir: &str) -> String {
@@ -351,11 +372,11 @@ fn install_service(home: &ReachHome, no_tray: bool) -> Result<()> {
     #[cfg(windows)]
     {
         let user_id = current_windows_user_id();
-        let core_xml = render_windows_core_task_xml(&user_id, &exe_str, &home_str);
-        register_windows_task(WINDOWS_CORE_TASK, &core_xml)?;
+        let tasks = render_windows_install_tasks(&user_id, &exe_str, &home_str, no_tray);
+        for (name, xml) in &tasks {
+            register_windows_task(name, xml)?;
+        }
         if !no_tray {
-            let tray_xml = render_windows_tray_task_xml(&user_id, &exe_str, &home_str);
-            register_windows_task(WINDOWS_TRAY_TASK, &tray_xml)?;
             println!(
                 "Installed Windows Task Scheduler tasks '{WINDOWS_CORE_TASK}' and '{WINDOWS_TRAY_TASK}' for {user_id}."
             );
@@ -548,5 +569,20 @@ mod tests {
         assert!(plist.contains("<string>--home</string>"));
         assert!(plist.contains("<string>--foreground</string>"));
         assert!(plist.contains("<key>RunAtLoad</key>"));
+    }
+
+    #[test]
+    fn windows_install_tasks_honors_no_tray_flag() {
+        let with_tray =
+            render_windows_install_tasks(r"PC\alice", r"C:\Reach\reach.exe", r"C:\Reach", false);
+        assert_eq!(with_tray.len(), 2);
+        assert_eq!(with_tray[0].0, WINDOWS_CORE_TASK);
+        assert_eq!(with_tray[1].0, WINDOWS_TRAY_TASK);
+        assert!(with_tray[1].1.contains(r"--home &quot;C:\Reach&quot; tray"));
+
+        let without_tray =
+            render_windows_install_tasks(r"PC\alice", r"C:\Reach\reach.exe", r"C:\Reach", true);
+        assert_eq!(without_tray.len(), 1);
+        assert_eq!(without_tray[0].0, WINDOWS_CORE_TASK);
     }
 }

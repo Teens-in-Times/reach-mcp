@@ -245,3 +245,4 @@ async fn mcp_call_tool(
 mod auth_and_sessions;
 mod policy_and_cwd;
 mod telemetry;
+mod v4_control_center;

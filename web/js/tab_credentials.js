@@ -1,0 +1,244 @@
+// Tab 2: Credentials — List, 3-tier presets, short TTLs, policy edit, and multi-client MCP JSON generator.
+import { $, button, closeDialog, copyText, el, emptyBox, openDialog, pill, sectionCard, showToast } from "./dom.js";
+import { MCP_CLIENTS, generateMcpConfig } from "./mcp_templates.js";
+import { classifyScopePreset, formatTimestamp, parseLines, scopePresetLabel, store } from "./state.js";
+
+export function buildIssuePayload(formData) {
+  const pathMode = formData.path_mode || "all";
+  const paths = parseLines(formData.paths || "");
+  const payload = {
+    label: String(formData.label || "").trim(),
+    preset: formData.preset || "full",
+    ttl_seconds: Number(formData.ttl_seconds || 7776000),
+    path_mode: pathMode,
+  };
+  const principal = String(formData.principal || "").trim();
+  if (principal) payload.principal = principal;
+  if (pathMode === "allow") payload.roots = paths;
+  if (pathMode === "deny") payload.denied_paths = paths;
+  const cwd = String(formData.default_cwd || "").trim();
+  if (cwd) payload.default_cwd = cwd;
+  if (formData.mode && formData.mode !== "auto") payload.mode = formData.mode;
+  if (formData.surface && formData.surface !== "auto") payload.surface = formData.surface;
+  return payload;
+}
+
+export function openMcpTemplateDialog({ token, mode = "auto", surface = "auto", isFresh = false } = {}) {
+  const body = $("token-dialog-body");
+  if (!body) return;
+  let activeClient = "claude";
+  let customUrl = store.state?.local_mcp || "http://127.0.0.1:42373/mcp";
+  let hdrMode = mode || "auto";
+  let hdrSurface = surface || "auto";
+
+  const codePre = el("pre", { id: "mcp-config-output", class: "code-block" });
+  const fileHint = el("span", { id: "mcp-config-filename", class: "muted small" });
+
+  function updateSnippet() {
+    const out = generateMcpConfig(activeClient, { url: customUrl, token: token || "<YOUR_TOKEN>", mode: hdrMode, surface: hdrSurface });
+    fileHint.textContent = `目标文件：${out.filename}`;
+    codePre.textContent = out.content;
+  }
+
+  const segButtons = MCP_CLIENTS.map((c) =>
+    el(
+      "button",
+      {
+        type: "button",
+        class: "seg-btn",
+        "data-mcp-client": c.id,
+        "aria-pressed": String(c.id === activeClient),
+        onClick: () => {
+          activeClient = c.id;
+          for (const b of segButtons) b.setAttribute("aria-pressed", String(b.getAttribute("data-mcp-client") === activeClient));
+          updateSnippet();
+        },
+      },
+      c.label,
+    ),
+  );
+
+  const urlInput = el("input", {
+    id: "mcp-custom-url",
+    type: "url",
+    value: customUrl,
+    placeholder: "https://your-reverse-proxy.example.com/mcp",
+    onInput: (e) => {
+      customUrl = e.target.value;
+      updateSnippet();
+    },
+  });
+
+  const makeHdrSelect = (id, opts, current, onChange) =>
+    el(
+      "select",
+      { id, onChange },
+      ...opts.map(([v, lbl]) => el("option", { value: v, selected: current === v }, lbl)),
+    );
+
+  const modeSelect = makeHdrSelect(
+    "mcp-header-mode",
+    [["auto", "不附带 X-Reach-Mode"], ["code", "code"], ["remote", "remote"]],
+    hdrMode,
+    (e) => { hdrMode = e.target.value; updateSnippet(); },
+  );
+  const surfaceSelect = makeHdrSelect(
+    "mcp-header-surface",
+    [["auto", "不附带 X-Reach-Surface"], ["split", "split (4 工具)"], ["unified", "unified (3 工具)"]],
+    hdrSurface,
+    (e) => { hdrSurface = e.target.value; updateSnippet(); },
+  );
+
+  const nodes = [];
+  if (isFresh && token) {
+    nodes.push(
+      el(
+        "div",
+        "stat-card",
+        el("span", "meta-label", "一次性明文 Token（关闭弹窗后无法再次查看）"),
+        el("div", "row-title", el("code", { id: "issued-raw-token" }, token), button("复制 Token", "primary", () => copyText(token, "已复制明文 Token"))),
+      ),
+    );
+  }
+  nodes.push(
+    el("div", "seg-bar", ...segButtons),
+    el(
+      "div",
+      "form-grid",
+      el("div", "field full", el("label", { for: "mcp-custom-url" }, "MCP 入口地址（可替换为反代或隧道地址）"), urlInput),
+      el("div", "field", el("label", { for: "mcp-header-mode" }, "可选 X-Reach-Mode 请求头"), modeSelect),
+      el("div", "field", el("label", { for: "mcp-header-surface" }, "可选 X-Reach-Surface 请求头"), surfaceSelect),
+    ),
+    el("div", "section-heading", fileHint, button("一键复制配置", "primary", () => copyText(codePre.textContent, "已复制客户端配置"), { id: "mcp-config-copy-btn" })),
+    codePre,
+  );
+  body.replaceChildren(...nodes);
+  updateSnippet();
+  openDialog("token-dialog");
+}
+
+function openPolicyDialog(cred) {
+  const idEl = $("policy-cred-id");
+  const modeEl = $("policy-path-mode");
+  if (!idEl || !modeEl) return;
+  idEl.value = cred.id;
+  const pm = cred.path_mode || "all";
+  modeEl.value = pm;
+  if ($("policy-paths")) $("policy-paths").value = (pm === "deny" ? cred.denied_paths : cred.roots || []).join("\n");
+  if ($("policy-paths-wrap")) $("policy-paths-wrap").hidden = pm === "all";
+  if ($("policy-default-cwd")) $("policy-default-cwd").value = cred.default_cwd || "";
+  if ($("policy-mode")) $("policy-mode").value = cred.mode || "auto";
+  if ($("policy-surface")) $("policy-surface").value = cred.surface || "auto";
+  openDialog("policy-dialog");
+}
+
+function renderCredentialCard(cred, actions) {
+  const revoked = Boolean(cred.revoked);
+  const presetKey = classifyScopePreset(cred.scopes);
+  const metaPills = [
+    revoked ? pill("已吊销", "err") : pill("有效", "ok"),
+    pill(`权限：${scopePresetLabel(cred.scopes)}`, presetKey === "full" ? "warn" : presetKey === "write" ? "ok" : ""),
+    pill(`目录：${cred.path_mode || "all"}`),
+    pill(`Mode：${cred.mode || "跟随服务端"}`),
+    pill(`Surface：${cred.surface || "跟随服务端"}`),
+    pill(`到期：${formatTimestamp(cred.expires_at)}`),
+  ];
+
+  const subLines = [`Principal: ${cred.principal || "--"}`];
+  if (cred.default_cwd) subLines.push(`default_cwd: ${cred.default_cwd}`);
+  if (cred.path_mode === "allow" && cred.roots?.length) subLines.push(`允许目录: ${cred.roots.join(", ")}`);
+  if (cred.path_mode === "deny" && cred.denied_paths?.length) subLines.push(`禁止目录: ${cred.denied_paths.join(", ")}`);
+
+  const rowActions = [
+    button("连接配置模板", "quiet", () => openMcpTemplateDialog({ token: "<YOUR_TOKEN>", mode: cred.mode || "auto", surface: cred.surface || "auto" })),
+  ];
+  if (!revoked) {
+    rowActions.push(
+      button("编辑策略", "quiet", () => openPolicyDialog(cred)),
+      button("轮换", "quiet", () => actions.onRotate?.(cred.id)),
+      button("吊销", "danger", () => actions.onRevoke?.(cred.id)),
+    );
+  }
+  return el(
+    "div",
+    "row-card",
+    el(
+      "div",
+      "row-main",
+      el("div", "row-title", el("span", {}, cred.label || cred.id), el("code", "small muted", cred.id)),
+      el("div", "pill-list", ...metaPills),
+      el("div", "row-meta", ...subLines.map((line) => el("span", {}, line))),
+    ),
+    el("div", "row-actions", ...rowActions),
+  );
+}
+
+export function renderCredentialsTab(actions = {}) {
+  const root = $("panel-credentials");
+  if (!root) return;
+  const clients = store.state?.clients || [];
+  const body = clients.length === 0 ? [emptyBox("尚未签发客户端密钥。点击右上角“添加客户端”开始配置。")] : [el("div", "stack", ...clients.map((c) => renderCredentialCard(c, actions)))];
+  root.replaceChildren(
+    sectionCard(
+      "客户端密钥",
+      "为每个 AI 客户端签发独立密钥，支持 3 档权限预设、短时效 TTL 与热更新目录/模式策略。",
+      [button("＋ 添加客户端", "primary", () => openDialog("issue-dialog"), { id: "new-client-btn" })],
+      body,
+    ),
+  );
+}
+
+export function bindCredentialDialogs(actions = {}) {
+  $("issue-path-mode")?.addEventListener("change", () => {
+    if ($("issue-paths-wrap")) $("issue-paths-wrap").hidden = $("issue-path-mode").value === "all";
+  });
+  $("policy-path-mode")?.addEventListener("change", () => {
+    if ($("policy-paths-wrap")) $("policy-paths-wrap").hidden = $("policy-path-mode").value === "all";
+  });
+
+  $("issue-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const payload = buildIssuePayload({
+      label: $("issue-label")?.value,
+      principal: $("issue-principal")?.value,
+      preset: $("issue-preset")?.value,
+      ttl_seconds: $("issue-ttl")?.value,
+      path_mode: $("issue-path-mode")?.value,
+      paths: $("issue-paths")?.value,
+      default_cwd: $("issue-default-cwd")?.value,
+      mode: $("issue-mode")?.value,
+      surface: $("issue-surface")?.value,
+    });
+    try {
+      const res = await actions.onIssue?.(payload);
+      closeDialog("issue-dialog");
+      $("issue-form")?.reset();
+      if ($("issue-paths-wrap")) $("issue-paths-wrap").hidden = true;
+      if (res?.token) openMcpTemplateDialog({ token: res.token, mode: res.mode || "auto", surface: res.surface || "auto", isFresh: true });
+    } catch (err) {
+      showToast(err.message || "签发失败");
+    }
+  });
+
+  $("policy-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const id = $("policy-cred-id")?.value;
+    const pm = $("policy-path-mode")?.value || "all";
+    const paths = parseLines($("policy-paths")?.value || "");
+    const payload = {
+      path_mode: pm,
+      default_cwd: $("policy-default-cwd")?.value?.trim() || null,
+      mode: $("policy-mode")?.value === "auto" ? null : $("policy-mode")?.value,
+      surface: $("policy-surface")?.value === "auto" ? null : $("policy-surface")?.value,
+    };
+    if (pm === "allow") payload.roots = paths;
+    if (pm === "deny") payload.denied_paths = paths;
+    try {
+      await actions.onUpdatePolicy?.(id, payload);
+      closeDialog("policy-dialog");
+      showToast("已更新密钥策略");
+    } catch (err) {
+      showToast(err.message || "更新策略失败");
+    }
+  });
+}

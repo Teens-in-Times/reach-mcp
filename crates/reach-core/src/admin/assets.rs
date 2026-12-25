@@ -1,40 +1,53 @@
-//! Static web asset serving for the local management UI.
-use axum::{http::header, response::Html};
+//! Zero-build native ES Module and CSS static asset serving via static `include_str!` whitelist.
+//! Zero filesystem reads and zero path traversal surface.
+use axum::{
+    extract::Path,
+    http::{StatusCode, header},
+    response::{Html, IntoResponse, Response},
+};
 
 pub(super) async fn index() -> Html<&'static str> {
     Html(include_str!("../../../../web/index.html"))
 }
 
-pub(super) async fn app_js() -> ([(header::HeaderName, &'static str); 1], &'static str) {
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        concat!(
-            include_str!("../../../../web/js/01_state.js"),
-            "\n",
-            include_str!("../../../../web/js/02_api.js"),
-            "\n",
-            include_str!("../../../../web/js/03_credentials.js"),
-            "\n",
-            include_str!("../../../../web/js/04_metrics.js"),
-            "\n",
-            include_str!("../../../../web/js/05_operations.js"),
-            "\n",
-            include_str!("../../../../web/js/06_bootstrap.js"),
-        ),
-    )
+pub(super) async fn css(Path(name): Path<String>) -> Response {
+    let body: Option<&'static str> = match name.as_str() {
+        "tokens.css" => Some(include_str!("../../../../web/css/tokens.css")),
+        "layout.css" => Some(include_str!("../../../../web/css/layout.css")),
+        "components.css" => Some(include_str!("../../../../web/css/components.css")),
+        "panels.css" => Some(include_str!("../../../../web/css/panels.css")),
+        _ => None,
+    };
+    match body {
+        Some(content) => {
+            ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], content).into_response()
+        }
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
-pub(super) async fn style_css() -> ([(header::HeaderName, &'static str); 1], &'static str) {
-    (
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-        concat!(
-            include_str!("../../../../web/css/01_tokens.css"),
-            "\n",
-            include_str!("../../../../web/css/02_layout.css"),
-            "\n",
-            include_str!("../../../../web/css/03_components.css"),
-            "\n",
-            include_str!("../../../../web/css/04_metrics.css"),
-        ),
-    )
+pub(super) async fn js(Path(name): Path<String>) -> Response {
+    let body: Option<&'static str> = match name.as_str() {
+        "app.js" => Some(include_str!("../../../../web/js/app.js")),
+        "state.js" => Some(include_str!("../../../../web/js/state.js")),
+        "dom.js" => Some(include_str!("../../../../web/js/dom.js")),
+        "api.js" => Some(include_str!("../../../../web/js/api.js")),
+        "mcp_templates.js" => Some(include_str!("../../../../web/js/mcp_templates.js")),
+        "connect_editor.js" => Some(include_str!("../../../../web/js/connect_editor.js")),
+        "tab_overview.js" => Some(include_str!("../../../../web/js/tab_overview.js")),
+        "tab_credentials.js" => Some(include_str!("../../../../web/js/tab_credentials.js")),
+        "tab_connect.js" => Some(include_str!("../../../../web/js/tab_connect.js")),
+        "tab_runtime.js" => Some(include_str!("../../../../web/js/tab_runtime.js")),
+        "tab_settings.js" => Some(include_str!("../../../../web/js/tab_settings.js")),
+        "metrics.js" => Some(include_str!("../../../../web/js/metrics.js")),
+        _ => None,
+    };
+    match body {
+        Some(content) => (
+            [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+            content,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }

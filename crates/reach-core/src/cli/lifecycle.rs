@@ -1,6 +1,7 @@
 //! Unified lifecycle subcommands: `init`, `up`, `down`, `restart`.
-use super::serve::{
-    cmd_serve_background, cmd_serve_foreground, secure_directory, stop_core_if_running,
+use super::{
+    serve::{cmd_serve_background, cmd_serve_foreground, secure_directory, stop_core_if_running},
+    upgrade::cleanup_current_exe_stale_artifacts,
 };
 use anyhow::{Context, Result, ensure};
 use reach_core::{
@@ -122,6 +123,7 @@ pub(crate) async fn cmd_up(
     foreground: bool,
     core_only: bool,
 ) -> Result<()> {
+    cleanup_current_exe_stale_artifacts();
     let should_start_connect =
         !core_only && home.connect_config_file().is_file() && locate_connect_bin().is_some();
 

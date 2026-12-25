@@ -128,14 +128,10 @@ pub fn connect_check_file(path: &Path) -> Result<String> {
     run_connect_args(&bin, &args)
 }
 
-/// Invoke `reach-connect --home <home> keygen <args...>`.
-pub fn connect_keygen(home: &ReachHome, extra_args: &[String]) -> Result<String> {
+/// Invoke `reach-connect keygen <args...>` (paths are passed explicitly by caller).
+pub fn connect_keygen(_home: &ReachHome, extra_args: &[String]) -> Result<String> {
     let bin = require_connect_bin()?;
-    let mut args: Vec<std::ffi::OsString> = vec![
-        "--home".into(),
-        home.root().as_os_str().to_os_string(),
-        "keygen".into(),
-    ];
+    let mut args: Vec<std::ffi::OsString> = vec!["keygen".into()];
     args.extend(extra_args.iter().map(std::ffi::OsString::from));
     run_connect_args(&bin, &args)
 }

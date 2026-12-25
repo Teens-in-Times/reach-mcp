@@ -2,10 +2,14 @@
 //! OS user through the CLI; MCP credentials never authorize this listener.
 mod assets;
 mod auth;
+mod config_api;
+mod connect_api;
 mod connect_status;
 mod credentials;
+mod logs_api;
 mod metrics;
 mod rate_limit;
+mod service_api;
 mod state_api;
 
 pub use auth::{login_url, prepare};
@@ -26,6 +30,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+const DEFAULT_API_BODY_LIMIT: usize = 8 * 1024;
+const CONFIG_API_BODY_LIMIT: usize = 64 * 1024;
+
 #[derive(Clone)]
 struct Admin {
     hand: Hand,
@@ -34,6 +41,7 @@ struct Admin {
     login_lock: Arc<tokio::sync::Mutex<()>>,
     login_attempts: Arc<Mutex<IpRateLimiter>>,
     login_rate_limit: usize,
+    restart_hook: Option<service_api::RestartHook>,
 }
 
 type ApiError = (StatusCode, Json<Value>);
@@ -52,7 +60,7 @@ fn internal(error: impl std::fmt::Display) -> ApiError {
 }
 
 pub fn router(hand: Hand, listen: SocketAddr) -> Router {
-    router_inner(hand, listen, DEFAULT_LOGIN_RATE_LIMIT)
+    router_inner(hand, listen, DEFAULT_LOGIN_RATE_LIMIT, None)
 }
 
 #[cfg(test)]
@@ -61,10 +69,24 @@ pub(crate) fn router_for_test_with_login_limit(
     listen: SocketAddr,
     login_rate_limit: usize,
 ) -> Router {
-    router_inner(hand, listen, login_rate_limit)
+    router_inner(hand, listen, login_rate_limit, None)
 }
 
-fn router_inner(hand: Hand, listen: SocketAddr, login_rate_limit: usize) -> Router {
+#[cfg(test)]
+pub(crate) fn router_for_test_with_restart_hook(
+    hand: Hand,
+    listen: SocketAddr,
+    hook: Arc<dyn Fn() + Send + Sync>,
+) -> Router {
+    router_inner(hand, listen, DEFAULT_LOGIN_RATE_LIMIT, Some(hook))
+}
+
+fn router_inner(
+    hand: Hand,
+    listen: SocketAddr,
+    login_rate_limit: usize,
+    restart_hook: Option<service_api::RestartHook>,
+) -> Router {
     let admin = Admin {
         hand,
         listen,
@@ -72,11 +94,25 @@ fn router_inner(hand: Hand, listen: SocketAddr, login_rate_limit: usize) -> Rout
         login_lock: Arc::new(tokio::sync::Mutex::new(())),
         login_attempts: Arc::new(Mutex::new(IpRateLimiter::default())),
         login_rate_limit,
+        restart_hook,
     };
-    Router::new()
+
+    let config_routes = Router::new()
+        .route(
+            "/api/config",
+            get(config_api::get_config).put(config_api::put_config),
+        )
+        .route(
+            "/api/connect/config",
+            get(connect_api::get_connect_config).put(connect_api::put_connect_config),
+        )
+        .layer(DefaultBodyLimit::max(CONFIG_API_BODY_LIMIT));
+
+    let standard_routes = Router::new()
         .route("/", get(assets::index))
-        .route("/app.js", get(assets::app_js))
-        .route("/style.css", get(assets::style_css))
+        .route("/health", get(state_api::health))
+        .route("/web/css/{name}", get(assets::css))
+        .route("/web/js/{name}", get(assets::js))
         .route("/api/login", post(auth::login))
         .route("/api/state", get(state_api::state))
         .route("/api/credentials", post(credentials::issue))
@@ -86,12 +122,21 @@ fn router_inner(hand: Hand, listen: SocketAddr, login_rate_limit: usize) -> Rout
             post(credentials::update_roots).put(credentials::update_roots),
         )
         .route("/api/credentials/{id}/revoke", post(credentials::revoke))
+        .route("/api/connect/start", post(connect_api::connect_start))
+        .route("/api/connect/stop", post(connect_api::connect_stop))
+        .route("/api/connect/restart", post(connect_api::connect_restart))
+        .route("/api/connect/keygen", post(connect_api::connect_keygen))
+        .route("/api/logs/{target}", get(logs_api::get_logs))
+        .route("/api/service/restart", post(service_api::restart_service))
         .route("/api/metrics", get(metrics::get_metrics))
         .route("/api/metrics/reset", post(metrics::reset_metrics))
         .route("/api/tasks/{id}/cancel", post(state_api::cancel))
         .route("/api/terminals/{id}/close", post(state_api::close_terminal))
         .route("/api/logout", post(auth::logout))
-        .layer(DefaultBodyLimit::max(8192))
+        .layer(DefaultBodyLimit::max(DEFAULT_API_BODY_LIMIT));
+
+    standard_routes
+        .merge(config_routes)
         .layer(middleware::from_fn_with_state(admin.clone(), auth::guard))
         .with_state(admin)
 }

@@ -36,12 +36,16 @@ jobs:
         id: version
         shell: pwsh
         run: |
+          $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $corePkg = $metadata.packages | Where-Object { $_.name -eq 'reach-core' }
+          $connPkg = $metadata.packages | Where-Object { $_.name -eq 'reach-connect' }
+          if ($corePkg.version -ne $connPkg.version) {
+            throw "Workspace version mismatch: reach-core=$($corePkg.version) vs reach-connect=$($connPkg.version)"
+          }
           if ($env:GITHUB_REF -like 'refs/tags/v*') {
             $ver = $env:GITHUB_REF_NAME
           } else {
-            $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
-            $pkg = $metadata.packages | Where-Object { $_.name -eq 'reach-core' }
-            $ver = "v$($pkg.version)"
+            $ver = "v$($corePkg.version)"
           }
           Write-Output "version=$ver" >> $env:GITHUB_OUTPUT
           Write-Host "Release version: $ver"
@@ -96,10 +100,16 @@ jobs:
       - name: Determine version
         id: version
         run: |
+          CORE_VER="$(cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; print(next(p['version'] for p in json.load(sys.stdin)['packages'] if p['name']=='reach-core'))")"
+          CONN_VER="$(cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; print(next(p['version'] for p in json.load(sys.stdin)['packages'] if p['name']=='reach-connect'))")"
+          if [[ "${CORE_VER}" != "${CONN_VER}" ]]; then
+            echo "Workspace version mismatch: reach-core=${CORE_VER} vs reach-connect=${CONN_VER}" >&2
+            exit 1
+          fi
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             VER="${GITHUB_REF_NAME}"
           else
-            VER="v$(cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; print(next(p['version'] for p in json.load(sys.stdin)['packages'] if p['name']=='reach-core'))")"
+            VER="v${CORE_VER}"
           fi
           echo "version=${VER}" >> "${GITHUB_OUTPUT}"
           echo "Release version: ${VER}"

@@ -1,4 +1,5 @@
 //! Clap CLI definitions, flag enums, duration/preset parsers, and `REACH_HOME` config loading.
+use super::upgrade::DEFAULT_UPGRADE_REPO;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use reach_core::{Config, ReachHome};
@@ -117,6 +118,36 @@ pub(crate) enum Command {
     Ui {
         #[arg(long)]
         no_open: bool,
+    },
+    /// Run the native Windows system tray companion.
+    Tray {
+        /// Launch tray detached in the background without holding the terminal.
+        #[arg(long)]
+        background: bool,
+    },
+    /// Transactionally upgrade Reach binaries from GitHub Releases or a local release archive.
+    Upgrade {
+        /// Target release version tag (e.g. `v4.0.0`; defaults to latest release).
+        #[arg(long)]
+        version: Option<String>,
+        /// Offline upgrade from a local `.zip` or `.tar.gz` release archive.
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Expected SHA-256 hex digest for `--file` (or read from adjacent `SHA256SUMS.txt`).
+        #[arg(long)]
+        sha256: Option<String>,
+        /// GitHub repository `<owner>/<name>` for online release discovery.
+        #[arg(long, default_value = DEFAULT_UPGRADE_REPO)]
+        repo: String,
+        /// Replace binaries without automatically restarting Reach services.
+        #[arg(long)]
+        no_restart: bool,
+    },
+    /// Restore the previous Reach version from the single-slot `.rollback/` backup.
+    Rollback {
+        /// Restore binaries without automatically restarting Reach services.
+        #[arg(long)]
+        no_restart: bool,
     },
     /// Manage MCP bearer credentials.
     Token {
@@ -354,6 +385,24 @@ mod tests {
                 core_only: true
             }
         ));
+
+        let tray = Args::try_parse_from(["reach", "tray", "--background"]).expect("tray");
+        assert!(matches!(tray.command, Command::Tray { background: true }));
+
+        let upgrade =
+            Args::try_parse_from(["reach", "upgrade", "--version", "v4.0.1", "--no-restart"])
+                .expect("upgrade");
+        assert!(matches!(
+            upgrade.command,
+            Command::Upgrade {
+                version: Some(_),
+                no_restart: true,
+                ..
+            }
+        ));
+
+        let rb = Args::try_parse_from(["reach", "rollback", "--no-restart"]).expect("rollback");
+        assert!(matches!(rb.command, Command::Rollback { no_restart: true }));
 
         let tok = Args::try_parse_from([
             "reach",

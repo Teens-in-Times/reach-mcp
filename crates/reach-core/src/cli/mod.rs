@@ -6,6 +6,8 @@ mod serve;
 mod service;
 mod status;
 mod token;
+mod tray;
+mod upgrade;
 
 use anyhow::Result;
 use args::{Args, Command, load_and_validate_config, resolve_home_and_config_path};
@@ -44,6 +46,43 @@ pub async fn run() -> Result<()> {
             let (home, _) =
                 resolve_home_and_config_path(args.home.as_deref(), args.config.as_deref())?;
             service::cmd_service(&home, command)
+        }
+        Command::Tray { background } => {
+            let (home, _) =
+                resolve_home_and_config_path(args.home.as_deref(), args.config.as_deref())?;
+            tray::cmd_tray(&home, args.config, background)
+        }
+        Command::Upgrade {
+            version,
+            file,
+            sha256,
+            repo,
+            no_restart,
+        } => {
+            let (home, _) =
+                resolve_home_and_config_path(args.home.as_deref(), args.config.as_deref())?;
+            let config = load_and_validate_config(args.home.as_deref(), args.config.as_deref())
+                .ok()
+                .map(|(_, _, c)| c);
+            upgrade::cmd_upgrade(
+                &home,
+                config.as_ref(),
+                upgrade::UpgradeOptions {
+                    version,
+                    file,
+                    sha256,
+                    repo,
+                    no_restart,
+                },
+            )
+        }
+        Command::Rollback { no_restart } => {
+            let (home, _) =
+                resolve_home_and_config_path(args.home.as_deref(), args.config.as_deref())?;
+            let config = load_and_validate_config(args.home.as_deref(), args.config.as_deref())
+                .ok()
+                .map(|(_, _, c)| c);
+            upgrade::cmd_rollback(&home, config.as_ref(), no_restart)
         }
         Command::Down { core_only } => {
             let (home, _) =
@@ -84,6 +123,9 @@ pub async fn run() -> Result<()> {
                 | Command::Catalog
                 | Command::Logs { .. }
                 | Command::Service { .. }
+                | Command::Tray { .. }
+                | Command::Upgrade { .. }
+                | Command::Rollback { .. }
                 | Command::Down { .. }
                 | Command::Stop => unreachable!(),
             }

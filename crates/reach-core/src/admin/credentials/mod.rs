@@ -18,18 +18,16 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-fn default_yolo_scopes() -> Vec<String> {
-    vec!["*".into()]
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Issue {
     label: String,
     #[serde(default)]
     principal: Option<String>,
-    #[serde(default = "default_yolo_scopes")]
-    scopes: Vec<String>,
+    #[serde(default)]
+    preset: Option<String>,
+    #[serde(default)]
+    scopes: Option<Vec<String>>,
     #[serde(default)]
     path_mode: Option<auth::PathMode>,
     #[serde(default)]
@@ -46,11 +44,32 @@ pub(super) struct Issue {
     ttl_hours: Option<u64>,
     #[serde(default)]
     ttl_seconds: Option<u64>,
-    #[serde(default)]
-    remote: bool,
 }
 
-fn endpoint(admin: &Admin, _remote: bool) -> String {
+fn resolve_issue_scopes(
+    preset: Option<&str>,
+    scopes: Option<Vec<String>>,
+) -> std::result::Result<Vec<String>, ApiError> {
+    match (preset.map(str::trim).filter(|s| !s.is_empty()), scopes) {
+        (Some(_), Some(_)) => Err(fail(
+            StatusCode::BAD_REQUEST,
+            "Provide either 'preset' or 'scopes', not both",
+        )),
+        (Some(p), None) => match p.to_ascii_lowercase().as_str() {
+            "full" => Ok(vec!["*".into()]),
+            "write" => Ok(vec!["read".into(), "write".into()]),
+            "read" => Ok(vec!["read".into()]),
+            _ => Err(fail(
+                StatusCode::BAD_REQUEST,
+                "Invalid scope preset (use 'full', 'write', or 'read')",
+            )),
+        },
+        (None, Some(s)) => Ok(s),
+        (None, None) => Ok(vec!["*".into()]),
+    }
+}
+
+fn endpoint(admin: &Admin) -> String {
     format!("http://{}/mcp", admin.hand.config.listen)
 }
 
@@ -107,6 +126,7 @@ pub(super) async fn issue(State(admin): State<Admin>, Json(input): Json<Issue>) 
             "Use a name (up to 100 characters / 400 UTF-8 bytes)",
         ));
     }
+    let resolved_scopes = resolve_issue_scopes(input.preset.as_deref(), input.scopes)?;
     let prompt_mode = parse_optional_prompt_mode(input.mode.as_deref())?;
     let tool_surface = parse_optional_tool_surface(input.surface.as_deref())?;
     let requested_default_cwd = parse_optional_default_cwd_raw(input.default_cwd.as_deref());
@@ -143,7 +163,7 @@ pub(super) async fn issue(State(admin): State<Admin>, Json(input): Json<Issue>) 
                     .issue(
                         &principal,
                         input.label.trim(),
-                        input.scopes,
+                        resolved_scopes,
                         Some(ttl_secs),
                     )
                     .map_err(|_| {
@@ -180,20 +200,17 @@ pub(super) async fn issue(State(admin): State<Admin>, Json(input): Json<Issue>) 
     .await
     .map_err(internal)??;
     audit(&admin, "credential.issue", &id).await;
-    Ok(issued(id, token, endpoint(&admin, input.remote), policy))
+    Ok(issued(id, token, endpoint(&admin), policy))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Rotate {
-    #[serde(default)]
-    remote: bool,
-}
+pub(super) struct Rotate {}
 
 pub(super) async fn rotate(
     State(admin): State<Admin>,
     Path(id): Path<String>,
-    Json(input): Json<Rotate>,
+    Json(_input): Json<Rotate>,
 ) -> ApiResult {
     let auth_file = admin.hand.config.auth_file.clone();
     let auth_cache = admin.hand.auth_cache.clone();
@@ -257,7 +274,7 @@ pub(super) async fn rotate(
     .await
     .map_err(internal)??;
     audit(&admin, "credential.rotate", &id).await;
-    Ok(issued(new, token, endpoint(&admin, input.remote), policy))
+    Ok(issued(new, token, endpoint(&admin), policy))
 }
 
 fn deserialize_double_option<'de, T, D>(

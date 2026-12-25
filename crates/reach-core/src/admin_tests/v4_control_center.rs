@@ -1,0 +1,587 @@
+use super::*;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+fn fixture_with_restart_hook(hook: Arc<dyn Fn() + Send + Sync>) -> Fixture {
+    let mut f = fixture();
+    f.app = crate::admin::router_for_test_with_restart_hook(f.hand.clone(), f.admin_listen, hook);
+    f
+}
+
+async fn send_raw(
+    app: &Router,
+    method: &str,
+    path: &str,
+    host: &str,
+    body: Option<String>,
+    content_type: Option<&str>,
+    headers: RequestHeaders<'_>,
+) -> (StatusCode, String, HeaderMap) {
+    let mut req = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", host);
+    if let Some(c) = headers.cookie {
+        req = req.header("cookie", c);
+    }
+    if let Some(s) = headers.session {
+        req = req.header("x-reach-session", s);
+    }
+    if let Some(c) = headers.csrf {
+        req = req.header("x-reach-csrf", c);
+    }
+    if let Some(o) = headers.origin {
+        req = req.header("origin", o);
+    }
+    if let Some(ct) = content_type {
+        req = req.header("content-type", ct);
+    }
+    let body = body.map(Body::from).unwrap_or_else(Body::empty);
+    let resp = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+    let status = resp.status();
+    let hdrs = resp.headers().clone();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&bytes).into_owned(), hdrs)
+}
+
+#[tokio::test]
+async fn v4_routes_enforce_auth_csrf_host_origin_and_body_limits() {
+    let f = fixture();
+    let (cookie, session, csrf) = login(&f).await;
+    let host = f.admin_listen.to_string();
+    let good_origin = format!("http://{host}");
+
+    // Unauthenticated requests to all new routes must fail with 401.
+    for (method, path, body) in [
+        ("GET", "/api/config", None),
+        ("PUT", "/api/config", Some("{}".to_owned())),
+        ("GET", "/api/connect/config", None),
+        ("PUT", "/api/connect/config", Some("{}".to_owned())),
+        ("POST", "/api/connect/start", Some("{}".to_owned())),
+        ("POST", "/api/connect/stop", Some("{}".to_owned())),
+        ("POST", "/api/connect/restart", Some("{}".to_owned())),
+        ("POST", "/api/connect/keygen", Some("{}".to_owned())),
+        ("GET", "/api/logs/core", None),
+        ("POST", "/api/service/restart", Some("{}".to_owned())),
+    ] {
+        let ct = body.as_ref().map(|_| "application/json");
+        let (st, _, hdrs) = send_raw(
+            &f.app,
+            method,
+            path,
+            &host,
+            body,
+            ct,
+            RequestHeaders::default(),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::UNAUTHORIZED,
+            "{method} {path} should require auth"
+        );
+        assert_security_headers(&hdrs);
+    }
+
+    // Write routes must reject missing CSRF with 403.
+    for (method, path) in [
+        ("PUT", "/api/config"),
+        ("PUT", "/api/connect/config"),
+        ("POST", "/api/connect/start"),
+        ("POST", "/api/connect/keygen"),
+        ("POST", "/api/service/restart"),
+    ] {
+        let (st, _, _) = send_raw(
+            &f.app,
+            method,
+            path,
+            &host,
+            Some("{}".to_owned()),
+            Some("application/json"),
+            RequestHeaders {
+                cookie: Some(&cookie),
+                session: Some(&session),
+                csrf: None,
+                origin: Some(&good_origin),
+            },
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "{method} {path} must require CSRF"
+        );
+    }
+
+    // Bad Host and bad Origin must be rejected with 403.
+    let (st_host, _, _) = send_raw(
+        &f.app,
+        "GET",
+        "/api/config",
+        "evil.example.com:42374",
+        None,
+        None,
+        RequestHeaders {
+            cookie: Some(&cookie),
+            session: Some(&session),
+            csrf: Some(&csrf),
+            origin: Some(&good_origin),
+        },
+    )
+    .await;
+    assert_eq!(st_host, StatusCode::FORBIDDEN);
+
+    let (st_origin, _, _) = send_raw(
+        &f.app,
+        "GET",
+        "/api/logs/core",
+        &host,
+        None,
+        None,
+        RequestHeaders {
+            cookie: Some(&cookie),
+            session: Some(&session),
+            csrf: Some(&csrf),
+            origin: Some("http://evil.example.com"),
+        },
+    )
+    .await;
+    assert_eq!(st_origin, StatusCode::FORBIDDEN);
+
+    // Body limit: > 8 KiB rejected on /api/credentials (413), > 64 KiB rejected on /api/config (413),
+    // while 12 KiB is accepted through the body limit layer on /api/config (reaches validation, not 413).
+    let pad_10k = "a".repeat(10 * 1024);
+    let (st_cred_big, _, _) = send_raw(
+        &f.app,
+        "POST",
+        "/api/credentials",
+        &host,
+        Some(json!({"label": pad_10k, "ttl_hours": 1}).to_string()),
+        Some("application/json"),
+        RequestHeaders {
+            cookie: Some(&cookie),
+            session: Some(&session),
+            csrf: Some(&csrf),
+            origin: Some(&good_origin),
+        },
+    )
+    .await;
+    assert_eq!(st_cred_big, StatusCode::PAYLOAD_TOO_LARGE);
+
+    let big_cfg_12k = json!({
+        "listen": f.config.listen,
+        "admin_listen": f.config.admin_listen,
+        "default_cwd": f.config.default_cwd,
+        "allowed_hosts": vec!["example.com"; 600],
+    })
+    .to_string();
+    assert!(big_cfg_12k.len() > 8192 && big_cfg_12k.len() < 65536);
+    let (st_cfg_12k, _, _) = send_raw(
+        &f.app,
+        "PUT",
+        "/api/config",
+        &host,
+        Some(big_cfg_12k),
+        Some("application/json"),
+        RequestHeaders {
+            cookie: Some(&cookie),
+            session: Some(&session),
+            csrf: Some(&csrf),
+            origin: Some(&good_origin),
+        },
+    )
+    .await;
+    assert_eq!(st_cfg_12k, StatusCode::OK);
+
+    let huge_cfg_70k = json!({
+        "listen": f.config.listen,
+        "default_cwd": f.config.default_cwd,
+        "allowed_hosts": vec!["example.com"; 5000],
+    })
+    .to_string();
+    assert!(huge_cfg_70k.len() > 65536);
+    let (st_cfg_70k, _, _) = send_raw(
+        &f.app,
+        "PUT",
+        "/api/config",
+        &host,
+        Some(huge_cfg_70k),
+        Some("application/json"),
+        RequestHeaders {
+            cookie: Some(&cookie),
+            session: Some(&session),
+            csrf: Some(&csrf),
+            origin: Some(&good_origin),
+        },
+    )
+    .await;
+    assert_eq!(st_cfg_70k, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn config_api_validates_creates_backup_and_diffs_restart_required() {
+    let f = fixture();
+    let (cookie, session, csrf) = login(&f).await;
+    let host = f.admin_listen.to_string();
+    let origin = format!("http://{host}");
+    let auth_hdrs = || RequestHeaders {
+        cookie: Some(&cookie),
+        session: Some(&session),
+        csrf: Some(&csrf),
+        origin: Some(&origin),
+    };
+
+    // GET /api/config returns full Core + advanced + home_dir + detected_shells + restart_required_fields.
+    let (st, raw, _) = request_with_method(&f, "GET", "/api/config", None, auth_hdrs()).await;
+    assert_eq!(st, StatusCode::OK);
+    let get_val: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(get_val["home_dir"], f.config.home_dir.display().to_string());
+    assert!(get_val["detected_shells"].is_array());
+    assert!(get_val["config"]["advanced"]["requests_per_minute"].is_u64());
+    assert!(get_val["restart_required_fields"].is_array());
+
+    // Initial save writes config.json.
+    let mut cfg_val = get_val["config"].clone();
+    let (st, raw, _) =
+        request_with_method(&f, "PUT", "/api/config", Some(cfg_val.clone()), auth_hdrs()).await;
+    assert_eq!(st, StatusCode::OK, "initial save failed: {raw}");
+    let home = ReachHome::new(f.config.home_dir.clone());
+    assert!(home.config_file().is_file());
+
+    // Invalid config (requests_per_minute = 1) must be rejected with 400 and leave config.json intact.
+    let before = std::fs::read(home.config_file()).unwrap();
+    let mut bad_cfg = cfg_val.clone();
+    bad_cfg["advanced"]["requests_per_minute"] = json!(1);
+    let (st, _, _) =
+        request_with_method(&f, "PUT", "/api/config", Some(bad_cfg), auth_hdrs()).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(std::fs::read(home.config_file()).unwrap(), before);
+
+    // Non-loopback listen must also be rejected with 400.
+    let mut bad_listen = cfg_val.clone();
+    bad_listen["listen"] = json!("0.0.0.0:42373");
+    let (st, _, _) =
+        request_with_method(&f, "PUT", "/api/config", Some(bad_listen), auth_hdrs()).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Valid update modifies fields, creates .bak, and reports exact changed_fields + restart_required=true.
+    cfg_val["mode"] = json!("remote");
+    cfg_val["advanced"]["requests_per_minute"] = json!(900);
+    let (st, raw, _) =
+        request_with_method(&f, "PUT", "/api/config", Some(cfg_val.clone()), auth_hdrs()).await;
+    assert_eq!(st, StatusCode::OK, "updated save failed: {raw}");
+    let res: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(res["ok"], true);
+    assert_eq!(res["saved"], true);
+    assert_eq!(res["restart_required"], true);
+    assert_eq!(
+        res["changed_fields"],
+        json!(["mode", "advanced.requests_per_minute"])
+    );
+    assert!(home.config_backup_file().is_file());
+
+    // Saving identical config again reports restart_required=false and empty changed_fields.
+    let (st, raw, _) =
+        request_with_method(&f, "PUT", "/api/config", Some(cfg_val), auth_hdrs()).await;
+    assert_eq!(st, StatusCode::OK);
+    let res2: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(res2["restart_required"], false);
+    assert_eq!(res2["changed_fields"], json!([]));
+}
+
+#[tokio::test]
+async fn connect_keygen_rejects_traversal_and_never_leaks_private_keys() {
+    let f = fixture();
+    let (cookie, session, csrf) = login(&f).await;
+    let origin = format!("http://{}", f.admin_listen);
+    let auth_hdrs = || RequestHeaders {
+        cookie: Some(&cookie),
+        session: Some(&session),
+        csrf: Some(&csrf),
+        origin: Some(&origin),
+    };
+
+    for bad_name in [
+        "",
+        "../escape",
+        "a/b",
+        "a\\b",
+        "..",
+        "foo.bar",
+        &"x".repeat(49),
+    ] {
+        let (st, raw, _) = request_with_method(
+            &f,
+            "POST",
+            "/api/connect/keygen",
+            Some(json!({"kind": "ed25519", "name": bad_name})),
+            auth_hdrs(),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for name={bad_name:?}, got {raw}"
+        );
+        assert!(!raw.contains("BEGIN PRIVATE KEY"));
+    }
+
+    // Invalid kind rejected with 400.
+    let (st, _, _) = request_with_method(
+        &f,
+        "POST",
+        "/api/connect/keygen",
+        Some(json!({"kind": "rsa", "name": "node-1"})),
+        auth_hdrs(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // self_signed without SAN rejected with 400.
+    let (st, _, _) = request_with_method(
+        &f,
+        "POST",
+        "/api/connect/keygen",
+        Some(json!({"kind": "self_signed", "name": "tls-1"})),
+        auth_hdrs(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Valid slug: either succeeds (if reach-connect is in PATH/target) or fails closed (503),
+    // and NEVER leaks private key PEM markers in the response.
+    let (st, raw, _) = request_with_method(
+        &f,
+        "POST",
+        "/api/connect/keygen",
+        Some(json!({"kind": "self_signed", "name": "node_ok", "san": "node-1.reach.internal", "days": 30})),
+        auth_hdrs(),
+    )
+    .await;
+    assert!(
+        st == StatusCode::OK || st == StatusCode::SERVICE_UNAVAILABLE,
+        "unexpected status {st}: {raw}"
+    );
+    assert!(!raw.contains("BEGIN PRIVATE KEY"));
+}
+
+#[tokio::test]
+async fn logs_api_enforces_whitelist_and_clamps_tail_and_filter() {
+    let f = fixture();
+    let (cookie, session, csrf) = login(&f).await;
+    let origin = format!("http://{}", f.admin_listen);
+    let auth_hdrs = || RequestHeaders {
+        cookie: Some(&cookie),
+        session: Some(&session),
+        csrf: Some(&csrf),
+        origin: Some(&origin),
+    };
+
+    // Unknown or traversal targets must be rejected with 400.
+    for bad in ["unknown", "config", "secret", ".."] {
+        let (st, _, _) =
+            request_with_method(&f, "GET", &format!("/api/logs/{bad}"), None, auth_hdrs()).await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "target {bad} should be rejected"
+        );
+    }
+
+    // Write 600 lines to core.log and verify clamping (1..=500) and case-insensitive filter.
+    let home = ReachHome::new(f.config.home_dir.clone());
+    std::fs::create_dir_all(home.state_dir()).unwrap();
+    let mut body = String::new();
+    for i in 1..=600 {
+        let level = if i % 10 == 0 { "ERROR" } else { "INFO" };
+        body.push_str(&format!("{level} line {i}\n"));
+    }
+    std::fs::write(home.core_log_file(), body).unwrap();
+
+    let (st, raw, _) =
+        request_with_method(&f, "GET", "/api/logs/core?lines=9999", None, auth_hdrs()).await;
+    assert_eq!(st, StatusCode::OK);
+    let val: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(val["target"], "core");
+    assert_eq!(val["max_lines"], 500);
+    assert_eq!(val["count"], 500);
+    assert_eq!(val["lines"][499], "ERROR line 600");
+
+    let (st, raw, _) = request_with_method(
+        &f,
+        "GET",
+        "/api/logs/core?lines=0&q=error",
+        None,
+        auth_hdrs(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let val2: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(val2["max_lines"], 1);
+    assert_eq!(val2["lines"], json!(["ERROR line 600"]));
+}
+
+#[tokio::test]
+async fn service_restart_returns_202_and_invokes_test_hook() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_clone = Arc::clone(&calls);
+    let f = fixture_with_restart_hook(Arc::new(move || {
+        calls_clone.fetch_add(1, Ordering::SeqCst);
+    }));
+    let (cookie, session, csrf) = login(&f).await;
+    let origin = format!("http://{}", f.admin_listen);
+
+    let (st, raw, hdrs) = request_with_method(
+        &f,
+        "POST",
+        "/api/service/restart",
+        Some(json!({})),
+        RequestHeaders {
+            cookie: Some(&cookie),
+            session: Some(&session),
+            csrf: Some(&csrf),
+            origin: Some(&origin),
+        },
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    assert_security_headers(&hdrs);
+    let val: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(val["restarting"], true);
+
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn credentials_v4_presets_short_ttl_and_state_v4_fields() {
+    let f = fixture();
+    let (cookie, session, csrf) = login(&f).await;
+    let origin = format!("http://{}", f.admin_listen);
+    let auth_hdrs = || RequestHeaders {
+        cookie: Some(&cookie),
+        session: Some(&session),
+        csrf: Some(&csrf),
+        origin: Some(&origin),
+    };
+
+    // Legacy `remote` field must be rejected (422 Unprocessable Entity via deny_unknown_fields).
+    let (st, _, _) = request_with_method(
+        &f,
+        "POST",
+        "/api/credentials",
+        Some(json!({"label": "Legacy", "preset": "read", "ttl_seconds": 900, "remote": false})),
+        auth_hdrs(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 3-tier scope presets + short 15-minute TTL (900s).
+    for (preset, expected) in [
+        ("full", json!(["*"])),
+        ("write", json!(["read", "write"])),
+        ("read", json!(["read"])),
+    ] {
+        let (st, raw, _) = request_with_method(
+            &f,
+            "POST",
+            "/api/credentials",
+            Some(
+                json!({"label": format!("Client {preset}"), "preset": preset, "ttl_seconds": 900}),
+            ),
+            auth_hdrs(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "preset {preset} failed: {raw}");
+        let val: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(val["scopes"], expected);
+    }
+
+    // /api/state exposes home_dir, shell, detected_shells, connect_binary_available, no ssh_mcp.
+    let (st, raw, _) = request_with_method(&f, "GET", "/api/state", None, auth_hdrs()).await;
+    assert_eq!(st, StatusCode::OK);
+    let state: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(state["home_dir"], f.config.home_dir.display().to_string());
+    assert!(state["shell"].is_string());
+    assert!(state["detected_shells"].is_array());
+    assert!(state["connect_binary_available"].is_boolean());
+    assert!(state.get("ssh_mcp").is_none());
+}
+
+#[tokio::test]
+async fn static_esm_assets_serve_whitelisted_files_with_strict_headers_and_404_unknown() {
+    let f = fixture();
+    let host = f.admin_listen.to_string();
+
+    let (st, html, hdrs) = send_raw(
+        &f.app,
+        "GET",
+        "/",
+        &host,
+        None,
+        None,
+        RequestHeaders::default(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_security_headers(&hdrs);
+    assert!(html.contains(r#"<script type="module" src="/web/js/app.js"></script>"#));
+
+    let (st, js, hdrs) = send_raw(
+        &f.app,
+        "GET",
+        "/web/js/app.js",
+        &host,
+        None,
+        None,
+        RequestHeaders::default(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_security_headers(&hdrs);
+    assert_eq!(
+        hdrs.get("content-type").and_then(|v| v.to_str().ok()),
+        Some("text/javascript; charset=utf-8")
+    );
+    assert!(js.contains("export async function bootstrap"));
+
+    let (st, css, hdrs) = send_raw(
+        &f.app,
+        "GET",
+        "/web/css/tokens.css",
+        &host,
+        None,
+        None,
+        RequestHeaders::default(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_security_headers(&hdrs);
+    assert_eq!(
+        hdrs.get("content-type").and_then(|v| v.to_str().ok()),
+        Some("text/css; charset=utf-8")
+    );
+    assert!(css.contains("--green"));
+
+    for missing in [
+        "/web/js/unknown.js",
+        "/web/js/..%2Findex.html",
+        "/web/css/evil.css",
+        "/app.js",
+    ] {
+        let (st, _, hdrs) = send_raw(
+            &f.app,
+            "GET",
+            missing,
+            &host,
+            None,
+            None,
+            RequestHeaders::default(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{missing} should return 404");
+        assert_security_headers(&hdrs);
+    }
+}

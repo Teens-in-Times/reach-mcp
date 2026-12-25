@@ -1,11 +1,20 @@
-//! Admin state inspection and task/terminal lifecycle routes.
+//! Admin state inspection, health probe, and task/terminal lifecycle routes.
 use super::{Admin, ApiResult, audit, connect_status, fail, internal};
+use crate::ops::connect_bridge;
 use axum::{
     Json,
     extract::{Path, Request, State},
     http::StatusCode,
 };
-use serde_json::json;
+use serde_json::{Value, json};
+
+pub(super) async fn health() -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "name": "Reach",
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
 
 pub(super) async fn state(State(admin): State<Admin>, request: Request) -> ApiResult {
     let store = admin.hand.auth_cache.load().await.map_err(internal)?;
@@ -56,17 +65,26 @@ pub(super) async fn state(State(admin): State<Admin>, request: Request) -> ApiRe
         })
         .collect();
     let cfg_for_connect = admin.hand.config.clone();
-    let connect =
-        tokio::task::spawn_blocking(move || connect_status::read_connect_status(&cfg_for_connect))
-            .await
-            .ok()
-            .flatten();
+    let (connect, connect_binary_available) = tokio::task::spawn_blocking(move || {
+        (
+            connect_status::read_connect_status(&cfg_for_connect),
+            connect_bridge::locate_connect_bin().is_some(),
+        )
+    })
+    .await
+    .unwrap_or((None, false));
+    let detected = crate::config::detected_shells().names();
     Ok(Json(json!({
         "name": "Reach",
         "version": env!("CARGO_PKG_VERSION"),
         "os": std::env::consts::OS,
+        "home_dir": admin.hand.config.home_dir,
+        "listen": admin.hand.config.listen.to_string(),
+        "admin_listen": admin.listen.to_string(),
         "shell": admin.hand.config.shell.resolve().as_str(),
-        "available_shells": crate::config::detected_shells().names(),
+        "detected_shells": detected,
+        "available_shells": detected,
+        "connect_binary_available": connect_binary_available,
         "terminal_backend": crate::terminal::backend(),
         "js_engine": admin.hand.code_mode.engine_name(),
         "default_cwd": admin.hand.config.default_cwd,

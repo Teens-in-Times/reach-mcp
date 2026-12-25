@@ -119,7 +119,7 @@ async fn management_issues_rotates_and_revokes_without_restarting() {
     let (s, created, _) = request(
         &f,
         "/api/credentials",
-        Some(json!({"label":"New client","scopes":["read","tasks"],"roots":[f.config.default_cwd],"ttl_hours":24,"remote":false})),
+        Some(json!({"label":"New client","scopes":["read","tasks"],"roots":[f.config.default_cwd],"ttl_hours":24})),
         Some(&cookie),
         Some(&session),
         Some(&csrf),
@@ -274,8 +274,7 @@ async fn admin_updates_credential_roots_live_without_restarting() {
             "label": "Scoped agent",
             "scopes": ["read"],
             "roots": [f.config.default_cwd],
-            "ttl_hours": 24,
-            "remote": false
+            "ttl_hours": 24
         })),
         Some(&cookie),
         Some(&session),
@@ -450,8 +449,7 @@ async fn admin_state_exposes_diagnostics_custom_principal_and_terminal_close() {
             "principal": "shared-team",
             "scopes": ["read", "exec", "terminal", "tasks"],
             "roots": [&f.config.default_cwd],
-            "ttl_hours": 24,
-            "remote": false
+            "ttl_hours": 24
         })),
         Some(&cookie),
         Some(&session),

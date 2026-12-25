@@ -252,6 +252,7 @@ pub(crate) fn cmd_serve_background(
     config: &Config,
     config_path: &Path,
 ) -> Result<()> {
+    super::upgrade::cleanup_current_exe_stale_artifacts();
     let probe = acquire_core_lock(
         home,
         "Another reach instance owns this REACH_HOME; stop it first or inspect state/core.pid",
@@ -381,6 +382,7 @@ async fn wait_for_shutdown_signal() {
 }
 
 pub(crate) async fn cmd_serve_foreground(home: &ReachHome, config: Config) -> Result<()> {
+    super::upgrade::cleanup_current_exe_stale_artifacts();
     let _lock = acquire_core_lock(home, "Another reach instance owns this REACH_HOME")?;
     let stop = CancellationToken::new();
     let hand = Hand::open(config.clone())?;
