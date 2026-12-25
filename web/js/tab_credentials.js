@@ -1,5 +1,6 @@
-// Tab 2: Credentials — List, 3-tier presets, short TTLs, policy edit, and multi-client MCP JSON generator.
-import { $, button, closeDialog, copyText, el, emptyBox, openDialog, pill, sectionCard, showToast } from "./dom.js";
+// Tab 2: Credentials — List, search/filter, 3-tier presets, short TTLs, policy edit, and multi-client MCP generator.
+import { $, button, closeDialog, confirmAction, copyText, el, emptyBox, openDialog, pill, pillDot, sectionCard, showToast } from "./dom.js";
+import { icon } from "./icons.js";
 import { MCP_CLIENTS, generateMcpConfig } from "./mcp_templates.js";
 import { classifyScopePreset, formatTimestamp, parseLines, scopePresetLabel, store } from "./state.js";
 
@@ -33,83 +34,50 @@ export function openMcpTemplateDialog({ token, mode = "auto", surface = "auto", 
 
   const codePre = el("pre", { id: "mcp-config-output", class: "code-block" });
   const fileHint = el("span", { id: "mcp-config-filename", class: "muted small" });
-
-  function updateSnippet() {
+  const updateSnippet = () => {
     const out = generateMcpConfig(activeClient, { url: customUrl, token: token || "<YOUR_TOKEN>", mode: hdrMode, surface: hdrSurface });
     fileHint.textContent = `目标文件：${out.filename}`;
     codePre.textContent = out.content;
-  }
+  };
 
   const segButtons = MCP_CLIENTS.map((c) =>
-    el(
-      "button",
-      {
-        type: "button",
-        class: "seg-btn",
-        "data-mcp-client": c.id,
-        "aria-pressed": String(c.id === activeClient),
-        onClick: () => {
-          activeClient = c.id;
-          for (const b of segButtons) b.setAttribute("aria-pressed", String(b.getAttribute("data-mcp-client") === activeClient));
-          updateSnippet();
-        },
+    el("button", {
+      type: "button", class: "seg-btn", "data-mcp-client": c.id, "aria-pressed": String(c.id === activeClient),
+      onClick: () => {
+        activeClient = c.id;
+        for (const b of segButtons) b.setAttribute("aria-pressed", String(b.getAttribute("data-mcp-client") === activeClient));
+        updateSnippet();
       },
-      c.label,
-    ),
+    }, c.label),
   );
 
   const urlInput = el("input", {
-    id: "mcp-custom-url",
-    type: "url",
-    value: customUrl,
-    placeholder: "https://your-reverse-proxy.example.com/mcp",
-    onInput: (e) => {
-      customUrl = e.target.value;
-      updateSnippet();
-    },
+    id: "mcp-custom-url", type: "url", value: customUrl, placeholder: "https://your-reverse-proxy.example.com/mcp",
+    onInput: (e) => { customUrl = e.target.value; updateSnippet(); },
   });
+  const makeSelect = (id, opts, current, onChange) =>
+    el("select", { id, onChange }, ...opts.map(([v, lbl]) => el("option", { value: v, selected: current === v }, lbl)));
 
-  const makeHdrSelect = (id, opts, current, onChange) =>
-    el(
-      "select",
-      { id, onChange },
-      ...opts.map(([v, lbl]) => el("option", { value: v, selected: current === v }, lbl)),
-    );
-
-  const modeSelect = makeHdrSelect(
-    "mcp-header-mode",
-    [["auto", "不附带 X-Reach-Mode"], ["code", "code"], ["remote", "remote"]],
-    hdrMode,
-    (e) => { hdrMode = e.target.value; updateSnippet(); },
-  );
-  const surfaceSelect = makeHdrSelect(
-    "mcp-header-surface",
-    [["auto", "不附带 X-Reach-Surface"], ["split", "split (4 工具)"], ["unified", "unified (3 工具)"]],
-    hdrSurface,
-    (e) => { hdrSurface = e.target.value; updateSnippet(); },
-  );
+  const modeSelect = makeSelect("mcp-header-mode", [["auto", "不附带 X-Reach-Mode"], ["code", "code"], ["remote", "remote"]], hdrMode, (e) => { hdrMode = e.target.value; updateSnippet(); });
+  const surfaceSelect = makeSelect("mcp-header-surface", [["auto", "不附带 X-Reach-Surface"], ["split", "split (4 工具)"], ["unified", "unified (3 工具)"]], hdrSurface, (e) => { hdrSurface = e.target.value; updateSnippet(); });
 
   const nodes = [];
   if (isFresh && token) {
     nodes.push(
-      el(
-        "div",
-        "stat-card",
+      el("div", "stat-card",
         el("span", "meta-label", "一次性明文 Token（关闭弹窗后无法再次查看）"),
-        el("div", "row-title", el("code", { id: "issued-raw-token" }, token), button("复制 Token", "primary", () => copyText(token, "已复制明文 Token"))),
+        el("div", "row-title", el("code", { id: "issued-raw-token" }, token), button("复制 Token", "primary btn-sm", () => copyText(token, "已复制明文 Token"), { iconName: "copy" })),
       ),
     );
   }
   nodes.push(
     el("div", "seg-bar", ...segButtons),
-    el(
-      "div",
-      "form-grid",
+    el("div", "form-grid",
       el("div", "field full", el("label", { for: "mcp-custom-url" }, "MCP 入口地址（可替换为反代或隧道地址）"), urlInput),
       el("div", "field", el("label", { for: "mcp-header-mode" }, "可选 X-Reach-Mode 请求头"), modeSelect),
       el("div", "field", el("label", { for: "mcp-header-surface" }, "可选 X-Reach-Surface 请求头"), surfaceSelect),
     ),
-    el("div", "section-heading", fileHint, button("一键复制配置", "primary", () => copyText(codePre.textContent, "已复制客户端配置"), { id: "mcp-config-copy-btn" })),
+    el("div", "section-heading", fileHint, button("一键复制配置", "primary btn-sm", () => copyText(codePre.textContent, "已复制客户端配置"), { id: "mcp-config-copy-btn", iconName: "copy" })),
     codePre,
   );
   body.replaceChildren(...nodes);
@@ -136,8 +104,8 @@ function renderCredentialCard(cred, actions) {
   const revoked = Boolean(cred.revoked);
   const presetKey = classifyScopePreset(cred.scopes);
   const metaPills = [
-    revoked ? pill("已吊销", "err") : pill("有效", "ok"),
-    pill(`权限：${scopePresetLabel(cred.scopes)}`, presetKey === "full" ? "warn" : presetKey === "write" ? "ok" : ""),
+    revoked ? pill("已吊销", "err") : pillDot("有效", "ok", false),
+    pill(`权限：${scopePresetLabel(cred.scopes)}`, presetKey === "full" ? "warn" : presetKey === "write" ? "accent" : ""),
     pill(`目录：${cred.path_mode || "all"}`),
     pill(`Mode：${cred.mode || "跟随服务端"}`),
     pill(`Surface：${cred.surface || "跟随服务端"}`),
@@ -150,21 +118,27 @@ function renderCredentialCard(cred, actions) {
   if (cred.path_mode === "deny" && cred.denied_paths?.length) subLines.push(`禁止目录: ${cred.denied_paths.join(", ")}`);
 
   const rowActions = [
-    button("连接配置模板", "quiet", () => openMcpTemplateDialog({ token: "<YOUR_TOKEN>", mode: cred.mode || "auto", surface: cred.surface || "auto" })),
+    button("连接模板", "quiet btn-sm", () => openMcpTemplateDialog({ token: "<YOUR_TOKEN>", mode: cred.mode || "auto", surface: cred.surface || "auto" }), { iconName: "code" }),
   ];
   if (!revoked) {
     rowActions.push(
-      button("编辑策略", "quiet", () => openPolicyDialog(cred)),
-      button("轮换", "quiet", () => actions.onRotate?.(cred.id)),
-      button("吊销", "danger", () => actions.onRevoke?.(cred.id)),
+      button("策略", "quiet btn-sm", () => openPolicyDialog(cred), { iconName: "edit" }),
+      button("轮换", "quiet btn-sm", async () => {
+        if (await confirmAction({ title: `轮换密钥：${cred.label || cred.id}`, message: "轮换将立即生成新 Token 并使旧 Token 失效，确定继续？", confirmLabel: "确认轮换", danger: false })) {
+          actions.onRotate?.(cred.id);
+        }
+      }, { iconName: "rotate" }),
+      button("吊销", "danger btn-sm", async () => {
+        if (await confirmAction({ title: `吊销密钥：${cred.label || cred.id}`, message: "吊销后该密钥永久失效且无法恢复，确定立即吊销？", confirmLabel: "确认吊销", danger: true })) {
+          actions.onRevoke?.(cred.id);
+        }
+      }, { iconName: "trash" }),
     );
   }
   return el(
     "div",
-    "row-card",
-    el(
-      "div",
-      "row-main",
+    revoked ? "row-card revoked" : "row-card",
+    el("div", "row-main",
       el("div", "row-title", el("span", {}, cred.label || cred.id), el("code", "small muted", cred.id)),
       el("div", "pill-list", ...metaPills),
       el("div", "row-meta", ...subLines.map((line) => el("span", {}, line))),
@@ -173,19 +147,55 @@ function renderCredentialCard(cred, actions) {
   );
 }
 
+function renderFilteredList(clients, actions) {
+  const q = String(store.credQuery || "").trim().toLowerCase();
+  const mode = store.credFilter || "all";
+  const filtered = clients.filter((c) => {
+    if (mode === "active" && c.revoked) return false;
+    if (mode === "revoked" && !c.revoked) return false;
+    return !q || [c.label, c.id, c.principal].some((v) => String(v || "").toLowerCase().includes(q));
+  });
+  if (clients.length === 0) return emptyBox("尚未签发客户端密钥。点击右上角“添加客户端”开始配置。");
+  if (filtered.length === 0) return emptyBox("没有匹配当前筛选条件的客户端密钥。");
+  return el("div", "stack", ...filtered.map((c) => renderCredentialCard(c, actions)));
+}
+
 export function renderCredentialsTab(actions = {}, { fromPoll = false } = {}) {
   const root = $("panel-credentials");
   if (!root) return;
   if (fromPoll && ($("issue-dialog")?.open || $("policy-dialog")?.open || $("token-dialog")?.open)) return;
-  if (fromPoll && root.contains?.(globalThis.document?.activeElement)) return;
   const clients = store.state?.clients || [];
-  const body = clients.length === 0 ? [emptyBox("尚未签发客户端密钥。点击右上角“添加客户端”开始配置。")] : [el("div", "stack", ...clients.map((c) => renderCredentialCard(c, actions)))];
+  if (fromPoll && $("cred-list-wrap")) {
+    $("cred-list-wrap").replaceChildren(renderFilteredList(clients, actions));
+    return;
+  }
+
+  const filterModes = [
+    { id: "all", label: `全部 (${clients.length})` },
+    { id: "active", label: `有效 (${clients.filter((c) => !c.revoked).length})` },
+    { id: "revoked", label: `已吊销 (${clients.filter((c) => c.revoked).length})` },
+  ];
+
+  const filterBar = el(
+    "div", "filter-bar",
+    el("div", "seg-bar", ...filterModes.map((m) =>
+      el("button", {
+        type: "button", class: "seg-btn", "aria-pressed": String((store.credFilter || "all") === m.id),
+        onClick: () => { store.credFilter = m.id; renderCredentialsTab(actions); },
+      }, m.label),
+    )),
+    el("div", "search-wrap", icon("search", "ico"), el("input", {
+      id: "cred-search-input", type: "search", class: "search-input", value: store.credQuery || "", placeholder: "搜索名称 / ID / Principal...",
+      onInput: (e) => { store.credQuery = e.target.value; $("cred-list-wrap")?.replaceChildren(renderFilteredList(store.state?.clients || [], actions)); },
+    })),
+  );
+
   root.replaceChildren(
     sectionCard(
       "客户端密钥",
       "为每个 AI 客户端签发独立密钥，支持 3 档权限预设、短时效 TTL 与热更新目录/模式策略。",
-      [button("＋ 添加客户端", "primary", () => openDialog("issue-dialog"), { id: "new-client-btn" })],
-      body,
+      [button("添加客户端", "primary", () => openDialog("issue-dialog"), { id: "new-client-btn", iconName: "plus" })],
+      [filterBar, el("div", { id: "cred-list-wrap" }, renderFilteredList(clients, actions))],
     ),
   );
 }
@@ -201,15 +211,9 @@ export function bindCredentialDialogs(actions = {}) {
   $("issue-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const payload = buildIssuePayload({
-      label: $("issue-label")?.value,
-      principal: $("issue-principal")?.value,
-      preset: $("issue-preset")?.value,
-      ttl_seconds: $("issue-ttl")?.value,
-      path_mode: $("issue-path-mode")?.value,
-      paths: $("issue-paths")?.value,
-      default_cwd: $("issue-default-cwd")?.value,
-      mode: $("issue-mode")?.value,
-      surface: $("issue-surface")?.value,
+      label: $("issue-label")?.value, principal: $("issue-principal")?.value, preset: $("issue-preset")?.value,
+      ttl_seconds: $("issue-ttl")?.value, path_mode: $("issue-path-mode")?.value, paths: $("issue-paths")?.value,
+      default_cwd: $("issue-default-cwd")?.value, mode: $("issue-mode")?.value, surface: $("issue-surface")?.value,
     });
     try {
       const res = await actions.onIssue?.(payload);
@@ -217,9 +221,7 @@ export function bindCredentialDialogs(actions = {}) {
       $("issue-form")?.reset();
       if ($("issue-paths-wrap")) $("issue-paths-wrap").hidden = true;
       if (res?.token) openMcpTemplateDialog({ token: res.token, mode: res.mode || "auto", surface: res.surface || "auto", isFresh: true });
-    } catch (err) {
-      showToast(err.message || "签发失败");
-    }
+    } catch (err) { showToast(err.message || "签发失败", "err"); }
   });
 
   $("policy-form")?.addEventListener("submit", async (e) => {
@@ -238,9 +240,7 @@ export function bindCredentialDialogs(actions = {}) {
     try {
       await actions.onUpdatePolicy?.(id, payload);
       closeDialog("policy-dialog");
-      showToast("已更新密钥策略");
-    } catch (err) {
-      showToast(err.message || "更新策略失败");
-    }
+      showToast("已更新密钥策略", "ok");
+    } catch (err) { showToast(err.message || "更新策略失败", "err"); }
   });
 }

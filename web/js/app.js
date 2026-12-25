@@ -1,12 +1,23 @@
-// Native ESM application entrypoint: auth, 5-tab router, polling, and action orchestration.
+// Native ESM entrypoint: auth, sidebar 5-tab router, polling, keyboard shortcuts, and action orchestration.
 import { apiRequest, loadStoredSession, loginWithTicket, logoutSession, saveStoredSession, triggerCoreRestartAndWait } from "./api.js";
 import { $, closeDialog, showToast } from "./dom.js";
-import { TABS, initTheme, parseTabFromHash, store, toggleTheme } from "./state.js";
+import { icon } from "./icons.js";
+import { TABS, TAB_META, formatClockTime, getEffectiveTheme, initTheme, parseTabFromHash, store, toggleTheme } from "./state.js";
 import { renderConnectTab } from "./tab_connect.js";
 import { bindCredentialDialogs, openMcpTemplateDialog, renderCredentialsTab } from "./tab_credentials.js";
 import { renderOverviewTab } from "./tab_overview.js";
 import { renderRuntimeTab } from "./tab_runtime.js";
 import { renderSettingsTab } from "./tab_settings.js";
+
+const DIALOG_IDS = ["issue-dialog", "token-dialog", "policy-dialog", "endpoint-dialog", "confirm-dialog"];
+
+function syncThemeToggleIcon() {
+  const btn = $("theme-toggle");
+  if (!btn) return;
+  const dark = getEffectiveTheme() === "dark";
+  btn.replaceChildren(icon(dark ? "sun" : "moon", "ico"));
+  btn.title = dark ? "切换到浅色主题" : "切换到深色主题";
+}
 
 function updateRestartBanner() {
   const banner = $("restart-banner");
@@ -19,7 +30,7 @@ function updateRestartBanner() {
   }
 }
 
-function updateTabBadges() {
+function updateChromeMetadata() {
   const st = store.state;
   if (!st) return;
   if ($("badge-credentials")) $("badge-credentials").textContent = String((st.clients || []).filter((c) => !c.revoked).length);
@@ -29,6 +40,13 @@ function updateTabBadges() {
     $("badge-connect").textContent = eps.length > 0 ? `${up}/${eps.length}` : st.connect_binary_available ? "0" : "--";
   }
   if ($("badge-runtime")) $("badge-runtime").textContent = String((st.active_tasks || 0) + (st.active_terminals || 0));
+  if ($("sidebar-version") && st.version) $("sidebar-version").textContent = `v${st.version} 控制中心`;
+  if ($("sidebar-host-label")) $("sidebar-host-label").textContent = st.host_label || st.os || "本机节点";
+  if (store.lastSyncAt) {
+    const ts = formatClockTime(store.lastSyncAt);
+    if ($("sidebar-sync-text")) $("sidebar-sync-text").textContent = `同步于 ${ts}`;
+    if ($("topbar-live-text")) $("topbar-live-text").textContent = `在线 · ${ts}`;
+  }
 }
 
 export function selectTab(tabName, { updateHash = true } = {}) {
@@ -38,12 +56,13 @@ export function selectTab(tabName, { updateHash = true } = {}) {
     $(`tab-btn-${t}`)?.setAttribute("aria-selected", String(t === next));
     if ($(`panel-${t}`)) $(`panel-${t}`).hidden = t !== next;
   }
+  const meta = TAB_META[next];
+  if (meta) {
+    if ($("topbar-title")) $("topbar-title").textContent = meta.title;
+    if ($("topbar-subtitle")) $("topbar-subtitle").textContent = meta.subtitle;
+  }
   if (updateHash && globalThis.location && globalThis.location.hash !== `#${next}`) {
-    try {
-      globalThis.history?.replaceState?.(null, "", `#${next}`);
-    } catch {
-      globalThis.location.hash = `#${next}`;
-    }
+    try { globalThis.history?.replaceState?.(null, "", `#${next}`); } catch { globalThis.location.hash = `#${next}`; }
   }
   renderActiveTab();
   if (next === "connect" && !store.connectData) void loadConnectData();
@@ -54,17 +73,11 @@ export function selectTab(tabName, { updateHash = true } = {}) {
   }
 }
 
-function showLocked(msg) {
-  if ($("locked")) $("locked").hidden = false;
-  if ($("workspace")) $("workspace").hidden = true;
-  if ($("logout")) $("logout").hidden = true;
-  if (msg && $("login-message")) $("login-message").textContent = msg;
-}
-
-function showWorkspace() {
-  if ($("locked")) $("locked").hidden = true;
-  if ($("workspace")) $("workspace").hidden = false;
-  if ($("logout")) $("logout").hidden = false;
+function setWorkspaceVisible(visible, lockedMsg = "") {
+  if ($("locked")) $("locked").hidden = visible;
+  if ($("workspace")) $("workspace").hidden = !visible;
+  if ($("logout")) $("logout").hidden = !visible;
+  if (!visible && lockedMsg && $("login-message")) $("login-message").textContent = lockedMsg;
 }
 
 export async function loadState({ fromPoll = false, fetchFn = globalThis.fetch } = {}) {
@@ -73,19 +86,22 @@ export async function loadState({ fromPoll = false, fetchFn = globalThis.fetch }
     const data = await apiRequest("/api/state", {}, fetchFn);
     if (epoch !== store.authEpoch) return;
     store.state = data;
-    showWorkspace();
-    updateTabBadges();
+    store.lastSyncAt = Date.now();
+    setWorkspaceVisible(true);
+    updateChromeMetadata();
     updateRestartBanner();
     renderActiveTab({ fromPoll });
+    if (fromPoll && store.activeTab === "runtime" && store.logs.autoFollow) void loadLogs({ silent: true, fromPoll: true });
+    if (fromPoll && store.activeTab === "settings") void loadMetrics({ silent: true, fromPoll: true });
   } catch (err) {
     if (epoch !== store.authEpoch) return;
     if (err.status === 401) {
       store.authEpoch += 1;
       saveStoredSession("");
       store.csrf = "";
-      showLocked("登录已过期，请在本机重新运行 reach ui 获取新链接。");
+      setWorkspaceVisible(false, "登录已过期，请在本机重新运行 reach ui 获取新链接。");
     } else if (!fromPoll) {
-      showToast(err.message || "加载运行状态失败");
+      showToast(err.message || "加载运行状态失败", "err");
     }
   }
 }
@@ -94,40 +110,32 @@ async function loadConfigData() {
   try {
     store.configData = await apiRequest("/api/config");
     if (store.activeTab === "settings") renderActiveTab();
-  } catch (err) {
-    showToast(err.message || "读取 config.json 失败");
-  }
+  } catch (err) { showToast(err.message || "读取 config.json 失败", "err"); }
 }
 
 async function loadConnectData() {
   try {
     store.connectData = await apiRequest("/api/connect/config");
     if (store.activeTab === "connect" || store.activeTab === "overview") renderActiveTab();
-  } catch (err) {
-    showToast(err.message || "读取 connect 状态失败");
-  }
+  } catch (err) { showToast(err.message || "读取 connect 状态失败", "err"); }
 }
 
-async function loadMetrics() {
+async function loadMetrics({ silent = false, fromPoll = false } = {}) {
   try {
     store.metrics = await apiRequest("/api/metrics");
-    if (store.activeTab === "settings") renderActiveTab();
-  } catch (err) {
-    showToast(err.message || "读取指标失败");
-  }
+    if (store.activeTab === "settings") renderActiveTab({ fromPoll });
+  } catch (err) { if (!silent) showToast(err.message || "读取指标失败", "err"); }
 }
 
-async function loadLogs() {
+async function loadLogs({ silent = false, fromPoll = false } = {}) {
   const { target, lines, q } = store.logs;
   const params = new URLSearchParams({ lines: String(lines || 200) });
   if (q && q.trim()) params.set("q", q.trim());
   try {
     const res = await apiRequest(`/api/logs/${encodeURIComponent(target)}?${params.toString()}`);
     store.logs.entries = Array.isArray(res.lines) ? res.lines : [];
-    if (store.activeTab === "runtime") renderActiveTab();
-  } catch (err) {
-    showToast(err.message || "读取日志失败");
-  }
+    if (store.activeTab === "runtime") renderActiveTab({ fromPoll });
+  } catch (err) { if (!silent) showToast(err.message || "读取日志失败", "err"); }
 }
 
 export async function handleCoreRestart({ maxAttempts = 25, delayMs = 600, fetchFn = globalThis.fetch } = {}) {
@@ -138,25 +146,24 @@ export async function handleCoreRestart({ maxAttempts = 25, delayMs = 600, fetch
     store.csrf = "";
     store.state = null;
     updateRestartBanner();
-    showLocked("Reach Core 已重启上线。原内存会话已失效，请在本机重新运行 reach ui 或通过系统托盘打开控制中心。");
-  } catch (err) {
-    showToast(err.message || "重启失败");
-  }
+    setWorkspaceVisible(false, "Reach Core 已重启上线。原内存会话已失效，请在本机重新运行 reach ui 或通过系统托盘打开控制中心。");
+  } catch (err) { showToast(err.message || "重启失败", "err"); }
 }
 
 async function postAndReload(url, okMsg, alsoConnect = false) {
   try {
     const res = await apiRequest(url, { method: "POST", body: {} });
-    if (okMsg) showToast(okMsg);
+    if (okMsg) showToast(okMsg, "ok");
     await (alsoConnect ? Promise.all([loadState(), loadConnectData()]) : loadState());
     return res;
   } catch (err) {
-    showToast(err.message || "操作失败");
+    showToast(err.message || "操作失败", "err");
     return null;
   }
 }
 
 const actions = {
+  onSelectTab: (tab) => selectTab(tab),
   onRefresh: () => loadState(),
   onRestartCore: () => handleCoreRestart(),
   onConnectAction: (action) => postAndReload(`/api/connect/${action}`, `reach-connect ${action} 已执行`, true),
@@ -172,9 +179,7 @@ const actions = {
   },
   onRotate: async (id) => {
     const res = await postAndReload(`/api/credentials/${encodeURIComponent(id)}/rotate`, "密钥已轮换");
-    if (res?.token) {
-      openMcpTemplateDialog({ token: res.token, mode: res.mode || "auto", surface: res.surface || "auto", isFresh: true });
-    }
+    if (res?.token) openMcpTemplateDialog({ token: res.token, mode: res.mode || "auto", surface: res.surface || "auto", isFresh: true });
   },
   onRevoke: (id) => postAndReload(`/api/credentials/${encodeURIComponent(id)}/revoke`, "密钥已吊销"),
   onUpdatePolicy: async (id, payload) => {
@@ -183,7 +188,7 @@ const actions = {
   },
   onCancelTask: (id) => postAndReload(`/api/tasks/${encodeURIComponent(id)}/cancel`, "已取消任务"),
   onCloseTerminal: (id) => postAndReload(`/api/terminals/${encodeURIComponent(id)}/close`, "已关闭终端"),
-  onLoadLogs: () => loadLogs(),
+  onLoadLogs: (opts) => loadLogs(opts),
   onReloadConfig: () => loadConfigData(),
   onSaveConfig: async (cfg) => {
     const res = await apiRequest("/api/config", { method: "PUT", body: cfg });
@@ -200,61 +205,86 @@ const actions = {
     try {
       const res = await apiRequest("/api/metrics/reset", { method: "POST", body: {} });
       store.metrics = res.metrics || null;
-      renderActiveTab();
-      showToast("指标已重置");
-    } catch (err) {
-      showToast(err.message || "重置指标失败");
-    }
+      renderActiveTab({ fromPoll: true });
+      showToast("指标已重置", "ok");
+    } catch (err) { showToast(err.message || "重置指标失败", "err"); }
   },
 };
 
 function renderActiveTab(opts = {}) {
-  if (store.activeTab === "overview") renderOverviewTab(actions, opts);
-  else if (store.activeTab === "credentials") renderCredentialsTab(actions, opts);
-  else if (store.activeTab === "connect") renderConnectTab(actions, opts);
-  else if (store.activeTab === "runtime") renderRuntimeTab(actions, opts);
-  else if (store.activeTab === "settings") renderSettingsTab(actions, opts);
+  const renderers = {
+    overview: renderOverviewTab,
+    credentials: renderCredentialsTab,
+    connect: renderConnectTab,
+    runtime: renderRuntimeTab,
+    settings: renderSettingsTab,
+  };
+  renderers[store.activeTab]?.(actions, opts);
+}
+
+function bindGlobalShortcuts() {
+  globalThis.addEventListener?.("keydown", (e) => {
+    if (!store.session) return;
+    const tag = String(e.target?.tagName || "").toUpperCase();
+    const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target?.isContentEditable;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s" && store.activeTab === "settings") {
+      e.preventDefault();
+      $("config-form")?.requestSubmit?.();
+      return;
+    }
+    if (typing || e.ctrlKey || e.metaKey || e.altKey || DIALOG_IDS.some((id) => $(id)?.open)) return;
+
+    const idx = Number(e.key) - 1;
+    if (idx >= 0 && idx < TABS.length) {
+      e.preventDefault();
+      selectTab(TABS[idx]);
+    } else if (e.key === "/") {
+      const target = store.activeTab === "credentials" ? $("cred-search-input") : store.activeTab === "runtime" ? $("log-filter-input") : null;
+      if (target) { e.preventDefault(); target.focus(); }
+    } else if (e.key.toLowerCase() === "r") {
+      e.preventDefault();
+      void loadState();
+      if (store.activeTab === "runtime") void loadLogs();
+      if (store.activeTab === "settings") void loadMetrics();
+    }
+  });
 }
 
 export async function bootstrap() {
   initTheme();
-  $("theme-toggle")?.addEventListener("click", () => toggleTheme());
+  syncThemeToggleIcon();
+  $("theme-toggle")?.addEventListener("click", () => { toggleTheme(); syncThemeToggleIcon(); });
   $("logout")?.addEventListener("click", async () => {
     await logoutSession();
-    showLocked("已退出登录。如需重新进入，请在本机运行 reach ui。");
+    setWorkspaceVisible(false, "已退出登录。如需重新进入，请在本机运行 reach ui。");
   });
   $("banner-restart-btn")?.addEventListener("click", () => void handleCoreRestart());
-  $("banner-dismiss-btn")?.addEventListener("click", () => {
-    store.restartPending = false;
-    updateRestartBanner();
-  });
+  $("banner-dismiss-btn")?.addEventListener("click", () => { store.restartPending = false; updateRestartBanner(); });
   for (const t of TABS) $(`tab-btn-${t}`)?.addEventListener("click", () => selectTab(t));
   for (const btn of globalThis.document?.querySelectorAll?.("[data-close-dialog]") || []) {
     btn.addEventListener("click", () => closeDialog(btn.getAttribute("data-close-dialog")));
   }
   bindCredentialDialogs(actions);
+  bindGlobalShortcuts();
 
   const hash = globalThis.location?.hash || "";
   if (hash.startsWith("#ticket=")) {
-    const ticket = hash.slice("#ticket=".length).trim();
     try {
       globalThis.history?.replaceState?.(null, "", "#overview");
-      await loginWithTicket(ticket);
+      await loginWithTicket(hash.slice("#ticket=".length).trim());
     } catch (err) {
-      showLocked(err.message || "登录链接已失效，请重新运行 reach ui。");
+      setWorkspaceVisible(false, err.message || "登录链接已失效，请重新运行 reach ui。");
       return;
     }
   } else {
     loadStoredSession();
   }
-  if (!store.session) return showLocked();
+  if (!store.session) return setWorkspaceVisible(false);
 
   selectTab(parseTabFromHash(globalThis.location?.hash), { updateHash: false });
   await loadState();
   globalThis.addEventListener?.("hashchange", () => selectTab(parseTabFromHash(globalThis.location?.hash), { updateHash: false }));
-  store.pollTimer = setInterval(() => {
-    if (store.session && !store.restarting) void loadState({ fromPoll: true });
-  }, 5000);
+  store.pollTimer = setInterval(() => { if (store.session && !store.restarting) void loadState({ fromPoll: true }); }, 5000);
 }
 
 if (typeof globalThis.document !== "undefined" && !globalThis.__REACH_TEST_MODE__) {

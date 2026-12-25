@@ -2,6 +2,14 @@
 
 export const TABS = ["overview", "credentials", "connect", "runtime", "settings"];
 
+export const TAB_META = {
+  overview: { title: "概览", subtitle: "Reach Core 与隧道实时拓扑总览" },
+  credentials: { title: "客户端密钥", subtitle: "签发、轮换与目录/模式权限策略管理" },
+  connect: { title: "连接器隧道", subtitle: "reach-connect 端点状态、配置与密钥生成" },
+  runtime: { title: "运行与日志", subtitle: "持久终端、活跃任务与多源实时日志查看" },
+  settings: { title: "配置与指标", subtitle: "Core 配置、原生遥测图表与 AI 友好度诊断" },
+};
+
 export const SCOPE_PRESETS = {
   full: { label: "全权限 (*)", scopes: ["*"] },
   write: { label: "仅读写", scopes: ["read", "write"] },
@@ -26,7 +34,19 @@ export const store = {
   configData: null,
   connectData: null,
   metrics: null,
-  logs: { target: "core", lines: 200, q: "", entries: [] },
+  logs: {
+    target: "core",
+    lines: 200,
+    q: "",
+    entries: [],
+    level: "all",
+    autoFollow: false,
+    structuredAudit: true,
+  },
+  credFilter: "all",
+  credQuery: "",
+  chartMetric: "calls",
+  lastSyncAt: 0,
   restartPending: false,
   restartChangedFields: [],
   restarting: false,
@@ -86,11 +106,35 @@ export function formatTimestamp(unixSecs) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+export function formatClockTime(tsMs) {
+  const n = Number(tsMs);
+  if (!Number.isFinite(n) || n <= 0) return "--:--:--";
+  const d = new Date(n);
+  const pad = (v) => String(v).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+export function formatTerminalBackend(backend) {
+  if (!backend) return "--";
+  if (typeof backend === "string") return backend;
+  if (typeof backend === "object") {
+    return backend.implementation || backend.name || backend.kind || "--";
+  }
+  return String(backend);
+}
+
 export function parseLines(raw) {
   return String(raw || "")
     .split(/\r?\n/)
     .map((s) => s.trim())
     .filter(Boolean);
+}
+
+export function getEffectiveTheme(doc = globalThis.document) {
+  const explicit = doc?.documentElement?.getAttribute?.("data-theme");
+  if (explicit === "light" || explicit === "dark") return explicit;
+  const prefersDark = Boolean(globalThis.matchMedia?.("(prefers-color-scheme: dark)")?.matches);
+  return prefersDark ? "dark" : "light";
 }
 
 export function initTheme(doc = globalThis.document, storage = globalThis.localStorage) {
@@ -103,8 +147,7 @@ export function initTheme(doc = globalThis.document, storage = globalThis.localS
 
 export function toggleTheme(doc = globalThis.document, storage = globalThis.localStorage) {
   if (!doc || !doc.documentElement) return "light";
-  const cur = doc.documentElement.getAttribute("data-theme");
-  const next = cur === "dark" ? "light" : "dark";
+  const next = getEffectiveTheme(doc) === "dark" ? "light" : "dark";
   doc.documentElement.setAttribute("data-theme", next);
   try {
     storage?.setItem?.("reach_theme", next);

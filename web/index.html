@@ -3,80 +3,163 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Reach v4 · 本机控制台</title>
+  <title>Reach v4 · 本机控制中心</title>
   <link rel="stylesheet" href="/web/css/tokens.css">
   <link rel="stylesheet" href="/web/css/layout.css">
   <link rel="stylesheet" href="/web/css/components.css">
   <link rel="stylesheet" href="/web/css/panels.css">
+  <link rel="stylesheet" href="/web/css/viz.css">
   <script type="module" src="/web/js/app.js"></script>
 </head>
 <body>
-  <header class="top">
-    <a class="brand" href="#overview">
-      <span class="mark" aria-hidden="true">↗</span>
-      <span>Reach</span>
-      <span class="brand-note">v4 本机控制中心</span>
-    </a>
-    <div class="top-right">
-      <span class="local-label">LOCAL ONLY</span>
-      <button id="theme-toggle" class="icon-button" type="button" title="切换浅色/深色主题" aria-label="切换浅色/深色主题">◐</button>
-      <button id="logout" class="quiet" type="button" hidden>退出</button>
-    </div>
-  </header>
-
-  <main>
-    <section id="locked" class="locked">
-      <span class="eyebrow">YOUR MACHINE, WITHIN REACH</span>
-      <h1>从本机，打开控制中心。</h1>
-      <p>
-        管理页与 agent 的工具权限严格隔离。<br>
-        在本机运行下面的命令，获取一次性登录链接：
-      </p>
-      <code>reach ui</code>
-      <p class="muted small" id="login-message" aria-live="polite">登录链接有效 3 分钟，使用后立即失效。</p>
-    </section>
-
-    <div id="workspace" hidden>
-      <div id="restart-banner" class="restart-banner" role="status" aria-live="polite" hidden>
-        <div class="restart-banner-copy">
-          <strong>配置已保存，需要重启 Reach Core 生效</strong>
-          <span id="restart-banner-detail" class="small"></span>
-        </div>
-        <div class="restart-banner-actions">
-          <button id="banner-restart-btn" class="primary" type="button">立即重启生效</button>
-          <button id="banner-dismiss-btn" class="quiet" type="button">稍后</button>
+  <section id="locked" class="locked-screen">
+    <div class="locked-card">
+      <div class="locked-head">
+        <span class="brand-mark brand-mark-lg" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M7 17L17 7"></path>
+            <path d="M9 7h8v8"></path>
+            <circle cx="7" cy="17" r="2"></circle>
+          </svg>
+        </span>
+        <div>
+          <span class="eyebrow">YOUR MACHINE, WITHIN REACH</span>
+          <div class="locked-badges">
+            <span class="local-label">LOCAL ONLY</span>
+            <span class="version-chip">v4.0</span>
+          </div>
         </div>
       </div>
+      <h1>从本机，打开控制中心。</h1>
+      <p class="locked-desc">
+        管理平面与 Agent 工具权限严格隔离，仅绑定本机回环地址。
+        请在任意终端运行以下命令获取一次性登录链接：
+      </p>
+      <div class="locked-cmd">
+        <code>reach ui</code>
+      </div>
+      <p class="muted small" id="login-message" aria-live="polite">登录链接有效 3 分钟，使用后立即失效。</p>
+    </div>
+  </section>
 
-      <nav class="tabs" role="tablist" aria-label="控制台导航">
-        <button id="tab-btn-overview" class="tab-btn" type="button" role="tab" data-tab="overview" aria-selected="true">概览</button>
-        <button id="tab-btn-credentials" class="tab-btn" type="button" role="tab" data-tab="credentials" aria-selected="false">
-          <span>客户端密钥</span>
+  <div id="workspace" class="app-shell" hidden>
+    <aside class="sidebar" aria-label="主导航">
+      <div class="sidebar-brand">
+        <a class="brand" href="#overview">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M7 17L17 7"></path>
+              <path d="M9 7h8v8"></path>
+              <circle cx="7" cy="17" r="2"></circle>
+            </svg>
+          </span>
+          <span class="brand-text">
+            <strong>Reach</strong>
+            <span id="sidebar-version" class="brand-note">v4 控制中心</span>
+          </span>
+        </a>
+      </div>
+
+      <nav class="nav-list" role="tablist" aria-label="控制台导航">
+        <button id="tab-btn-overview" class="nav-item" type="button" role="tab" data-tab="overview" aria-selected="true">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1.5"></rect><rect x="14" y="3" width="7" height="5" rx="1.5"></rect><rect x="14" y="12" width="7" height="9" rx="1.5"></rect><rect x="3" y="16" width="7" height="5" rx="1.5"></rect></svg>
+          </span>
+          <span class="nav-label">概览</span>
+          <kbd class="nav-kbd">1</kbd>
+        </button>
+
+        <button id="tab-btn-credentials" class="nav-item" type="button" role="tab" data-tab="credentials" aria-selected="false">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="15" r="4"></circle><path d="M10.85 12.15L19 4"></path><path d="M18 5l2 2"></path><path d="M15 8l2 2"></path></svg>
+          </span>
+          <span class="nav-label">客户端密钥</span>
           <span id="badge-credentials" class="tab-badge">0</span>
         </button>
-        <button id="tab-btn-connect" class="tab-btn" type="button" role="tab" data-tab="connect" aria-selected="false">
-          <span>连接器隧道</span>
+
+        <button id="tab-btn-connect" class="nav-item" type="button" role="tab" data-tab="connect" aria-selected="false">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="5" cy="12" r="2.5"></circle><circle cx="19" cy="6" r="2.5"></circle><circle cx="19" cy="18" r="2.5"></circle><path d="M7.3 11l9.4-4"></path><path d="M7.3 13l9.4 4"></path></svg>
+          </span>
+          <span class="nav-label">连接器隧道</span>
           <span id="badge-connect" class="tab-badge">--</span>
         </button>
-        <button id="tab-btn-runtime" class="tab-btn" type="button" role="tab" data-tab="runtime" aria-selected="false">
-          <span>运行与日志</span>
+
+        <button id="tab-btn-runtime" class="nav-item" type="button" role="tab" data-tab="runtime" aria-selected="false">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"></rect><path d="M7 10l3 2.5L7 15"></path><path d="M13 15h4"></path></svg>
+          </span>
+          <span class="nav-label">运行与日志</span>
           <span id="badge-runtime" class="tab-badge">0</span>
         </button>
-        <button id="tab-btn-settings" class="tab-btn" type="button" role="tab" data-tab="settings" aria-selected="false">配置与指标</button>
+
+        <button id="tab-btn-settings" class="nav-item" type="button" role="tab" data-tab="settings" aria-selected="false">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 21v-7"></path><path d="M4 10V3"></path><path d="M12 21v-9"></path><path d="M12 8V3"></path><path d="M20 21v-5"></path><path d="M20 12V3"></path><path d="M2 14h4"></path><path d="M10 8h4"></path><path d="M18 16h4"></path></svg>
+          </span>
+          <span class="nav-label">配置与指标</span>
+          <kbd class="nav-kbd">5</kbd>
+        </button>
       </nav>
 
-      <section id="panel-overview" role="tabpanel" aria-labelledby="tab-btn-overview"></section>
-      <section id="panel-credentials" role="tabpanel" aria-labelledby="tab-btn-credentials" hidden></section>
-      <section id="panel-connect" role="tabpanel" aria-labelledby="tab-btn-connect" hidden></section>
-      <section id="panel-runtime" role="tabpanel" aria-labelledby="tab-btn-runtime" hidden></section>
-      <section id="panel-settings" role="tabpanel" aria-labelledby="tab-btn-settings" hidden></section>
+      <div class="sidebar-foot">
+        <div class="sidebar-status">
+          <span class="status-dot pulse" id="sidebar-live-dot" aria-hidden="true"></span>
+          <div class="sidebar-status-copy">
+            <strong id="sidebar-host-label">本机节点</strong>
+            <span id="sidebar-sync-text" class="small muted">每 5 秒同步</span>
+          </div>
+        </div>
+        <div class="kbd-hints">
+          <span><kbd>1</kbd>-<kbd>5</kbd> 切页</span>
+          <span><kbd>/</kbd> 搜索</span>
+          <span><kbd>R</kbd> 刷新</span>
+        </div>
+      </div>
+    </aside>
+
+    <div class="app-main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="topbar-title" class="topbar-title">概览</h1>
+          <span id="topbar-subtitle" class="topbar-sub">Reach Core 与隧道实时拓扑总览</span>
+        </div>
+        <div class="topbar-right">
+          <span class="live-chip" id="topbar-live-chip">
+            <span class="status-dot pulse" aria-hidden="true"></span>
+            <span id="topbar-live-text">实时在线</span>
+          </span>
+          <span class="local-label">LOCAL ONLY</span>
+          <button id="theme-toggle" class="icon-button" type="button" title="切换浅色/深色主题" aria-label="切换浅色/深色主题"></button>
+          <button id="logout" class="quiet btn-sm" type="button" hidden>退出</button>
+        </div>
+      </header>
+
+      <main class="content">
+        <div id="restart-banner" class="restart-banner" role="status" aria-live="polite" hidden>
+          <div class="restart-banner-copy">
+            <strong>配置已保存，需要重启 Reach Core 生效</strong>
+            <span id="restart-banner-detail" class="small"></span>
+          </div>
+          <div class="restart-banner-actions">
+            <button id="banner-restart-btn" class="primary" type="button">立即重启生效</button>
+            <button id="banner-dismiss-btn" class="quiet" type="button">稍后</button>
+          </div>
+        </div>
+
+        <section id="panel-overview" role="tabpanel" aria-labelledby="tab-btn-overview"></section>
+        <section id="panel-credentials" role="tabpanel" aria-labelledby="tab-btn-credentials" hidden></section>
+        <section id="panel-connect" role="tabpanel" aria-labelledby="tab-btn-connect" hidden></section>
+        <section id="panel-runtime" role="tabpanel" aria-labelledby="tab-btn-runtime" hidden></section>
+        <section id="panel-settings" role="tabpanel" aria-labelledby="tab-btn-settings" hidden></section>
+      </main>
     </div>
-  </main>
+  </div>
 
   <dialog id="issue-dialog" aria-labelledby="issue-dialog-title">
     <div class="dialog-head">
       <h2 id="issue-dialog-title">签发客户端密钥</h2>
-      <button class="quiet" type="button" data-close-dialog="issue-dialog">关闭</button>
+      <button class="quiet btn-sm" type="button" data-close-dialog="issue-dialog">关闭</button>
     </div>
     <form id="issue-form" class="form-grid">
       <div class="field">
@@ -148,7 +231,7 @@
   <dialog id="token-dialog" aria-labelledby="token-dialog-title">
     <div class="dialog-head">
       <h2 id="token-dialog-title">MCP 客户端连接配置</h2>
-      <button class="quiet" type="button" data-close-dialog="token-dialog">关闭</button>
+      <button class="quiet btn-sm" type="button" data-close-dialog="token-dialog">关闭</button>
     </div>
     <div id="token-dialog-body" class="stack"></div>
   </dialog>
@@ -156,7 +239,7 @@
   <dialog id="policy-dialog" aria-labelledby="policy-dialog-title">
     <div class="dialog-head">
       <h2 id="policy-dialog-title">编辑密钥策略</h2>
-      <button class="quiet" type="button" data-close-dialog="policy-dialog">关闭</button>
+      <button class="quiet btn-sm" type="button" data-close-dialog="policy-dialog">关闭</button>
     </div>
     <form id="policy-form" class="form-grid">
       <input id="policy-cred-id" type="hidden">
@@ -202,9 +285,21 @@
   <dialog id="endpoint-dialog" aria-labelledby="endpoint-dialog-title">
     <div class="dialog-head">
       <h2 id="endpoint-dialog-title">配置隧道端点</h2>
-      <button class="quiet" type="button" data-close-dialog="endpoint-dialog">关闭</button>
+      <button class="quiet btn-sm" type="button" data-close-dialog="endpoint-dialog">关闭</button>
     </div>
     <form id="endpoint-form" class="stack"></form>
+  </dialog>
+
+  <dialog id="confirm-dialog" class="confirm-dialog" aria-labelledby="confirm-dialog-title">
+    <div class="dialog-head">
+      <h2 id="confirm-dialog-title">确认操作</h2>
+      <button id="confirm-close-btn" class="quiet btn-sm" type="button">关闭</button>
+    </div>
+    <p id="confirm-dialog-message" class="confirm-message"></p>
+    <div class="dialog-foot">
+      <button id="confirm-cancel-btn" class="quiet" type="button">取消</button>
+      <button id="confirm-ok-btn" class="danger" type="button">确认</button>
+    </div>
   </dialog>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>

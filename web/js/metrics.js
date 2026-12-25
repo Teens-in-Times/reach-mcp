@@ -1,6 +1,7 @@
-// Complete Telemetry & AI Ergonomics Metrics rendering (including all 7 v3.2/v3.3 fields).
-import { button, el, emptyBox, pill, sectionCard } from "./dom.js";
-import { formatBytes, formatDurationMs, formatPercent } from "./state.js";
+// Complete Telemetry & AI Ergonomics Metrics rendering with native SVG visualizations.
+import { buildCellStackedBar, buildGaugesRow, buildToolsBarChart } from "./charts.js";
+import { button, confirmAction, el, emptyBox, pill, sectionCard } from "./dom.js";
+import { formatBytes, formatDurationMs, formatPercent, store } from "./state.js";
 
 function num(v) {
   const n = Number(v);
@@ -19,8 +20,8 @@ function kpiCard(label, value, sub) {
 
 function buildToolsTable(outerEntries, innerEntries) {
   const rows = [
-    ...outerEntries.map(([name, s]) => ({ kind: "外层", name, ...s })),
-    ...innerEntries.map(([name, s]) => ({ kind: "原语", name, ...s })),
+    ...outerEntries.map(([name, s]) => ({ kind: "外层", tone: "ok", name, ...s })),
+    ...innerEntries.map(([name, s]) => ({ kind: "原语", tone: "accent", name, ...s })),
   ];
   if (rows.length === 0) return emptyBox("暂无工具调用统计。");
 
@@ -31,12 +32,12 @@ function buildToolsTable(outerEntries, innerEntries) {
       el(
         "tr",
         {},
-        el("td", {}, pill(r.kind)),
+        el("td", {}, pill(r.kind, r.tone)),
         el("td", {}, el("code", {}, r.name)),
-        el("td", {}, String(r.calls || 0)),
-        el("td", {}, String(r.errors || 0)),
-        el("td", {}, formatDurationMs(avg)),
-        el("td", {}, formatDurationMs(r.max_duration_ms || 0)),
+        el("td", "num", String(r.calls || 0)),
+        el("td", "num", r.errors > 0 ? pill(String(r.errors), "err") : "0"),
+        el("td", "num", formatDurationMs(avg)),
+        el("td", "num", formatDurationMs(r.max_duration_ms || 0)),
       ),
     );
   }
@@ -49,16 +50,7 @@ function buildToolsTable(outerEntries, innerEntries) {
       el(
         "thead",
         {},
-        el(
-          "tr",
-          {},
-          el("th", {}, "层级"),
-          el("th", {}, "名称"),
-          el("th", {}, "调用"),
-          el("th", {}, "错误"),
-          el("th", {}, "平均耗时"),
-          el("th", {}, "最大耗时"),
-        ),
+        el("tr", {}, el("th", {}, "层级"), el("th", {}, "名称"), el("th", {}, "调用"), el("th", {}, "错误"), el("th", {}, "平均耗时"), el("th", {}, "最大耗时")),
       ),
       tbody,
     ),
@@ -77,7 +69,7 @@ function buildFrictionTable(friction) {
         el("td", {}, el("code", {}, item.tool || "--")),
         el("td", {}, pill(item.code || "ERR", "err")),
         el("td", {}, item.principal || "--"),
-        el("td", {}, formatDurationMs(item.duration_ms || 0)),
+        el("td", "num", formatDurationMs(item.duration_ms || 0)),
       ),
     );
   }
@@ -87,28 +79,25 @@ function buildFrictionTable(friction) {
     el(
       "table",
       "data-table",
-      el(
-        "thead",
-        {},
-        el(
-          "tr",
-          {},
-          el("th", {}, "工具 / 原语"),
-          el("th", {}, "错误码"),
-          el("th", {}, "Principal"),
-          el("th", {}, "耗时"),
-        ),
-      ),
+      el("thead", {}, el("tr", {}, el("th", {}, "工具 / 原语"), el("th", {}, "错误码"), el("th", {}, "Principal"), el("th", {}, "耗时"))),
       tbody,
     ),
   );
 }
 
-export function buildMetricsSection(m, { onReset, onRefresh } = {}) {
+export function buildMetricsSection(m, { onReset, onRefresh, onChangeChartMetric } = {}) {
   const actions = [
-    el("span", { id: "metrics-uptime", class: "pill" }, m ? `运行 ${formatDurationMs(m.uptime_ms)}` : "运行 --"),
-    button("刷新指标", "quiet", onRefresh),
-    button("重置指标", "danger", onReset, { id: "metrics-reset-btn" }),
+    el("span", { id: "metrics-uptime", class: "pill accent" }, m ? `运行 ${formatDurationMs(m.uptime_ms)}` : "运行 --"),
+    button("刷新指标", "quiet btn-sm", onRefresh, { iconName: "refresh" }),
+    button("重置指标", "danger btn-sm", async () => {
+      const ok = await confirmAction({
+        title: "重置内存遥测指标",
+        message: "确定清零当前进程中的所有工具调用统计、AI 友好度计数与摩擦记录？",
+        confirmLabel: "确认重置",
+        danger: true,
+      });
+      if (ok) onReset?.();
+    }, { id: "metrics-reset-btn", iconName: "trash" }),
   ];
 
   if (!m) {
@@ -151,6 +140,7 @@ export function buildMetricsSection(m, { onReset, onRefresh } = {}) {
     "div",
     "metrics-card",
     el("div", "metrics-card-title", "Code Mode Cell 与 Spill 分布"),
+    buildCellStackedBar(cm),
     el(
       "div",
       "pill-list",
@@ -178,9 +168,9 @@ export function buildMetricsSection(m, { onReset, onRefresh } = {}) {
       pill(`Edit 未命中 ${num(erg.edit_not_found_count)}`, num(erg.edit_not_found_count) > 0 ? "warn" : ""),
       pill(`Shell Hint ${num(erg.shell_hints_emitted)}`),
       pill(`Sandbox Tip ${num(erg.sandbox_tips_emitted)}`),
-      pill(`音频输出 ${num(erg.media_audio_emits)}`),
-      pill(`流式下载 ${num(erg.transfer_downloads)}`),
-      pill(`Git 只读调用 ${num(erg.git_calls)}`),
+      pill(`音频输出 ${num(erg.media_audio_emits)}`, num(erg.media_audio_emits) > 0 ? "cyan" : ""),
+      pill(`流式下载 ${num(erg.transfer_downloads)}`, num(erg.transfer_downloads) > 0 ? "cyan" : ""),
+      pill(`Git 只读调用 ${num(erg.git_calls)}`, num(erg.git_calls) > 0 ? "accent" : ""),
       pill(`Shell 压缩节省 ${formatBytes(erg.shell_compact_bytes_saved)}`),
       pill(`Proc 游标缺口 ${num(erg.proc_cursor_gap_events)}`, num(erg.proc_cursor_gap_events) > 0 ? "warn" : ""),
       pill(`进度通知 ${num(erg.progress_notifications_sent)}`),
@@ -193,9 +183,11 @@ export function buildMetricsSection(m, { onReset, onRefresh } = {}) {
     "纯内存统计调用频次、AI 友好度与脱敏错误码，不记录路径、命令或凭证。",
     actions,
     [
+      buildGaugesRow(m, totalCalls, cellsTotal, occTotal),
       kpiGrid,
       el("div", "metrics-grid-2", cellCard, ergCard),
-      el("h3", { style: "" }, "工具与原语统计"),
+      buildToolsBarChart(outerEntries, innerEntries, store.chartMetric || "calls", onChangeChartMetric),
+      el("h3", {}, "工具与原语明细"),
       buildToolsTable(outerEntries, innerEntries),
       el("h3", {}, "最近摩擦事件"),
       buildFrictionTable(m.recent_friction),

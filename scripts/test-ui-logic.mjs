@@ -122,6 +122,9 @@ function createFakeDom() {
     createElement(tag) {
       return makeNode(tag);
     },
+    createElementNS(_ns, tag) {
+      return makeNode(tag);
+    },
     createTextNode(str) {
       return { tagName: "#TEXT", textContent: String(str) };
     },
@@ -172,6 +175,18 @@ function createFakeDom() {
     "policy-form",
     "endpoint-dialog",
     "endpoint-form",
+    "confirm-dialog",
+    "confirm-dialog-title",
+    "confirm-dialog-message",
+    "confirm-ok-btn",
+    "confirm-cancel-btn",
+    "confirm-close-btn",
+    "topbar-title",
+    "topbar-subtitle",
+    "topbar-live-text",
+    "sidebar-version",
+    "sidebar-host-label",
+    "sidebar-sync-text",
     "toast",
   ]) {
     makeNode(id.includes("dialog") ? "dialog" : "div", id);
@@ -184,7 +199,8 @@ function collectText(node) {
   if (!node) return "";
   if (typeof node === "string") return node;
   if (!Array.isArray(node.children) || node.children.length === 0) return node.textContent || "";
-  return node.children.map(collectText).join(" ");
+  const hasInlineText = node.children.some((c) => c && (c.tagName === "#TEXT" || c.tagName === "MARK"));
+  return node.children.map(collectText).join(hasInlineText ? "" : " ");
 }
 
 let esmTempDir = null;
@@ -605,4 +621,90 @@ test("authEpoch & Core restart UX: stale poll ignored after logout and Core rest
   assert.equal(store.session, "");
   assert.equal(byId.get("locked").hidden, false);
   assert.ok(byId.get("login-message").textContent.includes("reach ui"));
+});
+
+test("v4.1 UI upgrades: topology map, SVG gauges/charts, structured audit & level logs, confirm dialog, and first-click theme toggle", async () => {
+  globalThis.__REACH_TEST_MODE__ = true;
+  const { document, byId, htmlSinks } = createFakeDom();
+  globalThis.document = document;
+  globalThis.matchMedia = () => ({ matches: true });
+
+  const { initTheme, toggleTheme, getEffectiveTheme, store } = await importWebModule("state.js");
+  const { confirmAction } = await importWebModule("dom.js");
+  const { renderOverviewTab } = await importWebModule("tab_overview.js");
+  const { renderRuntimeTab } = await importWebModule("tab_runtime.js");
+  const { buildMetricsSection } = await importWebModule("metrics.js");
+
+  // First-click theme toggle flips away from OS dark preference
+  initTheme(document, { getItem: () => null });
+  assert.equal(getEffectiveTheme(document), "dark");
+  const flipped = toggleTheme(document, { setItem() {} });
+  assert.equal(flipped, "light");
+
+  // Overview topology renders live endpoints and core metadata (including object-shaped terminal_backend)
+  store.state = {
+    version: "4.0.0",
+    os: "windows",
+    shell: "pwsh",
+    host_label: "Windows-PC",
+    terminal_backend: { implementation: "microsoft_redistributable_conpty", available: true },
+    listen: "127.0.0.1:42373",
+    admin_listen: "127.0.0.1:42374",
+    local_mcp: "http://127.0.0.1:42373/mcp",
+    connect_binary_available: true,
+    clients: [{ id: "c1", label: "Claude", revoked: false, scopes: ["*"] }],
+    connect: { pid: 123, stale: false, target: "127.0.0.1:42373", endpoints: [{ name: "tokyo", kind: "ssh", state: "connected" }] },
+  };
+  let jumpedTab = null;
+  renderOverviewTab({ onSelectTab: (t) => { jumpedTab = t; } });
+  const ovText = collectText(byId.get("panel-overview"));
+  assert.ok(ovText.includes("实时链路拓扑"));
+  assert.ok(ovText.includes("tokyo (ssh)"));
+  assert.ok(ovText.includes("Windows-PC"));
+  assert.ok(ovText.includes("microsoft_redistributable_conpty"));
+  assert.equal(ovText.includes("[object Object]"), false);
+  assert.equal(jumpedTab, null);
+
+  // Metrics renders SVG gauges + Top Tools bar chart
+  const metricsNode = buildMetricsSection({
+    uptime_ms: 5000,
+    overall_success_rate: 0.96,
+    occ_hit_rate: 0.75,
+    avg_ops_per_cell: 3,
+    outer_tools: { Exec: { calls: 12, errors: 0, total_duration_ms: 600, max_duration_ms: 90 } },
+    inner_ops: { read: { calls: 24, errors: 1, total_duration_ms: 240, max_duration_ms: 40 } },
+    code_mode: { cells_total: 4, cells_completed: 3, cells_yielded: 1, inner_ops_total: 12 },
+    ergonomics: { occ_cache_hits: 3, occ_cache_misses: 1 },
+  });
+  const mText = collectText(metricsNode);
+  assert.ok(mText.includes("整体调用成功率"));
+  assert.ok(mText.includes("Top 工具与原语分布"));
+  assert.ok(mText.includes("96.0%"));
+
+  // Structured Audit view & level filter
+  store.logs = {
+    target: "audit",
+    lines: 100,
+    q: "",
+    level: "all",
+    autoFollow: false,
+    structuredAudit: true,
+    entries: ['{"ts":"2026-12-25T15:00:00Z","action":"token.issue","principal":"claude","ok":true}'],
+  };
+  renderRuntimeTab({});
+  const auditText = collectText(byId.get("panel-runtime"));
+  assert.ok(auditText.includes("token.issue"));
+  assert.ok(auditText.includes("claude"));
+
+  // Custom confirmAction resolves true on confirm click and false on cancel
+  const pOk = confirmAction({ title: "T", message: "M", confirmLabel: "Go", danger: true });
+  assert.equal(byId.get("confirm-dialog").open, true);
+  byId.get("confirm-ok-btn").onclick();
+  assert.equal(await pOk, true);
+
+  const pCancel = confirmAction({ title: "T2", message: "M2" });
+  byId.get("confirm-cancel-btn").onclick();
+  assert.equal(await pCancel, false);
+
+  assert.deepEqual(htmlSinks, []);
 });

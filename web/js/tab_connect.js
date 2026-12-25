@@ -5,7 +5,7 @@ import {
   removeEndpointFromConfig,
   upsertEndpointInConfig,
 } from "./connect_editor.js";
-import { $, button, copyText, el, emptyBox, pill, sectionCard, showToast } from "./dom.js";
+import { $, button, confirmAction, copyText, el, emptyBox, pill, pillDot, sectionCard, showToast } from "./dom.js";
 import { store } from "./state.js";
 
 export { defaultEndpointTemplate, removeEndpointFromConfig, upsertEndpointInConfig };
@@ -17,22 +17,46 @@ function stateTone(state) {
   return "";
 }
 
+function summarizeEndpoint(ep) {
+  const parts = [];
+  if (ep.kind === "ssh") {
+    if (ep.host) parts.push(`alias: ${ep.host}`);
+    if (ep.hostname) parts.push(`host: ${ep.hostname}`);
+    if (ep.remote_port != null) parts.push(`remote: :${ep.remote_port}`);
+  } else if (ep.kind === "tls") {
+    if (ep.listen) parts.push(`listen: ${ep.listen}`);
+    if (ep.mtls) parts.push(`mTLS: ${ep.mtls}`);
+  } else if (ep.kind === "relay") {
+    if (ep.relay_host) parts.push(`relay: ${ep.relay_host}:${ep.relay_port ?? 443}`);
+    if (ep.sni_label) parts.push(`sni: ${ep.sni_label}`);
+    if (ep.transport) parts.push(`proto: ${ep.transport}`);
+  } else if (ep.kind === "proxy") {
+    if (ep.listen) parts.push(`listen: ${ep.listen}`);
+    if (ep.relay_host) parts.push(`relay: ${ep.relay_host}:${ep.relay_port ?? 443}`);
+    if (ep.sni) parts.push(`sni: ${ep.sni}`);
+  }
+  if (ep.proxy) parts.push(`proxy: ${ep.proxy}`);
+  if (ep.target) parts.push(`target: ${ep.target}`);
+  return parts.length > 0 ? parts : [JSON.stringify(ep)];
+}
+
 function renderStatusTable(snap) {
   if (!snap || !Array.isArray(snap.endpoints) || snap.endpoints.length === 0) {
     return emptyBox("当前没有活跃的连接器端点快照。");
   }
   const tbody = el("tbody");
   for (const ep of snap.endpoints) {
+    const tone = stateTone(ep.state);
     tbody.append(
       el(
         "tr",
         {},
         el("td", {}, el("strong", {}, ep.name || "--")),
-        el("td", {}, pill(ep.kind || "--")),
-        el("td", {}, pill(ep.state || "--", stateTone(ep.state))),
+        el("td", {}, pill(ep.kind || "--", "accent")),
+        el("td", {}, pillDot(ep.state || "--", tone, tone === "ok")),
         el("td", {}, el("code", "small", ep.detail || snap.target || "--")),
-        el("td", {}, String(ep.reconnects ?? 0)),
-        el("td", {}, snap.stale ? pill(`过期 ${snap.age_secs}s`, "warn") : pill("实时", "ok")),
+        el("td", "num", String(ep.reconnects ?? 0)),
+        el("td", {}, snap.stale ? pill(`过期 ${snap.age_secs}s`, "warn") : pillDot("实时", "ok", false)),
       ),
     );
   }
@@ -45,16 +69,7 @@ function renderStatusTable(snap) {
       el(
         "thead",
         {},
-        el(
-          "tr",
-          {},
-          el("th", {}, "名称"),
-          el("th", {}, "类型"),
-          el("th", {}, "状态"),
-          el("th", {}, "地址 / 详情"),
-          el("th", {}, "重连次数"),
-          el("th", {}, "新鲜度"),
-        ),
+        el("tr", {}, el("th", {}, "名称"), el("th", {}, "类型"), el("th", {}, "状态"), el("th", {}, "地址 / 详情"), el("th", {}, "重连次数"), el("th", {}, "新鲜度")),
       ),
       tbody,
     ),
@@ -110,16 +125,16 @@ function buildKeygenSection(actions, binAvail) {
             "div",
             "section-heading",
             el("strong", {}, `已生成 ${res.kind} (${res.name})`),
-            copyVal ? button("一键复制摘要", "primary", () => copyText(copyVal)) : null,
+            copyVal ? button("一键复制摘要", "primary btn-sm", () => copyText(copyVal), { iconName: "copy" }) : null,
           ),
           el("pre", "code-block", JSON.stringify(res, null, 2)),
         );
         resultBox.hidden = false;
       } catch (err) {
-        showToast(err.message || "生成失败");
+        showToast(err.message || "生成失败", "err");
       }
     },
-    { id: "keygen-submit-btn", disabled: !binAvail },
+    { id: "keygen-submit-btn", disabled: !binAvail, iconName: "shield" },
   );
 
   return sectionCard(
@@ -161,9 +176,17 @@ export function renderConnectTab(actions = {}, { fromPoll = false } = {}) {
     "连接器隧道状态",
     binAvail ? "管理 reach-connect 进程并实时查看各隧道端点状态。" : "未检测到 reach-connect 可执行文件（已禁用写入与启停）。",
     [
-      button("启动", "primary", () => actions.onConnectAction?.("start"), { disabled: !binAvail }),
-      button("重启", "quiet", () => actions.onConnectAction?.("restart"), { disabled: !binAvail }),
-      button("停止", "danger", () => actions.onConnectAction?.("stop"), { disabled: !binAvail }),
+      button("启动", "primary btn-sm", () => actions.onConnectAction?.("start"), { disabled: !binAvail, iconName: "play" }),
+      button("重启", "quiet btn-sm", () => actions.onConnectAction?.("restart"), { disabled: !binAvail, iconName: "rotate" }),
+      button("停止", "danger btn-sm", async () => {
+        const ok = await confirmAction({
+          title: "停止 reach-connect",
+          message: "确定停止连接器进程？正在使用的远端隧道连接将被中断。",
+          confirmLabel: "确认停止",
+          danger: true,
+        });
+        if (ok) actions.onConnectAction?.("stop");
+      }, { disabled: !binAvail, iconName: "stop" }),
     ],
     [el("div", { id: "connect-status-table-wrap" }, renderStatusTable(snap))],
   );
@@ -171,9 +194,9 @@ export function renderConnectTab(actions = {}, { fromPoll = false } = {}) {
   const saveConfig = async (nextCfg) => {
     try {
       await actions.onSaveConnectConfig?.(nextCfg);
-      showToast("connect.json 已校验并保存");
+      showToast("connect.json 已校验并保存", "ok");
     } catch (err) {
-      showToast(err.message || "保存 connect.json 失败");
+      showToast(err.message || "保存 connect.json 失败", "err");
     }
   };
 
@@ -187,14 +210,22 @@ export function renderConnectTab(actions = {}, { fromPoll = false } = {}) {
             el(
               "div",
               "row-main",
-              el("div", "row-title", el("span", {}, ep.name || `endpoint-${idx}`), pill(ep.kind || "unknown")),
-              el("div", "row-meta", el("code", "small", JSON.stringify(ep))),
+              el("div", "row-title", el("span", {}, ep.name || `endpoint-${idx}`), pill(ep.kind || "unknown", "accent")),
+              el("div", "row-meta", ...summarizeEndpoint(ep).map((item) => el("code", "small", item))),
             ),
             el(
               "div",
               "row-actions",
-              button("编辑", "quiet", () => openEndpointModal(idx, ep, (i, nextEp) => saveConfig(upsertEndpointInConfig(cfg, i, nextEp)))),
-              button("删除", "danger", () => saveConfig(removeEndpointFromConfig(cfg, idx))),
+              button("编辑", "quiet btn-sm", () => openEndpointModal(idx, ep, (i, nextEp) => saveConfig(upsertEndpointInConfig(cfg, i, nextEp))), { disabled: !binAvail, iconName: "edit" }),
+              button("删除", "danger btn-sm", async () => {
+                const ok = await confirmAction({
+                  title: `删除端点：${ep.name || `endpoint-${idx}`}`,
+                  message: "删除后将通过 reach-connect check 重新校验并写回 connect.json，确定删除？",
+                  confirmLabel: "删除端点",
+                  danger: true,
+                });
+                if (ok) saveConfig(removeEndpointFromConfig(cfg, idx));
+              }, { disabled: !binAvail, iconName: "trash" }),
             ),
           ),
         );
@@ -203,9 +234,10 @@ export function renderConnectTab(actions = {}, { fromPoll = false } = {}) {
     "connect.json 端点配置",
     "保存前通过 reach-connect check 严格校验（fail-closed）并自动备份 connect.json.bak。",
     [
-      button("＋ 添加端点", "primary", () => openEndpointModal(-1, null, (i, nextEp) => saveConfig(upsertEndpointInConfig(cfg, i, nextEp))), {
+      button("添加端点", "primary btn-sm", () => openEndpointModal(-1, null, (i, nextEp) => saveConfig(upsertEndpointInConfig(cfg, i, nextEp))), {
         id: "add-endpoint-btn",
         disabled: !binAvail,
+        iconName: "plus",
       }),
     ],
     [

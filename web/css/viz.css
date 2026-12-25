@@ -1,0 +1,287 @@
+/* Live Connection Topology Map & Native SVG Telemetry Charts */
+
+/* Topology Canvas */
+.topo-flow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 44px minmax(0, 1.15fr) 44px minmax(0, 1.1fr) 44px minmax(0, 1fr);
+  align-items: stretch;
+  gap: 0;
+  padding: 6px 2px 4px;
+}
+
+.topo-node {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 15px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
+}
+
+.topo-node.clickable { cursor: pointer; }
+.topo-node.clickable:hover {
+  border-color: var(--accent-border);
+  box-shadow: var(--shadow-hover);
+  transform: translateY(-1px);
+}
+
+.topo-node.online { border-color: var(--ok-border); }
+.topo-node.core { border-color: var(--accent-border); background: linear-gradient(180deg, var(--accent-soft), var(--surface)); }
+.topo-node.warn { border-color: var(--warn-border); }
+
+.topo-node-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.topo-node-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.topo-node-metric {
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+.topo-node-sub {
+  font-size: 11.5px;
+  color: var(--ink-soft);
+  word-break: break-all;
+}
+
+.topo-ep-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.topo-ep-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  background: var(--paper);
+  border: 1px solid var(--line-soft);
+  font-size: 11px;
+  font-family: var(--font-mono);
+}
+
+.topo-link {
+  display: grid;
+  place-items: center;
+}
+
+.topo-link svg {
+  width: 44px;
+  height: 28px;
+  overflow: visible;
+}
+
+.topo-link-track {
+  stroke: var(--line);
+  stroke-width: 2;
+  fill: none;
+}
+
+.topo-link-flow {
+  stroke: var(--accent);
+  stroke-width: 2.2;
+  stroke-dasharray: 5 9;
+  stroke-linecap: round;
+  fill: none;
+}
+
+.topo-link.online .topo-link-flow {
+  stroke: var(--ok-dot);
+  animation: dash-flow 1.4s linear infinite;
+}
+
+.topo-link.active .topo-link-flow {
+  stroke: var(--accent);
+  animation: dash-flow 1.6s linear infinite;
+}
+
+.topo-link.idle .topo-link-flow {
+  stroke: var(--muted);
+  opacity: 0.4;
+}
+
+/* Telemetry KPI & SVG Charts */
+.metrics-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.metrics-kpi-card {
+  padding: 13px 15px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.metrics-kpi-card strong {
+  font-size: 21px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+}
+
+.metrics-kpi-sub { font-size: 11.5px; color: var(--muted); }
+
+.metrics-card {
+  padding: 15px 17px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+
+.metrics-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+
+.metrics-card-title {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--ink);
+  margin-bottom: 10px;
+}
+
+.metrics-card-head .metrics-card-title { margin-bottom: 0; }
+
+.metrics-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  margin-bottom: 14px;
+}
+
+/* Radial SVG Gauges */
+.gauge-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.gauge-card {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+
+.gauge-svg { width: 62px; height: 62px; flex-shrink: 0; }
+.gauge-track { fill: none; stroke: var(--line); stroke-width: 6; }
+.gauge-fill { fill: none; stroke-width: 6; stroke-linecap: round; transition: stroke-dashoffset 0.5s ease; }
+.gauge-fill.ok { stroke: var(--ok-dot); }
+.gauge-fill.accent { stroke: var(--accent); }
+.gauge-fill.cyan { stroke: var(--cyan); }
+.gauge-fill.warn { stroke: var(--warn-dot); }
+.gauge-fill.err { stroke: var(--danger); }
+
+.gauge-val {
+  font-size: 12px;
+  font-weight: 700;
+  fill: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.gauge-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.gauge-meta strong { font-size: 13.5px; font-weight: 650; }
+.gauge-meta span { font-size: 11.5px; color: var(--muted); }
+
+/* Cell Distribution Stacked Bar */
+.stacked-bar {
+  display: flex;
+  width: 100%;
+  height: 11px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--surface-strong);
+  margin-bottom: 12px;
+}
+
+.stacked-seg { height: 100%; transition: width 0.35s ease; }
+.stacked-seg.ok { background: var(--ok-dot); }
+.stacked-seg.warn { background: var(--warn-dot); }
+.stacked-seg.err { background: var(--danger); }
+.stacked-seg.muted { background: var(--muted); }
+
+/* Horizontal Top Tools Bar Chart */
+.bar-chart { display: flex; flex-direction: column; gap: 9px; }
+
+.bar-row {
+  display: grid;
+  grid-template-columns: 132px minmax(0, 1fr) 118px;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+}
+
+.bar-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.bar-label code {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 600;
+}
+
+.bar-track {
+  height: 10px;
+  border-radius: 999px;
+  background: var(--surface-strong);
+  overflow: hidden;
+}
+
+.bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent), var(--accent-end));
+  min-width: 4px;
+  transition: width 0.35s ease;
+}
+
+.bar-fill.outer { background: linear-gradient(90deg, var(--ok-dot), var(--cyan)); }
+.bar-val { text-align: right; color: var(--ink-soft); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+@media (max-width: 1080px) {
+  .topo-flow { grid-template-columns: 1fr; gap: 6px; }
+  .topo-link { transform: rotate(90deg); height: 26px; }
+  .gauge-grid, .metrics-kpi-grid, .metrics-grid-2 { grid-template-columns: 1fr; }
+}
+
+@media (max-width: 640px) {
+  .bar-row { grid-template-columns: 96px minmax(0, 1fr) 84px; }
+}

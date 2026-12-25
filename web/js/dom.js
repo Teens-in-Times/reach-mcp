@@ -1,4 +1,5 @@
-// Safe DOM construction helpers (strictly zero HTML sinks).
+// Safe DOM construction helpers, custom confirm modal, toast, and clipboard/download utilities.
+import { icon } from "./icons.js";
 
 export function $(id, doc = globalThis.document) {
   return doc ? doc.getElementById(id) : null;
@@ -46,19 +47,50 @@ export function pill(text, tone = "") {
   return el("span", tone ? `pill ${tone}` : "pill", text);
 }
 
+export function pillDot(text, tone = "", pulse = false) {
+  return el(
+    "span",
+    tone ? `pill ${tone}` : "pill",
+    el("span", pulse ? "dot pulse" : "dot"),
+    text,
+  );
+}
+
 export function button(label, className, onClick, extra = {}) {
-  return el("button", { type: "button", class: className, onClick, ...extra }, label);
+  const { iconName, ...rest } = extra || {};
+  return el(
+    "button",
+    { type: "button", class: className, onClick, ...rest },
+    iconName ? icon(iconName, "btn-icon") : null,
+    label,
+  );
 }
 
 export function emptyBox(message) {
   return el("div", "empty", message);
 }
 
-export function statCard(label, value, sub = "") {
+export function statCard(label, value, sub = "", opts = {}) {
+  const { iconName, tone = "", onClick } = opts || {};
+  const cls = onClick ? "stat-card interactive" : "stat-card";
+  const attrs = onClick ? { class: cls, role: "button", tabindex: "0", onClick } : { class: cls };
+  if (onClick) {
+    attrs.onKeydown = (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        onClick(e);
+      }
+    };
+  }
   return el(
     "div",
-    "stat-card",
-    el("span", "meta-label", label),
+    attrs,
+    el(
+      "div",
+      "stat-head",
+      el("span", "meta-label", label),
+      iconName ? el("span", tone ? `stat-icon ${tone}` : "stat-icon", icon(iconName, "ico")) : null,
+    ),
     el("div", "stat-value", String(value)),
     sub ? el("div", "stat-sub", sub) : null,
   );
@@ -95,11 +127,52 @@ export function closeDialog(id) {
   }
 }
 
+export function confirmAction({
+  title = "确认操作",
+  message = "确定要继续此操作吗？",
+  confirmLabel = "确认",
+  danger = true,
+} = {}) {
+  const dlg = $("confirm-dialog");
+  const okBtn = $("confirm-ok-btn");
+  const cancelBtn = $("confirm-cancel-btn");
+  const closeBtn = $("confirm-close-btn");
+  if (!dlg || !okBtn || !cancelBtn) return Promise.resolve(true);
+
+  if ($("confirm-dialog-title")) $("confirm-dialog-title").textContent = title;
+  if ($("confirm-dialog-message")) $("confirm-dialog-message").textContent = message;
+  okBtn.textContent = confirmLabel;
+  okBtn.className = danger ? "danger" : "primary";
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (answer) => {
+      if (settled) return;
+      settled = true;
+      okBtn.onclick = null;
+      cancelBtn.onclick = null;
+      if (closeBtn) closeBtn.onclick = null;
+      dlg.oncancel = null;
+      closeDialog("confirm-dialog");
+      resolve(answer);
+    };
+    okBtn.onclick = () => finish(true);
+    cancelBtn.onclick = () => finish(false);
+    if (closeBtn) closeBtn.onclick = () => finish(false);
+    dlg.oncancel = (e) => {
+      e.preventDefault();
+      finish(false);
+    };
+    openDialog("confirm-dialog");
+  });
+}
+
 let toastTimer = null;
 
-export function showToast(message) {
+export function showToast(message, tone = "") {
   const box = $("toast");
   if (!box) return;
+  box.className = tone ? `toast ${tone}` : "toast";
   box.textContent = String(message || "");
   box.hidden = false;
   if (toastTimer) clearTimeout(toastTimer);
@@ -113,12 +186,28 @@ export async function copyText(text, successMsg = "已复制到剪贴板") {
   if (globalThis.navigator?.clipboard?.writeText) {
     try {
       await globalThis.navigator.clipboard.writeText(str);
-      showToast(successMsg);
+      showToast(successMsg, "ok");
       return true;
     } catch {
-      // Fall through to execCommand fallback if unavailable.
+      // Fall through to failure notice.
     }
   }
-  showToast("复制失败，请手动选择复制");
+  showToast("复制失败，请手动选择复制", "err");
   return false;
+}
+
+export function downloadText(filename, content) {
+  if (typeof Blob === "undefined" || typeof URL === "undefined" || !URL.createObjectURL) {
+    showToast("当前环境不支持直接下载", "err");
+    return false;
+  }
+  const blob = new Blob([String(content || "")], { type: "text/plain;charset=utf-8" });
+  const href = URL.createObjectURL(blob);
+  const a = el("a", { href, download: filename, hidden: true });
+  globalThis.document.body?.append?.(a);
+  a.click();
+  a.remove?.();
+  setTimeout(() => URL.revokeObjectURL(href), 1500);
+  showToast(`已导出 ${filename}`, "ok");
+  return true;
 }

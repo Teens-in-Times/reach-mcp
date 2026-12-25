@@ -1,4 +1,4 @@
-// Tab 5: Settings & Metrics — Visual config.json (Core + collapsible advanced) editor and telemetry panel.
+// Tab 5: Settings & Metrics — Grouped config.json (Core + collapsible advanced) editor and telemetry panel.
 import { $, button, el, pill, sectionCard, showToast } from "./dom.js";
 import { buildMetricsSection } from "./metrics.js";
 import { parseLines, store } from "./state.js";
@@ -77,7 +77,7 @@ function buildConfigCard(actions) {
   if (store.restartPending && store.restartChangedFields.length > 0) {
     statusWrap.append(
       pill(`待重启生效：${store.restartChangedFields.join(", ")}`, "warn"),
-      button("立即重启生效", "primary", () => actions.onRestartCore?.()),
+      button("立即重启生效", "primary btn-sm", () => actions.onRestartCore?.(), { iconName: "power" }),
     );
   }
 
@@ -108,27 +108,38 @@ function buildConfigCard(actions) {
         try {
           const res = await actions.onSaveConfig?.(payload);
           if (res?.restart_required) {
-            showToast(`配置已保存（变更：${(res.changed_fields || []).join(", ")}），请重启生效`);
+            showToast(`配置已保存（变更：${(res.changed_fields || []).join(", ")}），请重启生效`, "ok");
           } else {
-            showToast("配置已保存（无字段变更）");
+            showToast("配置已保存（无字段变更）", "ok");
           }
         } catch (err) {
-          showToast(err.message || "保存配置失败");
+          showToast(err.message || "保存配置失败", "err");
         }
       },
     },
+    el("div", "config-group-title", "网络监听与默认工作区"),
     el(
       "div",
       "form-grid",
       el("div", "field", el("label", { for: "cfg-listen" }, "MCP 监听地址 (listen)"), listenEl),
       el("div", "field", el("label", { for: "cfg-admin-listen" }, "Admin 监听地址 (admin_listen)"), adminEl),
       el("div", "field full", el("label", { for: "cfg-default-cwd" }, "默认工作目录 (default_cwd)"), cwdEl),
+    ),
+    el("div", "config-group-title", "运行时与工具面"),
+    el(
+      "div",
+      "form-grid",
       el("div", "field", el("label", { for: "cfg-shell" }, "默认 Shell"), shellEl),
       el("div", "field", el("label", { for: "cfg-mode" }, "默认模式 (mode)"), modeEl),
       el("div", "field", el("label", { for: "cfg-tool-surface" }, "工具暴露面 (tool_surface)"), surfaceEl),
       el("div", "field", el("label", { for: "cfg-host-label" }, "主机标签 (host_label)"), labelEl),
-      el("div", "field full", el("label", { for: "cfg-allowed-hosts" }, "允许的反代 Host (allowed_hosts，每行一个)"), hostsEl),
-      el("div", "field full", el("label", { for: "cfg-protected-paths" }, "受保护目录 (protected_paths，每行一个)"), protectedEl),
+    ),
+    el("div", "config-group-title", "接入边界与路径防护"),
+    el(
+      "div",
+      "form-grid",
+      el("div", "field", el("label", { for: "cfg-allowed-hosts" }, "允许的反代 Host (allowed_hosts，每行一个)"), hostsEl),
+      el("div", "field", el("label", { for: "cfg-protected-paths" }, "受保护目录 (protected_paths，每行一个)"), protectedEl),
     ),
     el(
       "details",
@@ -156,8 +167,8 @@ function buildConfigCard(actions) {
 
   return sectionCard(
     "Reach Core 配置 (config.json)",
-    `当前配置目录：${data?.home_dir || store.state?.home_dir || "--"}。保存时自动备份 config.json.bak。`,
-    [button("重新加载", "quiet", () => actions.onReloadConfig?.())],
+    `当前配置目录：${data?.home_dir || store.state?.home_dir || "--"}。保存时自动备份 config.json.bak（支持 Ctrl+S 快捷保存）。`,
+    [button("重新加载", "quiet btn-sm", () => actions.onReloadConfig?.(), { iconName: "refresh" })],
     [form],
   );
 }
@@ -168,6 +179,21 @@ export function renderSettingsTab(actions = {}, { fromPoll = false } = {}) {
   const metricsCard = buildMetricsSection(store.metrics, {
     onRefresh: actions.onRefreshMetrics,
     onReset: actions.onResetMetrics,
+    onChangeChartMetric: (metric) => {
+      store.chartMetric = metric;
+      if ($("settings-metrics-wrap")) {
+        $("settings-metrics-wrap").replaceChildren(
+          buildMetricsSection(store.metrics, {
+            onRefresh: actions.onRefreshMetrics,
+            onReset: actions.onResetMetrics,
+            onChangeChartMetric: (next) => {
+              store.chartMetric = next;
+              renderSettingsTab(actions, { fromPoll: true });
+            },
+          }),
+        );
+      }
+    },
   });
   // Preserve mounted #config-form drafts, focus, and <details> state across 5s state polls.
   if (fromPoll && $("config-form") && $("settings-metrics-wrap")) {

@@ -565,7 +565,29 @@ async fn static_esm_assets_serve_whitelisted_files_with_strict_headers_and_404_u
         hdrs.get("content-type").and_then(|v| v.to_str().ok()),
         Some("text/css; charset=utf-8")
     );
-    assert!(css.contains("--green"));
+    assert!(css.contains("--accent"));
+
+    for asset in [
+        "/web/css/viz.css",
+        "/web/js/icons.js",
+        "/web/js/topology.js",
+        "/web/js/charts.js",
+        "/web/js/log_viewer.js",
+    ] {
+        let (st, body, hdrs) = send_raw(
+            &f.app,
+            "GET",
+            asset,
+            &host,
+            None,
+            None,
+            RequestHeaders::default(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{asset} should return 200");
+        assert_security_headers(&hdrs);
+        assert!(!body.is_empty(), "{asset} should be non-empty");
+    }
 
     for missing in [
         "/web/js/unknown.js",

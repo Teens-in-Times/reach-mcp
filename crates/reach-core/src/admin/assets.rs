@@ -16,6 +16,7 @@ pub(super) async fn css(Path(name): Path<String>) -> Response {
         "layout.css" => Some(include_str!("../../../../web/css/layout.css")),
         "components.css" => Some(include_str!("../../../../web/css/components.css")),
         "panels.css" => Some(include_str!("../../../../web/css/panels.css")),
+        "viz.css" => Some(include_str!("../../../../web/css/viz.css")),
         _ => None,
     };
     match body {
@@ -31,9 +32,13 @@ pub(super) async fn js(Path(name): Path<String>) -> Response {
         "app.js" => Some(include_str!("../../../../web/js/app.js")),
         "state.js" => Some(include_str!("../../../../web/js/state.js")),
         "dom.js" => Some(include_str!("../../../../web/js/dom.js")),
+        "icons.js" => Some(include_str!("../../../../web/js/icons.js")),
         "api.js" => Some(include_str!("../../../../web/js/api.js")),
         "mcp_templates.js" => Some(include_str!("../../../../web/js/mcp_templates.js")),
         "connect_editor.js" => Some(include_str!("../../../../web/js/connect_editor.js")),
+        "topology.js" => Some(include_str!("../../../../web/js/topology.js")),
+        "charts.js" => Some(include_str!("../../../../web/js/charts.js")),
+        "log_viewer.js" => Some(include_str!("../../../../web/js/log_viewer.js")),
         "tab_overview.js" => Some(include_str!("../../../../web/js/tab_overview.js")),
         "tab_credentials.js" => Some(include_str!("../../../../web/js/tab_credentials.js")),
         "tab_connect.js" => Some(include_str!("../../../../web/js/tab_connect.js")),
