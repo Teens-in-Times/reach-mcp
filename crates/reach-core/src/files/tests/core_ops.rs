@@ -934,7 +934,7 @@ fn v212_occ_error_hints_guide_cached_and_explicit_sha256() {
     let missing_err = plan_edit(d.path(), &edit_args, &policy).err().unwrap();
     assert_eq!(
         missing_err.message,
-        "Read the file first in this session (then omit expected_sha256 to use the cached SHA-256), or pass expected_sha256 explicitly."
+        "Read the file first in this session (then omit expected_sha256 to use the cached SHA-256; writes/edits auto-cache it too), or pass expected_sha256 explicitly."
     );
 
     let conflict_err = changes::verify("00000000", b"hello\n").unwrap_err();

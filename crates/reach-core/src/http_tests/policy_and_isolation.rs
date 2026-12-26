@@ -390,7 +390,7 @@ async fn http_implicit_occ_cross_principal_strict_isolation() {
         b_no_read["msg"]
             .as_str()
             .unwrap_or("")
-            .contains("Read the file first in this session (then omit expected_sha256 to use the cached SHA-256), or pass expected_sha256 explicitly."),
+            .contains("Read the file first in this session (then omit expected_sha256 to use the cached SHA-256; writes/edits auto-cache it too), or pass expected_sha256 explicitly."),
         "{b_no_read}"
     );
     assert_eq!(std::fs::read_to_string(&shared).unwrap(), "v1\ncommon\n");
@@ -644,4 +644,44 @@ async fn p0_tool_responses_omit_structured_content_across_all_outer_tools() {
     let cancel_proc = tool(&f, &f.a, "Cancel", json!({"id": proc_id})).await;
     let txt = assert_no_sc("Cancel proc ok", &cancel_proc, false);
     assert!(txt.contains(&proc_id), "{txt}");
+}
+
+#[tokio::test]
+async fn write_only_existing_file_conflict_is_scrubbed_over_http() {
+    let f = fixture(240);
+    let mut store = Store::load(&f.auth).unwrap();
+    let (_, writer) = store
+        .issue("wo-conflict", "WriteOnly", vec!["write".into()], Some(600))
+        .unwrap();
+    store.save(&f.auth).unwrap();
+
+    std::fs::write(f.root.path().join("existing.txt"), "line1\nline2\n").unwrap();
+
+    let res = tool(
+        &f,
+        &writer,
+        "Exec",
+        json!({
+            "code": r#"
+                try {
+                    await tools.write({ path: "existing.txt", content: "overwrite\n" });
+                    text(JSON.stringify({ ok: true }));
+                } catch (e) {
+                    text(JSON.stringify({ ok: false, code: e.code, msg: e.message, recovery: e.recovery || "" }));
+                }
+            "#
+        }),
+    )
+    .await;
+    let payload = cell_json(&res);
+    assert_eq!(payload["ok"], false, "{payload}");
+    assert_eq!(payload["code"], "conflict", "{payload}");
+    let msg = payload["msg"].as_str().unwrap_or("");
+    assert!(msg.starts_with("[Write failed]\n"), "{payload}");
+    assert!(!msg.contains("task="), "{payload}");
+    assert!(msg.contains("Target file already exists"), "{payload}");
+    let serialized = payload.to_string();
+    assert!(!serialized.contains("current v="), "{serialized}");
+    assert!(!serialized.contains("lines"), "{serialized}");
+    assert!(!serialized.contains("auto-cache"), "{serialized}");
 }

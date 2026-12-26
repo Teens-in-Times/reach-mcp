@@ -158,10 +158,14 @@ fn parse_line_col_token(token: &str) -> Option<usize> {
     }
 }
 
+fn parse_line_token(s: &str) -> Option<usize> {
+    parse_pos_usize(s).or_else(|| parse_line_col_token(s))
+}
+
 fn parse_hash_line_spec(fragment: &str) -> Option<PathSpec> {
     if let Some((start_tok, end_tok)) = fragment.split_once('-') {
         let start = parse_line_col_token(start_tok)?;
-        let end = parse_line_col_token(end_tok)?;
+        let end = parse_line_token(end_tok)?;
         if end < start {
             return None;
         }
@@ -179,11 +183,11 @@ fn parse_colon_spec(cwd: &Path, raw: &str) -> Option<(PathBuf, PathSpec)> {
     if prefix.is_empty() || is_windows_drive_prefix(prefix) {
         return None;
     }
-    // Match `<path>:<line>:<col>` before single `:N` (e.g. `C:\a.rs:10:3`).
+    // Match `<path>:<line>:<col>` before single `:N` (e.g. `C:\a.rs:10:3`, `a.rs:L10:2`).
     if let Some(col) = parse_pos_usize(suffix)
         && col >= 1
         && let Some((outer_prefix, line_str)) = prefix.rsplit_once(':')
-        && let Some(line) = parse_pos_usize(line_str)
+        && let Some(line) = parse_line_token(line_str)
     {
         if outer_prefix.is_empty() || is_windows_drive_prefix(outer_prefix) {
             return None;
@@ -195,7 +199,7 @@ fn parse_colon_spec(cwd: &Path, raw: &str) -> Option<(PathBuf, PathSpec)> {
             return Some((resolve(cwd, prefix), PathSpec::Tail(n.min(2000))));
         }
     } else if let Some((a, b)) = suffix.split_once('-') {
-        if let (Some(start), Some(end)) = (parse_pos_usize(a), parse_pos_usize(b))
+        if let (Some(start), Some(end)) = (parse_line_token(a), parse_line_token(b))
             && end >= start
         {
             return Some((
@@ -206,7 +210,7 @@ fn parse_colon_spec(cwd: &Path, raw: &str) -> Option<(PathBuf, PathSpec)> {
                 ),
             ));
         }
-    } else if let Some(start) = parse_pos_usize(suffix) {
+    } else if let Some(start) = parse_line_token(suffix) {
         return Some((resolve(cwd, prefix), PathSpec::Range(start, None)));
     }
     None
@@ -443,5 +447,61 @@ mod tests {
         let (p, spec) = split_path_spec(dir.path(), "foo#L42", &policy);
         assert_eq!(p, dir.path().join("foo#L42"));
         assert!(matches!(spec, PathSpec::Plain));
+    }
+
+    #[test]
+    fn split_path_spec_colon_l_ranges_and_ads_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_s, policy) = test_policy(dir.path());
+
+        let (p, spec) = split_path_spec(dir.path(), "file.rs:L1-L3", &policy);
+        assert_eq!(p, dir.path().join("file.rs"));
+        assert!(matches!(spec, PathSpec::Range(1, Some(3))));
+
+        let (p, spec) = split_path_spec(dir.path(), "file.rs:L1-3", &policy);
+        assert_eq!(p, dir.path().join("file.rs"));
+        assert!(matches!(spec, PathSpec::Range(1, Some(3))));
+
+        let (p, spec) = split_path_spec(dir.path(), "file.rs:1-L3", &policy);
+        assert_eq!(p, dir.path().join("file.rs"));
+        assert!(matches!(spec, PathSpec::Range(1, Some(3))));
+
+        let (p, spec) = split_path_spec(dir.path(), "file.rs:L10", &policy);
+        assert_eq!(p, dir.path().join("file.rs"));
+        assert!(matches!(spec, PathSpec::Range(10, None)));
+
+        let (p, spec) = split_path_spec(dir.path(), "file.rs:L10C4", &policy);
+        assert_eq!(p, dir.path().join("file.rs"));
+        assert!(matches!(spec, PathSpec::Range(10, None)));
+
+        let (p, spec) = split_path_spec(dir.path(), "file.rs:L10:4", &policy);
+        assert_eq!(p, dir.path().join("file.rs"));
+        assert!(matches!(spec, PathSpec::Range(10, None)));
+
+        let (p, spec) = split_path_spec(dir.path(), r"C:\dir\file.rs:L1-L3", &policy);
+        assert_eq!(p, resolve(dir.path(), r"C:\dir\file.rs"));
+        assert!(matches!(spec, PathSpec::Range(1, Some(3))));
+
+        let (p, spec) = split_path_spec(dir.path(), "file.rs#L1-3", &policy);
+        assert_eq!(p, dir.path().join("file.rs"));
+        assert!(matches!(spec, PathSpec::Range(1, Some(3))));
+
+        for plain in [
+            "foo.txt:Zone.Identifier",
+            "foo.txt:$DATA",
+            "foo.txt:stream",
+            r"C:\foo",
+            "C:L10:4",
+            "file.rs:L0",
+            "file.rs:L5-L2",
+            "file.rs:Labc",
+            "file.rs:l10",
+        ] {
+            let (_p, spec) = split_path_spec(dir.path(), plain, &policy);
+            assert!(
+                matches!(spec, PathSpec::Plain),
+                "expected Plain for {plain}"
+            );
+        }
     }
 }

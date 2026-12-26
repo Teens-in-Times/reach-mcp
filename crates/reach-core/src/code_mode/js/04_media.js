@@ -3,7 +3,6 @@
   const MAX_AUTO_MEDIA_DEPTH = 4;
   const MAX_AUTO_MEDIA_NODES = 1024;
   const MAX_PLAIN_SECTION_KEYS = 256;
-  const MULTILINE_SECTION_MIN_LEN = 160;
   const SECTION_KEY_NL_RE = /[\r\n]+/g;
   const NativeTypeErrorProto = NativeTypeError.prototype;
   const WINDOWS_DRIVE_URI_RE = /^[A-Za-z]:[\\/]/;

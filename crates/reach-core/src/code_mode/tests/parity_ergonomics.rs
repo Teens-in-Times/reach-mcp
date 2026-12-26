@@ -699,3 +699,110 @@ async fn top_level_return_auto_emits_single_and_batch_images() {
         );
     }
 }
+
+#[tokio::test]
+async fn top_level_return_lean_formats_mixed_and_multiline_arrays() {
+    let env = TestEnv::new();
+    let p = env.issue("lean-arr", &["read"]);
+    std::fs::write(env.dir.path().join("a.txt"), "hello\nworld\n").unwrap();
+
+    // 1. Mixed [toolResult, string] -> Lean \n\n-joined, no JSON array escaping
+    let r_mixed = env
+        .hand
+        .code_mode
+        .execute(
+            Arc::new(env.hand.clone()),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: r#"return [await tools.read("a.txt"), "extra output\nline2"];"#.into(),
+                yield_ms: Some(10_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_mixed.status, CellStatus::Completed, "{r_mixed:?}");
+    let mixed_txt = match &r_mixed.items[0] {
+        OutputItem::Text { text } => text.as_str(),
+        other => panic!("expected text, got {other:?}"),
+    };
+    assert!(
+        mixed_txt.contains("a.txt") && mixed_txt.contains("\n\nextra output\nline2"),
+        "expected Lean \n\n-joined output, got: {mixed_txt}"
+    );
+    assert!(
+        !mixed_txt.trim_start().starts_with("[{"),
+        "must not fall back to JSON array: {mixed_txt}"
+    );
+
+    // 2. Long multiline strings (>160B with \n) -> \n\n-joined without JSON escaping
+    let r_multi = env
+        .hand
+        .code_mode
+        .execute(
+            Arc::new(env.hand.clone()),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: r#"
+                    const a = "alpha\n" + "x".repeat(170);
+                    const b = "beta\n" + "y".repeat(170);
+                    return [a, b];
+                "#
+                .into(),
+                yield_ms: Some(10_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_multi.status, CellStatus::Completed, "{r_multi:?}");
+    let multi_txt = match &r_multi.items[0] {
+        OutputItem::Text { text } => text.as_str(),
+        other => panic!("expected text, got {other:?}"),
+    };
+    assert!(
+        multi_txt.starts_with("alpha\n") && multi_txt.contains("\n\nbeta\n"),
+        "expected raw \n\n-joined multiline strings, got: {multi_txt}"
+    );
+    assert!(
+        !multi_txt.starts_with('['),
+        "must not JSON-escape long multiline array: {multi_txt}"
+    );
+
+    // 3. Short/plain scalar & plain-object arrays remain valid JSON arrays
+    for (code, expected) in [
+        (r#"return ["a", "b"];"#, serde_json::json!(["a", "b"])),
+        (
+            r#"return ["short\na", "short\nb"];"#,
+            serde_json::json!(["short\na", "short\nb"]),
+        ),
+        (r#"return [1, 2, 3];"#, serde_json::json!([1, 2, 3])),
+        (r#"return [{ a: 1 }];"#, serde_json::json!([{ "a": 1 }])),
+    ] {
+        let r = env
+            .hand
+            .code_mode
+            .execute(
+                Arc::new(env.hand.clone()),
+                p.clone(),
+                true,
+                ExecArgs {
+                    code: code.into(),
+                    yield_ms: Some(10_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status, CellStatus::Completed, "{code}: {r:?}");
+        let txt = match &r.items[0] {
+            OutputItem::Text { text } => text.as_str(),
+            other => panic!("expected text for {code}, got {other:?}"),
+        };
+        let parsed: serde_json::Value =
+            serde_json::from_str(txt).unwrap_or_else(|e| panic!("not JSON for {code}: {e}: {txt}"));
+        assert_eq!(parsed, expected, "{code}");
+    }
+}

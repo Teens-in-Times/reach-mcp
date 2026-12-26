@@ -53,6 +53,7 @@
   const MAX_FMT_DEPTH = 4;
   const MAX_FMT_NODES = 64;
   const MAX_TA_PREVIEW = 8;
+  const MULTILINE_SECTION_MIN_LEN = 160;
 
   function safeObjectToString(v) {
     try {
@@ -182,45 +183,54 @@
         len = 0;
       }
       if (len > 0 && len <= MAX_FMT_NODES) {
-        let allLean = true;
+        let allLeanOrStr = true;
+        let hasRich = false;
         const parts = setPrototypeOf([], null);
         for (let i = 0; i < len; i++) {
-        let hasIdx = false;
-        try {
-          hasIdx = apply(hasOwn, v, [i]);
-        } catch {
-          allLean = false;
-          break;
-        }
-        if (!hasIdx) {
-          allLean = false;
-          break;
-        }
-        let el;
-        try {
-          el = own(v, i);
-        } catch {
-          allLean = false;
-          break;
-        }
-        const elFmt = el && typeof el === "object" ? apply(weakMapGet, leanFormatters, [el]) : undefined;
-        if (typeof elFmt !== "function") {
-          allLean = false;
-          break;
-        }
-        try {
-          const lean = apply(elFmt, el, []);
-          if (typeof lean !== "string") {
-            allLean = false;
+          let hasIdx = false;
+          try {
+            hasIdx = apply(hasOwn, v, [i]);
+          } catch {
+            allLeanOrStr = false;
             break;
           }
-          parts[parts.length] = lean;
-        } catch {
-          allLean = false;
-          break;
+          if (!hasIdx) {
+            allLeanOrStr = false;
+            break;
+          }
+          let el;
+          try {
+            el = own(v, i);
+          } catch {
+            allLeanOrStr = false;
+            break;
+          }
+          if (typeof el === "string") {
+            if (!hasRich && el.length > MULTILINE_SECTION_MIN_LEN && apply(strIncludes, el, ["\n"])) {
+              hasRich = true;
+            }
+            parts[parts.length] = el;
+            continue;
+          }
+          const elFmt = el && typeof el === "object" ? apply(weakMapGet, leanFormatters, [el]) : undefined;
+          if (typeof elFmt !== "function") {
+            allLeanOrStr = false;
+            break;
+          }
+          try {
+            const lean = apply(elFmt, el, []);
+            if (typeof lean !== "string") {
+              allLeanOrStr = false;
+              break;
+            }
+            hasRich = true;
+            parts[parts.length] = lean;
+          } catch {
+            allLeanOrStr = false;
+            break;
+          }
         }
-      }
-      if (allLean) return apply(arrJoin, parts, ["\n\n"]);
+        if (allLeanOrStr && hasRich) return apply(arrJoin, parts, ["\n\n"]);
       }
     }
     try {

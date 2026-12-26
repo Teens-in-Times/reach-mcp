@@ -2232,4 +2232,51 @@ test("R6-Fix-B: URL host/protocol/hash setters and normPort NativeNumber", () =>
   assert.equal(res.portWithShadowedNumber, "8443");
 });
 
+test("formatArg lean-formats mixed [toolResult, string] and long multiline arrays while preserving JSON for plain arrays", async () => {
+  const { context, exports, emittedText } = createSandbox({
+    tools: {
+      read: async () => ({
+        kind: "text",
+        path: "src/app.ts",
+        sha256: "abcdef0123456789",
+        offset: 1,
+        end_line: 2,
+        total_lines: 2,
+        eof: true,
+        text: "1: const x = 1;\n2: export default x;",
+      }),
+    },
+    allTools: ["read"],
+  });
 
+  exports.wrapTools([]);
+  const readRes = await context.tools.read("src/app.ts");
+  const mixed = formatLean(context, emittedText, [readRes, "extra output\nline2"]);
+  assert.ok(mixed.includes("src/app.ts") && mixed.endsWith("\n\nextra output\nline2"), mixed);
+  assert.ok(!mixed.trimStart().startsWith("[{"), mixed);
+
+  const longA = "alpha\n" + "x".repeat(170);
+  const longB = "beta\n" + "y".repeat(170);
+  const multi = formatLean(context, emittedText, [longA, longB]);
+  assert.equal(multi, `${longA}\n\n${longB}`);
+
+  // Single-line long string without newline stays JSON
+  const singleLong = "z".repeat(200);
+  assert.equal(
+    formatLean(context, emittedText, [singleLong, "b"]),
+    JSON.stringify([singleLong, "b"]),
+  );
+
+  // Short/scalar/plain-object arrays remain JSON
+  assert.equal(formatLean(context, emittedText, ["a", "b"]), JSON.stringify(["a", "b"]));
+  assert.equal(
+    formatLean(context, emittedText, ["short\na", "short\nb"]),
+    JSON.stringify(["short\na", "short\nb"]),
+  );
+  assert.equal(formatLean(context, emittedText, [1, 2, 3]), JSON.stringify([1, 2, 3]));
+  assert.equal(formatLean(context, emittedText, [{ a: 1 }]), JSON.stringify([{ a: 1 }]));
+  assert.equal(
+    formatLean(context, emittedText, [readRes, { a: 1 }]),
+    JSON.stringify([readRes, { a: 1 }]),
+  );
+});

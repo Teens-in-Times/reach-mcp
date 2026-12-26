@@ -130,7 +130,20 @@ fn render_task_output(out: &mut String, res: &TaskOutput) {
 pub(super) fn render_report(r: &Report) -> String {
     let mut out = String::new();
     let status = crate::jobs::wire_status(r.tool, r.phase.status());
-    let _ = write!(out, "[{} {status} task={}", r.tool.name(), r.task_id);
+    let omit_task_id = !r.recovery_available
+        && matches!(
+            r.phase,
+            Phase::Failed { .. }
+                | Phase::Unknown { .. }
+                | Phase::Cancelled { .. }
+                | Phase::TimedOut { .. }
+                | Phase::Interrupted { .. }
+        );
+    if omit_task_id {
+        let _ = write!(out, "[{} {status}", r.tool.name());
+    } else {
+        let _ = write!(out, "[{} {status} task={}", r.tool.name(), r.task_id);
+    }
     if r.recovery_available {
         out.push_str(" recovery");
     }
@@ -210,6 +223,72 @@ mod tests {
         assert!(
             rendered.contains("[full output saved in load(\"_out_1\")]"),
             "{rendered}"
+        );
+    }
+
+    fn sample_report(phase: Phase, recovery_available: bool) -> Report {
+        Report {
+            task_id: uuid::Uuid::nil(),
+            tool: crate::operation::Kind::Edit,
+            cwd: std::path::PathBuf::from("."),
+            phase,
+            submitted_ms: 1,
+            finished_ms: Some(2),
+            recovery_available,
+            live: None,
+        }
+    }
+
+    #[test]
+    fn render_report_omits_task_id_on_non_recoverable_failure_and_keeps_when_needed() {
+        let id = uuid::Uuid::nil();
+        let err = crate::error::Failure::conflict("mismatch");
+
+        let failed_no_rec = render_report(&sample_report(
+            Phase::Failed {
+                error: err.clone(),
+                result: None,
+            },
+            false,
+        ));
+        assert!(
+            failed_no_rec.starts_with("[Edit failed]\n"),
+            "{failed_no_rec}"
+        );
+        assert!(!failed_no_rec.contains("task="), "{failed_no_rec}");
+
+        let failed_rec = render_report(&sample_report(
+            Phase::Failed {
+                error: err,
+                result: None,
+            },
+            true,
+        ));
+        assert!(
+            failed_rec.starts_with(&format!("[Edit failed task={id} recovery]\n")),
+            "{failed_rec}"
+        );
+
+        let completed = render_report(&sample_report(
+            Phase::Completed {
+                result: TaskOutput::Files(Receipt {
+                    success: true,
+                    preview: false,
+                    crash_atomic: false,
+                    files: Vec::new(),
+                    error: None,
+                    not_found: false,
+                    cwd: None,
+                }),
+            },
+            false,
+        ));
+        assert_eq!(completed, format!("[Edit completed task={id}]"));
+
+        let running = render_report(&sample_report(Phase::Running, false));
+        assert!(
+            running.starts_with(&format!("[Edit running task={id}]\n")),
+            "{running}"
         );
     }
 }

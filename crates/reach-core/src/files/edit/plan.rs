@@ -44,7 +44,7 @@ fn plan_single_file_edit(
     })?;
     let expected_sha256 = spec.expected_sha256.ok_or_else(|| {
         Failure::invalid(
-            "Read the file first in this session (then omit expected_sha256 to use the cached SHA-256), or pass expected_sha256 explicitly.",
+            "Read the file first in this session (then omit expected_sha256 to use the cached SHA-256; writes/edits auto-cache it too), or pass expected_sha256 explicitly.",
         )
     })?;
     changes::verify(expected_sha256, &before).map_err(|err| tag_err(&display_label, err, None))?;
@@ -148,7 +148,7 @@ fn plan_new_entry(
             tag_err(
                 entry_label,
                 Failure::invalid(
-                    "Read the file first in this session (then omit expected_sha256 to use the cached SHA-256), or pass expected_sha256 explicitly.",
+                    "Read the file first in this session (then omit expected_sha256 to use the cached SHA-256; writes/edits auto-cache it too), or pass expected_sha256 explicitly.",
                 ),
                 None,
             ),
