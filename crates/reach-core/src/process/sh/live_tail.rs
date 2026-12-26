@@ -3,9 +3,11 @@ use crate::{
     jobs::{clean_terminal_noise, decode_text_bytes, trim_incomplete_utf8_tail},
     util::lock_or_recover,
 };
-#[cfg(test)]
-use std::time::Duration;
-use std::{collections::VecDeque, sync::Mutex, time::Instant};
+use std::{
+    collections::VecDeque,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 const LIVE_TAIL_RING_CAP: usize = 4096;
 const IDLE_STUCK_SECS: u64 = 10;
@@ -121,7 +123,7 @@ impl LiveTailRing {
 struct LiveTailState {
     stdout: LiveTailRing,
     stderr: LiveTailRing,
-    last_output_at: Instant,
+    last_output_at: Option<Instant>,
 }
 
 /// Lightweight per-cell live output handle populated by the currently running inner `sh`.
@@ -142,15 +144,20 @@ pub struct LiveTailSnapshot {
 
 impl LiveTail {
     pub fn new() -> Self {
-        let now = Instant::now();
         Self {
-            started_at: now,
+            started_at: Instant::now(),
             state: Mutex::new(LiveTailState {
                 stdout: LiveTailRing::new(),
                 stderr: LiveTailRing::new(),
-                last_output_at: now,
+                last_output_at: None,
             }),
         }
+    }
+
+    pub fn last_output_age(&self) -> Option<Duration> {
+        lock_or_recover(&self.state)
+            .last_output_at
+            .map(|t| t.elapsed())
     }
 
     pub fn push(&self, chunk: &[u8]) {
@@ -162,7 +169,7 @@ impl LiveTail {
             return;
         }
         let mut s = lock_or_recover(&self.state);
-        s.last_output_at = Instant::now();
+        s.last_output_at = Some(Instant::now());
         if is_stderr {
             s.stderr.push(chunk);
         } else {
@@ -178,7 +185,11 @@ impl LiveTail {
         let total_bytes = s.stdout.total_bytes.saturating_add(s.stderr.total_bytes);
         let has_unread = s.stdout.total_bytes > s.stdout.read_cursor
             || s.stderr.total_bytes > s.stderr.read_cursor;
-        let idle = s.last_output_at.elapsed().as_secs();
+        let idle = s
+            .last_output_at
+            .unwrap_or(self.started_at)
+            .elapsed()
+            .as_secs();
         if has_unread {
             let cap = max_bytes.max(1);
             let out_unread = s.stdout.total_bytes.saturating_sub(s.stdout.read_cursor) as usize;
@@ -254,7 +265,7 @@ impl LiveTail {
     pub fn backdate_last_output_for_test(&self, age: Duration) {
         let mut s = lock_or_recover(&self.state);
         if let Some(earlier) = Instant::now().checked_sub(age) {
-            s.last_output_at = earlier;
+            s.last_output_at = Some(earlier);
         }
     }
 }

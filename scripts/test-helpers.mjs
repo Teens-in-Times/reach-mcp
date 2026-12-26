@@ -15,6 +15,7 @@ const MODULE_FILES = [
   "03_ergonomics.js",
   "04_async.js",
   "05_base64.js",
+  "06_stdlib.js",
 ];
 
 function loadConcatenatedHelpers() {
@@ -1739,3 +1740,490 @@ test("Workstream B regressions: tail+offset raw_text, json() hijack immunity, Te
   assert.equal(spoofResult.decoded, "ABC");
   assert.equal(spoofResult.alloced, "ABCABC");
 });
+
+test("v0.4.4 stdlib and ergonomics regressions: UNC/drive paths, URLSearchParams, URL, FileEntry.lines, ShellRes.json", async () => {
+  const { context, exports } = createSandbox({
+    tools: {
+      read: async () => ({ text: "1: alpha\n2: beta\n" }),
+      shell: async (arg) => {
+        if (arg && arg.command === "trunc") {
+          return {
+            exit_code: 0,
+            truncated: true,
+            spill_key: "spill_1",
+            stdout: '{"partial":',
+            stderr: "",
+          };
+        }
+        if (arg && arg.command === "valid_trunc") {
+          return {
+            exit_code: 0,
+            truncated: true,
+            spill_key: "spill_2",
+            stdout: '{"ok":true}',
+            stderr: "",
+          };
+        }
+        return { exit_code: 0, stdout: '{"k":1}', stderr: "" };
+      },
+    },
+    allTools: [
+      { name: "read", signature: "read(p)", description: "Read", read_only: true },
+      { name: "shell", signature: "shell(c)", description: "Shell", read_only: false },
+    ],
+  });
+  exports.wrapTools(["shell"]);
+  context.load = (key) => {
+    if (key === "spill_1") return '{"recovered":true}\n--- stderr ---\nwarning line\n';
+    if (key === "spill_2") return "NOT_JSON_AT_ALL";
+    return null;
+  };
+
+  // 1. Windows UNC paths and drive-relative paths
+  assert.equal(vm.runInContext('path.normalize("//server/share/dir/../file.txt")', context), "//server/share/file.txt");
+  assert.equal(vm.runInContext('path.isAbsolute("//server/share/dir")', context), true);
+  assert.equal(vm.runInContext('path.join("\\\\\\\\server\\\\share", "a", "b")', context), "//server/share/a/b");
+  assert.equal(vm.runInContext('path.dirname("//server/share/a/b")', context), "//server/share/a");
+  assert.equal(vm.runInContext('path.basename("//server/share/a/b")', context), "b");
+  assert.equal(vm.runInContext('path.normalize("C:foo/../bar")', context), "C:bar");
+  assert.equal(vm.runInContext('path.normalize("C:/a/../b")', context), "C:/b");
+
+  // 2. URLSearchParams iterators and getAll() return normal Arrays / iterators
+  const uspRes = vm.runInContext(
+    `(() => {
+      const p = new URLSearchParams("a=1&b=2&a=3");
+      return {
+        entries: Array.from(p.entries()),
+        spread: [...p],
+        keys: [...p.keys()],
+        values: [...p.values()],
+        mapped: p.getAll("a").map((x) => x + "!"),
+      };
+    })()`,
+    context,
+  );
+  assert.equal(JSON.stringify(uspRes.entries), JSON.stringify([["a", "1"], ["b", "2"], ["a", "3"]]));
+  assert.equal(JSON.stringify(uspRes.spread), JSON.stringify([["a", "1"], ["b", "2"], ["a", "3"]]));
+  assert.equal(JSON.stringify(uspRes.keys), JSON.stringify(["a", "b", "a"]));
+  assert.equal(JSON.stringify(uspRes.values), JSON.stringify(["1", "2", "3"]));
+  assert.equal(JSON.stringify(uspRes.mapped), JSON.stringify(["1!", "3!"]));
+
+  // 3. URL relative resolution, IPv6 validation, and search setter
+  assert.equal(vm.runInContext('new URL("b/c", "https://example.com/a/").href', context), "https://example.com/a/b/c");
+  assert.equal(vm.runInContext('new URL("../e", "https://example.com/a/d/").href', context), "https://example.com/a/e");
+  assert.equal(vm.runInContext('new URL("?q=2", "https://example.com/a/b?q=1").href', context), "https://example.com/a/b?q=2");
+  assert.equal(vm.runInContext('new URL("#h", "https://example.com/a/b?q=1").href', context), "https://example.com/a/b?q=1#h");
+  assert.throws(
+    () => vm.runInContext('new URL("http://[::1/p")', context),
+    (err) => err.name === "TypeError",
+  );
+  const urlSearchUpdated = vm.runInContext(
+    `(() => {
+      const u = new URL("https://example.com/a?x=1");
+      u.search = "?y=2&z=3";
+      return { search: u.search, href: u.href, y: u.searchParams.get("y") };
+    })()`,
+    context,
+  );
+  assert.equal(
+    JSON.stringify(urlSearchUpdated),
+    JSON.stringify({ search: "?y=2&z=3", href: "https://example.com/a?y=2&z=3", y: "2" }),
+  );
+
+  // 4. FileEntry.lines returns normal Array with map/filter/iterator
+  const readLines = await vm.runInContext(
+    `(async () => {
+      const r = await tools.read("foo.txt");
+      return {
+        isArr: r.lines instanceof Array,
+        mapped: r.lines.map((l) => l.toUpperCase()),
+        spread: [...r.lines],
+        keys: Object.keys(r),
+      };
+    })()`,
+    context,
+  );
+  assert.equal(readLines.isArr, true);
+  assert.equal(JSON.stringify(readLines.mapped), JSON.stringify(["ALPHA", "BETA"]));
+  assert.equal(JSON.stringify(readLines.spread), JSON.stringify(["alpha", "beta"]));
+  assert.equal(JSON.stringify(readLines.keys), JSON.stringify(["text"]));
+
+  // 5. ShellRes.json() tries stdout first, then falls back to spill_key with stderr stripped
+  const shellJson = await vm.runInContext(
+    `(async () => {
+      const a = await tools.shell("valid_trunc");
+      const b = await tools.shell("trunc");
+      return { a: a.json(), b: b.json() };
+    })()`,
+    context,
+  );
+  assert.equal(JSON.stringify(shellJson.a), JSON.stringify({ ok: true }));
+  assert.equal(JSON.stringify(shellJson.b), JSON.stringify({ recovered: true }));
+});
+
+test("v0.4.4 R2 regressions: URL relPath/file/empty, URLSearchParams forEach/sort/size, ShellRes.json lastIndexOf, tools.SH", async () => {
+  const { context, exports } = createSandbox({
+    tools: {
+      shell: async () => ({
+        exit_code: 0,
+        truncated: true,
+        spill_key: "sp_multi",
+        stdout: '{"msg":"hi\\n--- stderr ---\\n',
+        stderr: "",
+      }),
+    },
+    allTools: [
+      { name: "shell", signature: "shell(c)", description: "Shell", read_only: false },
+    ],
+  });
+  exports.wrapTools(["shell"]);
+  context.load = () => '{"msg":"hi\\n--- stderr ---\\ninner"}\n--- stderr ---\ntrailing warning\n';
+
+  // 1. Relative URL query/hash/file/empty
+  assert.equal(
+    vm.runInContext('new URL("p?q=1/../../x", "https://example.com/a/b").href', context),
+    "https://example.com/a/p?q=1%2F..%2F..%2Fx",
+  );
+  assert.equal(
+    vm.runInContext('new URL("p?q=1/../../x", "https://example.com/a/b").searchParams.get("q")', context),
+    "1/../../x",
+  );
+  assert.equal(
+    vm.runInContext('new URL("page#a/../b", "https://example.com/a/b").href', context),
+    "https://example.com/a/page#a/../b",
+  );
+  assert.equal(
+    vm.runInContext('new URL("foo", "file:///a/b").href', context),
+    "file:///a/foo",
+  );
+  assert.equal(
+    vm.runInContext('new URL("/x", "file:///a/b").href', context),
+    "file:///x",
+  );
+  assert.equal(
+    vm.runInContext('new URL("", "https://example.com/a/b?q=1#frag").href', context),
+    "https://example.com/a/b?q=1",
+  );
+
+  // 2. URLSearchParams forEach, sort (stable), size
+  const usp = vm.runInContext(
+    `(() => {
+      const p = new URLSearchParams("z=1&a=2&m=3&a=4");
+      const seen = [];
+      const ctx = { tag: "t" };
+      p.forEach(function (v, k, self) {
+        seen.push(this.tag + ":" + k + "=" + v + ":" + (self === p));
+      }, ctx);
+      p.sort();
+      return {
+        size: p.size,
+        seen,
+        sorted: p.toString(),
+      };
+    })()`,
+    context,
+  );
+  assert.equal(usp.size, 4);
+  assert.equal(
+    JSON.stringify(usp.seen),
+    JSON.stringify(["t:z=1:true", "t:a=2:true", "t:m=3:true", "t:a=4:true"]),
+  );
+  assert.equal(usp.sorted, "a=2&a=4&m=3&z=1");
+
+  // 3. ShellRes.json() uses lastIndexOf for stderr marker & tools.SH is case-insensitive
+  const shRes = await vm.runInContext(
+    `(async () => {
+      const a = await tools.SH("cmd");
+      const b = await tools.Sh("cmd");
+      return { a: a.json(), b: b.json(), same: tools.sh === tools.SH };
+    })()`,
+    context,
+  );
+  assert.equal(shRes.same, true);
+  assert.equal(JSON.stringify(shRes.a), JSON.stringify({ msg: "hi\n--- stderr ---\ninner" }));
+  assert.equal(JSON.stringify(shRes.b), JSON.stringify({ msg: "hi\n--- stderr ---\ninner" }));
+});
+
+test("v0.4.4 R4 regressions: URL pure-POSIX //a/../b normalize and dynamic port/hostname/host", () => {
+  const { context } = createSandbox();
+
+  // 1. Leading // dot-segment normalization (must not trigger UNC path parsing)
+  assert.equal(vm.runInContext('new URL("http://example.com//a/../b").href', context), "http://example.com//b");
+  assert.equal(vm.runInContext('new URL("/a/../b", "https://example.com/x/y").href', context), "https://example.com/b");
+  assert.equal(vm.runInContext('new URL("file:///a/../b").href', context), "file:///b");
+
+  // 2. Dynamic port / hostname / host accessors
+  const res = vm.runInContext(
+    `(() => {
+      const u = new URL("https://example.com:8443/a");
+      u.port = "";
+      const afterClear = { port: u.port, host: u.host, href: u.href };
+      u.port = "8080";
+      const after8080 = { port: u.port, host: u.host, href: u.href };
+      u.port = "443";
+      const afterDefault = { port: u.port, host: u.host, href: u.href };
+      u.hostname = "api.example.com";
+      u.port = "9000";
+      const afterHostname = { hostname: u.hostname, host: u.host, href: u.href };
+      u.host = "[::1]:443";
+      const afterIpv6Default = { hostname: u.hostname, port: u.port, host: u.host, href: u.href };
+      return { afterClear, after8080, afterDefault, afterHostname, afterIpv6Default };
+    })()`,
+    context,
+  );
+  assert.equal(JSON.stringify(res.afterClear), JSON.stringify({ port: "", host: "example.com", href: "https://example.com/a" }));
+  assert.equal(JSON.stringify(res.after8080), JSON.stringify({ port: "8080", host: "example.com:8080", href: "https://example.com:8080/a" }));
+  assert.equal(JSON.stringify(res.afterDefault), JSON.stringify({ port: "", host: "example.com", href: "https://example.com/a" }));
+  assert.equal(JSON.stringify(res.afterHostname), JSON.stringify({ hostname: "api.example.com", host: "api.example.com:9000", href: "https://api.example.com:9000/a" }));
+  assert.equal(JSON.stringify(res.afterIpv6Default), JSON.stringify({ hostname: "[::1]", port: "", host: "[::1]", href: "https://[::1]/a" }));
+});
+
+
+test("R3 URL dot-segments, userinfo, default ports, and ShellRes.json stderr marker", async () => {
+  const { context, exports } = createSandbox({
+    tools: {
+      shell: async () => ({
+        exit_code: 0,
+        stdout: "",
+        stderr: "warn\n--- stderr ---\nmore",
+        truncated: true,
+        spill_key: "_out_r3",
+      }),
+    },
+    allTools: [{ name: "shell", description: "run", signature: "shell(cmd)", read_only: false }],
+  });
+  exports.wrapTools([]);
+  context.load = (k) => {
+    if (k === "_out_r3") {
+      return '{"ok":true}\n--- stderr ---\nwarn\n--- stderr ---\nmore';
+    }
+    return undefined;
+  };
+  const urls = vm.runInContext(
+    `({
+      rootRel: new URL("/a/../b", "https://example.com/x/y").href,
+      absDot: new URL("https://example.com/a/../b").href,
+      absTrail: new URL("https://example.com/a/b/..").href,
+      userinfoHref: new URL("foo", "https://user:pass@example.com/a/b").href,
+      userinfoOrigin: new URL("foo", "https://user:pass@example.com/a/b").origin,
+      httpsPortHref: new URL("https://example.com:443/a").href,
+      httpsPort: new URL("https://example.com:443/a").port,
+      httpPortHref: new URL("http://example.com:80/a").href,
+      httpPort: new URL("http://example.com:80/a").port,
+    })`,
+    context,
+  );
+  assert.equal(urls.rootRel, "https://example.com/b");
+  assert.equal(urls.absDot, "https://example.com/b");
+  assert.equal(urls.absTrail, "https://example.com/a/");
+  assert.equal(urls.userinfoHref, "https://user:pass@example.com/a/foo");
+  assert.equal(urls.userinfoOrigin, "https://example.com");
+  assert.equal(urls.httpsPortHref, "https://example.com/a");
+  assert.equal(urls.httpsPort, "");
+  assert.equal(urls.httpPortHref, "http://example.com/a");
+  assert.equal(urls.httpPort, "");
+
+  const shJson = await vm.runInContext(
+    `(async () => (await tools.shell("cmd")).json())()`,
+    context,
+  );
+  assert.equal(JSON.stringify(shJson), JSON.stringify({ ok: true }));
+});
+
+test("v0.4.4 R5 regressions: URL port/hostname/origin/pathname/href, URLSearchParams has/delete value, file:// drive, and ok getter", async () => {
+  const { context, exports } = createSandbox({
+    tools: {
+      write: async (a) => (a.fail ? { success: false, path: "x" } : { success: true, path: "x" }),
+    },
+    allTools: [{ name: "write", description: "write", signature: "write(a)", read_only: false }],
+  });
+  exports.wrapTools([]);
+
+  const res = vm.runInContext(
+    `(() => {
+      const u = new URL("https://example.com:8443/x");
+      u.port = "abc";
+      const afterAbc = u.port;
+      u.port = "65536";
+      const afterOver = u.port;
+      u.port = "-1";
+      const afterNeg = u.port;
+      u.port = "8080foo";
+      const afterJunk = u.port;
+      u.port = "000";
+      const afterZeros = u.port;
+      u.port = "00443";
+      const afterDefPadded = u.port;
+      u.hostname = "evil.com:9090";
+      u.hostname = "evil.com/path";
+      const afterBadHost = u.hostname;
+      u.hostname = "[::1]";
+      u.port = "9000";
+      const ipv6Origin = u.origin;
+      u.pathname = "foo";
+      const pathNoSlash = u.href;
+      u.pathname = "/a/../b";
+      const pathNorm = u.pathname;
+      u.href = "ws://other.test:80/sock?k=1#h";
+      const afterHref = {
+        protocol: u.protocol,
+        hostname: u.hostname,
+        port: u.port,
+        host: u.host,
+        origin: u.origin,
+        pathname: u.pathname,
+        search: u.search,
+        hash: u.hash,
+        href: u.href,
+      };
+      const fileWin = new URL("file://C:/a/../b");
+      const usp = new URLSearchParams("a=1&a=2&b=3");
+      const hasA1 = usp.has("a", "1");
+      const hasA3 = usp.has("a", "3");
+      const hasA = usp.has("a");
+      usp.delete("a", "1");
+      const afterDelA1 = usp.toString();
+      usp.delete("a");
+      const afterDelA = usp.toString();
+      return {
+        afterAbc,
+        afterOver,
+        afterNeg,
+        afterJunk,
+        afterZeros,
+        afterDefPadded,
+        afterBadHost,
+        ipv6Origin,
+        pathNoSlash,
+        pathNorm,
+        afterHref,
+        fileWin: { href: fileWin.href, host: fileWin.host, pathname: fileWin.pathname, origin: fileWin.origin },
+        hasA1,
+        hasA3,
+        hasA,
+        afterDelA1,
+        afterDelA,
+      };
+    })()`,
+    context,
+  );
+  assert.equal(res.afterAbc, "8443");
+  assert.equal(res.afterOver, "8443");
+  assert.equal(res.afterNeg, "8443");
+  assert.equal(res.afterJunk, "8443");
+  assert.equal(res.afterZeros, "0");
+  assert.equal(res.afterDefPadded, "");
+  assert.equal(res.afterBadHost, "example.com");
+  assert.equal(res.ipv6Origin, "https://[::1]:9000");
+  assert.equal(res.pathNoSlash, "https://[::1]:9000/foo");
+  assert.equal(res.pathNorm, "/b");
+  assert.equal(
+    JSON.stringify(res.afterHref),
+    JSON.stringify({
+      protocol: "ws:",
+      hostname: "other.test",
+      port: "",
+      host: "other.test",
+      origin: "ws://other.test",
+      pathname: "/sock",
+      search: "?k=1",
+      hash: "#h",
+      href: "ws://other.test/sock?k=1#h",
+    }),
+  );
+  assert.equal(
+    JSON.stringify(res.fileWin),
+    JSON.stringify({ href: "file:///C:/b", host: "", pathname: "/C:/b", origin: "null" }),
+  );
+  assert.equal(res.hasA1, true);
+  assert.equal(res.hasA3, false);
+  assert.equal(res.hasA, true);
+  assert.equal(res.afterDelA1, "a=2&b=3");
+  assert.equal(res.afterDelA, "b=3");
+
+  const mutRes = await vm.runInContext(
+    `(async () => ({
+      bad: (await tools.write({ fail: true })).ok,
+      good: (await tools.write({ fail: false })).ok,
+    }))()`,
+    context,
+  );
+  assert.equal(mutRes.bad, false);
+  assert.equal(mutRes.good, true);
+});
+
+test("R6-Fix-B: URL host/protocol/hash setters and normPort NativeNumber", () => {
+  const { context } = createSandbox();
+  const res = vm.runInContext(
+    `(() => {
+      const h1 = new URL("https://example.com:8080/a");
+      h1.host = "other.com";
+      const h2 = new URL("https://example.com:8080/a");
+      h2.host = "bad/host:9000";
+      const h3 = new URL("https://example.com:8080/a");
+      h3.host = "other.com:443";
+
+      const p1 = new URL("https://example.com:80/a");
+      p1.protocol = "http:";
+      const p2 = new URL("http://example.com:443/a");
+      p2.protocol = "HTTPS";
+      p2.protocol = "not a scheme";
+
+      const uHash = new URL("https://example.com/a");
+      uHash.hash = "sec";
+      const hashAfterSec = { hash: uHash.hash, href: uHash.href };
+      uHash.hash = "#top";
+      const hashAfterTop = { hash: uHash.hash, href: uHash.href };
+      uHash.hash = "";
+      const hashAfterClear = { hash: uHash.hash, href: uHash.href };
+
+      const origNumber = globalThis.Number;
+      globalThis.Number = () => 9999;
+      let portWithShadowedNumber;
+      try {
+        const up = new URL("https://example.com/a");
+        up.port = "8443";
+        portWithShadowedNumber = up.port;
+      } finally {
+        globalThis.Number = origNumber;
+      }
+
+      const h4 = new URL("https://a.com:8080/x");
+      h4.host = "b.com:";
+      const h5 = new URL("https://[::1]:8080/x");
+      h5.host = "[::2]:";
+      uHash.hash = "#";
+      const hashAfterBare = { hash: uHash.hash, href: uHash.href };
+
+      return {
+        h1: { host: h1.host, port: h1.port, href: h1.href },
+        h2: { host: h2.host, port: h2.port, href: h2.href },
+        h3: { host: h3.host, port: h3.port, href: h3.href },
+        h4: { host: h4.host, port: h4.port, href: h4.href },
+        h5: { host: h5.host, port: h5.port, href: h5.href },
+        p1: { protocol: p1.protocol, port: p1.port, href: p1.href },
+        p2: { protocol: p2.protocol, port: p2.port, href: p2.href },
+        hashAfterSec,
+        hashAfterTop,
+        hashAfterClear,
+        hashAfterBare,
+        portWithShadowedNumber,
+      };
+    })()`,
+    context,
+  );
+  assert.equal(JSON.stringify(res.h1), JSON.stringify({ host: "other.com:8080", port: "8080", href: "https://other.com:8080/a" }));
+  assert.equal(JSON.stringify(res.h2), JSON.stringify({ host: "example.com:8080", port: "8080", href: "https://example.com:8080/a" }));
+  assert.equal(JSON.stringify(res.h3), JSON.stringify({ host: "other.com", port: "", href: "https://other.com/a" }));
+  assert.equal(JSON.stringify(res.h4), JSON.stringify({ host: "b.com:8080", port: "8080", href: "https://b.com:8080/x" }));
+  assert.equal(JSON.stringify(res.h5), JSON.stringify({ host: "[::2]:8080", port: "8080", href: "https://[::2]:8080/x" }));
+  assert.equal(JSON.stringify(res.p1), JSON.stringify({ protocol: "http:", port: "", href: "http://example.com/a" }));
+  assert.equal(JSON.stringify(res.p2), JSON.stringify({ protocol: "https:", port: "", href: "https://example.com/a" }));
+  assert.equal(JSON.stringify(res.hashAfterSec), JSON.stringify({ hash: "#sec", href: "https://example.com/a#sec" }));
+  assert.equal(JSON.stringify(res.hashAfterTop), JSON.stringify({ hash: "#top", href: "https://example.com/a#top" }));
+  assert.equal(JSON.stringify(res.hashAfterClear), JSON.stringify({ hash: "", href: "https://example.com/a" }));
+  assert.equal(JSON.stringify(res.hashAfterBare), JSON.stringify({ hash: "", href: "https://example.com/a" }));
+  assert.equal(res.portWithShadowedNumber, "8443");
+});
+
+

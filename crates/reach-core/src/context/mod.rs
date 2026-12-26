@@ -293,6 +293,29 @@ pub fn diagnose_shell_error(
         }
     }
 
+    // 5. PowerShell quoting / ParserError on inline script commands (`python -c`, `node -e`, nested quotes).
+    let ps_parse_err = stderr.contains("ParserError")
+        || stderr_lower.contains("missing closing")
+        || stderr_lower.contains("terminator expected at end of string")
+        || stderr_lower.contains("unexpected token");
+    if !matches!(shell, Some(crate::ShellKind::Bash | crate::ShellKind::Cmd)) && ps_parse_err {
+        let cmd_l = command.unwrap_or("").to_ascii_lowercase();
+        let has_inline_interpreter = cmd_l.contains("python -c")
+            || cmd_l.contains("python3 -c")
+            || cmd_l.contains("py -c")
+            || cmd_l.contains("node -e")
+            || cmd_l.contains("node --eval")
+            || cmd_l.contains("\\\"")
+            || cmd_l.contains("'\"")
+            || cmd_l.contains("\"'");
+        if is_ps_shell || has_inline_interpreter {
+            return Some(
+                "PowerShell quoting/ParserError detected; pass argv: [\"python\", \"-c\", \"...\"] (or [\"node\", \"-e\", \"...\"]) to bypass shell quoting."
+                    .to_owned(),
+            );
+        }
+    }
+
     None
 }
 
@@ -344,7 +367,7 @@ fn collect_candidate_locations(
     locations
 }
 
-fn load_snippet_source(canon: &Path) -> Option<(String, String)> {
+fn load_snippet_source(canon: &Path) -> Option<(String, String, String)> {
     let meta = std::fs::metadata(canon).ok()?;
     if !meta.is_file() || meta.len() > MAX_SNIPPET_FILE_BYTES {
         return None;
@@ -354,7 +377,7 @@ fn load_snippet_source(canon: &Path) -> Option<(String, String)> {
     let body = text.strip_prefix('\u{feff}').unwrap_or(text).to_owned();
     let full_hash = files::hash(&bytes);
     let short = changes::wire_hash(&full_hash).to_owned();
-    Some((body, short))
+    Some((body, short, full_hash))
 }
 
 fn format_snippet_window(body: &str, line: usize) -> Option<(usize, String)> {
@@ -378,6 +401,7 @@ fn format_snippet_window(body: &str, line: usize) -> Option<(usize, String)> {
 /// Extract up to 3 bounded, policy-checked source snippets referenced by a failed command's
 /// stderr/stdout. Strictly enforces `policy.check` (granted roots & protected paths) and caps
 /// per-file reads to 2 MiB.
+#[cfg(test)]
 pub fn extract_error_context(
     cwd: &Path,
     policy: &Policy,
@@ -386,11 +410,26 @@ pub fn extract_error_context(
     stdout_tail: Option<&str>,
     stderr_tail: Option<&str>,
 ) -> Vec<ErrorSnippet> {
+    extract_error_context_with_hashes(cwd, policy, stdout, stderr, stdout_tail, stderr_tail).0
+}
+
+/// Same as `extract_error_context`, also returning `(canonical_path, full_sha256)` for each
+/// emitted snippet so callers can auto-seed `SnapshotCache` OCC without a follow-up `Read`.
+pub fn extract_error_context_with_hashes(
+    cwd: &Path,
+    policy: &Policy,
+    stdout: &str,
+    stderr: &str,
+    stdout_tail: Option<&str>,
+    stderr_tail: Option<&str>,
+) -> (Vec<ErrorSnippet>, Vec<(PathBuf, String)>) {
     let locations = collect_candidate_locations(stdout, stderr, stdout_tail, stderr_tail);
 
     let mut out = Vec::new();
+    let mut observed: Vec<(PathBuf, String)> = Vec::new();
+    let mut seen_observed: HashSet<PathBuf> = HashSet::new();
     let mut seen_canon: HashSet<(PathBuf, usize)> = HashSet::new();
-    let mut file_cache: HashMap<PathBuf, Option<(String, String)>> = HashMap::new();
+    let mut file_cache: HashMap<PathBuf, Option<(String, String, String)>> = HashMap::new();
     let mut used_bytes = 0usize;
     let canon_cwd = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
 
@@ -408,7 +447,7 @@ pub fn extract_error_context(
         let cached = file_cache
             .entry(canon.clone())
             .or_insert_with(|| load_snippet_source(&canon));
-        let Some((body, short)) = cached.as_ref() else {
+        let Some((body, short, full_hash)) = cached.as_ref() else {
             continue;
         };
         let Some((start_line, mut snippet)) = format_snippet_window(body, line) else {
@@ -426,6 +465,9 @@ pub fn extract_error_context(
             continue;
         }
         used_bytes += entry_cost;
+        if seen_observed.insert(canon.clone()) {
+            observed.push((canon, full_hash.clone()));
+        }
         out.push(ErrorSnippet {
             path: path_wire,
             sha256: short.clone(),
@@ -434,7 +476,7 @@ pub fn extract_error_context(
             snippet,
         });
     }
-    out
+    (out, observed)
 }
 
 fn json_escaped_len(s: &str) -> usize {

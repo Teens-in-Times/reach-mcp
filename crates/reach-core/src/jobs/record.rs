@@ -145,6 +145,8 @@ pub struct Record {
     /// cleanly reclaimed from disk and memory once expired so the ledger never bricks at 10,000.
     #[serde(default = "default_true")]
     pub caller_id: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell_id: Option<String>,
 }
 
 /// Live non-persisted progress tail attached when returning a `running` Shell report.
@@ -249,6 +251,7 @@ impl ExpiredTombstone {
             finished_ms: self.finished_ms,
             fingerprint: self.fingerprint.clone(),
             caller_id: true,
+            cell_id: None,
         }
     }
     pub(super) fn summary(&self, id: Uuid) -> Summary {

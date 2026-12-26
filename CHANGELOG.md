@@ -2,6 +2,32 @@
 
 All notable changes to Reach are documented in this file.
 
+## [0.4.4] - 2026-12-27
+
+### AI Ergonomics, Short IDs & Deterministic Recovery
+- **Global `6-hex` short IDs & owner-scoped prefix matching (WS-1)**:
+  - Shortened `cell_id` (`c_<6hex>`), `draft_id` (`ed_<6hex>`), and wire `proc_id` (`p_<6hex>`) with pool-level collision probing; internal terminal UUIDs remain 128-bit on disk while `proc_read`, `proc_send`, `Wait`, `Cancel`, `info`, and Admin API accept `p_<4..32hex>` prefixes strictly scoped to `owner == principal.id` (cross-tenant uniformly returns `NotFound`).
+  - `tools.edit({ patch })` auto-binds when `draft_id` is omitted or `"last"` and the principal owns exactly one active draft.
+  - `recover({ id })` accepts `6..=32` hex prefixes scoped to the caller's own recoverable commits.
+- **Multi-statement REPL tail-expression implicit `return` (WS-2)**:
+  - Extended `code_mode` lexical wrapper (`js_wrap_tail.rs`) so multi-statement scripts ending in a bare expression automatically return its value without shifting syntax-error line/column mappings.
+- **Zero-error 1:1 tool aliases, non-enumerable getters & V8 micro-stdlib (WS-3)**:
+  - Unambiguous 1:1 `TOOL_ALIASES` (e.g. `read_file`/`cat`, `bash`/`exec`, `rg`/`search`, `find`, `mv`, `rm`, `patch`) transparently forward to enabled tools.
+  - Added non-enumerable `FileEntry.content`/`.lines`, `ShellRes.exitCode`/`.code`/`.json()`, and `.ok` across tool results.
+  - Added frozen V8 micro-stdlib (`06_stdlib.js`): `path`, `sleep(ms)`, `URL`, `URLSearchParams`, read-only `process`, and soft-landing `require(id)`.
+- **Generic `camelCase -> snake_case` & cross-framework parameter normalization (WS-4)**:
+  - Fixed `Glob` `dir`/`directory`/`root` -> `path`; added top-level & nested `camelCase -> snake_case` normalization, `Grep` `ignore_case`/`context_lines`/`type` language shorthands, `Edit` `target`/`search`/`replacement`/`replace`, and `Read` `num_lines`/`count`.
+- **Shell JSON passthrough, pure stdout spill, OCC seeding & PowerShell/port diagnostics (WS-5)**:
+  - Pure `stdout` spill when `stderr <= 64 KiB`; up to `512 KiB` valid JSON `stdout` inline passthrough; `error_context` auto-seeds `SnapshotCache` OCC for readable files.
+  - PowerShell strips unambiguous leading POSIX `VAR=val` prefixes into `env` (explicit `env` wins) and diagnoses `ParserError` quoting traps; `EADDRINUSE` lists active owned `p_<6hex>` processes.
+- **Edit line-number self-healing, >400-line symbol map & Grep `def` hoisting (WS-6)**:
+  - Tier-4 `line_number_stripped` unique match within `±50` lines when `old_string` copies `N: ` prefixes from `read()`; first-read `next_symbols` expanded to up to 24 entries (`<= 800 B`) for `>400`-line files; passive Grep enclosing symbols mark `def <kind> ...` and stable-hoist definitions first.
+- **Activity-driven `+15s` sync grace & outer `Wait({ wait_for })` (WS-7)**:
+  - Default-yield cells with active `LiveTail` (`idle_ms < 2000`) on keepalive-safe requests receive a single `+15s` sync grace (15s -> 30s); outer `Wait` forwards `wait_for` for `p_*`.
+- **Cell-grouped Journal rollback & Control Center one-click Undo (WS-8)**:
+  - Associated `cell_id` with file-mutation tasks so `recover({ last: true, restore: true })` atomically rolls back all commits in the latest cell in reverse order with strict OCC drift checks.
+  - Added loopback Admin API (`GET /api/journal/recent`, `POST /api/journal/rollback`) and Control Center Runtime tab card ("最近文件变更 / 一键回退").
+
 ## [0.4.3] - 2026-12-27
 
 ### Added

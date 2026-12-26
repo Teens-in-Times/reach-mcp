@@ -126,7 +126,7 @@ impl Terminals {
                 "`close: true` cannot be combined with `text`, `key`, `ctrl`, `alt`, `eof`, `resize`, `paste`, `view`, `encoding`, `wait_for`, `wait_ms`, `settle_ms`, or `input_id`",
             ));
         }
-        let tid = parse_proc_or_uuid(&a.id).ok_or_else(unavailable)?;
+        let tid = self.resolve_owned(owner, &a.id)?;
         let rec = match self.lookup_for_close(owner, tid)? {
             CloseTarget::Tombstone(rec) => *rec,
             CloseTarget::Session(s) => tokio::task::spawn_blocking(move || -> Record {

@@ -134,8 +134,14 @@ pub(super) async fn close_terminal(
     State(admin): State<Admin>,
     Path(id): Path<String>,
 ) -> ApiResult {
-    let id = crate::types::parse_proc_or_uuid(&id)
-        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "Invalid terminal ID"))?;
+    let id = admin.hand.terminals.resolve_admin(&id).map_err(|e| {
+        let status = if e.code == crate::error::Code::NotFound {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        fail(status, &e.message)
+    })?;
     let terminals = admin.hand.terminals.clone();
     let rec = tokio::task::spawn_blocking(move || terminals.admin_close(id))
         .await

@@ -11,6 +11,7 @@
 mod actor;
 mod backend;
 pub(crate) mod common;
+mod control;
 mod finished;
 mod host_bridge;
 mod js;
@@ -54,11 +55,7 @@ pub use types::{
 };
 pub use worker::{WORKER_ARG, run_worker};
 
-use actor::{
-    CellActorArgs,
-    payload::{items_byte_len, prepare_delivery_snapshot},
-    run_cell_actor,
-};
+use actor::{CellActorArgs, run_cell_actor};
 use backend::RuntimeBackend;
 use finished::{FINISHED_CELL_TTL, FinishedCellRegistry};
 #[cfg(test)]
@@ -303,6 +300,18 @@ impl CodeMode {
         read_only: bool,
         args: ExecArgs,
     ) -> Result<CellOutput> {
+        self.execute_with_grace(hand, principal, read_only, args, true)
+            .await
+    }
+
+    pub async fn execute_with_grace(
+        &self,
+        hand: Arc<dyn CodeModeHost>,
+        principal: Principal,
+        read_only: bool,
+        args: ExecArgs,
+        allow_sync_grace: bool,
+    ) -> Result<CellOutput> {
         if args.code.len() > common::MAX_INPUT_TOTAL_BYTES {
             return Err(Failure::invalid(format!(
                 "`code` exceeds {}-byte limit",
@@ -359,14 +368,30 @@ impl CodeMode {
         let allowed_mask = cached.allowed_mask;
         let store_key = principal.credential_id.clone();
 
-        // Unified v2.0 ID space: `c_<hex>` for cells, `p_<uuid>` for persistent procs.
-        let cell_id = format!("c_{}", &Uuid::new_v4().simple().to_string()[..12]);
         let (req_tx, req_rx) = tokio_mpsc::unbounded_channel();
         let started_at = tokio::time::Instant::now();
         let cell_status = Arc::new(AtomicU8::new(0));
-        {
+        let mut req_tx = Some(req_tx);
+        let mut cell_id = String::new();
+        for attempt in 0..=64 {
+            let cand = if attempt < 64 {
+                format!("c_{}", &Uuid::new_v4().simple().to_string()[..6])
+            } else {
+                format!("c_{}", &Uuid::new_v4().simple().to_string()[..12])
+            };
+            if attempt < 64
+                && (lock_or_recover(&self.finished_cells).contains_id(&cand)
+                    || lock_or_recover(&self.recent_closed)
+                        .iter()
+                        .any(|(_, s)| s.id == cand))
+            {
+                continue;
+            }
             let mut cells = lock_or_recover(&self.cells);
             cells.retain(|_, h| !h.req_tx.is_closed());
+            if attempt < 64 && cells.contains_key(&cand) {
+                continue;
+            }
             if cells.len() >= MAX_ACTIVE_CELLS_GLOBAL {
                 return Err(Failure::new(
                     Code::CapacityExceeded,
@@ -387,15 +412,19 @@ impl CodeMode {
                     "Call Cancel({ id }) on finished or unneeded cells.",
                 ));
             }
-            cells.insert(
-                cell_id.clone(),
-                CellHandle {
-                    owner: principal.credential_id.clone(),
-                    started_at,
-                    status: Arc::clone(&cell_status),
-                    req_tx,
-                },
-            );
+            if let Some(tx) = req_tx.take() {
+                cell_id = cand;
+                cells.insert(
+                    cell_id.clone(),
+                    CellHandle {
+                        owner: principal.credential_id.clone(),
+                        started_at,
+                        status: Arc::clone(&cell_status),
+                        req_tx: tx,
+                    },
+                );
+            }
+            break;
         }
         // Roll back the `cells` entry if `execute` is cancelled, returns early, or panics
         // before ownership is handed off to `run_cell_actor`.
@@ -443,10 +472,15 @@ impl CodeMode {
 
         let (reply_tx, reply_rx) = oneshot::channel();
         let now = tokio::time::Instant::now();
+        let sync_grace_remaining = (allow_sync_grace
+            && args.yield_ms.is_none()
+            && parsed.yield_time_ms == schema::DEFAULT_YIELD_TIME_MS)
+            .then_some(Duration::from_secs(15));
         let initial_observer = PendingObserver {
             deadline: now + Duration::from_millis(parsed.yield_time_ms),
             started: now,
             max_tokens: parsed.max_output_tokens,
+            sync_grace_remaining,
             reply: reply_tx,
         };
         let cell_lifetime = self.cell_lifetime();
@@ -516,160 +550,6 @@ impl CodeMode {
             .ok_or_else(|| Failure::invalid("Wait on cell requires `id`"))?;
         self.wait_cell(principal, cell_id, args.wait_ms, args.max_output_tokens)
             .await
-    }
-
-    fn consume_finished_cell(
-        &self,
-        principal: &Principal,
-        cell_id: &str,
-        max_tokens: usize,
-    ) -> Result<CellOutput> {
-        let ttl = self.finished_cell_ttl();
-        let fc = {
-            let mut reg = lock_or_recover(&self.finished_cells);
-            reg.take_owned(
-                &principal.credential_id,
-                cell_id,
-                tokio::time::Instant::now(),
-                ttl,
-            )
-        }
-        .ok_or_else(|| cell_missing(cell_id))?;
-        let (items, truncated, pending_spill, _) =
-            prepare_delivery_snapshot(&self.stores, &fc.owner, fc.raw, max_tokens);
-        let bytes = items_byte_len(&items);
-        if let Some(ref audit) = fc.audit {
-            if pending_spill.is_some() {
-                audit.telemetry().record_spill_to_store();
-            }
-            audit.telemetry().record_cell_output_bytes(bytes as u64);
-        }
-        Ok(CellOutput {
-            cell_id: fc.cell_id,
-            status: fc.status,
-            wall_time_ms: 0,
-            items,
-            error: fc.error,
-            truncated,
-            already_finished: false,
-            live_tail: None,
-        })
-    }
-
-    pub async fn wait_cell(
-        &self,
-        principal: &Principal,
-        cell_id: &str,
-        wait_ms: Option<u64>,
-        max_output_tokens: Option<usize>,
-    ) -> Result<CellOutput> {
-        let effective_default =
-            principal.effective_max_output_tokens(self.default_max_output_tokens);
-        let max_tokens = principal
-            .cap_explicit_max_output_tokens(max_output_tokens)
-            .unwrap_or(effective_default)
-            .clamp(schema::MIN_MAX_OUTPUT_TOKENS, schema::MAX_MAX_OUTPUT_TOKENS);
-        let yield_ms = wait_ms
-            .map(|n| if n > 0 { n.max(250) } else { 0 })
-            .unwrap_or(DEFAULT_YIELD_TIME_MS)
-            .min(schema::MAX_YIELD_TIME_MS);
-        if let Ok(req_tx) = self.lookup_owned_cell(principal, cell_id) {
-            let (reply_tx, reply_rx) = oneshot::channel();
-            if req_tx
-                .send(ActorRequest::Observe {
-                    yield_time: Duration::from_millis(yield_ms),
-                    max_tokens,
-                    reply: reply_tx,
-                })
-                .is_ok()
-                && let Ok(out) = reply_rx.await
-            {
-                return Ok(out);
-            }
-        }
-        match self.consume_finished_cell(principal, cell_id, max_tokens) {
-            Ok(out) => return Ok(out),
-            Err(e) if e.code == Code::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        self.lookup_recent_closed(principal, cell_id)
-            .ok_or_else(|| cell_missing(cell_id))
-    }
-
-    fn lookup_recent_closed(&self, principal: &Principal, cell_id: &str) -> Option<CellOutput> {
-        let closed = lock_or_recover(&self.recent_closed);
-        closed
-            .iter()
-            .rev()
-            .find(|(owner, s)| owner == &principal.credential_id && s.id == cell_id)
-            .map(|(_, summary)| {
-                let text = match summary.error_summary.as_deref() {
-                    Some(err_s) => {
-                        format!("Output was already consumed or expired (last error: {err_s}).")
-                    }
-                    None => "Output was already consumed or expired from the retention buffer."
-                        .to_string(),
-                };
-                CellOutput {
-                    cell_id: summary.id.clone(),
-                    status: summary.status,
-                    wall_time_ms: summary.wall_time_ms,
-                    items: vec![common::OutputItem::Text { text }],
-                    error: None,
-                    truncated: false,
-                    already_finished: true,
-                    live_tail: None,
-                }
-            })
-    }
-
-    /// Terminate an active yielded cell and cancel its pending nested tasks, strictly verifying
-    /// principal ownership with a uniform error hint.
-    pub async fn cancel_cell(&self, principal: &Principal, cell_id: &str) -> Result<CellOutput> {
-        let max_tokens = principal.effective_max_output_tokens(self.default_max_output_tokens);
-        if let Ok(req_tx) = self.lookup_owned_cell(principal, cell_id) {
-            let (reply_tx, reply_rx) = oneshot::channel();
-            if req_tx
-                .send(ActorRequest::Terminate {
-                    max_tokens,
-                    reply: Some(reply_tx),
-                })
-                .is_ok()
-                && let Ok(out) = reply_rx.await
-            {
-                return Ok(out);
-            }
-        }
-        match self.consume_finished_cell(principal, cell_id, max_tokens) {
-            Ok(mut out) => {
-                out.already_finished = true;
-                return Ok(out);
-            }
-            Err(e) if e.code == Code::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        self.lookup_recent_closed(principal, cell_id)
-            .ok_or_else(|| cell_missing(cell_id))
-    }
-
-    pub(super) fn is_read_only_op(&self, op_name: &str) -> bool {
-        self.all_specs
-            .iter()
-            .find(|s| s.op_name == op_name)
-            .is_some_and(|s| s.read_only)
-    }
-
-    pub(super) fn ts_signature_for_op(&self, op_name: &str) -> Option<&str> {
-        self.all_specs
-            .iter()
-            .find(|s| s.op_name == op_name)
-            .map(|s| {
-                if !s.full_ts_signature.is_empty() {
-                    s.full_ts_signature.as_str()
-                } else {
-                    s.ts_signature.as_str()
-                }
-            })
     }
 }
 

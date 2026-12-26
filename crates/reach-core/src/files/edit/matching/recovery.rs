@@ -2,25 +2,79 @@ use crate::util::truncate_chars;
 
 pub(in super::super) const MAX_RECOVERY_SNIPPET_BYTES: usize = 2400;
 
-fn parse_line_number_prefix(
-    line: &str,
-    allow_indent: bool,
-    allow_empty_after_colon: bool,
-) -> Option<usize> {
-    let s = if allow_indent {
-        line.trim_start()
-    } else {
-        line
-    };
-    let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+fn strip_single_line_prefix(line: &str) -> Option<(usize, &str, bool)> {
+    let trimmed = line.trim_start();
+    // Format A: `>   12 | content` or `    12 | content` (error_context style)
+    let after_gt = trimmed.strip_prefix('>').map_or(trimmed, str::trim_start);
+    let digits = after_gt.bytes().take_while(|b| b.is_ascii_digit()).count();
     if digits == 0 {
         return None;
     }
-    let rest = s[digits..].strip_prefix(':')?;
-    if !(rest.starts_with(' ') || (allow_empty_after_colon && rest.is_empty())) {
+    let num = after_gt[..digits].parse::<usize>().ok()?;
+    if num == 0 {
         return None;
     }
-    s[..digits].parse::<usize>().ok()
+    let after_num = &after_gt[digits..];
+    if let Some(rest) = after_num.strip_prefix(':') {
+        if let Some(body) = rest.strip_prefix(' ') {
+            return Some((num, body, false));
+        }
+        if rest.is_empty() {
+            return Some((num, "", false));
+        }
+        return None;
+    }
+    if let Some(rest) = after_num.strip_prefix(" |") {
+        if let Some(body) = rest.strip_prefix(' ') {
+            return Some((num, body, true));
+        }
+        if rest.is_empty() {
+            return Some((num, "", true));
+        }
+    }
+    None
+}
+
+/// If every line of `s` carries a strictly consecutive 1-based line-number prefix
+/// (`N: ...` or `N | ...`), return `(first_line_number, stripped_text)`.
+pub(super) fn strip_consecutive_line_numbers(s: &str) -> Option<(usize, String)> {
+    let trailing_eol = if s.ends_with("\r\n") {
+        "\r\n"
+    } else if s.ends_with('\n') {
+        "\n"
+    } else {
+        ""
+    };
+    let body = s.strip_suffix(trailing_eol).unwrap_or(s);
+    if body.is_empty() {
+        return None;
+    }
+    let mut first_num: Option<usize> = None;
+    let mut expected: Option<usize> = None;
+    let mut stripped_lines: Vec<&str> = Vec::new();
+    for raw in body.split('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let (num, content, _) = strip_single_line_prefix(line)?;
+        match first_num {
+            None => {
+                first_num = Some(num);
+                expected = num.checked_add(1);
+            }
+            Some(_) => {
+                if expected != Some(num) {
+                    return None;
+                }
+                expected = num.checked_add(1);
+            }
+        }
+        stripped_lines.push(content);
+    }
+    let first = first_num?;
+    let mut out = stripped_lines.join("\n");
+    if !trailing_eol.is_empty() {
+        out.push('\n');
+    }
+    Some((first, out))
 }
 
 pub(in super::super) fn has_line_number_prefix(s: &str) -> bool {
@@ -28,18 +82,19 @@ pub(in super::super) fn has_line_number_prefix(s: &str) -> bool {
     let Some(first) = lines.next() else {
         return false;
     };
-    if let Some(n1) = parse_line_number_prefix(first, false, false) {
-        if let Some(second) = lines.next() {
-            return parse_line_number_prefix(second, false, true) == Some(n1.saturating_add(1));
-        }
-        return true;
+    let Some((n1, first_body, is_pipe)) = strip_single_line_prefix(first) else {
+        return false;
+    };
+    if let Some(second) = lines.next() {
+        let Some(expected) = n1.checked_add(1) else {
+            return false;
+        };
+        return strip_single_line_prefix(second).map(|(n2, _, _)| n2) == Some(expected);
     }
-    if let Some(n1) = parse_line_number_prefix(first, true, false)
-        && let Some(second) = lines.next()
-    {
-        return parse_line_number_prefix(second, true, true) == Some(n1.saturating_add(1));
-    }
-    false
+    // Single indented `  80: http` is likely YAML/config, not a Read line prefix (unless `>` or ` |`).
+    let trimmed = first.trim_start();
+    let indented_colon = trimmed.len() != first.len() && !trimmed.starts_with('>') && !is_pipe;
+    !indented_colon && !first_body.is_empty()
 }
 
 pub(super) struct ClosestSegment {
@@ -219,4 +274,41 @@ pub(super) fn format_ambiguous_contexts(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn has_line_number_prefix_matches_pipe_and_gt_formats() {
+        assert!(has_line_number_prefix("12: foo"));
+        assert!(has_line_number_prefix("12 | foo"));
+        assert!(has_line_number_prefix("> 12: foo"));
+        assert!(has_line_number_prefix(">   12 | foo"));
+        assert!(has_line_number_prefix("12 | alpha\n13 | beta"));
+        assert!(has_line_number_prefix("> 12: alpha\n13: beta"));
+        assert!(has_line_number_prefix("12:\n13: beta"));
+        assert!(!has_line_number_prefix("  80: \"a | b\""));
+        assert!(!has_line_number_prefix("0: foo"));
+        assert!(!has_line_number_prefix("12:"));
+        assert!(!has_line_number_prefix("12 | alpha\n14 | beta"));
+        assert!(!has_line_number_prefix("plain text"));
+    }
+
+    #[test]
+    fn strip_consecutive_line_numbers_uses_lf_separator() {
+        let res = strip_consecutive_line_numbers("1: alpha\r\n2: beta\r\n");
+        assert_eq!(res, Some((1, "alpha\nbeta\n".to_owned())));
+        let res2 = strip_consecutive_line_numbers("12 | alpha\n13 | beta");
+        assert_eq!(res2, Some((12, "alpha\nbeta".to_owned())));
+    }
+
+    #[test]
+    fn repeated_usize_max_prefixes_are_not_consecutive() {
+        let max = usize::MAX;
+        let sample = format!("{max}: alpha\n{max}: beta");
+        assert!(strip_consecutive_line_numbers(&sample).is_none());
+        assert!(!has_line_number_prefix(&sample));
+    }
 }

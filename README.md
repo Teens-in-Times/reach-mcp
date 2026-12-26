@@ -1,10 +1,10 @@
 <div align="center">
 
-# Reach 0.4.3
+# Reach 0.4.4
 
 独立、AI-Native 的 Rust MCP 执行服务（Workspace 解耦双 crate 架构：`reach` 纯本地核心 + `reach-connect` / `reach-relay` 独立传输层）：统一 `REACH_HOME` 与便携模式（Portable）、极简 v4 `Core + advanced` 配置、一站式 `reach up/down/restart/status/logs/diag/service/tray/upgrade/rollback` 运维工作流、原生 Win32 系统托盘与事务化原子自升级/回滚，配合 **Obsidian Prism** Zero-Build ESM 5-Tab 本机 Web 管理台、`split`（4 工具审批面）/ `unified`（3 工具 YOLO 单入口）双工具面、11 热 + 5 冷原语、V8 Code Mode 与支持热重载 / 多 SPKI 钉扎 / 双钥 `nodes.json` 轮换的四模式独立传输层。
 
-[![Version](https://img.shields.io/badge/Version-0.4.3-24684f?style=flat-square)](crates/reach-core/Cargo.toml)
+[![Version](https://img.shields.io/badge/Version-0.4.4-24684f?style=flat-square)](crates/reach-core/Cargo.toml)
 [![Release](https://img.shields.io/github/v/release/Teens-in-Times/reach-mcp?style=flat-square&color=24684f)](https://github.com/Teens-in-Times/reach-mcp/releases)
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-24684f?style=flat-square&logo=rust)](Cargo.toml)
 [![Runtime](https://img.shields.io/badge/Code%20Mode-V8-24684f?style=flat-square)](crates/reach-core/src/code_mode/mod.rs)

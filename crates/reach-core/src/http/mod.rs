@@ -9,7 +9,7 @@ use middleware::{Guard, authenticate, compress_json_response};
 pub(crate) use overrides::percent_decode_utf8;
 use overrides::{
     RequestDefaultCwd, RequestMaxOutputTokens, RequestPromptMode, RequestToolSurface,
-    client_default_max_output_tokens,
+    attach_signature, client_default_max_output_tokens, reject_duplicate_aliases,
 };
 
 use crate::{auth::Principal, catalog, engine::Hand, operation::CancelArgs};
@@ -31,23 +31,42 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 fn principal(ctx: &RequestContext<RoleServer>) -> Result<Principal, ErrorData> {
-    let mut p = ctx
+    let parts = ctx
         .extensions
         .get::<axum::http::request::Parts>()
-        .and_then(|p| p.extensions.get::<Principal>())
+        .ok_or_else(|| ErrorData::internal_error("Missing authenticated request identity", None))?;
+    let mut p = parts
+        .extensions
+        .get::<Principal>()
         .cloned()
         .ok_or_else(|| ErrorData::internal_error("Missing authenticated request identity", None))?;
-    if let Some(req_mode) = request_prompt_mode(ctx) {
+    if let Some(req_mode) = parts
+        .extensions
+        .get::<RequestPromptMode>()
+        .and_then(|m| m.0)
+    {
         p.request_prompt_mode = Some(req_mode);
         p.prompt_mode = Some(req_mode);
     }
-    if let Some(req_surface) = request_tool_surface(ctx) {
+    if let Some(req_surface) = parts
+        .extensions
+        .get::<RequestToolSurface>()
+        .and_then(|s| s.0)
+    {
         p.request_tool_surface = Some(req_surface);
     }
-    if let Some(req_cwd) = request_default_cwd(ctx) {
+    if let Some(req_cwd) = parts
+        .extensions
+        .get::<RequestDefaultCwd>()
+        .and_then(|c| c.0.clone())
+    {
         p.request_default_cwd = Some(req_cwd);
     }
-    if let Some(req_tokens) = request_max_output_tokens(ctx) {
+    if let Some(req_tokens) = parts
+        .extensions
+        .get::<RequestMaxOutputTokens>()
+        .and_then(|t| t.0)
+    {
         p.request_max_output_tokens = Some(req_tokens);
     }
     if let Some(peer_info) = ctx.peer.peer_info() {
@@ -69,20 +88,6 @@ fn request_tool_surface(ctx: &RequestContext<RoleServer>) -> Option<crate::types
         .get::<axum::http::request::Parts>()
         .and_then(|p| p.extensions.get::<RequestToolSurface>())
         .and_then(|s| s.0)
-}
-
-fn request_default_cwd(ctx: &RequestContext<RoleServer>) -> Option<std::path::PathBuf> {
-    ctx.extensions
-        .get::<axum::http::request::Parts>()
-        .and_then(|p| p.extensions.get::<RequestDefaultCwd>())
-        .and_then(|c| c.0.clone())
-}
-
-fn request_max_output_tokens(ctx: &RequestContext<RoleServer>) -> Option<usize> {
-    ctx.extensions
-        .get::<axum::http::request::Parts>()
-        .and_then(|p| p.extensions.get::<RequestMaxOutputTokens>())
-        .and_then(|t| t.0)
 }
 
 async fn resolve_effective_default_cwd(
@@ -119,36 +124,10 @@ enum OuterOp {
         id: String,
         wait_ms: Option<u64>,
         max_output_tokens: Option<usize>,
+        wait_for: Option<String>,
     },
     CancelCell(String),
-    CancelProc(uuid::Uuid),
-}
-
-fn attach_signature(mut err: crate::error::Failure, name: &str) -> crate::error::Failure {
-    if let Some(sig) = catalog::signature(name) {
-        err.recovery = format!("Signature: {sig}");
-    }
-    err
-}
-
-fn reject_duplicate_aliases(
-    arguments: &Value,
-    pairs: &[(&str, &str)],
-    tool_name: &str,
-) -> crate::error::Result<()> {
-    if let Some(obj) = arguments.as_object() {
-        for &(canonical, alias) in pairs {
-            if obj.contains_key(canonical) && obj.contains_key(alias) {
-                return Err(attach_signature(
-                    crate::error::Failure::invalid(format!(
-                        "Conflicting duplicate arguments: provide `{canonical}` or `{alias}`, not both"
-                    )),
-                    tool_name,
-                ));
-            }
-        }
-    }
-    Ok(())
+    CancelProc(String),
 }
 
 fn render_cell_outcome(
@@ -232,6 +211,14 @@ impl Hand {
         let decode_outer = |err: serde_json::Error| {
             attach_signature(crate::error::Failure::invalid(err.to_string()), name)
         };
+        let invalid_id = |id: &str| {
+            attach_signature(
+                crate::error::Failure::invalid(format!(
+                    "Invalid id `{id}`; expected `c_<hex>` (cell) or `p_<hex>` (proc)"
+                )),
+                name,
+            )
+        };
         match name {
             "Explore" | "Exec" => {
                 reject_duplicate_aliases(
@@ -262,36 +249,35 @@ impl Hand {
                 )?;
                 let args: crate::code_mode::WaitArgs =
                     serde_json::from_value(arguments).map_err(decode_outer)?;
-                match args.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let target = args.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                let bad_wf = || {
+                    attach_signature(
+                        crate::error::Failure::invalid(
+                            "`wait_for` is only supported for `p_*` processes",
+                        ),
+                        name,
+                    )
+                };
+                match target {
+                    None if args.wait_for.is_some() => Err(bad_wf()),
                     None => Ok(OuterOp::WaitList {
                         include_closed: args.include_closed,
                     }),
+                    Some(id) if crate::types::is_cell_id(id) && args.wait_for.is_some() => {
+                        Err(bad_wf())
+                    }
                     Some(id) if crate::types::is_cell_id(id) => Ok(OuterOp::WaitCell {
                         id: id.to_owned(),
                         wait_ms: args.wait_ms,
                         max_output_tokens: args.max_output_tokens,
                     }),
-                    Some(id) if id.starts_with("p_") => {
-                        let _ = crate::types::parse_proc_or_uuid(id).ok_or_else(|| {
-                            attach_signature(
-                                crate::error::Failure::invalid(format!(
-                                    "Invalid process id '{id}'"
-                                )),
-                                name,
-                            )
-                        })?;
-                        Ok(OuterOp::WaitProc {
-                            id: id.to_owned(),
-                            wait_ms: args.wait_ms,
-                            max_output_tokens: args.max_output_tokens,
-                        })
-                    }
-                    Some(id) => Err(attach_signature(
-                        crate::error::Failure::invalid(format!(
-                            "Invalid id `{id}`; expected `c_<hex>` (cell) or `p_<uuid>` (proc)"
-                        )),
-                        name,
-                    )),
+                    Some(id) if crate::types::is_proc_id_like(id) => Ok(OuterOp::WaitProc {
+                        id: id.to_owned(),
+                        wait_ms: args.wait_ms,
+                        max_output_tokens: args.max_output_tokens,
+                        wait_for: args.wait_for,
+                    }),
+                    Some(id) => Err(invalid_id(id)),
                 }
             }
             "Cancel" => {
@@ -299,21 +285,10 @@ impl Hand {
                 let id = args.id.trim();
                 if crate::types::is_cell_id(id) {
                     Ok(OuterOp::CancelCell(id.to_owned()))
-                } else if id.starts_with("p_") {
-                    let uuid = crate::types::parse_proc_or_uuid(id).ok_or_else(|| {
-                        attach_signature(
-                            crate::error::Failure::invalid(format!("Invalid process id '{id}'")),
-                            name,
-                        )
-                    })?;
-                    Ok(OuterOp::CancelProc(uuid))
+                } else if crate::types::is_proc_id_like(id) {
+                    Ok(OuterOp::CancelProc(id.to_owned()))
                 } else {
-                    Err(attach_signature(
-                        crate::error::Failure::invalid(format!(
-                            "Invalid id `{id}`; expected `c_<hex>` (cell) or `p_<uuid>` (proc)"
-                        )),
-                        name,
-                    ))
+                    Err(invalid_id(id))
                 }
             }
             _ => Err(crate::error::Failure::invalid("Unknown tool")),
@@ -472,8 +447,10 @@ impl ServerHandler for Hand {
             let exec_outcome = match outer_op {
                 OuterOp::Exec { read_only, args } => {
                     let effective_ro = read_only || p.is_read_only();
+                    let keepalive_safe = ctx.meta.get_progress_token().is_some()
+                        || ctx.extensions.get::<axum::http::request::Parts>().and_then(|pt| pt.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()).is_some_and(|ci| ci.0.ip().to_canonical().is_loopback());
                     tokio::select! {
-                    res = self.code_mode.execute(Arc::new(self.clone()), p.clone(), effective_ro, args) => res.map(|c| render_cell_outcome(c, self.audit.telemetry())),
+                    res = self.code_mode.execute_with_grace(Arc::new(self.clone()), p.clone(), effective_ro, args, keepalive_safe) => res.map(|c| render_cell_outcome(c, self.audit.telemetry())),
                     _ = request_ct.cancelled() => Err(crate::error::Failure::new(
                         crate::error::Code::Interrupted,
                         "Request cancelled by client",
@@ -512,6 +489,7 @@ impl ServerHandler for Hand {
                     id,
                     wait_ms,
                     max_output_tokens,
+                    wait_for,
                 } => {
                     if !p.allows("ProcRead") {
                         Err(crate::error::Failure::new(
@@ -528,11 +506,12 @@ impl ServerHandler for Hand {
                             clamped.saturating_mul(4).saturating_sub(256).max(64)
                         });
                         self.terminals
-                            .wait_proc_cancellable(
+                            .wait_proc_cancellable_with_match(
                                 &p.id,
                                 &id,
                                 wait_ms,
                                 max_stream_bytes,
+                                wait_for,
                                 Some(&request_ct),
                             )
                             .await
@@ -570,10 +549,17 @@ impl ServerHandler for Hand {
                     .cancel_cell(&p, &cell_id)
                     .await
                     .map(|c| render_cell_outcome(c, self.audit.telemetry())),
-                OuterOp::CancelProc(uuid) => {
-                    let scope_err = if !p.allows("ProcSend") {
-                        Some("Closing a persistent process requires `exec` or `terminal` scope")
-                    } else if let Some(is_pty) = self.terminals.is_pty_owned(&p.id, uuid) {
+                OuterOp::CancelProc(raw_id) => if !p.allows("ProcSend") {
+                    Err(crate::error::Failure::new(
+                        crate::error::Code::PermissionDenied,
+                        "Closing a persistent process requires `exec` or `terminal` scope",
+                        "Inspect your token scopes.",
+                    ))
+                } else {
+                    match self.terminals.resolve_owned(&p.id, &raw_id) {
+                    Err(e) => Err(e),
+                    Ok(uuid) => {
+                    let scope_err = if let Some(is_pty) = self.terminals.is_pty_owned(&p.id, uuid) {
                         let has_star = p.scopes.iter().any(|s| s == "*");
                         let req = if is_pty { "terminal" } else { "exec" };
                         if !has_star && !p.scopes.iter().any(|s| s == req) {
@@ -608,6 +594,8 @@ impl ServerHandler for Hand {
                             })?
                             .map(|rec| render_reply_outcome(crate::results::Reply::ProcOpen(rec), self.audit.telemetry()))
                     }
+                    }
+                }
                 }
             };
             progress_stop.cancel();

@@ -279,6 +279,7 @@ pub(super) fn read_file_from_snapshot(
         sliced.eof,
         slice.raw,
         slice.tail,
+        slice.offset,
         sliced.next,
         total_lines,
     );
@@ -644,6 +645,7 @@ fn compute_passive_next_symbols(
     #[cfg_attr(not(feature = "ast"), allow(unused_variables))] eof: bool,
     #[cfg_attr(not(feature = "ast"), allow(unused_variables))] raw: bool,
     #[cfg_attr(not(feature = "ast"), allow(unused_variables))] tail: bool,
+    #[cfg_attr(not(feature = "ast"), allow(unused_variables))] offset: usize,
     #[cfg_attr(not(feature = "ast"), allow(unused_variables))] next_line: usize,
     #[cfg_attr(not(feature = "ast"), allow(unused_variables))] total_lines: usize,
 ) -> Option<Vec<String>> {
@@ -659,7 +661,13 @@ fn compute_passive_next_symbols(
             return None;
         }
         let parsed = crate::outline::extract(path, full_text).ok()?;
-        let syms = crate::outline::upcoming_symbols_after(&parsed, next_line, 5);
+        let max_syms = if offset == 1 && total_lines > 400 {
+            24
+        } else {
+            8
+        };
+        let syms =
+            crate::outline::upcoming_symbols_after_bounded(&parsed, next_line, max_syms, 800);
         (!syms.is_empty()).then_some(syms)
     }
     #[cfg(not(feature = "ast"))]

@@ -110,6 +110,7 @@ impl Context<'_> {
                 request_ct: self.request_ct.clone(),
                 internal_task_id: self.internal_task_id,
                 default_cwd: self.default_cwd.map(Path::to_path_buf),
+                cell_id: self.cell_id.clone(),
             })
             .await;
         let failed = res.is_err()
@@ -577,16 +578,9 @@ pub(super) fn execute_mutation_blocking(ctx: MutationExecCtx<'_>) -> Result<Comp
     } = ctx;
     let id = crate::util::lock_or_recover(&tracked.record).task_id;
     let (changes, resumed_draft_id) = match work {
-        Work::Mutation(Mutation::Edit(args)) if args.draft_id.is_some() => {
-            let draft_id = args.draft_id.as_deref().unwrap_or_default().to_owned();
-            let planned = draft_edit::plan_draft_resume(
-                args,
-                &draft_id,
-                policy,
-                owner,
-                edit_drafts,
-                can_read,
-            )?;
+        Work::Mutation(Mutation::Edit(args)) if args.draft_id.is_some() || args.patch.is_some() => {
+            let (planned, draft_id) =
+                draft_edit::plan_draft_resume(args, policy, owner, edit_drafts, can_read)?;
             (planned, Some(draft_id))
         }
         _ => {
@@ -649,6 +643,11 @@ pub(super) fn execute_mutation_blocking(ctx: MutationExecCtx<'_>) -> Result<Comp
     }
     let output = TaskOutput::Files(out_receipt);
     sync_snapshots_after_commit(snapshots, owner, &changes, &committed.receipt);
+    if committed.receipt.success
+        && let Work::Recover { group_ids, .. } = work
+    {
+        jobs.mark_recovery_reverted(group_ids);
+    }
     if committed.receipt.success
         && let Some(draft_id) = resumed_draft_id
     {

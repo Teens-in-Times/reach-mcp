@@ -191,6 +191,26 @@ impl Principal {
             && !self.has_scope("terminal")
             && !self.has_scope("recover")
     }
+    pub(crate) fn admin_for_owner(id: &str) -> Self {
+        Self {
+            credential_id: id.into(),
+            id: id.into(),
+            scopes: vec!["*".into()],
+            path_mode: PathMode::All,
+            roots: vec![],
+            denied_paths: vec![],
+            default_cwd: None,
+            request_default_cwd: None,
+            prompt_mode: None,
+            request_prompt_mode: None,
+            tool_surface: None,
+            request_tool_surface: None,
+            max_output_tokens: None,
+            request_max_output_tokens: None,
+            client_default_max_output_tokens: None,
+        }
+    }
+
     #[cfg(test)]
     pub fn full(id: &str) -> Self {
         Self {

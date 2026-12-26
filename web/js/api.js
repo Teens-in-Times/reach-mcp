@@ -80,6 +80,8 @@ export async function logoutSession(fetchFn = globalThis.fetch) {
     saveStoredSession("");
     store.csrf = "";
     store.state = null;
+    store.recentChanges = [];
+    store.rollbackInFlight = false;
   }
 }
 

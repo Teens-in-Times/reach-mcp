@@ -41,6 +41,7 @@ pub struct CancellableRawCall<'a> {
     pub internal_task_id: Option<Uuid>,
     pub default_cwd: Option<&'a Path>,
     pub live_tail: Option<Arc<LiveTail>>,
+    pub cell_id: Option<&'a str>,
 }
 
 pub trait CodeModeHost: Send + Sync + 'static {
@@ -195,6 +196,9 @@ pub struct WaitArgs {
     /// Include closed history when listing.
     #[serde(default)]
     pub include_closed: bool,
+    /// Literal substring match for `p_*` processes.
+    #[serde(default)]
+    pub wait_for: Option<String>,
 }
 
 pub use crate::results::CellStatus;
@@ -363,6 +367,7 @@ pub(super) struct PendingObserver {
     pub(super) deadline: tokio::time::Instant,
     pub(super) started: tokio::time::Instant,
     pub(super) max_tokens: usize,
+    pub(super) sync_grace_remaining: Option<Duration>,
     pub(super) reply: oneshot::Sender<CellOutput>,
 }
 

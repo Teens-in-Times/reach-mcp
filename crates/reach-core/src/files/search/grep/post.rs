@@ -135,5 +135,68 @@ pub(super) fn attach_passive_enclosing_symbols(
                 m.enclosing_symbol = crate::outline::enclosing_symbol_with_span(parsed, line);
             }
         }
+        kept.sort_by_key(|m| {
+            !m.enclosing_symbol
+                .as_deref()
+                .is_some_and(|s| s.starts_with("def "))
+        });
+    }
+}
+
+#[cfg(all(test, feature = "ast"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn python_top_level_def_hoists_only_def_line_not_body() {
+        let src = "def caller():\n    target()\n";
+        let parsed = crate::outline::extract(Path::new("a.py"), src).expect("parse py");
+        let def_sym = crate::outline::enclosing_symbol_with_span(&parsed, 1).expect("def line");
+        let body_sym = crate::outline::enclosing_symbol_with_span(&parsed, 2).expect("body line");
+        assert_eq!(def_sym, "def fn caller (L1-2)");
+        assert_eq!(body_sym, "fn caller (L1-2)");
+
+        let mut kept = [
+            SearchMatch {
+                path: PathBuf::from("a.py"),
+                line: Some(2),
+                text: Some("    target()".to_owned()),
+                line_truncated: None,
+                snippet: None,
+                enclosing_symbol: Some(body_sym),
+                bytes: None,
+                mtime_unix: None,
+            },
+            SearchMatch {
+                path: PathBuf::from("b.rs"),
+                line: Some(1),
+                text: Some("fn other() {}".to_owned()),
+                line_truncated: None,
+                snippet: None,
+                enclosing_symbol: Some("def fn other (L1-1)".to_owned()),
+                bytes: None,
+                mtime_unix: None,
+            },
+            SearchMatch {
+                path: PathBuf::from("a.py"),
+                line: Some(1),
+                text: Some("def caller():".to_owned()),
+                line_truncated: None,
+                snippet: None,
+                enclosing_symbol: Some(def_sym),
+                bytes: None,
+                mtime_unix: None,
+            },
+        ];
+        kept.sort_by_key(|m| {
+            !m.enclosing_symbol
+                .as_deref()
+                .is_some_and(|s| s.starts_with("def "))
+        });
+        assert_eq!(kept[0].path, PathBuf::from("b.rs"));
+        assert_eq!(kept[1].path, PathBuf::from("a.py"));
+        assert_eq!(kept[1].line, Some(1));
+        assert_eq!(kept[2].path, PathBuf::from("a.py"));
+        assert_eq!(kept[2].line, Some(2));
     }
 }

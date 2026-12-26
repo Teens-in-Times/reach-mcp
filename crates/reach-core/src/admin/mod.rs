@@ -6,6 +6,7 @@ mod config_api;
 mod connect_api;
 mod connect_status;
 mod credentials;
+mod journal_api;
 mod logs_api;
 mod metrics;
 mod rate_limit;
@@ -117,6 +118,8 @@ fn router_inner(
         .route("/web/js/{name}", get(assets::js))
         .route("/api/login", post(auth::login))
         .route("/api/state", get(state_api::state))
+        .route("/api/journal/recent", get(journal_api::list_recent))
+        .route("/api/journal/rollback", post(journal_api::rollback))
         .route("/api/credentials", post(credentials::issue))
         .route("/api/credentials/{id}/rotate", post(credentials::rotate))
         .route(

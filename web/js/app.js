@@ -68,7 +68,7 @@ export function selectTab(tabName, { updateHash = true } = {}) {
   }
   renderActiveTab();
   if (next === "connect" && !store.connectData) void loadConnectData();
-  if (next === "runtime") void loadLogs();
+  if (next === "runtime") { void loadLogs(); void loadRecentChanges(); }
   if (next === "settings") {
     if (!store.configData) void loadConfigData();
     void loadMetrics();
@@ -93,14 +93,15 @@ export async function loadState({ fromPoll = false, fetchFn = globalThis.fetch }
     updateChromeMetadata();
     updateRestartBanner();
     renderActiveTab({ fromPoll });
-    if (fromPoll && store.activeTab === "runtime" && store.logs.autoFollow) void loadLogs({ silent: true, fromPoll: true });
+    if (fromPoll && store.activeTab === "runtime") {
+      if (store.logs.autoFollow) void loadLogs({ silent: true, fromPoll: true });
+      void loadRecentChanges();
+    }
     if (fromPoll && store.activeTab === "settings") void loadMetrics({ silent: true, fromPoll: true });
   } catch (err) {
     if (epoch !== store.authEpoch) return;
     if (err.status === 401) {
-      store.authEpoch += 1;
-      saveStoredSession("");
-      store.csrf = "";
+      store.authEpoch += 1; saveStoredSession(""); store.csrf = ""; store.recentChanges = []; store.rollbackInFlight = false;
       setWorkspaceVisible(false, "登录已过期，请在本机重新运行 reach ui 获取新链接。");
     } else if (!fromPoll) {
       showToast(err.message || "加载运行状态失败", "err");
@@ -134,20 +135,28 @@ async function loadLogs({ silent = false, fromPoll = false } = {}) {
   } catch (err) { if (!silent) showToast(err.message || "读取日志失败", "err"); }
 }
 
+let recentSeq = 0;
+async function loadRecentChanges() {
+  const epoch = store.authEpoch, seq = ++recentSeq;
+  try {
+    const res = await apiRequest("/api/journal/recent");
+    if (epoch !== store.authEpoch || seq !== recentSeq) return;
+    store.recentChanges = Array.isArray(res.groups) ? res.groups : [];
+    if (store.activeTab === "runtime") renderActiveTab({ fromPoll: true });
+  } catch { /* ignore transient poll errors */ }
+}
+
 function refreshCurrentView() {
   void loadState();
   if (store.activeTab === "connect") void loadConnectData();
-  if (store.activeTab === "runtime") void loadLogs();
+  if (store.activeTab === "runtime") { void loadLogs(); void loadRecentChanges(); }
   if (store.activeTab === "settings") void loadMetrics();
 }
 
 export async function handleCoreRestart({ maxAttempts = 25, delayMs = 600, fetchFn = globalThis.fetch } = {}) {
   try {
     await triggerCoreRestartAndWait({ onProgress: (msg) => showToast(msg), maxAttempts, delayMs }, fetchFn);
-    store.authEpoch += 1;
-    saveStoredSession("");
-    store.csrf = "";
-    store.state = null;
+    store.authEpoch += 1; saveStoredSession(""); store.csrf = ""; store.state = null; store.recentChanges = []; store.rollbackInFlight = false;
     updateRestartBanner();
     setWorkspaceVisible(false, "Reach Core 已重启上线。原内存会话已失效，请在本机重新运行 reach ui 或通过系统托盘打开控制中心。");
   } catch (err) { showToast(err.message || "重启失败", "err"); }
@@ -168,47 +177,42 @@ const actions = {
   onOpenMcpTemplate: (opts) => openMcpTemplateDialog(opts),
   onRestartCore: () => handleCoreRestart(),
   onConnectAction: (action) => postAndReload(`/api/connect/${action}`, `reach-connect ${action} 已执行`, true),
-  onSaveConnectConfig: async (cfg) => {
-    await apiRequest("/api/connect/config", { method: "PUT", body: cfg });
-    await Promise.all([loadState(), loadConnectData()]);
-  },
+  onSaveConnectConfig: async (cfg) => { await apiRequest("/api/connect/config", { method: "PUT", body: cfg }); await Promise.all([loadState(), loadConnectData()]); },
   onKeygen: (body) => apiRequest("/api/connect/keygen", { method: "POST", body }),
-  onIssue: async (payload) => {
-    const res = await apiRequest("/api/credentials", { method: "POST", body: payload });
-    await loadState();
-    return res;
-  },
+  onIssue: async (payload) => { const res = await apiRequest("/api/credentials", { method: "POST", body: payload }); await loadState(); return res; },
   onRotate: async (id) => {
     const res = await postAndReload(`/api/credentials/${encodeURIComponent(id)}/rotate`, "密钥已轮换");
     if (res?.token) openMcpTemplateDialog({ token: res.token, mode: res.mode || "auto", surface: res.surface || "auto", isFresh: true });
   },
   onRevoke: (id) => postAndReload(`/api/credentials/${encodeURIComponent(id)}/revoke`, "密钥已吊销"),
-  onUpdatePolicy: async (id, payload) => {
-    await apiRequest(`/api/credentials/${encodeURIComponent(id)}/roots`, { method: "PUT", body: payload });
-    await loadState();
-  },
+  onUpdatePolicy: async (id, payload) => { await apiRequest(`/api/credentials/${encodeURIComponent(id)}/roots`, { method: "PUT", body: payload }); await loadState(); },
   onCancelTask: (id) => postAndReload(`/api/tasks/${encodeURIComponent(id)}/cancel`, "已取消任务"),
   onCloseTerminal: (id) => postAndReload(`/api/terminals/${encodeURIComponent(id)}/close`, "已关闭终端"),
+  onRollbackChanges: async (payload) => {
+    if (store.rollbackInFlight) return;
+    const epoch = store.authEpoch;
+    store.rollbackInFlight = true;
+    if (store.activeTab === "runtime") renderActiveTab({ fromPoll: true });
+    try {
+      const res = await apiRequest("/api/journal/rollback", { method: "POST", body: payload });
+      if (epoch !== store.authEpoch) return;
+      showToast(`已回退 ${(res.restored_files || []).length} 个文件`, "ok");
+      await Promise.all([loadState(), loadRecentChanges()]);
+    } catch (err) { if (epoch === store.authEpoch) showToast(err.message || "回退失败", "err"); }
+    finally { if (epoch === store.authEpoch) { store.rollbackInFlight = false; if (store.activeTab === "runtime") renderActiveTab({ fromPoll: true }); } }
+  },
   onLoadLogs: (opts) => loadLogs(opts),
   onReloadConfig: () => loadConfigData(),
   onSaveConfig: async (cfg) => {
     const res = await apiRequest("/api/config", { method: "PUT", body: cfg });
-    if (res.restart_required) {
-      store.restartPending = true;
-      store.restartChangedFields = Array.isArray(res.changed_fields) ? res.changed_fields : [];
-      updateRestartBanner();
-    }
+    if (res.restart_required) { store.restartPending = true; store.restartChangedFields = Array.isArray(res.changed_fields) ? res.changed_fields : []; updateRestartBanner(); }
     await loadConfigData();
     return res;
   },
   onRefreshMetrics: () => loadMetrics(),
   onResetMetrics: async () => {
-    try {
-      const res = await apiRequest("/api/metrics/reset", { method: "POST", body: {} });
-      store.metrics = res.metrics || null;
-      renderActiveTab({ fromPoll: true });
-      showToast("指标已重置", "ok");
-    } catch (err) { showToast(err.message || "重置指标失败", "err"); }
+    try { const res = await apiRequest("/api/metrics/reset", { method: "POST", body: {} }); store.metrics = res.metrics || null; renderActiveTab({ fromPoll: true }); showToast("指标已重置", "ok"); }
+    catch (err) { showToast(err.message || "重置指标失败", "err"); }
   },
 };
 
@@ -243,8 +247,9 @@ export async function bootstrap() {
   $("topbar-refresh")?.addEventListener("click", () => refreshCurrentView());
   $("locked-copy-cmd")?.addEventListener("click", () => void copyText("reach ui", "已复制登录命令 reach ui"));
   $("logout")?.addEventListener("click", async () => {
-    await logoutSession();
-    setWorkspaceVisible(false, "已退出登录。如需重新进入，请在本机运行 reach ui。");
+    try { await logoutSession(); }
+    catch { /* ignore transient logout errors; session is already cleared */ }
+    finally { setWorkspaceVisible(false, "已退出登录。如需重新进入，请在本机运行 reach ui。"); }
   });
   $("banner-restart-btn")?.addEventListener("click", () => void handleCoreRestart());
   $("banner-dismiss-btn")?.addEventListener("click", () => { store.restartPending = false; updateRestartBanner(); });

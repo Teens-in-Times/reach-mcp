@@ -283,14 +283,29 @@ fn stage1_edit_line_number_prefix_recovery_hint() {
     let d = tempfile::tempdir().unwrap();
     fs::write(d.path().join("hint.txt"), "hello world\nsecond line\n").unwrap();
     let policy = Policy::unrestricted_for_test(d.path());
-    let edit_args: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+    // v0.4.4: clean new_string + consecutive line-number-prefixed old_string self-heals!
+    let heal_args: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
         "path": "hint.txt",
         "old_string": "1: hello world\n2: second line",
         "new_string": "goodbye",
         "expected_sha256": &hash(b"hello world\nsecond line\n")[..16]
     }))
     .unwrap();
-    let err = plan_edit(d.path(), &edit_args, &policy).err().unwrap();
+    let healed = plan_edit(d.path(), &heal_args, &policy).expect("should self-heal");
+    assert_eq!(
+        healed[0].matched_by.as_deref(),
+        Some("line_number_stripped")
+    );
+
+    // When new_string ALSO has line-number prefixes, refuse auto-strip and emit recovery hint.
+    let err_args: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+        "path": "hint.txt",
+        "old_string": "1: hello world\n2: second line",
+        "new_string": "1: goodbye\n2: world",
+        "expected_sha256": &hash(b"hello world\nsecond line\n")[..16]
+    }))
+    .unwrap();
+    let err = plan_edit(d.path(), &err_args, &policy).err().unwrap();
     assert_eq!(err.code, Code::Conflict);
     assert_eq!(
         err.recovery,

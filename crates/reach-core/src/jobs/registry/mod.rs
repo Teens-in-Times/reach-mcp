@@ -1,5 +1,6 @@
 //! In-memory task registry, initialization, guards, and shutdown.
 mod lifecycle;
+mod recovery;
 
 use super::{
     record::{ExpiredTombstone, Phase, Record, StreamStats, not_found},
@@ -54,6 +55,7 @@ pub(crate) struct StartTaskSpec<'a, A: Serialize> {
     pub id: Option<Uuid>,
     pub internal_id: Option<Uuid>,
     pub start_running: bool,
+    pub cell_id: Option<&'a str>,
 }
 
 /// RAII guard that finishes an unfinished task with `Completion::Failed` on drop
@@ -439,6 +441,7 @@ mod tests {
                 finished_ms: Some(2 + u64::from(i)),
                 fingerprint: format!("fp-{i}"),
                 caller_id: false,
+                cell_id: None,
             };
             let mut bytes = serde_json::to_vec(&rec).expect("serialize");
             bytes.push(b'\n');

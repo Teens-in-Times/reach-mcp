@@ -1,4 +1,5 @@
 mod io;
+mod lookup;
 mod ops;
 mod setup;
 
@@ -21,7 +22,7 @@ use super::{
 use crate::{
     error::{Code, Failure, Result},
     terminal_output::Output,
-    types::{ProcOpenArgs, ProcReadArgs, ProcSendArgs, View, parse_proc_or_uuid},
+    types::{ProcOpenArgs, ProcReadArgs, ProcSendArgs, View},
     util::{hash, lock_or_recover},
 };
 use portable_pty::{CommandBuilder, MasterPty, PtySize};
@@ -503,7 +504,7 @@ impl Terminals {
         setup::normalize_open_args(&mut a)?;
         a.cwd = None;
         let caller_id = a.operation_id.is_some();
-        let id = a.operation_id.take().unwrap_or_else(Uuid::new_v4);
+        let explicit_id = a.operation_id.take();
         let fingerprint = hash(&serde_json::to_vec(&(owner, cwd, &a)).map_err(|e| {
             Failure::new(
                 Code::Internal,
@@ -523,20 +524,22 @@ impl Terminals {
                 "Reconnect after restart.",
             ));
         }
-        if let Some(s) = sessions.get(&id) {
-            let r = lock_or_recover(&s.record);
-            if r.owner != owner {
-                return Err(unavailable());
-            }
-            if r.fingerprint != fingerprint {
-                return Err(Failure::conflict(
-                    "proc_open operation_id belongs to different arguments",
-                ));
-            }
-            return Ok(r.clone());
-        }
-        let tombstone_count = {
+        let (id, tombstone_count) = {
             let tombstones = lock_or_recover(&self.tombstones);
+            let id =
+                explicit_id.unwrap_or_else(|| Self::allocate_unique_uuid(&sessions, &tombstones));
+            if let Some(s) = sessions.get(&id) {
+                let r = lock_or_recover(&s.record);
+                if r.owner != owner {
+                    return Err(unavailable());
+                }
+                if r.fingerprint != fingerprint {
+                    return Err(Failure::conflict(
+                        "proc_open operation_id belongs to different arguments",
+                    ));
+                }
+                return Ok(r.clone());
+            }
             if let Some(t) = tombstones.get(&id) {
                 if t.record.owner != owner {
                     return Err(unavailable());
@@ -548,7 +551,7 @@ impl Terminals {
                 }
                 return Ok(t.record.clone());
             }
-            tombstones.len()
+            (id, tombstones.len())
         };
         if cancelled() {
             return Err(cancel_err());

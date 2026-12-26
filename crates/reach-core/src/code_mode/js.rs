@@ -14,4 +14,6 @@ pub(super) const HELPERS_JS: &str = concat!(
     include_str!("js/04_async.js"),
     "\n",
     include_str!("js/05_base64.js"),
+    "\n",
+    include_str!("js/06_stdlib.js"),
 );

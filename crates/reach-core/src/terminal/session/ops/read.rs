@@ -14,12 +14,42 @@ impl Terminals {
         max_stream_bytes: Option<usize>,
         ct: Option<&CancellationToken>,
     ) -> Result<ReadReceipt> {
+        self.wait_proc_cancellable_with_match(owner, id, wait_ms, max_stream_bytes, None, ct)
+            .await
+    }
+
+    pub async fn wait_proc_cancellable_with_match(
+        &self,
+        owner: &str,
+        id: &str,
+        wait_ms: Option<u64>,
+        max_stream_bytes: Option<usize>,
+        wait_for: Option<String>,
+        ct: Option<&CancellationToken>,
+    ) -> Result<ReadReceipt> {
         let s = self.get_live_or_expired(owner, id)?;
         let is_pty = lock_or_recover(&s.record).pty;
-        let (cursor, since_screen) = if is_pty {
-            (None, s.last_wait_screen_version())
+        let wait_for_len = wait_for.as_deref().map_or(0, str::len);
+        let (cursor, since_screen, scrollback) = if is_pty {
+            let (prev_screen_end, prev_ver) = {
+                let guard = lock_or_recover(&s.last_wait_screen);
+                match guard.as_ref() {
+                    Some((end, ver)) => (*end, Some(ver.clone())),
+                    None => (0, None),
+                }
+            };
+            if wait_for.is_some() {
+                let cur = prev_ver.as_ref().map(|_| {
+                    s.last_wait_cursor
+                        .load(Ordering::Acquire)
+                        .max(prev_screen_end)
+                });
+                (cur, prev_ver, crate::types::Number::new(200))
+            } else {
+                (None, prev_ver, None)
+            }
         } else {
-            (Some(s.last_wait_cursor.load(Ordering::Acquire)), None)
+            (Some(s.last_wait_cursor.load(Ordering::Acquire)), None, None)
         };
         let limit = if is_pty {
             None
@@ -38,17 +68,26 @@ impl Terminals {
             view: Some(if is_pty { View::Screen } else { View::Stream }),
             cursor,
             since_screen,
+            scrollback,
             limit,
+            wait_for,
             encoding: crate::types::OutputEncoding::Text,
             ..Default::default()
         };
-        let receipt = self.read_cancellable(owner, read_args, ct).await?;
+        let (receipt, wait_for_hit, sampled_end) = self
+            .read_cancellable_inner(owner, read_args, ct, true)
+            .await?;
+        let wait_cursor_end = if is_pty && wait_for_len > 0 && !wait_for_hit {
+            sampled_end.saturating_sub(wait_for_len.saturating_sub(1) as u64)
+        } else {
+            sampled_end
+        };
         advance_wait_progress(
             &s,
-            receipt.end_cursor,
+            wait_cursor_end,
             receipt.screen.as_ref(),
             receipt.stream.as_ref(),
-            false,
+            is_pty,
         );
         Ok(receipt)
     }
@@ -63,6 +102,18 @@ impl Terminals {
         a: ProcReadArgs,
         ct: Option<&CancellationToken>,
     ) -> Result<ReadReceipt> {
+        self.read_cancellable_inner(owner, a, ct, false)
+            .await
+            .map(|(receipt, _, _)| receipt)
+    }
+
+    async fn read_cancellable_inner(
+        &self,
+        owner: &str,
+        a: ProcReadArgs,
+        ct: Option<&CancellationToken>,
+        defer_advance: bool,
+    ) -> Result<(ReadReceipt, bool, u64)> {
         if a.screen && matches!(a.view, Some(View::Stream)) {
             return Err(Failure::invalid(
                 "`screen: true` cannot be combined with `view: \"stream\"`",
@@ -88,8 +139,13 @@ impl Terminals {
                 clock.allow_defer_utf8_tail(output_closed, now_inst, ct_cancelled);
             let mut sample =
                 sample_output_once(&s, &cfg, pty, allow_defer_utf8_tail, &mut matcher)?;
-            let wait_for_hit =
-                matcher.is_hit(cfg.wait_for, sample.stream.as_ref(), sample.screen.as_ref());
+            let wait_for_hit = matcher.is_hit(
+                cfg.wait_for,
+                sample.stream.as_ref(),
+                (!cfg.scan_stream_only_for_wait)
+                    .then_some(sample.screen.as_ref())
+                    .flatten(),
+            );
             let (effective_deadline, should_return) = clock.evaluate(WaitTick {
                 state,
                 output_closed,
@@ -116,17 +172,26 @@ impl Terminals {
                         sample.cur_end = o.end();
                     }
                 }
-                let advance_screen =
-                    cfg.is_pty && cfg.since_screen_omitted && cfg.start_row_omitted;
-                advance_wait_progress(
-                    &s,
-                    sample.cur_end,
-                    advance_screen.then_some(sample.screen.as_ref()).flatten(),
-                    cfg.cursor_omitted
-                        .then_some(sample.stream.as_ref())
-                        .flatten(),
-                    false,
-                );
+                let sampled_end = sample.cur_end;
+                if !defer_advance {
+                    let advance_screen =
+                        cfg.is_pty && cfg.since_screen_omitted && cfg.start_row_omitted;
+                    let wait_for_len = cfg.wait_for.map_or(0, str::len);
+                    let progress_end = if cfg.is_pty && wait_for_len > 0 && !wait_for_hit {
+                        sampled_end.saturating_sub(wait_for_len.saturating_sub(1) as u64)
+                    } else {
+                        sampled_end
+                    };
+                    advance_wait_progress(
+                        &s,
+                        progress_end,
+                        advance_screen.then_some(sample.screen.as_ref()).flatten(),
+                        cfg.cursor_omitted
+                            .then_some(sample.stream.as_ref())
+                            .flatten(),
+                        advance_screen && sample.screen.is_some(),
+                    );
+                }
                 let r = lock_or_recover(&s.record).clone();
                 // Keep `end_cursor` / `stream.has_more` consistent with `r.state`: if more output
                 // landed and the process exited between `sample_output_once` and cloning `r`,
@@ -149,19 +214,23 @@ impl Terminals {
                     .as_ref()
                     .and_then(|st| st.gap.as_ref())
                     .map_or(0, |g| g.to.saturating_sub(g.from));
-                return Ok(ReadReceipt {
-                    id: r.proc_id(),
-                    pty: r.pty,
-                    state: r.state,
-                    exit_code: r.exit_code,
-                    error: r.error.clone(),
-                    screen: sample.screen,
-                    stream: sample.stream,
-                    idle_ms,
-                    dropped_bytes,
-                    terminal: r,
-                    end_cursor: sample.cur_end,
-                });
+                return Ok((
+                    ReadReceipt {
+                        id: r.proc_id(),
+                        pty: r.pty,
+                        state: r.state,
+                        exit_code: r.exit_code,
+                        error: r.error.clone(),
+                        screen: sample.screen,
+                        stream: sample.stream,
+                        idle_ms,
+                        dropped_bytes,
+                        terminal: r,
+                        end_cursor: sample.cur_end,
+                    },
+                    wait_for_hit,
+                    sampled_end,
+                ));
             }
             await_change_or_cancel(notified, effective_deadline, ct).await;
         }

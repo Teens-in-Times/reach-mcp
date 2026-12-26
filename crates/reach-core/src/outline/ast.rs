@@ -53,6 +53,7 @@ struct WalkCtx<'a> {
     lang: Lang,
     symbols: Vec<OutlineSymbol>,
     qualified: Vec<String>,
+    def_lines: Vec<usize>,
     truncated: bool,
 }
 
@@ -63,6 +64,7 @@ impl<'a> WalkCtx<'a> {
             lang,
             symbols: Vec::new(),
             qualified: Vec::new(),
+            def_lines: Vec::new(),
             truncated: false,
         }
     }
@@ -81,7 +83,21 @@ impl<'a> WalkCtx<'a> {
         depth: usize,
         kind: &str,
         name: String,
+        lines: (usize, usize),
+        signature: String,
+    ) -> bool {
+        self.push_symbol_with_def_line(parent, depth, kind, name, lines, lines.0, signature)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_symbol_with_def_line(
+        &mut self,
+        parent: Option<&str>,
+        depth: usize,
+        kind: &str,
+        name: String,
         (start_line, end_line): (usize, usize),
+        def_line: usize,
         signature: String,
     ) -> bool {
         if self.symbols.len() >= MAX_EXTRACTED_SYMBOLS {
@@ -102,6 +118,7 @@ impl<'a> WalkCtx<'a> {
             depth,
         });
         self.qualified.push(qname);
+        self.def_lines.push(def_line);
         true
     }
 }
@@ -161,6 +178,7 @@ pub(super) fn outline_ts(
         language: language_name,
         symbols: ctx.symbols,
         qualified: ctx.qualified,
+        def_lines: ctx.def_lines,
         truncated: ctx.truncated,
     })
 }
@@ -318,6 +336,7 @@ fn visit_python(
         node
     };
     let lines = (outer_start, target.end_position().row + 1);
+    let def_line = target.start_position().row + 1;
     match target.kind() {
         "class_definition" => {
             let name = ctx.child_name(target);
@@ -326,7 +345,7 @@ fn visit_python(
                 Some(p) if !p.is_empty() => format!("{p}.{name}"),
                 _ => name.clone(),
             };
-            if !ctx.push_symbol(parent, depth, "class", name, lines, sig) {
+            if !ctx.push_symbol_with_def_line(parent, depth, "class", name, lines, def_line, sig) {
                 return;
             }
             if let Some(body) = target.child_by_field_name("body") {
@@ -337,7 +356,7 @@ fn visit_python(
             let name = ctx.child_name(target);
             let sig = clean_sig(ctx.text(target));
             let kind = if parent.is_some() { "method" } else { "def" };
-            ctx.push_symbol(parent, depth, kind, name, lines, sig);
+            ctx.push_symbol_with_def_line(parent, depth, kind, name, lines, def_line, sig);
         }
         _ => {}
     }

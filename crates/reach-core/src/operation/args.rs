@@ -332,9 +332,9 @@ args!(RecoverArgs {
     /// When true (or when `id` is omitted), target this principal's most recent journaled file commit.
     #[serde(default)]
     pub last: bool,
-    /// Specific journaled file commit ID (UUID) to inspect or restore.
+    /// Specific journaled file commit ID (UUID or 6+ hex prefix) to inspect or restore.
     #[serde(default)]
-    pub id: Option<Uuid>,
+    pub id: Option<String>,
     /// When false (default), inspect before-images; when true, restore files (guarded against unexpected external drift).
     #[serde(default)]
     pub restore: bool,

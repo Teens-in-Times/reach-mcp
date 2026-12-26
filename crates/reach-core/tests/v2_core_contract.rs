@@ -125,7 +125,7 @@ fn v2_static_prompt_byte_budgets_and_outer_surface() {
     // Anti-mistake prompt anchors & zero `any` on proc_* declarations.
     let exec_desc = unified[0].description.as_deref().unwrap();
     for anchor in [
-        "Buffer/TextEncoder; no fs/process/import",
+        "Buffer/TextEncoder; no fs/import; process.env/exit unavailable",
         "tools.* return typed objects",
         "top-level await/return",
         "Promise.all",

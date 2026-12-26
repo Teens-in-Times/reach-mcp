@@ -50,6 +50,17 @@ pub(super) fn flat_path(root: &Path, id: Uuid) -> PathBuf {
 pub(super) fn manifest_path(root: &Path, id: Uuid) -> PathBuf {
     root.join(id.to_string()).join("manifest.json")
 }
+pub(super) fn reverted_path(root: &Path, id: Uuid) -> PathBuf {
+    root.join(format!("{id}.reverted"))
+}
+pub(crate) fn is_reverted(root: &Path, id: Uuid) -> bool {
+    reverted_path(root, id).is_file()
+}
+pub(crate) fn mark_reverted(root: &Path, ids: &[Uuid]) {
+    for &id in ids {
+        let _ = fs::write(reverted_path(root, id), b"1");
+    }
+}
 pub(crate) fn exists(root: &Path, id: Uuid) -> bool {
     flat_path(root, id).is_file() || manifest_path(root, id).is_file()
 }
@@ -574,7 +585,12 @@ pub fn remove(root: &Path, id: Uuid) -> Result<()> {
         "Recovery directory is a link",
         |p| fs::remove_dir_all(p),
     );
-    flat_res.and(dir_res)
+    let rev_res = remove_non_symlink(
+        &reverted_path(root, id),
+        "Recovery reverted marker is a link",
+        |p| fs::remove_file(p),
+    );
+    flat_res.and(dir_res).and(rev_res)
 }
 
 fn read_non_symlink_dir(dir: &Path) -> Option<fs::ReadDir> {
@@ -638,7 +654,9 @@ pub(crate) fn sweep_orphans(
             continue;
         }
         if meta.is_file() {
-            if let Some(stem) = name.strip_suffix(".json")
+            if let Some(stem) = name
+                .strip_suffix(".json")
+                .or_else(|| name.strip_suffix(".reverted"))
                 && let Ok(id) = Uuid::parse_str(stem)
                 && !known_live_ids.contains(&id)
             {

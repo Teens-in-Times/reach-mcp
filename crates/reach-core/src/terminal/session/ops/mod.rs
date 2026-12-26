@@ -93,7 +93,7 @@ impl Terminals {
     }
 
     pub(super) fn get_live_or_expired(&self, owner: &str, id: &str) -> Result<Arc<Session>> {
-        let tid = parse_proc_or_uuid(id).ok_or_else(unavailable)?;
+        let tid = self.resolve_owned(owner, id)?;
         match self.get(owner, tid) {
             Ok(s) => Ok(s),
             Err(e) => {

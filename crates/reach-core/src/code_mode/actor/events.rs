@@ -113,6 +113,7 @@ impl CellActor {
             "Edit" | "Write" | "ApplyPatch" | "Delete" | "Rename" | "Recover"
         );
         let call = NestedToolCall {
+            cell_id: self.cell_id.clone(),
             id,
             op_name,
             input,
@@ -314,6 +315,7 @@ impl CellActor {
             deadline: started + yield_time,
             started,
             max_tokens,
+            sync_grace_remaining: None,
             reply,
         });
         false

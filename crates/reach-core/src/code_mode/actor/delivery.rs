@@ -616,6 +616,7 @@ mod tests {
                 started: tokio::time::Instant::now(),
                 max_tokens: 4096,
                 reply: obs_tx,
+                sync_grace_remaining: None,
             },
             cell_lifetime: Duration::from_secs(60),
             finished_cell_ttl: Duration::from_secs(60),

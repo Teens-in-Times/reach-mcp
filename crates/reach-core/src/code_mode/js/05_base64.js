@@ -627,6 +627,4 @@
   freeze(TextDecoder);
   defineLocked(globalThis, "TextDecoder", TextDecoder);
 
-  objectAssign(globalThis, { as_settled, stream_settled });
-  return { installInputs, wrapTools, emitReturnValue };
-})();
+  // Continued in 06_stdlib.js

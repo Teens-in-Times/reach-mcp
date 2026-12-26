@@ -16,12 +16,11 @@ use std::path::Path;
 /// an atomic `Change` or updates the draft & refreshes its 5m TTL if hunks still fail.
 pub(crate) fn plan_draft_resume(
     args: &EditArgs,
-    draft_id: &str,
     policy: &Policy,
     owner: &str,
     edit_drafts: &EditDraftStore,
     can_read: bool,
-) -> Result<Vec<changes::Change>> {
+) -> Result<(Vec<changes::Change>, String)> {
     if !can_read {
         return Err(Failure::new(
             Code::PermissionDenied,
@@ -47,24 +46,31 @@ pub(crate) fn plan_draft_resume(
             "Resuming an edit draft requires `patch` (object map `{ \"<idx>\": EditOp }` or array `[{ index, ...EditOp }]`)",
         )
     })?;
-    let draft = edit_drafts.get_owned(owner, draft_id)?;
+    let resolved_id = edit_drafts.resolve_draft_id(owner, args.draft_id.as_deref())?;
+    let draft_id = resolved_id.as_str();
+    let draft = edit_drafts.get_owned(owner, draft_id, !args.preview)?;
     let patches = parse_draft_patch(raw_patch, draft.edits.len())?;
 
     let canon = policy.check_canonical_mutation(&draft.path)?;
     let before = changes::bytes_no_follow_leaf(&canon)?.ok_or_else(|| {
-        edit_drafts.remove_owned(owner, draft_id);
+        if !args.preview {
+            edit_drafts.remove_owned(owner, draft_id);
+        }
         Failure::new(
             Code::NotFound,
             format!("File no longer exists: {}", draft.display_path),
-            "The staged edit draft has been discarded.",
+            if args.preview {
+                "Preview left the staged edit draft unchanged."
+            } else {
+                "The staged edit draft has been discarded."
+            },
         )
     })?;
     let live_sha = file_ops::hash(&before);
-    if let Some(exp) = args.expected_sha256.as_deref() {
-        changes::verify(exp, &before)?;
-    }
     if live_sha != draft.base_sha256 {
-        edit_drafts.remove_owned(owner, draft_id);
+        if !args.preview {
+            edit_drafts.remove_owned(owner, draft_id);
+        }
         return Err(Failure::new(
             Code::Conflict,
             format!(
@@ -75,6 +81,9 @@ pub(crate) fn plan_draft_resume(
             ),
             "Re-read the file and send a fresh `tools.edit` call.",
         ));
+    }
+    if let Some(exp) = args.expected_sha256.as_deref() {
+        changes::verify(exp, &before)?;
     }
 
     let mut merged = draft.edits.clone();
@@ -92,14 +101,19 @@ pub(crate) fn plan_draft_resume(
         StagedPrecheck::Ready {
             after_bytes,
             matched_by,
-        } => Ok(vec![changes::Change {
-            path: canon,
-            before: Some(before),
-            after: Some(after_bytes),
-            matched_by,
-        }]),
+        } => Ok((
+            vec![changes::Change {
+                path: canon,
+                before: Some(before),
+                after: Some(after_bytes),
+                matched_by,
+            }],
+            resolved_id,
+        )),
         StagedPrecheck::Partial { succeeded, failed } => {
-            edit_drafts.update_owned(owner, draft_id, merged);
+            if !args.preview {
+                edit_drafts.update_owned(owner, draft_id, merged)?;
+            }
             Err(format_staged_draft_error(
                 draft_id,
                 &draft.base_sha256,
@@ -129,7 +143,7 @@ pub(super) fn try_stage_partial_edit(
     let Mutation::Edit(args) = mutation else {
         return None;
     };
-    if args.preview || args.draft_id.is_some() || args.files.is_some() {
+    if args.preview || args.draft_id.is_some() || args.patch.is_some() || args.files.is_some() {
         return None;
     }
     let raw_path = args.path.as_deref()?;

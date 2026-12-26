@@ -209,6 +209,7 @@ fn enclosing_symbol_at_line_picks_innermost_and_breaks_ties_by_depth() {
             "Hand::open".into(),
             "Hand::open::inner".into(),
         ],
+        def_lines: vec![],
         truncated: false,
     };
     assert_eq!(enclosing_symbol_at_line(&parsed, 0), None);

@@ -106,7 +106,7 @@ impl Context<'_> {
         if self.is_cancelled() {
             return Err(cancelled_failure());
         }
-        if let Some(tid) = crate::types::parse_proc_or_uuid(&a.id)
+        if let Ok(tid) = self.hand.terminals.resolve_owned(&self.principal.id, &a.id)
             && let Some(is_pty) = self.hand.terminals.is_pty_owned(&self.principal.id, tid)
         {
             let has_star = self.principal.scopes.iter().any(|s| s == "*");

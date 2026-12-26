@@ -335,7 +335,7 @@ async fn dual_engine_v110_inputs_alias_sandbox_tips_and_read_offset_path() {
             .join("");
         assert_eq!(buf_txt.trim(), "hello", "{engine:?}: {buf_res:?}");
 
-        // 3. process ReferenceError appends tools.info() / tools.shell() guidance.
+        // 3. process.exit() directs user to exit() without contradictory Node process tip.
         let proc_res = env
             .hand
             .code_mode
@@ -344,7 +344,7 @@ async fn dual_engine_v110_inputs_alias_sandbox_tips_and_read_offset_path() {
                 ro,
                 true,
                 ExecArgs {
-                    code: "process.execPath;".into(),
+                    code: "process.exit(1);".into(),
                     yield_ms: Some(10_000),
                     ..Default::default()
                 },
@@ -354,8 +354,8 @@ async fn dual_engine_v110_inputs_alias_sandbox_tips_and_read_offset_path() {
         assert_eq!(proc_res.status, CellStatus::Failed, "{engine:?}");
         let proc_err = proc_res.error.as_deref().unwrap_or("");
         assert!(
-            proc_err.contains("tools.info()") && proc_err.contains("tools.sh"),
-            "{engine:?}: expected process tip, got: {proc_err}"
+            proc_err.contains("exit()") && !proc_err.contains("Node process is unavailable"),
+            "{engine:?}: expected exit() guidance without Node process tip, got: {proc_err}"
         );
     }
 }

@@ -23,6 +23,8 @@ pub struct ParsedOutline {
     pub symbols: Vec<OutlineSymbol>,
     /// Qualified names parallel to `symbols` (e.g. `Hand::open`, `MyClass.render`).
     pub qualified: Vec<String>,
+    /// Actual `def`/`class` header line parallel to `symbols` (defaults to `sym.start_line` when absent/0).
+    pub def_lines: Vec<usize>,
     pub truncated: bool,
 }
 
@@ -43,7 +45,8 @@ impl ParsedOutline {
             .iter()
             .map(|q| std::mem::size_of::<String>() + q.len())
             .sum();
-        std::mem::size_of::<Self>() + sym_bytes + qual_bytes
+        let def_bytes = self.def_lines.len() * std::mem::size_of::<usize>();
+        std::mem::size_of::<Self>() + sym_bytes + qual_bytes + def_bytes
     }
 }
 
@@ -153,35 +156,75 @@ pub fn enclosing_symbol_with_span(parsed: &ParsedOutline, line: usize) -> Option
         .symbols
         .iter()
         .enumerate()
-        .filter(|(_, sym)| sym.start_line <= line && line <= sym.end_line)
-        .min_by_key(|(_, sym)| (sym.end_line - sym.start_line, std::cmp::Reverse(sym.depth)))
-        .and_then(|(i, sym)| {
+        .filter_map(|(i, sym)| {
+            let def_line = parsed
+                .def_lines
+                .get(i)
+                .copied()
+                .filter(|&l| l > 0)
+                .unwrap_or(sym.start_line);
+            (def_line <= line && line <= sym.end_line).then_some((i, sym, def_line))
+        })
+        .min_by_key(|(_, sym, def_line)| {
+            (
+                sym.end_line.saturating_sub(*def_line),
+                std::cmp::Reverse(sym.depth),
+            )
+        })
+        .and_then(|(i, sym, def_line)| {
             let qual = parsed.qualified.get(i)?;
-            Some(format!("{qual} (L{}-{})", sym.start_line, sym.end_line))
+            let display_kind = if sym.kind == "def" {
+                "fn"
+            } else {
+                sym.kind.as_str()
+            };
+            if def_line == line {
+                Some(format!(
+                    "def {display_kind} {qual} (L{def_line}-{})",
+                    sym.end_line
+                ))
+            } else {
+                Some(format!(
+                    "{display_kind} {qual} (L{def_line}-{})",
+                    sym.end_line
+                ))
+            }
         })
 }
 
-/// Return up to `limit` compact upcoming symbol entries starting at or after `next_line`.
+/// Return up to `limit` compact upcoming symbol entries starting at or after `next_line`,
+/// bounded by `max_bytes` total wire byte cost.
 #[cfg(feature = "ast")]
-pub fn upcoming_symbols_after(
+pub fn upcoming_symbols_after_bounded(
     parsed: &ParsedOutline,
     next_line: usize,
     limit: usize,
+    max_bytes: usize,
 ) -> Vec<String> {
-    parsed
-        .symbols
-        .iter()
-        .enumerate()
-        .filter(|(_, sym)| sym.start_line >= next_line)
-        .take(limit)
-        .filter_map(|(i, sym)| {
-            let qual = parsed.qualified.get(i)?;
-            Some(format!(
-                "{} {} (L{}-{})",
-                sym.kind, qual, sym.start_line, sym.end_line
-            ))
-        })
-        .collect()
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for (i, sym) in parsed.symbols.iter().enumerate() {
+        if sym.start_line < next_line {
+            continue;
+        }
+        if out.len() >= limit {
+            break;
+        }
+        let Some(qual) = parsed.qualified.get(i) else {
+            continue;
+        };
+        let entry = format!(
+            "{} {} (L{}-{})",
+            sym.kind, qual, sym.start_line, sym.end_line
+        );
+        let cost = entry.len() + 4;
+        if used + cost > max_bytes {
+            break;
+        }
+        used += cost;
+        out.push(entry);
+    }
+    out
 }
 
 pub fn resolve_symbol_in(
@@ -444,6 +487,7 @@ fn outline_markdown(source: &str) -> ParsedOutline {
         language: "markdown",
         symbols,
         qualified,
+        def_lines: vec![],
         truncated,
     }
 }
@@ -591,9 +635,71 @@ fn outline_toml(source: &str) -> ParsedOutline {
         language: "toml",
         symbols,
         qualified,
+        def_lines: vec![],
         truncated,
     }
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, feature = "ast"))]
+mod r3_fix_e_tests {
+    use super::*;
+
+    #[test]
+    fn decorated_python_function_tags_def_line_not_decorator() {
+        let src = "@app.route(\"/health\")\ndef health():\n    return True\n";
+        let parsed = extract(Path::new("app.py"), src).expect("parse py");
+        assert_eq!(enclosing_symbol_with_span(&parsed, 1), None);
+        assert_eq!(
+            enclosing_symbol_with_span(&parsed, 2).as_deref(),
+            Some("def fn health (L2-3)")
+        );
+        assert_eq!(
+            enclosing_symbol_with_span(&parsed, 3).as_deref(),
+            Some("fn health (L2-3)")
+        );
+    }
+
+    #[test]
+    fn multiline_decorated_python_function_preserves_outer_span_and_tags_def_line() {
+        let src = "@app.route(\n    \"/health\",\n    methods=[\"GET\"],\n)\ndef health():\n    return True\n";
+        let parsed = extract(Path::new("app.py"), src).expect("parse py");
+        assert_eq!(parsed.symbols[0].start_line, 1);
+        assert_eq!(parsed.symbols[0].end_line, 6);
+        assert_eq!(parsed.def_lines[0], 5);
+        assert_eq!(
+            resolve_symbol_in(Path::new("app.py"), src, &parsed, "health").expect("resolve"),
+            (1, 6)
+        );
+        assert_eq!(enclosing_symbol_with_span(&parsed, 1), None);
+        assert_eq!(enclosing_symbol_with_span(&parsed, 4), None);
+        assert_eq!(
+            enclosing_symbol_with_span(&parsed, 5).as_deref(),
+            Some("def fn health (L5-6)")
+        );
+        assert_eq!(
+            enclosing_symbol_with_span(&parsed, 6).as_deref(),
+            Some("fn health (L5-6)")
+        );
+    }
+
+    #[test]
+    fn decorated_python_method_inside_class_falls_back_to_class_on_decorator() {
+        let src = "class Foo:\n    @staticmethod\n    def bar():\n        return 1\n";
+        let parsed = extract(Path::new("foo.py"), src).expect("parse py");
+        assert_eq!(
+            enclosing_symbol_with_span(&parsed, 2).as_deref(),
+            Some("class Foo (L1-4)")
+        );
+        assert_eq!(
+            enclosing_symbol_with_span(&parsed, 3).as_deref(),
+            Some("def method Foo.bar (L3-4)")
+        );
+        assert_eq!(
+            enclosing_symbol_with_span(&parsed, 4).as_deref(),
+            Some("method Foo.bar (L3-4)")
+        );
+    }
+}

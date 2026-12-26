@@ -110,7 +110,7 @@ async fn cancellation_owns_and_terminates_descendants() {
         .await
         .unwrap();
     let id_str = proc_rec["id"].as_str().unwrap().to_owned();
-    let uuid = crate::types::parse_proc_or_uuid(&id_str).unwrap();
+    let uuid = hand.terminals.resolve_owned("test", &id_str).unwrap();
     let mut child_pid = None;
     for _ in 0..200 {
         child_pid = std::fs::read_to_string(&pid_file)
@@ -434,7 +434,7 @@ async fn v041_running_shell_returns_live_tail_preview_and_utf8_python_env() {
         .await
         .unwrap();
     let pid = running["id"].as_str().unwrap().to_owned();
-    let uuid = crate::types::parse_proc_or_uuid(&pid).unwrap();
+    let uuid = hand.terminals.resolve_owned("test", &pid).unwrap();
     let mut saw_live = false;
     for _ in 0..30 {
         let rep = hand

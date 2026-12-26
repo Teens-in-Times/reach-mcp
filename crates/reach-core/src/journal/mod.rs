@@ -1,6 +1,9 @@
 //! Durable before-images precede workspace writes. Recovery is explicit and version-guarded.
 //! A journal is recovery material, not evidence of crash-atomic filesystem mutation.
+mod group;
 mod storage;
+
+pub use group::{group_file_paths, inspect_group, restore_plan_group_auto};
 
 pub use storage::remove;
 use storage::{
@@ -9,7 +12,7 @@ use storage::{
 };
 #[cfg(test)]
 use storage::{INLINE_BEFORE_FILE_LIMIT, flat_path, manifest_path, prepare};
-pub(crate) use storage::{disk_usage_for, exists, sweep_orphans};
+pub(crate) use storage::{disk_usage_for, exists, is_reverted, mark_reverted, sweep_orphans};
 
 use crate::{
     changes::{self, Change, Receipt},
@@ -198,7 +201,7 @@ fn normalize_windows_version_key(raw: &str) -> String {
     }
     s.to_lowercase()
 }
-fn normalize_version_key(path: &Path) -> String {
+pub(super) fn normalize_version_key(path: &Path) -> String {
     if cfg!(windows) {
         normalize_windows_version_key(&path.to_string_lossy())
     } else if cfg!(target_os = "macos") {

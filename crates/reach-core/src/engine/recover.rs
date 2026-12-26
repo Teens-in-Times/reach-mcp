@@ -36,19 +36,28 @@ impl Context<'_> {
                 "Provide either `id` or `last: true`, not both",
             ));
         }
-        let source_id = match a.id {
-            Some(id) => id,
-            None => self
-                .hand
-                .jobs
-                .latest_recovery_task(&self.principal.id)
-                .ok_or_else(|| {
-                    Failure::new(
-                        Code::NotFound,
-                        "No recoverable file commit found for this principal",
-                        "Run a file mutation first or pass an explicit `id`.",
-                    )
-                })?,
+        let (source_id, group_ids) = match a.id.as_deref() {
+            Some(raw) => {
+                let id = self
+                    .hand
+                    .jobs
+                    .resolve_recovery_task(&self.principal.id, raw)?;
+                (id, vec![id])
+            }
+            None => {
+                let (latest, _cell_id, ids) = self
+                    .hand
+                    .jobs
+                    .latest_recovery_group(&self.principal.id)
+                    .ok_or_else(|| {
+                        Failure::new(
+                            Code::NotFound,
+                            "No recoverable file commit found for this principal",
+                            "Run a file mutation first or pass an explicit `id`.",
+                        )
+                    })?;
+                (latest, ids)
+            }
         };
         if !a.restore {
             if a.preview || a.operation_id.is_some() {
@@ -56,18 +65,24 @@ impl Context<'_> {
                     "`preview` and `operation_id` require `restore: true`",
                 ));
             }
-            ended_task(&self.hand.jobs, &self.principal.id, source_id)?;
+            for &gid in &group_ids {
+                ended_task(&self.hand.jobs, &self.principal.id, gid)?;
+            }
             let can_read = self.principal.allows("Read");
             let jobs = self.hand.jobs.clone();
             let config = self.hand.config.clone();
             let base_policy = self.hand.base_policy.clone();
             let principal = self.principal.clone();
-            let work_for_scrub = Work::Recover { args: a, source_id };
+            let work_for_scrub = Work::Recover {
+                args: a,
+                source_id,
+                group_ids: group_ids.clone(),
+            };
             blocking(move || {
                 let policy = Policy::with_base(&base_policy, &config, &principal)?;
-                let mut inspection = crate::journal::inspect(
+                let mut inspection = crate::journal::inspect_group(
                     &jobs.recovery_root(),
-                    source_id,
+                    &group_ids,
                     &principal.id,
                     &policy,
                 )?;
@@ -94,11 +109,16 @@ impl Context<'_> {
             self.hand
                 .submit_with_cancel_ct(super::schedule::SubmitWorkArgs {
                     principal: self.principal,
-                    work: Work::Recover { args: a, source_id },
+                    work: Work::Recover {
+                        args: a,
+                        source_id,
+                        group_ids,
+                    },
                     cancel: self.cancel.clone(),
                     request_ct: self.request_ct.clone(),
                     internal_task_id: self.internal_task_id,
                     default_cwd: self.default_cwd.map(Path::to_path_buf),
+                    cell_id: self.cell_id.clone(),
                 })
                 .await
                 .map(results::RecoveryReply::Mutation)

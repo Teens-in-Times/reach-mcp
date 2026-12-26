@@ -1,10 +1,12 @@
 //! Code Mode types, quotas, validators, and host<->V8 channel definitions.
 mod js_wrap;
+mod js_wrap_tail;
 mod validate;
 
 pub(crate) use js_wrap::{
     format_syntax_error_with_location, wrap_cell_expression_fn, wrap_cell_statement_fn,
 };
+pub(crate) use js_wrap_tail::wrap_cell_tail_return_fn;
 pub(crate) use validate::*;
 
 use super::schema::ToolSpecEntry;

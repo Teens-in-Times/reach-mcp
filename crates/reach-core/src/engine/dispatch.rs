@@ -300,6 +300,7 @@ impl Hand {
             internal_task_id,
             default_cwd,
             live_tail: None,
+            cell_id: None,
         })
         .await
     }
@@ -318,6 +319,7 @@ impl Hand {
             internal_task_id: call.internal_task_id,
             default_cwd: call.default_cwd,
             live_tail: call.live_tail,
+            cell_id: call.cell_id.map(str::to_owned),
         })
         .await
     }
@@ -340,6 +342,7 @@ impl Hand {
             internal_task_id: None,
             default_cwd: None,
             live_tail: None,
+            cell_id: None,
         })
         .await
     }
@@ -353,6 +356,7 @@ impl Hand {
             internal_task_id,
             default_cwd,
             live_tail,
+            cell_id,
         } = req;
         let started = std::time::Instant::now();
         let op_name = operation.name();
@@ -394,6 +398,7 @@ impl Hand {
                 internal_task_id,
                 default_cwd,
                 live_tail,
+                cell_id,
             })
             .await;
         let (ok, err_code) = match &res {
@@ -429,4 +434,5 @@ struct DispatchRequest<'a> {
     internal_task_id: Option<Uuid>,
     default_cwd: Option<&'a Path>,
     live_tail: Option<Arc<LiveTail>>,
+    cell_id: Option<String>,
 }

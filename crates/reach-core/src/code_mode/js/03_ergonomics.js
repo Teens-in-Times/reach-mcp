@@ -1,5 +1,6 @@
   // v0.4.3 ergonomic helpers: positional+opts merging, non-enumerable read/shell properties, and help().
   const LINE_PREFIX_NUM_RE = /^(\d+):(?: |\r?$)/;
+  const nativeLoad = typeof globalThis.load === "function" ? globalThis.load : null;
 
   function isPlainOptsObject(v) {
     if (typeof v !== "object" || v === null) return false;
@@ -85,6 +86,37 @@
           configurable: true,
         });
       }
+      if (!apply(hasOwn, res, ["content"])) {
+        defineProperty(res, "content", {
+          get() {
+            return getRawText(this);
+          },
+          enumerable: false,
+          configurable: true,
+        });
+      }
+      if (!apply(hasOwn, res, ["lines"])) {
+        defineProperty(res, "lines", {
+          get() {
+            const raw = getRawText(this);
+            if (raw.length === 0) return [];
+            const trimmed = apply(strEndsWith, raw, ["\n"])
+              ? apply(strSlice, raw, [0, -1])
+              : raw;
+            const parts = apply(strSplit, trimmed, ["\n"]);
+            const out = [];
+            for (let i = 0; i < parts.length; i++) {
+              const line = own(parts, i);
+              apply(arrPush, out, [
+                apply(strEndsWith, line, ["\r"]) ? apply(strSlice, line, [0, -1]) : line,
+              ]);
+            }
+            return out;
+          },
+          enumerable: false,
+          configurable: true,
+        });
+      }
       if (!apply(hasOwn, res, ["json"])) {
         defineProperty(res, "json", {
           value: function json() {
@@ -124,6 +156,68 @@
           configurable: true,
         });
       }
+      if (!apply(hasOwn, res, ["exitCode"])) {
+        defineProperty(res, "exitCode", {
+          get() {
+            return own(this, "exit_code");
+          },
+          enumerable: false,
+          configurable: true,
+        });
+      }
+      if (!apply(hasOwn, res, ["code"])) {
+        defineProperty(res, "code", {
+          get() {
+            return own(this, "exit_code");
+          },
+          enumerable: false,
+          configurable: true,
+        });
+      }
+      if (!apply(hasOwn, res, ["json"])) {
+        defineProperty(res, "json", {
+          value: function json() {
+            const rawSo = own(this, "stdout");
+            if (typeof rawSo === "string" && rawSo.length > 0) {
+              try {
+                return jsonParse(rawSo);
+              } catch {
+                // Fall through to spill_key recovery if stdout was truncated.
+              }
+            }
+            const loadFn =
+              nativeLoad !== null
+                ? nativeLoad
+                : typeof globalThis.load === "function"
+                  ? globalThis.load
+                  : null;
+            if (
+              own(this, "truncated") === true &&
+              typeof own(this, "spill_key") === "string" &&
+              loadFn !== null
+            ) {
+              const spilled = loadFn(own(this, "spill_key"));
+              if (typeof spilled === "string") {
+                const firstSep = apply(strIndexOf, spilled, ["\n--- stderr ---\n"]);
+                const firstBody = firstSep >= 0 ? apply(strSlice, spilled, [0, firstSep]) : spilled;
+                try {
+                  return jsonParse(firstBody);
+                } catch (err) {
+                  const lastSep = apply(strLastIndexOf, spilled, ["\n--- stderr ---\n"]);
+                  if (lastSep >= 0 && lastSep !== firstSep) {
+                    return jsonParse(apply(strSlice, spilled, [0, lastSep]));
+                  }
+                  throw err;
+                }
+              }
+            }
+            return jsonParse(typeof rawSo === "string" ? rawSo : "");
+          },
+          writable: true,
+          enumerable: false,
+          configurable: true,
+        });
+      }
       if (!apply(hasOwn, res, ["output"])) {
         defineProperty(res, "output", {
           get() {
@@ -135,6 +229,24 @@
               return apply(strEndsWith, so, ["\n"]) ? `${so}${se}` : `${so}\n${se}`;
             }
             return so.length > 0 ? so : se;
+          },
+          enumerable: false,
+          configurable: true,
+        });
+      }
+    } catch {
+      // Non-extensible/frozen result object; leave untouched.
+    }
+  }
+
+  function attachCommonHelpers(res) {
+    if (!res || typeof res !== "object") return;
+    try {
+      if (!apply(hasOwn, res, ["ok"])) {
+        defineProperty(res, "ok", {
+          get() {
+            const ec = own(this, "exit_code");
+            return own(this, "success") !== false && !own(this, "error") && (ec === undefined || ec === 0);
           },
           enumerable: false,
           configurable: true,

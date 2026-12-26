@@ -34,6 +34,8 @@ export const store = {
   configData: null,
   connectData: null,
   metrics: null,
+  recentChanges: [],
+  rollbackInFlight: false,
   logs: {
     target: "core",
     lines: 200,

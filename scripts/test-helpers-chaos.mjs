@@ -15,6 +15,7 @@ const MODULE_FILES = [
   "03_ergonomics.js",
   "04_async.js",
   "05_base64.js",
+  "06_stdlib.js",
 ];
 
 const HELPER_SOURCE = MODULE_FILES.map((name) =>
@@ -1384,3 +1385,82 @@ test("chaos: v0.4.2 plain-object Lean sections resist prototype pollution and th
   vm.runInContext(`__exports.emitReturnValue({ ok: 1, get boom() { throw new Error("boom"); } })`, context);
   assert.equal(emittedText.length, 1);
 });
+
+test("chaos: v0.4.4 stdlib UNC paths, URL/URLSearchParams, and FileEntry/ShellRes resist prototype pollution", async () => {
+  const { context, exports } = createSandbox({
+    tools: {
+      read: async () => ({ text: "1: one\n2: two\n" }),
+      shell: async () => ({
+        exit_code: 0,
+        truncated: true,
+        spill_key: "sp_chaos",
+        stdout: '{"bad":',
+        stderr: "",
+      }),
+    },
+    allTools: [
+      { name: "read", signature: "read(p)", description: "Read", read_only: true },
+      { name: "shell", signature: "shell(c)", description: "Shell", read_only: false },
+    ],
+  });
+  exports.wrapTools(["shell"]);
+  context.load = () => '{"good":42}\n--- stderr ---\nnoise';
+  pollutePrototypes(context);
+  vm.runInContext(
+    `
+    String.prototype.indexOf = () => -1;
+    String.prototype.lastIndexOf = () => -1;
+    Array.prototype.slice = () => ["POISONED_SLICE"];
+    Array.prototype.sort = function () { return this; };
+    Array.prototype[Symbol.iterator] = function* () { yield "POISONED_ITER"; };
+    `,
+    context,
+  );
+
+  const res = await vm.runInContext(
+    `(async () => {
+      const unc = path.normalize("//srv/share/sub/../f.txt");
+      const p = new URLSearchParams("b=1&a=2&a=3");
+      const it = p.entries();
+      const first = it.next().value;
+      const second = it.next().value;
+      p.sort();
+      const u = new URL("http://user@example.com:8080/a/b?x=1");
+      const u6 = new URL("http://[::1]:9090/p");
+      const r = await tools.read("f.txt");
+      const s = await tools.SH("x");
+      return {
+        unc,
+        k: p.get("a"),
+        size: p.size,
+        sorted: p.toString(),
+        allLen: p.getAll("a").length,
+        first,
+        second,
+        host: u.hostname,
+        port: u.port,
+        host6: u6.hostname,
+        port6: u6.port,
+        line0: r.lines[0],
+        line1: r.lines[1],
+        shellJson: s.json(),
+      };
+    })()`,
+    context,
+  );
+  assert.equal(res.unc, "//srv/share/f.txt");
+  assert.equal(res.k, "2");
+  assert.equal(res.size, 3);
+  assert.equal(res.sorted, "a=2&a=3&b=1");
+  assert.equal(res.allLen, 2);
+  assert.equal(JSON.stringify(res.first), JSON.stringify(["b", "1"]));
+  assert.equal(JSON.stringify(res.second), JSON.stringify(["a", "2"]));
+  assert.equal(res.host, "example.com");
+  assert.equal(res.port, "8080");
+  assert.equal(res.host6, "[::1]");
+  assert.equal(res.port6, "9090");
+  assert.equal(res.line0, "one");
+  assert.equal(res.line1, "two");
+  assert.equal(JSON.stringify(res.shellJson), JSON.stringify({ good: 42 }));
+});
+

@@ -51,6 +51,13 @@ fn estimate_edits_bytes(path: &Path, display_path: &str, edits: &[EditOp]) -> us
     total
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateDraftOutcome {
+    Updated,
+    Missing,
+    TooLarge,
+}
+
 impl EditDraftStore {
     fn prune_expired(map: &mut HashMap<String, StagedEditDraft>, now: Instant) {
         map.retain(|_, d| d.expires_at > now);
@@ -70,7 +77,6 @@ impl EditDraftStore {
             return None;
         }
         let now = Instant::now();
-        let draft_id = format!("ed_{}", &Uuid::new_v4().simple().to_string()[..12]);
         let draft = StagedEditDraft {
             owner: owner.to_owned(),
             path,
@@ -94,11 +100,49 @@ impl EditDraftStore {
             };
             map.remove(&victim);
         }
+        let mut draft_id = format!("ed_{}", &Uuid::new_v4().simple().to_string()[..6]);
+        for _ in 0..64 {
+            if !map.contains_key(&draft_id) {
+                break;
+            }
+            draft_id = format!("ed_{}", &Uuid::new_v4().simple().to_string()[..6]);
+        }
+        if map.contains_key(&draft_id) {
+            draft_id = format!("ed_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        }
         map.insert(draft_id.clone(), draft);
         Some(draft_id)
     }
 
-    pub fn get_owned(&self, owner: &str, draft_id: &str) -> Result<StagedEditDraft> {
+    pub fn resolve_draft_id(&self, owner: &str, requested: Option<&str>) -> Result<String> {
+        let trimmed = requested.map(str::trim).unwrap_or("");
+        if !trimmed.is_empty() && trimmed != "last" {
+            return Ok(trimmed.to_owned());
+        }
+        let now = Instant::now();
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_expired(&mut map, now);
+        let mut owned: Vec<String> = map
+            .iter()
+            .filter(|(_, d)| d.owner == owner)
+            .map(|(k, _)| k.clone())
+            .collect();
+        owned.sort();
+        match owned.len() {
+            1 => Ok(owned.remove(0)),
+            0 => Err(Failure::new(
+                Code::NotFound,
+                "No active edit draft found for this principal (TTL 5m)",
+                "Send a complete `tools.edit` call with `path` and `edits`.",
+            )),
+            _ => Err(Failure::invalid(format!(
+                "Multiple active edit drafts exist ({}); pass `draft_id` explicitly",
+                owned.join(", ")
+            ))),
+        }
+    }
+
+    pub fn get_owned(&self, owner: &str, draft_id: &str, touch: bool) -> Result<StagedEditDraft> {
         let now = Instant::now();
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::prune_expired(&mut map, now);
@@ -108,29 +152,50 @@ impl EditDraftStore {
         if draft.owner != owner {
             return Err(draft_missing_err(draft_id));
         }
-        draft.last_used = now;
+        if touch {
+            draft.last_used = now;
+        }
         Ok(draft.clone())
     }
 
-    pub fn update_owned(&self, owner: &str, draft_id: &str, edits: Vec<EditOp>) -> bool {
+    pub fn update_owned_outcome(
+        &self,
+        owner: &str,
+        draft_id: &str,
+        edits: Vec<EditOp>,
+    ) -> UpdateDraftOutcome {
         let now = Instant::now();
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::prune_expired(&mut map, now);
         let Some(draft) = map.get_mut(draft_id) else {
-            return false;
+            return UpdateDraftOutcome::Missing;
         };
         if draft.owner != owner {
-            return false;
+            return UpdateDraftOutcome::Missing;
         }
         let mem_bytes = estimate_edits_bytes(&draft.path, &draft.display_path, &edits);
         if mem_bytes > MAX_EDIT_DRAFT_BYTES {
-            return false;
+            return UpdateDraftOutcome::TooLarge;
         }
         draft.edits = edits;
         draft.mem_bytes = mem_bytes;
         draft.last_used = now;
         draft.expires_at = now + EDIT_DRAFT_TTL;
-        true
+        UpdateDraftOutcome::Updated
+    }
+
+    pub fn update_owned(&self, owner: &str, draft_id: &str, edits: Vec<EditOp>) -> Result<()> {
+        match self.update_owned_outcome(owner, draft_id, edits) {
+            UpdateDraftOutcome::Updated => Ok(()),
+            UpdateDraftOutcome::Missing => Err(draft_missing_err(draft_id)),
+            UpdateDraftOutcome::TooLarge => Err(Failure::new(
+                Code::InvalidArguments,
+                format!(
+                    "Updated edit draft `{draft_id}` exceeded the 2 MiB staging limit and was not saved"
+                ),
+                "Resend the full `tools.edit` call with all hunks.",
+            )),
+        }
     }
 
     pub fn remove_owned(&self, owner: &str, draft_id: &str) {
@@ -149,14 +214,69 @@ fn draft_missing_err(draft_id: &str) -> Failure {
     )
 }
 
+fn draft_camel_to_snake(key: &str) -> Option<String> {
+    if !key.bytes().any(|b| b.is_ascii_uppercase())
+        || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    let mut out = String::with_capacity(key.len() + 4);
+    let bytes = key.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b.is_ascii_uppercase() {
+            if i > 0 {
+                let prev = bytes[i - 1];
+                let next_is_lower = bytes.get(i + 1).is_some_and(|n| n.is_ascii_lowercase());
+                if (prev.is_ascii_lowercase()
+                    || prev.is_ascii_digit()
+                    || (prev.is_ascii_uppercase() && next_is_lower))
+                    && !out.ends_with('_')
+                {
+                    out.push('_');
+                }
+            }
+            out.push(b.to_ascii_lowercase() as char);
+        } else {
+            out.push(b as char);
+        }
+    }
+    (out != key).then_some(out)
+}
+
 fn normalize_draft_patch_op(val: &serde_json::Value, label: &str) -> Result<serde_json::Value> {
     let Some(obj) = val.as_object() else {
         return Ok(val.clone());
     };
     let mut map = obj.clone();
+    let camel_rewrites: Vec<(String, String)> = map
+        .keys()
+        .filter_map(|k| draft_camel_to_snake(k).map(|s| (k.clone(), s)))
+        .collect();
+    let mut seen_targets: HashMap<String, String> = HashMap::with_capacity(camel_rewrites.len());
+    for (camel, snake) in &camel_rewrites {
+        if let Some(prev_camel) = seen_targets.get(snake) {
+            return Err(Failure::invalid(format!(
+                "{label}: Conflicting arguments: both `{prev_camel}` and `{camel}` normalize to `{snake}`"
+            )));
+        }
+        if map.contains_key(snake) {
+            return Err(Failure::invalid(format!(
+                "{label}: Conflicting arguments: both `{snake}` and `{camel}` were provided"
+            )));
+        }
+        seen_targets.insert(snake.clone(), camel.clone());
+    }
+    for (camel, snake) in camel_rewrites {
+        if let Some(v) = map.remove(&camel) {
+            map.insert(snake, v);
+        }
+    }
     for &(canonical, aliases) in &[
-        ("old_string", &["old_text", "old"][..]),
-        ("new_string", &["new_text", "new"][..]),
+        ("old_string", &["old_text", "old", "target", "search"][..]),
+        (
+            "new_string",
+            &["new_text", "new", "replacement", "replace"][..],
+        ),
     ] {
         let has_canonical = map.contains_key(canonical);
         let present: Vec<&str> = aliases
@@ -352,9 +472,11 @@ pub fn precheck_single_file_edits(
                     failed.push((idx, err));
                     continue;
                 }
-                if mb.is_some() {
-                    matched_by = mb;
-                }
+                matched_by = match (matched_by, mb) {
+                    (Some("dedent"), _) | (_, Some("dedent")) => Some("dedent"),
+                    (_, Some(m)) | (Some(m), None) => Some(m),
+                    (None, None) => None,
+                };
                 current = next;
                 succeeded.push(idx);
             }
@@ -443,4 +565,99 @@ pub fn format_staged_draft_error(
         "Resume without resending matched hunks: tools.edit({{ draft_id: \"{draft_id}\", patch: {{ {first_failed}: {{ old_string: \"...\", new_string: \"...\" }} }} }})"
     );
     Failure::new(primary_code, msg, recovery)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_op(new_string: &str) -> EditOp {
+        EditOp {
+            old_string: Some("a".to_owned()),
+            new_string: new_string.to_owned(),
+            replace_all: false,
+            start_line: None,
+            end_line: None,
+            symbol: None,
+        }
+    }
+
+    #[test]
+    fn update_owned_distinguishes_missing_too_large_and_updated() {
+        let store = EditDraftStore::default();
+        let id = store
+            .stage(
+                "alice",
+                PathBuf::from("/tmp/a.txt"),
+                "a.txt".to_owned(),
+                "0".repeat(64),
+                vec![dummy_op("b")],
+                false,
+            )
+            .expect("stage should succeed");
+
+        assert_eq!(
+            store.update_owned_outcome("alice", "ed_missing", vec![dummy_op("c")]),
+            UpdateDraftOutcome::Missing
+        );
+        assert_eq!(
+            store.update_owned_outcome("bob", &id, vec![dummy_op("c")]),
+            UpdateDraftOutcome::Missing
+        );
+        let missing_err = store
+            .update_owned("alice", "ed_missing", vec![dummy_op("c")])
+            .expect_err("missing draft must fail");
+        assert_eq!(missing_err.code, Code::NotFound);
+
+        let oversized = vec![dummy_op(&"x".repeat(MAX_EDIT_DRAFT_BYTES + 1))];
+        assert_eq!(
+            store.update_owned_outcome("alice", &id, oversized.clone()),
+            UpdateDraftOutcome::TooLarge
+        );
+        let large_err = store
+            .update_owned("alice", &id, oversized)
+            .expect_err("oversized update must fail");
+        assert_eq!(large_err.code, Code::InvalidArguments);
+        assert!(large_err.message.contains("2 MiB"));
+
+        assert_eq!(
+            store.update_owned_outcome("alice", &id, vec![dummy_op("ok")]),
+            UpdateDraftOutcome::Updated
+        );
+        store
+            .update_owned("alice", &id, vec![dummy_op("ok2")])
+            .expect("valid update should succeed");
+    }
+
+    #[test]
+    fn get_owned_without_touch_preserves_last_used() {
+        let store = EditDraftStore::default();
+        let id = store
+            .stage(
+                "alice",
+                PathBuf::from("/tmp/b.txt"),
+                "b.txt".to_owned(),
+                "0".repeat(64),
+                vec![dummy_op("b")],
+                false,
+            )
+            .expect("stage should succeed");
+
+        let before = store
+            .get_owned("alice", &id, false)
+            .expect("non-touching get should succeed")
+            .last_used;
+        std::thread::sleep(Duration::from_millis(5));
+        let preview = store
+            .get_owned("alice", &id, false)
+            .expect("second non-touching get should succeed")
+            .last_used;
+        assert_eq!(before, preview);
+
+        let touched = store
+            .get_owned("alice", &id, true)
+            .expect("touching get should succeed")
+            .last_used;
+        assert!(touched > before);
+    }
 }

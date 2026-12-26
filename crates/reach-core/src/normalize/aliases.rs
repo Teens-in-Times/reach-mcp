@@ -3,6 +3,75 @@ use crate::error::{Failure, Result};
 use crate::operation::OperationKind;
 use serde_json::{Map, Value};
 
+fn camel_to_snake(key: &str) -> Option<String> {
+    if !key.bytes().any(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    if !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    let mut out = String::with_capacity(key.len() + 4);
+    let bytes = key.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b.is_ascii_uppercase() {
+            if i > 0 {
+                let prev = bytes[i - 1];
+                let next_is_lower = bytes.get(i + 1).is_some_and(|n| n.is_ascii_lowercase());
+                if (prev.is_ascii_lowercase()
+                    || prev.is_ascii_digit()
+                    || (prev.is_ascii_uppercase() && next_is_lower))
+                    && !out.ends_with('_')
+                {
+                    out.push('_');
+                }
+            }
+            out.push(b.to_ascii_lowercase() as char);
+        } else {
+            out.push(b as char);
+        }
+    }
+    (out != key).then_some(out)
+}
+
+fn normalize_camel_case_keys(
+    map: &mut Map<String, Value>,
+    context: Option<&str>,
+    stats: &mut NormalizeStats,
+) -> Result<std::collections::HashSet<String>> {
+    let rewrites: Vec<(String, String)> = map
+        .keys()
+        .filter_map(|k| camel_to_snake(k).map(|snake| (k.clone(), snake)))
+        .collect();
+    let mut rewritten_targets = std::collections::HashSet::new();
+    if rewrites.is_empty() {
+        return Ok(rewritten_targets);
+    }
+    let prefix = context.map_or_else(String::new, |c| format!("{c}: "));
+    let mut seen_targets: std::collections::HashMap<String, String> =
+        std::collections::HashMap::with_capacity(rewrites.len());
+    for (camel, snake) in &rewrites {
+        if let Some(prev_camel) = seen_targets.get(snake) {
+            return Err(Failure::invalid(format!(
+                "{prefix}Conflicting arguments: both `{prev_camel}` and `{camel}` normalize to `{snake}`"
+            )));
+        }
+        if map.contains_key(snake) {
+            return Err(Failure::invalid(format!(
+                "{prefix}Conflicting arguments: both `{snake}` and `{camel}` were provided"
+            )));
+        }
+        seen_targets.insert(snake.clone(), camel.clone());
+    }
+    for (camel, snake) in rewrites {
+        if let Some(val) = map.remove(&camel) {
+            map.insert(snake.clone(), val);
+            rewritten_targets.insert(snake);
+            stats.alias_rewrites += 1;
+        }
+    }
+    Ok(rewritten_targets)
+}
+
 fn normalize_edit_items(
     edits: &mut [Value],
     prefix: &str,
@@ -13,15 +82,84 @@ fn normalize_edit_items(
             continue;
         };
         let ctx = format!("{prefix}[{idx}]");
+        let cc = normalize_camel_case_keys(obj, Some(&ctx), stats)?;
         apply_aliases(
             obj,
             &[
-                ("old_string", &["old_text", "old"]),
-                ("new_string", &["new_text", "new"]),
+                ("old_string", &["old_text", "old", "target", "search"]),
+                ("new_string", &["new_text", "new", "replacement", "replace"]),
             ],
             Some(&ctx),
+            &cc,
             stats,
         )?;
+    }
+    Ok(())
+}
+
+fn grep_type_to_glob(lang: &str) -> Option<&'static str> {
+    match lang.trim().to_ascii_lowercase().as_str() {
+        "rust" | "rs" => Some("*.rs"),
+        "ts" | "typescript" => Some("*.{ts,tsx,mts,cts}"),
+        "js" | "javascript" => Some("*.{js,jsx,mjs,cjs}"),
+        "py" | "python" => Some("*.py"),
+        "go" => Some("*.go"),
+        "java" => Some("*.java"),
+        "kt" | "kotlin" => Some("*.{kt,kts}"),
+        "c" => Some("*.{c,h}"),
+        "cpp" | "cxx" | "cc" => Some("*.{cpp,cc,cxx,hpp,hh,hxx,h}"),
+        "cs" | "csharp" => Some("*.cs"),
+        "rb" | "ruby" => Some("*.rb"),
+        "php" => Some("*.php"),
+        "swift" => Some("*.swift"),
+        "sh" | "shell" | "bash" => Some("*.{sh,bash,zsh}"),
+        "ps" | "ps1" | "powershell" | "pwsh" => Some("*.{ps1,psm1,psd1}"),
+        "json" => Some("*.json"),
+        "yaml" | "yml" => Some("*.{yml,yaml}"),
+        "toml" => Some("*.toml"),
+        "md" | "markdown" => Some("*.{md,mdx}"),
+        "html" | "htm" => Some("*.{html,htm}"),
+        "css" => Some("*.css"),
+        "scss" => Some("*.scss"),
+        "sql" => Some("*.sql"),
+        "xml" => Some("*.xml"),
+        "proto" | "protobuf" => Some("*.proto"),
+        "zig" => Some("*.zig"),
+        "lua" => Some("*.lua"),
+        "dart" => Some("*.dart"),
+        "vue" => Some("*.vue"),
+        "svelte" => Some("*.svelte"),
+        _ => None,
+    }
+}
+
+fn normalize_grep_type(
+    map: &mut Map<String, Value>,
+    camel_rewritten: &std::collections::HashSet<String>,
+    stats: &mut NormalizeStats,
+) -> Result<()> {
+    let Some(raw) = map.get("type") else {
+        return Ok(());
+    };
+    if map.contains_key("glob") {
+        return Err(Failure::invalid(
+            "Conflicting arguments: both `glob` and `type` were provided",
+        ));
+    }
+    let Some(lang) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(Failure::invalid(
+            "`type` must be a non-empty language shorthand string (e.g. `\"rust\"`, `\"ts\"`, `\"py\"`)",
+        ));
+    };
+    let Some(glob) = grep_type_to_glob(lang) else {
+        return Err(Failure::invalid(format!(
+            "Unknown grep `type` `{lang}`; pass `glob` directly (e.g. `\"*.rs\"`) or use a known type (rust, ts, js, py, go, java, cpp, json, yaml, toml, md)"
+        )));
+    };
+    map.remove("type");
+    map.insert("glob".to_owned(), Value::String(glob.to_owned()));
+    if !camel_rewritten.contains("type") {
+        stats.alias_rewrites += 1;
     }
     Ok(())
 }
@@ -31,47 +169,62 @@ pub(super) fn normalize_aliases(
     map: &mut Map<String, Value>,
     stats: &mut NormalizeStats,
 ) -> Result<()> {
+    let cc = normalize_camel_case_keys(map, None, stats)?;
     match kind {
         OperationKind::Read => {
-            if let Some(n) = map.get("tail").and_then(|v| v.as_u64())
-                && n >= 1
-            {
-                map.insert("tail".to_owned(), Value::Bool(true));
-                if !map.contains_key("limit") {
-                    map.insert("limit".to_owned(), Value::Number(n.into()));
-                }
-            }
             apply_aliases(
                 map,
                 &[
                     ("path", &["file_path", "file"]),
                     ("offset", &["start_line"]),
-                    ("limit", &["max_lines", "lines"]),
+                    ("limit", &["max_lines", "lines", "num_lines", "count"]),
                 ],
                 None,
+                &cc,
                 stats,
             )?;
-            normalize_end_line(map, stats)?;
+            if let Some(n) = map.get("tail").and_then(|v| v.as_u64())
+                && n >= 1
+            {
+                if map.contains_key("limit") || map.contains_key("end_line") {
+                    return Err(Failure::invalid(
+                        "Conflicting arguments: provide either numeric `tail` or `limit`/`end_line` (or an alias), not both",
+                    ));
+                }
+                map.insert("tail".to_owned(), Value::Bool(true));
+                map.insert("limit".to_owned(), Value::Number(n.into()));
+            }
+            normalize_end_line(map, &cc, stats)?;
         }
         OperationKind::Glob => apply_aliases(
             map,
-            &[("pattern", &["glob"]), ("cwd", &["dir"])],
-            None,
-            stats,
-        )?,
-        OperationKind::Grep => apply_aliases(
-            map,
             &[
-                ("pattern", &["query", "regex"]),
-                ("cwd", &["dir"]),
-                ("glob", &["include", "file_glob", "file_pattern"]),
-                ("fixed_strings", &["literal"]),
+                ("pattern", &["glob"]),
+                ("path", &["dir", "directory", "root"]),
             ],
             None,
+            &cc,
             stats,
         )?,
+        OperationKind::Grep => {
+            apply_aliases(
+                map,
+                &[
+                    ("pattern", &["query", "regex"]),
+                    ("cwd", &["dir"]),
+                    ("glob", &["include", "file_glob", "file_pattern"]),
+                    ("fixed_strings", &["literal"]),
+                    ("case_insensitive", &["ignore_case"]),
+                    ("context", &["context_lines"]),
+                ],
+                None,
+                &cc,
+                stats,
+            )?;
+            normalize_grep_type(map, &cc, stats)?;
+        }
         OperationKind::Shell => {
-            normalize_shell_timeout_ms(map, stats)?;
+            normalize_shell_timeout_ms(map, &cc, stats)?;
             if map
                 .get("timeout_s")
                 .or_else(|| map.get("timeout_seconds"))
@@ -90,28 +243,42 @@ pub(super) fn normalize_aliases(
                     ("timeout_s", &["timeout_seconds", "timeout", "wait_seconds"]),
                 ],
                 None,
+                &cc,
                 stats,
             )?;
         }
         OperationKind::ProcOpen => {
-            apply_aliases(map, &[("command", &["cmd"])], None, stats)?;
+            apply_aliases(map, &[("command", &["cmd"])], None, &cc, stats)?;
         }
         OperationKind::ProcRead => {
-            apply_aliases(map, &[("id", &["terminal_id", "proc_id"])], None, stats)?;
+            apply_aliases(
+                map,
+                &[("id", &["terminal_id", "proc_id"])],
+                None,
+                &cc,
+                stats,
+            )?;
         }
         OperationKind::ProcSend => {
-            apply_aliases(map, &[("id", &["terminal_id", "proc_id"])], None, stats)?;
+            apply_aliases(
+                map,
+                &[("id", &["terminal_id", "proc_id"])],
+                None,
+                &cc,
+                stats,
+            )?;
         }
         OperationKind::Edit => {
             apply_aliases(
                 map,
                 &[
                     ("path", &["file_path", "file"]),
-                    ("old_string", &["old_text", "old"]),
-                    ("new_string", &["new_text", "new"]),
+                    ("old_string", &["old_text", "old", "target", "search"]),
+                    ("new_string", &["new_text", "new", "replacement", "replace"]),
                     ("expected_sha256", &["sha256"]),
                 ],
                 None,
+                &cc,
                 stats,
             )?;
             if let Some(Value::Array(edits)) = map.get_mut("edits") {
@@ -123,15 +290,17 @@ pub(super) fn normalize_aliases(
                         continue;
                     };
                     let ctx = format!("files[{fidx}]");
+                    let fcc = normalize_camel_case_keys(obj, Some(&ctx), stats)?;
                     apply_aliases(
                         obj,
                         &[
                             ("path", &["file_path", "file"]),
-                            ("old_string", &["old_text", "old"]),
-                            ("new_string", &["new_text", "new"]),
+                            ("old_string", &["old_text", "old", "target", "search"]),
+                            ("new_string", &["new_text", "new", "replacement", "replace"]),
                             ("expected_sha256", &["sha256"]),
                         ],
                         Some(&ctx),
+                        &fcc,
                         stats,
                     )?;
                     if let Some(Value::Array(edits)) = obj.get_mut("edits") {
@@ -149,6 +318,7 @@ pub(super) fn normalize_aliases(
                 ("expected_sha256", &["sha256"]),
             ],
             None,
+            &cc,
             stats,
         )?,
         OperationKind::Delete => apply_aliases(
@@ -158,6 +328,7 @@ pub(super) fn normalize_aliases(
                 ("expected_sha256", &["sha256"]),
             ],
             None,
+            &cc,
             stats,
         )?,
         OperationKind::Rename => apply_aliases(
@@ -168,10 +339,17 @@ pub(super) fn normalize_aliases(
                 ("expected_sha256", &["sha256"]),
             ],
             None,
+            &cc,
             stats,
         )?,
         OperationKind::Recover => {
-            apply_aliases(map, &[("id", &["source_task_id", "task_id"])], None, stats)?;
+            apply_aliases(
+                map,
+                &[("id", &["source_task_id", "task_id"])],
+                None,
+                &cc,
+                stats,
+            )?;
         }
         OperationKind::Info
         | OperationKind::ApplyPatch
@@ -185,6 +363,7 @@ fn apply_aliases(
     map: &mut Map<String, Value>,
     groups: &[(&str, &[&str])],
     context: Option<&str>,
+    camel_rewritten: &std::collections::HashSet<String>,
     stats: &mut NormalizeStats,
 ) -> Result<()> {
     for &(canonical, aliases) in groups {
@@ -216,7 +395,9 @@ fn apply_aliases(
         let alias = present[0];
         if let Some(val) = map.remove(alias) {
             map.insert(canonical.to_string(), val);
-            stats.alias_rewrites += 1;
+            if !camel_rewritten.contains(alias) {
+                stats.alias_rewrites += 1;
+            }
         }
     }
     Ok(())
@@ -224,6 +405,7 @@ fn apply_aliases(
 
 fn normalize_shell_timeout_ms(
     map: &mut Map<String, Value>,
+    camel_rewritten: &std::collections::HashSet<String>,
     stats: &mut NormalizeStats,
 ) -> Result<()> {
     let ms_keys: Vec<&str> = ["timeout_ms", "wait_ms"]
@@ -259,11 +441,17 @@ fn normalize_shell_timeout_ms(
     map.remove(ms_key);
     let secs = ms.div_ceil(1000).clamp(1, 86_400);
     map.insert("timeout_s".to_owned(), Value::from(secs));
-    stats.alias_rewrites += 1;
+    if !camel_rewritten.contains(ms_key) {
+        stats.alias_rewrites += 1;
+    }
     Ok(())
 }
 
-fn normalize_end_line(map: &mut Map<String, Value>, stats: &mut NormalizeStats) -> Result<()> {
+fn normalize_end_line(
+    map: &mut Map<String, Value>,
+    camel_rewritten: &std::collections::HashSet<String>,
+    stats: &mut NormalizeStats,
+) -> Result<()> {
     let Some(end_val) = map.get("end_line") else {
         return Ok(());
     };
@@ -296,7 +484,9 @@ fn normalize_end_line(map: &mut Map<String, Value>, stats: &mut NormalizeStats) 
     map.remove("end_line");
     let limit = end_line.saturating_sub(start).saturating_add(1);
     map.insert("limit".to_string(), Value::from(limit));
-    stats.alias_rewrites += 1;
+    if !camel_rewritten.contains("end_line") {
+        stats.alias_rewrites += 1;
+    }
     Ok(())
 }
 
@@ -360,5 +550,24 @@ fn clamp_upper_positive_u64(
     if val.as_u64().is_some_and(|n| n > max) {
         *val = Value::from(max);
         stats.bound_clamps += 1;
+    }
+}
+
+#[cfg(test)]
+mod r3_fix_e_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn read_numeric_tail_conflicts_clearly_with_end_line() {
+        let mut map = json!({ "path": "a.rs", "tail": 10, "end_line": 20 })
+            .as_object()
+            .cloned()
+            .expect("object");
+        let mut stats = NormalizeStats::default();
+        let err = normalize_aliases(OperationKind::Read, &mut map, &mut stats)
+            .expect_err("should reject tail + end_line");
+        assert!(err.message.contains("tail"), "{}", err.message);
+        assert!(err.message.contains("end_line"), "{}", err.message);
     }
 }

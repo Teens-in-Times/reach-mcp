@@ -41,7 +41,7 @@ async fn unhandled_promise_rejections_fail_cell_unless_handled_or_exited() {
                 p.clone(),
                 false,
                 ExecArgs {
-                    code: r#"Promise.reject(new Error("first_rej")); Promise.reject(new Error("second_rej"));"#
+                    code: r#"Promise.reject(new Error("first_rej")); Promise.reject(new Error("second_rej")); text("ok");"#
                         .to_string(),
                     yield_ms: Some(5000),
                     ..Default::default()

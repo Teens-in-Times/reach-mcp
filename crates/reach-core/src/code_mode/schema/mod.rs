@@ -122,7 +122,7 @@ fn return_ts_type(kind: OperationKind) -> &'static str {
         OperationKind::ProcOpen => "ProcRec",
         OperationKind::ProcRead => "ProcReadRes",
         OperationKind::ProcSend => {
-            "{id:string;delivery?:string;state?:string;exit_code?:number;screen?:ProcScreen;stream?:ProcStream;error?:Err}"
+            "{id:string;ok?:boolean;delivery?:string;state?:string;exit_code?:number;screen?:ProcScreen;stream?:ProcStream;error?:Err}"
         }
         OperationKind::Write
         | OperationKind::Edit
@@ -341,7 +341,7 @@ pub fn render_tool_description_with_env_and_mode(
     };
     let mut out = format!(
         concat!(
-            "{env_line}Async JS (top-level await/return, Promise.all, Buffer/TextEncoder; no fs/process/import). tools.* return typed objects; return auto-renders text/media (or text()/image()/console.log); store/load(k,{{section?,grep?}})/store_keys across {store_scope}; help(name?).\n",
+            "{env_line}Async JS (top-level await/return, Promise.all, Buffer/TextEncoder; no fs/import; process.env/exit unavailable). tools.* return typed objects; return auto-renders text/media (or text()/image()/console.log); store/load(k,{{section?,grep?}})/store_keys across {store_scope}; help(name?).\n",
             "{read_tips}{rw_tips}```ts\n",
         ),
         env_line = env_line,
@@ -380,7 +380,7 @@ pub fn render_wait_description() -> String {
 }
 
 pub fn render_wait_description_for_surface(_surface: crate::types::ToolSurface) -> String {
-    "Omit id to list active c_*/p_* (include_closed:true for history); pass id to wait/read."
+    "Omit id to list active c_*/p_* (include_closed:true for history); pass id to wait/read (wait_for? for p_*)."
         .to_string()
 }
 

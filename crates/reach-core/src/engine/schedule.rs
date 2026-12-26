@@ -28,7 +28,11 @@ use uuid::Uuid;
 #[allow(clippy::large_enum_variant)]
 pub(super) enum Work {
     Mutation(Mutation),
-    Recover { args: RecoverArgs, source_id: Uuid },
+    Recover {
+        args: RecoverArgs,
+        source_id: Uuid,
+        group_ids: Vec<Uuid>,
+    },
 }
 
 impl Work {
@@ -60,11 +64,13 @@ impl Work {
     ) -> Result<Vec<changes::Change>> {
         match self {
             Self::Mutation(m) => m.plan(cwd, policy),
-            Self::Recover { source_id, .. } => {
-                ended_task(jobs, owner, *source_id)?;
-                crate::journal::restore_plan_auto(
+            Self::Recover { group_ids, .. } => {
+                for &gid in group_ids {
+                    ended_task(jobs, owner, gid)?;
+                }
+                crate::journal::restore_plan_group_auto(
                     &jobs.recovery_root(),
-                    *source_id,
+                    group_ids,
                     owner,
                     cwd,
                     policy,
@@ -101,16 +107,17 @@ impl Hand {
             validate_mutation_targets(&work, &cwd, &policy)?;
             let can_read = principal.allows("Read");
             let plan = match &work {
-                Work::Mutation(Mutation::Edit(args)) if args.draft_id.is_some() => {
-                    let draft_id = args.draft_id.as_deref().unwrap_or_default();
+                Work::Mutation(Mutation::Edit(args))
+                    if args.draft_id.is_some() || args.patch.is_some() =>
+                {
                     super::files::draft_edit::plan_draft_resume(
                         args,
-                        draft_id,
                         &policy,
                         &principal.id,
                         &edit_drafts,
                         can_read,
                     )?
+                    .0
                 }
                 _ => plan_work_checked(
                     &work,
@@ -161,6 +168,7 @@ impl Hand {
             request_ct,
             internal_task_id,
             default_cwd,
+            cell_id,
         } = args;
         let (req_cwd, id, preview, wait) = work.options();
         if preview {
@@ -195,8 +203,10 @@ impl Hand {
                 matches!(work, Work::Mutation(Mutation::Write(_))),
             )?;
             validate_mutation_targets(&work, &cwd, &policy)?;
-            if let Work::Recover { source_id, .. } = &work {
-                ended_task(&jobs, &principal.id, *source_id)?;
+            if let Work::Recover { group_ids, .. } = &work {
+                for &gid in group_ids {
+                    ended_task(&jobs, &principal.id, gid)?;
+                }
             }
             let fast_permit = jobs.slots.clone().try_acquire_owned().ok();
             let (fast_permit, fast_gate) = match fast_permit {
@@ -215,6 +225,7 @@ impl Hand {
                 id,
                 internal_id: internal_task_id,
                 start_running,
+                cell_id: cell_id.as_deref(),
             })?;
             if !created {
                 if is_cancelled() {
@@ -415,4 +426,5 @@ pub(super) struct SubmitWorkArgs<'a> {
     pub(super) request_ct: Option<tokio_util::sync::CancellationToken>,
     pub(super) internal_task_id: Option<Uuid>,
     pub(super) default_cwd: Option<PathBuf>,
+    pub(super) cell_id: Option<String>,
 }

@@ -562,6 +562,7 @@
             }
             attachShellHelpers(res);
           }
+          attachCommonHelpers(res);
           return attachLeanFormatter(targetName, res);
         },
       ]);
@@ -593,8 +594,21 @@
               if (typeof prop === "symbol" || apply(hasOwn, target, [prop])) {
                 return reflectGet(target, prop, target);
               }
-              if (prop === "sh" && apply(hasOwn, target, ["shell"])) {
+              if (
+                typeof prop === "string" &&
+                apply(strToLowerCase, prop, []) === "sh" &&
+                apply(hasOwn, target, ["shell"])
+              ) {
                 return reflectGet(target, "shell", target);
+              }
+              if (typeof prop === "string") {
+                const aliasTargets = own(TOOL_ALIASES, apply(strToLowerCase, prop, []));
+                if (isArray(aliasTargets) && aliasTargets.length === 1) {
+                  const mapped = own(aliasTargets, 0);
+                  if (apply(hasOwn, target, [mapped])) {
+                    return reflectGet(target, mapped, target);
+                  }
+                }
               }
               if (prop === "help") {
                 return helpImpl;

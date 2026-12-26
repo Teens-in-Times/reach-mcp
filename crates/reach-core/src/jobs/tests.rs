@@ -240,6 +240,7 @@ async fn balanced_ndjson_ledger_and_flat_journal_survive_restart_and_truncated_t
             id: None,
             internal_id: None,
             start_running: true,
+            cell_id: None,
         })
         .unwrap();
     assert!(created);
@@ -270,6 +271,7 @@ async fn balanced_ndjson_ledger_and_flat_journal_survive_restart_and_truncated_t
             id: None,
             internal_id: None,
             start_running: true,
+            cell_id: None,
         })
         .unwrap();
     let id2 = t2.record.lock().unwrap().task_id;
@@ -368,6 +370,7 @@ async fn load_record_tolerates_truncated_trailing_utf8_delta() {
             id: None,
             internal_id: None,
             start_running: true,
+            cell_id: None,
         })
         .unwrap();
     let id = t.record.lock().unwrap().task_id;

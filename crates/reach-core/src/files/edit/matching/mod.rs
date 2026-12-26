@@ -9,7 +9,10 @@ mod recovery;
 mod tests;
 
 pub(super) use recovery::{MAX_RECOVERY_SNIPPET_BYTES, has_line_number_prefix};
-use recovery::{find_closest_segment, format_ambiguous_contexts, push_utf8_bounded};
+use recovery::{
+    find_closest_segment, format_ambiguous_contexts, push_utf8_bounded,
+    strip_consecutive_line_numbers,
+};
 const EXACT_AMBIGUOUS_LINE_CAP: usize = 8;
 const TRIMMED_AMBIGUOUS_LINE_CAP: usize = 5;
 
@@ -550,6 +553,52 @@ fn try_crlf_replace(
     replace_exact(text, crlf_old.as_ref(), crlf_new.as_ref(), replace_all)
 }
 
+fn try_line_number_stripped_edit(
+    text: &str,
+    old_string: &str,
+    adapted_new: &str,
+    file_crlf: bool,
+) -> Option<Result<String>> {
+    if has_line_number_prefix(adapted_new) {
+        return None;
+    }
+    let (first_num, stripped_raw) = strip_consecutive_line_numbers(old_string)?;
+    if stripped_raw.trim().is_empty() {
+        return None;
+    }
+    let target = adapt_crlf(&stripped_raw, file_crlf);
+    let target_str = target.as_ref();
+    let mut line_hits = text.match_indices(target_str).filter_map(|(pos, _)| {
+        let at_start = pos == 0 || text.as_bytes()[pos - 1] == b'\n';
+        let end_pos = pos + target_str.len();
+        let at_end = target_str.ends_with('\n')
+            || end_pos == text.len()
+            || text.as_bytes()[end_pos] == b'\n'
+            || text.as_bytes()[end_pos] == b'\r';
+        (at_start && at_end).then_some(pos)
+    });
+    let first_pos = line_hits.next()?;
+    if line_hits.next().is_some() {
+        return None;
+    }
+    let matched_line = 1usize + memchr::memchr_iter(b'\n', &text.as_bytes()[..first_pos]).count();
+    if matched_line.abs_diff(first_num) > 50 {
+        return None;
+    }
+    let result_len = text
+        .len()
+        .saturating_sub(target_str.len())
+        .saturating_add(adapted_new.len());
+    if result_len > changes::MAX_FILE {
+        return Some(Err(Failure::invalid("Result exceeds 16 MiB")));
+    }
+    let mut out = String::with_capacity(result_len);
+    out.push_str(&text[..first_pos]);
+    out.push_str(adapted_new);
+    out.push_str(&text[first_pos + target_str.len()..]);
+    Some(Ok(out))
+}
+
 pub(super) fn apply_single_edit(
     path: &Path,
     text: &str,
@@ -595,6 +644,12 @@ pub(super) fn apply_single_edit(
     ) {
         return res.map(|s| (s, Some("dedent")));
     }
+    if !replace_all
+        && let Some(res) =
+            try_line_number_stripped_edit(text, old_string, adapted_new.as_ref(), file_crlf)
+    {
+        return res.map(|s| (s, Some("line_number_stripped")));
+    }
 
     let full_sha = crate::util::hash(before_bytes);
     let wire_sha = changes::wire_hash(&full_sha);
@@ -627,4 +682,48 @@ pub(super) fn apply_single_edit(
         )
     };
     Err(Failure::new(Code::Conflict, message, recovery))
+}
+
+#[cfg(test)]
+mod r1_fix_e_tests {
+    use super::*;
+
+    #[test]
+    fn line_number_stripped_requires_line_boundaries() {
+        let text = "let helper_foo_bar = 1;\n";
+        assert!(try_line_number_stripped_edit(text, "1: foo", "baz", false).is_none());
+        let exact_line = "foo\nother\n";
+        let res = try_line_number_stripped_edit(exact_line, "1: foo", "baz", false)
+            .expect("should match full line")
+            .expect("should succeed");
+        assert_eq!(res, "baz\nother\n");
+        let after_substr = "let helper_foo = 1;\nfoo\n";
+        let res2 = try_line_number_stripped_edit(after_substr, "2: foo", "bar", false)
+            .expect("should skip line 1 substring hit and match line 2")
+            .expect("should succeed");
+        assert_eq!(res2, "let helper_foo = 1;\nbar\n");
+    }
+
+    #[test]
+    fn line_number_stripped_rejects_pipe_and_gt_new_string() {
+        let text = "alpha\nbeta\n";
+        assert!(
+            try_line_number_stripped_edit(
+                text,
+                "1 | alpha\n2 | beta",
+                "1 | ALPHA\n2 | BETA",
+                false
+            )
+            .is_none()
+        );
+        assert!(
+            try_line_number_stripped_edit(
+                text,
+                "> 1: alpha\n> 2: beta",
+                "> 1: ALPHA\n> 2: BETA",
+                false
+            )
+            .is_none()
+        );
+    }
 }

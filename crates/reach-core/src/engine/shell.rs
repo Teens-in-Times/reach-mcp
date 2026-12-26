@@ -15,8 +15,12 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-const SH_INLINE_STREAM_LIMIT: usize = 64 * 1024;
-const SH_QUIET_TAIL_LINES: usize = 5;
+pub(crate) use super::shell_helpers::clean_piped_output;
+use super::shell_helpers::{
+    SH_INLINE_STREAM_LIMIT, SH_JSON_INLINE_LIMIT, SH_QUIET_TAIL_LINES, combine_spill_streams,
+    head_tail_truncate, is_port_in_use_error, is_valid_json_stdout, last_n_lines,
+    strip_powershell_posix_env_prefix, tail_utf8,
+};
 
 struct PreparedShell {
     req: ShRequest,
@@ -127,7 +131,19 @@ impl Context<'_> {
             .command
             .as_ref()
             .map(|_| a.shell.unwrap_or(self.hand.config.shell).resolve());
-        let cmd_text = a.command.clone();
+        let mut env = a.env;
+        let command = match a.command {
+            Some(cmd)
+                if matches!(
+                    effective_shell,
+                    Some(crate::config::ShellKind::Pwsh | crate::config::ShellKind::Powershell)
+                ) =>
+            {
+                Some(strip_powershell_posix_env_prefix(&cmd, &mut env))
+            }
+            other => other,
+        };
+        let cmd_text = command.clone();
         let compact_hint = cmd_text
             .clone()
             .unwrap_or_else(|| a.argv.as_ref().map(|v| v.join(" ")).unwrap_or_default());
@@ -150,9 +166,9 @@ impl Context<'_> {
         };
         let req = ShRequest {
             cwd: cwd.clone(),
-            command: a.command,
+            command,
             argv: a.argv.map(|s| s.to_vec()),
-            env: a.env,
+            env,
             stdin: a.stdin,
             shell: a.shell,
             timeout_s,
@@ -268,11 +284,25 @@ impl Context<'_> {
                 }
             }
         }
+        let json_inline_passthrough = !quiet_applied
+            && !compact_auto
+            && stdout.len() > SH_INLINE_STREAM_LIMIT
+            && stdout.len() <= SH_JSON_INLINE_LIMIT
+            && is_valid_json_stdout(&stdout);
+        let stdout_limit = if json_inline_passthrough {
+            SH_JSON_INLINE_LIMIT
+        } else {
+            SH_INLINE_STREAM_LIMIT
+        };
         if !quiet_applied
             && spill_key.is_none()
-            && (stdout.len() > SH_INLINE_STREAM_LIMIT || stderr.len() > SH_INLINE_STREAM_LIMIT)
+            && (stdout.len() > stdout_limit || stderr.len() > SH_INLINE_STREAM_LIMIT)
         {
-            let raw_spill = combine_spill_streams(&raw_stdout, &raw_stderr);
+            let raw_spill = if stderr.len() <= SH_INLINE_STREAM_LIMIT {
+                raw_stdout.clone()
+            } else {
+                combine_spill_streams(&raw_stdout, &raw_stderr)
+            };
             if let Some(key) = self
                 .hand
                 .code_mode
@@ -282,12 +312,14 @@ impl Context<'_> {
                 spill_key = Some(key);
             }
         }
-        apply_inline_stream_limit(
-            &mut stdout,
-            &mut stdout_tail,
-            &mut truncated,
-            spill_key.as_deref(),
-        );
+        if !json_inline_passthrough {
+            apply_inline_stream_limit(
+                &mut stdout,
+                &mut stdout_tail,
+                &mut truncated,
+                spill_key.as_deref(),
+            );
+        }
         apply_inline_stream_limit(
             &mut stderr,
             &mut stderr_tail,
@@ -316,12 +348,29 @@ impl Context<'_> {
         if outcome.cancelled || !outcome.exit_code.is_some_and(|c| c != 0) {
             return (None, Vec::new());
         }
-        let hint = crate::context::diagnose_shell_error(
+        let mut hint = crate::context::diagnose_shell_error(
             effective_shell,
             cmd_text,
             outcome.exit_code,
             &streams.stderr,
         );
+        if hint.is_none() && is_port_in_use_error(&streams.stdout, &streams.stderr) {
+            let active = self.hand.terminals.list_active_owned(&self.principal.id);
+            hint = Some(if active.is_empty() {
+                "Port already in use (EADDRINUSE); check running servers or use another port."
+                    .to_owned()
+            } else {
+                let procs: Vec<String> = active
+                    .into_iter()
+                    .take(4)
+                    .map(|(pid, prog)| format!("{pid} ({prog})"))
+                    .collect();
+                format!(
+                    "Port already in use (EADDRINUSE). Active background processes you own: {}. Stop a conflicting one via tools.proc_send({{ id, close: true }}) or Cancel({{ id }}).",
+                    procs.join(", ")
+                )
+            });
+        }
         if hint.is_some() {
             self.hand.audit.telemetry().record_shell_hint();
         }
@@ -335,9 +384,9 @@ impl Context<'_> {
             let out_t = streams.stdout_tail.clone();
             let err_t = streams.stderr_tail.clone();
             let cwd_c = cwd.to_path_buf();
-            if let Ok(snippets) = blocking(move || {
+            if let Ok((snippets, observed_hashes)) = blocking(move || {
                 let policy = Policy::with_base(&base_policy, &config, &principal)?;
-                Ok(crate::context::extract_error_context(
+                Ok(crate::context::extract_error_context_with_hashes(
                     &cwd_c,
                     &policy,
                     &out_s,
@@ -348,6 +397,13 @@ impl Context<'_> {
             })
             .await
             {
+                for (canon, full_sha) in observed_hashes {
+                    self.hand.snapshots.record_observed_sha256_canonical(
+                        &self.principal.id,
+                        &canon,
+                        &full_sha,
+                    );
+                }
                 error_context = snippets;
             }
         }
@@ -495,152 +551,4 @@ fn validate_sh_args(a: &ShellArgs) -> Result<()> {
         return Err(Failure::invalid("stdin exceeds 256 KiB"));
     }
     Ok(())
-}
-
-/// Strip decorative ANSI SGR sequences (`\x1b\[[0-9;]*m`) and normalize `\r` progress-bar
-/// overwrites (keeping final overwritten text per line).
-pub(crate) fn clean_piped_output(raw: &str) -> String {
-    let stripped = strip_ansi_sgr(raw);
-    if !stripped.contains('\r') {
-        return stripped;
-    }
-    let normalized = stripped.replace("\r\n", "\n");
-    let mut out = String::with_capacity(normalized.len());
-    for chunk in normalized.split_inclusive('\n') {
-        let (line, nl) = match chunk.strip_suffix('\n') {
-            Some(l) => (l, "\n"),
-            None => (chunk, ""),
-        };
-        if line.contains('\r') {
-            let final_seg = line.rsplit('\r').find(|s| !s.is_empty()).unwrap_or("");
-            out.push_str(final_seg);
-        } else {
-            out.push_str(line);
-        }
-        out.push_str(nl);
-    }
-    out
-}
-
-fn strip_ansi_sgr(s: &str) -> String {
-    if !s.contains('\x1b') {
-        return s.to_owned();
-    }
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
-            let mut j = i + 2;
-            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'm' {
-                i = j + 1;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(&e.into_bytes()).into_owned())
-}
-
-fn last_n_lines(s: &str, n: usize) -> String {
-    let lines: Vec<&str> = s.lines().collect();
-    let start = lines.len().saturating_sub(n);
-    let mut out = lines[start..].join("\n");
-    if s.ends_with('\n') && !out.is_empty() {
-        out.push('\n');
-    }
-    out
-}
-
-fn head_tail_truncate(s: &mut String, max_bytes: usize, spill_key: Option<&str>) {
-    if s.len() <= max_bytes {
-        return;
-    }
-    let marker_est = 96usize;
-    if max_bytes <= marker_est + 64 {
-        truncate_utf8(s, max_bytes);
-        return;
-    }
-    let head_target = ((max_bytes - marker_est) * 2) / 5;
-    let mut head_end = head_target.min(s.len());
-    while head_end > 0 && !s.is_char_boundary(head_end) {
-        head_end -= 1;
-    }
-    if let Some(nl) = s[..head_end].rfind('\n')
-        && nl >= head_end.saturating_sub(256)
-    {
-        head_end = nl + 1;
-    }
-    let head = &s[..head_end];
-    let tail_budget = max_bytes.saturating_sub(head.len() + marker_est);
-    let mut tail_start = s.len().saturating_sub(tail_budget).max(head_end);
-    while tail_start < s.len() && !s.is_char_boundary(tail_start) {
-        tail_start += 1;
-    }
-    if let Some(nl) = s[tail_start..].find('\n')
-        && nl < 256
-        && tail_start + nl + 1 < s.len()
-    {
-        tail_start += nl + 1;
-    }
-    let tail = &s[tail_start..];
-    let omitted = s.len().saturating_sub(head.len() + tail.len());
-    let marker = match spill_key {
-        Some(k) => format!("\n... [{omitted} bytes omitted; full output in load(\"{k}\")] ...\n"),
-        None => format!("\n... [{omitted} bytes omitted] ...\n"),
-    };
-    let mut combined = String::with_capacity(head.len() + marker.len() + tail.len());
-    combined.push_str(head);
-    combined.push_str(&marker);
-    combined.push_str(tail);
-    if combined.len() > max_bytes {
-        truncate_utf8(&mut combined, max_bytes);
-    }
-    *s = combined;
-}
-
-fn tail_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
-    }
-    let mut start = s.len() - max_bytes;
-    while start < s.len() && !s.is_char_boundary(start) {
-        start += 1;
-    }
-    s[start..].to_owned()
-}
-
-fn combine_spill_streams(stdout: &str, stderr: &str) -> String {
-    if stderr.is_empty() {
-        return stdout.to_owned();
-    }
-    if stdout.is_empty() {
-        return stderr.to_owned();
-    }
-    const SEP: &str = "\n--- stderr ---\n";
-    const MAX_COMBINED: usize = crate::code_mode::store::MAX_SPILL_BYTES;
-    if stdout.len() + SEP.len() + stderr.len() <= MAX_COMBINED {
-        return format!("{stdout}{SEP}{stderr}");
-    }
-    let stderr_cap = (MAX_COMBINED / 4).min(stderr.len());
-    let stderr_slice = tail_utf8(stderr, stderr_cap);
-    let stdout_cap = MAX_COMBINED.saturating_sub(SEP.len() + stderr_slice.len());
-    let mut out = stdout.to_owned();
-    truncate_utf8(&mut out, stdout_cap);
-    format!("{out}{SEP}{stderr_slice}")
-}
-
-fn truncate_utf8(s: &mut String, max_bytes: usize) {
-    if s.len() <= max_bytes {
-        return;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s.truncate(end);
 }

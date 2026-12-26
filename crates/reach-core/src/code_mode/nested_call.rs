@@ -110,6 +110,7 @@ impl Drop for LiveTailGuard {
 }
 
 pub(super) struct NestedToolCall {
+    pub(super) cell_id: String,
     pub(super) id: String,
     pub(super) op_name: String,
     pub(super) input: Box<RawValue>,
@@ -429,6 +430,7 @@ pub(super) async fn execute_nested_tool_call(
             internal_task_id,
             default_cwd: call.default_cwd.as_deref(),
             live_tail,
+            cell_id: Some(call.cell_id.as_str()),
         })
         .await;
     drop(_live_tail_guard);

@@ -204,22 +204,30 @@ fn fuzz_unified_id_space_bijection_and_fail_closed() {
     const HEX_CHARS: &[u8] = b"0123456789abcdefABCDEF";
 
     for iter in 0..400 {
-        // Valid UUID <-> `p_<uuid>` bijection
+        // Valid UUID -> `p_<6hex>` short wire ID + full `p_<uuid>` / bare UUID compatibility
         let u = rng.next_uuid();
         let pid = format_proc_id(u);
-        assert!(
-            pid.starts_with("p_"),
-            "[seed=0x{seed:x}, iter={iter}] format_proc_id missing p_ prefix: {pid}"
+        let full_pid = format!("p_{u}");
+        let expected_prefix = u.simple().to_string()[..6].to_string();
+        assert_eq!(
+            pid,
+            format!("p_{expected_prefix}"),
+            "[seed=0x{seed:x}, iter={iter}] format_proc_id should emit p_<6hex>: {pid}"
         );
         assert_eq!(
-            parse_proc_id(&pid),
-            Some(u),
-            "[seed=0x{seed:x}, iter={iter}] parse_proc_id failed on {pid}"
+            crate::types::parse_proc_prefix(&pid),
+            Some(expected_prefix),
+            "[seed=0x{seed:x}, iter={iter}] parse_proc_prefix failed on {pid}"
         );
         assert_eq!(
-            parse_proc_or_uuid(&pid),
+            parse_proc_id(&full_pid),
             Some(u),
-            "[seed=0x{seed:x}, iter={iter}] parse_proc_or_uuid failed on {pid}"
+            "[seed=0x{seed:x}, iter={iter}] parse_proc_id failed on {full_pid}"
+        );
+        assert_eq!(
+            parse_proc_or_uuid(&full_pid),
+            Some(u),
+            "[seed=0x{seed:x}, iter={iter}] parse_proc_or_uuid failed on {full_pid}"
         );
         assert_eq!(
             parse_proc_or_uuid(&u.to_string()),
@@ -227,7 +235,7 @@ fn fuzz_unified_id_space_bijection_and_fail_closed() {
             "[seed=0x{seed:x}, iter={iter}] parse_proc_or_uuid failed on bare uuid {u}"
         );
         assert_eq!(
-            parse_proc_or_uuid(&format!("  {pid}\t\n")),
+            parse_proc_or_uuid(&format!("  {full_pid}\t\n")),
             Some(u),
             "[seed=0x{seed:x}, iter={iter}] parse_proc_or_uuid should trim whitespace"
         );

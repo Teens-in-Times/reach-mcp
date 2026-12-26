@@ -106,6 +106,10 @@ impl FinishedCellRegistry {
         Some(entry)
     }
 
+    pub(super) fn contains_id(&self, cell_id: &str) -> bool {
+        self.entries.iter().any(|e| e.cell_id == cell_id)
+    }
+
     pub(super) fn clear(&mut self) {
         self.entries.clear();
         self.total_bytes = 0;

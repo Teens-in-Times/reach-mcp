@@ -269,6 +269,36 @@ pub(super) fn client_default_max_output_tokens(client_name: &str) -> Option<usiz
     }
 }
 
+pub(super) fn attach_signature(
+    mut err: crate::error::Failure,
+    name: &str,
+) -> crate::error::Failure {
+    if let Some(sig) = crate::catalog::signature(name) {
+        err.recovery = format!("Signature: {sig}");
+    }
+    err
+}
+
+pub(super) fn reject_duplicate_aliases(
+    arguments: &serde_json::Value,
+    pairs: &[(&str, &str)],
+    tool_name: &str,
+) -> crate::error::Result<()> {
+    if let Some(obj) = arguments.as_object() {
+        for &(canonical, alias) in pairs {
+            if obj.contains_key(canonical) && obj.contains_key(alias) {
+                return Err(attach_signature(
+                    crate::error::Failure::invalid(format!(
+                        "Conflicting duplicate arguments: provide `{canonical}` or `{alias}`, not both"
+                    )),
+                    tool_name,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::client_default_max_output_tokens;

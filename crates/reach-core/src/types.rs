@@ -6,22 +6,53 @@ use serde_json::json;
 use std::{borrow::Cow, collections::BTreeMap, path::PathBuf};
 use uuid::Uuid;
 
-/// Format a persistent process UUID into the unified `p_<uuid>` ID space.
+/// Format a persistent process UUID into the short `p_<6hex>` ID space.
 pub fn format_proc_id(id: Uuid) -> String {
-    format!("p_{id}")
+    let hex = id.simple().to_string();
+    format!("p_{}", &hex[..6])
 }
 
-/// Parse a `p_<uuid>` persistent process ID.
+/// Parse a full `p_<uuid>` persistent process ID.
 pub fn parse_proc_id(raw: &str) -> Option<Uuid> {
     raw.trim()
         .strip_prefix("p_")
         .and_then(|s| Uuid::parse_str(s).ok())
 }
 
-/// Parse either `p_<uuid>` or a bare UUID (used by admin routes and flexible internal callers).
+/// Parse either a full `p_<uuid>` or a bare UUID.
 pub fn parse_proc_or_uuid(raw: &str) -> Option<Uuid> {
     let trimmed = raw.trim();
     parse_proc_id(trimmed).or_else(|| Uuid::parse_str(trimmed).ok())
+}
+
+/// Parse a persistent process ID prefix (`p_<4..32hex>` ignoring dashes/case, or bare UUID) into lowercase simple hex.
+pub fn parse_proc_prefix(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("p_")
+        .or_else(|| trimmed.strip_prefix("P_"))
+    {
+        if rest.is_empty() || rest.starts_with('-') || rest.ends_with('-') || rest.contains("--") {
+            return None;
+        }
+        let hex: String = rest
+            .chars()
+            .filter(|&c| c != '-')
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if (4..=32).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(hex);
+        }
+        return None;
+    }
+    Uuid::parse_str(trimmed)
+        .ok()
+        .map(|u| u.simple().to_string())
+}
+
+/// Returns true if `raw` looks like a persistent process ID (`p_<4..32hex>` or bare UUID), disjoint from `is_cell_id`.
+pub fn is_proc_id_like(raw: &str) -> bool {
+    !is_cell_id(raw) && parse_proc_prefix(raw).is_some()
 }
 
 /// Returns true if `raw` looks like a Code Mode cell ID (`c_<hex>`).

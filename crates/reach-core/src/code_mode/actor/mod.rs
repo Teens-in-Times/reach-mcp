@@ -281,7 +281,16 @@ impl CellActor {
                     if tokio::time::Instant::now() >= effective_deadline {
                         continue;
                     }
-                    if let Some(obs) = self.observer.take() {
+                    if let Some(mut obs) = self.observer.take() {
+                        if let Some(grace) = obs.sync_grace_remaining.take()
+                            && !self.yield_pending
+                            && self.has_recent_live_tail(2_000)
+                        {
+                            obs.deadline =
+                                (tokio::time::Instant::now() + grace).min(effective_deadline);
+                            self.observer = Some(obs);
+                            continue;
+                        }
                         self.yield_pending = false;
                         if !self.deliver_yielded(obs) {
                             self.abort_tools();

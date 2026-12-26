@@ -4,6 +4,7 @@ mod info;
 mod recover;
 mod schedule;
 mod shell;
+mod shell_helpers;
 mod transfer;
 
 use crate::{
@@ -198,6 +199,7 @@ pub(crate) struct Context<'a> {
     pub(super) internal_task_id: Option<Uuid>,
     pub(super) default_cwd: Option<&'a Path>,
     pub(super) live_tail: Option<Arc<LiveTail>>,
+    pub(super) cell_id: Option<String>,
 }
 
 impl Context<'_> {

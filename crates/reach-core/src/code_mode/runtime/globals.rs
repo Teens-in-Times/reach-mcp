@@ -104,6 +104,14 @@ pub(super) fn install_base_globals<'s>(
     tc!(tc = scope);
     tc.set_verbose(false);
     tc.set_capture_message(false);
+    let node_platform = match std::env::consts::OS {
+        "windows" => "win32",
+        "macos" => "darwin",
+        other => other,
+    };
+    let plat_k = v8::String::new(&tc, "__reach_platform").ok_or("alloc platform key")?;
+    let plat_v = v8::String::new(&tc, node_platform).ok_or("alloc platform value")?;
+    let _ = global.set(&tc, plat_k.into(), plat_v.into());
     let src = v8::String::new(&tc, HELPERS_JS).ok_or("alloc helpers.js")?;
     let ret = v8::Script::compile(&tc, src, None)
         .ok_or("compile helpers.js")?
@@ -219,9 +227,15 @@ fn compile_cell_script<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     source_text: &str,
 ) -> Result<v8::Local<'s, v8::Script>, String> {
-    if let Some(expr_fn) = wrap_cell_expression_fn(source_text) {
+    for candidate in [
+        wrap_cell_expression_fn(source_text),
+        crate::code_mode::common::wrap_cell_tail_return_fn(source_text),
+    ]
+    .into_iter()
+    .flatten()
+    {
         tc!(immut tc = scope);
-        if let Some(src) = v8::String::new(&tc, &format!("{expr_fn}()")) {
+        if let Some(src) = v8::String::new(&tc, &format!("{candidate}()")) {
             let origin = make_cell_origin(&tc)?;
             if let Some(script) = v8::Script::compile(&tc, src, Some(&origin)) {
                 return Ok(script);

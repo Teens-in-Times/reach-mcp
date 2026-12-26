@@ -6,6 +6,18 @@ use crate::{
 };
 use std::path::Path;
 
+fn merge_matched_by(
+    prev: Option<&'static str>,
+    next: Option<&'static str>,
+) -> Option<&'static str> {
+    match (prev, next) {
+        (Some("dedent"), _) | (_, Some("dedent")) => Some("dedent"),
+        (_, Some(m)) => Some(m),
+        (Some(m), None) => Some(m),
+        (None, None) => None,
+    }
+}
+
 pub(super) fn apply_line_range_edit(
     text: &str,
     start_line: usize,
@@ -415,9 +427,7 @@ pub(super) fn apply_batch_mixed_edits(
                     )?;
                     continue;
                 }
-                if mb.is_some() {
-                    matched_by = mb;
-                }
+                matched_by = merge_matched_by(matched_by, mb);
                 current = next;
             }
             Err(err) => {

@@ -793,3 +793,118 @@ test("v0.4.2 buildIssuePayload includes optional max_output_tokens when provided
   const p2 = buildIssuePayload({ label: "default", max_output_tokens: "" });
   assert.equal("max_output_tokens" in p2, false);
 });
+
+test("v0.4.4 runtime-rollback-last-btn syncs disabled state on poll and reads latest store.recentChanges dynamically", async () => {
+  const { document, byId, htmlSinks } = createFakeDom();
+  globalThis.document = document;
+  globalThis.__REACH_TEST_MODE__ = true;
+  const { store } = await importWebModule("state.js");
+  const { renderRuntimeTab } = await importWebModule("tab_runtime.js");
+
+  const findById = (node, id) => {
+    if (!node || typeof node !== "object") return null;
+    if (node.id === id) return node;
+    for (const child of node.children || []) {
+      const hit = findById(child, id);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const registerTreeIds = (node) => {
+    if (!node || typeof node !== "object") return;
+    if (node.id) byId.set(node.id, node);
+    for (const child of node.children || []) registerTreeIds(child);
+  };
+
+  store.state = { active_terminals: 0, active_tasks: 0, terminals: [], tasks: [] };
+  store.recentChanges = [];
+  let rollbackPayload = null;
+  const actions = { onRollbackChanges: (p) => { rollbackPayload = p; } };
+
+  // Initial render with empty recentChanges disables the button
+  renderRuntimeTab(actions, { fromPoll: false });
+  registerTreeIds(byId.get("panel-runtime"));
+  const btn = byId.get("runtime-rollback-last-btn") || findById(byId.get("panel-runtime"), "runtime-rollback-last-btn");
+  assert.ok(btn, "expected #runtime-rollback-last-btn");
+  assert.equal(btn.disabled, true);
+
+  // Poll update with new group enables the button and updates pill without full re-render
+  store.recentChanges = [{ group_id: "cell_first", owner: "alice", tools: ["edit"], files: ["a.rs"], task_count: 1 }];
+  renderRuntimeTab(actions, { fromPoll: true });
+  assert.equal(btn.disabled, false);
+  assert.equal(byId.get("runtime-changes-pill").textContent, "1 组");
+
+  // Mutate store.recentChanges again without full re-render; clicking must read the new latest entry dynamically
+  store.recentChanges = [{ group_id: "cell_second", owner: "alice", tools: ["write"], files: ["b.rs", "c.rs"], task_count: 2 }];
+  renderRuntimeTab(actions, { fromPoll: true });
+  btn.click();
+  assert.equal(byId.get("confirm-dialog").open, true);
+  assert.ok(byId.get("confirm-dialog-title").textContent.includes("cell_second"));
+  assert.ok(byId.get("confirm-dialog-message").textContent.includes("2"));
+  byId.get("confirm-ok-btn").onclick();
+  await Promise.resolve();
+  assert.deepEqual(rollbackPayload, { last: true });
+
+  // Poll update back to empty disables the button again
+  store.recentChanges = [];
+  renderRuntimeTab(actions, { fromPoll: true });
+  assert.equal(btn.disabled, true);
+  assert.deepEqual(htmlSinks, []);
+});
+
+test("v0.4.4 rollbackInFlight disables rollback-last and row rollback buttons until cleared", async () => {
+  const { document, byId, htmlSinks } = createFakeDom();
+  globalThis.document = document;
+  globalThis.__REACH_TEST_MODE__ = true;
+  const { store } = await importWebModule("state.js");
+  const { renderRuntimeTab } = await importWebModule("tab_runtime.js");
+
+  const collectButtons = (node, acc = []) => {
+    if (!node || typeof node !== "object") return acc;
+    if (node.tagName === "BUTTON") acc.push(node);
+    for (const child of node.children || []) collectButtons(child, acc);
+    return acc;
+  };
+  const registerTreeIds = (node) => {
+    if (!node || typeof node !== "object") return;
+    if (node.id) byId.set(node.id, node);
+    for (const child of node.children || []) registerTreeIds(child);
+  };
+
+  store.state = { active_terminals: 0, active_tasks: 0, terminals: [], tasks: [] };
+  store.recentChanges = [{ group_id: "cell_abc", owner: "alice", tools: ["edit"], files: ["a.rs"], task_count: 1 }];
+  store.rollbackInFlight = true;
+  renderRuntimeTab({}, { fromPoll: false });
+  registerTreeIds(byId.get("panel-runtime"));
+  assert.equal(byId.get("runtime-rollback-last-btn").disabled, true);
+  const rowBtnsInFlight = collectButtons(byId.get("runtime-changes-wrap"));
+  assert.equal(rowBtnsInFlight.length, 1);
+  assert.equal(rowBtnsInFlight[0].disabled, true);
+
+  store.rollbackInFlight = false;
+  renderRuntimeTab({}, { fromPoll: true });
+  assert.equal(byId.get("runtime-rollback-last-btn").disabled, false);
+  const rowBtnsReady = collectButtons(byId.get("runtime-changes-wrap"));
+  assert.equal(rowBtnsReady.length, 1);
+  assert.equal(rowBtnsReady[0].disabled, false);
+  assert.deepEqual(htmlSinks, []);
+});
+
+test("v0.4.4 logoutSession clears recentChanges and rollbackInFlight even when /api/logout rejects", async () => {
+  const { store } = await importWebModule("state.js");
+  const { logoutSession } = await importWebModule("api.js");
+  store.session = "sess-1";
+  store.csrf = "csrf-1";
+  store.state = { active_tasks: 1 };
+  store.recentChanges = [{ group_id: "cell_stale", owner: "alice", tools: ["edit"], files: ["a.rs"], task_count: 1 }];
+  store.rollbackInFlight = true;
+  const prevEpoch = store.authEpoch;
+
+  await assert.rejects(() => logoutSession(async () => { throw new Error("network down"); }), /network down/);
+  assert.equal(store.authEpoch, prevEpoch + 1);
+  assert.equal(store.session, "");
+  assert.equal(store.csrf, "");
+  assert.equal(store.state, null);
+  assert.deepEqual(store.recentChanges, []);
+  assert.equal(store.rollbackInFlight, false);
+});

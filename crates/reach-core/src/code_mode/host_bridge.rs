@@ -448,11 +448,15 @@ fn augment_sandbox_error(mut err: String) -> String {
         Some(
             "\nTip: tools.read().text includes \"1: \" line numbers by default; pass { raw: true } or use entry.raw_text / entry.json().",
         )
-    } else if err.contains("ReferenceError: process is not defined")
-        || err.contains("ReferenceError: 'process' is not defined")
+    } else if !err.contains("process.exit()")
+        && !err.contains("call `exit()`")
+        && !err.contains("call exit")
+        && (err.contains("ReferenceError: process is not defined")
+            || err.contains("ReferenceError: 'process' is not defined")
+            || (err.contains("TypeError: process.") && err.contains("is not a function")))
     {
         Some(
-            "\nTip: Node process is unavailable in the sandbox; use tools.info() for env/cwd and tools.shell({ argv: [...] }) to run commands.",
+            "\nTip: Node process is unavailable in the sandbox; use tools.info() for cwd and tools.shell({ argv: [...] }) for env/commands.",
         )
     } else {
         None
@@ -468,6 +472,9 @@ fn augment_sandbox_error(mut err: String) -> String {
 pub(super) fn has_sandbox_tip(error_text: &str) -> bool {
     error_text.contains("\nTip: tools.read().text includes ")
         || error_text.contains("\nTip: Node process is unavailable in the sandbox;")
+        || error_text.contains("process.exit() is unavailable in the V8 sandbox")
+        || error_text.contains("process.exit() is not available in the sandbox;")
+        || error_text.contains("process.env is unavailable in the V8 sandbox")
 }
 
 pub(super) fn truncate_utf8_in_place(s: &mut String, max_bytes: usize) -> bool {

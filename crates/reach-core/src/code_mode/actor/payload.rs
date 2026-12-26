@@ -111,6 +111,14 @@ pub(in crate::code_mode) fn items_byte_len(items: &[common::OutputItem]) -> usiz
 }
 
 impl CellActor {
+    pub(super) fn has_recent_live_tail(&self, max_idle_ms: u64) -> bool {
+        let tails = lock_or_recover(&self.active_live_tail);
+        let limit = std::time::Duration::from_millis(max_idle_ms);
+        tails
+            .iter()
+            .any(|t| t.last_output_age().is_some_and(|age| age < limit))
+    }
+
     pub(super) fn snapshot_live_tail(&self) -> Option<LiveTailSnapshot> {
         let tails: Vec<Arc<LiveTail>> = lock_or_recover(&self.active_live_tail).clone();
         if tails.is_empty() {

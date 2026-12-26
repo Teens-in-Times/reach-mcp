@@ -1,9 +1,9 @@
 //! JavaScript cell source wrapping and comment/semicolon stripping helpers.
-fn is_js_line_terminator(c: char) -> bool {
+pub(super) fn is_js_line_terminator(c: char) -> bool {
     matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
 
-fn skip_leading_ws_and_comments(mut s: &str) -> &str {
+pub(super) fn skip_leading_ws_and_comments(mut s: &str) -> &str {
     loop {
         s = s.trim_start();
         if s.starts_with("//") {
@@ -31,7 +31,7 @@ fn skip_leading_ws_and_comments(mut s: &str) -> &str {
     }
 }
 
-fn leading_ident(s: &str) -> (&str, &str) {
+pub(super) fn leading_ident(s: &str) -> (&str, &str) {
     let end = s
         .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
         .unwrap_or(s.len());
@@ -40,7 +40,7 @@ fn leading_ident(s: &str) -> (&str, &str) {
 
 /// Strip trailing whitespace, trailing `//` / `/* */` comments, and at most one
 /// trailing `;`, while respecting strings and template literals.
-fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
+pub(super) fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;

@@ -264,21 +264,20 @@ async fn wave2_a3_tools_proxy_unknown_tool_guidance() {
     let (_, body) = rendered.split_once("Output:\n").expect("Output section");
     let v: serde_json::Value = serde_json::from_str(body.trim()).expect("valid JSON output");
 
-    for (alias, expected_hint) in [
-        ("cat", "tools.read"),
-        ("rg", "tools.grep"),
-        ("bash", "tools.shell"),
-        ("rm", "tools.delete"),
-        ("mv", "tools.rename"),
-        ("unknown_xyz", "Available tools:"),
-    ] {
-        assert_eq!(v[alias]["isTypeError"], true, "{alias}: {}", v[alias]);
-        let msg = v[alias]["message"].as_str().unwrap_or("");
-        assert!(
-            msg.contains(expected_hint),
-            "tools.{alias} expected hint `{expected_hint}`, got `{msg}`"
-        );
+    // v0.4.4: 1:1 unambiguous aliases transparently forward to their target tool.
+    for alias in ["cat", "rg", "bash", "rm", "mv"] {
+        assert_eq!(v[alias]["ok"], true, "{alias}: {}", v[alias]);
     }
+    assert_eq!(
+        v["unknown_xyz"]["isTypeError"], true,
+        "{}",
+        v["unknown_xyz"]
+    );
+    let unk_msg = v["unknown_xyz"]["message"].as_str().unwrap_or("");
+    assert!(
+        unk_msg.contains("Available tools:"),
+        "tools.unknown_xyz expected hint `Available tools:`, got `{unk_msg}`"
+    );
     let ls_msg = v["ls"]["message"].as_str().unwrap_or("");
     assert_eq!(v["ls"]["isTypeError"], true);
     assert!(

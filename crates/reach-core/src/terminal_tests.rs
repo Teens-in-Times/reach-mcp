@@ -730,7 +730,7 @@ async fn windows_conpty_newline_guardrail_live_and_telemetry() {
         .as_str()
         .unwrap()
         .to_owned();
-    let pty_uuid = crate::types::parse_proc_or_uuid(&pty_id).unwrap();
+    let pty_uuid = hand.terminals.resolve_owned("alice", &pty_id).unwrap();
 
     let _ = hand
         .execute_for(
