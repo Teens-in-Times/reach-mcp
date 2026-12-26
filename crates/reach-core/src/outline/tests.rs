@@ -227,3 +227,64 @@ fn enclosing_symbol_at_line_picks_innermost_and_breaks_ties_by_depth() {
         Some("impl Hand")
     );
 }
+
+#[cfg(feature = "ast")]
+mod r3_fix_e_tests {
+    use super::*;
+
+    #[test]
+    fn decorated_python_function_tags_def_line_not_decorator() {
+        let src = "@app.route(\"/health\")\ndef health():\n    return True\n";
+        let parsed = extract(Path::new("app.py"), src).expect("parse py");
+        assert_eq!(enclosing_symbol_with_span(&parsed, 1), None);
+        assert_eq!(
+            enclosing_symbol_with_span(&parsed, 2).as_deref(),
+            Some("def fn health (L2-3)")
+        );
+        assert_eq!(
+            enclosing_symbol_with_span(&parsed, 3).as_deref(),
+            Some("fn health (L2-3)")
+        );
+    }
+
+    #[test]
+    fn multiline_decorated_python_function_preserves_outer_span_and_tags_def_line() {
+        let src = "@app.route(\n    \"/health\",\n    methods=[\"GET\"],\n)\ndef health():\n    return True\n";
+        let parsed = extract(Path::new("app.py"), src).expect("parse py");
+        assert_eq!(parsed.symbols[0].start_line, 1);
+        assert_eq!(parsed.symbols[0].end_line, 6);
+        assert_eq!(parsed.def_lines[0], 5);
+        assert_eq!(
+            resolve_symbol_in(Path::new("app.py"), src, &parsed, "health").expect("resolve"),
+            (1, 6)
+        );
+        assert_eq!(enclosing_symbol_with_span(&parsed, 1), None);
+        assert_eq!(enclosing_symbol_with_span(&parsed, 4), None);
+        assert_eq!(
+            enclosing_symbol_with_span(&parsed, 5).as_deref(),
+            Some("def fn health (L5-6)")
+        );
+        assert_eq!(
+            enclosing_symbol_with_span(&parsed, 6).as_deref(),
+            Some("fn health (L5-6)")
+        );
+    }
+
+    #[test]
+    fn decorated_python_method_inside_class_falls_back_to_class_on_decorator() {
+        let src = "class Foo:\n    @staticmethod\n    def bar():\n        return 1\n";
+        let parsed = extract(Path::new("foo.py"), src).expect("parse py");
+        assert_eq!(
+            enclosing_symbol_with_span(&parsed, 2).as_deref(),
+            Some("class Foo (L1-4)")
+        );
+        assert_eq!(
+            enclosing_symbol_with_span(&parsed, 3).as_deref(),
+            Some("def method Foo.bar (L3-4)")
+        );
+        assert_eq!(
+            enclosing_symbol_with_span(&parsed, 4).as_deref(),
+            Some("method Foo.bar (L3-4)")
+        );
+    }
+}

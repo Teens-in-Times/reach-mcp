@@ -1,6 +1,13 @@
-use crate::util::truncate_chars;
+//! Edit-failure recovery: line-number-prefix detection/stripping, anchor-indexed
+//! `ClosestSegment` scanning, and bounded UTF-8 context rendering (`<= 2,400 B`).
+
+use crate::util::truncate_chars_cow;
+use memchr::{memchr_iter, memmem::Finder};
 
 pub(in super::super) const MAX_RECOVERY_SNIPPET_BYTES: usize = 2400;
+const ANCHOR_SCAN_MIN_BYTES: usize = 64 * 1024;
+const MAX_ANCHOR_TOKENS: usize = 4;
+const MAX_ANCHOR_HITS_PER_TOKEN: usize = 64;
 
 fn strip_single_line_prefix(line: &str) -> Option<(usize, &str, bool)> {
     let trimmed = line.trim_start();
@@ -15,24 +22,19 @@ fn strip_single_line_prefix(line: &str) -> Option<(usize, &str, bool)> {
         return None;
     }
     let after_num = &after_gt[digits..];
-    if let Some(rest) = after_num.strip_prefix(':') {
-        if let Some(body) = rest.strip_prefix(' ') {
-            return Some((num, body, false));
-        }
-        if rest.is_empty() {
-            return Some((num, "", false));
-        }
-        return None;
+    let (rest, is_pipe) = if let Some(r) = after_num.strip_prefix(':') {
+        (r, false)
+    } else {
+        let r = after_num.strip_prefix(" |")?;
+        (r, true)
+    };
+    if let Some(body) = rest.strip_prefix(' ') {
+        Some((num, body, is_pipe))
+    } else if rest.is_empty() {
+        Some((num, "", is_pipe))
+    } else {
+        None
     }
-    if let Some(rest) = after_num.strip_prefix(" |") {
-        if let Some(body) = rest.strip_prefix(' ') {
-            return Some((num, body, true));
-        }
-        if rest.is_empty() {
-            return Some((num, "", true));
-        }
-    }
-    None
 }
 
 /// If every line of `s` carries a strictly consecutive 1-based line-number prefix
@@ -132,6 +134,201 @@ fn extract_ascii_tokens<'a>(lines: &[&'a str], min_len: usize, limit: usize) -> 
     out
 }
 
+/// Anchor-indexed candidate window scanner for sublinear `ClosestSegment` recovery on large files.
+///
+/// On files `> 64 KiB`, selects the longest ASCII identifier tokens from `old_string`, scans raw
+/// UTF-8 bytes with SIMD `memchr::memmem::Finder`, expands hit lines to `±window * 2`, and scores
+/// only merged candidate intervals before falling back to a full scan when zero anchors match.
+struct AnchorWindowScanner<'a> {
+    text: &'a str,
+    needle_lines: Vec<&'a str>,
+    first_tokens: Vec<&'a str>,
+    all_tokens: Vec<&'a str>,
+    anchors: Vec<&'a str>,
+    window: usize,
+}
+
+impl<'a> AnchorWindowScanner<'a> {
+    fn new(text: &'a str, old_string: &'a str) -> Option<Self> {
+        let needle_lines: Vec<&'a str> = old_string
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .take(16)
+            .collect();
+        if needle_lines.is_empty() {
+            return None;
+        }
+        let first_tokens = extract_ascii_tokens(&needle_lines[..1], 2, 12);
+        let all_tokens = extract_ascii_tokens(&needle_lines, 3, 32);
+        let mut anchors: Vec<&'a str> = all_tokens
+            .iter()
+            .copied()
+            .filter(|t| t.len() >= 4)
+            .collect();
+        anchors.sort_by_key(|t| std::cmp::Reverse(t.len()));
+        let window = needle_lines.len().clamp(1, 12);
+        Some(Self {
+            text,
+            needle_lines,
+            first_tokens,
+            all_tokens,
+            anchors,
+            window,
+        })
+    }
+
+    fn candidate_ranges(&self, file_line_count: usize) -> Option<Vec<(usize, usize)>> {
+        if self.text.len() <= ANCHOR_SCAN_MIN_BYTES || self.anchors.is_empty() {
+            return None;
+        }
+        let bytes = self.text.as_bytes();
+        let mut hit_offsets = Vec::new();
+        let mut accepted_anchors = 0usize;
+        let mut token_hits = Vec::with_capacity(MAX_ANCHOR_HITS_PER_TOKEN + 1);
+        for anchor in &self.anchors {
+            token_hits.clear();
+            let finder = Finder::new(anchor.as_bytes());
+            for pos in finder.find_iter(bytes).take(MAX_ANCHOR_HITS_PER_TOKEN + 1) {
+                token_hits.push(pos);
+            }
+            // Skip non-selective high-frequency tokens (> 64 hits) instead of truncating to their
+            // top-of-file occurrences, which would blind `ClosestSegment` to matches near EOF.
+            if !token_hits.is_empty() && token_hits.len() <= MAX_ANCHOR_HITS_PER_TOKEN {
+                hit_offsets.extend_from_slice(&token_hits);
+                accepted_anchors += 1;
+                if accepted_anchors >= MAX_ANCHOR_TOKENS {
+                    break;
+                }
+            }
+        }
+        if hit_offsets.is_empty() {
+            return None;
+        }
+        hit_offsets.sort_unstable();
+        hit_offsets.dedup();
+        let radius = self.window.saturating_mul(2);
+        let mut raw_ranges: Vec<(usize, usize)> = Vec::with_capacity(hit_offsets.len());
+        let mut cursor = 0usize;
+        let mut line_idx = 0usize;
+        for offset in hit_offsets {
+            line_idx += memchr_iter(b'\n', &bytes[cursor..offset]).count();
+            cursor = offset;
+            let start = line_idx.saturating_sub(radius);
+            let end = line_idx.saturating_add(radius).min(file_line_count);
+            if let Some(last) = raw_ranges.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+            } else {
+                raw_ranges.push((start, end));
+            }
+        }
+        Some(raw_ranges)
+    }
+
+    fn score_window(&self, file_lines: &[&str], start_line: usize) -> usize {
+        let mut score = 0usize;
+        let end = (start_line + self.window).min(file_lines.len());
+        let slice = &file_lines[start_line..end];
+        let first_needle = self.needle_lines[0];
+        for fl in slice {
+            let t = fl.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if self.needle_lines.contains(&t) {
+                score += 4;
+            } else if first_needle.len() >= 8
+                && (t.contains(first_needle) || first_needle.contains(t))
+            {
+                score += 2;
+            }
+        }
+        let anchor = file_lines[start_line].trim();
+        if anchor == first_needle {
+            score += 6;
+        } else if !self.first_tokens.is_empty() {
+            let hits = self
+                .first_tokens
+                .iter()
+                .filter(|w| anchor.contains(**w))
+                .count();
+            if hits > 0 && hits * 2 >= self.first_tokens.len() {
+                score += hits * 2;
+            }
+        }
+        if !self.all_tokens.is_empty() {
+            let tok_hits = self
+                .all_tokens
+                .iter()
+                .filter(|tok| slice.iter().any(|fl| fl.contains(**tok)))
+                .count();
+            if tok_hits >= 2
+                || (tok_hits == 1 && self.all_tokens.len() == 1 && self.all_tokens[0].len() >= 4)
+            {
+                score += tok_hits;
+            }
+        }
+        score
+    }
+
+    fn find_best_line(&self, file_lines: &[&str]) -> Option<usize> {
+        let mut best_line = 0usize;
+        let mut best_score = 0usize;
+        let ranges = self
+            .candidate_ranges(file_lines.len())
+            .unwrap_or_else(|| vec![(0, file_lines.len())]);
+        for (start, end) in ranges {
+            for i in start..end {
+                let score = self.score_window(file_lines, i);
+                if score > best_score {
+                    best_score = score;
+                    best_line = i;
+                }
+            }
+        }
+        (best_score >= 2).then_some(best_line)
+    }
+
+    fn build_snippet(
+        file_lines: &[&str],
+        best_line: usize,
+        needle_line_count: usize,
+        max_snippet_bytes: usize,
+    ) -> ClosestSegment {
+        let start = best_line.saturating_sub(3);
+        let end = (best_line + needle_line_count + 4).min(file_lines.len());
+        let mut snippet = String::new();
+        let mut last_line_no = start + 1;
+        for (idx, line) in file_lines[start..end].iter().enumerate() {
+            let line_no = start + idx + 1;
+            let (shown, _) = truncate_chars_cow(line.trim_end_matches('\r'), 160);
+            let entry = if snippet.is_empty() {
+                format!("{line_no}: {shown}")
+            } else {
+                format!("\n{line_no}: {shown}")
+            };
+            if snippet.len().saturating_add(entry.len()) <= max_snippet_bytes {
+                snippet.push_str(&entry);
+                last_line_no = line_no;
+            } else {
+                if snippet.is_empty() {
+                    push_utf8_bounded(&mut snippet, &entry, max_snippet_bytes);
+                    last_line_no = line_no;
+                }
+                break;
+            }
+        }
+        ClosestSegment {
+            best_line,
+            start_line: start + 1,
+            end_line: last_line_no,
+            snippet,
+        }
+    }
+}
+
 pub(super) fn find_closest_segment(
     text: &str,
     old_string: &str,
@@ -141,98 +338,15 @@ pub(super) fn find_closest_segment(
     if file_lines.is_empty() {
         return None;
     }
-    let needle_lines: Vec<&str> = old_string
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .take(16)
-        .collect();
-    if needle_lines.is_empty() {
-        return None;
-    }
-    let first_tokens = extract_ascii_tokens(&needle_lines[..1], 2, 12);
-    let all_tokens = extract_ascii_tokens(&needle_lines, 3, 32);
-    let window = needle_lines.len().clamp(1, 12);
-    let mut best_line = 0usize;
-    let mut best_score = 0usize;
-
-    for i in 0..file_lines.len() {
-        let mut score = 0usize;
-        let end = (i + window).min(file_lines.len());
-        let slice = &file_lines[i..end];
-        for fl in slice {
-            let t = fl.trim();
-            if t.is_empty() {
-                continue;
-            }
-            if needle_lines.contains(&t) {
-                score += 4;
-            } else if needle_lines[0].len() >= 8
-                && (t.contains(needle_lines[0]) || needle_lines[0].contains(t))
-            {
-                score += 2;
-            }
-        }
-        let anchor = file_lines[i].trim();
-        if anchor == needle_lines[0] {
-            score += 6;
-        } else if !first_tokens.is_empty() {
-            let hits = first_tokens.iter().filter(|w| anchor.contains(**w)).count();
-            if hits > 0 && hits * 2 >= first_tokens.len() {
-                score += hits * 2;
-            }
-        }
-        if !all_tokens.is_empty() {
-            let tok_hits = all_tokens
-                .iter()
-                .filter(|tok| slice.iter().any(|fl| fl.contains(**tok)))
-                .count();
-            if tok_hits >= 2 || (tok_hits == 1 && all_tokens.len() == 1 && all_tokens[0].len() >= 4)
-            {
-                score += tok_hits;
-            }
-        }
-        if score > best_score {
-            best_score = score;
-            best_line = i;
-        }
-    }
-
-    if best_score < 2 {
-        return None;
-    }
-
+    let scanner = AnchorWindowScanner::new(text, old_string)?;
+    let best_line = scanner.find_best_line(&file_lines)?;
     let needle_line_count = old_string.lines().count().max(1);
-    let start = best_line.saturating_sub(3);
-    let end = (best_line + needle_line_count + 4).min(file_lines.len());
-    let mut snippet = String::new();
-    let mut last_line_no = start + 1;
-    for (idx, line) in file_lines[start..end].iter().enumerate() {
-        let line_no = start + idx + 1;
-        let (shown, _) = truncate_chars(line.trim_end_matches('\r'), 160);
-        let entry = if snippet.is_empty() {
-            format!("{line_no}: {shown}")
-        } else {
-            format!("\n{line_no}: {shown}")
-        };
-        if snippet.len().saturating_add(entry.len()) <= max_snippet_bytes {
-            snippet.push_str(&entry);
-            last_line_no = line_no;
-        } else {
-            if snippet.is_empty() {
-                push_utf8_bounded(&mut snippet, &entry, max_snippet_bytes);
-                last_line_no = line_no;
-            }
-            break;
-        }
-    }
-
-    Some(ClosestSegment {
+    Some(AnchorWindowScanner::build_snippet(
+        &file_lines,
         best_line,
-        start_line: start + 1,
-        end_line: last_line_no,
-        snippet,
-    })
+        needle_line_count,
+        max_snippet_bytes,
+    ))
 }
 
 /// Render ±2-line context slices around each 1-based hit line for `AmbiguousMatch` (2..=5 hits),
@@ -265,7 +379,7 @@ pub(super) fn format_ambiguous_contexts(
         out.push_str(&header);
         for (offset, line) in file_lines[start..end].iter().enumerate() {
             let line_no = start + offset + 1;
-            let (shown, _) = truncate_chars(line.trim_end_matches('\r'), 120);
+            let (shown, _) = truncate_chars_cow(line.trim_end_matches('\r'), 120);
             let row = format!("\n  {line_no}: {shown}");
             if out.len().saturating_add(row.len()) > max_bytes {
                 return out;
@@ -310,5 +424,50 @@ mod tests {
         let sample = format!("{max}: alpha\n{max}: beta");
         assert!(strip_consecutive_line_numbers(&sample).is_none());
         assert!(!has_line_number_prefix(&sample));
+    }
+
+    #[test]
+    fn anchor_window_scanner_finds_match_in_large_file() {
+        let mut content = String::new();
+        for i in 0..3000 {
+            if i == 2500 {
+                content.push_str("fn unique_target_symbol_anchor() {\n    let value = 99;\n}\n");
+            } else {
+                content.push_str(&format!("fn filler_line_{i:04}() {{ let x = {i}; }}\n"));
+            }
+        }
+        assert!(content.len() > ANCHOR_SCAN_MIN_BYTES);
+        let seg = find_closest_segment(
+            &content,
+            "fn unique_target_symbol_anchor() {\n    let value = 100;\n}",
+            MAX_RECOVERY_SNIPPET_BYTES,
+        )
+        .expect("should locate anchor neighborhood");
+        assert_eq!(seg.best_line, 2500);
+        assert!(seg.snippet.contains("unique_target_symbol_anchor"));
+        assert!(seg.snippet.len() <= MAX_RECOVERY_SNIPPET_BYTES);
+    }
+
+    #[test]
+    fn anchor_window_scanner_skips_high_frequency_long_tokens_to_find_eof_match() {
+        let mut content = String::new();
+        for i in 0..2500 {
+            content.push_str(&format!(
+                "fn very_common_long_boilerplate_prefix_{i:04}(very_common_long_parameter_name: usize) {{ let very_common_long_local_result = {i}; }}\n"
+            ));
+        }
+        content.push_str(
+            "fn rare_eof_fn(very_common_long_parameter_name: usize) {\n    let very_common_long_local_result = 7777;\n}\n",
+        );
+        assert!(content.len() > ANCHOR_SCAN_MIN_BYTES);
+
+        let seg = find_closest_segment(
+            &content,
+            "fn rare_eof_fn(very_common_long_parameter_name: usize) {\n    let very_common_long_local_result = 9999;\n}",
+            MAX_RECOVERY_SNIPPET_BYTES,
+        )
+        .expect("should skip >64-hit boilerplate tokens and locate rare_eof_fn at EOF");
+        assert_eq!(seg.best_line, 2500);
+        assert!(seg.snippet.contains("rare_eof_fn"));
     }
 }

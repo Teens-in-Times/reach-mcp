@@ -112,9 +112,7 @@ pub(super) fn install_base_globals<'s>(
     let plat_k = v8::String::new(&tc, "__reach_platform").ok_or("alloc platform key")?;
     let plat_v = v8::String::new(&tc, node_platform).ok_or("alloc platform value")?;
     let _ = global.set(&tc, plat_k.into(), plat_v.into());
-    let src = v8::String::new(&tc, HELPERS_JS).ok_or("alloc helpers.js")?;
-    let ret = v8::Script::compile(&tc, src, None)
-        .ok_or("compile helpers.js")?
+    let ret = code_cache::compile_helpers_script(&mut tc, HELPERS_JS)?
         .run(&tc)
         .ok_or("run helpers.js")?;
     let hooks_obj = v8::Local::<v8::Object>::try_from(ret)

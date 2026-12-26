@@ -1,5 +1,5 @@
 use super::super::*;
-use super::harness::TestEnv;
+use super::harness::{TestEnv, poll_until};
 use crate::auth::Store;
 use base64::Engine;
 use serde_json::Value as JsonValue;
@@ -238,12 +238,10 @@ async fn limits_termination_shell_cancel_revocation_and_image_validation() {
         .cancel_cell(&p, &sh_cell.cell_id)
         .await
         .unwrap();
-    for _ in 0..120 {
-        if env.hand.code_mode.inflight_tool_calls() == 0 && env.hand.jobs.active_count() == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let _ = poll_until(Duration::from_secs(6), || {
+        env.hand.code_mode.inflight_tool_calls() == 0 && env.hand.jobs.active_count() == 0
+    })
+    .await;
     assert_eq!(
         env.hand.code_mode.inflight_tool_calls(),
         0,
@@ -466,12 +464,10 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
         .await
         .unwrap();
     assert_eq!(hog.status, CellStatus::Yielded);
-    let hog_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while env.hand.code_mode.inflight_tool_calls() == 0
-        && tokio::time::Instant::now() < hog_deadline
-    {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let _ = poll_until(Duration::from_secs(5), || {
+        env.hand.code_mode.inflight_tool_calls() > 0
+    })
+    .await;
     assert!(
         env.hand.code_mode.inflight_tool_calls() > 0,
         "hog cell did not start any in-flight tool call within 5s"
@@ -500,12 +496,10 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
         .cancel_cell(&p, &hog.cell_id)
         .await
         .unwrap();
-    for _ in 0..100 {
-        if env.hand.code_mode.inflight_tool_calls() == 0 && env.hand.jobs.active_count() == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let _ = poll_until(Duration::from_secs(5), || {
+        env.hand.code_mode.inflight_tool_calls() == 0 && env.hand.jobs.active_count() == 0
+    })
+    .await;
     assert_eq!(
         env.hand.code_mode.inflight_tool_calls(),
         0,
@@ -556,12 +550,10 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
         .cancel_cell(&p, &queued.cell_id)
         .await
         .unwrap();
-    for _ in 0..100 {
-        if env.hand.code_mode.inflight_tool_calls() == 0 && env.hand.jobs.active_count() == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let _ = poll_until(Duration::from_secs(5), || {
+        env.hand.code_mode.inflight_tool_calls() == 0 && env.hand.jobs.active_count() == 0
+    })
+    .await;
     assert!(
         !target_file.exists(),
         "queued Write should have been cancelled when cell terminated"
@@ -631,20 +623,18 @@ async fn review_fixes_rab_budgets_deadline_audit_cancel_and_piggyback() {
         .await
         .unwrap();
     let audit_path = env.hand.config.state_dir.join("audit.jsonl");
-    let audit_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    let audit_log = loop {
-        let content = std::fs::read_to_string(&audit_path).unwrap_or_default();
-        let has_info = content.lines().any(|l| {
+    let mut audit_log = String::new();
+    let _ = poll_until(Duration::from_secs(2), || {
+        audit_log = std::fs::read_to_string(&audit_path).unwrap_or_default();
+        let has_info = audit_log.lines().any(|l| {
             l.contains("\"audit_rev\"") && l.contains("\"code:Info\"") && l.contains("\"ok\":false")
         });
-        let has_shell = content
+        let has_shell = audit_log
             .lines()
             .any(|l| l.contains("\"code:Shell\"") && l.contains("\"ok\":false"));
-        if (has_info && has_shell) || tokio::time::Instant::now() >= audit_deadline {
-            break content;
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    };
+        has_info && has_shell
+    })
+    .await;
     assert!(
         audit_log.lines().any(|l| l.contains("\"audit_rev\"")
             && l.contains("\"code:Info\"")

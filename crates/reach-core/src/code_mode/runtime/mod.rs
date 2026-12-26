@@ -64,6 +64,7 @@ macro_rules! v8_cb {
     };
 }
 
+pub(super) mod code_cache;
 mod globals;
 mod load_opts;
 mod values;

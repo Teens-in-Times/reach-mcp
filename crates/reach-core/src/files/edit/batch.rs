@@ -1,4 +1,9 @@
-use super::matching::{adapt_crlf, apply_single_edit};
+//! Atomic multi-hunk batch edit execution, symbol resolution, and diagnostic aggregation.
+
+use super::{
+    apply::{apply_line_range_edit, merge_matched_by, parse_op_line_range, validate_symbol_arg},
+    matching::{adapt_crlf, apply_single_edit, collect_raw_line_spans},
+};
 use crate::{
     changes,
     error::{Code, Failure, Result},
@@ -6,70 +11,8 @@ use crate::{
 };
 use std::path::Path;
 
-fn merge_matched_by(
-    prev: Option<&'static str>,
-    next: Option<&'static str>,
-) -> Option<&'static str> {
-    match (prev, next) {
-        (Some("dedent"), _) | (_, Some("dedent")) => Some("dedent"),
-        (_, Some(m)) => Some(m),
-        (Some(m), None) => Some(m),
-        (None, None) => None,
-    }
-}
-
-pub(super) fn apply_line_range_edit(
-    text: &str,
-    start_line: usize,
-    end_line: usize,
-    new_string: &str,
-) -> Result<String> {
-    if start_line == 0 || end_line < start_line {
-        return Err(Failure::invalid(
-            "Invalid line range: require 1 <= start_line <= end_line",
-        ));
-    }
-    let mut line_spans: Vec<(usize, usize, bool)> = Vec::new();
-    let mut offset = 0usize;
-    let mut crlf_count = 0usize;
-    let mut lf_count = 0usize;
-    for raw in text.split_inclusive('\n') {
-        let end = offset + raw.len();
-        let has_nl = raw.ends_with('\n');
-        if raw.ends_with("\r\n") {
-            crlf_count += 1;
-        } else if has_nl {
-            lf_count += 1;
-        }
-        line_spans.push((offset, end, has_nl));
-        offset = end;
-    }
-    let total = line_spans.len();
-    if end_line > total {
-        return Err(Failure::invalid(format!(
-            "Line range {start_line}..={end_line} exceeds {total} lines"
-        )));
-    }
-    let span_start = line_spans[start_line - 1].0;
-    let (_, span_end, span_had_nl) = line_spans[end_line - 1];
-    let eol = if crlf_count > lf_count { "\r\n" } else { "\n" };
-    let mut replacement = adapt_crlf(new_string, eol == "\r\n").into_owned();
-    if !replacement.is_empty() && span_had_nl && !replacement.ends_with('\n') {
-        replacement.push_str(eol);
-    }
-    let result_len = text
-        .len()
-        .saturating_sub(span_end - span_start)
-        .saturating_add(replacement.len());
-    if result_len > changes::MAX_FILE {
-        return Err(Failure::invalid("Result exceeds 16 MiB"));
-    }
-    let mut out = String::with_capacity(result_len);
-    out.push_str(&text[..span_start]);
-    out.push_str(&replacement);
-    out.push_str(&text[span_end..]);
-    Ok(out)
-}
+pub(super) const MAX_BATCH_EDIT_DIAGNOSTICS: usize = 8;
+const MAX_COMBINED_EDIT_ERR_BYTES: usize = 6000;
 
 pub(super) fn tag_err(display_label: &str, mut err: Failure, idx: Option<usize>) -> Failure {
     let prefix = match idx {
@@ -81,9 +24,6 @@ pub(super) fn tag_err(display_label: &str, mut err: Failure, idx: Option<usize>)
     }
     err
 }
-
-pub(super) const MAX_BATCH_EDIT_DIAGNOSTICS: usize = 8;
-const MAX_COMBINED_EDIT_ERR_BYTES: usize = 6000;
 
 pub(super) fn is_collectible_edit_error(err: &Failure) -> bool {
     matches!(
@@ -131,53 +71,6 @@ pub(super) fn combine_edit_diagnostics(mut diags: Vec<Failure>) -> Failure {
         msg,
         "Fix all reported hunks/files and retry the atomic edit in one call.",
     )
-}
-
-pub(super) fn parse_op_line_range(
-    op: &EditOp,
-    display_label: &str,
-    idx: usize,
-) -> Result<(usize, usize)> {
-    let s = op
-        .start_line
-        .ok_or_else(|| {
-            tag_err(
-                display_label,
-                Failure::invalid("start_line is required with end_line"),
-                Some(idx),
-            )
-        })?
-        .get() as usize;
-    let e = op.end_line.map(|n| n.get() as usize).unwrap_or(s);
-    Ok((s, e))
-}
-
-pub(super) fn validate_symbol_arg(
-    symbol: &str,
-    has_old: bool,
-    has_range: bool,
-    replace_all: bool,
-) -> Result<&str> {
-    if has_old {
-        return Err(Failure::invalid(
-            "Specify either `symbol` or `old_string`, not both",
-        ));
-    }
-    if has_range {
-        return Err(Failure::invalid(
-            "Specify either `symbol` or `start_line`/`end_line`, not both",
-        ));
-    }
-    if replace_all {
-        return Err(Failure::invalid(
-            "`symbol` cannot be combined with `replace_all: true`",
-        ));
-    }
-    let trimmed = symbol.trim();
-    if trimmed.is_empty() {
-        return Err(Failure::invalid("symbol must not be empty"));
-    }
-    Ok(trimmed)
 }
 
 pub(super) fn resolve_batch_symbols(
@@ -285,21 +178,7 @@ pub(super) fn apply_batch_line_range_edits(
             ));
         }
     }
-    let mut line_spans: Vec<(usize, usize, bool)> = Vec::new();
-    let mut offset = 0usize;
-    let mut crlf_count = 0usize;
-    let mut lf_count = 0usize;
-    for raw in body_str.split_inclusive('\n') {
-        let end = offset + raw.len();
-        let has_nl = raw.ends_with('\n');
-        if raw.ends_with("\r\n") {
-            crlf_count += 1;
-        } else if has_nl {
-            lf_count += 1;
-        }
-        line_spans.push((offset, end, has_nl));
-        offset = end;
-    }
+    let (line_spans, crlf_count, lf_count) = collect_raw_line_spans(body_str);
     let total = line_spans.len();
     let eol = if crlf_count > lf_count { "\r\n" } else { "\n" };
     let to_crlf = eol == "\r\n";
@@ -319,8 +198,9 @@ pub(super) fn apply_batch_line_range_edits(
             )?;
             continue;
         }
-        let span_start = line_spans[s - 1].0;
-        let (_, span_end, span_had_nl) = line_spans[e - 1];
+        let span_start = line_spans[s - 1].start;
+        let span_end = line_spans[e - 1].end;
+        let span_had_nl = line_spans[e - 1].has_nl;
         let mut replacement = adapt_crlf(new_str, to_crlf).into_owned();
         if !replacement.is_empty() && span_had_nl && !replacement.ends_with('\n') {
             replacement.push_str(eol);

@@ -3,7 +3,7 @@ use super::{ExpiredTerminalTombstone, Session, Terminals, unavailable};
 use crate::{
     error::{Failure, Result},
     types::{format_proc_id, parse_proc_prefix},
-    util::lock_or_recover,
+    util::{lock_or_recover, rwlock_read_or_recover},
 };
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
@@ -45,11 +45,10 @@ impl Terminals {
         };
         let mut matches = Vec::new();
         {
-            let sessions = lock_or_recover(&self.sessions);
-            let tombstones = lock_or_recover(&self.tombstones);
+            let sessions = rwlock_read_or_recover(&self.sessions);
+            let tombstones = rwlock_read_or_recover(&self.tombstones);
             for (id, s) in sessions.iter() {
-                if lock_or_recover(&s.record).owner == owner && simple_hex(*id).starts_with(&prefix)
-                {
+                if s.owner.as_ref() == owner && simple_hex(*id).starts_with(&prefix) {
                     matches.push(*id);
                 }
             }
@@ -79,8 +78,8 @@ impl Terminals {
         };
         let mut matches = Vec::new();
         {
-            let sessions = lock_or_recover(&self.sessions);
-            let tombstones = lock_or_recover(&self.tombstones);
+            let sessions = rwlock_read_or_recover(&self.sessions);
+            let tombstones = rwlock_read_or_recover(&self.tombstones);
             for id in sessions.keys() {
                 if simple_hex(*id).starts_with(&prefix) {
                     matches.push(*id);
@@ -104,13 +103,17 @@ impl Terminals {
 
     /// Return `(short_proc_id, program)` for active terminals owned by `owner` (used for EADDRINUSE hints).
     pub fn list_active_owned(&self, owner: &str) -> Vec<(String, String)> {
-        let sessions = lock_or_recover(&self.sessions);
+        let sessions = rwlock_read_or_recover(&self.sessions);
         let mut out: Vec<(String, String)> = sessions
             .values()
             .filter_map(|s| {
-                let r = lock_or_recover(&s.record);
-                (r.owner == owner && r.state.active())
-                    .then(|| (format_proc_id(r.terminal_id), r.program.clone()))
+                if s.owner.as_ref() != owner {
+                    return None;
+                }
+                lock_or_recover(&s.record)
+                    .state
+                    .active()
+                    .then(|| (format_proc_id(s.id), s.program.to_string()))
             })
             .collect();
         out.sort_by(|a, b| a.0.cmp(&b.0));

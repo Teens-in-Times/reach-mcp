@@ -1,3 +1,4 @@
+mod code_cache;
 mod harness;
 mod helpers_b64;
 mod lifecycle;
@@ -8,3 +9,4 @@ mod security_promises;
 mod security_regressions;
 mod store;
 mod v22_codex_upgrades;
+mod wrap_fuzz;

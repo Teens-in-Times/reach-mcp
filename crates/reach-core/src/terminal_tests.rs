@@ -16,6 +16,17 @@ fn pid(id: Uuid) -> String {
     format_proc_id(id)
 }
 
+async fn poll_until(timeout: Duration, mut cond: impl FnMut() -> bool, msg: &str) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if cond() {
+            return;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{msg}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 async fn screen(m: &Arc<Terminals>, owner: &str, id: Uuid, needle: &str) -> terminal::ReadReceipt {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
     loop {
@@ -27,7 +38,7 @@ async fn screen(m: &Arc<Terminals>, owner: &str, id: Uuid, needle: &str) -> term
             tokio::time::Instant::now() < deadline,
             "Missing {needle:?}: {r:?}"
         );
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -43,20 +54,16 @@ async fn send(m: &Arc<Terminals>, owner: &str, id: Uuid, text: &str) {
 }
 
 async fn closed(m: &Arc<Terminals>, id: Uuid) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-    loop {
-        let rows = m.list("a");
-        let r = rows.iter().find(|r| r.terminal_id == id).unwrap();
-        if !matches!(r.state, State::Running | State::Starting | State::Closing) && r.output_closed
-        {
-            return;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "Terminal did not close: {r:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(30)).await;
-    }
+    poll_until(
+        Duration::from_secs(8),
+        || {
+            let rows = m.list("a");
+            let r = rows.iter().find(|r| r.terminal_id == id).unwrap();
+            !matches!(r.state, State::Running | State::Starting | State::Closing) && r.output_closed
+        },
+        &format!("Terminal {id} did not close"),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -181,37 +188,30 @@ async fn windows_pty_interactive_keys_input_retry_gaps_idle_and_restart() {
     assert!(st.end_cursor > 0);
     assert!(st.text.is_some());
     assert!(st.data_base64.is_none());
-    let idle_deadline = std::time::Instant::now() + Duration::from_secs(3);
-    loop {
-        m.sweep();
-        if matches!(
-            m.list("a").first().map(|r| r.state),
-            Some(State::IdleExpired | State::Exited | State::Closed)
-        ) {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < idle_deadline,
-            "terminal did not close after sweep"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    poll_until(
+        Duration::from_secs(3),
+        || {
+            m.sweep();
+            matches!(
+                m.list("a").first().map(|r| r.state),
+                Some(State::IdleExpired | State::Exited | State::Closed)
+            )
+        },
+        "terminal did not close after sweep",
+    )
+    .await;
     closed(&m, id).await;
-    let expire_deadline = std::time::Instant::now() + Duration::from_secs(3);
-    loop {
-        m.sweep();
-        if m.list("a")
-            .first()
-            .is_some_and(|r| r.state == State::IdleExpired && r.output_expired)
-        {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < expire_deadline,
-            "terminal did not transition to IdleExpired with output_expired"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    poll_until(
+        Duration::from_secs(3),
+        || {
+            m.sweep();
+            m.list("a")
+                .first()
+                .is_some_and(|r| r.state == State::IdleExpired && r.output_expired)
+        },
+        "terminal did not transition to IdleExpired with output_expired",
+    )
+    .await;
     assert!(m.read("a", args(json!({"id": pid(id)}))).await.is_err());
     assert_eq!(m.list("a")[0].state, State::IdleExpired);
     m.shutdown();
@@ -398,7 +398,10 @@ async fn windows_pty_blocked_input_queue_reports_backpressure_and_close_releases
             .await
         }));
     }
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+    while !calls.iter().any(|c| c.is_finished()) && tokio::time::Instant::now() < wait_deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let closer = m.clone();
     tokio::time::timeout(
         Duration::from_secs(8),

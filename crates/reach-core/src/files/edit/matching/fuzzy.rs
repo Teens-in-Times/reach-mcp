@@ -1,0 +1,264 @@
+//! Tier-2 trailing-whitespace-normalized matching and Tier-3 brace-language dedent matching.
+//!
+//! Both tiers require pre-split [`LineSpan`] slices from `spans` and are only invoked after the
+//! Tier-1 SIMD exact-match fast path in `exact` finds no match.
+
+use super::{
+    recovery::{MAX_RECOVERY_SNIPPET_BYTES, format_ambiguous_contexts},
+    spans::{
+        LineSpan, adapt_crlf, common_ws_prefix, format_ambiguous_message, reindent_replacement,
+        splice_bounded, split_trimmed_lines,
+    },
+};
+use crate::error::{Code, Failure, Result};
+use std::path::Path;
+
+#[cfg(test)]
+use super::spans::split_line_spans;
+
+const TRIMMED_AMBIGUOUS_LINE_CAP: usize = 5;
+
+/// Strict allowlist of non-indentation-sensitive (brace/delimited) file extensions
+/// permitted to use Tier-3 dedent unique matching.
+/// Indentation-sensitive formats (`.py`, `.pyi`, `.yaml`, `.yml`, `Makefile`, `.mk`,
+/// `.haml`, `.pug`, `.sass`, `.nim`, `.hs`, and unknown/no-extension files) are strictly forbidden.
+pub(in super::super) fn is_dedent_allowed_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "rs" | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "tsx"
+            | "mts"
+            | "cts"
+            | "go"
+            | "java"
+            | "kt"
+            | "c"
+            | "h"
+            | "cc"
+            | "cpp"
+            | "hpp"
+            | "cs"
+            | "php"
+            | "swift"
+            | "scala"
+            | "css"
+            | "scss"
+            | "less"
+            | "json"
+            | "jsonc"
+            | "toml"
+            | "html"
+            | "htm"
+            | "xml"
+            | "svg"
+            | "sql"
+            | "ps1"
+            | "psm1"
+            | "sh"
+            | "bash"
+            | "proto"
+            | "graphql"
+    )
+}
+
+fn ambiguous_fuzzy_error(
+    text: &str,
+    hit_lines: &[usize],
+    hit_count: usize,
+    base_recovery: &str,
+    suffix: &str,
+) -> Failure {
+    let mut recovery = base_recovery.to_owned();
+    if (2..=5).contains(&hit_count) {
+        let ctx = format_ambiguous_contexts(
+            text,
+            hit_lines,
+            MAX_RECOVERY_SNIPPET_BYTES.saturating_sub(recovery.len() + 1),
+        );
+        if !ctx.is_empty() {
+            recovery.push('\n');
+            recovery.push_str(&ctx);
+        }
+    }
+    Failure::new(
+        Code::AmbiguousMatch,
+        format_ambiguous_message(hit_lines, hit_count, TRIMMED_AMBIGUOUS_LINE_CAP, suffix),
+        recovery,
+    )
+}
+
+/// Trailing-whitespace-normalized fallback matching (ignoring trailing ASCII spaces and tabs only,
+/// preserving leading indentation and newline semantics).
+#[cfg(test)]
+pub(in super::super) fn try_trimmed_line_edit(
+    text: &str,
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+) -> Option<Result<String>> {
+    let lines = split_line_spans(text);
+    try_trimmed_line_edit_with_spans(text, &lines, old_string, new_string, replace_all)
+}
+
+pub(super) fn try_trimmed_line_edit_with_spans(
+    text: &str,
+    lines: &[LineSpan<'_>],
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+) -> Option<Result<String>> {
+    let old_ends_nl = old_string.ends_with('\n');
+    let old_lines = split_trimmed_lines(old_string);
+    if old_lines.is_empty()
+        || old_lines.len() > lines.len()
+        || old_lines.iter().all(|l| l.trim().is_empty())
+    {
+        return None;
+    }
+    let endings = crate::files::LineEndings::of(text);
+    let file_crlf = endings.crlf > endings.lf;
+    let k = old_lines.len();
+    let mut hits: Vec<(usize, usize)> = Vec::new();
+    let mut hit_lines: Vec<usize> = Vec::new();
+    for i in 0..=(lines.len() - k) {
+        let last = &lines[i + k - 1];
+        if old_ends_nl && last.end == last.body_end {
+            continue;
+        }
+        let ok = (0..k).all(|j| lines[i + j].body.trim_end_matches([' ', '\t']) == old_lines[j]);
+        if ok {
+            let span_start = lines[i].start;
+            let span_end = if old_ends_nl { last.end } else { last.body_end };
+            hits.push((span_start, span_end));
+            if hit_lines.len() < TRIMMED_AMBIGUOUS_LINE_CAP {
+                hit_lines.push(i + 1);
+            }
+        }
+    }
+    if hits.is_empty() {
+        return None;
+    }
+    if hits.len() > 1 {
+        let base = if replace_all {
+            "Trailing-whitespace normalization only permits a unique match (count == 1). Provide exact text for replace_all: true, or add surrounding context."
+        } else {
+            "Include more surrounding context for a unique match, or provide exact text with replace_all: true."
+        };
+        return Some(Err(ambiguous_fuzzy_error(
+            text,
+            &hit_lines,
+            hits.len(),
+            base,
+            " (ignoring trailing whitespace)",
+        )));
+    }
+    let (s, e) = hits[0];
+    let replacement = adapt_crlf(new_string, file_crlf);
+    Some(splice_bounded(text, s, e, replacement.as_ref()))
+}
+
+/// Tier-3 Brace-Language-Only Dedent Unique Match.
+/// Only runs on allowlisted brace/delimited extensions when Tier-1 and Tier-2 found 0 hits,
+/// requires >= 2 non-empty lines in `old_string`, and requires a strictly unique match (`count == 1`).
+#[cfg(test)]
+pub(in super::super) fn try_dedent_unique_edit(
+    path: &Path,
+    text: &str,
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+) -> Option<Result<String>> {
+    if !is_dedent_allowed_path(path) {
+        return None;
+    }
+    let lines = split_line_spans(text);
+    try_dedent_unique_edit_with_spans(path, text, &lines, old_string, new_string, replace_all)
+}
+
+pub(super) fn try_dedent_unique_edit_with_spans(
+    path: &Path,
+    text: &str,
+    lines: &[LineSpan<'_>],
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+) -> Option<Result<String>> {
+    if !is_dedent_allowed_path(path) {
+        return None;
+    }
+    let old_ends_nl = old_string.ends_with('\n');
+    let old_raw = split_trimmed_lines(old_string);
+    let non_empty_count = old_raw.iter().filter(|l| !l.trim().is_empty()).count();
+    if non_empty_count < 2 || old_raw.len() > lines.len() {
+        return None;
+    }
+    let old_common = common_ws_prefix(old_raw.iter().copied());
+    let old_dedented: Vec<&str> = old_raw
+        .iter()
+        .map(|l| {
+            if l.trim().is_empty() {
+                ""
+            } else {
+                l.strip_prefix(old_common).unwrap_or(l)
+            }
+        })
+        .collect();
+
+    let endings = crate::files::LineEndings::of(text);
+    let file_crlf = endings.crlf > endings.lf;
+    let k = old_dedented.len();
+    let mut hits: Vec<(usize, usize, &str)> = Vec::new();
+    let mut hit_lines: Vec<usize> = Vec::new();
+    for i in 0..=(lines.len() - k) {
+        let last = &lines[i + k - 1];
+        if old_ends_nl && last.end == last.body_end {
+            continue;
+        }
+        let target_common = common_ws_prefix((0..k).map(|j| lines[i + j].body));
+        let ok = (0..k).all(|j| {
+            let trimmed_end = lines[i + j].body.trim_end_matches([' ', '\t']);
+            if trimmed_end.trim().is_empty() {
+                old_dedented[j].is_empty()
+            } else {
+                trimmed_end
+                    .strip_prefix(target_common)
+                    .is_some_and(|stripped| stripped == old_dedented[j])
+            }
+        });
+        if ok {
+            let span_start = lines[i].start;
+            let span_end = if old_ends_nl { last.end } else { last.body_end };
+            hits.push((span_start, span_end, target_common));
+            if hit_lines.len() < TRIMMED_AMBIGUOUS_LINE_CAP {
+                hit_lines.push(i + 1);
+            }
+        }
+    }
+    if hits.is_empty() {
+        return None;
+    }
+    if hits.len() > 1 {
+        let base = if replace_all {
+            "Dedent matching only permits a unique match (count == 1). Provide exact indentation for replace_all: true, or add surrounding context."
+        } else {
+            "Include more surrounding context for a unique match, or provide exact indentation."
+        };
+        return Some(Err(ambiguous_fuzzy_error(
+            text,
+            &hit_lines,
+            hits.len(),
+            base,
+            " (ignoring common indentation)",
+        )));
+    }
+    let (s, e, target_indent) = hits[0];
+    let replacement = reindent_replacement(new_string, target_indent, file_crlf, old_ends_nl);
+    Some(splice_bounded(text, s, e, &replacement))
+}

@@ -185,7 +185,7 @@ impl Jobs {
                     if self.stopped.load(Ordering::Acquire) {
                         t.cancel.cancel();
                     }
-                    reg.tasks.insert(id, t.clone());
+                    reg.insert_task(id, t.clone());
                     Ok((t, true))
                 }
                 Err(e) => {
@@ -323,81 +323,6 @@ impl Jobs {
     pub(crate) fn finish_and_snapshot(&self, t: &Task, completion: Completion) -> Report {
         self.finish(t, completion);
         self.snapshot(t)
-    }
-
-    pub fn resolve_recovery_task(&self, owner: &str, raw: &str) -> crate::error::Result<Uuid> {
-        let trimmed = raw.trim();
-        let prefix: String = if let Ok(u) = Uuid::parse_str(trimmed) {
-            u.simple().to_string()
-        } else {
-            if trimmed.starts_with('-') || trimmed.ends_with('-') || trimmed.contains("--") {
-                return Err(crate::error::Failure::invalid(format!(
-                    "Invalid recovery task id `{trimmed}`; expected UUID or 6+ hex prefix"
-                )));
-            }
-            let hex: String = trimmed
-                .chars()
-                .filter(|&c| c != '-')
-                .map(|c| c.to_ascii_lowercase())
-                .collect();
-            if !(6..=32).contains(&hex.len()) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(crate::error::Failure::invalid(format!(
-                    "Invalid recovery task id `{trimmed}`; expected UUID or 6+ hex prefix"
-                )));
-            }
-            hex
-        };
-        let reg = lock_or_recover(&self.registry);
-        let mut matches = Vec::new();
-        for (id, t) in &reg.tasks {
-            if !t.recovery.load(Ordering::Acquire) {
-                continue;
-            }
-            let r = lock_or_recover(&t.record);
-            if r.owner == owner
-                && r.phase.is_terminal()
-                && r.tool != crate::operation::Kind::Recover
-                && id.simple().to_string().starts_with(&prefix)
-            {
-                matches.push(*id);
-            }
-        }
-        match matches.len() {
-            0 => Err(crate::error::Failure::new(
-                crate::error::Code::NotFound,
-                "Recovery source task not found",
-                "Use recover({ last: true }) or pass an owned task id.",
-            )),
-            1 => Ok(matches[0]),
-            n => Err(crate::error::Failure::invalid(format!(
-                "Ambiguous task id prefix `{trimmed}` matches {n} owned tasks; provide a longer prefix"
-            ))),
-        }
-    }
-
-    pub fn latest_recovery_task(&self, owner: &str) -> Option<Uuid> {
-        let reg = lock_or_recover(&self.registry);
-        reg.tasks
-            .values()
-            .filter_map(|t| {
-                if !t.recovery.load(Ordering::Acquire) {
-                    return None;
-                }
-                let r = lock_or_recover(&t.record);
-                if r.owner != owner
-                    || !r.phase.is_terminal()
-                    || matches!(r.phase, Phase::Expired { .. })
-                {
-                    return None;
-                }
-                Some((
-                    r.finished_ms.unwrap_or(r.submitted_ms),
-                    t.finished_seq.load(Ordering::Acquire),
-                    r.task_id,
-                ))
-            })
-            .max_by_key(|(when, seq, id)| (*when, *seq, *id))
-            .map(|(_, _, id)| id)
     }
 
     pub(in crate::jobs) fn snapshot(&self, t: &Task) -> Report {

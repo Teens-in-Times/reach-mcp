@@ -56,3 +56,23 @@ impl TestEnv {
         }
     }
 }
+
+pub(super) const POLL_STEP: Duration = Duration::from_millis(5);
+
+/// Poll a synchronous condition every `5ms` until it returns `true` or `timeout` elapses.
+/// Returns `true` if the condition was met before the deadline.
+pub(super) async fn poll_until<F>(timeout: Duration, mut cond: F) -> bool
+where
+    F: FnMut() -> bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if cond() {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(POLL_STEP).await;
+    }
+}

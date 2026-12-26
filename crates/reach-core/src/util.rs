@@ -94,16 +94,27 @@ pub(crate) fn sanitize_host_label(raw: &str) -> String {
         .to_string()
 }
 
+/// Truncate a string to at most `max_chars` Unicode scalar values without allocating,
+/// reporting whether truncation occurred.
+#[inline]
+pub(crate) fn truncate_chars_cow(
+    line: &str,
+    max_chars: usize,
+) -> (std::borrow::Cow<'_, str>, bool) {
+    if line.len() <= max_chars {
+        return (std::borrow::Cow::Borrowed(line), false);
+    }
+    match line.char_indices().nth(max_chars) {
+        Some((idx, _)) => (std::borrow::Cow::Borrowed(&line[..idx]), true),
+        None => (std::borrow::Cow::Borrowed(line), false),
+    }
+}
+
 /// Truncate a string to at most `max_chars` Unicode scalar values, reporting whether truncation occurred.
 #[inline]
 pub(crate) fn truncate_chars(line: &str, max_chars: usize) -> (String, bool) {
-    if line.len() <= max_chars {
-        return (line.to_owned(), false);
-    }
-    match line.char_indices().nth(max_chars) {
-        Some((idx, _)) => (line[..idx].to_owned(), true),
-        None => (line.to_owned(), false),
-    }
+    let (s, truncated) = truncate_chars_cow(line, max_chars);
+    (s.into_owned(), truncated)
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]

@@ -64,12 +64,12 @@ fn grep_with_context_flushes_pending_matches_when_global_max_hit() {
 
 #[test]
 fn grep_char_class_range_spanning_newline_has_no_false_positive() {
-    assert!(!super::is_jump_safe(r"a[\t-\f]b", false));
-    assert!(!super::is_jump_safe(r"a[\x09-\x0c]b", false));
-    assert!(!super::is_jump_safe("a[\t- ]b", false));
-    assert!(super::is_jump_safe(r"a[0-9]b", false));
-    assert!(super::is_jump_safe(r"a[a-zA-Z0-9_-]b", false));
-    assert!(super::is_jump_safe(r"a\[0-9\]b", false));
+    assert!(!super::spec::is_jump_safe(r"a[\t-\f]b", false));
+    assert!(!super::spec::is_jump_safe(r"a[\x09-\x0c]b", false));
+    assert!(!super::spec::is_jump_safe("a[\t- ]b", false));
+    assert!(super::spec::is_jump_safe(r"a[0-9]b", false));
+    assert!(super::spec::is_jump_safe(r"a[a-zA-Z0-9_-]b", false));
+    assert!(super::spec::is_jump_safe(r"a\[0-9\]b", false));
 
     let dir = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();

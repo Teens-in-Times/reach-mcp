@@ -173,14 +173,14 @@ pub(super) fn resolve_or_enqueue_input(
     s: &Session,
     explicit_id: Option<Uuid>,
     fingerprint: String,
-    bytes: Vec<u8>,
-    eof: bool,
-) -> Result<Arc<Sent>> {
+    normalized: &crate::terminal::protocol::NormalizedInput,
+    is_pty: bool,
+) -> Result<(Arc<Sent>, bool)> {
     let mut inputs = lock_or_recover(&s.inputs);
     if let Some(explicit) = explicit_id
         && let Some(prev) = lookup_input(&inputs, explicit, &fingerprint)?
     {
-        return Ok(prev);
+        return Ok((prev, false));
     }
     if explicit_id.is_some() && inputs.len() >= 4096 {
         return Err(Failure::new(
@@ -189,6 +189,35 @@ pub(super) fn resolve_or_enqueue_input(
             "Open a new process session if needed.",
         ));
     }
+    // Serialize ConPTY CR-tail state under `s.inputs` so concurrent sends observe and
+    // advance `last_conpty_ended_cr` in exact enqueue order, and failed sends never drift it.
+    let prev_cr = s
+        .last_conpty_ended_cr
+        .load(std::sync::atomic::Ordering::Acquire);
+    let mut effective = normalized.clone();
+    let mut conpty_newline_rewritten = false;
+    let next_cr = if let Some(ref text) = effective.text {
+        let (rewritten, cr_tail, newline_rewritten) =
+            crate::terminal::protocol::normalize_windows_conpty_text_detailed(
+                cfg!(windows),
+                is_pty,
+                effective.paste,
+                text,
+                prev_cr,
+            );
+        if let Some(rewritten) = rewritten {
+            effective.text = Some(rewritten);
+            conpty_newline_rewritten = newline_rewritten;
+        }
+        if effective.key.is_some() {
+            false
+        } else {
+            cr_tail
+        }
+    } else {
+        false
+    };
+    let bytes = crate::terminal::protocol::encode(&effective, s)?;
     let (is_active, output_expired) = {
         let r = lock_or_recover(&s.record);
         (r.state.active(), r.output_expired)
@@ -220,7 +249,7 @@ pub(super) fn resolve_or_enqueue_input(
         delivery: Mutex::new((Delivery::Queued, None)),
         changed: Notify::new(),
     });
-    match c.sender.try_send(bytes, eof, sent.clone()) {
+    match c.sender.try_send(bytes, effective.eof, sent.clone()) {
         Ok(()) => {}
         Err(TrySendInputError::Full) => {
             return Err(Failure::new(
@@ -237,8 +266,10 @@ pub(super) fn resolve_or_enqueue_input(
             ));
         }
     }
+    s.last_conpty_ended_cr
+        .store(next_cr, std::sync::atomic::Ordering::Release);
     if let Some(explicit) = explicit_id {
         inputs.insert(explicit, sent.clone());
     }
-    Ok(sent)
+    Ok((sent, conpty_newline_rewritten))
 }

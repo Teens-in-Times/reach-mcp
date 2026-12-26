@@ -630,3 +630,110 @@ fn render_collected_skips_spill_when_budget_too_small_for_marker() {
     );
     assert_eq!(items.len(), 1);
 }
+
+#[test]
+fn sharded_store_concurrent_multi_principal_isolation_and_global_bytes() {
+    use crate::code_mode::store::{get_spill, spill_text_entry};
+    use std::thread;
+
+    let stores = Arc::new(Mutex::new(StoreRegistry::default()));
+    let mut handles = Vec::new();
+    for p in 0..8usize {
+        let stores = Arc::clone(&stores);
+        handles.push(thread::spawn(move || {
+            let cred = format!("cred-conc-{p}");
+            for i in 0..16usize {
+                let key = format!("k{i}");
+                let val_str = format!("\"p{p}-v{i}\"");
+                let raw =
+                    Arc::new(serde_json::value::RawValue::from_string(val_str.clone()).unwrap());
+                let vb = raw.get().len();
+                merge_store(&stores, &cred, vec![(key, Some((raw, vb)))]);
+            }
+            let (sk, _, _) = spill_text_entry(&stores, &cred, &format!("spill-{p}")).unwrap();
+            let snap = snapshot_store(&stores, &cred);
+            assert!(snap.contains_key("k15"));
+            assert_eq!(snap["k15"].0.get(), format!("\"p{p}-v15\""));
+            assert!(get_spill(&stores, &cred, &sk).is_some());
+            // Verify zero cross-principal leakage.
+            let other = format!("cred-conc-{}", (p + 1) % 8);
+            assert!(
+                get_spill(&stores, &other, &sk)
+                    .is_none_or(|(v, _)| !v.get().contains(&format!("spill-{p}")))
+            );
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let reg = lock_or_recover(&stores);
+    assert_eq!(reg.shard_count(), 8);
+    let expected_bytes = reg.sum_live_bytes();
+    assert_eq!(reg.global_bytes(), expected_bytes);
+    assert!(expected_bytes > 0);
+}
+
+#[test]
+fn sharded_store_global_bytes_tracks_insert_overwrite_delete_and_lru_eviction() {
+    let stores = Arc::new(Mutex::new(StoreRegistry::default()));
+    let mk_raw = |s: &str| -> common::SharedRawJson {
+        Arc::new(serde_json::value::RawValue::from_string(s.to_owned()).unwrap())
+    };
+
+    // Insert -> overwrite -> delete on single shard returns global_bytes to 0.
+    let v1 = mk_raw("\"abc\"");
+    let v1_len = v1.get().len();
+    merge_store(&stores, "c0", vec![("a".into(), Some((v1, v1_len)))]);
+    assert_eq!(lock_or_recover(&stores).global_bytes(), 1 + v1_len);
+
+    let v2 = mk_raw("\"abcdef\"");
+    let v2_len = v2.get().len();
+    merge_store(&stores, "c0", vec![("a".into(), Some((v2, v2_len)))]);
+    assert_eq!(lock_or_recover(&stores).global_bytes(), 1 + v2_len);
+
+    merge_store(&stores, "c0", vec![("a".into(), None)]);
+    assert_eq!(lock_or_recover(&stores).global_bytes(), 0);
+
+    // Fill to MAX_STORE_BUCKETS_GLOBAL + 2 and verify global_bytes matches sum of live shards.
+    for i in 0..(MAX_STORE_BUCKETS_GLOBAL + 2) {
+        let raw = mk_raw("\"payload\"");
+        let len = raw.get().len();
+        merge_store(
+            &stores,
+            &format!("ev-{i}"),
+            vec![("k".into(), Some((raw, len)))],
+        );
+    }
+    let reg = lock_or_recover(&stores);
+    assert_eq!(reg.shard_count(), MAX_STORE_BUCKETS_GLOBAL);
+    assert!(!reg.contains_shard("ev-0"));
+    assert!(!reg.contains_shard("ev-1"));
+    let expected = reg.sum_live_bytes();
+    assert_eq!(reg.global_bytes(), expected);
+}
+
+#[test]
+fn sharded_store_spill_rollback_restores_evicted_slot_and_global_bytes() {
+    use crate::code_mode::store::{
+        get_spill, rollback_spill_commit, spill_text_entry, spill_text_entry_reversible,
+    };
+
+    let stores = Arc::new(Mutex::new(StoreRegistry::default()));
+    let cred = "cred-rb-bytes";
+    for i in 1..=4 {
+        spill_text_entry(&stores, cred, &format!("slot-{i}")).unwrap();
+    }
+    let bytes_before = lock_or_recover(&stores).global_bytes();
+    assert!(bytes_before > 0);
+
+    let commit = spill_text_entry_reversible(&stores, cred, "slot-5-longer-payload").unwrap();
+    assert_eq!(commit.key, "_out_5");
+    assert!(get_spill(&stores, cred, "_out_1").is_none());
+    assert_ne!(lock_or_recover(&stores).global_bytes(), bytes_before);
+
+    rollback_spill_commit(&stores, cred, commit);
+    assert!(get_spill(&stores, cred, "_out_5").is_none());
+    assert!(get_spill(&stores, cred, "_out_1").is_some());
+    assert_eq!(lock_or_recover(&stores).global_bytes(), bytes_before);
+}

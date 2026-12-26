@@ -6,6 +6,7 @@ use super::queue::{
 };
 use super::session::{BackendControls, Controls, Session, now};
 use super::*;
+use crate::util::{rwlock_read_or_recover, rwlock_write_or_recover};
 use crate::{error::Code, terminal_output::Output, types::format_proc_id, util::lock_or_recover};
 use portable_pty::{MasterPty, PtySize};
 use std::time::Duration;
@@ -214,12 +215,23 @@ fn enqueue_dedups_by_input_id() {
         },
     });
     let iid = Uuid::new_v4();
-    let first =
-        resolve_or_enqueue_input(&s, Some(iid), "fp1".into(), b"a".to_vec(), false).unwrap();
-    let second =
-        resolve_or_enqueue_input(&s, Some(iid), "fp1".into(), b"a".to_vec(), false).unwrap();
+    let input_a = NormalizedInput {
+        text: Some("a".into()),
+        key: None,
+        paste: false,
+        eof: false,
+    };
+    let input_b = NormalizedInput {
+        text: Some("b".into()),
+        key: None,
+        paste: false,
+        eof: false,
+    };
+    let (first, _) = resolve_or_enqueue_input(&s, Some(iid), "fp1".into(), &input_a, true).unwrap();
+    let (second, _) =
+        resolve_or_enqueue_input(&s, Some(iid), "fp1".into(), &input_a, true).unwrap();
     assert!(Arc::ptr_eq(&first, &second));
-    let err = resolve_or_enqueue_input(&s, Some(iid), "fp2".into(), b"b".to_vec(), false)
+    let err = resolve_or_enqueue_input(&s, Some(iid), "fp2".into(), &input_b, true)
         .err()
         .unwrap();
     assert_eq!(err.code, Code::Conflict);
@@ -306,7 +318,7 @@ async fn caller_id_tombstone_demotion_ttl_and_eviction() {
     r_recent.output_closed = true;
     r_recent.output_expired = true;
     super::record::save(&mgr.root, &r_recent).unwrap();
-    lock_or_recover(&mgr.sessions)
+    rwlock_write_or_recover(&mgr.sessions)
         .insert(id_recent, Session::new(mgr.root.clone(), r_recent, None));
 
     // 2. Expired caller_id session past 7d TTL is evicted and its JSON deleted.
@@ -326,13 +338,14 @@ async fn caller_id_tombstone_demotion_ttl_and_eviction() {
     r_old.output_closed = true;
     r_old.output_expired = true;
     super::record::save(&mgr.root, &r_old).unwrap();
-    lock_or_recover(&mgr.sessions).insert(id_old, Session::new(mgr.root.clone(), r_old, None));
+    rwlock_write_or_recover(&mgr.sessions)
+        .insert(id_old, Session::new(mgr.root.clone(), r_old, None));
 
     mgr.sweep();
 
-    assert!(lock_or_recover(&mgr.sessions).is_empty());
-    assert!(lock_or_recover(&mgr.tombstones).contains_key(&id_recent));
-    assert!(!lock_or_recover(&mgr.tombstones).contains_key(&id_old));
+    assert!(rwlock_read_or_recover(&mgr.sessions).is_empty());
+    assert!(rwlock_read_or_recover(&mgr.tombstones).contains_key(&id_recent));
+    assert!(!rwlock_read_or_recover(&mgr.tombstones).contains_key(&id_old));
     assert!(mgr.root.join(format!("{id_recent}.json")).exists());
     assert!(!mgr.root.join(format!("{id_old}.json")).exists());
 
@@ -358,7 +371,7 @@ async fn caller_id_tombstone_demotion_ttl_and_eviction() {
     // 3. Overflow past LEDGER_SOFT_LIMIT evicts oldest tombstones and deletes their JSONs.
     let mut oldest_ids = Vec::new();
     {
-        let mut tombstones = lock_or_recover(&mgr.tombstones);
+        let mut tombstones = rwlock_write_or_recover(&mgr.tombstones);
         tombstones.clear();
         let base = now_ms - 100_000;
         for i in 0..(super::session::LEDGER_SOFT_LIMIT + 5) {
@@ -385,11 +398,11 @@ async fn caller_id_tombstone_demotion_ttl_and_eviction() {
     }
     mgr.sweep();
     assert_eq!(
-        lock_or_recover(&mgr.tombstones).len(),
+        rwlock_read_or_recover(&mgr.tombstones).len(),
         super::session::LEDGER_SOFT_LIMIT
     );
     for old_id in oldest_ids {
-        assert!(!lock_or_recover(&mgr.tombstones).contains_key(&old_id));
+        assert!(!rwlock_read_or_recover(&mgr.tombstones).contains_key(&old_id));
         assert!(!mgr.root.join(format!("{old_id}.json")).exists());
     }
 }
@@ -478,7 +491,7 @@ async fn piped_escaped_grandchild_converges_output_closed() {
             .unwrap();
         rec = read.terminal;
         if rec.state.active() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
     assert!(

@@ -1,0 +1,336 @@
+//! Subcommand implementations for `reach-connect serve --background`, `stop`, and `status`.
+
+#[cfg(windows)]
+use super::{lock_files::write_shutdown_request, win_spawn};
+use super::{
+    lock_files::{is_lock_held, read_pid_file},
+    log_writer::{DEFAULT_LOG_MAX_BYTES, append_daemon_log_line, open_rotating_log_append},
+    process::{self, ProcessOwnership, check_process_ownership, is_connect_process_alive},
+};
+use crate::{
+    home::ReachHome,
+    sanitize::sanitize_tunnel_error,
+    status::now_unix,
+    status_file::{STATUS_STALE_SECS, read_status_snapshot},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::json;
+use std::{
+    fs,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+const STOP_GRACE_WAIT: Duration = Duration::from_secs(10);
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(100);
+#[cfg(not(windows))]
+const STOP_KILL_WAIT: Duration = Duration::from_secs(5);
+
+fn read_log_tail(log_path: &Path) -> String {
+    let Ok(raw) = fs::read_to_string(log_path) else {
+        return String::new();
+    };
+    let lines: Vec<&str> = raw.lines().collect();
+    let start = lines.len().saturating_sub(10);
+    lines[start..]
+        .iter()
+        .map(|line| sanitize_tunnel_error(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn cmd_serve_background(home: &ReachHome, config_path: &Path) -> Result<()> {
+    let pid_file = home.connect_pid_file();
+    if is_lock_held(home) {
+        let pid_hint = read_pid_file(&pid_file)
+            .map(|p| format!(" (PID {p})"))
+            .unwrap_or_default();
+        bail!("Another reach-connect daemon is already running{pid_hint}; stop it first");
+    }
+
+    let log_path = home.connect_log_file();
+    let stdout_log = open_rotating_log_append(&log_path, DEFAULT_LOG_MAX_BYTES)?;
+    let stderr_log = stdout_log
+        .try_clone()
+        .context("failed to duplicate rotating connect.log handle")?;
+
+    let exe = std::env::current_exe().context("failed to locate current reach-connect binary")?;
+    let child_args: Vec<std::ffi::OsString> = vec![
+        "--home".into(),
+        home.root().as_os_str().to_os_string(),
+        "--config".into(),
+        config_path.as_os_str().to_os_string(),
+        "serve".into(),
+    ];
+
+    #[cfg(windows)]
+    let child = win_spawn::spawn_detached_with_stdio(&exe, &child_args, stdout_log, stderr_log)
+        .context("failed to spawn detached background reach-connect process")?;
+
+    #[cfg(not(windows))]
+    let mut child = {
+        use std::{os::unix::process::CommandExt as _, process::Stdio};
+        std::process::Command::new(&exe)
+            .args(&child_args)
+            .stdin(Stdio::null())
+            .stdout(stdout_log)
+            .stderr(stderr_log)
+            .process_group(0)
+            .spawn()
+            .context("failed to spawn background reach-connect process")?
+    };
+
+    let pid = child.id();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        #[cfg(windows)]
+        let exited = child.try_wait()?.map(|code| format!("exit code {code}"));
+        #[cfg(not(windows))]
+        let exited = child.try_wait()?.map(|st| st.to_string());
+
+        if let Some(status) = exited {
+            let tail = read_log_tail(&log_path);
+            let detail = tail.trim();
+            bail!(
+                "reach-connect exited immediately ({status}){}",
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
+                }
+            );
+        }
+        if read_pid_file(&pid_file) == Some(pid) && is_lock_held(home) {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    if !ready {
+        bail!(
+            "reach-connect (PID {pid}) did not acquire {} within 5s; check {}",
+            home.connect_lock_file().display(),
+            log_path.display()
+        );
+    }
+
+    append_daemon_log_line(
+        &log_path,
+        &format!("[daemon] started background reach-connect PID {pid}"),
+    );
+    println!(
+        "reach-connect started in background, PID {pid} (ready). Stop it with: reach-connect --home {} stop",
+        home.root().display()
+    );
+    Ok(())
+}
+
+pub fn cmd_stop(home: &ReachHome) -> Result<()> {
+    let pid_file = home.connect_pid_file();
+    let req_path = home.connect_shutdown_req_file();
+    let log_path = home.connect_log_file();
+    let Some(pid) = read_pid_file(&pid_file) else {
+        println!(
+            "reach-connect is not running (no PID file at {})",
+            pid_file.display()
+        );
+        return Ok(());
+    };
+    match check_process_ownership(pid)? {
+        ProcessOwnership::NotRunning => {
+            let _ = fs::remove_file(&pid_file);
+            println!("reach-connect PID {pid} is not running");
+            return Ok(());
+        }
+        ProcessOwnership::OtherProgram => {
+            bail!(
+                "PID {pid} now belongs to another program; inspect {}",
+                pid_file.display()
+            );
+        }
+        ProcessOwnership::Owned => {}
+    }
+
+    #[cfg(windows)]
+    {
+        if write_shutdown_request(&req_path, pid).is_ok() {
+            let deadline = Instant::now() + STOP_GRACE_WAIT;
+            while Instant::now() < deadline {
+                if !process::is_windows_process_running(pid) {
+                    let _ = fs::remove_file(&req_path);
+                    let _ = fs::remove_file(&pid_file);
+                    append_daemon_log_line(
+                        &log_path,
+                        &format!("[daemon] stopped reach-connect PID {pid}"),
+                    );
+                    println!("Stopped reach-connect PID {pid}");
+                    return Ok(());
+                }
+                std::thread::sleep(STOP_POLL_INTERVAL);
+            }
+        }
+        if !matches!(check_process_ownership(pid), Ok(ProcessOwnership::Owned)) {
+            let _ = fs::remove_file(&req_path);
+            let _ = fs::remove_file(&pid_file);
+            println!("Stopped reach-connect PID {pid}");
+            return Ok(());
+        }
+        let _ = process::windows_system32_cmd("taskkill.exe")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .output();
+        if process::is_windows_process_running(pid) {
+            use windows_sys::Win32::{
+                Foundation::CloseHandle,
+                System::Threading::{
+                    OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
+                    WaitForSingleObject,
+                },
+            };
+            let handle = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
+            if !handle.is_null() {
+                let _ = unsafe { TerminateProcess(handle, 1) };
+                let _ = unsafe { WaitForSingleObject(handle, 5_000) };
+                unsafe {
+                    CloseHandle(handle);
+                }
+            }
+        }
+        let _ = fs::remove_file(&req_path);
+        let _ = fs::remove_file(&pid_file);
+        ensure!(
+            !process::is_windows_process_running(pid),
+            "could not terminate reach-connect PID {pid}"
+        );
+        append_daemon_log_line(
+            &log_path,
+            &format!("[daemon] stopped reach-connect PID {pid}"),
+        );
+        println!("Stopped reach-connect PID {pid}");
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = fs::remove_file(&req_path);
+        if !is_lock_held(home) {
+            let _ = fs::remove_file(&pid_file);
+            println!("reach-connect PID {pid} is not holding daemon lock (removed stale PID file)");
+            return Ok(());
+        }
+        process::send_unix_signal(pid, process::SIGTERM)
+            .with_context(|| format!("could not send SIGTERM to reach-connect PID {pid}"))?;
+        let deadline = Instant::now() + STOP_GRACE_WAIT;
+        let mut exited = false;
+        while Instant::now() < deadline {
+            if !process::is_unix_pid_alive(pid) {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(STOP_POLL_INTERVAL);
+        }
+        if !exited {
+            let still_owned = matches!(check_process_ownership(pid), Ok(ProcessOwnership::Owned));
+            if still_owned && is_lock_held(home) {
+                let _ = process::send_unix_signal(pid, process::SIGKILL);
+                let kill_deadline = Instant::now() + STOP_KILL_WAIT;
+                while Instant::now() < kill_deadline {
+                    if !process::is_unix_pid_alive(pid) {
+                        exited = true;
+                        break;
+                    }
+                    std::thread::sleep(STOP_POLL_INTERVAL);
+                }
+            } else {
+                exited = true;
+            }
+        }
+        ensure!(
+            exited,
+            "reach-connect PID {pid} did not exit after SIGTERM and SIGKILL"
+        );
+        let _ = fs::remove_file(&pid_file);
+        append_daemon_log_line(
+            &log_path,
+            &format!("[daemon] stopped reach-connect PID {pid}"),
+        );
+        println!("Stopped reach-connect PID {pid}");
+    }
+
+    Ok(())
+}
+
+pub fn cmd_status(home: &ReachHome) -> Result<()> {
+    let pid_file = home.connect_pid_file();
+    let pid = read_pid_file(&pid_file);
+    let running = pid.is_some_and(is_connect_process_alive) && is_lock_held(home);
+    let status_file = home.connect_status_file();
+
+    let (snapshot, status_error) = if status_file.is_file() {
+        match read_status_snapshot(&status_file) {
+            Ok(snap) => (snap, None),
+            Err(err) => (None, Some(err.to_string())),
+        }
+    } else {
+        (None, None)
+    };
+
+    let now_s = now_unix();
+    let age_secs = snapshot
+        .as_ref()
+        .map(|s| now_s.saturating_sub(s.updated_at_unix));
+    let stale = age_secs.is_some_and(|age| age > STATUS_STALE_SECS);
+
+    let out = json!({
+        "running": running,
+        "pid": pid,
+        "pid_file": pid_file,
+        "status_file": status_file,
+        "stale": stale,
+        "age_secs": age_secs,
+        "status_error": status_error,
+        "snapshot": snapshot,
+    });
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static CMD_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_home(tag: &str) -> ReachHome {
+        let seq = CMD_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "reach-connect-daemon-cmd-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        ReachHome::new(dir)
+    }
+
+    #[test]
+    fn read_log_tail_sanitizes_sensitive_tokens() {
+        let home = temp_home("log-tail");
+        let log = home.connect_log_file();
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::write(
+            &log,
+            "ok line\nsocks5://alice:supersecret@127.0.0.1:7890 failed on /home/alice/.ssh/id_ed25519\n",
+        )
+        .unwrap();
+
+        let tail = read_log_tail(&log);
+        assert!(tail.contains("ok line"));
+        assert!(
+            !tail.contains("supersecret"),
+            "tail leaked password: {tail}"
+        );
+        assert!(!tail.contains("/home/alice"), "tail leaked path: {tail}");
+        let _ = fs::remove_dir_all(home.root());
+    }
+}

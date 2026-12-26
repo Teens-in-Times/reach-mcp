@@ -27,7 +27,7 @@ fn make_session(mgr: &Terminals, owner: &str, pty: bool) -> (Uuid, Arc<Session>)
         stream: None,
     };
     let s = Session::new(mgr.root.clone(), record, Some(Output::new(24, 80, 4096)));
-    lock_or_recover(&mgr.sessions).insert(id, s.clone());
+    rwlock_write_or_recover(&mgr.sessions).insert(id, s.clone());
     (id, s)
 }
 
@@ -400,7 +400,7 @@ async fn pty_escaped_grandchild_converges_output_closed() {
             .unwrap();
         rec = read.terminal;
         if rec.state.active() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
     assert_eq!(rec.state, State::Exited);
@@ -437,22 +437,22 @@ async fn wait_for_matches_stream_past_limit_and_with_base64() {
         stream: None,
     };
     let s = Session::new(mgr.root.clone(), record, Some(Output::new(24, 80, 32_768)));
-    lock_or_recover(&mgr.sessions).insert(id, s.clone());
+    rwlock_write_or_recover(&mgr.sessions).insert(id, s.clone());
 
     // Push >12 KiB of logs followed by a marker split across two chunks beyond default limit.
     let s_bg = s.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
         let pad = vec![b'x'; 13_000];
         lock_or_recover(&s_bg.output).as_mut().unwrap().push(&pad);
         s_bg.changed.notify_waiters();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
         lock_or_recover(&s_bg.output)
             .as_mut()
             .unwrap()
             .push(b"Listening on ");
         s_bg.changed.notify_waiters();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
         lock_or_recover(&s_bg.output)
             .as_mut()
             .unwrap()
@@ -697,8 +697,8 @@ async fn proc_send_close_mutual_exclusion_and_sovereignty() {
     // Tombstone close also remains idempotent and owner-scoped.
     let mut rec = lock_or_recover(&s.record).clone();
     rec.state = State::Closed;
-    lock_or_recover(&mgr.sessions).remove(&id);
-    lock_or_recover(&mgr.tombstones).insert(id, ExpiredTerminalTombstone::from_record(rec));
+    rwlock_write_or_recover(&mgr.sessions).remove(&id);
+    rwlock_write_or_recover(&mgr.tombstones).insert(id, ExpiredTerminalTombstone::from_record(rec));
     let from_tombstone = mgr.send("alice", close_args.clone()).await.unwrap();
     assert_eq!(from_tombstone.id, pid);
     assert_eq!(from_tombstone.state, Some(State::Closed));

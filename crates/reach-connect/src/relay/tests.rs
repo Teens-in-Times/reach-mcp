@@ -565,13 +565,13 @@ async fn end_to_end_wss_yamux_dual_mode_a_and_b_with_spki_pinning() {
     });
 
     // Wait for host tunnel connected
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while host_status_state(&status) != "connected" {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("host tunnel must connect");
+    poll_until(
+        Duration::from_secs(5),
+        Duration::from_millis(10),
+        "host tunnel must connect",
+        || host_status_state(&status) == "connected",
+    )
+    .await;
 
     // Mode A: direct TLS client with business SNI + host SPKI pin
     let mode_a_cfg = build_tls13_client_config(Some(host_spki), None, None, vec![]).unwrap();
@@ -662,6 +662,17 @@ async fn end_to_end_wss_yamux_dual_mode_a_and_b_with_spki_pinning() {
 
 fn host_status_state(status: &ConnectStatus) -> &'static str {
     status.snapshot().state
+}
+
+async fn poll_until<F>(timeout: Duration, interval: Duration, msg: &str, mut pred: F)
+where
+    F: FnMut() -> bool,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    while !pred() {
+        assert!(tokio::time::Instant::now() < deadline, "{msg}");
+        tokio::time::sleep(interval).await;
+    }
 }
 
 #[test]
@@ -876,13 +887,13 @@ async fn end_to_end_tls_alpn_and_bad_auth_does_not_evict_active_tunnel() {
         .await
     });
 
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while host_status_state(&status) != "connected" {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("ALPN host tunnel must connect");
+    poll_until(
+        Duration::from_secs(5),
+        Duration::from_millis(10),
+        "ALPN host tunnel must connect",
+        || host_status_state(&status) == "connected",
+    )
+    .await;
 
     // Rogue session with wrong signing key must fail and MUST NOT evict the active tunnel
     let rogue_status = ConnectStatus::new("rogue", true);
@@ -1050,13 +1061,13 @@ async fn end_to_end_relay_with_phase2_tls_stream_acceptor_mtls_pinning() {
         .await
     });
 
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while host_status_state(&status) != "connected" {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("synergy host tunnel must connect");
+    poll_until(
+        Duration::from_secs(5),
+        Duration::from_millis(10),
+        "synergy host tunnel must connect",
+        || host_status_state(&status) == "connected",
+    )
+    .await;
 
     // 1) Client WITHOUT mTLS cert must be rejected by Phase 2 TlsStreamAcceptor inside relay host.
     let no_mtls_cfg = build_tls13_client_config(Some(host_spki), None, None, vec![]).unwrap();
@@ -1209,14 +1220,19 @@ async fn mode_b_proxy_enforces_semaphore_cap_and_drains_on_stop() {
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream_addr = upstream.local_addr().unwrap();
     let stop = CancellationToken::new();
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let up_accepted = Arc::clone(&accepted);
     let up_stop = stop.clone();
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = up_stop.cancelled() => break,
                 Ok((mut s, _)) = upstream.accept() => {
-                    let mut b = [0u8; 16];
-                    let _ = s.read(&mut b).await;
+                    up_accepted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    tokio::spawn(async move {
+                        let mut b = [0u8; 16];
+                        let _ = s.read(&mut b).await;
+                    });
                 }
             }
         }
@@ -1241,7 +1257,13 @@ async fn mode_b_proxy_enforces_semaphore_cap_and_drains_on_stop() {
 
     let _c1 = TcpStream::connect(proxy_addr).await.unwrap();
     let _c2 = TcpStream::connect(proxy_addr).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    poll_until(
+        Duration::from_secs(5),
+        Duration::from_millis(5),
+        "both proxy connections must reach upstream",
+        || accepted.load(std::sync::atomic::Ordering::Relaxed) >= 2,
+    )
+    .await;
     stop.cancel();
     let res = tokio::time::timeout(Duration::from_secs(5), task)
         .await

@@ -1,4 +1,5 @@
 //! Durable task lifecycle, persistence, ownership, and ephemeral ledger reclamation.
+mod cleanup;
 mod output;
 mod record;
 mod registry;

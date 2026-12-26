@@ -137,10 +137,17 @@ fn finish_commit(
             }
             Ok(prepared.disk_bytes + line.len() as u64)
         } else {
-            prepared.manifest.phase = Phase::Finished {
+            let manifest = prepared.manifest.as_mut().ok_or_else(|| {
+                Failure::new(
+                    Code::Internal,
+                    "Missing recovery manifest for directory-backed commit",
+                    "Inspect the returned per-file receipt before repeating any action.",
+                )
+            })?;
+            manifest.phase = Phase::Finished {
                 receipt: receipt.clone(),
             };
-            let new_manifest_len = persist_manifest_dir(root, &prepared.manifest, strict)?;
+            let new_manifest_len = persist_manifest_dir(root, manifest, strict)?;
             Ok(prepared.disk_bytes.saturating_sub(prepared.manifest_len) + new_manifest_len)
         }
     })();

@@ -1,4 +1,6 @@
 use super::*;
+use crate::types::ProcOpenArgs;
+use std::path::Path;
 
 pub(crate) const MAX_EXPIRED_EPHEMERAL: usize = 512;
 pub(crate) const MAX_LEDGER_ENTRIES: usize = 10_000;
@@ -196,4 +198,111 @@ pub(super) fn normalize_open_args(a: &mut ProcOpenArgs) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Load persisted terminal metadata from disk, interrupt any previously active entries,
+/// enforce the soft ledger cap, and return live-index `sessions` plus `tombstones`.
+pub(super) type LoadedLedger = (
+    HashMap<Uuid, Arc<Session>>,
+    HashMap<Uuid, ExpiredTerminalTombstone>,
+);
+
+pub(super) fn load_persisted_ledger(root: &Path, now_ms: u64) -> Result<LoadedLedger> {
+    use crate::terminal::record::Stored;
+    use std::collections::HashSet;
+    use std::fs;
+
+    let mut sessions = HashMap::new();
+    let mut tombstones: HashMap<Uuid, ExpiredTerminalTombstone> = HashMap::new();
+    let mut dirty_tombstones: HashSet<Uuid> = HashSet::new();
+    let mut ephemeral_expired: Vec<(Record, bool)> = Vec::new();
+    let mut delete_ids: Vec<Uuid> = Vec::new();
+
+    for entry in fs::read_dir(root)? {
+        let path = entry?.path();
+        if path.extension().and_then(|p| p.to_str()) != Some("json") {
+            continue;
+        }
+        if fs::metadata(&path)?.len() > 65536 {
+            return Err(Failure::new(
+                Code::CapacityExceeded,
+                "Terminal metadata ledger exceeds limits",
+                "Inspect private state or choose a new state namespace.",
+            ));
+        }
+        let stored: Stored = serde_json::from_slice(&fs::read(path)?).map_err(|e| {
+            Failure::new(
+                Code::Internal,
+                e.to_string(),
+                "Repair damaged terminal metadata before serving.",
+            )
+        })?;
+        let mut r = stored.into_record();
+        let mut changed = false;
+        if r.state.active() {
+            r.state = State::Interrupted;
+            r.ended_ms = Some(now_ms);
+            changed = true;
+        }
+        if !r.output_closed {
+            r.output_closed = true;
+            changed = true;
+        }
+        if !r.output_expired {
+            r.output_expired = true;
+            changed = true;
+        }
+        if r.caller_id {
+            let tombstone = ExpiredTerminalTombstone::from_record(r);
+            if tombstone.is_ttl_expired(now_ms) {
+                delete_ids.push(tombstone.record.terminal_id);
+            } else {
+                if changed {
+                    dirty_tombstones.insert(tombstone.record.terminal_id);
+                }
+                tombstones.insert(tombstone.record.terminal_id, tombstone);
+            }
+        } else {
+            ephemeral_expired.push((r, changed));
+        }
+    }
+
+    ephemeral_expired
+        .sort_by_key(|(r, _)| std::cmp::Reverse(r.ended_ms.unwrap_or(r.last_client_ms)));
+    for (idx, (r, changed)) in ephemeral_expired.into_iter().enumerate() {
+        if idx < MAX_EXPIRED_EPHEMERAL {
+            if changed {
+                save(root, &r)?;
+            }
+            sessions.insert(r.terminal_id, Session::new(root.to_path_buf(), r, None));
+        } else {
+            delete_ids.push(r.terminal_id);
+        }
+    }
+
+    let max_tombstones = LEDGER_SOFT_LIMIT.saturating_sub(sessions.len());
+    if tombstones.len() > max_tombstones {
+        let mut order: Vec<(u64, u64, Uuid)> = tombstones
+            .values()
+            .map(|t| (t.expired_at_ms, t.record.created_ms, t.record.terminal_id))
+            .collect();
+        order.sort_unstable();
+        let evict_count = tombstones.len() - max_tombstones;
+        for (_, _, id) in order.into_iter().take(evict_count) {
+            tombstones.remove(&id);
+            dirty_tombstones.remove(&id);
+            delete_ids.push(id);
+        }
+    }
+
+    for id in dirty_tombstones {
+        if let Some(tombstone) = tombstones.get(&id) {
+            save(root, &tombstone.record)?;
+        }
+    }
+    for id in delete_ids {
+        let _ = fs::remove_file(root.join(format!("{id}.json")));
+    }
+
+    Ok((sessions, tombstones))
 }

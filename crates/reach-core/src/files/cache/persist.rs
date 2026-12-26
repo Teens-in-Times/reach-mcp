@@ -1,14 +1,19 @@
 //! Cross-reconnect persistent principal-scoped OCC read-hash cache (`<state_dir>/read-cache.json`).
 //! Stores ONLY `(principal, canonical_path) -> (sha256, updated_unix)` — zero file contents.
-use super::{LatestEntry, SnapshotCache, SnapshotState};
+
+use super::latest::LatestStore;
 use crate::auth::create_owner_only_temp_file;
-use crate::util::now_secs;
+use crate::util::lock_or_recover;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Instant,
 };
 
@@ -19,121 +24,105 @@ const PERSIST_DIRTY_BATCH: usize = 32;
 const CACHE_VERSION: u32 = 1;
 
 #[derive(Serialize, Deserialize, Default)]
-pub(super) struct PersistedReadCache {
+struct PersistedReadCache {
     version: u32,
     owners: BTreeMap<String, Vec<PersistedEntry>>,
 }
 
 #[derive(Serialize, Deserialize)]
-struct PersistedEntry {
-    path: String,
-    sha256: String,
-    updated_unix: u64,
+pub(super) struct PersistedEntry {
+    pub(super) path: String,
+    pub(super) sha256: String,
+    pub(super) updated_unix: u64,
 }
 
-pub(super) struct PersistState {
-    pub(super) path: PathBuf,
-    pub(super) dirty_count: usize,
-    pub(super) last_flush: Instant,
+struct PersistState {
+    path: PathBuf,
+    last_flush: Instant,
 }
 
-impl SnapshotCache {
-    /// Open a persistent `SnapshotCache` backed by `<state_dir>/read-cache.json`.
-    /// Degrades gracefully if the file is missing or corrupt.
-    pub fn open_persistent(path: PathBuf) -> Self {
-        let mut state = SnapshotState::default();
-        if let Ok(bytes) = fs::read(&path)
+/// Encapsulated persistence coordinator using atomic dirty batching and lock-free disk writes.
+#[derive(Default)]
+pub(super) struct PersistCoordinator {
+    enabled: bool,
+    dirty_count: AtomicUsize,
+    state: Mutex<Option<PersistState>>,
+}
+
+impl PersistCoordinator {
+    /// Load an existing read-cache file (degrading gracefully if missing/corrupt) and return
+    /// both the initialized `LatestStore` and its backing `PersistCoordinator`.
+    pub(super) fn open(path: PathBuf) -> (LatestStore, Self) {
+        let latest = if let Ok(bytes) = fs::read(&path)
             && let Ok(parsed) = serde_json::from_slice::<PersistedReadCache>(&bytes)
             && parsed.version == CACHE_VERSION
         {
-            let now = now_secs();
-            let cutoff = now.saturating_sub(PERSIST_TTL_SECS);
-            for (owner, mut entries) in parsed.owners.into_iter().take(Self::MAX_OWNERS) {
-                entries.retain(|e| {
-                    e.updated_unix >= cutoff
-                        && !e.path.is_empty()
-                        && e.sha256.len() == 64
-                        && e.sha256.bytes().all(|b| b.is_ascii_hexdigit())
-                });
-                entries.sort_by_key(|e| e.updated_unix);
-                if entries.len() > PERSIST_MAX_PER_OWNER {
-                    let drop_n = entries.len() - PERSIST_MAX_PER_OWNER;
-                    entries.drain(..drop_n);
-                }
-                if entries.is_empty() {
-                    continue;
-                }
-                let mut owner_map = std::collections::HashMap::with_capacity(entries.len());
-                let mut last_seq = 0u64;
-                for entry in entries {
-                    let seq = state.next_seq();
-                    last_seq = seq;
-                    owner_map.insert(
-                        PathBuf::from(entry.path),
-                        LatestEntry {
-                            sha256: entry.sha256,
-                            prev_sha256: None,
-                            seq,
-                            updated_unix: entry.updated_unix,
-                        },
-                    );
-                }
-                state.touch_owner_locked(&owner, last_seq);
-                state.latest.insert(owner, owner_map);
-            }
+            LatestStore::from_persisted(parsed.owners)
+        } else {
+            LatestStore::default()
+        };
+        let coord = Self {
+            enabled: true,
+            dirty_count: AtomicUsize::new(0),
+            state: Mutex::new(Some(PersistState {
+                path,
+                last_flush: Instant::now(),
+            })),
+        };
+        (latest, coord)
+    }
+
+    /// Record a mutation and flush lock-free if the dirty batch or debounce window elapsed.
+    pub(super) fn mark_dirty_and_maybe_flush(&self, latest: &LatestStore) {
+        if !self.enabled {
+            return;
         }
-        state.persist = Some(PersistState {
-            path,
-            dirty_count: 0,
-            last_flush: Instant::now(),
-        });
-        Self {
-            inner: std::sync::Mutex::new(state),
+        let dirty = self.dirty_count.fetch_add(1, Ordering::AcqRel) + 1;
+        let path = self.take_flush_path(dirty >= PERSIST_DIRTY_BATCH);
+        if let Some(path) = path {
+            let snapshot = PersistedReadCache {
+                version: CACHE_VERSION,
+                owners: latest.snapshot_for_persist(),
+            };
+            let _ = write_cache_atomic(&path, &snapshot);
         }
     }
 
     /// Flush dirty read-hash entries to disk if any (atomic temp+rename).
-    pub fn flush_if_dirty(&self) {
-        let snapshot = {
-            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(ref mut persist) = st.persist else {
-                return;
+    /// Never holds entry, outline, or latest locks during JSON serialization or disk I/O.
+    pub(super) fn flush_if_dirty(&self, latest: &LatestStore) {
+        if !self.enabled || self.dirty_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        if let Some(path) = self.take_flush_path(true) {
+            let snapshot = PersistedReadCache {
+                version: CACHE_VERSION,
+                owners: latest.snapshot_for_persist(),
             };
-            if persist.dirty_count == 0 {
-                return;
-            }
-            let path = persist.path.clone();
-            persist.dirty_count = 0;
-            persist.last_flush = Instant::now();
-            (path, build_persisted_snapshot(&st))
-        };
-        let _ = write_cache_atomic(&snapshot.0, &snapshot.1);
+            let _ = write_cache_atomic(&path, &snapshot);
+        }
     }
-}
 
-impl Drop for SnapshotCache {
-    fn drop(&mut self) {
-        self.flush_if_dirty();
+    #[cfg(test)]
+    pub(super) fn reset_dirty(&self) {
+        self.dirty_count.store(0, Ordering::Release);
     }
-}
 
-pub(super) fn maybe_take_flush_snapshot(
-    st: &mut SnapshotState,
-) -> Option<(PathBuf, PersistedReadCache)> {
-    let persist = st.persist.as_mut()?;
-    persist.dirty_count = persist.dirty_count.saturating_add(1);
-    if persist.dirty_count >= PERSIST_DIRTY_BATCH
-        || persist.last_flush.elapsed().as_secs() >= PERSIST_DEBOUNCE_SECS
-    {
-        let path = persist.path.clone();
-        persist.dirty_count = 0;
+    fn take_flush_path(&self, force: bool) -> Option<PathBuf> {
+        let mut guard = lock_or_recover(&self.state);
+        let persist = guard.as_mut()?;
+        if !force && persist.last_flush.elapsed().as_secs() < PERSIST_DEBOUNCE_SECS {
+            return None;
+        }
+        if self.dirty_count.swap(0, Ordering::AcqRel) == 0 {
+            return None;
+        }
         persist.last_flush = Instant::now();
-        return Some((path, build_persisted_snapshot(st)));
+        Some(persist.path.clone())
     }
-    None
 }
 
-pub(super) fn write_cache_atomic(path: &Path, data: &PersistedReadCache) -> std::io::Result<()> {
+fn write_cache_atomic(path: &Path, data: &PersistedReadCache) -> std::io::Result<()> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -147,38 +136,4 @@ pub(super) fn write_cache_atomic(path: &Path, data: &PersistedReadCache) -> std:
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
-}
-
-fn build_persisted_snapshot(st: &SnapshotState) -> PersistedReadCache {
-    let cutoff = now_secs().saturating_sub(PERSIST_TTL_SECS);
-    let mut owners = BTreeMap::new();
-    for (owner, map) in &st.latest {
-        let mut entries: Vec<(u64, PersistedEntry)> = map
-            .iter()
-            .filter(|(_, e)| e.updated_unix >= cutoff)
-            .map(|(p, e)| {
-                (
-                    e.seq,
-                    PersistedEntry {
-                        path: p.to_string_lossy().into_owned(),
-                        sha256: e.sha256.clone(),
-                        updated_unix: e.updated_unix,
-                    },
-                )
-            })
-            .collect();
-        if entries.is_empty() {
-            continue;
-        }
-        entries.sort_by_key(|(seq, _)| *seq);
-        if entries.len() > PERSIST_MAX_PER_OWNER {
-            let drop_n = entries.len() - PERSIST_MAX_PER_OWNER;
-            entries.drain(..drop_n);
-        }
-        owners.insert(owner.clone(), entries.into_iter().map(|(_, e)| e).collect());
-    }
-    PersistedReadCache {
-        version: CACHE_VERSION,
-        owners,
-    }
 }

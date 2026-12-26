@@ -1,0 +1,311 @@
+//! Unit tests for upgrade archive safety, SHA-256 verification, and atomic rollback transactions.
+
+use super::{
+    ROLLBACK_DIR_NAME, ROLLBACK_FAILED_DIR_NAME, ROLLBACK_META_FILE, archive,
+    cleanup_stale_upgrade_artifacts,
+    helpers::move_aside_file,
+    transaction::{execute_rollback_transaction, execute_upgrade_transaction},
+};
+use std::{fs, io::Write, path::Path};
+use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+fn build_test_zip(path: &Path, entries: &[(&str, &[u8])]) {
+    let file = fs::File::create(path).expect("create zip");
+    let mut writer = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    for (name, data) in entries {
+        writer.start_file(*name, opts).expect("start_file");
+        writer.write_all(data).expect("write_all");
+    }
+    writer.finish().expect("finish zip");
+}
+
+#[test]
+fn zip_slip_and_absolute_paths_are_rejected() {
+    assert!(archive::sanitize_archive_rel_path("../evil.exe").is_err());
+    assert!(archive::sanitize_archive_rel_path("a/../../evil.exe").is_err());
+    assert!(archive::sanitize_archive_rel_path("/etc/passwd").is_err());
+    assert!(archive::sanitize_archive_rel_path("C:\\Windows\\evil.exe").is_err());
+    assert!(archive::sanitize_archive_rel_path("x64\\OpenConsole.exe").is_ok());
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let zip_path = tmp.path().join("slip.zip");
+    build_test_zip(&zip_path, &[("../escape.txt", b"pwned")]);
+    let stage = tmp.path().join("stage");
+    fs::create_dir_all(&stage).expect("mkdir stage");
+    let err =
+        archive::extract_release_archive(&zip_path, &stage).expect_err("must reject zip-slip");
+    assert!(err.to_string().contains("traversal"));
+}
+
+#[test]
+fn sha256sums_parser_and_fail_closed_verification() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let payload = tmp.path().join("reach-v4.0.0-windows-x86_64.zip");
+    fs::write(&payload, b"hello reach v4").expect("write payload");
+    let actual = archive::sha256_file_hex(&payload).expect("sha256");
+
+    let sums_txt = format!(
+        "# comment\n{actual}  reach-v4.0.0-windows-x86_64.zip\n\
+         aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa *other.tar.gz\n"
+    );
+    let parsed = archive::parse_sha256sums(&sums_txt).expect("parse sha256sums");
+    assert_eq!(
+        archive::lookup_sha256_for_asset(&parsed, "reach-v4.0.0-windows-x86_64.zip").as_deref(),
+        Some(actual.as_str())
+    );
+    assert_eq!(
+        archive::lookup_sha256_for_asset(&parsed, "missing.zip"),
+        None
+    );
+
+    archive::verify_file_sha256(&payload, &actual).expect("valid sha256");
+    let bad = "0".repeat(64);
+    assert!(archive::verify_file_sha256(&payload, &bad).is_err());
+}
+
+#[test]
+fn full_offline_upgrade_and_explicit_rollback_and_cleanup() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let install_dir = tmp.path().join("install");
+    fs::create_dir_all(install_dir.join("x64")).expect("mkdir install");
+
+    let bin = archive::primary_bin_rel();
+    let conn = archive::connect_bin_rel();
+    fs::write(install_dir.join(bin), b"old-reach-v3").expect("old reach");
+    fs::write(install_dir.join(conn), b"old-connect-v3").expect("old connect");
+    fs::write(install_dir.join("stale.old"), b"leftover").expect("stale.old");
+
+    let zip_path = tmp.path().join("release.zip");
+    build_test_zip(
+        &zip_path,
+        &[
+            (bin, b"new-reach-v4"),
+            (conn, b"new-connect-v4"),
+            ("x64/OpenConsole.exe", b"new-openconsole"),
+        ],
+    );
+
+    let meta = execute_upgrade_transaction(
+        &install_dir,
+        &zip_path,
+        "v4.0.0",
+        || Ok(()),
+        |dir| {
+            assert_eq!(fs::read(dir.join(bin)).expect("read new"), b"new-reach-v4");
+            Ok(())
+        },
+        |_| panic!("rollback should not run on success"),
+    )
+    .expect("upgrade transaction");
+
+    assert_eq!(meta.to_version, "v4.0.0");
+    assert!(meta.files.contains(&bin.to_owned()));
+    assert!(meta.files.contains(&conn.to_owned()));
+    assert!(meta.added_files.contains(&"x64/OpenConsole.exe".to_owned()));
+    assert!(
+        install_dir
+            .join(ROLLBACK_DIR_NAME)
+            .join(ROLLBACK_META_FILE)
+            .is_file()
+    );
+    assert_eq!(
+        fs::read(install_dir.join(bin)).expect("live"),
+        b"new-reach-v4"
+    );
+
+    // Explicit rollback restores original binaries and removes newly added files.
+    let rb = execute_rollback_transaction(&install_dir, || Ok(()), |_| Ok(()))
+        .expect("explicit rollback");
+    assert_eq!(rb.to_version, "v4.0.0");
+    assert_eq!(
+        fs::read(install_dir.join(bin)).expect("restored"),
+        b"old-reach-v3"
+    );
+    assert_eq!(
+        fs::read(install_dir.join(conn)).expect("restored conn"),
+        b"old-connect-v3"
+    );
+    assert!(!install_dir.join("x64/OpenConsole.exe").exists());
+    assert!(!install_dir.join(ROLLBACK_DIR_NAME).exists());
+    assert!(install_dir.join(ROLLBACK_FAILED_DIR_NAME).is_dir());
+
+    // Startup cleanup removes `.rollback-failed/` and `*.old` cleanly.
+    cleanup_stale_upgrade_artifacts(&install_dir);
+    assert!(!install_dir.join(ROLLBACK_FAILED_DIR_NAME).exists());
+    assert!(!install_dir.join("stale.old").exists());
+}
+
+#[test]
+fn automatic_rollback_triggers_when_post_swap_verification_fails() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let install_dir = tmp.path().join("install");
+    fs::create_dir_all(&install_dir).expect("mkdir");
+
+    let bin = archive::primary_bin_rel();
+    fs::write(install_dir.join(bin), b"good-v3").expect("write v3");
+
+    let zip_path = tmp.path().join("broken.zip");
+    build_test_zip(&zip_path, &[(bin, b"broken-v4")]);
+
+    let mut restarted_prev = false;
+    let err = execute_upgrade_transaction(
+        &install_dir,
+        &zip_path,
+        "v4.0.0-bad",
+        || Ok(()),
+        |_| anyhow::bail!("simulated /health failure"),
+        |_| {
+            restarted_prev = true;
+        },
+    )
+    .expect_err("must fail and roll back");
+
+    assert!(err.to_string().contains("automatically rolled back"));
+    assert!(restarted_prev);
+    assert_eq!(
+        fs::read(install_dir.join(bin)).expect("restored v3"),
+        b"good-v3"
+    );
+}
+
+#[test]
+fn sha256sums_rejects_conflicting_duplicate_entries() {
+    let a = "a".repeat(64);
+    let b = "b".repeat(64);
+    let conflict = format!("{a}  reach.zip\n{b}  reach.zip\n");
+    let err = archive::parse_sha256sums(&conflict).expect_err("must reject conflicting digest");
+    assert!(err.to_string().to_ascii_lowercase().contains("conflicting"));
+
+    let same = format!("{a}  reach.zip\n{a}  reach.zip\n");
+    let parsed = archive::parse_sha256sums(&same).expect("identical duplicates allowed");
+    assert_eq!(
+        archive::lookup_sha256_for_asset(&parsed, "reach.zip").as_deref(),
+        Some(a.as_str())
+    );
+}
+
+#[test]
+fn github_repo_tag_and_download_url_validation() {
+    assert!(archive::validate_github_repo("Teens-in-Times/reach-mcp").is_ok());
+    assert!(archive::validate_github_repo("bad/repo/extra").is_err());
+    assert!(archive::validate_github_repo("../evil/repo").is_err());
+    assert!(archive::validate_github_repo("owner/repo?foo=bar").is_err());
+
+    assert!(archive::validate_release_tag("v4.0.0-rc.1").is_ok());
+    assert!(archive::validate_release_tag("v4.0.0/../evil").is_err());
+    assert!(archive::validate_release_tag("").is_err());
+
+    assert!(
+        archive::validate_https_download_url(
+            "https://github.com/owner/repo/releases/download/v4.0.0/reach.zip"
+        )
+        .is_ok()
+    );
+    assert!(
+        archive::validate_https_download_url("http://github.com/owner/repo/reach.zip").is_err()
+    );
+    assert!(
+        archive::validate_https_download_url("https://github.com/owner/repo/reach.zip\n--output")
+            .is_err()
+    );
+}
+
+fn make_tar_header(name: &str, typeflag: u8, size: usize) -> [u8; 512] {
+    let mut h = [0u8; 512];
+    let nb = name.as_bytes();
+    let copy_len = nb.len().min(100);
+    h[..copy_len].copy_from_slice(&nb[..copy_len]);
+    let size_oct = format!("{size:011o}");
+    h[124..135].copy_from_slice(size_oct.as_bytes());
+    h[156] = typeflag;
+    h[257..263].copy_from_slice(b"ustar\0");
+    h[148..156].fill(b' ');
+    let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+    let cksum = format!("{sum:06o}\0 ");
+    h[148..156].copy_from_slice(cksum.as_bytes());
+    h
+}
+
+fn push_tar_entry(raw: &mut Vec<u8>, name: &str, typeflag: u8, data: &[u8]) {
+    raw.extend_from_slice(&make_tar_header(name, typeflag, data.len()));
+    raw.extend_from_slice(data);
+    let rem = data.len() % 512;
+    if rem != 0 {
+        raw.resize(raw.len() + (512 - rem), 0);
+    }
+}
+
+#[test]
+fn tar_gz_supports_pax_and_gnu_longname_and_rejects_fifo() {
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::Write as _;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let long_path = format!(
+        "reach-v4.0.0/{}/bin/reach",
+        "deep_nested_segment_0123456789".repeat(4)
+    );
+    let pax_record = format!("path={long_path}\n");
+    let pax_len = pax_record.len() + format!("{}", pax_record.len() + 4).len() + 1;
+    let pax_payload = format!("{pax_len} {pax_record}");
+    assert_eq!(pax_payload.len(), pax_len);
+
+    let mut tar_bytes = Vec::new();
+    push_tar_entry(
+        &mut tar_bytes,
+        "PaxHeaders/entry",
+        b'x',
+        pax_payload.as_bytes(),
+    );
+    push_tar_entry(&mut tar_bytes, "truncated", b'0', b"pax-binary");
+    let gnu_name = format!("{}/helper.txt\0", "gnu_long_dir_0123456789".repeat(5));
+    push_tar_entry(&mut tar_bytes, "././@LongLink", b'L', gnu_name.as_bytes());
+    push_tar_entry(&mut tar_bytes, "short", b'0', b"gnu-data");
+    tar_bytes.resize(tar_bytes.len() + 1024, 0);
+
+    let tgz = tmp.path().join("long.tar.gz");
+    let mut enc = GzEncoder::new(fs::File::create(&tgz).unwrap(), Compression::default());
+    enc.write_all(&tar_bytes).unwrap();
+    enc.finish().unwrap();
+
+    let out = tmp.path().join("out");
+    fs::create_dir_all(&out).unwrap();
+    archive::extract_release_archive(&tgz, &out).expect("extract PAX/GNU longname tar.gz");
+    assert_eq!(fs::read(out.join(&long_path)).unwrap(), b"pax-binary");
+    assert_eq!(
+        fs::read(out.join(gnu_name.trim_end_matches('\0'))).unwrap(),
+        b"gnu-data"
+    );
+
+    // FIFO entry must be rejected fail-closed.
+    let mut fifo_tar = Vec::new();
+    push_tar_entry(&mut fifo_tar, "bad.fifo", b'6', &[]);
+    fifo_tar.resize(fifo_tar.len() + 1024, 0);
+    let fifo_tgz = tmp.path().join("fifo.tar.gz");
+    let mut enc2 = GzEncoder::new(fs::File::create(&fifo_tgz).unwrap(), Compression::default());
+    enc2.write_all(&fifo_tar).unwrap();
+    enc2.finish().unwrap();
+    let err = archive::extract_release_archive(&fifo_tgz, &out).expect_err("must reject FIFO");
+    assert!(err.to_string().contains("special device/FIFO"));
+}
+
+#[test]
+fn move_aside_file_propagates_error_without_deleting_src() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src = tmp.path().join("reach");
+    fs::write(&src, b"live-binary").expect("write live binary");
+
+    let aside_root = tmp.path().join("aside");
+    let blocking_dir = aside_root.join("reach");
+    fs::create_dir_all(blocking_dir.join("nested")).expect("create non-empty blocking dir");
+
+    let err = move_aside_file(&src, &aside_root, "reach")
+        .expect_err("rename over non-empty directory must fail");
+    assert!(err.to_string().contains("Failed to move"));
+    assert_eq!(
+        fs::read(&src).expect("src must still exist"),
+        b"live-binary",
+        "move_aside_file must never delete src on rename failure"
+    );
+}

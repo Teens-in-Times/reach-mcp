@@ -1,8 +1,9 @@
 //! CAS-protected two-step routing table mapping `sni_label` -> active node tunnel handle.
+//! Uses `RwLock` so hot-path blind L4 SNI lookups execute concurrently with shared read locks.
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -27,7 +28,7 @@ pub enum RouteConflict {
 
 #[derive(Clone, Default)]
 pub struct RelayRouter {
-    slots: Arc<Mutex<HashMap<String, RouteSlot>>>,
+    slots: Arc<RwLock<HashMap<String, RouteSlot>>>,
 }
 
 impl RelayRouter {
@@ -35,13 +36,23 @@ impl RelayRouter {
         Self::default()
     }
 
+    fn read_slots(&self) -> RwLockReadGuard<'_, HashMap<String, RouteSlot>> {
+        self.slots
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn write_slots(&self) -> RwLockWriteGuard<'_, HashMap<String, RouteSlot>> {
+        self.slots
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Read the current monotonic epoch for `sni_label` (0 if never registered).
     pub fn current_epoch(&self, sni_label: &str) -> u64 {
-        let guard = self
-            .slots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.get(sni_label).map_or(0, |slot| slot.epoch)
+        self.read_slots()
+            .get(sni_label)
+            .map_or(0, |slot| slot.epoch)
     }
 
     /// Step 1 of atomic CAS registration: reserve `next_epoch` iff
@@ -54,17 +65,16 @@ impl RelayRouter {
         next_epoch: u64,
         stop: CancellationToken,
     ) -> Result<(), RouteConflict> {
-        let mut guard = self
-            .slots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let slot = guard
-            .entry(sni_label.to_owned())
-            .or_insert_with(|| RouteSlot {
+        let mut guard = self.write_slots();
+        let slot = if let Some(existing) = guard.get_mut(sni_label) {
+            existing
+        } else {
+            guard.entry(sni_label.to_owned()).or_insert(RouteSlot {
                 epoch: 0,
                 active: None,
                 pending_stop: None,
-            });
+            })
+        };
         let Some(required_next) = slot.epoch.checked_add(1) else {
             return Err(RouteConflict::EpochMismatch {
                 current_epoch: slot.epoch,
@@ -96,10 +106,7 @@ impl RelayRouter {
         mux: MuxHandle,
         stop: CancellationToken,
     ) -> bool {
-        let mut guard = self
-            .slots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self.write_slots();
         if let Some(slot) = guard.get_mut(sni_label)
             && slot.epoch == epoch
         {
@@ -126,10 +133,7 @@ impl RelayRouter {
 
     /// Remove the active or pending tunnel only if it still corresponds to `epoch`.
     pub fn remove_if_current(&self, sni_label: &str, epoch: u64) {
-        let mut guard = self
-            .slots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self.write_slots();
         if let Some(slot) = guard.get_mut(sni_label)
             && slot.epoch == epoch
         {
@@ -138,13 +142,9 @@ impl RelayRouter {
         }
     }
 
-    /// Lookup the active tunnel handle for a business SNI.
+    /// Lookup the active tunnel handle for a business SNI using a shared read lock.
     pub fn lookup(&self, sni_label: &str) -> Option<ActiveTunnel> {
-        let guard = self
-            .slots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
+        self.read_slots()
             .get(sni_label)
             .and_then(|slot| slot.active.as_ref().filter(|t| !t.mux.is_closed()).cloned())
     }

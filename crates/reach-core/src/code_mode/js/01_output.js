@@ -1,0 +1,307 @@
+  // Decouple explicit text output (`text`, `print`, `console.*`, `content({type:"text"})`)
+  // from explicit media output (`image`, `content({type:"image"})`) so calling `text()` or
+  // `console.log()` still suppresses plain text return values without silently swallowing
+  // returned Image/Audio/Blob objects.
+  let explicitTextCalled = false;
+  let explicitMediaCalled = false;
+
+  function isImageBlock(val) {
+    if (!val || typeof val !== "object") return false;
+    try {
+      return own(val, "type") === "image";
+    } catch {
+      return false;
+    }
+  }
+
+  globalThis.content = function content(value) {
+    const iterate =
+      typeof value === "string" || value == null ? undefined : value[iteratorKey];
+    if (typeof iterate !== "function") {
+      const res = emitBlock(value);
+      if (isImageBlock(value)) {
+        explicitMediaCalled = true;
+      } else {
+        explicitTextCalled = true;
+      }
+      return res;
+    }
+    const iter = apply(iterate, value, []);
+    const blocks = setPrototypeOf({ [iteratorKey]: () => iter }, null);
+    let emittedAny = false;
+    for (const block of blocks) {
+      emitBlock(block);
+      emittedAny = true;
+      if (isImageBlock(block)) {
+        explicitMediaCalled = true;
+      } else {
+        explicitTextCalled = true;
+      }
+    }
+    if (!emittedAny) {
+      explicitTextCalled = true;
+    }
+  };
+
+  globalThis.image = function image(...args) {
+    const res = apply(emitImage, undefined, args);
+    explicitMediaCalled = true;
+    return res;
+  };
+
+  const setDelete = NativeSet.prototype.delete;
+  const MAX_FMT_DEPTH = 4;
+  const MAX_FMT_NODES = 64;
+  const MAX_TA_PREVIEW = 8;
+
+  function safeObjectToString(v) {
+    try {
+      return apply(objectToString, v, []);
+    } catch {
+      return "[Object]";
+    }
+  }
+
+  function formatTypedArraySummary(ta) {
+    const tag = safeObjectToString(ta);
+    const typeName =
+      typeof tag === "string" && tag.length > 9 && apply(strSlice, tag, [0, 8]) === "[object "
+        ? apply(strSlice, tag, [8, -1])
+        : "TypedArray";
+    let len = 0;
+    try {
+      len = typedArrayLengthGetter ? apply(typedArrayLengthGetter, ta, []) : 0;
+    } catch {
+      return `${typeName}(detached)`;
+    }
+    const previewCount = len < MAX_TA_PREVIEW ? len : MAX_TA_PREVIEW;
+    const preview = setPrototypeOf([], null);
+    for (let i = 0; i < previewCount; i++) {
+      try {
+        const item = reflectGet(ta, i, ta);
+        preview[preview.length] = typeof item === "bigint" ? `${NativeString(item)}n` : NativeString(item);
+      } catch {
+        preview[preview.length] = "[Throws]";
+      }
+    }
+    const suffix = len > MAX_TA_PREVIEW ? ", ..." : "";
+    return `${typeName}(${len}) [${apply(arrJoin, preview, [", "])}${suffix}]`;
+  }
+
+  function safeFormatObject(root) {
+    const seen = new NativeSet();
+    let nodes = 0;
+    function fmt(val, depth) {
+      if (val === null || val === undefined) return NativeString(val);
+      const t = typeof val;
+      if (t === "string") return jsonStringify(val);
+      if (t === "bigint") return `${NativeString(val)}n`;
+      if (t !== "object") return NativeString(val);
+      if (isArrayBufferView(val)) {
+        if (isNativeDataView(val)) {
+          try {
+            return `DataView(${apply(dataViewByteLengthGetter, val, [])})`;
+          } catch {
+            return "DataView(detached)";
+          }
+        }
+        return formatTypedArraySummary(val);
+      }
+      if (apply(setHas, seen, [val])) return "[Circular]";
+      if (depth >= MAX_FMT_DEPTH) return safeObjectToString(val);
+      if (++nodes > MAX_FMT_NODES) return "[...]";
+      apply(setAdd, seen, [val]);
+      try {
+        if (isArray(val)) {
+          const len = val.length;
+          const limit = len < MAX_FMT_NODES ? len : MAX_FMT_NODES;
+          const parts = setPrototypeOf([], null);
+          for (let i = 0; i < limit; i++) {
+            let elem;
+            try {
+              elem = reflectGet(val, i, val);
+            } catch {
+              parts[parts.length] = "[Throws]";
+              continue;
+            }
+            parts[parts.length] = fmt(elem, depth + 1);
+            if (nodes > MAX_FMT_NODES) break;
+          }
+          if (len > parts.length) parts[parts.length] = "...";
+          return `[${apply(arrJoin, parts, [", "])}]`;
+        }
+        const keys = objectKeys(val);
+        const parts = setPrototypeOf([], null);
+        for (let i = 0; i < keys.length; i++) {
+          if (i >= MAX_FMT_NODES || nodes > MAX_FMT_NODES) {
+            parts[parts.length] = "...";
+            break;
+          }
+          const k = keys[i];
+          let propVal;
+          try {
+            propVal = reflectGet(val, k, val);
+          } catch {
+            parts[parts.length] = `${k}: [Throws]`;
+            continue;
+          }
+          parts[parts.length] = `${k}: ${fmt(propVal, depth + 1)}`;
+        }
+        return `{ ${apply(arrJoin, parts, [", "])} }`;
+      } finally {
+        apply(setDelete, seen, [val]);
+      }
+    }
+    try {
+      return fmt(root, 0);
+    } catch {
+      return safeObjectToString(root);
+    }
+  }
+
+  function formatArg(v) {
+    if (typeof v === "string") return v;
+    if (v === null || v === undefined || typeof v !== "object") return NativeString(v);
+    if (isArrayBufferView(v) && !isNativeDataView(v)) {
+      return formatTypedArraySummary(v);
+    }
+    const vFmt = apply(weakMapGet, leanFormatters, [v]);
+    if (typeof vFmt === "function") {
+      try {
+        const lean = apply(vFmt, v, []);
+        if (typeof lean === "string") return lean;
+      } catch {
+        // fall through to JSON.stringify
+      }
+    }
+    if (isArray(v)) {
+      let len = 0;
+      try {
+        len = v.length;
+      } catch {
+        len = 0;
+      }
+      if (len > 0 && len <= MAX_FMT_NODES) {
+        let allLean = true;
+        const parts = setPrototypeOf([], null);
+        for (let i = 0; i < len; i++) {
+        let hasIdx = false;
+        try {
+          hasIdx = apply(hasOwn, v, [i]);
+        } catch {
+          allLean = false;
+          break;
+        }
+        if (!hasIdx) {
+          allLean = false;
+          break;
+        }
+        let el;
+        try {
+          el = own(v, i);
+        } catch {
+          allLean = false;
+          break;
+        }
+        const elFmt = el && typeof el === "object" ? apply(weakMapGet, leanFormatters, [el]) : undefined;
+        if (typeof elFmt !== "function") {
+          allLean = false;
+          break;
+        }
+        try {
+          const lean = apply(elFmt, el, []);
+          if (typeof lean !== "string") {
+            allLean = false;
+            break;
+          }
+          parts[parts.length] = lean;
+        } catch {
+          allLean = false;
+          break;
+        }
+      }
+      if (allLean) return apply(arrJoin, parts, ["\n\n"]);
+      }
+    }
+    try {
+      const s = jsonStringify(v);
+      if (s !== undefined) return s;
+    } catch {
+      // circular object, BigInt, or non-JSON-serializable value; prefer custom own toString if present
+      if (apply(hasOwn, v, ["toString"])) {
+        try {
+          const toStr = reflectGet(v, "toString", v);
+          if (typeof toStr === "function") {
+            const custom = apply(toStr, v, []);
+            if (typeof custom === "string") return custom;
+          }
+        } catch {
+          // fall through to safeFormatObject
+        }
+      }
+    }
+    return safeFormatObject(v);
+  }
+
+  function formatArgs(args) {
+    let out = "";
+    for (let i = 0; i < args.length; i++) {
+      if (i > 0) out += " ";
+      out += formatArg(args[i]);
+    }
+    return out;
+  }
+
+  function emitSingleValue(v) {
+    if (
+      v === null ||
+      v === undefined ||
+      typeof v === "string" ||
+      typeof v === "boolean" ||
+      typeof v === "number" ||
+      typeof v === "bigint"
+    ) {
+      return emitText(v);
+    }
+    return emitText(formatArg(v));
+  }
+
+  // Variadic text(...args): single-arg primitive keeps direct zero-overcopy native fast path;
+  // objects/symbols/multi-arg use formatArg so text() and console.log() stay aligned.
+  globalThis.text = function text(...args) {
+    explicitTextCalled = true;
+    if (args.length === 0) {
+      return emitText(undefined);
+    }
+    if (args.length === 1) {
+      return emitSingleValue(args[0]);
+    }
+    return emitText(formatArgs(args));
+  };
+
+  // Silent defensive alias for models that reach for `print(...)`.
+  globalThis.print = globalThis.text;
+
+  // Route console methods to text() instead of host stdout.
+  globalThis.console = freeze({
+    log: (...args) => {
+      explicitTextCalled = true;
+      return emitText(formatArgs(args));
+    },
+    info: (...args) => {
+      explicitTextCalled = true;
+      return emitText(formatArgs(args));
+    },
+    warn: (...args) => {
+      explicitTextCalled = true;
+      return emitText(formatArgs(args));
+    },
+    error: (...args) => {
+      explicitTextCalled = true;
+      return emitText(formatArgs(args));
+    },
+    debug: (...args) => {
+      explicitTextCalled = true;
+      return emitText(formatArgs(args));
+    },
+  });

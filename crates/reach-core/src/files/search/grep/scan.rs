@@ -1,6 +1,6 @@
-use super::super::SearchMatch;
-use super::{GrepThread, HitAction};
-use crate::util::truncate_chars;
+use super::engine::{GrepThread, HitAction};
+use crate::files::search::SearchMatch;
+use crate::util::truncate_chars_cow;
 use ignore::WalkState;
 use std::{
     collections::VecDeque,
@@ -23,7 +23,7 @@ impl PendingContextMatch<'_> {
         let width = max_ln.to_string().len();
         let mut snippet = String::new();
         for &(ln, raw_l) in &self.prev {
-            let l = truncate_chars(raw_l, 500).0;
+            let (l, _) = truncate_chars_cow(raw_l, 500);
             let _ = std::fmt::Write::write_fmt(&mut snippet, format_args!(" {ln:>width$}: {l}\n"));
         }
         let _ = std::fmt::Write::write_fmt(
@@ -31,7 +31,7 @@ impl PendingContextMatch<'_> {
             format_args!(">{:>width$}: {}", self.line_no, self.shown),
         );
         for &(ln, raw_l) in &self.after {
-            let l = truncate_chars(raw_l, 500).0;
+            let (l, _) = truncate_chars_cow(raw_l, 500);
             let _ = std::fmt::Write::write_fmt(&mut snippet, format_args!("\n {ln:>width$}: {l}"));
         }
         snippet
@@ -122,11 +122,11 @@ impl GrepThread<'_> {
                     hit_global_cap = true;
                 } else {
                     file_hits += 1;
-                    let (shown, line_truncated) = truncate_chars(line, 1500);
+                    let (shown, line_truncated) = truncate_chars_cow(line, 1500);
                     let prev: Vec<(usize, &str)> = before.iter().copied().collect();
                     pending.push_back(PendingContextMatch {
                         line_no,
-                        shown,
+                        shown: shown.into_owned(),
                         line_truncated,
                         prev,
                         after: Vec::with_capacity(context),

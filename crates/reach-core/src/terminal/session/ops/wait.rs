@@ -47,7 +47,7 @@ impl<'a> WaitConfig<'a> {
         };
         let wait_ms = a.wait_ms.map(|n| n.get()).unwrap_or(0);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
-        let is_pty = lock_or_recover(&s.record).pty;
+        let is_pty = s.pty;
         let has_stream_wait_baseline =
             a.cursor.is_some() || last_wait_cursor > 0 || matches_last_wait_screen;
         let scan_stream_only_for_wait =
@@ -558,7 +558,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let mgr = Terminals::open(d.path()).unwrap();
         let (id, s) = make_pty_session(d.path());
-        lock_or_recover(&mgr.sessions).insert(id, s.clone());
+        rwlock_write_or_recover(&mgr.sessions).insert(id, s.clone());
         let proc_id = crate::types::format_proc_id(id);
 
         // Turn 1: initial output establishes v1 / end_cursor.
@@ -624,7 +624,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let mgr = Terminals::open(d.path()).unwrap();
         let (id, s) = make_pty_session(d.path());
-        lock_or_recover(&mgr.sessions).insert(id, s.clone());
+        rwlock_write_or_recover(&mgr.sessions).insert(id, s.clone());
         let proc_id = crate::types::format_proc_id(id);
 
         // Fresh PTY session (no prior last_wait_screen): emit first half of "DONE".

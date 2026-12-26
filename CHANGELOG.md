@@ -2,6 +2,23 @@
 
 All notable changes to Reach are documented in this file.
 
+## [0.4.5] - 2026-12-27
+
+### Concurrency, Zero-Copy/SIMD Performance, Thin-Facade Modularity & Fuzz Testing
+- **Sharded `SnapshotCache`, zero-allocation streaming `read`, SIMD `edit` & single-pass `grep`**:
+  - Replaced the single `SnapshotCache` mutex with 16 path-sharded LRUs (`ShardedSnapshotStore`, clock-hand `8 MiB` global cap preserving multi-version diff baselines up to `1 MiB` per file), an `RwLock`-backed `LatestStore` with stack `Copy` `[u8; 32]` digests (`Sha256Bytes`), and lock-free `PersistCoordinator` disk flushes.
+  - Added `util::truncate_chars_cow` and `LineBufferFormatter` / `TailLineRing` single-buffer streaming line assembly in `files/read`, eliminating per-line `String` allocations.
+  - Added SIMD `memchr::memmem` `ExactMatcher` (zero `Vec<LineSpan>` allocation on Tier-1 matches and ambiguity diagnostics) and selective `AnchorWindowScanner` for sublinear `ClosestSegment` recovery on `> 64 KiB` files; unified post-`grep` hashing and AST outline parsing into a single disk read (`MatchedFileLoader`).
+- **V8 `HELPERS_JS` bytecode `CodeCache`, sharded `StoreRegistry` & modular sandbox JS**:
+  - Added process-wide `OnceLock` V8 `ScriptCompiler::CachedData` bytecode caching for `HELPERS_JS` (`code_cache.rs`, auto-bypassed under `REACH_V8_JITLESS=1` with graceful rejection fallback) and two-level per-credential bucket locking in `code_mode/store`.
+  - Split sandbox JS into 14 cohesive modules (`<= 440` lines each) and added a 2,000-program `js_wrap_tail` × real V8 compiler differential fuzzer + 300-case `SyntaxError` 0-offset line-mapping suite (`wrap_fuzz.rs`).
+- **Lock-free `Jobs` / `Terminals` identity headers & `OwnerIndex`**:
+  - Hoisted immutable identity metadata (`Arc<str>`) and atomic `reverted` flags onto `Task` and `Session`, added `OwnerIndex` (`by_owner`) to eliminate `O(N)` scans and disk `stat` syscalls inside `Jobs.registry`, and upgraded `Terminals` registries to `RwLock`.
+- **Zero-copy `CursorBuf` & 32-byte SIMD WebSocket masking in `reach-connect`**:
+  - Replaced per-frame `to_vec()`, `Vec::drain` `memmove`s, and `VecDeque<u8>` double-copying in `WsStream` with `CursorBuf` (`O(1)` reset + bounded idle shrink), upgraded `xor_mask_in_place` to 32-byte (`4 × u64` unrolled) blocks for AVX2/NEON auto-vectorization, and upgraded `RelayRouter` SNI lookups to `RwLock`.
+- **Thin-facade monolith decomposition & deterministic property/stateful test suites**:
+  - Decomposed 20+ large modules across `reach-core` and `reach-connect` into `< 150`-line thin `mod.rs` facades and cohesive `< 440`-line domain leaf modules (repo-wide max prod `.rs` reduced from `692` to `576` lines), de-slept async test suites via condition polling, and added `perf_files_proptest.rs`, `stateful_journal_fuzz.rs` (500 seeds × 12 steps), and a 2 MiB duplex `WsStream` chunk fuzzer.
+
 ## [0.4.4] - 2026-12-27
 
 ### AI Ergonomics, Short IDs & Deterministic Recovery

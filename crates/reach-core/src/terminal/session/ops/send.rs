@@ -92,7 +92,7 @@ impl Terminals {
             }
         }
 
-        let proc_id = lock_or_recover(&s.record).proc_id();
+        let proc_id = crate::types::format_proc_id(s.id);
         Ok(SendReceipt {
             id: proc_id,
             delivery,
@@ -159,7 +159,7 @@ impl Terminals {
 }
 
 fn capture_pre_send_state(s: &Session) -> (u64, Option<String>, bool) {
-    let pty = lock_or_recover(&s.record).pty;
+    let pty = s.pty;
     let mut o = lock_or_recover(&s.output);
     let cur = o.as_ref().map(|out| out.end()).unwrap_or(0);
     let scr = o.as_mut().map(|out| out.screen_version().to_owned());
@@ -226,7 +226,6 @@ async fn enqueue_and_await_input(
     normalized: &crate::terminal::protocol::NormalizedInput,
     is_pty: bool,
 ) -> Result<(Option<Delivery>, Option<Failure>, bool, bool)> {
-    let mut conpty_newline_rewritten = false;
     let fingerprint = hash(&serde_json::to_vec(normalized).map_err(|e| {
         Failure::new(
             Code::Internal,
@@ -234,53 +233,8 @@ async fn enqueue_and_await_input(
             "Retry proc_send with valid input arguments.",
         )
     })?);
-    let existing = if let Some(explicit) = explicit_id {
-        lookup_input(&lock_or_recover(&s.inputs), explicit, &fingerprint)?
-    } else {
-        None
-    };
-    let sent = if let Some(sent) = existing {
-        sent
-    } else {
-        // Compute fingerprint from the raw (pre-stateful-rewrite) normalized input above,
-        // then serialize read/rewrite/encode/enqueue/update under `last_conpty_ended_cr`
-        // so retries with the same `input_id` stay idempotent and concurrent sends never
-        // race and swallow a carriage return.
-        let mut prev_cr_guard = lock_or_recover(&s.last_conpty_ended_cr);
-        if let Some(explicit) = explicit_id
-            && let Some(sent) = lookup_input(&lock_or_recover(&s.inputs), explicit, &fingerprint)?
-        {
-            sent
-        } else {
-            let mut effective = normalized.clone();
-            let next_cr = if let Some(ref text) = effective.text {
-                let (rewritten, cr_tail, newline_rewritten) =
-                    crate::terminal::protocol::normalize_windows_conpty_text_detailed(
-                        cfg!(windows),
-                        is_pty,
-                        effective.paste,
-                        text,
-                        *prev_cr_guard,
-                    );
-                if let Some(rewritten) = rewritten {
-                    effective.text = Some(rewritten);
-                    conpty_newline_rewritten = newline_rewritten;
-                }
-                if effective.key.is_some() {
-                    false
-                } else {
-                    cr_tail
-                }
-            } else {
-                false
-            };
-            let bytes = encode(&effective, s)?;
-            let queued_sent =
-                resolve_or_enqueue_input(s, explicit_id, fingerprint, bytes, effective.eof)?;
-            *prev_cr_guard = next_cr;
-            queued_sent
-        }
-    };
+    let (sent, conpty_newline_rewritten) =
+        resolve_or_enqueue_input(s, explicit_id, fingerprint, normalized, is_pty)?;
     s.touch();
     let notified = sent.changed.notified();
     tokio::pin!(notified);

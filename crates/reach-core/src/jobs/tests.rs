@@ -410,7 +410,7 @@ async fn active_task_guard_finishes_unfinished_task_on_drop_and_releases_quota()
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while jobs.active_count() != 0 && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert_eq!(jobs.active_count(), 0);
     assert!(matches!(

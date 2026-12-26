@@ -1,0 +1,298 @@
+use super::super::{CachedSnapshot, FileStamp, ReadEntry, SnapshotCache, WireCwd};
+use super::{
+    dir::{read_directory, read_directory_outline},
+    large_stream::read_file_streaming,
+    media,
+    path_spec::{
+        CacheCtx, FileSliceOpts, PathSpec, ReadBudgets, ReadOpts, project_wire_entry,
+        resolve_range, split_path_spec, validate_opts,
+    },
+    snapshot_read::read_file_from_snapshot,
+    views::{read_file_outline, read_file_symbol},
+};
+use crate::{
+    changes,
+    error::{Code, Failure, Result},
+    operation::ReadArgs,
+    policy::Policy,
+};
+use std::{fs, path::Path, sync::Arc, time::SystemTime};
+
+pub(super) fn batch_image_budget_reached() -> Failure {
+    Failure::new(
+        Code::CapacityExceeded,
+        "Image byte budget (8 MiB) reached",
+        "Lower max_image_dim or read a smaller image.",
+    )
+}
+
+pub(super) fn meta_stamp(meta: &fs::Metadata) -> Option<FileStamp> {
+    FileStamp::from_metadata(meta)
+}
+
+pub(super) fn verified_non_racy_stamp(
+    read_start: SystemTime,
+    before: Option<FileStamp>,
+    after: Option<FileStamp>,
+) -> Option<FileStamp> {
+    let st = before?;
+    if after == Some(st) && SnapshotCache::is_non_racy_at(read_start, st.modified) {
+        Some(st)
+    } else {
+        None
+    }
+}
+
+pub(super) fn open_file_for_read(canon_path: &Path) -> Result<fs::File> {
+    match changes::open_regular_read(canon_path, true) {
+        Ok(f) => Ok(f),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Failure::new(
+            Code::NotFound,
+            "File not found",
+            "Check the path or list its parent directory.",
+        )),
+        Err(e) if changes::exclusive(&e) => Err(changes::exclusively_held()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub(super) fn lookup_fresh_snapshot(
+    canon_path: &Path,
+    cache_ctx: CacheCtx<'_>,
+) -> Option<Arc<CachedSnapshot>> {
+    let cache = cache_ctx.cache?;
+    let meta = fs::metadata(canon_path).ok()?;
+    let st = meta_stamp(&meta)?;
+    cache.get_fresh_canonical(cache_ctx.owner, canon_path, st)
+}
+
+fn validate_encoding_arg(encoding: Option<&str>) -> Result<()> {
+    if let Some(enc) = encoding.map(str::trim).filter(|s| !s.is_empty())
+        && !enc.eq_ignore_ascii_case("base64")
+        && !enc.eq_ignore_ascii_case("utf-8")
+        && !enc.eq_ignore_ascii_case("utf8")
+    {
+        return Err(Failure::invalid(format!(
+            "unsupported encoding '{enc}'; expected 'utf-8' or 'base64'"
+        )));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_read(
+    path: &Path,
+    canon_path: &Path,
+    a: &ReadArgs,
+    opts: &ReadOpts<'_>,
+    spec: &PathSpec,
+    policy: &Policy,
+    wire_cwd: &WireCwd,
+    cache_ctx: CacheCtx<'_>,
+    budgets: &mut ReadBudgets,
+) -> Result<ReadEntry> {
+    let defaults = opts.defaults();
+    let inline_symbol = match spec {
+        PathSpec::Symbol(sym) => Some(sym.as_str()),
+        PathSpec::Plain | PathSpec::Range(_, _) | PathSpec::Tail(_) => None,
+    };
+    let requested_symbol = inline_symbol.or(opts.symbol);
+    let want_binary = a.binary
+        || a.encoding
+            .as_deref()
+            .is_some_and(|e| e.trim().eq_ignore_ascii_case("base64"));
+    validate_encoding_arg(a.encoding.as_deref())?;
+
+    if canon_path.is_dir() {
+        if want_binary || a.emit_blob {
+            return Err(Failure::invalid(
+                "`binary`, `encoding: \"base64\"`, and `emit_blob` cannot be used on a directory",
+            ));
+        }
+        if opts.outline {
+            let outline_depth = opts.depth.unwrap_or(3);
+            return read_directory_outline(path, canon_path, outline_depth, policy, wire_cwd);
+        }
+        let (offset, limit, _) = resolve_range(spec, defaults, opts);
+        return read_directory(
+            path,
+            canon_path,
+            defaults.depth,
+            offset,
+            limit,
+            policy,
+            &mut budgets.output,
+        );
+    }
+
+    if (want_binary || a.emit_blob)
+        && (opts.metadata_only
+            || opts.outline
+            || opts.diff
+            || requested_symbol.is_some()
+            || matches!(spec, PathSpec::Tail(_)))
+    {
+        return Err(Failure::invalid(
+            "`binary`, `encoding: \"base64\"`, and `emit_blob` cannot be combined with `metadata_only`, `outline`, `diff`, `symbol`, or `tail`",
+        ));
+    }
+    if want_binary && a.emit_blob {
+        return Err(Failure::invalid(
+            "`binary`/`encoding: \"base64\"` and `emit_blob` are mutually exclusive",
+        ));
+    }
+    if want_binary {
+        return media::read_binary_chunk(
+            path,
+            canon_path,
+            a.byte_offset,
+            a.max_bytes.map(|n| n.get() as usize),
+        );
+    }
+    if a.emit_blob {
+        return media::read_inline_blob(path, canon_path);
+    }
+    if opts.metadata_only {
+        return read_file_streaming(
+            path,
+            canon_path,
+            FileSliceOpts::metadata(),
+            defaults.image_opts,
+            cache_ctx,
+            budgets,
+        );
+    }
+    if opts.outline && requested_symbol.is_none() {
+        return read_file_outline(
+            path,
+            canon_path,
+            defaults.limit,
+            cache_ctx,
+            &mut budgets.output,
+        );
+    }
+
+    let auto_since = if opts.diff && opts.since_sha256.is_none() {
+        cache_ctx
+            .cache
+            .and_then(|c| c.latest_sha256_canonical(cache_ctx.owner, canon_path))
+    } else {
+        None
+    };
+    let auto_diff = opts.diff && opts.since_sha256.is_none();
+    let effective_since = opts.since_sha256.or(auto_since.as_deref());
+
+    if let Some(sym) = requested_symbol {
+        let sym_opts = ReadOpts {
+            since_sha256: effective_since,
+            offset: opts.offset,
+            limit: opts.limit,
+            tail: opts.tail,
+            depth: opts.depth,
+            diff: opts.diff,
+            outline: opts.outline,
+            symbol: opts.symbol,
+            max_image_dim: opts.max_image_dim,
+            original_image: opts.original_image,
+            metadata_only: opts.metadata_only,
+            raw: opts.raw,
+        };
+        return read_file_symbol(
+            path,
+            canon_path,
+            sym,
+            &sym_opts,
+            auto_diff,
+            cache_ctx,
+            &mut budgets.output,
+        );
+    }
+
+    let (offset, limit, tail) = resolve_range(spec, defaults, opts);
+    let auto_full_medium = opts.limit.is_none()
+        && opts.offset.is_none()
+        && opts.tail.is_none()
+        && matches!(spec, PathSpec::Plain)
+        && !opts.raw
+        && !opts.metadata_only;
+    let slice = FileSliceOpts {
+        offset,
+        limit,
+        tail,
+        metadata_only: false,
+        raw: opts.raw,
+        since_sha256: effective_since,
+        auto_diff,
+        auto_full_medium,
+    };
+
+    if let Some(snap) = lookup_fresh_snapshot(canon_path, cache_ctx) {
+        return read_file_from_snapshot(
+            path,
+            canon_path,
+            snap,
+            true,
+            slice,
+            cache_ctx,
+            &mut budgets.output,
+        );
+    }
+    read_file_streaming(
+        path,
+        canon_path,
+        slice,
+        defaults.image_opts,
+        cache_ctx,
+        budgets,
+    )
+}
+
+#[cfg(test)]
+pub fn read_one(cwd: &Path, a: &ReadArgs, policy: &Policy) -> Result<ReadEntry> {
+    read_one_with_cache(cwd, a, policy, "", None)
+}
+
+pub fn read_one_with_cache(
+    cwd: &Path,
+    a: &ReadArgs,
+    policy: &Policy,
+    owner: &str,
+    cache: Option<&SnapshotCache>,
+) -> Result<ReadEntry> {
+    let opts = ReadOpts::from_read(a);
+    let (path, spec) = split_path_spec(cwd, &a.path, policy);
+    validate_opts(&opts, &spec)?;
+    let wire_cwd = WireCwd::new(cwd);
+    let cache_ctx = CacheCtx { owner, cache };
+    let mut budgets = ReadBudgets::new(opts.raw);
+
+    let res = policy
+        .check_canonical(&path)
+        .and_then(|canon_path| {
+            dispatch_read(
+                &path,
+                &canon_path,
+                a,
+                &opts,
+                &spec,
+                policy,
+                &wire_cwd,
+                cache_ctx,
+                &mut budgets,
+            )
+        })
+        .map_err(|mut err| {
+            if err.code == Code::NotFound && err.message == "File not found" {
+                err.message = format!(
+                    "File not found: {} (cwd={})",
+                    crate::util::clean_path(&path).display(),
+                    crate::util::clean_path(cwd).display()
+                );
+            }
+            err
+        });
+
+    let mut entry = res?;
+    project_wire_entry(&mut entry, &wire_cwd, &path);
+    Ok(entry)
+}

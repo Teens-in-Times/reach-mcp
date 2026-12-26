@@ -1,6 +1,10 @@
 use super::progress::progress_keepalive_loop;
-use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
 async fn progress_keepalive_stops_on_disconnect_and_notify_error() {

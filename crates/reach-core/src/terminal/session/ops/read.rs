@@ -28,7 +28,7 @@ impl Terminals {
         ct: Option<&CancellationToken>,
     ) -> Result<ReadReceipt> {
         let s = self.get_live_or_expired(owner, id)?;
-        let is_pty = lock_or_recover(&s.record).pty;
+        let is_pty = s.pty;
         let wait_for_len = wait_for.as_deref().map_or(0, str::len);
         let (cursor, since_screen, scrollback) = if is_pty {
             let (prev_screen_end, prev_ver) = {
@@ -129,9 +129,10 @@ impl Terminals {
             let notified = s.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let (pty, state, output_closed) = {
+            let pty = s.pty;
+            let (state, output_closed) = {
                 let rec = lock_or_recover(&s.record);
-                (rec.pty, rec.state, rec.output_closed)
+                (rec.state, rec.output_closed)
             };
             let now_inst = tokio::time::Instant::now();
             let ct_cancelled = ct.is_some_and(CancellationToken::is_cancelled);

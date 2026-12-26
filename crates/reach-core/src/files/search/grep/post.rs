@@ -1,7 +1,7 @@
-use super::super::{MAX_FILE_HASHES, SearchMatch};
 use crate::changes;
+use crate::files::search::{MAX_FILE_HASHES, SearchMatch};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs::File,
     io::Read,
     path::{Path, PathBuf},
@@ -54,58 +54,113 @@ fn join_relative(base: &Path, rel: &Path) -> PathBuf {
     out
 }
 
-pub(super) fn compute_file_hashes(
-    cwd: &Path,
-    root: &Path,
-    kept: &[SearchMatch],
-) -> (BTreeMap<String, String>, Vec<(PathBuf, String)>) {
-    // Lazy SHA-256: compute short hashes ONLY for the final kept unique files (<= 32)
-    // rather than hashing hundreds of discarded matches across parallel worker threads.
-    let root_is_file = root.is_file();
-    let mut file_hashes = BTreeMap::new();
-    let mut observed_hashes = Vec::new();
-    for m in kept {
-        if file_hashes.len() >= MAX_FILE_HASHES {
-            break;
+/// Single-pass post-grep file loader that reads each unique matched file at most once from disk
+/// (`bytes_no_follow_leaf`) and shares the loaded bytes between SHA-256 hashing (`SnapshotCache`
+/// OCC recording) and AST outline extraction (`#[cfg(feature = "ast")]`).
+struct MatchedFileLoader<'a> {
+    cwd: &'a Path,
+    root: &'a Path,
+    root_is_file: bool,
+    cache: HashMap<PathBuf, Option<Vec<u8>>>,
+    #[cfg(feature = "ast")]
+    outlines: HashMap<PathBuf, Option<crate::outline::ParsedOutline>>,
+}
+
+impl<'a> MatchedFileLoader<'a> {
+    fn new(cwd: &'a Path, root: &'a Path) -> Self {
+        Self {
+            cwd,
+            root,
+            root_is_file: root.is_file(),
+            cache: HashMap::new(),
+            #[cfg(feature = "ast")]
+            outlines: HashMap::new(),
         }
-        let raw_key = m.path.to_string_lossy();
-        let key = if raw_key.starts_with(r"\\?\") {
+    }
+
+    fn disk_path(&self, rel: &Path) -> PathBuf {
+        if self.root_is_file {
+            self.root.to_path_buf()
+        } else if rel.is_absolute() {
+            rel.to_path_buf()
+        } else {
+            join_relative(self.cwd, rel)
+        }
+    }
+
+    fn hash_key(rel: &Path) -> String {
+        let raw_key = rel.to_string_lossy();
+        if raw_key.starts_with(r"\\?\") {
             raw_key.into_owned()
         } else {
             raw_key.replace('\\', "/")
-        };
-        if file_hashes.contains_key(&key) {
-            continue;
-        }
-        let disk_path = if root_is_file {
-            root.to_path_buf()
-        } else if m.path.is_absolute() {
-            m.path.clone()
-        } else {
-            join_relative(cwd, &m.path)
-        };
-        if let Ok(Some(bytes)) = changes::bytes_no_follow_leaf(&disk_path) {
-            let full = crate::util::hash(&bytes);
-            file_hashes.insert(key, changes::wire_hash(&full).to_owned());
-            if let Ok(canon) = std::fs::canonicalize(&disk_path) {
-                observed_hashes.push((canon, full));
-            }
         }
     }
-    (file_hashes, observed_hashes)
+
+    fn load_bytes(&mut self, disk_path: &Path) -> Option<&[u8]> {
+        let entry = self
+            .cache
+            .entry(disk_path.to_path_buf())
+            .or_insert_with(|| changes::bytes_no_follow_leaf(disk_path).ok().flatten());
+        entry.as_deref()
+    }
+
+    #[cfg(feature = "ast")]
+    fn enclosing_symbol(&mut self, disk_path: &Path, line: usize) -> Option<String> {
+        use crate::files::search::MAX_SYMBOL_FILE_BYTES;
+        if !self.outlines.contains_key(disk_path) {
+            let parsed = if crate::outline::is_supported_path(disk_path) {
+                self.load_bytes(disk_path).and_then(|bytes| {
+                    if bytes.len() > MAX_SYMBOL_FILE_BYTES {
+                        return None;
+                    }
+                    let text = std::str::from_utf8(bytes).ok()?;
+                    crate::outline::extract(disk_path, text).ok()
+                })
+            } else {
+                None
+            };
+            self.outlines.insert(disk_path.to_path_buf(), parsed);
+        }
+        let parsed = self.outlines.get(disk_path).and_then(Option::as_ref)?;
+        crate::outline::enclosing_symbol_with_span(parsed, line)
+    }
+
+    fn compute_file_hashes(
+        &mut self,
+        kept: &[SearchMatch],
+    ) -> (BTreeMap<String, String>, Vec<(PathBuf, String)>) {
+        // Lazy SHA-256: compute short hashes ONLY for the final kept unique files (<= 32)
+        // rather than hashing hundreds of discarded matches across parallel worker threads.
+        let mut file_hashes = BTreeMap::new();
+        let mut observed_hashes = Vec::new();
+        for m in kept {
+            if file_hashes.len() >= MAX_FILE_HASHES {
+                break;
+            }
+            let key = Self::hash_key(&m.path);
+            if file_hashes.contains_key(&key) {
+                continue;
+            }
+            let disk_path = self.disk_path(&m.path);
+            if let Some(bytes) = self.load_bytes(&disk_path) {
+                let full = crate::util::hash(bytes);
+                file_hashes.insert(key, changes::wire_hash(&full).to_owned());
+                if let Ok(canon) = std::fs::canonicalize(&disk_path) {
+                    observed_hashes.push((canon, full));
+                }
+            }
+        }
+        (file_hashes, observed_hashes)
+    }
 }
 
-pub(super) fn attach_passive_enclosing_symbols(
-    #[cfg_attr(not(feature = "ast"), allow(unused_variables))] cwd: &Path,
-    #[cfg_attr(not(feature = "ast"), allow(unused_variables))] root: &Path,
+fn attach_passive_enclosing_symbols(
+    #[cfg_attr(not(feature = "ast"), allow(unused_variables))] loader: &mut MatchedFileLoader<'_>,
     #[cfg_attr(not(feature = "ast"), allow(unused_variables))] kept: &mut [SearchMatch],
 ) {
     #[cfg(feature = "ast")]
     {
-        use super::super::MAX_SYMBOL_FILE_BYTES;
-        use std::collections::HashMap;
-        let root_is_file = root.is_file();
-        let mut outlines: HashMap<PathBuf, Option<crate::outline::ParsedOutline>> = HashMap::new();
         for m in kept.iter_mut() {
             if m.enclosing_symbol.is_some() {
                 continue;
@@ -113,27 +168,8 @@ pub(super) fn attach_passive_enclosing_symbols(
             let Some(line) = m.line else {
                 continue;
             };
-            let disk_path = if root_is_file {
-                root.to_path_buf()
-            } else if m.path.is_absolute() {
-                m.path.clone()
-            } else {
-                join_relative(cwd, &m.path)
-            };
-            let parsed_opt = outlines.entry(disk_path.clone()).or_insert_with(|| {
-                if !crate::outline::is_supported_path(&disk_path) {
-                    return None;
-                }
-                let bytes = changes::bytes_no_follow_leaf(&disk_path).ok()??;
-                if bytes.len() > MAX_SYMBOL_FILE_BYTES {
-                    return None;
-                }
-                let text = std::str::from_utf8(&bytes).ok()?;
-                crate::outline::extract(&disk_path, text).ok()
-            });
-            if let Some(parsed) = parsed_opt.as_ref() {
-                m.enclosing_symbol = crate::outline::enclosing_symbol_with_span(parsed, line);
-            }
+            let disk_path = loader.disk_path(&m.path);
+            m.enclosing_symbol = loader.enclosing_symbol(&disk_path, line);
         }
         kept.sort_by_key(|m| {
             !m.enclosing_symbol
@@ -141,6 +177,47 @@ pub(super) fn attach_passive_enclosing_symbols(
                 .is_some_and(|s| s.starts_with("def "))
         });
     }
+}
+
+/// Sort collected matches deterministically, apply the global cap and byte budget once,
+/// and run single-pass post-processing (optional passive AST symbols + lazy SHA-256 hashes).
+pub(super) type FinalizedMatches = (
+    Vec<SearchMatch>,
+    bool,
+    BTreeMap<String, String>,
+    Vec<(PathBuf, String)>,
+);
+
+pub(super) fn finalize_matches(
+    cwd: &Path,
+    root: &Path,
+    mut matches: Vec<SearchMatch>,
+    max: usize,
+    final_budget: usize,
+    overflow: bool,
+    allow_passive_symbols: bool,
+) -> FinalizedMatches {
+    // Parallel collection replaces sequential walk order with a deterministic one:
+    // sort, then apply the global cap and byte budget exactly once.
+    matches.sort_unstable_by(|a, b| a.path.cmp(&b.path).then(a.line.cmp(&b.line)));
+    let mut truncated = overflow;
+    let mut budget = final_budget;
+    let mut kept = Vec::with_capacity(matches.len().min(max));
+    for m in matches {
+        let size = match_byte_cost(&m);
+        if kept.len() >= max || (size > budget && !kept.is_empty()) {
+            truncated = true;
+            break;
+        }
+        budget = budget.saturating_sub(size);
+        kept.push(m);
+    }
+    let mut loader = MatchedFileLoader::new(cwd, root);
+    if allow_passive_symbols && kept.len() <= 20 {
+        attach_passive_enclosing_symbols(&mut loader, &mut kept);
+    }
+    let (file_hashes, observed_hashes) = loader.compute_file_hashes(&kept);
+    (kept, truncated, file_hashes, observed_hashes)
 }
 
 #[cfg(all(test, feature = "ast"))]

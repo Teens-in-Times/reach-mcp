@@ -1,9 +1,10 @@
 use super::super::{CachedSnapshot, DiffFile, OutlineFile, ReadEntry, SnapshotCache};
-use super::stream::read_file_from_snapshot;
-use super::{
-    CacheCtx, FileSliceOpts, ReadOpts, batch_image_budget_reached, lookup_fresh_snapshot,
-    meta_stamp, open_file_for_read, validate_since_sha256, verified_non_racy_stamp,
+use super::dispatch::{
+    batch_image_budget_reached, lookup_fresh_snapshot, meta_stamp, open_file_for_read,
+    verified_non_racy_stamp,
 };
+use super::path_spec::{CacheCtx, FileSliceOpts, ReadOpts, validate_since_sha256};
+use super::snapshot_read::read_file_from_snapshot;
 use crate::{
     changes,
     error::{Code, Failure, Result},

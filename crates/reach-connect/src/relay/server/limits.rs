@@ -120,6 +120,52 @@ impl LimitsState {
         self.next_seq = self.next_seq.wrapping_add(1);
         seq
     }
+
+    fn try_acquire(&mut self, ip: IpAddr, now: Instant) -> bool {
+        self.maybe_prune(now);
+        if !self.buckets.contains_key(&ip) && !self.make_room_for_new_ip(now) {
+            return false;
+        }
+
+        let max_conns = self.cfg.max_conns_per_ip.max(1);
+        let rate = self.cfg.conn_rate_per_sec.max(0.1);
+        let burst = self.cfg.conn_burst.max(1.0);
+        let seq = self.bump_seq();
+
+        let bucket = self.buckets.entry(ip).or_insert(IpBucket {
+            active_conns: 0,
+            tokens: burst,
+            last_refill: now,
+            last_seen_seq: seq,
+        });
+
+        let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
+        bucket.tokens = (bucket.tokens + elapsed * rate).min(burst);
+        bucket.last_refill = now;
+        bucket.last_seen_seq = seq;
+
+        if bucket.active_conns >= max_conns || bucket.tokens < 1.0 {
+            return false;
+        }
+
+        bucket.tokens -= 1.0;
+        bucket.active_conns += 1;
+        true
+    }
+
+    fn release(&mut self, ip: IpAddr) {
+        if let Some(bucket) = self.buckets.get_mut(&ip) {
+            bucket.active_conns = bucket.active_conns.saturating_sub(1);
+            if bucket.active_conns == 0 {
+                self.last_full_evict_fail = None;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn set_max_buckets(&mut self, max_buckets: usize) {
+        self.max_buckets = max_buckets.max(1);
+    }
 }
 
 #[derive(Clone)]
@@ -136,16 +182,10 @@ pub struct IpConnPermit {
 
 impl Drop for IpConnPermit {
     fn drop(&mut self) {
-        let mut guard = self
-            .state
+        self.state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(bucket) = guard.buckets.get_mut(&self.ip) {
-            bucket.active_conns = bucket.active_conns.saturating_sub(1);
-            if bucket.active_conns == 0 {
-                guard.last_full_evict_fail = None;
-            }
-        }
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .release(self.ip);
     }
 }
 
@@ -177,7 +217,7 @@ impl RelayLimits {
         self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .max_buckets = max_buckets.max(1);
+            .set_max_buckets(max_buckets);
         self
     }
 
@@ -185,40 +225,12 @@ impl RelayLimits {
     pub fn try_acquire_conn(&self, raw_ip: IpAddr) -> Option<IpConnPermit> {
         let ip = canonicalize_ip(raw_ip);
         let now = Instant::now();
-        let mut guard = self
+        let acquired = self
             .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.maybe_prune(now);
-
-        if !guard.buckets.contains_key(&ip) && !guard.make_room_for_new_ip(now) {
-            return None;
-        }
-
-        let max_conns = guard.cfg.max_conns_per_ip.max(1);
-        let rate = guard.cfg.conn_rate_per_sec.max(0.1);
-        let burst = guard.cfg.conn_burst.max(1.0);
-        let seq = guard.bump_seq();
-
-        let bucket = guard.buckets.entry(ip).or_insert_with(|| IpBucket {
-            active_conns: 0,
-            tokens: burst,
-            last_refill: now,
-            last_seen_seq: seq,
-        });
-
-        let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
-        bucket.tokens = (bucket.tokens + elapsed * rate).min(burst);
-        bucket.last_refill = now;
-        bucket.last_seen_seq = seq;
-
-        if bucket.active_conns >= max_conns || bucket.tokens < 1.0 {
-            return None;
-        }
-
-        bucket.tokens -= 1.0;
-        bucket.active_conns += 1;
-        Some(IpConnPermit {
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .try_acquire(ip, now);
+        acquired.then(|| IpConnPermit {
             ip,
             state: Arc::clone(&self.state),
         })

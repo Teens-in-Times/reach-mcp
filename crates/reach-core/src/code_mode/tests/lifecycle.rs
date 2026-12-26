@@ -1,5 +1,5 @@
 use super::super::*;
-use super::harness::TestEnv;
+use super::harness::{TestEnv, poll_until};
 use crate::Config;
 use crate::ShellKind;
 use crate::auth::Store;
@@ -159,12 +159,7 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
         .cancel_cell(&p, &null_op_cell.cell_id)
         .await
         .unwrap();
-    for _ in 0..120 {
-        if env.hand.jobs.active_count() == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let _ = poll_until(Duration::from_secs(6), || env.hand.jobs.active_count() == 0).await;
     assert_eq!(
         env.hand.jobs.active_count(),
         0,
@@ -192,12 +187,10 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
         dropped.is_err(),
         "expected initial call to time out locally"
     );
-    for _ in 0..40 {
-        if env.hand.code_mode.active_count() == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let _ = poll_until(Duration::from_secs(2), || {
+        env.hand.code_mode.active_count() == 0
+    })
+    .await;
     assert_eq!(
         env.hand.code_mode.active_count(),
         0,
@@ -233,14 +226,10 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
     assert_eq!(faf.status, CellStatus::Yielded);
     // Ensure the fire-and-forget shell tool call actually became inflight before asserting
     // that it is cancelled/reaped as soon as the yielded cell exits.
-    let mut saw_inflight = false;
-    for _ in 0..100 {
-        if env.hand.code_mode.inflight_tool_calls() > 0 {
-            saw_inflight = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let saw_inflight = poll_until(Duration::from_secs(2), || {
+        env.hand.code_mode.inflight_tool_calls() > 0
+    })
+    .await;
     assert!(
         saw_inflight,
         "expected un-awaited tools.sh to register an inflight tool call before cell exit"
@@ -261,12 +250,10 @@ async fn shell_null_op_id_disconnect_fire_and_forget_and_exit_truncation() {
         .unwrap();
     assert_eq!(faf_done.status, CellStatus::Completed);
     assert!(faf_done.render().0.contains("done_without_await"));
-    for _ in 0..50 {
-        if env.hand.code_mode.inflight_tool_calls() == 0 && env.hand.jobs.active_count() == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let _ = poll_until(Duration::from_millis(2500), || {
+        env.hand.code_mode.inflight_tool_calls() == 0 && env.hand.jobs.active_count() == 0
+    })
+    .await;
     assert_eq!(
         env.hand.code_mode.inflight_tool_calls(),
         0,
@@ -747,14 +734,10 @@ async fn v213_finished_cell_cache_releases_runtime_immediately_and_survives_dela
     let cid = yielded.cell_id.clone();
 
     // Wait until the actor parks the finished cell and frees its active slot.
-    let mut freed = false;
-    for _ in 0..60 {
-        if env.hand.code_mode.active_count() == 0 {
-            freed = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let freed = poll_until(Duration::from_secs(2), || {
+        env.hand.code_mode.active_count() == 0
+    })
+    .await;
     assert!(
         freed,
         "finished yielded cell must release active_count immediately without waiting for Wait"
@@ -828,12 +811,10 @@ async fn v213_finished_cell_cache_releases_runtime_immediately_and_survives_dela
         )
         .await
         .unwrap();
-    for _ in 0..60 {
-        if env.hand.code_mode.active_count() == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let _ = poll_until(Duration::from_secs(2), || {
+        env.hand.code_mode.active_count() == 0
+    })
+    .await;
     assert_eq!(env.hand.code_mode.active_count(), 0);
     let cancelled_done = env
         .hand
@@ -885,12 +866,11 @@ async fn v213_finished_cell_cache_releases_runtime_immediately_and_survives_dela
         )
         .await
         .unwrap();
-    for _ in 0..60 {
-        if env.hand.code_mode.active_count() == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
+    let _ = poll_until(Duration::from_secs(2), || {
+        env.hand.code_mode.active_count() == 0
+    })
+    .await;
+    // Intentionally wait past the 60ms finished_cell_ttl_for_test deadline before evict_idle().
     tokio::time::sleep(Duration::from_millis(90)).await;
     env.hand.code_mode.evict_idle();
     let expired = env
@@ -925,12 +905,10 @@ async fn v213_finished_cell_cache_releases_runtime_immediately_and_survives_dela
         .await
         .unwrap();
     assert_eq!(y_timeout.status, CellStatus::Yielded);
-    for _ in 0..60 {
-        if short_env.hand.code_mode.active_count() == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let _ = poll_until(Duration::from_secs(2), || {
+        short_env.hand.code_mode.active_count() == 0
+    })
+    .await;
     assert_eq!(short_env.hand.code_mode.active_count(), 0);
     let timed_out = short_env
         .hand

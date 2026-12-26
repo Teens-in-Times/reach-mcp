@@ -201,6 +201,23 @@ async fn tls_roundtrip(
     Ok((reply, server_spki))
 }
 
+async fn poll_until<F, Fut>(timeout: Duration, interval: Duration, mut check: F) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if check().await {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(interval).await;
+    }
+}
+
 #[tokio::test]
 async fn tls_direct_end_to_end_tls13_ipv4_and_ipv6_and_zero_rtt_disabled() {
     let tmp = TempDirGuard::new("e2e");
@@ -403,17 +420,17 @@ async fn certificate_hot_reload_survives_half_write_and_switches_atomically() {
     std::fs::write(&key_path, &leaf_v2.key_pem).unwrap();
 
     // Poll until new connections receive leaf_v2
-    let mut switched = false;
-    for _ in 0..40 {
-        let (_, spki_now) = tls_roundtrip(listen_addr, Arc::clone(&client_cfg), b"v2")
-            .await
-            .expect("handshake during switch");
-        if spki_now == Some(leaf_v2.spki_sha256) {
-            switched = true;
-            break;
+    let switched = poll_until(Duration::from_secs(5), Duration::from_millis(10), || {
+        let client_cfg = Arc::clone(&client_cfg);
+        let expected_spki = leaf_v2.spki_sha256;
+        async move {
+            let (_, spki_now) = tls_roundtrip(listen_addr, client_cfg, b"v2")
+                .await
+                .expect("handshake during switch");
+            spki_now == Some(expected_spki)
         }
-        tokio::time::sleep(Duration::from_millis(30)).await;
-    }
+    })
+    .await;
     assert!(switched, "reloader must switch to v2 cert automatically");
 
     // Verify CertStore direct reload_if_changed returns Unchanged once converged
