@@ -5,6 +5,7 @@
 mod collection;
 mod render;
 mod sections;
+mod spill_query;
 
 use crate::code_mode::{
     common::{MAX_CELL_TEXT_BYTES, OutputItem},
@@ -16,6 +17,7 @@ pub(crate) use collection::BoundedOutput;
 #[cfg(test)]
 pub(crate) use render::drain_budgeted;
 pub(crate) use render::{render_collected, truncate_head_tail};
+pub(crate) use spill_query::{SpillQueryOpts, query_stored_raw};
 
 pub(crate) const MAX_OUTPUT_BYTES: usize = MAX_CELL_TEXT_BYTES;
 pub(crate) const MAX_SERVER_DIAGNOSTIC_BYTES: usize = 64 * 1024;

@@ -173,7 +173,7 @@ pub struct ExecArgs {
     #[serde(default)]
     pub cwd: Option<PathBuf>,
     /// Yield ms (15000, max 300000).
-    #[serde(default, alias = "yield_time_ms")]
+    #[serde(default, alias = "yield_time_ms", alias = "timeout_ms")]
     pub yield_ms: Option<u64>,
     /// Max tokens.
     #[serde(default)]
@@ -197,7 +197,16 @@ pub struct WaitArgs {
     pub include_closed: bool,
 }
 
-pub use crate::results::{CellStatus, CellSummary};
+pub use crate::results::CellStatus;
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CellSummary {
+    pub id: String,
+    pub status: CellStatus,
+    pub wall_time_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_summary: Option<String>,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CellOutput {

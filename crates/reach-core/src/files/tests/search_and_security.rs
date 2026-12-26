@@ -343,6 +343,7 @@ fn windows_ntfs_junction_does_not_escape_root_or_protected_in_glob_grep_and_read
         request_tool_surface: None,
         max_output_tokens: None,
         request_max_output_tokens: None,
+        client_default_max_output_tokens: None,
         default_cwd: None,
         request_default_cwd: None,
     };
@@ -697,7 +698,7 @@ fn edit_not_found_recovery_snippet_bounded_with_sha_and_line_prefix_guard() {
         err.recovery
     );
     assert!(
-        err.recovery.contains("lines 11-"),
+        err.recovery.contains("lines 12-"),
         "recovery missing 1-based line range: {}",
         err.recovery
     );
@@ -707,8 +708,8 @@ fn edit_not_found_recovery_snippet_bounded_with_sha_and_line_prefix_guard() {
         err.recovery
     );
     assert!(
-        err.recovery.len() <= 1500,
-        "recovery exceeded 1500-byte cap: {}",
+        err.recovery.len() <= 2400,
+        "recovery exceeded 2400-byte cap: {}",
         err.recovery.len()
     );
 

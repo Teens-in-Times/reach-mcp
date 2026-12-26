@@ -64,16 +64,19 @@ pub(super) fn normalize_aliases(
             &[
                 ("pattern", &["query", "regex"]),
                 ("cwd", &["dir"]),
-                ("glob", &["include"]),
+                ("glob", &["include", "file_glob", "file_pattern"]),
+                ("fixed_strings", &["literal"]),
             ],
             None,
             stats,
         )?,
         OperationKind::Shell => {
+            normalize_shell_timeout_ms(map, stats)?;
             if map
                 .get("timeout_s")
                 .or_else(|| map.get("timeout_seconds"))
                 .or_else(|| map.get("timeout"))
+                .or_else(|| map.get("wait_seconds"))
                 .is_some_and(|v| is_number_gt(v, 86_400))
             {
                 return Err(Failure::invalid(
@@ -84,7 +87,7 @@ pub(super) fn normalize_aliases(
                 map,
                 &[
                     ("command", &["cmd"]),
-                    ("timeout_s", &["timeout_seconds", "timeout"]),
+                    ("timeout_s", &["timeout_seconds", "timeout", "wait_seconds"]),
                 ],
                 None,
                 stats,
@@ -216,6 +219,47 @@ fn apply_aliases(
             stats.alias_rewrites += 1;
         }
     }
+    Ok(())
+}
+
+fn normalize_shell_timeout_ms(
+    map: &mut Map<String, Value>,
+    stats: &mut NormalizeStats,
+) -> Result<()> {
+    let ms_keys: Vec<&str> = ["timeout_ms", "wait_ms"]
+        .into_iter()
+        .filter(|k| map.contains_key(*k))
+        .collect();
+    if ms_keys.is_empty() {
+        return Ok(());
+    }
+    if ms_keys.len() > 1 {
+        return Err(Failure::invalid(
+            "Conflicting arguments: provide either `timeout_ms` or `wait_ms`, not both.",
+        ));
+    }
+    let ms_key = ms_keys[0];
+    for sec_key in ["timeout_s", "timeout_seconds", "timeout", "wait_seconds"] {
+        if map.contains_key(sec_key) {
+            return Err(Failure::invalid(format!(
+                "Conflicting arguments: both `{sec_key}` and `{ms_key}` were provided."
+            )));
+        }
+    }
+    let Some(ms) = map.get(ms_key).and_then(Value::as_u64).filter(|&n| n >= 1) else {
+        return Err(Failure::invalid(format!(
+            "`{ms_key}` must be a positive integer in milliseconds (1..=86400000)."
+        )));
+    };
+    if ms > 86_400_000 {
+        return Err(Failure::invalid(format!(
+            "`{ms_key}` exceeds the maximum of 86400000 ms (86400 seconds)."
+        )));
+    }
+    map.remove(ms_key);
+    let secs = ms.div_ceil(1000).clamp(1, 86_400);
+    map.insert("timeout_s".to_owned(), Value::from(secs));
+    stats.alias_rewrites += 1;
     Ok(())
 }
 

@@ -1,9 +1,9 @@
 //! Section-aware fair budgeting and Manifest TOC spill for `=== <key> ===` plain-object outputs.
 use super::{floor_char_boundary, render::truncate_head_tail};
 
-struct Section<'a> {
-    name: &'a str,
-    body: &'a str,
+pub(super) struct Section<'a> {
+    pub(super) name: &'a str,
+    pub(super) body: &'a str,
     orig_bytes: usize,
     orig_lines: usize,
 }
@@ -28,27 +28,41 @@ fn format_compact_bytes(bytes: usize) -> String {
     }
 }
 
+const MAX_SECTION_KEY_BYTES: usize = 80;
+
 fn parse_header_name(line: &str) -> Option<&str> {
     let trimmed = line.strip_suffix('\r').unwrap_or(line);
     let inner = trimmed.strip_prefix("=== ")?.strip_suffix(" ===")?;
-    (!inner.is_empty()).then_some(inner)
+    (!inner.is_empty() && inner.len() <= MAX_SECTION_KEY_BYTES && !inner.contains("==="))
+        .then_some(inner)
 }
 
-/// Parse `=== <key> ===` top-level sections. Requires at least 2 sections and only optional
-/// whitespace before the first section header (to avoid misparsing arbitrary logs).
-fn parse_sections(s: &str) -> Option<Vec<Section<'_>>> {
+/// Parse `=== <key> ===` top-level sections. Requires at least `min_sections` sections, only
+/// optional whitespace before the first header, and a blank-line separator (`\n\n` / `\r\n\r\n`)
+/// immediately before every subsequent header (matching `04_async.js` section joining).
+pub(super) fn parse_sections_with_min(s: &str, min_sections: usize) -> Option<Vec<Section<'_>>> {
     let mut headers: Vec<(&str, usize, usize)> = Vec::new();
     let mut offset = 0usize;
+    let mut prev_line_blank = false;
     for raw_line in s.split_inclusive('\n') {
         let line_no_nl = raw_line.strip_suffix('\n').unwrap_or(raw_line);
-        if let Some(name) = parse_header_name(line_no_nl) {
+        let line_no_cr = line_no_nl.strip_suffix('\r').unwrap_or(line_no_nl);
+        let is_header = if headers.is_empty() || prev_line_blank {
+            parse_header_name(line_no_nl)
+        } else {
+            None
+        };
+        if let Some(name) = is_header {
             headers.push((name, offset, offset + raw_line.len()));
-        } else if headers.is_empty() && !line_no_nl.trim().is_empty() {
+            prev_line_blank = false;
+        } else if headers.is_empty() && !line_no_cr.trim().is_empty() {
             return None;
+        } else {
+            prev_line_blank = line_no_cr.is_empty();
         }
         offset += raw_line.len();
     }
-    if headers.len() < 2 {
+    if headers.len() < min_sections {
         return None;
     }
     let mut out = Vec::with_capacity(headers.len());
@@ -86,7 +100,7 @@ pub(super) fn budget_sections(
     max_bytes: usize,
     spill_key: Option<&str>,
 ) -> Option<String> {
-    let sections = parse_sections(s)?;
+    let sections = parse_sections_with_min(s, 2)?;
     let n = sections.len();
 
     let mut manifest = format!("[sections ({n}): ");
@@ -105,7 +119,7 @@ pub(super) fn budget_sections(
         Some(k) => {
             manifest.push_str(" | full in load(\"");
             manifest.push_str(k);
-            manifest.push_str("\")]\n");
+            manifest.push_str("\", {section, grep})]\n");
         }
         None => manifest.push_str(" | budgeted to fit output limit]\n"),
     }
@@ -232,7 +246,7 @@ mod tests {
         assert!(out.starts_with("[sections (3): smallA ("));
         assert!(out.contains("hugeB ("));
         assert!(out.contains("smallC ("));
-        assert!(out.contains("load(\"_out_1\")"));
+        assert!(out.contains("load(\"_out_1\", {section, grep})"));
         assert!(out.contains("=== smallA ===\nline1\nline2"));
         assert!(out.contains("=== smallC ===\nok: true"));
         assert!(out.contains("=== hugeB ===\n"));

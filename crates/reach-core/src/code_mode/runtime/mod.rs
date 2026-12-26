@@ -65,6 +65,7 @@ macro_rules! v8_cb {
 }
 
 mod globals;
+mod load_opts;
 mod values;
 
 use globals::{

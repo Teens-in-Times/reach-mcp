@@ -25,6 +25,7 @@ fn test_principal(dir: &Path) -> Principal {
         request_tool_surface: None,
         max_output_tokens: None,
         request_max_output_tokens: None,
+        client_default_max_output_tokens: None,
     }
 }
 
@@ -113,28 +114,28 @@ fn v2_static_prompt_byte_budgets_and_outer_surface() {
     println!("UNIFIED_TOTAL_BYTES={unified_total}");
     println!("SPLIT_TOTAL_BYTES={split_total}");
     assert!(
-        unified_total <= 7200,
-        "Unified static prompt {unified_total} B exceeds 7200 B budget"
+        unified_total <= 6800,
+        "Unified static prompt {unified_total} B exceeds 6800 B budget"
     );
     assert!(
-        split_total <= 8200,
-        "Split static prompt {split_total} B exceeds 8200 B budget"
+        split_total <= 7800,
+        "Split static prompt {split_total} B exceeds 7800 B budget"
     );
 
     // Anti-mistake prompt anchors & zero `any` on proc_* declarations.
     let exec_desc = unified[0].description.as_deref().unwrap();
     for anchor in [
-        "no Node/fs/Buffer/process/import",
+        "Buffer/TextEncoder; no fs/process/import",
         "tools.* return typed objects",
-        "top-level return",
+        "top-level await/return",
         "Promise.all",
         "outline",
         "diff:true",
         "shell(",
         "proc_open(",
-        "INPUTS[k]",
-        "backtick",
-        "${}",
+        "inputs->INPUTS[k]",
+        ".raw_text",
+        r#"load("_out_N""#,
         "pty:false",
         "pty:true",
         "ProcScreen",
@@ -630,6 +631,7 @@ async fn v2_read_diff_after_edit_uses_prev_sha256_and_isolates_principals() {
         request_tool_surface: None,
         max_output_tokens: None,
         request_max_output_tokens: None,
+        client_default_max_output_tokens: None,
     };
 
     let target = dir.path().join("history.txt");

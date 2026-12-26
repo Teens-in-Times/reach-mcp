@@ -58,11 +58,12 @@ pub(super) fn compute_file_hashes(
     cwd: &Path,
     root: &Path,
     kept: &[SearchMatch],
-) -> BTreeMap<String, String> {
+) -> (BTreeMap<String, String>, Vec<(PathBuf, String)>) {
     // Lazy SHA-256: compute short hashes ONLY for the final kept unique files (<= 32)
     // rather than hashing hundreds of discarded matches across parallel worker threads.
     let root_is_file = root.is_file();
     let mut file_hashes = BTreeMap::new();
+    let mut observed_hashes = Vec::new();
     for m in kept {
         if file_hashes.len() >= MAX_FILE_HASHES {
             break;
@@ -86,9 +87,12 @@ pub(super) fn compute_file_hashes(
         if let Ok(Some(bytes)) = changes::bytes_no_follow_leaf(&disk_path) {
             let full = crate::util::hash(&bytes);
             file_hashes.insert(key, changes::wire_hash(&full).to_owned());
+            if let Ok(canon) = std::fs::canonicalize(&disk_path) {
+                observed_hashes.push((canon, full));
+            }
         }
     }
-    file_hashes
+    (file_hashes, observed_hashes)
 }
 
 pub(super) fn attach_passive_enclosing_symbols(

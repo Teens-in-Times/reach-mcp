@@ -456,6 +456,7 @@ mod tests {
             truncated: false,
             skipped: 0,
             notice: None,
+            observed_hashes: Vec::new(),
         };
         assert_eq!(
             files::render_grep(&res_none),
@@ -490,6 +491,7 @@ mod tests {
             truncated: false,
             skipped: 0,
             notice: None,
+            observed_hashes: Vec::new(),
         };
         let rendered = files::render_grep(&res_sym);
         assert!(

@@ -240,7 +240,14 @@ pub(super) fn read_file_from_snapshot(
         }
     }
 
-    let sliced = slice_snapshot_lines(path, &snap, body_text, slice, *budget)?;
+    let mut effective_slice = slice;
+    if effective_slice.auto_full_medium
+        && total_lines <= super::AUTO_FULL_MAX_LINES
+        && total_bytes <= super::AUTO_FULL_MAX_BYTES
+    {
+        effective_slice.limit = effective_slice.limit.max(total_lines);
+    }
+    let sliced = slice_snapshot_lines(path, &snap, body_text, effective_slice, *budget)?;
 
     if let Some(prefix) = slice.since_sha256 {
         let full_len: usize = sliced.lines.iter().map(|l| l.len() + 1).sum();

@@ -231,18 +231,22 @@ impl CodeMode {
     }
 
     /// List yielded cells owned by `credential_id` for `Wait({})` (active-only unless `include_closed`).
-    pub fn list_cells(&self, owner: &str, include_closed: bool) -> Vec<CellSummary> {
+    pub fn list_cells(
+        &self,
+        owner: &str,
+        include_closed: bool,
+    ) -> Vec<crate::results::CellSummary> {
         let mut map = lock_or_recover(&self.cells);
         map.retain(|_, h| !h.req_tx.is_closed());
         let mut seen = std::collections::HashSet::new();
-        let mut out: Vec<CellSummary> = map
+        let mut out: Vec<crate::results::CellSummary> = map
             .iter()
             .filter(|(_, h)| {
                 h.owner == owner && (include_closed || h.status() == CellStatus::Yielded)
             })
             .map(|(id, h)| {
                 seen.insert(id.clone());
-                CellSummary {
+                crate::results::CellSummary {
                     id: id.clone(),
                     status: h.status(),
                     wall_time_ms: h.started_at.elapsed().as_millis() as u64,
@@ -254,7 +258,11 @@ impl CodeMode {
             let closed = lock_or_recover(&self.recent_closed);
             for (c_owner, summary) in closed.iter().rev() {
                 if c_owner == owner && !seen.contains(&summary.id) {
-                    out.push(summary.clone());
+                    out.push(crate::results::CellSummary {
+                        id: summary.id.clone(),
+                        status: summary.status,
+                        wall_time_ms: summary.wall_time_ms,
+                    });
                 }
             }
         }
@@ -579,7 +587,40 @@ impl CodeMode {
                 return Ok(out);
             }
         }
-        self.consume_finished_cell(principal, cell_id, max_tokens)
+        match self.consume_finished_cell(principal, cell_id, max_tokens) {
+            Ok(out) => return Ok(out),
+            Err(e) if e.code == Code::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        self.lookup_recent_closed(principal, cell_id)
+            .ok_or_else(|| cell_missing(cell_id))
+    }
+
+    fn lookup_recent_closed(&self, principal: &Principal, cell_id: &str) -> Option<CellOutput> {
+        let closed = lock_or_recover(&self.recent_closed);
+        closed
+            .iter()
+            .rev()
+            .find(|(owner, s)| owner == &principal.credential_id && s.id == cell_id)
+            .map(|(_, summary)| {
+                let text = match summary.error_summary.as_deref() {
+                    Some(err_s) => {
+                        format!("Output was already consumed or expired (last error: {err_s}).")
+                    }
+                    None => "Output was already consumed or expired from the retention buffer."
+                        .to_string(),
+                };
+                CellOutput {
+                    cell_id: summary.id.clone(),
+                    status: summary.status,
+                    wall_time_ms: summary.wall_time_ms,
+                    items: vec![common::OutputItem::Text { text }],
+                    error: None,
+                    truncated: false,
+                    already_finished: true,
+                    live_tail: None,
+                }
+            })
     }
 
     /// Terminate an active yielded cell and cancel its pending nested tasks, strictly verifying
@@ -599,33 +640,16 @@ impl CodeMode {
                 return Ok(out);
             }
         }
-        if let Ok(mut out) = self.consume_finished_cell(principal, cell_id, max_tokens) {
-            out.already_finished = true;
-            return Ok(out);
+        match self.consume_finished_cell(principal, cell_id, max_tokens) {
+            Ok(mut out) => {
+                out.already_finished = true;
+                return Ok(out);
+            }
+            Err(e) if e.code == Code::NotFound => {}
+            Err(e) => return Err(e),
         }
-        let closed = lock_or_recover(&self.recent_closed);
-        if let Some((_, summary)) = closed
-            .iter()
-            .rev()
-            .find(|(owner, s)| owner == &principal.credential_id && s.id == cell_id)
-        {
-            return Ok(CellOutput {
-                cell_id: summary.id.clone(),
-                status: summary.status,
-                wall_time_ms: summary.wall_time_ms,
-                items: vec![common::OutputItem::Text {
-                    text: format!(
-                        "Cell {} already finished (already_finished: true, status: {:?}).",
-                        summary.id, summary.status
-                    ),
-                }],
-                error: None,
-                truncated: false,
-                already_finished: true,
-                live_tail: None,
-            });
-        }
-        Err(cell_missing(cell_id))
+        self.lookup_recent_closed(principal, cell_id)
+            .ok_or_else(|| cell_missing(cell_id))
     }
 
     pub(super) fn is_read_only_op(&self, op_name: &str) -> bool {

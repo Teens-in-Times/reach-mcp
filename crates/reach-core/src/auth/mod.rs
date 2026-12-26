@@ -106,6 +106,7 @@ impl Credential {
             request_tool_surface: None,
             max_output_tokens: self.max_output_tokens,
             request_max_output_tokens: None,
+            client_default_max_output_tokens: None,
         }
     }
 }
@@ -132,6 +133,7 @@ pub struct Principal {
     pub request_tool_surface: Option<crate::types::ToolSurface>,
     pub max_output_tokens: Option<usize>,
     pub request_max_output_tokens: Option<usize>,
+    pub client_default_max_output_tokens: Option<usize>,
 }
 
 impl Principal {
@@ -145,16 +147,30 @@ impl Principal {
         kind.allows_scopes(&self.scopes)
     }
 
-    /// True when the principal has no mutating, shell, terminal, or recovery scopes.
-    /// Resolve effective default `max_output_tokens`: request override capped by credential cap
-    /// (when set), falling back to credential cap or `server_default`, clamped to global bounds.
+    /// Resolve effective default `max_output_tokens` across the 4-layer override chain,
+    /// clamped to `MIN_MAX_OUTPUT_TOKENS..=MAX_MAX_OUTPUT_TOKENS`:
+    /// 1. Per-request override (`request_max_output_tokens`), capped by credential cap if set.
+    /// 2. Credential cap (`max_output_tokens`).
+    /// 3. Explicit server default (`server_default != DEFAULT_MAX_OUTPUT_TOKENS`).
+    /// 4. Host-profile default (`client_default_max_output_tokens`), applied only when
+    ///    `server_default == DEFAULT_MAX_OUTPUT_TOKENS` and no credential/request override is set,
+    ///    otherwise falling back to `server_default`.
     pub fn effective_max_output_tokens(&self, server_default: usize) -> usize {
-        use crate::types::{MAX_MAX_OUTPUT_TOKENS, MIN_MAX_OUTPUT_TOKENS};
+        use crate::types::{
+            DEFAULT_MAX_OUTPUT_TOKENS, MAX_MAX_OUTPUT_TOKENS, MIN_MAX_OUTPUT_TOKENS,
+        };
         let raw = match (self.request_max_output_tokens, self.max_output_tokens) {
             (Some(req), Some(cap)) => req.min(cap),
             (Some(req), None) => req,
             (None, Some(cap)) => cap,
-            (None, None) => server_default,
+            (None, None) => {
+                if server_default != DEFAULT_MAX_OUTPUT_TOKENS {
+                    server_default
+                } else {
+                    self.client_default_max_output_tokens
+                        .unwrap_or(server_default)
+                }
+            }
         };
         raw.clamp(MIN_MAX_OUTPUT_TOKENS, MAX_MAX_OUTPUT_TOKENS)
     }
@@ -192,6 +208,7 @@ impl Principal {
             request_tool_surface: None,
             max_output_tokens: None,
             request_max_output_tokens: None,
+            client_default_max_output_tokens: None,
         }
     }
 }

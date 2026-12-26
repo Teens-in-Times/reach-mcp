@@ -41,9 +41,10 @@ fn project_wire_files(
     cwd: Option<&std::path::Path>,
 ) -> (Vec<WireFileReceipt>, Option<String>, Option<Outcome>) {
     let wire_cwd = cwd.map(WireCwd::new);
+    let single_file = files.len() == 1;
     let projected: Vec<WireFileReceipt> = files
         .iter()
-        .map(|f| WireFileReceipt::from_internal(f, wire_cwd.as_ref()))
+        .map(|f| WireFileReceipt::from_internal(f, wire_cwd.as_ref(), single_file))
         .collect();
     let sha256 = (projected.len() == 1)
         .then(|| projected[0].sha256.clone())
@@ -73,11 +74,13 @@ pub struct WireFileReceipt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edit_spans: Option<Vec<crate::changes::EditSpan>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub seam_preview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<Failure>,
 }
 
 impl WireFileReceipt {
-    fn from_internal(f: &FileReceipt, cwd: Option<&WireCwd>) -> Self {
+    fn from_internal(f: &FileReceipt, cwd: Option<&WireCwd>, include_seam: bool) -> Self {
         let path = match cwd {
             Some(c) => crate::files::wire_path_pre(c, &f.path),
             None => crate::util::clean_path(&f.path),
@@ -92,6 +95,11 @@ impl WireFileReceipt {
             total_lines: f.total_lines,
             line_delta: f.line_delta,
             edit_spans: f.edit_spans.clone(),
+            seam_preview: if include_seam {
+                f.seam_preview.clone()
+            } else {
+                None
+            },
             error: f.error.clone(),
         }
     }

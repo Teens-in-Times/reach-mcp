@@ -12,6 +12,7 @@ const MODULE_FILES = [
   "02_inputs.js",
   "03_format.js",
   "03_tools.js",
+  "03_ergonomics.js",
   "04_async.js",
   "05_base64.js",
 ];
@@ -1014,18 +1015,30 @@ test("emitReturnValue auto-emits images for single/multi/mixed returns, caps at 
     assert.equal(emittedText.length, 1);
   }
 
-  // 7. Explicit text(img) does NOT trigger emitImage (keeps pure text semantics)
+  // 7. v0.4.3: Explicit text() suppresses plain-text return values, but does NOT swallow returned media!
   {
     const { context, exports, emittedText, emittedImages } = createSandbox({
       tools: { async read() { return makeImg("explicit.png", "AAAA"); } },
     });
     exports.wrapTools([]);
     const img = await context.tools.read("explicit.png");
-    context.text(img);
+    context.text("caption");
     exports.emitReturnValue(img);
-    assert.equal(emittedImages.length, 0);
-    assert.equal(emittedText.length, 1);
-    assert.equal(emittedText[0], "explicit.png [image image/png 10x10 42B 0123456789abcdef]");
+    assert.equal(emittedImages.length, 1);
+    assert.equal(emittedText.length, 2);
+    assert.equal(emittedText[0], "caption");
+    assert.match(emittedText[1], /explicit\.png \[image /);
+  }
+  // 7b. Explicit image(img) marks explicitMediaCalled so returning img afterward does NOT duplicate it
+  {
+    const { context, exports, emittedImages } = createSandbox({
+      tools: { async read() { return makeImg("explicit.png", "AAAA"); } },
+    });
+    exports.wrapTools([]);
+    const img = await context.tools.read("explicit.png");
+    context.image(img);
+    exports.emitReturnValue(img);
+    assert.equal(emittedImages.length, 1);
   }
 
   // 8. Prototype pollution immunity including sparse array holes
@@ -1447,4 +1460,282 @@ test("v0.4.2 Buffer shim handles lone surrogates and invalid UTF-8 sequences cle
   assert.equal(res.badUtf8.endsWith("A"), true);
   assert.equal(res.badUtf8.includes("\ufffd"), true);
   assert.equal(res.emojiBack, "🚀ok");
+});
+
+test("v0.4.3 positional+opts overloads, read.raw_text/json, shell.ok/output, TextEncoder/Decoder, Buffer.alloc, and info()", async () => {
+  const calls = [];
+  const { context, exports } = createSandbox({
+    tools: {
+      read: async (arg) => {
+        calls.push(["read", arg]);
+        if (arg.path === "long.txt") {
+          return { path: "long.txt", text: "1: abc...", long_lines_truncated: true };
+        }
+        if (arg.path === "trunc.json") {
+          return { path: "trunc.json", text: '1: {"a":', truncated: true };
+        }
+        if (arg.path === "off.txt") {
+          return { path: "off.txt", text: "10: alpha\n11: beta\n" };
+        }
+        if (arg.raw) {
+          return { path: arg.path, text: '{"k": 42}' };
+        }
+        return { path: arg.path, text: '1: {\n2:   "k": 42\n3: }\n' };
+      },
+      glob: async (arg) => {
+        calls.push(["glob", arg]);
+        return { root: ".", matches: [], skipped: 0 };
+      },
+      grep: async (arg) => {
+        calls.push(["grep", arg]);
+        return { root: ".", matches: [], skipped: 0 };
+      },
+      shell: async (arg) => {
+        calls.push(["shell", arg]);
+        return { exit_code: arg.command === "fail" ? 1 : 0, stdout: "out\n", stderr: "err" };
+      },
+      write: async (arg) => {
+        calls.push(["write", arg]);
+        return { status: "completed", outcome: "applied" };
+      },
+      edit: async (arg) => {
+        calls.push(["edit", arg]);
+        return { status: "completed", outcome: "applied" };
+      },
+      delete: async (arg) => {
+        calls.push(["delete", arg]);
+        return { status: "completed", outcome: "applied" };
+      },
+      proc_open: async (arg) => {
+        calls.push(["proc_open", arg]);
+        return { id: "p_1", state: "running" };
+      },
+      proc_read: async (arg) => {
+        calls.push(["proc_read", arg]);
+        return { id: "p_1", state: "running" };
+      },
+      proc_send: async (arg) => {
+        calls.push(["proc_send", arg]);
+        return { id: "p_1" };
+      },
+      info: async () => {
+        calls.push(["info", undefined]);
+        return { server: "reach-mcp", version: "0.4.3" };
+      },
+    },
+  });
+  exports.wrapTools([]);
+
+  await context.tools.shell("echo hi", { timeout_s: 5, quiet: true });
+  await context.tools.glob("*.rs", "src");
+  await context.tools.grep("fn main", "src", { context: 2 });
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(calls.find((c) => c[0] === "glob")[1])),
+    { pattern: "*.rs", path: "src" },
+  );
+  await context.tools.grep("fn main", { fixed_strings: true });
+  await context.tools.write("a.txt", "hello", { append: true });
+  await context.tools.edit("a.txt", "old", "new", { replace_all: true });
+  await context.tools.edit("a.txt", [{ old_string: "a", new_string: "b" }], { preview: true });
+  await context.tools.delete("a.txt", { if_exists: true });
+  await context.tools.proc_open("bash", { pty: true });
+  await context.tools.proc_read("p_1", { wait_ms: 500 });
+  await context.tools.proc_send("p_1", "ls\n", { wait_ms: 200 });
+  const infoRes = await context.info();
+  assert.equal(infoRes.version, "0.4.3");
+
+  assert.throws(() => context.tools.shell("echo hi", 123), /options argument must be a plain object/);
+  assert.throws(() => context.tools.grep("pat", ["bad"]), /options argument must be a plain object/);
+
+  const r1 = await context.tools.read("cfg.json");
+  assert.equal(Object.keys(r1).includes("raw_text"), false);
+  assert.equal(Object.keys(r1).includes("json"), false);
+  assert.equal(JSON.stringify(r1.json()), '{"k":42}');
+  assert.equal(r1.raw_text, '{\n  "k": 42\n}\n');
+
+  const rOff = await context.tools.read("off.txt", { offset: 10 });
+  assert.equal(rOff.raw_text, "alpha\nbeta\n");
+
+  const rLong = await context.tools.read("long.txt");
+  assert.throws(() => rLong.raw_text, /long lines/);
+
+  const rTrunc = await context.tools.read("trunc.json");
+  assert.throws(() => rTrunc.json(), /raw: true/);
+
+  const shOk = await context.tools.shell("ok");
+  assert.equal(Object.keys(shOk).includes("ok"), false);
+  assert.equal(Object.keys(shOk).includes("output"), false);
+  assert.equal(shOk.ok, true);
+  assert.equal(shOk.output, "out\nerr");
+  const shFail = await context.tools.shell("fail");
+  assert.equal(shFail.ok, false);
+
+  const enc = new context.TextEncoder();
+  assert.equal(enc.encoding, "utf-8");
+  const bytes = enc.encode("你好, Reach!");
+  const dec = new context.TextDecoder("utf-8");
+  assert.equal(dec.decode(bytes), "你好, Reach!");
+  const buf = context.Buffer.alloc(4, 0x41);
+  assert.equal(buf.toString("utf8"), "AAAA");
+  const zeroed = context.Buffer.allocUnsafe(8);
+  assert.deepEqual(Array.from(zeroed), [0, 0, 0, 0, 0, 0, 0, 0]);
+  assert.throws(() => context.Buffer.alloc(-1), /RangeError|non-negative|integer/i);
+
+  // Deep media scan (depth 4) + console.log does not swallow returned media
+  const sb2 = createSandbox();
+  const deepMedia = vm.runInContext(
+    '({ a: { b: { c: { img: { path: "deep.png", mime_type: "image/png", bytes: 4, sha256: "a".repeat(64), data: "AAAA" } } } } })',
+    sb2.context,
+  );
+  sb2.context.console.log("log line");
+  sb2.exports.emitReturnValue(deepMedia);
+  assert.equal(sb2.emittedImages.length, 1);
+  assert.equal(sb2.emittedText[0], "log line");
+  assert.match(sb2.emittedText[1], /deep\.png \[image /);
+});
+
+test("Workstream B regressions: tail+offset raw_text, json() hijack immunity, TextEncoder/Decoder, getter spoofing, plain opts & first-arg guards", async () => {
+  const calls = [];
+  const { context, exports } = createSandbox({
+    tools: {
+      read: async (arg) => {
+        calls.push(["read", arg]);
+        if (arg.tail) {
+          return { path: arg.path, text: "98: x\n99: y\n100: z\n" };
+        }
+        return { path: arg.path, text: '1: {"ok": true}\n' };
+      },
+      glob: async () => ({ root: ".", matches: [], skipped: 0 }),
+      grep: async () => ({ root: ".", matches: [], skipped: 0 }),
+      shell: async () => ({ exit_code: 0, stdout: "", stderr: "" }),
+      delete: async () => ({ status: "completed" }),
+      rename: async () => ({ status: "completed" }),
+      write: async () => ({ status: "completed" }),
+      edit: async () => ({ status: "completed" }),
+      proc_open: async () => ({ id: "p_1" }),
+      proc_read: async () => ({ id: "p_1" }),
+      proc_send: async () => ({ id: "p_1" }),
+      info: async (arg) => {
+        calls.push(["info", arg]);
+        return { ok: true, arg };
+      },
+    },
+  });
+  exports.wrapTools([]);
+
+  // 1. tail + offset still strips actual line numbers from first line
+  const rTail = await context.tools.read("a.txt", { tail: true, offset: 10 });
+  assert.equal(rTail.raw_text, "x\ny\nz\n");
+
+  // 2. delete res.raw_text + Object.prototype.raw_text hijack cannot affect res.json()
+  const rJson = await context.tools.read("cfg.json");
+  vm.runInContext('Object.prototype.raw_text = \'{"hijacked": true}\';', context);
+  try {
+    delete rJson.raw_text;
+    assert.deepEqual(JSON.parse(JSON.stringify(rJson.json())), { ok: true });
+  } finally {
+    vm.runInContext("delete Object.prototype.raw_text;", context);
+  }
+
+  // 3. Global info(...args) forwards arguments
+  const infoRes = await context.info({ detail: true });
+  assert.equal(infoRes.ok, true);
+  assert.deepEqual(JSON.parse(JSON.stringify(infoRes.arg)), { detail: true });
+
+  // 4. mergePositionalOpts rejects non-plain objects like Date / Map / RegExp
+  for (const expr of [
+    'tools.read("a.txt", new Date())',
+    'tools.read("a.txt", new Map())',
+    'tools.read("a.txt", /abc/)',
+  ]) {
+    assert.throws(
+      () => vm.runInContext(expr, context),
+      (err) => err.name === "TypeError" && /plain object/.test(err.message),
+      `expected TypeError for ${expr}`,
+    );
+  }
+
+  // 5. First-arg numeric/boolean type guards across positional tools
+  for (const name of [
+    "read",
+    "glob",
+    "grep",
+    "shell",
+    "delete",
+    "rename",
+    "write",
+    "edit",
+    "proc_open",
+    "proc_read",
+    "proc_send",
+  ]) {
+    assert.throws(
+      () => vm.runInContext(`tools.${name}(123)`, context),
+      (err) => err.name === "TypeError",
+      `expected TypeError for tools.${name}(123)`,
+    );
+    assert.throws(
+      () => vm.runInContext(`tools.${name}(true)`, context),
+      (err) => err.name === "TypeError",
+      `expected TypeError for tools.${name}(true)`,
+    );
+  }
+
+  // 6. content() ignores throwing own `type` getter cleanly
+  assert.doesNotThrow(() =>
+    vm.runInContext('content({ get type() { throw new Error("boom"); } })', context),
+  );
+
+  // 7. TextEncoder() without `new` throws TypeError
+  assert.throws(
+    () => vm.runInContext("TextEncoder()", context),
+    (err) => err.name === "TypeError" && /requires 'new'/.test(err.message),
+  );
+
+  // 8. TextDecoder() is immune to Symbol.hasInstance pollution and still requires `new`
+  assert.throws(
+    () => vm.runInContext("TextDecoder()", context),
+    (err) => err.name === "TypeError" && /requires 'new'/.test(err.message),
+  );
+  assert.throws(
+    () => vm.runInContext('new TextDecoder("  BAD_ENC  ")', context),
+    (err) => err.name === "RangeError" && err.message.includes("bad_enc"),
+  );
+  vm.runInContext(
+    `
+    globalThis.__tdHijack = Object.create(TextDecoder.prototype);
+    `,
+    context,
+  );
+  assert.throws(
+    () => vm.runInContext("TextDecoder.call(globalThis.__tdHijack)", context),
+    (err) => err.name === "TypeError" && /requires 'new'/.test(err.message),
+  );
+
+  // 9. Buffer.alloc & TextDecoder.decode resist spoofed byteLength/buffer/byteOffset getters
+  const spoofResult = vm.runInContext(
+    `(() => {
+      const real = new Uint8Array([0x41, 0x42, 0x43]);
+      let flipped = 0;
+      Object.defineProperty(real, "byteLength", {
+        get() { return flipped++ === 0 ? 1 : 999999; },
+        configurable: true,
+      });
+      Object.defineProperty(real, "byteOffset", {
+        get() { return 2; },
+        configurable: true,
+      });
+      Object.defineProperty(real, "buffer", {
+        get() { return new Uint8Array([0x5a, 0x5a, 0x5a]).buffer; },
+        configurable: true,
+      });
+      const dec = new TextDecoder("utf-8");
+      const decoded = dec.decode(real);
+      const alloced = Buffer.alloc(6, real).toString("utf8");
+      return { decoded, alloced };
+    })()`,
+    context,
+  );
+  assert.equal(spoofResult.decoded, "ABC");
+  assert.equal(spoofResult.alloced, "ABCABC");
 });

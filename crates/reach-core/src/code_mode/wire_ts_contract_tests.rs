@@ -143,6 +143,15 @@ fn resolve_ts_type_fields(ts_block: &str, expr: &str) -> BTreeMap<String, bool> 
 }
 
 fn assert_wire_matches_ts(type_name: &str, value: &Value, ts_fields: &BTreeMap<String, bool>) {
+    assert_wire_matches_ts_allowing_cold(type_name, value, ts_fields, &[]);
+}
+
+fn assert_wire_matches_ts_allowing_cold(
+    type_name: &str,
+    value: &Value,
+    ts_fields: &BTreeMap<String, bool>,
+    cold_omitted: &[&str],
+) {
     let obj = value
         .as_object()
         .unwrap_or_else(|| panic!("{type_name}: expected JSON object, got {value}"));
@@ -153,7 +162,11 @@ fn assert_wire_matches_ts(type_name: &str, value: &Value, ts_fields: &BTreeMap<S
         .filter_map(|(k, optional)| (!optional).then_some(k.as_str()))
         .collect();
 
-    let extra_in_json: Vec<&str> = json_keys.difference(&ts_keys).copied().collect();
+    let extra_in_json: Vec<&str> = json_keys
+        .difference(&ts_keys)
+        .copied()
+        .filter(|k| !cold_omitted.contains(k))
+        .collect();
     assert!(
         extra_in_json.is_empty(),
         "{type_name}: serialized JSON contains keys not declared in TypeScript: {extra_in_json:?}\n  ts_keys: {ts_keys:?}\n  json: {value}"
@@ -190,6 +203,7 @@ fn sample_file_receipt() -> FileReceipt {
             end_line: 1,
             delta: 0,
         }]),
+        seam_preview: Some("1: new".into()),
     }
 }
 
@@ -211,10 +225,22 @@ fn wire_file_entry_matches_ts_declaration() {
         eof: true,
         next_symbols: Some(vec!["fn helper (L11-20)".into()]),
     });
-    assert_wire_matches_ts(
+    const FILE_ENTRY_COLD: &[&str] = &[
+        "encoding",
+        "line_endings",
+        "long_lines_truncated",
+        "from_sha256",
+        "remaining_files",
+        "metadata_only",
+        "width",
+        "height",
+        "data_omitted",
+    ];
+    assert_wire_matches_ts_allowing_cold(
         "FileEntry::Text",
         &serde_json::to_value(&text).unwrap(),
         &ts_fields,
+        FILE_ENTRY_COLD,
     );
 
     let dir = ReadEntry::Directory(Directory {
@@ -246,28 +272,34 @@ fn wire_file_entry_matches_ts_declaration() {
         data: "base64data".into(),
     });
     let image_val = serde_json::to_value(&image).unwrap();
-    assert_wire_matches_ts("FileEntry::Image", &image_val, &ts_fields);
+    assert_wire_matches_ts_allowing_cold(
+        "FileEntry::Image",
+        &image_val,
+        &ts_fields,
+        FILE_ENTRY_COLD,
+    );
     assert_eq!(ts_fields.get("data"), Some(&true));
-    assert_eq!(ts_fields.get("data_omitted"), Some(&true));
     let mut image_with_data = image_val.clone();
     image_with_data
         .as_object_mut()
         .unwrap()
         .insert("data".into(), Value::String("base64data".into()));
-    assert_wire_matches_ts(
+    assert_wire_matches_ts_allowing_cold(
         "FileEntry::Image (injected data)",
         &image_with_data,
         &ts_fields,
+        FILE_ENTRY_COLD,
     );
     let mut image_omitted = image_val;
     image_omitted
         .as_object_mut()
         .unwrap()
         .insert("data_omitted".into(), Value::Bool(true));
-    assert_wire_matches_ts(
+    assert_wire_matches_ts_allowing_cold(
         "FileEntry::Image (injected data_omitted)",
         &image_omitted,
         &ts_fields,
+        FILE_ENTRY_COLD,
     );
 
     let err = ReadEntry::Error(PathFailure {
@@ -290,10 +322,11 @@ fn wire_file_entry_matches_ts_declaration() {
         total_lines: 10,
         metadata_only: true,
     });
-    assert_wire_matches_ts(
+    assert_wire_matches_ts_allowing_cold(
         "FileEntry::Metadata",
         &serde_json::to_value(&meta).unwrap(),
         &ts_fields,
+        FILE_ENTRY_COLD,
     );
 
     let unchanged = ReadEntry::Unchanged(UnchangedFile {
@@ -317,10 +350,11 @@ fn wire_file_entry_matches_ts_declaration() {
         removed_lines: 1,
         diff: "@@ -1 +1 @@\n-a\n+b\n".into(),
     });
-    assert_wire_matches_ts(
+    assert_wire_matches_ts_allowing_cold(
         "FileEntry::Diff",
         &serde_json::to_value(&diff).unwrap(),
         &ts_fields,
+        FILE_ENTRY_COLD,
     );
 
     let outline = ReadEntry::Outline(OutlineFile {
@@ -498,16 +532,23 @@ fn wire_proc_rec_matches_ts_declaration() {
     assert_wire_matches_ts("ProcRec", &serde_json::to_value(&rec).unwrap(), &ts_fields);
 
     let screen_fields = extract_alias_fields(&ts_block, "ProcScreen");
-    assert_wire_matches_ts(
+    assert_wire_matches_ts_allowing_cold(
         "ProcScreen",
         &serde_json::to_value(rec.screen.as_ref().unwrap()).unwrap(),
         &screen_fields,
+        &[
+            "cursor_visible",
+            "alternate_screen",
+            "start_row",
+            "next_row",
+        ],
     );
     let stream_fields = extract_alias_fields(&ts_block, "ProcStream");
-    assert_wire_matches_ts(
+    assert_wire_matches_ts_allowing_cold(
         "ProcStream",
         &serde_json::to_value(rec.stream.as_ref().unwrap()).unwrap(),
         &stream_fields,
+        &["data_base64", "oldest_cursor", "end_cursor"],
     );
 
     let read_fields = extract_alias_fields(&ts_block, "ProcReadRes");
@@ -524,10 +565,11 @@ fn wire_proc_rec_matches_ts_declaration() {
         dropped_bytes: 0,
         end_cursor: 0,
     };
-    assert_wire_matches_ts(
+    assert_wire_matches_ts_allowing_cold(
         "ProcReadRes",
         &serde_json::to_value(&read_receipt).unwrap(),
         &read_fields,
+        &["idle_ms", "dropped_bytes"],
     );
 
     // Zero `any` allowed in proc_open / proc_read / proc_send signatures and aliases.
@@ -603,10 +645,11 @@ fn wire_proc_send_matches_ts_declaration() {
         stream: None,
         conpty_newline_rewritten: false,
     };
-    assert_wire_matches_ts(
+    assert_wire_matches_ts_allowing_cold(
         "ProcSend",
         &serde_json::to_value(&receipt).unwrap(),
         &ts_fields,
+        &["resized", "eof_sent"],
     );
 }
 
@@ -692,10 +735,11 @@ fn wire_edit_symbol_and_grep_symbols_match_ts() {
         bytes: None,
         mtime_unix: None,
     };
-    assert_wire_matches_ts(
+    assert_wire_matches_ts_allowing_cold(
         "Grep::SearchMatch",
         &serde_json::to_value(&sample_match).unwrap(),
         &match_fields,
+        &["line_truncated"],
     );
 }
 

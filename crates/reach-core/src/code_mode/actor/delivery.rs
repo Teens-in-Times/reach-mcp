@@ -20,6 +20,18 @@ use crate::{
 use std::sync::{Arc, atomic::Ordering};
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 
+fn truncate_error_summary(err: &str) -> String {
+    const MAX_BYTES: usize = 200;
+    if err.len() <= MAX_BYTES {
+        return err.to_string();
+    }
+    let mut end = MAX_BYTES;
+    while end > 0 && !err.is_char_boundary(end) {
+        end -= 1;
+    }
+    err[..end].to_string()
+}
+
 impl CellActor {
     fn commit_spill(&self, pending: PendingSpill) {
         self.hand.audit().telemetry().record_spill_to_store();
@@ -117,12 +129,23 @@ impl CellActor {
     }
 
     pub(super) fn record_terminal_outcome(&mut self, status: CellStatus, truncated: bool) {
+        let err = self.terminal.as_ref().and_then(|t| t.error.clone());
+        self.record_terminal_outcome_with_error(status, truncated, err.as_deref());
+    }
+
+    pub(super) fn record_terminal_outcome_with_error(
+        &mut self,
+        status: CellStatus,
+        truncated: bool,
+        error: Option<&str>,
+    ) {
         if self.outcome_recorded {
             return;
         }
         self.outcome_recorded = true;
         self.cell_status
             .store(encode_cell_status(status), Ordering::Release);
+        let error_summary = error.map(truncate_error_summary);
         let mut closed = lock_or_recover(&self.recent_closed);
         if closed.len() >= MAX_RECENT_CLOSED_CELLS {
             closed.pop_front();
@@ -133,6 +156,7 @@ impl CellActor {
                 id: self.cell_id.clone(),
                 status,
                 wall_time_ms: self.started_at.elapsed().as_millis() as u64,
+                error_summary,
             },
         ));
         drop(closed);
@@ -371,11 +395,14 @@ impl CellActor {
             self.park_terminal_and_drain(req_rx);
             return;
         }
-        let final_status = self
-            .terminal
-            .as_ref()
-            .map_or(CellStatus::Terminated, |t| t.status);
-        self.record_terminal_outcome(final_status, was_truncated);
+        let (final_status, final_err) = match self.terminal.as_ref() {
+            Some(t) => (t.status, t.error.clone()),
+            None => (
+                CellStatus::Terminated,
+                Some("Cell exceeded maximum 10-minute lifetime".to_string()),
+            ),
+        };
+        self.record_terminal_outcome_with_error(final_status, was_truncated, final_err.as_deref());
     }
 
     pub(super) fn handle_terminate(
@@ -567,6 +594,7 @@ mod tests {
             request_tool_surface: None,
             max_output_tokens: None,
             request_max_output_tokens: None,
+            client_default_max_output_tokens: None,
             default_cwd: None,
             request_default_cwd: None,
         };

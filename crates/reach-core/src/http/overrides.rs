@@ -251,3 +251,35 @@ pub(super) fn extract_request_max_output_tokens(
     }
     Ok(None)
 }
+
+/// Host-adaptive default output token cap derived from MCP `initialize` `clientInfo.name`.
+/// Only takes effect when server config, credential cap, HTTP override, and per-call args
+/// do not explicitly specify a budget.
+pub(super) fn client_default_max_output_tokens(client_name: &str) -> Option<usize> {
+    let lower = client_name.to_ascii_lowercase();
+    let is_agy_token = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|t| t == "agy");
+    if lower.contains("antigravity") || is_agy_token {
+        Some(2_200)
+    } else if lower.contains("claude-code") || lower.contains("claude") {
+        Some(6_000)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::client_default_max_output_tokens;
+
+    #[test]
+    fn client_default_max_output_tokens_respects_agy_token_boundaries() {
+        assert_eq!(client_default_max_output_tokens("Antigravity"), Some(2_200));
+        assert_eq!(client_default_max_output_tokens("agy-cli"), Some(2_200));
+        assert_eq!(client_default_max_output_tokens("AGY"), Some(2_200));
+        assert_eq!(client_default_max_output_tokens("strategy-bot"), None);
+        assert_eq!(client_default_max_output_tokens("legacy-client"), None);
+        assert_eq!(client_default_max_output_tokens("imagery-mcp"), None);
+    }
+}

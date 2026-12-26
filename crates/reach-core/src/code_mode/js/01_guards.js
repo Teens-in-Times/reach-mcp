@@ -18,10 +18,14 @@
   const MAX_AB_BYTES = 64 * 1024 * 1024;
   const NativeArrayBuffer = globalThis.ArrayBuffer;
   const NativeDataView = globalThis.DataView;
+  const NativeError = globalThis.Error;
+  const NativeSyntaxError = globalThis.SyntaxError;
   const NativeRangeError = globalThis.RangeError;
   const NativeTypeError = globalThis.TypeError;
   const NativeReferenceError = globalThis.ReferenceError;
   const NativeNumber = globalThis.Number;
+  const numberIsFinite = NativeNumber.isFinite;
+  const numberIsInteger = NativeNumber.isInteger;
   const NativeString = globalThis.String;
   const NativePromise = globalThis.Promise;
   const NativeMap = globalThis.Map;
@@ -36,20 +40,19 @@
   const mathFloor = Math.floor;
   const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
   const getPrototypeOf = Object.getPrototypeOf;
-  const arrayBufferByteLengthGetter = (() => {
-    const desc = getOwnPropertyDescriptor(NativeArrayBuffer.prototype, "byteLength");
+  function getNativeGetter(proto, prop) {
+    const desc = proto && getOwnPropertyDescriptor(proto, prop);
     return desc && desc.get;
-  })();
-  const dataViewByteLengthGetter = (() => {
-    const desc =
-      NativeDataView && getOwnPropertyDescriptor(NativeDataView.prototype, "byteLength");
-    return desc && desc.get;
-  })();
-  const typedArrayLengthGetter = (() => {
-    const proto = globalThis.Uint8Array && getPrototypeOf(globalThis.Uint8Array.prototype);
-    const desc = proto && getOwnPropertyDescriptor(proto, "length");
-    return desc && desc.get;
-  })();
+  }
+  const typedArrayProto = globalThis.Uint8Array && getPrototypeOf(globalThis.Uint8Array.prototype);
+  const arrayBufferByteLengthGetter = getNativeGetter(NativeArrayBuffer.prototype, "byteLength");
+  const dataViewBufferGetter = getNativeGetter(NativeDataView && NativeDataView.prototype, "buffer");
+  const dataViewByteOffsetGetter = getNativeGetter(NativeDataView && NativeDataView.prototype, "byteOffset");
+  const dataViewByteLengthGetter = getNativeGetter(NativeDataView && NativeDataView.prototype, "byteLength");
+  const typedArrayBufferGetter = getNativeGetter(typedArrayProto, "buffer");
+  const typedArrayByteOffsetGetter = getNativeGetter(typedArrayProto, "byteOffset");
+  const typedArrayByteLengthGetter = getNativeGetter(typedArrayProto, "byteLength");
+  const typedArrayLengthGetter = getNativeGetter(typedArrayProto, "length");
   function isNativeArrayBuffer(v) {
     if (!arrayBufferByteLengthGetter) return false;
     try {
@@ -78,6 +81,7 @@
   const objectKeys = Object.keys;
   const hasOwn = Object.prototype.hasOwnProperty;
   const jsonStringify = JSON.stringify;
+  const jsonParse = JSON.parse;
   const setHas = NativeSet.prototype.has;
   const setAdd = NativeSet.prototype.add;
   const strStartsWith = NativeString.prototype.startsWith;
@@ -86,11 +90,13 @@
   const strTrim = NativeString.prototype.trim;
   const strToLowerCase = NativeString.prototype.toLowerCase;
   const strIncludes = NativeString.prototype.includes;
+  const strSplit = NativeString.prototype.split;
   const arrJoin = Array.prototype.join;
   const arrPush = Array.prototype.push;
   const arrMap = Array.prototype.map;
   const arrFilter = Array.prototype.filter;
   const regexTest = RegExp.prototype.test;
+  const regexpExec = RegExp.prototype.exec;
   const regexReplace = RegExp.prototype[Symbol.replace];
   const promiseResolve = NativePromise.resolve;
   const promiseThen = NativePromise.prototype.then;
@@ -300,31 +306,54 @@
     guardTypedArray(taName);
   }
 
-  // Track whether the cell explicitly invoked any output function (`text`, `print`, `console.*`,
-  // `image`, `content`). Even an empty `text("")` or `content([])` counts as explicit output and
-  // suppresses automatic return-value capture at cell completion.
-  let explicitOutputCalled = false;
+  // Decouple explicit text output (`text`, `print`, `console.*`, `content({type:"text"})`)
+  // from explicit media output (`image`, `content({type:"image"})`) so calling `text()` or
+  // `console.log()` still suppresses plain text return values without silently swallowing
+  // returned Image/Audio/Blob objects.
+  let explicitTextCalled = false;
+  let explicitMediaCalled = false;
+
+  function isImageBlock(val) {
+    if (!val || typeof val !== "object") return false;
+    try {
+      return own(val, "type") === "image";
+    } catch {
+      return false;
+    }
+  }
 
   globalThis.content = function content(value) {
     const iterate =
       typeof value === "string" || value == null ? undefined : value[iteratorKey];
     if (typeof iterate !== "function") {
       const res = emitBlock(value);
-      explicitOutputCalled = true;
+      if (isImageBlock(value)) {
+        explicitMediaCalled = true;
+      } else {
+        explicitTextCalled = true;
+      }
       return res;
     }
     const iter = apply(iterate, value, []);
     const blocks = setPrototypeOf({ [iteratorKey]: () => iter }, null);
+    let emittedAny = false;
     for (const block of blocks) {
       emitBlock(block);
-      explicitOutputCalled = true;
+      emittedAny = true;
+      if (isImageBlock(block)) {
+        explicitMediaCalled = true;
+      } else {
+        explicitTextCalled = true;
+      }
     }
-    explicitOutputCalled = true;
+    if (!emittedAny) {
+      explicitTextCalled = true;
+    }
   };
 
   globalThis.image = function image(...args) {
     const res = apply(emitImage, undefined, args);
-    explicitOutputCalled = true;
+    explicitMediaCalled = true;
     return res;
   };
 
@@ -548,7 +577,7 @@
   // Variadic text(...args): single-arg primitive keeps direct zero-overcopy native fast path;
   // objects/symbols/multi-arg use formatArg so text() and console.log() stay aligned.
   globalThis.text = function text(...args) {
-    explicitOutputCalled = true;
+    explicitTextCalled = true;
     if (args.length === 0) {
       return emitText(undefined);
     }
@@ -564,23 +593,23 @@
   // Route console methods to text() instead of host stdout.
   globalThis.console = freeze({
     log: (...args) => {
-      explicitOutputCalled = true;
+      explicitTextCalled = true;
       return emitText(formatArgs(args));
     },
     info: (...args) => {
-      explicitOutputCalled = true;
+      explicitTextCalled = true;
       return emitText(formatArgs(args));
     },
     warn: (...args) => {
-      explicitOutputCalled = true;
+      explicitTextCalled = true;
       return emitText(formatArgs(args));
     },
     error: (...args) => {
-      explicitOutputCalled = true;
+      explicitTextCalled = true;
       return emitText(formatArgs(args));
     },
     debug: (...args) => {
-      explicitOutputCalled = true;
+      explicitTextCalled = true;
       return emitText(formatArgs(args));
     },
   });

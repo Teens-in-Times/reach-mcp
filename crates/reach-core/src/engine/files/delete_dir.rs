@@ -122,6 +122,7 @@ pub(super) fn delete_empty_dir_blocking(
             total_lines: None,
             line_delta: None,
             edit_spans: None,
+            seam_preview: None,
         }],
         error: None,
         cwd: Some(cwd),

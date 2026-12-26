@@ -9,6 +9,8 @@ pub(super) const HELPERS_JS: &str = concat!(
     "\n",
     include_str!("js/03_tools.js"),
     "\n",
+    include_str!("js/03_ergonomics.js"),
+    "\n",
     include_str!("js/04_async.js"),
     "\n",
     include_str!("js/05_base64.js"),

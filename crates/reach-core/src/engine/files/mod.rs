@@ -46,9 +46,14 @@ impl Context<'_> {
     }
 
     pub(crate) async fn grep(self, a: GrepArgs) -> Result<file_ops::SearchResult> {
+        let snapshots = self.hand.snapshots.clone();
         let req_cwd = a.cwd.clone();
-        self.with_policy_cwd(req_cwd, move |cwd, policy, _| {
-            file_ops::search(cwd, file_ops::Search::Grep(&a), policy)
+        self.with_policy_cwd(req_cwd, move |cwd, policy, principal| {
+            let res = file_ops::search(cwd, file_ops::Search::Grep(&a), policy)?;
+            for (canon_path, full_sha) in &res.observed_hashes {
+                snapshots.record_observed_sha256_canonical(&principal.id, canon_path, full_sha);
+            }
+            Ok(res)
         })
         .await
     }
@@ -442,7 +447,15 @@ fn scrub_write_only_error(mut err: Failure, work: &Work) -> Failure {
             if matches!(work, Work::Mutation(Mutation::Edit(_))) {
                 err.message = "Edit target did not match current file".into();
                 err.recovery = "Verify expected_sha256 and target text before retrying.".into();
-            } else if err.message.contains("current v=") {
+            } else if matches!(work, Work::Mutation(Mutation::Write(_)))
+                && (err.message.contains("existing file") || err.message.contains("already exists"))
+            {
+                err.message = "Target file already exists".into();
+                err.recovery = "Use replace or append mode if overwriting is intended.".into();
+            } else if err.message.contains("current v=")
+                || (matches!(work, Work::Mutation(Mutation::Write(_)))
+                    && err.message.contains("lines"))
+            {
                 err.message = "Version mismatch against current file".into();
                 err.recovery = "Provide the current file version before retrying.".into();
             } else if matches!(work, Work::Mutation(Mutation::ApplyPatch(_))) {
@@ -488,6 +501,7 @@ pub(super) fn scrub_write_only_receipt(
         f.total_lines = None;
         f.line_delta = None;
         f.edit_spans = None;
+        f.seam_preview = None;
         if let Some(err) = f.error.take() {
             f.error = Some(scrub_write_only_error(err, work));
         }

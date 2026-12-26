@@ -54,6 +54,8 @@ pub struct SearchResult {
     pub skipped: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice: Option<String>,
+    #[serde(skip)]
+    pub observed_hashes: Vec<(PathBuf, String)>,
 }
 
 pub enum Search<'a> {
@@ -433,6 +435,7 @@ fn search_glob(
         truncated,
         skipped: job.common.skipped.load(Ordering::Relaxed),
         notice: None,
+        observed_hashes: Vec::new(),
     })
 }
 

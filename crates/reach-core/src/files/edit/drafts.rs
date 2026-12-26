@@ -149,6 +149,43 @@ fn draft_missing_err(draft_id: &str) -> Failure {
     )
 }
 
+fn normalize_draft_patch_op(val: &serde_json::Value, label: &str) -> Result<serde_json::Value> {
+    let Some(obj) = val.as_object() else {
+        return Ok(val.clone());
+    };
+    let mut map = obj.clone();
+    for &(canonical, aliases) in &[
+        ("old_string", &["old_text", "old"][..]),
+        ("new_string", &["new_text", "new"][..]),
+    ] {
+        let has_canonical = map.contains_key(canonical);
+        let present: Vec<&str> = aliases
+            .iter()
+            .copied()
+            .filter(|a| map.contains_key(*a))
+            .collect();
+        if present.is_empty() {
+            continue;
+        }
+        if has_canonical {
+            return Err(Failure::invalid(format!(
+                "{label}: Conflicting arguments: both `{canonical}` and its alias `{}` were provided",
+                present[0]
+            )));
+        }
+        if present.len() > 1 {
+            return Err(Failure::invalid(format!(
+                "{label}: Conflicting arguments: multiple aliases for `{canonical}` were provided (`{}` and `{}`)",
+                present[0], present[1]
+            )));
+        }
+        if let Some(v) = map.remove(present[0]) {
+            map.insert(canonical.to_owned(), v);
+        }
+    }
+    Ok(serde_json::Value::Object(map))
+}
+
 /// Parse `patch` for draft resume: accepts either an object map `{ "16": EditOp }`
 /// or an array `[{ "index": 16, ...EditOp }]`.
 pub fn parse_draft_patch(
@@ -176,7 +213,8 @@ pub fn parse_draft_patch(
                 if !seen.insert(idx) {
                     return Err(Failure::invalid(format!("Duplicate patch index {idx}")));
                 }
-                let op: EditOp = serde_json::from_value(v.clone()).map_err(|e| {
+                let normalized = normalize_draft_patch_op(v, &format!("patch[{idx}]"))?;
+                let op: EditOp = serde_json::from_value(normalized).map_err(|e| {
                     Failure::invalid(format!("Invalid edit op at patch[{idx}]: {e}"))
                 })?;
                 out.push((idx, op));
@@ -207,12 +245,15 @@ pub fn parse_draft_patch(
                 }
                 let mut op_obj = obj.clone();
                 op_obj.remove("index");
-                let op: EditOp = serde_json::from_value(serde_json::Value::Object(op_obj))
-                    .map_err(|e| {
-                        Failure::invalid(format!(
-                            "Invalid edit op at patch[{pos}] (index {idx}): {e}"
-                        ))
-                    })?;
+                let normalized = normalize_draft_patch_op(
+                    &serde_json::Value::Object(op_obj),
+                    &format!("patch[{pos}] (index {idx})"),
+                )?;
+                let op: EditOp = serde_json::from_value(normalized).map_err(|e| {
+                    Failure::invalid(format!(
+                        "Invalid edit op at patch[{pos}] (index {idx}): {e}"
+                    ))
+                })?;
                 out.push((idx, op));
             }
         }
@@ -398,14 +439,8 @@ pub fn format_staged_draft_error(
         }
     }
     let first_failed = failed.first().map_or(0, |(idx, _)| *idx);
-    let mut recovery = format!(
+    let recovery = format!(
         "Resume without resending matched hunks: tools.edit({{ draft_id: \"{draft_id}\", patch: {{ {first_failed}: {{ old_string: \"...\", new_string: \"...\" }} }} }})"
     );
-    if let Some((_, first_err)) = failed.first()
-        && !first_err.recovery.is_empty()
-    {
-        recovery.push('\n');
-        recovery.push_str(&first_err.recovery);
-    }
     Failure::new(primary_code, msg, recovery)
 }

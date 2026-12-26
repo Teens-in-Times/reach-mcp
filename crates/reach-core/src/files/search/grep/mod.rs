@@ -667,7 +667,7 @@ pub(super) fn search_grep(
     if !job.files_only && !job.include_symbols && kept.len() <= 20 {
         attach_passive_enclosing_symbols(cwd, root, &mut kept);
     }
-    let file_hashes = compute_file_hashes(cwd, root, &kept);
+    let (file_hashes, observed_hashes) = compute_file_hashes(cwd, root, &kept);
     Ok(SearchResult {
         root: crate::util::clean_path(root),
         matches: kept,
@@ -675,5 +675,6 @@ pub(super) fn search_grep(
         truncated,
         skipped: job.common.skipped.load(Ordering::Relaxed),
         notice: spec.notice,
+        observed_hashes,
     })
 }

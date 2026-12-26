@@ -12,6 +12,7 @@ const MODULE_FILES = [
   "02_inputs.js",
   "03_format.js",
   "03_tools.js",
+  "03_ergonomics.js",
   "04_async.js",
   "05_base64.js",
 ];

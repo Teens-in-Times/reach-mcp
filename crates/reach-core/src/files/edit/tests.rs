@@ -115,7 +115,7 @@ fn not_found_recovery_includes_bounded_snippet_and_wire_sha256() {
         "{}",
         err.recovery
     );
-    assert!(err.recovery.contains("lines 11-"), "{}", err.recovery);
+    assert!(err.recovery.contains("lines 12-"), "{}", err.recovery);
     assert!(
         err.recovery.len() <= MAX_RECOVERY_SNIPPET_BYTES,
         "recovery exceeded 1500 bytes: {}",

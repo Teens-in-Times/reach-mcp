@@ -1,6 +1,6 @@
   const MAX_AUTO_IMAGES = 8;
   const MAX_AUTO_IMAGE_SCAN_LEN = 4096;
-  const MAX_AUTO_MEDIA_DEPTH = 2;
+  const MAX_AUTO_MEDIA_DEPTH = 4;
   const MAX_AUTO_MEDIA_NODES = 1024;
   const MAX_PLAIN_SECTION_KEYS = 256;
   const MULTILINE_SECTION_MIN_LEN = 160;
@@ -359,8 +359,24 @@
   }
 
   function emitReturnValue(value) {
-    if (explicitOutputCalled || value === undefined) {
+    if (value === undefined) {
       return;
+    }
+    if (explicitMediaCalled) {
+      return;
+    }
+    if (explicitTextCalled) {
+      const imgs = newArr();
+      const state = { imgs, nodes: 0, visiting: new NativeSet() };
+      scanMediaTree(value, 0, state);
+      if (imgs.length === 0) {
+        return;
+      }
+      const lines = newArr();
+      for (let i = 0; i < imgs.length; i++) {
+        pushNull(lines, formatSingleReturnImage(own(imgs, i)));
+      }
+      return emitCollectedMedia(imgs, apply(arrJoin, lines, ["\n"]));
     }
     const imgs = newArr();
     const isArrVal = isArray(value);

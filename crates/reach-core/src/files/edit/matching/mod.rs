@@ -9,7 +9,7 @@ mod recovery;
 mod tests;
 
 pub(super) use recovery::{MAX_RECOVERY_SNIPPET_BYTES, has_line_number_prefix};
-use recovery::{find_closest_segment, push_utf8_bounded};
+use recovery::{find_closest_segment, format_ambiguous_contexts, push_utf8_bounded};
 const EXACT_AMBIGUOUS_LINE_CAP: usize = 8;
 const TRIMMED_AMBIGUOUS_LINE_CAP: usize = 5;
 
@@ -49,6 +49,17 @@ pub(super) fn is_dedent_allowed_path(path: &Path) -> bool {
             | "json"
             | "jsonc"
             | "toml"
+            | "html"
+            | "htm"
+            | "xml"
+            | "svg"
+            | "sql"
+            | "ps1"
+            | "psm1"
+            | "sh"
+            | "bash"
+            | "proto"
+            | "graphql"
     )
 }
 
@@ -251,11 +262,22 @@ fn try_trimmed_line_edit_with_spans(
         return None;
     }
     if hits.len() > 1 {
-        let recovery = if replace_all {
-            "Trailing-whitespace normalization only permits a unique match (count == 1). Provide exact text for replace_all: true, or add surrounding context."
+        let mut recovery = if replace_all {
+            "Trailing-whitespace normalization only permits a unique match (count == 1). Provide exact text for replace_all: true, or add surrounding context.".to_owned()
         } else {
-            "Include more surrounding context for a unique match, or provide exact text with replace_all: true."
+            "Include more surrounding context for a unique match, or provide exact text with replace_all: true.".to_owned()
         };
+        if (2..=5).contains(&hits.len()) {
+            let ctx = format_ambiguous_contexts(
+                text,
+                &hit_lines,
+                MAX_RECOVERY_SNIPPET_BYTES.saturating_sub(recovery.len() + 1),
+            );
+            if !ctx.is_empty() {
+                recovery.push('\n');
+                recovery.push_str(&ctx);
+            }
+        }
         return Some(Err(Failure::new(
             Code::AmbiguousMatch,
             format_ambiguous_message(
@@ -375,11 +397,23 @@ fn try_dedent_unique_edit_with_spans(
         return None;
     }
     if hits.len() > 1 {
-        let recovery = if replace_all {
-            "Dedent matching only permits a unique match (count == 1). Provide exact indentation for replace_all: true, or add surrounding context."
+        let mut recovery = if replace_all {
+            "Dedent matching only permits a unique match (count == 1). Provide exact indentation for replace_all: true, or add surrounding context.".to_owned()
         } else {
             "Include more surrounding context for a unique match, or provide exact indentation."
+                .to_owned()
         };
+        if (2..=5).contains(&hits.len()) {
+            let ctx = format_ambiguous_contexts(
+                text,
+                &hit_lines,
+                MAX_RECOVERY_SNIPPET_BYTES.saturating_sub(recovery.len() + 1),
+            );
+            if !ctx.is_empty() {
+                recovery.push('\n');
+                recovery.push_str(&ctx);
+            }
+        }
         return Some(Err(Failure::new(
             Code::AmbiguousMatch,
             format_ambiguous_message(
@@ -457,10 +491,22 @@ fn replace_unique_exact(text: &str, target: &str, replacement: &str) -> Option<R
                 break;
             }
         }
+        let mut recovery = "Include unique context, or explicitly choose replace_all.".to_owned();
+        if (2..=5).contains(&count) {
+            let ctx = format_ambiguous_contexts(
+                text,
+                &lines,
+                MAX_RECOVERY_SNIPPET_BYTES.saturating_sub(recovery.len() + 1),
+            );
+            if !ctx.is_empty() {
+                recovery.push('\n');
+                recovery.push_str(&ctx);
+            }
+        }
         return Some(Err(Failure::new(
             Code::AmbiguousMatch,
             format_ambiguous_message(&lines, count, EXACT_AMBIGUOUS_LINE_CAP, ""),
-            "Include unique context, or explicitly choose replace_all.",
+            recovery,
         )));
     }
     let result_len = text

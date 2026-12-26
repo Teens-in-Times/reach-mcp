@@ -413,6 +413,7 @@ async fn phase2_shell_wait_inheritance_background_footnote_and_config_default_to
             request_tool_surface: None,
             max_output_tokens: None,
             request_max_output_tokens: None,
+            client_default_max_output_tokens: None,
             default_cwd: None,
             request_default_cwd: None,
         }
@@ -801,14 +802,15 @@ async fn v213_finished_cell_cache_releases_runtime_immediately_and_survives_dela
     let rendered = done.render().0;
     assert!(rendered.contains("delayed_ok:"), "{rendered}");
 
-    // Second Wait returns NotFound (consumed).
+    // v0.4.3: Second Wait on a recently closed cell is idempotent (already_finished: true).
     let second = env
         .hand
         .code_mode
         .wait_cell(&alice, &cid, Some(500), None)
         .await
-        .unwrap_err();
-    assert_eq!(second.code, Code::NotFound);
+        .unwrap();
+    assert!(second.already_finished);
+    assert_eq!(second.status, CellStatus::Completed);
 
     // 2. Cancel on an already-finished unclaimed cell returns its terminal output and consumes it.
     let yielded2 = env
@@ -853,16 +855,16 @@ async fn v213_finished_cell_cache_releases_runtime_immediately_and_survives_dela
     assert!(cancelled_again.already_finished);
     assert!(!cancelled_again.is_error());
     assert_eq!(cancelled_again.status, CellStatus::Completed);
-    // Cached finished output was consumed on the first call, so Wait now returns NotFound.
-    assert_eq!(
-        env.hand
-            .code_mode
-            .wait_cell(&alice, &yielded2.cell_id, Some(250), None)
-            .await
-            .unwrap_err()
-            .code,
-        Code::NotFound
-    );
+    // v0.4.3: Wait on an already-consumed finished cell is idempotent (non-error, already_finished).
+    let waited_after_cancel = env
+        .hand
+        .code_mode
+        .wait_cell(&alice, &yielded2.cell_id, Some(250), None)
+        .await
+        .unwrap();
+    assert!(waited_after_cancel.already_finished);
+    assert!(!waited_after_cancel.is_error());
+    assert_eq!(waited_after_cancel.status, CellStatus::Completed);
 
     // 3. TTL expiry + evict_idle() prunes unclaimed finished cells cleanly.
     env.hand
@@ -896,8 +898,9 @@ async fn v213_finished_cell_cache_releases_runtime_immediately_and_survives_dela
         .code_mode
         .wait_cell(&alice, &yielded3.cell_id, Some(500), None)
         .await
-        .unwrap_err();
-    assert_eq!(expired.code, Code::NotFound);
+        .unwrap();
+    assert!(expired.already_finished);
+    assert!(!expired.render().0.contains("will_expire"));
 
     // 4. Hard-deadline timeout while unattached parks the Terminated error so Wait sees it.
     let short_env = TestEnv::new();

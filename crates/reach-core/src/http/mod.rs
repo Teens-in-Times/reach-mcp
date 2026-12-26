@@ -7,7 +7,10 @@ use progress::spawn_progress_keepalive;
 use middleware::{Guard, authenticate, compress_json_response};
 #[cfg(test)]
 pub(crate) use overrides::percent_decode_utf8;
-use overrides::{RequestDefaultCwd, RequestMaxOutputTokens, RequestPromptMode, RequestToolSurface};
+use overrides::{
+    RequestDefaultCwd, RequestMaxOutputTokens, RequestPromptMode, RequestToolSurface,
+    client_default_max_output_tokens,
+};
 
 use crate::{auth::Principal, catalog, engine::Hand, operation::CancelArgs};
 use axum::{Router, middleware as axum_middleware, routing::get};
@@ -46,6 +49,10 @@ fn principal(ctx: &RequestContext<RoleServer>) -> Result<Principal, ErrorData> {
     }
     if let Some(req_tokens) = request_max_output_tokens(ctx) {
         p.request_max_output_tokens = Some(req_tokens);
+    }
+    if let Some(peer_info) = ctx.peer.peer_info() {
+        p.client_default_max_output_tokens =
+            client_default_max_output_tokens(&peer_info.client_info.name);
     }
     Ok(p)
 }
@@ -227,7 +234,15 @@ impl Hand {
         };
         match name {
             "Explore" | "Exec" => {
-                reject_duplicate_aliases(&arguments, &[("yield_ms", "yield_time_ms")], name)?;
+                reject_duplicate_aliases(
+                    &arguments,
+                    &[
+                        ("yield_ms", "yield_time_ms"),
+                        ("yield_ms", "timeout_ms"),
+                        ("yield_time_ms", "timeout_ms"),
+                    ],
+                    name,
+                )?;
                 let args: crate::code_mode::ExecArgs =
                     serde_json::from_value(arguments).map_err(decode_outer)?;
                 let read_only = if name == "Explore" {
@@ -327,6 +342,17 @@ impl ServerHandler for Hand {
     ) -> Result<InitializeResult, ErrorData> {
         let p = principal(&ctx)?;
         ctx.peer.set_peer_info(request.clone());
+        let client_cap = client_default_max_output_tokens(&request.client_info.name);
+        {
+            let mut map = self
+                .client_output_defaults
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if map.len() >= 256 && !map.contains_key(&p.credential_id) {
+                map.clear();
+            }
+            map.insert(p.credential_id.clone(), client_cap);
+        }
         let mut info = self.negotiate_initialize(&request)?;
         let default_cwd = resolve_effective_default_cwd(self, &p).await?;
         let mode = self
@@ -384,7 +410,20 @@ impl ServerHandler for Hand {
         request: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let p = principal(&ctx)?;
+        let mut p = principal(&ctx)?;
+        if ctx
+            .peer
+            .peer_info()
+            .is_none_or(|pi| pi.client_info == Implementation::default())
+        {
+            let map = self
+                .client_output_defaults
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(&cap) = map.get(&p.credential_id) {
+                p.client_default_max_output_tokens = cap;
+            }
+        }
         let started = Instant::now();
         let name = request.name.to_string();
         let arguments = Value::Object(request.arguments.unwrap_or_default());

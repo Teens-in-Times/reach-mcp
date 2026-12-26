@@ -31,6 +31,9 @@ const MAX_SINGLE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_OUTPUT_BUDGET: usize = 48_000;
 const RAW_OUTPUT_BUDGET: usize = 512 * 1024;
 
+const AUTO_FULL_MAX_LINES: usize = 400;
+const AUTO_FULL_MAX_BYTES: usize = 16_384;
+
 #[derive(Clone, Copy)]
 struct FileSliceOpts<'a> {
     offset: usize,
@@ -40,6 +43,7 @@ struct FileSliceOpts<'a> {
     raw: bool,
     since_sha256: Option<&'a str>,
     auto_diff: bool,
+    auto_full_medium: bool,
 }
 
 impl FileSliceOpts<'_> {
@@ -52,6 +56,7 @@ impl FileSliceOpts<'_> {
             raw: false,
             since_sha256: None,
             auto_diff: false,
+            auto_full_medium: false,
         }
     }
 }
@@ -559,6 +564,12 @@ pub fn read_one_with_cache(
             );
         }
         let (offset, limit, tail) = resolve_range(&spec, defaults, &opts);
+        let auto_full_medium = opts.limit.is_none()
+            && opts.offset.is_none()
+            && opts.tail.is_none()
+            && matches!(spec, PathSpec::Plain)
+            && !opts.raw
+            && !opts.metadata_only;
         let slice = FileSliceOpts {
             offset,
             limit,
@@ -567,6 +578,7 @@ pub fn read_one_with_cache(
             raw: opts.raw,
             since_sha256: effective_since,
             auto_diff,
+            auto_full_medium,
         };
         if let Some(snap) = lookup_fresh_snapshot(&canon_path, cache_ctx) {
             return read_file_from_snapshot(

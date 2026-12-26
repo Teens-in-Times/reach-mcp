@@ -80,6 +80,7 @@ fn make_principal(
         request_tool_surface: None,
         max_output_tokens: None,
         request_max_output_tokens: None,
+        client_default_max_output_tokens: None,
     }
 }
 

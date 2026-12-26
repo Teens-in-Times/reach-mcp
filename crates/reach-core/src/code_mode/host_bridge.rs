@@ -441,11 +441,12 @@ impl CellHostState {
 }
 
 fn augment_sandbox_error(mut err: String) -> String {
-    let tip = if err.contains("ReferenceError: Buffer is not defined")
-        || err.contains("ReferenceError: 'Buffer' is not defined")
+    let tip = if err.contains("SyntaxError")
+        && err.contains("JSON")
+        && (err.contains("Unexpected token ':'") || err.contains("after JSON at position 1"))
     {
         Some(
-            "\nTip: Node Buffer is unavailable in the sandbox; use built-in atob()/btoa(), Uint8Array, and TextDecoder/TextEncoder.",
+            "\nTip: tools.read().text includes \"1: \" line numbers by default; pass { raw: true } or use entry.raw_text / entry.json().",
         )
     } else if err.contains("ReferenceError: process is not defined")
         || err.contains("ReferenceError: 'process' is not defined")
@@ -465,7 +466,7 @@ fn augment_sandbox_error(mut err: String) -> String {
 }
 
 pub(super) fn has_sandbox_tip(error_text: &str) -> bool {
-    error_text.contains("\nTip: Node Buffer is unavailable in the sandbox;")
+    error_text.contains("\nTip: tools.read().text includes ")
         || error_text.contains("\nTip: Node process is unavailable in the sandbox;")
 }
 

@@ -325,11 +325,26 @@ v8_cb!(pub(super) load_callback(scope, args, mut retval) {
         StoreKey::TooLong => return retval.set(v8::undefined(scope).into()),
         StoreKey::Failed => return,
     };
+    let query_opts = if args.length() >= 2 && !args.get(1).is_undefined() {
+        match super::load_opts::parse_load_opts(scope, args.get(1)) {
+            Ok(opts) => Some(opts),
+            Err(()) => return,
+        }
+    } else {
+        None
+    };
     let found = scope
         .get_slot::<RuntimeState>()
         .and_then(|s| s.host.load_stored(&key));
-    match found {
-        Some(v) => {
+    match (found, query_opts) {
+        (Some(v), Some(opts)) => match crate::code_mode::output::query_stored_raw(v.get(), &opts) {
+            Ok(out) => match v8::String::new(scope, &out) {
+                Some(js) => retval.set(js.into()),
+                None => throw_error(scope, "load() query result exceeds V8 string limit"),
+            },
+            Err(msg) => super::load_opts::throw_type_error(scope, &msg),
+        },
+        (Some(v), None) => {
             tc!(tc = scope);
             match raw_json_to_v8(&mut tc, v.get()) {
                 Some(js) => retval.set(js),
@@ -339,7 +354,7 @@ v8_cb!(pub(super) load_callback(scope, args, mut retval) {
                 None => throw_error(&mut tc, "failed to deserialize stored value"),
             }
         }
-        None => retval.set(v8::undefined(scope).into()),
+        (None, _) => retval.set(v8::undefined(scope).into()),
     }
 });
 

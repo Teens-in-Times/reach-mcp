@@ -263,7 +263,7 @@ impl AliasNeeds {
             out.push_str("type ReadOpts={offset?:number;limit?:number;tail?:boolean|number;outline?:boolean;symbol?:string;raw?:boolean};\n");
         }
         if self.file_entry && !skip.file_entry {
-            out.push_str("type FileEntry={path:string;sha256?:string;bytes?:number;total_lines?:number;text?:string;next_offset?:number;eof?:boolean;next_symbols?:string[];encoding?:string;line_endings?:string;long_lines_truncated?:boolean;unchanged?:boolean;diff?:string;from_sha256?:string;language?:string;symbols?:any[];files?:any[];remaining_files?:string[];entries?:any[];metadata_only?:boolean;mime_type?:string;width?:number;height?:number;data?:string;data_omitted?:boolean;truncated?:boolean;error?:Err};\n");
+            out.push_str("type FileEntry={path:string;sha256?:string;bytes?:number;total_lines?:number;text?:string;next_offset?:number;eof?:boolean;next_symbols?:string[];unchanged?:boolean;diff?:string;language?:string;symbols?:any[];files?:any[];entries?:any[];mime_type?:string;data?:string;truncated?:boolean;error?:Err};\n");
         }
         if self.file_edit && !skip.file_edit {
             out.push_str("type EditOp={old_string?:string;start_line?:number;end_line?:number;symbol?:string;new_string:string;replace_all?:boolean};\n");
@@ -273,7 +273,7 @@ impl AliasNeeds {
             out.push_str("type ErrCtx={path:string;sha256:string;line:number;start_line:number;snippet:string};\n");
         }
         if self.file_res && !skip.file_res {
-            out.push_str("type FileRes={path:string;sha256?:string;outcome:string;matched_by?:string;diff?:string;diff_truncated?:boolean;total_lines?:number;line_delta?:number;edit_spans?:{start_line:number;end_line:number;delta:number}[];error?:Err};\n");
+            out.push_str("type FileRes={path:string;sha256?:string;outcome:string;matched_by?:string;diff?:string;diff_truncated?:boolean;total_lines?:number;line_delta?:number;edit_spans?:{start_line:number;end_line:number;delta:number}[];seam_preview?:string;error?:Err};\n");
         }
         if self.shell_res && !skip.shell_res {
             out.push_str("type ShellRes={exit_code?:number;stdout?:string;stderr?:string;spill_key?:string;truncated?:boolean;error_context?:ErrCtx[];hint?:string;error?:Err};\n");
@@ -282,11 +282,11 @@ impl AliasNeeds {
             out.push_str("type MutRes={status:string;id?:string;sha256?:string;outcome?:string;success?:boolean;not_found?:boolean;recovery_available?:boolean;files?:FileRes[];error?:Err};\n");
         }
         if self.proc_io && !skip.proc_io {
-            out.push_str("type ProcScreen={version:string;rows:number;cols:number;cursor:[number,number];cursor_visible:boolean;alternate_screen?:boolean;start_row:number;lines:string[];next_row?:number;scrollback?:string[]};\n");
-            out.push_str("type ProcStream={text?:string;data_base64?:string;next_cursor:number;oldest_cursor:number;end_cursor:number;gap?:{from:number;to:number};has_more?:boolean};\n");
+            out.push_str("type ProcScreen={version:string;rows:number;cols:number;cursor:[number,number];lines:string[];scrollback?:string[]};\n");
+            out.push_str("type ProcStream={text?:string;next_cursor:number;gap?:{from:number;to:number};has_more?:boolean};\n");
         }
         if self.proc_read && !skip.proc_read {
-            out.push_str("type ProcReadRes={id:string;pty?:boolean;state:string;exit_code?:number;screen?:ProcScreen;stream?:ProcStream;idle_ms?:number;dropped_bytes?:number;error?:Err};\n");
+            out.push_str("type ProcReadRes={id:string;pty?:boolean;state:string;exit_code?:number;screen?:ProcScreen;stream?:ProcStream;error?:Err};\n");
         }
         if self.proc_rec && !skip.proc_rec {
             out.push_str("type ProcRec=ProcReadRes&{cwd:string;program:string;pid?:number;rows?:number;cols?:number};\n");

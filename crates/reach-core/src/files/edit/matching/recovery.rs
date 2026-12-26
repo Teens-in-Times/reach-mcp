@@ -1,6 +1,6 @@
 use crate::util::truncate_chars;
 
-pub(in super::super) const MAX_RECOVERY_SNIPPET_BYTES: usize = 1500;
+pub(in super::super) const MAX_RECOVERY_SNIPPET_BYTES: usize = 2400;
 
 fn parse_line_number_prefix(
     line: &str,
@@ -147,8 +147,9 @@ pub(super) fn find_closest_segment(
         return None;
     }
 
-    let start = best_line.saturating_sub(4);
-    let end = (best_line + 7).min(file_lines.len());
+    let needle_line_count = old_string.lines().count().max(1);
+    let start = best_line.saturating_sub(3);
+    let end = (best_line + needle_line_count + 4).min(file_lines.len());
     let mut snippet = String::new();
     let mut last_line_no = start + 1;
     for (idx, line) in file_lines[start..end].iter().enumerate() {
@@ -177,4 +178,45 @@ pub(super) fn find_closest_segment(
         end_line: last_line_no,
         snippet,
     })
+}
+
+/// Render ±2-line context slices around each 1-based hit line for `AmbiguousMatch` (2..=5 hits),
+/// strictly bounded to `max_bytes`.
+pub(super) fn format_ambiguous_contexts(
+    text: &str,
+    hit_lines: &[usize],
+    max_bytes: usize,
+) -> String {
+    let file_lines: Vec<&str> = text.lines().collect();
+    if file_lines.is_empty() || hit_lines.is_empty() || max_bytes == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    for &hit in hit_lines {
+        if hit == 0 || hit > file_lines.len() {
+            continue;
+        }
+        let center = hit - 1;
+        let start = center.saturating_sub(2);
+        let end = (center + 3).min(file_lines.len());
+        let header = if out.is_empty() {
+            format!("Match L{hit}:")
+        } else {
+            format!("\nMatch L{hit}:")
+        };
+        if out.len().saturating_add(header.len()) > max_bytes {
+            break;
+        }
+        out.push_str(&header);
+        for (offset, line) in file_lines[start..end].iter().enumerate() {
+            let line_no = start + offset + 1;
+            let (shown, _) = truncate_chars(line.trim_end_matches('\r'), 120);
+            let row = format!("\n  {line_no}: {shown}");
+            if out.len().saturating_add(row.len()) > max_bytes {
+                return out;
+            }
+            out.push_str(&row);
+        }
+    }
+    out
 }

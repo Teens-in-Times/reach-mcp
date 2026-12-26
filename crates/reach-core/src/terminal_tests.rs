@@ -709,6 +709,7 @@ async fn windows_conpty_newline_guardrail_live_and_telemetry() {
         request_tool_surface: None,
         max_output_tokens: None,
         request_max_output_tokens: None,
+        client_default_max_output_tokens: None,
         default_cwd: Some(dir.path().to_path_buf()),
         request_default_cwd: None,
     };

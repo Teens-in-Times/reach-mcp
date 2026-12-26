@@ -100,8 +100,8 @@ fn cold_summary(op_name: &str) -> Option<&'static str> {
     let kind = OperationKind::from_name(op_name)?;
     match kind {
         OperationKind::ApplyPatch => Some("apply_patch"),
-        OperationKind::Recover => Some("recover (undo commit)"),
-        OperationKind::Info => Some("info (env/scopes/PTY)"),
+        OperationKind::Recover => Some("recover"),
+        OperationKind::Info => Some("info"),
         OperationKind::Transfer => Some("transfer"),
         OperationKind::Git => Some("git"),
         _ => None,
@@ -116,13 +116,13 @@ fn return_ts_type(kind: OperationKind) -> &'static str {
             "{root:string;matches:{path:string}[];truncated?:boolean;skipped:number}"
         }
         OperationKind::Grep => {
-            "{root:string;matches:{path:string;line?:number;text?:string;snippet?:string;line_truncated?:boolean;enclosing_symbol?:string}[];file_hashes?:Record<string,string>;truncated?:boolean;skipped:number}"
+            "{root:string;matches:{path:string;line?:number;text?:string;snippet?:string;enclosing_symbol?:string}[];file_hashes?:Record<string,string>;truncated?:boolean;skipped:number}"
         }
         OperationKind::Shell => "ShellRes",
         OperationKind::ProcOpen => "ProcRec",
         OperationKind::ProcRead => "ProcReadRes",
         OperationKind::ProcSend => {
-            "{id:string;delivery?:string;resized?:boolean;eof_sent?:boolean;state?:string;exit_code?:number;screen?:ProcScreen;stream?:ProcStream;error?:Err}"
+            "{id:string;delivery?:string;state?:string;exit_code?:number;screen?:ProcScreen;stream?:ProcStream;error?:Err}"
         }
         OperationKind::Write
         | OperationKind::Edit
@@ -202,8 +202,8 @@ fn render_cold_index(out: &mut String, specs: &[ToolSpecEntry]) {
     }
 }
 
-const SHELL_TIP: &str = "- shell awaits exit (300s, cell<=600s, str|argv[], >64KiB/quiet->load(\"_out_N\")); proc_open: pty:false CLI/REPL, pty:true TUI; proc_send(wait_ms, wait_for?) consumes reply (Wait/Cancel c_*/p_*).\n";
-const MUTATION_TIP: &str = "- Mutate: cached sha256; write auto-mkdir; edit path|files[]; multiline/backtick/${}: raw text via inputs->INPUTS[k].\n";
+const SHELL_TIP: &str = "- shell awaits exit (300s, cell<=600s, str|argv[], >64KiB->load(\"_out_N\",{section,grep})); proc_open: pty:false CLI, pty:true TUI; proc_send(wait_ms, wait_for?) (Wait/Cancel c_*/p_*).\n";
+const MUTATION_TIP: &str = "- Mutate: auto-OCC after read/grep; write auto-mkdir; edit path|files[]; chain edit+shell in 1 cell; multiline: inputs->INPUTS[k].\n";
 
 pub fn render_tool_description(
     tool_name: &str,
@@ -245,7 +245,7 @@ fn render_tools_ts_tail(
     let needs = AliasNeeds::for_specs(specs);
     needs.emit_into(out, already_emitted);
     let hoist_comment = if has_mut {
-        "// All: cwd?; mutations: preview?, operation_id?.\n"
+        "// All: cwd?; mut: preview?, operation_id?.\n"
     } else {
         "// All: cwd?.\n"
     };
@@ -326,10 +326,10 @@ pub fn render_tool_description_with_env_and_mode(
     if has_read || has_grep {
         let mut parts = Vec::new();
         if has_read {
-            parts.push("read: path:L1-L2/-N, #Sym, dir/file outline, diff:true, Promise.all batch");
+            parts.push("read: path:L1-L2/-N, #Sym, outline, diff:true, .raw_text/.json()");
         }
         if has_grep {
-            parts.push("grep(context): snippet+file_hashes");
+            parts.push("grep(context): snippet+auto-OCC");
         }
         let _ = writeln!(read_tips, "- {}.", parts.join("; "));
     }
@@ -341,7 +341,7 @@ pub fn render_tool_description_with_env_and_mode(
     };
     let mut out = format!(
         concat!(
-            "{env_line}Async JS (top-level await & return, Promise.all; no Node/fs/Buffer/process/import). tools.* return typed objects; top-level return auto-renders text/media (or text()/image()/console.log); store/load/store_keys across {store_scope}; help(name?).\n",
+            "{env_line}Async JS (top-level await/return, Promise.all, Buffer/TextEncoder; no fs/process/import). tools.* return typed objects; return auto-renders text/media (or text()/image()/console.log); store/load(k,{{section?,grep?}})/store_keys across {store_scope}; help(name?).\n",
             "{read_tips}{rw_tips}```ts\n",
         ),
         env_line = env_line,

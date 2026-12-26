@@ -39,10 +39,14 @@ pub fn plan_write(
             .ok_or_else(|| Failure::conflict("expected_sha256 requires an existing file"))?;
         changes::text(old)?;
         changes::verify(expected, old)?;
-    } else if before.is_some() {
-        return Err(Failure::conflict(
-            "File already exists; read it first or pass expected_sha256 to overwrite/append",
-        ));
+    } else if let Some(old) = before.as_deref() {
+        let total_lines = old.iter().filter(|&&b| b == b'\n').count()
+            + usize::from(!old.is_empty() && !old.ends_with(b"\n"));
+        let full_sha = crate::util::hash(old);
+        let short_sha = changes::short_hash(&full_sha);
+        return Err(Failure::conflict(format!(
+            "File already exists ({total_lines} lines, current v={short_sha}); pass expected_sha256: \"{short_sha}\" to overwrite/append, or read it first."
+        )));
     }
     let after = if args.append {
         let old_slice = before.as_deref().unwrap_or(&[]);

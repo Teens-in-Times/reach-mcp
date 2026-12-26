@@ -306,45 +306,184 @@
       );
     }
 
+    function assertObjectOrNullish(payload, toolName, expected) {
+      if (payload === undefined || payload === null || isPlainOptsObject(payload)) {
+        return;
+      }
+      throw new NativeTypeError(`tools.${toolName}() expects ${expected}`);
+    }
+
     function invokeTool(toolName, args, scopedDir) {
       let targetName = toolName;
       let payload = args.length > 0 ? args[0] : undefined;
 
       if (toolName === "read") {
         if (typeof payload === "string") {
-          const merged = setPrototypeOf({}, null);
-          const opts = args.length >= 2 ? args[1] : undefined;
-          if (opts !== null && typeof opts === "object" && !isArray(opts)) {
-            const keys = objectKeys(opts);
-            for (let i = 0; i < keys.length; i++) {
-              const k = keys[i];
-              merged[k] = opts[k];
-            }
-          }
-          merged.path = payload;
-          payload = merged;
+          payload = mergePositionalOpts(
+            { path: payload },
+            args.length >= 2 ? args[1] : undefined,
+            "read",
+          );
         } else if (isArray(payload)) {
           throw new NativeTypeError(
             "tools.read(string[]) was removed in v2.0. Use Promise.all(paths.map(p => tools.read(p))).",
           );
+        } else {
+          assertObjectOrNullish(payload, "read", "a string path or plain object");
         }
-      } else if (toolName === "glob" && typeof payload === "string") {
-        payload = { pattern: payload };
+      } else if (toolName === "glob") {
+        if (typeof payload === "string") {
+          if (args.length >= 2 && typeof args[1] === "string") {
+            payload = mergePositionalOpts(
+              { pattern: payload, path: args[1] },
+              args.length >= 3 ? args[2] : undefined,
+              "glob",
+            );
+          } else {
+            payload = mergePositionalOpts(
+              { pattern: payload },
+              args.length >= 2 ? args[1] : undefined,
+              "glob",
+            );
+          }
+        } else {
+          assertObjectOrNullish(payload, "glob", "a string pattern or plain object");
+        }
+      } else if (toolName === "grep") {
+        if (typeof payload === "string") {
+          if (args.length >= 2 && typeof args[1] === "string") {
+            payload = mergePositionalOpts(
+              { pattern: payload, path: args[1] },
+              args.length >= 3 ? args[2] : undefined,
+              "grep",
+            );
+          } else {
+            payload = mergePositionalOpts(
+              { pattern: payload },
+              args.length >= 2 ? args[1] : undefined,
+              "grep",
+            );
+          }
+        } else {
+          assertObjectOrNullish(payload, "grep", "a string pattern or plain object");
+        }
       } else if (toolName === "shell") {
         if (typeof payload === "string") {
-          payload = { command: payload };
+          payload = mergePositionalOpts(
+            { command: payload },
+            args.length >= 2 ? args[1] : undefined,
+            "shell",
+          );
         } else if (isArray(payload)) {
-          payload = { argv: payload };
+          payload = mergePositionalOpts(
+            { argv: payload },
+            args.length >= 2 ? args[1] : undefined,
+            "shell",
+          );
+        } else {
+          assertObjectOrNullish(payload, "shell", "a string command, argv array, or plain object");
         }
-      } else if (toolName === "delete" && typeof payload === "string") {
-        payload = { path: payload };
-      } else if (
-        toolName === "rename" &&
-        args.length >= 2 &&
-        typeof args[0] === "string" &&
-        typeof args[1] === "string"
-      ) {
-        payload = { from: args[0], to: args[1] };
+      } else if (toolName === "delete") {
+        if (typeof payload === "string") {
+          payload = mergePositionalOpts(
+            { path: payload },
+            args.length >= 2 ? args[1] : undefined,
+            "delete",
+          );
+        } else {
+          assertObjectOrNullish(payload, "delete", "a string path or plain object");
+        }
+      } else if (toolName === "rename") {
+        if (args.length >= 2 && typeof args[0] === "string" && typeof args[1] === "string") {
+          payload = mergePositionalOpts(
+            { from: args[0], to: args[1] },
+            args.length >= 3 ? args[2] : undefined,
+            "rename",
+          );
+        } else {
+          assertObjectOrNullish(payload, "rename", "(from, to) strings or a plain object");
+        }
+      } else if (toolName === "write") {
+        if (typeof payload === "string") {
+          if (args.length < 2 || typeof args[1] !== "string") {
+            throw new NativeTypeError(
+              "tools.write(path, content, opts?) requires a string content as the second argument",
+            );
+          }
+          payload = mergePositionalOpts(
+            { path: args[0], content: args[1] },
+            args.length >= 3 ? args[2] : undefined,
+            "write",
+          );
+        } else {
+          assertObjectOrNullish(payload, "write", "(path, content) strings or a plain object");
+        }
+      } else if (toolName === "edit") {
+        if (typeof payload === "string") {
+          if (args.length >= 2 && isArray(args[1])) {
+            payload = mergePositionalOpts(
+              { path: args[0], edits: args[1] },
+              args.length >= 3 ? args[2] : undefined,
+              "edit",
+            );
+          } else if (args.length >= 3 && typeof args[1] === "string" && typeof args[2] === "string") {
+            payload = mergePositionalOpts(
+              { path: args[0], old_string: args[1], new_string: args[2] },
+              args.length >= 4 ? args[3] : undefined,
+              "edit",
+            );
+          } else {
+            throw new NativeTypeError(
+              "tools.edit(path, old_string, new_string, opts?) or tools.edit(path, edits[], opts?) requires valid positional arguments",
+            );
+          }
+        } else {
+          assertObjectOrNullish(payload, "edit", "positional string arguments or a plain object");
+        }
+      } else if (toolName === "proc_open") {
+        if (typeof payload === "string") {
+          payload = mergePositionalOpts(
+            { command: payload },
+            args.length >= 2 ? args[1] : undefined,
+            "proc_open",
+          );
+        } else if (isArray(payload)) {
+          payload = mergePositionalOpts(
+            { argv: payload },
+            args.length >= 2 ? args[1] : undefined,
+            "proc_open",
+          );
+        } else {
+          assertObjectOrNullish(payload, "proc_open", "a string command, argv array, or plain object");
+        }
+      } else if (toolName === "proc_read") {
+        if (typeof payload === "string") {
+          payload = mergePositionalOpts(
+            { id: payload },
+            args.length >= 2 ? args[1] : undefined,
+            "proc_read",
+          );
+        } else {
+          assertObjectOrNullish(payload, "proc_read", "a string id or plain object");
+        }
+      } else if (toolName === "proc_send") {
+        if (typeof payload === "string") {
+          if (args.length >= 2 && typeof args[1] === "string") {
+            payload = mergePositionalOpts(
+              { id: args[0], text: args[1] },
+              args.length >= 3 ? args[2] : undefined,
+              "proc_send",
+            );
+          } else {
+            payload = mergePositionalOpts(
+              { id: args[0] },
+              args.length >= 2 ? args[1] : undefined,
+              "proc_send",
+            );
+          }
+        } else {
+          assertObjectOrNullish(payload, "proc_send", "a string id or plain object");
+        }
       }
 
       if (scopedDir !== null && apply(setHas, CWD_TOOLS, [targetName])) {
@@ -386,10 +525,21 @@
         }
       }
 
+      const wasRawRead =
+        targetName === "read" && payload !== null && typeof payload === "object" && own(payload, "raw") === true;
+      const requestedReadOffset =
+        targetName === "read" &&
+        payload !== null &&
+        typeof payload === "object" &&
+        !own(payload, "tail")
+          ? own(payload, "offset")
+          : undefined;
       const promise = apply(rawMap[targetName], undefined, payload === undefined ? [] : [payload]);
       return apply(promiseThen, apply(promiseResolve, NativePromise, [promise]), [
         (res) => {
-          if (targetName === "shell" && res !== null && typeof res === "object") {
+          if (targetName === "read") {
+            attachReadHelpers(res, wasRawRead, requestedReadOffset);
+          } else if (targetName === "shell" && res !== null && typeof res === "object") {
             try {
               if (!apply(hasOwn, res, ["stdout"]) || typeof res.stdout !== "string") {
                 defineProperty(res, "stdout", {
@@ -410,6 +560,7 @@
             } catch {
               // Non-extensible/frozen result object; leave untouched.
             }
+            attachShellHelpers(res);
           }
           return attachLeanFormatter(targetName, res);
         },
@@ -514,102 +665,14 @@
       enumerable: true,
       configurable: false,
     });
+    if (apply(hasOwn, rawMap, ["info"])) {
+      defineProperty(globalThis, "info", {
+        value: function info(...args) {
+          return apply(rootTools.info, rootTools, args);
+        },
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    }
   }
-
-  // Synchronous on-demand tool documentation helper backed by `ALL_TOOLS`.
-  function formatToolDoc(t) {
-    const sig = own(t, "signature");
-    const desc = own(t, "description");
-    const params = own(t, "params");
-    const name = own(t, "name");
-    let out = `tools.${sig}\n  ${desc}`;
-    if (isArray(params) && params.length > 0) {
-      out += "\n  Params:";
-      for (let j = 0; j < params.length; j++) {
-        const p = own(params, j);
-        if (isArray(p) && p.length >= 2) {
-          out += `\n    - ${own(p, 0)}: ${own(p, 1)}`;
-        }
-      }
-    }
-    const example = typeof name === "string" ? own(TOOL_EXAMPLES, name) : undefined;
-    if (typeof example === "string") {
-      out += `\n  Example: ${example}`;
-    }
-    if (name === "proc_send") {
-      out += "\n  Note: close:true terminates the p_* process tree (mutually exclusive with input/resize/wait). Windows ConPTY: newlines (\\r\\n / \\n) are converted to \\r unless paste:true; supports settle_ms & wait_for.";
-    }
-    if (name === "read") {
-      out += "\n  Note: Images are automatically resized to <=1568px by default (override via max_image_dim); no manual ffmpeg pre-resize needed.";
-    }
-    if (name === "glob" || name === "grep") {
-      out += "\n  Note: m.path is directly passable to tools.read(m.path).";
-    }
-    if (name === "shell" || name === "proc_open") {
-      out += "\n  Windows PowerShell: use -LiteralPath for paths with brackets/special chars; avoid cross-shell delete/edit; use Start-Process -WindowStyle Hidden for detached GUI/background commands.";
-    }
-    return out;
-  }
-
-  function helpImpl(nameOrPrefix) {
-    const list = isArray(globalThis.ALL_TOOLS) ? globalThis.ALL_TOOLS : newArr();
-    const raw =
-      nameOrPrefix === undefined || nameOrPrefix === null
-        ? ""
-        : apply(strTrim, NativeString(nameOrPrefix), []);
-    if (!raw) {
-      const hot = newArr();
-      const cold = newArr();
-      for (let i = 0; i < list.length; i++) {
-        const t = own(list, i);
-        if (!t || typeof t !== "object") continue;
-        const line = `  tools.${own(t, "name")}: ${own(t, "description")}`;
-        if (own(t, "cold") === true) pushNull(cold, line);
-        else pushNull(hot, line);
-      }
-      const sections = newArr();
-      if (hot.length > 0) pushNull(sections, `Tools (call via tools.<name>):\n${apply(arrJoin, hot, ["\n"])}`);
-      if (cold.length > 0) {
-        pushNull(sections, `Additional (cold, call via tools.<name>):\n${apply(arrJoin, cold, ["\n"])}`);
-      }
-      pushNull(
-        sections,
-        'Call help("name") or help("prefix") for full TS signature and parameter docs.',
-      );
-      return apply(arrJoin, sections, ["\n\n"]);
-    }
-    const lowerRaw = apply(strToLowerCase, raw, []);
-    let q = apply(strStartsWith, lowerRaw, ["tools."])
-      ? apply(strSlice, lowerRaw, [6])
-      : lowerRaw;
-    if (q === "sh") q = "shell";
-    const exact = newArr();
-    const prefixed = newArr();
-    const substr = newArr();
-    const allNames = newArr();
-    for (let i = 0; i < list.length; i++) {
-      const t = own(list, i);
-      if (!t || typeof t !== "object") continue;
-      const rawName = own(t, "name");
-      if (rawName === undefined || rawName === null) continue;
-      const nameStr = NativeString(rawName);
-      pushNull(allNames, nameStr);
-      const lowerName = apply(strToLowerCase, nameStr, []);
-      if (lowerName === q) pushNull(exact, t);
-      else if (apply(strStartsWith, lowerName, [q])) pushNull(prefixed, t);
-      else if (apply(strIncludes, lowerName, [q])) pushNull(substr, t);
-    }
-    const matches =
-      exact.length > 0 ? exact : prefixed.length > 0 ? prefixed : substr;
-    if (matches.length === 0) {
-      const names = apply(arrJoin, allNames, [", "]);
-      return `No tool matching ${jsonStringify(raw)}. Available: ${names}`;
-    }
-    const docs = newArr();
-    for (let i = 0; i < matches.length; i++) {
-      pushNull(docs, formatToolDoc(own(matches, i)));
-    }
-    return apply(arrJoin, docs, ["\n\n"]);
-  }
-
-  globalThis.help = helpImpl;

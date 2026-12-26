@@ -254,6 +254,8 @@ pub struct FileReceipt {
     pub line_delta: Option<isize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit_spans: Option<Vec<EditSpan>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seam_preview: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -299,6 +301,66 @@ fn compute_edit_calibration(before: &str, after: &str) -> (usize, isize, Vec<Edi
     }
     (after_lines, total_delta, spans)
 }
+
+const MAX_SEAM_PREVIEW_BYTES: usize = 240;
+
+fn compute_seam_preview(after: &str, spans: &[EditSpan]) -> Option<String> {
+    if spans.is_empty() || spans.len() > 3 {
+        return None;
+    }
+    let lines: Vec<&str> = after.lines().collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    let mut last_emitted: usize = 0;
+    for sp in spans {
+        let lo = sp.start_line.saturating_sub(1).max(1);
+        let hi = sp.end_line.saturating_add(1).min(lines.len());
+        if lo > hi {
+            continue;
+        }
+        for ln in lo..=hi {
+            if ln <= last_emitted {
+                continue;
+            }
+            if last_emitted > 0 && ln > last_emitted + 1 {
+                if out.len() + 5 > MAX_SEAM_PREVIEW_BYTES {
+                    break;
+                }
+                out.push_str("...\n");
+            }
+            let raw = lines[ln - 1];
+            let prefix = format!("{ln}: ");
+            let avail = MAX_SEAM_PREVIEW_BYTES.saturating_sub(out.len() + prefix.len() + 1);
+            if avail == 0 {
+                break;
+            }
+            let mut end = raw.len().min(avail.min(100));
+            while !raw.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end == 0 && !raw.is_empty() {
+                break;
+            }
+            out.push_str(&prefix);
+            out.push_str(&raw[..end]);
+            if end < raw.len() && out.len() + 3 <= MAX_SEAM_PREVIEW_BYTES {
+                out.push_str("...");
+            }
+            out.push('\n');
+            last_emitted = ln;
+            if out.len() >= MAX_SEAM_PREVIEW_BYTES {
+                break;
+            }
+        }
+        if out.len() >= MAX_SEAM_PREVIEW_BYTES {
+            break;
+        }
+    }
+    let trimmed = out.trim_end_matches('\n');
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Receipt {
     pub preview: bool,
@@ -339,10 +401,12 @@ pub fn verify(expected: &str, bytes: &[u8]) -> Result<()> {
         && expected.bytes().all(|b| b.is_ascii_hexdigit())
         && actual.starts_with(&expected.to_ascii_lowercase());
     if !matches {
+        let total_lines = bytes.iter().filter(|&&b| b == b'\n').count()
+            + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"));
         return Err(Failure::new(
             Code::Conflict,
             format!(
-                "File version changed since it was read (current v={})",
+                "File version changed since it was read ({total_lines} lines, current v={})",
                 short_hash(&actual)
             ),
             "Read the current file to refresh the cached SHA-256 (then omit expected_sha256), or pass its current SHA-256 explicitly.",
@@ -357,15 +421,23 @@ impl Change {
         preview: bool,
         precomputed: Option<&(Option<String>, Option<String>)>,
     ) -> Result<FileReceipt> {
-        let (total_lines, line_delta, edit_spans) = match (
+        let (total_lines, line_delta, edit_spans, seam_preview) = match (
             self.before.as_deref().and_then(|b| text(b).ok()),
             self.after.as_deref().and_then(|a| text(a).ok()),
         ) {
             (Some(b), Some(a)) if b != a => {
                 let (tl, ld, spans) = compute_edit_calibration(b, a);
-                (Some(tl), Some(ld), (!spans.is_empty()).then_some(spans))
+                let seam = (!preview)
+                    .then(|| compute_seam_preview(a, &spans))
+                    .flatten();
+                (
+                    Some(tl),
+                    Some(ld),
+                    (!spans.is_empty()).then_some(spans),
+                    seam,
+                )
             }
-            _ => (None, None, None),
+            _ => (None, None, None, None),
         };
         let (diff, diff_truncated, added_lines, removed_lines) = if preview {
             let before_raw = self.before.as_deref().unwrap_or_default();
@@ -448,6 +520,7 @@ impl Change {
             total_lines,
             line_delta,
             edit_spans,
+            seam_preview,
         })
     }
 }

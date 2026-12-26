@@ -555,6 +555,8 @@ ${hint}` : base;
           pushNull(parts, `${own(f, "path")} [${own(f, "outcome")}${fm ? `/${fm}` : ""}${fs ? ` ${fs}` : ""}]${cal}`);
           const fDiff = own(f, "diff");
           if (typeof fDiff === "string" && fDiff.length > 0) pushNull(parts, fDiff);
+          const fSeam = own(f, "seam_preview");
+          if (typeof fSeam === "string" && fSeam.length > 0) pushNull(parts, fSeam);
           if (own(f, "diff_truncated") === true) pushNull(parts, "[diff truncated]");
           const fErrMsg = own(own(f, "error"), "message");
           if (typeof fErrMsg === "string" && fErrMsg.length > 0) {

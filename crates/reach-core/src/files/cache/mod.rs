@@ -513,15 +513,20 @@ impl SnapshotCache {
         Self::flush_snapshot_opt(flush);
     }
 
-    /// Record a sha256 observation directly from a canonical path.
-    #[cfg(test)]
-    pub fn record_read_sha256_canonical(&self, owner: &str, canon_path: &Path, sha256: &str) {
+    /// Record a sha256 observation directly from a canonical path (e.g. from `grep`).
+    pub fn record_observed_sha256_canonical(&self, owner: &str, canon_path: &Path, sha256: &str) {
         let key_path = normalize_cache_path(canon_path);
         let mut st = crate::util::lock_reset_on_poison(&self.inner);
         st.set_latest_locked(owner, key_path, sha256.to_owned(), false);
         let flush = persist::maybe_take_flush_snapshot(&mut st);
         drop(st);
         Self::flush_snapshot_opt(flush);
+    }
+
+    /// Record a sha256 observation directly from a canonical path.
+    #[cfg(test)]
+    pub fn record_read_sha256_canonical(&self, owner: &str, canon_path: &Path, sha256: &str) {
+        self.record_observed_sha256_canonical(owner, canon_path, sha256);
     }
 
     /// Clear freshness stamps for `path` across all owners after a file deletion or mutation

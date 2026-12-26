@@ -164,12 +164,16 @@ async fn phase2_grep_snippet_context_bounds_and_edit_diagnostics() {
     assert!(err_msg.contains("batch.rs"), "{err_msg}");
     assert!(err_msg.contains("edits[1]"), "{err_msg}");
     assert!(
-        err_rec.contains("6: fn item_06()") && err_rec.contains("16: fn item_16()"),
-        "expected 11-line diagnostic window (lines 6..=16) in recovery: {err_rec}"
+        err_msg.contains("7: fn item_07()") && err_msg.contains("14: fn item_14()"),
+        "expected adaptive diagnostic window around line 10 in message: {err_msg}"
     );
     assert!(
-        err_rec.contains("SHA-256 matched"),
-        "expected SHA-256 matched recovery: {err_rec}"
+        err_msg.contains("SHA-256 matched"),
+        "expected SHA-256 matched in message (deduplicated from recovery): {err_msg}"
+    );
+    assert!(
+        err_rec.contains("Resume without resending matched hunks"),
+        "expected concise draft resume hint in recovery: {err_rec}"
     );
 
     // 3. write-only credential (no read scope) must NOT leak file source lines in Edit failure

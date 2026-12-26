@@ -361,6 +361,9 @@ pub(super) async fn execute_nested_tool_call(
     if let Some(tokens) = call.fallback_principal.request_max_output_tokens {
         p.request_max_output_tokens = Some(tokens);
     }
+    if let Some(tokens) = call.fallback_principal.client_default_max_output_tokens {
+        p.client_default_max_output_tokens = Some(tokens);
+    }
     if let Some(ref cwd) = call.fallback_principal.request_default_cwd {
         p.request_default_cwd = Some(cwd.clone());
     }
