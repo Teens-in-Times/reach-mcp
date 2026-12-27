@@ -164,7 +164,7 @@ pub(crate) fn read_shutdown_request_pid(path: &Path) -> io::Result<Option<u32>> 
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) if is_transient_share_or_lock_err(&e) => return Ok(None),
         #[cfg(unix)]
-        Err(e) if matches!(e.raw_os_error(), Some(40 | 62)) => return Ok(None),
+        Err(e) if reach_core::ops::logs::is_eloop(&e) => return Ok(None),
         Err(e) => return Err(e),
     };
     #[cfg(unix)]

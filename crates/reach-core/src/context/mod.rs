@@ -381,19 +381,29 @@ fn load_snippet_source(canon: &Path) -> Option<(String, String, String)> {
 }
 
 fn format_snippet_window(body: &str, line: usize) -> Option<(usize, String)> {
-    let lines: Vec<&str> = body.lines().collect();
-    if lines.is_empty() || line > lines.len() {
-        return None;
-    }
     let start = line.saturating_sub(CONTEXT_RADIUS + 1);
-    let end = (line + CONTEXT_RADIUS).min(lines.len());
+    let end = line.saturating_add(CONTEXT_RADIUS);
     let mut snippet = String::new();
-    for (idx, content) in lines[start..end].iter().enumerate() {
-        let lineno = start + idx + 1;
-        let marker = if lineno == line { '>' } else { ' ' };
-        let (shown, trunc) = crate::util::truncate_chars(content, MAX_LINE_CHARS);
-        let suffix = if trunc { "..." } else { "" };
-        let _ = writeln!(snippet, "{marker} {lineno:>4} | {shown}{suffix}");
+    let mut total_seen = 0usize;
+    let mut found_target = false;
+    for (idx, content) in body.lines().enumerate() {
+        total_seen = idx + 1;
+        if idx >= end && found_target {
+            break;
+        }
+        if total_seen == line {
+            found_target = true;
+        }
+        if idx >= start && idx < end {
+            let lineno = total_seen;
+            let marker = if lineno == line { '>' } else { ' ' };
+            let (shown, trunc) = crate::util::truncate_chars(content, MAX_LINE_CHARS);
+            let suffix = if trunc { "..." } else { "" };
+            let _ = writeln!(snippet, "{marker} {lineno:>4} | {shown}{suffix}");
+        }
+    }
+    if total_seen == 0 || !found_target {
+        return None;
     }
     Some((start + 1, snippet.trim_end_matches('\n').to_string()))
 }

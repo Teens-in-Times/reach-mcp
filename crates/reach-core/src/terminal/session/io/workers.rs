@@ -1,16 +1,88 @@
 //! Background I/O and exit-watcher threads for PTY and piped sessions.
 use super::*;
 
+#[cfg(windows)]
+pub(super) fn cancel_pipe_io(raw_handle: usize) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CancelIoEx(
+            hfile: windows_sys::Win32::Foundation::HANDLE,
+            lpoverlapped: *const std::ffi::c_void,
+        ) -> i32;
+    }
+    unsafe {
+        let _ = CancelIoEx(
+            raw_handle as windows_sys::Win32::Foundation::HANDLE,
+            std::ptr::null(),
+        );
+    }
+}
+
+#[cfg(windows)]
+pub(super) type ReaderHandleSlot = Arc<std::sync::Mutex<Option<usize>>>;
+
+#[cfg(windows)]
+struct ReaderHandleGuard<R> {
+    reader: Option<R>,
+    handle_slot: ReaderHandleSlot,
+}
+
+#[cfg(windows)]
+impl<R> Drop for ReaderHandleGuard<R> {
+    fn drop(&mut self) {
+        // Clear the slot before dropping `reader` even during panic unwinding,
+        // preventing `CancelIoEx` from ever targeting a recycled Windows HANDLE.
+        *lock_or_recover(&self.handle_slot) = None;
+        let _ = self.reader.take();
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn cancel_and_join_reader(
+    slot: &ReaderHandleSlot,
+    handle: Option<std::thread::JoinHandle<()>>,
+    budget: Duration,
+) -> bool {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        {
+            let guard = lock_or_recover(slot);
+            match *guard {
+                Some(h) => cancel_pipe_io(h),
+                None => break,
+            }
+        }
+        if handle.as_ref().is_some_and(|h| h.is_finished()) || std::time::Instant::now() >= deadline
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if let Some(h) = handle
+        && h.is_finished()
+    {
+        let _ = h.join();
+        return true;
+    }
+    lock_or_recover(slot).is_none()
+}
+
 pub(super) fn spawn_output_thread(
     read_session: Arc<Session>,
-    mut reader: Box<dyn Read + Send>,
+    #[cfg_attr(windows, allow(unused_mut))] mut reader: Box<dyn Read + Send>,
     #[cfg(not(windows))] poll_fd: Option<std::os::unix::io::OwnedFd>,
+    #[cfg(windows)] handle_slot: ReaderHandleSlot,
     responses: ResponseSender,
     stop_reading: Arc<AtomicBool>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("reach-pty-output".into())
         .spawn(move || {
+            #[cfg(windows)]
+            let mut reader_guard = ReaderHandleGuard {
+                reader: Some(reader),
+                handle_slot,
+            };
             let mut b = [0; 8192];
             let mut response_dropped = false;
             loop {
@@ -43,7 +115,14 @@ pub(super) fn spawn_output_thread(
                         return;
                     }
                 }
-                match reader.read(&mut b) {
+                #[cfg(windows)]
+                let read_res = match reader_guard.reader.as_mut() {
+                    Some(r) => r.read(&mut b),
+                    None => break,
+                };
+                #[cfg(not(windows))]
+                let read_res = reader.read(&mut b);
+                match read_res {
                     Ok(0) => break,
                     Ok(n) => {
                         if stop_reading.load(Ordering::Acquire) {
@@ -53,7 +132,9 @@ pub(super) fn spawn_output_thread(
                             .as_mut()
                             .map(|o| {
                                 read_session.last_output_ms.store(now(), Ordering::Release);
-                                o.push(&b[..n])
+                                let out = o.push(&b[..n]);
+                                read_session.sync_input_modes(o);
+                                out
                             })
                             .unwrap_or_default();
                         read_session.changed.notify_waiters();
@@ -174,25 +255,37 @@ where
 pub(super) fn spawn_piped_stream_thread(
     name: &'static str,
     read_session: Arc<Session>,
-    mut reader: Box<dyn Read + Send>,
+    reader: Box<dyn Read + Send>,
     open_streams: Arc<AtomicUsize>,
+    handle_slot: ReaderHandleSlot,
+    stop_reading: Arc<AtomicBool>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
+            let mut guard = ReaderHandleGuard {
+                reader: Some(reader),
+                handle_slot,
+            };
             let mut b = [0; 8192];
-            loop {
-                match reader.read(&mut b) {
+            while !stop_reading.load(Ordering::Acquire) {
+                let Some(r) = guard.reader.as_mut() else {
+                    break;
+                };
+                match r.read(&mut b) {
                     Ok(0) => break,
                     Ok(n) => {
                         let _ = lock_or_recover(&read_session.output).as_mut().map(|o| {
                             read_session.last_output_ms.store(now(), Ordering::Release);
-                            o.push(&b[..n])
+                            o.push(&b[..n]);
+                            read_session.sync_input_modes(o);
                         });
                         read_session.changed.notify_waiters();
                     }
                     Err(e) => {
-                        if e.kind() != std::io::ErrorKind::BrokenPipe {
+                        if !stop_reading.load(Ordering::Acquire)
+                            && e.kind() != std::io::ErrorKind::BrokenPipe
+                        {
                             read_session.update(|r| {
                                 r.error = Some(e.into());
                             });
@@ -201,6 +294,7 @@ pub(super) fn spawn_piped_stream_thread(
                     }
                 }
             }
+            drop(guard);
             if open_streams.fetch_sub(1, Ordering::AcqRel) == 1 {
                 read_session.update(|r| r.output_closed = true);
                 read_session.mark_output_drained();
@@ -258,6 +352,8 @@ pub(super) fn spawn_exit_thread(
     exit_session: Arc<Session>,
     child_cell: Arc<std::sync::Mutex<Option<Box<dyn portable_pty::Child + Send + Sync>>>>,
     stop_reading: Arc<AtomicBool>,
+    #[cfg(windows)] reader_slot: ReaderHandleSlot,
+    #[cfg(windows)] reader_handle: std::thread::JoinHandle<()>,
     #[cfg(not(windows))] pgid: std::ffi::c_int,
     #[cfg(not(windows))] fg_pgid: Arc<std::sync::atomic::AtomicI32>,
     #[cfg(not(windows))] exited: Arc<AtomicBool>,
@@ -292,11 +388,20 @@ pub(super) fn spawn_exit_thread(
             let result = child.wait();
             #[cfg(not(unix))]
             let controls = lock_or_recover(&exit_session.controls).take();
+            #[cfg(not(windows))]
             drop(controls);
             let drained = exit_session.wait_output_drained(Duration::from_millis(500));
             if !drained {
                 stop_reading.store(true, Ordering::Release);
+                #[cfg(windows)]
+                cancel_and_join_reader(
+                    &reader_slot,
+                    Some(reader_handle),
+                    Duration::from_millis(200),
+                );
             }
+            #[cfg(windows)]
+            drop(controls);
             exit_session.update(|r| {
                 if !drained {
                     r.output_closed = true;

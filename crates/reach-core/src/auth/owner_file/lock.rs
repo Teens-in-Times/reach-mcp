@@ -81,3 +81,64 @@ pub fn acquire_file_lock_with_timeout(
 pub fn acquire_file_lock(path: &Path, busy_context: &'static str) -> anyhow::Result<fs::File> {
     acquire_file_lock_with_timeout(path, Duration::from_secs(2), busy_context)
 }
+
+/// Return `true` if `lock_path` exists as a regular non-symlink/non-reparse file and is currently
+/// exclusively locked by another holder. Never creates `lock_path`.
+pub fn is_lock_file_held(lock_path: &Path) -> bool {
+    let file = {
+        #[cfg(unix)]
+        {
+            super::unix::open_lock_file_readonly_no_create_unix(lock_path)
+        }
+        #[cfg(windows)]
+        {
+            super::windows_ops::open_lock_file_no_create_windows(lock_path)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            fs::OpenOptions::new().read(true).open(lock_path)
+        }
+    };
+    let Ok(file) = file else {
+        return false;
+    };
+    match fs2::FileExt::try_lock_exclusive(&file) {
+        Ok(()) => false,
+        Err(e) => {
+            e.kind() == std::io::ErrorKind::WouldBlock || matches!(e.raw_os_error(), Some(32 | 33))
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::is_lock_file_held;
+    use std::ffi::CString;
+
+    #[test]
+    fn is_lock_file_held_checks_without_creating_and_rejects_symlink_and_fifo() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("missing.lock");
+        assert!(!is_lock_file_held(&missing));
+        assert!(!missing.exists());
+
+        let lock_path = dir.path().join("held.lock");
+        let f = super::try_acquire_lock_file(&lock_path, "busy").expect("acquire lock");
+        assert!(is_lock_file_held(&lock_path));
+        drop(f);
+        assert!(!is_lock_file_held(&lock_path));
+
+        let sym = dir.path().join("sym.lock");
+        std::os::unix::fs::symlink(&lock_path, &sym).expect("symlink");
+        assert!(!is_lock_file_held(&sym));
+
+        let fifo = dir.path().join("fifo.lock");
+        let c_fifo = CString::new(fifo.to_str().expect("utf8 path")).expect("cstr");
+        unsafe extern "C" {
+            fn mkfifo(path: *const std::ffi::c_char, mode: u32) -> std::ffi::c_int;
+        }
+        let rc = unsafe { mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0);
+        assert!(!is_lock_file_held(&fifo));
+    }
+}

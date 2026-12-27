@@ -17,7 +17,8 @@ mod windows_acl;
 mod windows_ops;
 
 pub use lock::{
-    acquire_file_lock, acquire_file_lock_with_timeout, lock_path_for, try_acquire_lock_file,
+    acquire_file_lock, acquire_file_lock_with_timeout, is_lock_file_held, lock_path_for,
+    try_acquire_lock_file,
 };
 
 use std::{fs, io, path::Path};
@@ -77,7 +78,7 @@ pub(crate) fn open_append_private_file(path: &Path) -> io::Result<fs::File> {
 }
 
 /// Atomically create a `NamedTempFile` in `parent` with owner-only permissions before writing.
-pub(crate) fn create_owner_only_temp_file(parent: &Path) -> io::Result<tempfile::NamedTempFile> {
+pub fn create_owner_only_temp_file(parent: &Path) -> io::Result<tempfile::NamedTempFile> {
     #[cfg(unix)]
     {
         unix::create_owner_only_temp_file_unix(parent)

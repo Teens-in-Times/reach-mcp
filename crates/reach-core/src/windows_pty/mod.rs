@@ -5,7 +5,7 @@ mod conpty;
 mod job;
 mod piped;
 
-pub use conpty::{System, capabilities};
+pub use conpty::{capabilities, open_conpty_pair};
 pub(crate) use job::Job;
 pub(crate) use piped::spawn_piped_in_job_clean;
 pub(crate) use piped::{
@@ -50,6 +50,11 @@ impl Attributes {
     pub(super) fn new(count: u32) -> Result<Self> {
         let mut needed = 0;
         unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), count, 0, &mut needed) };
+        ensure!(
+            needed > 0,
+            "InitializeProcThreadAttributeList size query failed: {}",
+            io::Error::last_os_error()
+        );
         let mut storage = vec![0u128; needed.div_ceil(mem::size_of::<u128>())];
         let list = storage.as_mut_ptr() as _;
         ensure!(
@@ -461,8 +466,10 @@ pub(crate) fn resolve_executable(
                 guard.0 = cur_path;
                 guard.1.clear();
             }
-            if guard.1.len() >= 64 {
-                guard.1.clear();
+            if guard.1.len() >= 64
+                && let Some(evict) = guard.1.keys().next().cloned()
+            {
+                guard.1.remove(&evict);
             }
             guard.1.insert(key, resolved.clone());
         }

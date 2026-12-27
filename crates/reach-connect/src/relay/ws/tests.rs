@@ -478,3 +478,68 @@ fn op_close_does_not_discard_pending_flush() {
     assert!(ws.wr.is_empty());
     assert_eq!(ws.inner.written, vec![0x88, 0x02, 0x03, 0xE8]);
 }
+
+#[test]
+fn saturated_wr_queues_bounded_pong_without_interleaving() {
+    use super::frame::parse_frame_header;
+
+    let mut incoming = Vec::new();
+    for i in 0..50u8 {
+        let payload = [i; 8];
+        encode_frame(Role::Client, OP_PING, &payload, &mut incoming).unwrap();
+    }
+    let app_payload = b"hello-after-pings";
+    encode_frame(Role::Client, OP_BINARY, app_payload, &mut incoming).unwrap();
+
+    let inner = PendingOnceWriter {
+        // Hold back writes until we release backpressure.
+        pending_writes_left: 100,
+        written: Vec::new(),
+        read_data: incoming,
+        read_pos: 0,
+    };
+    let mut ws = WsStream::new(inner, Role::Server, Vec::new());
+    let waker = noop_waker();
+    let mut cx = Context::from_waker(&waker);
+
+    // Partially saturate self.wr with an OP_BINARY frame that cannot flush yet.
+    let big = vec![0x42u8; 60 * 1024];
+    assert!(Pin::new(&mut ws).poll_write(&mut cx, &big).is_ready());
+    assert!(!ws.wr.is_empty(), "wr buffer must remain non-empty");
+
+    // Read high-frequency OP_PING frames + binary payload while wr is blocked.
+    let mut out = [0u8; 128];
+    let mut rbuf = ReadBuf::new(&mut out);
+    assert!(Pin::new(&mut ws).poll_read(&mut cx, &mut rbuf).is_ready());
+    assert_eq!(rbuf.filled(), app_payload);
+    // Only the latest PING payload (49) must be kept in the bounded slot.
+    assert!(ws.wr.as_slice().len() < 128 * 1024);
+
+    // Release backpressure and flush completely.
+    ws.inner.pending_writes_left = 0;
+    assert!(Pin::new(&mut ws).poll_flush(&mut cx).is_ready());
+    assert!(ws.wr.is_empty());
+
+    // Parse every emitted frame sequentially to confirm strict RFC 6455 boundaries.
+    let mut cursor = 0usize;
+    let mut frames = Vec::new();
+    while cursor < ws.inner.written.len() {
+        let hdr = parse_frame_header(&ws.inner.written[cursor..], Role::Client)
+            .expect("valid RFC 6455 frame header")
+            .expect("complete frame");
+        let payload = ws.inner.written[cursor + hdr.hdr_len..cursor + hdr.total_len].to_vec();
+        frames.push((hdr.opcode, hdr.fin, payload));
+        cursor += hdr.total_len;
+    }
+    assert_eq!(
+        frames.len(),
+        2,
+        "expected 1 OP_BINARY + 1 coalesced OP_PONG"
+    );
+    assert_eq!(frames[0].0, OP_BINARY);
+    assert!(frames[0].1);
+    assert_eq!(frames[0].2, big);
+    assert_eq!(frames[1].0, OP_PONG);
+    assert!(frames[1].1);
+    assert_eq!(frames[1].2, vec![49u8; 8]);
+}

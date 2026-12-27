@@ -49,7 +49,7 @@ impl Terminals {
                 (None, prev_ver, None)
             }
         } else {
-            (Some(s.last_wait_cursor.load(Ordering::Acquire)), None, None)
+            (None, None, None)
         };
         let limit = if is_pty {
             None
@@ -77,14 +77,12 @@ impl Terminals {
         let (receipt, wait_for_hit, sampled_end) = self
             .read_cancellable_inner(owner, read_args, ct, true)
             .await?;
-        let wait_cursor_end = if is_pty && wait_for_len > 0 && !wait_for_hit {
-            sampled_end.saturating_sub(wait_for_len.saturating_sub(1) as u64)
-        } else {
-            sampled_end
-        };
+        let (delivery_end, scan_end) =
+            compute_wait_progress_cursors(is_pty, sampled_end, wait_for_len, wait_for_hit);
         advance_wait_progress(
             &s,
-            wait_cursor_end,
+            delivery_end,
+            scan_end,
             receipt.screen.as_ref(),
             receipt.stream.as_ref(),
             is_pty,
@@ -124,7 +122,22 @@ impl Terminals {
         s.touch();
         let (cfg, deadline) = WaitConfig::from_args(&a, &s, wait_for, self.limits.idle.as_secs());
         let mut clock = WaitClock::new(deadline);
-        let mut matcher = WaitMatchState::new(cfg.cursor);
+        let scan_start = if !cfg.is_pty
+            && cfg.cursor_omitted
+            && let Some(needle) = cfg.wait_for
+        {
+            let min_scan = cfg
+                .cursor
+                .saturating_sub(needle.len().saturating_sub(1) as u64);
+            cfg.cursor.min(
+                s.last_wait_scan_cursor
+                    .load(Ordering::Acquire)
+                    .max(min_scan),
+            )
+        } else {
+            cfg.cursor
+        };
+        let mut matcher = WaitMatchState::new(scan_start);
         loop {
             let notified = s.changed.notified();
             tokio::pin!(notified);
@@ -178,14 +191,16 @@ impl Terminals {
                     let advance_screen =
                         cfg.is_pty && cfg.since_screen_omitted && cfg.start_row_omitted;
                     let wait_for_len = cfg.wait_for.map_or(0, str::len);
-                    let progress_end = if cfg.is_pty && wait_for_len > 0 && !wait_for_hit {
-                        sampled_end.saturating_sub(wait_for_len.saturating_sub(1) as u64)
-                    } else {
-                        sampled_end
-                    };
+                    let (delivery_end, scan_end) = compute_wait_progress_cursors(
+                        cfg.is_pty,
+                        sampled_end,
+                        wait_for_len,
+                        wait_for_hit,
+                    );
                     advance_wait_progress(
                         &s,
-                        progress_end,
+                        delivery_end,
+                        scan_end,
                         advance_screen.then_some(sample.screen.as_ref()).flatten(),
                         cfg.cursor_omitted
                             .then_some(sample.stream.as_ref())

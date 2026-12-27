@@ -5,8 +5,7 @@ use super::{
 };
 use anyhow::{Context, Result, ensure};
 use portable_pty::{
-    Child, ChildKiller, CommandBuilder, ExitStatus, MasterPty, PtyPair, PtySize, PtySystem,
-    SlavePty,
+    Child, ChildKiller, CommandBuilder, ExitStatus, MasterPty, PtyPair, PtySize, SlavePty,
 };
 use std::{
     ffi::OsString,
@@ -163,9 +162,6 @@ struct Inner {
 // HPCON is stored as an integer; all console mutation is serialized by Inner's Mutex.
 struct Master(Arc<Mutex<Inner>>);
 struct Slave(Arc<Mutex<Inner>>);
-pub struct System {
-    pub limits: crate::types::ExecLimits,
-}
 fn clamp_coord(size: PtySize) -> COORD {
     COORD {
         X: size.cols.clamp(1, i16::MAX as u16) as i16,
@@ -176,53 +172,58 @@ const PSEUDOCONSOLE_RESIZE_QUIRK: u32 = 0x2;
 const E_INVALIDARG: i32 = 0x8007_0057u32 as i32;
 const JOB_TERMINATE_GRACE: std::time::Duration = std::time::Duration::from_millis(400);
 
-impl PtySystem for System {
-    fn openpty(&self, size: PtySize) -> Result<PtyPair> {
-        let job = Job::with_limits(&self.limits)?;
-        let (input, writer) = pipe()?;
-        let (reader, output) = pipe()?;
-        let mut pc = 0;
-        let api = API.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
-        let coord = clamp_coord(size);
-        let input_handle = input.as_raw_handle() as _;
-        let output_handle = output.as_raw_handle() as _;
-        // SAFETY: `api.create` is a validated `CreatePseudoConsole` function pointer loaded
-        // from kernel32; `input` and `output` are valid live pipe handles for this call;
-        // `&mut pc` is a valid writable `HPCON` out-pointer.
-        let mut result = unsafe {
-            (api.create)(
-                coord,
-                input_handle,
-                output_handle,
-                PSEUDOCONSOLE_RESIZE_QUIRK,
-                &mut pc,
-            )
-        };
-        if result == E_INVALIDARG {
-            pc = 0;
-            // SAFETY: Same live handles and out-pointer as above; retry without resize quirk
-            // on Windows builds that reject `PSEUDOCONSOLE_RESIZE_QUIRK` with `E_INVALIDARG`.
-            result = unsafe { (api.create)(coord, input_handle, output_handle, 0, &mut pc) };
-        }
-        ensure!(
-            result >= 0,
-            "CreatePseudoConsole failed: HRESULT {result:#x}"
-        );
-        let console = Console(pc, api);
-        drop(input);
-        drop(output);
-        let inner = Arc::new(Mutex::new(Inner {
-            reader,
-            writer: Some(writer),
-            console,
-            size,
-            job,
-        }));
-        Ok(PtyPair {
+pub fn open_conpty_pair(
+    size: PtySize,
+    limits: &crate::types::ExecLimits,
+) -> Result<(PtyPair, File)> {
+    let job = Job::with_limits(limits)?;
+    let (input, writer) = pipe()?;
+    let (reader, output) = pipe()?;
+    let mut pc = 0;
+    let api = API.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let coord = clamp_coord(size);
+    let input_handle = input.as_raw_handle() as _;
+    let output_handle = output.as_raw_handle() as _;
+    // SAFETY: `api.create` is a validated `CreatePseudoConsole` function pointer loaded
+    // from kernel32; `input` and `output` are valid live pipe handles for this call;
+    // `&mut pc` is a valid writable `HPCON` out-pointer.
+    let mut result = unsafe {
+        (api.create)(
+            coord,
+            input_handle,
+            output_handle,
+            PSEUDOCONSOLE_RESIZE_QUIRK,
+            &mut pc,
+        )
+    };
+    if result == E_INVALIDARG {
+        pc = 0;
+        // SAFETY: Same live handles and out-pointer as above; retry without resize quirk
+        // on Windows builds that reject `PSEUDOCONSOLE_RESIZE_QUIRK` with `E_INVALIDARG`.
+        result = unsafe { (api.create)(coord, input_handle, output_handle, 0, &mut pc) };
+    }
+    ensure!(
+        result >= 0,
+        "CreatePseudoConsole failed: HRESULT {result:#x}"
+    );
+    let console = Console(pc, api);
+    drop(input);
+    drop(output);
+    let reader_clone = reader.try_clone()?;
+    let inner = Arc::new(Mutex::new(Inner {
+        reader,
+        writer: Some(writer),
+        console,
+        size,
+        job,
+    }));
+    Ok((
+        PtyPair {
             master: Box::new(Master(inner.clone())),
             slave: Box::new(Slave(inner)),
-        })
-    }
+        },
+        reader_clone,
+    ))
 }
 impl MasterPty for Master {
     fn resize(&self, size: PtySize) -> Result<()> {

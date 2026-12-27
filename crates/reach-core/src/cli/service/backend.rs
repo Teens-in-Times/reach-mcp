@@ -48,7 +48,7 @@ fn register_windows_task(task_name: &str, xml: &str) -> Result<()> {
     anyhow::ensure!(
         out.status.success(),
         "schtasks /Create /TN {task_name} failed: {}",
-        String::from_utf8_lossy(&out.stderr).trim()
+        format_cmd_output_detail(&out)
     );
     Ok(())
 }
@@ -161,6 +161,12 @@ pub(super) fn install_service(home: &ReachHome, no_tray: bool) -> Result<()> {
         if let Some(parent) = plist_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        if plist_path.is_file() {
+            let _ = std::process::Command::new("launchctl")
+                .args(["unload", "-w"])
+                .arg(&plist_path)
+                .status();
+        }
         std::fs::write(&plist_path, render_launchd_plist(&exe_str, &home_str))?;
         let status = std::process::Command::new("launchctl")
             .args(["load", "-w"])
@@ -204,13 +210,7 @@ pub(super) fn install_service(home: &ReachHome, no_tray: bool) -> Result<()> {
     }
 }
 
-fn format_cmd_output_detail(out: &std::process::Output) -> String {
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-    if !stderr.is_empty() {
-        return stderr;
-    }
-    String::from_utf8_lossy(&out.stdout).trim().to_owned()
-}
+use reach_core::ops::connect_bridge::format_cmd_output_detail;
 
 fn warn_best_effort_cmd(label: &str, res: std::io::Result<std::process::Output>) -> bool {
     match res {
@@ -335,7 +335,7 @@ pub(super) fn start_service() -> Result<()> {
         anyhow::ensure!(
             out.status.success(),
             "schtasks /Run failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            format_cmd_output_detail(&out)
         );
         println!("Started Windows scheduled task '{WINDOWS_CORE_TASK}'.");
         Ok(())

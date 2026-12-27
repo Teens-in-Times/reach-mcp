@@ -170,6 +170,10 @@
             const k = keys[i];
             copy[k] = payload[k];
           }
+          const resolveScopedCwd = (raw) => {
+            const trimmed = apply(strTrim, raw, []);
+            return trimmed === "" ? scopedDir : joinDir(scopedDir, trimmed);
+          };
           const existingCwd = copy.cwd;
           const existingDir = copy.dir;
           if (
@@ -181,19 +185,16 @@
               existingCwd === null ||
               (typeof existingCwd === "string" && apply(strTrim, existingCwd, []) === "");
             if (cwdEmpty) {
-              const trimmedDir = apply(strTrim, existingDir, []);
-              copy.cwd = trimmedDir === "" ? scopedDir : joinDir(scopedDir, trimmedDir);
+              copy.cwd = resolveScopedCwd(existingDir);
               delete copy.dir;
             } else if (typeof existingCwd === "string") {
-              const trimmedCwd = apply(strTrim, existingCwd, []);
-              copy.cwd = trimmedCwd === "" ? scopedDir : joinDir(scopedDir, trimmedCwd);
+              copy.cwd = resolveScopedCwd(existingCwd);
               delete copy.dir;
             }
           } else if (existingCwd === undefined || existingCwd === null) {
             copy.cwd = scopedDir;
           } else if (typeof existingCwd === "string") {
-            const trimmedCwd = apply(strTrim, existingCwd, []);
-            copy.cwd = trimmedCwd === "" ? scopedDir : joinDir(scopedDir, trimmedCwd);
+            copy.cwd = resolveScopedCwd(existingCwd);
           }
           payload = copy;
         }

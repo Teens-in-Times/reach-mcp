@@ -6,7 +6,7 @@ pub mod daemon;
 pub mod dialer;
 pub mod doctor;
 pub mod forward;
-pub(crate) mod fs_util;
+pub mod fs_util;
 pub mod home;
 pub mod keygen;
 pub mod relay;

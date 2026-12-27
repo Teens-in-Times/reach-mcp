@@ -142,28 +142,6 @@ impl NodeRegistry {
         Ok((Self { nodes }, fps))
     }
 
-    pub(crate) fn fingerprint_files(path: &Path) -> Result<Vec<FileFingerprint>> {
-        let (raw_bytes, file_fp) = read_canonical_file(path)
-            .with_context(|| format!("failed to read nodes registry '{}'", path.display()))?;
-        let raw = std::str::from_utf8(&raw_bytes)
-            .with_context(|| format!("nodes registry '{}' is not valid UTF-8", path.display()))?;
-        let parsed: NodesFile = serde_json::from_str(raw)
-            .with_context(|| format!("failed to parse nodes registry '{}'", path.display()))?;
-        let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-        let mut fps = vec![file_fp];
-        for entry in parsed.nodes {
-            let specs = extract_node_key_specs(&entry)?;
-            for (_alg, raw_key_path) in specs {
-                let key_path = resolve_key_path(base_dir, raw_key_path);
-                let (_bytes, key_fp) = read_canonical_file(&key_path)?;
-                fps.push(key_fp);
-            }
-        }
-        fps.sort_by(|a, b| a.canonical_path.cmp(&b.canonical_path));
-        fps.dedup();
-        Ok(fps)
-    }
-
     pub fn from_entries(entries: Vec<(String, String, ServerAuthKey)>) -> Result<Self> {
         let multi = entries
             .into_iter()

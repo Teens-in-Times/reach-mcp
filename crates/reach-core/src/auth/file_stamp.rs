@@ -140,22 +140,39 @@ impl CachedStore {
         *crate::util::rwlock_write_or_recover(&self.cache) = None;
     }
 
-    fn get_if_fresh(&self) -> Result<Option<std::sync::Arc<super::Store>>> {
-        let stamp = FileStamp::from_path(&self.path)?;
-        Ok(crate::util::rwlock_read_or_recover(&self.cache)
+    fn lookup_stamp(&self, stamp: FileStamp) -> Option<std::sync::Arc<super::Store>> {
+        crate::util::rwlock_read_or_recover(&self.cache)
             .as_ref()
             .filter(|cached| cached.stamp == stamp)
-            .map(|cached| cached.store.clone()))
+            .map(|cached| cached.store.clone())
+    }
+
+    #[cfg(not(windows))]
+    async fn get_if_fresh(&self) -> Result<Option<std::sync::Arc<super::Store>>> {
+        let stamp = FileStamp::from_path(&self.path)?;
+        Ok(self.lookup_stamp(stamp))
+    }
+
+    #[cfg(windows)]
+    async fn get_if_fresh(&self) -> Result<Option<std::sync::Arc<super::Store>>> {
+        // Offload CreateFileW + GetFileInformationByHandle + CloseHandle off Tokio worker threads
+        // while preserving 0 ms hot-reload / revocation visibility (no TTL caching).
+        let path = self.path.clone();
+        let stamp = tokio::task::spawn_blocking(move || FileStamp::from_path(&path))
+            .await
+            .map_err(|e| anyhow::anyhow!("Credential cache stamp task failed: {e}"))??;
+        Ok(self.lookup_stamp(stamp))
     }
 
     pub async fn load(&self) -> Result<std::sync::Arc<super::Store>> {
-        // Lightweight local identity check avoids a `spawn_blocking` hop on every HTTP request
-        // and nested Code Mode tool call while preserving 0 ms hot-reload / revocation visibility.
-        if let Some(store) = self.get_if_fresh()? {
+        // On Unix, a lightweight local stat avoids a `spawn_blocking` hop on every HTTP request;
+        // on Windows, `get_if_fresh` offloads handle open/stat via `spawn_blocking`. Both preserve
+        // 0 ms hot-reload / revocation visibility.
+        if let Some(store) = self.get_if_fresh().await? {
             return Ok(store);
         }
         let _guard = self.reload_lock.lock().await;
-        if let Some(store) = self.get_if_fresh()? {
+        if let Some(store) = self.get_if_fresh().await? {
             return Ok(store);
         }
         let load_gen = self.generation.load(std::sync::atomic::Ordering::Acquire);

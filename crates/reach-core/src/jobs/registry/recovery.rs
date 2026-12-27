@@ -288,13 +288,16 @@ impl Jobs {
             if group_id_filter.is_some_and(|gid| group_id_candidate != gid) {
                 continue;
             }
-            if !crate::journal::exists(&root, id) {
-                continue;
-            }
             let key = match cell_arc.as_deref() {
                 Some(cid) => format!("{owner_str}::{cid}"),
                 None => format!("{owner_str}::{id}"),
             };
+            if limit.is_some_and(|n| groups.len() >= n) && !groups.contains_key(&key) {
+                continue;
+            }
+            if !crate::journal::exists(&root, id) {
+                continue;
+            }
             let tool_name = tool.as_str().to_owned();
             if let Some(g) = groups.get_mut(&key) {
                 g.task_ids.push(id);

@@ -20,7 +20,6 @@ use std::{
     fs::{self, OpenOptions},
     io::Write as _,
     path::Path,
-    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -46,8 +45,6 @@ const OID_SUBJECT_ALT_NAME: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x11];
 const OID_EKU_SERVER_AUTH: &[u8] = &[0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
 /// OID 1.3.6.1.5.5.7.3.2 (`id-kp-clientAuth`).
 const OID_EKU_CLIENT_AUTH: &[u8] = &[0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
-
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct Ed25519KeygenResult {
@@ -252,44 +249,7 @@ fn write_file_checked(path: &Path, data: &[u8], force: bool, private: bool) -> R
         return Ok(());
     }
 
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy())
-        .unwrap_or_else(|| "key".into());
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nonce = hex_encode(&random_bytes::<8>()?);
-    let tmp_path = parent.join(format!(
-        ".{file_name}.{}.{seq}.{nonce}.tmp",
-        std::process::id()
-    ));
-
-    let write_res = (|| -> Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(if private { 0o600 } else { 0o644 });
-        }
-        let mut file = opts
-            .open(&tmp_path)
-            .with_context(|| format!("failed to create temp file '{}'", tmp_path.display()))?;
-        file.write_all(data)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp_path, path)
-            .with_context(|| format!("failed to replace '{}'", path.display()))?;
-        Ok(())
-    })();
-
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    write_res
+    crate::fs_util::write_file_atomic(path, data, private)
 }
 
 fn encode_pem(label: &str, der: &[u8]) -> String {
@@ -456,6 +416,9 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     use crate::{
         crypto::decode_sha256_hex,
         relay::{

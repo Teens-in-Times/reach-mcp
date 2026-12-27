@@ -103,10 +103,20 @@ where
         files: backed_up.clone(),
         added_files: added_files.clone(),
     };
-    fs::write(
-        rollback_dir.join(ROLLBACK_META_FILE),
-        serde_json::to_vec_pretty(&meta)?,
-    )?;
+    let meta_bytes = serde_json::to_vec_pretty(&meta)?;
+    if let Err(err) = write_rollback_meta_atomic(&rollback_dir, &meta_bytes) {
+        let mut all_restored = true;
+        for prev in &backed_up {
+            if rename_with_retry(&rollback_dir.join(prev), &install_dir.join(prev)).is_err() {
+                all_restored = false;
+            }
+        }
+        if all_restored {
+            let _ = fs::remove_dir_all(&rollback_dir);
+        }
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err).context("Failed to write rollback metadata atomically");
+    }
 
     // Step 6: Atomically rename staged files into install_dir.
     let mut installed = Vec::new();
@@ -452,6 +462,24 @@ pub(crate) fn cmd_upgrade(
     Ok(())
 }
 
+fn write_rollback_meta_atomic(rollback_dir: &Path, bytes: &[u8]) -> Result<()> {
+    let target = rollback_dir.join(ROLLBACK_META_FILE);
+    let mut tmp = tempfile::NamedTempFile::new_in(rollback_dir)
+        .with_context(|| format!("Failed to create temp file in {}", rollback_dir.display()))?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    let tmp_path = tmp.into_temp_path();
+    rename_with_retry(&tmp_path, &target)
+        .with_context(|| format!("Failed to rename temp file to {}", target.display()))?;
+    // Prevent TempPath drop from removing the already-renamed path.
+    let _ = tmp_path.keep();
+    #[cfg(unix)]
+    if let Ok(d) = File::open(rollback_dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -478,5 +506,26 @@ mod tests {
             staged_archive_file_name(Path::new("bad\0name.bin")),
             PathBuf::from("archive.bin")
         );
+    }
+
+    #[test]
+    fn write_rollback_meta_atomic_fails_when_blocked_by_dir_and_restores_backup() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let install_dir = tmp.path().join("install");
+        let rollback_dir = install_dir.join(ROLLBACK_DIR_NAME);
+        fs::create_dir_all(&rollback_dir).expect("mkdir rollback");
+        let orig = install_dir.join("reach");
+        let backed = rollback_dir.join("reach");
+        fs::write(&backed, b"orig-binary").expect("write backed");
+        // Block rollback.json with a directory so rename fails.
+        fs::create_dir_all(rollback_dir.join(ROLLBACK_META_FILE)).expect("mkdir meta blocker");
+
+        let err = write_rollback_meta_atomic(&rollback_dir, b"{}")
+            .expect_err("must fail when rollback.json is a directory");
+        assert!(err.to_string().contains("rollback") || err.to_string().contains("rename"));
+
+        let restored = rename_with_retry(&backed, &orig);
+        assert!(restored.is_ok());
+        assert_eq!(fs::read(&orig).expect("read restored"), b"orig-binary");
     }
 }

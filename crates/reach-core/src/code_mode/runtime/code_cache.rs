@@ -19,12 +19,8 @@ pub(crate) struct CompileOutcome {
     pub(crate) jitless: bool,
 }
 
-fn parse_jitless_env(val: Option<&str>) -> bool {
-    matches!(val, Some(v) if v == "1" || v.eq_ignore_ascii_case("true"))
-}
-
 fn is_jitless_env() -> bool {
-    parse_jitless_env(std::env::var("REACH_V8_JITLESS").ok().as_deref())
+    crate::code_mode::v8_init::is_jitless()
 }
 
 fn make_helpers_origin<'s>(scope: &v8::PinScope<'s, '_>) -> Option<v8::ScriptOrigin<'s>> {

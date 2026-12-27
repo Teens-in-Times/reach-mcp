@@ -5,50 +5,7 @@ use std::{
     path::Path,
 };
 
-const UNIX_OPEN_FLAGS: (i32, i32, i32) = {
-    // (O_NONBLOCK, O_NOFOLLOW, ELOOP)
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(target_arch = "aarch64", target_arch = "arm")
-    ))]
-    {
-        (0x800, 0x8000, 40)
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        not(any(target_arch = "aarch64", target_arch = "arm"))
-    ))]
-    {
-        (0x800, 0x20000, 40)
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        (0x4, 0x100, 62)
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )))]
-    {
-        (0, 0, -1)
-    }
-};
-
-const UNIX_O_NONBLOCK: i32 = UNIX_OPEN_FLAGS.0;
-const UNIX_O_NOFOLLOW: i32 = UNIX_OPEN_FLAGS.1;
+use crate::util::{O_NOFOLLOW as UNIX_O_NOFOLLOW, O_NONBLOCK as UNIX_O_NONBLOCK, is_eloop};
 
 const UNIX_O_DIRECTORY: i32 = {
     #[cfg(all(
@@ -100,12 +57,8 @@ const UNIX_O_DIRECTORY: i32 = {
     }
 };
 
-fn is_unix_eloop(err: &io::Error) -> bool {
-    err.raw_os_error() == Some(UNIX_OPEN_FLAGS.2)
-}
-
 fn map_unix_open_err(err: io::Error) -> io::Error {
-    if is_unix_eloop(&err) {
+    if is_eloop(&err) {
         io::Error::new(
             io::ErrorKind::PermissionDenied,
             "Refusing to follow symbolic link",
@@ -174,6 +127,7 @@ pub(super) fn open_append_private_file_unix(path: &Path) -> io::Result<fs::File>
     }
     let file = opts.open(path).map_err(map_unix_open_err)?;
     verify_unix_regular_file(&file)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
     Ok(file)
 }
 
@@ -197,6 +151,19 @@ pub(super) fn open_lock_file_unix(lock_path: &Path) -> io::Result<fs::File> {
         .read(true)
         .write(true)
         .mode(0o600);
+    let flags = UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK;
+    if flags != 0 {
+        opts.custom_flags(flags);
+    }
+    let f = opts.open(lock_path).map_err(map_unix_open_err)?;
+    verify_unix_regular_file(&f)?;
+    f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    Ok(f)
+}
+
+pub(super) fn open_lock_file_readonly_no_create_unix(lock_path: &Path) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
     let flags = UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK;
     if flags != 0 {
         opts.custom_flags(flags);

@@ -1,5 +1,8 @@
 use super::*;
 
+/// Serialize `val` with `v8::json::stringify`.
+/// `_max_hint` is advisory only; unbounded V8 allocations are bounded by the isolate's
+/// `near_heap_limit` callback before returning here.
 pub(in crate::code_mode::runtime) fn stringify_v8<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     val: v8::Local<'s, v8::Value>,

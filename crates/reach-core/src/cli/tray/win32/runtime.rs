@@ -24,9 +24,9 @@ use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND},
     System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
     UI::WindowsAndMessaging::{
-        CreateWindowExW, DispatchMessageW, FindWindowW, GWLP_USERDATA, GetMessageW, MSG,
-        PostMessageW, RegisterClassW, RegisterWindowMessageW, SetWindowLongPtrW, TranslateMessage,
-        WM_CLOSE, WNDCLASSW, WS_OVERLAPPED,
+        CreateWindowExW, DestroyWindow, DispatchMessageW, FindWindowW, GWLP_USERDATA, GetMessageW,
+        IsWindow, MSG, PostMessageW, RegisterClassW, RegisterWindowMessageW, SetWindowLongPtrW,
+        TranslateMessage, WM_CLOSE, WNDCLASSW, WS_OVERLAPPED,
     },
 };
 
@@ -183,7 +183,11 @@ pub(crate) fn run_tray_foreground(
     });
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
-    while unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) } > 0 {
+    loop {
+        let ret = unsafe { GetMessageW(&mut msg, ptr::null_mut(), 0, 0) };
+        if ret <= 0 {
+            break;
+        }
         unsafe {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -203,7 +207,12 @@ pub(crate) fn run_tray_foreground(
         handles.extend(workers.drain(..));
     }
     join_handles_bounded(handles, Duration::from_millis(500));
+    // Clear GWLP_USERDATA and DestroyWindow BEFORE freeing ctx_raw only if hwnd is still live.
     unsafe {
+        if IsWindow(hwnd) != 0 {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            DestroyWindow(hwnd);
+        }
         let _ = Box::from_raw(ctx_raw);
     }
     let _ = open_browser; // ensure unused warning cannot trigger if refactored

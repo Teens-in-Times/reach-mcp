@@ -131,11 +131,7 @@ pub(super) fn validate_optional_path(
         ));
     }
     let resolved = resolve(repo_dir, p);
-    if resolved.exists() {
-        policy.check_canonical(&resolved)?;
-    } else {
-        policy.check_canonical_no_follow_leaf(&resolved)?;
-    }
+    policy.check_canonical(&resolved)?;
     Ok(Some(p.to_owned()))
 }
 

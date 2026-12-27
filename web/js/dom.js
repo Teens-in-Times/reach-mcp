@@ -134,6 +134,36 @@ export function closeDialog(id) {
   }
 }
 
+export function segBar(items, activeId, onChange) {
+  let current = activeId;
+  const btns = items.map((item) =>
+    el(
+      "button",
+      {
+        type: "button",
+        class: "seg-btn",
+        "data-seg-id": item.id,
+        "aria-pressed": String(item.id === current),
+        onClick: () => {
+          current = item.id;
+          for (const b of btns) b.setAttribute("aria-pressed", String(b.getAttribute("data-seg-id") === current));
+          onChange?.(current);
+        },
+      },
+      item.label,
+    ),
+  );
+  return el("div", "seg-bar", ...btns);
+}
+
+export function dataTable(headers, rows) {
+  const thead = el("thead", {}, el("tr", {}, ...headers.map((h) => el("th", {}, h))));
+  const tbody = el("tbody", {}, ...rows);
+  return el("div", "data-table-wrap", el("table", "data-table", thead, tbody));
+}
+
+let activeConfirmCancel = null;
+
 export function confirmAction({
   title = "确认操作",
   message = "确定要继续此操作吗？",
@@ -146,6 +176,12 @@ export function confirmAction({
   const closeBtn = $("confirm-close-btn");
   if (!dlg || !okBtn || !cancelBtn) return Promise.resolve(true);
 
+  if (activeConfirmCancel) {
+    const prev = activeConfirmCancel;
+    activeConfirmCancel = null;
+    prev();
+  }
+
   if ($("confirm-dialog-title")) $("confirm-dialog-title").textContent = title;
   if ($("confirm-dialog-message")) $("confirm-dialog-message").textContent = message;
   okBtn.textContent = confirmLabel;
@@ -156,6 +192,7 @@ export function confirmAction({
     const finish = (answer) => {
       if (settled) return;
       settled = true;
+      if (activeConfirmCancel === cancelPrev) activeConfirmCancel = null;
       okBtn.onclick = null;
       cancelBtn.onclick = null;
       if (closeBtn) closeBtn.onclick = null;
@@ -163,6 +200,8 @@ export function confirmAction({
       closeDialog("confirm-dialog");
       resolve(answer);
     };
+    const cancelPrev = () => finish(false);
+    activeConfirmCancel = cancelPrev;
     okBtn.onclick = () => finish(true);
     cancelBtn.onclick = () => finish(false);
     if (closeBtn) closeBtn.onclick = () => finish(false);

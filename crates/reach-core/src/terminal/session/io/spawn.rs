@@ -1,6 +1,6 @@
-#[cfg(unix)]
-pub(super) use super::piped::wait_leader_exited_sync;
 use super::*;
+#[cfg(unix)]
+pub(super) use crate::process::tree::wait_leader_exited_sync;
 
 /// Registers `controls` on `s` and transitions `Starting -> Running` under `lifecycle`.
 /// Returns `true` if the session was already cancelled/closed and must be closed after spawn.
@@ -50,37 +50,68 @@ pub(in crate::terminal::session) fn spawn(
     let lifecycle = lock_or_recover(&s.lifecycle);
     ensure_starting(&s, "Terminal creation was cancelled")?;
     #[cfg(windows)]
-    let system: Box<dyn portable_pty::PtySystem + Send> = Box::new(crate::windows_pty::System {
-        limits: exec_limits.clone(),
-    });
+    let (pair, reader, reader_slot): (
+        portable_pty::PtyPair,
+        Box<dyn Read + Send>,
+        ReaderHandleSlot,
+    ) = {
+        use std::os::windows::io::AsRawHandle;
+        let (pair, reader_file) =
+            crate::windows_pty::open_conpty_pair(size(rows, cols), exec_limits)
+                .map_err(Failure::from)?;
+        let slot = Arc::new(std::sync::Mutex::new(Some(
+            reader_file.as_raw_handle() as usize
+        )));
+        (pair, Box::new(reader_file), slot)
+    };
     #[cfg(not(windows))]
-    let _ = exec_limits;
-    #[cfg(not(windows))]
-    let system = portable_pty::native_pty_system();
-    let pair = system.openpty(size(rows, cols)).map_err(Failure::from)?;
-    let reader = pair.master.try_clone_reader().map_err(Failure::from)?;
+    let (pair, reader) = {
+        let _ = exec_limits;
+        let system = portable_pty::native_pty_system();
+        let pair = system.openpty(size(rows, cols)).map_err(Failure::from)?;
+        let reader = pair.master.try_clone_reader().map_err(Failure::from)?;
+        (pair, reader)
+    };
     let writer = pair.master.take_writer().map_err(Failure::from)?;
     // Drain output before spawning: ConPTY creation/startup can issue terminal queries.
     let (sender, responses, receiver) = input_channel();
     let stop_reading = Arc::new(AtomicBool::new(false));
     #[cfg(not(windows))]
     let poll_fd = pair.master.as_raw_fd().and_then(unix_kill::dup_fd);
-    spawn_output_thread(
+    let output_handle = spawn_output_thread(
         Arc::clone(&s),
         reader,
         #[cfg(not(windows))]
         poll_fd,
+        #[cfg(windows)]
+        Arc::clone(&reader_slot),
         responses,
         Arc::clone(&stop_reading),
     )?;
     if let Err(e) = spawn_input_thread(writer, receiver) {
         stop_reading.store(true, Ordering::Release);
+        #[cfg(windows)]
+        cancel_and_join_reader(
+            &reader_slot,
+            Some(output_handle),
+            Duration::from_millis(200),
+        );
+        #[cfg(not(windows))]
+        drop(output_handle);
         return Err(e.into());
     }
     let child = match pair.slave.spawn_command(command) {
         Ok(c) => c,
         Err(e) => {
             stop_reading.store(true, Ordering::Release);
+            #[cfg(windows)]
+            cancel_and_join_reader(
+                &reader_slot,
+                Some(output_handle),
+                Duration::from_millis(200),
+            );
+            #[cfg(not(windows))]
+            drop(output_handle);
             return Err(Failure::from(e));
         }
     };
@@ -132,6 +163,10 @@ pub(in crate::terminal::session) fn spawn(
         Arc::clone(&s),
         Arc::clone(&child_cell),
         Arc::clone(&stop_reading),
+        #[cfg(windows)]
+        Arc::clone(&reader_slot),
+        #[cfg(windows)]
+        output_handle,
         #[cfg(not(windows))]
         pgid,
         #[cfg(not(windows))]
@@ -151,6 +186,8 @@ pub(in crate::terminal::session) fn spawn(
                 let _ = unix_kill::send_pgid(fg, unix_kill::SIGKILL);
             }
         }
+        #[cfg(windows)]
+        cancel_and_join_reader(&reader_slot, None, Duration::from_millis(200));
         let controls = lock_or_recover(&s.controls).take();
         drop(controls);
         if let Some(mut c) = lock_or_recover(&child_cell).take() {

@@ -14,7 +14,8 @@
 //! - Per-`Session`: `lifecycle` -> `save_lock` -> `record`; `lifecycle` -> `controls`;
 //!   `lifecycle` -> `inputs` -> `sent.delivery`; `inputs` -> `record`/`controls` -> `InputQueue::state`.
 //! - Lock-free on `Session`: `id`, `owner`, `program`, `pty`, `created_ms`,
-//!   `reclaimed`, `last_wait_cursor`, `last_output_ms`, `last_conpty_ended_cr`.
+//!   `reclaimed`, `last_wait_cursor`, `last_wait_scan_cursor`, `last_output_ms`,
+//!   `last_conpty_ended_cr`, `bracketed_paste`, `application_cursor`.
 
 mod io;
 mod lifecycle;
@@ -76,9 +77,14 @@ pub(super) struct Session {
     pub(super) output_drained: (Mutex<bool>, Condvar),
     pub(super) exited_signal: (Mutex<bool>, Condvar),
     pub(super) last_wait_cursor: AtomicU64,
+    /// Separate overlap scan cursor for `wait_for` so non-PTY stream delivery
+    /// never rolls back and replays already-delivered tail bytes.
+    pub(super) last_wait_scan_cursor: AtomicU64,
     pub(super) last_output_ms: AtomicU64,
     pub(super) last_wait_screen: Mutex<Option<(u64, String)>>,
     pub(super) last_conpty_ended_cr: AtomicBool,
+    pub(super) bracketed_paste: AtomicBool,
+    pub(super) application_cursor: AtomicBool,
     pub(super) root: PathBuf,
     pub(super) lifecycle: Mutex<()>,
 }

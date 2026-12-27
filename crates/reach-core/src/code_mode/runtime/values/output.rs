@@ -82,15 +82,24 @@ v8_cb!(pub(in crate::code_mode::runtime) text_callback(scope, args, _retval) {
     }
 });
 
+fn emit_or_throw<T>(
+    scope: &mut v8::PinScope<'_, '_>,
+    res: Result<T, String>,
+    emit: impl FnOnce(&mut v8::PinScope<'_, '_>, T),
+) {
+    match res {
+        Ok(val) => emit(scope, val),
+        Err(e) if !e.is_empty() => throw_error(scope, &e),
+        Err(_) => {}
+    }
+}
+
 v8_cb!(pub(in crate::code_mode::runtime) image_callback(scope, args, _retval) {
     if args.length() == 0 {
         return throw_error(scope, host_bridge::IMAGE_ARG_ERROR);
     }
-    match parse_image_value(scope, args.get(0)) {
-        Ok(item) => emit_image(scope, item),
-        Err(e) if !e.is_empty() => throw_error(scope, &e),
-        Err(_) => {}
-    }
+    let res = parse_image_value(scope, args.get(0));
+    emit_or_throw(scope, res, emit_image);
 });
 
 v8_cb!(pub(in crate::code_mode::runtime) audio_callback(scope, args, _retval) {
@@ -104,11 +113,7 @@ v8_cb!(pub(in crate::code_mode::runtime) audio_callback(scope, args, _retval) {
             .ok_or("audio object requires non-empty `mime_type`")?;
         validate_audio_item(&mime, &data)
     })();
-    match res {
-        Ok(item) => emit_image(scope, item),
-        Err(e) if !e.is_empty() => throw_error(scope, &e),
-        Err(_) => {}
-    }
+    emit_or_throw(scope, res, emit_image);
 });
 
 v8_cb!(pub(in crate::code_mode::runtime) blob_callback(scope, args, _retval) {
@@ -124,11 +129,7 @@ v8_cb!(pub(in crate::code_mode::runtime) blob_callback(scope, args, _retval) {
             .ok_or("blob object requires non-empty `mime_type`")?;
         validate_blob_item(&uri, &mime, &data)
     })();
-    match res {
-        Ok(item) => emit_image(scope, item),
-        Err(e) if !e.is_empty() => throw_error(scope, &e),
-        Err(_) => {}
-    }
+    emit_or_throw(scope, res, emit_image);
 });
 
 fn get_v8_string_prop(
@@ -148,8 +149,11 @@ fn get_v8_string_prop(
         return Err(extract_catch!(tc));
     }
     let Some(val) = val else { return Ok(None) };
-    let Ok(s) = v8::Local::<v8::String>::try_from(val) else {
+    if val.is_null_or_undefined() {
         return Ok(None);
+    }
+    let Ok(s) = v8::Local::<v8::String>::try_from(val) else {
+        return Err(format!("`{name}` must be a string"));
     };
     if s.utf8_length(&tc) > max_bytes {
         return Err(host_bridge::prop_too_large_error(name, max_bytes));
@@ -206,17 +210,12 @@ v8_cb!(pub(in crate::code_mode::runtime) content_callback(scope, args, _retval) 
                     Err(host_bridge::CONTENT_TEXT_ERROR.to_string())
                 }
             };
-            match extracted {
-                Ok((text, cut)) => emit_text(scope, text, cut),
-                Err(e) if !e.is_empty() => throw_error(scope, &e),
-                Err(_) => {}
-            }
+            emit_or_throw(scope, extracted, |sc, (text, cut)| emit_text(sc, text, cut));
         }
-        "image" => match parse_image_object(scope, obj) {
-            Ok(item) => emit_image(scope, item),
-            Err(e) if !e.is_empty() => throw_error(scope, &e),
-            Err(_) => {}
-        },
+        "image" => {
+            let res = parse_image_object(scope, obj);
+            emit_or_throw(scope, res, emit_image);
+        }
         other => throw_error(scope, &host_bridge::format_content_block_error(other)),
     }
 });

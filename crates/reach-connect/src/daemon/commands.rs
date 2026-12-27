@@ -3,7 +3,7 @@
 #[cfg(windows)]
 use super::{lock_files::write_shutdown_request, win_spawn};
 use super::{
-    lock_files::{is_lock_held, read_pid_file},
+    lock_files::{is_lock_held, read_pid_file, remove_pid_file_if_matches_unlocked},
     log_writer::{DEFAULT_LOG_MAX_BYTES, append_daemon_log_line, open_rotating_log_append},
     process::{self, ProcessOwnership, check_process_ownership, is_connect_process_alive},
 };
@@ -171,7 +171,7 @@ pub fn cmd_stop(home: &ReachHome) -> Result<()> {
     };
     match check_process_ownership(pid)? {
         ProcessOwnership::NotRunning => {
-            let _ = fs::remove_file(&pid_file);
+            let _ = remove_pid_file_if_matches_unlocked(home, pid);
             println!("reach-connect PID {pid} is not running");
             return Ok(());
         }
@@ -191,7 +191,7 @@ pub fn cmd_stop(home: &ReachHome) -> Result<()> {
             while Instant::now() < deadline {
                 if !process::is_windows_process_running(pid) {
                     let _ = fs::remove_file(&req_path);
-                    let _ = fs::remove_file(&pid_file);
+                    let _ = remove_pid_file_if_matches_unlocked(home, pid);
                     append_daemon_log_line(
                         &log_path,
                         &format!("[daemon] stopped reach-connect PID {pid}"),
@@ -202,36 +202,74 @@ pub fn cmd_stop(home: &ReachHome) -> Result<()> {
                 std::thread::sleep(STOP_POLL_INTERVAL);
             }
         }
-        if !matches!(check_process_ownership(pid), Ok(ProcessOwnership::Owned)) {
+        // Pin the OS process handle with TERMINATE + SYNCHRONIZE + QUERY rights before re-checking
+        // ownership and invoking taskkill.exe so Windows cannot recycle `pid` for an unrelated
+        // process before either taskkill.exe or the TerminateProcess fallback completes.
+        struct PinGuard(windows_sys::Win32::Foundation::HANDLE);
+        impl Drop for PinGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        windows_sys::Win32::Foundation::CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+        let pinned_handle = {
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+                PROCESS_TERMINATE,
+            };
+            let h = unsafe {
+                OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE | PROCESS_TERMINATE,
+                    0,
+                    pid,
+                )
+            };
+            if h.is_null() {
+                unsafe {
+                    OpenProcess(
+                        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                        0,
+                        pid,
+                    )
+                }
+            } else {
+                h
+            }
+        };
+        let pinned = PinGuard(pinned_handle);
+        if pinned.0.is_null()
+            || !matches!(check_process_ownership(pid), Ok(ProcessOwnership::Owned))
+            || !is_lock_held(home)
+        {
+            drop(pinned);
             let _ = fs::remove_file(&req_path);
-            let _ = fs::remove_file(&pid_file);
+            let _ = remove_pid_file_if_matches_unlocked(home, pid);
             println!("Stopped reach-connect PID {pid}");
             return Ok(());
         }
         let _ = process::windows_system32_cmd("taskkill.exe")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .output();
-        if process::is_windows_process_running(pid) {
+        let still_running = {
             use windows_sys::Win32::{
-                Foundation::CloseHandle,
-                System::Threading::{
-                    OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess,
-                    WaitForSingleObject,
-                },
+                Foundation::WAIT_TIMEOUT,
+                System::Threading::{TerminateProcess, WaitForSingleObject},
             };
-            let handle = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
-            if !handle.is_null() {
-                let _ = unsafe { TerminateProcess(handle, 1) };
-                let _ = unsafe { WaitForSingleObject(handle, 5_000) };
-                unsafe {
-                    CloseHandle(handle);
-                }
+            if unsafe { WaitForSingleObject(pinned.0, 0) } == WAIT_TIMEOUT && is_lock_held(home) {
+                let _ = unsafe { TerminateProcess(pinned.0, 1) };
+                let _ = unsafe { WaitForSingleObject(pinned.0, 5_000) };
             }
-        }
+            let wait = unsafe { WaitForSingleObject(pinned.0, 0) };
+            wait == WAIT_TIMEOUT
+        };
+        drop(pinned);
         let _ = fs::remove_file(&req_path);
-        let _ = fs::remove_file(&pid_file);
+        let _ = remove_pid_file_if_matches_unlocked(home, pid);
         ensure!(
-            !process::is_windows_process_running(pid),
+            !still_running,
             "could not terminate reach-connect PID {pid}"
         );
         append_daemon_log_line(
@@ -245,9 +283,16 @@ pub fn cmd_stop(home: &ReachHome) -> Result<()> {
     {
         let _ = fs::remove_file(&req_path);
         if !is_lock_held(home) {
-            let _ = fs::remove_file(&pid_file);
+            let _ = remove_pid_file_if_matches_unlocked(home, pid);
             println!("reach-connect PID {pid} is not holding daemon lock (removed stale PID file)");
             return Ok(());
+        }
+        if !matches!(check_process_ownership(pid), Ok(ProcessOwnership::Owned)) {
+            let _ = remove_pid_file_if_matches_unlocked(home, pid);
+            bail!(
+                "PID {pid} no longer belongs to reach-connect; inspect {}",
+                pid_file.display()
+            );
         }
         process::send_unix_signal(pid, process::SIGTERM)
             .with_context(|| format!("could not send SIGTERM to reach-connect PID {pid}"))?;
@@ -280,7 +325,7 @@ pub fn cmd_stop(home: &ReachHome) -> Result<()> {
             exited,
             "reach-connect PID {pid} did not exit after SIGTERM and SIGKILL"
         );
-        let _ = fs::remove_file(&pid_file);
+        let _ = remove_pid_file_if_matches_unlocked(home, pid);
         append_daemon_log_line(
             &log_path,
             &format!("[daemon] stopped reach-connect PID {pid}"),
@@ -385,6 +430,23 @@ mod tests {
 
         // Directories must be refused (return empty string).
         assert!(read_log_tail(home.root()).is_empty());
+        let _ = fs::remove_dir_all(home.root());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn cmd_stop_does_not_kill_unlocked_process() {
+        let home = temp_home("stop-unlocked");
+        let pid_file = home.connect_pid_file();
+        // Write our own PID with NO daemon lock held; cmd_stop must NOT send SIGTERM to self.
+        let my_pid = std::process::id();
+        super::super::lock_files::write_pid_file_atomic(&pid_file, my_pid).unwrap();
+        let res = cmd_stop(&home);
+        assert!(res.is_ok(), "cmd_stop should succeed cleanly: {res:?}");
+        assert!(
+            !pid_file.exists(),
+            "matching stale PID file should be removed"
+        );
         let _ = fs::remove_dir_all(home.root());
     }
 }

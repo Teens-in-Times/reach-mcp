@@ -14,10 +14,10 @@ mod workers;
 
 pub(super) use piped::spawn_piped;
 pub(super) use spawn::spawn;
-#[cfg(windows)]
-use workers::spawn_piped_stream_thread;
 #[cfg(not(windows))]
 use workers::spawn_piped_stream_thread_unix;
+#[cfg(windows)]
+use workers::{ReaderHandleSlot, cancel_and_join_reader, spawn_piped_stream_thread};
 use workers::{
     ensure_starting, finalize_piped_exit, spawn_exit_thread, spawn_input_thread,
     spawn_output_thread,

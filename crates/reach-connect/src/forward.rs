@@ -63,8 +63,12 @@ where
     tokio::select! {
         res = tokio::io::copy_bidirectional(a, b) => Ok(res?),
         _ = stop.cancelled() => {
-            let _ = a.shutdown().await;
-            let _ = b.shutdown().await;
+            const CANCEL_SHUTDOWN_TIMEOUT: std::time::Duration =
+                std::time::Duration::from_millis(750);
+            let _ = tokio::join!(
+                tokio::time::timeout(CANCEL_SHUTDOWN_TIMEOUT, a.shutdown()),
+                tokio::time::timeout(CANCEL_SHUTDOWN_TIMEOUT, b.shutdown()),
+            );
             Ok((0, 0))
         }
     }

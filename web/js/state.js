@@ -158,3 +158,28 @@ export function toggleTheme(doc = globalThis.document, storage = globalThis.loca
   }
   return next;
 }
+
+export const SESSION_KEY = "reach_admin_session";
+
+export function isEndpointOnline(ep) {
+  return ep?.state === "connected" || ep?.state === "listening";
+}
+
+export function clearClientSession(storage = globalThis.sessionStorage, { bumpEpoch = true } = {}) {
+  if (bumpEpoch) store.authEpoch += 1;
+  store.session = "";
+  store.csrf = "";
+  store.state = null;
+  store.configData = null;
+  store.connectData = null;
+  store.metrics = null;
+  store.recentChanges = [];
+  store.rollbackInFlight = false;
+  store.restartPending = false;
+  store.restartChangedFields = [];
+  try {
+    storage?.removeItem?.(SESSION_KEY);
+  } catch {
+    // Ignore restricted storage errors.
+  }
+}

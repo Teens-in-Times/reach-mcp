@@ -41,12 +41,15 @@ struct PersistState {
     last_flush: Instant,
 }
 
-/// Encapsulated persistence coordinator using atomic dirty batching and lock-free disk writes.
+/// Encapsulated persistence coordinator using atomic dirty batching and serialized disk writes.
 #[derive(Default)]
 pub(super) struct PersistCoordinator {
     enabled: bool,
     dirty_count: AtomicUsize,
     state: Mutex<Option<PersistState>>,
+    /// Serializes `snapshot_for_persist()` + `write_cache_atomic()` so an older snapshot can
+    /// never overwrite a newer flush. Never held while taking `self.state`.
+    flush_lock: Mutex<()>,
 }
 
 impl PersistCoordinator {
@@ -68,23 +71,19 @@ impl PersistCoordinator {
                 path,
                 last_flush: Instant::now(),
             })),
+            flush_lock: Mutex::new(()),
         };
         (latest, coord)
     }
 
-    /// Record a mutation and flush lock-free if the dirty batch or debounce window elapsed.
+    /// Record a mutation and flush if the dirty batch or debounce window elapsed.
     pub(super) fn mark_dirty_and_maybe_flush(&self, latest: &LatestStore) {
         if !self.enabled {
             return;
         }
         let dirty = self.dirty_count.fetch_add(1, Ordering::AcqRel) + 1;
-        let path = self.take_flush_path(dirty >= PERSIST_DIRTY_BATCH);
-        if let Some(path) = path {
-            let snapshot = PersistedReadCache {
-                version: CACHE_VERSION,
-                owners: latest.snapshot_for_persist(),
-            };
-            let _ = write_cache_atomic(&path, &snapshot);
+        if let Some(path) = self.take_flush_path(dirty >= PERSIST_DIRTY_BATCH) {
+            self.write_snapshot_serialized(&path, latest);
         }
     }
 
@@ -95,12 +94,17 @@ impl PersistCoordinator {
             return;
         }
         if let Some(path) = self.take_flush_path(true) {
-            let snapshot = PersistedReadCache {
-                version: CACHE_VERSION,
-                owners: latest.snapshot_for_persist(),
-            };
-            let _ = write_cache_atomic(&path, &snapshot);
+            self.write_snapshot_serialized(&path, latest);
         }
+    }
+
+    fn write_snapshot_serialized(&self, path: &Path, latest: &LatestStore) {
+        let _flush_guard = lock_or_recover(&self.flush_lock);
+        let snapshot = PersistedReadCache {
+            version: CACHE_VERSION,
+            owners: latest.snapshot_for_persist(),
+        };
+        let _ = write_cache_atomic(path, &snapshot);
     }
 
     #[cfg(test)]

@@ -16,28 +16,13 @@ use std::{
     process::Command,
 };
 
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_META_DOWNLOAD_BYTES: &str = "2097152";
 const MAX_ASSET_DOWNLOAD_BYTES: &str = "268435456";
-
-#[cfg(windows)]
-fn windows_system32_curl() -> PathBuf {
-    std::env::var_os("SystemRoot")
-        .or_else(|| std::env::var_os("WINDIR"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-        .join("System32")
-        .join("curl.exe")
-}
 
 fn curl_cmd() -> Command {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let mut cmd = Command::new(windows_system32_curl());
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd
+        reach_core::ops::connect_bridge::windows_system32_cmd("curl.exe")
     }
     #[cfg(not(windows))]
     {
@@ -120,7 +105,7 @@ pub(crate) fn download_and_verify_github_release(
         meta_out.status.success(),
         "GitHub Releases API query failed ({}): {}",
         api_url,
-        String::from_utf8_lossy(&meta_out.stderr).trim()
+        reach_core::ops::connect_bridge::format_cmd_output_detail(&meta_out)
     );
     let release: GithubRelease = serde_json::from_slice(&meta_out.stdout)
         .context("Invalid JSON from GitHub Releases API")?;
@@ -209,7 +194,7 @@ fn curl_download_to(url: &str, dest: &Path, max_filesize: &str) -> Result<()> {
     ensure!(
         out.status.success(),
         "Download failed for {url}: {}",
-        String::from_utf8_lossy(&out.stderr).trim()
+        reach_core::ops::connect_bridge::format_cmd_output_detail(&out)
     );
     // Ensure downloaded file is non-empty.
     let len = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);

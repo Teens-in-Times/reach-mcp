@@ -78,17 +78,19 @@ impl Terminals {
                 .await
             {
                 Ok((rr, wait_for_hit, sampled_end)) => {
-                    let wait_cursor_end = if wait_for_len > 0 && !wait_for_hit {
-                        sampled_end.saturating_sub(wait_for_len.saturating_sub(1) as u64)
-                    } else {
-                        sampled_end
-                    };
+                    let (delivery_end, scan_end) = compute_wait_progress_cursors(
+                        is_pty,
+                        sampled_end,
+                        wait_for_len,
+                        wait_for_hit,
+                    );
                     advance_wait_progress(
                         &s,
-                        wait_cursor_end,
+                        delivery_end,
+                        scan_end,
                         rr.screen.as_ref(),
                         rr.stream.as_ref(),
-                        true,
+                        is_pty,
                     );
                     state = Some(rr.state);
                     exit_code = rr.exit_code;
@@ -211,6 +213,7 @@ async fn apply_resize(s: &Arc<Session>, rows: u16, cols: u16) -> Result<()> {
         }
         if let Some(o) = lock_or_recover(&s_clone.output).as_mut() {
             o.resize(rows, cols);
+            s_clone.sync_input_modes(o);
         }
         s_clone.update(|r| {
             r.rows = rows;

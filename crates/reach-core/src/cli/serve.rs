@@ -11,25 +11,7 @@ use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-#[cfg(windows)]
-pub(crate) fn windows_system32_exe(name: &str) -> PathBuf {
-    std::env::var_os("SystemRoot")
-        .or_else(|| std::env::var_os("WINDIR"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-        .join("System32")
-        .join(name)
-}
-
-#[cfg(windows)]
-pub(crate) fn windows_system32_cmd(name: &str) -> std::process::Command {
-    use std::os::windows::process::CommandExt;
-    let mut cmd = std::process::Command::new(windows_system32_exe(name));
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd
-}
+pub(crate) use reach_core::ops::connect_bridge::windows_system32_cmd;
 
 pub(crate) fn secure_directory(path: &Path) -> Result<()> {
     reach_core::auth::ensure_private_dir(path)?;
@@ -47,12 +29,7 @@ fn acquire_core_lock(home: &ReachHome, busy_msg: &'static str) -> Result<std::fs
 }
 
 pub(crate) fn is_core_lock_held(home: &ReachHome) -> bool {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(home.core_lock_file())
-        .ok()
-        .is_some_and(|f| fs2::FileExt::try_lock_exclusive(&f).is_err())
+    reach_core::auth::is_lock_file_held(&home.core_lock_file())
 }
 
 fn write_pid_file_atomic(state_dir: &Path, pid_file: &Path, pid: u32) -> std::io::Result<()> {
@@ -102,13 +79,23 @@ pub(crate) fn stop_core_if_running(home: &ReachHome) -> Result<bool> {
 }
 
 #[cfg(windows)]
-fn is_windows_daemon_running(pid: u32) -> bool {
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, WAIT_TIMEOUT},
-        System::Threading::{
-            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-            WaitForSingleObject,
-        },
+struct ProcessHandle(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for ProcessHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn open_windows_daemon_handle(pid: u32) -> Option<ProcessHandle> {
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     };
     let handle = unsafe {
         OpenProcess(
@@ -118,17 +105,21 @@ fn is_windows_daemon_running(pid: u32) -> bool {
         )
     };
     if handle.is_null() {
-        return false;
+        None
+    } else {
+        Some(ProcessHandle(handle))
     }
-    let alive = unsafe { WaitForSingleObject(handle, 0) } == WAIT_TIMEOUT;
-    unsafe {
-        CloseHandle(handle);
-    }
-    alive
+}
+
+#[cfg(windows)]
+fn is_handle_still_running(handle: &ProcessHandle) -> bool {
+    use windows_sys::Win32::{Foundation::WAIT_TIMEOUT, System::Threading::WaitForSingleObject};
+    unsafe { WaitForSingleObject(handle.0, 0) == WAIT_TIMEOUT }
 }
 
 #[cfg(windows)]
 fn stop_daemon_process(state_dir: &Path, pid: u32) -> Result<()> {
+    use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject};
     let listing = windows_system32_cmd("tasklist.exe")
         .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
         .output()?;
@@ -149,22 +140,34 @@ fn stop_daemon_process(state_dir: &Path, pid: u32) -> Result<()> {
     if row.to_ascii_lowercase().starts_with(&expected_csv)
         || row.to_ascii_lowercase().starts_with("\"reach.exe\"")
     {
+        // Hold the OS process handle before signaling shutdown so the PID cannot be reused
+        // between graceful-wait expiry and the forced `taskkill /T /F` fallback.
+        let Some(handle) = open_windows_daemon_handle(pid) else {
+            let _ = std::fs::remove_file(serve_shutdown::shutdown_req_path(state_dir));
+            println!("Daemon PID {pid} is not running");
+            return Ok(());
+        };
+        if !is_handle_still_running(&handle) {
+            let _ = std::fs::remove_file(serve_shutdown::shutdown_req_path(state_dir));
+            println!("Daemon PID {pid} is not running");
+            return Ok(());
+        }
         if serve_shutdown::write_shutdown_request(state_dir, pid).is_ok() {
-            let deadline = std::time::Instant::now() + serve_shutdown::GRACEFUL_STOP_WAIT;
-            while std::time::Instant::now() < deadline {
-                if !is_windows_daemon_running(pid) {
-                    let _ = std::fs::remove_file(serve_shutdown::shutdown_req_path(state_dir));
-                    println!("Stopped Reach daemon PID {pid}");
-                    return Ok(());
-                }
-                std::thread::sleep(serve_shutdown::SHUTDOWN_POLL_INTERVAL);
+            let wait_ms =
+                u32::try_from(serve_shutdown::GRACEFUL_STOP_WAIT.as_millis()).unwrap_or(u32::MAX);
+            if unsafe { WaitForSingleObject(handle.0, wait_ms) } == WAIT_OBJECT_0 {
+                let _ = std::fs::remove_file(serve_shutdown::shutdown_req_path(state_dir));
+                println!("Stopped Reach daemon PID {pid}");
+                return Ok(());
             }
         }
-        let out = windows_system32_cmd("taskkill.exe")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .output()?;
-        if !out.status.success() && is_windows_daemon_running(pid) {
-            anyhow::bail!("Could not stop daemon PID {pid}");
+        if is_handle_still_running(&handle) {
+            let out = windows_system32_cmd("taskkill.exe")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .output()?;
+            if !out.status.success() && is_handle_still_running(&handle) {
+                anyhow::bail!("Could not stop daemon PID {pid}");
+            }
         }
         let _ = std::fs::remove_file(serve_shutdown::shutdown_req_path(state_dir));
         println!("Stopped Reach daemon PID {pid}");
@@ -398,6 +401,70 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
+const HTTP_HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const MAX_CONCURRENT_CONNS: usize = 256;
+
+async fn serve_router_with_limits(
+    listener: tokio::net::TcpListener,
+    router: axum::Router,
+    shutdown: CancellationToken,
+    header_read_timeout: std::time::Duration,
+    max_conns: usize,
+) -> std::io::Result<()> {
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(max_conns));
+    let mut tasks = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            accepted = listener.accept() => {
+                let (stream, peer_addr) = match accepted {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("Accept error: {e}");
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        continue;
+                    }
+                };
+                while tasks.try_join_next().is_some() {}
+                let Ok(permit) = std::sync::Arc::clone(&sem).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                let _ = stream.set_nodelay(true);
+                let svc = hyper_util::service::TowerToHyperService::new(
+                    router
+                        .clone()
+                        .layer(axum::Extension(axum::extract::ConnectInfo(peer_addr))),
+                );
+                let conn_stop = shutdown.clone();
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    let io = hyper_util::rt::TokioIo::new(stream);
+                    let conn = hyper::server::conn::http1::Builder::new()
+                        .timer(hyper_util::rt::TokioTimer::new())
+                        .header_read_timeout(header_read_timeout)
+                        .serve_connection(io, svc)
+                        .with_upgrades();
+                    tokio::pin!(conn);
+                    tokio::select! {
+                        _ = conn.as_mut() => {}
+                        _ = conn_stop.cancelled() => {
+                            conn.as_mut().graceful_shutdown();
+                            let _ = conn.await;
+                        }
+                    }
+                });
+                while tasks.try_join_next().is_some() {}
+            }
+        }
+    }
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
+    Ok(())
+}
+
 pub(crate) async fn cmd_serve_foreground(home: &ReachHome, config: Config) -> Result<()> {
     super::upgrade::cleanup_current_exe_stale_artifacts();
     let _lock = acquire_core_lock(home, "Another reach instance owns this REACH_HOME")?;
@@ -415,11 +482,13 @@ pub(crate) async fn cmd_serve_foreground(home: &ReachHome, config: Config) -> Re
         let router = reach_core::admin::router(hand.clone(), admin_listen);
         let shutdown = stop.clone();
         Some(tokio::spawn(async move {
-            axum::serve(
+            serve_router_with_limits(
                 listener,
-                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                router,
+                shutdown,
+                HTTP_HEADER_READ_TIMEOUT,
+                MAX_CONCURRENT_CONNS,
             )
-            .with_graceful_shutdown(shutdown.cancelled_owned())
             .await
         }))
     } else {
@@ -438,24 +507,23 @@ pub(crate) async fn cmd_serve_foreground(home: &ReachHome, config: Config) -> Re
     let shutdown_req_watcher =
         serve_shutdown::spawn_shutdown_req_watcher(home.state_dir(), my_pid, stop.clone());
     let server_stop = stop.clone();
+    let sig_stop = stop.clone();
+    let sig_task = tokio::spawn(async move {
+        tokio::select! {
+            () = wait_for_shutdown_signal() => {
+                sig_stop.cancel();
+            }
+            () = sig_stop.cancelled() => {}
+        }
+    });
     let (result, subsystems_shut_down) = {
-        use std::future::IntoFuture;
-        let mut serve_fut = std::pin::pin!(
-            axum::serve(
-                listener,
-                reach_core::http::router(hand, stop.clone())
-                    .into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .with_graceful_shutdown(async move {
-                tokio::select! {
-                    () = wait_for_shutdown_signal() => {
-                        server_stop.cancel();
-                    }
-                    () = server_stop.cancelled() => {}
-                }
-            })
-            .into_future()
-        );
+        let mut serve_fut = std::pin::pin!(serve_router_with_limits(
+            listener,
+            reach_core::http::router(hand, stop.clone()),
+            server_stop,
+            HTTP_HEADER_READ_TIMEOUT,
+            MAX_CONCURRENT_CONNS,
+        ));
         tokio::select! {
             res = &mut serve_fut => (Some(res), false),
             _ = stop.cancelled() => {
@@ -472,6 +540,7 @@ pub(crate) async fn cmd_serve_foreground(home: &ReachHome, config: Config) -> Re
         }
     };
     stop.cancel();
+    sig_task.abort();
     if !subsystems_shut_down {
         code_mode.shutdown();
         shutdown_hand.shutdown_shell_pool();
@@ -525,10 +594,11 @@ pub(crate) fn open_browser(url: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(test, not(windows)))]
+#[cfg(test)]
 mod tests {
-    use super::is_reach_process_name;
+    use super::*;
 
+    #[cfg(not(windows))]
     #[test]
     fn is_reach_process_name_requires_exact_match() {
         assert!(is_reach_process_name("reach", "reach"));
@@ -537,5 +607,91 @@ mod tests {
         assert!(!is_reach_process_name("reach-other", "reach"));
         assert!(!is_reach_process_name("reach-helper", "reach-custom"));
         assert!(!is_reach_process_name("python3", "reach"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_core_lock_held_returns_false_for_symlink_and_fifo_without_blocking() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = ReachHome::new(tmp.path().join("home"));
+        std::fs::create_dir_all(home.state_dir()).expect("mkdir state");
+
+        let real = tmp.path().join("real.lock");
+        std::fs::write(&real, b"").expect("write real");
+        std::os::unix::fs::symlink(&real, home.core_lock_file()).expect("symlink lock");
+        assert!(!is_core_lock_held(&home));
+        std::fs::remove_file(home.core_lock_file()).expect("rm symlink");
+
+        let status = std::process::Command::new("mkfifo")
+            .arg(home.core_lock_file())
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let home_clone = home.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(is_core_lock_held(&home_clone));
+        });
+        let held = rx
+            .recv_timeout(std::time::Duration::from_millis(200))
+            .expect("FIFO lock check must not block");
+        assert!(!held);
+    }
+
+    #[tokio::test]
+    async fn serve_router_times_out_partial_header_and_preserves_connect_info() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let router = axum::Router::new().route(
+            "/whoami",
+            axum::routing::get(
+                |axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<
+                    std::net::SocketAddr,
+                >| async move { peer.ip().to_string() },
+            ),
+        );
+        let stop = CancellationToken::new();
+        let srv = tokio::spawn(serve_router_with_limits(
+            listener,
+            router,
+            stop.clone(),
+            std::time::Duration::from_millis(250),
+            8,
+        ));
+
+        // 1. Normal request succeeds and extracts ConnectInfo<SocketAddr>.
+        let mut ok_stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        ok_stream
+            .write_all(b"GET /whoami HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write ok");
+        let mut resp = String::new();
+        ok_stream.read_to_string(&mut resp).await.expect("read ok");
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp: {resp}");
+        assert!(resp.contains("127.0.0.1"), "resp: {resp}");
+
+        // 2. Partial slow header times out and server closes the connection.
+        let mut slow_stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect slow");
+        slow_stream
+            .write_all(b"GET /whoami HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+            .await
+            .expect("write partial");
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            slow_stream.read(&mut buf),
+        )
+        .await
+        .expect("partial header must close within timeout")
+        .expect("read slow");
+        assert_eq!(n, 0, "expected EOF on header read timeout");
+
+        stop.cancel();
+        let _ = srv.await.expect("join server");
     }
 }

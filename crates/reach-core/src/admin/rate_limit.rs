@@ -15,13 +15,11 @@ const MAX_LOGIN_IP_BUCKETS: usize = 256;
 
 struct IpLoginBucket {
     hits: VecDeque<Instant>,
-    last_seq: u64,
 }
 
 #[derive(Default)]
 pub(super) struct IpRateLimiter {
     buckets: HashMap<std::net::IpAddr, IpLoginBucket>,
-    seq: u64,
 }
 
 impl IpRateLimiter {
@@ -35,8 +33,6 @@ impl IpRateLimiter {
             return Some(60);
         }
         let ip = crate::util::normalize_rate_limit_ip(ip);
-        self.seq = self.seq.wrapping_add(1);
-        let seq = self.seq;
         if let Some(bucket) = self.buckets.get_mut(&ip) {
             while bucket
                 .hits
@@ -45,9 +41,8 @@ impl IpRateLimiter {
             {
                 bucket.hits.pop_front();
             }
-            // Refresh LRU recency even on throttled (429) attempts so active abusers
-            // cannot evict themselves and reset their quota.
-            bucket.last_seq = seq;
+            // Keep existing bucket intact (fail-closed when full) so active abusers
+            // cannot reset their quota via multi-source floods.
             if bucket.hits.len() >= limit {
                 return Some(
                     bucket
@@ -82,13 +77,7 @@ impl IpRateLimiter {
         }
         let mut hits = VecDeque::new();
         hits.push_back(now_inst);
-        self.buckets.insert(
-            ip,
-            IpLoginBucket {
-                hits,
-                last_seq: seq,
-            },
-        );
+        self.buckets.insert(ip, IpLoginBucket { hits });
         None
     }
 
@@ -107,7 +96,7 @@ pub(super) fn check_login_rate_limit(admin: &Admin, ip: std::net::IpAddr) -> Opt
             "Too many login attempts; try again shortly",
         )
         .into_response();
-        if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+        if let Ok(val) = HeaderValue::from_str(&retry_after.max(1).to_string()) {
             resp.headers_mut().insert(header::RETRY_AFTER, val);
         }
         return Some(resp);

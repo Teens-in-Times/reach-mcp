@@ -21,7 +21,7 @@ fn create_or_secure_private_dir_windows(path: &Path) -> io::Result<()> {
         Storage::FileSystem::{
             CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
             FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-            FILE_SHARE_WRITE, OPEN_EXISTING, WRITE_DAC,
+            FILE_SHARE_WRITE, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
         },
     };
 
@@ -52,7 +52,7 @@ fn create_or_secure_private_dir_windows(path: &Path) -> io::Result<()> {
     let handle = unsafe {
         CreateFileW(
             path_w.as_ptr(),
-            WRITE_DAC | FILE_READ_ATTRIBUTES,
+            READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             std::ptr::null(),
             OPEN_EXISTING,
@@ -152,29 +152,83 @@ pub(super) fn create_owner_only_file_default_windows(path: &Path) -> io::Result<
     create_owner_only_file_windows(path, FILE_GENERIC_WRITE, FILE_SHARE_NONE)
 }
 
+fn apply_owner_only_dacl_by_handle(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+) -> io::Result<()> {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_SUCCESS, WIN32_ERROR},
+        Security::{
+            ACL,
+            Authorization::{SE_FILE_OBJECT, SetSecurityInfo},
+            DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        },
+    };
+    let user_sid = current_user_sid_buf()?;
+    let acl_buf = build_owner_and_system_acl(user_sid.sid, 0)?;
+    let acl_ptr = acl_buf.as_ptr().cast::<ACL>();
+    // `SetSecurityInfo` returns `WIN32_ERROR` (`u32`) where `0 == ERROR_SUCCESS`, not a BOOL.
+    let status: WIN32_ERROR = unsafe {
+        SetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            acl_ptr,
+            std::ptr::null(),
+        )
+    };
+    if status != ERROR_SUCCESS && status != ERROR_INVALID_FUNCTION && status != ERROR_NOT_SUPPORTED
+    {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    Ok(())
+}
+
 pub(super) fn open_append_private_file_windows(path: &Path) -> io::Result<fs::File> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_APPEND_DATA, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL, WRITE_DAC,
     };
-    let access = FILE_APPEND_DATA | FILE_READ_ATTRIBUTES;
+    let base_access = FILE_APPEND_DATA | FILE_READ_ATTRIBUTES;
+    let access = base_access | READ_CONTROL | WRITE_DAC;
     let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     let mut backoff = std::time::Duration::from_millis(10);
     loop {
+        let mut reused = false;
+        let mut can_write_dac = true;
         let attempt = match create_owner_only_file_windows(path, access, share) {
             Ok(file) => Ok(file),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => fs::OpenOptions::new()
-                .access_mode(access)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .share_mode(share)
-                .open(path),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                reused = true;
+                match fs::OpenOptions::new()
+                    .access_mode(access)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .share_mode(share)
+                    .open(path)
+                {
+                    Ok(file) => Ok(file),
+                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                        can_write_dac = false;
+                        fs::OpenOptions::new()
+                            .access_mode(base_access)
+                            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                            .share_mode(share)
+                            .open(path)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             Err(err) => Err(err),
         };
         match attempt {
             Ok(file) => {
                 verify_not_reparse_point(file.as_raw_handle())?;
+                if reused && can_write_dac {
+                    apply_owner_only_dacl_by_handle(file.as_raw_handle())?;
+                }
                 return Ok(file);
             }
             Err(e) if is_retryable_windows_open_err(&e) && std::time::Instant::now() < deadline => {
@@ -214,29 +268,46 @@ pub(super) fn open_lock_file_windows(
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE,
+        FILE_SHARE_WRITE, WRITE_DAC,
     };
 
+    let base_access = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
+    let access = base_access | WRITE_DAC;
     let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
     let mut backoff = std::time::Duration::from_millis(10);
     loop {
-        let attempt = match create_owner_only_file_windows(
-            lock_path,
-            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
-            share,
-        ) {
+        let mut reused = false;
+        let mut can_write_dac = true;
+        let attempt = match create_owner_only_file_windows(lock_path, access, share) {
             Ok(f) => Ok(f),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .share_mode(share)
-                .open(lock_path),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                reused = true;
+                match fs::OpenOptions::new()
+                    .access_mode(access)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .share_mode(share)
+                    .open(lock_path)
+                {
+                    Ok(f) => Ok(f),
+                    Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                        can_write_dac = false;
+                        fs::OpenOptions::new()
+                            .access_mode(base_access)
+                            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                            .share_mode(share)
+                            .open(lock_path)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
             Err(e) => Err(e),
         };
         match attempt {
             Ok(file) => {
                 verify_not_reparse_point(file.as_raw_handle())?;
+                if reused && can_write_dac {
+                    apply_owner_only_dacl_by_handle(file.as_raw_handle())?;
+                }
                 return Ok(file);
             }
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied && lock_path.is_dir() => {
@@ -252,4 +323,25 @@ pub(super) fn open_lock_file_windows(
             Err(e) => return Err(e),
         }
     }
+}
+
+pub(super) fn open_lock_file_no_create_windows(lock_path: &Path) -> io::Result<fs::File> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ,
+        FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(lock_path)?;
+    let attrs = verify_not_reparse_point(file.as_raw_handle())?;
+    if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Lock path must not be a directory",
+        ));
+    }
+    Ok(file)
 }

@@ -101,11 +101,12 @@ where
                 }
                 res = poll_fn(|cx| {
                     // Always drain inbound control frames and complete pending outbound opens.
+                    let mut progressed = false;
                     if let Some(tx) = pending.take() {
                         match conn.poll_new_outbound(cx) {
                             Poll::Ready(Ok(s)) => {
                                 let _ = tx.send(Ok(s.compat()));
-                                return Poll::Ready(Some(Ok(())));
+                                progressed = true;
                             }
                             Poll::Ready(Err(e)) => {
                                 let _ = tx.send(Err(io::Error::other(e.to_string())));
@@ -120,7 +121,13 @@ where
                         Poll::Ready(Some(Ok(_unexpected))) => Poll::Ready(Some(Ok(()))),
                         Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
                         Poll::Ready(None) => Poll::Ready(None),
-                        Poll::Pending => Poll::Pending,
+                        Poll::Pending => {
+                            if progressed {
+                                Poll::Ready(Some(Ok(())))
+                            } else {
+                                Poll::Pending
+                            }
+                        }
                     }
                 }) => res,
             };
@@ -197,5 +204,71 @@ where
     match exit_err {
         Some(err) => Err(err),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn burst_64_open_streams_and_inbound_frames_complete() {
+        let (server_io, client_io) = tokio::io::duplex(256 * 1024);
+        let stop = CancellationToken::new();
+        let (mux_handle, srv_task) = spawn_mux_server(server_io, 64, stop.clone());
+
+        let (done_tx, mut done_rx) = mpsc::channel::<u32>(64);
+        let client_stop = stop.clone();
+        let cli_task = tokio::spawn(async move {
+            drive_mux_client(client_io, 64, client_stop, |mut stream| {
+                let done_tx = done_tx.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4];
+                    if stream.read_exact(&mut buf).await.is_ok() {
+                        let v = u32::from_be_bytes(buf);
+                        let _ = stream.write_all(&v.to_be_bytes()).await;
+                        let _ = stream.flush().await;
+                        let _ = done_tx.send(v).await;
+                    }
+                    let _ = stream.shutdown().await;
+                });
+            })
+            .await
+        });
+
+        let mut openers = Vec::with_capacity(64);
+        for i in 0..64u32 {
+            let h = mux_handle.clone();
+            openers.push(tokio::spawn(async move {
+                let mut s = h.open_stream().await.expect("open_stream");
+                s.write_all(&i.to_be_bytes()).await.expect("write");
+                s.flush().await.expect("flush");
+                let mut reply = [0u8; 4];
+                s.read_exact(&mut reply).await.expect("read_exact");
+                assert_eq!(u32::from_be_bytes(reply), i);
+                let _ = s.shutdown().await;
+            }));
+        }
+
+        let res = tokio::time::timeout(Duration::from_secs(5), async {
+            for t in openers {
+                t.await.expect("opener join");
+            }
+            let mut seen = 0usize;
+            while seen < 64 {
+                done_rx.recv().await.expect("client echo completion");
+                seen += 1;
+            }
+        })
+        .await;
+        assert!(
+            res.is_ok(),
+            "64-stream burst must complete without starvation"
+        );
+
+        stop.cancel();
+        let _ = srv_task.await;
+        let _ = cli_task.await;
     }
 }

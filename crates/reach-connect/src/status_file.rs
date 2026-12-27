@@ -7,13 +7,9 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, OpenOptions},
-    io::{Read as _, Write as _},
+    fs,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 use tokio::sync::Notify;
@@ -23,8 +19,6 @@ pub const STATUS_SCHEMA_VERSION: u32 = 1;
 pub const STATUS_HEARTBEAT_SECS: u64 = 15;
 pub const STATUS_STALE_SECS: u64 = 60;
 pub const MAX_STATUS_FILE_BYTES: u64 = 64 * 1024;
-
-static STATUS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectEndpointStatus {
@@ -116,63 +110,10 @@ impl StatusRegistry {
 
 /// Atomically persist a status snapshot to `path` via a same-directory temp file + rename.
 pub fn write_status_snapshot_atomic(path: &Path, snapshot: &ConnectStatusSnapshot) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
-        .with_context(|| format!("failed to create status dir '{}'", parent.display()))?;
-
     let payload = serde_json::to_vec_pretty(snapshot)
         .context("failed to serialize connect status snapshot")?;
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy())
-        .unwrap_or_else(|| "connect-status.json".into());
-    let seq = STATUS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
-
-    let write_res = (|| -> Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp_path).with_context(|| {
-            format!("failed to create temp status file '{}'", tmp_path.display())
-        })?;
-        file.write_all(&payload)?;
-        file.sync_all()?;
-        drop(file);
-        rename_with_retry(&tmp_path, path)?;
-        Ok(())
-    })();
-
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-    }
-    write_res
-}
-
-fn rename_with_retry(src: &Path, dst: &Path) -> Result<()> {
-    let mut last_err = None;
-    for attempt in 0..4 {
-        match fs::rename(src, dst) {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                last_err = Some(err);
-                if attempt < 3 {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
-        }
-    }
-    Err(last_err
-        .map(anyhow::Error::from)
-        .unwrap_or_else(|| anyhow::anyhow!("rename failed")))
-    .with_context(|| format!("failed to atomically replace '{}'", dst.display()))
+    crate::fs_util::write_file_atomic(path, &payload, true)
+        .with_context(|| format!("failed to atomically replace '{}'", path.display()))
 }
 
 /// Read and parse a bounded status snapshot file (`<= 64 KiB`, rejecting symlinks).
@@ -182,21 +123,12 @@ pub fn read_status_snapshot(path: &Path) -> Result<Option<ConnectStatusSnapshot>
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("failed to stat '{}'", path.display())),
     }
-    let (file, fmeta) = crate::fs_util::open_regular_file_read(path, true, "status file")?;
-    ensure!(
-        fmeta.len() <= MAX_STATUS_FILE_BYTES,
-        "status file '{}' exceeds {MAX_STATUS_FILE_BYTES}-byte limit",
-        path.display()
-    );
-    let mut bytes = Vec::with_capacity(usize::try_from(fmeta.len()).unwrap_or(0));
-    file.take(MAX_STATUS_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("failed to read status file '{}'", path.display()))?;
-    ensure!(
-        (bytes.len() as u64) <= MAX_STATUS_FILE_BYTES,
-        "status file '{}' exceeded {MAX_STATUS_FILE_BYTES}-byte limit during read",
-        path.display()
-    );
+    let (bytes, _) = crate::fs_util::read_regular_file_bounded(
+        path,
+        true,
+        MAX_STATUS_FILE_BYTES,
+        "status file",
+    )?;
     let snap: ConnectStatusSnapshot = serde_json::from_slice(&bytes)
         .with_context(|| format!("failed to parse status JSON '{}'", path.display()))?;
     ensure!(
@@ -236,6 +168,9 @@ pub fn spawn_status_writer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static STATUS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
     #[test]
     fn atomic_snapshot_write_sanitizes_and_marks_stopped() {

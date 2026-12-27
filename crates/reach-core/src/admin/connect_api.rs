@@ -62,6 +62,49 @@ pub(super) async fn get_connect_config(State(admin): State<Admin>) -> ApiResult 
     Ok(Json(payload))
 }
 
+fn classify_connect_error(action: &str, err: anyhow::Error, default_bad_request: bool) -> ApiError {
+    let is_timeout = err.chain().any(|cause| {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            return io.kind() == std::io::ErrorKind::TimedOut;
+        }
+        let msg = cause.to_string().to_ascii_lowercase();
+        msg.contains("subprocess timed out after") || msg.contains("timed out")
+    });
+    if is_timeout {
+        eprintln!("Management connect {action} timed out: {err:#}");
+        return fail(
+            StatusCode::GATEWAY_TIMEOUT,
+            "connect operation timed out; inspect executor logs",
+        );
+    }
+    let is_lock_busy = err.chain().any(|cause| {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            return io.kind() == std::io::ErrorKind::WouldBlock
+                || matches!(io.raw_os_error(), Some(32 | 33));
+        }
+        let msg = cause.to_string().to_ascii_lowercase();
+        msg.contains("locked") || msg.contains("busy") || msg.contains("already running")
+    });
+    if is_lock_busy {
+        eprintln!("Management connect {action} busy: {err:#}");
+        return fail(
+            StatusCode::CONFLICT,
+            "connect operation is busy; retry shortly",
+        );
+    }
+    let is_launch_or_io = err
+        .chain()
+        .any(|cause| cause.downcast_ref::<std::io::Error>().is_some());
+    if default_bad_request && !is_launch_or_io {
+        eprintln!("Management connect {action} rejected: {err:#}");
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "connect.json validation failed; inspect executor logs",
+        );
+    }
+    internal(format!("connect {action} failed: {err:#}"))
+}
+
 fn save_connect_config_atomic(
     home: &ReachHome,
     candidate: &Value,
@@ -92,25 +135,15 @@ fn save_connect_config_atomic(
 
     // Validate the candidate in an isolated temp file BEFORE acquiring `connect.json.lock`,
     // so slow `reach-connect check` cold starts never hold the write lock or stall concurrent saves.
-    let mut check_tmp = tempfile::NamedTempFile::new_in(home.state_dir()).map_err(internal)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = check_tmp
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600));
-    }
+    let mut check_tmp =
+        crate::auth::create_owner_only_temp_file(&home.state_dir()).map_err(internal)?;
     check_tmp.write_all(&pretty).map_err(internal)?;
     check_tmp.write_all(b"\n").map_err(internal)?;
     check_tmp.as_file().sync_all().map_err(internal)?;
     let check_path = check_tmp.into_temp_path();
 
-    let check_out = connect_bridge::connect_check_file(&check_path).map_err(|e| {
-        fail(
-            StatusCode::BAD_REQUEST,
-            &format!("connect.json validation failed: {e}"),
-        )
-    })?;
+    let check_out = connect_bridge::connect_check_file(&check_path)
+        .map_err(|e| classify_connect_error("check", e, true))?;
     drop(check_path);
 
     // Validation succeeded: serialize backup + atomic replacement under `connect.json.lock`.
@@ -173,14 +206,8 @@ fn save_connect_config_atomic(
                     "existing connect.json exceeds 64 KiB limit",
                 ));
             }
-            let mut bak_tmp = tempfile::NamedTempFile::new_in(home.root()).map_err(internal)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = bak_tmp
-                    .as_file()
-                    .set_permissions(fs::Permissions::from_mode(0o600));
-            }
+            let mut bak_tmp =
+                crate::auth::create_owner_only_temp_file(home.root()).map_err(internal)?;
             bak_tmp.write_all(&prev).map_err(internal)?;
             bak_tmp.as_file().sync_all().map_err(internal)?;
             bak_tmp.persist(&backup).map_err(|e| internal(e.error))?;
@@ -200,14 +227,7 @@ fn save_connect_config_atomic(
         }
         Err(e) => return Err(internal(e)),
     }
-    let mut dest_tmp = tempfile::NamedTempFile::new_in(home.root()).map_err(internal)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = dest_tmp
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600));
-    }
+    let mut dest_tmp = crate::auth::create_owner_only_temp_file(home.root()).map_err(internal)?;
     dest_tmp.write_all(&pretty).map_err(internal)?;
     dest_tmp.write_all(b"\n").map_err(internal)?;
     dest_tmp.as_file().sync_all().map_err(internal)?;
@@ -258,12 +278,7 @@ async fn run_connect_action(admin: Admin, action: &'static str) -> ApiResult {
                 return Err(fail(StatusCode::BAD_REQUEST, "Unknown connect action"));
             }
         }
-        .map_err(|e| {
-            fail(
-                StatusCode::BAD_REQUEST,
-                &format!("connect {action} failed: {e}"),
-            )
-        })?;
+        .map_err(|e| classify_connect_error(action, e, false))?;
         let status = connect_status::read_connect_status(&cfg);
         let bridge = connect_bridge::connect_status(&home);
         Ok(json!({
@@ -438,7 +453,7 @@ pub(super) async fn connect_keygen(
                 args.push("--force".to_owned());
             }
             let stdout = connect_bridge::connect_keygen(&home, &args)
-                .map_err(|e| fail(StatusCode::BAD_REQUEST, &format!("keygen failed: {e}")))?;
+                .map_err(|e| classify_connect_error("keygen", e, false))?;
             let (public_key_hex, tenants_snippet) = parse_ed25519_stdout(&stdout);
             Ok(json!({
                 "ok": true,
@@ -474,7 +489,7 @@ pub(super) async fn connect_keygen(
                 args.push("--force".to_owned());
             }
             let stdout = connect_bridge::connect_keygen(&home, &args)
-                .map_err(|e| fail(StatusCode::BAD_REQUEST, &format!("keygen failed: {e}")))?;
+                .map_err(|e| classify_connect_error("keygen", e, false))?;
             let (out_san, spki_sha256) = parse_self_signed_stdout(&stdout);
             Ok(json!({
                 "ok": true,
@@ -548,5 +563,31 @@ mod tests {
         let (exists, parsed) = read_connect_config_state(&ok);
         assert!(exists);
         assert_eq!(parsed, Some(json!({"endpoints": []})));
+    }
+
+    #[test]
+    fn classify_connect_error_maps_status_codes_and_hides_paths() {
+        let bad_cfg = anyhow::anyhow!("/usr/local/bin/reach-connect: invalid field foo");
+        let (s400, b400) = classify_connect_error("check", bad_cfg, true);
+        assert_eq!(s400, StatusCode::BAD_REQUEST);
+        assert!(!b400.0["error"].as_str().unwrap().contains("/usr/local/bin"));
+
+        let busy = anyhow::anyhow!("/opt/reach/connect.lock is locked");
+        let (s409, b409) = classify_connect_error("start", busy, false);
+        assert_eq!(s409, StatusCode::CONFLICT);
+        assert!(!b409.0["error"].as_str().unwrap().contains("/opt/reach"));
+
+        let timeout = anyhow::anyhow!("process /usr/bin/reach-connect timed out after 5s");
+        let (s504, b504) = classify_connect_error("stop", timeout, false);
+        assert_eq!(s504, StatusCode::GATEWAY_TIMEOUT);
+        assert!(!b504.0["error"].as_str().unwrap().contains("/usr/bin"));
+
+        let io_err = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "/opt/reach/reach-connect denied",
+        ));
+        let (s500, b500) = classify_connect_error("check", io_err, true);
+        assert_eq!(s500, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!b500.0["error"].as_str().unwrap().contains("/opt/reach"));
     }
 }

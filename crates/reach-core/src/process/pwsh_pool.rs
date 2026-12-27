@@ -213,6 +213,12 @@ mod win {
             if estimated > 48 * 1024 {
                 return None;
             }
+            {
+                let s = crate::util::lock_or_recover(&self.state);
+                if s.closed || s.standby.is_none() {
+                    return None;
+                }
+            }
             // Deduplicate case-insensitively by uppercase key to match `piped.rs` env block semantics.
             let mut dedup_upper: BTreeMap<String, (&str, &str)> = BTreeMap::new();
             for (k, v) in extra_env {

@@ -105,7 +105,12 @@ async fn handle_connection(
     router: RelayRouter,
     stop: CancellationToken,
 ) -> Result<()> {
-    let Ok(peek) = peek_client_hello_sni(&mut tcp).await else {
+    let Some(pre_sni_permit) = rt.limits.try_acquire_pre_sni() else {
+        return Ok(());
+    };
+    let peek = peek_client_hello_sni(&mut tcp).await;
+    drop(pre_sni_permit);
+    let Ok(peek) = peek else {
         // Silent fast close on malformed or timed-out ClientHello.
         return Ok(());
     };

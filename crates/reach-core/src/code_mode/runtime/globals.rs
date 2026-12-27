@@ -411,7 +411,8 @@ v8_cb!(tool_callback(scope, args, mut retval) {
     }
     let (input, input_bytes) = match v8_to_raw_json(scope, args.get(0), MAX_TOOL_INPUT_BYTES) {
         Ok(Some(pair)) => pair,
-        Ok(None) => (empty_raw_object(), 2),
+        Ok(None) if args.length() == 0 || args.get(0).is_undefined() => (empty_raw_object(), 2),
+        Ok(None) => return throw_error(scope, "tool argument must be JSON-serializable"),
         Err(e) => return throw_error(scope, &e),
     };
     if scope.is_execution_terminating() {

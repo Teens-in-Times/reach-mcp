@@ -1,6 +1,6 @@
 //! Loopback Control Center API for listing recent journaled file-change groups
 //! and triggering cell-grouped reverse-order rollback.
-use super::{Admin, ApiResult, fail, internal};
+use super::{Admin, ApiResult, fail, fail_from, internal};
 use crate::{auth::Principal, policy::Policy};
 use axum::{Json, extract::State, http::StatusCode};
 use serde::Deserialize;
@@ -103,7 +103,7 @@ pub(super) async fn rollback(
         let principal = Principal::admin_for_owner(&group.owner);
         let policy = Policy::with_base(&base_policy, &config, &principal).map_err(|e| {
             let _ = audit.record(&principal, "admin:journal_rollback", started, false);
-            fail(StatusCode::BAD_REQUEST, &e.message)
+            fail_from(e)
         })?;
         let cwd = config.default_cwd.clone();
         let plan = crate::journal::restore_plan_group_auto(
@@ -115,12 +115,7 @@ pub(super) async fn rollback(
         )
         .map_err(|e| {
             let _ = audit.record(&principal, "admin:journal_rollback", started, false);
-            let status = if e.code == crate::error::Code::Conflict {
-                StatusCode::CONFLICT
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            fail(status, &e.message)
+            fail_from(e)
         })?;
         let restore_id = Uuid::new_v4();
         let commit = crate::journal::commit_with_options(

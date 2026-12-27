@@ -2,9 +2,9 @@ use super::session::Session;
 use crate::{
     error::{Failure, Result},
     types::{Key, ProcSendArgs},
-    util::lock_or_recover,
 };
 use serde::Serialize;
+use std::sync::atomic::Ordering;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(super) enum KeyAction {
@@ -220,10 +220,7 @@ pub(super) fn encode(input: &NormalizedInput, s: &Session) -> Result<Vec<u8>> {
                 "Bracketed paste text must not contain paste-end sequence",
             ));
         }
-        let bracketed = input.paste
-            && lock_or_recover(&s.output)
-                .as_ref()
-                .is_some_and(|o| o.bracketed_paste());
+        let bracketed = input.paste && s.bracketed_paste.load(Ordering::Acquire);
         if bracketed {
             out.extend_from_slice(b"\x1b[200~");
             out.extend_from_slice(text.as_bytes());
@@ -240,9 +237,7 @@ pub(super) fn encode(input: &NormalizedInput, s: &Session) -> Result<Vec<u8>> {
                 let application_cursor = matches!(
                     key,
                     Key::Up | Key::Down | Key::Right | Key::Left | Key::Home | Key::End
-                ) && lock_or_recover(&s.output)
-                    .as_ref()
-                    .is_some_and(|o| o.application_cursor());
+                ) && s.application_cursor.load(Ordering::Acquire);
                 let bytes: &[u8] = match key {
                     Key::Up if application_cursor => b"\x1bOA",
                     Key::Down if application_cursor => b"\x1bOB",

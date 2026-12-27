@@ -213,11 +213,8 @@ pub(super) fn choose_walk_threads(root: &Path, include_ignored: bool, is_grep: b
 pub(super) struct WalkCommon {
     pub(super) root: PathBuf,
     pub(super) wire_cwd: WireCwd,
-    pub(super) policy: Policy,
-    no_denied: bool,
     glob: Option<globset::GlobMatcher>,
     max: usize,
-    include_ignored: bool,
     pub(super) deadline: Instant,
     pub(super) visited: AtomicUsize,
     skipped: AtomicUsize,
@@ -252,17 +249,7 @@ pub(super) fn prepare_file_entry(
             return PreparedEntry::Control(WalkState::Continue);
         }
     };
-    if !common.no_denied && !common.policy.allows_walk(e.path()) {
-        return PreparedEntry::Control(WalkState::Skip);
-    }
     let ft = e.file_type();
-    if !common.include_ignored
-        && e.depth() > 0
-        && ft.is_some_and(|t| t.is_dir())
-        && is_pruned_dir(e.file_name().to_str().unwrap_or(""))
-    {
-        return PreparedEntry::Control(WalkState::Skip);
-    }
     *local_visited += 1;
     if *local_visited >= VISIT_BATCH {
         let batch = *local_visited;
@@ -370,11 +357,8 @@ fn search_glob(
         common: WalkCommon {
             root: root.to_owned(),
             wire_cwd: WireCwd::new(cwd),
-            policy: policy.clone(),
-            no_denied,
             glob,
             max,
-            include_ignored,
             deadline: Instant::now() + WALK_DEADLINE,
             visited: AtomicUsize::new(0),
             skipped: AtomicUsize::new(0),

@@ -93,11 +93,10 @@ impl ReloadableRegistry {
             return Ok(false);
         };
         let mut fp_guard = self.fingerprints.lock().unwrap_or_else(|e| e.into_inner());
-        let next_fps = NodeRegistry::fingerprint_files(path)?;
-        if *fp_guard == next_fps {
+        let (next_reg, loaded_fps) = NodeRegistry::load_file_with_fingerprints(path)?;
+        if *fp_guard == loaded_fps {
             return Ok(false);
         }
-        let (next_reg, loaded_fps) = NodeRegistry::load_file_with_fingerprints(path)?;
         *fp_guard = loaded_fps;
         *self.registry.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next_reg);
         Ok(true)
@@ -199,10 +198,14 @@ async fn run_relay_reloader_loop(reloader: Arc<RelayHotReloader>, stop: Cancella
             _ = wait_reload_signal(sighup.as_mut()) => true,
             _ = tokio::time::sleep(sleep_dur) => {
                 elapsed_since_poll = elapsed_since_poll.saturating_add(sleep_dur);
-                let req = reloader
-                    .reload_req_file
-                    .as_deref()
-                    .is_some_and(consume_reload_request_file);
+                let req = match reloader.reload_req_file.clone() {
+                    Some(req_path) => tokio::task::spawn_blocking(move || {
+                        consume_reload_request_file(&req_path)
+                    })
+                    .await
+                    .unwrap_or(false),
+                    None => false,
+                };
                 req || elapsed_since_poll >= target_poll
             }
         };
@@ -214,10 +217,14 @@ async fn run_relay_reloader_loop(reloader: Arc<RelayHotReloader>, stop: Cancella
             _ = wait_reload_signal() => true,
             _ = tokio::time::sleep(sleep_dur) => {
                 elapsed_since_poll = elapsed_since_poll.saturating_add(sleep_dur);
-                let req = reloader
-                    .reload_req_file
-                    .as_deref()
-                    .is_some_and(consume_reload_request_file);
+                let req = match reloader.reload_req_file.clone() {
+                    Some(req_path) => tokio::task::spawn_blocking(move || {
+                        consume_reload_request_file(&req_path)
+                    })
+                    .await
+                    .unwrap_or(false),
+                    None => false,
+                };
                 req || elapsed_since_poll >= target_poll
             }
         };

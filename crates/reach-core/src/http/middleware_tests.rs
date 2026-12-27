@@ -130,21 +130,119 @@ fn request_max_output_tokens_header_query_and_credential_cap() {
 }
 
 #[test]
-fn transfer_limiter_is_decoupled_from_unauth_limiter() {
+fn valid_transfer_ticket_uses_auth_pool_and_survives_256_ip_invalid_flood() {
+    use axum::{Router, body::Body, extract::ConnectInfo, http::Request, routing::get};
+    use std::net::SocketAddr;
+    use tower::ServiceExt;
+
     let tmp = tempfile::tempdir().unwrap();
     let home = crate::ReachHome::new(tmp.path().to_path_buf());
     let mut config = crate::Config::for_home(&home, tmp.path().to_path_buf());
     config.advanced.requests_per_minute = 2;
     let auth = Arc::new(CachedStore::new(tmp.path().join("creds.json")));
-    let guard = Guard::new(Arc::new(config), auth);
-    let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+    let tickets = Arc::new(crate::transfer::TransferTicketStore::new());
+    let valid_path = tmp.path().join("hello.txt");
+    std::fs::write(&valid_path, b"hello").unwrap();
+    let valid_ticket = tickets
+        .issue(valid_path, Some("cred_1234".to_string()), Some(60))
+        .unwrap()
+        .0
+        .ticket;
+    let guard = Guard::new(Arc::new(config), auth, tickets);
 
-    assert!(check_unauth_rate_limit(&guard, ip).is_none());
-    assert!(check_unauth_rate_limit(&guard, ip).is_none());
-    assert!(check_unauth_rate_limit(&guard, ip).is_some());
+    let app = Router::new()
+        .route("/transfer/{ticket}", get(|| async { StatusCode::OK }))
+        .layer(axum::middleware::from_fn_with_state(guard, authenticate));
 
-    // Exhausting unauth_limiter must not throttle legitimate /transfer/{ticket} requests.
-    assert!(check_transfer_rate_limit(&guard, ip).is_none());
-    assert!(check_transfer_rate_limit(&guard, ip).is_none());
-    assert!(check_transfer_rate_limit(&guard, ip).is_some());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        // Fill all 256 unauth IP buckets with invalid ticket probes.
+        for i in 0..256u16 {
+            let ip = IpAddr::V4(Ipv4Addr::new(192, 0, (i / 256) as u8, (i % 256) as u8));
+            let mut req = Request::builder()
+                .uri("/transfer/rt_invalid")
+                .header(header::HOST, "127.0.0.1")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::new(ip, 1234)));
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+            assert_eq!(
+                resp.headers().get(header::CACHE_CONTROL).unwrap(),
+                "no-store"
+            );
+            assert_eq!(
+                resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+                "nosniff"
+            );
+        }
+
+        // 257th IP probing an invalid ticket fails closed with 429.
+        let ip_257 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        let mut req_bad = Request::builder()
+            .uri("/transfer/rt_invalid")
+            .header(header::HOST, "127.0.0.1")
+            .body(Body::empty())
+            .unwrap();
+        req_bad
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(ip_257, 1234)));
+        let resp_bad = app.clone().oneshot(req_bad).await.unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry_after: u64 = resp_bad
+            .headers()
+            .get(header::RETRY_AFTER)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(retry_after >= 1);
+
+        // 257th IP presenting a VALID ticket still succeeds via the 4096-bucket auth pool.
+        let mut req_ok = Request::builder()
+            .uri(format!("/transfer/{valid_ticket}"))
+            .header(header::HOST, "127.0.0.1")
+            .body(Body::empty())
+            .unwrap();
+        req_ok
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(ip_257, 1234)));
+        let resp_ok = app.clone().oneshot(req_ok).await.unwrap();
+        assert_eq!(resp_ok.status(), StatusCode::OK);
+    });
+}
+
+#[test]
+fn reject_sets_security_headers_and_preserves_www_authenticate() {
+    let r401 = reject(StatusCode::UNAUTHORIZED, "Unauthorized", None);
+    assert_eq!(r401.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        r401.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    assert_eq!(
+        r401.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+        "nosniff"
+    );
+    assert_eq!(
+        r401.headers().get(header::WWW_AUTHENTICATE).unwrap(),
+        "Bearer realm=\"reach\""
+    );
+
+    let r429 = reject(StatusCode::TOO_MANY_REQUESTS, "Slow down", Some(0));
+    assert_eq!(r429.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        r429.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    assert_eq!(
+        r429.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+        "nosniff"
+    );
+    assert_eq!(r429.headers().get(header::RETRY_AFTER).unwrap(), "1");
 }

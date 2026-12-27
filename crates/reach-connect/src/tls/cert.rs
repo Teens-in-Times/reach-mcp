@@ -5,7 +5,6 @@ use anyhow::{Context, Result, anyhow, ensure};
 use rustls::sign::CertifiedKey;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use std::{
-    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
 };
@@ -74,21 +73,12 @@ impl StagedCert {
 pub fn read_canonical_file(path: &Path) -> Result<(Vec<u8>, FileFingerprint)> {
     let canonical_path = std::fs::canonicalize(path)
         .with_context(|| format!("failed to canonicalize {}", path.display()))?;
-    let (file, meta) = crate::fs_util::open_regular_file_read(&canonical_path, false, "PEM file")?;
-    ensure!(
-        meta.len() <= MAX_PEM_FILE_BYTES,
-        "PEM file {} exceeds {MAX_PEM_FILE_BYTES}-byte safety limit",
-        canonical_path.display()
-    );
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    file.take(MAX_PEM_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("failed to read {}", canonical_path.display()))?;
-    ensure!(
-        (bytes.len() as u64) <= MAX_PEM_FILE_BYTES,
-        "PEM file {} grew beyond {MAX_PEM_FILE_BYTES}-byte safety limit during read",
-        canonical_path.display()
-    );
+    let (bytes, _meta) = crate::fs_util::read_regular_file_bounded(
+        &canonical_path,
+        false,
+        MAX_PEM_FILE_BYTES,
+        "PEM file",
+    )?;
     let sha256 = crate::crypto::sha256(&bytes);
     Ok((
         bytes,

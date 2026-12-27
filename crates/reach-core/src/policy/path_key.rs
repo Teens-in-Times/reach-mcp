@@ -146,40 +146,42 @@ fn comp_starts_with(a: &str, prefix: &str) -> bool {
 /// Detect default-protected sensitive mutation targets (`.git/hooks/*`, `.git/config`,
 /// `.git/info/attributes`, `.ssh/id_*`, `.ssh/authorized_keys`, `.ssh/config`).
 pub(super) fn sensitive_mutation_rule(path: &Path) -> Option<&'static str> {
-    let comps: Vec<String> = path
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect();
-    for pair in comps.windows(2) {
-        if comp_eq(&pair[0], ".git") {
-            if comp_eq(&pair[1], "hooks") {
-                return Some(".git/hooks/*");
+    let mut prev2: Option<std::borrow::Cow<'_, str>> = None;
+    let mut prev1: Option<std::borrow::Cow<'_, str>> = None;
+    for comp in path.components() {
+        let Component::Normal(os) = comp else {
+            continue;
+        };
+        let cur = os.to_string_lossy();
+        if let Some(p1) = prev1.as_deref() {
+            if comp_eq(p1, ".git") {
+                if comp_eq(&cur, "hooks") {
+                    return Some(".git/hooks/*");
+                }
+                if comp_eq(&cur, "config") {
+                    return Some(".git/config");
+                }
+            } else if comp_eq(p1, ".ssh") {
+                if comp_starts_with(&cur, "id_") {
+                    return Some(".ssh/id_*");
+                }
+                if comp_eq(&cur, "authorized_keys") {
+                    return Some(".ssh/authorized_keys");
+                }
+                if comp_eq(&cur, "config") {
+                    return Some(".ssh/config");
+                }
             }
-            if comp_eq(&pair[1], "config") {
-                return Some(".git/config");
-            }
-        } else if comp_eq(&pair[0], ".ssh") {
-            if comp_starts_with(&pair[1], "id_") {
-                return Some(".ssh/id_*");
-            }
-            if comp_eq(&pair[1], "authorized_keys") {
-                return Some(".ssh/authorized_keys");
-            }
-            if comp_eq(&pair[1], "config") {
-                return Some(".ssh/config");
+            if let Some(p2) = prev2.as_deref()
+                && comp_eq(p2, ".git")
+                && comp_eq(p1, "info")
+                && comp_eq(&cur, "attributes")
+            {
+                return Some(".git/info/attributes");
             }
         }
-    }
-    for triple in comps.windows(3) {
-        if comp_eq(&triple[0], ".git")
-            && comp_eq(&triple[1], "info")
-            && comp_eq(&triple[2], "attributes")
-        {
-            return Some(".git/info/attributes");
-        }
+        prev2 = prev1;
+        prev1 = Some(cur);
     }
     None
 }

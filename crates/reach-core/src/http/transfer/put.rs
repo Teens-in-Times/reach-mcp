@@ -1,6 +1,6 @@
 //! Streaming `PUT /files?path=...` upload handler (256 MiB cap, atomic temp-file rename,
 //! RAII temp cleanup, fail-closed `If-Match` OCC with pre-rename TOCTOU re-verification).
-use super::{FileQuery, failure_to_response, json_err};
+use super::{FileQuery, failure_to_response, internal_err, json_err};
 use crate::{auth::Principal, engine::Hand, files as file_ops, policy::Policy};
 use axum::body::HttpBody;
 use axum::{
@@ -13,11 +13,13 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::io::AsyncWriteExt;
 
 pub(super) const MAX_UPLOAD_BYTES: u64 = 256 * 1024 * 1024;
+pub(super) const UPLOAD_FRAME_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const MAX_UPLOAD_TOTAL_DURATION: Duration = Duration::from_secs(1800);
 
 /// RAII guard that removes the temporary upload file if the handler exits early or is cancelled.
 struct TempCleanup {
@@ -42,54 +44,15 @@ impl Drop for TempCleanup {
     }
 }
 
-#[cfg(unix)]
-const O_NOFOLLOW: i32 = {
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(target_arch = "aarch64", target_arch = "arm")
-    ))]
-    {
-        0x8000
-    }
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        not(any(target_arch = "aarch64", target_arch = "arm"))
-    ))]
-    {
-        0x20000
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
-        0x0100
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )))]
-    {
-        0
-    }
-};
-
 async fn open_temp_file_nofollow(path: &Path) -> std::io::Result<tokio::fs::File> {
     let mut opts = tokio::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
-    if O_NOFOLLOW != 0 {
-        opts.custom_flags(O_NOFOLLOW);
+    {
+        let flags = crate::util::O_NOFOLLOW | crate::util::O_NONBLOCK;
+        if flags != 0 {
+            opts.custom_flags(flags);
+        }
     }
     opts.open(path).await
 }
@@ -293,7 +256,7 @@ pub(in crate::http) async fn handle_put_file(
         Err(e) => {
             hand.audit
                 .try_record(&principal, "TransferWrite", started, false);
-            return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+            return internal_err(e);
         }
     };
 
@@ -308,7 +271,7 @@ pub(in crate::http) async fn handle_put_file(
     if let Err(e) = tokio::fs::create_dir_all(parent).await {
         hand.audit
             .try_record(&principal, "TransferWrite", started, false);
-        return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        return internal_err(e);
     }
     let parent_for_check = parent.to_path_buf();
     let base_policy_p = hand.base_policy.clone();
@@ -332,7 +295,7 @@ pub(in crate::http) async fn handle_put_file(
         Err(e) => {
             hand.audit
                 .try_record(&principal, "TransferWrite", started, false);
-            return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+            return internal_err(e);
         }
     };
 
@@ -340,10 +303,9 @@ pub(in crate::http) async fn handle_put_file(
     if let Err(e) = getrandom::fill(&mut rand_suffix) {
         hand.audit
             .try_record(&principal, "TransferWrite", started, false);
-        return json_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &format!("Failed to generate temporary filename entropy: {e}"),
-        );
+        return internal_err(format!(
+            "Failed to generate temporary filename entropy: {e}"
+        ));
     }
     let suffix_hex: String = rand_suffix.iter().map(|b| format!("{b:02x}")).collect();
     let tmp_path = canon_parent.join(format!(".reach_put_{suffix_hex}.tmp"));
@@ -354,67 +316,34 @@ pub(in crate::http) async fn handle_put_file(
         Err(e) => {
             hand.audit
                 .try_record(&principal, "TransferWrite", started, false);
-            return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+            return internal_err(e);
         }
     };
 
-    let mut hasher = Sha256::new();
-    let mut written: u64 = 0;
-    let mut body = body;
-    loop {
-        let next = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)),
-        )
-        .await;
-        let frame_res = match next {
-            Ok(Some(res)) => res,
-            Ok(None) => break,
-            Err(_) => {
-                hand.audit
-                    .try_record(&principal, "TransferWrite", started, false);
-                return json_err(StatusCode::REQUEST_TIMEOUT, "Upload stream timed out");
-            }
-        };
-        let frame = match frame_res {
-            Ok(f) => f,
-            Err(e) => {
-                hand.audit
-                    .try_record(&principal, "TransferWrite", started, false);
-                return json_err(
-                    StatusCode::BAD_REQUEST,
-                    &format!("Upload stream error: {e}"),
-                );
-            }
-        };
-        let Ok(chunk) = frame.into_data() else {
-            continue;
-        };
-        written = written.saturating_add(chunk.len() as u64);
-        if written > MAX_UPLOAD_BYTES {
+    let (written, hasher) = match stream_upload_body_to_file(
+        body,
+        &mut tmp_file,
+        UPLOAD_FRAME_TIMEOUT,
+        MAX_UPLOAD_TOTAL_DURATION,
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(resp) => {
             hand.audit
                 .try_record(&principal, "TransferWrite", started, false);
-            return json_err(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "Upload exceeds 256 MiB maximum size",
-            );
+            return *resp;
         }
-        hasher.update(&chunk);
-        if let Err(e) = tmp_file.write_all(&chunk).await {
-            hand.audit
-                .try_record(&principal, "TransferWrite", started, false);
-            return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-        }
-    }
+    };
     if let Err(e) = tmp_file.flush().await {
         hand.audit
             .try_record(&principal, "TransferWrite", started, false);
-        return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        return internal_err(e);
     }
     if let Err(e) = tmp_file.sync_data().await {
         hand.audit
             .try_record(&principal, "TransferWrite", started, false);
-        return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        return internal_err(e);
     }
     drop(tmp_file);
 
@@ -497,28 +426,28 @@ pub(in crate::http) async fn handle_put_file(
         Ok(Ok(t)) => t,
         Ok(Err(resp)) => {
             hand.audit
-                .try_record(&principal, "TransferWrite", started, false);
+                .try_record(&fresh_principal, "TransferWrite", started, false);
             return *resp;
         }
         Err(e) => {
             hand.audit
-                .try_record(&principal, "TransferWrite", started, false);
-            return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+                .try_record(&fresh_principal, "TransferWrite", started, false);
+            return internal_err(e);
         }
     };
 
     if let Err(e) = tokio::fs::rename(&tmp_path, &target).await {
         hand.audit
-            .try_record(&principal, "TransferWrite", started, false);
-        return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+            .try_record(&fresh_principal, "TransferWrite", started, false);
+        return internal_err(e);
     }
     cleanup.disarm();
 
     let sha256 = format!("{:x}", hasher.finalize());
     hand.snapshots
-        .record_written_sha256(&principal.id, &target, &sha256);
+        .record_written_sha256(&fresh_principal.id, &target, &sha256);
     hand.audit
-        .try_record(&principal, "TransferWrite", started, true);
+        .try_record(&fresh_principal, "TransferWrite", started, true);
     (
         StatusCode::OK,
         axum::Json(json!({
@@ -531,12 +460,179 @@ pub(in crate::http) async fn handle_put_file(
         .into_response()
 }
 
-#[cfg(all(test, unix))]
+trait UploadChunkSource {
+    fn poll_next_chunk(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<axum::body::Bytes, String>>>;
+}
+
+impl UploadChunkSource for Body {
+    fn poll_next_chunk(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<axum::body::Bytes, String>>> {
+        loop {
+            match std::pin::Pin::new(&mut *self).poll_frame(cx) {
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+                std::task::Poll::Ready(None) => return std::task::Poll::Ready(None),
+                std::task::Poll::Ready(Some(Ok(frame))) => {
+                    if let Ok(chunk) = frame.into_data() {
+                        return std::task::Poll::Ready(Some(Ok(chunk)));
+                    }
+                }
+                std::task::Poll::Ready(Some(Err(e))) => {
+                    return std::task::Poll::Ready(Some(Err(e.to_string())));
+                }
+            }
+        }
+    }
+}
+
+async fn stream_upload_body_to_file(
+    mut body: Body,
+    tmp_file: &mut tokio::fs::File,
+    frame_timeout: Duration,
+    total_timeout: Duration,
+) -> Result<(u64, Sha256), Box<Response>> {
+    stream_upload_frames_to_file(&mut body, tmp_file, frame_timeout, total_timeout).await
+}
+
+async fn stream_upload_frames_to_file(
+    source: &mut impl UploadChunkSource,
+    tmp_file: &mut tokio::fs::File,
+    frame_timeout: Duration,
+    total_timeout: Duration,
+) -> Result<(u64, Sha256), Box<Response>> {
+    let upload_deadline = Instant::now() + total_timeout;
+    let mut hasher = Sha256::new();
+    let mut written: u64 = 0;
+    loop {
+        let Some(remaining) = upload_deadline.checked_duration_since(Instant::now()) else {
+            return Err(Box::new(json_err(
+                StatusCode::REQUEST_TIMEOUT,
+                "Upload stream timed out",
+            )));
+        };
+        let timeout_dur = frame_timeout.min(remaining);
+        let chunk = match tokio::time::timeout(
+            timeout_dur,
+            std::future::poll_fn(|cx| source.poll_next_chunk(cx)),
+        )
+        .await
+        {
+            Ok(Some(Ok(bytes))) => bytes,
+            Ok(None) => break,
+            Ok(Some(Err(e))) => {
+                return Err(Box::new(json_err(
+                    StatusCode::BAD_REQUEST,
+                    &format!("Upload stream error: {e}"),
+                )));
+            }
+            Err(_) => {
+                return Err(Box::new(json_err(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "Upload stream timed out",
+                )));
+            }
+        };
+        written = written.saturating_add(chunk.len() as u64);
+        if written > MAX_UPLOAD_BYTES {
+            return Err(Box::new(json_err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Upload exceeds 256 MiB maximum size",
+            )));
+        }
+        hasher.update(&chunk);
+        if let Err(e) = tmp_file.write_all(&chunk).await {
+            return Err(Box::new(internal_err(e)));
+        }
+    }
+    Ok((written, hasher))
+}
+
+#[cfg(test)]
 mod tests {
-    use super::open_temp_file_nofollow;
+    use super::*;
 
     #[tokio::test]
-    async fn open_temp_file_nofollow_refuses_symlink_and_allows_new_file() {
+    async fn slow_upload_body_hits_total_deadline_and_cleans_temp_file() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp_path = tmp.path().join("slow.tmp");
+        let cleanup = TempCleanup::new(tmp_path.clone());
+        let mut tmp_file = open_temp_file_nofollow(&tmp_path).await.expect("open temp");
+
+        // Trickle one chunk every 30ms (faster than frame_timeout=80ms) past total_timeout=100ms.
+        struct SlowSource {
+            sleep: std::pin::Pin<Box<tokio::time::Sleep>>,
+        }
+        impl UploadChunkSource for SlowSource {
+            fn poll_next_chunk(
+                &mut self,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<axum::body::Bytes, String>>> {
+                match self.sleep.as_mut().poll(cx) {
+                    std::task::Poll::Pending => std::task::Poll::Pending,
+                    std::task::Poll::Ready(()) => {
+                        self.sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + Duration::from_millis(30));
+                        std::task::Poll::Ready(Some(Ok(axum::body::Bytes::from_static(b"x"))))
+                    }
+                }
+            }
+        }
+        let mut source = SlowSource {
+            sleep: Box::pin(tokio::time::sleep(Duration::from_millis(30))),
+        };
+        let err_resp = stream_upload_frames_to_file(
+            &mut source,
+            &mut tmp_file,
+            Duration::from_millis(80),
+            Duration::from_millis(100),
+        )
+        .await
+        .expect_err("slow upload must hit total deadline");
+        assert_eq!(err_resp.status(), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(
+            err_resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        assert_eq!(
+            err_resp
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .unwrap(),
+            "nosniff"
+        );
+
+        drop(tmp_file);
+        drop(cleanup);
+        assert!(!tmp_path.exists());
+    }
+
+    #[tokio::test]
+    async fn internal_err_sanitizes_response_and_sets_security_headers() {
+        let resp = internal_err("os error 13: /secret/internal/path");
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        assert_eq!(
+            resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(!text.contains("/secret/internal/path"));
+        assert!(!text.contains("os error"));
+        assert!(text.contains("Internal server error"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_temp_file_nofollow_refuses_symlink_and_fifo_and_allows_new_file() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let regular = tmp.path().join("ok.tmp");
         let _f = open_temp_file_nofollow(&regular)
@@ -555,5 +651,16 @@ mod tests {
             std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::Other
         ));
         assert!(!target.exists());
+
+        let fifo = tmp.path().join("fifo.tmp");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().expect("utf8")).expect("cstr");
+        unsafe extern "C" {
+            fn mkfifo(path: *const std::ffi::c_char, mode: u32) -> std::ffi::c_int;
+        }
+        assert_eq!(unsafe { mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let err = open_temp_file_nofollow(&fifo)
+            .await
+            .expect_err("fifo temp file must be refused without blocking");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
     }
 }

@@ -53,26 +53,58 @@ pub(super) fn validate_wait_for(w: Option<&str>) -> Result<Option<&str>> {
     }
 }
 
+/// Compute `(delivery_end, scan_end)` after a wait/read completes.
+/// - For PTY sessions, `delivery_end` rolls back on `wait_for` timeout so legacy screen/stream
+///   overlap checks keep working.
+/// - For non-PTY sessions, `delivery_end` never rolls back (so subsequent `Wait({})` never
+///   replays tail bytes), while `scan_end` rolls back to preserve split-marker `wait_for` overlap.
+pub(super) fn compute_wait_progress_cursors(
+    is_pty: bool,
+    sampled_end: u64,
+    wait_for_len: usize,
+    wait_for_hit: bool,
+) -> (u64, Option<u64>) {
+    if wait_for_len > 0 && !wait_for_hit {
+        let overlap = sampled_end.saturating_sub(wait_for_len.saturating_sub(1) as u64);
+        if is_pty {
+            (overlap, Some(u64::MAX))
+        } else {
+            (sampled_end, Some(overlap))
+        }
+    } else if wait_for_len > 0 {
+        (sampled_end, Some(u64::MAX))
+    } else {
+        (sampled_end, None)
+    }
+}
+
 pub(super) fn advance_wait_progress(
     s: &Session,
-    end_cursor: u64,
+    delivery_end: u64,
+    scan_end: Option<u64>,
     screen: Option<&Screen>,
     stream: Option<&Stream>,
     use_end_cursor_fallback: bool,
 ) {
     if let Some(sc) = screen {
-        s.advance_last_wait_screen(end_cursor, sc.version.clone());
+        s.advance_last_wait_screen(delivery_end, sc.version.clone());
     }
-    // Clamp `stream.next_cursor` to `end_cursor` so an intentional `wait_for` overlap
-    // rollback on timeout is never overwritten by the un-rolled-back stream cursor
-    // (e.g. `proc_send` with `view: "both"` or non-PTY `view: "stream"`).
-    if use_end_cursor_fallback {
+    let advanced_delivery = if use_end_cursor_fallback {
         let cursor_end = stream
-            .map(|st| st.next_cursor.min(end_cursor))
-            .unwrap_or(end_cursor);
-        s.last_wait_cursor.fetch_max(cursor_end, Ordering::AcqRel);
+            .map(|st| st.next_cursor.min(delivery_end))
+            .unwrap_or(delivery_end);
+        s.last_wait_cursor.fetch_max(cursor_end, Ordering::AcqRel) < cursor_end
     } else if let Some(st) = stream {
-        s.last_wait_cursor
-            .fetch_max(st.next_cursor.min(end_cursor), Ordering::AcqRel);
+        let cursor_end = st.next_cursor.min(delivery_end);
+        s.last_wait_cursor.fetch_max(cursor_end, Ordering::AcqRel) < cursor_end
+    } else {
+        false
+    };
+    if let Some(scan) = scan_end {
+        s.last_wait_scan_cursor.store(scan, Ordering::Release);
+    } else if advanced_delivery {
+        // A plain wait/read delivered new bytes past the previous overlap boundary;
+        // clear the stale scan rollback so later `wait_for` calls cannot match old output.
+        s.last_wait_scan_cursor.store(u64::MAX, Ordering::Release);
     }
 }

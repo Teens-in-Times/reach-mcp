@@ -451,6 +451,7 @@ impl CodeMode {
         let tool_surface = hand.resolve_tool_surface(&principal);
         let terminated_flag = Arc::new(AtomicBool::new(false));
         let yield_queued = Arc::new(AtomicBool::new(false));
+        let inflight_output_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (event_tx, event_rx) = tokio_mpsc::unbounded_channel();
         let cmd_tx = self
             .backend
@@ -466,6 +467,7 @@ impl CodeMode {
                 cached.raw_json.as_ref(),
                 Arc::clone(&terminated_flag),
                 Arc::clone(&yield_queued),
+                Arc::clone(&inflight_output_bytes),
                 event_tx,
             )
             .await?;
@@ -497,6 +499,7 @@ impl CodeMode {
             cmd_tx,
             terminated_flag,
             yield_queued,
+            inflight_output_bytes,
             event_rx,
             req_rx,
             initial_observer,

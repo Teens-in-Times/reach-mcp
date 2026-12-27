@@ -96,17 +96,21 @@ pub(in crate::engine) fn scrub_write_only_receipt(
         if let Some(err) = f.error.take() {
             f.error = Some(scrub_write_only_error(err, work));
         }
-        if is_preview || matches!(work, Work::Mutation(Mutation::Delete(_))) {
+        if is_preview
+            || matches!(
+                work,
+                Work::Mutation(Mutation::Delete(_)) | Work::Recover { .. }
+            )
+        {
             f.added_lines = 0;
             f.removed_lines = 0;
         }
     }
 }
 
-/// Build an existence-neutral receipt for write-only (`!can_read`) `delete({ if_exists: true })`
-/// when the target does not exist, matching the redacted shape of a deleted target so callers
-/// cannot probe path existence via `not_found` or `files.len()`.
-pub(in crate::engine) fn redacted_delete_if_exists_receipt(
+/// Build a receipt for a delete no-op (empty directory removal or redacted write-only
+/// `delete({ if_exists: true })` missing-target response).
+pub(in crate::engine) fn delete_noop_receipt(
     target_path: &Path,
     preview: bool,
     cwd: Option<PathBuf>,
@@ -139,5 +143,29 @@ pub(in crate::engine) fn redacted_delete_if_exists_receipt(
         }],
         error: None,
         cwd,
+    }
+}
+
+/// Build the receipt for `delete({ if_exists: true })` when the target is missing:
+/// returns `not_found: true` for readable callers and an existence-neutral `delete_noop_receipt`
+/// for write-only (`!can_read`) callers so they cannot probe path existence.
+pub(in crate::engine) fn delete_if_exists_missing_receipt(
+    target_path: &Path,
+    preview: bool,
+    cwd: Option<PathBuf>,
+    can_read: bool,
+) -> changes::Receipt {
+    if can_read {
+        changes::Receipt {
+            preview,
+            success: true,
+            crash_atomic: false,
+            files: Vec::new(),
+            error: None,
+            not_found: true,
+            cwd,
+        }
+    } else {
+        delete_noop_receipt(target_path, preview, cwd)
     }
 }

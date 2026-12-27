@@ -10,36 +10,7 @@ use std::{
 
 pub const DEFAULT_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 
-#[cfg(unix)]
-use crate::fs_util::{UNIX_O_NOFOLLOW, UNIX_O_NONBLOCK};
-
-pub(crate) fn rename_with_retry(src: &Path, dst: &Path) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        for attempt in 0..4u8 {
-            match fs::rename(src, dst) {
-                Ok(()) => return Ok(()),
-                Err(err) if attempt < 3 => {
-                    let kind = err.kind();
-                    if kind == io::ErrorKind::PermissionDenied
-                        || kind == io::ErrorKind::AlreadyExists
-                        || matches!(err.raw_os_error(), Some(32 | 33))
-                    {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                        continue;
-                    }
-                    return Err(err);
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        fs::rename(src, dst)
-    }
-    #[cfg(not(windows))]
-    {
-        fs::rename(src, dst)
-    }
-}
+pub(crate) use crate::fs_util::rename_with_retry;
 
 fn backup_log_path(path: &Path) -> PathBuf {
     let mut backup = path.as_os_str().to_os_string();
@@ -50,30 +21,17 @@ fn backup_log_path(path: &Path) -> PathBuf {
 /// Rotate `path` -> `path.1` when `>= max_bytes`, then open in append mode (`0600` on Unix).
 /// Never truncates existing crash logs on startup and refuses symlinks.
 pub fn open_rotating_log_append(path: &Path, max_bytes: u64) -> Result<File> {
-    #[cfg(unix)]
-    let mut pre_meta = None;
     if let Ok(meta) = fs::symlink_metadata(path) {
         ensure!(
             !meta.file_type().is_symlink(),
             "refusing to follow symlink for log '{}'",
             path.display()
         );
-        let mut rotated = false;
         if meta.is_file() && meta.len() >= max_bytes {
             let backup_path = backup_log_path(path);
             let _ = fs::remove_file(&backup_path);
-            if rename_with_retry(path, &backup_path).is_ok() {
-                rotated = true;
-            }
+            let _ = rename_with_retry(path, &backup_path);
         }
-        #[cfg(unix)]
-        {
-            if !rotated {
-                pre_meta = Some(meta);
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = rotated;
     }
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -87,33 +45,9 @@ pub fn open_rotating_log_append(path: &Path, max_bytes: u64) -> Result<File> {
     {
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.mode(0o600);
-        let flags = UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK;
-        if flags != 0 {
-            opts.custom_flags(flags);
-        }
     }
-    let file = opts
-        .open(path)
-        .with_context(|| format!("failed to open rotating log '{}'", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        let fmeta = file
-            .metadata()
-            .with_context(|| format!("failed to stat rotating log '{}'", path.display()))?;
-        ensure!(
-            fmeta.is_file(),
-            "rotating log '{}' is not a regular file",
-            path.display()
-        );
-        if let Some(prev) = pre_meta.as_ref() {
-            ensure!(
-                fmeta.dev() == prev.dev() && fmeta.ino() == prev.ino(),
-                "rotating log '{}' changed during open (possible symlink swap)",
-                path.display()
-            );
-        }
-    }
+    let (file, _) =
+        crate::fs_util::open_regular_file_checked(path, &mut opts, true, true, "rotating log")?;
     Ok(file)
 }
 

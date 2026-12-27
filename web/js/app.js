@@ -1,8 +1,8 @@
 // Native ESM entrypoint: auth, sidebar 5-tab router, polling, keyboard shortcuts, and action orchestration.
-import { apiRequest, loadStoredSession, loginWithTicket, logoutSession, saveStoredSession, triggerCoreRestartAndWait } from "./api.js";
+import { apiRequest, loadStoredSession, loginWithTicket, logoutSession, triggerCoreRestartAndWait } from "./api.js";
 import { $, closeDialog, copyText, showToast } from "./dom.js";
 import { icon } from "./icons.js";
-import { TABS, TAB_META, formatClockTime, getEffectiveTheme, initTheme, parseTabFromHash, store, toggleTheme } from "./state.js";
+import { TABS, TAB_META, clearClientSession, formatClockTime, getEffectiveTheme, initTheme, isEndpointOnline, parseTabFromHash, store, toggleTheme } from "./state.js";
 import { renderConnectTab } from "./tab_connect.js";
 import { bindCredentialDialogs, openMcpTemplateDialog, renderCredentialsTab } from "./tab_credentials.js";
 import { renderOverviewTab } from "./tab_overview.js";
@@ -38,7 +38,7 @@ function updateChromeMetadata() {
   if ($("badge-credentials")) $("badge-credentials").textContent = String((st.clients || []).filter((c) => !c.revoked).length);
   if ($("badge-connect")) {
     const eps = st.connect?.endpoints || [];
-    const up = eps.filter((e) => e.state === "connected" || e.state === "listening").length;
+    const up = eps.filter(isEndpointOnline).length;
     $("badge-connect").textContent = eps.length > 0 ? `${up}/${eps.length}` : st.connect_binary_available ? "0" : "--";
   }
   if ($("badge-runtime")) $("badge-runtime").textContent = String((st.active_tasks || 0) + (st.active_terminals || 0));
@@ -79,21 +79,27 @@ function setWorkspaceVisible(visible, lockedMsg = "") {
   if ($("locked")) $("locked").hidden = visible;
   if ($("workspace")) $("workspace").hidden = !visible;
   if ($("logout")) $("logout").hidden = !visible;
-  if (!visible && lockedMsg && $("login-message")) $("login-message").textContent = lockedMsg;
+  if (!visible) {
+    for (const id of DIALOG_IDS) closeDialog(id);
+    $("token-dialog-body")?.replaceChildren?.();
+    if (lockedMsg && $("login-message")) $("login-message").textContent = lockedMsg;
+  }
 }
 
 function handleAuthError(err, fallbackMsg, silent = false) {
   if (err?.status === 401) {
-    store.authEpoch += 1; saveStoredSession(""); store.csrf = ""; store.recentChanges = []; store.rollbackInFlight = false;
+    clearClientSession();
     setWorkspaceVisible(false, "登录已过期，请在本机重新运行 reach ui 获取新链接。");
   } else if (!silent) showToast(err?.message || fallbackMsg, "err");
 }
 
+let stateSeq = 0, configSeq = 0, connectSeq = 0, metricsSeq = 0;
+
 export async function loadState({ fromPoll = false, fetchFn = globalThis.fetch } = {}) {
-  const epoch = store.authEpoch;
+  const epoch = store.authEpoch, seq = ++stateSeq;
   try {
     const data = await apiRequest("/api/state", {}, fetchFn);
-    if (epoch !== store.authEpoch) return;
+    if (epoch !== store.authEpoch || seq !== stateSeq) return;
     store.state = data;
     store.lastSyncAt = Date.now();
     setWorkspaceVisible(true);
@@ -106,26 +112,26 @@ export async function loadState({ fromPoll = false, fetchFn = globalThis.fetch }
     }
     if (fromPoll && store.activeTab === "settings") void loadMetrics({ silent: true, fromPoll: true });
   } catch (err) {
-    if (epoch === store.authEpoch) handleAuthError(err, "加载运行状态失败", fromPoll);
+    if (epoch === store.authEpoch && seq === stateSeq) handleAuthError(err, "加载运行状态失败", fromPoll);
   }
 }
 
-async function loadConfigData() {
-  const epoch = store.authEpoch;
-  try { const data = await apiRequest("/api/config"); if (epoch === store.authEpoch) { store.configData = data; if (store.activeTab === "settings") renderActiveTab(); } }
-  catch (err) { if (epoch === store.authEpoch) handleAuthError(err, "读取 config.json 失败"); }
+async function loadConfigData({ force = false } = {}) {
+  const epoch = store.authEpoch, seq = ++configSeq;
+  try { const data = await apiRequest("/api/config"); if (epoch === store.authEpoch && seq === configSeq) { store.configData = data; if (store.activeTab === "settings") renderActiveTab({ force }); } }
+  catch (err) { if (epoch === store.authEpoch && seq === configSeq) handleAuthError(err, "读取 config.json 失败"); }
 }
 
 async function loadConnectData() {
-  const epoch = store.authEpoch;
-  try { const data = await apiRequest("/api/connect/config"); if (epoch === store.authEpoch) { store.connectData = data; if (store.activeTab === "connect" || store.activeTab === "overview") renderActiveTab(); } }
-  catch (err) { if (epoch === store.authEpoch) handleAuthError(err, "读取 connect 状态失败"); }
+  const epoch = store.authEpoch, seq = ++connectSeq;
+  try { const data = await apiRequest("/api/connect/config"); if (epoch === store.authEpoch && seq === connectSeq) { store.connectData = data; if (store.activeTab === "connect" || store.activeTab === "overview") renderActiveTab(); } }
+  catch (err) { if (epoch === store.authEpoch && seq === connectSeq) handleAuthError(err, "读取 connect 状态失败"); }
 }
 
 async function loadMetrics({ silent = false, fromPoll = false } = {}) {
-  const epoch = store.authEpoch;
-  try { const data = await apiRequest("/api/metrics"); if (epoch === store.authEpoch) { store.metrics = data; if (store.activeTab === "settings") renderActiveTab({ fromPoll }); } }
-  catch (err) { if (epoch === store.authEpoch) handleAuthError(err, "读取指标失败", silent); }
+  const epoch = store.authEpoch, seq = ++metricsSeq;
+  try { const data = await apiRequest("/api/metrics"); if (epoch === store.authEpoch && seq === metricsSeq) { store.metrics = data; if (store.activeTab === "settings") renderActiveTab({ fromPoll }); } }
+  catch (err) { if (epoch === store.authEpoch && seq === metricsSeq) handleAuthError(err, "读取指标失败", silent); }
 }
 
 let logsSeq = 0;
@@ -163,7 +169,7 @@ function refreshCurrentView() {
 export async function handleCoreRestart({ maxAttempts = 25, delayMs = 600, fetchFn = globalThis.fetch } = {}) {
   try {
     await triggerCoreRestartAndWait({ onProgress: (msg) => showToast(msg), maxAttempts, delayMs }, fetchFn);
-    store.authEpoch += 1; saveStoredSession(""); store.csrf = ""; store.state = null; store.recentChanges = []; store.rollbackInFlight = false;
+    clearClientSession();
     updateRestartBanner();
     setWorkspaceVisible(false, "Reach Core 已重启上线。原内存会话已失效，请在本机重新运行 reach ui 或通过系统托盘打开控制中心。");
   } catch (err) { showToast(err.message || "重启失败", "err"); }
@@ -209,16 +215,16 @@ const actions = {
     finally { if (epoch === store.authEpoch) { store.rollbackInFlight = false; if (store.activeTab === "runtime") renderActiveTab({ fromPoll: true }); } }
   },
   onLoadLogs: (opts) => loadLogs(opts),
-  onReloadConfig: () => loadConfigData(),
+  onReloadConfig: () => loadConfigData({ force: true }),
   onSaveConfig: async (cfg) => {
     const res = await apiRequest("/api/config", { method: "PUT", body: cfg });
     if (res.restart_required) { store.restartPending = true; store.restartChangedFields = Array.isArray(res.changed_fields) ? res.changed_fields : []; updateRestartBanner(); }
-    await loadConfigData();
+    await loadConfigData({ force: true });
     return res;
   },
   onRefreshMetrics: () => loadMetrics(),
   onResetMetrics: async () => {
-    try { const res = await apiRequest("/api/metrics/reset", { method: "POST", body: {} }); store.metrics = res.metrics || null; renderActiveTab({ fromPoll: true }); showToast("指标已重置", "ok"); }
+    try { metricsSeq += 1; const res = await apiRequest("/api/metrics/reset", { method: "POST", body: {} }); store.metrics = res.metrics || null; renderActiveTab({ fromPoll: true }); showToast("指标已重置", "ok"); }
     catch (err) { showToast(err.message || "重置指标失败", "err"); }
   },
 };
@@ -264,6 +270,7 @@ export async function bootstrap() {
   for (const btn of globalThis.document?.querySelectorAll?.("[data-close-dialog]") || []) {
     btn.addEventListener("click", () => closeDialog(btn.getAttribute("data-close-dialog")));
   }
+  $("token-dialog")?.addEventListener?.("close", () => $("token-dialog-body")?.replaceChildren?.());
   bindCredentialDialogs(actions);
   bindGlobalShortcuts();
 

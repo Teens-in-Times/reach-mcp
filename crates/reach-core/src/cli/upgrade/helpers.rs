@@ -3,16 +3,13 @@
 use super::{HEALTH_PROBE_TIMEOUT, ROLLBACK_FAILED_DIR_NAME, STAGING_DIR_NAME, archive};
 use crate::cli::tray::state::probe_core_health;
 use anyhow::{Context, Result, ensure};
-use reach_core::{Config, ReachHome};
+use reach_core::{Config, ReachHome, ops::connect_bridge::hidden_cmd as shared_hidden_cmd};
 use std::{
     fs,
     path::Path,
     process::Command,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Best-effort startup cleanup of stale upgrade/rollback artifacts (never touches active `.rollback/`).
 pub(crate) fn cleanup_stale_upgrade_artifacts(install_dir: &Path) {
@@ -80,14 +77,7 @@ pub(super) fn now_unix_secs() -> u64 {
 }
 
 pub(super) fn hidden_cmd(bin: &Path) -> Command {
-    #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut cmd = Command::new(bin);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    cmd
+    shared_hidden_cmd(bin)
 }
 
 #[cfg(unix)]
@@ -202,7 +192,7 @@ pub(super) fn verify_and_restart_installed(
         ensure!(
             up_out.status.success(),
             "New reach binary failed `reach up`: {}",
-            String::from_utf8_lossy(&up_out.stderr).trim()
+            reach_core::ops::connect_bridge::format_cmd_output_detail(&up_out)
         );
 
         let deadline = Instant::now() + HEALTH_PROBE_TIMEOUT;

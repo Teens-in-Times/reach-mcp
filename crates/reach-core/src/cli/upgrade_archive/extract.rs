@@ -192,6 +192,17 @@ fn extract_tar_gz(archive_path: &Path, staging_dir: &Path) -> Result<()> {
                 next_path_override = Some(tar_cstr(&meta));
             }
             b'g' => {
+                ensure!(
+                    size <= MAX_TAR_META_BYTES,
+                    "PAX global header exceeds size budget"
+                );
+                total_bytes = total_bytes
+                    .checked_add(size)
+                    .context("Archive size overflow")?;
+                ensure!(
+                    total_bytes <= MAX_ARCHIVE_TOTAL_BYTES,
+                    "Archive exceeds total extracted size budget ({MAX_ARCHIVE_TOTAL_BYTES} bytes)"
+                );
                 let mut limited = (&mut reader).take(size);
                 let _ = io::copy(&mut limited, &mut io::sink())?;
             }
@@ -298,4 +309,55 @@ fn find_managed_in(root: &Path) -> Vec<String> {
         }
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::Write;
+
+    fn build_tar_gz_with_pax_global(size: usize) -> Vec<u8> {
+        let mut tar = Vec::new();
+        let mut hdr = [0u8; 512];
+        let name = b"pax_global_header";
+        hdr[..name.len()].copy_from_slice(name);
+        let size_octal = format!("{size:011o}\0");
+        hdr[124..136].copy_from_slice(size_octal.as_bytes());
+        hdr[156] = b'g';
+        tar.extend_from_slice(&hdr);
+        tar.resize(tar.len() + size, b'a');
+        let rem = size % 512;
+        if rem != 0 {
+            tar.resize(tar.len() + (512 - rem), 0);
+        }
+        // Two zero blocks end-of-archive.
+        tar.resize(tar.len() + 1024, 0);
+
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(&tar).expect("gzip write");
+        enc.finish().expect("gzip finish")
+    }
+
+    #[test]
+    fn extract_tar_gz_rejects_oversized_pax_global_and_accepts_64b() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        let ok_archive = tmp.path().join("ok.tar.gz");
+        fs::write(&ok_archive, build_tar_gz_with_pax_global(64)).expect("write ok");
+        let ok_dir = tmp.path().join("ok_out");
+        fs::create_dir_all(&ok_dir).expect("mkdir ok");
+        assert!(extract_tar_gz(&ok_archive, &ok_dir).is_ok());
+
+        let bad_archive = tmp.path().join("bad.tar.gz");
+        let oversized = (MAX_TAR_META_BYTES as usize) + 1;
+        fs::write(&bad_archive, build_tar_gz_with_pax_global(oversized)).expect("write bad");
+        let bad_dir = tmp.path().join("bad_out");
+        fs::create_dir_all(&bad_dir).expect("mkdir bad");
+        let err = extract_tar_gz(&bad_archive, &bad_dir).expect_err("must reject oversized b'g'");
+        assert!(
+            err.to_string().contains("PAX global header exceeds"),
+            "unexpected err: {err}"
+        );
+    }
 }

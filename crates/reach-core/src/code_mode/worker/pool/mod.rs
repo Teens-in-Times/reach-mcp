@@ -14,7 +14,7 @@ use super::{
         sanitize_worker_error,
     },
 };
-use crate::code_mode::common::{OutputItem, RuntimeEvent, RuntimeSender, RuntimeSpec, StoredWrite};
+use crate::code_mode::common::{RuntimeEvent, RuntimeSender, RuntimeSpec, StoredWrite};
 use crate::error::{Code, Failure};
 use crate::util::lock_or_recover;
 use anyhow::{Context, Result, anyhow};
@@ -66,6 +66,7 @@ impl WarmWorker {
         self.is_within_limits() && (self.is_alive)()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn attach(
         mut self,
         owner: String,
@@ -73,6 +74,7 @@ impl WarmWorker {
         init_bytes: Vec<u8>,
         terminated_flag: Arc<AtomicBool>,
         yield_queued: Arc<AtomicBool>,
+        inflight_output_bytes: Arc<std::sync::atomic::AtomicUsize>,
         event_tx: tokio_mpsc::UnboundedSender<RuntimeEvent>,
     ) -> std::result::Result<RuntimeSender, Failure> {
         let attach_tx = self
@@ -87,6 +89,7 @@ impl WarmWorker {
                 event_tx,
                 terminated_flag,
                 yield_queued,
+                inflight_output_bytes,
                 cell_active: Arc::clone(&cell_active),
             }))
             .map_err(|_| {
@@ -109,6 +112,7 @@ impl WarmWorker {
             stopper: Arc::clone(&self.stopper),
             cell_active,
             cell_seq,
+            retry_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
     }
 }
@@ -443,6 +447,7 @@ pub(super) fn internal_failure(msg: impl Into<String>) -> Failure {
     Failure::new(Code::Internal, msg, "Retry or inspect executor logs.")
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn spawn_worker(
     pool: &Arc<WorkerPool>,
     owner: String,
@@ -450,6 +455,7 @@ pub(crate) async fn spawn_worker(
     enabled_tools_raw: &RawValue,
     terminated_flag: Arc<AtomicBool>,
     yield_queued: Arc<AtomicBool>,
+    inflight_output_bytes: Arc<std::sync::atomic::AtomicUsize>,
     event_tx: tokio_mpsc::UnboundedSender<RuntimeEvent>,
 ) -> std::result::Result<RuntimeSender, Failure> {
     let cell_seq = NEXT_CELL_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -493,6 +499,7 @@ pub(crate) async fn spawn_worker(
         init_bytes,
         terminated_flag,
         yield_queued,
+        inflight_output_bytes,
         event_tx,
     )
 }

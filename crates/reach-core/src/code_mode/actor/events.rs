@@ -25,7 +25,15 @@ use tokio::sync::oneshot;
 impl CellActor {
     pub(super) async fn handle_runtime_event(&mut self, event: Option<common::RuntimeEvent>) {
         match event {
-            Some(common::RuntimeEvent::Output(item)) => self.out.push(item),
+            Some(common::RuntimeEvent::Output(item)) => {
+                let bytes = item.inflight_bytes().max(1);
+                let _ = self.inflight_output_bytes.try_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |cur| Some(cur.saturating_sub(bytes)),
+                );
+                self.out.push(item);
+            }
             Some(common::RuntimeEvent::OutputTruncated) => self.out.mark_truncated(),
             Some(common::RuntimeEvent::YieldRequested) => {
                 self.yield_queued.store(false, Ordering::Release);

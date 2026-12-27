@@ -138,6 +138,7 @@ pub(in crate::code_mode::worker::pool) fn run_reader_thread(args: ReaderThreadAr
             event_tx,
             terminated_flag: reader_terminated,
             yield_queued,
+            inflight_output_bytes,
             cell_active,
         } = payload;
 
@@ -147,6 +148,8 @@ pub(in crate::code_mode::worker::pool) fn run_reader_thread(args: ReaderThreadAr
             event_tx: &event_tx,
             reader_terminated: &reader_terminated,
             yield_queued: &yield_queued,
+            inflight_output_bytes: &inflight_output_bytes,
+            output_budget_bytes: crate::code_mode::common::MAX_INFLIGHT_OUTPUT_BYTES,
             cell_active: &cell_active,
             reader_stopper: &reader_stopper,
             reuse_cmd_tx: &reuse_cmd_tx,

@@ -61,6 +61,18 @@ fn internal(error: impl std::fmt::Display) -> ApiError {
     )
 }
 
+fn fail_from(err: crate::error::Failure) -> ApiError {
+    use crate::error::Code;
+    match err.code {
+        Code::InvalidArguments => fail(StatusCode::BAD_REQUEST, &err.message),
+        Code::PermissionDenied => fail(StatusCode::FORBIDDEN, &err.message),
+        Code::NotFound => fail(StatusCode::NOT_FOUND, &err.message),
+        Code::Conflict => fail(StatusCode::CONFLICT, &err.message),
+        Code::CapacityExceeded => fail(StatusCode::PAYLOAD_TOO_LARGE, &err.message),
+        _ => internal(err.message),
+    }
+}
+
 pub fn router(hand: Hand, listen: SocketAddr) -> Router {
     router_inner(hand, listen, DEFAULT_LOGIN_RATE_LIMIT, None)
 }
@@ -156,4 +168,45 @@ async fn audit(admin: &Admin, action: &str, target: &str) {
         }
     })
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::{Code, Failure};
+
+    #[test]
+    fn fail_from_maps_all_error_codes_correctly() {
+        let mk = |code| Failure::new(code, "secret-detail", "hint");
+        assert_eq!(
+            fail_from(mk(Code::InvalidArguments)).0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            fail_from(mk(Code::PermissionDenied)).0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(fail_from(mk(Code::NotFound)).0, StatusCode::NOT_FOUND);
+        assert_eq!(fail_from(mk(Code::Conflict)).0, StatusCode::CONFLICT);
+        assert_eq!(
+            fail_from(mk(Code::CapacityExceeded)).0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        for code in [
+            Code::AmbiguousMatch,
+            Code::UnsupportedEncoding,
+            Code::InvalidState,
+            Code::CursorInvalid,
+            Code::Io,
+            Code::Internal,
+            Code::ExecutionFailed,
+            Code::Interrupted,
+            Code::DurabilityLost,
+            Code::OutputExpired,
+        ] {
+            let (status, body) = fail_from(mk(code));
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(!body.0["error"].as_str().unwrap().contains("secret-detail"));
+        }
+    }
 }

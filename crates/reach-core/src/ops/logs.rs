@@ -1,20 +1,34 @@
 //! Size-based rotating append-only logs and bounded tail reader.
+use crate::auth::{acquire_file_lock_with_timeout, open_append_private_file};
 use anyhow::{Context, Result, ensure};
 use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 /// Default rotation threshold: 5 MiB per generation (`.log` + `.log.1`).
 pub const DEFAULT_MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
+const LOG_ROTATION_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+const TAIL_ROTATION_RETRIES: usize = 2;
 
 /// Return `<path>.1` (e.g. `core.log` -> `core.log.1`, `audit.jsonl` -> `audit.jsonl.1`).
 pub fn rotated_log_path(path: &Path) -> PathBuf {
     let mut os = OsString::from(path.as_os_str());
     os.push(".1");
     PathBuf::from(os)
+}
+
+#[cfg(unix)]
+pub fn is_eloop(err: &std::io::Error) -> bool {
+    crate::util::is_eloop(err)
+}
+
+#[cfg(unix)]
+pub fn unix_nofollow_nonblock_flags() -> i32 {
+    crate::util::O_NOFOLLOW | crate::util::O_NONBLOCK
 }
 
 fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -31,7 +45,7 @@ fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
                         Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
                     ) && attempt < 7 =>
                 {
-                    std::thread::sleep(std::time::Duration::from_millis(50 * (attempt + 1)));
+                    std::thread::sleep(Duration::from_millis(50 * (attempt + 1)));
                 }
                 Err(e) => return Err(e),
             }
@@ -59,47 +73,70 @@ pub fn open_rotating_log_append(path: &Path, max_bytes: u64) -> Result<File> {
             path.display()
         );
         if meta.is_file() && meta.len() >= max_bytes {
-            let rotated = rotated_log_path(path);
-            let mut backup_os = OsString::from(rotated.as_os_str());
-            backup_os.push(".bak");
-            let backup = PathBuf::from(backup_os);
-            let had_backup = if fs::symlink_metadata(&rotated).is_ok() {
-                let _ = fs::remove_file(&backup);
-                rename_with_retry(&rotated, &backup).is_ok()
-            } else {
-                false
-            };
-            if let Err(e) = rename_with_retry(path, &rotated) {
-                if had_backup {
-                    let _ = rename_with_retry(&backup, &rotated);
+            let _lock = acquire_file_lock_with_timeout(
+                path,
+                LOG_ROTATION_LOCK_TIMEOUT,
+                "Log rotation lock is busy",
+            )?;
+            if let Ok(cur_meta) = fs::symlink_metadata(path) {
+                ensure!(
+                    !cur_meta.file_type().is_symlink(),
+                    "Refusing to open symlinked log file {}",
+                    path.display()
+                );
+                if cur_meta.is_file() && cur_meta.len() >= max_bytes {
+                    let rotated = rotated_log_path(path);
+                    let mut backup_os = OsString::from(rotated.as_os_str());
+                    backup_os.push(".bak");
+                    let backup = PathBuf::from(backup_os);
+                    let had_backup = if fs::symlink_metadata(&rotated).is_ok() {
+                        let _ = fs::remove_file(&backup);
+                        rename_with_retry(&rotated, &backup).is_ok()
+                    } else {
+                        false
+                    };
+                    if let Err(e) = rename_with_retry(path, &rotated) {
+                        if had_backup {
+                            let _ = rename_with_retry(&backup, &rotated);
+                        }
+                        return Err(e).with_context(|| {
+                            format!(
+                                "Failed to rotate {} to {}",
+                                path.display(),
+                                rotated.display()
+                            )
+                        });
+                    }
+                    if had_backup {
+                        let _ = fs::remove_file(&backup);
+                    }
                 }
-                return Err(e).with_context(|| {
-                    format!(
-                        "Failed to rotate {} to {}",
-                        path.display(),
-                        rotated.display()
-                    )
-                });
-            }
-            if had_backup {
-                let _ = fs::remove_file(&backup);
             }
         }
     }
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(path)
+    open_append_private_file(path)
         .with_context(|| format!("Failed to open log file {}", path.display()))
 }
 
-fn open_regular_log_no_symlink(path: &Path, lstat: &fs::Metadata) -> Result<File> {
+#[derive(Debug)]
+enum OpenLogOutcome {
+    File(File),
+    NotFound,
+    #[cfg(unix)]
+    Changed,
+}
+
+fn open_regular_log_no_symlink(path: &Path, lstat: &fs::Metadata) -> Result<OpenLogOutcome> {
     let mut opts = OpenOptions::new();
     opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags = unix_nofollow_nonblock_flags();
+        if flags != 0 {
+            opts.custom_flags(flags);
+        }
+    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
@@ -108,9 +145,41 @@ fn open_regular_log_no_symlink(path: &Path, lstat: &fs::Metadata) -> Result<File
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .share_mode(FILE_SHARE_ALL);
     }
-    let file = opts
-        .open(path)
-        .with_context(|| format!("Failed to open log file {}", path.display()))?;
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(OpenLogOutcome::NotFound),
+        #[cfg(unix)]
+        Err(e) if is_eloop(&e) => {
+            anyhow::bail!("Refusing to read symlinked log file {}", path.display());
+        }
+        Err(e) => {
+            return Err(e).with_context(|| format!("Failed to open log file {}", path.display()));
+        }
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+            GetFileInformationByHandle,
+        };
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        ensure!(
+            unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0,
+            "Failed to inspect log file handle {}",
+            path.display()
+        );
+        ensure!(
+            (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0,
+            "Refusing to read reparse point log file {}",
+            path.display()
+        );
+        ensure!(
+            (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0,
+            "Refusing to read non-regular log file {}",
+            path.display()
+        );
+    }
     let fmeta = file.metadata()?;
     ensure!(
         !fmeta.file_type().is_symlink() && fmeta.is_file(),
@@ -120,15 +189,13 @@ fn open_regular_log_no_symlink(path: &Path, lstat: &fs::Metadata) -> Result<File
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        ensure!(
-            fmeta.dev() == lstat.dev() && fmeta.ino() == lstat.ino(),
-            "Log file changed unexpectedly while opening {}",
-            path.display()
-        );
+        if fmeta.dev() != lstat.dev() || fmeta.ino() != lstat.ino() {
+            return Ok(OpenLogOutcome::Changed);
+        }
     }
     #[cfg(not(unix))]
     let _ = lstat;
-    Ok(file)
+    Ok(OpenLogOutcome::File(file))
 }
 
 /// Read up to the last `max_lines` lines from the trailing `max_bytes` of `path`,
@@ -142,21 +209,44 @@ pub fn tail_log_file(
     if max_lines == 0 || max_bytes == 0 {
         return Ok(Vec::new());
     }
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
+    let mut file = None;
+    for attempt in 0..=TAIL_ROTATION_RETRIES {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(
+            !meta.file_type().is_symlink() && meta.is_file(),
+            "Refusing to read non-regular log file {}",
+            path.display()
+        );
+        match open_regular_log_no_symlink(path, &meta)? {
+            OpenLogOutcome::File(f) => {
+                file = Some(f);
+                break;
+            }
+            OpenLogOutcome::NotFound if attempt < TAIL_ROTATION_RETRIES => {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            #[cfg(unix)]
+            OpenLogOutcome::Changed if attempt < TAIL_ROTATION_RETRIES => {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            OpenLogOutcome::NotFound => return Ok(Vec::new()),
+            #[cfg(unix)]
+            OpenLogOutcome::Changed => return Ok(Vec::new()),
+        }
+    }
+    let Some(mut file) = file else {
+        return Ok(Vec::new());
     };
-    ensure!(
-        !meta.file_type().is_symlink() && meta.is_file(),
-        "Refusing to read non-regular log file {}",
-        path.display()
-    );
-    let len = meta.len();
+    let len = file.metadata()?.len();
     if len == 0 {
         return Ok(Vec::new());
     }
-    let mut file = open_regular_log_no_symlink(path, &meta)?;
     let start = len.saturating_sub(max_bytes as u64);
     if start > 0 {
         file.seek(SeekFrom::Start(start))?;

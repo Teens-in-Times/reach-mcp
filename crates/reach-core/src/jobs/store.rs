@@ -161,9 +161,18 @@ impl Jobs {
         Ok(())
     }
 
-    pub(super) fn persist_delta(&self, r: &Record) -> Result<()> {
-        if self.durability.is_strict() {
-            return persist_rewrite(&self.root, r, self.durability);
+    pub(super) fn persist_delta(
+        &self,
+        r: &Record,
+        needs_rewrite: &std::sync::atomic::AtomicBool,
+    ) -> Result<()> {
+        use std::sync::atomic::Ordering;
+        if self.durability.is_strict() || needs_rewrite.load(Ordering::Acquire) {
+            let res = persist_rewrite(&self.root, r, self.durability);
+            if res.is_ok() {
+                needs_rewrite.store(false, Ordering::Release);
+            }
+            return res;
         }
         let mut bytes = serde_json::to_vec(&RecordDelta {
             phase: r.phase.clone(),
@@ -176,7 +185,9 @@ impl Jobs {
         let mut f = OpenOptions::new().append(true).open(&target)?;
         let prev_len = f.metadata()?.len();
         if let Err(e) = f.write_all(&bytes) {
-            let _ = f.set_len(prev_len);
+            if f.set_len(prev_len).is_err() {
+                needs_rewrite.store(true, Ordering::Release);
+            }
             return Err(e.into());
         }
         Ok(())

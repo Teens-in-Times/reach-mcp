@@ -217,7 +217,7 @@ impl Jobs {
             next.phase = Phase::Running;
             next
         };
-        self.persist_delta(&next)?;
+        self.persist_delta(&next, &t.needs_rewrite)?;
         let cancelled = {
             let mut r = lock_or_recover(&t.record);
             if t.cancel.is_cancelled() {
@@ -230,7 +230,7 @@ impl Jobs {
         if cancelled {
             let mut rollback = next;
             rollback.phase = Phase::Queued;
-            if let Err(e) = self.persist_delta(&rollback) {
+            if let Err(e) = self.persist_delta(&rollback, &t.needs_rewrite) {
                 eprintln!(
                     "Failed to roll back task {} to Queued after cancel race: {e}",
                     rollback.task_id
@@ -281,7 +281,7 @@ impl Jobs {
                 let owner = next.owner.clone();
                 (next, owner, finished, seq)
             };
-            let persist_res = self.persist_delta(&snapshot);
+            let persist_res = self.persist_delta(&snapshot, &t.needs_rewrite);
             {
                 let mut r = lock_or_recover(&t.record);
                 r.finished_ms = Some(when);
@@ -419,6 +419,8 @@ impl Jobs {
             (
                 !matches!(r.status, State::Queued | State::Running),
                 std::cmp::Reverse(r.submitted_ms),
+                std::cmp::Reverse(r.finished_ms.unwrap_or(0)),
+                r.task_id,
             )
         });
         rows.truncate(limit);

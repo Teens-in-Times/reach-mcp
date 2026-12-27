@@ -74,18 +74,10 @@ pub(in crate::engine) fn execute_mutation_blocking(ctx: MutationExecCtx<'_>) -> 
         && d.if_exists
     {
         let receipt = if can_read {
-            crate::changes::Receipt {
-                preview: false,
-                success: true,
-                crash_atomic: false,
-                files: Vec::new(),
-                error: None,
-                not_found: true,
-                cwd: None,
-            }
+            super::scrub::delete_if_exists_missing_receipt(Path::new(&d.path), false, None, true)
         } else {
             let target = policy.check_canonical_mutation(&file_ops::resolve(cwd, &d.path))?;
-            super::scrub::redacted_delete_if_exists_receipt(&target, false, None)
+            super::scrub::delete_if_exists_missing_receipt(&target, false, None, false)
         };
         return Ok(Completion::Completed {
             result: TaskOutput::Files(receipt),

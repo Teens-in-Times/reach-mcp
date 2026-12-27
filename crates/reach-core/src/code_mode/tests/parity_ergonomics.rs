@@ -204,6 +204,7 @@ async fn wave2_a2_single_arg_shortcuts_and_read_many_guard() {
             &enabled_raw,
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             event_tx,
         )
         .await

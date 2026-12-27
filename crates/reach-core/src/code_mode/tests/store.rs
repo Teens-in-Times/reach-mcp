@@ -737,3 +737,93 @@ fn sharded_store_spill_rollback_restores_evicted_slot_and_global_bytes() {
     assert!(get_spill(&stores, cred, "_out_1").is_some());
     assert_eq!(lock_or_recover(&stores).global_bytes(), bytes_before);
 }
+
+#[tokio::test]
+async fn load_opts_getter_calling_exit_preserves_termination() {
+    let env = TestEnv::new();
+    let p = env.issue("alice", &["*"]);
+    let out = env
+        .hand
+        .code_mode
+        .execute(
+            Arc::new(env.hand.clone()),
+            p,
+            true,
+            ExecArgs {
+                code: r#"
+                    store("k", "value");
+                    load("k", { get section() { exit(); } });
+                    text("unreachable");
+                "#
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.status, CellStatus::Completed, "{out:?}");
+    let (rendered, _) = out.render();
+    assert!(
+        !rendered.contains("unreachable"),
+        "exit() inside getter must terminate cleanly: {rendered}"
+    );
+}
+
+#[tokio::test]
+async fn output_media_rejects_non_string_and_getter_exit_preserves_termination() {
+    let env = TestEnv::new();
+    let p = env.issue("alice", &["*"]);
+    let out_type = env
+        .hand
+        .code_mode
+        .execute(
+            Arc::new(env.hand.clone()),
+            p.clone(),
+            true,
+            ExecArgs {
+                code: r#"
+                    try {
+                        image({ data: 123, mime_type: "image/png" });
+                        text("no-throw");
+                    } catch (e) {
+                        text(e.name + ":" + e.message);
+                    }
+                "#
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out_type.status, CellStatus::Completed, "{out_type:?}");
+    let (rendered, _) = out_type.render();
+    assert!(
+        rendered.contains("must be a string"),
+        "expected 'must be a string' error, got: {rendered}"
+    );
+
+    let out_exit = env
+        .hand
+        .code_mode
+        .execute(
+            Arc::new(env.hand.clone()),
+            p,
+            true,
+            ExecArgs {
+                code: r#"
+                    image({ get data() { exit(); }, mime_type: "image/png" });
+                    text("unreachable");
+                "#
+                .into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out_exit.status, CellStatus::Completed, "{out_exit:?}");
+    let (rendered_exit, _) = out_exit.render();
+    assert!(
+        !rendered_exit.contains("unreachable"),
+        "exit() inside media getter must terminate cleanly: {rendered_exit}"
+    );
+}

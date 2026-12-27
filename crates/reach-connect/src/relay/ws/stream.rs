@@ -88,6 +88,9 @@ pub struct WsStream<S> {
     role: Role,
     pub(super) rd: ReadFrameState,
     pub(super) wr: CursorBuf,
+    pending_pong: Option<Vec<u8>>,
+    pending_ping: bool,
+    pending_close: Option<[u8; 2]>,
     close_sent: bool,
     keepalive: Arc<WsKeepaliveState>,
 }
@@ -104,6 +107,9 @@ impl<S> WsStream<S> {
                 eof: false,
             },
             wr: CursorBuf::new(),
+            pending_pong: None,
+            pending_ping: false,
+            pending_close: None,
             close_sent: false,
             keepalive: WsKeepaliveState::new(),
         }
@@ -117,7 +123,30 @@ impl<S> WsStream<S> {
         encode_frame(self.role, opcode, payload, self.wr.as_vec_mut())
     }
 
-    fn try_parse_next_frame(&mut self) -> io::Result<bool> {
+    fn has_pending_control(&self) -> bool {
+        self.pending_pong.is_some() || self.pending_ping || self.pending_close.is_some()
+    }
+
+    /// Encode queued control frames into `self.wr` ONLY when `self.wr` is empty so
+    /// control frame bytes are never interleaved mid-`OP_BINARY` frame.
+    fn encode_pending_control_if_idle(&mut self) -> io::Result<()> {
+        if !self.wr.is_empty() {
+            return Ok(());
+        }
+        if let Some(pong) = self.pending_pong.take() {
+            encode_frame(self.role, OP_PONG, &pong, self.wr.as_vec_mut())?;
+        }
+        if self.pending_ping {
+            self.pending_ping = false;
+            encode_frame(self.role, OP_PING, &[], self.wr.as_vec_mut())?;
+        }
+        if let Some(code) = self.pending_close.take() {
+            encode_frame(self.role, OP_CLOSE, &code, self.wr.as_vec_mut())?;
+        }
+        Ok(())
+    }
+
+    fn try_parse_next_frame(&mut self, direct_dst: Option<&mut ReadBuf<'_>>) -> io::Result<bool> {
         let Some(hdr) = parse_frame_header(self.rd.raw.as_slice(), self.role)? else {
             return Ok(false);
         };
@@ -139,24 +168,42 @@ impl<S> WsStream<S> {
                     return Err(invalid_data("unexpected new binary frame during fragment"));
                 }
                 self.rd.in_fragmented_binary = !hdr.fin;
-                self.rd.app.extend_from_slice(payload);
+                if self.rd.app.is_empty()
+                    && let Some(dst) = direct_dst
+                {
+                    let n = payload.len().min(dst.remaining());
+                    dst.put_slice(&payload[..n]);
+                    if n < payload.len() {
+                        self.rd.app.extend_from_slice(&payload[n..]);
+                    }
+                } else {
+                    self.rd.app.extend_from_slice(payload);
+                }
             }
             OP_CONT => {
                 if !self.rd.in_fragmented_binary {
                     return Err(invalid_data("unexpected continuation frame"));
                 }
                 self.rd.in_fragmented_binary = !hdr.fin;
-                self.rd.app.extend_from_slice(payload);
-            }
-            OP_PING => {
-                self.keepalive.mark_alive();
-                if self.wr.as_slice().len() < MAX_WS_WR_BUF {
-                    encode_frame(self.role, OP_PONG, payload, self.wr.as_vec_mut())?;
+                if self.rd.app.is_empty()
+                    && let Some(dst) = direct_dst
+                {
+                    let n = payload.len().min(dst.remaining());
+                    dst.put_slice(&payload[..n]);
+                    if n < payload.len() {
+                        self.rd.app.extend_from_slice(&payload[n..]);
+                    }
+                } else {
+                    self.rd.app.extend_from_slice(payload);
                 }
             }
-            OP_PONG => {
-                self.keepalive.mark_alive();
+            OP_PING => {
+                // Bounded single slot (<= 125 bytes guaranteed above); keep latest payload.
+                if !self.close_sent {
+                    self.pending_pong = Some(payload.to_vec());
+                }
             }
+            OP_PONG => {}
             OP_CLOSE => {
                 if payload.len() == 1 {
                     return Err(invalid_data("invalid 1-byte WebSocket close payload"));
@@ -164,13 +211,14 @@ impl<S> WsStream<S> {
                 self.rd.eof = true;
                 if !self.close_sent {
                     self.close_sent = true;
-                    let reply = 1000u16.to_be_bytes();
-                    let _ = encode_frame(self.role, OP_CLOSE, &reply, self.wr.as_vec_mut());
+                    self.pending_close = Some(1000u16.to_be_bytes());
                 }
             }
             _ => return Err(invalid_data("unsupported WebSocket opcode")),
         }
 
+        // Only refresh keepalive once a complete, valid WebSocket frame is parsed.
+        self.keepalive.mark_alive();
         self.rd.raw.advance(hdr.total_len);
         Ok(true)
     }
@@ -178,20 +226,27 @@ impl<S> WsStream<S> {
 
 impl<S: AsyncWrite + Unpin> WsStream<S> {
     fn poll_flush_wr(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while !self.wr.is_empty() {
-            match Pin::new(&mut self.inner).poll_write(cx, self.wr.as_slice()) {
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "WebSocket peer closed during write",
-                    )));
+        loop {
+            while !self.wr.is_empty() {
+                match Pin::new(&mut self.inner).poll_write(cx, self.wr.as_slice()) {
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "WebSocket peer closed during write",
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        self.wr.advance(n);
+                    }
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => return Poll::Pending,
                 }
-                Poll::Ready(Ok(n)) => {
-                    self.wr.advance(n);
-                }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Pending => return Poll::Pending,
             }
+            if self.has_pending_control() {
+                self.encode_pending_control_if_idle()?;
+                continue;
+            }
+            break;
         }
         Pin::new(&mut self.inner).poll_flush(cx)
     }
@@ -205,13 +260,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
         this.keepalive.register_waker(cx.waker());
-        if this.keepalive.take_ping_due()
-            && !this.close_sent
-            && this.wr.as_slice().len() < MAX_WS_WR_BUF
-        {
-            this.queue_frame(OP_PING, &[])?;
+        if this.keepalive.take_ping_due() && !this.close_sent {
+            this.pending_ping = true;
         }
-        if !this.wr.is_empty() {
+        if !this.wr.is_empty() || this.has_pending_control() {
             let _ = this.poll_flush_wr(cx)?;
         }
         loop {
@@ -220,7 +272,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                 return Poll::Ready(Ok(()));
             }
             if this.rd.eof {
-                if !this.wr.is_empty() {
+                if !this.wr.is_empty() || this.has_pending_control() {
                     return match this.poll_flush_wr(cx) {
                         Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
                         Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
@@ -235,9 +287,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                     Poll::Ready(()) => continue,
                 };
             }
-            if this.try_parse_next_frame()? {
-                if !this.wr.is_empty() && !this.rd.eof {
+            let filled_before = buf.filled().len();
+            if this.try_parse_next_frame(Some(buf))? {
+                if (!this.wr.is_empty() || this.has_pending_control()) && !this.rd.eof {
                     let _ = this.poll_flush_wr(cx)?;
+                }
+                if buf.filled().len() > filled_before {
+                    return Poll::Ready(Ok(()));
                 }
                 continue;
             }
@@ -250,7 +306,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                         this.rd.eof = true;
                         return Poll::Ready(Ok(()));
                     }
-                    this.keepalive.mark_alive();
                     this.rd.raw.extend_from_slice(filled);
                 }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -267,7 +322,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
-        if !this.wr.is_empty() {
+        if !this.wr.is_empty() || this.has_pending_control() {
             match this.poll_flush_wr(cx) {
                 Poll::Ready(Ok(())) => {}
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -294,7 +349,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
         let this = &mut *self;
         if !this.close_sent {
             this.close_sent = true;
-            this.queue_frame(OP_CLOSE, &1000u16.to_be_bytes())?;
+            this.pending_close = Some(1000u16.to_be_bytes());
         }
         match this.poll_flush_wr(cx) {
             Poll::Ready(Ok(())) => Pin::new(&mut this.inner).poll_shutdown(cx),

@@ -33,7 +33,11 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 pub fn router(hand: Hand, stop: CancellationToken) -> Router {
-    let guard = Guard::new(hand.config.clone(), hand.auth_cache.clone());
+    let guard = Guard::new(
+        hand.config.clone(),
+        hand.auth_cache.clone(),
+        hand.transfer_tickets.clone(),
+    );
     // Host allowlist & DNS-rebinding defense (including canonical IPv6 equality, duplicate Host
     // rejection, and `@` userinfo rejection) is strictly enforced by the outer `authenticate`
     // middleware across every route before requests reach `/mcp`.

@@ -17,4 +17,4 @@ mod scrub;
 
 pub(super) use execute::{MutationExecCtx, execute_mutation_blocking};
 pub(super) use occ::{plan_work_checked, validate_mutation_targets};
-pub(super) use scrub::{redacted_delete_if_exists_receipt, scrub_write_only_receipt};
+pub(super) use scrub::{delete_if_exists_missing_receipt, scrub_write_only_receipt};

@@ -29,6 +29,13 @@ impl Session {
         }
     }
 
+    pub(crate) fn sync_input_modes(&self, o: &Output) {
+        self.bracketed_paste
+            .store(o.bracketed_paste(), Ordering::Release);
+        self.application_cursor
+            .store(o.application_cursor(), Ordering::Release);
+    }
+
     pub(in crate::terminal) fn new(
         root: PathBuf,
         record: Record,
@@ -39,6 +46,8 @@ impl Session {
         let program: Arc<str> = Arc::from(record.program.as_str());
         let pty = record.pty;
         let created_ms = record.created_ms;
+        let bracketed_paste = output.as_ref().is_some_and(Output::bracketed_paste);
+        let application_cursor = output.as_ref().is_some_and(Output::application_cursor);
         Arc::new(Self {
             id,
             owner,
@@ -55,9 +64,12 @@ impl Session {
             output_drained: (Mutex::new(false), Condvar::new()),
             exited_signal: (Mutex::new(false), Condvar::new()),
             last_wait_cursor: AtomicU64::new(0),
+            last_wait_scan_cursor: AtomicU64::new(u64::MAX),
             last_output_ms: AtomicU64::new(created_ms),
             last_wait_screen: Mutex::new(None),
             last_conpty_ended_cr: AtomicBool::new(false),
+            bracketed_paste: AtomicBool::new(bracketed_paste),
+            application_cursor: AtomicBool::new(application_cursor),
             root,
             lifecycle: Mutex::new(()),
         })

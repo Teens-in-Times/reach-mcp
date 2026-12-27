@@ -32,28 +32,47 @@ fn spawn_piped_io_pair(
 }
 
 #[cfg(windows)]
+type PipedIoPair = (
+    InputSender,
+    ReaderHandleSlot,
+    ReaderHandleSlot,
+    std::thread::JoinHandle<()>,
+    std::thread::JoinHandle<()>,
+);
+
+#[cfg(windows)]
 fn spawn_piped_io_pair(
     s: &Arc<Session>,
     stdin: std::fs::File,
     stdout: std::fs::File,
     stderr: std::fs::File,
-) -> Result<InputSender> {
+    stop_reading: &Arc<AtomicBool>,
+) -> Result<PipedIoPair> {
+    use std::os::windows::io::AsRawHandle;
     let (sender, _responses, receiver) = input_channel();
     let open_streams = Arc::new(AtomicUsize::new(2));
-    spawn_piped_stream_thread(
+    let out_slot: ReaderHandleSlot =
+        Arc::new(std::sync::Mutex::new(Some(stdout.as_raw_handle() as usize)));
+    let err_slot: ReaderHandleSlot =
+        Arc::new(std::sync::Mutex::new(Some(stderr.as_raw_handle() as usize)));
+    let out_handle = spawn_piped_stream_thread(
         "reach-piped-stdout",
         Arc::clone(s),
         Box::new(stdout),
         Arc::clone(&open_streams),
+        Arc::clone(&out_slot),
+        Arc::clone(stop_reading),
     )?;
-    spawn_piped_stream_thread(
+    let err_handle = spawn_piped_stream_thread(
         "reach-piped-stderr",
         Arc::clone(s),
         Box::new(stderr),
         open_streams,
+        Arc::clone(&err_slot),
+        Arc::clone(stop_reading),
     )?;
     spawn_input_thread(Box::new(stdin), receiver)?;
-    Ok(sender)
+    Ok((sender, out_slot, err_slot, out_handle, err_handle))
 }
 
 #[cfg(not(windows))]
@@ -247,13 +266,16 @@ pub(in crate::terminal::session) fn spawn_piped(
         ));
     };
 
-    let sender = match spawn_piped_io_pair(&s, stdin, spawned.stdout, spawned.stderr) {
-        Ok(sender) => sender,
-        Err(err) => {
-            let _ = job.terminate_and_wait(Some(&spawned.process), JOB_TERMINATE_GRACE);
-            return Err(err);
-        }
-    };
+    let stop_reading = Arc::new(AtomicBool::new(false));
+    let (sender, out_slot, err_slot, out_handle, err_handle) =
+        match spawn_piped_io_pair(&s, stdin, spawned.stdout, spawned.stderr, &stop_reading) {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                stop_reading.store(true, Ordering::Release);
+                let _ = job.terminate_and_wait(Some(&spawned.process), JOB_TERMINATE_GRACE);
+                return Err(err);
+            }
+        };
 
     let should_close = activate_session(
         &s,
@@ -271,6 +293,9 @@ pub(in crate::terminal::session) fn spawn_piped(
     let exit_job = Arc::clone(&job);
     let process = Arc::new(spawned.process);
     let exit_process = Arc::clone(&process);
+    let exit_stop = Arc::clone(&stop_reading);
+    let exit_out_slot = Arc::clone(&out_slot);
+    let exit_err_slot = Arc::clone(&err_slot);
     if let Err(err) = std::thread::Builder::new()
         .name("reach-piped-exit".into())
         .spawn(move || {
@@ -279,6 +304,19 @@ pub(in crate::terminal::session) fn spawn_piped(
             let _ = exit_job.terminate_and_wait(Some(&exit_process), JOB_TERMINATE_GRACE);
             drop(controls);
             let drained = exit_session.wait_output_drained(Duration::from_millis(500));
+            if !drained {
+                exit_stop.store(true, Ordering::Release);
+                cancel_and_join_reader(
+                    &exit_out_slot,
+                    Some(out_handle),
+                    Duration::from_millis(200),
+                );
+                cancel_and_join_reader(
+                    &exit_err_slot,
+                    Some(err_handle),
+                    Duration::from_millis(200),
+                );
+            }
             let (code, err) = match result {
                 Ok(code) => (code.map(|c| c as u32), None),
                 Err(e) => (None, Some(Failure::from(e))),
@@ -286,6 +324,9 @@ pub(in crate::terminal::session) fn spawn_piped(
             finalize_piped_exit(&exit_session, code, err, drained);
         })
     {
+        stop_reading.store(true, Ordering::Release);
+        cancel_and_join_reader(&out_slot, None, Duration::from_millis(200));
+        cancel_and_join_reader(&err_slot, None, Duration::from_millis(200));
         let _ = job.terminate_and_wait(Some(&process), JOB_TERMINATE_GRACE);
         return Err(finalize_exit_thread_spawn_failure(&s, err, true));
     }
@@ -295,55 +336,5 @@ pub(in crate::terminal::session) fn spawn_piped(
     Ok(())
 }
 
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios"
-))]
-pub(super) fn wait_leader_exited_sync(pid: u32) -> std::io::Result<()> {
-    use std::ffi::{c_int, c_uint};
-    const P_PID: c_uint = 1;
-    const WEXITED: c_int = 4;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const WNOWAIT: c_int = 0x0100_0000;
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    const WNOWAIT: c_int = 0x0000_0020;
-
-    #[repr(C, align(8))]
-    struct RawSigInfo([u64; 16]);
-
-    unsafe extern "C" {
-        fn waitid(idtype: c_uint, id: c_uint, infop: *mut RawSigInfo, options: c_int) -> c_int;
-    }
-
-    let mut info = RawSigInfo([0u64; 16]);
-    loop {
-        // SAFETY: `info` is 8-byte aligned and 128 bytes wide (>= POSIX siginfo_t).
-        let rc = unsafe { waitid(P_PID, pid, &mut info, WEXITED | WNOWAIT) };
-        if rc == 0 {
-            return Ok(());
-        }
-        let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::Interrupted {
-            continue;
-        }
-        return Err(err);
-    }
-}
-
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios"
-    ))
-))]
-pub(super) fn wait_leader_exited_sync(_pid: u32) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "waitid(WNOWAIT) constants are not configured for this Unix target",
-    ))
-}
+#[cfg(unix)]
+use crate::process::tree::wait_leader_exited_sync;

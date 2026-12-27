@@ -1,5 +1,5 @@
 use super::UpdateRoots;
-use crate::admin::{ApiError, fail, internal};
+use crate::admin::{ApiError, fail, fail_from, internal};
 use crate::auth::{self, Store};
 use axum::http::StatusCode;
 use std::path::PathBuf;
@@ -105,10 +105,11 @@ pub(super) fn validate_default_cwd_for_policy(
         client_default_max_output_tokens: None,
     };
     let pol = crate::policy::Policy::with_base(base_policy, config, &temp_principal)
-        .map_err(|e| fail(StatusCode::BAD_REQUEST, &e.message))?;
-    let canon = pol
-        .check_canonical(cwd)
-        .map_err(|e| fail(StatusCode::BAD_REQUEST, &e.message))?;
+        .map_err(fail_from)?;
+    let canon = pol.check_canonical(cwd).map_err(|err| match err.code {
+        crate::error::Code::PermissionDenied => fail(StatusCode::BAD_REQUEST, &err.message),
+        _ => fail_from(err),
+    })?;
     if !canon.is_dir() {
         return Err(fail(
             StatusCode::BAD_REQUEST,

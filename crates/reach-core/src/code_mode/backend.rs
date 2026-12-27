@@ -47,6 +47,7 @@ impl RuntimeBackend {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn spawn(
         &self,
         owner: String,
@@ -54,9 +55,10 @@ impl RuntimeBackend {
         enabled_tools_raw: &RawValue,
         terminated_flag: Arc<AtomicBool>,
         yield_queued: Arc<AtomicBool>,
+        inflight_output_bytes: Arc<std::sync::atomic::AtomicUsize>,
         event_tx: tokio_mpsc::UnboundedSender<common::RuntimeEvent>,
     ) -> Result<common::RuntimeSender> {
-        let _ = (&owner, enabled_tools_raw);
+        let _ = (&owner, enabled_tools_raw, &inflight_output_bytes);
         match self {
             Self::V8Worker(pool) => {
                 worker::spawn_worker(
@@ -66,6 +68,7 @@ impl RuntimeBackend {
                     enabled_tools_raw,
                     terminated_flag,
                     yield_queued,
+                    inflight_output_bytes,
                     event_tx,
                 )
                 .await

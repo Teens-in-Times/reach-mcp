@@ -42,12 +42,7 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
             path.display()
         );
     }
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))?;
-    }
+    let mut tmp = reach_core::auth::create_owner_only_temp_file(parent)?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
     tmp.persist(path)

@@ -77,17 +77,21 @@ impl GrepThread<'_> {
             &hit_lines,
             self.job.kind_mask,
         );
-        let mut idx = local_start;
-        while idx < self.local.len() {
+        let mut write = local_start;
+        for read in local_start..self.local.len() {
             let keep = allowed
                 .as_ref()
-                .is_some_and(|set| self.local[idx].line.is_some_and(|ln| set.contains(&ln)));
+                .is_some_and(|set| self.local[read].line.is_some_and(|ln| set.contains(&ln)));
             if keep {
-                idx += 1;
-            } else {
-                let removed = self.local.remove(idx);
-                self.unrecord_match(removed);
+                if write != read {
+                    self.local.swap(write, read);
+                }
+                write += 1;
             }
+        }
+        let removed: Vec<SearchMatch> = self.local.drain(write..).collect();
+        for m in removed {
+            self.unrecord_match(m);
         }
         if let Some(cap) = self.job.max_per_file {
             let limit_idx = local_start.saturating_add(cap);

@@ -122,11 +122,11 @@ impl Policy {
             crate::types::PathMode::All => &[],
         };
         let cacheable = raw_denied.is_empty();
-        let cache_key = (path_mode, raw_roots.to_vec(), raw_denied.to_vec());
-        if cacheable
+        let cache_key = cacheable.then(|| (path_mode, raw_roots.to_vec(), raw_denied.to_vec()));
+        if let Some(key) = cache_key.as_ref()
             && let Some((roots, display_roots, denied)) =
                 crate::util::lock_reset_on_poison(&base.root_cache)
-                    .get(&cache_key)
+                    .get(key)
                     .cloned()
         {
             return Ok(Self {
@@ -157,13 +157,13 @@ impl Policy {
         };
         let roots = Arc::new(roots);
         let display_roots = Arc::new(display_roots);
-        if cacheable {
+        if let Some(key) = cache_key {
             let mut cache = crate::util::lock_reset_on_poison(&base.root_cache);
             if cache.len() >= 64 {
                 cache.clear();
             }
             cache.insert(
-                cache_key,
+                key,
                 (
                     Arc::clone(&roots),
                     Arc::clone(&display_roots),
@@ -225,6 +225,43 @@ impl Policy {
         self.check_canonical(path).map(|_| ())
     }
 
+    fn mask_normalize_error(&self, path: &Path) -> Option<Failure> {
+        if !path.is_absolute() {
+            return None;
+        }
+        if !path.components().any(|c| matches!(c, Component::ParentDir)) {
+            return self.check_normalized_access(path).err();
+        }
+        // Check lexical prefixes before each `..` and the full raw path so `<denied>/<entry>/../x`
+        // (and paths outside roots) return an identical PermissionDenied without ever allowing `Ok`.
+        let mut raw_prefix = PathBuf::new();
+        let mut folded = PathBuf::new();
+        for comp in path.components() {
+            match comp {
+                Component::ParentDir => {
+                    if let Err(denied) = self.check_normalized_access(&raw_prefix) {
+                        return Some(denied);
+                    }
+                    if let Err(denied) = self.check_normalized_access(&folded) {
+                        return Some(denied);
+                    }
+                    raw_prefix.push(comp.as_os_str());
+                    folded.pop();
+                }
+                Component::CurDir => {
+                    raw_prefix.push(comp.as_os_str());
+                }
+                other => {
+                    raw_prefix.push(other.as_os_str());
+                    folded.push(other.as_os_str());
+                }
+            }
+        }
+        self.check_normalized_access(&folded)
+            .err()
+            .or_else(|| self.check_normalized_access(path).err())
+    }
+
     pub fn check_canonical(&self, path: &Path) -> Result<PathBuf> {
         match normalize(path) {
             Ok(actual) => {
@@ -232,10 +269,7 @@ impl Policy {
                 Ok(actual)
             }
             Err(err) => {
-                if path.is_absolute()
-                    && !path.components().any(|c| matches!(c, Component::ParentDir))
-                    && let Err(denied) = self.check_normalized_access(path)
-                {
+                if let Some(denied) = self.mask_normalize_error(path) {
                     return Err(denied);
                 }
                 Err(err)
@@ -263,6 +297,7 @@ impl Policy {
         validate_windows_component(&leaf.to_string_lossy(), is_verbatim_path(path))?;
         let canon_parent = self.check_canonical(parent)?;
         let candidate = canon_parent.join(leaf);
+        self.check_normalized_access(&candidate)?;
         let resolved = match std::fs::symlink_metadata(&candidate) {
             Ok(meta) => {
                 if is_symlink_or_reparse(&meta) {

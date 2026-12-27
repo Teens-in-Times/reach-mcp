@@ -7,7 +7,7 @@ pub use group::{group_file_paths, inspect_group, restore_plan_group_auto};
 
 pub use storage::remove;
 use storage::{
-    FinishDelta, MAX_MANIFEST_BYTES, Phase, PreparedJournal, encode_json_line, load,
+    FinishDelta, MAX_MANIFEST_BYTES, Manifest, Phase, PreparedJournal, encode_json_line, load,
     persist_manifest_dir, prepare_inner,
 };
 #[cfg(test)]
@@ -217,6 +217,7 @@ pub(super) fn normalize_version_key(path: &Path) -> String {
         path.to_string_lossy().into_owned()
     }
 }
+#[cfg(test)]
 pub fn restore_plan(
     root: &Path,
     id: Uuid,
@@ -226,6 +227,17 @@ pub fn restore_plan(
     policy: &Policy,
 ) -> Result<Vec<Change>> {
     let m = load(root, id, owner)?;
+    restore_plan_with_manifest(root, id, m, cwd, versions, policy)
+}
+
+fn restore_plan_with_manifest(
+    root: &Path,
+    id: Uuid,
+    m: Manifest,
+    cwd: &Path,
+    versions: &BTreeMap<PathBuf, Version>,
+    policy: &Policy,
+) -> Result<Vec<Change>> {
     let mut normalized_versions: std::collections::HashMap<String, &Version> =
         std::collections::HashMap::with_capacity(versions.len());
     for (p, v) in versions {
@@ -321,7 +333,7 @@ pub fn restore_plan_auto(
         }
         versions.insert(target, current);
     }
-    restore_plan(root, id, owner, cwd, &versions, policy)
+    restore_plan_with_manifest(root, id, m, cwd, &versions, policy)
 }
 
 #[cfg(test)]

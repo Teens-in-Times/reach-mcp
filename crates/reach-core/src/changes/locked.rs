@@ -98,15 +98,24 @@ impl Locked {
         #[cfg(not(windows))]
         lock_exclusive(&file, &change.path)?;
         let read_res = (|| -> Result<Option<u32>> {
+            let meta = file.metadata()?;
             #[cfg(not(windows))]
             let orig_mode = if change.before.is_some() {
                 use std::os::unix::fs::PermissionsExt;
-                Some(file.metadata()?.permissions().mode())
+                Some(meta.permissions().mode())
             } else {
                 None
             };
             #[cfg(windows)]
             let orig_mode = None;
+            if let Some(before) = change.before.as_ref()
+                && meta.len() != before.len() as u64
+            {
+                return Err(Failure::conflict(format!(
+                    "File changed during preparation: {}",
+                    change.path.display()
+                )));
+            }
             let cap = change.before.as_ref().map_or(0, Vec::len).min(MAX_FILE + 1);
             let mut current = Vec::with_capacity(cap);
             (&mut file)

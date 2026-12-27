@@ -44,19 +44,23 @@ impl AuthRateLimiter {
 pub(super) struct Guard {
     pub(super) config: Arc<crate::Config>,
     pub(super) auth: Arc<CachedStore>,
+    pub(super) transfer_tickets: Arc<crate::transfer::TransferTicketStore>,
     limits: Arc<Mutex<AuthRateLimiter>>,
     unauth_limiter: Arc<Mutex<IpRateLimiter>>,
-    transfer_limiter: Arc<Mutex<IpRateLimiter>>,
 }
 
 impl Guard {
-    pub(super) fn new(config: Arc<crate::Config>, auth: Arc<CachedStore>) -> Self {
+    pub(super) fn new(
+        config: Arc<crate::Config>,
+        auth: Arc<CachedStore>,
+        transfer_tickets: Arc<crate::transfer::TransferTicketStore>,
+    ) -> Self {
         Self {
             config,
             auth,
+            transfer_tickets,
             limits: Arc::new(Mutex::new(AuthRateLimiter::new())),
             unauth_limiter: Arc::new(Mutex::new(IpRateLimiter::default())),
-            transfer_limiter: Arc::new(Mutex::new(IpRateLimiter::default())),
         }
     }
 }
@@ -89,13 +93,11 @@ const AUTH_RATE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 struct IpBucket {
     hits: VecDeque<Instant>,
-    last_seq: u64,
 }
 
 #[derive(Default)]
 struct IpRateLimiter {
     buckets: HashMap<std::net::IpAddr, IpBucket>,
-    seq: u64,
 }
 
 impl IpRateLimiter {
@@ -107,13 +109,8 @@ impl IpRateLimiter {
         limit: usize,
     ) -> Option<u64> {
         let key = crate::util::normalize_rate_limit_ip(ip);
-        self.seq = self.seq.wrapping_add(1);
-        let seq = self.seq;
         if let Some(bucket) = self.buckets.get_mut(&key) {
             prune_window(&mut bucket.hits, now, window);
-            // Refresh LRU recency even on throttled (429) hits so active abusers
-            // cannot evict themselves and reset their quota.
-            bucket.last_seq = seq;
             return check_window_slot(&mut bucket.hits, now, limit);
         }
         if self.buckets.len() >= MAX_UNAUTH_IP_BUCKETS {
@@ -129,13 +126,7 @@ impl IpRateLimiter {
         }
         let mut hits = VecDeque::new();
         let res = check_window_slot(&mut hits, now, limit);
-        self.buckets.insert(
-            key,
-            IpBucket {
-                hits,
-                last_seq: seq,
-            },
-        );
+        self.buckets.insert(key, IpBucket { hits });
         res
     }
 
@@ -172,14 +163,6 @@ fn check_unauth_rate_limit(guard: &Guard, ip: std::net::IpAddr) -> Option<u64> {
     limiter.check(ip, now, window, limit)
 }
 
-fn check_transfer_rate_limit(guard: &Guard, ip: std::net::IpAddr) -> Option<u64> {
-    let now = Instant::now();
-    let window = Duration::from_secs(60);
-    let limit = guard.config.advanced.requests_per_minute.clamp(1, 60) as usize;
-    let mut limiter = crate::util::lock_or_recover(&guard.transfer_limiter);
-    limiter.check(ip, now, window, limit)
-}
-
 fn check_auth_rate_limit(guard: &Guard, credential_id: &str) -> Option<u64> {
     let now = Instant::now();
     let window = Duration::from_secs(60);
@@ -207,6 +190,14 @@ fn check_auth_rate_limit(guard: &Guard, credential_id: &str) -> Option<u64> {
 
 fn reject(status: StatusCode, message: &str, retry_after: Option<u64>) -> Response {
     let mut response = (status, axum::Json(json!({"error":message}))).into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
     if status == StatusCode::UNAUTHORIZED {
         response.headers_mut().insert(
             header::WWW_AUTHENTICATE,
@@ -275,14 +266,34 @@ pub(super) async fn authenticate(
         );
     }
     if is_transfer_ticket {
-        if let Some(retry_after) = check_transfer_rate_limit(&guard, ip) {
+        let ticket = req_path
+            .strip_prefix("/transfer/")
+            .unwrap_or("")
+            .trim_end_matches('/');
+        if let Some(rec) = guard.transfer_tickets.get(ticket) {
+            if let Some(cred_id) = rec.credential_id.as_deref()
+                && let Some(retry_after) = check_auth_rate_limit(&guard, cred_id)
+            {
+                return reject(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Too many transfer requests",
+                    Some(retry_after),
+                );
+            }
+            return next.run(request).await;
+        }
+        if let Some(retry_after) = check_unauth_rate_limit(&guard, ip) {
             return reject(
                 StatusCode::TOO_MANY_REQUESTS,
                 "Too many transfer requests",
                 Some(retry_after),
             );
         }
-        return next.run(request).await;
+        return reject(
+            StatusCode::NOT_FOUND,
+            "Download ticket is invalid or expired",
+            None,
+        );
     }
     let token = request
         .headers()

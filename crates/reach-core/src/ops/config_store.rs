@@ -1,13 +1,13 @@
 //! Atomic `config.json` persistence with backup (`.bak`) and field-level diffing.
-use crate::config::{Config, ReachHome};
-use anyhow::{Context, Result, ensure};
-use fs2::FileExt;
-use serde::{Deserialize, Serialize};
-use std::{
-    fs::{self, OpenOptions},
-    io::Write,
-    path::Path,
+use crate::{
+    auth::{acquire_file_lock_with_timeout, create_owner_only_temp_file},
+    config::{Config, ReachHome},
 };
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::{fs, io::Write, path::Path, time::Duration};
+
+const CONFIG_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SaveConfigResult {
@@ -86,15 +86,8 @@ fn reject_if_symlink(path: &Path) -> Result<()> {
 }
 
 fn write_bytes_atomic(dir: &Path, target: &Path, bytes: &[u8]) -> Result<()> {
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+    let mut tmp = create_owner_only_temp_file(dir)
         .with_context(|| format!("Failed to create temp file in {}", dir.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tmp
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600));
-    }
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
     tmp.persist(target)
@@ -110,24 +103,21 @@ fn write_bytes_atomic(dir: &Path, target: &Path, bytes: &[u8]) -> Result<()> {
 /// Validate `cfg`, diff against existing `config.json`, back up previous `config.json` -> `config.json.bak`,
 /// and atomically write the updated JSON via temp file + `sync_all` + rename under an exclusive lock.
 pub fn save_config_atomic(home: &ReachHome, cfg: &Config) -> Result<SaveConfigResult> {
+    save_config_atomic_with_timeout(home, cfg, CONFIG_LOCK_TIMEOUT)
+}
+
+fn save_config_atomic_with_timeout(
+    home: &ReachHome,
+    cfg: &Config,
+    timeout: Duration,
+) -> Result<SaveConfigResult> {
     cfg.validate_schema()?;
     fs::create_dir_all(home.root())
         .with_context(|| format!("Failed to create REACH_HOME {}", home.root().display()))?;
 
-    let lock_path = home.root().join("config.json.lock");
-    reject_if_symlink(&lock_path)?;
-    let lock_file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .with_context(|| format!("Failed to open config lock {}", lock_path.display()))?;
-    lock_file
-        .lock_exclusive()
-        .with_context(|| format!("Failed to lock {}", lock_path.display()))?;
-
     let target = home.config_file();
+    let lock_file = acquire_file_lock_with_timeout(&target, timeout, "Config lock is busy")?;
+
     let backup = home.config_backup_file();
     reject_if_symlink(&target)?;
     reject_if_symlink(&backup)?;
@@ -251,5 +241,24 @@ mod tests {
 
         assert!(save_config_atomic(&home, &initial).is_err());
         assert_eq!(fs::read_to_string(&victim).expect("read victim"), "keep-me");
+    }
+
+    #[test]
+    fn save_config_atomic_times_out_when_lock_is_held() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let work = tmp.path().join("work");
+        fs::create_dir_all(&work).expect("mkdir work");
+        let home = ReachHome::new(tmp.path().join("home"));
+        fs::create_dir_all(home.root()).expect("mkdir home");
+        let _held = acquire_file_lock_with_timeout(
+            &home.config_file(),
+            Duration::from_secs(1),
+            "hold lock",
+        )
+        .expect("acquire test lock");
+        let cfg = Config::for_home(&home, work);
+        let err = save_config_atomic_with_timeout(&home, &cfg, Duration::from_millis(120))
+            .expect_err("must time out when lock is held");
+        assert!(err.to_string().contains("busy"), "unexpected err: {err}");
     }
 }

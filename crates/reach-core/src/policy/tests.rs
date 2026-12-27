@@ -954,3 +954,68 @@ fn sensitive_mutation_rule_covers_git_and_ssh_configs() {
         assert!(err.message.starts_with(POLICY_HOOK_DENIED_PREFIX));
     }
 }
+
+#[test]
+fn check_canonical_parent_dir_and_leaf_oracles_return_identical_permission_denied() {
+    let dir = tempfile::tempdir().unwrap();
+    let allowed = dir.path().join("allowed");
+    let sub = allowed.join("sub");
+    let denied = allowed.join("secret");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(&denied).unwrap();
+    std::fs::write(denied.join("file.txt"), b"x").unwrap();
+    std::fs::create_dir_all(denied.join("subdir")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(denied.join("file.txt"), denied.join("link.txt")).unwrap();
+
+    let state = dir.path().join("state");
+    let auth = dir.path().join("auth");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&auth).unwrap();
+    let cfg = test_config(&allowed, &state, &auth);
+    let mut pr = crate::auth::Principal::full("a");
+    pr.path_mode = PathMode::Deny;
+    pr.denied_paths = vec![denied.clone()];
+    let pol = Policy::new(&cfg, &pr).unwrap();
+
+    let e_file = pol
+        .check_canonical(&denied.join("file.txt").join("..").join("x"))
+        .unwrap_err();
+    let e_dir = pol
+        .check_canonical(&denied.join("subdir").join("..").join("x"))
+        .unwrap_err();
+    let e_miss = pol
+        .check_canonical(&denied.join("missing").join("..").join("x"))
+        .unwrap_err();
+    let e_folded = pol
+        .check_canonical(
+            &sub.join("..")
+                .join("secret")
+                .join("missing")
+                .join("..")
+                .join("x"),
+        )
+        .unwrap_err();
+    for e in [&e_file, &e_dir, &e_miss, &e_folded] {
+        assert_eq!(e.code, Code::PermissionDenied);
+        assert_eq!(e.message, e_file.message);
+    }
+
+    let l_file = pol
+        .check_canonical_no_follow_leaf(&denied.join("file.txt"))
+        .unwrap_err();
+    let l_miss = pol
+        .check_canonical_no_follow_leaf(&denied.join("nope.txt"))
+        .unwrap_err();
+    assert_eq!(l_file.code, Code::PermissionDenied);
+    assert_eq!(l_miss.code, Code::PermissionDenied);
+    assert_eq!(l_file.message, l_miss.message);
+    #[cfg(unix)]
+    {
+        let l_sym = pol
+            .check_canonical_no_follow_leaf(&denied.join("link.txt"))
+            .unwrap_err();
+        assert_eq!(l_sym.code, Code::PermissionDenied);
+        assert_eq!(l_sym.message, l_file.message);
+    }
+}

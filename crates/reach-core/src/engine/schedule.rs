@@ -1,8 +1,8 @@
 use super::{
     Hand, blocking, cancelled_failure, cancelled_not_started,
     files::{
-        MutationExecCtx, execute_mutation_blocking, plan_work_checked,
-        redacted_delete_if_exists_receipt, scrub_write_only_receipt, validate_mutation_targets,
+        MutationExecCtx, delete_if_exists_missing_receipt, execute_mutation_blocking,
+        plan_work_checked, scrub_write_only_receipt, validate_mutation_targets,
     },
     is_cancel_set,
     recover::ended_task,
@@ -134,19 +134,21 @@ impl Hand {
                 && d.if_exists
             {
                 if can_read {
-                    return Ok(changes::Receipt {
-                        preview: true,
-                        success: true,
-                        crash_atomic: false,
-                        files: Vec::new(),
-                        error: None,
-                        not_found: true,
-                        cwd: Some(cwd),
-                    });
+                    return Ok(delete_if_exists_missing_receipt(
+                        Path::new(&d.path),
+                        true,
+                        Some(cwd),
+                        true,
+                    ));
                 }
                 let target =
                     policy.check_canonical_mutation(&crate::files::resolve(&cwd, &d.path))?;
-                return Ok(redacted_delete_if_exists_receipt(&target, true, Some(cwd)));
+                return Ok(delete_if_exists_missing_receipt(
+                    &target,
+                    true,
+                    Some(cwd),
+                    false,
+                ));
             }
             let mut receipt =
                 changes::execute_with_options(&plan, true, matches!(work, Work::Recover { .. }))?;
@@ -241,6 +243,7 @@ impl Hand {
                 let _gate = fast_gate;
                 let _active_guard = crate::jobs::ActiveTaskGuard::new(jobs.clone(), task.clone());
                 if is_cancelled() || task.cancel.is_cancelled() {
+                    drop(_gate);
                     let report = jobs.finish_and_snapshot(&task, cancelled_not_started());
                     return Ok(SubmitOutcome::Done(Box::new(report)));
                 }
@@ -259,6 +262,7 @@ impl Hand {
                     error,
                     result: None,
                 });
+                drop(_gate);
                 let report = jobs.finish_and_snapshot(&task, completion);
                 return Ok(SubmitOutcome::Done(Box::new(report)));
             }

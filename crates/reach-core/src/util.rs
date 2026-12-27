@@ -221,6 +221,98 @@ pub(crate) fn normalize_rate_limit_ip(ip: std::net::IpAddr) -> std::net::IpAddr 
     }
 }
 
+#[cfg(unix)]
+pub(crate) const O_NONBLOCK: i32 = {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        0x0800
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0004
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+};
+
+#[cfg(unix)]
+pub(crate) const O_NOFOLLOW: i32 = {
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "aarch64", target_arch = "arm")
+    ))]
+    {
+        0x8000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    {
+        0x20000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+};
+
+#[cfg(unix)]
+fn is_eloop_for_os(os: &str, raw_os_error: Option<i32>) -> bool {
+    match os {
+        "linux" | "android" => raw_os_error == Some(40),
+        // ELOOP (62) or EMLINK (31, returned by O_NOFOLLOW on FreeBSD).
+        "freebsd" => matches!(raw_os_error, Some(62 | 31)),
+        // ELOOP (62) or EFTYPE (79, returned by O_NOFOLLOW on NetBSD).
+        "netbsd" => matches!(raw_os_error, Some(62 | 79)),
+        "macos" | "ios" | "openbsd" | "dragonfly" => raw_os_error == Some(62),
+        _ => false,
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn is_eloop(e: &std::io::Error) -> bool {
+    is_eloop_for_os(std::env::consts::OS, e.raw_os_error())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{short_hash, wire_hash};
@@ -233,5 +325,31 @@ mod tests {
         assert_eq!(wire_hash(s), "abcdef€ghijklm");
         assert_eq!(short_hash("0123456789abcdef"), "01234567");
         assert_eq!(wire_hash("0123456789abcdef01"), "0123456789abcdef");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn is_eloop_matches_platform_specific_errno_codes() {
+        use super::is_eloop_for_os;
+        assert!(is_eloop_for_os("linux", Some(40)));
+        assert!(!is_eloop_for_os("linux", Some(62)));
+        assert!(!is_eloop_for_os("linux", Some(31)));
+        assert!(!is_eloop_for_os("linux", Some(79)));
+
+        assert!(is_eloop_for_os("android", Some(40)));
+        assert!(is_eloop_for_os("macos", Some(62)));
+        assert!(!is_eloop_for_os("macos", Some(40)));
+
+        assert!(is_eloop_for_os("freebsd", Some(62)));
+        assert!(is_eloop_for_os("freebsd", Some(31)));
+        assert!(!is_eloop_for_os("freebsd", Some(79)));
+
+        assert!(is_eloop_for_os("netbsd", Some(62)));
+        assert!(is_eloop_for_os("netbsd", Some(79)));
+        assert!(!is_eloop_for_os("netbsd", Some(31)));
+
+        assert!(is_eloop_for_os("openbsd", Some(62)));
+        assert!(is_eloop_for_os("dragonfly", Some(62)));
+        assert!(!is_eloop_for_os("solaris", Some(40)));
     }
 }

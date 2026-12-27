@@ -141,7 +141,9 @@ fn encode_bracketed_paste_and_application_cursor() {
     let s = dummy_session(d.path(), r);
     {
         let mut o = lock_or_recover(&s.output);
-        o.as_mut().unwrap().push(b"\x1b[?2004h\x1b[?1h");
+        let out = o.as_mut().unwrap();
+        out.push(b"\x1b[?2004h\x1b[?1h");
+        s.sync_input_modes(out);
     }
     let inp = NormalizedInput {
         text: Some("hi".into()),

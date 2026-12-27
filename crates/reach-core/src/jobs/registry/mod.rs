@@ -52,6 +52,9 @@ pub struct Task {
     pub accounted: AtomicBool,
     /// Monotonic completion sequence for tie-breaking `latest_recovery_task`.
     pub finished_seq: AtomicU64,
+    /// Set when a partial `persist_delta` write fails to truncate back; forces the next
+    /// `persist_delta` to atomically rewrite the full record instead of appending onto torn JSON.
+    pub(super) needs_rewrite: AtomicBool,
 }
 
 /// Parameters for reserving or deduplicating a task via `Jobs::start_owned_with_spec`.

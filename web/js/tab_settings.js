@@ -164,6 +164,9 @@ function buildConfigCard(actions) {
       el("button", { id: "cfg-save-btn", type: "submit", class: "primary" }, "保存 config.json"),
     ),
   );
+  const markDirty = () => { form.dataset.dirty = "1"; };
+  form.addEventListener?.("input", markDirty);
+  form.addEventListener?.("change", markDirty);
 
   return sectionCard(
     "Reach Core 配置 (config.json)",
@@ -173,7 +176,7 @@ function buildConfigCard(actions) {
   );
 }
 
-export function renderSettingsTab(actions = {}, { fromPoll = false } = {}) {
+export function renderSettingsTab(actions = {}, { fromPoll = false, force = false } = {}) {
   const root = $("panel-settings");
   if (!root) return;
   const metricsCard = buildMetricsSection(store.metrics, {
@@ -195,8 +198,10 @@ export function renderSettingsTab(actions = {}, { fromPoll = false } = {}) {
       }
     },
   });
-  // Preserve mounted #config-form drafts, focus, and <details> state across 5s state polls.
-  if (fromPoll && $("config-form") && $("settings-metrics-wrap")) {
+  // Preserve mounted #config-form drafts, focus, and <details> state across polls and while dirty.
+  const existingForm = $("config-form");
+  const isDirty = existingForm?.dataset?.dirty === "1";
+  if ((fromPoll || (!force && isDirty)) && existingForm && $("settings-metrics-wrap")) {
     $("settings-metrics-wrap").replaceChildren(metricsCard);
     return;
   }

@@ -98,7 +98,31 @@ impl OutputItem {
             | Self::ResourceBlob { data, .. } => Some(data.len()),
         }
     }
+
+    pub(crate) fn inflight_bytes(&self) -> usize {
+        match self {
+            Self::Text { text } => text.len(),
+            Self::Image {
+                data, mime_type, ..
+            }
+            | Self::Audio {
+                data, mime_type, ..
+            } => data.len().saturating_add(mime_type.len()),
+            Self::ResourceBlob {
+                uri,
+                data,
+                mime_type,
+                ..
+            } => uri
+                .len()
+                .saturating_add(data.len())
+                .saturating_add(mime_type.len()),
+        }
+    }
 }
+
+/// Per-cell cap on in-flight output bytes queued between worker reader thread and actor.
+pub(crate) const MAX_INFLIGHT_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
 pub(crate) type SharedRawJson = Arc<Box<RawValue>>;
 /// Persisted key update from a cell: `Some((json, bytes))` upserts, `None` deletes the key.
@@ -190,6 +214,7 @@ pub(crate) enum RuntimeSender {
         stopper: Arc<dyn Fn() + Send + Sync>,
         cell_active: Arc<AtomicBool>,
         cell_seq: u64,
+        retry_inflight: Arc<std::sync::atomic::AtomicUsize>,
     },
     #[cfg(test)]
     V8InProcess {
@@ -269,6 +294,7 @@ impl RuntimeSender {
                 tx,
                 cell_active,
                 cell_seq,
+                retry_inflight,
                 ..
             } => {
                 if !cell_active.load(std::sync::atomic::Ordering::Acquire) {
@@ -276,9 +302,57 @@ impl RuntimeSender {
                 }
                 let msg = super::worker::WriterCmd::Msg(Self::to_parent_msg(*cell_seq, cmd));
                 if let Err(tokio_mpsc::error::TrySendError::Full(msg)) = tx.try_send(msg) {
+                    const MAX_CELL_NONBLOCKING_RETRIES: usize = 16;
+                    const MAX_GLOBAL_NONBLOCKING_RETRIES: usize = 256;
+                    static GLOBAL_INFLIGHT_RETRIES: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(0);
+                    let is_inject_spill = matches!(
+                        msg,
+                        super::worker::WriterCmd::Msg(super::worker::ParentMsg::InjectSpill { .. })
+                    );
+                    let try_reserve =
+                        |counter: &std::sync::atomic::AtomicUsize, cap: usize| -> bool {
+                            counter
+                                .try_update(
+                                    std::sync::atomic::Ordering::AcqRel,
+                                    std::sync::atomic::Ordering::Acquire,
+                                    |cur| (cur < cap).then_some(cur + 1),
+                                )
+                                .is_ok()
+                        };
+                    if !try_reserve(retry_inflight, MAX_CELL_NONBLOCKING_RETRIES) {
+                        if !is_inject_spill {
+                            self.terminate();
+                        }
+                        return;
+                    }
+                    if !try_reserve(&GLOBAL_INFLIGHT_RETRIES, MAX_GLOBAL_NONBLOCKING_RETRIES) {
+                        retry_inflight.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                        if !is_inject_spill {
+                            // Never silently drop a ToolError: terminate only this stalled cell
+                            // so its caller does not hang forever on an unresolved Promise.
+                            self.terminate();
+                        }
+                        return;
+                    }
+                    struct RetryGuard {
+                        cell: Arc<std::sync::atomic::AtomicUsize>,
+                    }
+                    impl Drop for RetryGuard {
+                        fn drop(&mut self) {
+                            self.cell.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                            GLOBAL_INFLIGHT_RETRIES
+                                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                        }
+                    }
+                    // Construct BEFORE `tokio::spawn` so Drop runs even on panic or shutdown.
+                    let guard = RetryGuard {
+                        cell: Arc::clone(retry_inflight),
+                    };
                     let tx = tx.clone();
                     let active = Arc::clone(cell_active);
                     tokio::spawn(async move {
+                        let _guard = guard;
                         if active.load(std::sync::atomic::Ordering::Acquire) {
                             let _ = tx.send(msg).await;
                         }
@@ -356,6 +430,7 @@ impl RuntimeSender {
                 stopper,
                 cell_active,
                 cell_seq,
+                ..
             } => {
                 // Only kill the subprocess if this cell still owns it (never kill a worker
                 // that has already completed cleanly and returned to the pool).

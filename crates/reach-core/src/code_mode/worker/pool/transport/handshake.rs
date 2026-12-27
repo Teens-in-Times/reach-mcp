@@ -6,6 +6,8 @@ pub(in crate::code_mode::worker::pool) struct AttachPayload {
     pub(in crate::code_mode::worker::pool) event_tx: tokio_mpsc::UnboundedSender<RuntimeEvent>,
     pub(in crate::code_mode::worker::pool) terminated_flag: Arc<AtomicBool>,
     pub(in crate::code_mode::worker::pool) yield_queued: Arc<AtomicBool>,
+    pub(in crate::code_mode::worker::pool) inflight_output_bytes:
+        Arc<std::sync::atomic::AtomicUsize>,
     pub(in crate::code_mode::worker::pool) cell_active: Arc<AtomicBool>,
 }
 

@@ -13,8 +13,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 const STALE_BUCKET_TTL: Duration = Duration::from_secs(120);
 const PRUNE_THRESHOLD: usize = 1024;
 const PRUNE_COOLDOWN: Duration = Duration::from_secs(1);
+const MAX_PRUNE_BATCH: usize = 512;
 const MAX_BUCKETS: usize = 65_536;
 pub const DEFAULT_MAX_PREAUTH_HANDSHAKES: usize = 64;
+pub const DEFAULT_MAX_PRE_SNI_HANDSHAKES: usize = 256;
 
 #[derive(Debug, Clone)]
 pub struct RelayLimitsConfig {
@@ -52,6 +54,7 @@ struct IpBucket {
     active_conns: usize,
     tokens: f64,
     last_refill: Instant,
+    idle_since: Option<Instant>,
     last_seen_seq: u64,
 }
 
@@ -65,20 +68,28 @@ struct LimitsState {
 }
 
 impl LimitsState {
-    fn prune_stale(&mut self, now: Instant) {
+    fn prune_stale(&mut self, now: Instant) -> usize {
         let mut stale = Vec::new();
-        for &(seq, ip) in &self.idle_order {
-            if let Some(b) = self.buckets.get(&ip)
-                && now.duration_since(b.last_refill) >= STALE_BUCKET_TTL
-            {
+        for &(seq, ip) in self.idle_order.iter().take(MAX_PRUNE_BATCH) {
+            let Some(b) = self.buckets.get(&ip) else {
                 stale.push((seq, ip));
+                continue;
+            };
+            let idle_since = b.idle_since.unwrap_or(b.last_refill);
+            if now.duration_since(idle_since) >= STALE_BUCKET_TTL {
+                stale.push((seq, ip));
+            } else {
+                // `idle_order` is strictly monotonic in `idle_since` (assigned only on `release`).
+                break;
             }
         }
+        let evicted = stale.len();
         for (seq, ip) in stale {
             self.idle_order.remove(&(seq, ip));
             self.buckets.remove(&ip);
         }
         self.last_prune = now;
+        evicted
     }
 
     fn maybe_prune(&mut self, now: Instant) {
@@ -88,7 +99,7 @@ impl LimitsState {
         if now.duration_since(self.last_prune) < PRUNE_COOLDOWN {
             return;
         }
-        self.prune_stale(now);
+        let _ = self.prune_stale(now);
     }
 
     fn make_room_for_new_ip(&mut self) -> bool {
@@ -129,19 +140,17 @@ impl LimitsState {
             active_conns: 0,
             tokens: burst,
             last_refill: now,
+            idle_since: None,
             last_seen_seq: seq,
         });
 
         let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
         bucket.tokens = (bucket.tokens + elapsed * rate).min(burst);
         bucket.last_refill = now;
-        bucket.last_seen_seq = seq;
 
         if bucket.active_conns >= max_conns || bucket.tokens < 1.0 {
-            if was_idle && let Some(prev) = old_seq {
-                self.idle_order.remove(&(prev, ip));
-                self.idle_order.insert((seq, ip));
-            }
+            // Do NOT refresh `idle_order` or `idle_since` when rejecting an already-idle IP,
+            // otherwise continuously rate-limited IPs stay pinned at the LRU tail.
             return false;
         }
 
@@ -149,17 +158,24 @@ impl LimitsState {
             self.idle_order.remove(&(prev, ip));
         }
 
+        bucket.idle_since = None;
+        bucket.last_seen_seq = seq;
         bucket.tokens -= 1.0;
         bucket.active_conns += 1;
         true
     }
 
-    fn release(&mut self, ip: IpAddr) {
+    fn release(&mut self, ip: IpAddr, now: Instant) {
+        let rate = self.cfg.conn_rate_per_sec.max(0.1);
+        let burst = self.cfg.conn_burst.max(1.0);
+        let seq = self.bump_seq();
         if let Some(bucket) = self.buckets.get_mut(&ip) {
+            let elapsed = now.duration_since(bucket.last_refill).as_secs_f64();
+            bucket.tokens = (bucket.tokens + elapsed * rate).min(burst);
+            bucket.last_refill = now;
             bucket.active_conns = bucket.active_conns.saturating_sub(1);
             if bucket.active_conns == 0 {
-                let seq = self.next_seq;
-                self.next_seq = self.next_seq.wrapping_add(1);
+                bucket.idle_since = Some(now);
                 bucket.last_seen_seq = seq;
                 self.idle_order.insert((seq, ip));
             }
@@ -177,6 +193,7 @@ pub struct RelayLimits {
     state: Arc<Mutex<LimitsState>>,
     global_streams: Arc<Semaphore>,
     preauth_handshakes: Arc<Semaphore>,
+    pre_sni_handshakes: Arc<Semaphore>,
 }
 
 pub struct IpConnPermit {
@@ -186,10 +203,12 @@ pub struct IpConnPermit {
 
 impl Drop for IpConnPermit {
     fn drop(&mut self) {
-        self.state
+        let mut st = self
+            .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .release(self.ip);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Instant::now();
+        st.release(self.ip, now);
     }
 }
 
@@ -207,12 +226,19 @@ impl RelayLimits {
             })),
             global_streams: Arc::new(Semaphore::new(max_streams)),
             preauth_handshakes: Arc::new(Semaphore::new(DEFAULT_MAX_PREAUTH_HANDSHAKES)),
+            pre_sni_handshakes: Arc::new(Semaphore::new(DEFAULT_MAX_PRE_SNI_HANDSHAKES)),
         }
     }
 
     /// Override the maximum concurrent unauthenticated `control_sni` handshakes.
     pub fn with_max_preauth_handshakes(mut self, max_preauth: usize) -> Self {
         self.preauth_handshakes = Arc::new(Semaphore::new(max_preauth.max(1)));
+        self
+    }
+
+    /// Override the maximum concurrent pre-SNI `ClientHello` peeks.
+    pub fn with_max_pre_sni_handshakes(mut self, max_pre_sni: usize) -> Self {
+        self.pre_sni_handshakes = Arc::new(Semaphore::new(max_pre_sni.max(1)));
         self
     }
 
@@ -248,6 +274,13 @@ impl RelayLimits {
     /// Acquire a pre-auth `control_sni` handshake permit without blocking.
     pub fn try_acquire_preauth(&self) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.preauth_handshakes)
+            .try_acquire_owned()
+            .ok()
+    }
+
+    /// Acquire a pre-SNI `ClientHello` peek permit without blocking.
+    pub fn try_acquire_pre_sni(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.pre_sni_handshakes)
             .try_acquire_owned()
             .ok()
     }
@@ -318,5 +351,69 @@ mod tests {
         drop(p1);
         let _p3 = limits.try_acquire_preauth().unwrap();
         drop(p2);
+    }
+
+    #[test]
+    fn pre_sni_semaphore_caps_concurrency() {
+        let limits = RelayLimits::new(RelayLimitsConfig::default()).with_max_pre_sni_handshakes(2);
+        let p1 = limits.try_acquire_pre_sni().unwrap();
+        let p2 = limits.try_acquire_pre_sni().unwrap();
+        assert!(limits.try_acquire_pre_sni().is_none());
+        drop(p1);
+        let _p3 = limits.try_acquire_pre_sni().unwrap();
+        drop(p2);
+    }
+
+    #[test]
+    fn prune_stale_is_bounded_at_max_prune_batch_for_65536_buckets() {
+        let limits = RelayLimits::new(RelayLimitsConfig::default());
+        let t0 = Instant::now();
+        {
+            let mut st = limits.state.lock().unwrap();
+            for i in 0..MAX_BUCKETS {
+                let ip = IpAddr::V4(Ipv4Addr::from(i as u32));
+                assert!(st.try_acquire(ip, t0));
+                st.release(ip, t0);
+            }
+            assert_eq!(st.buckets.len(), MAX_BUCKETS);
+            let t_expired = t0 + STALE_BUCKET_TTL + Duration::from_secs(1);
+            let evicted = st.prune_stale(t_expired);
+            assert_eq!(evicted, MAX_PRUNE_BATCH);
+            assert_eq!(st.buckets.len(), MAX_BUCKETS - MAX_PRUNE_BATCH);
+        }
+    }
+
+    #[test]
+    fn continuously_rejected_idle_ip_is_evicted_after_ttl() {
+        let limits = RelayLimits::new(RelayLimitsConfig {
+            max_conns_per_ip: 1,
+            conn_rate_per_sec: 0.1,
+            conn_burst: 1.0,
+            max_global_streams: 4,
+        });
+        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+        let t0 = Instant::now();
+        {
+            let mut st = limits.state.lock().unwrap();
+            assert!(st.try_acquire(ip, t0));
+            st.release(ip, t0);
+            let idle_since_initial = st.buckets.get(&ip).unwrap().idle_since.unwrap();
+
+            // Repeated rejections at t0 + 1s..=t0 + 9s (before token refills to 1.0)
+            // must NOT refresh `idle_since` or `idle_order`.
+            for s in 1..=9 {
+                let t = t0 + Duration::from_secs(s);
+                assert!(!st.try_acquire(ip, t));
+                assert_eq!(
+                    st.buckets.get(&ip).unwrap().idle_since,
+                    Some(idle_since_initial)
+                );
+            }
+
+            // Simulate TTL elapsing from `idle_since_initial`: bucket is pruned cleanly.
+            let t_after = idle_since_initial + STALE_BUCKET_TTL;
+            assert_eq!(st.prune_stale(t_after), 1);
+            assert!(!st.buckets.contains_key(&ip));
+        }
     }
 }

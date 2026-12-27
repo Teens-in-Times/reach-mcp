@@ -576,6 +576,7 @@ mod tests {
             stopper: Arc::new(|| {}),
             cell_active: Arc::new(AtomicBool::new(true)),
             cell_seq: 1,
+            retry_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let (_event_tx, event_rx) = tokio_mpsc::unbounded_channel();
         let (_req_tx, req_rx) = tokio_mpsc::unbounded_channel();
@@ -609,6 +610,7 @@ mod tests {
             cmd_tx,
             terminated_flag: Arc::new(AtomicBool::new(false)),
             yield_queued: Arc::new(AtomicBool::new(false)),
+            inflight_output_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             event_rx,
             req_rx,
             initial_observer: PendingObserver {

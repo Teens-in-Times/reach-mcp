@@ -102,6 +102,9 @@ pub(super) fn normalize_cache_path(p: &Path) -> PathBuf {
             .to_lowercase(),
     )
 }
+/// Fold Unicode case for macOS APFS/HFS+ cache keys.
+/// Note: NFC/NFD normalization is not performed here (no extra unicode-normalization dep);
+/// existing paths rely on OS `canonicalize` to converge to a single representation.
 #[cfg(target_os = "macos")]
 fn fold_unicode_lowercase(p: &Path) -> PathBuf {
     let folded: String = p

@@ -78,7 +78,19 @@ fn from_hex(b: u8) -> Option<u8> {
 }
 
 pub(super) fn json_err(status: StatusCode, msg: &str) -> Response {
-    (status, axum::Json(json!({ "error": msg }))).into_response()
+    let mut resp = (status, axum::Json(json!({ "error": msg }))).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
+pub(super) fn internal_err(err: impl std::fmt::Display) -> Response {
+    eprintln!("HTTP transfer internal error: {err}");
+    json_err(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
 }
 
 pub(super) fn failure_to_response(err: crate::error::Failure) -> Response {
@@ -88,7 +100,7 @@ pub(super) fn failure_to_response(err: crate::error::Failure) -> Response {
         Code::NotFound => StatusCode::NOT_FOUND,
         Code::Conflict => StatusCode::PRECONDITION_FAILED,
         Code::CapacityExceeded => StatusCode::PAYLOAD_TOO_LARGE,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => return internal_err(&err.message),
     };
     json_err(status, &err.message)
 }
@@ -125,7 +137,7 @@ pub(super) async fn handle_get_or_head_file(
         Err(e) => {
             hand.audit
                 .try_record(&principal, "TransferRead", started, false);
-            return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+            return internal_err(e);
         }
     };
     let is_head = method == Method::HEAD;
@@ -173,7 +185,10 @@ pub(super) async fn handle_transfer_ticket(
             "Issuing credential has been revoked",
         );
     };
+    let started = Instant::now();
     if !principal.allows("Read") {
+        hand.audit
+            .try_record(&principal, "TransferTicket", started, false);
         return json_err(
             StatusCode::FORBIDDEN,
             "Issuing credential no longer permitted",
@@ -190,11 +205,18 @@ pub(super) async fn handle_transfer_ticket(
     .await
     {
         Ok(Ok(p)) => p,
-        Ok(Err(e)) => return failure_to_response(e),
-        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Ok(Err(e)) => {
+            hand.audit
+                .try_record(&principal, "TransferTicket", started, false);
+            return failure_to_response(e);
+        }
+        Err(e) => {
+            hand.audit
+                .try_record(&principal, "TransferTicket", started, false);
+            return internal_err(e);
+        }
     };
 
-    let started = Instant::now();
     let is_head = method == Method::HEAD;
     let resp = stream_file_response(&canon, &headers, is_head).await;
     let ok = resp.status().is_success();
@@ -246,14 +268,14 @@ async fn stream_file_response(path: &Path, headers: &HeaderMap, is_head: bool) -
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                 return json_err(StatusCode::FORBIDDEN, "Target path cannot be opened");
             }
-            Ok(Err(e)) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-            Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+            Ok(Err(e)) => return internal_err(e),
+            Err(e) => return internal_err(e),
         };
     let mut file = tokio::fs::File::from_std(std_file);
     let meta = match file.metadata().await {
         Ok(m) if m.is_file() => m,
         Ok(_) => return json_err(StatusCode::BAD_REQUEST, "Target path is not a regular file"),
-        Err(e) => return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(e) => return internal_err(e),
     };
     let total_len = meta.len();
 
@@ -306,7 +328,7 @@ async fn stream_file_response(path: &Path, headers: &HeaderMap, is_head: bool) -
     }
 
     if let Err(e) = file.seek(SeekFrom::Start(start)).await {
-        return json_err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        return internal_err(e);
     }
     let stream = ReaderStream::with_capacity(file.take(len), 64 * 1024);
     builder

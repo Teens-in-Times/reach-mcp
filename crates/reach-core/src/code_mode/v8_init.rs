@@ -39,6 +39,14 @@ pub(crate) fn ensure_initialized() -> Result<(), String> {
     }
 }
 
+/// Returns whether V8 was configured with `--jitless` mode.
+pub(crate) fn is_jitless() -> bool {
+    match V8_INIT.get() {
+        Some(Ok(platform)) => platform._jit_mode == V8JitMode::Disabled,
+        _ => V8JitMode::from_env() == V8JitMode::Disabled,
+    }
+}
+
 fn init_once() -> Result<V8Platform, String> {
     v8::icu::set_common_data_78(deno_core_icudata::ICU_DATA)
         .map_err(|code| format!("failed to initialize V8 ICU data: {code}"))?;

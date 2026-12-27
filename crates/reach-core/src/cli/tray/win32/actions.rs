@@ -6,15 +6,16 @@ use super::super::state::{
     probe_tray_snapshot,
 };
 use super::{
-    CREATE_NO_WINDOW, MAX_PENDING_BALLOONS, TRAY_ICON_ID, WM_TRAY_ICON, WM_TRAY_NOTIFY,
-    WM_TRAY_REFRESH, icon_menu,
+    MAX_PENDING_BALLOONS, TRAY_ICON_ID, WM_TRAY_ICON, WM_TRAY_NOTIFY, WM_TRAY_REFRESH, icon_menu,
 };
 use crate::cli::{args::load_and_validate_config, status::cmd_ui};
 use anyhow::{Context, ensure};
-use reach_core::ReachHome;
+use reach_core::{
+    ReachHome,
+    ops::connect_bridge::{format_cmd_output_detail, hidden_cmd, windows_explorer_exe},
+};
 use std::{
     collections::VecDeque,
-    os::windows::process::CommandExt,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -234,18 +235,14 @@ impl TrayContext {
             }
             let exe = std::env::current_exe();
             let result = exe.map_err(anyhow::Error::from).and_then(|bin| {
-                let mut cmd = std::process::Command::new(bin);
+                let mut cmd = hidden_cmd(&bin);
                 cmd.arg("--home").arg(home.root());
                 if let Some(cfg_path) = &config_override {
                     cmd.arg("--config").arg(cfg_path);
                 }
-                cmd.arg(subcmd).creation_flags(CREATE_NO_WINDOW);
+                cmd.arg(subcmd);
                 let out = cmd.output().context("failed to execute reach subcommand")?;
-                ensure!(
-                    out.status.success(),
-                    "{}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
+                ensure!(out.status.success(), "{}", format_cmd_output_detail(&out));
                 Ok(())
             });
             if closing.load(Ordering::Acquire) {
@@ -283,7 +280,8 @@ impl TrayContext {
     }
 
     fn open_home_dir(&self) {
-        let mut cmd = std::process::Command::new("explorer.exe");
+        // explorer.exe lives in %SystemRoot% (not System32) and must NOT use CREATE_NO_WINDOW.
+        let mut cmd = std::process::Command::new(windows_explorer_exe());
         cmd.arg(self.home.root());
         if let Err(err) = cmd.spawn() {
             self.queue_balloon("Reach 数据目录".to_owned(), format!("无法打开目录: {err}"));

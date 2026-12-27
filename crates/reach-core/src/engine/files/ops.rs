@@ -167,33 +167,14 @@ impl Context<'_> {
         let principal = self.principal.clone();
         let default_cwd = self.default_cwd.map(Path::to_path_buf);
         let cancel = self.cancel.clone();
-        let can_read = principal.allows("Read");
-        let res = blocking(move || {
+        blocking(move || {
             let _gate = gate;
             if is_cancel_set(&cancel) {
                 return Err(cancelled_failure());
             }
             delete_empty_dir_blocking(&config, &base_policy, &principal, default_cwd.as_deref(), a)
         })
-        .await;
-        if !can_read {
-            return res.map_err(|err| {
-                if matches!(err.code, Code::NotFound | Code::Conflict)
-                    || (err.code == Code::PermissionDenied
-                        && (err.message.contains("symlink or reparse point")
-                            || err.message.contains("symbolic link or directory junction")))
-                {
-                    Failure::new(
-                        Code::Conflict,
-                        "Delete operation could not be completed",
-                        "Read permission is required to inspect target directory state.",
-                    )
-                } else {
-                    err
-                }
-            });
-        }
-        res
+        .await
     }
 }
 

@@ -1,7 +1,5 @@
 // Authenticated Admin API client with session/CSRF headers and restart health polling.
-import { store } from "./state.js";
-
-const SESSION_KEY = "reach_admin_session";
+import { SESSION_KEY, clearClientSession, store } from "./state.js";
 
 export function loadStoredSession(storage = globalThis.sessionStorage) {
   try {
@@ -77,11 +75,7 @@ export async function logoutSession(fetchFn = globalThis.fetch) {
   try {
     await apiRequest("/api/logout", { method: "POST", body: {} }, fetchFn);
   } finally {
-    saveStoredSession("");
-    store.csrf = "";
-    store.state = null;
-    store.recentChanges = [];
-    store.rollbackInFlight = false;
+    clearClientSession(globalThis.sessionStorage, { bumpEpoch: false });
   }
 }
 

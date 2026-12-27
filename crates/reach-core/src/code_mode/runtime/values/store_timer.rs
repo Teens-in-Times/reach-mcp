@@ -11,6 +11,10 @@ pub(in crate::code_mode::runtime) fn read_store_key(
     val: v8::Local<'_, v8::Value>,
     fn_name: &str,
 ) -> StoreKey {
+    if val.is_null_or_undefined() {
+        throw_error(scope, &format!("{fn_name}() key must be a string"));
+        return StoreKey::Failed;
+    }
     tc!(tc = scope);
     let Some(key_v8) = val.to_string(&tc) else {
         if tc.has_caught() || tc.has_terminated() {

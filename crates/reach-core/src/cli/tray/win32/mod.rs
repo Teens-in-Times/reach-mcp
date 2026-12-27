@@ -15,7 +15,6 @@ pub(crate) use runtime::{run_tray_foreground, signal_tray_exit_windows};
 use std::{ffi::OsStr, os::windows::ffi::OsStrExt, time::Duration};
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_APP;
 
-pub(super) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub(super) const TRAY_ICON_ID: u32 = 1;
 pub(super) const WM_TRAY_REFRESH: u32 = WM_APP + 1;
 pub(super) const WM_TRAY_ICON: u32 = WM_APP + 2;

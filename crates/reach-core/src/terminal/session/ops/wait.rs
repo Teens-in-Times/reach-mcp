@@ -172,8 +172,11 @@ impl WaitClock {
         // Case 2: Pipe/PTY output hit EOF while child-waiter thread is still flipping
         // `state` from active -> Exited -> allow up to 150ms grace (bounded by caller's
         // `wait_ms` deadline) so a single `proc_read` observes `exited` + `exit_code`.
-        let waiting_for_exit_state =
-            output_closed && state.active() && !changed && self.deadline > now_inst;
+        let waiting_for_exit_state = output_closed
+            && state.active()
+            && !wait_for_hit
+            && (!changed || has_wait_for)
+            && self.deadline > now_inst;
         let done_output = output_closed && !waiting_for_exit_state;
         let mut effective_deadline = if !state.active() && !output_closed && !changed {
             *self
@@ -696,7 +699,7 @@ mod tests {
 
         // Simulate proc_send(view: "both", wait_for: "DONE") timeout rollback:
         // wait_cursor_end = 11 - (4 - 1) = 8, while stream.next_cursor is still 11.
-        advance_wait_progress(&s, 8, Some(&sc), Some(&st), true);
+        advance_wait_progress(&s, 8, Some(u64::MAX), Some(&sc), Some(&st), true);
         assert_eq!(
             s.last_wait_cursor.load(Ordering::Acquire),
             8,
@@ -724,6 +727,265 @@ mod tests {
                 .screen
                 .as_ref()
                 .is_some_and(|sc| sc.lines.iter().any(|l| l.contains("DONE")))
+        );
+    }
+
+    fn make_non_pty_session(root: &std::path::Path) -> (Uuid, Arc<Session>) {
+        let id = Uuid::new_v4();
+        let ts = now();
+        let record = Record {
+            terminal_id: id,
+            pty: false,
+            owner: "alice".into(),
+            cwd: root.to_path_buf(),
+            program: "test".into(),
+            pid: None,
+            state: State::Running,
+            rows: 24,
+            cols: 80,
+            created_ms: ts,
+            last_client_ms: ts,
+            ended_ms: None,
+            exit_code: None,
+            output_closed: false,
+            output_expired: false,
+            error: None,
+            fingerprint: format!("fp-{id}"),
+            close_reason: None,
+            caller_id: false,
+            screen: None,
+            stream: None,
+        };
+        let s = Session::new(root.to_path_buf(), record, Some(Output::new(24, 80, 4096)));
+        (id, s)
+    }
+
+    #[tokio::test]
+    async fn non_pty_wait_for_timeout_does_not_replay_tail_on_plain_wait() {
+        let d = tempfile::tempdir().unwrap();
+        let mgr = Terminals::open(d.path()).unwrap();
+        let (id, s) = make_non_pty_session(d.path());
+        rwlock_write_or_recover(&mgr.sessions).insert(id, s.clone());
+        let proc_id = crate::types::format_proc_id(id);
+
+        // Step 1: emit "hello DO" and time out waiting for "DONE".
+        {
+            let mut o = lock_or_recover(&s.output);
+            o.as_mut().unwrap().push(b"hello DO");
+        }
+        let t1 = mgr
+            .wait_proc_cancellable_with_match(
+                "alice",
+                &proc_id,
+                Some(250),
+                None,
+                Some("DONE".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            t1.stream.as_ref().and_then(|st| st.text.as_deref()),
+            Some("hello DO")
+        );
+        assert_eq!(s.last_wait_cursor.load(Ordering::Acquire), 8);
+        assert_eq!(s.last_wait_scan_cursor.load(Ordering::Acquire), 5);
+
+        // Step 2: plain Wait({}) must NOT replay "DO".
+        let t2 = mgr
+            .wait_proc_cancellable("alice", &proc_id, Some(0), None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            t2.stream.as_ref().and_then(|st| st.text.as_deref()),
+            Some("")
+        );
+        assert_eq!(s.last_wait_cursor.load(Ordering::Acquire), 8);
+        assert_eq!(s.last_wait_scan_cursor.load(Ordering::Acquire), 5);
+
+        // Step 3: emit "NE\n" and Wait(wait_for: "DONE") receives "NE\n" and matches "DONE".
+        {
+            let mut o = lock_or_recover(&s.output);
+            o.as_mut().unwrap().push(b"NE\n");
+        }
+        let t3 = mgr
+            .wait_proc_cancellable_with_match(
+                "alice",
+                &proc_id,
+                Some(1000),
+                None,
+                Some("DONE".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            t3.stream.as_ref().and_then(|st| st.text.as_deref()),
+            Some("NE\n")
+        );
+        assert_eq!(t3.end_cursor, 11);
+        assert_eq!(s.last_wait_cursor.load(Ordering::Acquire), 11);
+        assert_eq!(s.last_wait_scan_cursor.load(Ordering::Acquire), u64::MAX);
+    }
+
+    #[test]
+    fn wait_clock_keeps_exit_grace_when_wait_for_unmatched_on_eof() {
+        let now_inst = tokio::time::Instant::now();
+        let mut clock = WaitClock::new(now_inst + Duration::from_secs(5));
+        let (eff, should_return) = clock.evaluate(WaitTick {
+            state: State::Running,
+            output_closed: true,
+            changed: true,
+            wait_for_hit: false,
+            has_wait_for: true,
+            settle_ms: 0,
+            cur_end: 10,
+            now_inst,
+            ct_cancelled: false,
+        });
+        assert!(!should_return);
+        assert_eq!(eff, now_inst + Duration::from_millis(150));
+    }
+
+    #[test]
+    fn wait_clock_drain_deadline_grants_at_least_500ms_after_exit() {
+        let now_inst = tokio::time::Instant::now();
+        let mut short_clock = WaitClock::new(now_inst + Duration::from_millis(50));
+        let (short_eff, short_ret) = short_clock.evaluate(WaitTick {
+            state: State::Exited,
+            output_closed: false,
+            changed: false,
+            wait_for_hit: false,
+            has_wait_for: false,
+            settle_ms: 0,
+            cur_end: 0,
+            now_inst,
+            ct_cancelled: false,
+        });
+        assert!(!short_ret);
+        assert_eq!(short_eff, now_inst + Duration::from_millis(500));
+
+        let mut long_clock = WaitClock::new(now_inst + Duration::from_millis(2000));
+        let (long_eff, long_ret) = long_clock.evaluate(WaitTick {
+            state: State::Exited,
+            output_closed: false,
+            changed: false,
+            wait_for_hit: false,
+            has_wait_for: false,
+            settle_ms: 0,
+            cur_end: 0,
+            now_inst,
+            ct_cancelled: false,
+        });
+        assert!(!long_ret);
+        assert_eq!(long_eff, now_inst + Duration::from_millis(2000));
+    }
+
+    #[tokio::test]
+    async fn non_pty_plain_wait_advancing_cursor_clears_stale_scan_rollback() {
+        let d = tempfile::tempdir().unwrap();
+        let mgr = Terminals::open(d.path()).unwrap();
+        let (id, s) = make_non_pty_session(d.path());
+        rwlock_write_or_recover(&mgr.sessions).insert(id, s.clone());
+        let proc_id = crate::types::format_proc_id(id);
+
+        // Step 1: emit "hello DO" and time out waiting for "DONE" -> scan_cursor = 5.
+        {
+            let mut o = lock_or_recover(&s.output);
+            o.as_mut().unwrap().push(b"hello DO");
+        }
+        let _ = mgr
+            .wait_proc_cancellable_with_match(
+                "alice",
+                &proc_id,
+                Some(50),
+                None,
+                Some("DONE".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(s.last_wait_scan_cursor.load(Ordering::Acquire), 5);
+
+        // Step 2: emit "NE_old\n" and consume it via plain Wait({}) -> must clear stale scan cursor.
+        {
+            let mut o = lock_or_recover(&s.output);
+            o.as_mut().unwrap().push(b"NE_old\n");
+        }
+        let plain = mgr
+            .wait_proc_cancellable("alice", &proc_id, Some(0), None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            plain.stream.as_ref().and_then(|st| st.text.as_deref()),
+            Some("NE_old\n")
+        );
+        assert_eq!(s.last_wait_cursor.load(Ordering::Acquire), 15);
+        assert_eq!(s.last_wait_scan_cursor.load(Ordering::Acquire), u64::MAX);
+
+        // Step 3: a later Wait(wait_for: "DONE") must NOT false-match the already-delivered "DONE".
+        let late = mgr
+            .wait_proc_cancellable_with_match(
+                "alice",
+                &proc_id,
+                Some(50),
+                None,
+                Some("DONE".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            late.stream.as_ref().and_then(|st| st.text.as_deref()),
+            Some("")
+        );
+        assert_eq!(s.last_wait_scan_cursor.load(Ordering::Acquire), 12);
+    }
+
+    #[tokio::test]
+    async fn non_pty_short_wait_for_clamps_longer_previous_scan_rollback() {
+        let d = tempfile::tempdir().unwrap();
+        let mgr = Terminals::open(d.path()).unwrap();
+        let (id, s) = make_non_pty_session(d.path());
+        rwlock_write_or_recover(&mgr.sessions).insert(id, s.clone());
+        let proc_id = crate::types::format_proc_id(id);
+
+        // Emit "OK_padding_12345" (len 16); time out waiting for a 16-byte marker -> scan_cursor = 1.
+        {
+            let mut o = lock_or_recover(&s.output);
+            o.as_mut().unwrap().push(b"OK_padding_12345");
+        }
+        let _ = mgr
+            .wait_proc_cancellable_with_match(
+                "alice",
+                &proc_id,
+                Some(50),
+                None,
+                Some("LONG_MARKER_1234".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(s.last_wait_cursor.load(Ordering::Acquire), 16);
+        assert_eq!(s.last_wait_scan_cursor.load(Ordering::Acquire), 1);
+
+        // Subsequent short Wait(wait_for: "OK") must clamp scan_start to 15 (16 - 1),
+        // not scan back to byte 1 and false-match the old "OK".
+        let started = std::time::Instant::now();
+        let _ = mgr
+            .wait_proc_cancellable_with_match(
+                "alice",
+                &proc_id,
+                Some(80),
+                None,
+                Some("OK".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(40),
+            "short wait_for must not immediately false-match already-delivered 'OK'"
         );
     }
 }

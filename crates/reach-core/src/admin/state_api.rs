@@ -1,5 +1,5 @@
 //! Admin state inspection, health probe, and task/terminal lifecycle routes.
-use super::{Admin, ApiResult, audit, connect_status, fail, internal};
+use super::{Admin, ApiResult, audit, connect_status, fail, fail_from, internal};
 use crate::ops::connect_bridge;
 use axum::{
     Json,
@@ -134,14 +134,7 @@ pub(super) async fn close_terminal(
     State(admin): State<Admin>,
     Path(id): Path<String>,
 ) -> ApiResult {
-    let id = admin.hand.terminals.resolve_admin(&id).map_err(|e| {
-        let status = if e.code == crate::error::Code::NotFound {
-            StatusCode::NOT_FOUND
-        } else {
-            StatusCode::BAD_REQUEST
-        };
-        fail(status, &e.message)
-    })?;
+    let id = admin.hand.terminals.resolve_admin(&id).map_err(fail_from)?;
     let terminals = admin.hand.terminals.clone();
     let rec = tokio::task::spawn_blocking(move || terminals.admin_close(id))
         .await

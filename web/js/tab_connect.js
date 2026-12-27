@@ -5,7 +5,7 @@ import {
   removeEndpointFromConfig,
   upsertEndpointInConfig,
 } from "./connect_editor.js";
-import { $, button, confirmAction, copyText, el, emptyBox, pill, pillDot, sectionCard, showToast } from "./dom.js";
+import { $, button, confirmAction, copyText, dataTable, el, emptyBox, pill, pillDot, sectionCard, segBar, showToast } from "./dom.js";
 import { store } from "./state.js";
 
 export { defaultEndpointTemplate, removeEndpointFromConfig, upsertEndpointInConfig };
@@ -51,36 +51,20 @@ function renderStatusTable(snap) {
   if (!snap || !Array.isArray(snap.endpoints) || snap.endpoints.length === 0) {
     return emptyBox("当前没有活跃的连接器端点快照。");
   }
-  const tbody = el("tbody");
-  for (const ep of snap.endpoints) {
+  const rows = snap.endpoints.map((ep) => {
     const tone = stateTone(ep.state);
-    tbody.append(
-      el(
-        "tr",
-        {},
-        el("td", {}, el("strong", {}, ep.name || "--")),
-        el("td", {}, pill((ep.kind || "--").toUpperCase(), kindTone(ep.kind))),
-        el("td", {}, pillDot(ep.state || "--", tone, tone === "ok")),
-        el("td", {}, el("code", "small", ep.detail || snap.target || "--")),
-        el("td", "num", String(ep.reconnects ?? 0)),
-        el("td", {}, snap.stale ? pill(`过期 ${snap.age_secs}s`, "warn") : pillDot("实时", "ok", false)),
-      ),
+    return el(
+      "tr",
+      {},
+      el("td", {}, el("strong", {}, ep.name || "--")),
+      el("td", {}, pill((ep.kind || "--").toUpperCase(), kindTone(ep.kind))),
+      el("td", {}, pillDot(ep.state || "--", tone, tone === "ok")),
+      el("td", {}, el("code", "small", ep.detail || snap.target || "--")),
+      el("td", "num", String(ep.reconnects ?? 0)),
+      el("td", {}, snap.stale ? pill(`过期 ${snap.age_secs}s`, "warn") : pillDot("实时", "ok", false)),
     );
-  }
-  return el(
-    "div",
-    "data-table-wrap",
-    el(
-      "table",
-      "data-table",
-      el(
-        "thead",
-        {},
-        el("tr", {}, el("th", {}, "名称"), el("th", {}, "协议"), el("th", {}, "状态"), el("th", {}, "地址 / 详情"), el("th", {}, "重连次数"), el("th", {}, "新鲜度")),
-      ),
-      tbody,
-    ),
-  );
+  });
+  return dataTable(["名称", "协议", "状态", "地址 / 详情", "重连次数", "新鲜度"], rows);
 }
 
 function buildKeygenSection(actions, binAvail) {
@@ -93,31 +77,26 @@ function buildKeygenSection(actions, binAvail) {
   const sanWrap = el("div", { class: "field", hidden: true }, el("label", { for: "keygen-san" }, "SAN 域名"), sanInput);
   const daysWrap = el("div", { class: "field", hidden: true }, el("label", { for: "keygen-days" }, "有效天数"), daysInput);
 
-  const segBtns = [
-    { id: "ed25519", label: "Ed25519 密钥对" },
-    { id: "self_signed", label: "Self-Signed X.509 证书" },
-  ].map((item) =>
-    el(
-      "button",
-      {
-        type: "button",
-        class: "seg-btn",
-        "aria-pressed": String(item.id === kind),
-        onClick: () => {
-          kind = item.id;
-          for (const b of segBtns) b.setAttribute("aria-pressed", String(b.textContent === item.label));
-          sanWrap.hidden = kind !== "self_signed";
-          daysWrap.hidden = kind !== "self_signed";
-        },
-      },
-      item.label,
-    ),
+  const kindBar = segBar(
+    [
+      { id: "ed25519", label: "Ed25519 密钥对" },
+      { id: "self_signed", label: "Self-Signed X.509 证书" },
+    ],
+    kind,
+    (next) => {
+      kind = next;
+      sanWrap.hidden = kind !== "self_signed";
+      daysWrap.hidden = kind !== "self_signed";
+    },
   );
 
   const runBtn = button(
     "生成密钥 / 证书",
     "primary",
     async () => {
+      if (runBtn.disabled) return;
+      runBtn.dataset.busy = "1";
+      runBtn.disabled = true;
       try {
         const body = { kind, name: nameInput.value.trim(), force: forceInput.checked };
         if (kind === "self_signed") {
@@ -143,6 +122,10 @@ function buildKeygenSection(actions, binAvail) {
         resultBox.hidden = false;
       } catch (err) {
         showToast(err.message || "生成失败", "err");
+      } finally {
+        delete runBtn.dataset.busy;
+        const liveAvail = runBtn.dataset.binAvail !== undefined ? runBtn.dataset.binAvail === "1" : Boolean(binAvail);
+        runBtn.disabled = !liveAvail;
       }
     },
     { id: "keygen-submit-btn", disabled: !binAvail, iconName: "shield" },
@@ -151,7 +134,7 @@ function buildKeygenSection(actions, binAvail) {
   return sectionCard(
     "密钥与自签名证书生成 (Keygen)",
     "密钥仅写入 <REACH_HOME>/keys/，HTTP 响应绝不回显私钥内容。",
-    [el("div", "seg-bar", ...segBtns)],
+    [kindBar],
     [
       el(
         "div",
@@ -267,7 +250,7 @@ export function renderConnectTab(actions = {}, { fromPoll = false } = {}) {
       el("div", "stack", ...epRows),
       el(
         "details",
-        "accordion",
+        { id: "connect-raw-details", class: "accordion" },
         el("summary", {}, "查看当前 connect.json 原始预览"),
         el(
           "div",
@@ -279,5 +262,21 @@ export function renderConnectTab(actions = {}, { fromPoll = false } = {}) {
     ],
   );
 
-  root.replaceChildren(statusCard, editorCard, buildKeygenSection(actions, binAvail));
+  if ($("connect-status-wrap") && $("connect-editor-wrap") && $("connect-keygen-wrap")) {
+    const prevOpen = Boolean($("connect-raw-details")?.open);
+    $("connect-status-wrap").replaceChildren(statusCard);
+    $("connect-editor-wrap").replaceChildren(editorCard);
+    if (prevOpen && $("connect-raw-details")) $("connect-raw-details").open = true;
+    const keygenBtn = $("keygen-submit-btn");
+    if (keygenBtn) {
+      keygenBtn.dataset.binAvail = binAvail ? "1" : "0";
+      if (keygenBtn.dataset.busy !== "1") keygenBtn.disabled = !binAvail;
+    }
+    return;
+  }
+  root.replaceChildren(
+    el("div", { id: "connect-status-wrap" }, statusCard),
+    el("div", { id: "connect-editor-wrap" }, editorCard),
+    el("div", { id: "connect-keygen-wrap" }, buildKeygenSection(actions, binAvail)),
+  );
 }

@@ -2,7 +2,6 @@ use super::super::{Hand, file_ops};
 use crate::{
     Config,
     auth::Principal,
-    changes,
     error::{Code, Failure, Result},
     operation::DeleteArgs,
     policy::{BasePolicy, Policy},
@@ -34,6 +33,31 @@ pub(super) fn delete_empty_dir_blocking(
     a: DeleteArgs,
 ) -> Result<MutationReply> {
     let can_read = principal.allows("Read");
+    let res = delete_empty_dir_inner(config, base_policy, principal, default_cwd, a, can_read);
+    if !can_read {
+        return res.map_err(|err| {
+            if matches!(err.code, Code::NotFound | Code::Conflict)
+                || (err.code == Code::PermissionDenied
+                    && (err.message.contains("symlink or reparse point")
+                        || err.message.contains("symbolic link or directory junction")))
+            {
+                write_only_delete_dir_failure()
+            } else {
+                err
+            }
+        });
+    }
+    res
+}
+
+fn delete_empty_dir_inner(
+    config: &Config,
+    base_policy: &BasePolicy,
+    principal: &Principal,
+    default_cwd: Option<&Path>,
+    a: DeleteArgs,
+    can_read: bool,
+) -> Result<MutationReply> {
     let policy = Policy::with_base(base_policy, config, principal)?;
     let cwd = Hand::resolve_cwd_blocking(
         config,
@@ -66,19 +90,12 @@ pub(super) fn delete_empty_dir_blocking(
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if a.if_exists {
-                let receipt = if can_read {
-                    changes::Receipt {
-                        preview: a.preview,
-                        success: true,
-                        crash_atomic: false,
-                        files: Vec::new(),
-                        error: None,
-                        not_found: true,
-                        cwd: Some(cwd),
-                    }
-                } else {
-                    super::scrub::redacted_delete_if_exists_receipt(&path, a.preview, Some(cwd))
-                };
+                let receipt = super::scrub::delete_if_exists_missing_receipt(
+                    &path,
+                    a.preview,
+                    Some(cwd),
+                    can_read,
+                );
                 return Ok(MutationReply::Preview(receipt));
             }
             if !can_read {
@@ -92,14 +109,7 @@ pub(super) fn delete_empty_dir_blocking(
         }
         Err(e) => return Err(e.into()),
     };
-    #[cfg(windows)]
-    let is_reparse_dir = {
-        use std::os::windows::fs::MetadataExt;
-        meta.is_dir() && (meta.file_attributes() & 0x0400 != 0)
-    };
-    #[cfg(not(windows))]
-    let is_reparse_dir = false;
-    if meta.file_type().is_symlink() || is_reparse_dir {
+    if crate::policy::is_symlink_or_reparse(&meta) {
         if !can_read {
             return Err(write_only_delete_dir_failure());
         }
@@ -139,9 +149,11 @@ pub(super) fn delete_empty_dir_blocking(
             }
         })?;
     }
-    Ok(MutationReply::Preview(
-        super::scrub::redacted_delete_if_exists_receipt(&path, a.preview, Some(cwd)),
-    ))
+    Ok(MutationReply::Preview(super::scrub::delete_noop_receipt(
+        &path,
+        a.preview,
+        Some(cwd),
+    )))
 }
 
 fn strip_trailing_dir_seps(path: &Path) -> PathBuf {

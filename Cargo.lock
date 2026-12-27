@@ -1632,6 +1632,8 @@ dependencies = [
  "getrandom 0.4.3",
  "globset",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "ignore",
  "image",
  "memchr",

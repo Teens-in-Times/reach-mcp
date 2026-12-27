@@ -251,32 +251,9 @@ fn run_init(home: &ReachHome, config_path: &PathBuf, kind: InitKind, force: bool
         );
     }
     let json = serde_json::to_string_pretty(&cfg)?;
-    let parent = config_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let tmp_path = parent.join(format!(".connect.json.tmp.{}", std::process::id()));
-    let _ = std::fs::remove_file(&tmp_path);
-    let write_res = (|| -> Result<()> {
-        use std::io::Write as _;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp_path)?;
-        f.write_all(format!("{json}\n").as_bytes())?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp_path, config_path)?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err).with_context(|| format!("failed to write {}", config_path.display()));
-    }
+    let payload = format!("{json}\n");
+    reach_connect::fs_util::write_file_atomic(config_path, payload.as_bytes(), true)
+        .with_context(|| format!("failed to write {}", config_path.display()))?;
     println!(
         "Initialized starter connect config at {}",
         config_path.display()

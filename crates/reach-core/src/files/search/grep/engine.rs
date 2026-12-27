@@ -210,11 +210,8 @@ pub(in crate::files::search) fn search_grep(
         common: WalkCommon {
             root: root.to_owned(),
             wire_cwd: WireCwd::new(cwd),
-            policy: policy.clone(),
-            no_denied,
             glob: spec.glob,
             max,
-            include_ignored,
             deadline: Instant::now() + WALK_DEADLINE,
             visited: AtomicUsize::new(0),
             skipped: AtomicUsize::new(0),

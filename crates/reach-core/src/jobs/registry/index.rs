@@ -190,5 +190,6 @@ pub(in crate::jobs) fn task(record: crate::jobs::record::Record) -> Arc<Task> {
         recovery_bytes: std::sync::atomic::AtomicU64::new(0),
         accounted: std::sync::atomic::AtomicBool::new(false),
         finished_seq: std::sync::atomic::AtomicU64::new(finished_seq),
+        needs_rewrite: std::sync::atomic::AtomicBool::new(false),
     })
 }
