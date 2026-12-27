@@ -879,6 +879,26 @@ async fn fuzz_proc_lifecycle_wait_cancel_and_encodings() {
                     "[seed=0x{seed:x}, iter={iter}] step={step} cumulative base64 stream missing {tok:?}: {last_decoded:?}"
                 );
             }
+            if !plain_accum.contains(&msg) {
+                let catchup = exec_json(
+                    &hand,
+                    &p,
+                    "ProcRead",
+                    json!({ "id": pid, "cursor": cursor, "wait_ms": 500 }),
+                )
+                .await
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "[seed=0x{seed:x}, iter={iter}] step={step} catchup ProcRead(text) failed: {e}"
+                    )
+                });
+                if let Some(txt) = catchup["stream"]["text"].as_str() {
+                    plain_accum.push_str(txt);
+                }
+                if let Some(next_c) = catchup["stream"]["next_cursor"].as_u64() {
+                    cursor = cursor.max(next_c);
+                }
+            }
             assert!(
                 plain_accum.contains(&msg),
                 "[seed=0x{seed:x}, iter={iter}] step={step} plaintext stream missing echoed {msg:?}: {plain_accum:?}"
