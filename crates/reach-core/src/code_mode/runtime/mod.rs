@@ -85,9 +85,20 @@ pub(super) struct RuntimeState {
     pending_timeouts: HashMap<u64, v8::Global<v8::Function>>,
     oom_flag: Arc<AtomicBool>,
     unhandled_rejections: UnhandledRejections,
+    promise_rejection_id_key: v8::Global<v8::Private>,
+    next_promise_rejection_id: u64,
 }
 
 impl RuntimeState {
+    fn alloc_promise_rejection_id(&mut self) -> u64 {
+        let id = self.next_promise_rejection_id;
+        // Reserve 0..=u32::MAX for `identity_hash` fallback keys.
+        self.next_promise_rejection_id = self
+            .next_promise_rejection_id
+            .wrapping_add(1)
+            .max((u32::MAX as u64) + 1);
+        id
+    }
     fn pop_due_timer(&mut self) -> Option<u64> {
         let pending = &self.pending_timeouts;
         self.host
@@ -287,6 +298,10 @@ pub(crate) fn run_warm_isolate(
     let clean = {
         let iso = guarded.isolate.as_mut().expect("isolate");
         v8::scope!(let scope, iso);
+        let promise_rejection_id_key = {
+            let key = v8::Private::new(scope, None);
+            v8::Global::new(scope, key)
+        };
         let context = v8::Context::new(scope, Default::default());
         let scope = &mut v8::ContextScope::new(scope, context);
 
@@ -310,6 +325,8 @@ pub(crate) fn run_warm_isolate(
             pending_timeouts: HashMap::new(),
             oom_flag: Arc::clone(&oom_flag),
             unhandled_rejections: UnhandledRejections::default(),
+            promise_rejection_id_key,
+            next_promise_rejection_id: (u32::MAX as u64) + 1,
         });
         if let Err(err) = install_cell_wrappers(scope, hooks, &spec.inputs, spec.tool_surface) {
             send_result(scope, Some(err));

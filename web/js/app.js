@@ -82,6 +82,13 @@ function setWorkspaceVisible(visible, lockedMsg = "") {
   if (!visible && lockedMsg && $("login-message")) $("login-message").textContent = lockedMsg;
 }
 
+function handleAuthError(err, fallbackMsg, silent = false) {
+  if (err?.status === 401) {
+    store.authEpoch += 1; saveStoredSession(""); store.csrf = ""; store.recentChanges = []; store.rollbackInFlight = false;
+    setWorkspaceVisible(false, "登录已过期，请在本机重新运行 reach ui 获取新链接。");
+  } else if (!silent) showToast(err?.message || fallbackMsg, "err");
+}
+
 export async function loadState({ fromPoll = false, fetchFn = globalThis.fetch } = {}) {
   const epoch = store.authEpoch;
   try {
@@ -99,40 +106,40 @@ export async function loadState({ fromPoll = false, fetchFn = globalThis.fetch }
     }
     if (fromPoll && store.activeTab === "settings") void loadMetrics({ silent: true, fromPoll: true });
   } catch (err) {
-    if (epoch !== store.authEpoch) return;
-    if (err.status === 401) {
-      store.authEpoch += 1; saveStoredSession(""); store.csrf = ""; store.recentChanges = []; store.rollbackInFlight = false;
-      setWorkspaceVisible(false, "登录已过期，请在本机重新运行 reach ui 获取新链接。");
-    } else if (!fromPoll) {
-      showToast(err.message || "加载运行状态失败", "err");
-    }
+    if (epoch === store.authEpoch) handleAuthError(err, "加载运行状态失败", fromPoll);
   }
 }
 
 async function loadConfigData() {
-  try { store.configData = await apiRequest("/api/config"); if (store.activeTab === "settings") renderActiveTab(); }
-  catch (err) { showToast(err.message || "读取 config.json 失败", "err"); }
+  const epoch = store.authEpoch;
+  try { const data = await apiRequest("/api/config"); if (epoch === store.authEpoch) { store.configData = data; if (store.activeTab === "settings") renderActiveTab(); } }
+  catch (err) { if (epoch === store.authEpoch) handleAuthError(err, "读取 config.json 失败"); }
 }
 
 async function loadConnectData() {
-  try { store.connectData = await apiRequest("/api/connect/config"); if (store.activeTab === "connect" || store.activeTab === "overview") renderActiveTab(); }
-  catch (err) { showToast(err.message || "读取 connect 状态失败", "err"); }
+  const epoch = store.authEpoch;
+  try { const data = await apiRequest("/api/connect/config"); if (epoch === store.authEpoch) { store.connectData = data; if (store.activeTab === "connect" || store.activeTab === "overview") renderActiveTab(); } }
+  catch (err) { if (epoch === store.authEpoch) handleAuthError(err, "读取 connect 状态失败"); }
 }
 
 async function loadMetrics({ silent = false, fromPoll = false } = {}) {
-  try { store.metrics = await apiRequest("/api/metrics"); if (store.activeTab === "settings") renderActiveTab({ fromPoll }); }
-  catch (err) { if (!silent) showToast(err.message || "读取指标失败", "err"); }
+  const epoch = store.authEpoch;
+  try { const data = await apiRequest("/api/metrics"); if (epoch === store.authEpoch) { store.metrics = data; if (store.activeTab === "settings") renderActiveTab({ fromPoll }); } }
+  catch (err) { if (epoch === store.authEpoch) handleAuthError(err, "读取指标失败", silent); }
 }
 
+let logsSeq = 0;
 async function loadLogs({ silent = false, fromPoll = false } = {}) {
+  const epoch = store.authEpoch, seq = ++logsSeq;
   const { target, lines, q } = store.logs;
   const params = new URLSearchParams({ lines: String(lines || 200) });
   if (q && q.trim()) params.set("q", q.trim());
   try {
     const res = await apiRequest(`/api/logs/${encodeURIComponent(target)}?${params.toString()}`);
+    if (epoch !== store.authEpoch || seq !== logsSeq) return;
     store.logs.entries = Array.isArray(res.lines) ? res.lines : [];
     if (store.activeTab === "runtime") renderActiveTab({ fromPoll });
-  } catch (err) { if (!silent) showToast(err.message || "读取日志失败", "err"); }
+  } catch (err) { if (epoch === store.authEpoch && seq === logsSeq) handleAuthError(err, "读取日志失败", silent); }
 }
 
 let recentSeq = 0;

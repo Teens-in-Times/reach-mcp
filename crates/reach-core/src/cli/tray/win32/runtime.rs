@@ -129,15 +129,20 @@ pub(crate) fn run_tray_foreground(
 
     let snapshot = Arc::new(Mutex::new(initial_snap));
     let closing = Arc::new(AtomicBool::new(false));
+    let hwnd_slot = Arc::new(Mutex::new(Some(hwnd as usize)));
+    let worker_handles = Arc::new(Mutex::new(Vec::new()));
     let ctx = Box::new(TrayContext {
         home: home.clone(),
         config_override: config_override.clone(),
         icon: icon_guard.handle,
         taskbar_created_msg,
+        hwnd: Arc::clone(&hwnd_slot),
         snapshot: Arc::clone(&snapshot),
         busy: Arc::new(AtomicBool::new(false)),
+        status_busy: Arc::new(AtomicBool::new(false)),
         closing: Arc::clone(&closing),
         pending_balloon: Arc::new(Mutex::new(VecDeque::new())),
+        worker_handles: Arc::clone(&worker_handles),
     });
     let ctx_raw = Box::into_raw(ctx);
     unsafe {
@@ -150,14 +155,14 @@ pub(crate) fn run_tray_foreground(
     let poller_home = home.clone();
     let poller_cfg = config_override;
     let poller_snap = Arc::clone(&snapshot);
-    let hwnd_raw = hwnd as usize;
+    let poller_hwnd = Arc::clone(&hwnd_slot);
     let poller = std::thread::spawn(move || {
         while !poller_stop.load(Ordering::Acquire) {
-            for _ in 0..40 {
+            for _ in 0..200 {
                 if poller_stop.load(Ordering::Acquire) {
                     return;
                 }
-                std::thread::sleep(POLL_INTERVAL / 40);
+                std::thread::sleep(POLL_INTERVAL / 200);
             }
             let cfg = load_and_validate_config(Some(poller_home.root()), poller_cfg.as_deref())
                 .ok()
@@ -166,9 +171,12 @@ pub(crate) fn run_tray_foreground(
             if let Ok(mut g) = poller_snap.lock() {
                 *g = snap;
             }
-            if !poller_stop.load(Ordering::Acquire) {
+            if !poller_stop.load(Ordering::Acquire)
+                && let Ok(guard) = poller_hwnd.lock()
+                && let Some(raw) = *guard
+            {
                 unsafe {
-                    PostMessageW(hwnd_raw as HWND, WM_TRAY_REFRESH, 0, 0);
+                    PostMessageW(raw as HWND, WM_TRAY_REFRESH, 0, 0);
                 }
             }
         }
@@ -183,10 +191,60 @@ pub(crate) fn run_tray_foreground(
     }
 
     stop_poller.store(true, Ordering::Release);
-    let _ = poller.join();
+    if let Ok(mut guard) = hwnd_slot.lock() {
+        *guard = None;
+    }
+    // Wait only a short bounded grace period so in-flight `reach restart`/`down` workers
+    // cannot keep the tray `reach.exe` alive for 10+ seconds and block `reach upgrade` rename.
+    // All background threads only hold owned clones and `Arc`s (never `ctx_raw`), so detaching
+    // slow workers on process exit is safe.
+    let mut handles = vec![poller];
+    if let Ok(mut workers) = worker_handles.lock() {
+        handles.extend(workers.drain(..));
+    }
+    join_handles_bounded(handles, Duration::from_millis(500));
     unsafe {
         let _ = Box::from_raw(ctx_raw);
     }
     let _ = open_browser; // ensure unused warning cannot trigger if refactored
     Ok(())
+}
+
+fn join_handles_bounded(mut handles: Vec<std::thread::JoinHandle<()>>, timeout: Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let mut remaining = Vec::new();
+        for handle in handles {
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                remaining.push(handle);
+            }
+        }
+        if remaining.is_empty() || std::time::Instant::now() >= deadline {
+            break;
+        }
+        handles = remaining;
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_handles_bounded_detaches_slow_workers_within_timeout() {
+        let fast = std::thread::spawn(|| {});
+        let slow = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(3));
+        });
+        let start = std::time::Instant::now();
+        join_handles_bounded(vec![fast, slow], Duration::from_millis(120));
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "bounded join must not wait for 3s worker, elapsed={elapsed:?}"
+        );
+    }
 }

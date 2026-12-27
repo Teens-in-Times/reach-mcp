@@ -49,7 +49,7 @@ const O_NOFOLLOW: i32 = {
         any(target_arch = "aarch64", target_arch = "arm")
     ))]
     {
-        0x10000
+        0x8000
     }
     #[cfg(all(
         any(target_os = "linux", target_os = "android"),
@@ -220,6 +220,14 @@ pub(in crate::http) async fn handle_put_file(
         return json_err(
             StatusCode::FORBIDDEN,
             "Write scope is required for PUT /files",
+        );
+    }
+    if headers.contains_key(header::IF_MATCH) && !principal.allows("Read") {
+        hand.audit
+            .try_record(&principal, "TransferWrite", started, false);
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "Read scope is required to use If-Match on PUT /files",
         );
     }
     let if_match = match parse_if_match(&headers) {
@@ -439,6 +447,14 @@ pub(in crate::http) async fn handle_put_file(
             "Write scope is no longer permitted for PUT /files",
         );
     }
+    if if_match.is_some() && !fresh_principal.allows("Read") {
+        hand.audit
+            .try_record(&fresh_principal, "TransferWrite", started, false);
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "Read scope is no longer permitted to use If-Match on PUT /files",
+        );
+    }
     let base_policy_c = hand.base_policy.clone();
     let config_c = hand.config.clone();
     let fresh_principal_c = fresh_principal.clone();
@@ -466,6 +482,12 @@ pub(in crate::http) async fn handle_put_file(
             )));
         }
         if let Some(ref cond) = if_match_c {
+            if !fresh_principal_c.allows("Read") {
+                return Err(Box::new(json_err(
+                    StatusCode::FORBIDDEN,
+                    "Read scope is no longer permitted to use If-Match on PUT /files",
+                )));
+            }
             check_if_match_against_disk(cond, &target)?;
         }
         Ok::<_, Box<Response>>(target)

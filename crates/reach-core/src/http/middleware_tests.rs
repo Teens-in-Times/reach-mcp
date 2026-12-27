@@ -128,3 +128,23 @@ fn request_max_output_tokens_header_query_and_credential_cap() {
     p.request_max_output_tokens = Some(1500);
     assert_eq!(p.effective_max_output_tokens(10_000), 1500);
 }
+
+#[test]
+fn transfer_limiter_is_decoupled_from_unauth_limiter() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = crate::ReachHome::new(tmp.path().to_path_buf());
+    let mut config = crate::Config::for_home(&home, tmp.path().to_path_buf());
+    config.advanced.requests_per_minute = 2;
+    let auth = Arc::new(CachedStore::new(tmp.path().join("creds.json")));
+    let guard = Guard::new(Arc::new(config), auth);
+    let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+
+    assert!(check_unauth_rate_limit(&guard, ip).is_none());
+    assert!(check_unauth_rate_limit(&guard, ip).is_none());
+    assert!(check_unauth_rate_limit(&guard, ip).is_some());
+
+    // Exhausting unauth_limiter must not throttle legitimate /transfer/{ticket} requests.
+    assert!(check_transfer_rate_limit(&guard, ip).is_none());
+    assert!(check_transfer_rate_limit(&guard, ip).is_none());
+    assert!(check_transfer_rate_limit(&guard, ip).is_some());
+}

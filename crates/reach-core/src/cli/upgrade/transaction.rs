@@ -11,8 +11,10 @@ use super::{
 use crate::cli::{lifecycle::cmd_down, tray::signal_tray_exit};
 use anyhow::{Context, Result, ensure};
 use reach_core::{Config, ReachHome};
+use sha2::{Digest, Sha256};
 use std::{
-    fs,
+    fs::{self, File},
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -139,6 +141,9 @@ where
     if let Some(err) = verify_err {
         let _ = stop_services();
         let failed_dir = install_dir.join(ROLLBACK_FAILED_DIR_NAME);
+        if failed_dir.exists() {
+            let _ = fs::remove_dir_all(&failed_dir);
+        }
         let _ = fs::create_dir_all(&failed_dir);
         let mut restore_failures = Vec::new();
         for rel in &installed {
@@ -195,12 +200,18 @@ where
         !meta.files.is_empty(),
         "Rollback metadata lists no files to restore"
     );
+    let mut safe_files = Vec::with_capacity(meta.files.len());
     for rel in &meta.files {
-        archive::sanitize_archive_rel_path(rel)?;
+        let clean = archive::sanitize_archive_rel_path(rel)?;
         ensure!(
-            rollback_dir.join(rel).is_file(),
+            rollback_dir.join(&clean).is_file(),
             "Rollback slot is missing backed-up file '{rel}'"
         );
+        safe_files.push(clean);
+    }
+    let mut safe_added = Vec::with_capacity(meta.added_files.len());
+    for rel in &meta.added_files {
+        safe_added.push(archive::sanitize_archive_rel_path(rel)?);
     }
 
     stop_services()?;
@@ -212,9 +223,9 @@ where
     fs::create_dir_all(&failed_dir)?;
 
     let mut moved_aside = Vec::new();
-    for rel in meta.files.iter().chain(meta.added_files.iter()) {
-        match move_aside_file(&install_dir.join(rel), &failed_dir, rel) {
-            Ok(true) => moved_aside.push(rel.clone()),
+    for clean_rel in safe_files.iter().chain(safe_added.iter()) {
+        match move_aside_file(&install_dir.join(clean_rel), &failed_dir, clean_rel) {
+            Ok(true) => moved_aside.push(clean_rel.clone()),
             Ok(false) => {}
             Err(e) => {
                 for m in &moved_aside {
@@ -225,9 +236,9 @@ where
         }
     }
     let mut restored = Vec::new();
-    for rel in &meta.files {
-        let src = rollback_dir.join(rel);
-        let dst = install_dir.join(rel);
+    for clean_rel in &safe_files {
+        let src = rollback_dir.join(clean_rel);
+        let dst = install_dir.join(clean_rel);
         if let Some(parent) = dst.parent()
             && let Err(e) = fs::create_dir_all(parent)
         {
@@ -250,12 +261,64 @@ where
                 format!("Failed to restore '{}' from rollback slot", dst.display())
             });
         }
-        restored.push(rel.clone());
+        restored.push(clean_rel.clone());
     }
     let _ = fs::remove_dir_all(&rollback_dir);
 
     post_restore(install_dir)?;
     Ok(meta)
+}
+
+fn copy_and_hash_to_staging(src: &Path, dst: &Path) -> Result<String> {
+    let mut input =
+        File::open(src).with_context(|| format!("Failed to open archive {}", src.display()))?;
+    let mut output = File::create(dst)
+        .with_context(|| format!("Failed to create staging archive {}", dst.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        output.write_all(&buf[..n])?;
+    }
+    output.flush()?;
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+/// Pick the staged filename for a local archive. If the original file name cannot be used as a
+/// single relative path (non-UTF-8 or invalid characters), fall back to a constant name that
+/// still preserves the archive extension, so `extract_release_archive` picks the right format.
+fn staged_archive_file_name(local_file: &Path) -> PathBuf {
+    if let Some(sanitized) = local_file
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|raw| archive::sanitize_archive_rel_path(raw).ok())
+        .filter(|p| p.components().count() == 1)
+    {
+        return sanitized;
+    }
+    let name = local_file
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if name.ends_with(".tar.gz") {
+        PathBuf::from("archive.tar.gz")
+    } else if name.ends_with(".tgz") {
+        PathBuf::from("archive.tgz")
+    } else if name.ends_with(".zip") {
+        PathBuf::from("archive.zip")
+    } else {
+        PathBuf::from("archive.bin")
+    }
 }
 
 pub(crate) fn cmd_upgrade(
@@ -276,8 +339,8 @@ pub(crate) fn cmd_upgrade(
             "Archive file not found: {}",
             local_file.display()
         );
-        if let Some(expected_sha) = &opts.sha256 {
-            archive::verify_file_sha256(&local_file, expected_sha)?;
+        let expected_sha = if let Some(sha) = opts.sha256 {
+            Some(sha)
         } else if let Some(parent) = local_file.parent() {
             let adjacent_sums = parent.join("SHA256SUMS.txt");
             if adjacent_sums.is_file() {
@@ -294,17 +357,40 @@ pub(crate) fn cmd_upgrade(
                             adjacent_sums.display()
                         )
                     })?;
-                archive::verify_file_sha256(&local_file, &expected)?;
+                Some(expected)
             } else {
-                eprintln!(
-                    "Warning: upgrading from local archive {} without SHA-256 verification (pass --sha256 or place SHA256SUMS.txt beside it).",
-                    local_file.display()
-                );
+                None
             }
+        } else {
+            None
+        };
+
+        let tmp = tempfile::Builder::new().prefix("reach-local-").tempdir()?;
+        let safe_name = staged_archive_file_name(&local_file);
+        let staged_archive = tmp.path().join(safe_name);
+        let actual_sha = copy_and_hash_to_staging(&local_file, &staged_archive)?;
+
+        if let Some(expected_raw) = expected_sha {
+            let expected = expected_raw.trim().to_ascii_lowercase();
+            ensure!(
+                expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
+                "Invalid expected SHA-256 digest: '{expected_raw}'"
+            );
+            ensure!(
+                actual_sha == expected,
+                "SHA-256 mismatch for {}: expected {expected}, got {actual_sha}",
+                local_file.display()
+            );
+        } else {
+            eprintln!(
+                "Warning: upgrading from local archive {} without SHA-256 verification (pass --sha256 or place SHA256SUMS.txt beside it).",
+                local_file.display()
+            );
         }
-        _download_guard = None;
+
+        _download_guard = Some(tmp);
         let label = opts.version.unwrap_or_else(|| "local-file".to_owned());
-        (local_file, label)
+        (staged_archive, label)
     } else {
         let tmp = tempfile::Builder::new().prefix("reach-dl-").tempdir()?;
         let dl = archive::download_and_verify_github_release(
@@ -318,6 +404,9 @@ pub(crate) fn cmd_upgrade(
         (path, tag)
     };
 
+    let config_path = config
+        .map(|c| c.config_file.as_path())
+        .filter(|p| !p.as_os_str().is_empty());
     let no_restart = opts.no_restart;
     let meta = execute_upgrade_transaction(
         &install_dir,
@@ -336,16 +425,19 @@ pub(crate) fn cmd_upgrade(
                 })?;
                 return Ok(());
             }
-            verify_and_restart_installed(dir, home, config)
+            verify_and_restart_installed(dir, home, config, config_path)
         },
         |dir| {
             if !no_restart {
                 let reach_bin = dir.join(archive::primary_bin_rel());
-                let _ = hidden_cmd(&reach_bin)
-                    .arg("--home")
-                    .arg(home.root())
-                    .arg("up")
-                    .output();
+                let mut up_cmd = hidden_cmd(&reach_bin);
+                up_cmd.arg("--home").arg(home.root());
+                if let Some(cfg_path) = config_path
+                    && cfg_path != home.config_file()
+                {
+                    up_cmd.arg("--config").arg(cfg_path);
+                }
+                let _ = up_cmd.arg("up").output();
             }
         },
     )?;
@@ -358,4 +450,33 @@ pub(crate) fn cmd_upgrade(
         install_dir.join(ROLLBACK_DIR_NAME).display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staged_archive_file_name_preserves_archive_extension_on_fallback() {
+        assert_eq!(
+            staged_archive_file_name(Path::new("reach-v1.2.3-windows-x86_64.tar.gz")),
+            PathBuf::from("reach-v1.2.3-windows-x86_64.tar.gz")
+        );
+        assert_eq!(
+            staged_archive_file_name(Path::new("bad\0name.tar.gz")),
+            PathBuf::from("archive.tar.gz")
+        );
+        assert_eq!(
+            staged_archive_file_name(Path::new("bad\0name.tgz")),
+            PathBuf::from("archive.tgz")
+        );
+        assert_eq!(
+            staged_archive_file_name(Path::new("bad\0name.zip")),
+            PathBuf::from("archive.zip")
+        );
+        assert_eq!(
+            staged_archive_file_name(Path::new("bad\0name.bin")),
+            PathBuf::from("archive.bin")
+        );
+    }
 }

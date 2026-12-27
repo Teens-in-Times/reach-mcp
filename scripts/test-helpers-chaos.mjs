@@ -100,7 +100,7 @@ function ctxMsg(seed, iter, extra = "") {
   return extra ? `${base} ${extra}` : base;
 }
 
-function createSandbox({ tools = {}, allTools = [] } = {}) {
+function createSandbox({ tools = {}, allTools = [], platform } = {}) {
   const emittedText = [];
   const emittedImages = [];
   const emittedContent = [];
@@ -122,6 +122,7 @@ function createSandbox({ tools = {}, allTools = [] } = {}) {
     ALL_TOOLS: allTools,
     setTimeout,
   };
+  if (platform !== undefined) contextObj.__reach_platform = platform;
 
   const context = vm.createContext(contextObj);
   const exports = vm.runInContext(HELPER_SOURCE, context, {
@@ -1408,6 +1409,7 @@ test("chaos: v0.4.4 stdlib UNC paths, URL/URLSearchParams, and FileEntry/ShellRe
       { name: "read", signature: "read(p)", description: "Read", read_only: true },
       { name: "shell", signature: "shell(c)", description: "Shell", read_only: false },
     ],
+    platform: "win32",
   });
   exports.wrapTools(["shell"]);
   context.load = () => '{"good":42}\n--- stderr ---\nnoise';

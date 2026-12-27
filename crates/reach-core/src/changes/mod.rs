@@ -20,7 +20,8 @@ pub(crate) use io::atomic_replace_existing;
 pub use io::bytes;
 use io::mutation_symlink_denied;
 pub(crate) use io::{
-    bytes_no_follow_leaf, create_temp_file, exclusive, exclusively_held, open_regular_read,
+    bytes_no_follow_leaf, create_temp_file, exclusive, exclusively_held,
+    is_symlink_or_reparse_open_error, open_regular_read,
 };
 
 #[cfg(all(test, unix))]

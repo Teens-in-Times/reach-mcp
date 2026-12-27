@@ -180,8 +180,7 @@ pub(super) fn apply_batch_line_range_edits(
     }
     let (line_spans, crlf_count, lf_count) = collect_raw_line_spans(body_str);
     let total = line_spans.len();
-    let eol = if crlf_count > lf_count { "\r\n" } else { "\n" };
-    let to_crlf = eol == "\r\n";
+    let default_crlf = crlf_count > lf_count;
 
     let mut prepared: Vec<(usize, usize, String)> = Vec::with_capacity(ranges.len());
     let mut result_len = 0usize;
@@ -201,7 +200,15 @@ pub(super) fn apply_batch_line_range_edits(
         let span_start = line_spans[s - 1].start;
         let span_end = line_spans[e - 1].end;
         let span_had_nl = line_spans[e - 1].has_nl;
-        let mut replacement = adapt_crlf(new_str, to_crlf).into_owned();
+        let use_crlf = if span_had_nl {
+            line_spans[e - 1].is_crlf
+        } else if line_spans[s - 1].has_nl {
+            line_spans[s - 1].is_crlf
+        } else {
+            default_crlf
+        };
+        let eol = if use_crlf { "\r\n" } else { "\n" };
+        let mut replacement = adapt_crlf(new_str, use_crlf).into_owned();
         if !replacement.is_empty() && span_had_nl && !replacement.ends_with('\n') {
             replacement.push_str(eol);
         }

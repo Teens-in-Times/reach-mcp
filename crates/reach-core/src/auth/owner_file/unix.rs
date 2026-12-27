@@ -12,7 +12,7 @@ const UNIX_OPEN_FLAGS: (i32, i32, i32) = {
         any(target_arch = "aarch64", target_arch = "arm")
     ))]
     {
-        (0x800, 0x10000, 40)
+        (0x800, 0x8000, 40)
     }
     #[cfg(all(
         any(target_os = "linux", target_os = "android"),
@@ -50,6 +50,56 @@ const UNIX_OPEN_FLAGS: (i32, i32, i32) = {
 const UNIX_O_NONBLOCK: i32 = UNIX_OPEN_FLAGS.0;
 const UNIX_O_NOFOLLOW: i32 = UNIX_OPEN_FLAGS.1;
 
+const UNIX_O_DIRECTORY: i32 = {
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "aarch64", target_arch = "arm")
+    ))]
+    {
+        0x4000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    {
+        0x10000
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        0x100000
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        0x20000
+    }
+    #[cfg(target_os = "openbsd")]
+    {
+        0x20000
+    }
+    #[cfg(target_os = "netbsd")]
+    {
+        0x200000
+    }
+    #[cfg(target_os = "dragonfly")]
+    {
+        0x08000000
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+};
+
 fn is_unix_eloop(err: &io::Error) -> bool {
     err.raw_os_error() == Some(UNIX_OPEN_FLAGS.2)
 }
@@ -83,13 +133,28 @@ pub(super) fn ensure_private_dir_unix(path: &Path) -> io::Result<()> {
             .create(path)?;
     }
     let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
+    if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "private directory path must not be a symlink",
+            "private directory path must be a non-symlink directory",
         ));
     }
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+    use std::os::unix::fs::MetadataExt as _;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    let flags = UNIX_O_DIRECTORY | UNIX_O_NOFOLLOW | UNIX_O_NONBLOCK;
+    if flags != 0 {
+        opts.custom_flags(flags);
+    }
+    let dir_file = opts.open(path).map_err(map_unix_open_err)?;
+    let fmeta = dir_file.metadata()?;
+    if !fmeta.is_dir() || fmeta.dev() != meta.dev() || fmeta.ino() != meta.ino() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "private directory changed during open (possible symlink swap)",
+        ));
+    }
+    dir_file.set_permissions(fs::Permissions::from_mode(0o700))
 }
 
 pub(super) fn create_owner_only_file_unix(path: &Path) -> io::Result<fs::File> {

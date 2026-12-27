@@ -4,7 +4,8 @@ mod owner_file;
 
 pub use file_stamp::CachedStore;
 pub use owner_file::{
-    acquire_file_lock, create_owner_only_file, ensure_private_dir, lock_path_for,
+    acquire_file_lock, acquire_file_lock_with_timeout, create_owner_only_file, ensure_private_dir,
+    lock_path_for, try_acquire_lock_file,
 };
 pub(crate) use owner_file::{create_owner_only_temp_file, open_append_private_file};
 

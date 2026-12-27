@@ -162,10 +162,16 @@ pub(super) fn install_service(home: &ReachHome, no_tray: bool) -> Result<()> {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(&plist_path, render_launchd_plist(&exe_str, &home_str))?;
-        let _ = std::process::Command::new("launchctl")
+        let status = std::process::Command::new("launchctl")
             .args(["load", "-w"])
             .arg(&plist_path)
-            .status();
+            .status()
+            .context("Failed to execute launchctl load")?;
+        anyhow::ensure!(
+            status.success(),
+            "launchctl load -w {} failed ({status})",
+            plist_path.display()
+        );
         println!("Installed LaunchAgent at {}", plist_path.display());
         Ok(())
     }
@@ -177,14 +183,54 @@ pub(super) fn install_service(home: &ReachHome, no_tray: bool) -> Result<()> {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(&unit_path, render_systemd_user_unit(&exe_str, &home_str))?;
-        let _ = std::process::Command::new("systemctl")
+        let reload = std::process::Command::new("systemctl")
             .args(["--user", "daemon-reload"])
-            .status();
-        let _ = std::process::Command::new("systemctl")
+            .status()
+            .context("Failed to execute systemctl --user daemon-reload")?;
+        anyhow::ensure!(
+            reload.success(),
+            "systemctl --user daemon-reload failed ({reload})"
+        );
+        let enable = std::process::Command::new("systemctl")
             .args(["--user", "enable", SYSTEMD_UNIT_NAME])
-            .status();
+            .status()
+            .context("Failed to execute systemctl --user enable")?;
+        anyhow::ensure!(
+            enable.success(),
+            "systemctl --user enable {SYSTEMD_UNIT_NAME} failed ({enable})"
+        );
         println!("Installed systemd user unit at {}", unit_path.display());
         Ok(())
+    }
+}
+
+fn format_cmd_output_detail(out: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    if !stderr.is_empty() {
+        return stderr;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn warn_best_effort_cmd(label: &str, res: std::io::Result<std::process::Output>) -> bool {
+    match res {
+        Ok(out) if out.status.success() => true,
+        Ok(out) => {
+            let detail = format_cmd_output_detail(&out);
+            if detail.is_empty() {
+                eprintln!("Warning: {label} exited with {}; continuing.", out.status);
+            } else {
+                eprintln!(
+                    "Warning: {label} exited with {} ({detail}); continuing.",
+                    out.status
+                );
+            }
+            false
+        }
+        Err(err) => {
+            eprintln!("Warning: failed to execute {label} ({err}); continuing.");
+            false
+        }
     }
 }
 
@@ -193,42 +239,89 @@ pub(super) fn uninstall_service(home: &ReachHome) -> Result<()> {
     signal_tray_exit(home);
     #[cfg(windows)]
     {
+        let mut removed = false;
         for task in [WINDOWS_CORE_TASK, WINDOWS_TRAY_TASK] {
             if windows_task_exists(task) {
-                let _ = crate::cli::serve::windows_system32_cmd("schtasks.exe")
+                let out = crate::cli::serve::windows_system32_cmd("schtasks.exe")
                     .args(["/Delete", "/TN", task, "/F"])
-                    .status();
+                    .output()
+                    .with_context(|| {
+                        format!("Failed to execute schtasks.exe /Delete for {task}")
+                    })?;
+                if !out.status.success() && windows_task_exists(task) {
+                    let detail = format_cmd_output_detail(&out);
+                    anyhow::bail!(
+                        "schtasks /Delete /TN {task} /F failed ({}){}",
+                        out.status,
+                        if detail.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {detail}")
+                        }
+                    );
+                }
+                removed = true;
             }
         }
-        println!("Removed Windows Task Scheduler tasks for Reach.");
+        if removed {
+            println!("Removed Windows Task Scheduler tasks for Reach.");
+        } else {
+            println!("Windows Task Scheduler tasks for Reach are not installed.");
+        }
         Ok(())
     }
     #[cfg(target_os = "macos")]
     {
         let plist_path = launchd_plist_path()?;
         if plist_path.is_file() {
-            let _ = std::process::Command::new("launchctl")
-                .args(["unload", "-w"])
-                .arg(&plist_path)
-                .status();
-            let _ = std::fs::remove_file(&plist_path);
+            let label = format!("launchctl unload -w {}", plist_path.display());
+            warn_best_effort_cmd(
+                &label,
+                std::process::Command::new("launchctl")
+                    .args(["unload", "-w"])
+                    .arg(&plist_path)
+                    .output(),
+            );
+            match std::fs::remove_file(&plist_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            println!("Removed LaunchAgent {LAUNCHD_LABEL}.");
+        } else {
+            println!("LaunchAgent {LAUNCHD_LABEL} is not installed.");
         }
-        println!("Removed LaunchAgent {LAUNCHD_LABEL}.");
         Ok(())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let unit_path = systemd_unit_path()?;
-        let _ = std::process::Command::new("systemctl")
-            .args(["--user", "disable", "--now", SYSTEMD_UNIT_NAME])
-            .status();
         if unit_path.is_file() {
-            let _ = std::fs::remove_file(&unit_path);
+            let disabled = warn_best_effort_cmd(
+                &format!("systemctl --user disable --now {SYSTEMD_UNIT_NAME}"),
+                std::process::Command::new("systemctl")
+                    .args(["--user", "disable", "--now", SYSTEMD_UNIT_NAME])
+                    .output(),
+            );
+            if !disabled && let Some(parent) = unit_path.parent() {
+                let wants_link = parent.join("default.target.wants").join(SYSTEMD_UNIT_NAME);
+                let _ = std::fs::remove_file(wants_link);
+            }
+            match std::fs::remove_file(&unit_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            warn_best_effort_cmd(
+                "systemctl --user daemon-reload",
+                std::process::Command::new("systemctl")
+                    .args(["--user", "daemon-reload"])
+                    .output(),
+            );
+            println!("Removed systemd user unit {SYSTEMD_UNIT_NAME}.");
+        } else {
+            println!("systemd user unit {SYSTEMD_UNIT_NAME} is not installed.");
         }
-        let _ = std::process::Command::new("systemctl")
-            .args(["--user", "daemon-reload"])
-            .status();
-        println!("Removed systemd user unit {SYSTEMD_UNIT_NAME}.");
         Ok(())
     }
 }
@@ -251,8 +344,9 @@ pub(super) fn start_service() -> Result<()> {
     {
         let status = std::process::Command::new("launchctl")
             .args(["start", LAUNCHD_LABEL])
-            .status()?;
-        anyhow::ensure!(status.success(), "launchctl start failed");
+            .status()
+            .context("Failed to execute launchctl start")?;
+        anyhow::ensure!(status.success(), "launchctl start failed ({status})");
         println!("Started LaunchAgent {LAUNCHD_LABEL}.");
         Ok(())
     }
@@ -260,8 +354,9 @@ pub(super) fn start_service() -> Result<()> {
     {
         let status = std::process::Command::new("systemctl")
             .args(["--user", "start", SYSTEMD_UNIT_NAME])
-            .status()?;
-        anyhow::ensure!(status.success(), "systemctl --user start failed");
+            .status()
+            .context("Failed to execute systemctl --user start")?;
+        anyhow::ensure!(status.success(), "systemctl --user start failed ({status})");
         println!("Started systemd user unit {SYSTEMD_UNIT_NAME}.");
         Ok(())
     }
@@ -274,27 +369,79 @@ pub(super) fn stop_service(home: &ReachHome) -> Result<()> {
     #[cfg(windows)]
     {
         if windows_task_exists(WINDOWS_CORE_TASK) {
-            let _ = crate::cli::serve::windows_system32_cmd("schtasks.exe")
-                .args(["/End", "/TN", WINDOWS_CORE_TASK])
-                .status();
+            // `cmd_down` usually stops Core before `schtasks /End` runs; non-zero exit when the
+            // scheduled task is already idle must not fail an otherwise successful stop.
+            warn_best_effort_cmd(
+                &format!("schtasks /End /TN {WINDOWS_CORE_TASK}"),
+                crate::cli::serve::windows_system32_cmd("schtasks.exe")
+                    .args(["/End", "/TN", WINDOWS_CORE_TASK])
+                    .output(),
+            );
+            println!("Stopped Reach service.");
+        } else {
+            println!("Windows scheduled task '{WINDOWS_CORE_TASK}' is not installed.");
         }
-        println!("Stopped Reach service.");
         Ok(())
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("launchctl")
-            .args(["stop", LAUNCHD_LABEL])
-            .status();
-        println!("Stopped Reach LaunchAgent.");
+        if launchd_plist_path().is_ok_and(|p| p.is_file()) {
+            warn_best_effort_cmd(
+                &format!("launchctl stop {LAUNCHD_LABEL}"),
+                std::process::Command::new("launchctl")
+                    .args(["stop", LAUNCHD_LABEL])
+                    .output(),
+            );
+            println!("Stopped Reach LaunchAgent.");
+        } else {
+            println!("LaunchAgent {LAUNCHD_LABEL} is not installed.");
+        }
         Ok(())
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = std::process::Command::new("systemctl")
-            .args(["--user", "stop", SYSTEMD_UNIT_NAME])
-            .status();
-        println!("Stopped Reach systemd user service.");
+        if systemd_unit_path().is_ok_and(|p| p.is_file()) {
+            warn_best_effort_cmd(
+                &format!("systemctl --user stop {SYSTEMD_UNIT_NAME}"),
+                std::process::Command::new("systemctl")
+                    .args(["--user", "stop", SYSTEMD_UNIT_NAME])
+                    .output(),
+            );
+            println!("Stopped Reach systemd user service.");
+        } else {
+            println!("systemd user unit {SYSTEMD_UNIT_NAME} is not installed.");
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warn_best_effort_cmd_handles_nonzero_and_missing_executable_idempotently() {
+        let missing = std::process::Command::new("reach-nonexistent-service-bin-9f8e7d").output();
+        assert!(!warn_best_effort_cmd("missing-cmd", missing));
+
+        #[cfg(windows)]
+        let nonzero = crate::cli::serve::windows_system32_cmd("cmd.exe")
+            .args(["/C", "exit 1"])
+            .output();
+        #[cfg(not(windows))]
+        let nonzero = std::process::Command::new("sh")
+            .args(["-c", "exit 1"])
+            .output();
+        assert!(!warn_best_effort_cmd("nonzero-cmd", nonzero));
+
+        #[cfg(windows)]
+        let ok = crate::cli::serve::windows_system32_cmd("cmd.exe")
+            .args(["/C", "exit 0"])
+            .output();
+        #[cfg(not(windows))]
+        let ok = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .output();
+        assert!(warn_best_effort_cmd("ok-cmd", ok));
     }
 }

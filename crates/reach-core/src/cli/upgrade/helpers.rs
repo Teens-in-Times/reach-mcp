@@ -140,11 +140,15 @@ pub(super) fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
     fs::rename(src, dst)
 }
 
-pub(super) fn move_aside_file(src: &Path, aside_root: &Path, rel: &str) -> Result<bool> {
+pub(super) fn move_aside_file(
+    src: &Path,
+    aside_root: &Path,
+    rel: impl AsRef<Path>,
+) -> Result<bool> {
     if !src.exists() {
         return Ok(false);
     }
-    let dest = aside_root.join(rel);
+    let dest = aside_root.join(rel.as_ref());
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create directory {}", parent.display()))?;
@@ -163,6 +167,7 @@ pub(super) fn verify_and_restart_installed(
     install_dir: &Path,
     home: &ReachHome,
     config: Option<&Config>,
+    config_path: Option<&Path>,
 ) -> Result<()> {
     let reach_bin = install_dir.join(archive::primary_bin_rel());
     let reach_ver = query_binary_version(&reach_bin)
@@ -183,9 +188,14 @@ pub(super) fn verify_and_restart_installed(
     }
 
     if let Some(cfg) = config {
-        let up_out = hidden_cmd(&reach_bin)
-            .arg("--home")
-            .arg(home.root())
+        let mut up_cmd = hidden_cmd(&reach_bin);
+        up_cmd.arg("--home").arg(home.root());
+        if let Some(cfg_path) = config_path
+            && cfg_path != home.config_file()
+        {
+            up_cmd.arg("--config").arg(cfg_path);
+        }
+        let up_out = up_cmd
             .arg("up")
             .output()
             .with_context(|| format!("Failed to launch {} up", reach_bin.display()))?;

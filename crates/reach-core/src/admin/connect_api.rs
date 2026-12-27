@@ -3,12 +3,11 @@
 use super::{Admin, ApiError, ApiResult, audit, connect_status, fail, internal};
 use crate::{config::ReachHome, ops::connect_bridge};
 use axum::{Json, extract::State, http::StatusCode};
-use fs2::FileExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
-    fs::{self, OpenOptions},
-    io::Write as _,
+    fs,
+    io::{Read as _, Write as _},
     path::Path,
 };
 
@@ -20,13 +19,23 @@ fn home_from_admin(admin: &Admin) -> ReachHome {
     ReachHome::new(admin.hand.config.home_dir.clone())
 }
 
-fn read_connect_config_json(path: &Path) -> Option<Value> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_CONNECT_CONFIG_BYTES {
-        return None;
+fn read_connect_config_state(path: &Path) -> (bool, Option<Value>) {
+    let Ok(mut file) = crate::changes::open_regular_read(path, true) else {
+        return (false, None);
+    };
+    let cap = file.metadata().ok().map_or(0, |m| {
+        (m.len() as usize).min(MAX_CONNECT_CONFIG_BYTES as usize + 1)
+    });
+    let mut bytes = Vec::with_capacity(cap);
+    if std::io::Read::by_ref(&mut file)
+        .take(MAX_CONNECT_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || (bytes.len() as u64) > MAX_CONNECT_CONFIG_BYTES
+    {
+        return (true, None);
     }
-    let bytes = fs::read(path).ok()?;
-    serde_json::from_slice::<Value>(&bytes).ok()
+    (true, serde_json::from_slice::<Value>(&bytes).ok())
 }
 
 pub(super) async fn get_connect_config(State(admin): State<Admin>) -> ApiResult {
@@ -35,9 +44,7 @@ pub(super) async fn get_connect_config(State(admin): State<Admin>) -> ApiResult 
     let payload = tokio::task::spawn_blocking(move || {
         let binary_available = connect_bridge::locate_connect_bin().is_some();
         let path = home.connect_config_file();
-        let config_exists =
-            fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
-        let config = read_connect_config_json(&path);
+        let (config_exists, config) = read_connect_config_state(&path);
         let status = connect_status::read_connect_status(&cfg);
         let bridge = connect_bridge::connect_status(&home);
         json!({
@@ -83,23 +90,8 @@ fn save_connect_config_atomic(
         ));
     }
 
-    let lock_path = home.root().join("connect.json.lock");
-    if fs::symlink_metadata(&lock_path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(fail(
-            StatusCode::BAD_REQUEST,
-            "Refusing symlinked connect.json.lock",
-        ));
-    }
-    let lock_file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .map_err(internal)?;
-    lock_file.lock_exclusive().map_err(internal)?;
-
-    // Write candidate to temp file in state/, close handle before spawning reach-connect (Windows-safe).
+    // Validate the candidate in an isolated temp file BEFORE acquiring `connect.json.lock`,
+    // so slow `reach-connect check` cold starts never hold the write lock or stall concurrent saves.
     let mut check_tmp = tempfile::NamedTempFile::new_in(home.state_dir()).map_err(internal)?;
     #[cfg(unix)]
     {
@@ -121,30 +113,92 @@ fn save_connect_config_atomic(
     })?;
     drop(check_path);
 
-    // Validation succeeded: refuse symlinks on connect.json / connect.json.bak and replace atomically.
+    // Validation succeeded: serialize backup + atomic replacement under `connect.json.lock`.
     let target = home.connect_config_file();
+    let _lock_file = crate::auth::acquire_file_lock_with_timeout(
+        &target,
+        std::time::Duration::from_secs(10),
+        "connect.json is locked by another update",
+    )
+    .map_err(|e| {
+        let is_link_refusal = e.chain().any(|cause| {
+            let msg = cause.to_string().to_ascii_lowercase();
+            msg.contains("symbolic link") || msg.contains("reparse point")
+        });
+        let is_lock_busy = e
+            .to_string()
+            .contains("connect.json is locked by another update")
+            || e.chain().any(|cause| {
+                cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                    io.kind() == std::io::ErrorKind::WouldBlock
+                        || matches!(io.raw_os_error(), Some(32 | 33))
+                })
+            });
+        if is_link_refusal {
+            fail(
+                StatusCode::BAD_REQUEST,
+                "Refusing symlinked connect.json.lock",
+            )
+        } else if is_lock_busy {
+            fail(
+                StatusCode::CONFLICT,
+                "connect.json is locked by another update; retry shortly",
+            )
+        } else {
+            internal(e)
+        }
+    })?;
+
+    // Refuse symlinks on connect.json / connect.json.bak and replace atomically.
     let backup = home.connect_backup_file();
-    if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink())
-        || fs::symlink_metadata(&backup).is_ok_and(|m| m.file_type().is_symlink())
-    {
+    if fs::symlink_metadata(&backup).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(fail(
             StatusCode::BAD_REQUEST,
             "Refusing symlinked connect.json or connect.json.bak",
         ));
     }
-    if fs::symlink_metadata(&target).is_ok_and(|m| m.is_file()) {
-        let prev = fs::read(&target).map_err(internal)?;
-        let mut bak_tmp = tempfile::NamedTempFile::new_in(home.root()).map_err(internal)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = bak_tmp
-                .as_file()
-                .set_permissions(fs::Permissions::from_mode(0o600));
+    match crate::changes::open_regular_read(&target, true) {
+        Ok(mut prev_file) => {
+            let fmeta = prev_file.metadata().map_err(internal)?;
+            let mut prev = Vec::with_capacity(
+                (fmeta.len() as usize).min(MAX_CONNECT_CONFIG_BYTES as usize + 1),
+            );
+            std::io::Read::by_ref(&mut prev_file)
+                .take(MAX_CONNECT_CONFIG_BYTES + 1)
+                .read_to_end(&mut prev)
+                .map_err(internal)?;
+            if (prev.len() as u64) > MAX_CONNECT_CONFIG_BYTES {
+                return Err(fail(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "existing connect.json exceeds 64 KiB limit",
+                ));
+            }
+            let mut bak_tmp = tempfile::NamedTempFile::new_in(home.root()).map_err(internal)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = bak_tmp
+                    .as_file()
+                    .set_permissions(fs::Permissions::from_mode(0o600));
+            }
+            bak_tmp.write_all(&prev).map_err(internal)?;
+            bak_tmp.as_file().sync_all().map_err(internal)?;
+            bak_tmp.persist(&backup).map_err(|e| internal(e.error))?;
         }
-        bak_tmp.write_all(&prev).map_err(internal)?;
-        bak_tmp.as_file().sync_all().map_err(internal)?;
-        bak_tmp.persist(&backup).map_err(|e| internal(e.error))?;
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if crate::changes::is_symlink_or_reparse_open_error(&e) => {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                "Refusing symlinked connect.json or connect.json.bak",
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+            return Err(fail(
+                StatusCode::BAD_REQUEST,
+                "connect.json must be a regular file",
+            ));
+        }
+        Err(e) => return Err(internal(e)),
     }
     let mut dest_tmp = tempfile::NamedTempFile::new_in(home.root()).map_err(internal)?;
     #[cfg(unix)]
@@ -439,4 +493,60 @@ pub(super) async fn connect_keygen(
 
     audit(&admin, "connect.keygen", &format!("{kind}:{}", input.name)).await;
     Ok(Json(payload))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn symlink_open_error_classifier_does_not_misclassify_real_acl_errors() {
+        #[cfg(windows)]
+        {
+            let acl_err = std::io::Error::from_raw_os_error(5); // ERROR_ACCESS_DENIED
+            assert!(!crate::changes::is_symlink_or_reparse_open_error(&acl_err));
+            let reparse_err = std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Target path is a symbolic link or reparse point: connect.json",
+            );
+            assert!(crate::changes::is_symlink_or_reparse_open_error(
+                &reparse_err
+            ));
+        }
+        #[cfg(unix)]
+        {
+            let acl_err = std::io::Error::from_raw_os_error(13); // EACCES
+            assert!(!crate::changes::is_symlink_or_reparse_open_error(&acl_err));
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let eloop_code = 40;
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let eloop_code = 62;
+            let eloop_err = std::io::Error::from_raw_os_error(eloop_code);
+            assert!(crate::changes::is_symlink_or_reparse_open_error(&eloop_err));
+        }
+    }
+
+    #[test]
+    fn read_connect_config_state_handles_missing_dir_invalid_and_valid_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("connect.json");
+        assert_eq!(read_connect_config_state(&missing), (false, None));
+
+        // Directories must not be treated as existing regular config files.
+        let as_dir = dir.path().join("dir.json");
+        fs::create_dir(&as_dir).unwrap();
+        assert_eq!(read_connect_config_state(&as_dir), (false, None));
+
+        // Malformed JSON reports config_exists = true, config = None.
+        let bad = dir.path().join("bad.json");
+        fs::write(&bad, "{not-json").unwrap();
+        assert_eq!(read_connect_config_state(&bad), (true, None));
+
+        // Valid JSON reports config_exists = true, config = Some(...).
+        let ok = dir.path().join("ok.json");
+        fs::write(&ok, r#"{"endpoints":[]}"#).unwrap();
+        let (exists, parsed) = read_connect_config_state(&ok);
+        assert!(exists);
+        assert_eq!(parsed, Some(json!({"endpoints": []})));
+    }
 }

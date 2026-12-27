@@ -271,30 +271,14 @@ impl ShardedSnapshotStore {
 }
 
 /// Deterministic FNV-1a shard index for a normalized cache path.
-/// On macOS, folds characters to lowercase so case-insensitive APFS aliases always
-/// land in the same shard as `paths_match_for_invalidation`.
 #[inline]
 fn shard_index(path: &Path) -> usize {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0100_0000_01b3;
     let mut h = FNV_OFFSET;
-    #[cfg(target_os = "macos")]
-    {
-        let s = path.to_string_lossy();
-        let mut buf = [0u8; 4];
-        for ch in s.chars().flat_map(char::to_lowercase) {
-            for &b in ch.encode_utf8(&mut buf).as_bytes() {
-                h ^= u64::from(b);
-                h = h.wrapping_mul(FNV_PRIME);
-            }
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        for &b in path.as_os_str().as_encoded_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(FNV_PRIME);
-        }
+    for &b in path.as_os_str().as_encoded_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV_PRIME);
     }
     (h as usize) & (NUM_SHARDS - 1)
 }

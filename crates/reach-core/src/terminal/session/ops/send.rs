@@ -72,11 +72,20 @@ impl Terminals {
                 settle_ms: a.settle_ms,
                 wait_for: a.wait_for.clone(),
             };
-            match self.read_cancellable(owner, read_args, ct).await {
-                Ok(rr) => {
+            let wait_for_len = a.wait_for.as_deref().map_or(0, str::len);
+            match self
+                .read_cancellable_inner(owner, read_args, ct, true)
+                .await
+            {
+                Ok((rr, wait_for_hit, sampled_end)) => {
+                    let wait_cursor_end = if wait_for_len > 0 && !wait_for_hit {
+                        sampled_end.saturating_sub(wait_for_len.saturating_sub(1) as u64)
+                    } else {
+                        sampled_end
+                    };
                     advance_wait_progress(
                         &s,
-                        rr.end_cursor,
+                        wait_cursor_end,
                         rr.screen.as_ref(),
                         rr.stream.as_ref(),
                         true,

@@ -26,10 +26,41 @@ const STOP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 #[cfg(not(windows))]
 const STOP_KILL_WAIT: Duration = Duration::from_secs(5);
 
+const LOG_TAIL_MAX_BYTES: u64 = 64 * 1024;
+
 fn read_log_tail(log_path: &Path) -> String {
-    let Ok(raw) = fs::read_to_string(log_path) else {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let Ok((mut file, meta)) = crate::fs_util::open_regular_file_read(log_path, true, "daemon log")
+    else {
         return String::new();
     };
+    let len = meta.len();
+    let start_offset = len.saturating_sub(LOG_TAIL_MAX_BYTES);
+    if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(len.min(LOG_TAIL_MAX_BYTES)).unwrap_or(0));
+    if file.take(LOG_TAIL_MAX_BYTES).read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    // When seeking into the middle of a multi-line file, drop the leading partial line.
+    // For single-line logs exceeding LOG_TAIL_MAX_BYTES, advance past any leading UTF-8
+    // continuation bytes so multi-byte characters are not split into U+FFFD.
+    let slice = if start_offset > 0 {
+        match buf.iter().position(|&b| b == b'\n') {
+            Some(idx) if idx + 1 < buf.len() => &buf[idx + 1..],
+            _ => {
+                let mut offset = 0;
+                while offset < buf.len() && (buf[offset] & 0b1100_0000) == 0b1000_0000 {
+                    offset += 1;
+                }
+                &buf[offset..]
+            }
+        }
+    } else {
+        &buf[..]
+    };
+    let raw = String::from_utf8_lossy(slice);
     let lines: Vec<&str> = raw.lines().collect();
     let start = lines.len().saturating_sub(10);
     lines[start..]
@@ -331,6 +362,29 @@ mod tests {
             "tail leaked password: {tail}"
         );
         assert!(!tail.contains("/home/alice"), "tail leaked path: {tail}");
+        let _ = fs::remove_dir_all(home.root());
+    }
+
+    #[test]
+    fn read_log_tail_aligns_utf8_on_long_single_line_and_rejects_non_regular() {
+        let home = temp_home("log-tail-utf8");
+        let log = home.connect_log_file();
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        // 30,000 * 3 bytes = 90,000 bytes > 64 KiB LOG_TAIL_MAX_BYTES; 90000 - 65536 = 24464,
+        // and 24464 % 3 == 2 (lands mid-UTF-8 character).
+        let huge_single_line = "中".repeat(30_000);
+        fs::write(&log, &huge_single_line).unwrap();
+
+        let tail = read_log_tail(&log);
+        assert!(!tail.is_empty());
+        assert!(
+            !tail.contains('\u{FFFD}'),
+            "read_log_tail emitted U+FFFD on mid-UTF-8 seek"
+        );
+        assert!(tail.chars().all(|c| c == '中'));
+
+        // Directories must be refused (return empty string).
+        assert!(read_log_tail(home.root()).is_empty());
         let _ = fs::remove_dir_all(home.root());
     }
 }

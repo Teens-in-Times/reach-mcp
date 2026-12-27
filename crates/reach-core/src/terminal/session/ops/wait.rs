@@ -670,4 +670,60 @@ mod tests {
                 .is_some_and(|sc| sc.lines.iter().any(|l| l.contains("DONE")))
         );
     }
+
+    #[tokio::test]
+    async fn advance_wait_progress_preserves_wait_for_overlap_when_stream_is_present() {
+        let d = tempfile::tempdir().unwrap();
+        let mgr = Terminals::open(d.path()).unwrap();
+        let (id, s) = make_pty_session(d.path());
+        rwlock_write_or_recover(&mgr.sessions).insert(id, s.clone());
+        let proc_id = crate::types::format_proc_id(id);
+
+        // Emit prefix + first half of "DONE" (total 11 bytes), sample both screen and stream.
+        let (sc, st, sampled_end) = {
+            let mut o = lock_or_recover(&s.output);
+            let o = o.as_mut().unwrap();
+            o.push(b"prompt>\r\nDO");
+            let sc = o
+                .screen_with_options(None, 0, 120, 200, true)
+                .unwrap()
+                .unwrap();
+            let st = o.stream(0, 4096).unwrap();
+            (sc, st, o.end())
+        };
+        assert_eq!(sampled_end, 11);
+        assert_eq!(st.next_cursor, 11);
+
+        // Simulate proc_send(view: "both", wait_for: "DONE") timeout rollback:
+        // wait_cursor_end = 11 - (4 - 1) = 8, while stream.next_cursor is still 11.
+        advance_wait_progress(&s, 8, Some(&sc), Some(&st), true);
+        assert_eq!(
+            s.last_wait_cursor.load(Ordering::Acquire),
+            8,
+            "stream.next_cursor must not clobber wait_for overlap rollback"
+        );
+
+        // Emit remaining "NE\r\n"; subsequent Wait must catch the split "DONE" marker.
+        {
+            let mut o = lock_or_recover(&s.output);
+            o.as_mut().unwrap().push(b"NE\r\n");
+        }
+        let follow = mgr
+            .wait_proc_cancellable_with_match(
+                "alice",
+                &proc_id,
+                Some(1000),
+                None,
+                Some("DONE".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            follow
+                .screen
+                .as_ref()
+                .is_some_and(|sc| sc.lines.iter().any(|l| l.contains("DONE")))
+        );
+    }
 }

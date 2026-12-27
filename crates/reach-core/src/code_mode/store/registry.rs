@@ -159,17 +159,20 @@ pub(super) fn with_shard_mut_create<R>(
     store_key: &str,
     f: impl FnOnce(&mut PrincipalBucket, u64, &AtomicUsize) -> R,
 ) -> R {
-    let acquired = lock_or_recover(stores).acquire_or_create(store_key);
-    finalize_evicted(acquired.evicted, &acquired.global_bytes);
+    let (result, _snap) = loop {
+        let acquired = lock_or_recover(stores).acquire_or_create(store_key);
+        finalize_evicted(acquired.evicted, &acquired.global_bytes);
 
-    let (result, _snap) = {
         let mut bucket = lock_or_recover(&acquired.bucket);
+        if bucket.is_evicted() {
+            continue;
+        }
         let result = f(&mut bucket, acquired.gseq, &acquired.global_bytes);
         #[cfg(test)]
         let snap = bucket.to_test_bucket();
         #[cfg(not(test))]
         let snap = ();
-        (result, snap)
+        break (result, snap);
     };
     #[cfg(test)]
     sync_test_mirror(stores, store_key, _snap);
@@ -186,6 +189,9 @@ pub(super) fn with_shard_mut_existing<R>(
     let existing = lock_or_recover(stores).lookup_existing(store_key, false)?;
     let (result, _snap) = {
         let mut bucket = lock_or_recover(&existing.bucket);
+        if bucket.is_evicted() {
+            return None;
+        }
         let result = f(&mut bucket, &existing.global_bytes);
         #[cfg(test)]
         let snap = bucket.to_test_bucket();
@@ -208,6 +214,9 @@ pub(super) fn with_shard_touch_existing<R>(
     let existing = lock_or_recover(stores).lookup_existing(store_key, true)?;
     let (result, _snap) = {
         let mut bucket = lock_or_recover(&existing.bucket);
+        if bucket.is_evicted() {
+            return None;
+        }
         let result = f(&mut bucket, existing.gseq, &existing.global_bytes);
         #[cfg(test)]
         let snap = bucket.to_test_bucket();
@@ -234,7 +243,7 @@ pub(super) fn with_shard_delete_only(
     let snap;
     {
         let mut bucket = lock_or_recover(&existing.bucket);
-        if !f(&mut bucket, &existing.global_bytes) {
+        if bucket.is_evicted() || !f(&mut bucket, &existing.global_bytes) {
             return;
         }
         let gseq = existing.global_seq.fetch_add(1, Ordering::Relaxed) + 1;

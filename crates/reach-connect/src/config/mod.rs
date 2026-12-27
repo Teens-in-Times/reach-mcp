@@ -45,10 +45,26 @@ fn resolve_opt_rel_path(base_dir: &Path, path: &mut Option<PathBuf>) {
     }
 }
 
+const MAX_CONFIG_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
 impl ConnectConfig {
     pub fn load(path: &Path) -> Result<Self> {
-        let bytes = std::fs::read(path)
+        use std::io::Read as _;
+        let (file, meta) = crate::fs_util::open_regular_file_read(path, false, "connect config")?;
+        ensure!(
+            meta.len() <= MAX_CONFIG_FILE_BYTES,
+            "connect config {} exceeds {MAX_CONFIG_FILE_BYTES}-byte safety limit",
+            path.display()
+        );
+        let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+        file.take(MAX_CONFIG_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
             .with_context(|| format!("failed to read connect config {}", path.display()))?;
+        ensure!(
+            (bytes.len() as u64) <= MAX_CONFIG_FILE_BYTES,
+            "connect config {} grew beyond {MAX_CONFIG_FILE_BYTES}-byte safety limit during read",
+            path.display()
+        );
         let mut cfg: Self = serde_json::from_slice(&bytes)
             .with_context(|| format!("failed to parse connect config {}", path.display()))?;
         cfg.validate()?;

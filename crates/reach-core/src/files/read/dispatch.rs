@@ -261,14 +261,16 @@ pub fn read_one_with_cache(
 ) -> Result<ReadEntry> {
     let opts = ReadOpts::from_read(a);
     let (path, spec) = split_path_spec(cwd, &a.path, policy);
-    validate_opts(&opts, &spec)?;
     let wire_cwd = WireCwd::new(cwd);
     let cache_ctx = CacheCtx { owner, cache };
     let mut budgets = ReadBudgets::new(opts.raw);
 
+    // Check path policy before option validation so denied paths never leak existence or
+    // path-spec parsing differences through `InvalidArguments` vs `PermissionDenied`.
     let res = policy
         .check_canonical(&path)
         .and_then(|canon_path| {
+            validate_opts(&opts, &spec)?;
             dispatch_read(
                 &path,
                 &canon_path,

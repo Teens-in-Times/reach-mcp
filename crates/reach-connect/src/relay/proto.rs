@@ -70,18 +70,38 @@ pub enum ServerAuthKey {
     HmacSha256(Vec<u8>),
 }
 
-/// Read a secret/key file, decoding trimmed hex if the file contains valid hex text,
-/// otherwise returning the trimmed ASCII/raw bytes.
+const MAX_KEY_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Read a bounded regular key file (capped at 4 MiB) using non-blocking open on Unix
+/// to avoid FIFO blocking or OOM.
 fn read_key_bytes(path: &Path) -> Result<Vec<u8>> {
-    let raw = std::fs::read(path)
+    use std::io::Read as _;
+    let (file, meta) = crate::fs_util::open_regular_file_read(path, false, "key file")?;
+    ensure!(
+        meta.len() <= MAX_KEY_FILE_BYTES,
+        "key file '{}' exceeds {MAX_KEY_FILE_BYTES}-byte safety limit",
+        path.display()
+    );
+    let mut raw = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(MAX_KEY_FILE_BYTES + 1)
+        .read_to_end(&mut raw)
         .with_context(|| format!("failed to read key file '{}'", path.display()))?;
-    ensure!(!raw.is_empty(), "key file '{}' is empty", path.display());
-    if let Ok(text) = std::str::from_utf8(&raw) {
+    ensure!(
+        (raw.len() as u64) <= MAX_KEY_FILE_BYTES,
+        "key file '{}' grew beyond {MAX_KEY_FILE_BYTES}-byte safety limit during read",
+        path.display()
+    );
+    decode_key_bytes(&raw, &path.display().to_string())
+}
+
+/// Decode raw key bytes: trimmed hex if valid ASCII hex text, otherwise trimmed UTF-8/raw bytes.
+fn decode_key_bytes(raw: &[u8], label: &str) -> Result<Vec<u8>> {
+    ensure!(!raw.is_empty(), "key file '{label}' is empty");
+    if let Ok(text) = std::str::from_utf8(raw) {
         let trimmed = text.trim();
         ensure!(
             !trimmed.is_empty(),
-            "key file '{}' contains only whitespace",
-            path.display()
+            "key file '{label}' contains only whitespace"
         );
         if trimmed.len().is_multiple_of(2) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
             let mut decoded = Vec::with_capacity(trimmed.len() / 2);
@@ -95,7 +115,7 @@ fn read_key_bytes(path: &Path) -> Result<Vec<u8>> {
         }
         return Ok(trimmed.as_bytes().to_vec());
     }
-    Ok(raw)
+    Ok(raw.to_vec())
 }
 
 fn hex_nibble(b: u8) -> Result<u8> {
@@ -135,8 +155,17 @@ impl HostAuthKey {
 }
 
 impl ServerAuthKey {
+    pub fn from_bytes(alg: AuthAlgorithm, raw: &[u8]) -> Result<Self> {
+        let bytes = decode_key_bytes(raw, "in-memory key")?;
+        Self::from_decoded_bytes(alg, bytes, "in-memory key")
+    }
+
     pub fn load(alg: AuthAlgorithm, path: &Path) -> Result<Self> {
         let bytes = read_key_bytes(path)?;
+        Self::from_decoded_bytes(alg, bytes, &path.display().to_string())
+    }
+
+    fn from_decoded_bytes(alg: AuthAlgorithm, bytes: Vec<u8>, label: &str) -> Result<Self> {
         match alg {
             AuthAlgorithm::Ed25519 => {
                 let key = ed25519_validate_public_key(&bytes)?;
@@ -145,8 +174,7 @@ impl ServerAuthKey {
             AuthAlgorithm::HmacSha256 => {
                 ensure!(
                     bytes.len() >= 16,
-                    "HMAC-SHA256 PSK in '{}' must be at least 16 bytes",
-                    path.display()
+                    "HMAC-SHA256 PSK in '{label}' must be at least 16 bytes"
                 );
                 Ok(Self::HmacSha256(bytes))
             }

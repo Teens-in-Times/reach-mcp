@@ -198,6 +198,28 @@ fn owner_only_file_and_store_save_use_atomic_0o600() {
     assert_eq!(creds_mode, 0o600, "credentials.json must be saved as 0o600");
 }
 
+#[test]
+fn try_acquire_lock_file_enforces_exclusivity_and_rejects_directories() {
+    let d = tempfile::tempdir().unwrap();
+    let lock_path = d.path().join("state").join("up.lock");
+    let guard = try_acquire_lock_file(&lock_path, "startup already running").unwrap();
+    assert!(lock_path.is_file());
+
+    let err = try_acquire_lock_file(&lock_path, "startup already running").unwrap_err();
+    assert!(
+        err.to_string().contains("startup already running"),
+        "unexpected error: {err:#}"
+    );
+    drop(guard);
+
+    let guard2 = try_acquire_lock_file(&lock_path, "startup already running").unwrap();
+    drop(guard2);
+
+    let dir_lock = d.path().join("dir.lock");
+    fs::create_dir(&dir_lock).unwrap();
+    assert!(try_acquire_lock_file(&dir_lock, "busy").is_err());
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_owner_only_file_uses_share_none_and_store_save_succeeds() {

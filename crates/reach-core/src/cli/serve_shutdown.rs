@@ -117,7 +117,7 @@ pub(crate) fn read_shutdown_request_pid(path: &Path) -> io::Result<Option<u32>> 
             any(target_os = "linux", target_os = "android"),
             any(target_arch = "aarch64", target_arch = "arm")
         ))]
-        const O_NOFOLLOW: i32 = 0x10000;
+        const O_NOFOLLOW: i32 = 0x8000;
         #[cfg(all(
             any(target_os = "linux", target_os = "android"),
             not(any(target_arch = "aarch64", target_arch = "arm"))

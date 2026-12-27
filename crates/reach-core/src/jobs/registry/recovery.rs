@@ -34,7 +34,10 @@ impl Jobs {
         }
         // Persist durable `.reverted` markers outside `self.registry` BEFORE updating
         // in-memory state so a failed disk write never splits memory from disk on restart.
-        let persisted = crate::journal::mark_reverted(&self.recovery_root(), ids);
+        let (persisted, failed) = crate::journal::mark_reverted(&self.recovery_root(), ids);
+        for (id, err) in &failed {
+            eprintln!("Failed to persist recovery reverted marker for {id}: {err}");
+        }
         if persisted.is_empty() {
             return;
         }
@@ -109,7 +112,11 @@ impl Jobs {
             .iter()
             .filter_map(|id| {
                 let t = reg.tasks.get(id)?;
-                if !t.recovery.load(Ordering::Acquire) || t.owner.as_ref() != owner {
+                if !t.recovery.load(Ordering::Acquire)
+                    || t.owner.as_ref() != owner
+                    || t.tool == Kind::Recover
+                    || t.reverted.load(Ordering::Acquire)
+                {
                     return None;
                 }
                 let r = lock_or_recover(&t.record);
@@ -167,6 +174,7 @@ impl Jobs {
             b.0.cmp(&a.0)
                 .then_with(|| b.1.cmp(&a.1))
                 .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| b.3.cmp(&a.3))
         });
         let mut iter = owned_commits
             .into_iter()
@@ -266,6 +274,7 @@ impl Jobs {
             b.0.cmp(&a.0)
                 .then_with(|| b.1.cmp(&a.1))
                 .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| b.3.cmp(&a.3))
         });
 
         let mut order: Vec<String> = Vec::new();

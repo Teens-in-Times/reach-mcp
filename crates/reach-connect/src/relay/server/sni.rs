@@ -14,7 +14,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 
 pub const CLIENT_HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_TLS_RECORD_LEN: usize = 16_384;
-pub const MAX_PREFIX_BUF: usize = 16_384;
+pub const MAX_PREFIX_BUF: usize = MAX_TLS_RECORD_LEN + 64;
 
 const TLS_CONTENT_HANDSHAKE: u8 = 0x16;
 const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 0x01;

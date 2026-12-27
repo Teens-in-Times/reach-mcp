@@ -26,11 +26,16 @@ fn parent_dir_or_dot(path: &Path) -> PathBuf {
 }
 
 pub fn read_pid_file(path: &Path) -> Option<u32> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 64 {
+    let (file, meta) = crate::fs_util::open_regular_file_read(path, true, "PID file").ok()?;
+    if meta.len() > 64 {
         return None;
     }
-    fs::read_to_string(path)
+    let mut buf = Vec::with_capacity(65);
+    file.take(65).read_to_end(&mut buf).ok()?;
+    if buf.len() > 64 {
+        return None;
+    }
+    std::str::from_utf8(&buf)
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
 }
@@ -79,10 +84,16 @@ impl DaemonLockGuard {
             format!("failed to create state directory '{}'", state_dir.display())
         })?;
         let lock_path = home.connect_lock_file();
-        if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+        let pre_meta = fs::symlink_metadata(&lock_path).ok();
+        if let Some(meta) = pre_meta.as_ref() {
             ensure!(
                 !meta.file_type().is_symlink(),
                 "refusing to follow symlink for lock '{}'",
+                lock_path.display()
+            );
+            ensure!(
+                meta.is_file(),
+                "lock file '{}' is not a regular file",
                 lock_path.display()
             );
         }
@@ -92,17 +103,33 @@ impl DaemonLockGuard {
         {
             use std::os::unix::fs::OpenOptionsExt as _;
             opts.mode(0o600);
-            #[cfg(any(
-                target_os = "linux",
-                target_os = "android",
-                target_os = "macos",
-                target_os = "ios"
-            ))]
-            opts.custom_flags(super::log_writer::UNIX_O_NOFOLLOW);
+            let flags = crate::fs_util::UNIX_O_NOFOLLOW | crate::fs_util::UNIX_O_NONBLOCK;
+            if flags != 0 {
+                opts.custom_flags(flags);
+            }
         }
         let lock_file = opts
             .open(&lock_path)
             .with_context(|| format!("failed to open lock file '{}'", lock_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let fmeta = lock_file
+                .metadata()
+                .with_context(|| format!("failed to stat lock file '{}'", lock_path.display()))?;
+            ensure!(
+                fmeta.is_file(),
+                "lock file '{}' is not a regular file",
+                lock_path.display()
+            );
+            if let Some(prev) = pre_meta.as_ref() {
+                ensure!(
+                    fmeta.dev() == prev.dev() && fmeta.ino() == prev.ino(),
+                    "lock file '{}' changed during open (possible symlink swap)",
+                    lock_path.display()
+                );
+            }
+        }
         if lock_file.try_lock_exclusive().is_err() {
             let pid_hint = read_pid_file(&home.connect_pid_file())
                 .map(|p| format!(" (PID {p})"))
@@ -144,39 +171,37 @@ pub fn is_lock_held(home: &ReachHome) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt as _;
-        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        opts.custom_flags(crate::fs_util::WIN_FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios"
-    ))]
+    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(super::log_writer::UNIX_O_NOFOLLOW);
+        let flags = crate::fs_util::UNIX_O_NOFOLLOW | crate::fs_util::UNIX_O_NONBLOCK;
+        if flags != 0 {
+            opts.custom_flags(flags);
+        }
     }
     let Ok(f) = opts.open(&lock_path) else {
         return false;
     };
+    let Ok(fmeta) = f.metadata() else {
+        return false;
+    };
+    if !fmeta.is_file() {
+        return false;
+    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt as _;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        let Ok(fmeta) = f.metadata() else {
-            return false;
-        };
-        if (fmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        if (fmeta.file_attributes() & crate::fs_util::WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || crate::fs_util::verify_windows_disk_handle(&f, &lock_path, "lock file").is_err()
+        {
             return false;
         }
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        let Ok(fmeta) = f.metadata() else {
-            return false;
-        };
         if fmeta.dev() != meta.dev() || fmeta.ino() != meta.ino() {
             return false;
         }
@@ -216,52 +241,14 @@ pub fn write_shutdown_request(req_path: &Path, pid: u32) -> Result<()> {
 }
 
 pub fn check_and_consume_shutdown_request(req_path: &Path, expected_pid: u32) -> bool {
-    let Ok(meta) = fs::symlink_metadata(req_path) else {
+    let Ok((file, fmeta)) =
+        crate::fs_util::open_regular_file_read(req_path, true, "shutdown request")
+    else {
         return false;
     };
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_SHUTDOWN_REQ_BYTES {
+    if fmeta.len() > MAX_SHUTDOWN_REQ_BYTES {
         return false;
     }
-    let file = {
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt as _;
-            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-            use std::os::windows::fs::MetadataExt as _;
-            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-            let Ok(f) = OpenOptions::new()
-                .read(true)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(req_path)
-            else {
-                return false;
-            };
-            let Ok(fmeta) = f.metadata() else {
-                return false;
-            };
-            if (fmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                return false;
-            }
-            f
-        }
-        #[cfg(not(windows))]
-        {
-            let Ok(f) = File::open(req_path) else {
-                return false;
-            };
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt as _;
-                let Ok(fmeta) = f.metadata() else {
-                    return false;
-                };
-                if fmeta.dev() != meta.dev() || fmeta.ino() != meta.ino() {
-                    return false;
-                }
-            }
-            f
-        }
-    };
     let mut buf = Vec::with_capacity((MAX_SHUTDOWN_REQ_BYTES + 1) as usize);
     if file
         .take(MAX_SHUTDOWN_REQ_BYTES + 1)

@@ -140,6 +140,10 @@ impl PrincipalBucket {
         }
     }
 
+    pub(super) fn is_evicted(&self) -> bool {
+        self.evicted
+    }
+
     pub(super) fn drain_on_evict(&mut self, global_bytes: &AtomicUsize) {
         if self.evicted {
             return;

@@ -229,7 +229,22 @@ impl Jobs {
         if cancelled {
             let mut rollback = next;
             rollback.phase = Phase::Queued;
-            self.persist_delta(&rollback)?;
+            if let Err(e) = self.persist_delta(&rollback) {
+                eprintln!(
+                    "Failed to roll back task {} to Queued after cancel race: {e}",
+                    rollback.task_id
+                );
+                drop(_persist);
+                t.changed.notify_waiters();
+                return Err(Failure::new(
+                    e.code,
+                    format!(
+                        "Task {} cancel-race rollback to Queued could not be persisted (disk may still show Running): {}",
+                        rollback.task_id, e.message
+                    ),
+                    e.recovery,
+                ));
+            }
             drop(_persist);
             t.changed.notify_waiters();
             return Ok(false);

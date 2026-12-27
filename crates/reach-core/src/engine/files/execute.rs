@@ -70,13 +70,11 @@ pub(in crate::engine) fn execute_mutation_blocking(ctx: MutationExecCtx<'_>) -> 
         }
     };
     if changes.is_empty()
-        && matches!(
-            work,
-            Work::Mutation(Mutation::Delete(d)) if d.if_exists
-        )
+        && let Work::Mutation(Mutation::Delete(d)) = work
+        && d.if_exists
     {
-        return Ok(Completion::Completed {
-            result: TaskOutput::Files(crate::changes::Receipt {
+        let receipt = if can_read {
+            crate::changes::Receipt {
                 preview: false,
                 success: true,
                 crash_atomic: false,
@@ -84,7 +82,13 @@ pub(in crate::engine) fn execute_mutation_blocking(ctx: MutationExecCtx<'_>) -> 
                 error: None,
                 not_found: true,
                 cwd: None,
-            }),
+            }
+        } else {
+            let target = policy.check_canonical_mutation(&file_ops::resolve(cwd, &d.path))?;
+            super::scrub::redacted_delete_if_exists_receipt(&target, false, None)
+        };
+        return Ok(Completion::Completed {
+            result: TaskOutput::Files(receipt),
         });
     }
     let committed = crate::journal::commit_with_options(
@@ -98,7 +102,11 @@ pub(in crate::engine) fn execute_mutation_blocking(ctx: MutationExecCtx<'_>) -> 
     tracked
         .recovery_bytes
         .store(committed.disk_bytes, Ordering::Release);
-    tracked.recovery.store(true, Ordering::Release);
+    let suppress_recovery_flag =
+        !can_read && matches!(work, Work::Mutation(Mutation::Delete(d)) if d.if_exists);
+    if !suppress_recovery_flag {
+        tracked.recovery.store(true, Ordering::Release);
+    }
     let mut out_receipt = committed.receipt.clone();
     if !can_read {
         scrub_write_only_receipt(&mut out_receipt, work, false);

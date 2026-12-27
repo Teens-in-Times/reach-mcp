@@ -18,6 +18,14 @@ fn dir_not_empty_failure() -> Failure {
     )
 }
 
+fn write_only_delete_dir_failure() -> Failure {
+    Failure::new(
+        Code::Conflict,
+        "Delete operation could not be completed",
+        "Read permission is required to inspect target directory state.",
+    )
+}
+
 pub(super) fn delete_empty_dir_blocking(
     config: &Config,
     base_policy: &BasePolicy,
@@ -25,6 +33,7 @@ pub(super) fn delete_empty_dir_blocking(
     default_cwd: Option<&Path>,
     a: DeleteArgs,
 ) -> Result<MutationReply> {
+    let can_read = principal.allows("Read");
     let policy = Policy::with_base(base_policy, config, principal)?;
     let cwd = Hand::resolve_cwd_blocking(
         config,
@@ -35,7 +44,17 @@ pub(super) fn delete_empty_dir_blocking(
         Some(&policy),
     )?;
     let raw_path = strip_trailing_dir_seps(&file_ops::resolve(&cwd, &a.path));
-    let path = policy.check_canonical_mutation(&raw_path)?;
+    let path = match policy.check_canonical_mutation(&raw_path) {
+        Ok(p) => p,
+        Err(err)
+            if !can_read
+                && err.code == Code::PermissionDenied
+                && err.message.contains("symlink or reparse point") =>
+        {
+            return Err(write_only_delete_dir_failure());
+        }
+        Err(err) => return Err(err),
+    };
     if policy.is_root(&path)? {
         return Err(Failure::new(
             Code::PermissionDenied,
@@ -47,15 +66,23 @@ pub(super) fn delete_empty_dir_blocking(
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if a.if_exists {
-                return Ok(MutationReply::Preview(changes::Receipt {
-                    preview: a.preview,
-                    success: true,
-                    crash_atomic: false,
-                    files: Vec::new(),
-                    error: None,
-                    not_found: true,
-                    cwd: Some(cwd),
-                }));
+                let receipt = if can_read {
+                    changes::Receipt {
+                        preview: a.preview,
+                        success: true,
+                        crash_atomic: false,
+                        files: Vec::new(),
+                        error: None,
+                        not_found: true,
+                        cwd: Some(cwd),
+                    }
+                } else {
+                    super::scrub::redacted_delete_if_exists_receipt(&path, a.preview, Some(cwd))
+                };
+                return Ok(MutationReply::Preview(receipt));
+            }
+            if !can_read {
+                return Err(write_only_delete_dir_failure());
             }
             return Err(Failure::new(
                 Code::NotFound,
@@ -73,6 +100,9 @@ pub(super) fn delete_empty_dir_blocking(
     #[cfg(not(windows))]
     let is_reparse_dir = false;
     if meta.file_type().is_symlink() || is_reparse_dir {
+        if !can_read {
+            return Err(write_only_delete_dir_failure());
+        }
         return Err(Failure::new(
             Code::PermissionDenied,
             "Delete target is a symbolic link or directory junction",
@@ -80,53 +110,38 @@ pub(super) fn delete_empty_dir_blocking(
         ));
     }
     if !meta.is_dir() {
+        if !can_read {
+            return Err(write_only_delete_dir_failure());
+        }
         return Err(Failure::invalid(
             "`empty_dir: true` requires a directory; omit it to delete a regular file",
         ));
     }
     if std::fs::read_dir(&path)?.next().transpose()?.is_some() {
-        return Err(dir_not_empty_failure());
+        return Err(if can_read {
+            dir_not_empty_failure()
+        } else {
+            write_only_delete_dir_failure()
+        });
     }
     if !a.preview {
         std::fs::remove_dir(&path).map_err(|e| {
             let not_empty = e.kind() == std::io::ErrorKind::DirectoryNotEmpty
                 || (cfg!(windows) && e.raw_os_error() == Some(145));
             if not_empty {
-                dir_not_empty_failure()
+                if can_read {
+                    dir_not_empty_failure()
+                } else {
+                    write_only_delete_dir_failure()
+                }
             } else {
                 e.into()
             }
         })?;
     }
-    let outcome = if a.preview {
-        changes::Outcome::Planned
-    } else {
-        changes::Outcome::Applied
-    };
-    Ok(MutationReply::Preview(changes::Receipt {
-        preview: a.preview,
-        success: true,
-        crash_atomic: false,
-        not_found: false,
-        files: vec![changes::FileReceipt {
-            path: crate::policy::clean_path(&path),
-            before_sha256: None,
-            sha256: None,
-            outcome,
-            error: None,
-            diff: String::new(),
-            diff_truncated: false,
-            added_lines: 0,
-            removed_lines: 0,
-            matched_by: None,
-            total_lines: None,
-            line_delta: None,
-            edit_spans: None,
-            seam_preview: None,
-        }],
-        error: None,
-        cwd: Some(cwd),
-    }))
+    Ok(MutationReply::Preview(
+        super::scrub::redacted_delete_if_exists_receipt(&path, a.preview, Some(cwd)),
+    ))
 }
 
 fn strip_trailing_dir_seps(path: &Path) -> PathBuf {

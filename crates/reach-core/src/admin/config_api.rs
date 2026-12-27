@@ -42,17 +42,25 @@ fn serialize_config_with_advanced(cfg: &Config) -> std::result::Result<Value, se
 pub(super) async fn get_config(State(admin): State<Admin>) -> ApiResult {
     let home = home_from_admin(&admin);
     let fallback = (*admin.hand.config).clone();
-    let cfg = tokio::task::spawn_blocking(move || {
+    let (cfg, disk_load_warning) = tokio::task::spawn_blocking(move || {
         let path = home.config_file();
         match fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<Config>(&bytes) {
                 Ok(mut parsed) => {
                     parsed.bind_home(&home);
-                    parsed
+                    (parsed, None)
                 }
-                Err(_) => fallback,
+                Err(err) => {
+                    let msg = format!("Failed to parse {}: {err}", path.display());
+                    eprintln!("Management config warning: {msg}");
+                    (fallback, Some(msg))
+                }
             },
-            Err(_) => fallback,
+            Err(err) => {
+                let msg = format!("Failed to read {}: {err}", path.display());
+                eprintln!("Management config warning: {msg}");
+                (fallback, Some(msg))
+            }
         }
     })
     .await
@@ -64,6 +72,7 @@ pub(super) async fn get_config(State(admin): State<Admin>) -> ApiResult {
         "home_dir": admin.hand.config.home_dir,
         "detected_shells": crate::config::detected_shells().names(),
         "restart_required_fields": RESTART_REQUIRED_FIELDS,
+        "disk_load_warning": disk_load_warning,
     })))
 }
 

@@ -115,6 +115,12 @@ export function openEndpointModal(index, existing, onSaveEndpoint) {
         fieldInput("客户端 SPKI Pin (pinned_spki_sha256，可选)", "pinned_spki_sha256"),
       );
     } else if (draft.kind === "relay") {
+      draft.transport = draft.transport === "alpn" ? "tls-alpn" : (draft.transport || "wss");
+      const transportSelect = el(
+        "select",
+        { name: "transport", value: draft.transport, onChange: (e) => { draft.transport = e.target.value; } },
+        ...["wss", "tls-alpn"].map((t) => el("option", { value: t, selected: draft.transport === t }, t)),
+      );
       coreFields.push(
         fieldInput("中继主机 (relay_host)", "relay_host"),
         fieldInput("中继端口 (relay_port)", "relay_port", "number"),
@@ -127,7 +133,7 @@ export function openEndpointModal(index, existing, onSaveEndpoint) {
         fieldInput("TLS 私钥 (tls_key)", "tls_key"),
       );
       advFields.push(
-        fieldInput("传输协议 (wss / tls)", "transport"),
+        el("div", "field", el("label", {}, "传输协议 (wss / tls-alpn)"), transportSelect),
         fieldInput("中继 SPKI Pin (relay_spki_sha256)", "relay_spki_sha256"),
         fieldInput("中继 CA (relay_ca，可选)", "relay_ca"),
         fieldInput("mTLS 模式 (off / optional / required)", "mtls"),
@@ -156,6 +162,7 @@ export function openEndpointModal(index, existing, onSaveEndpoint) {
       el("summary", {}, "高级字段 (advanced / optional)"),
       el("div", "form-grid", ...advFields),
     );
+    submitBtn = el("button", { type: "submit", class: "primary" }, "应用端点");
 
     form.replaceChildren(
       el("div", "form-grid", ...coreFields),
@@ -164,13 +171,15 @@ export function openEndpointModal(index, existing, onSaveEndpoint) {
         "div",
         "dialog-foot",
         button("取消", "quiet", () => closeDialog("endpoint-dialog")),
-        el("button", { type: "submit", class: "primary" }, "应用端点"),
+        submitBtn,
       ),
     );
   }
 
-  form.onsubmit = (e) => {
+  let submitBtn = null;
+  form.onsubmit = async (e) => {
     e.preventDefault();
+    if (submitBtn?.disabled) return;
     const cleaned = {};
     for (const [k, v] of Object.entries(draft)) {
       if (draft.kind === "proxy" && k === "target") continue;
@@ -181,8 +190,12 @@ export function openEndpointModal(index, existing, onSaveEndpoint) {
       }
       if (v !== "" && v !== undefined && v !== null) cleaned[k] = v;
     }
-    onSaveEndpoint(index, cleaned);
-    closeDialog("endpoint-dialog");
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      if ((await onSaveEndpoint(index, cleaned)) !== false) closeDialog("endpoint-dialog");
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
   };
 
   renderFields();

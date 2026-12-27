@@ -187,6 +187,29 @@ fn open_raw_read(path: &Path, no_follow_leaf: bool) -> std::io::Result<File> {
     opts.open(path)
 }
 
+/// Return `true` when `open_regular_read(..., true)` failed specifically because the target
+/// path is a symbolic link or Windows reparse point (not a genuine ACL / `EACCES` error).
+pub(crate) fn is_symlink_or_reparse_open_error(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        is_eloop(e)
+            || (e.raw_os_error().is_none()
+                && e.to_string().to_ascii_lowercase().contains("symbolic link"))
+    }
+    #[cfg(windows)]
+    {
+        e.kind() == std::io::ErrorKind::PermissionDenied
+            && e.raw_os_error().is_none()
+            && e.to_string()
+                .contains("Target path is a symbolic link or reparse point:")
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = e;
+        false
+    }
+}
+
 pub(crate) fn open_regular_read(path: &Path, no_follow_leaf: bool) -> std::io::Result<File> {
     let file = open_raw_read(path, no_follow_leaf)?;
     #[cfg(windows)]
@@ -307,7 +330,7 @@ pub(super) const O_NOFOLLOW: i32 = {
         any(target_arch = "aarch64", target_arch = "arm")
     ))]
     {
-        0x10000
+        0x8000
     }
     #[cfg(all(
         any(target_os = "linux", target_os = "android"),
@@ -348,12 +371,20 @@ pub(super) fn is_eloop(e: &std::io::Error) -> bool {
     {
         e.raw_os_error() == Some(40)
     }
+    #[cfg(target_os = "freebsd")]
+    {
+        // ELOOP (62) or EMLINK (31, returned by O_NOFOLLOW on FreeBSD).
+        matches!(e.raw_os_error(), Some(62 | 31))
+    }
+    #[cfg(target_os = "netbsd")]
+    {
+        // ELOOP (62) or EFTYPE (79, returned by O_NOFOLLOW on NetBSD).
+        matches!(e.raw_os_error(), Some(62 | 79))
+    }
     #[cfg(any(
         target_os = "macos",
         target_os = "ios",
-        target_os = "freebsd",
         target_os = "openbsd",
-        target_os = "netbsd",
         target_os = "dragonfly"
     ))]
     {

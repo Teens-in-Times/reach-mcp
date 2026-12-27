@@ -4,8 +4,8 @@
 use crate::tls::{
     AcceptedPeerInfo, BoxStream, StreamAcceptor, accept_tls_stream,
     cert::{
-        CertStore, DEFAULT_RELOAD_POLL_SECS, FileFingerprint, MIN_RELOAD_POLL_SECS,
-        read_canonical_file, retry_delay_for_failure,
+        CertFingerprint, CertStore, DEFAULT_RELOAD_POLL_SECS, FileFingerprint,
+        MIN_RELOAD_POLL_SECS, read_canonical_file, retry_delay_for_failure,
     },
     mtls::{MtlsConfig, MtlsMode, build_client_verifier, build_client_verifier_with_ca_bytes},
     ring_crypto_provider,
@@ -138,12 +138,17 @@ fn assemble_server_config(
 /// Rebuilds an immutable `Arc<tokio_rustls::TlsAcceptor>` whenever server certificates
 /// or client CA bundles change on disk, avoiding `ClientCertVerifier::root_hint_subjects`
 /// lifetime pitfalls.
+struct ReloadState {
+    cert_fp: CertFingerprint,
+    ca_fp: Option<FileFingerprint>,
+}
+
 pub struct TlsStreamAcceptor {
     cfg: TlsServerConfig,
     cert_store: Arc<CertStore>,
-    /// Serializes `reload_if_changed` and owns the active CA fingerprint so concurrent
-    /// reload attempts (poll loop vs `SIGHUP` vs direct calls) never interleave.
-    reload_state: Mutex<Option<FileFingerprint>>,
+    /// Serializes `reload_if_changed` and owns the active cert/CA fingerprints installed in
+    /// `acceptor` so concurrent reload attempts never interleave or diverge from `cert_store`.
+    reload_state: Mutex<ReloadState>,
     acceptor: RwLock<Arc<TlsAcceptor>>,
 }
 
@@ -152,13 +157,16 @@ impl TlsStreamAcceptor {
     pub fn new(cfg: TlsServerConfig) -> Result<Self> {
         cfg.validate()?;
         let cert_store = Arc::new(CertStore::load(&cfg.cert_path, &cfg.key_path)?);
-        let (server_config, ca_fingerprint) =
-            build_rustls_server_config(&cfg, cert_store.current_key())?;
+        let (initial_key, initial_cert_fp) = cert_store.current_snapshot();
+        let (server_config, ca_fingerprint) = build_rustls_server_config(&cfg, initial_key)?;
         let acceptor = Arc::new(TlsAcceptor::from(Arc::new(server_config)));
         Ok(Self {
             cfg,
             cert_store,
-            reload_state: Mutex::new(ca_fingerprint),
+            reload_state: Mutex::new(ReloadState {
+                cert_fp: initial_cert_fp,
+                ca_fp: ca_fingerprint,
+            }),
             acceptor: RwLock::new(acceptor),
         })
     }
@@ -183,7 +191,7 @@ impl TlsStreamAcceptor {
     /// all watched files are unchanged, or `Err` if reload validation failed (preserving the
     /// previously active `TlsAcceptor` and fingerprints intact).
     pub fn reload_if_changed(&self) -> Result<bool> {
-        let mut ca_fp_guard = self.reload_state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state_guard = self.reload_state.lock().unwrap_or_else(|e| e.into_inner());
         let staged_cert = self.cert_store.stage_reload_if_changed()?;
         let preloaded_ca = match &self.cfg.mtls.client_ca_path {
             Some(ca_path) if self.cfg.mtls.mode != MtlsMode::Off => {
@@ -192,27 +200,36 @@ impl TlsStreamAcceptor {
             _ => None,
         };
         let ca_changed = match &preloaded_ca {
-            Some((_bytes, next_ca_fp)) => ca_fp_guard.as_ref() != Some(next_ca_fp),
+            Some((_bytes, next_ca_fp)) => state_guard.ca_fp.as_ref() != Some(next_ca_fp),
             None => false,
         };
 
-        if staged_cert.is_none() && !ca_changed {
-            return Ok(false);
-        }
-
-        let next_key = staged_cert
-            .as_ref()
-            .map(|(k, _)| Arc::clone(k))
-            .unwrap_or_else(|| self.cert_store.current_key());
+        let (next_key, target_cert_fp) = match &staged_cert {
+            Some(staged) => (Arc::clone(staged.key()), staged.next_fingerprint().clone()),
+            None => {
+                let (store_key, store_fp) = self.cert_store.current_snapshot();
+                if store_fp == state_guard.cert_fp && !ca_changed {
+                    return Ok(false);
+                }
+                (store_key, store_fp)
+            }
+        };
 
         let (server_config, next_ca_fp) =
             build_rustls_server_config_with_ca(&self.cfg, next_key, preloaded_ca)?;
         let next_acceptor = Arc::new(TlsAcceptor::from(Arc::new(server_config)));
 
-        if let Some((k, fp)) = staged_cert {
-            self.cert_store.commit_staged(k, fp);
+        if let Some(staged) = staged_cert {
+            if !self.cert_store.commit_staged(staged) {
+                // CertStore advanced concurrently; leave acceptor and cached fingerprints
+                // untouched so TlsStreamAcceptor never diverges with a stale certificate.
+                return Ok(false);
+            }
+        } else if self.cert_store.current_fingerprint() != target_cert_fp {
+            return Ok(false);
         }
-        *ca_fp_guard = next_ca_fp;
+        state_guard.cert_fp = target_cert_fp;
+        state_guard.ca_fp = next_ca_fp;
         *self.acceptor.write().unwrap_or_else(|e| e.into_inner()) = next_acceptor;
         Ok(true)
     }
@@ -368,6 +385,70 @@ mod tests {
             acceptor.current_acceptor().config().alpn_protocols,
             vec![b"reach-relay/1".to_vec(), b"http/1.1".to_vec()]
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cert_store_concurrent_stage_cas_prevents_stale_overwrite() {
+        let dir = temp_dir("cas");
+        let cert0 = generate_simple_self_signed(vec!["v0.test".to_owned()]).unwrap();
+        let cert1 = generate_simple_self_signed(vec!["v1.test".to_owned()]).unwrap();
+        let cert2 = generate_simple_self_signed(vec!["v2.test".to_owned()]).unwrap();
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        std::fs::write(&cert_path, cert0.cert.pem()).unwrap();
+        std::fs::write(&key_path, cert0.signing_key.serialize_pem()).unwrap();
+
+        let store = CertStore::load(&cert_path, &key_path).unwrap();
+
+        // Caller A stages v1 against baseline v0.
+        std::fs::write(&cert_path, cert1.cert.pem()).unwrap();
+        std::fs::write(&key_path, cert1.signing_key.serialize_pem()).unwrap();
+        let staged_a = store.stage_reload_if_changed().unwrap().expect("staged v1");
+
+        // Caller B stages v2 against the same baseline v0 before either commits.
+        std::fs::write(&cert_path, cert2.cert.pem()).unwrap();
+        std::fs::write(&key_path, cert2.signing_key.serialize_pem()).unwrap();
+        let staged_b = store.stage_reload_if_changed().unwrap().expect("staged v2");
+        let fp_b = staged_b.next_fingerprint().clone();
+
+        // Caller B commits first -> succeeds.
+        assert!(store.commit_staged(staged_b));
+        assert_eq!(store.current_fingerprint(), fp_b);
+
+        // Caller A attempts stale commit -> MUST be rejected by CAS and preserve v2.
+        assert!(!store.commit_staged(staged_a));
+        assert_eq!(store.current_fingerprint(), fp_b);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tls_stream_acceptor_converges_when_cert_store_updated_directly() {
+        let dir = temp_dir("direct-store");
+        let cert1 = generate_simple_self_signed(vec!["v1.test".to_owned()]).unwrap();
+        let cert2 = generate_simple_self_signed(vec!["v2.test".to_owned()]).unwrap();
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        std::fs::write(&cert_path, cert1.cert.pem()).unwrap();
+        std::fs::write(&key_path, cert1.signing_key.serialize_pem()).unwrap();
+
+        let acceptor = TlsStreamAcceptor::new(TlsServerConfig::new(&cert_path, &key_path)).unwrap();
+        let before_ptr = Arc::as_ptr(&acceptor.current_acceptor());
+
+        std::fs::write(&cert_path, cert2.cert.pem()).unwrap();
+        std::fs::write(&key_path, cert2.signing_key.serialize_pem()).unwrap();
+        // Direct CertStore reload advances the store ahead of TlsStreamAcceptor.
+        assert!(matches!(
+            acceptor.cert_store().reload_if_changed().unwrap(),
+            crate::tls::cert::CertReloadOutcome::Reloaded(_)
+        ));
+        // TlsStreamAcceptor must detect the store advancement and rebuild its acceptor.
+        assert!(acceptor.reload_if_changed().unwrap());
+        let after_ptr = Arc::as_ptr(&acceptor.current_acceptor());
+        assert_ne!(before_ptr, after_ptr);
+        assert!(!acceptor.reload_if_changed().unwrap());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

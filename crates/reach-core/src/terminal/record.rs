@@ -285,7 +285,7 @@ pub struct ReadReceipt {
     #[serde(skip)]
     pub terminal: Record,
     #[serde(skip)]
-    pub(crate) end_cursor: u64,
+    pub end_cursor: u64,
 }
 
 pub(super) fn save(root: &Path, r: &Record) -> Result<()> {

@@ -107,7 +107,7 @@ impl Terminals {
             .map(|(receipt, _, _)| receipt)
     }
 
-    async fn read_cancellable_inner(
+    pub(super) async fn read_cancellable_inner(
         &self,
         owner: &str,
         a: ProcReadArgs,

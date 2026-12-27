@@ -1,7 +1,7 @@
 //! Principal-isolated OCC `latest` SHA-256 baseline store backed by `RwLock` + atomic sequence.
 
 use super::digest::DigestKey;
-use super::lru::paths_match_for_invalidation;
+use super::lru::{normalize_cache_path, paths_match_for_invalidation};
 use super::persist::{PERSIST_MAX_PER_OWNER, PERSIST_TTL_SECS, PersistedEntry};
 use crate::util::now_secs;
 use std::{
@@ -68,7 +68,7 @@ impl LatestStore {
                 seq = seq.saturating_add(1);
                 last_seq = seq;
                 owner_entries.insert(
-                    PathBuf::from(entry.path),
+                    normalize_cache_path(Path::new(&entry.path)),
                     LatestEntry {
                         sha256: DigestKey::from_digest_str(&entry.sha256),
                         prev_sha256: None,

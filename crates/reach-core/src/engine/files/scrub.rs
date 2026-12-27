@@ -1,8 +1,10 @@
 use crate::{
+    changes,
     engine::schedule::Work,
     error::{Code, Failure},
     operation::Mutation,
 };
+use std::path::{Path, PathBuf};
 
 fn is_symbol_leak_error(err: &Failure) -> bool {
     let msg = &err.message;
@@ -44,6 +46,12 @@ pub(super) fn scrub_write_only_error(mut err: Failure, work: &Work) -> Failure {
             } else if matches!(work, Work::Mutation(Mutation::ApplyPatch(_))) {
                 err.message = "Patch context did not match current file".into();
                 err.recovery = "Verify expected_sha256 and patch context before retrying.".into();
+            } else if matches!(work, Work::Mutation(Mutation::Rename(_))) {
+                err.message = "Rename conflict against current workspace state".into();
+                err.recovery = "Verify expected_sha256 and target paths before retrying.".into();
+            } else if matches!(work, Work::Mutation(Mutation::Delete(_))) {
+                err.message = "Delete conflict against current workspace state".into();
+                err.recovery = "Verify expected_sha256 and target state before retrying.".into();
             } else if matches!(work, Work::Recover { .. }) {
                 err.message = "File conflict against current workspace state".into();
                 err.recovery = "Verify expected_sha256 and current state before retrying.".into();
@@ -88,9 +96,48 @@ pub(in crate::engine) fn scrub_write_only_receipt(
         if let Some(err) = f.error.take() {
             f.error = Some(scrub_write_only_error(err, work));
         }
-        if is_preview {
+        if is_preview || matches!(work, Work::Mutation(Mutation::Delete(_))) {
             f.added_lines = 0;
             f.removed_lines = 0;
         }
+    }
+}
+
+/// Build an existence-neutral receipt for write-only (`!can_read`) `delete({ if_exists: true })`
+/// when the target does not exist, matching the redacted shape of a deleted target so callers
+/// cannot probe path existence via `not_found` or `files.len()`.
+pub(in crate::engine) fn redacted_delete_if_exists_receipt(
+    target_path: &Path,
+    preview: bool,
+    cwd: Option<PathBuf>,
+) -> changes::Receipt {
+    let outcome = if preview {
+        changes::Outcome::Planned
+    } else {
+        changes::Outcome::Applied
+    };
+    changes::Receipt {
+        preview,
+        success: true,
+        crash_atomic: false,
+        not_found: false,
+        files: vec![changes::FileReceipt {
+            path: crate::policy::clean_path(target_path),
+            before_sha256: None,
+            sha256: None,
+            outcome,
+            error: None,
+            diff: String::new(),
+            diff_truncated: false,
+            added_lines: 0,
+            removed_lines: 0,
+            matched_by: None,
+            total_lines: None,
+            line_delta: None,
+            edit_spans: None,
+            seam_preview: None,
+        }],
+        error: None,
+        cwd,
     }
 }

@@ -185,13 +185,16 @@ impl<'a> Scanner<'a> {
 
     fn scan_ident(&mut self, cur_prev_word: Option<&'a str>, cur_do_while_pending: bool) {
         let start = self.i;
-        self.i += 1;
-        while self.i < self.len
-            && (self.bytes[self.i].is_ascii_alphanumeric()
-                || self.bytes[self.i] == b'_'
-                || self.bytes[self.i] == b'$')
-        {
-            self.i += 1;
+        let Some(first) = self.source[self.i..].chars().next() else {
+            return;
+        };
+        self.i += first.len_utf8();
+        while let Some(ch) = self.source[self.i..].chars().next() {
+            if ch.is_alphanumeric() || ch == '_' || ch == '$' {
+                self.i += ch.len_utf8();
+            } else {
+                break;
+            }
         }
         let word = &self.source[start..self.i];
         self.can_start_regex = !self.prev_was_dot
@@ -332,7 +335,7 @@ impl<'a> Scanner<'a> {
             if self.handle_template_brace(b) {
                 continue;
             }
-            if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+            if ch.is_alphabetic() || ch == '_' || ch == '$' {
                 self.scan_ident(snapshot.prev_word, snapshot.do_while_pending);
                 continue;
             }

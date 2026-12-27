@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(not(windows))]
+use crate::types::ProcOpenArgs;
 
 fn make_session(mgr: &Terminals, owner: &str, pty: bool) -> (Uuid, Arc<Session>) {
     let id = Uuid::new_v4();

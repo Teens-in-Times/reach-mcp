@@ -46,6 +46,7 @@ pub(super) struct Guard {
     pub(super) auth: Arc<CachedStore>,
     limits: Arc<Mutex<AuthRateLimiter>>,
     unauth_limiter: Arc<Mutex<IpRateLimiter>>,
+    transfer_limiter: Arc<Mutex<IpRateLimiter>>,
 }
 
 impl Guard {
@@ -55,6 +56,7 @@ impl Guard {
             auth,
             limits: Arc::new(Mutex::new(AuthRateLimiter::new())),
             unauth_limiter: Arc::new(Mutex::new(IpRateLimiter::default())),
+            transfer_limiter: Arc::new(Mutex::new(IpRateLimiter::default())),
         }
     }
 }
@@ -170,6 +172,14 @@ fn check_unauth_rate_limit(guard: &Guard, ip: std::net::IpAddr) -> Option<u64> {
     limiter.check(ip, now, window, limit)
 }
 
+fn check_transfer_rate_limit(guard: &Guard, ip: std::net::IpAddr) -> Option<u64> {
+    let now = Instant::now();
+    let window = Duration::from_secs(60);
+    let limit = guard.config.advanced.requests_per_minute.clamp(1, 60) as usize;
+    let mut limiter = crate::util::lock_or_recover(&guard.transfer_limiter);
+    limiter.check(ip, now, window, limit)
+}
+
 fn check_auth_rate_limit(guard: &Guard, credential_id: &str) -> Option<u64> {
     let now = Instant::now();
     let window = Duration::from_secs(60);
@@ -265,7 +275,7 @@ pub(super) async fn authenticate(
         );
     }
     if is_transfer_ticket {
-        if let Some(retry_after) = check_unauth_rate_limit(&guard, ip) {
+        if let Some(retry_after) = check_transfer_rate_limit(&guard, ip) {
             return reject(
                 StatusCode::TOO_MANY_REQUESTS,
                 "Too many transfer requests",

@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -102,6 +102,7 @@ impl NodeRegistry {
             .with_context(|| format!("failed to parse nodes registry '{}'", path.display()))?;
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
         let mut nodes = HashMap::new();
+        let mut seen_snis = HashSet::new();
         let mut fps = vec![file_fp];
         for entry in parsed.nodes {
             ensure!(!entry.node_id.is_empty(), "node_id must not be empty");
@@ -111,15 +112,19 @@ impl NodeRegistry {
             );
             let sni_label = validate_sni_hostname(&entry.sni_label)
                 .with_context(|| format!("invalid sni_label for node '{}'", entry.node_id))?;
+            ensure!(
+                seen_snis.insert(sni_label.clone()),
+                "duplicate sni_label '{sni_label}' in registry"
+            );
             let specs = extract_node_key_specs(&entry)?;
             let mut keys = Vec::with_capacity(specs.len());
             for (alg, raw_key_path) in specs {
                 let key_path = resolve_key_path(base_dir, raw_key_path);
-                let (_key_bytes, key_fp) = read_canonical_file(&key_path).with_context(|| {
+                let (key_bytes, key_fp) = read_canonical_file(&key_path).with_context(|| {
                     format!("failed to read auth key for node '{}'", entry.node_id)
                 })?;
                 fps.push(key_fp);
-                let key = ServerAuthKey::load(alg, &key_path).with_context(|| {
+                let key = ServerAuthKey::from_bytes(alg, &key_bytes).with_context(|| {
                     format!("failed to load auth key for node '{}'", entry.node_id)
                 })?;
                 keys.push(key);
@@ -171,6 +176,7 @@ impl NodeRegistry {
         entries: Vec<(String, String, Vec<ServerAuthKey>)>,
     ) -> Result<Self> {
         let mut nodes = HashMap::new();
+        let mut seen_snis = HashSet::new();
         for (node_id, raw_sni, keys) in entries {
             ensure!(!node_id.is_empty(), "node_id must not be empty");
             ensure!(
@@ -182,6 +188,10 @@ impl NodeRegistry {
                 "node '{node_id}' must have 1 or 2 auth keys"
             );
             let sni_label = validate_sni_hostname(&raw_sni)?;
+            ensure!(
+                seen_snis.insert(sni_label.clone()),
+                "duplicate sni_label '{sni_label}' in registry"
+            );
             ensure!(
                 nodes
                     .insert(node_id.clone(), RegisteredNode { sni_label, keys })

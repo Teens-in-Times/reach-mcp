@@ -30,11 +30,13 @@
     }
     if (apply(strStartsWith, p, ["//"])) {
       const after = apply(strSlice, p, [2]);
-      const parts = apply(strSplit, after, ["/"]);
-      if (parts.length >= 2 && own(parts, 0).length > 0 && own(parts, 1).length > 0) {
-        const unc = `//${own(parts, 0)}/${own(parts, 1)}`;
-        const rem = apply(arrJoin, apply(arrSlice, parts, [2]), ["/"]);
-        return { root: `${unc}/`, rest: rem, isAbs: true };
+      if (HOST_PLATFORM === "win32") {
+        const parts = apply(strSplit, after, ["/"]);
+        if (parts.length >= 2 && own(parts, 0).length > 0 && own(parts, 1).length > 0) {
+          const unc = `//${own(parts, 0)}/${own(parts, 1)}`;
+          const rem = apply(arrJoin, apply(arrSlice, parts, [2]), ["/"]);
+          return { root: `${unc}/`, rest: rem, isAbs: true };
+        }
       }
       return { root: "/", rest: after, isAbs: true };
     }

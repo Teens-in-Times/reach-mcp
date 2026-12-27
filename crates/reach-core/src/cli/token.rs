@@ -448,15 +448,14 @@ fn token_roots(config: &Config, store: &mut Store, params: RootsParams) -> Resul
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
-                            "path_mode": cred.effective_path_mode(),
-                            "roots": cred.roots,
-                            "denied_paths": cred.denied_paths,
-                            "mode": cred.mode,
-                            "surface": cred.surface,
-                            "default_cwd": cred.default_cwd,
-                "max_output_tokens": cred.max_output_tokens,
-                            "max_output_tokens": cred.max_output_tokens,
-                        }))?
+                    "path_mode": cred.effective_path_mode(),
+                    "roots": cred.roots,
+                    "denied_paths": cred.denied_paths,
+                    "mode": cred.mode,
+                    "surface": cred.surface,
+                    "default_cwd": cred.default_cwd,
+                    "max_output_tokens": cred.max_output_tokens,
+                }))?
             );
             return Ok(());
         }

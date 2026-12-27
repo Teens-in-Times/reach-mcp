@@ -85,6 +85,7 @@ fn is_animated_png(bytes: &[u8]) -> bool {
     }
     let mut offset = 8usize;
     let mut chunks = 0usize;
+    let mut seen_ihdr = false;
     while offset + 8 <= bytes.len() && chunks < 256 {
         chunks += 1;
         let len = u32::from_be_bytes([
@@ -94,10 +95,21 @@ fn is_animated_png(bytes: &[u8]) -> bool {
             bytes[offset + 3],
         ]) as usize;
         let chunk_type = &bytes[offset + 4..offset + 8];
-        if chunk_type == b"acTL" {
-            return true;
-        }
-        if chunk_type == b"IDAT" || chunk_type == b"IEND" {
+        if chunk_type == b"IHDR" {
+            seen_ihdr = true;
+        } else if chunk_type == b"acTL" {
+            if !seen_ihdr || len != 8 {
+                return false;
+            }
+            let Some(data) = offset
+                .checked_add(16)
+                .and_then(|end| bytes.get(offset + 8..end))
+            else {
+                return false;
+            };
+            let num_frames = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+            return num_frames > 1;
+        } else if chunk_type == b"IDAT" || chunk_type == b"IEND" {
             return false;
         }
         let Some(next) = offset.checked_add(12).and_then(|n| n.checked_add(len)) else {

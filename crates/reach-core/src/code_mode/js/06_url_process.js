@@ -28,6 +28,17 @@
     return trailing ? `${lead}${body}/` : `${lead}${body}`;
   }
 
+  function normalizeUrlPort(rawPort, protocol) {
+    const s = NativeString(rawPort);
+    if (s === "") return "";
+    if (!apply(regexpExec, /^[0-9]+$/, [s])) return null;
+    const n = NativeNumber(s);
+    if (n < 0 || n > 65535) return null;
+    const clean = NativeString(n);
+    return ((protocol === "http:" || protocol === "ws:") && clean === "80") ||
+      ((protocol === "https:" || protocol === "wss:") && clean === "443") ? "" : clean;
+  }
+
   function parseUrlParts(raw) {
     const m = apply(regexpExec, URL_RE, [raw]);
     if (!m) throw new NativeTypeError(`Invalid URL: ${raw}`);
@@ -63,12 +74,11 @@
         port = apply(strSlice, host, [colon + 1]);
       }
     }
-    if (
-      ((protocol === "http:" || protocol === "ws:") && port === "80") ||
-      ((protocol === "https:" || protocol === "wss:") && port === "443")
-    ) {
-      port = "";
-      host = hostname;
+    if (port.length > 0) {
+      const cleanPort = normalizeUrlPort(port, protocol);
+      if (cleanPort === null) throw new NativeTypeError(`Invalid URL: ${raw}`);
+      port = cleanPort;
+      host = port.length > 0 ? `${hostname}:${port}` : hostname;
     }
     authority = `${userinfo}${host}`;
     const origin =
@@ -127,14 +137,8 @@
     let curPathname = p.pathname;
     let curHash = p.hash;
     const normPort = (rawPort) => {
-      const s = NativeString(rawPort);
-      if (s === "") return "";
-      if (!apply(regexpExec, /^[0-9]+$/, [s])) return curPort;
-      const n = NativeNumber(s);
-      if (n < 0 || n > 65535) return curPort;
-      const clean = NativeString(n);
-      return ((curProtocol === "http:" || curProtocol === "ws:") && clean === "80") ||
-        ((curProtocol === "https:" || curProtocol === "wss:") && clean === "443") ? "" : clean;
+      const clean = normalizeUrlPort(rawPort, curProtocol);
+      return clean === null ? curPort : clean;
     };
     const isValidHostname = (h) => {
       if (h.length === 0) return false;

@@ -96,21 +96,42 @@ pub(in crate::journal) fn encode_json_line(value: &impl Serialize) -> Result<Vec
 }
 
 pub(crate) fn is_reverted(root: &Path, id: Uuid) -> bool {
-    reverted_path(root, id).is_file()
+    fs::symlink_metadata(reverted_path(root, id)).is_ok_and(|m| m.is_file())
 }
 
-pub(crate) fn mark_reverted(root: &Path, ids: &[Uuid]) -> Vec<Uuid> {
+fn write_reverted_marker(root: &Path, id: Uuid) -> std::io::Result<()> {
+    let (tmp, mut f) = crate::changes::create_temp_file(root)?;
+    let mut tmp_guard = super::publish::CleanupGuard(Some(tmp.clone()));
+    f.write_all(b"1")?;
+    f.sync_all()?;
+    drop(f);
+    let target = reverted_path(root, id);
+    #[cfg(windows)]
+    let move_res = crate::changes::atomic_replace_existing(&target, &tmp, true);
+    #[cfg(not(windows))]
+    let move_res = fs::rename(&tmp, &target);
+    move_res?;
+    tmp_guard.0 = None;
+    #[cfg(not(windows))]
+    File::open(root)?.sync_all()?;
+    Ok(())
+}
+
+pub(crate) fn mark_reverted(root: &Path, ids: &[Uuid]) -> (Vec<Uuid>, Vec<(Uuid, std::io::Error)>) {
     let mut persisted = Vec::with_capacity(ids.len());
+    let mut failed = Vec::new();
     for &id in ids {
-        if fs::write(reverted_path(root, id), b"1").is_ok() {
-            persisted.push(id);
+        match write_reverted_marker(root, id) {
+            Ok(()) => persisted.push(id),
+            Err(e) => failed.push((id, e)),
         }
     }
-    persisted
+    (persisted, failed)
 }
 
 pub(crate) fn exists(root: &Path, id: Uuid) -> bool {
-    flat_path(root, id).is_file() || manifest_path(root, id).is_file()
+    fs::symlink_metadata(flat_path(root, id)).is_ok_and(|m| m.is_file())
+        || fs::symlink_metadata(manifest_path(root, id)).is_ok_and(|m| m.is_file())
 }
 
 pub(crate) fn disk_usage_for(root: &Path, id: Uuid) -> Result<u64> {

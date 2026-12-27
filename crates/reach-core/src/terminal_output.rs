@@ -389,7 +389,16 @@ impl Output {
                 .skip(start_row as usize)
                 .take(max_rows as usize)
             {
-                if line.len() > budget {
+                if !lines.is_empty() && line.len() > budget {
+                    break;
+                }
+                if lines.is_empty() && line.len() > budget {
+                    let mut end = budget;
+                    while end > 0 && !line.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    lines.push(line[..end].to_owned());
+                    next += 1;
                     break;
                 }
                 budget -= line.len();

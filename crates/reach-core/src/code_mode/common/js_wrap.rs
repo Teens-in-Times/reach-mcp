@@ -33,12 +33,12 @@ pub(super) fn skip_leading_ws_and_comments(mut s: &str) -> &str {
 
 pub(super) fn leading_ident(s: &str) -> (&str, &str) {
     let end = s
-        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
+        .find(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
         .unwrap_or(s.len());
     (&s[..end], &s[end..])
 }
 
-/// Strip trailing whitespace, trailing `//` / `/* */` comments, and at most one
+/// Strip trailing whitespace, trailing `//` / `/* */` comments, and all
 /// trailing `;`, while respecting strings and template literals.
 pub(super) fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
     let bytes = source.as_bytes();
@@ -210,20 +210,24 @@ pub(super) fn strip_trailing_comments_and_semi(source: &str) -> Option<&str> {
             }
         }
         if b == b';' {
-            last_semi_pos = Some(i);
+            if last_semi_pos.is_none() {
+                last_semi_pos = Some(i);
+            }
             i += 1;
             last_code_end = i;
             can_start_regex = true;
             prev_was_dot = false;
             continue;
         }
-        if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
+        if ch.is_alphabetic() || ch == '_' || ch == '$' {
             let start = i;
-            i += 1;
-            while i < len
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
-            {
-                i += 1;
+            i += ch.len_utf8();
+            while let Some(ic) = source[i..].chars().next() {
+                if ic.is_alphanumeric() || ic == '_' || ic == '$' {
+                    i += ic.len_utf8();
+                } else {
+                    break;
+                }
             }
             let word = &source[start..i];
             can_start_regex = !prev_was_dot
@@ -438,10 +442,24 @@ mod tests {
         );
 
         let wrapped_double_semi =
-            wrap_cell_expression_fn("1 + 2;;").expect("strips at most one trailing semicolon");
+            wrap_cell_expression_fn("1 + 2;;").expect("strips all trailing semicolons");
         assert!(
-            wrapped_double_semi.contains("return (\n1 + 2;\n);"),
+            wrapped_double_semi.contains("return (\n1 + 2\n);"),
             "{wrapped_double_semi}"
+        );
+
+        let wrapped_spaced_semi = wrap_cell_expression_fn("a + b; ; /* c */")
+            .expect("strips trailing semicolons separated by whitespace/comments");
+        assert!(
+            wrapped_spaced_semi.contains("return (\na + b\n);"),
+            "{wrapped_spaced_semi}"
+        );
+
+        let wrapped_unicode = wrap_cell_expression_fn("café + π; ; // unicode")
+            .expect("handles Unicode identifiers without UTF-8 slicing panic");
+        assert!(
+            wrapped_unicode.contains("return (\ncafé + π\n);"),
+            "{wrapped_unicode}"
         );
     }
 

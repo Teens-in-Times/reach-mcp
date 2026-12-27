@@ -19,7 +19,7 @@ use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    crypto::{random_bytes, sha256},
+    crypto::random_bytes,
     dialer::{Dialer, OutboundDialer, ProxyConfig},
     forward::copy_bidirectional_with_cancel,
     relay::{
@@ -93,10 +93,11 @@ impl CachedTlsConnector {
         let ca_fp = if cfg.relay_spki_sha256.is_empty() {
             match &cfg.relay_ca_cert {
                 Some(path) => {
-                    let bytes = std::fs::read(path).with_context(|| {
-                        format!("failed to read relay CA cert '{}'", path.display())
-                    })?;
-                    Some(sha256(&bytes))
+                    let (_bytes, fp) =
+                        crate::tls::cert::read_canonical_file(path).with_context(|| {
+                            format!("failed to read relay CA cert '{}'", path.display())
+                        })?;
+                    Some(fp.sha256)
                 }
                 None => None,
             }

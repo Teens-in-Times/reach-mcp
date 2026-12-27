@@ -117,7 +117,7 @@ fn parse_pax_path(payload: &[u8]) -> Option<String> {
         let rest = &payload[pos..];
         let sp = rest.iter().position(|&b| b == b' ')?;
         let rec_len: usize = std::str::from_utf8(&rest[..sp]).ok()?.parse().ok()?;
-        if rec_len == 0 || pos + rec_len > payload.len() || sp + 1 >= rec_len {
+        if rec_len == 0 || rec_len > rest.len() || sp + 1 >= rec_len {
             break;
         }
         let body = &rest[sp + 1..rec_len];
@@ -125,7 +125,7 @@ fn parse_pax_path(payload: &[u8]) -> Option<String> {
         if let Some(val) = trimmed.strip_prefix(b"path=") {
             return Some(String::from_utf8_lossy(val).into_owned());
         }
-        pos += rec_len;
+        pos = pos.checked_add(rec_len)?;
     }
     None
 }
@@ -249,7 +249,10 @@ fn parse_tar_octal(bytes: &[u8]) -> Result<u64> {
     if bytes.first().is_some_and(|&b| (b & 0x80) != 0) {
         let mut val = 0u64;
         for &b in &bytes[1..] {
-            val = val.checked_shl(8).context("Tar base-256 size overflow")? | u64::from(b);
+            if (val >> 56) != 0 {
+                bail!("Tar base-256 size overflow");
+            }
+            val = (val << 8) | u64::from(b);
         }
         return Ok(val);
     }

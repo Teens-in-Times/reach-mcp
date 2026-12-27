@@ -114,6 +114,7 @@ fn cell_json(resp: &Value) -> Value {
     serde_json::from_str(first).unwrap_or_else(|e| panic!("invalid cell json ({e}): {body}"))
 }
 
+mod audit_fixes;
 mod auth_and_lifecycle;
 mod core_mcp;
 mod default_cwd;

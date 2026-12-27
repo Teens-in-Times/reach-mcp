@@ -3,7 +3,7 @@
 //! force-prune + LRU idle eviction, pre-auth handshake cap, and global stream semaphore.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     net::{IpAddr, Ipv6Addr},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -12,7 +12,6 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const STALE_BUCKET_TTL: Duration = Duration::from_secs(120);
 const PRUNE_THRESHOLD: usize = 1024;
-const FULL_EVICT_FAIL_COOLDOWN: Duration = Duration::from_secs(1);
 const PRUNE_COOLDOWN: Duration = Duration::from_secs(1);
 const MAX_BUCKETS: usize = 65_536;
 pub const DEFAULT_MAX_PREAUTH_HANDSHAKES: usize = 64;
@@ -59,17 +58,26 @@ struct IpBucket {
 struct LimitsState {
     cfg: RelayLimitsConfig,
     buckets: HashMap<IpAddr, IpBucket>,
+    idle_order: BTreeSet<(u64, IpAddr)>,
     last_prune: Instant,
-    last_full_evict_fail: Option<Instant>,
     next_seq: u64,
     max_buckets: usize,
 }
 
 impl LimitsState {
     fn prune_stale(&mut self, now: Instant) {
-        self.buckets.retain(|_, b| {
-            b.active_conns > 0 || now.duration_since(b.last_refill) < STALE_BUCKET_TTL
-        });
+        let mut stale = Vec::new();
+        for &(seq, ip) in &self.idle_order {
+            if let Some(b) = self.buckets.get(&ip)
+                && now.duration_since(b.last_refill) >= STALE_BUCKET_TTL
+            {
+                stale.push((seq, ip));
+            }
+        }
+        for (seq, ip) in stale {
+            self.idle_order.remove(&(seq, ip));
+            self.buckets.remove(&ip);
+        }
         self.last_prune = now;
     }
 
@@ -83,35 +91,15 @@ impl LimitsState {
         self.prune_stale(now);
     }
 
-    fn make_room_for_new_ip(&mut self, now: Instant) -> bool {
+    fn make_room_for_new_ip(&mut self) -> bool {
         if self.buckets.len() < self.max_buckets {
-            self.last_full_evict_fail = None;
             return true;
         }
-        if let Some(failed_at) = self.last_full_evict_fail
-            && now.duration_since(failed_at) < FULL_EVICT_FAIL_COOLDOWN
-        {
-            return false;
-        }
-        // Force-prune stale entries ignoring PRUNE_COOLDOWN.
-        self.prune_stale(now);
-        if self.buckets.len() < self.max_buckets {
-            self.last_full_evict_fail = None;
-            return true;
-        }
-        // Evict the oldest idle bucket (active_conns == 0) by monotonic sequence.
-        let oldest_idle = self
-            .buckets
-            .iter()
-            .filter(|(_, b)| b.active_conns == 0)
-            .min_by_key(|(_, b)| b.last_seen_seq)
-            .map(|(k, _)| *k);
-        if let Some(key) = oldest_idle {
+        // Evict the oldest idle bucket (active_conns == 0) in O(log N).
+        if let Some((_seq, key)) = self.idle_order.pop_first() {
             self.buckets.remove(&key);
-            self.last_full_evict_fail = None;
             return true;
         }
-        self.last_full_evict_fail = Some(now);
         false
     }
 
@@ -123,7 +111,7 @@ impl LimitsState {
 
     fn try_acquire(&mut self, ip: IpAddr, now: Instant) -> bool {
         self.maybe_prune(now);
-        if !self.buckets.contains_key(&ip) && !self.make_room_for_new_ip(now) {
+        if !self.buckets.contains_key(&ip) && !self.make_room_for_new_ip() {
             return false;
         }
 
@@ -131,6 +119,11 @@ impl LimitsState {
         let rate = self.cfg.conn_rate_per_sec.max(0.1);
         let burst = self.cfg.conn_burst.max(1.0);
         let seq = self.bump_seq();
+
+        let (was_idle, old_seq) = match self.buckets.get(&ip) {
+            Some(b) => (b.active_conns == 0, Some(b.last_seen_seq)),
+            None => (false, None),
+        };
 
         let bucket = self.buckets.entry(ip).or_insert(IpBucket {
             active_conns: 0,
@@ -145,7 +138,15 @@ impl LimitsState {
         bucket.last_seen_seq = seq;
 
         if bucket.active_conns >= max_conns || bucket.tokens < 1.0 {
+            if was_idle && let Some(prev) = old_seq {
+                self.idle_order.remove(&(prev, ip));
+                self.idle_order.insert((seq, ip));
+            }
             return false;
+        }
+
+        if was_idle && let Some(prev) = old_seq {
+            self.idle_order.remove(&(prev, ip));
         }
 
         bucket.tokens -= 1.0;
@@ -157,7 +158,10 @@ impl LimitsState {
         if let Some(bucket) = self.buckets.get_mut(&ip) {
             bucket.active_conns = bucket.active_conns.saturating_sub(1);
             if bucket.active_conns == 0 {
-                self.last_full_evict_fail = None;
+                let seq = self.next_seq;
+                self.next_seq = self.next_seq.wrapping_add(1);
+                bucket.last_seen_seq = seq;
+                self.idle_order.insert((seq, ip));
             }
         }
     }
@@ -196,8 +200,8 @@ impl RelayLimits {
             state: Arc::new(Mutex::new(LimitsState {
                 cfg,
                 buckets: HashMap::new(),
+                idle_order: BTreeSet::new(),
                 last_prune: Instant::now(),
-                last_full_evict_fail: None,
                 next_seq: 0,
                 max_buckets: MAX_BUCKETS,
             })),

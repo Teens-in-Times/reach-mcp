@@ -161,6 +161,10 @@ pub(super) fn parse_frame_header(raw: &[u8], role: Role) -> io::Result<Option<Pa
         _ => return Err(invalid_data("invalid WebSocket payload length")),
     };
 
+    if opcode >= 0x8 && (!fin || payload_len > 125) {
+        return Err(invalid_data("invalid WebSocket control frame"));
+    }
+
     let mask_start = hdr_len;
     if masked {
         hdr_len += 4;

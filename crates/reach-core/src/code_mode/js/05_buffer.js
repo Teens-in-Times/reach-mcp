@@ -357,13 +357,13 @@
             total += info.byteLength;
             if (total > MAX_BUFFER_BYTES) throw new NativeRangeError("Buffer exceeds 64 MiB limit");
           }
-          const finalLen =
-            typeof totalLength === "number"
-              ? totalLength < MAX_BUFFER_BYTES
-                ? totalLength
-                : MAX_BUFFER_BYTES
-              : total;
-          if (finalLen < 0) throw new NativeRangeError("Invalid totalLength");
+          let finalLen = total;
+          if (totalLength !== undefined) {
+            if (typeof totalLength !== "number" || !numberIsFinite(totalLength) || !numberIsInteger(totalLength) || totalLength < 0 || totalLength > MAX_BUFFER_BYTES) {
+              throw new NativeRangeError("Invalid totalLength");
+            }
+            finalLen = totalLength;
+          }
           const out = new NativeUint8Array(finalLen);
           let pos = 0;
           for (let i = 0; i < infos.length && pos < finalLen; i++) {

@@ -72,8 +72,9 @@ pub fn load_certs_and_key(
     cert_path: &Path,
     key_path: &Path,
 ) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
-        .with_context(|| format!("failed to open certificate PEM '{}'", cert_path.display()))?
+    let (cert_bytes, _cert_fp) = crate::tls::cert::read_canonical_file(cert_path)
+        .with_context(|| format!("failed to read certificate PEM '{}'", cert_path.display()))?;
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_bytes)
         .collect::<std::result::Result<Vec<_>, _>>()
         .with_context(|| format!("failed to parse certificate PEM '{}'", cert_path.display()))?;
     ensure!(
@@ -81,7 +82,9 @@ pub fn load_certs_and_key(
         "certificate PEM '{}' contained no certificates",
         cert_path.display()
     );
-    let key = PrivateKeyDer::from_pem_file(key_path)
+    let (key_bytes, _key_fp) = crate::tls::cert::read_canonical_file(key_path)
+        .with_context(|| format!("failed to read private key PEM '{}'", key_path.display()))?;
+    let key = PrivateKeyDer::from_pem_slice(&key_bytes)
         .with_context(|| format!("failed to load private key PEM '{}'", key_path.display()))?;
     Ok((certs, key))
 }
@@ -248,10 +251,10 @@ pub fn build_tls13_client_config_multi(
         let ca_path = ca_cert_path.ok_or_else(|| {
             anyhow!("either SPKI pin or CA certificate path must be configured for TLS 1.3 client")
         })?;
+        let (ca_bytes, _ca_fp) = crate::tls::cert::read_canonical_file(ca_path)
+            .with_context(|| format!("failed to read CA cert PEM '{}'", ca_path.display()))?;
         let mut roots = RootCertStore::empty();
-        for cert in CertificateDer::pem_file_iter(ca_path)
-            .with_context(|| format!("failed to open CA cert PEM '{}'", ca_path.display()))?
-        {
+        for cert in CertificateDer::pem_slice_iter(&ca_bytes) {
             let cert = cert
                 .with_context(|| format!("failed to parse CA cert PEM '{}'", ca_path.display()))?;
             roots

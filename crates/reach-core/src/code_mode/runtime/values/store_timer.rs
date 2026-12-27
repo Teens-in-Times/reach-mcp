@@ -216,26 +216,68 @@ pub(in crate::code_mode::runtime) fn invoke_timeout(
     Ok(())
 }
 
+fn read_promise_rejection_key(
+    scope: &mut v8::PinScope<'_, '_>,
+    promise: v8::Local<'_, v8::Promise>,
+) -> Option<u64> {
+    let key = scope
+        .get_slot::<RuntimeState>()
+        .map(|s| s.promise_rejection_id_key.clone())?;
+    let local_key = v8::Local::new(scope, &key);
+    let val = promise.get_private(scope, local_key)?;
+    let bigint = v8::Local::<v8::BigInt>::try_from(val).ok()?;
+    let (id, lossless) = bigint.u64_value();
+    lossless.then_some(id)
+}
+
+fn get_or_assign_promise_rejection_key(
+    scope: &mut v8::PinScope<'_, '_>,
+    promise: v8::Local<'_, v8::Promise>,
+) -> u64 {
+    if let Some(id) = read_promise_rejection_key(scope, promise) {
+        return id;
+    }
+    let fallback = promise.get_identity_hash().get() as u32 as u64;
+    let Some((key, id)) = scope.get_slot_mut::<RuntimeState>().map(|s| {
+        let key = s.promise_rejection_id_key.clone();
+        let id = s.alloc_promise_rejection_id();
+        (key, id)
+    }) else {
+        return fallback;
+    };
+    let local_key = v8::Local::new(scope, &key);
+    let val = v8::BigInt::new_from_u64(scope, id);
+    if promise.set_private(scope, local_key, val.into()) == Some(true) {
+        id
+    } else {
+        fallback
+    }
+}
+
 pub(in crate::code_mode::runtime) extern "C" fn promise_reject_callback(
     msg: v8::PromiseRejectMessage,
 ) {
     v8::callback_scope!(unsafe scope, &msg);
-    let key = msg.get_promise().get_identity_hash().get() as u32 as u64;
+    let promise = msg.get_promise();
     match msg.get_event() {
-        v8::PromiseRejectEvent::PromiseRejectWithNoHandler
+        v8::PromiseRejectEvent::PromiseRejectWithNoHandler => {
+            let key = get_or_assign_promise_rejection_key(scope, promise);
             if scope
                 .get_slot_mut::<RuntimeState>()
-                .is_some_and(|s| s.unhandled_rejections.record_pending(key)) =>
-        {
-            let text = msg.get_value().map_or_else(
-                || "Promise rejected".to_string(),
-                |v| value_to_error_text(scope, v),
-            );
-            if let Some(s) = scope.get_slot_mut::<RuntimeState>() {
-                s.unhandled_rejections.set_message(key, text);
+                .is_some_and(|s| s.unhandled_rejections.record_pending(key))
+            {
+                let text = msg.get_value().map_or_else(
+                    || "Promise rejected".to_string(),
+                    |v| value_to_error_text(scope, v),
+                );
+                if let Some(s) = scope.get_slot_mut::<RuntimeState>() {
+                    s.unhandled_rejections.set_message(key, text);
+                }
             }
         }
         v8::PromiseRejectEvent::PromiseHandlerAddedAfterReject => {
+            let key = read_promise_rejection_key(scope, promise)
+                .unwrap_or_else(|| promise.get_identity_hash().get() as u32 as u64);
             if let Some(s) = scope.get_slot_mut::<RuntimeState>() {
                 s.unhandled_rejections.mark_handled(key);
             }

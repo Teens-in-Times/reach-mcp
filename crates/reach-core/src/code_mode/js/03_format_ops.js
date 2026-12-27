@@ -230,7 +230,7 @@
       const rFiles = own(r, "files");
       if (isArray(rFiles) && rFiles.length > 0) {
         for (let i = 0; i < rFiles.length; i++) {
-          const f = rFiles[i];
+          const f = own(rFiles, i);
           const fm = own(f, "matched_by");
           const fs = own(f, "sha256");
           const fTotal = own(f, "total_lines");
@@ -317,11 +317,11 @@
         const scLines = own(screen, "lines");
         if (isArray(scLines)) {
           let lastNonEmpty = scLines.length;
-          while (lastNonEmpty > 0 && typeof scLines[lastNonEmpty - 1] === "string" && apply(strTrim, scLines[lastNonEmpty - 1], []).length === 0) {
+          while (lastNonEmpty > 0 && typeof own(scLines, lastNonEmpty - 1) === "string" && apply(strTrim, own(scLines, lastNonEmpty - 1), []).length === 0) {
             lastNonEmpty--;
           }
           const trimmedLines = newArr();
-          for (let i = 0; i < lastNonEmpty; i++) pushNull(trimmedLines, scLines[i]);
+          for (let i = 0; i < lastNonEmpty; i++) pushNull(trimmedLines, own(scLines, i));
           if (trimmedLines.length > 0) {
             pushNull(parts, apply(arrJoin, trimmedLines, ["\n"]));
             hasBody = true;

@@ -43,15 +43,7 @@ pub(crate) fn read_pid_file(path: &Path) -> Option<u32> {
 }
 
 fn acquire_core_lock(home: &ReachHome, busy_msg: &'static str) -> Result<std::fs::File> {
-    std::fs::create_dir_all(home.state_dir())?;
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(home.core_lock_file())?;
-    fs2::FileExt::try_lock_exclusive(&lock).context(busy_msg)?;
-    Ok(lock)
+    reach_core::auth::try_acquire_lock_file(&home.core_lock_file(), busy_msg)
 }
 
 pub(crate) fn is_core_lock_held(home: &ReachHome) -> bool {
@@ -250,12 +242,20 @@ fn stop_daemon_process(_state_dir: &Path, pid: u32) -> Result<()> {
     Ok(())
 }
 
+fn acquire_startup_lock(home: &ReachHome) -> Result<std::fs::File> {
+    reach_core::auth::try_acquire_lock_file(
+        &home.state_dir().join("up.lock"),
+        "Another reach startup is already in progress for this REACH_HOME",
+    )
+}
+
 pub(crate) fn cmd_serve_background(
     home: &ReachHome,
     config: &Config,
     config_path: &Path,
 ) -> Result<()> {
     super::upgrade::cleanup_current_exe_stale_artifacts();
+    let _up_lock = acquire_startup_lock(home)?;
     let probe = acquire_core_lock(
         home,
         "Another reach instance owns this REACH_HOME; stop it first or inspect state/core.pid",

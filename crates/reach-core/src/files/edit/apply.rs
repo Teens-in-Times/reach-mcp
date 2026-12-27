@@ -85,8 +85,15 @@ pub(super) fn apply_line_range_edit(
     let span_start = line_spans[start_line - 1].start;
     let span_end = line_spans[end_line - 1].end;
     let span_had_nl = line_spans[end_line - 1].has_nl;
-    let eol = if crlf_count > lf_count { "\r\n" } else { "\n" };
-    let mut replacement = adapt_crlf(new_string, eol == "\r\n").into_owned();
+    let use_crlf = if span_had_nl {
+        line_spans[end_line - 1].is_crlf
+    } else if line_spans[start_line - 1].has_nl {
+        line_spans[start_line - 1].is_crlf
+    } else {
+        crlf_count > lf_count
+    };
+    let eol = if use_crlf { "\r\n" } else { "\n" };
+    let mut replacement = adapt_crlf(new_string, use_crlf).into_owned();
     if !replacement.is_empty() && span_had_nl && !replacement.ends_with('\n') {
         replacement.push_str(eol);
     }

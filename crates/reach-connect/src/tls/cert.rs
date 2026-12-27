@@ -47,21 +47,34 @@ pub enum CertReloadOutcome {
     Reloaded(Arc<CertifiedKey>),
 }
 
+/// Validated certificate pair staged for compare-and-swap commit into `CertStore`.
+#[derive(Debug, Clone)]
+pub struct StagedCert {
+    key: Arc<CertifiedKey>,
+    next_fp: CertFingerprint,
+    expected_prev_fp: CertFingerprint,
+}
+
+impl StagedCert {
+    pub fn key(&self) -> &Arc<CertifiedKey> {
+        &self.key
+    }
+
+    pub fn next_fingerprint(&self) -> &CertFingerprint {
+        &self.next_fp
+    }
+
+    pub fn expected_prev_fingerprint(&self) -> &CertFingerprint {
+        &self.expected_prev_fp
+    }
+}
+
 /// Read a regular file after resolving symlinks (`certbot` `live/` -> `archive/`),
 /// enforcing a bounded size cap and returning both raw bytes and content-addressed fingerprint.
 pub fn read_canonical_file(path: &Path) -> Result<(Vec<u8>, FileFingerprint)> {
     let canonical_path = std::fs::canonicalize(path)
         .with_context(|| format!("failed to canonicalize {}", path.display()))?;
-    let file = std::fs::File::open(&canonical_path)
-        .with_context(|| format!("failed to open {}", canonical_path.display()))?;
-    let meta = file
-        .metadata()
-        .with_context(|| format!("failed to stat {}", canonical_path.display()))?;
-    ensure!(
-        meta.is_file(),
-        "PEM path {} is not a regular file",
-        canonical_path.display()
-    );
+    let (file, meta) = crate::fs_util::open_regular_file_read(&canonical_path, false, "PEM file")?;
     ensure!(
         meta.len() <= MAX_PEM_FILE_BYTES,
         "PEM file {} exceeds {MAX_PEM_FILE_BYTES}-byte safety limit",
@@ -177,9 +190,24 @@ impl CertStore {
             .clone()
     }
 
+    /// Atomically snapshot both the active `CertifiedKey` and its matching `CertFingerprint`.
+    pub fn current_snapshot(&self) -> (Arc<CertifiedKey>, CertFingerprint) {
+        let fp_guard = self.fingerprint.lock().unwrap_or_else(|e| e.into_inner());
+        let key = self
+            .current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        (key, fp_guard.clone())
+    }
+
     /// Inspect disk files and validate a new `CertifiedKey` if content or symlink targets changed,
     /// without mutating the active store yet.
-    pub fn stage_reload_if_changed(&self) -> Result<Option<(Arc<CertifiedKey>, CertFingerprint)>> {
+    ///
+    /// Captures the baseline fingerprint before reading disk so a concurrent newer commit
+    /// causes `commit_staged` CAS to reject stale staged certificates.
+    pub fn stage_reload_if_changed(&self) -> Result<Option<StagedCert>> {
+        let expected_prev_fp = self.current_fingerprint();
         let (cert_bytes, cert_fp) = read_canonical_file(&self.cert_path)?;
         let (key_bytes, key_fp) = read_canonical_file(&self.key_path)?;
         let next_fp = CertFingerprint {
@@ -188,18 +216,30 @@ impl CertStore {
             cert_sha256: cert_fp.sha256,
             key_sha256: key_fp.sha256,
         };
-        if next_fp == self.current_fingerprint() {
+        if next_fp == expected_prev_fp {
             return Ok(None);
         }
         let next_key = build_validated_certified_key(&cert_bytes, &key_bytes)?;
-        Ok(Some((next_key, next_fp)))
+        Ok(Some(StagedCert {
+            key: next_key,
+            next_fp,
+            expected_prev_fp,
+        }))
     }
 
-    /// Atomically commit a previously staged `(CertifiedKey, CertFingerprint)` pair.
-    pub fn commit_staged(&self, next_key: Arc<CertifiedKey>, next_fp: CertFingerprint) {
+    /// Atomically commit a previously staged certificate via compare-and-swap on the baseline
+    /// fingerprint captured during `stage_reload_if_changed`.
+    ///
+    /// Returns `true` if committed, or `false` if another caller updated the store concurrently.
+    pub fn commit_staged(&self, staged: StagedCert) -> bool {
         let mut fp_guard = self.fingerprint.lock().unwrap_or_else(|e| e.into_inner());
-        *self.current.write().unwrap_or_else(|e| e.into_inner()) = next_key;
-        *fp_guard = next_fp;
+        if *fp_guard != staged.expected_prev_fp {
+            // A newer certificate was already committed concurrently; do not overwrite it.
+            return false;
+        }
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = staged.key;
+        *fp_guard = staged.next_fp;
+        true
     }
 
     /// Check disk files via canonical path and SHA-256 content hashes and atomically commit on change.

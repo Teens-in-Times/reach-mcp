@@ -205,8 +205,10 @@ export function renderConnectTab(actions = {}, { fromPoll = false } = {}) {
     try {
       await actions.onSaveConnectConfig?.(nextCfg);
       showToast("connect.json 已校验并保存", "ok");
+      return true;
     } catch (err) {
       showToast(err.message || "保存 connect.json 失败", "err");
+      return false;
     }
   };
 

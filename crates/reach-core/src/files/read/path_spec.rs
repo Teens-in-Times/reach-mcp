@@ -137,8 +137,16 @@ impl<'a> ReadOpts<'a> {
     }
 }
 
+fn is_windows_drive_byte(b: u8) -> bool {
+    if cfg!(windows) {
+        b.is_ascii_alphabetic()
+    } else {
+        b.is_ascii_uppercase()
+    }
+}
+
 fn is_windows_drive_prefix(s: &str) -> bool {
-    s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic()
+    s.len() == 1 && is_windows_drive_byte(s.as_bytes()[0])
 }
 
 fn parse_pos_usize(s: &str) -> Option<usize> {
@@ -223,10 +231,12 @@ pub(super) fn split_path_spec(cwd: &Path, raw: &str, policy: &Policy) -> (PathBu
     let has_range_colon = bytes
         .get(2..)
         .is_some_and(|rest| memchr::memchr(b':', rest).is_some())
-        || (bytes.len() > 2 && bytes[0] == b':');
+        || (bytes.len() > 2
+            && (bytes[0] == b':' || (bytes[1] == b':' && !is_windows_drive_byte(bytes[0]))));
     if !has_hash && !has_range_colon {
         return (direct, PathSpec::Plain);
     }
+    // Never stat paths denied by policy; doing so would create a path-existence oracle.
     if policy.check(&direct).is_ok() && direct.exists() {
         return (direct, PathSpec::Plain);
     }
@@ -503,5 +513,56 @@ mod tests {
                 "expected Plain for {plain}"
             );
         }
+    }
+
+    #[test]
+    fn denied_path_with_spec_suffix_never_leaks_existence_via_validate_opts() {
+        let allowed = tempfile::tempdir().unwrap();
+        let denied = tempfile::tempdir().unwrap();
+        let (_s, policy) = test_policy(allowed.path());
+
+        // Create a real literal file containing `#Sym` inside the denied directory.
+        let existing_hash = denied.path().join("secret#Sym");
+        fs::write(&existing_hash, "top secret").unwrap();
+        let missing_hash = denied.path().join("absent#Sym");
+
+        // Both existing and absent denied paths must fail with PermissionDenied, never
+        // InvalidArguments from validate_opts (which would expose existence).
+        for candidate in [&existing_hash, &missing_hash] {
+            let args: ReadArgs = serde_json::from_value(serde_json::json!({
+                "path": candidate.to_string_lossy(),
+                "metadata_only": true,
+            }))
+            .unwrap();
+            let err = super::super::dispatch::read_one(allowed.path(), &args, &policy).unwrap_err();
+            assert_eq!(
+                err.code,
+                crate::error::Code::PermissionDenied,
+                "candidate {} must fail with PermissionDenied, got: {:?}",
+                candidate.display(),
+                err
+            );
+        }
+
+        // Tail shorthand with explicit offset on a denied path must also fail with PermissionDenied.
+        let denied_tail = format!("{}:-10", denied.path().join("foo").display());
+        let tail_args: ReadArgs = serde_json::from_value(serde_json::json!({
+            "path": denied_tail,
+            "offset": 1,
+        }))
+        .unwrap();
+        let err =
+            super::super::dispatch::read_one(allowed.path(), &tail_args, &policy).unwrap_err();
+        assert_eq!(err.code, crate::error::Code::PermissionDenied);
+
+        // Allowed path with conflicting tail shorthand + offset still reports InvalidArguments.
+        let allowed_tail = format!("{}:-10", allowed.path().join("ok.rs").display());
+        let ok_args: ReadArgs = serde_json::from_value(serde_json::json!({
+            "path": allowed_tail,
+            "offset": 1,
+        }))
+        .unwrap();
+        let err = super::super::dispatch::read_one(allowed.path(), &ok_args, &policy).unwrap_err();
+        assert_eq!(err.code, crate::error::Code::InvalidArguments);
     }
 }

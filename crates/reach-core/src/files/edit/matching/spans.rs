@@ -16,11 +16,12 @@ pub(super) struct LineSpan<'a> {
     pub(super) body: &'a str,
 }
 
-/// Raw byte span and newline flag for line-range edits.
+/// Raw byte span and newline flags for line-range edits.
 pub(in super::super) struct RawLineSpan {
     pub(in super::super) start: usize,
     pub(in super::super) end: usize,
     pub(in super::super) has_nl: bool,
+    pub(in super::super) is_crlf: bool,
 }
 
 pub(in super::super) fn collect_raw_line_spans(text: &str) -> (Vec<RawLineSpan>, usize, usize) {
@@ -31,7 +32,8 @@ pub(in super::super) fn collect_raw_line_spans(text: &str) -> (Vec<RawLineSpan>,
     for raw in text.split_inclusive('\n') {
         let end = offset + raw.len();
         let has_nl = raw.ends_with('\n');
-        if raw.ends_with("\r\n") {
+        let is_crlf = raw.ends_with("\r\n");
+        if is_crlf {
             crlf_count += 1;
         } else if has_nl {
             lf_count += 1;
@@ -40,6 +42,7 @@ pub(in super::super) fn collect_raw_line_spans(text: &str) -> (Vec<RawLineSpan>,
             start: offset,
             end,
             has_nl,
+            is_crlf,
         });
         offset = end;
     }

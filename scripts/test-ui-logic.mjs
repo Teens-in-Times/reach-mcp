@@ -908,3 +908,67 @@ test("v0.4.4 logoutSession clears recentChanges and rollbackInFlight even when /
   assert.deepEqual(store.recentChanges, []);
   assert.equal(store.rollbackInFlight, false);
 });
+
+test("connect_editor P1-15 & P1-16: maps legacy alpn to tls-alpn select and keeps dialog open on save failure", async () => {
+  globalThis.__REACH_TEST_MODE__ = true;
+  const { document, byId, htmlSinks } = createFakeDom();
+  globalThis.document = document;
+
+  const { openEndpointModal } = await importWebModule("connect_editor.js");
+
+  const findByTagAndName = (node, tag, name) => {
+    if (!node || typeof node !== "object") return null;
+    if (node.tagName === tag && node.getAttribute("name") === name) return node;
+    for (const child of node.children || []) {
+      const hit = findByTagAndName(child, tag, name);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const findSubmit = (node) => {
+    if (!node || typeof node !== "object") return null;
+    if (node.tagName === "BUTTON" && node.getAttribute("type") === "submit") return node;
+    for (const child of node.children || []) {
+      const hit = findSubmit(child);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  let savedEp = null;
+  openEndpointModal(
+    0,
+    { kind: "relay", name: "r-alpn", relay_host: "relay.example.com", relay_port: 443, transport: "alpn" },
+    async (_i, ep) => { savedEp = ep; return false; },
+  );
+  const form = byId.get("endpoint-form");
+  const dialog = byId.get("endpoint-dialog");
+  const select = findByTagAndName(form, "SELECT", "transport");
+  const submitBtn = findSubmit(form);
+  assert.ok(select, "expected transport <select>");
+  assert.equal(select.value, "tls-alpn");
+  assert.deepEqual(select.children.map((o) => o.value), ["wss", "tls-alpn"]);
+
+  // Failure (return false) keeps dialog open and re-enables submit button
+  await form.onsubmit({ preventDefault() {} });
+  assert.equal(savedEp.transport, "tls-alpn");
+  assert.equal(dialog.open, true);
+  assert.equal(submitBtn.disabled, false);
+
+  // Success (return true) closes dialog
+  let closeResolve;
+  openEndpointModal(
+    0,
+    { kind: "relay", name: "r-ok", relay_host: "relay.example.com", relay_port: 443, transport: "wss" },
+    () => new Promise((r) => { closeResolve = r; }),
+  );
+  const form2 = byId.get("endpoint-form");
+  const submitBtn2 = findSubmit(form2);
+  const p = form2.onsubmit({ preventDefault() {} });
+  assert.equal(submitBtn2.disabled, true);
+  closeResolve(true);
+  await p;
+  assert.equal(dialog.open, false);
+  assert.equal(submitBtn2.disabled, false);
+  assert.deepEqual(htmlSinks, []);
+});

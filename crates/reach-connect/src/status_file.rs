@@ -177,75 +177,18 @@ fn rename_with_retry(src: &Path, dst: &Path) -> Result<()> {
 
 /// Read and parse a bounded status snapshot file (`<= 64 KiB`, rejecting symlinks).
 pub fn read_status_snapshot(path: &Path) -> Result<Option<ConnectStatusSnapshot>> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("failed to stat '{}'", path.display())),
-    };
+    }
+    let (file, fmeta) = crate::fs_util::open_regular_file_read(path, true, "status file")?;
     ensure!(
-        !meta.file_type().is_symlink() && meta.is_file(),
-        "status file '{}' must be a regular file",
-        path.display()
-    );
-    ensure!(
-        meta.len() <= MAX_STATUS_FILE_BYTES,
+        fmeta.len() <= MAX_STATUS_FILE_BYTES,
         "status file '{}' exceeds {MAX_STATUS_FILE_BYTES}-byte limit",
         path.display()
     );
-    let file = {
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt as _;
-            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        }
-        #[cfg(any(
-            target_os = "linux",
-            target_os = "android",
-            target_os = "macos",
-            target_os = "ios"
-        ))]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            const O_NOFOLLOW: i32 = 0x0002_0000;
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
-            const O_NOFOLLOW: i32 = 0x0100;
-            opts.custom_flags(O_NOFOLLOW);
-        }
-        let f = opts
-            .open(path)
-            .with_context(|| format!("failed to open status file '{}'", path.display()))?;
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt as _;
-            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-            let fmeta = f
-                .metadata()
-                .with_context(|| format!("failed to stat status file '{}'", path.display()))?;
-            ensure!(
-                (fmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0,
-                "status file '{}' changed into a reparse point during open",
-                path.display()
-            );
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            let fmeta = f.metadata().with_context(|| {
-                format!("failed to stat opened status file '{}'", path.display())
-            })?;
-            ensure!(
-                fmeta.dev() == meta.dev() && fmeta.ino() == meta.ino(),
-                "status file '{}' changed during open (possible symlink swap)",
-                path.display()
-            );
-        }
-        f
-    };
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    let mut bytes = Vec::with_capacity(usize::try_from(fmeta.len()).unwrap_or(0));
     file.take(MAX_STATUS_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
         .with_context(|| format!("failed to read status file '{}'", path.display()))?;

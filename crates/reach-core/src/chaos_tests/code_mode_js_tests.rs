@@ -164,7 +164,7 @@ fn fuzz_wrap_cell_expression_and_statement_invariants() {
         ("/foo\\/bar/g;", "/foo\\/bar/g"),
         ("変数 + 1;", "変数 + 1"),
         ("async () => 42;", "async () => 42"),
-        ("1 + 2;;", "1 + 2;"),
+        ("1 + 2;;", "1 + 2"),
     ];
     for (iter, &(src, expected_inner)) in must_wrap.iter().enumerate() {
         let wrapped = wrap_cell_expression_fn(src)

@@ -105,7 +105,7 @@
       const errCtx = own(r, "error_context");
       if (isArray(errCtx) && errCtx.length > 0) {
         for (let i = 0; i < errCtx.length; i++) {
-          const ctx = errCtx[i];
+          const ctx = own(errCtx, i);
           if (ctx && typeof ctx === "object") {
             const cPath = own(ctx, "path") || "";
             const cLine = own(ctx, "line") || "";
@@ -239,7 +239,7 @@ ${hint}` : base;
         const lines = newArr();
         pushNull(lines, `${rPath || "."} [dir: ${entries.length} entries${own(r, "truncated") === true ? ", truncated" : ""}]`);
         for (let i = 0; i < entries.length; i++) {
-          const e = entries[i];
+          const e = own(entries, i);
           if (own(e, "directory")) {
             pushNull(lines, `${own(e, "name")}/`);
           } else {
@@ -254,13 +254,13 @@ ${hint}` : base;
         const lines = newArr();
         pushNull(lines, `${rPath || "."} [dir_outline: ${files.length} files${own(r, "truncated") === true ? ", truncated" : ""}]`);
         for (let i = 0; i < files.length; i++) {
-          const f = files[i];
+          const f = own(files, i);
           const fLang = own(f, "language");
           pushNull(lines, `${own(f, "path")}${fLang ? ` (${fLang})` : ""}`);
           const fSyms = own(f, "symbols");
           if (isArray(fSyms)) {
             for (let j = 0; j < fSyms.length; j++) {
-              const sym = fSyms[j];
+              const sym = own(fSyms, j);
               const sig = own(sym, "signature");
               const sl = own(sym, "start_line");
               const el = own(sym, "end_line");
@@ -283,7 +283,7 @@ ${hint}` : base;
         const lines = newArr();
         pushNull(lines, `${rPath} [outline${rSha ? ` ${rSha}` : ""}${own(r, "truncated") === true ? ", truncated" : ""}]`);
         for (let i = 0; i < symbols.length; i++) {
-          const sym = symbols[i];
+          const sym = own(symbols, i);
           const sig = own(sym, "signature");
           const sl = own(sym, "start_line");
           const el = own(sym, "end_line");

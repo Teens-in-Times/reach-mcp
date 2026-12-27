@@ -6,13 +6,40 @@ use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, atomic::Ordering},
-    time::Duration,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 pub(super) type RestartHook = Arc<dyn Fn() + Send + Sync>;
 
 const RESTART_GRACE_DELAY_MS: u64 = 250;
+const RESTART_LEASE_MS: u64 = 30_000;
+
+/// Monotonic millisecond clock for the restart lease. Wall-clock time is not used here because
+/// an NTP/manual clock step backwards would otherwise freeze the lease until the clock catches up.
+fn now_lease_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(Instant::now);
+    (start.elapsed().as_millis().min(u64::MAX as u128) as u64).saturating_add(1)
+}
+
+fn try_acquire_restart_lease(slot: &AtomicU64, now_ms: u64) -> bool {
+    loop {
+        let prev = slot.load(Ordering::SeqCst);
+        if prev != 0 && now_ms.saturating_sub(prev) < RESTART_LEASE_MS {
+            return false;
+        }
+        if slot
+            .compare_exchange(prev, now_ms, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
 
 #[cfg(windows)]
 const DETACHED_PROCESS: u32 = 0x0000_0008;
@@ -56,11 +83,8 @@ fn spawn_detached_restart(home_dir: PathBuf, config_file: PathBuf) -> bool {
 pub(super) async fn restart_service(
     State(admin): State<Admin>,
 ) -> std::result::Result<(StatusCode, Json<Value>), ApiError> {
-    if admin
-        .restart_in_flight
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
+    let now_ms = now_lease_ms();
+    if !try_acquire_restart_lease(&admin.restart_started_at_ms, now_ms) {
         return Err(fail(
             StatusCode::CONFLICT,
             "A service restart is already in progress",
@@ -71,20 +95,21 @@ pub(super) async fn restart_service(
     let hook = admin.restart_hook.clone();
     let home_dir = admin.hand.config.home_dir.clone();
     let config_file = admin.hand.config.config_file.clone();
-    let in_flight = admin.restart_in_flight.clone();
+    let started_at_ms = admin.restart_started_at_ms.clone();
 
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(RESTART_GRACE_DELAY_MS)).await;
         if let Some(cb) = hook {
             cb();
-            in_flight.store(false, Ordering::SeqCst);
+            let _ = started_at_ms.compare_exchange(now_ms, 0, Ordering::SeqCst, Ordering::SeqCst);
         } else {
             let spawned =
                 tokio::task::spawn_blocking(move || spawn_detached_restart(home_dir, config_file))
                     .await
                     .unwrap_or(false);
             if !spawned {
-                in_flight.store(false, Ordering::SeqCst);
+                let _ =
+                    started_at_ms.compare_exchange(now_ms, 0, Ordering::SeqCst, Ordering::SeqCst);
             }
         }
     });
@@ -101,6 +126,18 @@ pub(super) async fn restart_service(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_lease_allows_retry_after_timeout() {
+        let slot = AtomicU64::new(0);
+        assert!(try_acquire_restart_lease(&slot, 1_000));
+        assert!(!try_acquire_restart_lease(
+            &slot,
+            1_000 + RESTART_LEASE_MS - 1
+        ));
+        assert!(try_acquire_restart_lease(&slot, 1_000 + RESTART_LEASE_MS));
+        assert_eq!(slot.load(Ordering::SeqCst), 1_000 + RESTART_LEASE_MS);
+    }
 
     #[test]
     fn build_restart_command_propagates_non_default_config_path() {

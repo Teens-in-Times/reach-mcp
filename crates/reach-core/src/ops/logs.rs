@@ -60,14 +60,30 @@ pub fn open_rotating_log_append(path: &Path, max_bytes: u64) -> Result<File> {
         );
         if meta.is_file() && meta.len() >= max_bytes {
             let rotated = rotated_log_path(path);
-            let _ = fs::remove_file(&rotated);
-            rename_with_retry(path, &rotated).with_context(|| {
-                format!(
-                    "Failed to rotate {} to {}",
-                    path.display(),
-                    rotated.display()
-                )
-            })?;
+            let mut backup_os = OsString::from(rotated.as_os_str());
+            backup_os.push(".bak");
+            let backup = PathBuf::from(backup_os);
+            let had_backup = if fs::symlink_metadata(&rotated).is_ok() {
+                let _ = fs::remove_file(&backup);
+                rename_with_retry(&rotated, &backup).is_ok()
+            } else {
+                false
+            };
+            if let Err(e) = rename_with_retry(path, &rotated) {
+                if had_backup {
+                    let _ = rename_with_retry(&backup, &rotated);
+                }
+                return Err(e).with_context(|| {
+                    format!(
+                        "Failed to rotate {} to {}",
+                        path.display(),
+                        rotated.display()
+                    )
+                });
+            }
+            if had_backup {
+                let _ = fs::remove_file(&backup);
+            }
         }
     }
     let mut opts = OpenOptions::new();

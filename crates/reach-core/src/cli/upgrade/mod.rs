@@ -73,7 +73,10 @@ pub(crate) fn cmd_rollback(
             if no_restart {
                 return Ok(());
             }
-            helpers::verify_and_restart_installed(dir, home, config)
+            let config_path = config
+                .map(|c| c.config_file.as_path())
+                .filter(|p| !p.as_os_str().is_empty());
+            helpers::verify_and_restart_installed(dir, home, config, config_path)
         },
     )?;
 

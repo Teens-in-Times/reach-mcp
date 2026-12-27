@@ -1,8 +1,8 @@
 use super::{
     Hand, blocking, cancelled_failure, cancelled_not_started,
     files::{
-        MutationExecCtx, execute_mutation_blocking, plan_work_checked, scrub_write_only_receipt,
-        validate_mutation_targets,
+        MutationExecCtx, execute_mutation_blocking, plan_work_checked,
+        redacted_delete_if_exists_receipt, scrub_write_only_receipt, validate_mutation_targets,
     },
     is_cancel_set,
     recover::ended_task,
@@ -130,20 +130,23 @@ impl Hand {
                 )?,
             };
             if plan.is_empty()
-                && matches!(
-                    work,
-                    Work::Mutation(Mutation::Delete(ref d)) if d.if_exists
-                )
+                && let Work::Mutation(Mutation::Delete(ref d)) = work
+                && d.if_exists
             {
-                return Ok(changes::Receipt {
-                    preview: true,
-                    success: true,
-                    crash_atomic: false,
-                    files: Vec::new(),
-                    error: None,
-                    not_found: true,
-                    cwd: Some(cwd),
-                });
+                if can_read {
+                    return Ok(changes::Receipt {
+                        preview: true,
+                        success: true,
+                        crash_atomic: false,
+                        files: Vec::new(),
+                        error: None,
+                        not_found: true,
+                        cwd: Some(cwd),
+                    });
+                }
+                let target =
+                    policy.check_canonical_mutation(&crate::files::resolve(&cwd, &d.path))?;
+                return Ok(redacted_delete_if_exists_receipt(&target, true, Some(cwd)));
             }
             let mut receipt =
                 changes::execute_with_options(&plan, true, matches!(work, Work::Recover { .. }))?;

@@ -35,7 +35,7 @@ function formatLean(context, emittedText, val) {
   return emittedText.pop();
 }
 
-function createSandbox({ tools = {}, allTools = [] } = {}) {
+function createSandbox({ tools = {}, allTools = [], platform } = {}) {
   const emittedText = [];
   const emittedImages = [];
   const emittedContent = [];
@@ -57,6 +57,7 @@ function createSandbox({ tools = {}, allTools = [] } = {}) {
     ALL_TOOLS: allTools,
     setTimeout,
   };
+  if (platform !== undefined) contextObj.__reach_platform = platform;
 
   const context = vm.createContext(contextObj);
   const exports = vm.runInContext(loadConcatenatedHelpers(), context, {
@@ -1777,6 +1778,7 @@ test("v0.4.4 stdlib and ergonomics regressions: UNC/drive paths, URLSearchParams
       { name: "read", signature: "read(p)", description: "Read", read_only: true },
       { name: "shell", signature: "shell(c)", description: "Shell", read_only: false },
     ],
+    platform: "win32",
   });
   exports.wrapTools(["shell"]);
   context.load = (key) => {
@@ -2279,4 +2281,164 @@ test("formatArg lean-formats mixed [toolResult, string] and long multiline array
     formatLean(context, emittedText, [readRes, { a: 1 }]),
     JSON.stringify([readRes, { a: 1 }]),
   );
+});
+
+test("track 04 [P1-5]: Buffer.concat strictly validates explicit totalLength", () => {
+  const { context } = createSandbox();
+  const valid = vm.runInContext(
+    `(() => {
+      const a = Buffer.from([1, 2]);
+      const b = Buffer.from([3, 4]);
+      return {
+        auto: Array.from(Buffer.concat([a, b])),
+        zero: Array.from(Buffer.concat([a, b], 0)),
+        exact: Array.from(Buffer.concat([a, b], 4)),
+        trunc: Array.from(Buffer.concat([a, b], 3)),
+        padded: Array.from(Buffer.concat([a, b], 6)),
+      };
+    })()`,
+    context,
+  );
+  assert.deepEqual(Array.from(valid.auto), [1, 2, 3, 4]);
+  assert.deepEqual(Array.from(valid.zero), []);
+  assert.deepEqual(Array.from(valid.exact), [1, 2, 3, 4]);
+  assert.deepEqual(Array.from(valid.trunc), [1, 2, 3]);
+  assert.deepEqual(Array.from(valid.padded), [1, 2, 3, 4, 0, 0]);
+
+  for (const bad of ["NaN", "Infinity", "-Infinity", "-1", "1.5", "64 * 1024 * 1024 + 1", '"4"', "null"]) {
+    assert.throws(
+      () => vm.runInContext(`Buffer.concat([Buffer.from([1])], ${bad})`, context),
+      (err) => err.name === "RangeError" && err.message === "Invalid totalLength",
+      `Expected RangeError("Invalid totalLength") for totalLength=${bad}`,
+    );
+  }
+});
+
+test("track 04 [P2-4]: splitRootPrefix enables UNC parsing only on win32", () => {
+  const linux = createSandbox({ platform: "linux" }).context;
+  const darwin = createSandbox({ platform: "darwin" }).context;
+  const win32 = createSandbox({ platform: "win32" }).context;
+
+  assert.equal(vm.runInContext('path.normalize("//a/../b")', linux), "/b");
+  assert.equal(vm.runInContext('path.normalize("//server/share/dir/../file.txt")', linux), "/server/share/file.txt");
+  assert.equal(vm.runInContext('path.normalize("//a/../b")', darwin), "/b");
+  assert.equal(vm.runInContext('path.normalize("//server/share/dir/../file.txt")', win32), "//server/share/file.txt");
+  assert.equal(vm.runInContext('path.dirname("//server/share/a/b")', win32), "//server/share/a");
+});
+
+test("track 04 [P2-5]: parseUrlParts validates and normalizes ports consistently with normPort", () => {
+  const { context } = createSandbox();
+  const res = vm.runInContext(
+    `(() => {
+      const padded = new URL("http://example.com:008080/p");
+      const zero = new URL("http://example.com:00/p");
+      const httpDef = new URL("http://example.com:0080/p");
+      const httpsDef = new URL("https://example.com:00443/p");
+      const wsDef = new URL("ws://example.com:80/s");
+      const wssDef = new URL("wss://example.com:0443/s");
+      const ipv6 = new URL("https://[::1]:00443/v6");
+      return {
+        padded: { port: padded.port, host: padded.host, href: padded.href },
+        zero: { port: zero.port, host: zero.host, href: zero.href },
+        httpDef: { port: httpDef.port, host: httpDef.host, href: httpDef.href },
+        httpsDef: { port: httpsDef.port, host: httpsDef.host, href: httpsDef.href },
+        wsDef: { port: wsDef.port, host: wsDef.host, href: wsDef.href },
+        wssDef: { port: wssDef.port, host: wssDef.host, href: wssDef.href },
+        ipv6: { port: ipv6.port, host: ipv6.host, href: ipv6.href },
+      };
+    })()`,
+    context,
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(res.padded)), { port: "8080", host: "example.com:8080", href: "http://example.com:8080/p" });
+  assert.deepEqual(JSON.parse(JSON.stringify(res.zero)), { port: "0", host: "example.com:0", href: "http://example.com:0/p" });
+  assert.deepEqual(JSON.parse(JSON.stringify(res.httpDef)), { port: "", host: "example.com", href: "http://example.com/p" });
+  assert.deepEqual(JSON.parse(JSON.stringify(res.httpsDef)), { port: "", host: "example.com", href: "https://example.com/p" });
+  assert.deepEqual(JSON.parse(JSON.stringify(res.wsDef)), { port: "", host: "example.com", href: "ws://example.com/s" });
+  assert.deepEqual(JSON.parse(JSON.stringify(res.wssDef)), { port: "", host: "example.com", href: "wss://example.com/s" });
+  assert.deepEqual(JSON.parse(JSON.stringify(res.ipv6)), { port: "", host: "[::1]", href: "https://[::1]/v6" });
+
+  for (const bad of [
+    "http://example.com:99999/p",
+    "http://example.com:abc/p",
+    "http://example.com:-1/p",
+    "http://example.com:8080foo/p",
+    "http://[::1]:99999/p",
+    "http://[::1]:abc/p",
+  ]) {
+    assert.throws(
+      () => vm.runInContext(`new URL(${JSON.stringify(bad)})`, context),
+      (err) => err.name === "TypeError",
+      `Expected TypeError for invalid URL port: ${bad}`,
+    );
+  }
+});
+
+test("track 04 [P2-6]: sparse array Array.prototype[i] pollution does not leak in 03_format / 03_format_ops", async () => {
+  const { context, exports, emittedText } = createSandbox({
+    tools: {
+      shell: async () => {
+        const error_context = [{ path: "a.rs", line: 1, snippet: "ok" }];
+        error_context.length = 2;
+        return { exit_code: 1, stdout: "", stderr: "err", error_context };
+      },
+      read: async (arg) => {
+        if (arg === "dir") {
+          const entries = [{ name: "a.rs", bytes: 10 }];
+          entries.length = 2;
+          return { path: "src", entries };
+        }
+        if (arg === "dir_outline") {
+          const symbols = [{ name: "fn_a", kind: "fn", start_line: 1, end_line: 2 }];
+          symbols.length = 2;
+          const files = [{ path: "a.rs", language: "rust", symbols }];
+          files.length = 2;
+          return { path: "src", files };
+        }
+        const symbols = [{ name: "fn_b", kind: "fn", start_line: 3, end_line: 4 }];
+        symbols.length = 2;
+        return { path: "b.rs", symbols };
+      },
+      edit: async () => {
+        const files = [{ path: "a.rs", outcome: "updated" }];
+        files.length = 2;
+        return { status: "ok", files };
+      },
+      proc_read: async () => {
+        const lines = ["real-line"];
+        lines.length = 2;
+        return { id: "p1", state: "running", screen: { lines } };
+      },
+    },
+    allTools: ["shell", "read", "edit", "proc_read"],
+  });
+  exports.wrapTools(["shell", "edit", "proc_read"]);
+  vm.runInContext(
+    `Array.prototype[1] = {
+      path: "POISONED_PATH",
+      name: "POISONED_NAME",
+      kind: "POISONED_KIND",
+      line: 999,
+      snippet: "POISONED_SNIPPET",
+      outcome: "POISONED_OUTCOME",
+    };`,
+    context,
+  );
+  const shOut = formatLean(context, emittedText, await context.tools.shell("x"));
+  const dirOut = formatLean(context, emittedText, await context.tools.read("dir"));
+  const dirOutlineOut = formatLean(context, emittedText, await context.tools.read("dir_outline"));
+  const outlineOut = formatLean(context, emittedText, await context.tools.read("outline"));
+  const editOut = formatLean(context, emittedText, await context.tools.edit({}));
+  vm.runInContext(`Array.prototype[1] = "POISONED_LINE";`, context);
+  const procOut = formatLean(context, emittedText, await context.tools.proc_read({}));
+
+  for (const [label, out] of [
+    ["shell", shOut],
+    ["dir", dirOut],
+    ["dir_outline", dirOutlineOut],
+    ["outline", outlineOut],
+    ["edit", editOut],
+    ["proc_read", procOut],
+  ]) {
+    assert.ok(!out.includes("POISONED"), `${label} leaked Array.prototype[1]: ${out}`);
+  }
 });

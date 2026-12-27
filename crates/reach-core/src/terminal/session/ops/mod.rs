@@ -63,11 +63,16 @@ pub(super) fn advance_wait_progress(
     if let Some(sc) = screen {
         s.advance_last_wait_screen(end_cursor, sc.version.clone());
     }
+    // Clamp `stream.next_cursor` to `end_cursor` so an intentional `wait_for` overlap
+    // rollback on timeout is never overwritten by the un-rolled-back stream cursor
+    // (e.g. `proc_send` with `view: "both"` or non-PTY `view: "stream"`).
     if use_end_cursor_fallback {
-        let cursor_end = stream.map(|st| st.next_cursor).unwrap_or(end_cursor);
+        let cursor_end = stream
+            .map(|st| st.next_cursor.min(end_cursor))
+            .unwrap_or(end_cursor);
         s.last_wait_cursor.fetch_max(cursor_end, Ordering::AcqRel);
     } else if let Some(st) = stream {
         s.last_wait_cursor
-            .fetch_max(st.next_cursor, Ordering::AcqRel);
+            .fetch_max(st.next_cursor.min(end_cursor), Ordering::AcqRel);
     }
 }

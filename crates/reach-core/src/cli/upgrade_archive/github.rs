@@ -21,11 +21,21 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_META_DOWNLOAD_BYTES: &str = "2097152";
 const MAX_ASSET_DOWNLOAD_BYTES: &str = "268435456";
 
+#[cfg(windows)]
+fn windows_system32_curl() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("System32")
+        .join("curl.exe")
+}
+
 fn curl_cmd() -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let mut cmd = Command::new("curl.exe");
+        let mut cmd = Command::new(windows_system32_curl());
         cmd.creation_flags(CREATE_NO_WINDOW);
         cmd
     }

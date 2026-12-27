@@ -69,6 +69,8 @@ impl Writer {
         let backup = path.with_extension("jsonl.1.bak");
         if !rotated.exists() && backup.exists() {
             let _ = std::fs::rename(&backup, &rotated);
+        } else if backup.exists() {
+            let _ = std::fs::remove_file(&backup);
         }
         let mut writer = Self {
             path,

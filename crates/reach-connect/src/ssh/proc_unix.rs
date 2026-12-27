@@ -182,9 +182,14 @@ pub(super) async fn run_attempt(
         }
     };
     let (last_err, forward_busy) = if let Some(handle) = stderr_task {
+        let abort_handle = handle.abort_handle();
         match tokio::time::timeout(Duration::from_secs(2), handle).await {
             Ok(Ok(res)) => res,
-            _ => (None, false),
+            Ok(Err(_)) => (None, false),
+            Err(_) => {
+                abort_handle.abort();
+                (None, false)
+            }
         }
     } else {
         (None, false)
