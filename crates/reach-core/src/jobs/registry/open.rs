@@ -52,6 +52,7 @@ impl Jobs {
         let mut retained_oldest_ms = u64::MAX;
         let mut cleanup_pending = HashSet::new();
         let mut ledger_count = 0usize;
+        let mut max_finished_seq = 0u64;
 
         for entry in fs::read_dir(&root)? {
             let path = entry?.path();
@@ -59,6 +60,7 @@ impl Jobs {
                 continue;
             }
             let record = load_validated_record(&path, &root, durability)?;
+            max_finished_seq = max_finished_seq.max(record.finished_seq);
             let id = record.task_id;
             let is_expired = matches!(record.phase, Phase::Expired { .. });
             if is_expired && !record.caller_id {
@@ -151,7 +153,7 @@ impl Jobs {
             slots: Arc::new(tokio::sync::Semaphore::new(limits.workers)),
             mutation_gate: Arc::new(tokio::sync::Mutex::new(())),
             limits,
-            completion_seq: AtomicU64::new(0),
+            completion_seq: AtomicU64::new(max_finished_seq),
         };
         jobs.cleanup()?;
         Ok(jobs)
@@ -248,6 +250,7 @@ mod tests {
                 phase: Phase::Expired {},
                 submitted_ms: 1 + u64::from(i),
                 finished_ms: Some(2 + u64::from(i)),
+                finished_seq: 0,
                 fingerprint: format!("fp-{i}"),
                 caller_id: false,
                 cell_id: None,
@@ -258,5 +261,61 @@ mod tests {
         }
         let jobs = Jobs::with_limits(dir.path(), limits).expect("Jobs::open must reclaim expired");
         assert_eq!(jobs.ledger_stats().0, 0);
+    }
+
+    #[test]
+    fn open_preserves_same_millisecond_recovery_order_across_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tasks_dir = dir.path().join("tasks");
+        let rec_dir = tasks_dir.join("recovery");
+        fs::create_dir_all(&rec_dir).expect("create recovery dir");
+
+        // Earlier commit has a numerically larger UUID than the later commit, and both share the
+        // exact same submitted_ms / finished_ms timestamp.
+        let older_id = Uuid::parse_str("ffffffff-ffff-4fff-8fff-ffffffffffff").unwrap();
+        let newer_id = Uuid::parse_str("00000000-0000-4000-8000-000000000001").unwrap();
+        let ts = crate::jobs::record::now();
+        for (id, seq) in [(older_id, 1u64), (newer_id, 2u64)] {
+            let rec = Record {
+                version: 3,
+                owner: "wo".into(),
+                task_id: id,
+                tool: Kind::Write,
+                cwd: dir.path().to_path_buf(),
+                phase: Phase::Completed {
+                    result: crate::results::TaskOutput::Files(crate::changes::Receipt {
+                        preview: false,
+                        success: true,
+                        crash_atomic: true,
+                        files: Vec::new(),
+                        error: None,
+                        not_found: false,
+                        cwd: None,
+                    }),
+                },
+                submitted_ms: ts,
+                finished_ms: Some(ts),
+                finished_seq: seq,
+                fingerprint: format!("fp-{seq}"),
+                caller_id: false,
+                cell_id: None,
+            };
+            let mut bytes = serde_json::to_vec(&rec).expect("serialize");
+            bytes.push(b'\n');
+            fs::write(tasks_dir.join(format!("{id}.json")), bytes).expect("write record");
+            // Create journal artifact marker so `journal::exists` returns true.
+            fs::write(rec_dir.join(format!("{id}.json")), b"{}").expect("write journal");
+        }
+
+        let jobs = Jobs::open(dir.path()).expect("reopen jobs");
+        let (latest_id, _, _) = jobs
+            .latest_recovery_group("wo")
+            .expect("latest recovery group");
+        assert_eq!(
+            latest_id, newer_id,
+            "persisted finished_seq must order same-ms commits across restart"
+        );
+        assert_eq!(jobs.latest_recovery_task("wo"), Some(newer_id));
+        assert!(jobs.completion_seq.load(Ordering::Acquire) >= 2);
     }
 }

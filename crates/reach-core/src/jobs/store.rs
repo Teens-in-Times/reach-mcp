@@ -56,6 +56,9 @@ pub(crate) fn load_record(path: &Path) -> Result<Record> {
             Ok(delta) => {
                 record.phase = delta.phase;
                 record.finished_ms = delta.finished_ms;
+                if delta.finished_seq != 0 {
+                    record.finished_seq = delta.finished_seq;
+                }
             }
             Err(_) if is_last => {
                 // Ignore a truncated trailing delta line from an abrupt crash.
@@ -165,6 +168,7 @@ impl Jobs {
         let mut bytes = serde_json::to_vec(&RecordDelta {
             phase: r.phase.clone(),
             finished_ms: r.finished_ms,
+            finished_seq: r.finished_seq,
         })
         .map_err(|e| Failure::new(Code::Internal, e.to_string(), "Inspect task storage."))?;
         bytes.push(b'\n');

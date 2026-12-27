@@ -124,12 +124,12 @@ impl Jobs {
                     return None;
                 }
                 Some((
-                    r.finished_ms.unwrap_or(t.submitted_ms),
                     t.finished_seq.load(Ordering::Acquire),
+                    r.finished_ms.unwrap_or(t.submitted_ms),
                     t.task_id,
                 ))
             })
-            .max_by_key(|(when, seq, id)| (*when, *seq, *id))
+            .max_by_key(|(seq, when, id)| (*seq, *when, *id))
             .map(|(_, _, id)| id)
     }
 

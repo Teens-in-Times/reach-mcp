@@ -155,6 +155,7 @@ impl Jobs {
                 },
                 submitted_ms: now(),
                 finished_ms: None,
+                finished_seq: 0,
                 fingerprint,
                 caller_id,
                 cell_id: spec.cell_id.map(str::to_owned),
@@ -266,23 +267,25 @@ impl Jobs {
         }
         let (owner, when) = {
             let _persist = lock_or_recover(&t.persist_lock);
-            let (snapshot, owner, when) = {
+            let (snapshot, owner, when, seq) = {
                 let r = lock_or_recover(&t.record);
                 if r.phase.is_terminal() {
                     return;
                 }
                 let finished = now();
+                let seq = self.completion_seq.fetch_add(1, Ordering::AcqRel) + 1;
                 let mut next = r.clone();
                 next.phase = completion.into();
                 next.finished_ms = Some(finished);
+                next.finished_seq = seq;
                 let owner = next.owner.clone();
-                (next, owner, finished)
+                (next, owner, finished, seq)
             };
             let persist_res = self.persist_delta(&snapshot);
-            let seq = self.completion_seq.fetch_add(1, Ordering::AcqRel) + 1;
             {
                 let mut r = lock_or_recover(&t.record);
                 r.finished_ms = Some(when);
+                r.finished_seq = seq;
                 t.finished_seq.store(seq, Ordering::Release);
                 r.phase = match persist_res {
                     Ok(()) => snapshot.phase,

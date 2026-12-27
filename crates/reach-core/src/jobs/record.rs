@@ -54,10 +54,16 @@ pub enum TaskOutput {
     Files(changes::Receipt),
 }
 
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct RecordDelta {
     pub(super) phase: Phase,
     pub(super) finished_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(super) finished_seq: u64,
 }
 
 // One state definition generates durable phases, the finish-only type, and summary statuses.
@@ -139,6 +145,8 @@ pub struct Record {
     pub phase: Phase,
     pub submitted_ms: u64,
     pub finished_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub finished_seq: u64,
     pub fingerprint: String,
     /// True when the caller explicitly provided `operation_id` (retains an immortal retry
     /// tombstone after expiration). False for server-generated ephemeral task IDs, which are
@@ -249,6 +257,7 @@ impl ExpiredTombstone {
             phase: Phase::Expired {},
             submitted_ms: self.submitted_ms,
             finished_ms: self.finished_ms,
+            finished_seq: 0,
             fingerprint: self.fingerprint.clone(),
             caller_id: true,
             cell_id: None,

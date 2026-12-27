@@ -158,6 +158,7 @@ pub(in crate::jobs) fn task(record: crate::jobs::record::Record) -> Arc<Task> {
     let tool = record.tool;
     let cell_id: Option<Arc<str>> = record.cell_id.as_deref().map(Arc::from);
     let submitted_ms = record.submitted_ms;
+    let finished_seq = record.finished_seq;
     let is_shell = tool == crate::operation::Kind::Shell;
     let streams = record.phase.command().map_or([None, None], |c| {
         [
@@ -188,6 +189,6 @@ pub(in crate::jobs) fn task(record: crate::jobs::record::Record) -> Arc<Task> {
         log_sizes_known: std::sync::atomic::AtomicBool::new(!is_shell),
         recovery_bytes: std::sync::atomic::AtomicU64::new(0),
         accounted: std::sync::atomic::AtomicBool::new(false),
-        finished_seq: std::sync::atomic::AtomicU64::new(0),
+        finished_seq: std::sync::atomic::AtomicU64::new(finished_seq),
     })
 }
