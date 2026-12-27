@@ -225,12 +225,40 @@ impl Policy {
         self.check_canonical(path).map(|_| ())
     }
 
+    fn check_mask_candidate(&self, candidate: &Path) -> Option<Failure> {
+        if let Err(denied) = self.check_normalized_access(candidate) {
+            return Some(denied);
+        }
+        if candidate
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return None;
+        }
+        // Canonicalize the deepest existing ancestor so Windows 8.3 short paths (e.g. `RUNNER~1`)
+        // and symlinked prefixes (e.g. macOS `/var` -> `/private/var`) still match canonicalized
+        // roots and denied paths.
+        for anc in candidate.ancestors() {
+            if let Ok(canon_anc) = std::fs::canonicalize(anc) {
+                let resolved = match candidate.strip_prefix(anc) {
+                    Ok(suffix) if !suffix.as_os_str().is_empty() => canon_anc.join(suffix),
+                    _ => canon_anc,
+                };
+                if let Err(denied) = self.check_normalized_access(&resolved) {
+                    return Some(denied);
+                }
+                break;
+            }
+        }
+        None
+    }
+
     fn mask_normalize_error(&self, path: &Path) -> Option<Failure> {
         if !path.is_absolute() {
             return None;
         }
         if !path.components().any(|c| matches!(c, Component::ParentDir)) {
-            return self.check_normalized_access(path).err();
+            return self.check_mask_candidate(path);
         }
         // Check lexical prefixes before each `..` and the full raw path so `<denied>/<entry>/../x`
         // (and paths outside roots) return an identical PermissionDenied without ever allowing `Ok`.
@@ -239,10 +267,10 @@ impl Policy {
         for comp in path.components() {
             match comp {
                 Component::ParentDir => {
-                    if let Err(denied) = self.check_normalized_access(&raw_prefix) {
+                    if let Some(denied) = self.check_mask_candidate(&raw_prefix) {
                         return Some(denied);
                     }
-                    if let Err(denied) = self.check_normalized_access(&folded) {
+                    if let Some(denied) = self.check_mask_candidate(&folded) {
                         return Some(denied);
                     }
                     raw_prefix.push(comp.as_os_str());
@@ -257,9 +285,8 @@ impl Policy {
                 }
             }
         }
-        self.check_normalized_access(&folded)
-            .err()
-            .or_else(|| self.check_normalized_access(path).err())
+        self.check_mask_candidate(&folded)
+            .or_else(|| self.check_mask_candidate(path))
     }
 
     pub fn check_canonical(&self, path: &Path) -> Result<PathBuf> {

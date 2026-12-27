@@ -1017,5 +1017,20 @@ fn check_canonical_parent_dir_and_leaf_oracles_return_identical_permission_denie
             .unwrap_err();
         assert_eq!(l_sym.code, Code::PermissionDenied);
         assert_eq!(l_sym.message, l_file.message);
+
+        // Symlinked ancestor prefix (similar to macOS `/var` -> `/private/var` or Windows 8.3 short paths).
+        let alias = dir.path().join("alias_allowed");
+        std::os::unix::fs::symlink(&allowed, &alias).unwrap();
+        let alias_denied = alias.join("secret");
+        let a_file = pol
+            .check_canonical(&alias_denied.join("file.txt").join("..").join("x"))
+            .unwrap_err();
+        let a_miss = pol
+            .check_canonical(&alias_denied.join("missing").join("..").join("x"))
+            .unwrap_err();
+        assert_eq!(a_file.code, Code::PermissionDenied);
+        assert_eq!(a_miss.code, Code::PermissionDenied);
+        assert_eq!(a_file.message, e_file.message);
+        assert_eq!(a_miss.message, e_file.message);
     }
 }
