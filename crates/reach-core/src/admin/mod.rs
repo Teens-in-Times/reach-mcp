@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     net::SocketAddr,
-    sync::{Arc, Mutex, atomic::AtomicU64},
+    sync::{Arc, Mutex},
 };
 
 const DEFAULT_API_BODY_LIMIT: usize = 8 * 1024;
@@ -43,7 +43,9 @@ struct Admin {
     login_attempts: Arc<Mutex<IpRateLimiter>>,
     login_rate_limit: usize,
     restart_hook: Option<service_api::RestartHook>,
-    restart_started_at_ms: Arc<AtomicU64>,
+    upgrade_hook: Option<service_api::UpgradeHook>,
+    rollback_hook: Option<service_api::RollbackHook>,
+    service_ops: Arc<service_api::ServiceOpGate>,
 }
 
 type ApiError = (StatusCode, Json<Value>);
@@ -74,7 +76,7 @@ fn fail_from(err: crate::error::Failure) -> ApiError {
 }
 
 pub fn router(hand: Hand, listen: SocketAddr) -> Router {
-    router_inner(hand, listen, DEFAULT_LOGIN_RATE_LIMIT, None)
+    router_inner(hand, listen, DEFAULT_LOGIN_RATE_LIMIT, None, None, None)
 }
 
 #[cfg(test)]
@@ -83,7 +85,7 @@ pub(crate) fn router_for_test_with_login_limit(
     listen: SocketAddr,
     login_rate_limit: usize,
 ) -> Router {
-    router_inner(hand, listen, login_rate_limit, None)
+    router_inner(hand, listen, login_rate_limit, None, None, None)
 }
 
 #[cfg(test)]
@@ -92,7 +94,32 @@ pub(crate) fn router_for_test_with_restart_hook(
     listen: SocketAddr,
     hook: Arc<dyn Fn() + Send + Sync>,
 ) -> Router {
-    router_inner(hand, listen, DEFAULT_LOGIN_RATE_LIMIT, Some(hook))
+    router_inner(
+        hand,
+        listen,
+        DEFAULT_LOGIN_RATE_LIMIT,
+        Some(hook),
+        None,
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn router_for_test_with_service_hooks(
+    hand: Hand,
+    listen: SocketAddr,
+    restart_hook: Option<service_api::RestartHook>,
+    upgrade_hook: Option<service_api::UpgradeHook>,
+    rollback_hook: Option<service_api::RollbackHook>,
+) -> Router {
+    router_inner(
+        hand,
+        listen,
+        DEFAULT_LOGIN_RATE_LIMIT,
+        restart_hook,
+        upgrade_hook,
+        rollback_hook,
+    )
 }
 
 fn router_inner(
@@ -100,6 +127,8 @@ fn router_inner(
     listen: SocketAddr,
     login_rate_limit: usize,
     restart_hook: Option<service_api::RestartHook>,
+    upgrade_hook: Option<service_api::UpgradeHook>,
+    rollback_hook: Option<service_api::RollbackHook>,
 ) -> Router {
     let admin = Admin {
         hand,
@@ -109,7 +138,9 @@ fn router_inner(
         login_attempts: Arc::new(Mutex::new(IpRateLimiter::default())),
         login_rate_limit,
         restart_hook,
-        restart_started_at_ms: Arc::new(AtomicU64::new(0)),
+        upgrade_hook,
+        rollback_hook,
+        service_ops: Arc::new(service_api::ServiceOpGate::default()),
     };
 
     let config_routes = Router::new()
@@ -145,6 +176,12 @@ fn router_inner(
         .route("/api/connect/keygen", post(connect_api::connect_keygen))
         .route("/api/logs/{target}", get(logs_api::get_logs))
         .route("/api/service/restart", post(service_api::restart_service))
+        .route("/api/service/upgrade", post(service_api::upgrade_service))
+        .route("/api/service/rollback", post(service_api::rollback_service))
+        .route(
+            "/api/service/upgrade/status",
+            get(service_api::upgrade_status),
+        )
         .route("/api/metrics", get(metrics::get_metrics))
         .route("/api/metrics/reset", post(metrics::reset_metrics))
         .route("/api/tasks/{id}/cancel", post(state_api::cancel))

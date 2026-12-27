@@ -139,15 +139,36 @@ pub(crate) enum Command {
         /// GitHub repository `<owner>/<name>` for online release discovery.
         #[arg(long, default_value = DEFAULT_UPGRADE_REPO)]
         repo: String,
+        /// Upgrade only Reach Core assets, leaving reach-connect / reach-relay running and untouched.
+        #[arg(long)]
+        core_only: bool,
         /// Replace binaries without automatically restarting Reach services.
         #[arg(long)]
         no_restart: bool,
+        /// Internal: download, verify, pre-check, and stage archive + runner without swapping.
+        #[arg(long, hide = true)]
+        stage_only: bool,
+        /// Internal: override target install directory when invoked from a detached temp runner.
+        #[arg(long, hide = true)]
+        install_dir: Option<PathBuf>,
+        /// Internal: fail closed if no SHA-256 digest is available for `--file`.
+        #[arg(long, hide = true)]
+        require_sha256: bool,
+        /// Internal: remove the staged `--file` archive after Phase 2 completes.
+        #[arg(long, hide = true)]
+        cleanup_staged_archive: bool,
     },
     /// Restore the previous Reach version from the single-slot `.rollback/` backup.
     Rollback {
+        /// Restore only Reach Core assets, leaving reach-connect / reach-relay running and untouched.
+        #[arg(long)]
+        core_only: bool,
         /// Restore binaries without automatically restarting Reach services.
         #[arg(long)]
         no_restart: bool,
+        /// Internal: override target install directory when invoked from a detached temp runner.
+        #[arg(long, hide = true)]
+        install_dir: Option<PathBuf>,
     },
     /// Manage MCP bearer credentials.
     Token {
@@ -417,20 +438,35 @@ mod tests {
         let tray = Args::try_parse_from(["reach", "tray", "--background"]).expect("tray");
         assert!(matches!(tray.command, Command::Tray { background: true }));
 
-        let upgrade =
-            Args::try_parse_from(["reach", "upgrade", "--version", "v4.0.1", "--no-restart"])
-                .expect("upgrade");
+        let upgrade = Args::try_parse_from([
+            "reach",
+            "upgrade",
+            "--version",
+            "v4.0.1",
+            "--core-only",
+            "--no-restart",
+        ])
+        .expect("upgrade");
         assert!(matches!(
             upgrade.command,
             Command::Upgrade {
                 version: Some(_),
+                core_only: true,
                 no_restart: true,
                 ..
             }
         ));
 
-        let rb = Args::try_parse_from(["reach", "rollback", "--no-restart"]).expect("rollback");
-        assert!(matches!(rb.command, Command::Rollback { no_restart: true }));
+        let rb = Args::try_parse_from(["reach", "rollback", "--core-only", "--no-restart"])
+            .expect("rollback");
+        assert!(matches!(
+            rb.command,
+            Command::Rollback {
+                core_only: true,
+                no_restart: true,
+                install_dir: None,
+            }
+        ));
 
         let tok = Args::try_parse_from([
             "reach",

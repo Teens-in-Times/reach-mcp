@@ -46,6 +46,7 @@ struct GithubRelease {
 pub(crate) struct DownloadedRelease {
     pub(crate) tag: String,
     pub(crate) archive_path: PathBuf,
+    pub(crate) sha256: String,
 }
 
 fn expected_asset_name(tag: &str) -> Result<String> {
@@ -164,6 +165,7 @@ pub(crate) fn download_and_verify_github_release(
     Ok(DownloadedRelease {
         tag: release.tag_name,
         archive_path,
+        sha256: expected_sha,
     })
 }
 

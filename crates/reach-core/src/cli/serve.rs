@@ -258,6 +258,7 @@ pub(crate) fn cmd_serve_background(
     config_path: &Path,
 ) -> Result<()> {
     super::upgrade::cleanup_current_exe_stale_artifacts();
+    reach_core::ops::upgrade_status::cleanup_stale_home_upgrade_artifacts(home);
     let _up_lock = acquire_startup_lock(home)?;
     let probe = acquire_core_lock(
         home,
@@ -467,6 +468,7 @@ async fn serve_router_with_limits(
 
 pub(crate) async fn cmd_serve_foreground(home: &ReachHome, config: Config) -> Result<()> {
     super::upgrade::cleanup_current_exe_stale_artifacts();
+    reach_core::ops::upgrade_status::cleanup_stale_home_upgrade_artifacts(home);
     let _lock = acquire_core_lock(home, "Another reach instance owns this REACH_HOME")?;
     let stop = CancellationToken::new();
     let hand = Hand::open(config.clone())?;

@@ -58,7 +58,12 @@ pub async fn run() -> Result<()> {
             file,
             sha256,
             repo,
+            core_only,
             no_restart,
+            stage_only,
+            install_dir,
+            require_sha256,
+            cleanup_staged_archive,
         } => {
             let (home, _) =
                 resolve_home_and_config_path(args.home.as_deref(), args.config.as_deref())?;
@@ -73,17 +78,34 @@ pub async fn run() -> Result<()> {
                     file,
                     sha256,
                     repo,
+                    core_only,
                     no_restart,
+                    stage_only,
+                    install_dir,
+                    require_sha256,
+                    cleanup_staged_archive,
                 },
             )
         }
-        Command::Rollback { no_restart } => {
+        Command::Rollback {
+            core_only,
+            no_restart,
+            install_dir,
+        } => {
             let (home, _) =
                 resolve_home_and_config_path(args.home.as_deref(), args.config.as_deref())?;
             let config = load_and_validate_config(args.home.as_deref(), args.config.as_deref())
                 .ok()
                 .map(|(_, _, c)| c);
-            upgrade::cmd_rollback(&home, config.as_ref(), no_restart)
+            upgrade::cmd_rollback(
+                &home,
+                config.as_ref(),
+                upgrade::RollbackOptions {
+                    core_only,
+                    no_restart,
+                    install_dir,
+                },
+            )
         }
         Command::Down { core_only } => {
             let (home, _) =

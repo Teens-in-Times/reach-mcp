@@ -90,6 +90,7 @@ fn full_offline_upgrade_and_explicit_rollback_and_cleanup() {
         &install_dir,
         &zip_path,
         "v4.0.0",
+        false,
         || Ok(()),
         |dir| {
             assert_eq!(fs::read(dir.join(bin)).expect("read new"), b"new-reach-v4");
@@ -97,9 +98,11 @@ fn full_offline_upgrade_and_explicit_rollback_and_cleanup() {
         },
         |_| panic!("rollback should not run on success"),
     )
+    .map_err(|e| e.into_anyhow())
     .expect("upgrade transaction");
 
     assert_eq!(meta.to_version, "v4.0.0");
+    assert!(!meta.core_only);
     assert!(meta.files.contains(&bin.to_owned()));
     assert!(meta.files.contains(&conn.to_owned()));
     assert!(meta.added_files.contains(&"x64/OpenConsole.exe".to_owned()));
@@ -115,9 +118,21 @@ fn full_offline_upgrade_and_explicit_rollback_and_cleanup() {
     );
 
     // Explicit rollback restores original binaries and removes newly added files.
-    let rb = execute_rollback_transaction(&install_dir, || Ok(()), |_| Ok(()))
-        .expect("explicit rollback");
-    assert_eq!(rb.to_version, "v4.0.0");
+    let rb = execute_rollback_transaction(
+        &install_dir,
+        false,
+        |core_only| {
+            assert!(!core_only);
+            Ok(())
+        },
+        |_, core_only| {
+            assert!(!core_only);
+            Ok(())
+        },
+    )
+    .expect("explicit rollback");
+    assert_eq!(rb.meta.to_version, "v4.0.0");
+    assert!(!rb.effective_core_only);
     assert_eq!(
         fs::read(install_dir.join(bin)).expect("restored"),
         b"old-reach-v3"
@@ -149,10 +164,11 @@ fn automatic_rollback_triggers_when_post_swap_verification_fails() {
     build_test_zip(&zip_path, &[(bin, b"broken-v4")]);
 
     let mut restarted_prev = false;
-    let err = execute_upgrade_transaction(
+    let tx_err = execute_upgrade_transaction(
         &install_dir,
         &zip_path,
         "v4.0.0-bad",
+        false,
         || Ok(()),
         |_| anyhow::bail!("simulated /health failure"),
         |_| {
@@ -160,6 +176,11 @@ fn automatic_rollback_triggers_when_post_swap_verification_fails() {
         },
     )
     .expect_err("must fail and roll back");
+    assert!(matches!(
+        tx_err,
+        super::transaction::UpgradeTxError::RolledBack(_)
+    ));
+    let err = tx_err.into_anyhow();
 
     assert!(err.to_string().contains("automatically rolled back"));
     assert!(restarted_prev);
@@ -307,5 +328,165 @@ fn move_aside_file_propagates_error_without_deleting_src() {
         fs::read(&src).expect("src must still exist"),
         b"live-binary",
         "move_aside_file must never delete src on rename failure"
+    );
+}
+
+#[test]
+fn core_only_upgrade_and_rollback_preserve_reach_connect() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let install_dir = tmp.path().join("install");
+    fs::create_dir_all(install_dir.join("x64")).expect("mkdir install");
+
+    let bin = archive::primary_bin_rel();
+    let conn = archive::connect_bin_rel();
+    fs::write(install_dir.join(bin), b"old-reach-v46").expect("old reach");
+    fs::write(install_dir.join(conn), b"live-connect-v46").expect("old connect");
+
+    let zip_path = tmp.path().join("release.zip");
+    build_test_zip(
+        &zip_path,
+        &[
+            (bin, b"new-reach-v47"),
+            (conn, b"new-connect-v47"),
+            ("x64/OpenConsole.exe", b"new-openconsole"),
+        ],
+    );
+
+    let meta = execute_upgrade_transaction(
+        &install_dir,
+        &zip_path,
+        "v0.4.7",
+        true,
+        || Ok(()),
+        |dir| {
+            assert_eq!(
+                fs::read(dir.join(bin)).expect("new reach"),
+                b"new-reach-v47"
+            );
+            assert_eq!(
+                fs::read(dir.join(conn)).expect("connect untouched"),
+                b"live-connect-v46"
+            );
+            Ok(())
+        },
+        |_| panic!("rollback should not run on success"),
+    )
+    .map_err(|e| e.into_anyhow())
+    .expect("core-only upgrade");
+
+    assert!(meta.core_only);
+    assert!(meta.files.contains(&bin.to_owned()));
+    assert!(!meta.files.contains(&conn.to_owned()));
+    assert!(!install_dir.join(ROLLBACK_DIR_NAME).join(conn).exists());
+    assert_eq!(
+        fs::read(install_dir.join(conn)).expect("connect still live"),
+        b"live-connect-v46"
+    );
+
+    // Even without passing --core-only explicitly, rollback inherits meta.core_only == true.
+    let mut stop_saw_core_only = false;
+    let mut post_saw_core_only = false;
+    let rb = execute_rollback_transaction(
+        &install_dir,
+        false,
+        |core_only| {
+            stop_saw_core_only = core_only;
+            Ok(())
+        },
+        |_, core_only| {
+            post_saw_core_only = core_only;
+            Ok(())
+        },
+    )
+    .expect("core-only rollback");
+
+    assert!(rb.effective_core_only);
+    assert!(stop_saw_core_only);
+    assert!(post_saw_core_only);
+    assert_eq!(
+        fs::read(install_dir.join(bin)).expect("restored reach"),
+        b"old-reach-v46"
+    );
+    assert_eq!(
+        fs::read(install_dir.join(conn)).expect("connect untouched after rollback"),
+        b"live-connect-v46"
+    );
+    assert!(!install_dir.join("x64/OpenConsole.exe").exists());
+}
+
+#[test]
+fn core_only_rollback_on_full_backup_preserves_connect_and_auto_rollback_preserves_connect() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let install_dir = tmp.path().join("install");
+    fs::create_dir_all(&install_dir).expect("mkdir install");
+
+    let bin = archive::primary_bin_rel();
+    let conn = archive::connect_bin_rel();
+    fs::write(install_dir.join(bin), b"reach-v1").expect("reach v1");
+    fs::write(install_dir.join(conn), b"connect-v1").expect("connect v1");
+
+    // 1. Full upgrade writes both reach and reach-connect to .rollback/.
+    let full_zip = tmp.path().join("full.zip");
+    build_test_zip(&full_zip, &[(bin, b"reach-v2"), (conn, b"connect-v2")]);
+    execute_upgrade_transaction(
+        &install_dir,
+        &full_zip,
+        "v2",
+        false,
+        || Ok(()),
+        |_| Ok(()),
+        |_| panic!("unexpected rollback"),
+    )
+    .map_err(|e| e.into_anyhow())
+    .expect("full upgrade");
+
+    // 2. Explicit --core-only rollback restores only reach, leaving connect-v2 untouched.
+    let rb = execute_rollback_transaction(
+        &install_dir,
+        true,
+        |core_only| {
+            assert!(core_only);
+            Ok(())
+        },
+        |_, core_only| {
+            assert!(core_only);
+            Ok(())
+        },
+    )
+    .expect("core-only rollback on full backup");
+    assert!(rb.effective_core_only);
+    assert_eq!(
+        fs::read(install_dir.join(bin)).expect("reach v1"),
+        b"reach-v1"
+    );
+    assert_eq!(
+        fs::read(install_dir.join(conn)).expect("connect stays v2"),
+        b"connect-v2"
+    );
+
+    // 3. Failing core-only upgrade auto-rolls back reach while keeping connect-v2 untouched.
+    let bad_zip = tmp.path().join("bad.zip");
+    build_test_zip(&bad_zip, &[(bin, b"reach-v3-bad"), (conn, b"connect-v3")]);
+    let tx_err = execute_upgrade_transaction(
+        &install_dir,
+        &bad_zip,
+        "v3-bad",
+        true,
+        || Ok(()),
+        |_| anyhow::bail!("health probe failed"),
+        |_| {},
+    )
+    .expect_err("must fail and auto-rollback");
+    assert!(matches!(
+        tx_err,
+        super::transaction::UpgradeTxError::RolledBack(_)
+    ));
+    assert_eq!(
+        fs::read(install_dir.join(bin)).expect("reach restored v1"),
+        b"reach-v1"
+    );
+    assert_eq!(
+        fs::read(install_dir.join(conn)).expect("connect untouched v2"),
+        b"connect-v2"
     );
 }

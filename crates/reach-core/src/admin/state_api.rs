@@ -1,6 +1,9 @@
 //! Admin state inspection, health probe, and task/terminal lifecycle routes.
-use super::{Admin, ApiResult, audit, connect_status, fail, fail_from, internal};
-use crate::ops::connect_bridge;
+use super::{Admin, ApiResult, audit, connect_status, fail, fail_from, internal, service_api};
+use crate::{
+    config::ReachHome,
+    ops::{connect_bridge, upgrade_status},
+};
 use axum::{
     Json,
     extract::{Path, Request, State},
@@ -66,14 +69,23 @@ pub(super) async fn state(State(admin): State<Admin>, request: Request) -> ApiRe
         })
         .collect();
     let cfg_for_connect = admin.hand.config.clone();
-    let (connect, connect_binary_available) = tokio::task::spawn_blocking(move || {
-        (
-            connect_status::read_connect_status(&cfg_for_connect),
-            connect_bridge::locate_connect_bin().is_some(),
-        )
-    })
-    .await
-    .unwrap_or((None, false));
+    let (connect, connect_binary_available, upgrade_rec, rollback_slot, upgrade_lock_active) =
+        tokio::task::spawn_blocking(move || {
+            let home = ReachHome::new(cfg_for_connect.home_dir.clone());
+            let install_dir = service_api::current_install_dir();
+            (
+                connect_status::read_connect_status(&cfg_for_connect),
+                connect_bridge::locate_connect_bin().is_some(),
+                upgrade_status::read_upgrade_status(&home),
+                install_dir
+                    .as_deref()
+                    .and_then(upgrade_status::read_rollback_slot_summary),
+                upgrade_status::is_upgrade_active(&home),
+            )
+        })
+        .await
+        .unwrap_or((None, false, None, None, false));
+    let upgrade_active = upgrade_lock_active || admin.service_ops.is_busy_now();
     let detected = crate::config::detected_shells().names();
     Ok(Json(json!({
         "name": "Reach",
@@ -108,6 +120,10 @@ pub(super) async fn state(State(admin): State<Admin>, request: Request) -> ApiRe
         "tasks": admin.hand.jobs.summaries(12),
         "terminals": terminals,
         "connect": connect,
+        "upgrade_active": upgrade_active,
+        "upgrade_status": upgrade_rec,
+        "rollback_available": rollback_slot.is_some(),
+        "rollback_slot": rollback_slot,
         "csrf": request.extensions().get::<String>()
     })))
 }

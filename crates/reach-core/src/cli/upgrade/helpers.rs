@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use reach_core::{Config, ReachHome, ops::connect_bridge::hidden_cmd as shared_hidden_cmd};
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -50,6 +50,21 @@ pub(crate) fn cleanup_current_exe_stale_artifacts() {
     {
         cleanup_stale_upgrade_artifacts(dir);
     }
+}
+
+pub(super) fn resolve_install_dir(override_dir: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(dir) = override_dir {
+        ensure!(
+            dir.is_dir(),
+            "Install directory does not exist: {}",
+            dir.display()
+        );
+        return Ok(dir);
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .context("Cannot determine current executable install directory")
 }
 
 pub(super) fn ensure_dir_writable(dir: &Path) -> Result<()> {
@@ -105,6 +120,85 @@ pub(super) fn query_binary_version(bin: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Extract a staged archive into a temporary probe directory under `staging_parent`, verify
+/// required payloads exist for `core_only`, and confirm the staged binary executes `--version`.
+pub(super) fn preflight_verify_staged_archive(
+    archive_path: &Path,
+    staging_parent: &Path,
+    core_only: bool,
+) -> Result<String> {
+    let probe_dir = tempfile::Builder::new()
+        .prefix("preflight-")
+        .tempdir_in(staging_parent)
+        .context("Failed to create preflight probe directory")?;
+    archive::extract_release_archive(archive_path, probe_dir.path())?;
+    let (payload_root, all_files) = archive::locate_staged_payload_root(probe_dir.path())?;
+    let filtered: Vec<String> = if core_only {
+        all_files
+            .into_iter()
+            .filter(|rel| !archive::is_connect_asset(rel))
+            .collect()
+    } else {
+        all_files
+    };
+    ensure!(
+        filtered.iter().any(|f| f == archive::primary_bin_rel()),
+        "Staged archive does not contain required binary '{}'",
+        archive::primary_bin_rel()
+    );
+
+    let reach_bin = payload_root.join(archive::primary_bin_rel());
+    mark_executable_if_binary(archive::primary_bin_rel(), &reach_bin);
+    let reach_ver = query_binary_version(&reach_bin).with_context(|| {
+        format!(
+            "Staged {} failed preflight `--version` check",
+            archive::primary_bin_rel()
+        )
+    })?;
+
+    if !core_only {
+        let connect_rel = archive::connect_bin_rel();
+        let connect_bin = payload_root.join(connect_rel);
+        if connect_bin.is_file() {
+            mark_executable_if_binary(connect_rel, &connect_bin);
+            let connect_ver = query_binary_version(&connect_bin).with_context(|| {
+                format!("Staged {connect_rel} failed preflight `--version` check")
+            })?;
+            ensure!(
+                connect_ver == reach_ver,
+                "Staged archive version mismatch: reach={reach_ver}, reach-connect={connect_ver}"
+            );
+        }
+    }
+
+    Ok(reach_ver)
+}
+
+/// Copy the current `reach` executable into `staging_dir` so Phase 2 detached cutover runs
+/// with zero open executable image handles inside `install_dir` or `.rollback/`.
+pub(super) fn copy_runner_to_staging(staging_dir: &Path) -> Result<PathBuf> {
+    let current = std::env::current_exe().context("Cannot locate current executable")?;
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let runner = staging_dir.join(format!(
+        "runner-{}-{}{ext}",
+        now_unix_secs(),
+        std::process::id()
+    ));
+    fs::copy(&current, &runner).with_context(|| {
+        format!(
+            "Failed to stage detached upgrade runner copy to {}",
+            runner.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&runner, fs::Permissions::from_mode(0o700))
+            .context("Failed to mark staged upgrade runner executable")?;
+    }
+    Ok(runner)
+}
+
 pub(super) fn rename_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
@@ -158,23 +252,26 @@ pub(super) fn verify_and_restart_installed(
     home: &ReachHome,
     config: Option<&Config>,
     config_path: Option<&Path>,
+    core_only: bool,
 ) -> Result<()> {
     let reach_bin = install_dir.join(archive::primary_bin_rel());
     let reach_ver = query_binary_version(&reach_bin)
         .with_context(|| format!("Installed {} failed `--version` check", reach_bin.display()))?;
 
-    let connect_bin = install_dir.join(archive::connect_bin_rel());
-    if connect_bin.is_file() {
-        let connect_ver = query_binary_version(&connect_bin).with_context(|| {
-            format!(
-                "Installed {} failed `--version` check",
-                connect_bin.display()
-            )
-        })?;
-        ensure!(
-            connect_ver == reach_ver,
-            "Version mismatch after upgrade: reach={reach_ver}, reach-connect={connect_ver}"
-        );
+    if !core_only {
+        let connect_bin = install_dir.join(archive::connect_bin_rel());
+        if connect_bin.is_file() {
+            let connect_ver = query_binary_version(&connect_bin).with_context(|| {
+                format!(
+                    "Installed {} failed `--version` check",
+                    connect_bin.display()
+                )
+            })?;
+            ensure!(
+                connect_ver == reach_ver,
+                "Version mismatch after upgrade: reach={reach_ver}, reach-connect={connect_ver}"
+            );
+        }
     }
 
     if let Some(cfg) = config {
@@ -185,8 +282,11 @@ pub(super) fn verify_and_restart_installed(
         {
             up_cmd.arg("--config").arg(cfg_path);
         }
+        up_cmd.arg("up");
+        if core_only {
+            up_cmd.arg("--core-only");
+        }
         let up_out = up_cmd
-            .arg("up")
             .output()
             .with_context(|| format!("Failed to launch {} up", reach_bin.display()))?;
         ensure!(

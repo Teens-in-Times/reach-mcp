@@ -1,5 +1,5 @@
 // Native ESM entrypoint: auth, sidebar 5-tab router, polling, keyboard shortcuts, and action orchestration.
-import { apiRequest, loadStoredSession, loginWithTicket, logoutSession, triggerCoreRestartAndWait } from "./api.js";
+import { apiRequest, loadStoredSession, loginWithTicket, logoutSession, triggerCoreRestartAndWait, triggerCoreRollbackAndWait, triggerCoreUpgradeAndWait } from "./api.js";
 import { $, closeDialog, copyText, showToast } from "./dom.js";
 import { icon } from "./icons.js";
 import { TABS, TAB_META, clearClientSession, formatClockTime, getEffectiveTheme, initTheme, isEndpointOnline, parseTabFromHash, store, toggleTheme } from "./state.js";
@@ -175,6 +175,36 @@ export async function handleCoreRestart({ maxAttempts = 25, delayMs = 600, fetch
   } catch (err) { showToast(err.message || "重启失败", "err"); }
 }
 
+export async function handleCoreUpgrade(payload = { core_only: true }, { maxAttempts = 60, delayMs = 1000, fetchFn = globalThis.fetch } = {}) {
+  try {
+    const { health } = await triggerCoreUpgradeAndWait(payload, { onProgress: (msg) => showToast(msg), maxAttempts, delayMs }, fetchFn);
+    const ver = health?.version ? ` v${health.version}` : "";
+    clearClientSession();
+    updateRestartBanner();
+    setWorkspaceVisible(false, `Reach Core 已升级至${ver}并上线。原内存会话已失效，请在本机重新运行 reach ui 或通过系统托盘打开控制中心。`);
+    return true;
+  } catch (err) {
+    showToast(err.message || "版本升级失败", "err");
+    void loadState({ fromPoll: true });
+    return false;
+  }
+}
+
+export async function handleCoreRollback(payload = { core_only: true }, { maxAttempts = 40, delayMs = 800, fetchFn = globalThis.fetch } = {}) {
+  try {
+    const { health } = await triggerCoreRollbackAndWait(payload, { onProgress: (msg) => showToast(msg), maxAttempts, delayMs }, fetchFn);
+    const ver = health?.version ? ` v${health.version}` : "";
+    clearClientSession();
+    updateRestartBanner();
+    setWorkspaceVisible(false, `Reach Core 已回滚至${ver}并上线。原内存会话已失效，请在本机重新运行 reach ui 或通过系统托盘打开控制中心。`);
+    return true;
+  } catch (err) {
+    showToast(err.message || "版本回滚失败", "err");
+    void loadState({ fromPoll: true });
+    return false;
+  }
+}
+
 async function postAndReload(url, okMsg, alsoConnect = false) {
   try {
     const res = await apiRequest(url, { method: "POST", body: {} });
@@ -189,6 +219,8 @@ const actions = {
   onRefresh: () => refreshCurrentView(),
   onOpenMcpTemplate: (opts) => openMcpTemplateDialog(opts),
   onRestartCore: () => handleCoreRestart(),
+  onUpgradeCore: (payload) => handleCoreUpgrade(payload),
+  onRollbackCore: (payload) => handleCoreRollback(payload),
   onConnectAction: (action) => postAndReload(`/api/connect/${action}`, `reach-connect ${action} 已执行`, true),
   onSaveConnectConfig: async (cfg) => { await apiRequest("/api/connect/config", { method: "PUT", body: cfg }); await Promise.all([loadState(), loadConnectData()]); },
   onKeygen: (body) => apiRequest("/api/connect/keygen", { method: "POST", body }),
@@ -286,7 +318,7 @@ export async function bootstrap() {
   selectTab(parseTabFromHash(globalThis.location?.hash), { updateHash: false });
   await loadState();
   globalThis.addEventListener?.("hashchange", () => selectTab(parseTabFromHash(globalThis.location?.hash), { updateHash: false }));
-  store.pollTimer = setInterval(() => { if (store.session && !store.restarting) void loadState({ fromPoll: true }); }, 5000);
+  store.pollTimer = setInterval(() => { if (store.session && !store.restarting && !store.upgrading) void loadState({ fromPoll: true }); }, 5000);
 }
 
 if (typeof globalThis.document !== "undefined" && !globalThis.__REACH_TEST_MODE__) {
