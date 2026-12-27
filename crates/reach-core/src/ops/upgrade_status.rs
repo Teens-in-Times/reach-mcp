@@ -248,22 +248,26 @@ pub fn sanitize_error_summary(err: &anyhow::Error) -> String {
     single_line.trim().to_owned()
 }
 
+fn is_meta_regular_non_symlink(meta: &fs::Metadata) -> bool {
+    let is_reparse = {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    };
+    !meta.file_type().is_symlink() && meta.is_file() && !is_reparse
+}
+
 /// Return `true` iff `path` exists as a regular file and is neither a symlink nor a Windows reparse point.
 pub fn is_regular_non_symlink(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return false;
-        }
-    }
-    true
+    fs::symlink_metadata(path)
+        .map(|meta| is_meta_regular_non_symlink(&meta))
+        .unwrap_or(false)
 }
 
 /// Bounded regular-file reader that refuses symlinks, reparse points, and FIFOs without blocking.
@@ -307,19 +311,8 @@ pub fn write_upgrade_status(home: &ReachHome, record: &UpgradeStatusRecord) -> R
         .with_context(|| format!("Failed to create private state dir {}", state_dir.display()))?;
     let status_path = home.upgrade_status_file();
     if let Ok(meta) = fs::symlink_metadata(&status_path) {
-        let is_reparse = {
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            }
-            #[cfg(not(windows))]
-            {
-                false
-            }
-        };
         ensure!(
-            !meta.file_type().is_symlink() && meta.is_file() && !is_reparse,
+            is_meta_regular_non_symlink(&meta),
             "Refusing to write upgrade status to non-regular or symlinked path {}",
             status_path.display()
         );
