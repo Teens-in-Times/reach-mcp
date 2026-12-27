@@ -42,36 +42,50 @@ fn count_def_refs(node: &Value, counts: &mut BTreeMap<String, usize>) {
     }
 }
 
+const MAX_INLINE_DEPTH: usize = 16;
+
 struct DefInliner<'a> {
     defs: &'a serde_json::Map<String, Value>,
     ref_counts: BTreeMap<String, usize>,
+    full_inline: bool,
     visiting: std::collections::BTreeSet<String>,
     kept_refs: std::collections::BTreeSet<String>,
 }
 
 impl<'a> DefInliner<'a> {
-    fn try_inline_ref(&mut self, node: &mut Value) -> bool {
+    fn try_inline_ref(&mut self, node: &mut Value, depth: usize) -> bool {
         let Some(def_name) = node.as_object().and_then(def_ref_name).map(str::to_owned) else {
             return false;
         };
         let Some(target) = self.defs.get(&def_name) else {
             return false;
         };
-        let single_use = self.ref_counts.get(&def_name).copied().unwrap_or(0) <= 1;
-        if single_use && self.visiting.insert(def_name.clone()) {
+        let should_inline =
+            self.full_inline || self.ref_counts.get(&def_name).copied().unwrap_or(0) <= 1;
+        if depth < MAX_INLINE_DEPTH && should_inline && self.visiting.insert(def_name.clone()) {
             let mut resolved = target.clone();
-            self.inline(&mut resolved);
+            self.inline(&mut resolved, depth + 1);
             self.visiting.remove(&def_name);
             match (node, resolved) {
                 (Value::Object(map), Value::Object(mut resolved_map)) => {
                     map.remove("$ref");
                     for (k, mut v) in std::mem::take(map) {
-                        self.inline(&mut v);
+                        self.inline(&mut v, depth + 1);
                         resolved_map.insert(k, v);
                     }
                     *map = resolved_map;
                 }
                 (slot, resolved) => *slot = resolved,
+            }
+            true
+        } else if self.full_inline {
+            if let Value::Object(map) = node {
+                map.remove("$ref");
+                map.entry("type".to_string())
+                    .or_insert_with(|| Value::String("object".to_string()));
+                for v in map.values_mut() {
+                    self.inline(v, depth + 1);
+                }
             }
             true
         } else {
@@ -80,21 +94,21 @@ impl<'a> DefInliner<'a> {
         }
     }
 
-    fn inline(&mut self, node: &mut Value) {
+    fn inline(&mut self, node: &mut Value, depth: usize) {
         match node {
             Value::Object(_) => {
-                if self.try_inline_ref(node) {
+                if self.try_inline_ref(node, depth) {
                     return;
                 }
                 if let Value::Object(map) = node {
                     for v in map.values_mut() {
-                        self.inline(v);
+                        self.inline(v, depth);
                     }
                 }
             }
             Value::Array(arr) => {
                 for v in arr {
-                    self.inline(v);
+                    self.inline(v, depth);
                 }
             }
             _ => {}
@@ -105,6 +119,7 @@ impl<'a> DefInliner<'a> {
 fn inline_and_prune_defs(
     root: &mut serde_json::Map<String, Value>,
     defs: serde_json::Map<String, Value>,
+    full_inline: bool,
 ) {
     let mut ref_counts = BTreeMap::new();
     for v in root.values() {
@@ -116,11 +131,15 @@ fn inline_and_prune_defs(
     let mut inliner = DefInliner {
         defs: &defs,
         ref_counts,
+        full_inline,
         visiting: std::collections::BTreeSet::new(),
         kept_refs: std::collections::BTreeSet::new(),
     };
     for v in root.values_mut() {
-        inliner.inline(v);
+        inliner.inline(v, 0);
+    }
+    if full_inline {
+        return;
     }
     let mut remaining = serde_json::Map::new();
     let mut processed = std::collections::BTreeSet::new();
@@ -133,13 +152,53 @@ fn inline_and_prune_defs(
         processed.insert(name.clone());
         if let Some(mut def_val) = defs.get(&name).cloned() {
             inliner.visiting.insert(name.clone());
-            inliner.inline(&mut def_val);
+            inliner.inline(&mut def_val, 0);
             inliner.visiting.remove(&name);
             remaining.insert(name, def_val);
         }
     }
     if !remaining.is_empty() {
         root.insert("$defs".to_string(), Value::Object(remaining));
+    }
+}
+
+fn simplify_nullable_union(map: &mut serde_json::Map<String, Value>) {
+    if let Some(arr) = map.get("type").and_then(Value::as_array) {
+        let non_null: Vec<Value> = arr
+            .iter()
+            .filter(|v| v.as_str() != Some("null"))
+            .cloned()
+            .collect();
+        if non_null.len() == 1 {
+            if let Some(first) = non_null.into_iter().next() {
+                map.insert("type".to_string(), first);
+            }
+        } else if non_null.len() > 1 && non_null.len() < arr.len() {
+            map.insert("type".to_string(), Value::Array(non_null));
+        }
+    }
+    for key in ["anyOf", "oneOf"] {
+        if let Some(arr) = map.get(key).and_then(Value::as_array) {
+            let non_null: Vec<Value> = arr
+                .iter()
+                .filter(|v| {
+                    !v.as_object()
+                        .is_some_and(|o| o.get("type").and_then(Value::as_str) == Some("null"))
+                })
+                .cloned()
+                .collect();
+            if non_null.len() == 1
+                && non_null.len() < arr.len()
+                && let Some(inner_obj) = non_null[0].as_object().cloned()
+            {
+                map.remove(key);
+                for (k, v) in inner_obj {
+                    map.entry(k).or_insert(v);
+                }
+            } else if non_null.len() > 1 && non_null.len() < arr.len() {
+                map.insert(key.to_string(), Value::Array(non_null));
+            }
+        }
     }
 }
 
@@ -155,41 +214,10 @@ fn simplify_optional_property(prop: &mut Value) {
             map.remove("default");
         }
     }
-    if let Some(arr) = map.get("type").and_then(Value::as_array) {
-        let non_null: Vec<Value> = arr
-            .iter()
-            .filter(|v| v.as_str() != Some("null"))
-            .cloned()
-            .collect();
-        if non_null.len() == 1
-            && arr.len() == 2
-            && let Some(first) = non_null.into_iter().next()
-        {
-            map.insert("type".to_string(), first);
-        }
-    }
-    if let Some(arr) = map.get("anyOf").and_then(Value::as_array) {
-        let non_null: Vec<&Value> = arr
-            .iter()
-            .filter(|v| {
-                !(v.as_object().is_some_and(|o| {
-                    o.len() == 1 && o.get("type").and_then(Value::as_str) == Some("null")
-                }))
-            })
-            .collect();
-        if non_null.len() == 1
-            && arr.len() == 2
-            && let Some(inner_obj) = non_null[0].as_object().cloned()
-        {
-            map.remove("anyOf");
-            for (k, v) in inner_obj {
-                map.entry(k).or_insert(v);
-            }
-        }
-    }
+    simplify_nullable_union(map);
 }
 
-fn strip_redundant_schema_fields(node: &mut Value) {
+fn strip_redundant_schema_fields(node: &mut Value, flatten_all: bool) {
     match node {
         Value::Object(map) => {
             if map.get("default").is_some_and(Value::is_null) {
@@ -201,6 +229,9 @@ fn strip_redundant_schema_fields(node: &mut Value) {
                 .is_some_and(|f| matches!(f, "uint" | "uint64" | "uint32" | "uint16" | "uint8"))
             {
                 map.remove("format");
+            }
+            if flatten_all {
+                simplify_nullable_union(map);
             }
             let required: std::collections::BTreeSet<String> = map
                 .get("required")
@@ -220,38 +251,39 @@ fn strip_redundant_schema_fields(node: &mut Value) {
                 }
             }
             for v in map.values_mut() {
-                strip_redundant_schema_fields(v);
+                strip_redundant_schema_fields(v, flatten_all);
             }
         }
         Value::Array(arr) => {
             for v in arr {
-                strip_redundant_schema_fields(v);
+                strip_redundant_schema_fields(v, flatten_all);
             }
         }
         _ => {}
     }
 }
 
-fn clean_schema(schema: &mut Value) {
+pub(crate) fn clean_schema_with_mode(schema: &mut Value, full_inline: bool) {
     if let Some(root) = schema.as_object_mut() {
         root.remove("$schema");
         root.remove("title");
         if let Some(Value::Object(defs)) = root.remove("$defs") {
-            inline_and_prune_defs(root, defs);
+            inline_and_prune_defs(root, defs, full_inline);
         }
     }
-    strip_redundant_schema_fields(schema);
+    strip_redundant_schema_fields(schema, full_inline);
 }
 
-pub fn typed_tool<T: JsonSchema>(
+fn build_tool<T: JsonSchema>(
     name: &str,
     description: &str,
     read_only: bool,
     open_world: bool,
+    outer: bool,
 ) -> rmcp::model::Tool {
     let mut schema = serde_json::to_value(schemars::schema_for!(T)).expect("generated schema");
-    clean_schema(&mut schema);
-    serde_json::from_value(json!({
+    clean_schema_with_mode(&mut schema, outer);
+    let mut obj = json!({
         "name": name,
         "description": description,
         "inputSchema": schema,
@@ -260,8 +292,31 @@ pub fn typed_tool<T: JsonSchema>(
             "destructiveHint": !read_only,
             "openWorldHint": open_world
         }
-    }))
-    .expect("generated tool")
+    });
+    if outer && let Some(map) = obj.as_object_mut() {
+        map.insert("_meta".to_string(), json!({ "anthropic/alwaysLoad": true }));
+    }
+    serde_json::from_value(obj).expect("generated tool")
+}
+
+pub fn typed_tool<T: JsonSchema>(
+    name: &str,
+    description: &str,
+    read_only: bool,
+    open_world: bool,
+) -> rmcp::model::Tool {
+    build_tool::<T>(name, description, read_only, open_world, false)
+}
+
+/// Outer MCP tool (`Explore`, `Exec`, `Wait`, `Cancel`) with full schema flattening
+/// (0-`$defs`, 0-`$ref`, 0-nullable type arrays/unions, 0-`uint*`) and `_meta["anthropic/alwaysLoad"]=true`.
+pub fn outer_typed_tool<T: JsonSchema>(
+    name: &str,
+    description: &str,
+    read_only: bool,
+    open_world: bool,
+) -> rmcp::model::Tool {
+    build_tool::<T>(name, description, read_only, open_world, true)
 }
 
 macro_rules! operations {

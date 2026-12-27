@@ -20,6 +20,7 @@ pub(crate) mod output;
 pub(crate) mod runtime;
 pub mod schema;
 pub(crate) mod store;
+mod twin;
 mod types;
 mod v8_init;
 pub mod worker;
@@ -74,6 +75,7 @@ use types::{
 pub struct CodeMode {
     // Lock discipline: single-lock critical sections only; no lock nesting.
     cells: Arc<Mutex<HashMap<String, CellHandle>>>,
+    twin_index: Arc<Mutex<HashMap<String, twin::TwinEntry>>>,
     finished_cells: Arc<Mutex<FinishedCellRegistry>>,
     recent_closed: Arc<Mutex<VecDeque<(String, CellSummary)>>>,
     stores: Arc<Mutex<StoreRegistry>>,
@@ -124,6 +126,12 @@ impl CodeMode {
         self.backend.evict_idle();
         let ttl = self.finished_cell_ttl();
         lock_or_recover(&self.finished_cells).prune_expired(tokio::time::Instant::now(), ttl);
+        let live: std::collections::HashSet<String> = {
+            let mut map = lock_or_recover(&self.cells);
+            map.retain(|_, h| !h.req_tx.is_closed());
+            map.keys().cloned().collect()
+        };
+        lock_or_recover(&self.twin_index).retain(|id, _| live.contains(id));
     }
 
     /// Spill oversized text into this principal's isolated `_out_N` FIFO ring.
@@ -140,6 +148,7 @@ impl CodeMode {
         let all_specs = schema::build_specs(crate::operation::tool_definitions());
         Self {
             cells: Arc::new(Mutex::new(HashMap::new())),
+            twin_index: Arc::new(Mutex::new(HashMap::new())),
             finished_cells: Arc::new(Mutex::new(FinishedCellRegistry::default())),
             recent_closed: Arc::new(Mutex::new(VecDeque::new())),
             stores: Arc::new(Mutex::new(StoreRegistry::default())),
@@ -271,6 +280,7 @@ impl CodeMode {
     pub fn shutdown(&self) {
         self.backend.shutdown();
         lock_or_recover(&self.finished_cells).clear();
+        lock_or_recover(&self.twin_index).clear();
         let handles: Vec<tokio_mpsc::UnboundedSender<ActorRequest>> = {
             let mut map = lock_or_recover(&self.cells);
             map.drain().map(|(_, h)| h.req_tx).collect()
@@ -311,6 +321,26 @@ impl CodeMode {
         read_only: bool,
         args: ExecArgs,
         allow_sync_grace: bool,
+    ) -> Result<CellOutput> {
+        self.execute_with_grace_and_deadline(
+            hand,
+            principal,
+            read_only,
+            args,
+            allow_sync_grace,
+            None,
+        )
+        .await
+    }
+
+    pub async fn execute_with_grace_and_deadline(
+        &self,
+        hand: Arc<dyn CodeModeHost>,
+        principal: Principal,
+        read_only: bool,
+        args: ExecArgs,
+        allow_sync_grace: bool,
+        host_max_wait_ms: Option<u64>,
     ) -> Result<CellOutput> {
         if args.code.len() > common::MAX_INPUT_TOTAL_BYTES {
             return Err(Failure::invalid(format!(
@@ -426,10 +456,11 @@ impl CodeMode {
             }
             break;
         }
-        // Roll back the `cells` entry if `execute` is cancelled, returns early, or panics
-        // before ownership is handed off to `run_cell_actor`.
+        // Roll back the `cells` and `twin_index` entries if `execute` is cancelled, returns early,
+        // or panics before ownership is handed off to `run_cell_actor`.
         struct CellInsertGuard<'a> {
             cells: &'a Mutex<HashMap<String, CellHandle>>,
+            twin_index: &'a Mutex<HashMap<String, twin::TwinEntry>>,
             cell_id: String,
             active: bool,
         }
@@ -437,13 +468,44 @@ impl CodeMode {
             fn drop(&mut self) {
                 if self.active {
                     lock_or_recover(self.cells).remove(&self.cell_id);
+                    lock_or_recover(self.twin_index).remove(&self.cell_id);
                 }
             }
         }
         let mut cell_guard = CellInsertGuard {
             cells: &self.cells,
+            twin_index: &self.twin_index,
             cell_id: cell_id.clone(),
             active: true,
+        };
+
+        let code_hash = twin::code_fingerprint(&parsed.code);
+        let effective_cwd = cell_cwd
+            .as_deref()
+            .or(principal.request_default_cwd.as_deref())
+            .or(principal.default_cwd.as_deref());
+        let cwd_hash = twin::cwd_fingerprint(effective_cwd);
+        let inputs_hash = twin::inputs_fingerprint(&inputs);
+        let live_active_ids: std::collections::HashSet<String> = {
+            let map = lock_or_recover(&self.cells);
+            map.iter()
+                .filter(|(_, h)| !h.req_tx.is_closed() && h.status() == CellStatus::Yielded)
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        let twin_id = {
+            let mut idx = lock_or_recover(&self.twin_index);
+            twin::check_and_register(
+                &mut idx,
+                &live_active_ids,
+                &cell_id,
+                &principal.credential_id,
+                read_only,
+                code_hash,
+                cwd_hash,
+                inputs_hash,
+                started_at,
+            )
         };
 
         let initial_store = snapshot_store(&self.stores, &store_key);
@@ -474,12 +536,25 @@ impl CodeMode {
 
         let (reply_tx, reply_rx) = oneshot::channel();
         let now = tokio::time::Instant::now();
-        let sync_grace_remaining = (allow_sync_grace
+        let base_yield_ms = parsed.yield_time_ms;
+        let effective_yield_ms = match host_max_wait_ms {
+            Some(cap) => base_yield_ms.min(cap.max(1)),
+            None => base_yield_ms,
+        };
+        let base_sync_grace = (allow_sync_grace
             && args.yield_ms.is_none()
-            && parsed.yield_time_ms == schema::DEFAULT_YIELD_TIME_MS)
+            && base_yield_ms == schema::DEFAULT_YIELD_TIME_MS)
             .then_some(Duration::from_secs(15));
+        let sync_grace_remaining = match host_max_wait_ms {
+            Some(cap) if cap <= effective_yield_ms => None,
+            Some(cap) => {
+                let remaining = Duration::from_millis(cap.saturating_sub(effective_yield_ms));
+                base_sync_grace.map(|g| g.min(remaining))
+            }
+            None => base_sync_grace,
+        };
         let initial_observer = PendingObserver {
-            deadline: now + Duration::from_millis(parsed.yield_time_ms),
+            deadline: now + Duration::from_millis(effective_yield_ms),
             started: now,
             max_tokens: parsed.max_output_tokens,
             sync_grace_remaining,
@@ -519,13 +594,19 @@ impl CodeMode {
         });
         cell_guard.active = false;
 
-        reply_rx.await.map_err(|_| {
+        let mut out = reply_rx.await.map_err(|_| {
             Failure::new(
                 Code::Internal,
                 format!("Cell `{cell_id}` exited unexpectedly"),
                 "Retry the call.",
             )
-        })
+        })?;
+        if let Some(twin_id) = twin_id {
+            out.items.push(common::OutputItem::Text {
+                text: twin::format_twin_notice(&twin_id),
+            });
+        }
+        Ok(out)
     }
 
     fn lookup_owned_cell(

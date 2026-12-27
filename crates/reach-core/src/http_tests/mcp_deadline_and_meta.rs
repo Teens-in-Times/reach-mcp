@@ -1,0 +1,367 @@
+use super::*;
+use crate::http::{HostDeadlineOverride, HostDeadlinePolicy};
+use std::time::{Duration, Instant};
+
+fn fixture_with_host_deadline(rate: u32, deadline: Option<HostDeadlinePolicy>) -> Fixture {
+    let mut f = fixture(rate);
+    f.app = f.app.layer(axum::Extension(HostDeadlineOverride(deadline)));
+    f
+}
+
+async fn init_client(f: &Fixture, token: &str, name: &str, title: Option<&str>) -> Value {
+    let mut client_info = json!({ "name": name, "version": "1.0.0" });
+    if let Some(t) = title {
+        client_info["title"] = json!(t);
+    }
+    let (status, body, _) = rpc(
+        f,
+        Some(token),
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": client_info
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+async fn rpc_with_surface(
+    f: &Fixture,
+    token: &str,
+    surface: &str,
+    method: &str,
+    params: Value,
+) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("host", "127.0.0.1")
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", "2025-11-25")
+        .header("authorization", format!("Bearer {token}"))
+        .header("X-Reach-Surface", surface);
+    let response = f
+        .app
+        .clone()
+        .oneshot(
+            req.body(Body::from(
+                json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string(),
+            ))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, body)
+}
+
+#[tokio::test]
+async fn antigravity_host_deadline_yields_without_killing_cell_and_preserves_all_output() {
+    let policy = HostDeadlinePolicy {
+        limit_ms: 400,
+        reserve_ms: 100,
+    };
+    let f = fixture_with_host_deadline(240, Some(policy));
+    init_client(&f, &f.a, "antigravity", None).await;
+
+    let started = Instant::now();
+    let exec_resp = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({
+            "code": r#"text("before-yield"); await sleep(1100); text("after-yield"); text("done-all");"#,
+            "yield_ms": 240000
+        }),
+    )
+    .await;
+    let exec_elapsed = started.elapsed();
+    let exec_txt = result_text(&exec_resp);
+    assert!(
+        exec_elapsed < Duration::from_millis(950),
+        "expected Antigravity Exec to yield before 950ms, took {exec_elapsed:?}: {exec_txt}"
+    );
+    assert!(exec_txt.contains("NOT FINISHED"), "{exec_txt}");
+    assert!(exec_txt.contains("before-yield"), "{exec_txt}");
+    let cell_id = yielded_cell_id(&exec_resp);
+    assert!(exec_txt.contains(&cell_id), "{exec_txt}");
+
+    let wait1 = tool(
+        &f,
+        &f.a,
+        "Wait",
+        json!({ "id": cell_id, "wait_ms": 240000 }),
+    )
+    .await;
+    let wait1_txt = result_text(&wait1);
+    assert!(wait1_txt.contains("NOT FINISHED"), "{wait1_txt}");
+
+    let mut final_txt = String::new();
+    for _ in 0..10 {
+        let w = tool(
+            &f,
+            &f.a,
+            "Wait",
+            json!({ "id": cell_id, "wait_ms": 240000 }),
+        )
+        .await;
+        let t = result_text(&w);
+        if t.contains("Script succeeded") {
+            final_txt = t.to_string();
+            break;
+        }
+    }
+    assert!(
+        final_txt.contains("after-yield") && final_txt.contains("done-all"),
+        "{final_txt}"
+    );
+}
+
+#[tokio::test]
+async fn explore_host_deadline_clamps_and_yields_without_killing_cell() {
+    let policy = HostDeadlinePolicy {
+        limit_ms: 400,
+        reserve_ms: 100,
+    };
+    let f = fixture_with_host_deadline(240, Some(policy));
+    init_client(&f, &f.a, "antigravity", None).await;
+
+    let started = Instant::now();
+    let resp = tool(
+        &f,
+        &f.a,
+        "Explore",
+        json!({
+            "code": r#"text("explore-before"); await sleep(900); text("explore-after");"#,
+            "yield_ms": 240000
+        }),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    let txt = result_text(&resp);
+    assert!(
+        elapsed < Duration::from_millis(850),
+        "expected Antigravity Explore to yield before 850ms, took {elapsed:?}: {txt}"
+    );
+    assert!(txt.contains("NOT FINISHED"), "{txt}");
+    assert!(txt.contains("explore-before"), "{txt}");
+    let cell_id = yielded_cell_id(&resp);
+    let _ = tool(&f, &f.a, "Cancel", json!({ "id": cell_id })).await;
+}
+
+#[tokio::test]
+async fn wait_proc_none_stays_instant_poll_and_long_wait_clamps_with_notice() {
+    let policy = HostDeadlinePolicy {
+        limit_ms: 400,
+        reserve_ms: 100,
+    };
+    let f = fixture_with_host_deadline(240, Some(policy));
+    init_client(&f, &f.a, "antigravity", None).await;
+
+    let open = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({
+            "code": r#"const p = await tools.proc_open({ command: "echo proc-start; sleep 30", pty: false }); text(JSON.stringify({ id: p.id }));"#,
+            "yield_ms": 5000
+        }),
+    )
+    .await;
+    let open_txt = result_text(&open);
+    let proc_id = open_txt
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .find(|tok| tok.starts_with("p_") && tok.len() >= 6)
+        .unwrap_or_else(|| panic!("proc id in Exec output: {open_txt}"))
+        .to_owned();
+
+    // `wait_ms: None` must stay an instant poll instead of blocking until the host deadline.
+    let instant_start = Instant::now();
+    let instant = tool(&f, &f.a, "Wait", json!({ "id": proc_id })).await;
+    let instant_elapsed = instant_start.elapsed();
+    let instant_txt = result_text(&instant);
+    assert!(
+        instant_elapsed < Duration::from_millis(220),
+        "expected Wait(proc, None) instant poll, took {instant_elapsed:?}: {instant_txt}"
+    );
+    assert!(!instant_txt.contains("NOT FINISHED"), "{instant_txt}");
+
+    // `wait_ms: Some(10_000)` must clamp before the host deadline and append a pause notice.
+    let long_start = Instant::now();
+    let long = tool(&f, &f.a, "Wait", json!({ "id": proc_id, "wait_ms": 10000 })).await;
+    let long_elapsed = long_start.elapsed();
+    let long_txt = result_text(&long);
+    assert!(
+        long_elapsed < Duration::from_millis(950),
+        "expected Wait(proc, 10000) to clamp before 950ms, took {long_elapsed:?}: {long_txt}"
+    );
+    assert!(
+        long_txt.contains("NOT FINISHED") && long_txt.contains(&proc_id),
+        "{long_txt}"
+    );
+
+    let _ = tool(&f, &f.a, "Cancel", json!({ "id": proc_id })).await;
+}
+
+#[tokio::test]
+async fn antigravity_title_fallback_triggers_host_deadline() {
+    let policy = HostDeadlinePolicy {
+        limit_ms: 400,
+        reserve_ms: 100,
+    };
+    let f = fixture_with_host_deadline(240, Some(policy));
+    init_client(&f, &f.a, "generic-mcp-host", Some("Antigravity")).await;
+    let resp = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({ "code": r#"await sleep(900); return "late";"#, "yield_ms": 10000 }),
+    )
+    .await;
+    let txt = result_text(&resp);
+    assert!(txt.contains("NOT FINISHED"), "{txt}");
+    let cell_id = yielded_cell_id(&resp);
+    let _ = tool(&f, &f.a, "Cancel", json!({ "id": cell_id })).await;
+}
+
+#[tokio::test]
+async fn stateless_antigravity_title_fallback_with_claude_code_name() {
+    let policy = HostDeadlinePolicy {
+        limit_ms: 400,
+        reserve_ms: 100,
+    };
+    let f = fixture_with_host_deadline(240, Some(policy));
+    // `client_default_max_output_tokens("claude-code", Some("Antigravity"))` is Some(6_000),
+    // not Some(2_200), so stateless detection must rely on CLIENT_ANTIGRAVITY_CACHE.
+    init_client(&f, &f.a, "claude-code", Some("Antigravity")).await;
+    let resp = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({ "code": r#"await sleep(900); return "late-stateless";"#, "yield_ms": 10000 }),
+    )
+    .await;
+    let txt = result_text(&resp);
+    assert!(txt.contains("NOT FINISHED"), "{txt}");
+    let cell_id = yielded_cell_id(&resp);
+    let _ = tool(&f, &f.a, "Cancel", json!({ "id": cell_id })).await;
+}
+
+#[tokio::test]
+async fn non_antigravity_client_not_clamped_by_host_deadline() {
+    let policy = HostDeadlinePolicy {
+        limit_ms: 400,
+        reserve_ms: 100,
+    };
+    let f = fixture_with_host_deadline(240, Some(policy));
+    init_client(&f, &f.a, "claude-code", None).await;
+    let resp = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({ "code": r#"await sleep(500); return "unclamped-ok";"#, "yield_ms": 5000 }),
+    )
+    .await;
+    let txt = result_text(&resp);
+    assert!(
+        txt.contains("Script succeeded") && txt.contains("unclamped-ok"),
+        "{txt}"
+    );
+    assert!(!txt.contains("NOT FINISHED"), "{txt}");
+}
+
+#[tokio::test]
+async fn same_principal_twin_cell_notice_and_cross_principal_isolation() {
+    let f = fixture(240);
+    let code = r#"await sleep(1200); return "twin-test";"#;
+    let first_a = tool(&f, &f.a, "Exec", json!({ "code": code, "yield_ms": 100 })).await;
+    let cell_a1 = yielded_cell_id(&first_a);
+    let second_a = tool(&f, &f.a, "Exec", json!({ "code": code, "yield_ms": 100 })).await;
+    let cell_a2 = yielded_cell_id(&second_a);
+    let txt_a2 = result_text(&second_a);
+    assert!(
+        txt_a2.contains("an identical cell is already running as") && txt_a2.contains(&cell_a1),
+        "{txt_a2}"
+    );
+
+    let first_b = tool(&f, &f.b, "Exec", json!({ "code": code, "yield_ms": 100 })).await;
+    let cell_b1 = yielded_cell_id(&first_b);
+    let txt_b1 = result_text(&first_b);
+    assert!(
+        !txt_b1.contains(&cell_a1)
+            && !txt_b1.contains(&cell_a2)
+            && !txt_b1.contains("identical cell is already running"),
+        "{txt_b1}"
+    );
+
+    let _ = tool(&f, &f.a, "Cancel", json!({ "id": cell_a1 })).await;
+    let _ = tool(&f, &f.a, "Cancel", json!({ "id": cell_a2 })).await;
+    let _ = tool(&f, &f.b, "Cancel", json!({ "id": cell_b1 })).await;
+}
+
+#[tokio::test]
+async fn same_principal_twin_cell_does_not_collide_when_inputs_differ() {
+    let f = fixture(240);
+    let code = r#"await sleep(1200); return inputs.item;"#;
+    let first = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({ "code": code, "inputs": [{ "key": "item", "value": "alpha" }], "yield_ms": 100 }),
+    )
+    .await;
+    let cell_1 = yielded_cell_id(&first);
+
+    let diff_inputs = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({ "code": code, "inputs": [{ "key": "item", "value": "beta" }], "yield_ms": 100 }),
+    )
+    .await;
+    let cell_2 = yielded_cell_id(&diff_inputs);
+    let diff_txt = result_text(&diff_inputs);
+    assert!(
+        !diff_txt.contains("identical cell is already running"),
+        "{diff_txt}"
+    );
+
+    let _ = tool(&f, &f.a, "Cancel", json!({ "id": cell_1 })).await;
+    let _ = tool(&f, &f.a, "Cancel", json!({ "id": cell_2 })).await;
+}
+
+#[tokio::test]
+async fn tools_list_exposes_always_load_meta_and_zero_defs_over_http() {
+    let f = fixture(240);
+    for surface in ["split", "unified"] {
+        let (status, body) = rpc_with_surface(&f, &f.a, surface, "tools/list", json!({})).await;
+        assert_eq!(status, StatusCode::OK, "surface {surface}: {body}");
+        let tools = body["result"]["tools"]
+            .as_array()
+            .expect("result.tools array");
+        assert!(!tools.is_empty(), "surface {surface}");
+        for t in tools {
+            let name = t["name"].as_str().unwrap_or("<unknown>");
+            assert_eq!(
+                t["_meta"]["anthropic/alwaysLoad"],
+                json!(true),
+                "surface {surface} tool {name}: {t}"
+            );
+            let schema_str = t["inputSchema"].to_string();
+            assert!(
+                !schema_str.contains("\"$defs\""),
+                "surface {surface} tool {name}: {schema_str}"
+            );
+            assert!(
+                !schema_str.contains("\"uint"),
+                "surface {surface} tool {name}: {schema_str}"
+            );
+        }
+    }
+}

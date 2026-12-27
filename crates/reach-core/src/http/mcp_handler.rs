@@ -1,12 +1,21 @@
+use super::deadline::HostDeadlinePolicy;
 use super::overrides::{
     RequestDefaultCwd, RequestMaxOutputTokens, RequestPromptMode, RequestToolSurface,
-    client_default_max_output_tokens,
+    client_default_max_output_tokens, is_antigravity_client,
 };
 use super::progress::spawn_progress_keepalive;
 use crate::{auth::Principal, catalog, engine::Hand};
 use rmcp::{ErrorData, RoleServer, ServerHandler, model::*, service::RequestContext};
 use serde_json::Value;
-use std::{borrow::Cow, sync::Arc, time::Instant};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    sync::{Arc, LazyLock, Mutex},
+    time::Instant,
+};
+
+static CLIENT_ANTIGRAVITY_CACHE: LazyLock<Mutex<HashMap<String, bool>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn principal(ctx: &RequestContext<RoleServer>) -> Result<Principal, ErrorData> {
     let parts = ctx
@@ -48,8 +57,10 @@ fn principal(ctx: &RequestContext<RoleServer>) -> Result<Principal, ErrorData> {
         p.request_max_output_tokens = Some(req_tokens);
     }
     if let Some(peer_info) = ctx.peer.peer_info() {
-        p.client_default_max_output_tokens =
-            client_default_max_output_tokens(&peer_info.client_info.name);
+        p.client_default_max_output_tokens = client_default_max_output_tokens(
+            &peer_info.client_info.name,
+            peer_info.client_info.title.as_deref(),
+        );
     }
     Ok(p)
 }
@@ -106,7 +117,14 @@ impl ServerHandler for Hand {
     ) -> Result<InitializeResult, ErrorData> {
         let p = principal(&ctx)?;
         ctx.peer.set_peer_info(request.clone());
-        let client_cap = client_default_max_output_tokens(&request.client_info.name);
+        let client_cap = client_default_max_output_tokens(
+            &request.client_info.name,
+            request.client_info.title.as_deref(),
+        );
+        let is_agy = is_antigravity_client(
+            &request.client_info.name,
+            request.client_info.title.as_deref(),
+        );
         {
             let mut map = self
                 .client_output_defaults
@@ -116,6 +134,15 @@ impl ServerHandler for Hand {
                 map.clear();
             }
             map.insert(p.credential_id.clone(), client_cap);
+        }
+        {
+            let mut agy_map = CLIENT_ANTIGRAVITY_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if agy_map.len() >= 256 && !agy_map.contains_key(&p.credential_id) {
+                agy_map.clear();
+            }
+            agy_map.insert(p.credential_id.clone(), is_agy);
         }
         let mut info = self.negotiate_initialize(&request)?;
         let default_cwd = resolve_effective_default_cwd(self, &p).await?;
@@ -152,6 +179,9 @@ impl ServerHandler for Hand {
             .resolve_tool_surface(request_tool_surface(&ctx), p.tool_surface);
         let host_label =
             (mode == crate::config::PromptMode::Remote).then(|| self.config.effective_host_label());
+        // `rmcp` already defines `ListToolsResult.ttl_ms`, `cache_scope`, and
+        // `ProtocolVersion::V_2026_07_28`, but we intentionally leave `ttl_ms` / `cache_scope`
+        // as `None` until Reach advertises `ProtocolVersion::V_2026_07_28`.
         Ok(ListToolsResult {
             tools: catalog::exposed_with_env_mode_and_surface(
                 &p,
@@ -175,11 +205,11 @@ impl ServerHandler for Hand {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let mut p = principal(&ctx)?;
-        if ctx
+        let peer_is_default = ctx
             .peer
             .peer_info()
-            .is_none_or(|pi| pi.client_info == Implementation::default())
-        {
+            .is_none_or(|pi| pi.client_info == Implementation::default());
+        if peer_is_default {
             let map = self
                 .client_output_defaults
                 .lock()
@@ -188,6 +218,34 @@ impl ServerHandler for Hand {
                 p.client_default_max_output_tokens = cap;
             }
         }
+        let is_antigravity = if !peer_is_default {
+            ctx.peer.peer_info().is_some_and(|pi| {
+                is_antigravity_client(&pi.client_info.name, pi.client_info.title.as_deref())
+            })
+        } else {
+            CLIENT_ANTIGRAVITY_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&p.credential_id)
+                .copied()
+                .unwrap_or(false)
+        };
+        let host_deadline = if is_antigravity {
+            #[cfg(test)]
+            {
+                ctx.extensions
+                    .get::<axum::http::request::Parts>()
+                    .and_then(|pt| pt.extensions.get::<super::deadline::HostDeadlineOverride>())
+                    .map(|ov| ov.0)
+                    .unwrap_or_else(HostDeadlinePolicy::from_env)
+            }
+            #[cfg(not(test))]
+            {
+                HostDeadlinePolicy::from_env()
+            }
+        } else {
+            None
+        };
         let started = Instant::now();
         let name = request.name.to_string();
         let arguments = Value::Object(request.arguments.unwrap_or_default());
@@ -243,7 +301,14 @@ impl ServerHandler for Hand {
             );
             let _progress_guard = progress_stop.clone().drop_guard();
             let exec_outcome = self
-                .dispatch_outer_op(&p, outer_op, keepalive_safe, &request_ct)
+                .dispatch_outer_op(
+                    &p,
+                    outer_op,
+                    keepalive_safe,
+                    &request_ct,
+                    host_deadline,
+                    started,
+                )
                 .await;
             progress_stop.cancel();
             if let Some(handle) = progress_task {

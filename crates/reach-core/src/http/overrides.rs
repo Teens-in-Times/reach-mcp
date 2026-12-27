@@ -252,21 +252,42 @@ pub(super) fn extract_request_max_output_tokens(
     Ok(None)
 }
 
-/// Host-adaptive default output token cap derived from MCP `initialize` `clientInfo.name`.
-/// Only takes effect when server config, credential cap, HTTP override, and per-call args
-/// do not explicitly specify a budget.
-pub(super) fn client_default_max_output_tokens(client_name: &str) -> Option<usize> {
-    let lower = client_name.to_ascii_lowercase();
+fn is_antigravity_name(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
     let is_agy_token = lower
         .split(|c: char| !c.is_ascii_alphanumeric())
         .any(|t| t == "agy");
-    if lower.contains("antigravity") || is_agy_token {
+    lower.contains("antigravity") || is_agy_token
+}
+
+fn match_client_max_output_tokens(raw: &str) -> Option<usize> {
+    if is_antigravity_name(raw) {
         Some(2_200)
-    } else if lower.contains("claude-code") || lower.contains("claude") {
-        Some(6_000)
     } else {
-        None
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("claude-code") || lower.contains("claude") {
+            Some(6_000)
+        } else {
+            None
+        }
     }
+}
+
+/// Returns true when MCP `initialize` `clientInfo.name` (or fallback `title`) identifies Antigravity.
+pub(crate) fn is_antigravity_client(name: &str, title: Option<&str>) -> bool {
+    is_antigravity_name(name) || title.is_some_and(is_antigravity_name)
+}
+
+/// Host-adaptive default output token cap derived from MCP `initialize` `clientInfo.name`
+/// (with fallback to `clientInfo.title` when `name` does not match).
+/// Only takes effect when server config, credential cap, HTTP override, and per-call args
+/// do not explicitly specify a budget.
+pub(super) fn client_default_max_output_tokens(
+    client_name: &str,
+    client_title: Option<&str>,
+) -> Option<usize> {
+    match_client_max_output_tokens(client_name)
+        .or_else(|| client_title.and_then(match_client_max_output_tokens))
 }
 
 pub(super) fn attach_signature(
@@ -301,15 +322,52 @@ pub(super) fn reject_duplicate_aliases(
 
 #[cfg(test)]
 mod tests {
-    use super::client_default_max_output_tokens;
+    use super::{client_default_max_output_tokens, is_antigravity_client};
 
     #[test]
     fn client_default_max_output_tokens_respects_agy_token_boundaries() {
-        assert_eq!(client_default_max_output_tokens("Antigravity"), Some(2_200));
-        assert_eq!(client_default_max_output_tokens("agy-cli"), Some(2_200));
-        assert_eq!(client_default_max_output_tokens("AGY"), Some(2_200));
-        assert_eq!(client_default_max_output_tokens("strategy-bot"), None);
-        assert_eq!(client_default_max_output_tokens("legacy-client"), None);
-        assert_eq!(client_default_max_output_tokens("imagery-mcp"), None);
+        assert_eq!(
+            client_default_max_output_tokens("Antigravity", None),
+            Some(2_200)
+        );
+        assert_eq!(
+            client_default_max_output_tokens("agy-cli", None),
+            Some(2_200)
+        );
+        assert_eq!(client_default_max_output_tokens("AGY", None), Some(2_200));
+        assert_eq!(
+            client_default_max_output_tokens("unknown-client", Some("Antigravity IDE")),
+            Some(2_200)
+        );
+        assert_eq!(
+            client_default_max_output_tokens("unknown-client", Some("agy")),
+            Some(2_200)
+        );
+        assert_eq!(
+            client_default_max_output_tokens("claude-code", Some("Antigravity")),
+            Some(6_000)
+        );
+        assert_eq!(
+            client_default_max_output_tokens("generic-host", Some("Claude Desktop")),
+            Some(6_000)
+        );
+        assert_eq!(client_default_max_output_tokens("strategy-bot", None), None);
+        assert_eq!(
+            client_default_max_output_tokens("legacy-client", None),
+            None
+        );
+        assert_eq!(client_default_max_output_tokens("imagery-mcp", None), None);
+    }
+
+    #[test]
+    fn is_antigravity_client_matches_name_and_title_strictly() {
+        assert!(is_antigravity_client("antigravity", None));
+        assert!(is_antigravity_client("agy-mcp", None));
+        assert!(is_antigravity_client("mcp-client", Some("Antigravity")));
+        assert!(is_antigravity_client("mcp-client", Some("AGY Desktop")));
+        assert!(!is_antigravity_client("strategy-bot", None));
+        assert!(!is_antigravity_client("legacy-client", None));
+        assert!(!is_antigravity_client("imagery-mcp", None));
+        assert!(!is_antigravity_client("claude-code", None));
     }
 }

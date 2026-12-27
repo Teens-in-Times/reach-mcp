@@ -1,8 +1,9 @@
+use super::deadline::HostDeadlinePolicy;
 use super::overrides::{attach_signature, reject_duplicate_aliases};
 use crate::{auth::Principal, catalog, engine::Hand, operation::CancelArgs};
 use rmcp::model::{ContentBlock, ResourceContents};
 use serde_json::Value;
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 pub(super) enum OuterOp {
@@ -199,13 +200,29 @@ impl Hand {
         outer_op: OuterOp,
         keepalive_safe: bool,
         request_ct: &CancellationToken,
+        host_deadline: Option<HostDeadlinePolicy>,
+        call_started: Instant,
     ) -> crate::error::Result<(String, bool, Vec<ContentBlock>)> {
+        let host_max_wait_ms =
+            host_deadline.map(|d| d.effective_max_wait_ms(call_started.elapsed()));
         match outer_op {
             OuterOp::Exec { read_only, args } => {
                 let effective_ro = read_only || p.is_read_only();
+                let requested_yield_ms = args
+                    .yield_ms
+                    .unwrap_or(crate::code_mode::DEFAULT_YIELD_TIME_MS);
                 tokio::select! {
-                    res = self.code_mode.execute_with_grace(Arc::new(self.clone()), p.clone(), effective_ro, args, keepalive_safe) => {
-                        res.map(|c| render_cell_outcome(c, self.audit.telemetry()))
+                    res = self.code_mode.execute_with_grace_and_deadline(Arc::new(self.clone()), p.clone(), effective_ro, args, keepalive_safe, host_max_wait_ms) => {
+                        res.map(|c| {
+                            let hit_host_deadline = matches!((host_deadline, host_max_wait_ms), (Some(_), Some(cap)) if c.status == crate::code_mode::CellStatus::Yielded && (requested_yield_ms >= cap || c.wall_time_ms.saturating_add(50) >= cap));
+                            let cell_id = c.cell_id.clone();
+                            let (mut text, is_err, media) = render_cell_outcome(c, self.audit.telemetry());
+                            if hit_host_deadline && let Some(policy) = host_deadline {
+                                text.push('\n');
+                                text.push_str(&policy.format_not_finished_notice(&cell_id));
+                            }
+                            (text, is_err, media)
+                        })
                     }
                     _ = request_ct.cancelled() => Err(crate::error::Failure::new(
                         crate::error::Code::Interrupted,
@@ -231,16 +248,28 @@ impl Hand {
                 id,
                 wait_ms,
                 max_output_tokens,
-            } => tokio::select! {
-                res = self.code_mode.wait_cell(p, &id, wait_ms, max_output_tokens) => {
-                    res.map(|c| render_cell_outcome(c, self.audit.telemetry()))
+            } => {
+                let requested_wait_ms = wait_ms.unwrap_or(crate::code_mode::DEFAULT_YIELD_TIME_MS);
+                tokio::select! {
+                    res = self.code_mode.wait_cell_with_deadline(p, &id, wait_ms, max_output_tokens, host_max_wait_ms) => {
+                        res.map(|c| {
+                            let hit_host_deadline = matches!((host_deadline, host_max_wait_ms), (Some(_), Some(cap)) if c.status == crate::code_mode::CellStatus::Yielded && (requested_wait_ms >= cap || c.wall_time_ms.saturating_add(50) >= cap));
+                            let cell_id = c.cell_id.clone();
+                            let (mut text, is_err, media) = render_cell_outcome(c, self.audit.telemetry());
+                            if hit_host_deadline && let Some(policy) = host_deadline {
+                                text.push('\n');
+                                text.push_str(&policy.format_not_finished_notice(&cell_id));
+                            }
+                            (text, is_err, media)
+                        })
+                    }
+                    _ = request_ct.cancelled() => Err(crate::error::Failure::new(
+                        crate::error::Code::Interrupted,
+                        "Request cancelled by client",
+                        "Retry Wait if you still need the cell output.",
+                    )),
                 }
-                _ = request_ct.cancelled() => Err(crate::error::Failure::new(
-                    crate::error::Code::Interrupted,
-                    "Request cancelled by client",
-                    "Retry Wait if you still need the cell output.",
-                )),
-            },
+            }
             OuterOp::WaitProc {
                 id,
                 wait_ms,
@@ -254,6 +283,18 @@ impl Hand {
                         "Inspect your token scopes.",
                     ))
                 } else {
+                    let effective_wait_ms = match (wait_ms, host_max_wait_ms) {
+                        (Some(w), Some(cap)) => {
+                            let clamped = w.min(cap);
+                            // Prevent `terminal/session/ops/read.rs` from bumping sub-250ms waits to 250ms.
+                            if clamped > 0 && clamped < 250 && cap < 250 {
+                                Some(0)
+                            } else {
+                                Some(clamped)
+                            }
+                        }
+                        (w, _) => w,
+                    };
                     let max_stream_bytes = max_output_tokens.map(|toks| {
                         let clamped = toks.clamp(
                             crate::types::MIN_MAX_OUTPUT_TOKENS,
@@ -265,7 +306,7 @@ impl Hand {
                         .wait_proc_cancellable_with_match(
                             &p.id,
                             &id,
-                            wait_ms,
+                            effective_wait_ms,
                             max_stream_bytes,
                             wait_for,
                             Some(request_ct),
@@ -273,6 +314,8 @@ impl Hand {
                         .await
                         .map(|r| {
                             let is_pty = r.terminal.pty;
+                            let still_active = r.terminal.state.active();
+                            let proc_id = r.terminal.proc_id();
                             let (mut text, is_error, images) = render_reply_outcome(
                                 crate::results::Reply::ProcRead(Box::new(r)),
                                 self.audit.telemetry(),
@@ -297,6 +340,14 @@ impl Hand {
                                         text.push_str("\n[truncated to max_output_tokens]");
                                     }
                                 }
+                            }
+                            if let Some(policy) = host_deadline
+                                && let Some(cap) = host_max_wait_ms
+                                && wait_ms.is_some_and(|w| w >= cap)
+                                && still_active
+                            {
+                                text.push('\n');
+                                text.push_str(&policy.format_proc_not_finished_notice(&proc_id));
                             }
                             (text, is_error, images)
                         })

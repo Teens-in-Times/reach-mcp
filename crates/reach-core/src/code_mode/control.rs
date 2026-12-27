@@ -61,16 +61,31 @@ impl CodeMode {
         wait_ms: Option<u64>,
         max_output_tokens: Option<usize>,
     ) -> Result<CellOutput> {
+        self.wait_cell_with_deadline(principal, cell_id, wait_ms, max_output_tokens, None)
+            .await
+    }
+
+    pub async fn wait_cell_with_deadline(
+        &self,
+        principal: &Principal,
+        cell_id: &str,
+        wait_ms: Option<u64>,
+        max_output_tokens: Option<usize>,
+        host_max_wait_ms: Option<u64>,
+    ) -> Result<CellOutput> {
         let effective_default =
             principal.effective_max_output_tokens(self.default_max_output_tokens);
         let max_tokens = principal
             .cap_explicit_max_output_tokens(max_output_tokens)
             .unwrap_or(effective_default)
             .clamp(schema::MIN_MAX_OUTPUT_TOKENS, schema::MAX_MAX_OUTPUT_TOKENS);
-        let yield_ms = wait_ms
+        let mut yield_ms = wait_ms
             .map(|n| if n > 0 { n.max(250) } else { 0 })
             .unwrap_or(DEFAULT_YIELD_TIME_MS)
             .min(schema::MAX_YIELD_TIME_MS);
+        if let Some(cap) = host_max_wait_ms {
+            yield_ms = yield_ms.min(cap);
+        }
         if let Ok(req_tx) = self.lookup_owned_cell(principal, cell_id) {
             let (reply_tx, reply_rx) = oneshot::channel();
             if req_tx

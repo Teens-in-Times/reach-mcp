@@ -2,7 +2,7 @@
 
 const CANCEL_DESCRIPTION: &str = "Stop running cell (c_*) or close proc/PTY (p_*).";
 
-pub use crate::operation::typed_tool;
+pub use crate::operation::{outer_typed_tool, typed_tool};
 pub use crate::types::format_mode_tag;
 use crate::{
     auth::Principal,
@@ -41,15 +41,15 @@ fn specs_for(p: &Principal, read_only: bool) -> Vec<ToolSpecEntry> {
 
 static CODE_MODE_PLACEHOLDERS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     vec![
-        typed_tool::<ExecArgs>(
+        outer_typed_tool::<ExecArgs>(
             "Explore",
             "Read-only JavaScript Code Mode orchestrator.",
             true,
             false,
         ),
-        typed_tool::<ExecArgs>("Exec", "JavaScript Code Mode orchestrator.", false, true),
-        typed_tool::<WaitArgs>("Wait", &code_mode::render_wait_description(), true, false),
-        typed_tool::<CancelArgs>("Cancel", CANCEL_DESCRIPTION, false, false),
+        outer_typed_tool::<ExecArgs>("Exec", "JavaScript Code Mode orchestrator.", false, true),
+        outer_typed_tool::<WaitArgs>("Wait", &code_mode::render_wait_description(), true, false),
+        outer_typed_tool::<CancelArgs>("Cancel", CANCEL_DESCRIPTION, false, false),
     ]
 });
 
@@ -108,7 +108,7 @@ pub fn exposed_with_env_mode_and_surface(
             let has_explore = !ro_specs.is_empty();
             let has_exec = has_mutating_scope(p);
             if has_explore {
-                out.push(typed_tool::<ExecArgs>(
+                out.push(outer_typed_tool::<ExecArgs>(
                     "Explore",
                     &code_mode::render_tool_description_with_env_and_mode(
                         "Explore",
@@ -141,7 +141,7 @@ pub fn exposed_with_env_mode_and_surface(
                     let rw_only: Vec<_> = rw_specs.into_iter().filter(|s| !s.read_only).collect();
                     code_mode::render_exec_incremental_description(&rw_only, &ro_specs, shell)
                 };
-                out.push(typed_tool::<ExecArgs>(
+                out.push(outer_typed_tool::<ExecArgs>(
                     "Exec", &exec_desc, false, open_world,
                 ));
             }
@@ -165,7 +165,7 @@ pub fn exposed_with_env_mode_and_surface(
                     mode,
                     host_label,
                 );
-                out.push(typed_tool::<ExecArgs>(
+                out.push(outer_typed_tool::<ExecArgs>(
                     "Exec", &exec_desc, read_only, open_world,
                 ));
             }
@@ -174,13 +174,13 @@ pub fn exposed_with_env_mode_and_surface(
     };
 
     if has_code_mode {
-        out.push(typed_tool::<WaitArgs>(
+        out.push(outer_typed_tool::<WaitArgs>(
             "Wait",
             &code_mode::render_wait_description_for_surface(surface),
             true,
             false,
         ));
-        out.push(typed_tool::<CancelArgs>(
+        out.push(outer_typed_tool::<CancelArgs>(
             "Cancel",
             CANCEL_DESCRIPTION,
             false,
@@ -580,5 +580,208 @@ mod tests {
             .map(|t| t.name.to_string())
             .collect();
         assert_eq!(ro_names, vec!["Explore", "Wait", "Cancel"]);
+    }
+
+    fn assert_no_banned_schema_constructs(node: &Value, path: &str) {
+        match node {
+            Value::Object(map) => {
+                assert!(!map.contains_key("$defs"), "{path}: unexpected $defs");
+                assert!(!map.contains_key("$ref"), "{path}: unexpected $ref");
+                assert!(!map.contains_key("$schema"), "{path}: unexpected $schema");
+                if let Some(arr) = map.get("type").and_then(Value::as_array) {
+                    assert!(
+                        !arr.iter().any(|v| v.as_str() == Some("null")),
+                        "{path}: unexpected nullable type array {arr:?}"
+                    );
+                }
+                for key in ["anyOf", "oneOf"] {
+                    if let Some(arr) = map.get(key).and_then(Value::as_array) {
+                        assert!(
+                            !arr.iter().any(|v| {
+                                v.as_object().is_some_and(|o| {
+                                    o.get("type").and_then(Value::as_str) == Some("null")
+                                })
+                            }),
+                            "{path}: unexpected nullable {key} {arr:?}"
+                        );
+                    }
+                }
+                if let Some(fmt) = map.get("format").and_then(Value::as_str) {
+                    assert!(
+                        !matches!(fmt, "uint" | "uint8" | "uint16" | "uint32" | "uint64"),
+                        "{path}: unexpected uint format {fmt}"
+                    );
+                }
+                for (k, v) in map {
+                    assert_no_banned_schema_constructs(v, &format!("{path}.{k}"));
+                }
+            }
+            Value::Array(arr) => {
+                for (i, v) in arr.iter().enumerate() {
+                    assert_no_banned_schema_constructs(v, &format!("{path}[{i}]"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn assert_outer_tool_invariants(tool: &Tool) {
+        let val = serde_json::to_value(tool).unwrap();
+        assert_eq!(
+            val["_meta"]["anthropic/alwaysLoad"],
+            serde_json::json!(true),
+            "tool {} missing _meta[\"anthropic/alwaysLoad\"]=true: {val}",
+            tool.name
+        );
+        let schema = &val["inputSchema"];
+        assert!(
+            schema.as_object().is_some_and(|o| !o.contains_key("title")),
+            "tool {} top-level inputSchema must not contain title",
+            tool.name
+        );
+        assert_no_banned_schema_constructs(schema, &format!("{}.inputSchema", tool.name));
+    }
+
+    #[test]
+    fn p0_2_outer_tools_meta_and_flat_schema() {
+        let full = test_principal(&["*"]);
+        for surface in [
+            crate::types::ToolSurface::Unified,
+            crate::types::ToolSurface::Split,
+        ] {
+            let tools = exposed_with_env_mode_and_surface(
+                &full,
+                Some(std::path::Path::new("/tmp")),
+                crate::ShellKind::Auto,
+                crate::config::PromptMode::Code,
+                None,
+                surface,
+            );
+            for tool in &tools {
+                assert_outer_tool_invariants(tool);
+                if tool.name == "Exec" || tool.name == "Explore" {
+                    let inputs_schema = &tool.input_schema["properties"]["inputs"];
+                    assert_eq!(inputs_schema["type"], "array");
+                    assert_eq!(inputs_schema["items"]["type"], "object");
+                    assert!(inputs_schema["items"]["properties"].get("key").is_some());
+                    assert!(inputs_schema["items"]["properties"].get("value").is_some());
+                }
+            }
+        }
+        for tool in code_mode_placeholders() {
+            assert_outer_tool_invariants(&tool);
+        }
+
+        // Inner tool definitions must remain unaffected by outer _meta.
+        for inner in tools() {
+            let val = serde_json::to_value(&inner).unwrap();
+            assert!(
+                val.get("_meta").is_none(),
+                "inner tool {} should not carry outer _meta",
+                inner.name
+            );
+        }
+
+        // Dual-form ExecArgs.inputs deserialization stays intact.
+        let arr_args: ExecArgs =
+            serde_json::from_str(r#"{"code":"1","inputs":[{"key":"k","value":"v"}]}"#).unwrap();
+        assert!(!arr_args.inputs.from_object);
+        assert_eq!(arr_args.inputs.entries.len(), 1);
+        let obj_args: ExecArgs =
+            serde_json::from_str(r#"{"code":"1","inputs":{"k":"v"}}"#).unwrap();
+        assert!(obj_args.inputs.from_object);
+        assert_eq!(obj_args.inputs.entries[0].key, "k");
+        assert_eq!(obj_args.inputs.entries[0].value, "v");
+    }
+
+    #[test]
+    fn cyclic_and_deep_ref_full_inline_has_no_dangling_refs() {
+        let mut cyclic = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "Root",
+            "type": "object",
+            "properties": {
+                "node": { "$ref": "#/$defs/Node", "description": "entry" }
+            },
+            "$defs": {
+                "Node": {
+                    "type": "object",
+                    "properties": {
+                        "next": { "$ref": "#/$defs/Node", "description": "self" }
+                    }
+                }
+            }
+        });
+        crate::operation::clean_schema_with_mode(&mut cyclic, true);
+        assert_no_banned_schema_constructs(&cyclic, "cyclic");
+        assert_eq!(
+            cyclic["properties"]["node"]["properties"]["next"]["type"],
+            "object"
+        );
+        assert_eq!(
+            cyclic["properties"]["node"]["properties"]["next"]["description"],
+            "self"
+        );
+
+        let mut deep_defs = serde_json::Map::new();
+        for i in 0..20 {
+            let next = if i + 1 < 20 {
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "child": { "$ref": format!("#/$defs/L{}", i + 1) }
+                    }
+                })
+            } else {
+                serde_json::json!({ "type": "string" })
+            };
+            deep_defs.insert(format!("L{i}"), next);
+        }
+        let mut deep = serde_json::json!({
+            "type": "object",
+            "properties": { "root": { "$ref": "#/$defs/L0" } },
+            "$defs": deep_defs
+        });
+        crate::operation::clean_schema_with_mode(&mut deep, true);
+        assert_no_banned_schema_constructs(&deep, "deep");
+    }
+
+    #[test]
+    fn simplify_nullable_union_handles_multibranch_and_annotated_null() {
+        let mut schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "multi_type": { "type": ["string", "integer", "null"] },
+                "annotated_any": {
+                    "anyOf": [
+                        { "type": "string" },
+                        { "type": "null", "description": "optional" }
+                    ]
+                },
+                "multi_one": {
+                    "oneOf": [
+                        { "type": "string" },
+                        { "type": "integer" },
+                        { "type": "null", "description": "optional" }
+                    ]
+                }
+            },
+            "required": ["multi_type", "annotated_any", "multi_one"]
+        });
+        crate::operation::clean_schema_with_mode(&mut schema, true);
+        assert_no_banned_schema_constructs(&schema, "unions");
+        assert_eq!(
+            schema["properties"]["multi_type"]["type"],
+            serde_json::json!(["string", "integer"])
+        );
+        assert_eq!(schema["properties"]["annotated_any"]["type"], "string");
+        assert!(schema["properties"]["annotated_any"].get("anyOf").is_none());
+        assert_eq!(
+            schema["properties"]["multi_one"]["oneOf"],
+            serde_json::json!([
+                { "type": "string" },
+                { "type": "integer" }
+            ])
+        );
     }
 }

@@ -12,6 +12,7 @@
 //! - `progress`: Periodic MCP progress notification keepalives during long calls.
 //! - `transfer`: `/files` and `/transfer/{ticket}` HTTP upload/download handlers.
 
+mod deadline;
 mod mcp_handler;
 mod middleware;
 mod outer_op;
@@ -19,6 +20,8 @@ mod overrides;
 mod progress;
 mod transfer;
 
+#[cfg(test)]
+pub(crate) use deadline::{HostDeadlineOverride, HostDeadlinePolicy};
 use middleware::{Guard, authenticate, compress_json_response};
 #[cfg(test)]
 pub(crate) use overrides::percent_decode_utf8;
