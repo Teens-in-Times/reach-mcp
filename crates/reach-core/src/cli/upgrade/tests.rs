@@ -188,6 +188,14 @@ fn automatic_rollback_triggers_when_post_swap_verification_fails() {
         fs::read(install_dir.join(bin)).expect("restored v3"),
         b"good-v3"
     );
+    assert!(
+        !install_dir.join(ROLLBACK_DIR_NAME).exists(),
+        "clean automatic rollback must remove .rollback/ so no ghost rollback slot remains"
+    );
+    assert!(
+        reach_core::ops::upgrade_status::read_rollback_slot_summary(&install_dir).is_none(),
+        "rollback summary must be None after automatic rollback"
+    );
 }
 
 #[test]
@@ -488,5 +496,9 @@ fn core_only_rollback_on_full_backup_preserves_connect_and_auto_rollback_preserv
     assert_eq!(
         fs::read(install_dir.join(conn)).expect("connect untouched v2"),
         b"connect-v2"
+    );
+    assert!(
+        !install_dir.join(ROLLBACK_DIR_NAME).exists(),
+        "clean core-only automatic rollback must remove .rollback/"
     );
 }

@@ -11,11 +11,19 @@ use axum::{
 };
 use serde_json::{Value, json};
 
+/// Stable per-process boot identifier used by UI/clients to distinguish a restarted Core
+/// instance from the pre-restart process when polling `GET /health`.
+pub(crate) fn process_boot_id() -> &'static str {
+    static BOOT_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BOOT_ID.get_or_init(|| uuid::Uuid::new_v4().to_string())
+}
+
 pub(super) async fn health() -> Json<Value> {
     Json(json!({
         "ok": true,
         "name": "Reach",
         "version": env!("CARGO_PKG_VERSION"),
+        "boot_id": process_boot_id(),
     }))
 }
 
@@ -90,6 +98,7 @@ pub(super) async fn state(State(admin): State<Admin>, request: Request) -> ApiRe
     Ok(Json(json!({
         "name": "Reach",
         "version": env!("CARGO_PKG_VERSION"),
+        "boot_id": process_boot_id(),
         "os": std::env::consts::OS,
         "home_dir": admin.hand.config.home_dir,
         "listen": admin.hand.config.listen.to_string(),

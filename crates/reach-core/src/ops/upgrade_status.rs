@@ -343,13 +343,28 @@ pub fn read_upgrade_status(home: &ReachHome) -> Option<UpgradeStatusRecord> {
     Some(record)
 }
 
-/// Read `<install_dir>/.rollback/rollback.json` safely, returning `None` if absent or unreadable.
+/// Read `<install_dir>/.rollback/rollback.json` safely, returning `None` if absent, invalid,
+/// or missing any listed backed-up file inside `.rollback/` (prevents ghost rollback slots).
 pub fn read_rollback_metadata(install_dir: &Path) -> Option<RollbackMetadata> {
-    let meta_path = install_dir.join(ROLLBACK_DIR_NAME).join(ROLLBACK_META_FILE);
+    let rollback_dir = install_dir.join(ROLLBACK_DIR_NAME);
+    let meta_path = rollback_dir.join(ROLLBACK_META_FILE);
     let bytes = read_regular_file_bounded(&meta_path, MAX_UPGRADE_STATUS_BYTES)?;
     let meta: RollbackMetadata = serde_json::from_slice(&bytes).ok()?;
     if meta.files.is_empty() {
         return None;
+    }
+    for rel in &meta.files {
+        let rel_path = Path::new(rel);
+        if rel_path.is_absolute()
+            || rel_path
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return None;
+        }
+        if !is_regular_non_symlink(&rollback_dir.join(rel_path)) {
+            return None;
+        }
     }
     Some(meta)
 }
@@ -522,6 +537,13 @@ mod tests {
             r#"{"from_version":"0.4.5","to_version":"v0.4.6","timestamp_unix":1700000000,"files":["reach","reach-connect"]}"#,
         )
         .expect("write legacy meta");
+
+        // Ghost slot without backed-up payload files must be rejected.
+        assert_eq!(read_rollback_slot_summary(tmp.path()), None);
+
+        fs::write(rollback_dir.join("reach"), b"old-reach").expect("write reach backup");
+        fs::write(rollback_dir.join("reach-connect"), b"old-connect")
+            .expect("write connect backup");
 
         let summary = read_rollback_slot_summary(tmp.path()).expect("read summary");
         assert_eq!(summary.from_version, "0.4.5");

@@ -27,7 +27,7 @@ use crate::{
     },
     util::now_secs,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use axum::{Json, extract::State, http::StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -398,55 +398,131 @@ fn spawn_detached_restart(home_dir: PathBuf, config_file: PathBuf) -> bool {
     true
 }
 
+#[derive(Debug)]
+enum StagePhaseError {
+    BadRequest(String),
+    BadGateway(String),
+    Internal(String),
+}
+
+impl StagePhaseError {
+    fn into_api_error(self) -> ApiError {
+        match self {
+            Self::BadRequest(msg) => fail(StatusCode::BAD_REQUEST, &msg),
+            Self::BadGateway(msg) => fail(StatusCode::BAD_GATEWAY, &msg),
+            Self::Internal(msg) => fail(StatusCode::INTERNAL_SERVER_ERROR, &msg),
+        }
+    }
+}
+
+fn is_strictly_contained_regular_file(root: &Path, candidate: &Path) -> bool {
+    if candidate
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    if !is_regular_non_symlink(candidate) {
+        return false;
+    }
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return false;
+    };
+    let Ok(canon_cand) = fs::canonicalize(candidate) else {
+        return false;
+    };
+    canon_cand.starts_with(&canon_root)
+}
+
+fn classify_stage_exit_error(detail: &str, is_remote: bool) -> StagePhaseError {
+    let lower = detail.to_ascii_lowercase();
+    let msg = sanitize_error_summary(&anyhow::anyhow!("Upgrade staging failed: {detail}"));
+    if is_remote
+        && (lower.contains("github releases api")
+            || lower.contains("download failed")
+            || lower.contains("failed to execute curl")
+            || lower.contains("timed out"))
+    {
+        StagePhaseError::BadGateway(msg)
+    } else if lower.contains("is not writable")
+        || lower.contains("cannot determine current executable")
+        || lower.contains("failed to stage detached upgrade runner")
+        || lower.contains("failed to create private state dir")
+    {
+        StagePhaseError::Internal(msg)
+    } else {
+        StagePhaseError::BadRequest(msg)
+    }
+}
+
 fn run_stage_upgrade_phase1(
     home_dir: &Path,
     config_file: &Path,
     req: &ValidatedUpgradeRequest,
-) -> Result<StagedUpgradeManifest> {
-    let exe = std::env::current_exe().context("Cannot locate current executable")?;
+) -> std::result::Result<StagedUpgradeManifest, StagePhaseError> {
+    let exe = std::env::current_exe()
+        .context("Cannot locate current executable")
+        .map_err(|e| StagePhaseError::Internal(sanitize_error_summary(&e)))?;
     let expected_install_dir = exe
         .parent()
         .map(Path::to_path_buf)
-        .context("Cannot determine current executable install directory")?;
+        .context("Cannot determine current executable install directory")
+        .map_err(|e| StagePhaseError::Internal(sanitize_error_summary(&e)))?;
     let cmd = build_stage_upgrade_command(&exe, home_dir, config_file, req);
-    let out = run_cmd_with_timeout(cmd, STAGE_UPGRADE_TIMEOUT, STAGE_CMD_MAX_OUTPUT_BYTES)?;
-    ensure!(
-        out.status.success(),
-        "Upgrade staging failed: {}",
-        format_cmd_detail(&out.stdout, &out.stderr)
-    );
+    let out = run_cmd_with_timeout(cmd, STAGE_UPGRADE_TIMEOUT, STAGE_CMD_MAX_OUTPUT_BYTES)
+        .map_err(|e| {
+            let summary = sanitize_error_summary(&e);
+            if summary.to_ascii_lowercase().contains("timed out") {
+                StagePhaseError::BadGateway(summary)
+            } else {
+                StagePhaseError::Internal(summary)
+            }
+        })?;
+    if !out.status.success() {
+        let detail = format_cmd_detail(&out.stdout, &out.stderr);
+        return Err(classify_stage_exit_error(&detail, req.file.is_none()));
+    }
     let stdout_text = String::from_utf8_lossy(&out.stdout);
     let manifest_line = stdout_text
         .lines()
         .rev()
         .find(|line| !line.trim().is_empty())
-        .context("Upgrade staging returned empty manifest")?;
+        .context("Upgrade staging returned empty manifest")
+        .map_err(|e| StagePhaseError::Internal(sanitize_error_summary(&e)))?;
     let manifest: StagedUpgradeManifest = serde_json::from_str(manifest_line.trim())
-        .context("Failed to parse staged upgrade manifest")?;
+        .context("Failed to parse staged upgrade manifest")
+        .map_err(|e| StagePhaseError::Internal(sanitize_error_summary(&e)))?;
 
     // Defense-in-depth validation of staged artifacts before handing off to detached Phase 2.
     let home = ReachHome::new(home_dir.to_path_buf());
     let staging_root = home.upgrade_staging_dir();
-    ensure!(
-        manifest.schema_version == STAGED_MANIFEST_SCHEMA_VERSION,
-        "Unsupported staged upgrade manifest schema version {}",
-        manifest.schema_version
-    );
-    validate_sha256_hex(&manifest.sha256)?;
-    ensure!(
-        manifest.staged_archive.starts_with(&staging_root)
-            && is_regular_non_symlink(&manifest.staged_archive),
-        "Staged archive path failed staging containment check"
-    );
-    ensure!(
-        manifest.runner_exe.starts_with(&staging_root)
-            && is_regular_non_symlink(&manifest.runner_exe),
-        "Staged runner path failed staging containment check"
-    );
-    ensure!(
-        manifest.install_dir == expected_install_dir,
-        "Staged install directory does not match active executable directory"
-    );
+    if manifest.schema_version != STAGED_MANIFEST_SCHEMA_VERSION {
+        return Err(StagePhaseError::Internal(format!(
+            "Unsupported staged upgrade manifest schema version {}",
+            manifest.schema_version
+        )));
+    }
+    validate_sha256_hex(&manifest.sha256)
+        .map_err(|e| StagePhaseError::Internal(sanitize_error_summary(&e)))?;
+    if !is_strictly_contained_regular_file(&staging_root, &manifest.staged_archive) {
+        return Err(StagePhaseError::Internal(
+            "Staged archive path failed canonical staging containment check".to_owned(),
+        ));
+    }
+    if !is_strictly_contained_regular_file(&staging_root, &manifest.runner_exe) {
+        return Err(StagePhaseError::Internal(
+            "Staged runner path failed canonical staging containment check".to_owned(),
+        ));
+    }
+    let canon_manifest_dir = fs::canonicalize(&manifest.install_dir)
+        .map_err(|e| StagePhaseError::Internal(format!("Invalid staged install dir: {e}")))?;
+    let canon_expected_dir = fs::canonicalize(&expected_install_dir)
+        .map_err(|e| StagePhaseError::Internal(format!("Invalid active install dir: {e}")))?;
+    if canon_manifest_dir != canon_expected_dir {
+        return Err(StagePhaseError::Internal(
+            "Staged install directory does not match active executable directory".to_owned(),
+        ));
+    }
     Ok(manifest)
 }
 
@@ -629,7 +705,7 @@ pub(super) async fn upgrade_service(
             &format!("Staging task failed: {e}"),
         )
     })?
-    .map_err(|e| fail(StatusCode::BAD_REQUEST, &sanitize_error_summary(&e)))?;
+    .map_err(StagePhaseError::into_api_error)?;
 
     let status_rec = UpgradeStatusRecord::new(
         UpgradeOperation::Upgrade,
@@ -1103,5 +1179,37 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn staging_containment_rejects_parent_dir_and_outside_files() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("staging");
+        fs::create_dir_all(&root).expect("mkdir staging");
+        let inside = root.join("archive.zip");
+        let outside = tmp.path().join("outside.zip");
+        fs::write(&inside, b"ok").expect("write inside");
+        fs::write(&outside, b"bad").expect("write outside");
+
+        assert!(is_strictly_contained_regular_file(&root, &inside));
+        assert!(!is_strictly_contained_regular_file(&root, &outside));
+        let traversal = root.join("..").join("outside.zip");
+        assert!(!is_strictly_contained_regular_file(&root, &traversal));
+    }
+
+    #[test]
+    fn classify_stage_exit_error_distinguishes_upstream_bad_input_and_internal() {
+        assert!(matches!(
+            classify_stage_exit_error("GitHub Releases API query failed: 503", true),
+            StagePhaseError::BadGateway(_)
+        ));
+        assert!(matches!(
+            classify_stage_exit_error("SHA-256 mismatch for archive.zip", false),
+            StagePhaseError::BadRequest(_)
+        ));
+        assert!(matches!(
+            classify_stage_exit_error("Install directory /opt/reach is not writable", true),
+            StagePhaseError::Internal(_)
+        ));
     }
 }

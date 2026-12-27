@@ -500,6 +500,17 @@ async fn service_upgrade_rollback_status_and_shared_lease_end_to_end() {
         origin: Some(&origin),
     };
 
+    // 0. /health and /api/state expose matching non-empty per-process boot_id.
+    let (st_h, raw_h, _) = request_with_method(&f, "GET", "/health", None, hdrs()).await;
+    assert_eq!(st_h, StatusCode::OK);
+    let health_val: Value = serde_json::from_str(&raw_h).unwrap();
+    let boot_id = health_val["boot_id"].as_str().expect("health boot_id");
+    assert!(!boot_id.is_empty());
+    let (st_s, raw_s, _) = request_with_method(&f, "GET", "/api/state", None, hdrs()).await;
+    assert_eq!(st_s, StatusCode::OK);
+    let state_val: Value = serde_json::from_str(&raw_s).unwrap();
+    assert_eq!(state_val["boot_id"].as_str(), Some(boot_id));
+
     // 1. Initial status is idle with no persisted status record.
     let (st, raw, _) =
         request_with_method(&f, "GET", "/api/service/upgrade/status", None, hdrs()).await;

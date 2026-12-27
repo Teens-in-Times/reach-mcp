@@ -80,23 +80,36 @@ export async function logoutSession(fetchFn = globalThis.fetch) {
 }
 
 async function waitForHealthOnline(
-  { maxAttempts = 25, delayMs = 600, timeoutMessage = "等待服务恢复在线超时，请检查本机进程状态" } = {},
+  {
+    prevBootId = "",
+    maxAttempts = 25,
+    delayMs = 600,
+    timeoutMessage = "等待服务恢复在线超时，请检查本机进程状态",
+  } = {},
   fetchFn = globalThis.fetch,
 ) {
+  let sawDisconnect = false;
   for (let i = 0; i < maxAttempts; i += 1) {
     await new Promise((r) => setTimeout(r, delayMs));
     try {
       const res = await fetchFn("/health", { credentials: "same-origin" });
-      if (res.ok) {
-        let health = {};
-        try {
-          health = await res.json();
-        } catch {
-          health = {};
-        }
-        return health;
+      if (!res.ok) {
+        sawDisconnect = true;
+        continue;
       }
+      let health = {};
+      try {
+        health = await res.json();
+      } catch {
+        health = {};
+      }
+      // Ignore responses still served by the pre-restart/pre-swap Core instance.
+      if (prevBootId && health?.boot_id === prevBootId) {
+        continue;
+      }
+      return { ...health, _sawDisconnect: sawDisconnect };
     } catch {
+      sawDisconnect = true;
       // Expected while Core restarts or swaps binaries.
     }
   }
@@ -107,6 +120,7 @@ export async function triggerCoreRestartAndWait(
   { onProgress, maxAttempts = 25, delayMs = 600 } = {},
   fetchFn = globalThis.fetch,
 ) {
+  const prevBootId = String(store.state?.boot_id || "");
   store.restarting = true;
   if (onProgress) onProgress("正在发送重启指令...");
   try {
@@ -119,7 +133,7 @@ export async function triggerCoreRestartAndWait(
 
   try {
     await waitForHealthOnline(
-      { maxAttempts, delayMs, timeoutMessage: "等待服务重启超时，请检查本机进程状态" },
+      { prevBootId, maxAttempts, delayMs, timeoutMessage: "等待服务重启超时，请检查本机进程状态" },
       fetchFn,
     );
     store.restartPending = false;
@@ -136,6 +150,8 @@ export async function triggerCoreUpgradeAndWait(
   { onProgress, maxAttempts = 60, delayMs = 1000 } = {},
   fetchFn = globalThis.fetch,
 ) {
+  const prevBootId = String(store.state?.boot_id || "");
+  const prevVersion = String(store.state?.version || "").replace(/^v/, "");
   store.upgrading = true;
   if (onProgress) onProgress("正在下载、校验并预检目标版本（Core 仍保持在线）...");
   let accepted;
@@ -148,11 +164,28 @@ export async function triggerCoreUpgradeAndWait(
   if (onProgress) onProgress("已切换至独立升级进程，正在等待新版 Reach Core 上线...");
   try {
     const health = await waitForHealthOnline(
-      { maxAttempts, delayMs, timeoutMessage: "等待版本升级完成超时，请查看 upgrade-status.json 或本机日志" },
+      {
+        prevBootId,
+        maxAttempts,
+        delayMs,
+        timeoutMessage: "等待版本升级完成超时，请查看 upgrade-status.json 或本机日志",
+      },
       fetchFn,
     );
-    if (onProgress) onProgress("新版 Reach Core 已上线");
-    return { accepted, health };
+    const nextVersion = String(health?.version || "").replace(/^v/, "");
+    const targetVersion = String(accepted?.to_version || payload?.version || "").replace(/^v/, "");
+    const likelyRolledBack = Boolean(
+      prevVersion && nextVersion && nextVersion === prevVersion && targetVersion && targetVersion !== prevVersion,
+    );
+    const unchangedVersion = Boolean(prevVersion && nextVersion && nextVersion === prevVersion);
+    if (onProgress) {
+      onProgress(
+        likelyRolledBack
+          ? `Reach Core 已恢复上线，但版本仍为 v${nextVersion}（目标 v${targetVersion}），可能已自动回滚`
+          : "Reach Core 已重新上线",
+      );
+    }
+    return { accepted, health, prevVersion, nextVersion, targetVersion, likelyRolledBack, unchangedVersion };
   } finally {
     store.upgrading = false;
   }
@@ -163,6 +196,8 @@ export async function triggerCoreRollbackAndWait(
   { onProgress, maxAttempts = 40, delayMs = 800 } = {},
   fetchFn = globalThis.fetch,
 ) {
+  const prevBootId = String(store.state?.boot_id || "");
+  const prevVersion = String(store.state?.version || "").replace(/^v/, "");
   store.upgrading = true;
   if (onProgress) onProgress("正在触发版本回滚...");
   let accepted;
@@ -175,11 +210,12 @@ export async function triggerCoreRollbackAndWait(
   if (onProgress) onProgress("已切换至独立回滚进程，正在等待 Reach Core 恢复...");
   try {
     const health = await waitForHealthOnline(
-      { maxAttempts, delayMs, timeoutMessage: "等待版本回滚超时，请检查本机进程状态" },
+      { prevBootId, maxAttempts, delayMs, timeoutMessage: "等待版本回滚超时，请检查本机进程状态" },
       fetchFn,
     );
-    if (onProgress) onProgress("Reach Core 已完成回滚并上线");
-    return { accepted, health };
+    const nextVersion = String(health?.version || "").replace(/^v/, "");
+    if (onProgress) onProgress("Reach Core 已恢复上线");
+    return { accepted, health, prevVersion, nextVersion };
   } finally {
     store.upgrading = false;
   }

@@ -177,11 +177,19 @@ export async function handleCoreRestart({ maxAttempts = 25, delayMs = 600, fetch
 
 export async function handleCoreUpgrade(payload = { core_only: true }, { maxAttempts = 60, delayMs = 1000, fetchFn = globalThis.fetch } = {}) {
   try {
-    const { health } = await triggerCoreUpgradeAndWait(payload, { onProgress: (msg) => showToast(msg), maxAttempts, delayMs }, fetchFn);
-    const ver = health?.version ? ` v${health.version}` : "";
+    const res = await triggerCoreUpgradeAndWait(payload, { onProgress: (msg) => showToast(msg), maxAttempts, delayMs }, fetchFn);
+    const ver = res.nextVersion ? ` v${res.nextVersion}` : "";
     clearClientSession();
     updateRestartBanner();
-    setWorkspaceVisible(false, `Reach Core 已升级至${ver}并上线。原内存会话已失效，请在本机重新运行 reach ui 或通过系统托盘打开控制中心。`);
+    let msg;
+    if (res.likelyRolledBack) {
+      msg = `Reach Core 已重启上线，但版本仍为${ver}（目标 v${res.targetVersion}），可能已触发自动回滚。请重新运行 reach ui 登录后在设置页或 state/upgrade-status.json 查看详情。`;
+    } else if (res.unchangedVersion) {
+      msg = `Reach Core 已重启上线，当前版本仍为${ver}（可能是同版本重装或已自动回滚）。请重新运行 reach ui 登录查看升级状态。`;
+    } else {
+      msg = `Reach Core 已升级至${ver}并上线。原内存会话已失效，请在本机重新运行 reach ui 或通过系统托盘打开控制中心。`;
+    }
+    setWorkspaceVisible(false, msg);
     return true;
   } catch (err) {
     showToast(err.message || "版本升级失败", "err");

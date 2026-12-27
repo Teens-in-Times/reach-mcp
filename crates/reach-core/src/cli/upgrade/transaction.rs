@@ -17,8 +17,9 @@ use reach_core::{
     ops::upgrade_status::{
         MAX_UPGRADE_STATUS_BYTES, STAGED_MANIFEST_SCHEMA_VERSION, StagedUpgradeManifest,
         UpgradeOperation, UpgradePhase, UpgradeStatusRecord, cleanup_home_upgrade_staging_except,
-        read_regular_file_bounded, sanitize_error_summary, try_acquire_upgrade_lock,
-        validate_sha256_hex, write_upgrade_status,
+        is_regular_non_symlink, read_regular_file_bounded, read_upgrade_status,
+        sanitize_error_summary, try_acquire_upgrade_lock, validate_sha256_hex,
+        write_upgrade_status,
     },
 };
 use sha2::{Digest, Sha256};
@@ -255,6 +256,9 @@ where
         }
         restart_previous(install_dir);
         if restore_failures.is_empty() {
+            // All backed-up binaries were renamed back into install_dir; remove the now-empty
+            // rollback directory so a ghost rollback.json is never left behind.
+            let _ = fs::remove_dir_all(&rollback_dir);
             return Err(UpgradeTxError::RolledBack(err.context(
                 "Upgrade failed; automatically rolled back to previous version",
             )));
@@ -372,9 +376,8 @@ where
         }
         restored.push(clean_rel.clone());
     }
-    let _ = fs::remove_dir_all(&rollback_dir);
-
     post_restore(install_dir, effective_core_only)?;
+    let _ = fs::remove_dir_all(&rollback_dir);
     Ok(RollbackOutcome {
         meta,
         effective_core_only,
@@ -485,23 +488,36 @@ fn prepare_upgrade_archive(
             ));
         }
 
-        let safe_name = staged_archive_file_name(local_file);
-        let (_temp_guard, staged_archive) = if let Some(dir) = persistent_staging_dir {
-            ensure_private_dir(dir)?;
-            let name = format!(
-                "staged-{}-{}-{}",
-                now_unix_secs(),
-                std::process::id(),
-                safe_name.display()
-            );
-            (None, dir.join(name))
-        } else {
-            let tmp = tempfile::Builder::new().prefix("reach-local-").tempdir()?;
-            let dest = tmp.path().join(safe_name);
-            (Some(tmp), dest)
-        };
-
-        let actual_sha = copy_and_hash_to_staging(local_file, &staged_archive)?;
+        let (_temp_guard, staged_archive, actual_sha) =
+            if opts.cleanup_staged_archive && persistent_staging_dir.is_none() {
+                // Phase 2 detached cutover: archive is already staged inside owner-private
+                // upgrade-staging/, so hash it in place to avoid duplicating a 32 MiB copy.
+                ensure!(
+                    is_regular_non_symlink(local_file),
+                    "Staged archive must be a regular non-symlink file: {}",
+                    local_file.display()
+                );
+                let sha = archive::sha256_file_hex(local_file)?;
+                (None, local_file.to_path_buf(), sha)
+            } else {
+                let safe_name = staged_archive_file_name(local_file);
+                let (guard, dest) = if let Some(dir) = persistent_staging_dir {
+                    ensure_private_dir(dir)?;
+                    let name = format!(
+                        "staged-{}-{}-{}",
+                        now_unix_secs(),
+                        std::process::id(),
+                        safe_name.display()
+                    );
+                    (None, dir.join(name))
+                } else {
+                    let tmp = tempfile::Builder::new().prefix("reach-local-").tempdir()?;
+                    let dest = tmp.path().join(safe_name);
+                    (Some(tmp), dest)
+                };
+                let sha = copy_and_hash_to_staging(local_file, &dest)?;
+                (guard, dest, sha)
+            };
 
         if let Some(expected_raw) = expected_sha {
             let expected = validate_sha256_hex(&expected_raw)?;
@@ -589,17 +605,32 @@ pub(crate) fn cmd_upgrade(
     ensure_dir_writable(&install_dir)?;
     let _upgrade_lock = try_acquire_upgrade_lock(home)?;
 
-    let initial_source = if opts.file.is_some() {
-        Some("local-file".to_owned())
+    let prior_phase2_source = if opts.cleanup_staged_archive {
+        read_upgrade_status(home)
+            .filter(|rec| rec.operation == UpgradeOperation::Upgrade)
+            .and_then(|rec| rec.source)
     } else {
-        Some(match opts.version.as_deref() {
-            Some(v) => format!("github:{}@{v}", opts.repo),
-            None => format!("github:{}@latest", opts.repo),
-        })
+        None
+    };
+    let initial_source = prior_phase2_source.clone().or_else(|| {
+        if opts.file.is_some() {
+            Some("local-file".to_owned())
+        } else {
+            Some(match opts.version.as_deref() {
+                Some(v) => format!("github:{}@{v}", opts.repo),
+                None => format!("github:{}@latest", opts.repo),
+            })
+        }
+    });
+    // Keep Phase 2 detached cutover at Swapping rather than regressing back to Preparing.
+    let initial_phase = if opts.cleanup_staged_archive {
+        UpgradePhase::Swapping
+    } else {
+        UpgradePhase::Preparing
     };
     let mut status = UpgradeStatusRecord::new(
         UpgradeOperation::Upgrade,
-        UpgradePhase::Preparing,
+        initial_phase,
         env!("CARGO_PKG_VERSION"),
         opts.version.clone(),
         opts.core_only,
@@ -676,7 +707,9 @@ pub(crate) fn cmd_upgrade(
     }
 
     status.to_version = Some(prepared.target_ver.clone());
-    status.source = Some(prepared.source.clone());
+    if prior_phase2_source.is_none() {
+        status.source = Some(prepared.source.clone());
+    }
     status.transition(UpgradePhase::Swapping, None, None);
     let _ = write_upgrade_status(home, &status);
 

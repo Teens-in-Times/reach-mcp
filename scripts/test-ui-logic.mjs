@@ -986,6 +986,7 @@ test("self-upgrade UI: settings upgrade card renders status/rollback, preserves 
   store.csrf = "b".repeat(64);
   store.state = {
     version: "0.4.6",
+    boot_id: "boot-old-1",
     upgrade_active: false,
     upgrade_status: { operation: "upgrade", phase: "succeeded", to_version: "v0.4.6", core_only: true },
     rollback_available: true,
@@ -1009,7 +1010,7 @@ test("self-upgrade UI: settings upgrade card renders status/rollback, preserves 
   assert.ok(statusText.includes("rolled_back"));
   assert.ok(statusText.includes("health probe timeout"));
 
-  // API upgrade helper posts /api/service/upgrade then polls /health.
+  // API upgrade helper ignores old boot_id responses until the new Core process boots.
   const calls = [];
   let healthTry = 0;
   const mockFetch = async (url, init) => {
@@ -1022,20 +1023,48 @@ test("self-upgrade UI: settings upgrade card renders status/rollback, preserves 
     }
     if (url === "/health") {
       healthTry += 1;
-      if (healthTry === 1) throw new Error("ECONNREFUSED");
-      return { ok: true, status: 200, json: async () => ({ ok: true, version: "0.4.7" }) };
+      // First poll still hits old Core before shutdown (same boot_id -> must keep waiting!)
+      if (healthTry === 1) return { ok: true, status: 200, json: async () => ({ ok: true, version: "0.4.6", boot_id: "boot-old-1" }) };
+      if (healthTry === 2) throw new Error("ECONNREFUSED");
+      return { ok: true, status: 200, json: async () => ({ ok: true, version: "0.4.7", boot_id: "boot-new-2" }) };
     }
     throw new Error(`unexpected ${url}`);
   };
-  const upRes = await triggerCoreUpgradeAndWait({ version: "v0.4.7", core_only: true }, { maxAttempts: 5, delayMs: 5 }, mockFetch);
+  const upRes = await triggerCoreUpgradeAndWait({ version: "v0.4.7", core_only: true }, { maxAttempts: 6, delayMs: 5 }, mockFetch);
   assert.equal(store.upgrading, false);
+  assert.equal(healthTry, 3, "must not return early on pre-swap boot_id");
   assert.equal(upRes.health.version, "0.4.7");
+  assert.equal(upRes.likelyRolledBack, false);
   assert.equal(calls[0].url, "/api/service/upgrade");
   assert.deepEqual(calls[0].body, { version: "v0.4.7", core_only: true });
 
-  healthTry = 1;
-  const rbRes = await triggerCoreRollbackAndWait({ core_only: true }, { maxAttempts: 3, delayMs: 5 }, mockFetch);
+  // Detect auto-rollback when new boot_id still reports the previous version.
+  const rbMockFetch = async (url) => {
+    if (url === "/api/service/upgrade") {
+      return { ok: true, status: 202, json: async () => ({ ok: true, upgrading: true, to_version: "v0.4.7" }) };
+    }
+    if (url === "/health") {
+      return { ok: true, status: 200, json: async () => ({ ok: true, version: "0.4.6", boot_id: "boot-rolled-back-3" }) };
+    }
+    throw new Error(`unexpected ${url}`);
+  };
+  const autoRbRes = await triggerCoreUpgradeAndWait({ version: "v0.4.7", core_only: true }, { maxAttempts: 3, delayMs: 5 }, rbMockFetch);
+  assert.equal(autoRbRes.likelyRolledBack, true);
+  assert.equal(autoRbRes.nextVersion, "0.4.6");
+
+  // Explicit rollback accepts legacy binary without boot_id.
+  const legacyFetch = async (url) => {
+    if (url === "/api/service/rollback") {
+      return { ok: true, status: 202, json: async () => ({ ok: true, rolling_back: true }) };
+    }
+    if (url === "/health") {
+      return { ok: true, status: 200, json: async () => ({ ok: true, version: "0.4.5" }) };
+    }
+    throw new Error(`unexpected ${url}`);
+  };
+  const rbRes = await triggerCoreRollbackAndWait({ core_only: true }, { maxAttempts: 3, delayMs: 5 }, legacyFetch);
   assert.equal(store.upgrading, false);
   assert.equal(rbRes.accepted.rolling_back, true);
+  assert.equal(rbRes.nextVersion, "0.4.5");
   assert.deepEqual(htmlSinks, []);
 });
