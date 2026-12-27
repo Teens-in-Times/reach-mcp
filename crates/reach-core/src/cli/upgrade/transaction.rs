@@ -4,13 +4,24 @@ use super::{
     ROLLBACK_DIR_NAME, ROLLBACK_FAILED_DIR_NAME, ROLLBACK_META_FILE, RollbackMetadata,
     STAGING_DIR_NAME, UpgradeOptions, archive,
     helpers::{
-        ensure_dir_writable, hidden_cmd, mark_executable_if_binary, move_aside_file, now_unix_secs,
-        query_binary_version, rename_with_retry, verify_and_restart_installed,
+        copy_runner_to_staging, ensure_dir_writable, hidden_cmd, mark_executable_if_binary,
+        move_aside_file, now_unix_secs, preflight_verify_staged_archive, query_binary_version,
+        rename_with_retry, resolve_install_dir, verify_and_restart_installed,
     },
 };
 use crate::cli::{lifecycle::cmd_down, tray::signal_tray_exit};
-use anyhow::{Context, Result, ensure};
-use reach_core::{Config, ReachHome};
+use anyhow::{Context, Result, anyhow, ensure};
+use reach_core::{
+    Config, ReachHome,
+    auth::ensure_private_dir,
+    ops::upgrade_status::{
+        MAX_UPGRADE_STATUS_BYTES, STAGED_MANIFEST_SCHEMA_VERSION, StagedUpgradeManifest,
+        UpgradeOperation, UpgradePhase, UpgradeStatusRecord, cleanup_home_upgrade_staging_except,
+        is_regular_non_symlink, read_regular_file_bounded, read_upgrade_status,
+        sanitize_error_summary, try_acquire_upgrade_lock, validate_sha256_hex,
+        write_upgrade_status,
+    },
+};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
@@ -18,54 +29,115 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Typed classification of transactional upgrade failure for accurate status persistence.
+#[derive(Debug)]
+pub(super) enum UpgradeTxError {
+    PreSwap(anyhow::Error),
+    RolledBack(anyhow::Error),
+    RollbackIncomplete(anyhow::Error),
+}
+
+#[cfg(test)]
+impl UpgradeTxError {
+    pub(super) fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::PreSwap(e) | Self::RolledBack(e) | Self::RollbackIncomplete(e) => e,
+        }
+    }
+}
+
+/// Outcome returned by `execute_rollback_transaction`.
+pub(super) struct RollbackOutcome {
+    pub(super) meta: RollbackMetadata,
+    pub(super) effective_core_only: bool,
+    pub(super) restored_files: usize,
+}
+
+struct RemoveFileOnDrop(Option<PathBuf>);
+
+impl Drop for RemoveFileOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 /// Core atomic swap transaction (staging -> single-slot `.rollback/` -> swap -> verify -> auto-rollback).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_upgrade_transaction<FStop, FVerify, FRestartPrev>(
     install_dir: &Path,
     archive_path: &Path,
     to_version_hint: &str,
+    core_only: bool,
     mut stop_services: FStop,
     mut verify_post_swap: FVerify,
     mut restart_previous: FRestartPrev,
-) -> Result<RollbackMetadata>
+) -> std::result::Result<RollbackMetadata, UpgradeTxError>
 where
     FStop: FnMut() -> Result<()>,
     FVerify: FnMut(&Path) -> Result<()>,
     FRestartPrev: FnMut(&Path),
 {
-    ensure_dir_writable(install_dir)?;
+    ensure_dir_writable(install_dir).map_err(UpgradeTxError::PreSwap)?;
 
     let staging_dir = install_dir.join(STAGING_DIR_NAME);
     if staging_dir.exists() {
-        fs::remove_dir_all(&staging_dir)?;
+        fs::remove_dir_all(&staging_dir)
+            .map_err(|e| UpgradeTxError::PreSwap(anyhow::Error::from(e)))?;
     }
-    fs::create_dir_all(&staging_dir)?;
+    fs::create_dir_all(&staging_dir)
+        .map_err(|e| UpgradeTxError::PreSwap(anyhow::Error::from(e)))?;
 
     let extract_res = (|| -> Result<(PathBuf, Vec<String>)> {
         archive::extract_release_archive(archive_path, &staging_dir)?;
-        archive::locate_staged_payload_root(&staging_dir)
+        let (payload_root, all_files) = archive::locate_staged_payload_root(&staging_dir)?;
+        let filtered: Vec<String> = if core_only {
+            all_files
+                .into_iter()
+                .filter(|rel| !archive::is_connect_asset(rel))
+                .collect()
+        } else {
+            all_files
+        };
+        ensure!(
+            filtered.iter().any(|f| f == archive::primary_bin_rel()),
+            "Staged archive does not contain required binary '{}'",
+            archive::primary_bin_rel()
+        );
+        Ok((payload_root, filtered))
     })();
     let (payload_root, staged_files) = match extract_res {
         Ok(v) => v,
         Err(e) => {
             let _ = fs::remove_dir_all(&staging_dir);
-            return Err(e);
+            return Err(UpgradeTxError::PreSwap(e));
         }
     };
 
     // Stop running services gracefully before swapping binaries.
-    stop_services()?;
+    if let Err(e) = stop_services() {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(UpgradeTxError::PreSwap(e));
+    }
 
     // Prepare single-slot `.rollback/` directory (replaces any prior rollback slot).
     let rollback_dir = install_dir.join(ROLLBACK_DIR_NAME);
-    if rollback_dir.exists() {
-        fs::remove_dir_all(&rollback_dir).with_context(|| {
+    if rollback_dir.exists()
+        && let Err(e) = fs::remove_dir_all(&rollback_dir).with_context(|| {
             format!(
                 "Failed to clear previous rollback slot at {}",
                 rollback_dir.display()
             )
-        })?;
+        })
+    {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(UpgradeTxError::PreSwap(e));
     }
-    fs::create_dir_all(&rollback_dir)?;
+    if let Err(e) = fs::create_dir_all(&rollback_dir) {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(UpgradeTxError::PreSwap(e.into()));
+    }
 
     let mut backed_up = Vec::new();
     let mut added_files = Vec::new();
@@ -73,8 +145,15 @@ where
         let live_path = install_dir.join(rel);
         if live_path.is_file() {
             let backup_path = rollback_dir.join(rel);
-            if let Some(parent) = backup_path.parent() {
-                fs::create_dir_all(parent)?;
+            if let Some(parent) = backup_path.parent()
+                && let Err(e) = fs::create_dir_all(parent)
+            {
+                for prev in &backed_up {
+                    let _ = rename_with_retry(&rollback_dir.join(prev), &install_dir.join(prev));
+                }
+                let _ = fs::remove_dir_all(&rollback_dir);
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Err(UpgradeTxError::PreSwap(e.into()));
             }
             if let Err(err) = rename_with_retry(&live_path, &backup_path) {
                 // Restore already moved files and remove partial rollback slot before aborting.
@@ -83,12 +162,12 @@ where
                 }
                 let _ = fs::remove_dir_all(&rollback_dir);
                 let _ = fs::remove_dir_all(&staging_dir);
-                return Err(err).with_context(|| {
+                return Err(UpgradeTxError::PreSwap(anyhow::Error::from(err).context(
                     format!(
                         "Failed to move {} into rollback slot (is another process locking it?)",
                         live_path.display()
-                    )
-                });
+                    ),
+                )));
             }
             backed_up.push(rel.clone());
         } else {
@@ -102,8 +181,10 @@ where
         timestamp_unix: now_unix_secs(),
         files: backed_up.clone(),
         added_files: added_files.clone(),
+        core_only,
     };
-    let meta_bytes = serde_json::to_vec_pretty(&meta)?;
+    let meta_bytes = serde_json::to_vec_pretty(&meta)
+        .map_err(|e| UpgradeTxError::PreSwap(anyhow::Error::from(e)))?;
     if let Err(err) = write_rollback_meta_atomic(&rollback_dir, &meta_bytes) {
         let mut all_restored = true;
         for prev in &backed_up {
@@ -115,7 +196,9 @@ where
             let _ = fs::remove_dir_all(&rollback_dir);
         }
         let _ = fs::remove_dir_all(&staging_dir);
-        return Err(err).context("Failed to write rollback metadata atomically");
+        return Err(UpgradeTxError::PreSwap(
+            err.context("Failed to write rollback metadata atomically"),
+        ));
     }
 
     // Step 6: Atomically rename staged files into install_dir.
@@ -173,14 +256,17 @@ where
         }
         restart_previous(install_dir);
         if restore_failures.is_empty() {
-            return Err(
-                err.context("Upgrade failed; automatically rolled back to previous version")
-            );
+            // All backed-up binaries were renamed back into install_dir; remove the now-empty
+            // rollback directory so a ghost rollback.json is never left behind.
+            let _ = fs::remove_dir_all(&rollback_dir);
+            return Err(UpgradeTxError::RolledBack(err.context(
+                "Upgrade failed; automatically rolled back to previous version",
+            )));
         }
-        return Err(err.context(format!(
+        return Err(UpgradeTxError::RollbackIncomplete(err.context(format!(
             "Upgrade failed; automatic rollback encountered restore errors: {}",
             restore_failures.join("; ")
-        )));
+        ))));
     }
 
     Ok(meta)
@@ -189,29 +275,38 @@ where
 /// Core single-slot rollback restoration (used by `reach rollback`).
 pub(super) fn execute_rollback_transaction<FStop, FPost>(
     install_dir: &Path,
+    core_only_requested: bool,
     mut stop_services: FStop,
     mut post_restore: FPost,
-) -> Result<RollbackMetadata>
+) -> Result<RollbackOutcome>
 where
-    FStop: FnMut() -> Result<()>,
-    FPost: FnMut(&Path) -> Result<()>,
+    FStop: FnMut(bool) -> Result<()>,
+    FPost: FnMut(&Path, bool) -> Result<()>,
 {
     ensure_dir_writable(install_dir)?;
     let rollback_dir = install_dir.join(ROLLBACK_DIR_NAME);
     let meta_path = rollback_dir.join(ROLLBACK_META_FILE);
-    ensure!(
-        meta_path.is_file(),
-        "No rollback slot found at {} (nothing to roll back)",
-        meta_path.display()
-    );
-    let meta: RollbackMetadata = serde_json::from_slice(&fs::read(&meta_path)?)
+    let meta_bytes =
+        read_regular_file_bounded(&meta_path, MAX_UPGRADE_STATUS_BYTES).with_context(|| {
+            format!(
+                "No valid rollback slot found at {} (nothing to roll back)",
+                meta_path.display()
+            )
+        })?;
+    let meta: RollbackMetadata = serde_json::from_slice(&meta_bytes)
         .with_context(|| format!("Invalid rollback metadata in {}", meta_path.display()))?;
     ensure!(
         !meta.files.is_empty(),
         "Rollback metadata lists no files to restore"
     );
+
+    let effective_core_only = core_only_requested || meta.core_only;
+
     let mut safe_files = Vec::with_capacity(meta.files.len());
     for rel in &meta.files {
+        if effective_core_only && archive::is_connect_asset(rel) {
+            continue;
+        }
         let clean = archive::sanitize_archive_rel_path(rel)?;
         ensure!(
             rollback_dir.join(&clean).is_file(),
@@ -219,12 +314,20 @@ where
         );
         safe_files.push(clean);
     }
+    ensure!(
+        !safe_files.is_empty(),
+        "Rollback slot contains no eligible files to restore"
+    );
+
     let mut safe_added = Vec::with_capacity(meta.added_files.len());
     for rel in &meta.added_files {
+        if effective_core_only && archive::is_connect_asset(rel) {
+            continue;
+        }
         safe_added.push(archive::sanitize_archive_rel_path(rel)?);
     }
 
-    stop_services()?;
+    stop_services(effective_core_only)?;
 
     let failed_dir = install_dir.join(ROLLBACK_FAILED_DIR_NAME);
     if failed_dir.exists() {
@@ -273,10 +376,13 @@ where
         }
         restored.push(clean_rel.clone());
     }
+    post_restore(install_dir, effective_core_only)?;
     let _ = fs::remove_dir_all(&rollback_dir);
-
-    post_restore(install_dir)?;
-    Ok(meta)
+    Ok(RollbackOutcome {
+        meta,
+        effective_core_only,
+        restored_files: safe_files.len(),
+    })
 }
 
 fn copy_and_hash_to_staging(src: &Path, dst: &Path) -> Result<String> {
@@ -331,26 +437,27 @@ fn staged_archive_file_name(local_file: &Path) -> PathBuf {
     }
 }
 
-pub(crate) fn cmd_upgrade(
-    home: &ReachHome,
-    config: Option<&Config>,
-    opts: UpgradeOptions,
-) -> Result<()> {
-    let install_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-        .context("Cannot determine current executable install directory")?;
-    ensure_dir_writable(&install_dir)?;
+struct PreparedArchive {
+    archive_path: PathBuf,
+    sha256: String,
+    target_ver: String,
+    source: String,
+    _temp_guard: Option<tempfile::TempDir>,
+}
 
-    let _download_guard: Option<tempfile::TempDir>;
-    let (archive_path, target_ver) = if let Some(local_file) = opts.file {
+fn prepare_upgrade_archive(
+    home: &ReachHome,
+    opts: &UpgradeOptions,
+    persistent_staging_dir: Option<&Path>,
+) -> Result<PreparedArchive> {
+    if let Some(local_file) = opts.file.as_deref() {
         ensure!(
             local_file.is_file(),
             "Archive file not found: {}",
             local_file.display()
         );
-        let expected_sha = if let Some(sha) = opts.sha256 {
-            Some(sha)
+        let expected_sha = if let Some(sha) = opts.sha256.as_deref() {
+            Some(sha.to_owned())
         } else if let Some(parent) = local_file.parent() {
             let adjacent_sums = parent.join("SHA256SUMS.txt");
             if adjacent_sums.is_file() {
@@ -375,22 +482,54 @@ pub(crate) fn cmd_upgrade(
             None
         };
 
-        let tmp = tempfile::Builder::new().prefix("reach-local-").tempdir()?;
-        let safe_name = staged_archive_file_name(&local_file);
-        let staged_archive = tmp.path().join(safe_name);
-        let actual_sha = copy_and_hash_to_staging(&local_file, &staged_archive)?;
+        if opts.require_sha256 && expected_sha.is_none() {
+            return Err(anyhow!(
+                "SHA-256 verification is required; supply sha256 or place SHA256SUMS.txt beside the archive"
+            ));
+        }
+
+        let (_temp_guard, staged_archive, actual_sha) =
+            if opts.cleanup_staged_archive && persistent_staging_dir.is_none() {
+                // Phase 2 detached cutover: archive is already staged inside owner-private
+                // upgrade-staging/, so hash it in place to avoid duplicating a 32 MiB copy.
+                ensure!(
+                    is_regular_non_symlink(local_file),
+                    "Staged archive must be a regular non-symlink file: {}",
+                    local_file.display()
+                );
+                let sha = archive::sha256_file_hex(local_file)?;
+                (None, local_file.to_path_buf(), sha)
+            } else {
+                let safe_name = staged_archive_file_name(local_file);
+                let (guard, dest) = if let Some(dir) = persistent_staging_dir {
+                    ensure_private_dir(dir)?;
+                    let name = format!(
+                        "staged-{}-{}-{}",
+                        now_unix_secs(),
+                        std::process::id(),
+                        safe_name.display()
+                    );
+                    (None, dir.join(name))
+                } else {
+                    let tmp = tempfile::Builder::new().prefix("reach-local-").tempdir()?;
+                    let dest = tmp.path().join(safe_name);
+                    (Some(tmp), dest)
+                };
+                let sha = copy_and_hash_to_staging(local_file, &dest)?;
+                (guard, dest, sha)
+            };
 
         if let Some(expected_raw) = expected_sha {
-            let expected = expected_raw.trim().to_ascii_lowercase();
-            ensure!(
-                expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
-                "Invalid expected SHA-256 digest: '{expected_raw}'"
-            );
-            ensure!(
-                actual_sha == expected,
-                "SHA-256 mismatch for {}: expected {expected}, got {actual_sha}",
-                local_file.display()
-            );
+            let expected = validate_sha256_hex(&expected_raw)?;
+            if actual_sha != expected {
+                if persistent_staging_dir.is_some() {
+                    let _ = fs::remove_file(&staged_archive);
+                }
+                return Err(anyhow!(
+                    "SHA-256 mismatch for {}: expected {expected}, got {actual_sha}",
+                    local_file.display()
+                ));
+            }
         } else {
             eprintln!(
                 "Warning: upgrading from local archive {} without SHA-256 verification (pass --sha256 or place SHA256SUMS.txt beside it).",
@@ -398,9 +537,17 @@ pub(crate) fn cmd_upgrade(
             );
         }
 
-        _download_guard = Some(tmp);
-        let label = opts.version.unwrap_or_else(|| "local-file".to_owned());
-        (staged_archive, label)
+        let label = opts
+            .version
+            .clone()
+            .unwrap_or_else(|| "local-file".to_owned());
+        Ok(PreparedArchive {
+            archive_path: staged_archive,
+            sha256: actual_sha,
+            target_ver: label,
+            source: "local-file".to_owned(),
+            _temp_guard,
+        })
     } else {
         let tmp = tempfile::Builder::new().prefix("reach-dl-").tempdir()?;
         let dl = archive::download_and_verify_github_release(
@@ -408,26 +555,182 @@ pub(crate) fn cmd_upgrade(
             opts.version.as_deref(),
             tmp.path(),
         )?;
-        let path = dl.archive_path;
-        let tag = dl.tag;
-        _download_guard = Some(tmp);
-        (path, tag)
+        let source = format!("github:{}@{}", opts.repo, dl.tag);
+        if let Some(dir) = persistent_staging_dir {
+            ensure_private_dir(dir)?;
+            let safe_name = staged_archive_file_name(&dl.archive_path);
+            let persisted = dir.join(format!(
+                "staged-{}-{}-{}",
+                now_unix_secs(),
+                std::process::id(),
+                safe_name.display()
+            ));
+            let actual_sha = copy_and_hash_to_staging(&dl.archive_path, &persisted)?;
+            ensure!(
+                actual_sha == dl.sha256,
+                "Staged archive digest changed unexpectedly while persisting"
+            );
+            let _ = home;
+            Ok(PreparedArchive {
+                archive_path: persisted,
+                sha256: actual_sha,
+                target_ver: dl.tag,
+                source,
+                _temp_guard: None,
+            })
+        } else {
+            Ok(PreparedArchive {
+                archive_path: dl.archive_path,
+                sha256: dl.sha256,
+                target_ver: dl.tag,
+                source,
+                _temp_guard: Some(tmp),
+            })
+        }
+    }
+}
+
+pub(crate) fn cmd_upgrade(
+    home: &ReachHome,
+    config: Option<&Config>,
+    opts: UpgradeOptions,
+) -> Result<()> {
+    let _cleanup_staged_guard = RemoveFileOnDrop(if opts.cleanup_staged_archive {
+        opts.file.clone()
+    } else {
+        None
+    });
+
+    let install_dir = resolve_install_dir(opts.install_dir.clone())?;
+    ensure_dir_writable(&install_dir)?;
+    let _upgrade_lock = try_acquire_upgrade_lock(home)?;
+
+    let prior_phase2_source = if opts.cleanup_staged_archive {
+        read_upgrade_status(home)
+            .filter(|rec| rec.operation == UpgradeOperation::Upgrade)
+            .and_then(|rec| rec.source)
+    } else {
+        None
     };
+    let initial_source = prior_phase2_source.clone().or_else(|| {
+        if opts.file.is_some() {
+            Some("local-file".to_owned())
+        } else {
+            Some(match opts.version.as_deref() {
+                Some(v) => format!("github:{}@{v}", opts.repo),
+                None => format!("github:{}@latest", opts.repo),
+            })
+        }
+    });
+    // Keep Phase 2 detached cutover at Swapping rather than regressing back to Preparing.
+    let initial_phase = if opts.cleanup_staged_archive {
+        UpgradePhase::Swapping
+    } else {
+        UpgradePhase::Preparing
+    };
+    let mut status = UpgradeStatusRecord::new(
+        UpgradeOperation::Upgrade,
+        initial_phase,
+        env!("CARGO_PKG_VERSION"),
+        opts.version.clone(),
+        opts.core_only,
+        initial_source,
+    );
+    let _ = write_upgrade_status(home, &status);
+
+    let staging_dir_opt = opts.stage_only.then(|| home.upgrade_staging_dir());
+    let prepared = match prepare_upgrade_archive(home, &opts, staging_dir_opt.as_deref()) {
+        Ok(p) => p,
+        Err(err) => {
+            status.transition(
+                UpgradePhase::Failed,
+                Some(sanitize_error_summary(&err)),
+                None,
+            );
+            let _ = write_upgrade_status(home, &status);
+            return Err(err);
+        }
+    };
+
+    if opts.stage_only {
+        let staging_dir = home.upgrade_staging_dir();
+        let stage_res = (|| -> Result<StagedUpgradeManifest> {
+            cleanup_home_upgrade_staging_except(home, &[prepared.archive_path.as_path()]);
+            let probed_ver = preflight_verify_staged_archive(
+                &prepared.archive_path,
+                &staging_dir,
+                opts.core_only,
+            )?;
+            let target_version = if prepared.target_ver == "local-file" {
+                if probed_ver.starts_with('v') {
+                    probed_ver
+                } else {
+                    format!("v{probed_ver}")
+                }
+            } else {
+                prepared.target_ver.clone()
+            };
+            let runner_exe = copy_runner_to_staging(&staging_dir)?;
+            Ok(StagedUpgradeManifest {
+                schema_version: STAGED_MANIFEST_SCHEMA_VERSION,
+                staged_archive: prepared.archive_path.clone(),
+                sha256: prepared.sha256.clone(),
+                from_version: env!("CARGO_PKG_VERSION").to_owned(),
+                target_version,
+                install_dir: install_dir.clone(),
+                runner_exe,
+                core_only: opts.core_only,
+                source: prepared.source.clone(),
+            })
+        })();
+
+        return match stage_res {
+            Ok(manifest) => {
+                status.to_version = Some(manifest.target_version.clone());
+                status.source = Some(manifest.source.clone());
+                status.updated_at_unix = now_unix_secs();
+                let _ = write_upgrade_status(home, &status);
+                println!("{}", serde_json::to_string(&manifest)?);
+                Ok(())
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&prepared.archive_path);
+                status.transition(
+                    UpgradePhase::Failed,
+                    Some(sanitize_error_summary(&err)),
+                    None,
+                );
+                let _ = write_upgrade_status(home, &status);
+                Err(err)
+            }
+        };
+    }
+
+    status.to_version = Some(prepared.target_ver.clone());
+    if prior_phase2_source.is_none() {
+        status.source = Some(prepared.source.clone());
+    }
+    status.transition(UpgradePhase::Swapping, None, None);
+    let _ = write_upgrade_status(home, &status);
 
     let config_path = config
         .map(|c| c.config_file.as_path())
         .filter(|p| !p.as_os_str().is_empty());
     let no_restart = opts.no_restart;
-    let meta = execute_upgrade_transaction(
+    let core_only = opts.core_only;
+    let tx_res = execute_upgrade_transaction(
         &install_dir,
-        &archive_path,
-        &target_ver,
+        &prepared.archive_path,
+        &prepared.target_ver,
+        core_only,
         || {
-            let _ = cmd_down(home, false);
+            let _ = cmd_down(home, core_only);
             signal_tray_exit(home);
             Ok(())
         },
         |dir| {
+            status.transition(UpgradePhase::Verifying, None, None);
+            let _ = write_upgrade_status(home, &status);
             if no_restart {
                 let reach_bin = dir.join(archive::primary_bin_rel());
                 let _ = query_binary_version(&reach_bin).with_context(|| {
@@ -435,7 +738,7 @@ pub(crate) fn cmd_upgrade(
                 })?;
                 return Ok(());
             }
-            verify_and_restart_installed(dir, home, config, config_path)
+            verify_and_restart_installed(dir, home, config, config_path, core_only)
         },
         |dir| {
             if !no_restart {
@@ -447,36 +750,67 @@ pub(crate) fn cmd_upgrade(
                 {
                     up_cmd.arg("--config").arg(cfg_path);
                 }
-                let _ = up_cmd.arg("up").output();
+                up_cmd.arg("up");
+                if core_only {
+                    up_cmd.arg("--core-only");
+                }
+                let _ = up_cmd.output();
             }
         },
-    )?;
-
-    println!(
-        "Upgraded Reach ({} -> {}, {} file(s) backed up to {}).",
-        meta.from_version,
-        meta.to_version,
-        meta.files.len(),
-        install_dir.join(ROLLBACK_DIR_NAME).display()
     );
-    Ok(())
+
+    match tx_res {
+        Ok(meta) => {
+            status.transition(UpgradePhase::Succeeded, None, Some(meta.files.len()));
+            let _ = write_upgrade_status(home, &status);
+            let mode_label = if core_only { " [core-only]" } else { "" };
+            println!(
+                "Upgraded Reach{} ({} -> {}, {} file(s) backed up to {}).",
+                mode_label,
+                meta.from_version,
+                meta.to_version,
+                meta.files.len(),
+                install_dir.join(ROLLBACK_DIR_NAME).display()
+            );
+            Ok(())
+        }
+        Err(UpgradeTxError::RolledBack(err)) => {
+            status.transition(
+                UpgradePhase::RolledBack,
+                Some(sanitize_error_summary(&err)),
+                None,
+            );
+            let _ = write_upgrade_status(home, &status);
+            Err(err)
+        }
+        Err(UpgradeTxError::PreSwap(err) | UpgradeTxError::RollbackIncomplete(err)) => {
+            status.transition(
+                UpgradePhase::Failed,
+                Some(sanitize_error_summary(&err)),
+                None,
+            );
+            let _ = write_upgrade_status(home, &status);
+            Err(err)
+        }
+    }
 }
 
-fn write_rollback_meta_atomic(rollback_dir: &Path, bytes: &[u8]) -> Result<()> {
-    let target = rollback_dir.join(ROLLBACK_META_FILE);
-    let mut tmp = tempfile::NamedTempFile::new_in(rollback_dir)
-        .with_context(|| format!("Failed to create temp file in {}", rollback_dir.display()))?;
-    tmp.write_all(bytes)?;
-    tmp.as_file().sync_all()?;
-    let tmp_path = tmp.into_temp_path();
-    rename_with_retry(&tmp_path, &target)
-        .with_context(|| format!("Failed to rename temp file to {}", target.display()))?;
-    // Prevent TempPath drop from removing the already-renamed path.
-    let _ = tmp_path.keep();
-    #[cfg(unix)]
-    if let Ok(d) = File::open(rollback_dir) {
-        let _ = d.sync_all();
-    }
+fn write_rollback_meta_atomic(rollback_dir: &Path, meta_bytes: &[u8]) -> Result<()> {
+    let tmp_path = rollback_dir.join(format!("{ROLLBACK_META_FILE}.tmp.{}", std::process::id()));
+    let mut f = File::create(&tmp_path)
+        .with_context(|| format!("Failed to create {}", tmp_path.display()))?;
+    f.write_all(meta_bytes)?;
+    f.sync_all()?;
+    drop(f);
+    let final_path = rollback_dir.join(ROLLBACK_META_FILE);
+    rename_with_retry(&tmp_path, &final_path).with_context(|| {
+        let _ = fs::remove_file(&tmp_path);
+        format!(
+            "Failed to rename {} to {}",
+            tmp_path.display(),
+            final_path.display()
+        )
+    })?;
     Ok(())
 }
 
@@ -485,10 +819,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn staged_archive_file_name_preserves_archive_extension_on_fallback() {
+    fn staged_archive_file_name_sanitizes_and_preserves_extension() {
         assert_eq!(
-            staged_archive_file_name(Path::new("reach-v1.2.3-windows-x86_64.tar.gz")),
-            PathBuf::from("reach-v1.2.3-windows-x86_64.tar.gz")
+            staged_archive_file_name(Path::new("/tmp/reach-v4.0.0-linux-x86_64.tar.gz")),
+            PathBuf::from("reach-v4.0.0-linux-x86_64.tar.gz")
         );
         assert_eq!(
             staged_archive_file_name(Path::new("bad\0name.tar.gz")),

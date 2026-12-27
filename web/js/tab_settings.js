@@ -176,6 +176,98 @@ function buildConfigCard(actions) {
   );
 }
 
+function upgradePhaseTone(phase) {
+  if (phase === "succeeded") return "ok";
+  if (phase === "failed") return "err";
+  if (phase === "rolled_back" || phase === "preparing" || phase === "swapping" || phase === "verifying") return "warn";
+  return "";
+}
+
+function buildUpgradeStatusSummary(actions) {
+  const st = store.state || {};
+  const up = st.upgrade_status || null;
+  const slot = st.rollback_slot || null;
+  const busy = Boolean(store.upgrading || st.upgrade_active);
+  const pills = el(
+    "div",
+    "pill-list",
+    pill(`当前版本 v${st.version || "--"}`, "ok"),
+  );
+  if (busy) pills.append(pill("升级/回滚执行中", "warn"));
+  if (up?.phase) {
+    const opLbl = up.operation === "rollback" ? "回滚" : "升级";
+    const target = up.to_version ? ` -> ${up.to_version}` : "";
+    const mode = up.core_only ? " [core-only]" : "";
+    pills.append(pill(`最近${opLbl}：${up.phase}${target}${mode}`, upgradePhaseTone(up.phase)));
+  }
+  if (st.rollback_available && slot) {
+    pills.append(
+      pill(`可回滚至 v${slot.from_version}${slot.core_only ? " (core-only)" : ""}`, "warn"),
+      button(
+        `回滚至 v${slot.from_version}`,
+        "quiet btn-sm",
+        () => actions.onRollbackCore?.({ core_only: Boolean($("upgrade-core-only")?.checked ?? true) }),
+        { id: "upgrade-rollback-btn", disabled: busy },
+      ),
+    );
+  }
+  const nodes = [pills];
+  if (up?.error) {
+    nodes.push(el("p", "muted mono", `最近错误：${up.error}`));
+  }
+  return el("div", { id: "settings-upgrade-status-wrap" }, ...nodes);
+}
+
+function buildUpgradeCard(actions) {
+  const st = store.state || {};
+  const busy = Boolean(store.upgrading || st.upgrade_active);
+  const verEl = el("input", {
+    id: "upgrade-version-input",
+    placeholder: "留空自动获取最新 Release，如 v0.4.7",
+  });
+  const coreOnlyEl = el("input", {
+    id: "upgrade-core-only",
+    type: "checkbox",
+    checked: true,
+  });
+  const form = el(
+    "form",
+    {
+      id: "upgrade-form",
+      onSubmit: async (e) => {
+        e.preventDefault();
+        const version = String(verEl.value || "").trim();
+        const payload = { core_only: Boolean(coreOnlyEl.checked) };
+        if (version) payload.version = version;
+        await actions.onUpgradeCore?.(payload);
+      },
+    },
+    buildUpgradeStatusSummary(actions),
+    el(
+      "div",
+      "form-grid",
+      el("div", "field full", el("label", { for: "upgrade-version-input" }, "目标版本标签（可选）"), verEl),
+      el(
+        "div",
+        "field full",
+        el("label", "checkbox-row", coreOnlyEl, el("span", {}, "仅升级 Reach Core（保持 reach-connect 隧道不断线）")),
+      ),
+    ),
+    el(
+      "div",
+      "dialog-foot",
+      el("span", "muted", "两阶段安全升级：先在线下载校验并预检新版二进制，再由独立进程原子切换并自动验证 /health。"),
+      el("button", { id: "upgrade-submit-btn", type: "submit", class: "primary", disabled: busy }, "执行版本升级"),
+    ),
+  );
+  return sectionCard(
+    "版本升级与回滚 (Self-Upgrade)",
+    "支持 Core-Only 不停隧道升级、SHA-256 强制校验与单槽自动回滚。",
+    [],
+    [form],
+  );
+}
+
 export function renderSettingsTab(actions = {}, { fromPoll = false, force = false } = {}) {
   const root = $("panel-settings");
   if (!root) return;
@@ -198,14 +290,22 @@ export function renderSettingsTab(actions = {}, { fromPoll = false, force = fals
       }
     },
   });
-  // Preserve mounted #config-form drafts, focus, and <details> state across polls and while dirty.
+  // Preserve mounted #config-form & #upgrade-form drafts, focus, and <details> state across polls and while dirty.
   const existingForm = $("config-form");
   const isDirty = existingForm?.dataset?.dirty === "1";
   if ((fromPoll || (!force && isDirty)) && existingForm && $("settings-metrics-wrap")) {
     $("settings-metrics-wrap").replaceChildren(metricsCard);
+    const upStatusWrap = $("settings-upgrade-status-wrap");
+    if (upStatusWrap) {
+      const fresh = buildUpgradeStatusSummary(actions);
+      upStatusWrap.replaceChildren(...fresh.children);
+    }
+    const submitBtn = $("upgrade-submit-btn");
+    if (submitBtn) submitBtn.disabled = Boolean(store.upgrading || store.state?.upgrade_active);
     return;
   }
+  const upgradeCard = buildUpgradeCard(actions);
   const configCard = buildConfigCard(actions);
   const metricsWrap = el("div", { id: "settings-metrics-wrap" }, metricsCard);
-  root.replaceChildren(configCard, metricsWrap);
+  root.replaceChildren(upgradeCard, configCard, metricsWrap);
 }

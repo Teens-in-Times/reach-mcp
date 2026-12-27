@@ -65,6 +65,9 @@ async fn v4_routes_enforce_auth_csrf_host_origin_and_body_limits() {
         ("POST", "/api/connect/keygen", Some("{}".to_owned())),
         ("GET", "/api/logs/core", None),
         ("POST", "/api/service/restart", Some("{}".to_owned())),
+        ("POST", "/api/service/upgrade", Some("{}".to_owned())),
+        ("POST", "/api/service/rollback", Some("{}".to_owned())),
+        ("GET", "/api/service/upgrade/status", None),
     ] {
         let ct = body.as_ref().map(|_| "application/json");
         let (st, _, hdrs) = send_raw(
@@ -92,6 +95,8 @@ async fn v4_routes_enforce_auth_csrf_host_origin_and_body_limits() {
         ("POST", "/api/connect/start"),
         ("POST", "/api/connect/keygen"),
         ("POST", "/api/service/restart"),
+        ("POST", "/api/service/upgrade"),
+        ("POST", "/api/service/rollback"),
     ] {
         let (st, _, _) = send_raw(
             &f.app,
@@ -455,6 +460,188 @@ async fn service_restart_returns_202_and_invokes_test_hook() {
 
     tokio::time::sleep(std::time::Duration::from_millis(350)).await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn service_upgrade_rollback_status_and_shared_lease_end_to_end() {
+    let upgrade_calls = Arc::new(AtomicUsize::new(0));
+    let upgrade_calls_c = Arc::clone(&upgrade_calls);
+    let rollback_calls = Arc::new(AtomicUsize::new(0));
+    let rollback_calls_c = Arc::clone(&rollback_calls);
+
+    let mut f = fixture();
+    f.app = crate::admin::router_for_test_with_service_hooks(
+        f.hand.clone(),
+        f.admin_listen,
+        Some(Arc::new(|| {})),
+        Some(Arc::new(move |req| {
+            if req.version.as_deref() == Some("v9.9.9-fail") {
+                anyhow::bail!("simulated staging failure");
+            }
+            assert!(
+                req.core_only,
+                "admin upgrade must default to core_only=true"
+            );
+            upgrade_calls_c.fetch_add(1, Ordering::SeqCst);
+            Ok(req.version.unwrap_or_else(|| "v0.4.7".to_owned()))
+        })),
+        Some(Arc::new(move |core_only, no_restart| {
+            assert!(core_only);
+            assert!(!no_restart);
+            rollback_calls_c.fetch_add(1, Ordering::SeqCst);
+        })),
+    );
+    let (cookie, session, csrf) = login(&f).await;
+    let origin = format!("http://{}", f.admin_listen);
+    let hdrs = || RequestHeaders {
+        cookie: Some(&cookie),
+        session: Some(&session),
+        csrf: Some(&csrf),
+        origin: Some(&origin),
+    };
+
+    // 0. /health and /api/state expose matching non-empty per-process boot_id.
+    let (st_h, raw_h, _) = request_with_method(&f, "GET", "/health", None, hdrs()).await;
+    assert_eq!(st_h, StatusCode::OK);
+    let health_val: Value = serde_json::from_str(&raw_h).unwrap();
+    let boot_id = health_val["boot_id"].as_str().expect("health boot_id");
+    assert!(!boot_id.is_empty());
+    let (st_s, raw_s, _) = request_with_method(&f, "GET", "/api/state", None, hdrs()).await;
+    assert_eq!(st_s, StatusCode::OK);
+    let state_val: Value = serde_json::from_str(&raw_s).unwrap();
+    assert_eq!(state_val["boot_id"].as_str(), Some(boot_id));
+
+    // 1. Initial status is idle with no persisted status record.
+    let (st, raw, _) =
+        request_with_method(&f, "GET", "/api/service/upgrade/status", None, hdrs()).await;
+    assert_eq!(st, StatusCode::OK);
+    let initial: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(initial["current_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(initial["active"], false);
+    assert_eq!(initial["stale_in_progress"], false);
+    assert!(initial["status"].is_null());
+
+    // 2. Invalid release tag / repo / sha256 rejected with 400.
+    for bad_body in [
+        json!({"version": "../evil"}),
+        json!({"repo": "invalid/repo/extra"}),
+        json!({"sha256": "not-hex"}),
+        json!({"file": "relative/path.zip"}),
+    ] {
+        let (st, _, _) =
+            request_with_method(&f, "POST", "/api/service/upgrade", Some(bad_body), hdrs()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+
+    // 3. Phase 1 staging error returns 400 and releases gate immediately for retry.
+    let (st, raw, _) = request_with_method(
+        &f,
+        "POST",
+        "/api/service/upgrade",
+        Some(json!({"version": "v9.9.9-fail"})),
+        hdrs(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(raw.contains("simulated staging failure"));
+
+    // 4. Valid upgrade succeeds with 202, persists Swapping status, and blocks concurrent restart/rollback.
+    let (st, raw, res_hdrs) = request_with_method(
+        &f,
+        "POST",
+        "/api/service/upgrade",
+        Some(json!({"version": "v0.4.7"})),
+        hdrs(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    assert_security_headers(&res_hdrs);
+    let up_val: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(up_val["upgrading"], true);
+    assert_eq!(up_val["core_only"], true);
+    assert_eq!(up_val["to_version"], "v0.4.7");
+    assert_eq!(up_val["status"]["phase"], "swapping");
+    assert_eq!(upgrade_calls.load(Ordering::SeqCst), 1);
+
+    // Shared lease blocks restart and rollback while detached lease is active.
+    let (st_restart, _, _) =
+        request_with_method(&f, "POST", "/api/service/restart", Some(json!({})), hdrs()).await;
+    assert_eq!(st_restart, StatusCode::CONFLICT);
+    let (st_rb_busy, _, _) =
+        request_with_method(&f, "POST", "/api/service/rollback", Some(json!({})), hdrs()).await;
+    assert_eq!(st_rb_busy, StatusCode::CONFLICT);
+
+    // Status endpoint reports active=true while lease is armed.
+    let (st, raw, _) =
+        request_with_method(&f, "GET", "/api/service/upgrade/status", None, hdrs()).await;
+    assert_eq!(st, StatusCode::OK);
+    let mid: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(mid["active"], true);
+    assert_eq!(mid["stale_in_progress"], false);
+    assert_eq!(mid["status"]["phase"], "swapping");
+
+    // Wait for test hook grace period to release lease.
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+
+    // With status still 'swapping' and no active lock/lease, stale_in_progress is surfaced.
+    let (st, raw, _) =
+        request_with_method(&f, "GET", "/api/service/upgrade/status", None, hdrs()).await;
+    assert_eq!(st, StatusCode::OK);
+    let stale: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(stale["active"], false);
+    assert_eq!(stale["stale_in_progress"], true);
+
+    // 5. Rollback endpoint succeeds with 202 and invokes rollback hook.
+    let (st, raw, _) =
+        request_with_method(&f, "POST", "/api/service/rollback", Some(json!({})), hdrs()).await;
+    assert_eq!(st, StatusCode::ACCEPTED);
+    let rb_val: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(rb_val["rolling_back"], true);
+    assert_eq!(rb_val["core_only"], true);
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    assert_eq!(rollback_calls.load(Ordering::SeqCst), 1);
+
+    // 6. Holding disk upgrade.lock blocks restart, upgrade, and rollback with 409.
+    let home = ReachHome::new(f.config.home_dir.clone());
+    let _disk_lock = crate::ops::upgrade_status::try_acquire_upgrade_lock(&home).unwrap();
+    for path in [
+        "/api/service/restart",
+        "/api/service/upgrade",
+        "/api/service/rollback",
+    ] {
+        let (st, _, _) = request_with_method(&f, "POST", path, Some(json!({})), hdrs()).await;
+        assert_eq!(
+            st,
+            StatusCode::CONFLICT,
+            "{path} must respect disk upgrade.lock"
+        );
+    }
+    let (st, raw, _) =
+        request_with_method(&f, "GET", "/api/service/upgrade/status", None, hdrs()).await;
+    assert_eq!(st, StatusCode::OK);
+    let locked_status: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(locked_status["active"], true);
+}
+
+#[tokio::test]
+async fn service_rollback_returns_404_when_no_slot_present() {
+    let f = fixture();
+    let (cookie, session, csrf) = login(&f).await;
+    let origin = format!("http://{}", f.admin_listen);
+    let (st, _, _) = request_with_method(
+        &f,
+        "POST",
+        "/api/service/rollback",
+        Some(json!({})),
+        RequestHeaders {
+            cookie: Some(&cookie),
+            session: Some(&session),
+            csrf: Some(&csrf),
+            origin: Some(&origin),
+        },
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

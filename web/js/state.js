@@ -52,6 +52,7 @@ export const store = {
   restartPending: false,
   restartChangedFields: [],
   restarting: false,
+  upgrading: false,
   pollTimer: null,
 };
 
@@ -177,6 +178,7 @@ export function clearClientSession(storage = globalThis.sessionStorage, { bumpEp
   store.rollbackInFlight = false;
   store.restartPending = false;
   store.restartChangedFields = [];
+  store.upgrading = false;
   try {
     storage?.removeItem?.(SESSION_KEY);
   } catch {

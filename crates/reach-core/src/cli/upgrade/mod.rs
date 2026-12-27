@@ -16,22 +16,24 @@ mod transaction;
 pub(crate) use helpers::cleanup_current_exe_stale_artifacts;
 #[cfg(test)]
 pub(crate) use helpers::cleanup_stale_upgrade_artifacts;
+pub(crate) use reach_core::ops::upgrade_status::{
+    DEFAULT_UPGRADE_REPO, ROLLBACK_DIR_NAME, ROLLBACK_META_FILE, RollbackMetadata,
+};
 pub(crate) use transaction::cmd_upgrade;
 
 use crate::cli::{lifecycle::cmd_down, tray::signal_tray_exit};
-use anyhow::{Context, Result};
-use reach_core::{Config, ReachHome};
-use serde::{Deserialize, Serialize};
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
+use anyhow::Result;
+use reach_core::{
+    Config, ReachHome,
+    ops::upgrade_status::{
+        UpgradeOperation, UpgradePhase, UpgradeStatusRecord, read_rollback_metadata,
+        sanitize_error_summary, try_acquire_upgrade_lock, write_upgrade_status,
+    },
 };
+use std::{path::PathBuf, time::Duration};
 
-pub(crate) const DEFAULT_UPGRADE_REPO: &str = "Teens-in-Times/reach-mcp";
 pub(super) const STAGING_DIR_NAME: &str = ".upgrade-staging";
-pub(super) const ROLLBACK_DIR_NAME: &str = ".rollback";
 pub(super) const ROLLBACK_FAILED_DIR_NAME: &str = ".rollback-failed";
-pub(super) const ROLLBACK_META_FILE: &str = "rollback.json";
 pub(super) const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) struct UpgradeOptions {
@@ -39,52 +41,97 @@ pub(crate) struct UpgradeOptions {
     pub(crate) file: Option<PathBuf>,
     pub(crate) sha256: Option<String>,
     pub(crate) repo: String,
+    pub(crate) core_only: bool,
     pub(crate) no_restart: bool,
+    pub(crate) stage_only: bool,
+    pub(crate) install_dir: Option<PathBuf>,
+    pub(crate) require_sha256: bool,
+    pub(crate) cleanup_staged_archive: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct RollbackMetadata {
-    pub(crate) from_version: String,
-    pub(crate) to_version: String,
-    pub(crate) timestamp_unix: u64,
-    pub(crate) files: Vec<String>,
-    #[serde(default)]
-    pub(crate) added_files: Vec<String>,
+pub(crate) struct RollbackOptions {
+    pub(crate) core_only: bool,
+    pub(crate) no_restart: bool,
+    pub(crate) install_dir: Option<PathBuf>,
 }
 
 pub(crate) fn cmd_rollback(
     home: &ReachHome,
     config: Option<&Config>,
-    no_restart: bool,
+    opts: RollbackOptions,
 ) -> Result<()> {
-    let install_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-        .context("Cannot determine current executable install directory")?;
+    let install_dir = helpers::resolve_install_dir(opts.install_dir)?;
+    let _upgrade_lock = try_acquire_upgrade_lock(home)?;
 
-    let meta = transaction::execute_rollback_transaction(
+    let slot_meta = read_rollback_metadata(&install_dir);
+    let initial_core_only = opts.core_only || slot_meta.as_ref().is_some_and(|meta| meta.core_only);
+    let mut status = UpgradeStatusRecord::new(
+        UpgradeOperation::Rollback,
+        UpgradePhase::Swapping,
+        env!("CARGO_PKG_VERSION"),
+        slot_meta.as_ref().map(|meta| meta.from_version.clone()),
+        initial_core_only,
+        Some("rollback-slot".to_owned()),
+    );
+    let _ = write_upgrade_status(home, &status);
+
+    let no_restart = opts.no_restart;
+    let res = transaction::execute_rollback_transaction(
         &install_dir,
-        || {
-            let _ = cmd_down(home, false);
+        opts.core_only,
+        |effective_core_only| {
+            let _ = cmd_down(home, effective_core_only);
             signal_tray_exit(home);
             Ok(())
         },
-        |dir| {
+        |dir, effective_core_only| {
+            status.core_only = effective_core_only;
+            status.transition(UpgradePhase::Verifying, None, None);
+            let _ = write_upgrade_status(home, &status);
             if no_restart {
                 return Ok(());
             }
             let config_path = config
                 .map(|c| c.config_file.as_path())
                 .filter(|p| !p.as_os_str().is_empty());
-            helpers::verify_and_restart_installed(dir, home, config, config_path)
+            helpers::verify_and_restart_installed(
+                dir,
+                home,
+                config,
+                config_path,
+                effective_core_only,
+            )
         },
-    )?;
-
-    println!(
-        "Rolled back Reach from {} to {} ({} file(s) restored).",
-        meta.to_version,
-        meta.from_version,
-        meta.files.len()
     );
-    Ok(())
+
+    match res {
+        Ok(outcome) => {
+            status.core_only = outcome.effective_core_only;
+            status.to_version = Some(outcome.meta.from_version.clone());
+            status.transition(UpgradePhase::Succeeded, None, Some(outcome.restored_files));
+            let _ = write_upgrade_status(home, &status);
+            let mode_label = if outcome.effective_core_only {
+                " [core-only]"
+            } else {
+                ""
+            };
+            println!(
+                "Rolled back Reach{} from {} to {} ({} file(s) restored).",
+                mode_label,
+                outcome.meta.to_version,
+                outcome.meta.from_version,
+                outcome.restored_files
+            );
+            Ok(())
+        }
+        Err(err) => {
+            status.transition(
+                UpgradePhase::Failed,
+                Some(sanitize_error_summary(&err)),
+                None,
+            );
+            let _ = write_upgrade_status(home, &status);
+            Err(err)
+        }
+    }
 }

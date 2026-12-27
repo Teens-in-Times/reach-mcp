@@ -13,8 +13,9 @@ mod github;
 pub(crate) use checksum::is_managed_binary;
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use checksum::{
-    connect_bin_rel, lookup_sha256_for_asset, parse_sha256sums, primary_bin_rel, sha256_file_hex,
-    validate_github_repo, validate_https_download_url, validate_release_tag, verify_file_sha256,
+    connect_bin_rel, is_connect_asset, lookup_sha256_for_asset, parse_sha256sums, primary_bin_rel,
+    sha256_file_hex, validate_github_repo, validate_https_download_url, validate_release_tag,
+    verify_file_sha256,
 };
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use extract::{

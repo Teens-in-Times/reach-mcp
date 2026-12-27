@@ -160,6 +160,7 @@ pub(crate) async fn cmd_up(
     core_only: bool,
 ) -> Result<()> {
     cleanup_current_exe_stale_artifacts();
+    reach_core::ops::upgrade_status::cleanup_stale_home_upgrade_artifacts(home);
     let should_start_connect =
         !core_only && home.connect_config_file().is_file() && locate_connect_bin().is_some();
 

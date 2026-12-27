@@ -110,6 +110,18 @@ impl ReachHome {
         self.state_dir().join("terminals")
     }
 
+    pub fn upgrade_status_file(&self) -> PathBuf {
+        self.state_dir().join("upgrade-status.json")
+    }
+
+    pub fn upgrade_lock_file(&self) -> PathBuf {
+        self.state_dir().join("upgrade.lock")
+    }
+
+    pub fn upgrade_staging_dir(&self) -> PathBuf {
+        self.state_dir().join("upgrade-staging")
+    }
+
     /// Resolve `(ReachHome, config_path)` using the 4-tier discovery precedence:
     /// 1. Explicit `--home` / `--config` CLI flags (`--config` derives `REACH_HOME` from its parent)
     /// 2. `REACH_HOME` environment variable
@@ -355,5 +367,11 @@ mod tests {
         assert_eq!(home.audit_log_file(), state.join("audit.jsonl"));
         assert_eq!(home.tasks_dir(), state.join("tasks"));
         assert_eq!(home.terminals_dir(), state.join("terminals"));
+        assert_eq!(
+            home.upgrade_status_file(),
+            state.join("upgrade-status.json")
+        );
+        assert_eq!(home.upgrade_lock_file(), state.join("upgrade.lock"));
+        assert_eq!(home.upgrade_staging_dir(), state.join("upgrade-staging"));
     }
 }

@@ -1,6 +1,6 @@
 //! SHA-256 streaming digest, `SHA256SUMS.txt` verification, managed-file constants, and release input validation.
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, fs::File, io::Read, path::Path};
 
@@ -26,6 +26,14 @@ pub(crate) fn connect_bin_rel() -> &'static str {
     } else {
         "reach-connect"
     }
+}
+
+/// Return `true` if `rel` belongs to the optional connector/relay companions skipped by `--core-only`.
+pub(crate) fn is_connect_asset(rel: &str) -> bool {
+    matches!(
+        rel,
+        "reach-connect" | "reach-connect.exe" | "reach-relay" | "reach-relay.exe"
+    )
 }
 
 #[cfg(unix)]
@@ -117,11 +125,7 @@ pub(crate) fn lookup_sha256_for_asset(
 
 /// Verify a file's SHA-256 matches `expected_hex` (fail closed).
 pub(crate) fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<()> {
-    let expected = expected_hex.trim().to_ascii_lowercase();
-    ensure!(
-        expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Invalid expected SHA-256 digest: '{expected_hex}'"
-    );
+    let expected = reach_core::ops::upgrade_status::validate_sha256_hex(expected_hex)?;
     let actual = sha256_file_hex(path)?;
     ensure!(
         actual == expected,
@@ -132,41 +136,11 @@ pub(crate) fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<()> 
 }
 
 pub(crate) fn validate_github_repo(repo: &str) -> Result<()> {
-    let Some((owner, name)) = repo.split_once('/') else {
-        bail!("Invalid GitHub repo '{repo}': expected 'owner/repo'");
-    };
-    let valid_seg = |seg: &str| {
-        !seg.is_empty()
-            && seg.len() <= 100
-            && !seg.starts_with('-')
-            && !seg.contains("..")
-            && seg
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    };
-    ensure!(
-        !name.contains('/') && valid_seg(owner) && valid_seg(name),
-        "Invalid GitHub repo '{repo}': expected 'owner/repo'"
-    );
-    Ok(())
+    reach_core::ops::upgrade_status::validate_github_repo(repo)
 }
 
 pub(crate) fn validate_release_tag(tag: &str) -> Result<()> {
-    ensure!(
-        !tag.is_empty()
-            && tag.len() <= 64
-            && !tag.starts_with('-')
-            && !tag.contains("..")
-            && tag
-                .bytes()
-                .next()
-                .is_some_and(|b| b.is_ascii_alphanumeric())
-            && tag
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+')),
-        "Invalid release version/tag '{tag}'"
-    );
-    Ok(())
+    reach_core::ops::upgrade_status::validate_release_tag(tag)
 }
 
 pub(crate) fn validate_https_download_url(url: &str) -> Result<()> {
