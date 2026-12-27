@@ -825,11 +825,19 @@ mod tests {
             PathBuf::from("reach-v4.0.0-linux-x86_64.tar.gz")
         );
         assert_eq!(
-            staged_archive_file_name(Path::new("C:\\Downloads\\reach-v4.0.0-windows-x86_64.zip")),
-            PathBuf::from("reach-v4.0.0-windows-x86_64.zip")
+            staged_archive_file_name(Path::new("bad\0name.tar.gz")),
+            PathBuf::from("archive.tar.gz")
         );
         assert_eq!(
-            staged_archive_file_name(Path::new("..")),
+            staged_archive_file_name(Path::new("bad\0name.tgz")),
+            PathBuf::from("archive.tgz")
+        );
+        assert_eq!(
+            staged_archive_file_name(Path::new("bad\0name.zip")),
+            PathBuf::from("archive.zip")
+        );
+        assert_eq!(
+            staged_archive_file_name(Path::new("bad\0name.bin")),
             PathBuf::from("archive.bin")
         );
     }
