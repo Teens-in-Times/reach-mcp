@@ -540,3 +540,202 @@ fn fuzz_dual_format_inputs_arg_and_exec_args() {
         "[seed=0x{seed:x}, iter=0] ExecArgs accepted unknown field"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 5. W1-A (P0-1 + P0-6): wire cap, fence balance, failure-priority sections
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fuzz_json_escaped_len_matches_serde_json() {
+    use crate::code_mode::output::json_escaped_len;
+
+    let seed = 0x51a0_0000_0000_0001_u64;
+    let mut rng = Rng::new(seed);
+    const FRAGS: &[&str] = &[
+        "\\",
+        "\"",
+        "\n",
+        "\r",
+        "\t",
+        "\x08",
+        "\x0c",
+        "\x00",
+        "\x01",
+        "\x07",
+        "\x0b",
+        "\x1b",
+        "\x1f",
+        "C:\\Users\\dev\\reach-mcp\\src\\main.rs",
+        "hello \"world\"",
+        "中文测试🚀",
+        "日本語エラー：接続失敗",
+        "plain_ascii_12345",
+        "/",
+        "'single'",
+    ];
+
+    for iter in 0..500 {
+        let count = rng.gen_range(0, 32);
+        let mut s = String::new();
+        for _ in 0..count {
+            if rng.gen_bool(1, 5) {
+                s.push_str(&rng.utf8_text(0, 12));
+            } else if rng.gen_bool(1, 10) {
+                let ctrl = (rng.next_usize(0x20) as u8) as char;
+                s.push(ctrl);
+            } else {
+                s.push_str(rng.choose(FRAGS));
+            }
+        }
+        let expected = serde_json::to_string(&s).expect("serialize string").len() - 2;
+        let actual = json_escaped_len(&s);
+        assert_eq!(
+            actual, expected,
+            "[seed=0x{seed:x}, iter={iter}] json_escaped_len mismatch for {s:?}"
+        );
+    }
+}
+
+#[test]
+fn wire_cap_converges_escaped_heavy_output_with_single_spill() {
+    use crate::code_mode::{
+        common::OutputItem,
+        output::{
+            ANTIGRAVITY_CONSERVATIVE_RAW_BYTES, ANTIGRAVITY_MAX_WIRE_BYTES, CollectedOutput,
+            json_escaped_len, render_collected,
+        },
+    };
+    const BYTES_PER_TOKEN: usize = 4;
+
+    let mut raw = String::with_capacity(ANTIGRAVITY_CONSERVATIVE_RAW_BYTES);
+    while raw.len() + 2 <= ANTIGRAVITY_CONSERVATIVE_RAW_BYTES {
+        raw.push_str("\\\n");
+    }
+    assert_eq!(raw.len(), ANTIGRAVITY_CONSERVATIVE_RAW_BYTES);
+    assert!(
+        json_escaped_len(&raw) > 13_000,
+        "expected escaped len > 13000, got {}",
+        json_escaped_len(&raw)
+    );
+
+    let max_tokens = ANTIGRAVITY_CONSERVATIVE_RAW_BYTES / BYTES_PER_TOKEN;
+    let mut spill_calls = 0usize;
+    let mut spill_cb = |_s: &str| {
+        spill_calls += 1;
+        Some(format!("_out_{spill_calls}"))
+    };
+    let collected = CollectedOutput {
+        items: vec![OutputItem::Text { text: raw }],
+        gaps: Vec::new(),
+    };
+    let (items, truncated) = render_collected(collected, max_tokens, false, Some(&mut spill_cb));
+    assert!(truncated, "expected truncated=true");
+    assert_eq!(
+        spill_calls, 1,
+        "expected spill callback to be called exactly once, got {spill_calls}"
+    );
+    let OutputItem::Text { text } = &items[0] else {
+        panic!("expected text output");
+    };
+    let wire_len = json_escaped_len(text);
+    assert!(
+        wire_len <= ANTIGRAVITY_MAX_WIRE_BYTES,
+        "wire_len={wire_len} exceeded {ANTIGRAVITY_MAX_WIRE_BYTES}"
+    );
+    assert_eq!(
+        wire_len,
+        serde_json::to_string(text).expect("json").len() - 2
+    );
+}
+
+#[test]
+fn fuzz_fence_balanced_head_tail_truncation() {
+    use crate::code_mode::output::{FenceTracker, truncate_head_tail};
+
+    let seed = 0x51a0_0000_0000_0002_u64;
+    let mut rng = Rng::new(seed);
+    let cases = [
+        ("```rust", "```"),
+        ("````rust", "````"),
+        ("~~~toml", "~~~"),
+        ("~~~~", "~~~~"),
+    ];
+
+    for (ci, &(open, close)) in cases.iter().enumerate() {
+        let mut body = format!("intro line\n{open}\n");
+        for i in 0..80 {
+            body.push_str(&format!("let var_{i:03} = \"payload_{}_中文\";\n", i * 7));
+        }
+        body.push_str(close);
+        body.push_str("\noutro line\n");
+
+        for iter in 0..20 {
+            let max_bytes = rng.gen_range(160, body.len().saturating_sub(40).max(161));
+            let truncated = truncate_head_tail(&body, max_bytes, Some("_out_f"));
+            assert!(
+                truncated.len() <= max_bytes,
+                "[seed=0x{seed:x}, case={ci}, iter={iter}] len={} > {max_bytes}",
+                truncated.len()
+            );
+            let mut tracker = FenceTracker::default();
+            for line in truncated.lines() {
+                tracker.feed_line(line);
+            }
+            assert!(
+                !tracker.is_open(),
+                "[seed=0x{seed:x}, case={ci}, iter={iter}] unbalanced fence in:\n{truncated}"
+            );
+        }
+    }
+}
+
+#[test]
+fn fuzz_sections_failure_priority_and_dedup_combo() {
+    use crate::code_mode::output::{
+        SpillQueryOpts, budget_sections, query_stored_raw, section_has_error_signal,
+    };
+
+    let dup_pass = format!(
+        "status: 0 errors; 0 failed\n0个错误\nエラーなし\n{}",
+        "repeated green log line with payload data\n".repeat(25)
+    );
+    assert!(!section_has_error_signal(&dup_pass));
+
+    let fail_a = format!(
+        "错误: 构建失败\nexit_code: 1\n{}",
+        (0..70)
+            .map(|i| format!("stack_frame_{i:03}: module::fn_call at src/a.rs:{i}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let fail_b = fail_a.clone();
+    assert!(section_has_error_signal(&fail_a));
+
+    let combined = format!(
+        "=== ok_1 ===\n{dup_pass}\n\n=== ok_2 ===\n{dup_pass}\n\n=== ok_3 ===\n{dup_pass}\n\n=== fail_1 ===\n{fail_a}\n\n=== fail_2 ===\n{fail_b}"
+    );
+    let max_bytes = 4_000;
+    let out = budget_sections(&combined, max_bytes, Some("_out_7")).expect("sectioned");
+    assert!(out.len() <= max_bytes, "len={} > {max_bytes}", out.len());
+    // Passing duplicates fold to `[same as ok_1]`.
+    assert!(out.contains("=== ok_2 ===\n[same as ok_1]"), "{out}");
+    assert!(out.contains("=== ok_3 ===\n[same as ok_1]"), "{out}");
+    // Failing sections must never be folded even when identical.
+    assert!(
+        !out.contains("[same as fail_1]"),
+        "failing section was unexpectedly deduped:\n{out}"
+    );
+    assert!(out.contains("fail_1 (") && out.contains(", err)"));
+    assert!(out.contains("fail_2 (") && out.contains(", err)"));
+    // Pre-dedup spill still yields full original body for folded keys.
+    let raw_ok2 = query_stored_raw(
+        &serde_json::to_string(&combined).expect("json"),
+        &SpillQueryOpts {
+            section: Some("ok_2".to_owned()),
+            limit: Some(100),
+            ..SpillQueryOpts::default()
+        },
+    )
+    .expect("query ok_2");
+    assert!(raw_ok2.contains("repeated green log line"));
+}

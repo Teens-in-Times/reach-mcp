@@ -6,6 +6,7 @@ mod collection;
 mod render;
 mod sections;
 mod spill_query;
+mod wire_fence;
 
 use crate::code_mode::{
     common::{MAX_CELL_TEXT_BYTES, OutputItem},
@@ -17,7 +18,14 @@ pub(crate) use collection::BoundedOutput;
 #[cfg(test)]
 pub(crate) use render::drain_budgeted;
 pub(crate) use render::{render_collected, truncate_head_tail};
+#[cfg(test)]
+pub(crate) use sections::{budget_sections, section_has_error_signal};
 pub(crate) use spill_query::{SpillQueryOpts, query_stored_raw};
+#[cfg(test)]
+pub(crate) use wire_fence::{
+    ANTIGRAVITY_CONSERVATIVE_RAW_BYTES, ANTIGRAVITY_MAX_WIRE_BYTES, FenceTracker,
+};
+pub(crate) use wire_fence::{json_escaped_len, wire_cap_for_raw_budget};
 
 pub(crate) const MAX_OUTPUT_BYTES: usize = MAX_CELL_TEXT_BYTES;
 pub(crate) const MAX_SERVER_DIAGNOSTIC_BYTES: usize = 64 * 1024;

@@ -69,40 +69,97 @@ pub(crate) fn truncate_head_tail(s: &str, max_bytes: usize, spill_key: Option<&s
         let end = floor_char_boundary(s, max_bytes);
         return s[..end].to_owned();
     }
-    let content_budget = max_bytes - max_marker_len;
-    let head_budget = (content_budget * 3) / 5;
-    let tail_budget = content_budget - head_budget;
+    let mut content_budget = max_bytes - max_marker_len;
+    let mut head_end = 0usize;
+    let mut tail_start = s.len();
+    for _ in 0..8 {
+        let head_budget = (content_budget * 3) / 5;
+        let tail_budget = content_budget - head_budget;
 
-    let raw_head_end = floor_char_boundary(s, head_budget);
-    let head_end = match s[..raw_head_end].rfind('\n') {
-        Some(nl) if nl >= raw_head_end / 2 => nl,
-        _ => raw_head_end,
-    };
+        let raw_head_end = floor_char_boundary(s, head_budget);
+        head_end = match s[..raw_head_end].rfind('\n') {
+            Some(nl) if nl >= raw_head_end / 2 => nl,
+            _ => raw_head_end,
+        };
 
-    let min_tail_start = s.len().saturating_sub(tail_budget).max(head_end);
-    let raw_tail_start = ceil_char_boundary(s, min_tail_start);
-    let tail_start = match s[raw_tail_start..].find('\n') {
-        Some(rel) => {
-            let candidate = raw_tail_start + rel + 1;
-            let raw_tail_len = s.len().saturating_sub(raw_tail_start);
-            if s.len().saturating_sub(candidate) >= raw_tail_len / 2 {
-                candidate
-            } else {
-                raw_tail_start
+        let min_tail_start = s.len().saturating_sub(tail_budget).max(head_end);
+        let raw_tail_start = ceil_char_boundary(s, min_tail_start);
+        tail_start = match s[raw_tail_start..].find('\n') {
+            Some(rel) => {
+                let candidate = raw_tail_start + rel + 1;
+                let raw_tail_len = s.len().saturating_sub(raw_tail_start);
+                if s.len().saturating_sub(candidate) >= raw_tail_len / 2 {
+                    candidate
+                } else {
+                    raw_tail_start
+                }
             }
+            None => raw_tail_start,
+        };
+        tail_start = tail_start.max(head_end);
+        (head_end, tail_start) =
+            super::wire_fence::snap_split_away_from_fence_lines(s, head_end, tail_start);
+
+        let (head_close, tail_open, tail_close) =
+            super::wire_fence::fence_wrappers_for_split(s, head_end, tail_start);
+        let omitted_slice = &s[head_end..tail_start];
+        let marker = omission_marker(
+            omitted_slice.len(),
+            approx_lines(omitted_slice),
+            spill_key,
+            include_meta,
+        );
+        let total_len = head_end
+            + head_close.len()
+            + marker.len()
+            + tail_open.len()
+            + (s.len() - tail_start)
+            + tail_close.len();
+        if total_len <= max_bytes {
+            let mut out = String::with_capacity(total_len);
+            out.push_str(&s[..head_end]);
+            out.push_str(&head_close);
+            out.push_str(&marker);
+            out.push_str(&tail_open);
+            out.push_str(&s[tail_start..]);
+            out.push_str(&tail_close);
+            return out;
         }
-        None => raw_tail_start,
-    };
-    let tail_start = tail_start.max(head_end);
+        let excess = total_len - max_bytes;
+        if content_budget <= excess {
+            break;
+        }
+        content_budget -= excess;
+    }
+
+    let (head_close, tail_open, tail_close) =
+        super::wire_fence::fence_wrappers_for_split(s, head_end, tail_start);
     let omitted_slice = &s[head_end..tail_start];
-    let omitted = omitted_slice.len();
-    let omitted_lines = approx_lines(omitted_slice);
-    let marker = omission_marker(omitted, omitted_lines, spill_key, include_meta);
-    let mut out = String::with_capacity(head_end + marker.len() + (s.len() - tail_start));
+    let marker = omission_marker(
+        omitted_slice.len(),
+        approx_lines(omitted_slice),
+        spill_key,
+        include_meta,
+    );
+    let mut out = String::with_capacity(
+        head_end
+            + head_close.len()
+            + marker.len()
+            + tail_open.len()
+            + (s.len() - tail_start)
+            + tail_close.len(),
+    );
     out.push_str(&s[..head_end]);
+    out.push_str(&head_close);
     out.push_str(&marker);
+    out.push_str(&tail_open);
     out.push_str(&s[tail_start..]);
-    out
+    out.push_str(&tail_close);
+    if out.len() > max_bytes {
+        super::wire_fence::trim_utf8_fence_safe_to_bytes(&out, max_bytes)
+    } else {
+        out
+    }
 }
 
 fn format_gap_notice(scope: &str, omission: OutputOmission) -> String {
@@ -202,6 +259,7 @@ pub(crate) fn render_collected(
     spill: SpillCallback<'_>,
 ) -> (Vec<OutputItem>, bool) {
     let max_bytes = max_tokens.saturating_mul(BYTES_PER_TOKEN);
+    let wire_cap = super::wire_fence::wire_cap_for_raw_budget(max_bytes);
     let had_collector_gaps = !collected.gaps.is_empty();
 
     // Step 1: enforce MAX_RENDER_IMAGES while remapping collector gap boundaries and
@@ -210,6 +268,7 @@ pub(crate) fn render_collected(
     let mut kept_images = Vec::new();
     let mut old_to_new = Vec::with_capacity(collected.items.len() + 1);
     let mut total_text_bytes = 0usize;
+    let mut total_wire_bytes = 0usize;
     let mut prev_text_needs_nl = false;
     let mut images_truncated = false;
 
@@ -219,8 +278,15 @@ pub(crate) fn render_collected(
             OutputItem::Text { text } => {
                 if prev_text_needs_nl {
                     total_text_bytes = total_text_bytes.saturating_add(1);
+                    if wire_cap.is_some() {
+                        total_wire_bytes = total_wire_bytes.saturating_add(2);
+                    }
                 }
                 total_text_bytes = total_text_bytes.saturating_add(text.len());
+                if wire_cap.is_some() {
+                    total_wire_bytes =
+                        total_wire_bytes.saturating_add(super::wire_fence::json_escaped_len(&text));
+                }
                 prev_text_needs_nl = !text.ends_with('\n');
                 placeholders.push(PlaceholderItem::Text(text));
             }
@@ -256,9 +322,10 @@ pub(crate) fn render_collected(
         })
         .collect();
 
-    // Fast path: all retained text fits within the token budget -> restore images in exact
-    // interleaved source order and splice positioned collector loss notices.
-    if total_text_bytes <= max_bytes {
+    // Fast path: all retained text fits within both raw and wire budgets -> restore images in
+    // exact interleaved source order and splice positioned collector loss notices.
+    let wire_ok = wire_cap.is_none_or(|cap| total_wire_bytes <= cap);
+    if total_text_bytes <= max_bytes && wire_ok {
         let mut img_iter = kept_images.into_iter();
         let mut rendered = Vec::with_capacity(placeholders.len());
         for ph in placeholders {
@@ -278,8 +345,8 @@ pub(crate) fn render_collected(
         );
     }
 
-    // Over-budget path: combine retained text for lossless Spill-to-Store + head/tail truncation,
-    // keeping images zero-copy in `kept_images` and preserving user trailing newlines.
+    // Over-budget or wire-exceeded path: combine retained text for lossless Spill-to-Store +
+    // head/tail truncation, keeping images zero-copy in `kept_images` and preserving trailing nl.
     let gap_notice = if had_collector_gaps {
         let mut total = OutputOmission::default();
         for gap in &remapped_gaps {
@@ -293,7 +360,12 @@ pub(crate) fn render_collected(
         Some(notice) => max_bytes.saturating_sub(notice.len()),
         None => max_bytes,
     };
+    let text_wire_cap = wire_cap.map(|c| match &gap_notice {
+        Some(notice) => c.saturating_sub(super::wire_fence::json_escaped_len(notice)),
+        None => c,
+    });
     let text_truncated = total_text_bytes > text_budget;
+    let wire_exceeded = text_wire_cap.is_some_and(|c| total_wire_bytes > c);
 
     let has_non_empty_text = placeholders
         .iter()
@@ -321,7 +393,7 @@ pub(crate) fn render_collected(
             combined.push_str(&text);
         }
     }
-    let can_display_spill_marker = text_truncated
+    let can_display_spill_marker = (text_truncated || wire_exceeded)
         && text_budget
             >= omission_marker(
                 combined.len(),
@@ -336,8 +408,43 @@ pub(crate) fn render_collected(
     } else {
         None
     };
-    let final_text = super::sections::budget_sections(&combined, text_budget, spill_key.as_deref())
-        .unwrap_or_else(|| truncate_head_tail(&combined, text_budget, spill_key.as_deref()));
+
+    let mut attempt_budget = text_budget;
+    let mut final_text =
+        super::sections::budget_sections(&combined, attempt_budget, spill_key.as_deref())
+            .unwrap_or_else(|| truncate_head_tail(&combined, attempt_budget, spill_key.as_deref()));
+
+    let mut wire_truncated = wire_exceeded && final_text != combined;
+    if let Some(wcap) = text_wire_cap {
+        for _ in 0..3 {
+            let cur_wire = super::wire_fence::json_escaped_len(&final_text);
+            if cur_wire <= wcap {
+                break;
+            }
+            wire_truncated = true;
+            let scaled =
+                ((attempt_budget as u128).saturating_mul(wcap as u128) / cur_wire as u128) as usize;
+            let next_budget = scaled.min(attempt_budget.saturating_sub(1));
+            if next_budget == attempt_budget {
+                break;
+            }
+            attempt_budget = next_budget;
+            final_text =
+                super::sections::budget_sections(&combined, attempt_budget, spill_key.as_deref())
+                    .unwrap_or_else(|| {
+                        truncate_head_tail(&combined, attempt_budget, spill_key.as_deref())
+                    });
+        }
+        if final_text.len() > text_budget || super::wire_fence::json_escaped_len(&final_text) > wcap
+        {
+            wire_truncated = true;
+            final_text = super::wire_fence::trim_utf8_fence_safe_to_dual_budget(
+                &final_text,
+                text_budget,
+                wcap,
+            );
+        }
+    }
 
     let mut items = Vec::with_capacity(1 + kept_images.len() + usize::from(gap_notice.is_some()));
     if !final_text.is_empty() {
@@ -349,7 +456,11 @@ pub(crate) fn render_collected(
     }
     (
         items,
-        runtime_truncated || images_truncated || text_truncated || had_collector_gaps,
+        runtime_truncated
+            || images_truncated
+            || text_truncated
+            || wire_truncated
+            || had_collector_gaps,
     )
 }
 

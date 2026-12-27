@@ -24,7 +24,9 @@ fn fits_budget_without_mutation(raw: &output::RawSnapshot, max_tokens: usize) ->
         return false;
     }
     let max_bytes = max_tokens.saturating_mul(BYTES_PER_TOKEN);
+    let wire_cap = output::wire_cap_for_raw_budget(max_bytes);
     let mut total_text_bytes = 0usize;
+    let mut total_wire_bytes = 0usize;
     let mut prev_text_needs_nl = false;
     let mut images = 0usize;
     for item in &raw.collected.items {
@@ -32,10 +34,20 @@ fn fits_budget_without_mutation(raw: &output::RawSnapshot, max_tokens: usize) ->
             common::OutputItem::Text { text } => {
                 if prev_text_needs_nl {
                     total_text_bytes = total_text_bytes.saturating_add(1);
+                    if wire_cap.is_some() {
+                        total_wire_bytes = total_wire_bytes.saturating_add(2);
+                    }
                 }
                 total_text_bytes = total_text_bytes.saturating_add(text.len());
                 if total_text_bytes > max_bytes {
                     return false;
+                }
+                if let Some(cap) = wire_cap {
+                    total_wire_bytes =
+                        total_wire_bytes.saturating_add(output::json_escaped_len(text));
+                    if total_wire_bytes > cap {
+                        return false;
+                    }
                 }
                 prev_text_needs_nl = !text.ends_with('\n');
             }
@@ -242,5 +254,30 @@ mod tests {
         let restored = drain_raw_snapshot(&mut out);
         assert_eq!(restored.collected.items.len(), 10);
         assert!(!restored.runtime_truncated);
+    }
+
+    #[test]
+    fn wire_cap_triggers_deferred_spill_for_escaped_heavy_text() {
+        let mut out = output::OutputBuffer::default();
+        // 8,800 raw bytes with heavy backslashes and newlines (> 13,000 JSON-escaped bytes).
+        let text = "a\\b\\c\\d\n".repeat(1_100);
+        assert_eq!(text.len(), 8_800);
+        assert!(output::json_escaped_len(&text) > output::ANTIGRAVITY_MAX_WIRE_BYTES);
+        out.push(common::OutputItem::Text { text });
+
+        let raw = drain_raw_snapshot(&mut out);
+        let max_tokens = 8_800 / BYTES_PER_TOKEN; // 2,200
+        assert!(!fits_budget_without_mutation(&raw, max_tokens));
+
+        let stores = Arc::new(Mutex::new(StoreRegistry::default()));
+        let (items, truncated, pending, rollback) =
+            prepare_delivery_snapshot(&stores, "cred-wire", raw, max_tokens);
+        assert!(truncated);
+        assert!(pending.is_some());
+        assert!(rollback.is_some());
+        let common::OutputItem::Text { text: rendered } = &items[0] else {
+            panic!("expected text item");
+        };
+        assert!(output::json_escaped_len(rendered) <= output::ANTIGRAVITY_MAX_WIRE_BYTES);
     }
 }
