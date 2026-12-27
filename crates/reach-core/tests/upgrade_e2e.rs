@@ -46,10 +46,27 @@ fn build_zip(path: &Path, entries: &[(&str, &[u8])]) -> String {
     sha256_hex(&bytes)
 }
 
+/// Build a compact executable payload for the test archive so unstripped Linux debug binaries
+/// (which include full DWARF + V8 symbols and exceed the archive entry size cap) never trip
+/// the release-archive budget while still executing real `--version` preflight/post-swap checks.
+#[cfg(unix)]
+fn test_payload_binaries(_reach_exe: &Path) -> (Vec<u8>, Vec<u8>) {
+    (
+        b"#!/bin/sh\necho \"reach 0.4.6\"\n".to_vec(),
+        b"#!/bin/sh\necho \"reach 9.9.9\"\n".to_vec(),
+    )
+}
+
+#[cfg(not(unix))]
+fn test_payload_binaries(reach_exe: &Path) -> (Vec<u8>, Vec<u8>) {
+    let bytes = fs::read(reach_exe).expect("read compiled reach binary");
+    (bytes.clone(), bytes)
+}
+
 #[test]
 fn two_phase_core_only_stage_upgrade_and_inherited_rollback_e2e() {
     let reach_exe = Path::new(env!("CARGO_BIN_EXE_reach"));
-    let reach_bytes = fs::read(reach_exe).expect("read compiled reach binary");
+    let (old_reach_bytes, new_reach_bytes) = test_payload_binaries(reach_exe);
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let home_dir = tmp.path().join("home");
@@ -60,7 +77,7 @@ fn two_phase_core_only_stage_upgrade_and_inherited_rollback_e2e() {
 
     let bin_name = reach_bin_name();
     let conn_name = connect_bin_name();
-    fs::write(install_dir.join(bin_name), &reach_bytes).expect("seed installed reach");
+    fs::write(install_dir.join(bin_name), &old_reach_bytes).expect("seed installed reach");
     fs::write(install_dir.join(conn_name), b"live-connect-untouched")
         .expect("seed installed reach-connect");
 
@@ -68,7 +85,7 @@ fn two_phase_core_only_stage_upgrade_and_inherited_rollback_e2e() {
     let zip_sha = build_zip(
         &zip_path,
         &[
-            (bin_name, &reach_bytes),
+            (bin_name, &new_reach_bytes),
             (conn_name, b"must-not-replace-connect"),
         ],
     );
