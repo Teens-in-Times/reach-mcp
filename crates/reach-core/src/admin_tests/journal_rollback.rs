@@ -225,3 +225,172 @@ async fn journal_routes_enforce_auth_csrf_and_sequential_cell_rollback() {
     .await;
     assert_eq!(st_rb3, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn journal_rollback_invalidates_workspace_cache_and_logs_admin_audit_event() {
+    let f = fixture();
+    let (cookie, session, csrf) = login(&f).await;
+    let origin = format!("http://{}", f.admin_listen);
+
+    let (st_issue, issued, _) = request(
+        &f,
+        "/api/credentials",
+        Some(json!({"label": "CacheWriter", "scopes": ["*"], "ttl_hours": 24})),
+        Some(&cookie),
+        Some(&session),
+        Some(&csrf),
+        Some(&origin),
+    )
+    .await;
+    assert_eq!(st_issue, StatusCode::OK, "{issued}");
+    let rw_token = issued["token"].as_str().unwrap();
+    let store = auth::Store::load(&f.config.auth_file).unwrap();
+    let writer = store.authenticate(rw_token).unwrap();
+
+    // Seed baseline state on disk before journaled cell mutation.
+    std::fs::write(f.config.default_cwd.join("hello.txt"), "baseline_alpha\n").unwrap();
+
+    let cell_id = "c_cb03aa";
+    exec_in_cell(&f, &writer, cell_id, "Read", json!({"path": "hello.txt"})).await;
+    exec_in_cell(
+        &f,
+        &writer,
+        cell_id,
+        "Edit",
+        json!({"path": "hello.txt", "old_string": "baseline_alpha", "new_string": "mutated_omega"}),
+    )
+    .await;
+    exec_in_cell(
+        &f,
+        &writer,
+        cell_id,
+        "Write",
+        json!({"path": "transient_new.txt", "content": "ephemeral_marker_123\n"}),
+    )
+    .await;
+
+    // Warm `WorkspaceCache` tree + file bytes via `Glob` and `Grep` so both files are cached.
+    let warm_glob = f
+        .hand
+        .execute_for_cancellable_raw(CancellableRawCall {
+            principal: &writer,
+            name: "Glob",
+            args_json: r#"{"pattern":"*.txt"}"#,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            internal_task_id: None,
+            default_cwd: None,
+            live_tail: None,
+            cell_id: Some("c_warm01"),
+        })
+        .await
+        .unwrap();
+    let warm_glob_v = serde_json::to_value(&warm_glob).unwrap();
+    assert!(
+        warm_glob_v.to_string().contains("transient_new.txt"),
+        "{warm_glob_v}"
+    );
+
+    let warm_grep = f
+        .hand
+        .execute_for_cancellable_raw(CancellableRawCall {
+            principal: &writer,
+            name: "Grep",
+            args_json: r#"{"pattern":"mutated_omega"}"#,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            internal_task_id: None,
+            default_cwd: None,
+            live_tail: None,
+            cell_id: Some("c_warm02"),
+        })
+        .await
+        .unwrap();
+    let warm_grep_v = serde_json::to_value(&warm_grep).unwrap();
+    assert!(
+        warm_grep_v.to_string().contains("hello.txt"),
+        "{warm_grep_v}"
+    );
+
+    // Trigger rollback via Admin HTTP endpoint `POST /api/journal/rollback`.
+    let (st_rb, rb_body, _) = request(
+        &f,
+        "/api/journal/rollback",
+        Some(json!({"last": true})),
+        Some(&cookie),
+        Some(&session),
+        Some(&csrf),
+        Some(&origin),
+    )
+    .await;
+    assert_eq!(st_rb, StatusCode::OK, "{rb_body}");
+
+    // Immediate `Glob` and `Grep` MUST reflect the rolled-back state (no stale cached files/lines).
+    let post_glob = f
+        .hand
+        .execute_for_cancellable_raw(CancellableRawCall {
+            principal: &writer,
+            name: "Glob",
+            args_json: r#"{"pattern":"*.txt"}"#,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            internal_task_id: None,
+            default_cwd: None,
+            live_tail: None,
+            cell_id: Some("c_post01"),
+        })
+        .await
+        .unwrap();
+    let post_glob_str = serde_json::to_value(&post_glob).unwrap().to_string();
+    assert!(
+        !post_glob_str.contains("transient_new.txt"),
+        "WorkspaceCache leaked rolled-back file in Glob: {post_glob_str}"
+    );
+    assert!(post_glob_str.contains("hello.txt"), "{post_glob_str}");
+
+    let post_grep_old = f
+        .hand
+        .execute_for_cancellable_raw(CancellableRawCall {
+            principal: &writer,
+            name: "Grep",
+            args_json: r#"{"pattern":"mutated_omega"}"#,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            internal_task_id: None,
+            default_cwd: None,
+            live_tail: None,
+            cell_id: Some("c_post02"),
+        })
+        .await
+        .unwrap();
+    let post_grep_old_v = serde_json::to_value(&post_grep_old).unwrap();
+    assert!(
+        !post_grep_old_v.to_string().contains("hello.txt"),
+        "WorkspaceCache served stale post-mutation content after rollback: {post_grep_old_v}"
+    );
+
+    let post_grep_restored = f
+        .hand
+        .execute_for_cancellable_raw(CancellableRawCall {
+            principal: &writer,
+            name: "Grep",
+            args_json: r#"{"pattern":"baseline_alpha"}"#,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            internal_task_id: None,
+            default_cwd: None,
+            live_tail: None,
+            cell_id: Some("c_post03"),
+        })
+        .await
+        .unwrap();
+    let post_grep_restored_v = serde_json::to_value(&post_grep_restored).unwrap();
+    assert!(
+        post_grep_restored_v.to_string().contains("hello.txt"),
+        "Grep missed restored baseline content after rollback: {post_grep_restored_v}"
+    );
+
+    // Flush audit log and verify admin rollback source is explicitly recorded.
+    f.hand.audit.flush();
+    let audit_raw = std::fs::read_to_string(f.config.state_dir.join("audit.jsonl")).unwrap();
+    assert!(
+        audit_raw.contains("\"action\":\"journal.rollback\"")
+            && audit_raw.contains("\"tool\":\"admin:journal_rollback\""),
+        "expected admin rollback audit records in audit.jsonl, got:\n{audit_raw}"
+    );
+}

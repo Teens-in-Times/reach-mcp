@@ -1034,3 +1034,125 @@ fn check_canonical_parent_dir_and_leaf_oracles_return_identical_permission_denie
         assert_eq!(a_miss.message, e_file.message);
     }
 }
+
+#[test]
+fn policy_with_base_caches_non_symlink_denied_paths_and_uses_base_protect_sensitive_paths() {
+    let d = tempfile::tempdir().unwrap();
+    let canon_tmp = std::fs::canonicalize(d.path()).unwrap();
+    let root = canon_tmp.join("workspace");
+    let denied_sub = root.join("blocked_dir");
+    let git_hooks = root.join(".git").join("hooks");
+    let state = canon_tmp.join("state");
+    let auth = state.join("creds.json");
+    std::fs::create_dir_all(&denied_sub).unwrap();
+    std::fs::create_dir_all(&git_hooks).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(&auth, "{}").unwrap();
+
+    // 1. Non-symlink `PathMode::Deny` populates and hits `BasePolicy::root_cache` (PERF-10).
+    let cfg_strict = test_config(&root, &state, &auth);
+    let base_strict = BasePolicy::new(&cfg_strict).unwrap();
+    assert_eq!(base_strict.cached_entry_count(), 0);
+
+    let mut p_deny = crate::auth::Principal::full("deny-user");
+    p_deny.path_mode = PathMode::Deny;
+    p_deny.denied_paths = vec![denied_sub.clone()];
+
+    let pol_miss = Policy::with_base(&base_strict, &cfg_strict, &p_deny).unwrap();
+    assert_eq!(base_strict.cached_entry_count(), 1);
+    assert!(pol_miss.check_canonical(&denied_sub.join("a.txt")).is_err());
+    assert!(pol_miss.check_canonical(&root.join("ok.txt")).is_ok());
+
+    // Passing a mismatched `config.advanced.protect_sensitive_paths = false` alongside `base_strict`
+    // MUST still honor `base_strict.protect_sensitive_paths == true` on both cache hit and miss.
+    let mut cfg_relaxed = cfg_strict.clone();
+    cfg_relaxed.advanced.protect_sensitive_paths = false;
+    let pol_hit = Policy::with_base(&base_strict, &cfg_relaxed, &p_deny).unwrap();
+    assert_eq!(base_strict.cached_entry_count(), 1);
+    let hook_err = pol_hit
+        .check_canonical_mutation(&git_hooks.join("pre-commit"))
+        .unwrap_err();
+    assert_eq!(hook_err.code, Code::PermissionDenied);
+    assert!(
+        hook_err.message.contains("POLICY_HOOK_DENIED")
+            || hook_err.message.contains(".git/hooks/*")
+    );
+
+    // 2. A `BasePolicy` built with `protect_sensitive_paths = false` caches separately and permits hook mutation.
+    let base_relaxed = BasePolicy::new(&cfg_relaxed).unwrap();
+    let pol_relaxed_1 = Policy::with_base(&base_relaxed, &cfg_strict, &p_deny).unwrap();
+    let pol_relaxed_2 = Policy::with_base(&base_relaxed, &cfg_strict, &p_deny).unwrap();
+    assert_eq!(base_relaxed.cached_entry_count(), 1);
+    assert!(
+        pol_relaxed_1
+            .check_canonical_mutation(&git_hooks.join("pre-commit"))
+            .is_ok()
+    );
+    assert!(
+        pol_relaxed_2
+            .check_canonical_mutation(&git_hooks.join("pre-commit"))
+            .is_ok()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn policy_root_cache_does_not_stale_cache_missing_denied_later_symlinked_or_retargeted_root() {
+    let d = tempfile::tempdir().unwrap();
+    let base_dir = std::fs::canonicalize(d.path()).unwrap();
+    let ws_a = base_dir.join("ws_a");
+    let ws_b = base_dir.join("ws_b");
+    let real_secret = ws_a.join("real_secret");
+    let state = base_dir.join("state");
+    let auth = state.join("creds.json");
+    std::fs::create_dir_all(&real_secret).unwrap();
+    std::fs::create_dir_all(&ws_b).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(&auth, "{}").unwrap();
+
+    let cfg = test_config(&ws_a, &state, &auth);
+    let base = BasePolicy::new(&cfg).unwrap();
+
+    // Case 1: `denied_paths` points to a not-yet-created path; once created as a symlink to
+    // `real_secret`, subsequent `Policy::with_base` MUST block `real_secret` without `invalidate_roots()`.
+    let late_link = base_dir.join("late_denied_link");
+    let mut p_deny = crate::auth::Principal::full("p-late");
+    p_deny.path_mode = PathMode::Deny;
+    p_deny.denied_paths = vec![late_link.clone()];
+
+    let pol_before = Policy::with_base(&base, &cfg, &p_deny).unwrap();
+    assert_eq!(base.cached_entry_count(), 0);
+    assert!(
+        pol_before
+            .check_canonical(&real_secret.join("x.txt"))
+            .is_ok()
+    );
+
+    std::os::unix::fs::symlink(&real_secret, &late_link).unwrap();
+    let pol_after = Policy::with_base(&base, &cfg, &p_deny).unwrap();
+    assert_eq!(
+        pol_after
+            .check_canonical(&real_secret.join("x.txt"))
+            .unwrap_err()
+            .code,
+        Code::PermissionDenied
+    );
+
+    // Case 2: `roots` contains a symlink retargeted from `ws_a` to `ws_b`.
+    let root_link = base_dir.join("active_ws_link");
+    std::os::unix::fs::symlink(&ws_a, &root_link).unwrap();
+    let mut p_allow = crate::auth::Principal::full("p-root-link");
+    p_allow.path_mode = PathMode::Allow;
+    p_allow.roots = vec![root_link.clone()];
+
+    let pol_r1 = Policy::with_base(&base, &cfg, &p_allow).unwrap();
+    assert!(pol_r1.check_canonical(&ws_a.join("f.txt")).is_ok());
+    assert!(pol_r1.check_canonical(&ws_b.join("f.txt")).is_err());
+
+    std::fs::remove_file(&root_link).unwrap();
+    std::os::unix::fs::symlink(&ws_b, &root_link).unwrap();
+
+    let pol_r2 = Policy::with_base(&base, &cfg, &p_allow).unwrap();
+    assert!(pol_r2.check_canonical(&ws_a.join("f.txt")).is_err());
+    assert!(pol_r2.check_canonical(&ws_b.join("f.txt")).is_ok());
+}

@@ -1,11 +1,15 @@
 //! Anti-DoS guardrails for `reach-relay`: per-IP concurrency, token-bucket rate limit,
 //! IPv4-mapped IPv6 canonicalization, IPv6 `/64` bucketing, bounded bucket table with
-//! force-prune + LRU idle eviction, pre-auth handshake cap, and global stream semaphore.
+//! force-prune + LRU idle eviction, pre-SNI per-IP & global handshake caps, pre-auth cap,
+//! and global stream semaphore.
 
 use std::{
     collections::{BTreeSet, HashMap},
     net::{IpAddr, Ipv6Addr},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -17,6 +21,7 @@ const MAX_PRUNE_BATCH: usize = 512;
 const MAX_BUCKETS: usize = 65_536;
 pub const DEFAULT_MAX_PREAUTH_HANDSHAKES: usize = 64;
 pub const DEFAULT_MAX_PRE_SNI_HANDSHAKES: usize = 256;
+pub const DEFAULT_MAX_PRE_SNI_PER_IP: usize = 6;
 
 #[derive(Debug, Clone)]
 pub struct RelayLimitsConfig {
@@ -52,6 +57,7 @@ fn canonicalize_ip(ip: IpAddr) -> IpAddr {
 
 struct IpBucket {
     active_conns: usize,
+    active_pre_sni: usize,
     tokens: f64,
     last_refill: Instant,
     idle_since: Option<Instant>,
@@ -75,6 +81,9 @@ impl LimitsState {
                 stale.push((seq, ip));
                 continue;
             };
+            if b.active_conns > 0 || b.active_pre_sni > 0 {
+                continue;
+            }
             let idle_since = b.idle_since.unwrap_or(b.last_refill);
             if now.duration_since(idle_since) >= STALE_BUCKET_TTL {
                 stale.push((seq, ip));
@@ -106,8 +115,16 @@ impl LimitsState {
         if self.buckets.len() < self.max_buckets {
             return true;
         }
-        // Evict the oldest idle bucket (active_conns == 0) in O(log N).
-        if let Some((_seq, key)) = self.idle_order.pop_first() {
+        // Evict the oldest idle bucket (active_conns == 0 && active_pre_sni == 0) in O(log N).
+        while let Some((seq, key)) = self.idle_order.pop_first() {
+            let is_busy = self
+                .buckets
+                .get(&key)
+                .is_some_and(|b| b.active_conns > 0 || b.active_pre_sni > 0);
+            if is_busy {
+                let _ = seq;
+                continue;
+            }
             self.buckets.remove(&key);
             return true;
         }
@@ -132,12 +149,16 @@ impl LimitsState {
         let seq = self.bump_seq();
 
         let (was_idle, old_seq) = match self.buckets.get(&ip) {
-            Some(b) => (b.active_conns == 0, Some(b.last_seen_seq)),
+            Some(b) => (
+                b.active_conns == 0 && b.active_pre_sni == 0,
+                Some(b.last_seen_seq),
+            ),
             None => (false, None),
         };
 
         let bucket = self.buckets.entry(ip).or_insert(IpBucket {
             active_conns: 0,
+            active_pre_sni: 0,
             tokens: burst,
             last_refill: now,
             idle_since: None,
@@ -174,7 +195,53 @@ impl LimitsState {
             bucket.tokens = (bucket.tokens + elapsed * rate).min(burst);
             bucket.last_refill = now;
             bucket.active_conns = bucket.active_conns.saturating_sub(1);
-            if bucket.active_conns == 0 {
+            if bucket.active_conns == 0 && bucket.active_pre_sni == 0 {
+                bucket.idle_since = Some(now);
+                bucket.last_seen_seq = seq;
+                self.idle_order.insert((seq, ip));
+            }
+        }
+    }
+
+    fn try_acquire_pre_sni_for_ip(&mut self, ip: IpAddr, max_per_ip: usize, now: Instant) -> bool {
+        let cap = max_per_ip.max(1);
+        if !self.buckets.contains_key(&ip) && !self.make_room_for_new_ip() {
+            return false;
+        }
+        let burst = self.cfg.conn_burst.max(1.0);
+        let seq = self.bump_seq();
+        let (was_idle, old_seq) = match self.buckets.get(&ip) {
+            Some(b) => (
+                b.active_conns == 0 && b.active_pre_sni == 0,
+                Some(b.last_seen_seq),
+            ),
+            None => (false, None),
+        };
+        let bucket = self.buckets.entry(ip).or_insert(IpBucket {
+            active_conns: 0,
+            active_pre_sni: 0,
+            tokens: burst,
+            last_refill: now,
+            idle_since: None,
+            last_seen_seq: seq,
+        });
+        if bucket.active_pre_sni >= cap {
+            return false;
+        }
+        if was_idle && let Some(prev) = old_seq {
+            self.idle_order.remove(&(prev, ip));
+        }
+        bucket.idle_since = None;
+        bucket.last_seen_seq = seq;
+        bucket.active_pre_sni += 1;
+        true
+    }
+
+    fn release_pre_sni_for_ip(&mut self, ip: IpAddr, now: Instant) {
+        let seq = self.bump_seq();
+        if let Some(bucket) = self.buckets.get_mut(&ip) {
+            bucket.active_pre_sni = bucket.active_pre_sni.saturating_sub(1);
+            if bucket.active_conns == 0 && bucket.active_pre_sni == 0 {
                 bucket.idle_since = Some(now);
                 bucket.last_seen_seq = seq;
                 self.idle_order.insert((seq, ip));
@@ -194,6 +261,7 @@ pub struct RelayLimits {
     global_streams: Arc<Semaphore>,
     preauth_handshakes: Arc<Semaphore>,
     pre_sni_handshakes: Arc<Semaphore>,
+    max_pre_sni_per_ip: Arc<AtomicUsize>,
 }
 
 pub struct IpConnPermit {
@@ -212,6 +280,24 @@ impl Drop for IpConnPermit {
     }
 }
 
+/// RAII permit enforcing both the global pre-SNI `ClientHello` peek semaphore AND the
+/// per-canonical-IP pre-SNI concurrency sub-quota (`DEFAULT_MAX_PRE_SNI_PER_IP = 6`).
+pub struct PreSniPermit {
+    _global: OwnedSemaphorePermit,
+    ip: Option<(IpAddr, Arc<Mutex<LimitsState>>)>,
+}
+
+impl Drop for PreSniPermit {
+    fn drop(&mut self) {
+        if let Some((ip, state)) = self.ip.take() {
+            let mut st = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            st.release_pre_sni_for_ip(ip, Instant::now());
+        }
+    }
+}
+
 impl RelayLimits {
     pub fn new(cfg: RelayLimitsConfig) -> Self {
         let max_streams = cfg.max_global_streams.max(1);
@@ -227,6 +313,7 @@ impl RelayLimits {
             global_streams: Arc::new(Semaphore::new(max_streams)),
             preauth_handshakes: Arc::new(Semaphore::new(DEFAULT_MAX_PREAUTH_HANDSHAKES)),
             pre_sni_handshakes: Arc::new(Semaphore::new(DEFAULT_MAX_PRE_SNI_HANDSHAKES)),
+            max_pre_sni_per_ip: Arc::new(AtomicUsize::new(DEFAULT_MAX_PRE_SNI_PER_IP)),
         }
     }
 
@@ -236,9 +323,16 @@ impl RelayLimits {
         self
     }
 
-    /// Override the maximum concurrent pre-SNI `ClientHello` peeks.
+    /// Override the maximum concurrent global pre-SNI `ClientHello` peeks.
     pub fn with_max_pre_sni_handshakes(mut self, max_pre_sni: usize) -> Self {
         self.pre_sni_handshakes = Arc::new(Semaphore::new(max_pre_sni.max(1)));
+        self
+    }
+
+    /// Override the per-IP concurrent pre-SNI `ClientHello` peek sub-quota (defaults to `6`).
+    pub fn with_max_pre_sni_per_ip(self, max_per_ip: usize) -> Self {
+        self.max_pre_sni_per_ip
+            .store(max_per_ip.max(1), Ordering::Release);
         self
     }
 
@@ -278,11 +372,36 @@ impl RelayLimits {
             .ok()
     }
 
-    /// Acquire a pre-SNI `ClientHello` peek permit without blocking.
+    /// Acquire a global-only pre-SNI `ClientHello` peek permit without blocking.
     pub fn try_acquire_pre_sni(&self) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.pre_sni_handshakes)
             .try_acquire_owned()
             .ok()
+    }
+
+    /// Acquire both the global pre-SNI permit AND the per-IP pre-SNI sub-quota without blocking.
+    ///
+    /// Lock ordering: acquires the lock-free `Semaphore` permit BEFORE locking `self.state` and
+    /// never awaits while holding `self.state`, guaranteeing zero deadlock or lock contention.
+    pub fn try_acquire_pre_sni_for_ip(&self, raw_ip: IpAddr) -> Option<PreSniPermit> {
+        let global = Arc::clone(&self.pre_sni_handshakes)
+            .try_acquire_owned()
+            .ok()?;
+        let ip = canonicalize_ip(raw_ip);
+        let per_ip_cap = self.max_pre_sni_per_ip.load(Ordering::Acquire).max(1);
+        let ok = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .try_acquire_pre_sni_for_ip(ip, per_ip_cap, Instant::now());
+        if !ok {
+            drop(global);
+            return None;
+        }
+        Some(PreSniPermit {
+            _global: global,
+            ip: Some((ip, Arc::clone(&self.state))),
+        })
     }
 }
 
@@ -354,7 +473,7 @@ mod tests {
     }
 
     #[test]
-    fn pre_sni_semaphore_caps_concurrency() {
+    fn pre_sni_semaphore_and_per_ip_sub_quota_prevent_8_ip_starvation() {
         let limits = RelayLimits::new(RelayLimitsConfig::default()).with_max_pre_sni_handshakes(2);
         let p1 = limits.try_acquire_pre_sni().unwrap();
         let p2 = limits.try_acquire_pre_sni().unwrap();
@@ -362,6 +481,42 @@ mod tests {
         drop(p1);
         let _p3 = limits.try_acquire_pre_sni().unwrap();
         drop(p2);
+
+        // Default global = 256, per-IP = 6: 8 slow IPs trying 32 handshakes each can hold at most
+        // 8 * 6 = 48 pre-SNI permits, leaving 208 slots open for a 9th legitimate IP.
+        let default_limits = RelayLimits::new(RelayLimitsConfig::default());
+        let mut held = Vec::new();
+        for attacker_idx in 1..=8u8 {
+            let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, attacker_idx));
+            let mut count = 0usize;
+            for _ in 0..32 {
+                if let Some(permit) = default_limits.try_acquire_pre_sni_for_ip(ip) {
+                    held.push(permit);
+                    count += 1;
+                }
+            }
+            assert_eq!(count, DEFAULT_MAX_PRE_SNI_PER_IP);
+        }
+        let legit_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99));
+        let legit_permit = default_limits.try_acquire_pre_sni_for_ip(legit_ip);
+        assert!(
+            legit_permit.is_some(),
+            "9th legitimate IP must not be starved by 8 slow-handshake IPs"
+        );
+        drop(legit_permit);
+        drop(held);
+
+        // Verify reversed drop order (`IpConnPermit` dropped BEFORE `PreSniPermit`) keeps `idle_order`
+        // consistent so idle LRU eviction still reclaims the bucket cleanly once both permits drop.
+        let rev_limits = RelayLimits::new(RelayLimitsConfig::default()).with_max_buckets(1);
+        let ip_a = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let ip_b = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+        let conn_a = rev_limits.try_acquire_conn(ip_a).unwrap();
+        let pre_a = rev_limits.try_acquire_pre_sni_for_ip(ip_a).unwrap();
+        drop(conn_a);
+        assert!(rev_limits.try_acquire_conn(ip_b).is_none());
+        drop(pre_a);
+        assert!(rev_limits.try_acquire_conn(ip_b).is_some());
     }
 
     #[test]

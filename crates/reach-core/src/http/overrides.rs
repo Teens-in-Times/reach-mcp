@@ -13,6 +13,36 @@ pub(super) struct RequestDefaultCwd(pub(super) Option<std::path::PathBuf>);
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RequestMaxOutputTokens(pub(super) Option<usize>);
 
+/// Extract a single named query parameter with strict fail-closed key matching:
+/// percent-decodes every query key (rejecting malformed `%` escapes with `key_err`) and compares
+/// case-insensitively (`%6dode=`, `Mode=`, `MODE=` all match `"mode"` and trigger duplicate or
+/// value validation instead of silently falling back to defaults).
+fn extract_single_query_param<'a>(
+    uri: &'a axum::http::Uri,
+    target_lower: &str,
+    dup_err: &'static str,
+    key_err: &'static str,
+) -> std::result::Result<Option<&'a str>, &'static str> {
+    let Some(query) = uri.query() else {
+        return Ok(None);
+    };
+    let mut found: Option<&'a str> = None;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let decoded_key = percent_decode_utf8(k).map_err(|_| key_err)?;
+        if decoded_key.trim().eq_ignore_ascii_case(target_lower) {
+            if found.is_some() {
+                return Err(dup_err);
+            }
+            found = Some(v);
+        }
+    }
+    Ok(found)
+}
+
 fn parse_request_prompt_mode(
     raw: &str,
     err_msg: &'static str,
@@ -35,6 +65,8 @@ pub(super) fn extract_request_prompt_mode(
 ) -> std::result::Result<Option<crate::config::PromptMode>, &'static str> {
     const HEADER_ERR: &str = "Invalid X-Reach-Mode header; expected 'auto', 'code', or 'remote'";
     const QUERY_ERR: &str = "Invalid mode query parameter; expected 'auto', 'code', or 'remote'";
+    const DUP_ERR: &str = "Duplicate mode query parameter; provide at most one value";
+    const KEY_ERR: &str = "Invalid percent-encoding in query parameter name";
 
     let mut header_values = headers.get_all("x-reach-mode").iter();
     if let Some(first) = header_values.next() {
@@ -44,20 +76,9 @@ pub(super) fn extract_request_prompt_mode(
         let s = first.to_str().map_err(|_| HEADER_ERR)?;
         return parse_request_prompt_mode(s, HEADER_ERR);
     }
-    if let Some(query) = uri.query() {
-        let mut mode_value: Option<&str> = None;
-        for pair in query.split('&') {
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            if k == "mode" {
-                if mode_value.is_some() {
-                    return Err("Duplicate mode query parameter; provide at most one value");
-                }
-                mode_value = Some(v);
-            }
-        }
-        if let Some(v) = mode_value {
-            return parse_request_prompt_mode(v, QUERY_ERR);
-        }
+    if let Some(v) = extract_single_query_param(uri, "mode", DUP_ERR, KEY_ERR)? {
+        let decoded = percent_decode_utf8(v).map_err(|_| QUERY_ERR)?;
+        return parse_request_prompt_mode(&decoded, QUERY_ERR);
     }
     Ok(None)
 }
@@ -86,6 +107,8 @@ pub(super) fn extract_request_tool_surface(
         "Invalid X-Reach-Surface header; expected 'auto', 'split', or 'unified'";
     const QUERY_ERR: &str =
         "Invalid surface query parameter; expected 'auto', 'split', or 'unified'";
+    const DUP_ERR: &str = "Duplicate surface query parameter; provide at most one value";
+    const KEY_ERR: &str = "Invalid percent-encoding in query parameter name";
 
     let mut header_values = headers.get_all("x-reach-surface").iter();
     if let Some(first) = header_values.next() {
@@ -95,20 +118,9 @@ pub(super) fn extract_request_tool_surface(
         let s = first.to_str().map_err(|_| HEADER_ERR)?;
         return parse_request_tool_surface(s, HEADER_ERR);
     }
-    if let Some(query) = uri.query() {
-        let mut surface_value: Option<&str> = None;
-        for pair in query.split('&') {
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            if k == "surface" {
-                if surface_value.is_some() {
-                    return Err("Duplicate surface query parameter; provide at most one value");
-                }
-                surface_value = Some(v);
-            }
-        }
-        if let Some(v) = surface_value {
-            return parse_request_tool_surface(v, QUERY_ERR);
-        }
+    if let Some(v) = extract_single_query_param(uri, "surface", DUP_ERR, KEY_ERR)? {
+        let decoded = percent_decode_utf8(v).map_err(|_| QUERY_ERR)?;
+        return parse_request_tool_surface(&decoded, QUERY_ERR);
     }
     Ok(None)
 }
@@ -171,6 +183,8 @@ pub(super) fn extract_request_default_cwd(
         "Invalid X-Reach-Cwd header; expected an absolute path, 'auto', or 'inherit'";
     const QUERY_ERR: &str =
         "Invalid cwd query parameter; expected an absolute path, 'auto', or 'inherit'";
+    const DUP_ERR: &str = "Duplicate cwd query parameter; provide at most one value";
+    const KEY_ERR: &str = "Invalid percent-encoding in query parameter name";
 
     let mut header_values = headers.get_all("x-reach-cwd").iter();
     if let Some(first) = header_values.next() {
@@ -180,21 +194,9 @@ pub(super) fn extract_request_default_cwd(
         let s = first.to_str().map_err(|_| HEADER_ERR)?;
         return parse_request_default_cwd(s, HEADER_ERR);
     }
-    if let Some(query) = uri.query() {
-        let mut cwd_value: Option<&str> = None;
-        for pair in query.split('&') {
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            if k == "cwd" {
-                if cwd_value.is_some() {
-                    return Err("Duplicate cwd query parameter; provide at most one value");
-                }
-                cwd_value = Some(v);
-            }
-        }
-        if let Some(v) = cwd_value {
-            let decoded = percent_decode_utf8(v).map_err(|_| QUERY_ERR)?;
-            return parse_request_default_cwd(&decoded, QUERY_ERR);
-        }
+    if let Some(v) = extract_single_query_param(uri, "cwd", DUP_ERR, KEY_ERR)? {
+        let decoded = percent_decode_utf8(v).map_err(|_| QUERY_ERR)?;
+        return parse_request_default_cwd(&decoded, QUERY_ERR);
     }
     Ok(None)
 }
@@ -223,6 +225,8 @@ pub(super) fn extract_request_max_output_tokens(
 ) -> std::result::Result<Option<usize>, &'static str> {
     const HEADER_ERR: &str = "Invalid X-Reach-Max-Output-Tokens header; expected 'auto' or an integer within allowed bounds";
     const QUERY_ERR: &str = "Invalid max_output_tokens query parameter; expected 'auto' or an integer within allowed bounds";
+    const DUP_ERR: &str = "Duplicate max_output_tokens query parameter; provide at most one value";
+    const KEY_ERR: &str = "Invalid percent-encoding in query parameter name";
 
     let mut header_values = headers.get_all("x-reach-max-output-tokens").iter();
     if let Some(first) = header_values.next() {
@@ -232,22 +236,9 @@ pub(super) fn extract_request_max_output_tokens(
         let s = first.to_str().map_err(|_| HEADER_ERR)?;
         return parse_request_max_output_tokens(s, HEADER_ERR);
     }
-    if let Some(query) = uri.query() {
-        let mut tok_value: Option<&str> = None;
-        for pair in query.split('&') {
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            if k == "max_output_tokens" {
-                if tok_value.is_some() {
-                    return Err(
-                        "Duplicate max_output_tokens query parameter; provide at most one value",
-                    );
-                }
-                tok_value = Some(v);
-            }
-        }
-        if let Some(v) = tok_value {
-            return parse_request_max_output_tokens(v, QUERY_ERR);
-        }
+    if let Some(v) = extract_single_query_param(uri, "max_output_tokens", DUP_ERR, KEY_ERR)? {
+        let decoded = percent_decode_utf8(v).map_err(|_| QUERY_ERR)?;
+        return parse_request_max_output_tokens(&decoded, QUERY_ERR);
     }
     Ok(None)
 }
@@ -322,7 +313,10 @@ pub(super) fn reject_duplicate_aliases(
 
 #[cfg(test)]
 mod tests {
-    use super::{client_default_max_output_tokens, is_antigravity_client};
+    use super::{
+        client_default_max_output_tokens, extract_request_max_output_tokens,
+        extract_request_prompt_mode, extract_request_tool_surface, is_antigravity_client,
+    };
 
     #[test]
     fn client_default_max_output_tokens_respects_agy_token_boundaries() {
@@ -369,5 +363,28 @@ mod tests {
         assert!(!is_antigravity_client("legacy-client", None));
         assert!(!is_antigravity_client("imagery-mcp", None));
         assert!(!is_antigravity_client("claude-code", None));
+    }
+
+    #[test]
+    fn query_override_keys_are_percent_decoded_and_case_normalized() {
+        let headers = axum::http::HeaderMap::new();
+        let u_pct: axum::http::Uri = "/mcp?%6dode=remote".parse().unwrap();
+        assert_eq!(
+            extract_request_prompt_mode(&headers, &u_pct),
+            Ok(Some(crate::config::PromptMode::Remote))
+        );
+        let u_case: axum::http::Uri = "/mcp?Mode=code".parse().unwrap();
+        assert_eq!(
+            extract_request_prompt_mode(&headers, &u_case),
+            Ok(Some(crate::config::PromptMode::Code))
+        );
+        let u_dup: axum::http::Uri = "/mcp?mode=code&%4dode=remote".parse().unwrap();
+        assert!(extract_request_prompt_mode(&headers, &u_dup).is_err());
+
+        let u_bad_val: axum::http::Uri = "/mcp?Surface=invalid".parse().unwrap();
+        assert!(extract_request_tool_surface(&headers, &u_bad_val).is_err());
+
+        let u_bad_pct: axum::http::Uri = "/mcp?%ZZ=1".parse().unwrap();
+        assert!(extract_request_max_output_tokens(&headers, &u_bad_pct).is_err());
     }
 }

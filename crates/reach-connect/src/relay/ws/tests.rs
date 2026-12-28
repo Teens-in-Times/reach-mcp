@@ -543,3 +543,73 @@ fn saturated_wr_queues_bounded_pong_without_interleaving() {
     assert!(frames[1].1);
     assert_eq!(frames[1].2, vec![49u8; 8]);
 }
+
+#[tokio::test]
+async fn ws_stream_rejects_truncated_fragment_eof_and_close_during_fragment_and_close_skips_keepalive()
+ {
+    // 1. `OP_BINARY (FIN=0)` followed by immediate underlying write-side EOF -> `UnexpectedEof`.
+    let (mut raw_peer, ws_side) = tokio::io::duplex(4096);
+    let mut server_ws = WsStream::new(ws_side, Role::Server, Vec::new());
+    let mut frag_start = Vec::new();
+    encode_frame_with_fin(Role::Client, false, OP_BINARY, b"half-msg", &mut frag_start).unwrap();
+    raw_peer.write_all(&frag_start).await.unwrap();
+    drop(raw_peer);
+
+    let mut out = Vec::new();
+    let err_eof = server_ws
+        .read_to_end(&mut out)
+        .await
+        .expect_err("truncated fragmented binary must return UnexpectedEof");
+    assert_eq!(err_eof.kind(), io::ErrorKind::UnexpectedEof);
+
+    // 2. Partial unparsed frame header bytes left in `raw` on underlying EOF -> `UnexpectedEof`.
+    let (mut raw_peer2, ws_side2) = tokio::io::duplex(4096);
+    let mut server_ws2 = WsStream::new(ws_side2, Role::Server, Vec::new());
+    raw_peer2.write_all(&[0x82, 0x85, 0x11]).await.unwrap();
+    drop(raw_peer2);
+    let mut buf = [0u8; 32];
+    let err_partial = server_ws2
+        .read(&mut buf)
+        .await
+        .expect_err("partial frame header before EOF must return UnexpectedEof");
+    assert_eq!(err_partial.kind(), io::ErrorKind::UnexpectedEof);
+
+    // 3. `OP_BINARY (FIN=0)` followed by `OP_CLOSE` -> `InvalidData` (RFC 6455 violation).
+    let (mut raw_peer3, ws_side3) = tokio::io::duplex(4096);
+    let mut server_ws3 = WsStream::new(ws_side3, Role::Server, Vec::new());
+    let mut wire = Vec::new();
+    encode_frame_with_fin(Role::Client, false, OP_BINARY, b"part1", &mut wire).unwrap();
+    encode_frame(Role::Client, OP_CLOSE, &1000u16.to_be_bytes(), &mut wire).unwrap();
+    raw_peer3.write_all(&wire).await.unwrap();
+
+    let mut out3 = Vec::new();
+    let err_close = server_ws3
+        .read_to_end(&mut out3)
+        .await
+        .expect_err("OP_CLOSE mid-fragment must return InvalidData");
+    assert_eq!(err_close.kind(), io::ErrorKind::InvalidData);
+
+    // 4. Clean `OP_CLOSE` (when not fragmented) must NOT call `keepalive.mark_alive()`.
+    let (mut raw_peer4, ws_side4) = tokio::io::duplex(4096);
+    let mut server_ws4 = WsStream::new(ws_side4, Role::Server, Vec::new());
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let idle_before = server_ws4.keepalive().idle_duration();
+    assert!(idle_before >= Duration::from_millis(15));
+    let mut close_wire = Vec::new();
+    encode_frame(
+        Role::Client,
+        OP_CLOSE,
+        &1000u16.to_be_bytes(),
+        &mut close_wire,
+    )
+    .unwrap();
+    raw_peer4.write_all(&close_wire).await.unwrap();
+    let mut eof_buf = [0u8; 16];
+    let n = server_ws4.read(&mut eof_buf).await.unwrap();
+    assert_eq!(n, 0);
+    let idle_after = server_ws4.keepalive().idle_duration();
+    assert!(
+        idle_after >= idle_before,
+        "OP_CLOSE must not reset keepalive idle timer: before={idle_before:?}, after={idle_after:?}"
+    );
+}

@@ -502,3 +502,148 @@ fn core_only_rollback_on_full_backup_preserves_connect_and_auto_rollback_preserv
         "clean core-only automatic rollback must remove .rollback/"
     );
 }
+
+#[test]
+fn rollback_incomplete_never_restarts_previous_daemon() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let install_dir = tmp.path().join("install");
+    fs::create_dir_all(&install_dir).expect("mkdir install");
+
+    let bin = archive::primary_bin_rel();
+    let conn = archive::connect_bin_rel();
+    fs::write(install_dir.join(bin), b"good-reach-v1").expect("reach v1");
+    fs::write(install_dir.join(conn), b"good-connect-v1").expect("connect v1");
+
+    let zip_path = tmp.path().join("bad-v2.zip");
+    build_test_zip(
+        &zip_path,
+        &[(bin, b"bad-reach-v2"), (conn, b"bad-connect-v2")],
+    );
+
+    let mut restart_previous_called = false;
+    let tx_err = execute_upgrade_transaction(
+        &install_dir,
+        &zip_path,
+        "v2.0.0-broken",
+        false,
+        || Ok(()),
+        |dir| {
+            // Inject single-file rollback fault: corrupt the backed-up `reach-connect` inside
+            // `.rollback/` by removing it so restoring `backed_up` fails on that file.
+            let backed_conn = dir.join(ROLLBACK_DIR_NAME).join(conn);
+            fs::remove_file(&backed_conn).expect("inject missing backup fault");
+            anyhow::bail!("simulated post-swap health check failure")
+        },
+        |_| {
+            restart_previous_called = true;
+        },
+    )
+    .expect_err("must fail with RollbackIncomplete");
+
+    assert!(
+        matches!(
+            tx_err,
+            super::transaction::UpgradeTxError::RollbackIncomplete(_)
+        ),
+        "expected RollbackIncomplete, got {tx_err:?}"
+    );
+    assert!(
+        !restart_previous_called,
+        "restart_previous MUST NEVER be called when restore_failures is non-empty!"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn preswap_refuses_symlinked_live_binary_without_following_link() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let install_dir = tmp.path().join("install");
+    fs::create_dir_all(&install_dir).expect("mkdir install");
+    let outside = tmp.path().join("outside-target");
+    fs::write(&outside, b"protected-outside-binary").expect("write outside");
+
+    let bin = archive::primary_bin_rel();
+    std::os::unix::fs::symlink(&outside, install_dir.join(bin)).expect("symlink live bin");
+
+    let zip_path = tmp.path().join("v2.zip");
+    build_test_zip(&zip_path, &[(bin, b"new-reach-v2")]);
+
+    let mut stop_called = false;
+    let tx_err = execute_upgrade_transaction(
+        &install_dir,
+        &zip_path,
+        "v2.0.0",
+        true,
+        || {
+            stop_called = true;
+            Ok(())
+        },
+        |_| Ok(()),
+        |_| {},
+    )
+    .expect_err("must reject symlinked live target in PreSwap");
+
+    assert!(
+        matches!(tx_err, super::transaction::UpgradeTxError::PreSwap(_)),
+        "expected PreSwap error, got {tx_err:?}"
+    );
+    assert!(
+        !stop_called,
+        "PreSwap check must reject symlink before stopping services"
+    );
+    assert_eq!(
+        fs::read(&outside).expect("outside intact"),
+        b"protected-outside-binary"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_refuses_symlinked_live_binary_before_stopping_services() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let install_dir = tmp.path().join("install");
+    let bin = archive::primary_bin_rel();
+    fs::create_dir_all(&install_dir).expect("mkdir");
+    fs::write(install_dir.join(bin), b"v1-bin").expect("write v1");
+
+    let zip_v2 = tmp.path().join("v2.zip");
+    build_test_zip(&zip_v2, &[(bin, b"v2-bin")]);
+    execute_upgrade_transaction(
+        &install_dir,
+        &zip_v2,
+        "v2.0.0",
+        true,
+        || Ok(()),
+        |_| Ok(()),
+        |_| {},
+    )
+    .expect("upgrade to v2");
+
+    // Replace live binary with a symlink to an outside file before running rollback.
+    let outside = tmp.path().join("outside-bin");
+    fs::write(&outside, b"protected-outside").expect("write outside");
+    fs::remove_file(install_dir.join(bin)).expect("rm live");
+    std::os::unix::fs::symlink(&outside, install_dir.join(bin)).expect("symlink live");
+
+    let mut stop_called = false;
+    let Err(err) = super::transaction::execute_rollback_transaction(
+        &install_dir,
+        true,
+        |_| {
+            stop_called = true;
+            Ok(())
+        },
+        |_, _| Ok(()),
+    ) else {
+        panic!("rollback must reject symlinked live target");
+    };
+    assert!(
+        err.to_string().contains("non-regular or symlinked"),
+        "unexpected err: {err:#}"
+    );
+    assert!(
+        !stop_called,
+        "rollback must refuse symlinked live target BEFORE stopping services"
+    );
+    assert_eq!(fs::read(&outside).expect("outside"), b"protected-outside");
+}

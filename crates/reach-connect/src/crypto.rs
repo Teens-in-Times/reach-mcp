@@ -8,7 +8,7 @@ use base64::Engine as _;
 use ring::{
     digest, hmac,
     rand::{SecureRandom, SystemRandom},
-    signature::{ED25519, Ed25519KeyPair, UnparsedPublicKey},
+    signature::{ED25519, Ed25519KeyPair, KeyPair as _, UnparsedPublicKey},
 };
 use subtle::ConstantTimeEq;
 
@@ -161,9 +161,26 @@ pub fn hmac_sha256_verify(key: &[u8], msg: &[u8], tag: &[u8]) -> bool {
 }
 
 /// Parse a PKCS#8 Ed25519 signing keypair.
+///
+/// Prefers strict `Ed25519KeyPair::from_pkcs8` (PKCS#8 v2 with embedded public-key consistency
+/// verification), falling back to `Ed25519KeyPair::from_pkcs8_maybe_unchecked` ONLY when the
+/// input is a PKCS#8 v1 key without an embedded public key (`VersionNotSupported` /
+/// `PublicKeyIsMissing`), and validates the derived public key against small-order points.
 pub fn ed25519_keypair_from_pkcs8(pkcs8: &[u8]) -> Result<Ed25519KeyPair> {
-    Ed25519KeyPair::from_pkcs8_maybe_unchecked(pkcs8)
-        .map_err(|_| anyhow!("invalid PKCS#8 Ed25519 private key"))
+    let kp = match Ed25519KeyPair::from_pkcs8(pkcs8) {
+        Ok(pair) => pair,
+        Err(err) => {
+            let reason = err.to_string();
+            if reason == "VersionNotSupported" || reason == "PublicKeyIsMissing" {
+                Ed25519KeyPair::from_pkcs8_maybe_unchecked(pkcs8)
+                    .map_err(|_| anyhow!("invalid PKCS#8 v1 Ed25519 private key"))?
+            } else {
+                return Err(anyhow!("invalid PKCS#8 Ed25519 private key"));
+            }
+        }
+    };
+    let _ = ed25519_validate_public_key(kp.public_key().as_ref())?;
+    Ok(kp)
 }
 
 /// Sign `msg` using an Ed25519 keypair, returning the 64-byte signature.
@@ -259,7 +276,6 @@ pub fn build_relay_auth_transcript(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ring::signature::KeyPair as _;
 
     #[test]
     fn websocket_accept_matches_rfc6455_test_vector() {
@@ -299,6 +315,24 @@ mod tests {
         let sig = ed25519_sign(&kp, msg);
         assert!(ed25519_verify(kp.public_key().as_ref(), msg, &sig));
         assert!(!ed25519_verify(kp.public_key().as_ref(), b"tampered", &sig));
+
+        // Corrupting the embedded PKCS#8 v2 public key must be rejected immediately by `from_pkcs8`
+        // without falling back.
+        let mut tampered_v2 = pkcs8.as_ref().to_vec();
+        let last = tampered_v2.len() - 1;
+        tampered_v2[last] ^= 0x01;
+        assert!(ed25519_keypair_from_pkcs8(&tampered_v2).is_err());
+
+        // RFC 8410 §7 PKCS#8 v1 Ed25519 private key (OpenSSL style, no embedded public key):
+        // SEQUENCE (46) { INTEGER 0, SEQUENCE { OID 1.3.101.112 }, OCTET STRING (34) { OCTET STRING (32) seed } }
+        let mut pkcs8_v1 = vec![
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ];
+        pkcs8_v1.extend_from_slice(&[0x42u8; 32]);
+        let kp_v1 = ed25519_keypair_from_pkcs8(&pkcs8_v1).expect("PKCS#8 v1 fallback must succeed");
+        let sig_v1 = ed25519_sign(&kp_v1, msg);
+        assert!(ed25519_verify(kp_v1.public_key().as_ref(), msg, &sig_v1));
 
         for bad in ED25519_SMALL_ORDER_POINTS {
             assert!(ed25519_validate_public_key(bad).is_err());

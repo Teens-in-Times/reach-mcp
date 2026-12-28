@@ -11,6 +11,7 @@ mod logs_api;
 mod metrics;
 mod rate_limit;
 mod service_api;
+mod service_cmds;
 mod state_api;
 
 pub use auth::{login_url, prepare};

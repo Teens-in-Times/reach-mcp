@@ -19,7 +19,7 @@ use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    relay::server::auth::NodeRegistry,
+    relay::server::{auth::NodeRegistry, router::RelayRouter},
     sanitize::sanitize_tunnel_error,
     tls::{
         cert::{FileFingerprint, retry_delay_for_failure},
@@ -49,11 +49,14 @@ impl RelayTlsSource {
 /// Thread-safe, atomically swappable `NodeRegistry` wrapper.
 ///
 /// Each control handshake calls [`Self::snapshot`] once so concurrent reloads never
-/// disturb in-flight authentication.
+/// disturb in-flight authentication. When bound to a [`RelayRouter`] via [`Self::bind_router`],
+/// successful `nodes.json` reloads automatically prune idle slots for removed nodes while
+/// preserving monotonic epochs for all still-registered nodes.
 pub struct ReloadableRegistry {
     nodes_file: Option<PathBuf>,
     registry: RwLock<Arc<NodeRegistry>>,
     fingerprints: Mutex<Vec<FileFingerprint>>,
+    bound_router: RwLock<Option<RelayRouter>>,
 }
 
 impl ReloadableRegistry {
@@ -63,6 +66,7 @@ impl ReloadableRegistry {
             nodes_file: None,
             registry: RwLock::new(Arc::new(registry)),
             fingerprints: Mutex::new(Vec::new()),
+            bound_router: RwLock::new(None),
         }
     }
 
@@ -73,7 +77,13 @@ impl ReloadableRegistry {
             nodes_file: Some(nodes_file.to_path_buf()),
             registry: RwLock::new(Arc::new(registry)),
             fingerprints: Mutex::new(fps),
+            bound_router: RwLock::new(None),
         })
+    }
+
+    /// Bind a live `RelayRouter` so `reload_if_changed` reconciles unregistered idle slots.
+    pub fn bind_router(&self, router: RelayRouter) {
+        *self.bound_router.write().unwrap_or_else(|e| e.into_inner()) = Some(router);
     }
 
     /// Return a snapshot of the currently active `Arc<NodeRegistry>`.
@@ -82,6 +92,22 @@ impl ReloadableRegistry {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Prune unregistered idle slots from the bound `RelayRouter` while holding `self.registry`
+    /// shared read lock so a concurrent `reload_if_changed` swap cannot race a stale snapshot.
+    ///
+    /// Lock order: `self.registry (read)` -> `self.bound_router (read)` -> `router.slots (write)`.
+    pub fn prune_bound_router_idle(&self) {
+        let reg_guard = self.registry.read().unwrap_or_else(|e| e.into_inner());
+        let router_opt = self
+            .bound_router
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(router) = router_opt {
+            let _ = router.prune_unregistered_idle(reg_guard.registered_sni_set());
+        }
     }
 
     /// Check `nodes.json` and all referenced key files for SHA-256 or canonical-path changes.
@@ -97,8 +123,11 @@ impl ReloadableRegistry {
         if *fp_guard == loaded_fps {
             return Ok(false);
         }
+        let next_arc = Arc::new(next_reg);
         *fp_guard = loaded_fps;
-        *self.registry.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(next_reg);
+        *self.registry.write().unwrap_or_else(|e| e.into_inner()) = next_arc;
+        self.prune_bound_router_idle();
+        drop(fp_guard);
         Ok(true)
     }
 }

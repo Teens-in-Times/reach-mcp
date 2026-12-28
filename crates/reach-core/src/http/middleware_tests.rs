@@ -131,7 +131,13 @@ fn request_max_output_tokens_header_query_and_credential_cap() {
 
 #[test]
 fn valid_transfer_ticket_uses_auth_pool_and_survives_256_ip_invalid_flood() {
-    use axum::{Router, body::Body, extract::ConnectInfo, http::Request, routing::get};
+    use axum::{
+        Router,
+        body::Body,
+        extract::{ConnectInfo, Extension},
+        http::Request,
+        routing::get,
+    };
     use std::net::SocketAddr;
     use tower::ServiceExt;
 
@@ -139,19 +145,49 @@ fn valid_transfer_ticket_uses_auth_pool_and_survives_256_ip_invalid_flood() {
     let home = crate::ReachHome::new(tmp.path().to_path_buf());
     let mut config = crate::Config::for_home(&home, tmp.path().to_path_buf());
     config.advanced.requests_per_minute = 2;
-    let auth = Arc::new(CachedStore::new(tmp.path().join("creds.json")));
+    let creds_path = tmp.path().join("creds.json");
+    let mut store = crate::auth::Store::default();
+    let (cred_id, _) = store
+        .issue("dl-owner", "DownloadOwner", vec!["read".into()], Some(600))
+        .unwrap();
+    let (revoked_id, _) = store
+        .issue(
+            "revoked-owner",
+            "RevokedOwner",
+            vec!["read".into()],
+            Some(600),
+        )
+        .unwrap();
+    store.credentials.get_mut(&revoked_id).unwrap().revoked = true;
+    store.save(&creds_path).unwrap();
+
+    let auth = Arc::new(CachedStore::new(creds_path));
     let tickets = Arc::new(crate::transfer::TransferTicketStore::new());
     let valid_path = tmp.path().join("hello.txt");
     std::fs::write(&valid_path, b"hello").unwrap();
     let valid_ticket = tickets
-        .issue(valid_path, Some("cred_1234".to_string()), Some(60))
+        .issue(valid_path.clone(), Some(cred_id), Some(60))
         .unwrap()
         .0
         .ticket;
-    let guard = Guard::new(Arc::new(config), auth, tickets);
+    let revoked_ticket = tickets
+        .issue(valid_path, Some(revoked_id), Some(60))
+        .unwrap()
+        .0
+        .ticket;
+    let guard = Guard::new(Arc::new(config), auth, Arc::clone(&tickets));
 
     let app = Router::new()
-        .route("/transfer/{ticket}", get(|| async { StatusCode::OK }))
+        .route(
+            "/transfer/{ticket}",
+            get(
+                |Extension(rec): Extension<crate::transfer::TicketRecord>,
+                 Extension(_p): Extension<crate::auth::Principal>| async move {
+                    assert!(rec.ticket.starts_with("rt_"));
+                    StatusCode::OK
+                },
+            ),
+        )
         .layer(axum::middleware::from_fn_with_state(guard, authenticate));
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -203,7 +239,8 @@ fn valid_transfer_ticket_uses_auth_pool_and_survives_256_ip_invalid_flood() {
             .unwrap();
         assert!(retry_after >= 1);
 
-        // 257th IP presenting a VALID ticket still succeeds via the 4096-bucket auth pool.
+        // 257th IP presenting a VALID ticket still succeeds via the 4096-bucket auth pool
+        // and receives the injected TicketRecord + Principal extensions.
         let mut req_ok = Request::builder()
             .uri(format!("/transfer/{valid_ticket}"))
             .header(header::HOST, "127.0.0.1")
@@ -214,6 +251,20 @@ fn valid_transfer_ticket_uses_auth_pool_and_survives_256_ip_invalid_flood() {
             .insert(ConnectInfo(SocketAddr::new(ip_257, 1234)));
         let resp_ok = app.clone().oneshot(req_ok).await.unwrap();
         assert_eq!(resp_ok.status(), StatusCode::OK);
+
+        // Revoked credential ticket is rejected at middleware before reaching handler and purged.
+        let ip_known = IpAddr::V4(Ipv4Addr::new(192, 0, 0, 0));
+        let mut req_revoked = Request::builder()
+            .uri(format!("/transfer/{revoked_ticket}"))
+            .header(header::HOST, "127.0.0.1")
+            .body(Body::empty())
+            .unwrap();
+        req_revoked
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(ip_known, 1234)));
+        let resp_revoked = app.clone().oneshot(req_revoked).await.unwrap();
+        assert_eq!(resp_revoked.status(), StatusCode::UNAUTHORIZED);
+        assert!(tickets.get(&revoked_ticket).is_none());
     });
 }
 

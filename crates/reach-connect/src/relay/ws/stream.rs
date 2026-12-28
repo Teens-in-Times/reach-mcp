@@ -162,6 +162,7 @@ impl<S> WsStream<S> {
             return Err(invalid_data("invalid WebSocket control frame"));
         }
 
+        let mut refresh_keepalive = true;
         match hdr.opcode {
             OP_BINARY => {
                 if self.rd.in_fragmented_binary {
@@ -208,6 +209,12 @@ impl<S> WsStream<S> {
                 if payload.len() == 1 {
                     return Err(invalid_data("invalid 1-byte WebSocket close payload"));
                 }
+                if self.rd.in_fragmented_binary {
+                    return Err(invalid_data(
+                        "unexpected WebSocket close frame during fragmented binary message",
+                    ));
+                }
+                refresh_keepalive = false;
                 self.rd.eof = true;
                 if !self.close_sent {
                     self.close_sent = true;
@@ -217,8 +224,10 @@ impl<S> WsStream<S> {
             _ => return Err(invalid_data("unsupported WebSocket opcode")),
         }
 
-        // Only refresh keepalive once a complete, valid WebSocket frame is parsed.
-        self.keepalive.mark_alive();
+        // Only refresh keepalive on non-close frames so `OP_CLOSE` never masks a closing stream as alive.
+        if refresh_keepalive {
+            self.keepalive.mark_alive();
+        }
         self.rd.raw.advance(hdr.total_len);
         Ok(true)
     }
@@ -303,6 +312,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
                 Poll::Ready(Ok(())) => {
                     let filled = rbuf.filled();
                     if filled.is_empty() {
+                        if this.rd.in_fragmented_binary || !this.rd.raw.is_empty() {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "WebSocket transport EOF mid-frame or mid-fragment",
+                            )));
+                        }
                         this.rd.eof = true;
                         return Poll::Ready(Ok(()));
                     }

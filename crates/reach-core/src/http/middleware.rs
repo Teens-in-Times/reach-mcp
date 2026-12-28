@@ -271,15 +271,47 @@ pub(super) async fn authenticate(
             .unwrap_or("")
             .trim_end_matches('/');
         if let Some(rec) = guard.transfer_tickets.get(ticket) {
-            if let Some(cred_id) = rec.credential_id.as_deref()
-                && let Some(retry_after) = check_auth_rate_limit(&guard, cred_id)
-            {
+            let Some(cred_id) = rec.credential_id.as_deref() else {
+                return reject(
+                    StatusCode::UNAUTHORIZED,
+                    "Ticket has no credential binding",
+                    None,
+                );
+            };
+            let store = match guard.auth.load().await {
+                Ok(s) => s,
+                Err(_) => {
+                    return reject(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Credential store unavailable",
+                        None,
+                    );
+                }
+            };
+            let Some(principal) = store.refresh_principal(cred_id) else {
+                guard.transfer_tickets.revoke_credential(cred_id);
+                if let Some(retry_after) = check_unauth_rate_limit(&guard, ip) {
+                    return reject(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "Too many transfer requests",
+                        Some(retry_after),
+                    );
+                }
+                return reject(
+                    StatusCode::UNAUTHORIZED,
+                    "Issuing credential has been revoked",
+                    None,
+                );
+            };
+            if let Some(retry_after) = check_auth_rate_limit(&guard, cred_id) {
                 return reject(
                     StatusCode::TOO_MANY_REQUESTS,
                     "Too many transfer requests",
                     Some(retry_after),
                 );
             }
+            request.extensions_mut().insert(rec);
+            request.extensions_mut().insert(principal);
             return next.run(request).await;
         }
         if let Some(retry_after) = check_unauth_rate_limit(&guard, ip) {

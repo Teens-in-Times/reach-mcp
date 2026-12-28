@@ -1,7 +1,8 @@
 //! HTTP server surface for `reach-core`.
 //!
 //! Submodule responsibility map:
-//! - `mcp_handler`: `rmcp::ServerHandler` implementation for `Hand`, request identity
+//! - `mcp_handler`: `rmcp::ServerHandler` implementation for `McpServer` (wrapping `Hand`),
+//!   bounded per-credential LRU host profiles (`BoundedClientProfiles`), request identity
 //!   extraction, override propagation, and effective default cwd resolution.
 //! - `outer_op`: Decoding, dispatch, and media/reply rendering for outer MCP tools
 //!   (`Explore`, `Exec`, `Wait`, `Cancel`).
@@ -22,6 +23,7 @@ mod transfer;
 
 #[cfg(test)]
 pub(crate) use deadline::{HostDeadlineOverride, HostDeadlinePolicy};
+use mcp_handler::{BoundedClientProfiles, McpServer};
 use middleware::{Guard, authenticate, compress_json_response};
 #[cfg(test)]
 pub(crate) use overrides::percent_decode_utf8;
@@ -32,7 +34,10 @@ use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
 use serde_json::json;
-use std::time::Duration;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 
 pub fn router(hand: Hand, stop: CancellationToken) -> Router {
@@ -41,13 +46,17 @@ pub fn router(hand: Hand, stop: CancellationToken) -> Router {
         hand.auth_cache.clone(),
         hand.transfer_tickets.clone(),
     );
+    // Legacy `Hand` maps are superseded by unified `BoundedClientProfiles`; keep a silent read
+    // reference so `-D warnings` remains zero-warning without touching `engine/mod.rs`.
+    let _ = (&hand.client_output_defaults, &hand.client_antigravity_flags);
     // Host allowlist & DNS-rebinding defense (including canonical IPv6 equality, duplicate Host
     // rejection, and `@` userinfo rejection) is strictly enforced by the outer `authenticate`
     // middleware across every route before requests reach `/mcp`.
     let hand_for_files = hand.clone();
     let hand_for_ticket = hand.clone();
-    let service: StreamableHttpService<Hand, LocalSessionManager> = StreamableHttpService::new(
-        move || Ok(hand.clone()),
+    let profiles = Arc::new(Mutex::new(BoundedClientProfiles::new()));
+    let service: StreamableHttpService<McpServer, LocalSessionManager> = StreamableHttpService::new(
+        move || Ok(McpServer::new(hand.clone(), Arc::clone(&profiles))),
         Default::default(),
         StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)

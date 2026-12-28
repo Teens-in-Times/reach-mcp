@@ -7,7 +7,114 @@ use super::progress::spawn_progress_keepalive;
 use crate::{auth::Principal, catalog, engine::Hand};
 use rmcp::{ErrorData, RoleServer, ServerHandler, model::*, service::RequestContext};
 use serde_json::Value;
-use std::{borrow::Cow, sync::Arc, time::Instant};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+
+pub(super) const MAX_CLIENT_PROFILES: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ClientProfile {
+    pub(super) max_output_tokens: Option<usize>,
+    pub(super) is_antigravity: bool,
+}
+
+struct ProfileSlot {
+    profile: ClientProfile,
+    seq: u64,
+}
+
+/// Bounded per-credential LRU cache (`capacity = 256`) unifying `client_output_defaults`
+/// and `client_antigravity_flags`. Evicts only the least-recently-used `credential_id` when full
+/// instead of `map.clear()`, preserving active Antigravity host-deadline and token-cap profiles.
+pub(super) struct BoundedClientProfiles {
+    capacity: usize,
+    next_seq: u64,
+    entries: HashMap<String, ProfileSlot>,
+    lru_order: BTreeMap<u64, String>,
+}
+
+impl BoundedClientProfiles {
+    pub(super) fn new() -> Self {
+        Self::with_capacity(MAX_CLIENT_PROFILES)
+    }
+
+    pub(super) fn with_capacity(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            capacity: cap,
+            next_seq: 0,
+            entries: HashMap::with_capacity(cap),
+            lru_order: BTreeMap::new(),
+        }
+    }
+
+    fn bump_seq(&mut self) -> u64 {
+        if self.next_seq == u64::MAX {
+            let ordered_ids: Vec<String> = self.lru_order.values().cloned().collect();
+            self.lru_order.clear();
+            let mut next = 0u64;
+            for id in ordered_ids {
+                if let Some(slot) = self.entries.get_mut(&id) {
+                    slot.seq = next;
+                    self.lru_order.insert(next, id);
+                    next += 1;
+                }
+            }
+            self.next_seq = next;
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        seq
+    }
+
+    pub(super) fn upsert(&mut self, credential_id: String, profile: ClientProfile) {
+        let seq = self.bump_seq();
+        if let Some(existing) = self.entries.get_mut(&credential_id) {
+            self.lru_order.remove(&existing.seq);
+            existing.profile = profile;
+            existing.seq = seq;
+            self.lru_order.insert(seq, credential_id);
+            return;
+        }
+        if self.entries.len() >= self.capacity
+            && let Some((_, oldest_id)) = self.lru_order.pop_first()
+        {
+            self.entries.remove(&oldest_id);
+        }
+        self.lru_order.insert(seq, credential_id.clone());
+        self.entries
+            .insert(credential_id, ProfileSlot { profile, seq });
+    }
+
+    pub(super) fn get_and_touch(&mut self, credential_id: &str) -> Option<ClientProfile> {
+        let old_seq = self.entries.get(credential_id)?.seq;
+        let seq = self.bump_seq();
+        let slot = self.entries.get_mut(credential_id)?;
+        self.lru_order.remove(&old_seq);
+        slot.seq = seq;
+        self.lru_order.insert(seq, credential_id.to_owned());
+        Some(slot.profile)
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct McpServer {
+    hand: Hand,
+    client_profiles: Arc<Mutex<BoundedClientProfiles>>,
+}
+
+impl McpServer {
+    pub(super) fn new(hand: Hand, client_profiles: Arc<Mutex<BoundedClientProfiles>>) -> Self {
+        Self {
+            hand,
+            client_profiles,
+        }
+    }
+}
 
 fn principal(ctx: &RequestContext<RoleServer>) -> Result<Principal, ErrorData> {
     let parts = ctx
@@ -88,7 +195,7 @@ async fn resolve_effective_default_cwd(
     .map_err(|_| ErrorData::internal_error("Failed to resolve default working directory", None))
 }
 
-impl ServerHandler for Hand {
+impl ServerHandler for McpServer {
     fn get_info(&self) -> ServerConfig {
         let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("reach", env!("CARGO_PKG_VERSION")));
@@ -118,39 +225,34 @@ impl ServerHandler for Hand {
             request.client_info.title.as_deref(),
         );
         {
-            let mut map = self
-                .client_output_defaults
+            let mut profiles = self
+                .client_profiles
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if map.len() >= 256 && !map.contains_key(&p.credential_id) {
-                map.clear();
-            }
-            map.insert(p.credential_id.clone(), client_cap);
-        }
-        {
-            let mut agy_map = self
-                .client_antigravity_flags
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if agy_map.len() >= 256 && !agy_map.contains_key(&p.credential_id) {
-                agy_map.clear();
-            }
-            agy_map.insert(p.credential_id.clone(), is_agy);
+            profiles.upsert(
+                p.credential_id.clone(),
+                ClientProfile {
+                    max_output_tokens: client_cap,
+                    is_antigravity: is_agy,
+                },
+            );
         }
         let mut info = self.negotiate_initialize(&request)?;
-        let default_cwd = resolve_effective_default_cwd(self, &p).await?;
+        let default_cwd = resolve_effective_default_cwd(&self.hand, &p).await?;
         let mode = self
+            .hand
             .config
             .resolve_prompt_mode(request_prompt_mode(&ctx), p.prompt_mode);
         let surface = self
+            .hand
             .config
             .resolve_tool_surface(request_tool_surface(&ctx), p.tool_surface);
-        let host_label =
-            (mode == crate::config::PromptMode::Remote).then(|| self.config.effective_host_label());
+        let host_label = (mode == crate::config::PromptMode::Remote)
+            .then(|| self.hand.config.effective_host_label());
         info.instructions = Some(catalog::guide_with_mode_and_surface(
             &p,
             default_cwd.as_deref().unwrap_or(std::path::Path::new("")),
-            self.config.shell,
+            self.hand.config.shell,
             mode,
             host_label.as_deref(),
             surface,
@@ -163,15 +265,17 @@ impl ServerHandler for Hand {
         ctx: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         let p = principal(&ctx)?;
-        let default_cwd = resolve_effective_default_cwd(self, &p).await?;
+        let default_cwd = resolve_effective_default_cwd(&self.hand, &p).await?;
         let mode = self
+            .hand
             .config
             .resolve_prompt_mode(request_prompt_mode(&ctx), p.prompt_mode);
         let surface = self
+            .hand
             .config
             .resolve_tool_surface(request_tool_surface(&ctx), p.tool_surface);
-        let host_label =
-            (mode == crate::config::PromptMode::Remote).then(|| self.config.effective_host_label());
+        let host_label = (mode == crate::config::PromptMode::Remote)
+            .then(|| self.hand.config.effective_host_label());
         // `rmcp` already defines `ListToolsResult.ttl_ms`, `cache_scope`, and
         // `ProtocolVersion::V_2026_07_28`, but we intentionally leave `ttl_ms` / `cache_scope`
         // as `None` until Reach advertises `ProtocolVersion::V_2026_07_28`.
@@ -179,7 +283,7 @@ impl ServerHandler for Hand {
             tools: catalog::exposed_with_env_mode_and_surface(
                 &p,
                 default_cwd.as_deref(),
-                self.config.shell,
+                self.hand.config.shell,
                 mode,
                 host_label.as_deref(),
                 surface,
@@ -202,26 +306,28 @@ impl ServerHandler for Hand {
             .peer
             .peer_info()
             .is_none_or(|pi| pi.client_info == Implementation::default());
-        if peer_is_default {
-            let map = self
-                .client_output_defaults
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(&cap) = map.get(&p.credential_id) {
-                p.client_default_max_output_tokens = cap;
-            }
-        }
         let is_antigravity = if !peer_is_default {
+            // Touch LRU entry for active stateful session so new credential churn cannot evict it.
+            let _ = self
+                .client_profiles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_and_touch(&p.credential_id);
             ctx.peer.peer_info().is_some_and(|pi| {
                 is_antigravity_client(&pi.client_info.name, pi.client_info.title.as_deref())
             })
         } else {
-            self.client_antigravity_flags
+            let cached = self
+                .client_profiles
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get(&p.credential_id)
-                .copied()
-                .unwrap_or(false)
+                .get_and_touch(&p.credential_id);
+            if let Some(profile) = cached {
+                p.client_default_max_output_tokens = profile.max_output_tokens;
+                profile.is_antigravity
+            } else {
+                false
+            }
         };
         let host_deadline = if is_antigravity {
             #[cfg(test)]
@@ -243,6 +349,7 @@ impl ServerHandler for Hand {
         let name = request.name.to_string();
         let arguments = Value::Object(request.arguments.unwrap_or_default());
         let surface = self
+            .hand
             .config
             .resolve_tool_surface(request_tool_surface(&ctx), p.tool_surface);
         if !catalog::exposes_with_surface(&p, surface, &name) {
@@ -264,8 +371,8 @@ impl ServerHandler for Hand {
         let mut outer_err_code: Option<&'static str> = None;
         let outcome: crate::error::Result<(String, bool, Vec<ContentBlock>)> = async {
             if p.request_default_cwd.is_some() {
-                let base_policy = self.base_policy.clone();
-                let cfg = self.config.clone();
+                let base_policy = self.hand.base_policy.clone();
+                let cfg = self.hand.config.clone();
                 let p_check = p.clone();
                 tokio::task::spawn_blocking(move || {
                     base_policy.resolve_default_cwd(&cfg, &p_check)
@@ -279,8 +386,8 @@ impl ServerHandler for Hand {
                     )
                 })??;
             }
-            let outer_op = self.decode_outer_op(&p, surface, &name, arguments)?;
-            let terms_for_hint = self.terminals.clone();
+            let outer_op = self.hand.decode_outer_op(&p, surface, &name, arguments)?;
+            let terms_for_hint = self.hand.terminals.clone();
             let status_hint: Option<Arc<dyn Fn() -> Option<String> + Send + Sync>> =
                 Some(Arc::new(move || {
                     let active = terms_for_hint.active_count();
@@ -289,11 +396,12 @@ impl ServerHandler for Hand {
             let (progress_stop, progress_task) = spawn_progress_keepalive(
                 &ctx,
                 name.clone(),
-                self.audit.telemetry_arc(),
+                self.hand.audit.telemetry_arc(),
                 status_hint,
             );
             let _progress_guard = progress_stop.clone().drop_guard();
             let exec_outcome = self
+                .hand
                 .dispatch_outer_op(
                     &p,
                     outer_op,
@@ -322,8 +430,8 @@ impl ServerHandler for Hand {
                 (crate::format::failure(&error), true, Vec::new())
             }
         };
-        self.audit.try_record(&p, &name, started, !error);
-        self.audit.telemetry().record_outer_tool(
+        self.hand.audit.try_record(&p, &name, started, !error);
+        self.hand.audit.telemetry().record_outer_tool(
             &p.id,
             &name,
             !error,
@@ -336,5 +444,36 @@ impl ServerHandler for Hand {
         let mut result = CallToolResult::success(blocks);
         result.is_error = Some(error);
         Ok(result.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_client_profiles_evicts_only_lru_and_preserves_touched_entries() {
+        let mut lru = BoundedClientProfiles::with_capacity(3);
+        let agy = ClientProfile {
+            max_output_tokens: Some(2_200),
+            is_antigravity: true,
+        };
+        let other = ClientProfile {
+            max_output_tokens: None,
+            is_antigravity: false,
+        };
+        lru.upsert("cred-agy".into(), agy);
+        lru.upsert("cred-1".into(), other);
+        lru.upsert("cred-2".into(), other);
+
+        // Touch `cred-agy` so `cred-1` becomes the oldest entry.
+        assert_eq!(lru.get_and_touch("cred-agy"), Some(agy));
+
+        // Inserting `cred-3` evicts `cred-1` ONLY (never clears the whole map).
+        lru.upsert("cred-3".into(), other);
+        assert_eq!(lru.get_and_touch("cred-1"), None);
+        assert_eq!(lru.get_and_touch("cred-agy"), Some(agy));
+        assert_eq!(lru.get_and_touch("cred-2"), Some(other));
+        assert_eq!(lru.get_and_touch("cred-3"), Some(other));
     }
 }

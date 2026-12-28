@@ -2,7 +2,7 @@
 //! Uses `RwLock` so hot-path blind L4 SNI lookups execute concurrently with shared read locks.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 use tokio_util::sync::CancellationToken;
@@ -55,8 +55,16 @@ impl RelayRouter {
             .map_or(0, |slot| slot.epoch)
     }
 
+    /// Return the total number of tracked `sni_label` route slots (active or historical).
+    pub fn slot_count(&self) -> usize {
+        self.read_slots().len()
+    }
+
     /// Step 1 of atomic CAS registration: reserve `next_epoch` iff
     /// `stored_epoch == expected_current_epoch && next_epoch == expected_current_epoch + 1`.
+    ///
+    /// If `sni_label` has no existing slot yet, validates `expected_current_epoch == 0 && next_epoch == 1`
+    /// BEFORE inserting into the hash map so invalid/probing epoch attempts leave zero map residue.
     /// Cancels any previous active or pending tunnel immediately, BEFORE sending `AuthOk`.
     pub fn try_reserve_epoch(
         &self,
@@ -66,14 +74,19 @@ impl RelayRouter {
         stop: CancellationToken,
     ) -> Result<(), RouteConflict> {
         let mut guard = self.write_slots();
-        let slot = if let Some(existing) = guard.get_mut(sni_label) {
-            existing
-        } else {
-            guard.entry(sni_label.to_owned()).or_insert(RouteSlot {
-                epoch: 0,
-                active: None,
-                pending_stop: None,
-            })
+        let Some(slot) = guard.get_mut(sni_label) else {
+            if expected_current_epoch != 0 || next_epoch != 1 {
+                return Err(RouteConflict::EpochMismatch { current_epoch: 0 });
+            }
+            guard.insert(
+                sni_label.to_owned(),
+                RouteSlot {
+                    epoch: 1,
+                    active: None,
+                    pending_stop: Some(stop),
+                },
+            );
+            return Ok(());
         };
         let Some(required_next) = slot.epoch.checked_add(1) else {
             return Err(RouteConflict::EpochMismatch {
@@ -131,7 +144,8 @@ impl RelayRouter {
         Ok(())
     }
 
-    /// Remove the active or pending tunnel only if it still corresponds to `epoch`.
+    /// Remove the active or pending tunnel only if it still corresponds to `epoch`,
+    /// preserving the slot's monotonic `epoch` counter to prevent replay hijacking.
     pub fn remove_if_current(&self, sni_label: &str, epoch: u64) {
         let mut guard = self.write_slots();
         if let Some(slot) = guard.get_mut(sni_label)
@@ -140,6 +154,22 @@ impl RelayRouter {
             slot.active = None;
             slot.pending_stop = None;
         }
+    }
+
+    /// Reconcile route slots after a `nodes.json` hot-reload:
+    /// prunes ONLY historical idle slots (`active.is_none() && pending_stop.is_none()`) whose
+    /// `sni_label` is NO LONGER present in `registered_snis`.
+    ///
+    /// CRITICAL INVARIANT: Never removes slots for nodes that remain registered in `nodes.json`
+    /// (even when temporarily disconnected/idle), preserving their strictly monotonic `epoch`
+    /// across reconnects to prevent replay hijacking.
+    pub fn prune_unregistered_idle(&self, registered_snis: &HashSet<String>) -> usize {
+        let mut guard = self.write_slots();
+        let before = guard.len();
+        guard.retain(|sni, slot| {
+            registered_snis.contains(sni) || slot.active.is_some() || slot.pending_stop.is_some()
+        });
+        before.saturating_sub(guard.len())
     }
 
     /// Lookup the active tunnel handle for a business SNI using a shared read lock.
