@@ -24,7 +24,7 @@ struct SlicedLines {
     eof: bool,
 }
 
-fn compute_line_offsets_and_endings(
+pub(super) fn compute_line_offsets_and_endings(
     body_text: &str,
     raw_non_empty: bool,
 ) -> (LineEndings, usize, Vec<u32>) {

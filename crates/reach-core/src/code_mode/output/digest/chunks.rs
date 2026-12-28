@@ -4,8 +4,8 @@
 
 use super::super::floor_char_boundary;
 use super::profile::{
-    LineSpan, SIG_ATX, SIG_CODE_SYM, SIG_IN_FENCE, is_horizontal_rule, looks_like_code_symbol,
-    parse_atx_heading,
+    LineSpan, SIG_ATX, SIG_CODE_SYM, SIG_COMMENT, SIG_IN_FENCE, is_horizontal_rule,
+    looks_like_code_symbol, parse_atx_heading,
 };
 use super::{Chunk, DocKind};
 
@@ -289,6 +289,9 @@ fn build_markdown_chunks(text: &str, lines: &[LineSpan], signals: &[u8]) -> Vec<
 }
 
 fn build_diff_chunks(text: &str, lines: &[LineSpan], signals: &[u8]) -> Vec<Chunk> {
+    let has_diff_git = lines
+        .iter()
+        .any(|sp| sp.as_str(text).starts_with("diff --git "));
     let mut anchors: Vec<(usize, u8, String)> = Vec::new();
     for (idx, span) in lines.iter().enumerate() {
         let line = span.as_str(text);
@@ -300,11 +303,17 @@ fn build_diff_chunks(text: &str, lines: &[LineSpan], signals: &[u8]) -> Vec<Chun
                 .unwrap_or(rest)
                 .to_owned();
             anchors.push((idx, 1, file_label));
-        } else if anchors.is_empty()
-            && let Some(rest) = line.strip_prefix("+++ ")
-        {
+        } else if !has_diff_git && let Some(rest) = line.strip_prefix("+++ ") {
             let file_label = rest.strip_prefix("b/").unwrap_or(rest).trim().to_owned();
-            anchors.push((idx, 1, file_label));
+            let start_idx = if idx > 0
+                && lines[idx - 1].as_str(text).starts_with("--- ")
+                && anchors.last().is_none_or(|&(prev, _, _)| prev < idx - 1)
+            {
+                idx - 1
+            } else {
+                idx
+            };
+            anchors.push((start_idx, 1, file_label));
         } else if line.starts_with("@@ -")
             && let Some(end_at) = line[3..].find("@@")
         {
@@ -316,7 +325,21 @@ fn build_diff_chunks(text: &str, lines: &[LineSpan], signals: &[u8]) -> Vec<Chun
         return build_paragraph_chunks(text, lines, signals);
     }
 
-    let mut chunks = Vec::with_capacity(anchors.len());
+    let mut chunks = Vec::with_capacity(anchors.len() + 1);
+    if anchors[0].0 > 0 {
+        chunks.push(make_chunk(
+            text,
+            lines,
+            signals,
+            0,
+            anchors[0].0 - 1,
+            0,
+            String::new(),
+            "(diff header)".to_owned(),
+            false,
+            false,
+        ));
+    }
     let mut cur_file = String::new();
     for (pos, &(start_idx, lvl, ref label)) in anchors.iter().enumerate() {
         let end_idx = anchors
@@ -363,7 +386,7 @@ fn compact_code_heading(line: &str) -> String {
 fn build_code_chunks(text: &str, lines: &[LineSpan], signals: &[u8]) -> Vec<Chunk> {
     let mut sym_lines: Vec<(usize, String)> = Vec::new();
     for (idx, span) in lines.iter().enumerate() {
-        if signals[idx] & SIG_IN_FENCE == 0 {
+        if signals[idx] & (SIG_IN_FENCE | SIG_COMMENT) == 0 {
             let line = span.as_str(text);
             if looks_like_code_symbol(line).is_some() {
                 sym_lines.push((idx, compact_code_heading(line)));
@@ -455,8 +478,22 @@ fn build_paragraph_chunks(text: &str, lines: &[LineSpan], signals: &[u8]) -> Vec
     chunks
 }
 
-fn split_long_single_line_chunk(text: &str, chunk: &Chunk, out: &mut Vec<Chunk>) {
+fn split_long_single_line_chunk(
+    text: &str,
+    lines: &[LineSpan],
+    chunk: &Chunk,
+    out: &mut Vec<Chunk>,
+) {
     let slice = &text[chunk.byte_start..chunk.byte_end];
+    let start_0 = chunk
+        .start_line
+        .saturating_sub(1)
+        .min(lines.len().saturating_sub(1));
+    let end_0 = chunk
+        .end_line
+        .saturating_sub(1)
+        .min(lines.len().saturating_sub(1))
+        .max(start_0);
     let mut rel = 0usize;
     while rel < slice.len() {
         let rem = slice.len() - rel;
@@ -472,6 +509,17 @@ fn split_long_single_line_chunk(text: &str, chunk: &Chunk, out: &mut Vec<Chunk>)
         };
         let bs = chunk.byte_start + rel;
         let be = bs + take;
+        // Resolve exact 1-based line bounds so 2-line chunks (e.g. "```js\n<4KB>") stay
+        // monotonic in `CachedStructure::applies_to` and preserve enclosing fence context on L2.
+        let (sl, el) = if start_0 == end_0 {
+            (chunk.start_line, chunk.end_line)
+        } else if be <= lines[start_0].byte_end {
+            (start_0 + 1, start_0 + 1)
+        } else if bs >= lines[end_0].byte_start {
+            (end_0 + 1, end_0 + 1)
+        } else {
+            (start_0 + 1, end_0 + 1)
+        };
         let snippet = slice[rel..rel + take].trim();
         let prev_cut = floor_char_boundary(snippet, PREVIEW_MAX_BYTES.saturating_sub(3));
         let preview = if snippet.len() <= PREVIEW_MAX_BYTES {
@@ -480,8 +528,8 @@ fn split_long_single_line_chunk(text: &str, chunk: &Chunk, out: &mut Vec<Chunk>)
             format!("{}…", &snippet[..prev_cut])
         };
         out.push(Chunk {
-            start_line: chunk.start_line,
-            end_line: chunk.end_line,
+            start_line: sl,
+            end_line: el,
             level: chunk.level,
             heading: chunk.heading.clone(),
             breadcrumb: format!("{} [bytes {}..{}]", chunk.breadcrumb, bs, be),
@@ -509,7 +557,7 @@ pub(crate) fn split_for_bm25(
         let line_span = chunk.end_line.saturating_sub(chunk.start_line) + 1;
         let byte_span = chunk.byte_end.saturating_sub(chunk.byte_start);
         if line_span <= 2 && byte_span > LONG_SINGLE_LINE_SUBCHUNK_BYTES * 2 {
-            split_long_single_line_chunk(text, chunk, &mut out);
+            split_long_single_line_chunk(text, lines, chunk, &mut out);
             continue;
         }
         if line_span < BM25_SUBCHUNK_MAX_LINES {

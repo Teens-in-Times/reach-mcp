@@ -409,7 +409,7 @@ pub(crate) fn centered_snippet_with_bounds(
                 s += 3;
             }
         }
-        if q_low.len() >= 3 && contains_ascii_case_insensitive(l, q_low) {
+        if (q_low.len() >= 3 || terms.is_empty()) && contains_ascii_case_insensitive(l, q_low) {
             s += 5;
         }
         if s > 0 {
@@ -526,7 +526,7 @@ fn find_unicode_ci_byte_offset(haystack: &str, needle_lower: &str) -> Option<usi
 }
 
 fn find_best_byte_offset(sub: &str, terms: &[String], q_low: &str) -> usize {
-    if q_low.len() >= 3
+    if (q_low.len() >= 3 || terms.is_empty())
         && let Some(pos) = find_unicode_ci_byte_offset(sub, q_low)
     {
         return pos.min(sub.len());
@@ -771,6 +771,8 @@ pub(crate) fn bm25_query(text: &str, params: &Bm25QueryParams<'_>) -> Result<Str
     }
 
     let mut selected: Vec<SelectedHit> = Vec::with_capacity(page_slice.len());
+    let mut covered_indices: Vec<usize> = Vec::with_capacity(page_slice.len());
+    let mut consumed_ranks = 0usize;
     let mut used_bytes = 0usize;
     for &(c_idx, _score) in page_slice {
         let chunk = &profile.sub_chunks[c_idx];
@@ -787,6 +789,7 @@ pub(crate) fn bm25_query(text: &str, params: &Bm25QueryParams<'_>) -> Result<Str
             },
         );
         if snippet.is_empty() {
+            consumed_ranks += 1;
             continue;
         }
         // Skip duplicate line windows already covered by a higher-ranked hit on multi-line docs.
@@ -795,6 +798,8 @@ pub(crate) fn bm25_query(text: &str, params: &Bm25QueryParams<'_>) -> Result<Str
                 .iter()
                 .any(|h| s_ln >= h.start_line && e_ln <= h.end_line);
         if is_multi_line_dup {
+            covered_indices.push(c_idx);
+            consumed_ranks += 1;
             continue;
         }
         let hdr_est = chunk.breadcrumb.len() + 36;
@@ -803,6 +808,8 @@ pub(crate) fn bm25_query(text: &str, params: &Bm25QueryParams<'_>) -> Result<Str
             break;
         }
         used_bytes += cost;
+        covered_indices.push(c_idx);
+        consumed_ranks += 1;
         selected.push(SelectedHit {
             chunk_idx: c_idx,
             start_line: s_ln,
@@ -842,11 +849,10 @@ pub(crate) fn bm25_query(text: &str, params: &Bm25QueryParams<'_>) -> Result<Str
         out.push_str(&hit.snippet);
     }
 
-    // Append `Unshown: L... | ...` hint for remaining matched chunks outside `selected`.
-    let shown_indices: Vec<usize> = selected.iter().map(|s| s.chunk_idx).collect();
+    // Append `Unshown: L... | ...` hint for remaining matched chunks outside `covered_indices`.
     let mut unshown_parts: Vec<String> = Vec::new();
-    for &(c_idx, _) in scored.iter().skip(start_rank) {
-        if shown_indices.contains(&c_idx) {
+    for &(c_idx, _) in scored.iter().skip(start_rank + consumed_ranks) {
+        if covered_indices.contains(&c_idx) {
             continue;
         }
         let c = &profile.sub_chunks[c_idx];
@@ -863,10 +869,10 @@ pub(crate) fn bm25_query(text: &str, params: &Bm25QueryParams<'_>) -> Result<Str
         }
     }
     if !unshown_parts.is_empty() {
-        let next_off = start_rank + selected.len() + 1;
+        let next_off = start_rank + consumed_ranks + 1;
         let footer = format!(
             "\n\n[Unshown ({} more matches, next_offset={next_off}): {}]",
-            total_matches.saturating_sub(start_rank + selected.len()),
+            total_matches.saturating_sub(start_rank + consumed_ranks),
             unshown_parts.join(" | ")
         );
         if out.len() + footer.len() <= effective_budget {

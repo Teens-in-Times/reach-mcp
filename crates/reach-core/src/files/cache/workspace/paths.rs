@@ -345,16 +345,19 @@ pub(super) fn read_uncached_two_stage(
     let Some(hit_eof) = read_into_vec(&mut f, &mut buf, probe_target) else {
         return SearchReadResult::SkipUnreadable;
     };
-    if memchr::memchr(0, &buf).is_some() {
-        return SearchReadResult::SkipBinary;
-    }
     let probe_check = if hit_eof {
         &buf[..]
     } else {
         crate::util::trim_incomplete_utf8_tail(&buf)
     };
-    if std::str::from_utf8(probe_check).is_err() {
-        return SearchReadResult::SkipUnreadable;
+    let probe_is_utf8 =
+        memchr::memchr(0, &buf).is_none() && std::str::from_utf8(probe_check).is_ok();
+    if !probe_is_utf8 && !crate::util::encoding::is_non_utf8_search_candidate(&buf) {
+        return if memchr::memchr(0, &buf).is_some() {
+            SearchReadResult::SkipBinary
+        } else {
+            SearchReadResult::SkipUnreadable
+        };
     }
     if hit_eof {
         return if (buf.len() as u64) <= max_file_bytes {
@@ -381,11 +384,15 @@ pub(super) fn read_uncached_two_stage(
     if (buf.len() as u64) > max_file_bytes {
         return SearchReadResult::SkipUnreadable;
     }
-    if memchr::memchr(0, &buf[probe_len..]).is_some() {
-        return SearchReadResult::SkipBinary;
-    }
-    if std::str::from_utf8(&buf).is_err() {
-        return SearchReadResult::SkipUnreadable;
+    if probe_is_utf8 {
+        if memchr::memchr(0, &buf[probe_len..]).is_some() {
+            return SearchReadResult::SkipBinary;
+        }
+        if std::str::from_utf8(&buf).is_err()
+            && !crate::util::encoding::is_non_utf8_search_candidate(&buf)
+        {
+            return SearchReadResult::SkipUnreadable;
+        }
     }
     SearchReadResult::Uncached(buf)
 }

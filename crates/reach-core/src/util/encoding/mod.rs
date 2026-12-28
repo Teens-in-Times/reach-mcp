@@ -399,35 +399,34 @@ pub fn decode_text_bytes_with_policy<'a>(
     }
 }
 
-fn decode_system_fallback_strict<'a>(bytes: &'a [u8]) -> Result<DecodedText<'a>, EncodingError> {
-    #[cfg(windows)]
-    {
-        let (console_cp, oem_cp, acp) = query_active_windows_codepages();
-        if let Some(primary) = detect_windows_codepage_encoding(console_cp, oem_cp, acp) {
-            if let Ok(decoded) = decode_codepage_strict(primary, bytes) {
-                return Ok(DecodedText {
-                    text: Cow::Owned(decoded),
-                    encoding: DetectedEncoding::new(SourceEncoding::Codepage(primary), false),
-                });
-            }
-            // GBK (936) active hosts often encounter GB18030 (54936) 4-byte extensions.
-            if primary == CodePageId::GBK
-                && let Ok(decoded) = decode_codepage_strict(CodePageId::GB18030, bytes)
-            {
-                return Ok(DecodedText {
-                    text: Cow::Owned(decoded),
-                    encoding: DetectedEncoding::new(
-                        SourceEncoding::Codepage(CodePageId::GB18030),
-                        false,
-                    ),
-                });
-            }
-            // When the host explicitly runs a CJK multi-byte codepage and the file failed that
-            // multi-byte decoder (e.g. truncated trailing lead byte), fail closed rather than
-            // misinterpreting broken CJK bytes as Windows-1252.
-            if matches!(primary.code(), 932 | 936 | 949 | 950 | 54936) {
-                return Err(EncodingError::UnsupportedOrInvalidBytes);
-            }
+fn decode_system_fallback_strict_with_host_cp<'a>(
+    bytes: &'a [u8],
+    host_cp: Option<CodePageId>,
+) -> Result<DecodedText<'a>, EncodingError> {
+    if let Some(primary) = host_cp {
+        if let Ok(decoded) = decode_codepage_strict(primary, bytes) {
+            return Ok(DecodedText {
+                text: Cow::Owned(decoded),
+                encoding: DetectedEncoding::new(SourceEncoding::Codepage(primary), false),
+            });
+        }
+        // GBK (936) active hosts often encounter GB18030 (54936) 4-byte extensions.
+        if primary == CodePageId::GBK
+            && let Ok(decoded) = decode_codepage_strict(CodePageId::GB18030, bytes)
+        {
+            return Ok(DecodedText {
+                text: Cow::Owned(decoded),
+                encoding: DetectedEncoding::new(
+                    SourceEncoding::Codepage(CodePageId::GB18030),
+                    false,
+                ),
+            });
+        }
+        // When the host explicitly runs a CJK multi-byte codepage and the file failed that
+        // multi-byte decoder (e.g. truncated trailing lead byte), fail closed rather than
+        // misinterpreting broken CJK bytes as Windows-1252.
+        if matches!(primary.code(), 932 | 936 | 949 | 950 | 54936) {
+            return Err(EncodingError::UnsupportedOrInvalidBytes);
         }
     }
 
@@ -441,6 +440,17 @@ fn decode_system_fallback_strict<'a>(bytes: &'a [u8]) -> Result<DecodedText<'a>,
         text: Cow::Owned(decoded),
         encoding: DetectedEncoding::new(SourceEncoding::Codepage(CodePageId::WINDOWS_1252), false),
     })
+}
+
+fn decode_system_fallback_strict<'a>(bytes: &'a [u8]) -> Result<DecodedText<'a>, EncodingError> {
+    #[cfg(windows)]
+    let host_cp = {
+        let (console_cp, oem_cp, acp) = query_active_windows_codepages();
+        detect_windows_codepage_encoding(console_cp, oem_cp, acp)
+    };
+    #[cfg(not(windows))]
+    let host_cp = None;
+    decode_system_fallback_strict_with_host_cp(bytes, host_cp)
 }
 
 /// Decode text bytes using the active environment/system fallback policy.
@@ -501,6 +511,20 @@ pub fn decode_text_bytes_for_search_with_policy<'a>(
     probe_non_utf8_candidate(bytes, first_err)?;
     if matches!(policy, FallbackEncodingPolicy::Disabled) {
         return Err(EncodingError::UnsupportedOrInvalidBytes);
+    }
+
+    if matches!(
+        policy,
+        FallbackEncodingPolicy::Explicit(SourceEncoding::Codepage(CodePageId::WINDOWS_1252))
+    ) && let Ok((s, _)) = decode_cp1252(bytes, false)
+    {
+        return Ok(DecodedText {
+            text: Cow::Owned(s),
+            encoding: DetectedEncoding::new(
+                SourceEncoding::Codepage(CodePageId::WINDOWS_1252),
+                true,
+            ),
+        });
     }
 
     #[cfg(windows)]
@@ -783,11 +807,8 @@ mod tests {
     #[test]
     fn cp1252_and_ibm866_roundtrip_and_reject_undefined_or_truncated_bytes() {
         let cp1252_sample = b"Price: \x80100 \x97 \x93caf\xe9\x94\r\n";
-        let (txt, enc) = verify_lossless_source_roundtrip_with_policy(
-            cp1252_sample,
-            FallbackEncodingPolicy::Unset,
-        )
-        .unwrap();
+        let d_cp = decode_system_fallback_strict_with_host_cp(cp1252_sample, None).unwrap();
+        let (txt, enc) = (d_cp.text.into_owned(), d_cp.encoding);
         assert_eq!(txt, "Price: €100 — “café”\r\n");
         assert_eq!(
             enc.source,
@@ -815,19 +836,18 @@ mod tests {
             );
         }
 
-        // Truncated UTF-8 multi-byte tail (`"中"` = E4 B8 AD truncated to E4 B8) fails closed!
+        // Truncated UTF-8 multi-byte tail (`"中"` = E4 B8 AD truncated to E4 B8) fails closed
+        // under Western/auto CP1252 fallback (host_cp = None)!
+        assert!(decode_system_fallback_strict_with_host_cp(b"hello \xe4\xb8", None).is_err());
+        // Mixed valid UTF-8 + corrupted byte fails closed under BOTH Western CP1252 and CJK GBK!
         assert!(
-            verify_lossless_source_roundtrip_with_policy(
-                b"hello \xe4\xb8",
-                FallbackEncodingPolicy::Unset
-            )
-            .is_err()
+            decode_system_fallback_strict_with_host_cp(b"valid \xe4\xb8\xad broken \xff", None)
+                .is_err()
         );
-        // Mixed valid UTF-8 + corrupted byte fails closed!
         assert!(
-            verify_lossless_source_roundtrip_with_policy(
+            decode_system_fallback_strict_with_host_cp(
                 b"valid \xe4\xb8\xad broken \xff",
-                FallbackEncodingPolicy::Unset
+                Some(CodePageId::GBK)
             )
             .is_err()
         );

@@ -585,32 +585,60 @@ impl WorkspaceCache {
             }
         };
 
-        if has_binary_nul_excluding_utf16_bom(&buf) {
-            if links == 1
-                && let Some((wid, c_epoch)) = resolve_watch_tag()
-            {
-                shard.upsert_guarded(
-                    pre_inv_seq,
-                    UpsertSpec {
-                        key: &key,
-                        stamp,
-                        watcher_id: wid,
-                        content_epoch: c_epoch,
-                        is_binary: true,
-                        bytes: None,
-                    },
-                );
-            }
-            return SearchReadResult::SkipBinary;
-        }
-
         let probe_utf8 = if hit_eof {
             &buf[..]
         } else {
             crate::util::trim_incomplete_utf8_tail(&buf)
         };
-        if std::str::from_utf8(probe_utf8).is_err() {
-            return SearchReadResult::SkipUnreadable;
+        let probe_is_utf8 =
+            memchr::memchr(0, &buf).is_none() && std::str::from_utf8(probe_utf8).is_ok();
+
+        if !probe_is_utf8 {
+            if !crate::util::encoding::is_non_utf8_search_candidate(&buf) {
+                if has_binary_nul_excluding_utf16_bom(&buf) {
+                    if links == 1
+                        && let Some((wid, c_epoch)) = resolve_watch_tag()
+                    {
+                        shard.upsert_guarded(
+                            pre_inv_seq,
+                            UpsertSpec {
+                                key: &key,
+                                stamp,
+                                watcher_id: wid,
+                                content_epoch: c_epoch,
+                                is_binary: true,
+                                bytes: None,
+                            },
+                        );
+                    }
+                    return SearchReadResult::SkipBinary;
+                }
+                return SearchReadResult::SkipUnreadable;
+            }
+            // Non-UTF-8 text candidate (UTF-16LE/BE, CP1252, GBK, Shift-JIS, etc.): read the
+            // remaining bytes uncached so `grep`'s fallback decoder can scan it without polluting
+            // the UTF-8-only `ContentShard` or negative-caching it as binary.
+            if !hit_eof {
+                let full_target = (stamp.size as usize)
+                    .saturating_add(1)
+                    .min(max_file_bytes as usize + 1);
+                if read_into_vec(&mut file, &mut buf, full_target).is_none() {
+                    return SearchReadResult::SkipUnreadable;
+                }
+                if buf.len() == full_target
+                    && file
+                        .take((max_file_bytes + 1).saturating_sub(buf.len() as u64))
+                        .read_to_end(&mut buf)
+                        .is_err()
+                {
+                    return SearchReadResult::SkipUnreadable;
+                }
+            }
+            if (buf.len() as u64) > max_file_bytes {
+                shard.invalidate_key(&key);
+                return SearchReadResult::SkipUnreadable;
+            }
+            return SearchReadResult::Uncached(buf);
         }
 
         if !hit_eof {
@@ -652,7 +680,11 @@ impl WorkspaceCache {
                 return SearchReadResult::SkipBinary;
             }
             if std::str::from_utf8(&buf).is_err() {
-                return SearchReadResult::SkipUnreadable;
+                return if crate::util::encoding::is_non_utf8_search_candidate(&buf) {
+                    SearchReadResult::Uncached(buf)
+                } else {
+                    SearchReadResult::SkipUnreadable
+                };
             }
         } else if (buf.len() as u64) > max_file_bytes {
             shard.invalidate_key(&key);

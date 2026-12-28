@@ -385,7 +385,7 @@ async fn w2d_wait_for_at_exit_handles_normal_exit_early_pipe_close_and_timeout()
     let mgr = Terminals::open(d.path()).unwrap();
 
     // Normal exit + output drain + early stdio close (> 150ms after stdio EOF!)
-    let py_early_close = "import os, sys, time\nsys.stdout.write('FINAL_OUT\\n')\nsys.stdout.flush()\nos.close(1)\nos.close(2)\ntime.sleep(0.28)\nsys.exit(17)\n";
+    let py_early_close = "import os, sys, time\nos.write(1, b'FINAL_OUT\\n')\nos.close(1)\nos.close(2)\ntime.sleep(0.28)\nsys.exit(17)\n";
     let rec = mgr
         .create(
             "alice",
@@ -464,37 +464,38 @@ async fn w2d_wait_for_regex_multiline_window_pre_send_cursor_ansi_and_invalid_sy
     let repl_py = r#"
 import sys, time
 
-sys.stdout.write("\x1b[32mREPL>\x1b[0m ")
-sys.stdout.flush()
+out = sys.stdout.buffer
+out.write(b"\x1b[32mREPL>\x1b[0m ")
+out.flush()
 
 for raw in sys.stdin:
     cmd = raw.strip()
     if cmd == "slow_cmd":
         time.sleep(0.22)
-        sys.stdout.write("VALUE=42\r\n\x1b[1;32mREPL>\x1b[0m ")
-        sys.stdout.flush()
+        out.write(b"VALUE=42\r\n\x1b[1;32mREPL>\x1b[0m ")
+        out.flush()
     elif cmd == "multiline_10k":
-        sys.stdout.write("BEGIN_BLOCK\r\n")
-        sys.stdout.flush()
+        out.write(b"BEGIN_BLOCK\r\n")
+        out.flush()
         time.sleep(0.05)
-        sys.stdout.write("x" * 10240 + "\r\nEND_BLOCK\r\n")
-        sys.stdout.flush()
+        out.write(b"x" * 10240 + b"\r\nEND_BLOCK\r\n")
+        out.flush()
     elif cmd == "prep_overlap":
-        sys.stdout.write("PREFIX_ab")
-        sys.stdout.flush()
+        out.write(b"PREFIX_ab")
+        out.flush()
     elif cmd == "finish_overlap":
         time.sleep(0.20)
-        sys.stdout.write("a_DONE\n")
-        sys.stdout.flush()
+        out.write(b"a_DONE\n")
+        out.flush()
     elif cmd == "midline_anchor":
-        sys.stdout.write("z" * 3000 + "ANCHOR_HIT")
-        sys.stdout.flush()
+        out.write(b"z" * 3000 + b"ANCHOR_HIT")
+        out.flush()
         time.sleep(0.18)
-        sys.stdout.write("\r\nANCHOR_HIT\r\n")
-        sys.stdout.flush()
+        out.write(b"\r\nANCHOR_HIT\r\n")
+        out.flush()
     elif cmd == "path_literal":
-        sys.stdout.write("shell=/bin/sh ready\n")
-        sys.stdout.flush()
+        out.write(b"shell=/bin/sh ready\n")
+        out.flush()
 "#;
     let rec = mgr
         .create(
@@ -936,22 +937,45 @@ import os, sys, time
 sys.stdout.write("READY_STALL\n")
 sys.stdout.flush()
 time.sleep(0.75)
-# Drain whatever entered the pipe buffer, then check if the next read blocks (pipe still open!)
-# vs returns b"" (EOF closed!).
-import select
+# Drain whatever entered the pipe buffer, then check if the pipe is STILL OPEN (no EOF!)
+# vs closed (spurious EOF!). Use Win32 PeekNamedPipe on Windows and select.select on POSIX.
 drained = 0
-while True:
-    r, _, _ = select.select([0], [], [], 0.02)
-    if not r:
-        sys.stdout.write(f"NO_EOF_DRAINED={drained}\n")
-        sys.stdout.flush()
-        break
-    chunk = os.read(0, 65536)
-    if len(chunk) == 0:
-        sys.stdout.write(f"GOT_UNEXPECTED_EOF={drained}\n")
-        sys.stdout.flush()
-        break
-    drained += len(chunk)
+if os.name == "nt":
+    import ctypes, msvcrt
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    h = ctypes.c_void_p(msvcrt.get_osfhandle(0))
+    avail = ctypes.c_ulong(0)
+    while True:
+        ok = kernel32.PeekNamedPipe(h, None, 0, None, ctypes.byref(avail), None)
+        if not ok:
+            err = ctypes.get_last_error()
+            sys.stdout.write(f"GOT_UNEXPECTED_EOF={drained}_ERR={err}\n")
+            sys.stdout.flush()
+            break
+        if avail.value == 0:
+            sys.stdout.write(f"NO_EOF_DRAINED={drained}\n")
+            sys.stdout.flush()
+            break
+        chunk = os.read(0, min(avail.value, 65536))
+        if len(chunk) == 0:
+            sys.stdout.write(f"GOT_UNEXPECTED_EOF={drained}\n")
+            sys.stdout.flush()
+            break
+        drained += len(chunk)
+else:
+    import select
+    while True:
+        r, _, _ = select.select([0], [], [], 0.02)
+        if not r:
+            sys.stdout.write(f"NO_EOF_DRAINED={drained}\n")
+            sys.stdout.flush()
+            break
+        chunk = os.read(0, 65536)
+        if len(chunk) == 0:
+            sys.stdout.write(f"GOT_UNEXPECTED_EOF={drained}\n")
+            sys.stdout.flush()
+            break
+        drained += len(chunk)
 time.sleep(2)
 "#;
     let rec = mgr
@@ -1113,6 +1137,7 @@ time.sleep(2)
 
 #[tokio::test]
 async fn w2d_encoding_lossless_roundtrip_family_utf8_utf16_cp1252_and_rename() {
+    let _env_guard = ScopedFallbackEnvGuard::set("windows-1252");
     let d = tempfile::tempdir().unwrap();
     let hand = open_test_hand(d.path());
     let rw = make_principal(d.path(), "dev", &["*"]);
@@ -1190,6 +1215,19 @@ async fn w2d_encoding_lossless_roundtrip_family_utf8_utf16_cp1252_and_rename() {
     .unwrap();
     assert!(sha256_hex(&cjk_le_bytes).starts_with(r_cjk_le["sha256"].as_str().unwrap()));
     assert_eq!(r_cjk_le["text"], "漢字\n値=10");
+
+    // Multi-range read on UTF-16LE BOM (W2-C + W2-D integration)
+    let r_cjk_multi = call_tool(
+        &hand,
+        &rw,
+        "Read",
+        json!({ "path": "kanji_utf16le.txt:1,2" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r_cjk_multi["encoding"], "utf16_le_bom");
+    assert!(r_cjk_multi["text"].as_str().unwrap().contains("1: 漢字"));
+    assert!(r_cjk_multi["text"].as_str().unwrap().contains("2: 値=10"));
 
     // Edit omitting `expected_sha256` (verifies Read auto-seeded raw-byte OCC SHA-256!)
     call_tool(
@@ -1451,6 +1489,18 @@ async fn w2d_windows_native_gbk_cp936_and_shift_jis_cp932_lossless_roundtrip() {
         .is_err()
     );
 
+    // Verify Grep through WorkspaceCache finds Chinese text inside the real GBK (CP936) file
+    let gbk_grep = call_tool(&hand, &rw, "Grep", json!({ "pattern": "状态 = 新" }))
+        .await
+        .unwrap();
+    let gbk_matches = gbk_grep["matches"].as_array().expect("gbk grep matches");
+    assert!(
+        gbk_matches
+            .iter()
+            .any(|m| m["path"].as_str() == Some("legacy_gbk.txt")),
+        "WorkspaceCache + Grep must match real GBK file: {gbk_grep}"
+    );
+
     // Shift-JIS (CP932): "日本語 = 1\r\n" -> 日(93 FA) 本(96 7B) 語(8C EA)
     env_guard.update("shift_jis");
     let sjis_orig: &[u8] = b"\x93\xfa\x96\x7b\x8c\xea = 1\r\n";
@@ -1489,6 +1539,7 @@ async fn w2d_windows_native_gbk_cp936_and_shift_jis_cp932_lossless_roundtrip() {
 
 #[tokio::test]
 async fn w2d_encoding_negative_cases_fail_closed_and_write_only_scrubs_secrets() {
+    let _env_guard = ScopedFallbackEnvGuard::set("windows-1252");
     let d = tempfile::tempdir().unwrap();
     let hand = open_test_hand(d.path());
     let rw = make_principal(d.path(), "dev", &["*"]);
@@ -1514,10 +1565,11 @@ async fn w2d_encoding_negative_cases_fail_closed_and_write_only_scrubs_secrets()
         ("odd_utf16.txt", vec![0xFF, 0xFE, b'A', 0x00, b'B']),
         // 4. Unpaired high surrogate UTF-16LE BOM
         ("surrogate_utf16.txt", vec![0xFF, 0xFE, 0x00, 0xD8]),
-        // 5. Truncated multi-byte UTF-8 tail
+        // 5. Truncated multi-byte UTF-8 tail (`🍎` = F0 9F 8D 8E truncated to F0 9F 8D:
+        //    invalid in UTF-8, explicit/auto CP1252, GBK/GB18030, Shift-JIS, EUC-KR, and Big5!)
         (
             "truncated_utf8.txt",
-            [secret_marker.as_bytes(), b" \xe4\xb8"].concat(),
+            [secret_marker.as_bytes(), b" \xf0\x9f\x8d"].concat(),
         ),
         // 6. Mixed valid UTF-8 + undefined CP1252 byte `0x81`
         (
@@ -1624,6 +1676,7 @@ async fn w2d_encoding_negative_cases_fail_closed_and_write_only_scrubs_secrets()
 
 #[tokio::test]
 async fn w2d_grep_searches_non_utf8_files_skips_binary_and_flags_lossy_decode() {
+    let _env_guard = ScopedFallbackEnvGuard::set("windows-1252");
     let d = tempfile::tempdir().unwrap();
     let hand = open_test_hand(d.path());
     let rw = make_principal(d.path(), "dev", &["*"]);
@@ -2074,6 +2127,7 @@ sys.exit(0)
 
 #[tokio::test]
 async fn w2d_large_non_utf8_streaming_read_since_sha_staged_draft_and_grep_symbols() {
+    let env_guard = ScopedFallbackEnvGuard::set("windows-1252");
     let d = tempfile::tempdir().unwrap();
     let hand = open_test_hand(d.path());
     let rw = make_principal(d.path(), "dev", &["*"]);
@@ -2363,7 +2417,7 @@ async fn w2d_large_non_utf8_streaming_read_since_sha_staged_draft_and_grep_symbo
         let ibm_path = d.path().join("cyrillic_866.txt");
         fs::write(&ibm_path, ibm_orig).unwrap();
 
-        let env_guard = ScopedFallbackEnvGuard::set("ibm866");
+        env_guard.update("ibm866");
         let r_ibm = call_tool(&hand, &rw, "Read", json!({ "path": "cyrillic_866.txt" }))
             .await
             .unwrap();
@@ -2424,7 +2478,7 @@ async fn w2d_large_non_utf8_streaming_read_since_sha_staged_draft_and_grep_symbo
             .is_err(),
             "REACH_FALLBACK_ENCODING=utf-8 must reject non-UTF-8 CP1252 edits"
         );
-        drop(env_guard);
+        env_guard.update("windows-1252");
     }
 
     // ------------------------------------------------------------------------

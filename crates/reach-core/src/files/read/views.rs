@@ -10,7 +10,7 @@ use super::dispatch::{
 use super::formatter::{LineBufferFormatter, strip_line_ending};
 use super::media::{read_non_text_media_from_bytes, read_non_text_media_from_reader};
 use super::path_spec::{CacheCtx, FileSliceOpts, ReadBudgets, ReadOpts, validate_since_sha256};
-use super::snapshot_read::read_file_from_snapshot;
+use super::snapshot_read::{compute_line_offsets_and_endings, read_file_from_snapshot};
 use crate::{
     changes,
     error::{Code, Failure, Result},
@@ -694,6 +694,122 @@ fn stream_large_multi_ranges(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn slice_multi_ranges_from_decoded(
+    path: &Path,
+    canon_path: &Path,
+    raw_bytes: &[u8],
+    decoded: crate::util::encoding::DecodedText<'_>,
+    ranges: &[(usize, usize)],
+    raw: bool,
+    line_limit: usize,
+    cache_ctx: CacheCtx<'_>,
+    budget: &mut usize,
+) -> Result<ReadEntry> {
+    let sha256 = crate::util::hash(raw_bytes);
+    if let Some(c) = cache_ctx.cache {
+        c.record_observed_sha256_canonical(cache_ctx.owner, canon_path, &sha256);
+    }
+    let wire_encoding = Encoding::from_detected(decoded.encoding);
+    let body_text = decoded.text.as_ref();
+    let (line_endings, total_lines, line_offsets) =
+        compute_line_offsets_and_endings(body_text, !raw_bytes.is_empty());
+
+    if ranges.is_empty() || total_lines == 0 || ranges[0].0 > total_lines {
+        return Ok(ReadEntry::Text(TextFile {
+            path: crate::util::clean_path(path),
+            sha256,
+            encoding: wire_encoding,
+            line_endings: line_endings.compact(),
+            total_lines,
+            text: String::new(),
+            next_offset: None,
+            long_lines_truncated: false,
+            truncated: false,
+            eof: true,
+            next_symbols: None,
+        }));
+    }
+
+    let cap_hint = body_text.len().min(*budget).min(64 * 1024);
+    let mut fmt = LineBufferFormatter::with_capacity(cap_hint, *budget, raw);
+    let mut last_emitted_line = 0usize;
+    let mut hit_cap = false;
+    let mut emitted_segments = 0usize;
+
+    for &(seg_start, seg_end) in ranges {
+        if seg_start > total_lines {
+            break;
+        }
+        if fmt.line_count() >= line_limit {
+            hit_cap = true;
+            break;
+        }
+        let clamped_end = seg_end.min(total_lines);
+        let mut pending_sep = (emitted_segments > 0).then_some((seg_start, clamped_end));
+        let mut seg_pushed = false;
+        if total_lines == 1 && body_text.is_empty() {
+            if !fmt.push_line_with_optional_sep(pending_sep.take(), 1, "") {
+                hit_cap = true;
+                break;
+            }
+            seg_pushed = true;
+            last_emitted_line = 1;
+        } else {
+            let start_byte = line_offsets
+                .get(seg_start - 1)
+                .copied()
+                .map(|v| v as usize)
+                .unwrap_or(body_text.len());
+            if start_byte < body_text.len() {
+                for (lineno, raw_line) in
+                    (seg_start..=clamped_end).zip(body_text[start_byte..].split_inclusive('\n'))
+                {
+                    if fmt.line_count() >= line_limit {
+                        hit_cap = true;
+                        break;
+                    }
+                    if !fmt.push_line_with_optional_sep(
+                        pending_sep.take(),
+                        lineno,
+                        strip_line_ending(raw_line),
+                    ) {
+                        hit_cap = true;
+                        break;
+                    }
+                    seg_pushed = true;
+                    last_emitted_line = lineno;
+                }
+            }
+        }
+        if seg_pushed {
+            emitted_segments += 1;
+        }
+        if hit_cap {
+            break;
+        }
+    }
+
+    let formatted = fmt.finish();
+    *budget = budget.saturating_sub(formatted.budget_used);
+    let next = last_emitted_line.saturating_add(1);
+    let has_more_after = last_emitted_line > 0 && next <= total_lines;
+
+    Ok(ReadEntry::Text(TextFile {
+        path: crate::util::clean_path(path),
+        sha256,
+        encoding: wire_encoding,
+        line_endings: line_endings.compact(),
+        total_lines,
+        text: formatted.text,
+        next_offset: has_more_after.then_some(next),
+        long_lines_truncated: formatted.long_lines_truncated,
+        truncated: formatted.budget_truncated || hit_cap || has_more_after,
+        eof: false,
+        next_symbols: None,
+    }))
+}
+
 /// Single-read multi-range file reader (`file.rs:1-20,80-120,200-220`) with full
 /// `SnapshotCache` OCC seeding (both `<= 1 MiB` cached snapshots and `> 1 MiB` streamed hashes).
 #[allow(clippy::too_many_arguments)]
@@ -744,10 +860,31 @@ pub(super) fn read_file_multi_range(
                     &mut budgets.image,
                 );
             }
-            if changes::text(&buf).is_err()
-                && let Some(entry) = read_non_text_media_from_bytes(path, &buf)
-            {
-                return Ok(entry);
+            if changes::text(&buf).is_err() {
+                let has_non_utf16_media = !buf.starts_with(b"\xFF\xFE")
+                    && !buf.starts_with(b"\xFE\xFF")
+                    && crate::media::sniff_magic(&buf).is_some();
+                if has_non_utf16_media
+                    && let Some(entry) = read_non_text_media_from_bytes(path, &buf)
+                {
+                    return Ok(entry);
+                }
+                if let Ok(decoded) = crate::util::encoding::decode_text_bytes(&buf) {
+                    return slice_multi_ranges_from_decoded(
+                        path,
+                        canon_path,
+                        &buf,
+                        decoded,
+                        ranges,
+                        opts.raw,
+                        line_limit,
+                        cache_ctx,
+                        &mut budgets.output,
+                    );
+                }
+                if let Some(entry) = read_non_text_media_from_bytes(path, &buf) {
+                    return Ok(entry);
+                }
             }
             let after_stamp = file.metadata().ok().and_then(|m| meta_stamp(&m));
             let stamp = verified_non_racy_stamp(read_start, before_stamp, after_stamp);

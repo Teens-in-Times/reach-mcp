@@ -605,3 +605,105 @@ fn build_log_55_45_split_quoted_csv_truncated_json_and_micro_budgets_never_panic
         "BuildLog digest leaked unclosed fence into footer:\n{log_out}"
     );
 }
+
+#[test]
+fn diff_preamble_plain_multifile_and_two_line_fence_satisfy_cached_structure_contract() {
+    // 1. `git show` diff with commit message preamble before `diff --git`
+    let git_show = "\
+commit deadbeef12345678
+Author: Builder <dev@example.com>
+
+    fix(cache): stabilize hardlink eviction token
+
+diff --git a/src/a.rs b/src/a.rs
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1,3 +1,4 @@
+ fn a() {}
++fn a_new() {}
+";
+    let show_prof = DocProfile::analyze(git_show, None, true);
+    assert_eq!(show_prof.kind, DocKind::Diff);
+    assert!(
+        CachedStructure::from_profile(&show_prof).applies_to(git_show),
+        "git show diff with preamble must pass CachedStructure::applies_to"
+    );
+    let header_hit = bm25_query(
+        git_show,
+        &Bm25QueryParams {
+            query: "hardlink eviction token",
+            offset: 1,
+            limit: Some(2),
+            context: 0,
+            max_bytes: 2048,
+        },
+    )
+    .expect("bm25 finds diff preamble");
+    assert!(
+        header_hit.contains("hardlink eviction token"),
+        "{header_hit}"
+    );
+
+    // 2. Multi-file plain `diff -u` (no `diff --git`) attributes second file's hunk properly
+    let plain_multi = "\
+--- a/one.rs
++++ b/one.rs
+@@ -1,2 +1,3 @@
+ fn one() {}
++fn one_b() {}
+--- a/two.rs
++++ b/two.rs
+@@ -10,2 +10,3 @@
+ fn two() {}
++fn two_unique_marker() {}
+";
+    let pm_prof = DocProfile::analyze(plain_multi, None, true);
+    assert_eq!(pm_prof.kind, DocKind::Diff);
+    assert!(CachedStructure::from_profile(&pm_prof).applies_to(plain_multi));
+    let two_hit = bm25_query(
+        plain_multi,
+        &Bm25QueryParams {
+            query: "two_unique_marker",
+            offset: 1,
+            limit: Some(1),
+            context: 0,
+            max_bytes: 2048,
+        },
+    )
+    .expect("bm25 finds second file");
+    assert!(
+        two_hit.contains("two.rs > @@ -10,2 +10,3 @@"),
+        "expected two.rs breadcrumb, got:\n{two_hit}"
+    );
+
+    // 3. 2-line fenced minified JS preserves CachedStructure monotonicity and wraps L2 in ```js
+    let two_line_fence = format!(
+        "```js\n{};function midLineMinifiedNeedle(){{return 9;}};{}",
+        "var x=1;".repeat(260),
+        "var y=2;".repeat(260)
+    );
+    let tf_prof = DocProfile::analyze(&two_line_fence, None, true);
+    assert!(
+        CachedStructure::from_profile(&tf_prof).applies_to(&two_line_fence),
+        "2-line minified fenced payload must satisfy CachedStructure::applies_to"
+    );
+    let tf_hit = bm25_query(
+        &two_line_fence,
+        &Bm25QueryParams {
+            query: "midLineMinifiedNeedle",
+            offset: 1,
+            limit: Some(1),
+            context: 0,
+            max_bytes: 1200,
+        },
+    )
+    .expect("2-line fence hit");
+    assert!(
+        tf_hit.contains("```js\n"),
+        "expected ```js wrapper:\n{tf_hit}"
+    );
+    assert!(tf_hit.contains("midLineMinifiedNeedle"), "{tf_hit}");
+    let mut ft = FenceTracker::new();
+    ft.feed_str(&tf_hit);
+    assert!(!ft.is_open(), "2-line fence left unclosed:\n{tf_hit}");
+}

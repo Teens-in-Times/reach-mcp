@@ -83,22 +83,18 @@ mod win_impl {
     use std::fs::File;
     use std::io;
     use std::os::windows::io::AsRawHandle;
-    use std::sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    };
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
     use windows_sys::Win32::{
         Foundation::{
-            CloseHandle, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, HANDLE, INVALID_HANDLE_VALUE,
-            WAIT_OBJECT_0, WAIT_TIMEOUT,
+            CloseHandle, ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, HANDLE, WAIT_OBJECT_0,
+            WAIT_TIMEOUT,
         },
         Storage::FileSystem::WriteFile,
         System::{
             IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
             Threading::{
-                CreateEventW, RegisterWaitForSingleObject, ResetEvent, SetEvent, UnregisterWaitEx,
-                WT_EXECUTEONLYONCE, WaitForMultipleObjects, WaitForSingleObject,
+                CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
             },
         },
     };
@@ -191,67 +187,8 @@ mod win_impl {
         }
     }
 
-    struct SyncCancelWatchdog {
-        wait_handle: HANDLE,
-        slot: Arc<Mutex<Option<usize>>>,
-    }
-
-    unsafe extern "system" fn sync_cancel_callback(ctx: *mut std::ffi::c_void, _timed_out: bool) {
-        // SAFETY: `ctx` is an `Arc::as_ptr` to `Mutex<Option<usize>>` kept alive until
-        // `UnregisterWaitEx(..., INVALID_HANDLE_VALUE)` returns in `SyncCancelWatchdog::drop`.
-        let slot = unsafe { &*(ctx as *const Mutex<Option<usize>>) };
-        if let Ok(guard) = slot.lock()
-            && let Some(raw) = *guard
-        {
-            unsafe {
-                let _ = CancelIoEx(raw as HANDLE, std::ptr::null());
-            }
-        }
-    }
-
-    impl SyncCancelWatchdog {
-        fn register(handle: HANDLE, wait_event: HANDLE, timeout_ms: u32) -> Option<Self> {
-            if wait_event.is_null() {
-                return None;
-            }
-            let slot = Arc::new(Mutex::new(Some(handle as usize)));
-            let mut wait_handle: HANDLE = std::ptr::null_mut();
-            let ctx = Arc::as_ptr(&slot) as *mut std::ffi::c_void;
-            // SAFETY: `wait_event` is a valid manual-reset event; `slot` outlives the registered
-            // wait because `Drop` calls `UnregisterWaitEx(..., INVALID_HANDLE_VALUE)`.
-            let ok = unsafe {
-                RegisterWaitForSingleObject(
-                    &mut wait_handle,
-                    wait_event,
-                    Some(sync_cancel_callback),
-                    ctx,
-                    timeout_ms,
-                    WT_EXECUTEONLYONCE,
-                )
-            };
-            if ok == 0 {
-                return None;
-            }
-            Some(Self { wait_handle, slot })
-        }
-    }
-
-    impl Drop for SyncCancelWatchdog {
-        fn drop(&mut self) {
-            if let Ok(mut g) = self.slot.lock() {
-                *g = None;
-            }
-            if !self.wait_handle.is_null() {
-                // SAFETY: `INVALID_HANDLE_VALUE` makes `UnregisterWaitEx` block until any
-                // in-flight callback execution finishes before `self.slot` is dropped.
-                unsafe {
-                    let _ = UnregisterWaitEx(self.wait_handle, INVALID_HANDLE_VALUE);
-                }
-            }
-        }
-    }
-
-    /// Write `data` in `8 KiB` chunks using Win32 overlapped I/O with a per-chunk stall timeout.
+    /// Write `data` in `8 KiB` chunks using Win32 overlapped I/O (`FILE_FLAG_OVERLAPPED` named
+    /// pipe handle) with a per-chunk stall timeout.
     fn write_all_handle_overlapped_timeout(
         handle: HANDLE,
         data: &[u8],
@@ -295,11 +232,8 @@ mod win_impl {
             let chunk = &data[written..chunk_end];
             let chunk_len = chunk.len() as u32;
             let stall_deadline = Instant::now() + stall_timeout;
-            let watchdog_ms =
-                u32::try_from(stall_timeout.as_millis().clamp(1, u128::from(u32::MAX - 1)))
-                    .unwrap_or(10_000);
 
-            // Declare `ov` before `drain_guard` and `watchdog` so both guards drop first.
+            // Declare `ov` before `drain_guard` so `drain_guard` drops first on unwind.
             let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
             ov.hEvent = io_event.raw();
             let mut drain_guard = PendingOverlappedDrainGuard {
@@ -307,23 +241,29 @@ mod win_impl {
                 ov: &mut ov,
                 armed: false,
             };
-            let mut immediate: u32 = 0;
-            let watchdog = SyncCancelWatchdog::register(handle, shutdown_event, watchdog_ms);
 
-            // SAFETY: `chunk` is valid for `chunk_len` bytes, `ov` lives on the stack with a valid
-            // manual-reset `ov.hEvent != NULL`, and `drain_guard` guarantees synchronous retirement.
-            let ok =
-                unsafe { WriteFile(handle, chunk.as_ptr(), chunk_len, &mut immediate, &mut ov) };
-            drop(watchdog);
+            // SAFETY: `handle` is an overlapped `FILE_FLAG_OVERLAPPED` named pipe handle;
+            // passing `lpNumberOfBytesWritten = NULL` avoids Win32 async stack-write races,
+            // `ov.hEvent != NULL` is a valid manual-reset event, and `drain_guard` guarantees
+            // synchronous retirement before `ov` or `chunk` leave scope.
+            let ok = unsafe {
+                WriteFile(
+                    handle,
+                    chunk.as_ptr(),
+                    chunk_len,
+                    std::ptr::null_mut(),
+                    &mut ov,
+                )
+            };
 
             if ok != 0 {
                 let mut transferred: u32 = 0;
                 // SAFETY: `WriteFile` completed synchronously; `bWait = 0` reads `ov.InternalHigh`.
                 let ok_res = unsafe { GetOverlappedResult(handle, &ov, &mut transferred, 0) };
                 let step = if ok_res != 0 {
-                    transferred as usize
+                    (transferred as usize).min(chunk.len())
                 } else {
-                    immediate as usize
+                    0
                 };
                 if step == 0 {
                     return Err(StdinWriteFailure {
