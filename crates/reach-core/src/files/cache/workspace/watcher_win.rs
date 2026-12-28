@@ -156,6 +156,7 @@ struct WatcherShared {
     root_key: String,
     case_sensitive: bool,
     dir_id: DirectoryId,
+    published: AtomicBool,
     active: AtomicBool,
     stop: AtomicBool,
     rearming: AtomicBool,
@@ -213,8 +214,8 @@ impl<'a> OverlappedIoGuard<'a> {
         }
         *self.ov = unsafe { mem::zeroed() };
         // Invariant: `ov.hEvent` is ALWAYS a valid manual-reset event handle, never NULL.
+        // For overlapped asynchronous `ReadDirectoryChangesW`, `lpBytesReturned` MUST be NULL.
         self.ov.hEvent = self.io_event;
-        let mut sync_bytes = 0u32;
         let ok = unsafe {
             ReadDirectoryChangesW(
                 self.dir,
@@ -222,7 +223,7 @@ impl<'a> OverlappedIoGuard<'a> {
                 (WATCHER_BUF_U32_LEN * mem::size_of::<u32>()) as u32,
                 1,
                 NOTIFY_FILTER,
-                &mut sync_bytes,
+                ptr::null_mut(),
                 &mut *self.ov,
                 None,
             )
@@ -294,7 +295,11 @@ impl Drop for WatcherExitGuard {
         self.shared.reset_epoch.fetch_add(1, Ordering::SeqCst);
         self.shared.mutation_seq.fetch_add(1, Ordering::SeqCst);
         self.shared.tree_epoch.fetch_add(1, Ordering::SeqCst);
-        if let Some(inner) = self.cache.upgrade() {
+        // Unpublished watchers (e.g. startup failures or lost duplicate races) never served
+        // cache entries or trees and must not evict live data or bump global tree epochs.
+        if self.shared.published.load(Ordering::Acquire)
+            && let Some(inner) = self.cache.upgrade()
+        {
             inner.purge_prefix_key(&self.shared.root_key);
             if !self.shared.case_sensitive {
                 let exact_root = normalize_path_key(&self.shared.root, true);
@@ -354,6 +359,7 @@ fn parse_and_apply_notifications(
     let mut offset = 0usize;
     let mut modified_keys: Vec<String> = Vec::new();
     let mut prefix_keys: Vec<String> = Vec::new();
+    let mut hardlink_file_ids: Vec<u128> = Vec::new();
     let mut structural_change = false;
 
     while offset.saturating_add(hdr_size) <= buf_bytes.len() && (offset & 3) == 0 {
@@ -401,15 +407,32 @@ fn parse_and_apply_notifications(
             FILE_ACTION_MODIFIED => {
                 if !is_benign_ntfs_dir_mtime_flush(&abs_path) {
                     push_keys_for_path(&mut modified_keys, &abs_path, shared.case_sensitive);
+                    if let Some((stamp, links)) = stamp_and_links_from_path(&abs_path)
+                        && links > 1
+                        && stamp.file_id != 0
+                        && !hardlink_file_ids.contains(&stamp.file_id)
+                    {
+                        hardlink_file_ids.push(stamp.file_id);
+                    }
                     if super::is_ignore_control_path(&abs_path) {
                         structural_change = true;
                     }
                 }
             }
-            FILE_ACTION_ADDED
-            | FILE_ACTION_REMOVED
-            | FILE_ACTION_RENAMED_OLD_NAME
-            | FILE_ACTION_RENAMED_NEW_NAME => {
+            FILE_ACTION_ADDED | FILE_ACTION_RENAMED_NEW_NAME => {
+                structural_change = true;
+                push_keys_for_path(&mut prefix_keys, &abs_path, shared.case_sensitive);
+                // NTFS does not emit notifications for existing hard-link aliases when a new link
+                // is added or written through the new name; evict all cached aliases sharing `file_id`.
+                if let Some((stamp, links)) = stamp_and_links_from_path(&abs_path)
+                    && links > 1
+                    && stamp.file_id != 0
+                    && !hardlink_file_ids.contains(&stamp.file_id)
+                {
+                    hardlink_file_ids.push(stamp.file_id);
+                }
+            }
+            FILE_ACTION_REMOVED | FILE_ACTION_RENAMED_OLD_NAME => {
                 structural_change = true;
                 push_keys_for_path(&mut prefix_keys, &abs_path, shared.case_sensitive);
             }
@@ -453,6 +476,9 @@ fn parse_and_apply_notifications(
         }
         for pfx in &prefix_keys {
             inner.purge_prefix_key(pfx);
+        }
+        for &fid in &hardlink_file_ids {
+            inner.purge_file_id(fid);
         }
         if structural_change {
             inner.trees.invalidate_overlapping(&shared.root_key);
@@ -565,6 +591,7 @@ impl DirWatcher {
             root_key,
             case_sensitive,
             dir_id,
+            published: AtomicBool::new(false),
             active: AtomicBool::new(true),
             stop: AtomicBool::new(false),
             rearming: AtomicBool::new(false),
@@ -721,6 +748,7 @@ impl Drop for DirWatcher {
 
 pub(crate) struct WatcherRegistry {
     next_id: AtomicU64,
+    start_lock: Mutex<()>,
     watchers: Mutex<VecDeque<Arc<DirWatcher>>>,
     cs_ancestors: RwLock<HashMap<PathBuf, bool>>,
 }
@@ -729,6 +757,7 @@ impl Default for WatcherRegistry {
     fn default() -> Self {
         Self {
             next_id: AtomicU64::new(1),
+            start_lock: Mutex::new(()),
             watchers: Mutex::new(VecDeque::new()),
             cs_ancestors: RwLock::new(HashMap::new()),
         }
@@ -743,6 +772,26 @@ impl WatcherRegistry {
             path.parent().unwrap_or(path)
         };
         has_case_sensitive_ancestor(dir, &self.cs_ancestors)
+    }
+
+    /// Zero-`is_dir()` case-sensitivity check for known regular file paths on the read hot path.
+    pub(crate) fn is_case_sensitive_file(&self, file_path: &Path) -> bool {
+        let dir = file_path.parent().unwrap_or(file_path);
+        has_case_sensitive_ancestor(dir, &self.cs_ancestors)
+    }
+
+    /// Synchronously bump `mutation_seq` (and `tree_epoch` on structural changes) for any active
+    /// watcher overlapping `path_key` so callers snapshotting epochs observe T3 mutations immediately.
+    pub(crate) fn bump_covering_epochs(&self, path_key: &str, structural: bool) {
+        let guard = lock_or_recover(&self.watchers);
+        for dw in guard.iter() {
+            if dw.is_active() && super::key_overlaps_invalidation(&dw.shared.root_key, path_key) {
+                dw.shared.mutation_seq.fetch_add(1, Ordering::SeqCst);
+                if structural {
+                    dw.shared.tree_epoch.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
     }
 
     /// Find an active watcher covering `path` (either exact root or an ancestor root).
@@ -782,6 +831,15 @@ impl WatcherRegistry {
             return Some(existing);
         }
 
+        // Serialize cold watcher startup so concurrent callers on the same root coalesce into
+        // one OS watcher thread instead of spawning and discarding N duplicate threads.
+        let _start_guard = lock_or_recover(&self.start_lock);
+        if let Some(existing) = self.find_covering(&root_key)
+            && existing.matches_root(&existing.shared.root)
+        {
+            return Some(existing);
+        }
+
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let started = DirWatcher::start(
             id,
@@ -808,10 +866,12 @@ impl WatcherRegistry {
                         evicted.push(old);
                     }
                 }
+                started.shared.published.store(true, Ordering::Release);
                 guard.push_back(Arc::clone(&started));
                 started
             }
         };
+        drop(_start_guard);
         for old in evicted {
             old.stop_and_join(STOP_JOIN_FAST_MS);
         }
@@ -859,6 +919,7 @@ mod tests {
             root_key,
             case_sensitive: false,
             dir_id: DirectoryId(1, 99),
+            published: AtomicBool::new(true),
             active: AtomicBool::new(true),
             stop: AtomicBool::new(false),
             rearming: AtomicBool::new(false),

@@ -196,33 +196,42 @@ fn probe_dir_case_sensitive_once(dir: &Path) -> bool {
 }
 
 /// Returns `true` if `dir` or any of its ancestors has NTFS per-directory case sensitivity enabled.
+/// Caches transitive results per directory so repeated lookups under an insensitive directory take
+/// one read-lock lookup and zero Win32 syscalls.
 pub(crate) fn has_case_sensitive_ancestor(
     dir: &Path,
     cs_ancestors: &RwLock<HashMap<PathBuf, bool>>,
 ) -> bool {
+    if dir.as_os_str().is_empty() {
+        return false;
+    }
+    if let Some(&cached) = rwlock_read_or_recover(cs_ancestors).get(dir) {
+        return cached;
+    }
+    let mut chain: Vec<&Path> = Vec::new();
+    let mut result = false;
     for anc in dir.ancestors() {
         if anc.as_os_str().is_empty() {
             break;
         }
         if let Some(&cached) = rwlock_read_or_recover(cs_ancestors).get(anc) {
-            if cached {
-                return true;
-            }
-            continue;
+            result = cached;
+            break;
         }
-        let is_cs = probe_dir_case_sensitive_once(anc);
-        {
-            let mut map = rwlock_write_or_recover(cs_ancestors);
-            if map.len() >= MAX_CS_ANCESTORS {
-                map.clear();
-            }
-            map.insert(anc.to_path_buf(), is_cs);
-        }
-        if is_cs {
-            return true;
+        chain.push(anc);
+        if probe_dir_case_sensitive_once(anc) {
+            result = true;
+            break;
         }
     }
-    false
+    let mut map = rwlock_write_or_recover(cs_ancestors);
+    if map.len() >= MAX_CS_ANCESTORS {
+        map.clear();
+    }
+    for anc in chain {
+        map.insert(anc.to_path_buf(), result);
+    }
+    result
 }
 
 pub(super) fn is_benign_ntfs_dir_mtime_flush(abs_path: &Path) -> bool {

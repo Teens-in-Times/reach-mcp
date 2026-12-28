@@ -273,6 +273,14 @@ impl WatcherRegistry {
     }
 
     #[inline]
+    pub(crate) fn is_case_sensitive_file(&self, _file_path: &Path) -> bool {
+        !cfg!(target_os = "macos")
+    }
+
+    #[inline]
+    pub(crate) fn bump_covering_epochs(&self, _path_key: &str, _structural: bool) {}
+
+    #[inline]
     pub(crate) fn find_covering(&self, _path_key: &str) -> Option<Arc<DirWatcher>> {
         None
     }

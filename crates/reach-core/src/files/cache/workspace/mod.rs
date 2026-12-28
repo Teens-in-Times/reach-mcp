@@ -123,6 +123,16 @@ impl WorkspaceInner {
             shard.invalidate_prefix(prefix);
         }
     }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn purge_file_id(&self, file_id: u128) {
+        if file_id == 0 {
+            return;
+        }
+        for shard in self.shards.iter() {
+            shard.invalidate_file_id(file_id);
+        }
+    }
 }
 
 /// Instance-scoped workspace directory-tree & 64 MiB 16-shard Saturating-CLOCK file cache.
@@ -484,8 +494,8 @@ impl WorkspaceCache {
         }
 
         // Honor NTFS per-subdirectory case sensitivity (`FILE_CS_FLAG_CASE_SENSITIVE_DIR`) even
-        // when the workspace root itself is case-insensitive (cached per parent dir in `cs_ancestors`).
-        let effective_cs = trust.case_sensitive || self.inner.watchers.is_case_sensitive(path);
+        // when the workspace root itself is case-insensitive (O(1) transitive parent lookup, 0 `is_dir` syscalls).
+        let effective_cs = trust.case_sensitive || self.inner.watchers.is_case_sensitive_file(path);
 
         // 1. Barrier-verified Windows zero-syscall fast path.
         if let Some(ref dw) = trust.verified_watcher {
@@ -672,19 +682,22 @@ impl WorkspaceCache {
     }
 
     /// Convenience wrapper probing a single file under `root` through `read_for_search`.
-    /// Returns `Ok(Some(bytes))` for text, `Ok(None)` for binary sentinel skip, and `Err(())`
+    /// Returns `Ok(Some(bytes))` for text, `Ok(None)` for binary sentinel skip, and `Err`
     /// for unreadable/oversized/non-UTF-8 files.
     pub fn read_file_under_root(
         &self,
         root: &Path,
         file: &Path,
-    ) -> std::result::Result<Option<Arc<Vec<u8>>>, ()> {
+    ) -> std::io::Result<Option<Arc<Vec<u8>>>> {
         let trust = self.prepare_search_root(root);
         match self.read_for_search(file, None, 4 * 1024 * 1024, 8 * 1024, &trust) {
             SearchReadResult::Text(b) => Ok(Some(b)),
             SearchReadResult::Uncached(b) => Ok(Some(Arc::new(b))),
             SearchReadResult::SkipBinary => Ok(None),
-            SearchReadResult::SkipUnreadable => Err(()),
+            SearchReadResult::SkipUnreadable => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unreadable, oversized, or non-UTF-8 file",
+            )),
         }
     }
 
@@ -703,6 +716,12 @@ impl WorkspaceCache {
             }
             let raw_k = normalize_path_key(path, cs);
             let canon_k = canonical_key_with_case(path, cs);
+            self.inner.watchers.bump_covering_epochs(&raw_k, structural);
+            if canon_k != raw_k {
+                self.inner
+                    .watchers
+                    .bump_covering_epochs(&canon_k, structural);
+            }
             self.inner.purge_exact_key(&raw_k);
             if canon_k != raw_k {
                 self.inner.purge_exact_key(&canon_k);
@@ -730,6 +749,10 @@ impl WorkspaceCache {
             }
             let raw_k = normalize_path_key(dir_or_path, cs);
             let canon_k = canonical_key_with_case(dir_or_path, cs);
+            self.inner.watchers.bump_covering_epochs(&raw_k, true);
+            if canon_k != raw_k {
+                self.inner.watchers.bump_covering_epochs(&canon_k, true);
+            }
             self.inner.purge_prefix_key(&raw_k);
             self.inner.trees.invalidate_overlapping(&raw_k);
             if canon_k != raw_k {

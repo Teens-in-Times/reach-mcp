@@ -461,6 +461,36 @@ impl ContentLru {
         removed_count
     }
 
+    pub(crate) fn remove_file_id(&mut self, file_id: u128) -> usize {
+        if file_id == 0 || self.map.is_empty() {
+            return 0;
+        }
+        let mut removed_count = 0usize;
+        let mut freed_budget = 0usize;
+        let mut freed_body = 0usize;
+        let mut freed_bin = 0usize;
+        self.map.retain(|_, entry| {
+            if entry.file_id == file_id {
+                removed_count += 1;
+                freed_budget = freed_budget.saturating_add(entry.budget_cost());
+                freed_body = freed_body.saturating_add(entry.body_bytes());
+                if entry.is_binary {
+                    freed_bin += 1;
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if removed_count > 0 {
+            self.total_budget_bytes = self.total_budget_bytes.saturating_sub(freed_budget);
+            self.total_body_bytes = self.total_body_bytes.saturating_sub(freed_body);
+            self.binary_count = self.binary_count.saturating_sub(freed_bin);
+            self.compact_if_needed();
+        }
+        removed_count
+    }
+
     pub(crate) fn clear(&mut self) {
         self.map.clear();
         self.order.clear();
@@ -641,6 +671,16 @@ impl ContentShard {
         self.invalidation_seq.fetch_add(1, Ordering::AcqRel);
         let mut guard = rwlock_write_or_recover(&self.lru);
         guard.remove_prefix(prefix);
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn invalidate_file_id(&self, file_id: u128) {
+        if file_id == 0 {
+            return;
+        }
+        self.invalidation_seq.fetch_add(1, Ordering::AcqRel);
+        let mut guard = rwlock_write_or_recover(&self.lru);
+        guard.remove_file_id(file_id);
     }
 
     pub(crate) fn clear(&self) {

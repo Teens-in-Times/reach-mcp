@@ -84,11 +84,20 @@ fn sorted_match_paths(val: &Value) -> Vec<String> {
     v
 }
 
-/// FNV-1a mixed hash matching `WorkspaceCache` shard routing so tests distribute evenly
-/// across all 16 shards regardless of random `tempdir()` prefixes.
+/// FNV-1a mixed hash matching `WorkspaceCache` shard routing (including stripping Windows
+/// `\\?\` / `\\?\UNC\` verbatim prefixes) so tests distribute evenly across all 16 shards
+/// regardless of random `tempdir()` prefixes.
 fn test_shard_of(path: &Path) -> usize {
     let key = if cfg!(windows) {
-        path.to_string_lossy().replace('/', "\\").to_lowercase()
+        let raw = path.to_string_lossy().replace('/', "\\");
+        let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}")
+        } else if let Some(s) = raw.strip_prefix(r"\\?\") {
+            s.to_owned()
+        } else {
+            raw
+        };
+        stripped.to_lowercase()
     } else {
         path.to_string_lossy().into_owned()
     };

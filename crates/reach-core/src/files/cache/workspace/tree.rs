@@ -341,13 +341,16 @@ impl TreeStore {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn invalidate_by_watcher(&self, watcher_id: u64) {
         let mut guard = rwlock_write_or_recover(&self.map);
-        guard.store_epoch = guard.store_epoch.wrapping_add(1);
         let to_remove: Vec<TreeKey> = guard
             .records
             .iter()
             .filter(|(_, rec)| rec.watcher_id == watcher_id)
             .map(|(k, _)| k.clone())
             .collect();
+        if to_remove.is_empty() {
+            return;
+        }
+        guard.store_epoch = guard.store_epoch.wrapping_add(1);
         for k in to_remove {
             guard.remove_key(&k);
         }

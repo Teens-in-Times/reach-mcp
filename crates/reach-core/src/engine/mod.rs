@@ -19,7 +19,6 @@ use crate::{
     results::Reply,
 };
 use std::{
-    convert::Infallible,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -29,7 +28,7 @@ use std::{
 use uuid::Uuid;
 
 /// Instance-scoped 64 MiB 16-shard Saturating-CLOCK workspace content & directory-tree cache.
-pub type WorkspaceCache = <file_ops::SnapshotCache as TryFrom<Infallible>>::Error;
+pub use file_ops::WorkspaceCache;
 
 #[derive(Clone)]
 pub struct Hand {

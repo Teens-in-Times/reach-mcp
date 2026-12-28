@@ -30,7 +30,6 @@ use persist::PersistCoordinator;
 use sharded::ShardedSnapshotStore;
 pub use snapshot::CachedSnapshot;
 use std::{
-    convert::Infallible,
     ops::{Deref, DerefMut},
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -92,14 +91,6 @@ impl SnapshotCache {
         crate::util::lock_reset_on_poison(&self.outlines)
             .workspace
             .clone()
-    }
-}
-
-impl TryFrom<Infallible> for SnapshotCache {
-    type Error = WorkspaceCache;
-
-    fn try_from(never: Infallible) -> Result<Self, Self::Error> {
-        match never {}
     }
 }
 

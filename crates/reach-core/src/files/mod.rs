@@ -9,7 +9,7 @@ mod search;
 #[cfg(test)]
 mod tests;
 
-pub use cache::{CachedSnapshot, FileStamp, SnapshotCache};
+pub use cache::{CachedSnapshot, FileStamp, SnapshotCache, WorkspaceCache};
 pub use edit::drafts::{
     EditDraftStore, StagedPrecheck, format_staged_draft_error, parse_draft_patch,
     precheck_single_file_edits,
