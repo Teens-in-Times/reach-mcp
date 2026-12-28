@@ -3,6 +3,7 @@
 // Adapted in part from openai/codex (codex-rs/code-mode-runtime/src/output/mod.rs),
 // Copyright 2025 OpenAI, licensed under Apache-2.0; modified for Reach.
 mod collection;
+pub(crate) mod digest;
 mod render;
 mod sections;
 mod spill_query;

@@ -58,7 +58,7 @@ macro_rules! args {
 }
 
 args!(ReadArgs {
-    /// Path to read (file, directory, or image). Files may append `:LINE`, `:START-END`, `:-N`, or `#SymbolName`.
+    /// Path to read (file, directory, or image). Files may append `:LINE`, `:START-END`, `:R1,R2,...`, `:-N`, or `#SymbolName`.
     pub path: String,
     pub cwd: Option<PathBuf>,
     pub offset: Option<Number<1, 4294967295>>,
@@ -78,6 +78,10 @@ args!(ReadArgs {
     /// Return a compact AST/structural symbol outline (for a file or recursively across a directory).
     #[serde(default)]
     pub outline: bool,
+    /// Optional regex filter applied to symbol kinds/names/signatures when `outline: true` (e.g. `"fn run_"`).
+    #[serde(default, rename = "match", alias = "symbol_match")]
+    #[schemars(rename = "match")]
+    pub symbol_match: Option<String>,
     /// Extract a specific named symbol (e.g. `Hand::open` or `shell`) with its exact line range.
     #[serde(default)]
     pub symbol: Option<String>,

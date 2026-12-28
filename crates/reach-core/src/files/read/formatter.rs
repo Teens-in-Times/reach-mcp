@@ -67,14 +67,24 @@ impl FormattedLines {
 
 /// Encapsulates single-buffer streaming line formatting with strict byte budgeting
 /// and zero intermediate `Vec<String>` allocations.
+fn format_range_separator_header(start_line: usize, end_line: usize) -> String {
+    if start_line == end_line {
+        format!("--- L{start_line} ---")
+    } else {
+        format!("--- L{start_line}-L{end_line} ---")
+    }
+}
+
 pub(super) struct LineBufferFormatter {
     buf: String,
     budget: usize,
     raw: bool,
     line_count: usize,
+    item_count: usize,
     budget_used: usize,
     long_lines_truncated: bool,
     budget_truncated: bool,
+    sep_spans: Vec<(usize, usize, usize, usize)>,
 }
 
 impl LineBufferFormatter {
@@ -84,15 +94,72 @@ impl LineBufferFormatter {
             budget,
             raw,
             line_count: 0,
+            item_count: 0,
             budget_used: 0,
             long_lines_truncated: false,
             budget_truncated: false,
+            sep_spans: Vec::new(),
         }
     }
 
     pub(super) fn push_line(&mut self, line_no: usize, body: &str) -> bool {
         let (shown, was_trunc) = truncate_chars_cow(body, MAX_LINE_CHARS);
         self.push_pre_truncated(line_no, &shown, was_trunc)
+    }
+
+    /// Atomically pushes an optional segment separator and the line that immediately follows it,
+    /// guaranteeing a separator is never left dangling without at least one content line below it.
+    pub(super) fn push_line_with_optional_sep(
+        &mut self,
+        pending_sep: Option<(usize, usize)>,
+        line_no: usize,
+        body: &str,
+    ) -> bool {
+        let Some((seg_start, seg_end)) = pending_sep else {
+            return self.push_line(line_no, body);
+        };
+        let (shown, was_trunc) = truncate_chars_cow(body, MAX_LINE_CHARS);
+        let header = format_range_separator_header(seg_start, seg_end);
+        let sep_cost = header.len() + 1;
+        let line_cost = formatted_row_len(line_no, shown.len(), self.raw) + 1;
+        let combined = sep_cost.saturating_add(line_cost);
+        if self.budget_used.saturating_add(combined) > self.budget && self.line_count > 0 {
+            self.budget_truncated = true;
+            return false;
+        }
+        if self.item_count > 0 {
+            self.buf.push('\n');
+        }
+        let span_offset = self.buf.len();
+        self.buf.push_str(&header);
+        let span_len = header.len();
+        self.sep_spans
+            .push((span_offset, span_len, seg_start, seg_end));
+        self.budget_used = self.budget_used.saturating_add(sep_cost);
+        self.item_count += 1;
+        self.push_pre_truncated(line_no, &shown, was_trunc)
+    }
+
+    /// Clamps any streamed range separator end-lines (such as open-ended `usize::MAX` or past-EOF
+    /// end lines) to the exact final `total_lines` discovered at EOF in a single pass.
+    pub(super) fn finalize_separators(&mut self, total_lines: usize) {
+        if total_lines == 0 || self.sep_spans.is_empty() {
+            return;
+        }
+        for &(offset, old_len, seg_start, raw_end) in self.sep_spans.iter().rev() {
+            let clamped_end = raw_end.min(total_lines).max(seg_start);
+            if clamped_end == raw_end {
+                continue;
+            }
+            let replacement = format_range_separator_header(seg_start, clamped_end);
+            self.buf
+                .replace_range(offset..offset + old_len, &replacement);
+            if old_len >= replacement.len() {
+                self.budget_used = self.budget_used.saturating_sub(old_len - replacement.len());
+            } else {
+                self.budget_used = self.budget_used.saturating_add(replacement.len() - old_len);
+            }
+        }
     }
 
     pub(super) fn push_pre_truncated(
@@ -107,7 +174,7 @@ impl LineBufferFormatter {
             self.budget_truncated = true;
             return false;
         }
-        if self.line_count > 0 {
+        if self.item_count > 0 {
             self.buf.push('\n');
         }
         if !self.raw {
@@ -118,6 +185,7 @@ impl LineBufferFormatter {
         self.budget_used = self.budget_used.saturating_add(cost);
         self.long_lines_truncated |= was_trunc;
         self.line_count += 1;
+        self.item_count += 1;
         true
     }
 

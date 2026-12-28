@@ -202,7 +202,7 @@ fn render_cold_index(out: &mut String, specs: &[ToolSpecEntry]) {
     }
 }
 
-const SHELL_TIP: &str = "- shell awaits exit (300s, cell<=600s, str|argv[], >64KiB->load(\"_out_N\",{section,grep})); proc_open: pty:false CLI, pty:true TUI; proc_send(wait_ms, wait_for?) (Wait/Cancel c_*/p_*).\n";
+const SHELL_TIP: &str = "- shell awaits exit (300s, cell<=600s, str|argv[], >64KiB->load(\"_out_N\",{query,section,grep})); proc_open: pty:false CLI, pty:true TUI; proc_send(wait_ms, wait_for?) (Wait/Cancel c_*/p_*).\n";
 const MUTATION_TIP: &str = "- Mutate: auto-OCC after read/grep; write auto-mkdir; edit path|files[]; chain edit+shell in 1 cell; multiline: inputs->INPUTS[k].\n";
 
 pub fn render_tool_description(
@@ -326,7 +326,7 @@ pub fn render_tool_description_with_env_and_mode(
     if has_read || has_grep {
         let mut parts = Vec::new();
         if has_read {
-            parts.push("read: path:L1-L2/-N, #Sym, outline, diff:true, .raw_text/.json()");
+            parts.push("read: path:L1-L2,L3-L4/-N, #Sym, outline, diff:true, .raw_text/.json()");
         }
         if has_grep {
             parts.push("grep(context): snippet+auto-OCC");
@@ -341,7 +341,7 @@ pub fn render_tool_description_with_env_and_mode(
     };
     let mut out = format!(
         concat!(
-            "{env_line}Async JS (top-level await/return, Promise.all, Buffer/TextEncoder; no fs/import; process.env/exit unavailable). tools.* return typed objects; return auto-renders text/media (or text()/image()/console.log); store/load(k,{{section?,grep?}})/store_keys across {store_scope}; help(name?).\n",
+            "{env_line}Async JS (top-level await/return, Promise.all, Buffer/TextEncoder; no fs/import; process.env/exit unavailable). tools.* return typed objects; return auto-renders text/media (or text()/image()/console.log); store/load(k,{{query?,section?,grep?}})/store_keys across {store_scope}; help(name?).\n",
             "{read_tips}{rw_tips}```ts\n",
         ),
         env_line = env_line,

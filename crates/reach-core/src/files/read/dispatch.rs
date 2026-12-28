@@ -8,7 +8,7 @@ use super::{
         resolve_range, split_path_spec, validate_opts,
     },
     snapshot_read::read_file_from_snapshot,
-    views::{read_file_outline, read_file_symbol},
+    views::{read_file_multi_range, read_file_outline, read_file_symbol},
 };
 use crate::{
     changes,
@@ -86,6 +86,7 @@ fn dispatch_read(
     a: &ReadArgs,
     opts: &ReadOpts<'_>,
     spec: &PathSpec,
+    outline_matcher: Option<&regex::Regex>,
     policy: &Policy,
     wire_cwd: &WireCwd,
     cache_ctx: CacheCtx<'_>,
@@ -94,7 +95,11 @@ fn dispatch_read(
     let defaults = opts.defaults();
     let inline_symbol = match spec {
         PathSpec::Symbol(sym) => Some(sym.as_str()),
-        PathSpec::Plain | PathSpec::Range(_, _) | PathSpec::Tail(_) => None,
+        PathSpec::Plain
+        | PathSpec::Range(_, _)
+        | PathSpec::MultiRange(_)
+        | PathSpec::InvalidMultiRange(_)
+        | PathSpec::Tail(_) => None,
     };
     let requested_symbol = inline_symbol.or(opts.symbol);
     let want_binary = a.binary
@@ -109,9 +114,21 @@ fn dispatch_read(
                 "`binary`, `encoding: \"base64\"`, and `emit_blob` cannot be used on a directory",
             ));
         }
+        if matches!(spec, PathSpec::MultiRange(_)) {
+            return Err(Failure::invalid(
+                "Multi-range line spec cannot be used on a directory",
+            ));
+        }
         if opts.outline {
             let outline_depth = opts.depth.unwrap_or(3);
-            return read_directory_outline(path, canon_path, outline_depth, policy, wire_cwd);
+            return read_directory_outline(
+                path,
+                canon_path,
+                outline_depth,
+                outline_matcher,
+                policy,
+                wire_cwd,
+            );
         }
         let (offset, limit, _) = resolve_range(spec, defaults, opts);
         return read_directory(
@@ -130,10 +147,10 @@ fn dispatch_read(
             || opts.outline
             || opts.diff
             || requested_symbol.is_some()
-            || matches!(spec, PathSpec::Tail(_)))
+            || matches!(spec, PathSpec::Tail(_) | PathSpec::MultiRange(_)))
     {
         return Err(Failure::invalid(
-            "`binary`, `encoding: \"base64\"`, and `emit_blob` cannot be combined with `metadata_only`, `outline`, `diff`, `symbol`, or `tail`",
+            "`binary`, `encoding: \"base64\"`, and `emit_blob` cannot be combined with `metadata_only`, `outline`, `diff`, `symbol`, `tail`, or multi-range specs",
         ));
     }
     if want_binary && a.emit_blob {
@@ -167,8 +184,21 @@ fn dispatch_read(
             path,
             canon_path,
             defaults.limit,
+            outline_matcher,
             cache_ctx,
             &mut budgets.output,
+        );
+    }
+
+    if let PathSpec::MultiRange(ranges) = spec {
+        return read_file_multi_range(
+            path,
+            canon_path,
+            ranges,
+            opts,
+            defaults.image_opts,
+            cache_ctx,
+            budgets,
         );
     }
 
@@ -191,6 +221,7 @@ fn dispatch_read(
             depth: opts.depth,
             diff: opts.diff,
             outline: opts.outline,
+            symbol_match: opts.symbol_match,
             symbol: opts.symbol,
             max_image_dim: opts.max_image_dim,
             original_image: opts.original_image,
@@ -270,13 +301,14 @@ pub fn read_one_with_cache(
     let res = policy
         .check_canonical(&path)
         .and_then(|canon_path| {
-            validate_opts(&opts, &spec)?;
+            let outline_matcher = validate_opts(&opts, &spec)?;
             dispatch_read(
                 &path,
                 &canon_path,
                 a,
                 &opts,
                 &spec,
+                outline_matcher.as_ref(),
                 policy,
                 &wire_cwd,
                 cache_ctx,
