@@ -1,80 +1,73 @@
-# Wave 2 & Wave 3 工程蓝图（Wave 1 合并后展开施工）
+# Wave 2 & Wave 3 工程总蓝图（`fastsh v2.0.3` 源码级蒸馏对照）
 
-> 本文档固化 **Wave 2（P1-1 ~ P1-7 核心性能/语义/流控/编码跃升）** 与 **Wave 3（P2-1 ~ P2-4 产品化飞轮与可选冷能力）** 的架构设计、目标模块、硬门禁要求与云端会话拆包方案。待 Wave 1 三路 PR 合入 `main` 后，可按本蓝图直接生成与 Wave 1 同格式的独立会话 Spec 开工。
-
----
-
-## Wave 2：大仓毫秒级搜索、语义蒸馏、流控与非 UTF-8 工程（4 个云端会话）
-
-### 会话 W2-A（`P1-1`）：64 MB 16-分片 Saturating-CLOCK 缓存 + `ReadDirectoryChangesW` 监听 + Singleflight
-- **目标**：解决 Reach 当前每次 `tools.glob` / `tools.grep` 都重新遍历磁盘与反复 `open()` 文件的性能短板（现有 `files/cache/sharded.rs` 仅 8 MB / 64 条目用于 OCC）。
-- **核心架构**（T2 新建 `crates/reach-core/src/files/cache/workspace/`，严守单文件 `<= 700` 行）：
-  - `clock_lru.rs`：16 个 `#[repr(align(64))]` 分片，总上限 64 MB，单文件上限 512 KiB，Saturating-CLOCK（`ref_count: 0..=3` 抗全仓冷扫击穿），二进制文件 256 B Sentinel 占位。
-  - `tree.rs`：工作区目录树缓存 + `TreeBuildGuard` Singleflight（同一目录并发 `glob`/`grep` 只走树一次）。
-  - `watcher_win.rs` & `watcher_unix.rs`：
-    - Windows 采用重叠 `ReadDirectoryChangesW` + `DirectoryId(VolumeSerialNumber, 128-bit FileId)` 防目录改名/Junction 偷换 + **APC `Ping` 屏障**（最多 5ms 确认内核变更全部失效完毕再信零系统调用命中）；
-    - 非 Windows 平台先采用 mtime+size 验证回退（或轻量 `mtime` 校验）保证跨平台编译通过。
-  - **失效闭环**：`changes::execute` 所有写/删/改/回滚操作自动触发对应路径失效；支持 `REACH_NO_WORKSPACE_CACHE=1` 紧急开关。
-- **规划 Agent 分配**：8 名独立 Agent（2 Builder + 2 Reviewer + 2 Fixer + 2 Final Auditor）。
-
-### 会话 W2-B（`P1-2`）：磁盘持久化零假阴性 Regex-to-Trigram 倒排索引
-- **依赖**：在 **W2-A** 合入后启动（挂在 `TreeRecord` 之上）。
-- **核心架构**（T2 新建 `crates/reach-core/src/files/search/trigram/`）：
-  - `extract.rs`：复用开放寻址 `TrigramScratch`（代际戳 O(1) 重置）；精准提取 `line_count`、`is_binary`、`mtime_ns`、`file_id`；**零假阴性红线**——二进制、UTF-16 BOM、非 UTF-8、超 512 KiB、超 8,192 trigrams、含 Rust regex 折叠陷阱 `U+017F` / `U+212A` 的文件统一标记 `ALWAYS_SCAN`。
-  - `query.rs`：Sound Regex-to-Trigram 布尔编译器（支持字面量、`|`、`(...)`、`X+`、`X{m,n}`、`(?i)` 编译为 `TrigramQuery::{All, Trigrams, And, Or}`）。
-  - `disk.rs`：持久化至 `REACH_HOME/state/index/*.ridx`（单库 `<= 64 MB`，总目录 `<= 256 MB` 自动 GC，加载时全量校验 posting 偏移与长度防损坏崩溃）。
-  - 接入 `files/search/grep/visit.rs` 与目录级 `outline` 候选集剪枝。
-- **规划 Agent 分配**：8 名独立 Agent（重点由独立 Reviewer 对抗测试“零假阴性”——随机 regex 与普通全量 `grep` 逐文件比对 100% 一致）。
-
-### 会话 W2-C（`P1-3` + `P1-5`）：Spill 智能语义蒸馏 + 纯 Rust BM25 + 多区间读与目录大纲
-- **可与 W2-A 并行启动！**（模块基本互斥）
-- **核心架构**：
-  1. **`P1-3` 智能摘要 + BM25（T3 新建 `code_mode/output/digest/` + 扩展 `spill_query.rs`）**：
-     - `profile.rs`：单遍分类 7 类 `DocKind`（`Json | Table | BuildLog | Markdown | Code | Diff | Flat`），对超大非 sectioned 输出生成带 `L行号` 结构地图（Markdown 抑制 `Trait Implementations`/`References`/`See Also` 样板节）。
-     - `bm25.rs`：纯 Rust 标识符感知（`camelCase`/`snake_case` 拆词）+ CJK 1/2-gram BM25 检索引擎 + 段落居中 + `settle_fence_bounds` 围栏完整窗口。
-     - 扩展 `load(key, opts)` 支持 `query?: string`（同步更新 `code_mode/runtime/load_opts.rs` 与 `wire_ts_contract_tests.rs`，严守外层 Prompt 预算）。
-  2. **`P1-5` `read` 多区间与目录级 AST `outline`（T2 `files/read/{path_spec.rs, views.rs}`）**：
-     - `path_spec.rs` 支持 `file.rs:1-20,80-120,200-220`（自动排序合并重叠区间，单次文件读取完成）；
-     - `tools.read("src", { outline: true, match?: "fn run_" })` 支持对目录树运行 Reach 真 Tree-sitter AST 大纲过滤（代码目录自动压制 Markdown 标题噪音，显式传入 `.md` 或纯文档目录仍大纲化 Markdown）。
-- **规划 Agent 分配**：8 名独立 Agent（2 Builder + 2 Reviewer + 2 Fixer + 2 Final Auditor）。
-
-### 会话 W2-D（`P1-4` + `P1-6`）：终端流控强化 + Windows 非 UTF-8 无损编码引擎
-- **可与 W2-A / W2-C 并行启动！**（触碰 `terminal/` + `util/encoding.rs` + `files/{read,edit}`）
-- **核心架构**：
-  1. **`P1-4` 终端/会话流控（T2 `terminal/session/`）**：
-     - `ops/wait.rs`：`wait_for` 支持 `port:<N>`（TCP `127.0.0.1` / `[::1]` 就绪探测）、`@exit`（全进程树退出）以及正则等待（`wait_regex: true` 或 `/pattern/`，16 KiB 多行重叠扫描窗口 + 预写旧标记排除）；
-     - `session/state.rs`：非 PTY 管道流合并加入 `100ms LINE_GRACE` 行完整性对齐（防 stdout/stderr 串行污染）；
-     - `ops/send.rs`：Windows 重叠非阻塞写 stdin + 10s 卡死超时 + `stdin_desynced` 断路器（绝不发 EOF 误执行半截命令，明示已确认字节数）。
-  2. **`P1-6` Windows 非 UTF-8 编码引擎（T0 新建 `util/encoding.rs`，按需引入 `encoding_rs = "0.8"`）**：
-     - UTF-8 零拷贝快路径；非 UTF-8 自动探测 UTF-16LE/BE BOM 及 Windows `GetConsoleOutputCP`/`GetOEMCP`/CJK `GetACP`（CP936/CP932/CP949/CP950/54936/IBM866）；
-     - `files/edit` 修改非 UTF-8 文件前强制执行 `verify_lossless_source_roundtrip`，编辑后按原编码与原 BOM 无损回写，绝不静默毁损遗留 GBK/Shift-JIS/UTF-16 文件！
-     - `files/search/grep` 在 UTF-8 探测失败时可选回落编码解码，并报告 lossy 替换告警。
-- **规划 Agent 分配**：8 名独立 Agent（含 ConPTY / 编码往返 / 契约测试全检）。
+> 本文档汇总 **Wave 2（`P1-1` ~ `P1-6`）** 与 **Wave 3（`P2-1` ~ `P2-4`）** 的全局拆包、零文件冲突矩阵与 `fastsh` 源码级实现对照索引。**每个会话的完整数据结构、精确常量、状态机、二进制格式、Win32 FFI 序列、算法公式与边界守卫均已拆入对应的深度实现规格文档**，云端施工会话可直接照图落地，无需凭空重造轮子。
 
 ---
 
-## Wave 3：产品化增长飞轮与可选冷能力（3 个云端会话）
+## 一、Wave 2：大仓毫秒级搜索、语义蒸馏、流控与非 UTF-8 工程（4 个云端会话）
 
-### 会话 W3-A（`P2-1` + `P2-4`）：持久化行为账本、6 类诊断告警、省钱面板与 OOM 看门狗
-- **范围**：
-  - `audit/telemetry.rs` + `audit/ledger.rs`（NEW, T1）：隐私安全落盘 `REACH_HOME/state/metrics.jsonl`（8 MB 自动轮转保留 2,000 行，绝不存路径/参数/原始内容，仅存 FNV-1a `op_sig`、客户端、计数与耗时）。
-  - 6 类自动诊断告警：`failure_loop`（5m 内同 `op_sig` >= 3 次失败）、`host_deadline_risk`（180s 风险）、`host_spill_risk`（Antigravity > 10KB）、`output_cut`（高频截断）、`external_drag`（可替代开壳拖累）、`configured_idle`。
-  - **省 Token / 省步数 / 省钱透明估算器**：利用 Reach 独有的 `steps_saved = inner_ops_total - cells_total` + `bytes_saved`，公开 `MODEL_PRICES` 计算公式接入 `admin/metrics.rs` 与 `web/` Obsidian Prism Control Center。
-  - `util/memory.rs`（NEW, T0）：`MemoryWatch`（Windows `K32GetProcessMemoryInfo` + `GlobalMemoryStatusEx`，每 32 MiB 采样一次），保护大正则/大缓存/大 Spill 查询不 OOM 拖垮常驻服务。
+### 1.1 会话拆分与发射顺序
 
-### 会话 W3-B（`P2-2`）：`reach install` 多客户端一键配置器 + `reach diag --bench`
-- **范围**：
-  - `cli/client_install/`（NEW, Bin）：声明式客户端注册表（Antigravity Dual 路径、Claude Code、Claude Desktop、Cursor、Windsurf、Codex CLI TOML、OpenCode JSONC、Copilot CLI 等），支持：
-    - `--dry-run` 预览、`--only <id,...>`、`--with-rules`、`--uninstall`；
-    - 保留 JSONC 注释与无关字段、自动生成 `.reach.bak` 备份；
-    - 自动写入 Streamable HTTP URL + Bearer Token（或提示生成短期/长期 Token）；
-    - **产品决策遵循**：强拦截 `PreToolUse` Hook **默认关闭**，仅作为本地 Code Mode 的显式 `--with-hooks` opt-in，绝不误伤 Remote Mode 用户。
-  - `cli/status.rs` 扩展 `reach diag --bench [--json]`：1 秒内自测 V8 Worker 冷/热延迟、暖 `PwshPool` vs 冷 `powershell.exe` 延迟、工作区缓存搜索延迟与磁盘卷类型。
+| 批次 | 会话 | 目标特性 | `fastsh` 参考源码 | Reach 深度实现规格 |
+| --- | --- | --- | --- | --- |
+| **Batch 1（立刻并行）** | **W2-A** | `P1-1` 64 MiB 16-分片 Saturating-CLOCK 缓存 + `ReadDirectoryChangesW` + Singleflight | `src/workspace_cache.rs` | [wave2-session-a-workspace-cache.md](./wave2-session-a-workspace-cache.md) |
+| **Batch 1（立刻并行）** | **W2-C** | `P1-3` 7 类 `DocKind` 单遍蒸馏 + 纯 Rust BM25 `load(query)` + `P1-5` 多区间 `read` 与目录 AST 大纲 | `src/digest.rs`, `src/builtins_code.rs` | [wave2-session-c-digest-bm25-read.md](./wave2-session-c-digest-bm25-read.md) |
+| **Batch 1（立刻并行）** | **W2-D** | `P1-4` 终端 `wait_for`(`port:`/`@exit`/`/regex/`) + `100ms LINE_GRACE` + Win32 重叠 stdin 断路器 + `P1-6` 非 UTF-8 无损编码 | `src/session.rs`, `src/runner_win.rs`, `src/encoding.rs` | [wave2-session-d-terminal-encoding.md](./wave2-session-d-terminal-encoding.md) |
+| **Batch 2（W2-A 合入后）** | **W2-B** | `P1-2` 磁盘持久化零假阴性 Regex-to-Trigram 倒排索引 + 增量复用 | `src/trigram_index.rs`, `src/workspace_cache.rs` | [wave2-session-b-trigram-index.md](./wave2-session-b-trigram-index.md) |
 
-### 会话 W3-C（`P2-3`，可选独立决策项）：冷工具 `tools.fetch`（智能网页蒸馏）
-- **定位**：严格**冷工具** + 独立 **`net` scope**（默认不授予、不占热 Prompt 预算 1 字节！），且严禁污染 `reach-connect` 依赖。
-- **架构要点**：
-  - 仅在 `reach-core` 增加独立可选 feature（如 `web-fetch`），使用纯 Rust TLS（保持 `rustls` + `ring`，不引入 `native-tls`）；
-  - 复用 `W2-C` 已建好的 `DocProfile` + `BM25` 蒸馏引擎，提供 1 小时 `REACH_HOME/state/web-cache/` 磁盘缓存 + `ETag 304` + `--query`/`--section`/`--find`/`--lines` 二段钻取；
-  - 严格 `LoopbackOnly`（直连）vs `Strict`（跨源重定向禁止 loopback + IMDS `169.254.169.254`/RFC1918/CGNAT/link-local/fail-closed DNS）SSRF 防护 + 显式 `REACH_SSRF_ALLOW_CIDRS` 与 WinINET 代理支持；
-  - 必须配备完整 HTTP/SSRF 集成测试。
+### 1.2 Wave 2 Batch 1 零文件冲突所有权矩阵
+
+Batch 1 三路（**W2-A / W2-C / W2-D**）在同一 `main` 基线上**文件归属 100% 互斥**：
+
+| 目录 / 文件域 | W2-A（缓存+监听） | W2-C（蒸馏+BM25+多区间读） | W2-D（终端+编码） |
+| --- | --- | --- | --- |
+| `crates/reach-core/Cargo.toml` & `Cargo.lock` | 禁改（`windows-sys` 特性已全） | 禁改（纯 Rust 零新依赖） | 优先零新依赖；仅必要时改 `reach-core` |
+| `src/util.rs`, `src/util/encoding.rs` (NEW) | 禁改 | 禁改 | **独占** |
+| `src/operation/args.rs` | 禁改 | **独占** | 禁改 |
+| `src/files/cache/**` | **独占**（新建 `workspace/**`） | 禁改 | 禁改 |
+| `src/files/read/{path_spec,views,dir,dispatch,formatter}.rs` | 禁改 | **独占** | 禁改 |
+| `src/files/read/{snapshot_read,large_stream}.rs` | 禁改 | 禁改 | **独占**（保持原公共签名兼容） |
+| `src/files/edit/**` | 禁改 | 禁改 | **独占** |
+| `src/files/search/{mod.rs, grep/engine.rs, grep/visit.rs}` | **独占** | 禁改 | 禁改 |
+| `src/files/search/grep/scan.rs` | 禁改 | 禁改 | **独占** |
+| `src/terminal/**` | 禁改 | 禁改 | **独占** |
+| `src/code_mode/**` | 禁改 | **独占**（新建 `output/digest/**`） | 禁改 |
+| `src/engine/**` | **独占**（`Hand.workspace_cache` + 失效钩子） | 禁改 | 禁改 |
+| `src/changes/**` | **全员禁改**（T1 不可依赖 T2） | **全员禁改** | **全员禁改** |
+| `crates/reach-core/tests/w2_*.rs` | `w2_workspace_cache.rs` | `w2_digest_read_tests.rs` | `w2_terminal_encoding.rs` |
+| `THIRD_PARTY_NOTICES.md` / `AGENTS.md` | 合并时统一更新 | 合并时统一更新 | 合并时统一更新 |
+
+### 1.3 Wave 2 四路核心技术精要（速查）
+
+- **W2-A（`P1-1`，详见 [wave2-session-a-workspace-cache.md](./wave2-session-a-workspace-cache.md)）**：
+  - `16` 个 `#[repr(align(64))]` 分片、`64 MiB` 总预算、`512 KiB` 单文件上限、`MAX_CLOCK_REF = 3` Saturating-CLOCK、`256 B` 二进制 Sentinel、`FNV-1a mixed` 分片哈希。
+  - `DirectoryId(VolumeSerialNumber, u128)`（`GetFileInformationByHandleEx(FileIdInfo)`）防目录改名/Junction 偷换；**APC `Ping` 屏障**（5ms 上限 + `rearming` 双检查括号 + 2 次 `WaitForSingleObject(io_event, 0)` 给内核 APC 调度窗口）；`OverlappedIoGuard`（`CancelIoEx` + 同步 `GetOverlappedResult(..., TRUE)` 防 UAF）+ `WatcherExitGuard`；过滤 NTFS 良性目录 `mtime` flush；检测 `.gitignore`/`.ignore`/`.git/info/exclude` 与 `outside_ignore_sigs`；检测 `nNumberOfLinks > 1` 硬链接与 `FILE_CS_FLAG_CASE_SENSITIVE_DIR` 大小写敏感目录。
+  - Reach 适配要点：**严禁进程级全局可变缓存**——`WorkspaceCache` 挂在 `Hand`（`engine/mod.rs`）上，T3 `engine/files/*` 与 `engine/recover.rs` 在 `changes::execute` 完成后触发失效（死守 T1→T2 DAG）。
+
+- **W2-B（`P1-2`，详见 [wave2-session-b-trigram-index.md](./wave2-session-b-trigram-index.md)）**：
+  - 复用 `16,384` 槽开放寻址 `TrigramScratch`（`u16` 代际戳 O(1) 重置 + 黄金比例乘哈希 `(tri * 0x9E37_79B1) >> 18`），不跨 `\r`/`\n` 提取 ASCII-lowercased trigrams。
+  - **零假阴性守卫**：二进制、UTF-16 BOM、非 UTF-8、`> 512 KiB`、`> 8,192` distinct trigrams、含 Rust regex 折叠陷阱 `U+017F`（`0xC5 0xBF`）或 `U+212A`（`0xE2 0x84 0xAA`）、大小写冲突路径全部归入 `always_scan`。
+  - Sound Regex-to-Trigram 编译器（`ExprVal::{ExactLit, Query, Wildcard}`）：`X+`/`X{m,n}`（`m>=1`）首尾保邻接技巧、叠加量词 `z{2}{0}`、`(?i)` 跨 `|` 继承、smart-case regex 保守 `ci=true`、`(?x)` 立即 fail-open、`[:name:]` POSIX vs 嵌套 `[.`/`[=` 精准区分。
+  - Delta-LEB128 倒排表 + 256 桶 `prefix_offsets[257]` + 按 `doc_freq` 升序原地求交；`REACH_HOME/state/index/<sha256_32>.ridx`（112B 头 + SHA-256 + 并行 posting 全量语义校验 + `64 MiB` 单库 / `256 MiB → 192 MiB` LRU GC + 1:1 零重建快速复用 + `SharedDirMetaCache` `(ChangeTime, FileId)` 批量读取）。
+
+- **W2-C（`P1-3` + `P1-5`，详见 [wave2-session-c-digest-bm25-read.md](./wave2-session-c-digest-bm25-read.md)）**：
+  - 单遍 `DocProfile::analyze` 分类 7 类 `DocKind`（`Json | Table | BuildLog | Markdown | Code | Diff | Flat`），内置 `is_source_comment_line` 防代码注释误判为 BuildLog、8 个 Markdown 样板节压制、`CachedStructure::applies_to` 字节与字符边界防 panic 校验。
+  - 纯 Rust 稀疏 query-only BM25（`k1 = 1.2`, `b = 0.75`, `idf.max(0.1)`，面包屑 `tf += 2.5`，精确短语 `+2.0`，样板节 `* 0.65`，`camelCase`/`snake_case`/数字拆词 + CJK 1/2-gram + 30 停用词），`centered_snippet_with_bounds`（`+3`/`+5`/±3 行滑窗 + 段落扩展）+ `settle_fence_bounds`（`FENCE_CLOSE_SLACK = 1_500 B`，绝不截断未闭合围栏）。
+  - `read` 多区间解析 `parse_slice_spec`（`rfind(':')` 兼容 Windows `C:\...` 盘符、逗号多段排序合并、单次读盘 + 写入 `SnapshotCache` 供后续 `edit` OCC）+ 目录级真 Tree-sitter AST `outline --match`（代码目录自动压制 Markdown 标题噪音，无 `ast` 特性优雅降级）。
+
+- **W2-D（`P1-4` + `P1-6`，详见 [wave2-session-d-terminal-encoding.md](./wave2-session-d-terminal-encoding.md)）**：
+  - `wait_for` 复用现有字符串参数：`port:<1..=65535>`（启动前端口占用预检 + 双栈 `127.0.0.1`/`[::1]` 10ms 探测 + 25ms 轮询 + 探测前退出检查防 `EADDRINUSE` 误命中）、`@exit`（全进程与双管 EOF）、`/regex/`（`multi_line(true)` + `crlf(true)` + `line_terminator(None)` + 2 MiB DFA 限制 + 2 KiB 单行 / 16 KiB 多行重叠窗 + `\r\n` 不劈裂 + `prev_byte` `^` 守卫 + `strip_ansi_with_offset` + `regex_matches_with_min_pos` 精确排除写前旧输出）。
+  - 非 PTY `100ms LINE_GRACE` 行完整性对齐状态机（`open_line` + `held` 64 KiB 溢出阀 + 末尾不完整 UTF-8 标量扣留 `drainable_len`）；Windows 8 KiB 分块重叠 stdin 写（`10s STDIN_STALL_MS` + `CancelIoEx` + 必跑 `GetOverlappedResult(..., TRUE)` 防 UAF + `stdin_desynced` 断路器绝不关句柄发 EOF）。
+  - 非 UTF-8 无损编码引擎：UTF-8 零拷贝快路径、UTF-16LE/BE BOM（含空体与无 NUL 汉字体精确判定）、Windows 16 种代码页映射 + `GetConsoleOutputCP → GetOEMCP → CJK GetACP` 优先级、`FALLBACK_PROBE_BYTES = 64 KiB`、`verify_lossless_source_roundtrip`（`edit` 写前字节级无损往返校验 + 原编码原 BOM 回写 + `!can_read` 脱敏）、`grep/scan.rs` 编码回落与 lossy 告警。
+
+---
+
+## 二、Wave 3：产品化增长飞轮与可选冷能力（3 个云端会话）
+
+> **Wave 3 全部 3 个会话的源码级详细数据结构、阈值表、JSONC/TOML 无损修补器、SSRF 全段 IPv4/IPv6 黑名单与 HTML 蒸馏器规格均完整写入 [wave3-detailed-specs.md](./wave3-detailed-specs.md)**。
+
+| 会话 | 目标特性 | `fastsh` 参考源码 | Reach 目标落点 |
+| --- | --- | --- | --- |
+| **W3-A** | `P2-1` 持久化隐私账本 `state/metrics.jsonl` + 6 类行为诊断告警 + `MODEL_PRICES` 透明省钱面板 + `P2-4` `MemoryWatch` 进程内 OOM 看门狗 | `src/metrics.rs`, `src/memory.rs`, `src/ui.rs` | T0 `util/memory.rs`、T1 `audit/{telemetry.rs, ledger.rs}`、T4 `admin/metrics.rs`、`web/` Control Center |
+| **W3-B** | `P2-2` `reach install` 声明式多客户端无损配置器（JSONC/TOML 保注释 + `.reach.bak` + `--dry-run` + opt-in Hook）+ `reach diag --bench [--json]` 1s 基准器 | `src/agents.rs`, `src/install.rs`, `src/session.rs` (`run_doctor`) | Bin `cli/client_install/**`、`cli/status.rs`（Reach 写入 Streamable HTTP URL + Bearer Token，Hook 默认关闭） |
+| **W3-C（可选）** | `P2-3` 冷工具 `tools.fetch`（独立 `net` scope + 可选 `web-fetch` feature + 0 热 Prompt 增量 + 路由优先 SSRF 防护 + 1h 双层缓存 + `ETag 304` + BM25 钻取） | `src/web.rs`, `src/digest.rs` | T2/T3 `net_fetch/**`（复用 W2-C `DocProfile` + `BM25` + `CachedStructure`，绝不污染 `reach-connect`） |
