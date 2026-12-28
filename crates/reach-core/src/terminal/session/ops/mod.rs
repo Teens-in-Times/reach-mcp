@@ -1,10 +1,12 @@
+// Adapted in part from QwinkleTee/fastsh (MIT License)
 //! Terminal operation facade.
 //!
 //! Submodule responsibility map:
-//! - `manage`: list, close, admin inspection, sweep/eviction, and shutdown
-//! - `read`:   `read`, `read_cancellable`, and `wait_proc_cancellable*`
-//! - `send`:   `send`, `send_cancellable`, resize, and input enqueue/await
-//! - `wait`:   wait clock, `wait_for` matching, and output sampling helpers
+//! - `manage`:    list, close, admin inspection, sweep/eviction, and shutdown
+//! - `read`:      `read`, `read_cancellable`, and `wait_proc_cancellable*`
+//! - `send`:      `send`, `send_cancellable`, resize, and input enqueue/await
+//! - `wait`:      wait clock, `wait_for` matching state, and output sampling helpers
+//! - `wait_pred`: `@exit`, `port:<1..=65535>`, `/pattern/ims`, and literal predicate engine
 
 mod manage;
 mod read;
@@ -12,9 +14,11 @@ mod send;
 #[cfg(test)]
 mod tests;
 mod wait;
+pub(in crate::terminal::session) mod wait_pred;
 
 use super::*;
 use crate::terminal_output::{Screen, Stream};
+use wait_pred::{PORT_POLL_INTERVAL_MS, WaitPredicate, parse_wait_for, probe_loopback_port_once};
 
 pub(super) const DEFAULT_PTY_SETTLE_MS: u64 = 50;
 pub(super) const MAX_WAIT_FOR_BYTES: usize = 256;
@@ -43,21 +47,18 @@ pub(super) fn output_expired_err_for(state: State, idle_s: u64) -> Failure {
     )
 }
 
-pub(super) fn validate_wait_for(w: Option<&str>) -> Result<Option<&str>> {
-    match w {
-        None => Ok(None),
-        Some(s) if s.is_empty() || s.len() > MAX_WAIT_FOR_BYTES => Err(Failure::invalid(format!(
-            "`wait_for` must be a non-empty string of at most {MAX_WAIT_FOR_BYTES} bytes"
-        ))),
-        Some(s) => Ok(Some(s)),
+pub(super) fn literal_overlap_len(pred: Option<&WaitPredicate<'_>>) -> usize {
+    match pred {
+        Some(WaitPredicate::Literal(s)) => s.len(),
+        _ => 0,
     }
 }
 
 /// Compute `(delivery_end, scan_end)` after a wait/read completes.
-/// - For PTY sessions, `delivery_end` rolls back on `wait_for` timeout so legacy screen/stream
-///   overlap checks keep working.
+/// - For PTY sessions, `delivery_end` rolls back on literal `wait_for` timeout so legacy
+///   screen/stream overlap checks keep working (regex predicates already look back 2–16 KiB).
 /// - For non-PTY sessions, `delivery_end` never rolls back (so subsequent `Wait({})` never
-///   replays tail bytes), while `scan_end` rolls back to preserve split-marker `wait_for` overlap.
+///   replays tail bytes), while `scan_end` rolls back to preserve split-marker literal overlap.
 pub(super) fn compute_wait_progress_cursors(
     is_pty: bool,
     sampled_end: u64,

@@ -1,3 +1,4 @@
+// Adapted in part from QwinkleTee/fastsh (MIT License)
 //! Atomic single-file and multi-file `edit` change planning.
 //!
 //! Filesystem `write`, `delete`, and `rename` planners live in `fs_ops`; in-memory edit dispatch
@@ -6,8 +7,8 @@
 use super::{
     super::resolve,
     apply::{
-        SingleFileEdit, apply_edit_spec_to_body, encode_with_bom, merge_matched_by,
-        validate_body_bounds,
+        SingleFileEdit, apply_edit_spec_to_body, decode_editable_source, encode_edited_body,
+        merge_matched_by,
     },
     batch::{combine_edit_diagnostics, push_or_fail, tag_err},
 };
@@ -16,6 +17,7 @@ use crate::{
     error::{Code, Failure, Result},
     operation::FileEditSpec,
     policy::Policy,
+    util::encoding::DetectedEncoding,
 };
 use std::{
     collections::HashMap,
@@ -48,16 +50,12 @@ fn plan_single_file_edit(
         )
     })?;
     changes::verify(expected_sha256, &before).map_err(|err| tag_err(&display_label, err, None))?;
-    let before_str = changes::text(&before).map_err(|err| tag_err(&display_label, err, None))?;
-    let (body_str, has_bom) = match before_str.strip_prefix('\u{feff}') {
-        Some(stripped) => (stripped, true),
-        None => (before_str, false),
-    };
+    let (body_str, detected_encoding) = decode_editable_source(&display_label, &before)?;
     let mut diagnostics = Vec::new();
     let Some((current, matched_by)) = apply_edit_spec_to_body(
         &path,
         &display_label,
-        body_str,
+        body_str.as_ref(),
         &before,
         &spec,
         &mut diagnostics,
@@ -65,8 +63,7 @@ fn plan_single_file_edit(
     else {
         return Err(combine_edit_diagnostics(diagnostics));
     };
-    validate_body_bounds(&display_label, &current, has_bom)?;
-    let after = encode_with_bom(&current, has_bom);
+    let after = encode_edited_body(&display_label, &current, detected_encoding)?;
     Ok(changes::Change {
         path,
         before: Some(before),
@@ -78,8 +75,9 @@ fn plan_single_file_edit(
 struct PlannedFile {
     path: PathBuf,
     before: Vec<u8>,
-    has_bom: bool,
+    encoding: DetectedEncoding,
     current_body: String,
+    encoded_after: Vec<u8>,
     matched_by: Option<&'static str>,
 }
 
@@ -95,8 +93,7 @@ fn plan_existing_entry(
         if before_err.code != Code::Conflict {
             return push_or_fail(diagnostics, tag_err(entry_label, before_err, None));
         }
-        let intermediate = encode_with_bom(&entry.current_body, entry.has_bom);
-        if changes::verify(expected, &intermediate).is_err() {
+        if changes::verify(expected, &entry.encoded_after).is_err() {
             return push_or_fail(diagnostics, tag_err(entry_label, before_err, None));
         }
     }
@@ -109,10 +106,12 @@ fn plan_existing_entry(
         diagnostics,
     ) {
         Ok(Some((next_body, mb))) => {
-            if let Err(err) = validate_body_bounds(entry_label, &next_body, entry.has_bom) {
-                return push_or_fail(diagnostics, err);
-            }
+            let next_encoded = match encode_edited_body(entry_label, &next_body, entry.encoding) {
+                Ok(bytes) => bytes,
+                Err(err) => return push_or_fail(diagnostics, err),
+            };
             entry.current_body = next_body;
+            entry.encoded_after = next_encoded;
             entry.matched_by = merge_matched_by(entry.matched_by, mb);
             Ok(())
         }
@@ -159,28 +158,35 @@ fn plan_new_entry(
         push_or_fail(diagnostics, tag_err(entry_label, err, None))?;
         return Ok(None);
     }
-    let before_str = match changes::text(&before) {
-        Ok(s) => s,
+    let (body_str, encoding) = match decode_editable_source(entry_label, &before) {
+        Ok(pair) => pair,
         Err(err) => {
-            push_or_fail(diagnostics, tag_err(entry_label, err, None))?;
+            push_or_fail(diagnostics, err)?;
             return Ok(None);
         }
     };
-    let (body_str, has_bom) = match before_str.strip_prefix('\u{feff}') {
-        Some(stripped) => (stripped, true),
-        None => (before_str, false),
-    };
-    match apply_edit_spec_to_body(&path, entry_label, body_str, &before, single, diagnostics) {
+    match apply_edit_spec_to_body(
+        &path,
+        entry_label,
+        body_str.as_ref(),
+        &before,
+        single,
+        diagnostics,
+    ) {
         Ok(Some((current_body, matched_by))) => {
-            if let Err(err) = validate_body_bounds(entry_label, &current_body, has_bom) {
-                push_or_fail(diagnostics, err)?;
-                return Ok(None);
-            }
+            let encoded_after = match encode_edited_body(entry_label, &current_body, encoding) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    push_or_fail(diagnostics, err)?;
+                    return Ok(None);
+                }
+            };
             Ok(Some(PlannedFile {
                 path,
                 before,
-                has_bom,
+                encoding,
                 current_body,
+                encoded_after,
                 matched_by,
             }))
         }
@@ -271,14 +277,11 @@ pub fn plan_edit(
             }
             Ok(planned
                 .into_iter()
-                .map(|entry| {
-                    let after = encode_with_bom(&entry.current_body, entry.has_bom);
-                    changes::Change {
-                        path: entry.path,
-                        before: Some(entry.before),
-                        after: Some(after),
-                        matched_by: entry.matched_by.map(str::to_owned),
-                    }
+                .map(|entry| changes::Change {
+                    path: entry.path,
+                    before: Some(entry.before),
+                    after: Some(entry.encoded_after),
+                    matched_by: entry.matched_by.map(str::to_owned),
                 })
                 .collect())
         }

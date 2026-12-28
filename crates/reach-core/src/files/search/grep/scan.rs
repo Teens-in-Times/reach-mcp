@@ -1,12 +1,18 @@
+// Adapted in part from QwinkleTee/fastsh (MIT License)
 use super::engine::{GrepThread, HitAction};
-use crate::files::search::SearchMatch;
-use crate::util::truncate_chars_cow;
+use crate::files::search::{MAX_SYMBOL_FILE_BYTES, SearchMatch, posix_rel_path};
+use crate::files::wire_path_canonical_pre;
+use crate::util::{encoding, truncate_chars_cow};
 use ignore::WalkState;
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
     sync::atomic::Ordering,
 };
+
+/// Non-fatal marker recorded on `SearchMatch::enclosing_symbol` when a non-UTF-8 file required
+/// lossy `U+FFFD` replacement during fallback `grep` decoding.
+pub(crate) const LOSSY_DECODE_WARNING: &str = "lossy decode";
 
 struct PendingContextMatch<'a> {
     line_no: usize,
@@ -216,5 +222,95 @@ impl GrepThread<'_> {
             }
         }
         false
+    }
+
+    /// Fallback scanner for non-UTF-8 text files (UTF-16LE/BE, Windows-1252, IBM866, and active
+    /// Windows codepages). Rejects binary/NUL payloads by incrementing `skipped`, and annotates
+    /// matches with `[lossy decode]` when fallback decoding required `U+FFFD` replacement.
+    pub(super) fn scan_non_utf8_file(&mut self, path: &Path, raw_bytes: &[u8]) -> WalkState {
+        let job = self.job;
+        let Ok(decoded) = encoding::decode_text_bytes_for_search(raw_bytes) else {
+            job.common.skipped.fetch_add(1, Ordering::Relaxed);
+            return WalkState::Continue;
+        };
+        let body = decoded.text.as_ref();
+        if body.is_empty() {
+            return WalkState::Continue;
+        }
+        let first_start = if job.skip_prefilter {
+            0
+        } else {
+            let Some(pos) = self.find_first(body.as_bytes()) else {
+                return WalkState::Continue;
+            };
+            pos
+        };
+        let rel_path = posix_rel_path(&wire_path_canonical_pre(&job.common.wire_cwd, path));
+        let local_start = self.local.len();
+        let state = if job.files_only {
+            if job.kind_mask != 0 {
+                let hit_lines: Vec<usize> = body
+                    .lines()
+                    .enumerate()
+                    .filter_map(|(idx, line)| {
+                        self.is_line_match(line.as_bytes()).then_some(idx + 1)
+                    })
+                    .collect();
+                let kept = crate::outline::ast_kind::filter_lines_by_kind(
+                    path,
+                    body,
+                    &hit_lines,
+                    job.kind_mask,
+                );
+                if kept.is_none_or(|set| set.is_empty()) {
+                    return WalkState::Continue;
+                }
+            }
+            self.match_files_only(body, rel_path)
+        } else {
+            let mut stopped = if job.context > 0 {
+                self.scan_with_context(body, &rel_path)
+            } else if job.jump_safe {
+                self.scan_jump_safe(body, first_start, &rel_path)
+            } else {
+                self.scan_line_by_line(body, &rel_path)
+            };
+            if job.kind_mask != 0 && self.local.len() > local_start {
+                stopped |= self.apply_kind_filter_on_body(path, body, local_start);
+            }
+            if job.include_symbols
+                && self.local.len() > local_start
+                && raw_bytes.len() <= MAX_SYMBOL_FILE_BYTES
+            {
+                stopped |= self.attach_inline_symbols_on_body(path, body, local_start);
+            }
+            if stopped {
+                job.stop()
+            } else {
+                WalkState::Continue
+            }
+        };
+
+        if decoded.encoding.lossy && self.local.len() > local_start {
+            let mut extra_bytes = 0usize;
+            for m in &mut self.local[local_start..] {
+                match m.enclosing_symbol.as_mut() {
+                    Some(sym) => {
+                        let suffix = format!(" [{LOSSY_DECODE_WARNING}]");
+                        extra_bytes = extra_bytes.saturating_add(suffix.len());
+                        sym.push_str(&suffix);
+                    }
+                    None => {
+                        extra_bytes = extra_bytes.saturating_add(LOSSY_DECODE_WARNING.len());
+                        m.enclosing_symbol = Some(LOSSY_DECODE_WARNING.to_owned());
+                    }
+                }
+            }
+            if extra_bytes > 0 {
+                self.local_bytes = self.local_bytes.saturating_add(extra_bytes);
+                job.shared_bytes.fetch_add(extra_bytes, Ordering::Relaxed);
+            }
+        }
+        state
     }
 }

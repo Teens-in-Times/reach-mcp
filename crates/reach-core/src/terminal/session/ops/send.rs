@@ -1,3 +1,4 @@
+// Adapted in part from QwinkleTee/fastsh (MIT License)
 use super::*;
 
 impl Terminals {
@@ -14,7 +15,7 @@ impl Terminals {
         if a.close {
             return self.handle_close_send(owner, &a).await;
         }
-        validate_wait_for(a.wait_for.as_deref())?;
+        let parsed_pred = parse_wait_for(a.wait_for.as_deref())?;
         if a.wait_for.is_some() && a.wait_ms.is_none_or(|n| n.get() == 0) {
             return Err(Failure::invalid("`wait_for` requires `wait_ms` > 0"));
         }
@@ -24,8 +25,13 @@ impl Terminals {
                 "Provide `text`, `key`, `eof: true`, `close: true`, or `resize`",
             ));
         }
+        if a.has_input() && a.input_id.is_none() {
+            s.ensure_stdin_writable()?;
+        }
 
-        // Capture cursor/screen before sending so one-shot `wait_ms` returns only new output.
+        // Capture cursor/screen before sending so one-shot `wait_ms` / `wait_for` excludes
+        // output emitted prior to this `proc_send`.
+        s.flush_overdue_piped_lines();
         let (pre_cursor, pre_screen, is_pty) = capture_pre_send_state(&s);
         validate_send_mode_flags(&a, is_pty)?;
         let normalized = if a.has_input() {
@@ -42,7 +48,7 @@ impl Terminals {
 
         let (delivery, mut send_error, eof_sent, conpty_newline_rewritten) =
             if let Some(ref normalized) = normalized {
-                enqueue_and_await_input(&s, a.input_id, normalized, is_pty).await?
+                enqueue_and_await_input(&s, a.input_id, normalized, is_pty, ct).await?
             } else {
                 (None, None, false, false)
             };
@@ -72,7 +78,7 @@ impl Terminals {
                 settle_ms: a.settle_ms,
                 wait_for: a.wait_for.clone(),
             };
-            let wait_for_len = a.wait_for.as_deref().map_or(0, str::len);
+            let wait_for_len = literal_overlap_len(parsed_pred.as_ref());
             match self
                 .read_cancellable_inner(owner, read_args, ct, true)
                 .await
@@ -237,6 +243,7 @@ async fn enqueue_and_await_input(
     explicit_id: Option<Uuid>,
     normalized: &crate::terminal::protocol::NormalizedInput,
     is_pty: bool,
+    ct: Option<&CancellationToken>,
 ) -> Result<(Option<Delivery>, Option<Failure>, bool, bool)> {
     let fingerprint = hash(&serde_json::to_vec(normalized).map_err(|e| {
         Failure::new(
@@ -248,12 +255,32 @@ async fn enqueue_and_await_input(
     let (sent, conpty_newline_rewritten) =
         resolve_or_enqueue_input(s, explicit_id, fingerprint, normalized, is_pty)?;
     s.touch();
+    let stall_ms = s.stdin_stall_ms.load(Ordering::Acquire);
+    let await_budget = Duration::from_millis(stall_ms.saturating_add(5_000).max(5_000));
     let notified = sent.changed.notified();
     tokio::pin!(notified);
     notified.as_mut().enable();
     let queued = matches!(lock_or_recover(&sent.delivery).0, Delivery::Queued);
     if queued {
-        let _ = tokio::time::timeout(Duration::from_secs(5), notified).await;
+        if let Some(ct) = ct {
+            tokio::select! {
+                biased;
+                _ = ct.cancelled() => {
+                    sent.cancel_write.store(true, Ordering::Release);
+                    // Wait briefly for the input thread to drain `CancelIoEx` / `GetOverlappedResult`
+                    // and publish the exact confirmed byte count into `sent.delivery`.
+                    let drain_notified = sent.changed.notified();
+                    tokio::pin!(drain_notified);
+                    drain_notified.as_mut().enable();
+                    if matches!(lock_or_recover(&sent.delivery).0, Delivery::Queued) {
+                        let _ = tokio::time::timeout(Duration::from_millis(500), drain_notified).await;
+                    }
+                }
+                _ = tokio::time::timeout(await_budget, notified) => {}
+            }
+        } else {
+            let _ = tokio::time::timeout(await_budget, notified).await;
+        }
     }
     let (d, err) = lock_or_recover(&sent.delivery).clone();
     let eof_sent = normalized.eof && matches!(d, Delivery::Written);

@@ -1,3 +1,4 @@
+// Adapted in part from QwinkleTee/fastsh (MIT License)
 use super::spawn::{activate_session, finalize_exit_thread_spawn_failure};
 use super::*;
 use std::collections::BTreeMap;
@@ -15,6 +16,7 @@ fn spawn_piped_io_pair(
     let open_streams = Arc::new(AtomicUsize::new(2));
     spawn_piped_stream_thread_unix(
         "reach-piped-stdout",
+        PipedStream::Stdout,
         Arc::clone(s),
         stdout,
         Arc::clone(&open_streams),
@@ -22,12 +24,13 @@ fn spawn_piped_io_pair(
     )?;
     spawn_piped_stream_thread_unix(
         "reach-piped-stderr",
+        PipedStream::Stderr,
         Arc::clone(s),
         stderr,
         open_streams,
         Arc::clone(stop_reading),
     )?;
-    spawn_input_thread(Box::new(stdin), receiver)?;
+    spawn_piped_input_thread(Arc::clone(s), PipedStdinWriter::new(stdin), receiver)?;
     Ok(sender)
 }
 
@@ -57,6 +60,7 @@ fn spawn_piped_io_pair(
         Arc::new(std::sync::Mutex::new(Some(stderr.as_raw_handle() as usize)));
     let out_handle = spawn_piped_stream_thread(
         "reach-piped-stdout",
+        PipedStream::Stdout,
         Arc::clone(s),
         Box::new(stdout),
         Arc::clone(&open_streams),
@@ -65,13 +69,14 @@ fn spawn_piped_io_pair(
     )?;
     let err_handle = spawn_piped_stream_thread(
         "reach-piped-stderr",
+        PipedStream::Stderr,
         Arc::clone(s),
         Box::new(stderr),
         open_streams,
         Arc::clone(&err_slot),
         Arc::clone(stop_reading),
     )?;
-    spawn_input_thread(Box::new(stdin), receiver)?;
+    spawn_piped_input_thread(Arc::clone(s), PipedStdinWriter::new(stdin), receiver)?;
     Ok((sender, out_slot, err_slot, out_handle, err_handle))
 }
 
@@ -132,6 +137,7 @@ pub(in crate::terminal::session) fn spawn_piped(
     let sender = match spawn_piped_io_pair(&s, stdin, stdout, stderr, &stop_reading) {
         Ok(sender) => sender,
         Err(err) => {
+            s.stdin_shutdown.signal();
             stop_reading.store(true, Ordering::Release);
             if pgid > 0 {
                 let _ = unix_kill::send_pgid(pgid, unix_kill::SIGKILL);
@@ -183,6 +189,7 @@ pub(in crate::terminal::session) fn spawn_piped(
             // Mark exited before reaping `child` so concurrent `close()` cannot signal
             // a recycled PGID between `child.wait()` and `exit_exited.store(true)`.
             exit_exited.store(true, Ordering::Release);
+            exit_session.stdin_shutdown.signal();
             let result = child.wait();
             let controls = lock_or_recover(&exit_session.controls).take();
             drop(controls);
@@ -201,6 +208,7 @@ pub(in crate::terminal::session) fn spawn_piped(
         })
     {
         exited.store(true, Ordering::Release);
+        s.stdin_shutdown.signal();
         stop_reading.store(true, Ordering::Release);
         if pgid > 0 {
             let _ = unix_kill::send_pgid(pgid, unix_kill::SIGKILL);
@@ -271,6 +279,7 @@ pub(in crate::terminal::session) fn spawn_piped(
         match spawn_piped_io_pair(&s, stdin, spawned.stdout, spawned.stderr, &stop_reading) {
             Ok(tuple) => tuple,
             Err(err) => {
+                s.stdin_shutdown.signal();
                 stop_reading.store(true, Ordering::Release);
                 let _ = job.terminate_and_wait(Some(&spawned.process), JOB_TERMINATE_GRACE);
                 return Err(err);
@@ -300,6 +309,7 @@ pub(in crate::terminal::session) fn spawn_piped(
         .name("reach-piped-exit".into())
         .spawn(move || {
             let result = crate::windows_pty::wait_process(&exit_process);
+            exit_session.stdin_shutdown.signal();
             let controls = lock_or_recover(&exit_session.controls).take();
             let _ = exit_job.terminate_and_wait(Some(&exit_process), JOB_TERMINATE_GRACE);
             drop(controls);
@@ -324,6 +334,7 @@ pub(in crate::terminal::session) fn spawn_piped(
             finalize_piped_exit(&exit_session, code, err, drained);
         })
     {
+        s.stdin_shutdown.signal();
         stop_reading.store(true, Ordering::Release);
         cancel_and_join_reader(&out_slot, None, Duration::from_millis(200));
         cancel_and_join_reader(&err_slot, None, Duration::from_millis(200));

@@ -1,3 +1,4 @@
+// Adapted in part from QwinkleTee/fastsh (MIT License)
 use super::{
     Attributes, CreateProcessExArgs, Job, build_batch_command_line, create_process_ex,
     is_batch_file, pipe, process_cwd, quote, quote_bat_arg, resolve_executable,
@@ -179,6 +180,7 @@ struct SpawnOptions<'a> {
     cwd: &'a Path,
     extra_env: &'a std::collections::BTreeMap<String, String>,
     keep_stdin: bool,
+    overlapped_stdin: bool,
     limits: &'a crate::types::ExecLimits,
     inherit_env: bool,
     inject_python_utf8: bool,
@@ -272,6 +274,7 @@ pub(crate) fn spawn_piped_in_job(
         cwd,
         extra_env,
         keep_stdin,
+        overlapped_stdin: true,
         limits,
         inherit_env: true,
         inject_python_utf8: true,
@@ -296,6 +299,7 @@ pub(crate) fn spawn_piped_in_job_extra(
         cwd,
         extra_env,
         keep_stdin,
+        overlapped_stdin: false,
         limits,
         inherit_env: true,
         inject_python_utf8: true,
@@ -320,6 +324,7 @@ pub(crate) fn spawn_piped_in_job_clean(
         cwd,
         extra_env: env,
         keep_stdin,
+        overlapped_stdin: false,
         limits,
         inherit_env: false,
         inject_python_utf8: false,
@@ -353,6 +358,7 @@ pub(crate) fn spawn_piped_in_job_iocp(
         cwd,
         extra_env,
         keep_stdin,
+        overlapped_stdin: false,
         limits,
         inherit_env: true,
         inject_python_utf8: true,
@@ -405,7 +411,11 @@ fn spawn_with_stdio(
     let env_block = EnvBlock::build(opts.inherit_env, opts.inject_python_utf8, opts.extra_env)?;
     let env_ptr = env_block.as_ptr();
     let (stdin_child, stdin_parent) = if opts.keep_stdin {
-        let (r, w) = pipe()?;
+        let (r, w) = if opts.overlapped_stdin {
+            super::iocp::create_overlapped_stdin_pipe_pair()?
+        } else {
+            pipe()?
+        };
         (r, Some(w))
     } else {
         (open_nul(GENERIC_READ)?, None)

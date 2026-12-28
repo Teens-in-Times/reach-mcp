@@ -1,3 +1,4 @@
+// Adapted in part from QwinkleTee/fastsh (MIT License)
 use super::wait::{
     WaitClock, WaitConfig, WaitMatchState, WaitTick, await_change_or_cancel, sample_output_once,
 };
@@ -27,9 +28,10 @@ impl Terminals {
         wait_for: Option<String>,
         ct: Option<&CancellationToken>,
     ) -> Result<ReadReceipt> {
+        let parsed_pred = parse_wait_for(wait_for.as_deref())?;
+        let wait_for_len = literal_overlap_len(parsed_pred.as_ref());
         let s = self.get_live_or_expired(owner, id)?;
         let is_pty = s.pty;
-        let wait_for_len = wait_for.as_deref().map_or(0, str::len);
         let (cursor, since_screen, scrollback) = if is_pty {
             let (prev_screen_end, prev_ver) = {
                 let guard = lock_or_recover(&s.last_wait_screen);
@@ -117,14 +119,14 @@ impl Terminals {
                 "`screen: true` cannot be combined with `view: \"stream\"`",
             ));
         }
-        let wait_for = validate_wait_for(a.wait_for.as_deref())?;
+        let wait_pred = parse_wait_for(a.wait_for.as_deref())?;
         let s = self.get_live_or_expired(owner, &a.id)?;
         s.touch();
-        let (cfg, deadline) = WaitConfig::from_args(&a, &s, wait_for, self.limits.idle.as_secs());
+        let (cfg, deadline) = WaitConfig::from_args(&a, &s, wait_pred, self.limits.idle.as_secs());
         let mut clock = WaitClock::new(deadline);
-        let scan_start = if !cfg.is_pty
+        let literal_scan_start = if !cfg.is_pty
             && cfg.cursor_omitted
-            && let Some(needle) = cfg.wait_for
+            && let Some(WaitPredicate::Literal(needle)) = cfg.wait_for.as_ref()
         {
             let min_scan = cfg
                 .cursor
@@ -137,35 +139,61 @@ impl Terminals {
         } else {
             cfg.cursor
         };
-        let mut matcher = WaitMatchState::new(scan_start);
+        let mut matcher = WaitMatchState::new(cfg.cursor, literal_scan_start);
         loop {
             let notified = s.changed.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            s.flush_overdue_piped_lines();
+
             let pty = s.pty;
-            let (state, output_closed) = {
+            let (mut state, mut output_closed) = {
                 let rec = lock_or_recover(&s.record);
                 (rec.state, rec.output_closed)
             };
+            let ct_cancelled = ct.is_some_and(CancellationToken::is_cancelled);
+
+            if let Some(WaitPredicate::Port(port)) = cfg.wait_for.as_ref()
+                && state.active()
+                && !ct_cancelled
+            {
+                if probe_loopback_port_once(&s, *port, clock.deadline, ct).await {
+                    matcher.mark_port_connected();
+                }
+                s.flush_overdue_piped_lines();
+                let rec = lock_or_recover(&s.record);
+                state = rec.state;
+                output_closed = rec.output_closed;
+            }
+
             let now_inst = tokio::time::Instant::now();
             let ct_cancelled = ct.is_some_and(CancellationToken::is_cancelled);
             let allow_defer_utf8_tail =
-                clock.allow_defer_utf8_tail(output_closed, now_inst, ct_cancelled);
+                clock.allow_defer_utf8_tail(state.active(), output_closed, now_inst, ct_cancelled);
             let mut sample =
                 sample_output_once(&s, &cfg, pty, allow_defer_utf8_tail, &mut matcher)?;
             let wait_for_hit = matcher.is_hit(
-                cfg.wait_for,
+                cfg.wait_for.as_ref(),
+                state,
+                output_closed,
                 sample.stream.as_ref(),
                 (!cfg.scan_stream_only_for_wait)
                     .then_some(sample.screen.as_ref())
                     .flatten(),
             );
-            let (effective_deadline, should_return) = clock.evaluate(WaitTick {
+            let ignores_output_eof_while_active = cfg
+                .wait_for
+                .as_ref()
+                .is_some_and(WaitPredicate::ignores_output_eof_while_active);
+            let abort_on_process_exit = matches!(cfg.wait_for, Some(WaitPredicate::Port(_)));
+            let (mut effective_deadline, should_return) = clock.evaluate(WaitTick {
                 state,
                 output_closed,
                 changed: sample.changed,
                 wait_for_hit,
                 has_wait_for: cfg.wait_for.is_some(),
+                ignores_output_eof_while_active,
+                abort_on_process_exit,
                 settle_ms: cfg.settle_ms,
                 cur_end: sample.cur_end,
                 now_inst,
@@ -190,7 +218,7 @@ impl Terminals {
                 if !defer_advance {
                     let advance_screen =
                         cfg.is_pty && cfg.since_screen_omitted && cfg.start_row_omitted;
-                    let wait_for_len = cfg.wait_for.map_or(0, str::len);
+                    let wait_for_len = literal_overlap_len(cfg.wait_for.as_ref());
                     let (delivery_end, scan_end) = compute_wait_progress_cursors(
                         cfg.is_pty,
                         sampled_end,
@@ -209,10 +237,6 @@ impl Terminals {
                     );
                 }
                 let r = lock_or_recover(&s.record).clone();
-                // Keep `end_cursor` / `stream.has_more` consistent with `r.state`: if more output
-                // landed and the process exited between `sample_output_once` and cloning `r`,
-                // callers checking `state == Exited && next_cursor >= end_cursor` must still see
-                // the unread tail (`has_more = true`).
                 let latest_end = lock_or_recover(&s.output)
                     .as_ref()
                     .map_or(sample.cur_end, Output::end)
@@ -247,6 +271,14 @@ impl Terminals {
                     wait_for_hit,
                     sampled_end,
                 ));
+            }
+
+            if matches!(cfg.wait_for, Some(WaitPredicate::Port(_))) && state.active() {
+                let poll_step = now_inst + Duration::from_millis(PORT_POLL_INTERVAL_MS);
+                effective_deadline = effective_deadline.min(poll_step);
+            }
+            if let Some(grace_dl) = s.next_piped_grace_deadline() {
+                effective_deadline = effective_deadline.min(grace_dl);
             }
             await_change_or_cancel(notified, effective_deadline, ct).await;
         }

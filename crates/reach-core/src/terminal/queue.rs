@@ -1,3 +1,4 @@
+// Adapted in part from QwinkleTee/fastsh (MIT License)
 use super::{record::Delivery, session::Session};
 use crate::{
     error::{Code, Failure, Result},
@@ -5,7 +6,10 @@ use crate::{
 };
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -13,6 +17,7 @@ use uuid::Uuid;
 pub(super) struct Sent {
     pub(super) fingerprint: String,
     pub(super) delivery: Mutex<(Delivery, Option<Failure>)>,
+    pub(super) cancel_write: AtomicBool,
     pub(super) changed: Notify,
 }
 
@@ -40,6 +45,7 @@ impl InputQueue {
             q.user.drain(..).map(|(_, _, sent)| sent).collect()
         };
         for sent in pending {
+            sent.cancel_write.store(true, Ordering::Release);
             let mut delivery = lock_or_recover(&sent.delivery);
             if matches!(delivery.0, Delivery::Queued) {
                 *delivery = (
@@ -182,6 +188,8 @@ pub(super) fn resolve_or_enqueue_input(
     {
         return Ok((prev, false));
     }
+    // Fail-closed circuit breaker: reject any new input once a session's stdin pipe is desynchronized.
+    s.ensure_stdin_writable()?;
     if explicit_id.is_some() && inputs.len() >= 4096 {
         return Err(Failure::new(
             Code::CapacityExceeded,
@@ -247,6 +255,7 @@ pub(super) fn resolve_or_enqueue_input(
     let sent = Arc::new(Sent {
         fingerprint,
         delivery: Mutex::new((Delivery::Queued, None)),
+        cancel_write: AtomicBool::new(false),
         changed: Notify::new(),
     });
     match c.sender.try_send(bytes, effective.eof, sent.clone()) {

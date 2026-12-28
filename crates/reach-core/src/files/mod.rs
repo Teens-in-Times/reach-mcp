@@ -61,10 +61,60 @@ pub enum Encoding {
     #[default]
     Utf8,
     Utf8Bom,
+    Utf16LeBom,
+    Utf16BeBom,
+    Utf16Le,
+    Utf16Be,
+    Gbk,
+    Gb18030,
+    ShiftJis,
+    EucKr,
+    Big5,
+    Ibm866,
+    Windows874,
+    Windows1250,
+    Windows1251,
+    Windows1252,
+    Windows1253,
+    Windows1254,
+    Windows1255,
+    Windows1256,
+    Windows1257,
+    Windows1258,
+    LegacyCodePage,
 }
 impl Encoding {
     pub fn is_default(&self) -> bool {
         matches!(self, Self::Utf8)
+    }
+
+    pub(crate) fn from_detected(det: crate::util::encoding::DetectedEncoding) -> Self {
+        use crate::util::encoding::{CodePageId, SourceEncoding};
+        match det.source {
+            SourceEncoding::Utf8 { bom: false } => Self::Utf8,
+            SourceEncoding::Utf8 { bom: true } => Self::Utf8Bom,
+            SourceEncoding::Utf16Le { bom: true } => Self::Utf16LeBom,
+            SourceEncoding::Utf16Be { bom: true } => Self::Utf16BeBom,
+            SourceEncoding::Utf16Le { bom: false } => Self::Utf16Le,
+            SourceEncoding::Utf16Be { bom: false } => Self::Utf16Be,
+            SourceEncoding::Codepage(CodePageId::GBK) => Self::Gbk,
+            SourceEncoding::Codepage(CodePageId::GB18030) => Self::Gb18030,
+            SourceEncoding::Codepage(CodePageId::SHIFT_JIS) => Self::ShiftJis,
+            SourceEncoding::Codepage(CodePageId::EUC_KR) => Self::EucKr,
+            SourceEncoding::Codepage(CodePageId::BIG5) => Self::Big5,
+            SourceEncoding::Codepage(CodePageId::IBM866) => Self::Ibm866,
+            SourceEncoding::Codepage(CodePageId::WINDOWS_874) => Self::Windows874,
+            SourceEncoding::Codepage(CodePageId::WINDOWS_1250) => Self::Windows1250,
+            SourceEncoding::Codepage(CodePageId::WINDOWS_1251) => Self::Windows1251,
+            SourceEncoding::Codepage(CodePageId::WINDOWS_1252) => Self::Windows1252,
+            SourceEncoding::Codepage(CodePageId::WINDOWS_1253) => Self::Windows1253,
+            SourceEncoding::Codepage(CodePageId::WINDOWS_1254) => Self::Windows1254,
+            SourceEncoding::Codepage(CodePageId::WINDOWS_1255) => Self::Windows1255,
+            SourceEncoding::Codepage(CodePageId::WINDOWS_1256) => Self::Windows1256,
+            SourceEncoding::Codepage(CodePageId::WINDOWS_1257) => Self::Windows1257,
+            SourceEncoding::Codepage(CodePageId::WINDOWS_1258) => Self::Windows1258,
+            SourceEncoding::Codepage(_) => Self::LegacyCodePage,
+        }
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

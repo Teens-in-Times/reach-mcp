@@ -1,8 +1,13 @@
+// Adapted in part from QwinkleTee/fastsh (MIT License)
+use super::wait_pred::{
+    WaitPredicate, matches_literal_screen, matches_literal_stream, matches_regex_screen,
+    scan_output_regex,
+};
 use super::*;
 use crate::terminal_output::{Screen, Stream};
 
 pub(super) struct WaitConfig<'a> {
-    pub(super) wait_for: Option<&'a str>,
+    pub(super) wait_for: Option<WaitPredicate<'a>>,
     pub(super) cursor: u64,
     pub(super) cursor_omitted: bool,
     pub(super) is_pty: bool,
@@ -28,7 +33,7 @@ impl<'a> WaitConfig<'a> {
     pub(super) fn from_args(
         a: &'a ProcReadArgs,
         s: &Session,
-        wait_for: Option<&'a str>,
+        wait_for: Option<WaitPredicate<'a>>,
         idle_s: u64,
     ) -> (Self, tokio::time::Instant) {
         let cursor_omitted = a.cursor.is_none();
@@ -50,8 +55,10 @@ impl<'a> WaitConfig<'a> {
         let is_pty = s.pty;
         let has_stream_wait_baseline =
             a.cursor.is_some() || last_wait_cursor > 0 || matches_last_wait_screen;
-        let scan_stream_only_for_wait =
-            is_pty && wait_for.is_some() && a.since_screen.is_some() && has_stream_wait_baseline;
+        let scan_stream_only_for_wait = is_pty
+            && wait_for.is_some()
+            && ((a.since_screen.is_some() && has_stream_wait_baseline)
+                || a.cursor.is_some_and(|c| c > 0));
         let cursor = a.cursor.unwrap_or(if scan_stream_only_for_wait {
             last_wait_cursor.max(prev_screen_end)
         } else {
@@ -121,6 +128,8 @@ pub(super) struct WaitTick {
     pub(super) changed: bool,
     pub(super) wait_for_hit: bool,
     pub(super) has_wait_for: bool,
+    pub(super) ignores_output_eof_while_active: bool,
+    pub(super) abort_on_process_exit: bool,
     pub(super) settle_ms: u64,
     pub(super) cur_end: u64,
     pub(super) now_inst: tokio::time::Instant,
@@ -146,13 +155,19 @@ impl WaitClock {
         }
     }
 
+    /// Hold back trailing `1..=3` incomplete UTF-8 lead/continuation bytes whenever the process is
+    /// still alive (`state_active && !output_closed`) so cross-chunk multi-byte UTF-8 scalars
+    /// never emit spurious `U+FFFD`, even on `wait_ms == 0` polls or deadline expiry.
     pub(super) fn allow_defer_utf8_tail(
         &self,
+        state_active: bool,
         output_closed: bool,
         now_inst: tokio::time::Instant,
         ct_cancelled: bool,
     ) -> bool {
-        !output_closed && now_inst < self.drain_deadline.unwrap_or(self.deadline) && !ct_cancelled
+        !output_closed
+            && !ct_cancelled
+            && (state_active || now_inst < self.drain_deadline.unwrap_or(self.deadline))
     }
 
     pub(super) fn evaluate(&mut self, tick: WaitTick) -> (tokio::time::Instant, bool) {
@@ -162,22 +177,28 @@ impl WaitClock {
             changed,
             wait_for_hit,
             has_wait_for,
+            ignores_output_eof_while_active,
+            abort_on_process_exit,
             settle_ms,
             cur_end,
             now_inst,
             ct_cancelled,
         } = tick;
-        // Case 1: Process already exited while pipe/PTY reader threads are still flushing
-        // buffered bytes -> allow up to 500ms drain grace before returning empty output.
-        // Case 2: Pipe/PTY output hit EOF while child-waiter thread is still flipping
-        // `state` from active -> Exited -> allow up to 150ms grace (bounded by caller's
-        // `wait_ms` deadline) so a single `proc_read` observes `exited` + `exit_code`.
-        let waiting_for_exit_state = output_closed
+
+        // `@exit` and `port:<N>` continue waiting on a live process even if stdout/stderr closed
+        // early (e.g. daemonizing or `exec >&- 2>&-`), whereas output/pattern waits use a 150ms
+        // grace window after `output_closed` to capture final exit status.
+        let keep_waiting_active_despite_eof =
+            ignores_output_eof_while_active && state.active() && !wait_for_hit;
+        let waiting_for_exit_state = !keep_waiting_active_despite_eof
+            && output_closed
             && state.active()
             && !wait_for_hit
             && (!changed || has_wait_for)
             && self.deadline > now_inst;
-        let done_output = output_closed && !waiting_for_exit_state;
+        let done_output =
+            output_closed && !waiting_for_exit_state && !keep_waiting_active_despite_eof;
+
         let mut effective_deadline = if !state.active() && !output_closed && !changed {
             *self
                 .drain_deadline
@@ -212,9 +233,11 @@ impl WaitClock {
             self.settle_deadline = None;
             self.last_seen_end = None;
         }
+        let exited_and_drained = !state.active() && output_closed;
         let should_return = ct_cancelled
             || done_output
             || wait_for_hit
+            || (abort_on_process_exit && exited_and_drained)
             || now_inst >= effective_deadline
             || (changed && !has_wait_for && (!state.active() || output_closed || settle_ms == 0));
         (effective_deadline, should_return)
@@ -222,58 +245,86 @@ impl WaitClock {
 }
 
 pub(super) struct WaitMatchState {
+    min_cursor: u64,
     stream_scan_cursor: u64,
+    regex_scan_anchor: u64,
     stream_wait_for_matched: bool,
+    port_connected: bool,
 }
 
 impl WaitMatchState {
-    pub(super) fn new(cursor: u64) -> Self {
+    pub(super) fn new(min_cursor: u64, literal_scan_start: u64) -> Self {
         Self {
-            stream_scan_cursor: cursor,
+            min_cursor,
+            stream_scan_cursor: literal_scan_start,
+            regex_scan_anchor: min_cursor,
             stream_wait_for_matched: false,
+            port_connected: false,
         }
     }
 
-    pub(super) fn scan_stream(&mut self, o: &Output, needle: &str) {
-        if !self.stream_wait_for_matched {
-            let (hit, next_scan) =
-                o.contains_bytes_from(self.stream_scan_cursor, needle.as_bytes());
-            self.stream_scan_cursor = next_scan;
-            if hit {
-                self.stream_wait_for_matched = true;
+    pub(super) fn mark_port_connected(&mut self) {
+        self.port_connected = true;
+    }
+
+    pub(super) fn scan_stream(
+        &mut self,
+        o: &Output,
+        pred: &WaitPredicate<'_>,
+        allow_defer_utf8_tail: bool,
+    ) {
+        if self.stream_wait_for_matched {
+            return;
+        }
+        match pred {
+            WaitPredicate::Literal(needle) => {
+                let (hit, next_scan) =
+                    o.contains_bytes_from(self.stream_scan_cursor, needle.as_bytes());
+                self.stream_scan_cursor = next_scan;
+                if hit {
+                    self.stream_wait_for_matched = true;
+                }
             }
+            WaitPredicate::Regex(compiled) => {
+                if scan_output_regex(
+                    o,
+                    compiled,
+                    self.min_cursor,
+                    &mut self.regex_scan_anchor,
+                    allow_defer_utf8_tail,
+                ) {
+                    self.stream_wait_for_matched = true;
+                }
+            }
+            WaitPredicate::Exit | WaitPredicate::Port(_) => {}
         }
     }
 
     pub(super) fn is_hit(
         &self,
-        wait_for: Option<&str>,
+        wait_for: Option<&WaitPredicate<'_>>,
+        state: State,
+        output_closed: bool,
         stream: Option<&Stream>,
         screen: Option<&Screen>,
     ) -> bool {
-        wait_for.is_some_and(|needle| {
-            self.stream_wait_for_matched
-                || stream
-                    .and_then(|st| st.text.as_deref())
-                    .is_some_and(|t| t.contains(needle))
-                || matches_wait_for_screen(needle, screen)
-        })
-    }
-}
-
-fn matches_wait_for_screen(needle: &str, screen: Option<&Screen>) -> bool {
-    if let Some(sc) = screen {
-        if sc.scrollback.iter().any(|l| l.contains(needle)) {
-            return true;
-        }
-        if sc.lines.iter().any(|l| l.contains(needle)) {
-            return true;
-        }
-        if needle.contains('\n') && sc.lines.join("\n").contains(needle) {
-            return true;
+        let Some(pred) = wait_for else {
+            return false;
+        };
+        match pred {
+            WaitPredicate::Literal(needle) => {
+                self.stream_wait_for_matched
+                    || matches_literal_stream(needle, stream)
+                    || matches_literal_screen(needle, screen)
+            }
+            WaitPredicate::Regex(compiled) => {
+                self.stream_wait_for_matched
+                    || (self.min_cursor == 0 && matches_regex_screen(compiled, screen))
+            }
+            WaitPredicate::Exit => !state.active() && output_closed,
+            WaitPredicate::Port(_) => self.port_connected,
         }
     }
-    false
 }
 
 pub(super) struct OutputSample {
@@ -327,10 +378,12 @@ pub(super) fn sample_output_once(
         None
     };
     let cur_end = o.end();
-    if (want_stream || cfg.scan_stream_only_for_wait)
-        && let Some(needle) = cfg.wait_for
-    {
-        matcher.scan_stream(o, needle);
+    if let Some(ref pred) = cfg.wait_for {
+        let scan_raw_stream =
+            want_stream || cfg.scan_stream_only_for_wait || matches!(pred, WaitPredicate::Regex(_));
+        if scan_raw_stream {
+            matcher.scan_stream(o, pred, allow_defer_utf8_tail);
+        }
     }
     let screen_changed =
         if cfg.track_empty_screen && cfg.effective_since_screen.is_none() && cur_end == 0 {
@@ -411,7 +464,6 @@ mod tests {
         let (id, s) = make_pty_session(d.path());
         let proc_id = crate::types::format_proc_id(id);
 
-        // Turn 1: emit marker plus enough lines to push it into scrollback, record version/end.
         let (v1, turn1_end) = {
             let mut o = lock_or_recover(&s.output);
             let o = o.as_mut().unwrap();
@@ -428,7 +480,6 @@ mod tests {
         };
         s.advance_last_wait_screen(turn1_end, v1.clone());
 
-        // Turn 1 (first wait, since_screen = None) still matches full screen/scrollback.
         let first_args = ProcReadArgs {
             id: proc_id.clone(),
             view: Some(View::Screen),
@@ -436,15 +487,17 @@ mod tests {
             wait_for: Some("TURN1_DONE".into()),
             ..Default::default()
         };
-        let (first_cfg, _) =
-            WaitConfig::from_args(&first_args, &s, first_args.wait_for.as_deref(), 60);
+        let first_pred = parse_wait_for(first_args.wait_for.as_deref()).unwrap();
+        let (first_cfg, _) = WaitConfig::from_args(&first_args, &s, first_pred, 60);
         assert!(!first_cfg.scan_stream_only_for_wait);
-        let mut first_matcher = WaitMatchState::new(first_cfg.cursor);
+        let mut first_matcher = WaitMatchState::new(first_cfg.cursor, first_cfg.cursor);
         let first_sample =
             sample_output_once(&s, &first_cfg, true, false, &mut first_matcher).unwrap();
         assert!(
             first_matcher.is_hit(
-                first_cfg.wait_for,
+                first_cfg.wait_for.as_ref(),
+                State::Running,
+                false,
                 first_sample.stream.as_ref(),
                 (!first_cfg.scan_stream_only_for_wait)
                     .then_some(first_sample.screen.as_ref())
@@ -452,14 +505,11 @@ mod tests {
             )
         );
 
-        // Emit unrelated new bytes so screen_version bumps from v1 -> v2.
         {
             let mut o = lock_or_recover(&s.output);
             o.as_mut().unwrap().push(b"still working...\r\n");
         }
 
-        // Turn 2 (subsequent wait, since_screen = Some(v1), cursor = Some(turn1_end)):
-        // screen is returned and still contains stale TURN1_DONE in scrollback, but must NOT hit.
         let second_args = ProcReadArgs {
             id: proc_id,
             view: Some(View::Screen),
@@ -469,10 +519,10 @@ mod tests {
             wait_for: Some("TURN1_DONE".into()),
             ..Default::default()
         };
-        let (second_cfg, _) =
-            WaitConfig::from_args(&second_args, &s, second_args.wait_for.as_deref(), 60);
+        let second_pred = parse_wait_for(second_args.wait_for.as_deref()).unwrap();
+        let (second_cfg, _) = WaitConfig::from_args(&second_args, &s, second_pred, 60);
         assert!(second_cfg.scan_stream_only_for_wait);
-        let mut second_matcher = WaitMatchState::new(second_cfg.cursor);
+        let mut second_matcher = WaitMatchState::new(second_cfg.cursor, second_cfg.cursor);
         let second_sample =
             sample_output_once(&s, &second_cfg, true, false, &mut second_matcher).unwrap();
         assert!(
@@ -483,7 +533,9 @@ mod tests {
         );
         assert!(
             !second_matcher.is_hit(
-                second_cfg.wait_for,
+                second_cfg.wait_for.as_ref(),
+                State::Running,
+                false,
                 second_sample.stream.as_ref(),
                 (!second_cfg.scan_stream_only_for_wait)
                     .then_some(second_sample.screen.as_ref())
@@ -491,7 +543,6 @@ mod tests {
             )
         );
 
-        // Once genuinely new bytes contain the marker, Turn 2 matches.
         {
             let mut o = lock_or_recover(&s.output);
             o.as_mut().unwrap().push(b"TURN1_DONE\r\n");
@@ -500,7 +551,9 @@ mod tests {
             sample_output_once(&s, &second_cfg, true, false, &mut second_matcher).unwrap();
         assert!(
             second_matcher.is_hit(
-                second_cfg.wait_for,
+                second_cfg.wait_for.as_ref(),
+                State::Running,
+                false,
                 third_sample.stream.as_ref(),
                 (!second_cfg.scan_stream_only_for_wait)
                     .then_some(third_sample.screen.as_ref())
@@ -524,8 +577,6 @@ mod tests {
                 .unwrap()
                 .version
         };
-        // Simulate a non-advancing screen read (e.g., start_row: 0): neither
-        // last_wait_cursor nor last_wait_screen was recorded.
         let args = ProcReadArgs {
             id: proc_id.clone(),
             view: Some(View::Screen),
@@ -533,21 +584,23 @@ mod tests {
             wait_for: Some("OLD_DONE".into()),
             ..Default::default()
         };
-        let (cfg, _) = WaitConfig::from_args(&args, &s, args.wait_for.as_deref(), 60);
+        let pred = parse_wait_for(args.wait_for.as_deref()).unwrap();
+        let (cfg, _) = WaitConfig::from_args(&args, &s, pred.clone(), 60);
         assert!(!cfg.scan_stream_only_for_wait);
 
-        // Once last_wait_screen records (end, v1), omitting cursor uses prev_screen_end (not 0).
         let end = lock_or_recover(&s.output).as_ref().unwrap().end();
         s.advance_last_wait_screen(end, v1.clone());
-        let (cfg2, _) = WaitConfig::from_args(&args, &s, args.wait_for.as_deref(), 60);
+        let (cfg2, _) = WaitConfig::from_args(&args, &s, pred, 60);
         assert!(cfg2.scan_stream_only_for_wait);
         assert_eq!(cfg2.cursor, end);
 
-        let mut matcher = WaitMatchState::new(cfg2.cursor);
+        let mut matcher = WaitMatchState::new(cfg2.cursor, cfg2.cursor);
         let sample = sample_output_once(&s, &cfg2, true, false, &mut matcher).unwrap();
         assert!(
             !matcher.is_hit(
-                cfg2.wait_for,
+                cfg2.wait_for.as_ref(),
+                State::Running,
+                false,
                 sample.stream.as_ref(),
                 (!cfg2.scan_stream_only_for_wait)
                     .then_some(sample.screen.as_ref())
@@ -564,7 +617,6 @@ mod tests {
         rwlock_write_or_recover(&mgr.sessions).insert(id, s.clone());
         let proc_id = crate::types::format_proc_id(id);
 
-        // Turn 1: initial output establishes v1 / end_cursor.
         let (v1, turn1_end) = {
             let mut o = lock_or_recover(&s.output);
             let o = o.as_mut().unwrap();
@@ -578,7 +630,6 @@ mod tests {
         s.advance_last_wait_screen(turn1_end, v1);
         s.last_wait_cursor.store(turn1_end, Ordering::Release);
 
-        // Emit first half of "DONE" before Turn 2 times out.
         {
             let mut o = lock_or_recover(&s.output);
             o.as_mut().unwrap().push(b"DO");
@@ -595,10 +646,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(turn2.end_cursor, turn1_end + 2);
-        // Overlap bytes must remain unscanned so "DO" is not dropped before "NE" arrives.
         assert!(s.last_wait_cursor.load(Ordering::Acquire) <= turn1_end);
 
-        // Emit second half of "DONE" and verify Turn 3 catches the split marker.
         {
             let mut o = lock_or_recover(&s.output);
             o.as_mut().unwrap().push(b"NE\r\n");
@@ -630,7 +679,6 @@ mod tests {
         rwlock_write_or_recover(&mgr.sessions).insert(id, s.clone());
         let proc_id = crate::types::format_proc_id(id);
 
-        // Fresh PTY session (no prior last_wait_screen): emit first half of "DONE".
         {
             let mut o = lock_or_recover(&s.output);
             o.as_mut().unwrap().push(b"prompt>\r\nDO");
@@ -647,10 +695,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(turn1.end_cursor, 11);
-        // Must preserve needle.len() - 1 = 3 overlap bytes even on Turn 1.
         assert_eq!(s.last_wait_cursor.load(Ordering::Acquire), 8);
 
-        // Emit second half of "DONE"; Turn 2 must match the split marker immediately.
         {
             let mut o = lock_or_recover(&s.output);
             o.as_mut().unwrap().push(b"NE\r\n");
@@ -682,7 +728,6 @@ mod tests {
         rwlock_write_or_recover(&mgr.sessions).insert(id, s.clone());
         let proc_id = crate::types::format_proc_id(id);
 
-        // Emit prefix + first half of "DONE" (total 11 bytes), sample both screen and stream.
         let (sc, st, sampled_end) = {
             let mut o = lock_or_recover(&s.output);
             let o = o.as_mut().unwrap();
@@ -697,8 +742,6 @@ mod tests {
         assert_eq!(sampled_end, 11);
         assert_eq!(st.next_cursor, 11);
 
-        // Simulate proc_send(view: "both", wait_for: "DONE") timeout rollback:
-        // wait_cursor_end = 11 - (4 - 1) = 8, while stream.next_cursor is still 11.
         advance_wait_progress(&s, 8, Some(u64::MAX), Some(&sc), Some(&st), true);
         assert_eq!(
             s.last_wait_cursor.load(Ordering::Acquire),
@@ -706,7 +749,6 @@ mod tests {
             "stream.next_cursor must not clobber wait_for overlap rollback"
         );
 
-        // Emit remaining "NE\r\n"; subsequent Wait must catch the split "DONE" marker.
         {
             let mut o = lock_or_recover(&s.output);
             o.as_mut().unwrap().push(b"NE\r\n");
@@ -768,7 +810,6 @@ mod tests {
         rwlock_write_or_recover(&mgr.sessions).insert(id, s.clone());
         let proc_id = crate::types::format_proc_id(id);
 
-        // Step 1: emit "hello DO" and time out waiting for "DONE".
         {
             let mut o = lock_or_recover(&s.output);
             o.as_mut().unwrap().push(b"hello DO");
@@ -791,7 +832,6 @@ mod tests {
         assert_eq!(s.last_wait_cursor.load(Ordering::Acquire), 8);
         assert_eq!(s.last_wait_scan_cursor.load(Ordering::Acquire), 5);
 
-        // Step 2: plain Wait({}) must NOT replay "DO".
         let t2 = mgr
             .wait_proc_cancellable("alice", &proc_id, Some(0), None, None)
             .await
@@ -803,7 +843,6 @@ mod tests {
         assert_eq!(s.last_wait_cursor.load(Ordering::Acquire), 8);
         assert_eq!(s.last_wait_scan_cursor.load(Ordering::Acquire), 5);
 
-        // Step 3: emit "NE\n" and Wait(wait_for: "DONE") receives "NE\n" and matches "DONE".
         {
             let mut o = lock_or_recover(&s.output);
             o.as_mut().unwrap().push(b"NE\n");
@@ -838,6 +877,8 @@ mod tests {
             changed: true,
             wait_for_hit: false,
             has_wait_for: true,
+            ignores_output_eof_while_active: false,
+            abort_on_process_exit: false,
             settle_ms: 0,
             cur_end: 10,
             now_inst,
@@ -857,6 +898,8 @@ mod tests {
             changed: false,
             wait_for_hit: false,
             has_wait_for: false,
+            ignores_output_eof_while_active: false,
+            abort_on_process_exit: false,
             settle_ms: 0,
             cur_end: 0,
             now_inst,
@@ -872,6 +915,8 @@ mod tests {
             changed: false,
             wait_for_hit: false,
             has_wait_for: false,
+            ignores_output_eof_while_active: false,
+            abort_on_process_exit: false,
             settle_ms: 0,
             cur_end: 0,
             now_inst,
@@ -889,7 +934,6 @@ mod tests {
         rwlock_write_or_recover(&mgr.sessions).insert(id, s.clone());
         let proc_id = crate::types::format_proc_id(id);
 
-        // Step 1: emit "hello DO" and time out waiting for "DONE" -> scan_cursor = 5.
         {
             let mut o = lock_or_recover(&s.output);
             o.as_mut().unwrap().push(b"hello DO");
@@ -907,7 +951,6 @@ mod tests {
             .unwrap();
         assert_eq!(s.last_wait_scan_cursor.load(Ordering::Acquire), 5);
 
-        // Step 2: emit "NE_old\n" and consume it via plain Wait({}) -> must clear stale scan cursor.
         {
             let mut o = lock_or_recover(&s.output);
             o.as_mut().unwrap().push(b"NE_old\n");
@@ -923,7 +966,6 @@ mod tests {
         assert_eq!(s.last_wait_cursor.load(Ordering::Acquire), 15);
         assert_eq!(s.last_wait_scan_cursor.load(Ordering::Acquire), u64::MAX);
 
-        // Step 3: a later Wait(wait_for: "DONE") must NOT false-match the already-delivered "DONE".
         let late = mgr
             .wait_proc_cancellable_with_match(
                 "alice",
@@ -950,7 +992,6 @@ mod tests {
         rwlock_write_or_recover(&mgr.sessions).insert(id, s.clone());
         let proc_id = crate::types::format_proc_id(id);
 
-        // Emit "OK_padding_12345" (len 16); time out waiting for a 16-byte marker -> scan_cursor = 1.
         {
             let mut o = lock_or_recover(&s.output);
             o.as_mut().unwrap().push(b"OK_padding_12345");
@@ -969,8 +1010,6 @@ mod tests {
         assert_eq!(s.last_wait_cursor.load(Ordering::Acquire), 16);
         assert_eq!(s.last_wait_scan_cursor.load(Ordering::Acquire), 1);
 
-        // Subsequent short Wait(wait_for: "OK") must clamp scan_start to 15 (16 - 1),
-        // not scan back to byte 1 and false-match the old "OK".
         let started = std::time::Instant::now();
         let _ = mgr
             .wait_proc_cancellable_with_match(

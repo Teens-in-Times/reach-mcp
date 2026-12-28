@@ -1,21 +1,26 @@
+// Adapted in part from QwinkleTee/fastsh (MIT License)
 //! Terminal session manager facade.
 //!
 //! Submodule responsibility map:
-//! - `io`:        process spawning (`spawn`, `piped`), worker threads (`workers`), kill escalation (`unix_kill`)
+//! - `io`: process spawning (`spawn`, `piped`), overlapped/nonblocking stdin (`stdin_io`),
+//!   worker threads (`workers`), kill escalation (`unix_kill`)
 //! - `lifecycle`: `Terminals` construction, quota checks, ownership-checked lookup, and `create_cancellable`
-//! - `lookup`:    prefix/UUID resolution (`resolve_owned`, `resolve_admin`), `list_active_owned`, collision-free IDs
-//! - `ops`:       client/admin operations (`manage`, `read`, `send`, `wait`)
-//! - `setup`:     command/env validation, persisted ledger loading, and expired tombstones
-//! - `state`:     `Session` construction, condition signaling, persistence (`update`), and `close`
+//! - `lookup`: prefix/UUID resolution (`resolve_owned`, `resolve_admin`), `list_active_owned`, collision-free IDs
+//! - `ops`: client/admin operations (`manage`, `read`, `send`, `wait`, `wait_pred`)
+//! - `setup`: command/env validation, persisted ledger loading, and expired tombstones
+//! - `state`: `Session` construction, `100ms LINE_GRACE` piped merger, `stdin_desynced` state,
+//!   condition signaling, persistence (`update`), and `close`
 //!
 //! Lock hierarchy (strictly top -> bottom):
 //! - Manager: `sweep_lock` -> `sessions` (`RwLock`) -> `tombstones` (`RwLock`) -> `s.record` (when mutable state needed)
 //! - Read-only lookups acquire read locks only and read immutable `Session` identity fields lock-free.
 //! - Per-`Session`: `lifecycle` -> `save_lock` -> `record`; `lifecycle` -> `controls`;
-//!   `lifecycle` -> `inputs` -> `sent.delivery`; `inputs` -> `record`/`controls` -> `InputQueue::state`.
+//!   `lifecycle` -> `inputs` -> `sent.delivery`; `inputs` -> `stdin_desynced` -> `record`/`controls` -> `InputQueue::state`;
+//!   `piped_merger` -> `output`.
 //! - Lock-free on `Session`: `id`, `owner`, `program`, `pty`, `created_ms`,
 //!   `reclaimed`, `last_wait_cursor`, `last_wait_scan_cursor`, `last_output_ms`,
-//!   `last_conpty_ended_cr`, `bracketed_paste`, `application_cursor`.
+//!   `last_conpty_ended_cr`, `bracketed_paste`, `application_cursor`, `stdin_stall_ms`,
+//!   `stdin_shutdown`.
 
 mod io;
 mod lifecycle;
@@ -27,10 +32,11 @@ mod state;
 #[cfg(test)]
 pub(super) use io::BackendControls;
 pub(super) use io::Controls;
-use io::{spawn, spawn_piped};
+use io::{StdinShutdownSignal, spawn, spawn_piped};
 pub(super) use setup::{
     ExpiredTerminalTombstone, LEDGER_SOFT_LIMIT, MAX_EXPIRED_EPHEMERAL, MAX_LEDGER_ENTRIES,
 };
+use state::{PipedLineMerger, PipedStream};
 
 use super::{
     queue::{
@@ -70,9 +76,13 @@ pub(super) struct Session {
     pub(super) record: Mutex<Record>,
     pub(super) save_lock: Mutex<()>,
     pub(super) reclaimed: AtomicBool,
+    piped_merger: Mutex<PipedLineMerger>,
     pub(super) output: Mutex<Option<Output>>,
     pub(super) controls: Mutex<Option<Controls>>,
     pub(super) inputs: Mutex<HashMap<Uuid, Arc<Sent>>>,
+    pub(super) stdin_desynced: Mutex<Option<(usize, usize)>>,
+    pub(super) stdin_stall_ms: AtomicU64,
+    stdin_shutdown: StdinShutdownSignal,
     pub(super) changed: Notify,
     pub(super) output_drained: (Mutex<bool>, Condvar),
     pub(super) exited_signal: (Mutex<bool>, Condvar),
@@ -123,6 +133,27 @@ pub struct Terminals {
     sweep_lock: Mutex<()>,
     limits: Limits,
     stopped: AtomicBool,
+}
+
+impl Terminals {
+    /// Override the per-chunk `stdin` stall timeout (`STDIN_STALL_MS = 10_000` default) for an
+    /// active session (used by deterministic integration tests without altering wire schemas).
+    #[doc(hidden)]
+    pub fn set_session_stdin_stall_ms(&self, owner: &str, id: &str, stall_ms: u64) -> Result<()> {
+        let tid = self.resolve_owned(owner, id)?;
+        let s = self.get(owner, tid)?;
+        s.stdin_stall_ms.store(stall_ms.max(10), Ordering::Release);
+        Ok(())
+    }
+
+    /// Inspect whether a session has tripped the `stdin_desynced` circuit breaker, returning
+    /// `Some((confirmed_bytes_written, attempted_total_bytes))` when desynchronized.
+    #[doc(hidden)]
+    pub fn session_stdin_desynced(&self, owner: &str, id: &str) -> Result<Option<(usize, usize)>> {
+        let tid = self.resolve_owned(owner, id)?;
+        let s = self.get(owner, tid)?;
+        Ok(*lock_or_recover(&s.stdin_desynced))
+    }
 }
 
 pub(super) fn now() -> u64 {
