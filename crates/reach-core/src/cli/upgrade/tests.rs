@@ -655,18 +655,18 @@ fn windows_preswap_refuses_ntfs_directory_junction_before_stopping_services() {
     let install_dir = tmp.path().join("install");
     fs::create_dir_all(&install_dir).expect("mkdir install");
 
-    let outside_docs = tmp.path().join("outside-docs");
-    fs::create_dir_all(&outside_docs).expect("mkdir outside-docs");
-    let sentinel = outside_docs.join("architecture.md");
-    fs::write(&sentinel, b"protected-outside-doc").expect("write sentinel");
+    let outside_x64 = tmp.path().join("outside-x64");
+    fs::create_dir_all(&outside_x64).expect("mkdir outside-x64");
+    let sentinel = outside_x64.join("OpenConsole.exe");
+    fs::write(&sentinel, b"protected-outside-openconsole").expect("write sentinel");
 
-    let junction_docs = install_dir.join("docs");
+    let junction_x64 = install_dir.join("x64");
     let mklink_out = std::process::Command::new("cmd.exe")
         .args(["/c", "mklink", "/J"])
-        .arg(&junction_docs)
-        .arg(&outside_docs)
+        .arg(&junction_x64)
+        .arg(&outside_x64)
         .output()
-        .expect("run mklink /J for docs");
+        .expect("run mklink /J for x64");
     assert!(
         mklink_out.status.success(),
         "mklink /J failed: {}",
@@ -674,7 +674,8 @@ fn windows_preswap_refuses_ntfs_directory_junction_before_stopping_services() {
     );
 
     // Note: std `FileType::is_symlink()` is `false` on NTFS junctions (`IO_REPARSE_TAG_MOUNT_POINT`),
-    // so this directly exercises `FILE_ATTRIBUTE_REPARSE_POINT` enforcement in `is_meta_dir_non_symlink`.
+    // so this directly exercises `FILE_ATTRIBUTE_REPARSE_POINT` enforcement in `is_meta_dir_non_symlink`
+    // on the managed `x64/OpenConsole.exe` subdirectory payload.
     let bin = archive::primary_bin_rel();
     fs::write(install_dir.join(bin), b"v1-reach").expect("write v1 bin");
     let zip_v2 = tmp.path().join("v2.zip");
@@ -682,7 +683,7 @@ fn windows_preswap_refuses_ntfs_directory_junction_before_stopping_services() {
         &zip_v2,
         &[
             (bin, b"v2-reach"),
-            ("docs/architecture.md", b"hijacked-doc"),
+            ("x64/OpenConsole.exe", b"hijacked-openconsole"),
         ],
     );
 
@@ -710,11 +711,11 @@ fn windows_preswap_refuses_ntfs_directory_junction_before_stopping_services() {
     );
     assert_eq!(
         fs::read(&sentinel).expect("sentinel intact"),
-        b"protected-outside-doc"
+        b"protected-outside-openconsole"
     );
 
     // Also verify `.rollback` directory junction is rejected before stopping services.
-    fs::remove_dir(&junction_docs).expect("remove docs junction");
+    fs::remove_dir(&junction_x64).expect("remove x64 junction");
     let outside_rb = tmp.path().join("outside-rollback");
     fs::create_dir_all(&outside_rb).expect("mkdir outside-rollback");
     let junction_rb = install_dir.join(ROLLBACK_DIR_NAME);
