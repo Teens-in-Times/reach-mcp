@@ -28,12 +28,13 @@ pub(crate) use io::{
 use crate::types::Durability;
 use crate::{
     error::{Code, Failure, Result},
-    util::hash,
+    util::{encoding, hash},
 };
 use serde::{Deserialize, Serialize};
 #[cfg(all(test, unix))]
 use std::fs::OpenOptions;
 use std::{
+    borrow::Cow,
     collections::HashSet,
     fs,
     path::{Component, Path, PathBuf},
@@ -128,6 +129,53 @@ fn windows_file_id(path: &Path) -> Option<(u32, u32, u32)> {
     ))
 }
 
+fn validate_non_utf8_change(c: &Change, all_changes: &[Change]) -> Result<()> {
+    let Some(after) = c.after.as_deref() else {
+        return Ok(());
+    };
+    if let Some(before) = c.before.as_deref() {
+        // Fast path: both `before` and `after` are valid UTF-8 without NUL bytes.
+        if text(after).is_ok() && text(before).is_ok() {
+            return Ok(());
+        }
+        // Non-UTF-8 in-place edit: `before` must pass strict lossless roundtrip in a non-UTF-8
+        // source encoding, and `after` must roundtrip losslessly in that exact same encoding+BOM.
+        let (_, before_enc) = encoding::verify_lossless_source_roundtrip(before).map_err(|e| {
+            Failure::new(
+                Code::UnsupportedEncoding,
+                e.message(),
+                "Convert the file deliberately with an appropriate encoding tool.",
+            )
+        })?;
+        if before_enc.source.is_utf8_family() {
+            // Reject rewriting an existing UTF-8 file into non-UTF-8 or NUL-containing bytes.
+            text(after)?;
+            return Ok(());
+        }
+        encoding::verify_lossless_bytes_in_source(after, before_enc.source).map_err(|e| {
+            Failure::new(
+                Code::UnsupportedEncoding,
+                e.message(),
+                "Convert the file deliberately with an appropriate encoding tool.",
+            )
+        })?;
+        return Ok(());
+    }
+
+    // Creation (`before: None`): must be UTF-8 unless paired with an identical-byte deletion
+    // in the same atomic `rename` change set for a lossless non-UTF-8 text file.
+    if text(after).is_ok() {
+        return Ok(());
+    }
+    let is_paired_rename = all_changes
+        .iter()
+        .any(|other| other.after.is_none() && other.before.as_deref() == Some(after));
+    if is_paired_rename && encoding::verify_lossless_source_roundtrip(after).is_ok() {
+        return Ok(());
+    }
+    text(after).map(|_| ())
+}
+
 pub fn validate(changes: &[Change]) -> Result<()> {
     validate_with_options(changes, false)
 }
@@ -197,11 +245,8 @@ pub fn validate_with_options(changes: &[Change], allow_binary_restore: bool) -> 
         {
             return Err(Failure::invalid("File exceeds 16 MiB"));
         }
-        if !allow_binary_restore && let Some(after) = c.after.as_deref() {
-            text(after)?;
-            if let Some(before) = c.before.as_deref() {
-                text(before)?;
-            }
+        if !allow_binary_restore {
+            validate_non_utf8_change(c, changes)?;
         }
     }
     Ok(())
@@ -390,6 +435,13 @@ pub fn text(bytes: &[u8]) -> Result<&str> {
     Ok(s)
 }
 
+fn decode_receipt_text(bytes: &[u8]) -> Option<Cow<'_, str>> {
+    if let Ok(s) = text(bytes) {
+        return Some(Cow::Borrowed(s));
+    }
+    encoding::decode_text_bytes(bytes).ok().map(|d| d.text)
+}
+
 #[cfg(test)]
 pub use crate::util::WIRE_HASH_LEN;
 pub use crate::util::{SHORT_HASH_LEN, short_hash, wire_hash};
@@ -402,8 +454,13 @@ pub fn verify(expected: &str, bytes: &[u8]) -> Result<()> {
         && expected.bytes().all(|b| b.is_ascii_hexdigit())
         && actual.starts_with(&expected.to_ascii_lowercase());
     if !matches {
-        let total_lines = bytes.iter().filter(|&&b| b == b'\n').count()
-            + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"));
+        let total_lines = if let Some(decoded) = decode_receipt_text(bytes) {
+            decoded.as_bytes().iter().filter(|&&b| b == b'\n').count()
+                + usize::from(!decoded.is_empty() && !decoded.ends_with('\n'))
+        } else {
+            bytes.iter().filter(|&&b| b == b'\n').count()
+                + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"))
+        };
         return Err(Failure::new(
             Code::Conflict,
             format!(
@@ -423,13 +480,13 @@ impl Change {
         precomputed: Option<&(Option<String>, Option<String>)>,
     ) -> Result<FileReceipt> {
         let (total_lines, line_delta, edit_spans, seam_preview) = match (
-            self.before.as_deref().and_then(|b| text(b).ok()),
-            self.after.as_deref().and_then(|a| text(a).ok()),
+            self.before.as_deref().and_then(decode_receipt_text),
+            self.after.as_deref().and_then(decode_receipt_text),
         ) {
             (Some(b), Some(a)) if b != a => {
-                let (tl, ld, spans) = compute_edit_calibration(b, a);
+                let (tl, ld, spans) = compute_edit_calibration(&b, &a);
                 let seam = (!preview)
-                    .then(|| compute_seam_preview(a, &spans))
+                    .then(|| compute_seam_preview(&a, &spans))
                     .flatten();
                 (
                     Some(tl),
@@ -443,11 +500,14 @@ impl Change {
         let (diff, diff_truncated, added_lines, removed_lines) = if preview {
             let before_raw = self.before.as_deref().unwrap_or_default();
             let after_raw = self.after.as_deref().unwrap_or_default();
-            match (text(before_raw), text(after_raw)) {
-                (Ok(before), Ok(after)) => {
+            match (
+                decode_receipt_text(before_raw),
+                decode_receipt_text(after_raw),
+            ) {
+                (Some(before), Some(after)) => {
                     let diff = similar::TextDiff::configure()
                         .timeout(Duration::from_millis(100))
-                        .diff_lines(before, after);
+                        .diff_lines(before.as_ref(), after.as_ref());
                     let added_lines = diff
                         .iter_all_changes()
                         .filter(|c| c.tag() == similar::ChangeTag::Insert)

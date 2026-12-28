@@ -1,3 +1,4 @@
+// Adapted in part from QwinkleTee/fastsh (MIT License)
 use super::super::{ReadEntry, SnapshotCache, WireCwd, resolve, wire_path_pre};
 use crate::{
     changes,
@@ -5,6 +6,7 @@ use crate::{
     operation::ReadArgs,
     policy::Policy,
 };
+use regex::RegexBuilder;
 use std::path::{Path, PathBuf};
 
 pub(super) const MAX_SINGLE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -13,10 +15,18 @@ pub(super) const RAW_OUTPUT_BUDGET: usize = 512 * 1024;
 
 pub(super) const AUTO_FULL_MAX_LINES: usize = 400;
 pub(super) const AUTO_FULL_MAX_BYTES: usize = 16_384;
+const MAX_MULTI_RANGE_SEGMENTS: usize = 64;
+const MAX_OUTLINE_REGEX_SIZE: usize = 2 * 1024 * 1024;
 
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum PathSpec {
     Plain,
     Range(usize, Option<usize>),
+    /// Sorted and merged 1-based inclusive `(start_line, end_line)` intervals
+    /// (`end_line == usize::MAX` represents open-ended `start-` to EOF).
+    MultiRange(Vec<(usize, usize)>),
+    /// Malformed comma-separated range suffix validated after path policy check.
+    InvalidMultiRange(String),
     Tail(usize),
     Symbol(String),
 }
@@ -97,6 +107,7 @@ pub(super) struct ReadOpts<'a> {
     pub(super) diff: bool,
     pub(super) since_sha256: Option<&'a str>,
     pub(super) outline: bool,
+    pub(super) symbol_match: Option<&'a str>,
     pub(super) symbol: Option<&'a str>,
     pub(super) max_image_dim: Option<u32>,
     pub(super) original_image: bool,
@@ -114,6 +125,7 @@ impl<'a> ReadOpts<'a> {
             diff: a.diff,
             since_sha256: a.since_sha256.as_deref(),
             outline: a.outline,
+            symbol_match: a.symbol_match.as_deref(),
             symbol: a.symbol.as_deref(),
             max_image_dim: a.max_image_dim.map(|n| n.get() as u32),
             original_image: a.original_image,
@@ -135,6 +147,19 @@ impl<'a> ReadOpts<'a> {
             },
         }
     }
+}
+
+pub(super) fn compile_outline_matcher(pattern: Option<&str>) -> Result<Option<regex::Regex>> {
+    let Some(pat) = pattern else {
+        return Ok(None);
+    };
+    let case_insensitive = !pat.bytes().any(|b| b.is_ascii_uppercase());
+    let re = RegexBuilder::new(pat)
+        .case_insensitive(case_insensitive)
+        .size_limit(MAX_OUTLINE_REGEX_SIZE)
+        .build()
+        .map_err(|e| Failure::invalid(format!("Invalid outline `match` regex `{pat}`: {e}")))?;
+    Ok(Some(re))
 }
 
 fn is_windows_drive_byte(b: u8) -> bool {
@@ -186,10 +211,98 @@ fn parse_hash_line_spec(fragment: &str) -> Option<PathSpec> {
     }
 }
 
+fn looks_like_multi_range_attempt(suffix: &str) -> bool {
+    if !suffix.contains(',') || !suffix.bytes().any(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if suffix
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b',' | b'-' | b'L' | b'C' | b' '))
+    {
+        return true;
+    }
+    // Also catch malformed range lists whose first comma-separated segment starts like a line range
+    // (e.g. `file.rs:1-5,abc` or `file.rs:L10-L20,bad`), while leaving arbitrary non-range colon
+    // names like `foo:bar,baz1` as plain paths.
+    let first = suffix.split(',').next().unwrap_or("").trim();
+    let first_bytes = first.as_bytes();
+    matches!(first_bytes.first(), Some(b'0'..=b'9'))
+        || (first_bytes.first() == Some(&b'L') && matches!(first_bytes.get(1), Some(b'0'..=b'9')))
+        || (first_bytes.first() == Some(&b'-') && matches!(first_bytes.get(1), Some(b'0'..=b'9')))
+}
+
+pub(super) fn merge_sorted_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged
+}
+
+fn parse_multi_range_suffix(suffix: &str) -> PathSpec {
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for raw_seg in suffix.split(',') {
+        let seg = raw_seg.trim();
+        if seg.is_empty() {
+            return PathSpec::InvalidMultiRange(format!(
+                "Empty range segment in multi-range path spec `:{suffix}`"
+            ));
+        }
+        if seg.starts_with('-') {
+            return PathSpec::InvalidMultiRange(format!(
+                "Negative tail shorthand `{seg}` cannot be combined in multi-range path spec `:{suffix}`"
+            ));
+        }
+        if ranges.len() >= MAX_MULTI_RANGE_SEGMENTS {
+            return PathSpec::InvalidMultiRange(format!(
+                "Multi-range path spec exceeds maximum of {MAX_MULTI_RANGE_SEGMENTS} segments"
+            ));
+        }
+        if let Some(open_start) = seg.strip_suffix('-') {
+            let Some(start) = parse_line_token(open_start) else {
+                return PathSpec::InvalidMultiRange(format!(
+                    "Invalid open-ended line range `{seg}` in `:{suffix}` (line numbers must be >= 1)"
+                ));
+            };
+            ranges.push((start, usize::MAX));
+        } else if let Some((a, b)) = seg.split_once('-') {
+            let (Some(start), Some(end)) = (parse_line_token(a), parse_line_token(b)) else {
+                return PathSpec::InvalidMultiRange(format!(
+                    "Invalid line range `{seg}` in `:{suffix}` (line numbers must be >= 1)"
+                ));
+            };
+            if end < start {
+                return PathSpec::InvalidMultiRange(format!(
+                    "Reversed line range `{seg}` in `:{suffix}`: end line must be >= start line"
+                ));
+            }
+            ranges.push((start, end));
+        } else {
+            let Some(line) = parse_line_token(seg) else {
+                return PathSpec::InvalidMultiRange(format!(
+                    "Invalid line number `{seg}` in `:{suffix}` (line numbers must be >= 1)"
+                ));
+            };
+            ranges.push((line, line));
+        }
+    }
+    PathSpec::MultiRange(merge_sorted_ranges(ranges))
+}
+
 fn parse_colon_spec(cwd: &Path, raw: &str) -> Option<(PathBuf, PathSpec)> {
     let (prefix, suffix) = raw.rsplit_once(':')?;
     if prefix.is_empty() || is_windows_drive_prefix(prefix) {
         return None;
+    }
+    if looks_like_multi_range_attempt(suffix) {
+        return Some((resolve(cwd, prefix), parse_multi_range_suffix(suffix)));
     }
     // Match `<path>:<line>:<col>` before single `:N` (e.g. `C:\a.rs:10:3`, `a.rs:L10:2`).
     if let Some(col) = parse_pos_usize(suffix)
@@ -205,6 +318,10 @@ fn parse_colon_spec(cwd: &Path, raw: &str) -> Option<(PathBuf, PathSpec)> {
     if let Some(tail_str) = suffix.strip_prefix('-') {
         if let Some(n) = parse_pos_usize(tail_str) {
             return Some((resolve(cwd, prefix), PathSpec::Tail(n.min(2000))));
+        }
+    } else if let Some(open_start) = suffix.strip_suffix('-') {
+        if let Some(start) = parse_line_token(open_start) {
+            return Some((resolve(cwd, prefix), PathSpec::Range(start, Some(2000))));
         }
     } else if let Some((a, b)) = suffix.split_once('-') {
         if let (Some(start), Some(end)) = (parse_line_token(a), parse_line_token(b))
@@ -277,7 +394,10 @@ pub(super) fn resolve_range(
     match spec {
         PathSpec::Tail(n) => (1, *n, true),
         PathSpec::Range(s, l) => (*s, l.unwrap_or(defaults.limit), false),
-        PathSpec::Plain | PathSpec::Symbol(_) => (
+        PathSpec::Plain
+        | PathSpec::Symbol(_)
+        | PathSpec::MultiRange(_)
+        | PathSpec::InvalidMultiRange(_) => (
             defaults.offset,
             defaults.limit,
             opts.tail.unwrap_or(false) && opts.offset.is_none(),
@@ -285,17 +405,44 @@ pub(super) fn resolve_range(
     }
 }
 
-pub(super) fn validate_opts(a: &ReadOpts<'_>, spec: &PathSpec) -> Result<()> {
+pub(super) fn validate_opts(a: &ReadOpts<'_>, spec: &PathSpec) -> Result<Option<regex::Regex>> {
+    if let PathSpec::InvalidMultiRange(msg) = spec {
+        return Err(Failure::invalid(msg.clone()));
+    }
+    if a.symbol_match.is_some() && !a.outline {
+        return Err(Failure::invalid(
+            "`match` can only be used with `outline: true`",
+        ));
+    }
+    let compiled_matcher = compile_outline_matcher(a.symbol_match)?;
     if a.metadata_only
         && (a.diff
             || a.since_sha256.is_some()
             || a.outline
             || a.symbol.is_some()
-            || matches!(spec, PathSpec::Symbol(_)))
+            || matches!(spec, PathSpec::Symbol(_) | PathSpec::MultiRange(_)))
     {
         return Err(Failure::invalid(
-            "`metadata_only: true` cannot be combined with `diff`, `since_sha256`, `outline`, or `symbol`/`#Symbol`",
+            "`metadata_only: true` cannot be combined with `diff`, `since_sha256`, `outline`, `symbol`/`#Symbol`, or multi-range specs",
         ));
+    }
+    if matches!(spec, PathSpec::MultiRange(_)) {
+        if a.offset.is_some() {
+            return Err(Failure::invalid(
+                "Cannot combine multi-range `path:r1,r2` spec with explicit `offset`",
+            ));
+        }
+        if a.tail.is_some() {
+            return Err(Failure::invalid(
+                "Cannot combine multi-range `path:r1,r2` spec with `tail`",
+            ));
+        }
+        if a.symbol.is_some() || a.outline || a.metadata_only || a.diff || a.since_sha256.is_some()
+        {
+            return Err(Failure::invalid(
+                "Cannot combine multi-range `path:r1,r2` spec with `symbol`, `outline`, `metadata_only`, `diff`, or `since_sha256`",
+            ));
+        }
     }
     if matches!(spec, PathSpec::Tail(_)) {
         if a.offset.is_some() {
@@ -319,7 +466,8 @@ pub(super) fn validate_opts(a: &ReadOpts<'_>, spec: &PathSpec) -> Result<()> {
             ));
         }
     }
-    validate_since_sha256(a.since_sha256)
+    validate_since_sha256(a.since_sha256)?;
+    Ok(compiled_matcher)
 }
 
 pub(super) fn project_wire_entry(entry: &mut ReadEntry, wire_cwd: &WireCwd, orig_path: &Path) {
@@ -516,6 +664,52 @@ mod tests {
     }
 
     #[test]
+    fn split_path_spec_multi_ranges_merge_windows_drives_and_malformed_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_s, policy) = test_policy(dir.path());
+
+        let (p, spec) = split_path_spec(
+            dir.path(),
+            r"C:\repo\a,b\file.rs:10-20,1-5,15-25,26,80-",
+            &policy,
+        );
+        assert_eq!(p, resolve(dir.path(), r"C:\repo\a,b\file.rs"));
+        assert_eq!(
+            spec,
+            PathSpec::MultiRange(vec![(1, 5), (10, 26), (80, usize::MAX)])
+        );
+
+        let (p, spec) = split_path_spec(
+            dir.path(),
+            "dir:v1/file.rs:L80-L120,L1-L20,L200-L220",
+            &policy,
+        );
+        assert_eq!(p, dir.path().join("dir:v1/file.rs"));
+        assert_eq!(
+            spec,
+            PathSpec::MultiRange(vec![(1, 20), (80, 120), (200, 220)])
+        );
+
+        let (p, spec) = split_path_spec(dir.path(), "file.rs:100-", &policy);
+        assert_eq!(p, dir.path().join("file.rs"));
+        assert_eq!(spec, PathSpec::Range(100, Some(2000)));
+
+        for bad in [
+            "a.rs:1-5,",
+            "a.rs:1-5,,9",
+            "a.rs:0-5,10-20",
+            "a.rs:1-5,20-10",
+            "a.rs:1-5,-10",
+        ] {
+            let (_p, spec) = split_path_spec(dir.path(), bad, &policy);
+            assert!(
+                matches!(spec, PathSpec::InvalidMultiRange(_)),
+                "expected InvalidMultiRange for {bad}, got {spec:?}"
+            );
+        }
+    }
+
+    #[test]
     fn denied_path_with_spec_suffix_never_leaks_existence_via_validate_opts() {
         let allowed = tempfile::tempdir().unwrap();
         let denied = tempfile::tempdir().unwrap();
@@ -543,6 +737,16 @@ mod tests {
                 err
             );
         }
+
+        // Malformed multi-range on a denied path must also fail with PermissionDenied first.
+        let denied_multi = format!("{}:1-5,", denied.path().join("foo.rs").display());
+        let multi_args: ReadArgs = serde_json::from_value(serde_json::json!({
+            "path": denied_multi,
+        }))
+        .unwrap();
+        let err =
+            super::super::dispatch::read_one(allowed.path(), &multi_args, &policy).unwrap_err();
+        assert_eq!(err.code, crate::error::Code::PermissionDenied);
 
         // Tail shorthand with explicit offset on a denied path must also fail with PermissionDenied.
         let denied_tail = format!("{}:-10", denied.path().join("foo").display());

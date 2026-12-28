@@ -1,3 +1,4 @@
+// Adapted in part from QwinkleTee/fastsh (MIT License)
 use crate::changes;
 use crate::files::search::{MAX_FILE_HASHES, SearchMatch};
 use std::{
@@ -114,8 +115,13 @@ impl<'a> MatchedFileLoader<'a> {
                     if bytes.len() > MAX_SYMBOL_FILE_BYTES {
                         return None;
                     }
-                    let text = std::str::from_utf8(bytes).ok()?;
-                    crate::outline::extract(disk_path, text).ok()
+                    if let Ok(text) = std::str::from_utf8(bytes) {
+                        crate::outline::extract(disk_path, text).ok()
+                    } else {
+                        let decoded =
+                            crate::util::encoding::decode_text_bytes_for_search(bytes).ok()?;
+                        crate::outline::extract(disk_path, &decoded.text).ok()
+                    }
                 })
             } else {
                 None
@@ -162,14 +168,21 @@ fn attach_passive_enclosing_symbols(
     #[cfg(feature = "ast")]
     {
         for m in kept.iter_mut() {
-            if m.enclosing_symbol.is_some() {
+            let is_lossy_only = m.enclosing_symbol.as_deref() == Some("lossy decode");
+            if m.enclosing_symbol.is_some() && !is_lossy_only {
                 continue;
             }
             let Some(line) = m.line else {
                 continue;
             };
             let disk_path = loader.disk_path(&m.path);
-            m.enclosing_symbol = loader.enclosing_symbol(&disk_path, line);
+            if let Some(sym) = loader.enclosing_symbol(&disk_path, line) {
+                m.enclosing_symbol = Some(if is_lossy_only {
+                    format!("{sym} [lossy decode]")
+                } else {
+                    sym
+                });
+            }
         }
         kept.sort_by_key(|m| {
             !m.enclosing_symbol

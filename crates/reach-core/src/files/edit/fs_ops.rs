@@ -1,8 +1,9 @@
+// Adapted in part from QwinkleTee/fastsh (MIT License)
 //! Atomic filesystem change planning for `write`, `delete`, and `rename`.
 //!
 //! Single- and multi-file content edits live in `plan`; in-memory hunk application lives in `apply`.
 
-use super::super::resolve;
+use super::{super::resolve, apply::encoding_failure};
 use crate::{
     changes,
     error::{Code, Failure, Result},
@@ -27,6 +28,7 @@ pub fn plan_write(
         let old = before
             .as_ref()
             .ok_or_else(|| Failure::conflict("expected_sha256 requires an existing file"))?;
+        // Refuse to overwrite a non-UTF-8 file with UTF-8 via `write`; in-place edits use `edit`.
         changes::text(old)?;
         changes::verify(expected, old)?;
     } else if let Some(old) = before.as_deref() {
@@ -66,7 +68,7 @@ fn check_regular_source(
     op: &str,
     path: &Path,
     expected_sha256: Option<&str>,
-    require_utf8: bool,
+    require_lossless_text: bool,
 ) -> Result<Vec<u8>> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -110,8 +112,8 @@ fn check_regular_source(
             "Check the path or list its parent directory.",
         )
     })?;
-    if require_utf8 {
-        changes::text(&old)?;
+    if require_lossless_text && changes::text(&old).is_err() {
+        crate::util::encoding::verify_lossless_source_roundtrip(&old).map_err(encoding_failure)?;
     }
     if let Some(expected) = expected_sha256 {
         changes::verify(expected, &old)?;

@@ -1,7 +1,9 @@
-//! Single-file edit application, line-range replacement, BOM preservation, and argument validation.
+// Adapted in part from QwinkleTee/fastsh (MIT License)
+//! Single-file edit application, line-range replacement, lossless encoding/BOM preservation,
+//! and argument validation.
 //!
-//! Operates purely on in-memory UTF-8 file bodies; filesystem checks and cross-file atomic
-//! planning live in `plan`.
+//! Operates purely on in-memory decoded UTF-8 file bodies; filesystem checks and cross-file
+//! atomic planning live in `plan`.
 
 use super::{
     batch::{
@@ -11,10 +13,11 @@ use super::{
 };
 use crate::{
     changes,
-    error::{Failure, Result},
+    error::{Code, Failure, Result},
     operation::EditOp,
+    util::encoding::{DetectedEncoding, EncodingError, SourceEncoding},
 };
-use std::path::Path;
+use std::{borrow::Cow, path::Path};
 
 pub(super) struct SingleFileEdit<'a> {
     pub(super) path: &'a str,
@@ -40,28 +43,57 @@ pub(super) fn merge_matched_by(
     }
 }
 
-pub(super) fn encode_with_bom(body: &str, has_bom: bool) -> Vec<u8> {
-    if has_bom {
-        let mut with_bom = String::with_capacity(body.len().saturating_add(3));
-        with_bom.push('\u{feff}');
-        with_bom.push_str(body);
-        with_bom.into_bytes()
-    } else {
-        body.as_bytes().to_vec()
-    }
+/// Content-free encoding failure (safe even under `!can_read` write-only error scrubbing).
+pub(super) fn encoding_failure(err: EncodingError) -> Failure {
+    Failure::new(
+        Code::UnsupportedEncoding,
+        err.message(),
+        "Convert the file deliberately with an appropriate encoding tool.",
+    )
 }
 
-pub(super) fn validate_body_bounds(display_label: &str, body: &str, has_bom: bool) -> Result<()> {
+/// Decode `before` bytes for editing:
+/// - Fast zero-copy path for valid UTF-8 (with or without UTF-8 BOM, no NUL bytes);
+/// - Mandatory `verify_lossless_source_roundtrip` gate for non-UTF-8 files (UTF-16LE/BE,
+///   Windows-1252, IBM866, and active Windows CJK/OEM codepages), failing closed on any
+///   binary/NUL or non-bijective byte sequence.
+pub(in crate::files::edit) fn decode_editable_source<'a>(
+    display_label: &str,
+    before: &'a [u8],
+) -> Result<(Cow<'a, str>, DetectedEncoding)> {
+    if let Ok(before_str) = changes::text(before) {
+        let (body_str, has_bom) = match before_str.strip_prefix('\u{feff}') {
+            Some(stripped) => (stripped, true),
+            None => (before_str, false),
+        };
+        return Ok((
+            Cow::Borrowed(body_str),
+            DetectedEncoding::new(SourceEncoding::Utf8 { bom: has_bom }, false),
+        ));
+    }
+    let (decoded_body, detected) = crate::util::encoding::verify_lossless_source_roundtrip(before)
+        .map_err(|err| tag_err(display_label, encoding_failure(err), None))?;
+    Ok((Cow::Owned(decoded_body), detected))
+}
+
+/// Re-encode an edited body into the file's exact original encoding and BOM state, failing
+/// closed if replacement text contains NUL bytes, unmappable characters, or exceeds 16 MiB.
+pub(in crate::files::edit) fn encode_edited_body(
+    display_label: &str,
+    body: &str,
+    encoding: DetectedEncoding,
+) -> Result<Vec<u8>> {
     changes::text(body.as_bytes()).map_err(|err| tag_err(display_label, err, None))?;
-    let total_bytes = body.len().saturating_add(if has_bom { 3 } else { 0 });
-    if total_bytes > changes::MAX_FILE {
+    let encoded = crate::util::encoding::encode_text_with(body, encoding)
+        .map_err(|err| tag_err(display_label, encoding_failure(err), None))?;
+    if encoded.len() > changes::MAX_FILE {
         return Err(tag_err(
             display_label,
             Failure::invalid("Result exceeds 16 MiB"),
             None,
         ));
     }
-    Ok(())
+    Ok(encoded)
 }
 
 pub(super) fn apply_line_range_edit(

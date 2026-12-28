@@ -1,7 +1,9 @@
+// Adapted in part from QwinkleTee/fastsh (MIT License)
 use super::super::{
     DirOutline, DirOutlineFile, Directory, DirectoryEntry, OutlineSymbol, ReadEntry, WireCwd,
     is_pruned_dir, wire_path_canonical_pre,
 };
+use super::views::{code_language_for_ext, fallback_extract_code_outline, outline_symbol_matches};
 use crate::{changes, error::Result, policy::Policy};
 use std::{
     fs,
@@ -10,7 +12,8 @@ use std::{
 };
 
 const DIR_OUTLINE_MAX_FILES: usize = 80;
-const DIR_OUTLINE_MAX_FILE_BYTES: usize = 256 * 1024;
+const DIR_OUTLINE_MAX_MATCH_SCAN_FILES: usize = 320;
+const DIR_OUTLINE_MAX_FILE_BYTES: usize = 512 * 1024;
 const DIR_OUTLINE_WALL_BUDGET: Duration = Duration::from_millis(500);
 const DIR_OUTLINE_MAX_OUTPUT_BYTES: usize = 16 * 1024;
 
@@ -62,9 +65,22 @@ enum OutlineRead {
     Skip,
 }
 
+fn is_code_source_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .is_some_and(|ext| code_language_for_ext(&ext).is_some())
+}
+
+fn is_markdown_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
+}
+
 /// Opens a regular file without following a leaf symlink or reparse point, checks size and file
-/// type via the open handle's `metadata()` (avoiding a separate `symlink_metadata` + `fstat`),
-/// and reads at most `DIR_OUTLINE_MAX_FILE_BYTES`.
+/// type via the open handle's `metadata()`, skips binary NUL files, and reads at most
+/// `DIR_OUTLINE_MAX_FILE_BYTES`.
 fn read_outline_file_no_follow(path: &Path) -> OutlineRead {
     use std::io::Read;
     let Ok(file) = changes::open_regular_read(path, true) else {
@@ -90,6 +106,11 @@ fn read_outline_file_no_follow(path: &Path) -> OutlineRead {
     }
     if buf.len() > DIR_OUTLINE_MAX_FILE_BYTES {
         return OutlineRead::TooLarge;
+    }
+    if memchr::memchr(0, &buf).is_some()
+        && !crate::util::encoding::is_non_utf8_search_candidate(&buf[..buf.len().min(8 * 1024)])
+    {
+        return OutlineRead::Skip;
     }
     OutlineRead::Bytes(buf)
 }
@@ -257,9 +278,10 @@ pub(super) fn read_directory(
     }))
 }
 
-/// Directory aggregate AST outline (`read({ path: "src", outline: true, depth?: 3 })`).
-/// Walks respecting `.gitignore` with hard caps (80 source files, 256 KiB/file, 500 ms wall,
-/// 16 KiB output), gracefully degrading: full signatures -> depth=0 signatures -> remaining_files.
+/// Directory aggregate AST outline (`read({ path: "src", outline: true, match?: "fn run_", depth?: 3 })`).
+/// Walks respecting `.gitignore`, suppresses Markdown heading noise whenever code files exist in
+/// the directory (preserving Markdown outlines for pure documentation directories), and degrades
+/// cleanly within strict caps (80 emitted files, 512 KiB/file, 500 ms wall, 16 KiB JSON output).
 fn collect_outline_candidates(
     canon_path: &Path,
     depth: usize,
@@ -303,13 +325,27 @@ fn collect_outline_candidates(
     });
 
     const DIR_OUTLINE_MAX_CANDIDATES: usize = 2000;
-    let mut truncated = false;
+    const DIR_OUTLINE_DOC_PROBE_SLACK: usize = 4096;
+    let mut code_truncated = false;
+    let mut doc_truncated = false;
+    let mut saw_code_file = false;
+    let mut extra_doc_probes = 0usize;
     for entry in walk.build().flatten() {
-        if started.elapsed() >= DIR_OUTLINE_WALL_BUDGET
-            || candidate_paths.len() >= DIR_OUTLINE_MAX_CANDIDATES
-        {
-            truncated = true;
+        if started.elapsed() >= DIR_OUTLINE_WALL_BUDGET {
+            code_truncated = true;
+            doc_truncated = true;
             break;
+        }
+        if candidate_paths.len() >= DIR_OUTLINE_MAX_CANDIDATES {
+            if saw_code_file {
+                code_truncated = true;
+                break;
+            }
+            if extra_doc_probes >= DIR_OUTLINE_DOC_PROBE_SLACK {
+                doc_truncated = true;
+                break;
+            }
+            extra_doc_probes += 1;
         }
         if entry.depth() == 0 {
             continue;
@@ -321,14 +357,48 @@ fn collect_outline_candidates(
             continue;
         }
         let p = entry.into_path();
-        if !crate::outline::is_supported_path(&p) {
+        let is_code = is_code_source_path(&p);
+        if saw_code_file && is_markdown_path(&p) {
+            continue;
+        }
+        let is_supported = is_code || crate::outline::is_supported_path(&p);
+        if !is_supported {
+            continue;
+        }
+        if candidate_paths.len() >= DIR_OUTLINE_MAX_CANDIDATES && !is_code {
+            doc_truncated = true;
+            continue;
+        }
+        if fs::symlink_metadata(&p)
+            .map(|m| crate::policy::is_symlink_or_reparse(&m))
+            .unwrap_or(true)
+        {
             continue;
         }
         if !no_denied && policy.check_canonical_no_follow_leaf(&p).is_err() {
             continue;
         }
-        candidate_paths.push(p);
+        if is_code && !saw_code_file {
+            saw_code_file = true;
+            candidate_paths.retain(|existing| !is_markdown_path(existing));
+        }
+        if candidate_paths.len() < DIR_OUTLINE_MAX_CANDIDATES {
+            candidate_paths.push(p);
+        } else if saw_code_file {
+            code_truncated = true;
+        } else {
+            doc_truncated = true;
+        }
     }
+
+    if saw_code_file {
+        candidate_paths.retain(|p| !is_markdown_path(p));
+    }
+    let truncated = if saw_code_file {
+        code_truncated
+    } else {
+        doc_truncated
+    };
     (candidate_paths, truncated)
 }
 
@@ -336,16 +406,25 @@ type ExtractedOutline = (PathBuf, String, Vec<OutlineSymbol>);
 
 fn extract_outline_entries(
     candidate_paths: Vec<PathBuf>,
+    matcher: Option<&regex::Regex>,
     wire_cwd: &WireCwd,
     started: Instant,
     truncated: &mut bool,
 ) -> (Vec<ExtractedOutline>, Vec<PathBuf>) {
     let mut extracted: Vec<ExtractedOutline> = Vec::new();
     let mut remaining_files: Vec<PathBuf> = Vec::new();
+    let max_scan = if matcher.is_some() {
+        DIR_OUTLINE_MAX_MATCH_SCAN_FILES
+    } else {
+        DIR_OUTLINE_MAX_FILES
+    };
+    let mut scanned = 0usize;
 
     for file_path in candidate_paths {
         let rel_path = wire_path_canonical_pre(wire_cwd, &file_path);
-        if extracted.len() >= DIR_OUTLINE_MAX_FILES || started.elapsed() >= DIR_OUTLINE_WALL_BUDGET
+        if extracted.len() >= DIR_OUTLINE_MAX_FILES
+            || scanned >= max_scan
+            || started.elapsed() >= DIR_OUTLINE_WALL_BUDGET
         {
             *truncated = true;
             remaining_files.push(rel_path);
@@ -360,11 +439,35 @@ fn extract_outline_entries(
             }
             OutlineRead::Skip => continue,
         };
-        let Ok(text) = changes::text(&buf) else {
+        let Ok(decoded) = crate::util::encoding::decode_text_bytes(&buf) else {
             continue;
         };
-        if let Ok(parsed) = crate::outline::extract(&file_path, text) {
-            extracted.push((rel_path, parsed.language.to_owned(), parsed.symbols));
+        let text = decoded.text.as_ref();
+        scanned += 1;
+        let parsed_opt = crate::outline::extract(&file_path, text)
+            .ok()
+            .or_else(|| fallback_extract_code_outline(&file_path, text));
+        if let Some(parsed) = parsed_opt {
+            let symbols: Vec<OutlineSymbol> = match matcher {
+                Some(re) => parsed
+                    .symbols
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, sym)| {
+                        outline_symbol_matches(
+                            re,
+                            sym,
+                            parsed.qualified.get(*idx).map(String::as_str),
+                        )
+                    })
+                    .map(|(_, sym)| sym.clone())
+                    .collect(),
+                None => parsed.symbols,
+            };
+            if matcher.is_some() && symbols.is_empty() {
+                continue;
+            }
+            extracted.push((rel_path, parsed.language.to_owned(), symbols));
         }
     }
     (extracted, remaining_files)
@@ -403,6 +506,7 @@ fn render_dir_outline(
     extracted: Vec<ExtractedOutline>,
     mut remaining_files: Vec<PathBuf>,
     mut truncated: bool,
+    keep_nested_matches: bool,
 ) -> DirOutline {
     // Pass 1: try full signatures within strict 16 KiB serialized JSON budget.
     let full_views: Vec<DirOutlineFileView<'_>> = extracted
@@ -441,7 +545,8 @@ fn render_dir_outline(
         };
     }
 
-    // Pass 2 & 3: degrade to top-level (depth == 0) signatures; spill overflow to remaining_files.
+    // Pass 2 & 3: degrade to top-level (depth == 0) signatures unless `match` was requested;
+    // spill overflow files to `remaining_files`.
     truncated = true;
     let mut files = Vec::with_capacity(extracted.len());
     let mut used = json_len(&DirOutlineView::<DirOutlineFile> {
@@ -452,12 +557,16 @@ fn render_dir_outline(
     })
     .unwrap_or(128);
     for (p, language, symbols) in extracted {
-        let top_level: Vec<OutlineSymbol> = symbols.into_iter().filter(|s| s.depth == 0).collect();
+        let kept_syms: Vec<OutlineSymbol> = if keep_nested_matches {
+            symbols
+        } else {
+            symbols.into_iter().filter(|s| s.depth == 0).collect()
+        };
         let entry = DirOutlineFile {
             path: p,
             language,
-            symbols: top_level,
-            summary_only: true,
+            symbols: kept_syms,
+            summary_only: !keep_nested_matches,
         };
         let cost = json_len(&entry).map(|len| len + 1).unwrap_or(usize::MAX);
         if used.saturating_add(cost) > DIR_OUTLINE_MAX_OUTPUT_BYTES {
@@ -481,6 +590,7 @@ pub(super) fn read_directory_outline(
     path: &Path,
     canon_path: &Path,
     depth: usize,
+    matcher: Option<&regex::Regex>,
     policy: &Policy,
     wire_cwd: &WireCwd,
 ) -> Result<ReadEntry> {
@@ -489,12 +599,13 @@ pub(super) fn read_directory_outline(
     let (candidate_paths, mut truncated) =
         collect_outline_candidates(canon_path, depth, policy, no_denied, started);
     let (extracted, remaining_files) =
-        extract_outline_entries(candidate_paths, wire_cwd, started, &mut truncated);
+        extract_outline_entries(candidate_paths, matcher, wire_cwd, started, &mut truncated);
     let clean_root = crate::util::clean_path(path);
     Ok(ReadEntry::DirOutline(render_dir_outline(
         clean_root,
         extracted,
         remaining_files,
         truncated,
+        matcher.is_some(),
     )))
 }

@@ -3,7 +3,9 @@ use super::{
     occ::{implicit_occ_target, lookup_implicit_occ},
 };
 use crate::{
-    engine::{Context, Hand, blocking, cancelled_failure, is_cancel_set, schedule::Work},
+    engine::{
+        Context, Hand, WorkspaceCache, blocking, cancelled_failure, is_cancel_set, schedule::Work,
+    },
     error::{Code, Failure, Result},
     files as file_ops,
     operation::{DeleteArgs, GlobArgs, GrepArgs, Mutation, ReadArgs},
@@ -11,6 +13,80 @@ use crate::{
     results::{MutationReply, TaskOutput},
 };
 use std::path::Path;
+
+#[derive(Clone, Copy)]
+enum MutationInvalidationKind {
+    Rename,
+    Delete,
+    FileWriteOrPatch,
+}
+
+impl MutationInvalidationKind {
+    fn of(m: &Mutation) -> Self {
+        match m {
+            Mutation::Rename(_) => Self::Rename,
+            Mutation::Delete(_) => Self::Delete,
+            Mutation::Write(_) | Mutation::Edit(_) | Mutation::ApplyPatch(_) => {
+                Self::FileWriteOrPatch
+            }
+        }
+    }
+}
+
+fn invalidate_receipt_paths(
+    ws: &WorkspaceCache,
+    kind: MutationInvalidationKind,
+    receipt: &crate::changes::Receipt,
+) {
+    if receipt.preview {
+        return;
+    }
+    for f in &receipt.files {
+        let resolved = if f.path.is_absolute() {
+            std::borrow::Cow::Borrowed(f.path.as_path())
+        } else if let Some(ref base) = receipt.cwd {
+            std::borrow::Cow::Owned(base.join(&f.path))
+        } else {
+            std::borrow::Cow::Borrowed(f.path.as_path())
+        };
+        match kind {
+            MutationInvalidationKind::Rename => ws.invalidate_tree(&resolved),
+            MutationInvalidationKind::Delete => ws.invalidate_file_mutation(&resolved, true),
+            MutationInvalidationKind::FileWriteOrPatch => {
+                let created_or_deleted =
+                    f.before_sha256.is_none() || f.sha256.is_none() || !receipt.success;
+                ws.invalidate_file_mutation(&resolved, created_or_deleted);
+            }
+        }
+    }
+}
+
+fn invalidate_mutation_reply(
+    ws: &WorkspaceCache,
+    kind: MutationInvalidationKind,
+    reply: &MutationReply,
+) {
+    let MutationReply::Task(report) = reply else {
+        return;
+    };
+    let receipt = match &report.phase {
+        crate::jobs::Phase::Completed {
+            result: TaskOutput::Files(r),
+        }
+        | crate::jobs::Phase::Failed {
+            result: Some(TaskOutput::Files(r)),
+            ..
+        }
+        | crate::jobs::Phase::Unknown {
+            result: Some(TaskOutput::Files(r)),
+            ..
+        } => Some(r),
+        _ => None,
+    };
+    if let Some(rec) = receipt {
+        invalidate_receipt_paths(ws, kind, rec);
+    }
+}
 
 impl Context<'_> {
     pub(crate) async fn read(self, a: ReadArgs) -> Result<file_ops::ReadEntry> {
@@ -36,18 +112,40 @@ impl Context<'_> {
     }
 
     pub(crate) async fn glob(self, a: GlobArgs) -> Result<file_ops::SearchResult> {
+        let workspace_cache = self.hand.workspace_cache.clone();
+        let cancel = self.cancel.clone();
         let req_cwd = a.cwd.clone();
         self.with_policy_cwd(req_cwd, move |cwd, policy, _| {
-            file_ops::search(cwd, file_ops::Search::Glob(&a), policy)
+            if workspace_cache.is_enabled() {
+                file_ops::Search::Glob(&a).execute_with_cache(
+                    cwd,
+                    policy,
+                    Some(&workspace_cache),
+                    cancel.as_deref(),
+                )
+            } else {
+                file_ops::search(cwd, file_ops::Search::Glob(&a), policy)
+            }
         })
         .await
     }
 
     pub(crate) async fn grep(self, a: GrepArgs) -> Result<file_ops::SearchResult> {
         let snapshots = self.hand.snapshots.clone();
+        let workspace_cache = self.hand.workspace_cache.clone();
+        let cancel = self.cancel.clone();
         let req_cwd = a.cwd.clone();
         self.with_policy_cwd(req_cwd, move |cwd, policy, principal| {
-            let res = file_ops::search(cwd, file_ops::Search::Grep(&a), policy)?;
+            let res = if workspace_cache.is_enabled() {
+                file_ops::Search::Grep(&a).execute_with_cache(
+                    cwd,
+                    policy,
+                    Some(&workspace_cache),
+                    cancel.as_deref(),
+                )?
+            } else {
+                file_ops::search(cwd, file_ops::Search::Grep(&a), policy)?
+            };
             for (canon_path, full_sha) in &res.observed_hashes {
                 snapshots.record_observed_sha256_canonical(&principal.id, canon_path, full_sha);
             }
@@ -62,6 +160,7 @@ impl Context<'_> {
         {
             return self.delete_empty_dir(a.clone()).await;
         }
+        let inv_kind = MutationInvalidationKind::of(&m);
         let is_edit = matches!(&m, Mutation::Edit(_));
         let is_write = matches!(&m, Mutation::Write(_));
         let implicit_occ_hit = if let Some((req_cwd, raw_path)) = implicit_occ_target(&m) {
@@ -99,6 +198,7 @@ impl Context<'_> {
             None
         };
         let telemetry = self.hand.audit.telemetry().clone();
+        let workspace_cache = self.hand.workspace_cache.clone();
         let res = self
             .hand
             .submit_with_cancel_ct(crate::engine::schedule::SubmitWorkArgs {
@@ -111,6 +211,9 @@ impl Context<'_> {
                 cell_id: self.cell_id.clone(),
             })
             .await;
+        if let Ok(ref reply) = res {
+            invalidate_mutation_reply(&workspace_cache, inv_kind, reply);
+        }
         let failed = res.is_err()
             || matches!(
                 &res,
@@ -167,12 +270,20 @@ impl Context<'_> {
         let principal = self.principal.clone();
         let default_cwd = self.default_cwd.map(Path::to_path_buf);
         let cancel = self.cancel.clone();
+        let workspace_cache = self.hand.workspace_cache.clone();
         blocking(move || {
             let _gate = gate;
             if is_cancel_set(&cancel) {
                 return Err(cancelled_failure());
             }
-            delete_empty_dir_blocking(&config, &base_policy, &principal, default_cwd.as_deref(), a)
+            delete_empty_dir_blocking(
+                &config,
+                &base_policy,
+                &principal,
+                default_cwd.as_deref(),
+                &workspace_cache,
+                a,
+            )
         })
         .await
     }

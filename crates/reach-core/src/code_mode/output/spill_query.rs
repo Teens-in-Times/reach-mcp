@@ -1,5 +1,7 @@
-//! Native Rust-side section extraction, regex/literal filtering, and bounded pagination
-//! for `load(key, opts)` over stored Spill-to-Store (`_out_N`) or string entries.
+//! Native Rust-side section extraction, BM25 semantic query, regex/literal filtering,
+//! and bounded pagination for `load(key, opts)` over stored Spill-to-Store (`_out_N`) entries.
+// Adapted in part from QwinkleTee/fastsh (MIT License)
+use super::digest::bm25::{Bm25QueryParams, bm25_query};
 use super::{floor_char_boundary, sections};
 use regex::RegexBuilder;
 
@@ -11,6 +13,7 @@ const FOOTER_RESERVE_BYTES: usize = 128;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SpillQueryOpts {
     pub(crate) section: Option<String>,
+    pub(crate) query: Option<String>,
     pub(crate) grep: Option<String>,
     pub(crate) fixed_strings: bool,
     pub(crate) case_insensitive: bool,
@@ -66,6 +69,18 @@ fn build_grep_regex(
 
 /// Query a JSON-encoded stored value in Rust without copying the full string into V8.
 pub(crate) fn query_stored_raw(raw_json: &str, opts: &SpillQueryOpts) -> Result<String, String> {
+    if opts.query.is_some() && opts.grep.is_some() {
+        return Err(
+            "load() options `query` and `grep` are mutually exclusive; pass `query` for BM25 ranking or `grep` for regex/literal filtering"
+                .to_string(),
+        );
+    }
+    if opts.query.is_some() && opts.fixed_strings {
+        return Err(
+            "load() option `fixed_strings` applies only to `grep`, not BM25 `query`".to_string(),
+        );
+    }
+
     let text: String = serde_json::from_str(raw_json)
         .map_err(|_| "load(key, opts) requires the stored value to be a string".to_string())?;
 
@@ -97,6 +112,19 @@ pub(crate) fn query_stored_raw(raw_json: &str, opts: &SpillQueryOpts) -> Result<
     } else {
         &text
     };
+
+    if let Some(ref q) = opts.query {
+        return bm25_query(
+            working,
+            &Bm25QueryParams {
+                query: q,
+                offset: opts.offset.max(1),
+                limit: opts.limit,
+                context: opts.context.min(MAX_SPILL_CONTEXT),
+                max_bytes: MAX_SPILL_QUERY_BYTES,
+            },
+        );
+    }
 
     let raw_lines = split_lines_lossless(working);
     let mut prefix = String::new();
@@ -307,5 +335,33 @@ mod tests {
             err.starts_with("load.grep regex error:"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn bm25_query_composes_with_section_and_rejects_grep_conflict() {
+        let doc = "=== docs ===\n# Overview\nIntro text\n\n## Rate Limiter\nUses tokenBucketRefillV2 for throttling.\n\n=== other ===\nunrelated";
+        let raw = to_raw_json(doc);
+        let hit = query_stored_raw(
+            &raw,
+            &SpillQueryOpts {
+                section: Some("docs".into()),
+                query: Some("token bucket v2".into()),
+                ..Default::default()
+            },
+        )
+        .expect("bm25 in section");
+        assert!(hit.contains("Rate Limiter"), "{hit}");
+        assert!(hit.contains("tokenBucketRefillV2"), "{hit}");
+
+        let conflict = query_stored_raw(
+            &raw,
+            &SpillQueryOpts {
+                query: Some("bucket".into()),
+                grep: Some("bucket".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(conflict.contains("mutually exclusive"), "{conflict}");
     }
 }

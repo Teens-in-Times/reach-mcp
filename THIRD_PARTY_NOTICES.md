@@ -110,6 +110,27 @@ Specifically, the following Wave 1 modules adapt patterns from `QwinkleTee/fasts
 - `src/engine/shell_hints.rs`: PowerShell <-> Bash dialect mismatch recovery hints
   and rate-limited native-tool substitution hints.
 
+Specifically, the following Wave 2 modules adapt patterns from `QwinkleTee/fastsh`:
+- `src/files/cache/workspace/{mod.rs,clock_lru.rs,tree.rs,paths.rs,watcher_win.rs,watcher_unix.rs,win_fs.rs}`:
+  64 MiB 16-shard Saturating-CLOCK content cache, negative binary sentinels,
+  Singleflight directory tree cache with epoch-stamped commits, and Win32
+  `ReadDirectoryChangesW` + `DirectoryId` + `Ping` barrier / Unix kqueue/inotify
+  workspace invalidation (`W2-A`).
+- `src/code_mode/output/digest/{mod.rs,profile.rs,chunks.rs,renderers.rs,bm25.rs}`,
+  `src/code_mode/output/{spill_query.rs,render.rs}`, and
+  `src/files/read/{path_spec.rs,dir.rs,views.rs}`: 7-class (`DocKind`) spill semantic
+  distillation, pure-Rust identifier/CJK BM25 `load(key, { query })` with
+  `settle_fence_bounds` CommonMark fence balancing, multi-range `read`
+  (`path:L1-L2,L3-L4`), and directory AST `outline` Markdown suppression + `match`
+  filtering (`W2-C`).
+- `src/util/encoding/{mod.rs,codepage.rs}`,
+  `src/terminal/session/{state.rs,io/stdin_io.rs,ops/wait_pred.rs}`, and
+  `src/windows_pty/{iocp_win.rs,piped.rs}`: 16-codepage Windows/UTF-16/CP1252
+  lossless encoding engine with pre-edit roundtrip gate and `REACH_FALLBACK_ENCODING`,
+  terminal `wait_for` (`port:<N>`, `@exit`, `/regex/flags`), `100 ms` `LINE_GRACE`
+  pipe line-tearing prevention, and Windows overlapped named-pipe `stdin_desynced`
+  circuit breaker (`W2-D`).
+
 # Transport & Cryptography (`reach-connect` / `reach-relay`)
 
 The decoupled connector (`reach-connect`) and single-port blind-forwarding relay

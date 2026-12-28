@@ -11,6 +11,68 @@ pub(super) fn throw_type_error(scope: &mut v8::PinScope<'_, '_>, msg: &str) {
     }
 }
 
+fn validate_known_opt_keys<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: v8::Local<'s, v8::Object>,
+) -> Result<(), ()> {
+    let args = v8::GetPropertyNamesArgsBuilder::new()
+        .mode(v8::KeyCollectionMode::OwnOnly)
+        .property_filter(v8::PropertyFilter::ONLY_ENUMERABLE | v8::PropertyFilter::SKIP_SYMBOLS)
+        .build();
+    let keys = {
+        let tc = std::pin::pin!(v8::TryCatch::new(scope));
+        let mut tc = tc.init();
+        let names = obj.get_own_property_names(&tc, args);
+        if tc.has_terminated() || !tc.can_continue() || tc.has_caught() {
+            tc.rethrow();
+            return Err(());
+        }
+        let Some(arr) = names else {
+            return Ok(());
+        };
+        let len = arr.length();
+        let mut out = Vec::with_capacity(len.min(32) as usize);
+        for i in 0..len {
+            let Some(k_val) = arr.get_index(&tc, i) else {
+                if tc.has_terminated() || !tc.can_continue() || tc.has_caught() {
+                    tc.rethrow();
+                    return Err(());
+                }
+                continue;
+            };
+            if let Ok(ks) = v8::Local::<v8::String>::try_from(k_val) {
+                out.push(ks.to_rust_string_lossy(&tc));
+            }
+        }
+        out
+    };
+
+    for key in keys {
+        if !matches!(
+            key.as_str(),
+            "section"
+                | "query"
+                | "grep"
+                | "fixed_strings"
+                | "fixedStrings"
+                | "case_insensitive"
+                | "caseInsensitive"
+                | "context"
+                | "offset"
+                | "limit"
+        ) {
+            throw_type_error(
+                scope,
+                &format!(
+                    "load() unknown option `{key}`; expected {{ section, query, grep, fixed_strings, case_insensitive, context, offset, limit }}"
+                ),
+            );
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
 fn get_prop<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: v8::Local<'s, v8::Object>,
@@ -51,19 +113,41 @@ fn parse_opt_string<'s>(
     Ok(Some(s.to_rust_string_lossy(scope)))
 }
 
-fn parse_opt_bool<'s>(
+fn parse_opt_bool_aliased<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: v8::Local<'s, v8::Object>,
-    name: &str,
+    primary: &str,
+    camel_alias: &str,
 ) -> Result<bool, ()> {
-    let Some(val) = get_prop(scope, obj, name)? else {
-        return Ok(false);
+    let p_val = get_prop(scope, obj, primary)?;
+    let a_val = get_prop(scope, obj, camel_alias)?;
+    let parse_one = |scope: &mut v8::PinScope<'s, '_>,
+                     label: &str,
+                     v: v8::Local<'s, v8::Value>|
+     -> Result<bool, ()> {
+        if !v.is_boolean() {
+            throw_type_error(scope, &format!("load() option `{label}` must be a boolean"));
+            return Err(());
+        }
+        Ok(v.boolean_value(scope))
     };
-    if !val.is_boolean() {
-        throw_type_error(scope, &format!("load() option `{name}` must be a boolean"));
-        return Err(());
+    match (p_val, a_val) {
+        (Some(pv), Some(av)) => {
+            let pb = parse_one(scope, primary, pv)?;
+            let ab = parse_one(scope, camel_alias, av)?;
+            if pb != ab {
+                throw_type_error(
+                    scope,
+                    &format!("load() conflicting `{primary}` and `{camel_alias}` values"),
+                );
+                return Err(());
+            }
+            Ok(pb)
+        }
+        (Some(pv), None) => parse_one(scope, primary, pv),
+        (None, Some(av)) => parse_one(scope, camel_alias, av),
+        (None, None) => Ok(false),
     }
-    Ok(val.boolean_value(scope))
 }
 
 fn parse_opt_nonneg_int<'s>(
@@ -123,15 +207,39 @@ pub(super) fn parse_load_opts<'s>(
         throw_type_error(scope, "load() second argument must be an options object");
         return Err(());
     };
+    validate_known_opt_keys(scope, obj)?;
     let section = parse_opt_string(scope, obj, "section")?;
+    let query = parse_opt_string(scope, obj, "query")?;
     let grep = parse_opt_string(scope, obj, "grep")?;
-    let fixed_strings = parse_opt_bool(scope, obj, "fixed_strings")?;
-    let case_insensitive = parse_opt_bool(scope, obj, "case_insensitive")?;
+    if query.is_some() && grep.is_some() {
+        throw_type_error(
+            scope,
+            "load() options `query` and `grep` are mutually exclusive; pass `query` for BM25 ranking or `grep` for regex/literal filtering",
+        );
+        return Err(());
+    }
+    if let Some(ref q) = query
+        && q.trim().is_empty()
+    {
+        throw_type_error(scope, "load() option `query` must be a non-empty string");
+        return Err(());
+    }
+    let fixed_strings = parse_opt_bool_aliased(scope, obj, "fixed_strings", "fixedStrings")?;
+    if query.is_some() && fixed_strings {
+        throw_type_error(
+            scope,
+            "load() option `fixed_strings` applies only to `grep`, not BM25 `query`",
+        );
+        return Err(());
+    }
+    let case_insensitive =
+        parse_opt_bool_aliased(scope, obj, "case_insensitive", "caseInsensitive")?;
     let context = parse_opt_nonneg_int(scope, obj, "context", 0)?.unwrap_or(0);
     let offset = parse_opt_nonneg_int(scope, obj, "offset", 1)?.unwrap_or(1);
     let limit = parse_opt_nonneg_int(scope, obj, "limit", 0)?;
     Ok(SpillQueryOpts {
         section,
+        query,
         grep,
         fixed_strings,
         case_insensitive,

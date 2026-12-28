@@ -1,26 +1,30 @@
+// Adapted in part from QwinkleTee/fastsh (MIT License)
 //! Process I/O controls and backend lifecycle facade.
 //!
 //! Submodule responsibility map:
 //! - `piped`:     piped process spawning (`spawn_piped`) and Unix `waitid(WNOWAIT)` leader wait
 //! - `spawn`:     PTY spawning (`spawn`) and shared activation/rollback helpers
+//! - `stdin_io`:  Win32 overlapped / Unix nonblocking piped `stdin` writer with `10s` stall timeout
 //! - `unix_kill`: Unix process-group signal escalation and non-blocking poll helpers
 //! - `workers`:   output/input/exit background threads and exit finalization
 
 mod piped;
 mod spawn;
+pub(in crate::terminal::session) mod stdin_io;
 #[cfg(not(windows))]
 pub(super) mod unix_kill;
 mod workers;
 
 pub(super) use piped::spawn_piped;
 pub(super) use spawn::spawn;
+pub(in crate::terminal::session) use stdin_io::{PipedStdinWriter, StdinShutdownSignal};
 #[cfg(not(windows))]
 use workers::spawn_piped_stream_thread_unix;
 #[cfg(windows)]
 use workers::{ReaderHandleSlot, cancel_and_join_reader, spawn_piped_stream_thread};
 use workers::{
     ensure_starting, finalize_piped_exit, spawn_exit_thread, spawn_input_thread,
-    spawn_output_thread,
+    spawn_output_thread, spawn_piped_input_thread,
 };
 
 use super::*;

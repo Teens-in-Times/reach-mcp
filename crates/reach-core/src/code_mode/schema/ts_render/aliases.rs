@@ -84,6 +84,7 @@ fn field_sort_key(name: &str, is_required: bool) -> (u8, usize, &str) {
         "tail",
         "depth",
         "outline",
+        "match",
         "symbol",
         "diff",
         "since_sha256",
@@ -200,7 +201,7 @@ impl AliasNeeds {
             out.push_str("type ShellKind=\"auto\"|\"pwsh\"|\"powershell\"|\"cmd\"|\"bash\";\n");
         }
         if self.read_opts && !skip.read_opts {
-            out.push_str("type ReadOpts={offset?:number;limit?:number;tail?:boolean|number;outline?:boolean;symbol?:string;raw?:boolean};\n");
+            out.push_str("type ReadOpts={offset?:number;limit?:number;tail?:boolean|number;outline?:boolean;match?:string;symbol?:string;raw?:boolean};\n");
         }
         if self.file_entry && !skip.file_entry {
             out.push_str("type FileEntry={path:string;sha256?:string;bytes?:number;total_lines?:number;text?:string;ok?:boolean;next_offset?:number;eof?:boolean;next_symbols?:string[];unchanged?:boolean;diff?:string;language?:string;symbols?:any[];files?:any[];entries?:any[];mime_type?:string;data?:string;truncated?:boolean;error?:Err};\n");

@@ -1,4 +1,4 @@
-use super::super::{Hand, file_ops};
+use super::super::{Hand, WorkspaceCache, file_ops};
 use crate::{
     Config,
     auth::Principal,
@@ -30,10 +30,19 @@ pub(super) fn delete_empty_dir_blocking(
     base_policy: &BasePolicy,
     principal: &Principal,
     default_cwd: Option<&Path>,
+    workspace_cache: &WorkspaceCache,
     a: DeleteArgs,
 ) -> Result<MutationReply> {
     let can_read = principal.allows("Read");
-    let res = delete_empty_dir_inner(config, base_policy, principal, default_cwd, a, can_read);
+    let res = delete_empty_dir_inner(
+        config,
+        base_policy,
+        principal,
+        default_cwd,
+        workspace_cache,
+        a,
+        can_read,
+    );
     if !can_read {
         return res.map_err(|err| {
             if matches!(err.code, Code::NotFound | Code::Conflict)
@@ -55,6 +64,7 @@ fn delete_empty_dir_inner(
     base_policy: &BasePolicy,
     principal: &Principal,
     default_cwd: Option<&Path>,
+    workspace_cache: &WorkspaceCache,
     a: DeleteArgs,
     can_read: bool,
 ) -> Result<MutationReply> {
@@ -148,6 +158,7 @@ fn delete_empty_dir_inner(
                 e.into()
             }
         })?;
+        workspace_cache.invalidate_tree(&path);
     }
     Ok(MutationReply::Preview(super::scrub::delete_noop_receipt(
         &path,

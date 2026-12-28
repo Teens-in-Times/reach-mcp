@@ -81,7 +81,7 @@
   const MKDIR_ALIASES = new NativeSet(["mkdir", "makedirs", "create_dir"]);
   const TOOL_EXAMPLES = setPrototypeOf(
     {
-      read: 'await tools.read("src/main.rs:1-80") // or { path, diff: true } / { path, outline: true }; return PNG/JPEG/GIF/WebP to render (auto-resized <=1568px by default; adjust via max_image_dim)',
+      read: 'await tools.read("src/main.rs:1-40,120-160") // or tools.read("src", { outline: true, match: "fn run_" }) / { path, diff: true }; return PNG/JPEG/GIF/WebP to render (auto-resized <=1568px by default; adjust via max_image_dim)',
       glob: 'await tools.glob("src/**/*.rs") // m.path is directly passable to tools.read(m.path)',
       grep: 'await tools.grep({ pattern: "fn main", path: "src", fixed_strings: true, context: 2 }) // m.path is directly passable to tools.read(m.path)',
       write: 'await tools.write({ path: "dir/file.txt", content: "hello\\n" }) // auto-creates parent dirs',

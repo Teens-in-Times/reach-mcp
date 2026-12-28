@@ -1,3 +1,4 @@
+// Adapted in part from QwinkleTee/fastsh (MIT License)
 //! Draft resume patch decoding, single-file multi-hunk precheck, and recovery error formatting.
 
 use super::super::{
@@ -208,13 +209,9 @@ pub fn precheck_single_file_edits(
     edits: &[EditOp],
     default_replace_all: bool,
 ) -> Result<StagedPrecheck> {
-    let before_str =
-        changes::text(before_bytes).map_err(|err| tag_err(display_label, err, None))?;
-    let (bom, body_str) = match before_str.strip_prefix('\u{feff}') {
-        Some(rest) => ("\u{feff}", rest),
-        None => ("", before_str),
-    };
-    let mut current = body_str.to_owned();
+    let (body_cow, detected_enc) =
+        super::super::apply::decode_editable_source(display_label, before_bytes)?;
+    let mut current = body_cow.into_owned();
     let mut matched_by: Option<&'static str> = None;
     let mut succeeded = Vec::new();
     let mut failed = Vec::new();
@@ -273,6 +270,19 @@ pub fn precheck_single_file_edits(
                     failed.push((idx, err));
                     continue;
                 }
+                if !detected_enc.source.is_utf8_family()
+                    && let Err(enc_err) =
+                        crate::util::encoding::encode_text_with(&next, detected_enc)
+                {
+                    let err = tag_err(
+                        display_label,
+                        super::super::apply::encoding_failure(enc_err),
+                        Some(idx),
+                    );
+                    push_or_fail(&mut diagnostics, err.clone())?;
+                    failed.push((idx, err));
+                    continue;
+                }
                 matched_by = merge_matched_by(matched_by, mb);
                 current = next;
                 succeeded.push(idx);
@@ -285,9 +295,7 @@ pub fn precheck_single_file_edits(
     }
 
     if failed.is_empty() {
-        let mut out = Vec::with_capacity(bom.len() + current.len());
-        out.extend_from_slice(bom.as_bytes());
-        out.extend_from_slice(current.as_bytes());
+        let out = super::super::apply::encode_edited_body(display_label, &current, detected_enc)?;
         Ok(StagedPrecheck::Ready {
             after_bytes: out,
             matched_by: matched_by.map(str::to_owned),

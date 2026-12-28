@@ -249,9 +249,8 @@ enum PlaceholderItem {
 /// Render a collected observation within `max_tokens` (text) and `MAX_RENDER_IMAGES` (images)
 /// independently, preserving interleaved source order and avoiding image payload copies during
 /// budgeting. When text exceeds `max_bytes`, spills retained text to `_out_N` (if `spill` is
-/// provided) and keeps ~60% head + ~40% tail. Omission metadata notices are always preserved for
-/// observability (on the over-budget path their byte length is subtracted from `text_budget` via
-/// `saturating_sub`).
+/// provided) and distills structured non-sectioned outputs via `DocProfile` (or keeps ~60% head +
+/// ~40% tail for flat text). Omission metadata notices are always preserved for observability.
 pub(crate) fn render_collected(
     collected: CollectedOutput,
     max_tokens: usize,
@@ -346,7 +345,7 @@ pub(crate) fn render_collected(
     }
 
     // Over-budget or wire-exceeded path: combine retained text for lossless Spill-to-Store +
-    // head/tail truncation, keeping images zero-copy in `kept_images` and preserving trailing nl.
+    // structured digest / head+tail truncation, keeping images zero-copy in `kept_images`.
     let gap_notice = if had_collector_gaps {
         let mut total = OutputOmission::default();
         for gap in &remapped_gaps {
@@ -412,7 +411,13 @@ pub(crate) fn render_collected(
     let mut attempt_budget = text_budget;
     let mut final_text =
         super::sections::budget_sections(&combined, attempt_budget, spill_key.as_deref())
-            .unwrap_or_else(|| truncate_head_tail(&combined, attempt_budget, spill_key.as_deref()));
+            .unwrap_or_else(|| {
+                super::digest::render_spilled_with_digest(
+                    &combined,
+                    attempt_budget,
+                    spill_key.as_deref(),
+                )
+            });
 
     let mut wire_truncated = wire_exceeded && final_text != combined;
     if let Some(wcap) = text_wire_cap {
@@ -422,9 +427,9 @@ pub(crate) fn render_collected(
                 break;
             }
             wire_truncated = true;
-            let scaled =
-                ((attempt_budget as u128).saturating_mul(wcap as u128) / cur_wire as u128) as usize;
-            let next_budget = scaled.min(attempt_budget.saturating_sub(1));
+            let base = attempt_budget.min(final_text.len());
+            let scaled = ((base as u128).saturating_mul(wcap as u128) / cur_wire as u128) as usize;
+            let next_budget = scaled.min(base.saturating_sub(1));
             if next_budget == attempt_budget {
                 break;
             }
@@ -432,7 +437,11 @@ pub(crate) fn render_collected(
             final_text =
                 super::sections::budget_sections(&combined, attempt_budget, spill_key.as_deref())
                     .unwrap_or_else(|| {
-                        truncate_head_tail(&combined, attempt_budget, spill_key.as_deref())
+                        super::digest::render_spilled_with_digest(
+                            &combined,
+                            attempt_budget,
+                            spill_key.as_deref(),
+                        )
                     });
         }
         if final_text.len() > text_budget || super::wire_fence::json_escaped_len(&final_text) > wcap

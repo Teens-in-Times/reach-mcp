@@ -1,4 +1,6 @@
+// Adapted in part from QwinkleTee/fastsh (MIT License)
 //! Background I/O and exit-watcher threads for PTY and piped sessions.
+use super::stdin_io::{PipedStdinWriter, StdinFailureKind};
 use super::*;
 
 #[cfg(windows)]
@@ -187,6 +189,7 @@ pub(super) fn spawn_output_thread(
 #[cfg(not(windows))]
 pub(super) fn spawn_piped_stream_thread_unix<R>(
     name: &'static str,
+    stream: PipedStream,
     read_session: Arc<Session>,
     mut reader: R,
     open_streams: Arc<AtomicUsize>,
@@ -205,6 +208,7 @@ where
                 }
                 match unix_kill::wait_readable(reader.as_raw_fd(), 50) {
                     Ok(false) => {
+                        read_session.flush_overdue_piped_lines();
                         if stop_reading.load(Ordering::Acquire) {
                             break;
                         }
@@ -227,11 +231,7 @@ where
                 match reader.read(&mut b) {
                     Ok(0) => break,
                     Ok(n) => {
-                        let _ = lock_or_recover(&read_session.output).as_mut().map(|o| {
-                            read_session.last_output_ms.store(now(), Ordering::Release);
-                            o.push(&b[..n])
-                        });
-                        read_session.changed.notify_waiters();
+                        read_session.push_piped_stream(stream, &b[..n]);
                     }
                     Err(e) => {
                         if e.kind() != std::io::ErrorKind::BrokenPipe {
@@ -244,7 +244,9 @@ where
                 }
             }
             drop(reader);
-            if open_streams.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let is_last = open_streams.fetch_sub(1, Ordering::AcqRel) == 1;
+            read_session.end_piped_stream(stream, is_last);
+            if is_last {
                 read_session.update(|r| r.output_closed = true);
                 read_session.mark_output_drained();
             }
@@ -254,6 +256,7 @@ where
 #[cfg(windows)]
 pub(super) fn spawn_piped_stream_thread(
     name: &'static str,
+    stream: PipedStream,
     read_session: Arc<Session>,
     reader: Box<dyn Read + Send>,
     open_streams: Arc<AtomicUsize>,
@@ -275,12 +278,7 @@ pub(super) fn spawn_piped_stream_thread(
                 match r.read(&mut b) {
                     Ok(0) => break,
                     Ok(n) => {
-                        let _ = lock_or_recover(&read_session.output).as_mut().map(|o| {
-                            read_session.last_output_ms.store(now(), Ordering::Release);
-                            o.push(&b[..n]);
-                            read_session.sync_input_modes(o);
-                        });
-                        read_session.changed.notify_waiters();
+                        read_session.push_piped_stream(stream, &b[..n]);
                     }
                     Err(e) => {
                         if !stop_reading.load(Ordering::Acquire)
@@ -295,9 +293,116 @@ pub(super) fn spawn_piped_stream_thread(
                 }
             }
             drop(guard);
-            if open_streams.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let is_last = open_streams.fetch_sub(1, Ordering::AcqRel) == 1;
+            read_session.end_piped_stream(stream, is_last);
+            if is_last {
                 read_session.update(|r| r.output_closed = true);
                 read_session.mark_output_drained();
+            }
+        })
+}
+
+/// Piped non-PTY `stdin` worker thread: enforces `stdin_stall_ms` (`10s` default) per `8 KiB`
+/// chunk, trips `stdin_desynced` on timeout/partial write, and **never closes `writer` on stall**
+/// so the child process never receives a spurious `EOF`.
+pub(super) fn spawn_piped_input_thread(
+    session: Arc<Session>,
+    mut writer: PipedStdinWriter,
+    receiver: InputReceiver,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("reach-piped-input".into())
+        .spawn(move || {
+            while let Some(message) = receiver.recv() {
+                match message {
+                    Message::Input(b, eof, sent) => {
+                        if !matches!(lock_or_recover(&sent.delivery).0, Delivery::Queued) {
+                            continue;
+                        }
+                        if let Err(desync_err) = session.ensure_stdin_writable() {
+                            let mut delivery = lock_or_recover(&sent.delivery);
+                            if matches!(delivery.0, Delivery::Queued) {
+                                *delivery = (Delivery::Unknown, Some(desync_err));
+                                sent.changed.notify_waiters();
+                            }
+                            continue;
+                        }
+                        let stall_ms = session.stdin_stall_ms.load(Ordering::Acquire);
+                        let stall_timeout = Duration::from_millis(stall_ms.max(10));
+                        let result = writer.write_all_timeout(
+                            &b,
+                            stall_timeout,
+                            &sent.cancel_write,
+                            &session.stdin_shutdown,
+                        );
+                        match result {
+                            Ok(()) => {
+                                let mut delivery = lock_or_recover(&sent.delivery);
+                                if matches!(delivery.0, Delivery::Queued) {
+                                    *delivery = (Delivery::Written, None);
+                                    sent.changed.notify_waiters();
+                                }
+                                if eof {
+                                    // Explicit `eof: true` succeeded cleanly: close write end now.
+                                    break;
+                                }
+                            }
+                            Err(fail) => {
+                                if fail.should_desync_session() {
+                                    session.record_stdin_desynced(fail.bytes_written, fail.total);
+                                }
+                                let failure = match fail.kind {
+                                    StdinFailureKind::StallTimeout => Failure::new(
+                                        Code::Io,
+                                        format!(
+                                            "Process stdin write timed out after {stall_ms}ms ({}/{} bytes confirmed written); session marked `stdin_desynced` without sending EOF",
+                                            fail.bytes_written, fail.total
+                                        ),
+                                        "Inspect output with proc_read, or close and reopen the process session (`proc_send({ close: true })`); further stdin writes are blocked.",
+                                    ),
+                                    StdinFailureKind::Cancelled => Failure::new(
+                                        Code::Interrupted,
+                                        format!(
+                                            "Process stdin write cancelled ({}/{} bytes confirmed written); pipe handle kept open without EOF",
+                                            fail.bytes_written, fail.total
+                                        ),
+                                        "Inspect output with proc_read, or close and reopen the process session (`proc_send({ close: true })`).",
+                                    ),
+                                    StdinFailureKind::Io(e) => Failure::new(
+                                        Code::Io,
+                                        format!(
+                                            "Process stdin write failed ({e}; {}/{} bytes confirmed written)",
+                                            fail.bytes_written, fail.total
+                                        ),
+                                        "Input may have been partly delivered. Inspect output with proc_read; do not blindly resend.",
+                                    ),
+                                };
+                                let mut delivery = lock_or_recover(&sent.delivery);
+                                if matches!(delivery.0, Delivery::Queued) {
+                                    *delivery = (Delivery::Unknown, Some(failure));
+                                    sent.changed.notify_waiters();
+                                }
+                                // CRITICAL: Do NOT break or drop `writer` here even if `eof` was
+                                // requested alongside the failed write, otherwise closing the pipe
+                                // sends EOF to a half-written command! `writer` stays alive until
+                                // `Controls` drops on explicit session close or child exit.
+                            }
+                        }
+                    }
+                    Message::Response(b) => {
+                        if session.ensure_stdin_writable().is_err() {
+                            continue;
+                        }
+                        let stall_ms = session.stdin_stall_ms.load(Ordering::Acquire);
+                        let cancel = AtomicBool::new(false);
+                        let _ = writer.write_all_timeout(
+                            &b,
+                            Duration::from_millis(stall_ms.max(10)),
+                            &cancel,
+                            &session.stdin_shutdown,
+                        );
+                    }
+                }
             }
         })
 }

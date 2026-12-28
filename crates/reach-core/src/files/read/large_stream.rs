@@ -1,3 +1,4 @@
+// Adapted in part from QwinkleTee/fastsh (MIT License)
 use super::super::{
     Encoding, LineEndings, MetadataFile, ReadEntry, SnapshotCache, TextFile, UnchangedFile,
 };
@@ -9,20 +10,27 @@ use super::{
     formatter::{LineBufferFormatter, TailLineRing},
     media::{read_non_text_media_from_bytes, read_non_text_media_from_reader},
     path_spec::{CacheCtx, FileSliceOpts, ReadBudgets, validate_since_sha256},
-    snapshot_read::{read_file_from_bytes, read_file_from_snapshot},
+    snapshot_read::{read_file_from_bytes, read_file_from_snapshot, read_non_utf8_decoded},
     views::{is_likely_image, is_valid_utf8_no_nul, load_image_with_budget},
 };
 use crate::{
     changes,
     error::{Code, Failure, Result},
+    util::encoding,
 };
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::Path,
     time::SystemTime,
 };
+
+pub(super) fn has_non_utf16_bom_media_magic(bytes: &[u8]) -> bool {
+    !bytes.starts_with(b"\xFF\xFE")
+        && !bytes.starts_with(b"\xFE\xFF")
+        && crate::media::sniff_magic(bytes).is_some()
+}
 
 fn try_read_large_image(
     path: &Path,
@@ -150,12 +158,74 @@ fn scan_large_stream(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn try_read_large_non_utf8(
+    path: &Path,
+    canon_path: &Path,
+    inner: &mut fs::File,
+    meta_len: u64,
+    peek_head: &[u8],
+    slice: FileSliceOpts<'_>,
+    cache_ctx: CacheCtx<'_>,
+    budgets: &mut ReadBudgets,
+) -> Result<ReadEntry> {
+    if !slice.metadata_only && has_non_utf16_bom_media_magic(peek_head) {
+        return read_non_text_media_from_reader(path, inner, meta_len, peek_head);
+    }
+    inner.seek(SeekFrom::Start(0))?;
+    let cap = (meta_len as usize).min(changes::MAX_FILE + 1);
+    let mut buf = Vec::with_capacity(cap);
+    Read::by_ref(inner)
+        .take(changes::MAX_FILE as u64 + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() > changes::MAX_FILE {
+        if !slice.metadata_only {
+            inner.seek(SeekFrom::Start(0))?;
+            return read_non_text_media_from_reader(path, inner, meta_len, peek_head);
+        }
+        return Err(Failure::invalid("File exceeds 16 MiB"));
+    }
+    match encoding::decode_text_bytes(&buf) {
+        Ok(decoded) => {
+            let store_ctx = if slice.metadata_only {
+                cache_ctx.without_store()
+            } else {
+                cache_ctx
+            };
+            read_non_utf8_decoded(
+                path,
+                canon_path,
+                &buf,
+                None,
+                decoded,
+                slice,
+                store_ctx,
+                &mut budgets.output,
+            )
+        }
+        Err(enc_err) => {
+            if !slice.metadata_only {
+                inner.seek(SeekFrom::Start(0))?;
+                return read_non_text_media_from_reader(path, inner, meta_len, peek_head);
+            }
+            Err(Failure::new(
+                Code::UnsupportedEncoding,
+                enc_err.message(),
+                "Convert the file deliberately with an appropriate encoding tool.",
+            ))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn read_large_file_streaming(
     path: &Path,
+    canon_path: &Path,
     file: fs::File,
     meta_len: u64,
     slice: FileSliceOpts<'_>,
     image_opts: crate::image::Options,
+    cache_ctx: CacheCtx<'_>,
     budgets: &mut ReadBudgets,
 ) -> Result<ReadEntry> {
     // Large-file (> 1 MiB) streaming path: peek magic bytes via BufReader::fill_buf() with zero seek.
@@ -165,31 +235,49 @@ fn read_large_file_streaming(
     {
         return Ok(img);
     }
-    let peek_head: Vec<u8> = if !slice.metadata_only {
+    let peek_head: Vec<u8> = {
         let peek = reader.fill_buf()?;
         let take = peek.len().min(4096);
         peek[..take].to_vec()
-    } else {
-        Vec::new()
     };
     if meta_len > changes::MAX_FILE as u64 {
         let head_512 = &peek_head[..peek_head.len().min(512)];
-        if !slice.metadata_only && !is_valid_utf8_no_nul(head_512, false) {
+        if !slice.metadata_only
+            && !is_valid_utf8_no_nul(head_512, head_512.len() as u64 >= meta_len)
+            && (has_non_utf16_bom_media_magic(&peek_head)
+                || !encoding::is_non_utf8_search_candidate(head_512))
+        {
             let mut inner = reader.into_inner();
             return read_non_text_media_from_reader(path, &mut inner, meta_len, &peek_head);
         }
         return Err(Failure::invalid("File exceeds 16 MiB"));
     }
-    if !slice.metadata_only && !is_valid_utf8_no_nul(&peek_head, false) {
+    if !is_valid_utf8_no_nul(&peek_head, peek_head.len() as u64 >= meta_len) {
         let mut inner = reader.into_inner();
-        return read_non_text_media_from_reader(path, &mut inner, meta_len, &peek_head);
+        if !has_non_utf16_bom_media_magic(&peek_head)
+            && encoding::is_non_utf8_search_candidate(&peek_head)
+        {
+            return try_read_large_non_utf8(
+                path, canon_path, &mut inner, meta_len, &peek_head, slice, cache_ctx, budgets,
+            );
+        }
+        if !slice.metadata_only {
+            return read_non_text_media_from_reader(path, &mut inner, meta_len, &peek_head);
+        }
+        return Err(Failure::new(
+            Code::UnsupportedEncoding,
+            "Binary or NUL-containing data cannot be decoded as text",
+            "Use an explicit binary/encoding tool.",
+        ));
     }
 
     let stats = match scan_large_stream(&mut reader, slice, budgets.output) {
         Ok(s) => s,
-        Err(e) if e.code == Code::UnsupportedEncoding && !slice.metadata_only => {
+        Err(e) if e.code == Code::UnsupportedEncoding => {
             let mut inner = reader.into_inner();
-            return read_non_text_media_from_reader(path, &mut inner, meta_len, &peek_head);
+            return try_read_large_non_utf8(
+                path, canon_path, &mut inner, meta_len, &peek_head, slice, cache_ctx, budgets,
+            );
         }
         Err(e) => return Err(e),
     };
@@ -205,6 +293,10 @@ fn read_large_file_streaming(
             total_lines: stats.total_lines,
             metadata_only: true,
         }));
+    }
+
+    if let Some(c) = cache_ctx.cache {
+        c.record_observed_sha256_canonical(cache_ctx.owner, canon_path, &stats.sha256);
     }
 
     if let Some(prefix) = slice.since_sha256 {
@@ -309,12 +401,6 @@ pub(super) fn read_file_streaming(
                     &mut budgets.image,
                 );
             }
-            if !slice.metadata_only
-                && changes::text(&buf).is_err()
-                && let Some(entry) = read_non_text_media_from_bytes(path, &buf)
-            {
-                return Ok(entry);
-            }
             let after_stamp = file.metadata().ok().and_then(|m| meta_stamp(&m));
             let stamp = verified_non_racy_stamp(read_start, before_stamp, after_stamp);
             let store_ctx = if slice.metadata_only {
@@ -322,6 +408,41 @@ pub(super) fn read_file_streaming(
             } else {
                 cache_ctx
             };
+            // Always prioritize valid UTF-8 text before magic-byte media sniffing (e.g. text starting with "ID3").
+            if changes::text(&buf).is_ok() {
+                return read_file_from_bytes(
+                    path,
+                    canon_path,
+                    buf,
+                    stamp,
+                    slice,
+                    store_ctx,
+                    &mut budgets.output,
+                );
+            }
+            if !slice.metadata_only
+                && has_non_utf16_bom_media_magic(&buf)
+                && let Some(entry) = read_non_text_media_from_bytes(path, &buf)
+            {
+                return Ok(entry);
+            }
+            if let Ok(decoded) = encoding::decode_text_bytes(&buf) {
+                return read_non_utf8_decoded(
+                    path,
+                    canon_path,
+                    &buf,
+                    None,
+                    decoded,
+                    slice,
+                    store_ctx,
+                    &mut budgets.output,
+                );
+            }
+            if !slice.metadata_only
+                && let Some(entry) = read_non_text_media_from_bytes(path, &buf)
+            {
+                return Ok(entry);
+            }
             return read_file_from_bytes(
                 path,
                 canon_path,
@@ -337,5 +458,7 @@ pub(super) fn read_file_streaming(
         meta_len = file.metadata()?.len();
     }
 
-    read_large_file_streaming(path, file, meta_len, slice, image_opts, budgets)
+    read_large_file_streaming(
+        path, canon_path, file, meta_len, slice, image_opts, cache_ctx, budgets,
+    )
 }

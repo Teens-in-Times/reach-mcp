@@ -2,6 +2,10 @@ mod grep;
 
 use grep::{compile_grep_spec, search_grep};
 
+use super::cache::WorkspaceCache;
+use super::cache::workspace::{
+    CachedFileEntry, SearchTrust, TreeKey, TreeLookup, TreeRecord, normalize_path_key,
+};
 use super::{WireCwd, is_pruned_dir, resolve, wire_path_canonical_pre};
 use crate::{
     error::{Code, Failure, Result},
@@ -17,7 +21,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -63,7 +67,20 @@ pub enum Search<'a> {
     Grep(&'a GrepArgs),
 }
 
-const MAX_VISITED: usize = 200_000;
+impl Search<'_> {
+    /// Execute a `Glob` or `Grep` search backed by an optional instance-scoped `WorkspaceCache`.
+    pub fn execute_with_cache(
+        self,
+        cwd: &Path,
+        policy: &Policy,
+        workspace_cache: Option<&WorkspaceCache>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<SearchResult> {
+        search_with_cache(cwd, self, policy, workspace_cache, cancel)
+    }
+}
+
+pub(super) const MAX_VISITED: usize = 200_000;
 pub(super) const WALK_BUDGET_BASE: usize = 24_000;
 pub(super) const WALK_BUDGET_MAX: usize = 256 * 1024;
 pub(super) const WALK_GLOBAL_BYTE_CAP: usize = 1024 * 1024;
@@ -92,6 +109,16 @@ pub(super) fn posix_rel_path(path: &Path) -> PathBuf {
 }
 
 pub fn search(cwd: &Path, query: Search<'_>, policy: &Policy) -> Result<SearchResult> {
+    search_with_cache(cwd, query, policy, None, None)
+}
+
+pub fn search_with_cache(
+    cwd: &Path,
+    query: Search<'_>,
+    policy: &Policy,
+    workspace_cache: Option<&WorkspaceCache>,
+    cancel: Option<&AtomicBool>,
+) -> Result<SearchResult> {
     let (pattern, path, filter, max, grep) = match query {
         Search::Glob(a) => (
             &a.pattern,
@@ -118,14 +145,25 @@ pub fn search(cwd: &Path, query: Search<'_>, policy: &Policy) -> Result<SearchRe
         .map(|s| Glob::new(s).map(|g| g.compile_matcher()))
         .transpose()
         .map_err(|e| Failure::invalid(e.to_string()))?;
+    let active_cache = workspace_cache.filter(|ws| ws.is_enabled());
     match grep {
         None => {
             let include_ignored = matches!(query, Search::Glob(a) if a.include_ignored);
-            search_glob(cwd, &root, glob, max, include_ignored, policy, no_denied)
+            search_glob(
+                cwd,
+                &root,
+                glob,
+                max,
+                include_ignored,
+                policy,
+                no_denied,
+                active_cache,
+                cancel,
+            )
         }
         Some(a) => {
             let spec = compile_grep_spec(a, glob, max)?;
-            search_grep(cwd, &root, spec, policy, no_denied)
+            search_grep(cwd, &root, spec, policy, no_denied, active_cache, cancel)
         }
     }
 }
@@ -208,6 +246,153 @@ pub(super) fn choose_walk_threads(root: &Path, include_ignored: bool, is_grep: b
     } else {
         subdirs.min(6)
     }
+}
+
+/// Resolve a warm `TreeRecord` or elect one Singleflight leader to build and publish it.
+/// Returns `None` for single-file roots, uncached/bypassed calls, cold `!no_denied` policies,
+/// or cold walks that hit `MAX_VISITED`/deadline/cancellation.
+pub(super) fn resolve_or_build_cached_tree(
+    root: &Path,
+    include_ignored: bool,
+    policy: &Policy,
+    no_denied: bool,
+    ws: &WorkspaceCache,
+    cancel: Option<&AtomicBool>,
+) -> Option<(Arc<TreeRecord>, SearchTrust)> {
+    if !ws.is_enabled() || !root.is_dir() {
+        return None;
+    }
+    let trust = ws.prepare_search_root(root);
+    let key = TreeKey {
+        root: normalize_path_key(root, trust.case_sensitive),
+        hidden: true,
+        no_ignore: include_ignored,
+        max_depth: None,
+    };
+
+    // If a principal has denied descendants under `root`, never populate the shared `TreeStore`
+    // with a principal-filtered partial tree; only reuse an already-cached full tree (filtering
+    // entries via `policy.allows_walk` at query time).
+    if !no_denied {
+        return ws.get_fresh_tree(&key, &trust).map(|rec| (rec, trust));
+    }
+
+    match ws.get_or_lead_tree(&key, &trust, cancel) {
+        TreeLookup::Hit(rec) => Some((rec, trust)),
+        TreeLookup::Bypass => None,
+        TreeLookup::Lead(_guard) => {
+            let token = ws.begin_watched_walk(root);
+            let built = build_cold_tree_record(root, key, include_ignored, policy, token, cancel)?;
+            let _ = ws.put_tree(token, Arc::clone(&built));
+            Some((built, trust))
+        }
+    }
+}
+
+fn build_cold_tree_record(
+    root: &Path,
+    key: TreeKey,
+    include_ignored: bool,
+    policy: &Policy,
+    token: super::cache::workspace::WalkToken,
+    cancel: Option<&AtomicBool>,
+) -> Option<Arc<TreeRecord>> {
+    let deadline = Instant::now() + WALK_DEADLINE;
+    let wb = configure_walker(root, include_ignored, policy, true);
+    let mut entries: Vec<CachedFileEntry> = Vec::new();
+    let mut skipped = 0usize;
+    let mut visited = 0usize;
+    #[cfg(not(windows))]
+    let mut unix_snap = super::cache::workspace::watcher_unix::UnixTreeSnapshot::default();
+
+    for item in wb.build() {
+        visited += 1;
+        if visited & 127 == 0
+            && (visited >= MAX_VISITED
+                || Instant::now() > deadline
+                || cancel.is_some_and(|c| c.load(Ordering::Relaxed)))
+        {
+            return None;
+        }
+        let e = match item {
+            Ok(e) => e,
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
+        };
+        let Some(ft) = e.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            #[cfg(not(windows))]
+            {
+                use super::cache::workspace::watcher_unix::{UnixDirStamp, UnixFileStamp};
+                let ds = UnixDirStamp::from_path(e.path())?;
+                unix_snap.dirs.push((e.path().to_path_buf(), ds));
+                if !include_ignored {
+                    let git_info = e.path().join(".git/info");
+                    if let Some(info_ds) = UnixDirStamp::from_path(&git_info) {
+                        unix_snap.dirs.push((git_info.clone(), info_ds));
+                        let excl = git_info.join("exclude");
+                        if let Some(fs_stamp) = UnixFileStamp::from_path(&excl) {
+                            unix_snap.ignore_files.push((excl, fs_stamp));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if !ft.is_file() {
+            continue;
+        }
+        #[cfg(not(windows))]
+        if !include_ignored
+            && e.file_name()
+                .to_str()
+                .is_some_and(|n| n == ".gitignore" || n == ".ignore")
+            && let Some(fs_stamp) =
+                super::cache::workspace::watcher_unix::UnixFileStamp::from_path(e.path())
+        {
+            unix_snap
+                .ignore_files
+                .push((e.path().to_path_buf(), fs_stamp));
+        }
+
+        let (bytes, mtime_unix) = match e.metadata() {
+            Ok(meta) => {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs());
+                (Some(meta.len()), mtime)
+            }
+            Err(_) => (None, None),
+        };
+        let rel = relative_path(root, e.path()).to_path_buf();
+        entries.push(CachedFileEntry {
+            abs_path: e.path().to_path_buf(),
+            rel_path: rel,
+            bytes,
+            mtime_unix,
+        });
+    }
+
+    entries.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Some(Arc::new(TreeRecord {
+        key,
+        root: root.to_path_buf(),
+        entries: Arc::new(entries),
+        skipped,
+        dirty: Arc::new(AtomicBool::new(false)),
+        meta_dirty: AtomicBool::new(false),
+        watcher_id: token.watcher_id,
+        watcher_epoch: token.walk_tree_epoch,
+        trigram_index: RwLock::new(None),
+        #[cfg(not(windows))]
+        unix_snapshot: Some(unix_snap),
+    }))
 }
 
 pub(super) struct WalkCommon {
@@ -301,9 +486,6 @@ impl GlobThread<'_> {
             PreparedEntry::Control(state) => return state,
             PreparedEntry::LimitHit => return job.stop(),
         };
-        if self.local.len() >= job.common.max {
-            return job.stop();
-        }
         let out_path = posix_rel_path(&wire_path_canonical_pre(&job.common.wire_cwd, e.path()));
         let (bytes, mtime_unix) = match e.metadata() {
             Ok(meta) => {
@@ -344,6 +526,8 @@ impl<'s> ParallelVisitorBuilder<'s> for GlobBuilder<'s> {
         })
     }
 }
+
+#[allow(clippy::too_many_arguments)]
 fn search_glob(
     cwd: &Path,
     root: &Path,
@@ -352,7 +536,25 @@ fn search_glob(
     include_ignored: bool,
     policy: &Policy,
     no_denied: bool,
+    workspace_cache: Option<&WorkspaceCache>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<SearchResult> {
+    if let Some(ws) = workspace_cache
+        && let Some((rec, trust)) =
+            resolve_or_build_cached_tree(root, include_ignored, policy, no_denied, ws, cancel)
+    {
+        return search_glob_from_tree(
+            cwd,
+            root,
+            glob.as_ref(),
+            max,
+            policy,
+            no_denied,
+            &rec,
+            &trust,
+        );
+    }
+
     let job = GlobJob {
         common: WalkCommon {
             root: root.to_owned(),
@@ -384,19 +586,94 @@ fn search_glob(
         wb.threads(threads);
         wb.build_parallel().visit(&mut GlobBuilder(&job));
     }
-    let mut matches = job.common.matches.into_inner().map_err(|_| {
+    let matches = job.common.matches.into_inner().map_err(|_| {
         Failure::new(
             Code::Internal,
             "Parallel glob worker panicked while merging results",
             "Retry the search operation.",
         )
     })?;
+    let overflow = job.common.overflow.load(Ordering::Relaxed);
+    let skipped = job.common.skipped.load(Ordering::Relaxed);
+    Ok(finalize_glob_matches(root, matches, max, overflow, skipped))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_glob_from_tree(
+    cwd: &Path,
+    root: &Path,
+    glob: Option<&globset::GlobMatcher>,
+    max: usize,
+    policy: &Policy,
+    no_denied: bool,
+    rec: &TreeRecord,
+    trust: &SearchTrust,
+) -> Result<SearchResult> {
+    let wire_cwd = WireCwd::new(cwd);
+    let deadline = Instant::now() + WALK_DEADLINE;
+    let refresh_meta = trust.verified_watcher.is_none() || rec.meta_dirty.load(Ordering::Acquire);
+    let mut matches = Vec::new();
+    let mut overflow = false;
+
+    for (idx, entry) in rec.entries.iter().enumerate() {
+        if idx & 1023 == 0 && (idx >= MAX_VISITED || Instant::now() > deadline) {
+            overflow = true;
+            break;
+        }
+        if !no_denied && !policy.allows_walk(&entry.abs_path) {
+            continue;
+        }
+        if glob.is_some_and(|g| !g.is_match(&entry.rel_path)) {
+            continue;
+        }
+        let (bytes, mtime_unix) = if refresh_meta {
+            match fs::symlink_metadata(&entry.abs_path) {
+                Ok(meta) if meta.file_type().is_file() => {
+                    let mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs());
+                    (Some(meta.len()), mtime)
+                }
+                _ => continue,
+            }
+        } else {
+            (entry.bytes, entry.mtime_unix)
+        };
+        let out_path = posix_rel_path(&wire_path_canonical_pre(&wire_cwd, &entry.abs_path));
+        matches.push(SearchMatch {
+            path: out_path,
+            line: None,
+            text: None,
+            line_truncated: None,
+            snippet: None,
+            enclosing_symbol: None,
+            bytes,
+            mtime_unix,
+        });
+    }
+    Ok(finalize_glob_matches(
+        root,
+        matches,
+        max,
+        overflow,
+        rec.skipped,
+    ))
+}
+
+fn finalize_glob_matches(
+    root: &Path,
+    mut matches: Vec<SearchMatch>,
+    max: usize,
+    mut truncated: bool,
+    skipped: usize,
+) -> SearchResult {
     matches.sort_unstable_by(|a, b| {
         b.mtime_unix
             .cmp(&a.mtime_unix)
             .then_with(|| a.path.cmp(&b.path))
     });
-    let mut truncated = job.common.overflow.load(Ordering::Relaxed);
     // Scale output byte budget with caller's explicit `limit` (capped at 256 KiB) so
     // `limit: 2000` is not artificially truncated at ~240 paths.
     let mut budget = WALK_BUDGET_BASE
@@ -412,15 +689,15 @@ fn search_glob(
         budget -= size;
         kept.push(m);
     }
-    Ok(SearchResult {
+    SearchResult {
         root: crate::util::clean_path(root),
         matches: kept,
         file_hashes: BTreeMap::new(),
         truncated,
-        skipped: job.common.skipped.load(Ordering::Relaxed),
+        skipped,
         notice: None,
         observed_hashes: Vec::new(),
-    })
+    }
 }
 
 #[cfg(test)]

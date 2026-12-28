@@ -1,3 +1,4 @@
+// Adapted in part from QwinkleTee/fastsh (MIT License)
 // Adapted in part from QwinkleTee/fastsh (src/runner_win.rs), Copyright (c) 2026 fastsh contributors, licensed under MIT.
 //! Win32 IOCP overlapped named-pipe, Job Object, and abort-event runtime for `windows_pty::iocp`.
 #![cfg(windows)]
@@ -10,11 +11,12 @@ use std::os::windows::{
 use std::{fs::File, io, mem, ptr, sync::Arc};
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NOT_FOUND, ERROR_OPERATION_ABORTED,
-    ERROR_PIPE_CONNECTED, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
-    OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile,
+    OPEN_EXISTING, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND, ReadFile,
 };
 use windows_sys::Win32::System::IO::{
     CancelIoEx, CreateIoCompletionPort, GetOverlappedResult, GetQueuedCompletionStatus, OVERLAPPED,
@@ -185,6 +187,75 @@ pub(crate) fn create_overlapped_pipe_pair() -> io::Result<(OwnedHandle, File)> {
     Ok((server, client))
 }
 
+/// Creates a single-instance overlapped outbound `stdin` named pipe (`FILE_FLAG_OVERLAPPED`
+/// non-inheritable parent `File` writer) paired with a synchronous `File` reader for the child.
+pub(crate) fn create_overlapped_stdin_pipe_pair() -> io::Result<(File, File)> {
+    let mut entropy = [0u8; 16];
+    getrandom::fill(&mut entropy).map_err(io::Error::other)?;
+    let name = format_pipe_name(std::process::id(), &entropy);
+    let wide: Vec<u16> = std::ffi::OsStr::new(&name)
+        .encode_wide()
+        .chain([0])
+        .collect();
+    let srv_raw = unsafe {
+        CreateNamedPipeW(
+            wide.as_ptr(),
+            PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            PIPE_BUF,
+            PIPE_BUF,
+            0,
+            ptr::null(),
+        )
+    };
+    if srv_raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let server = unsafe { OwnedHandle::from_raw_handle(srv_raw as _) };
+    let event_raw = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+    if event_raw.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let _event = unsafe { OwnedHandle::from_raw_handle(event_raw as _) };
+    let mut ov: OVERLAPPED = unsafe { mem::zeroed() };
+    ov.hEvent = event_raw;
+    let pending = match unsafe { ConnectNamedPipe(server.as_raw_handle() as HANDLE, &mut ov) } {
+        0 => match io::Error::last_os_error().raw_os_error().map(|c| c as u32) {
+            Some(ERROR_IO_PENDING) => true,
+            Some(ERROR_PIPE_CONNECTED) => false,
+            _ => return Err(io::Error::last_os_error()),
+        },
+        _ => false,
+    };
+    let cli_raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ,
+            0,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            ptr::null_mut(),
+        )
+    };
+    if cli_raw == INVALID_HANDLE_VALUE {
+        let err = io::Error::last_os_error();
+        if pending {
+            cancel_ov_sync(server.as_raw_handle() as HANDLE, &ov);
+        }
+        return Err(err);
+    }
+    let client_read = unsafe { File::from_raw_handle(cli_raw as _) };
+    if pending {
+        let mut tr = 0u32;
+        if unsafe { GetOverlappedResult(server.as_raw_handle() as HANDLE, &ov, &mut tr, 1) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok((client_read, File::from(server)))
+}
+
 /// Cancels an in-flight overlapped op and synchronously drains it (`bWait = TRUE`).
 /// Caller MUST ensure `ov.hEvent` is a valid event handle (never NULL on an IOCP-bound handle).
 fn cancel_ov_sync(h: HANDLE, ov: &OVERLAPPED) {
@@ -235,13 +306,12 @@ impl OvRead {
         // Low bit is 0 so Windows posts BOTH the IOCP packet AND signals `hEvent`,
         // keeping Drop-time `GetOverlappedResult(..., TRUE)` deadlock-free.
         self.ov.hEvent = ev;
-        let mut n = 0u32;
         if unsafe {
             ReadFile(
                 self.handle,
                 self.buf.as_mut_ptr(),
                 CHUNK_SZ as u32,
-                &mut n,
+                std::ptr::null_mut(),
                 &mut *self.ov,
             )
         } != 0

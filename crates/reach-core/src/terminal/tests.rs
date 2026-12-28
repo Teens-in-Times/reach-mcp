@@ -66,6 +66,7 @@ fn input_channel_decouples_responses_from_user_input_and_detects_disconnect() {
     let sent = Arc::new(Sent {
         fingerprint: "fp".into(),
         delivery: Mutex::new((Delivery::Queued, None)),
+        cancel_write: std::sync::atomic::AtomicBool::new(false),
         changed: Notify::new(),
     });
     assert!(sender.try_send(b"\x03".to_vec(), false, sent).is_ok());
@@ -80,6 +81,7 @@ fn input_channel_decouples_responses_from_user_input_and_detects_disconnect() {
     let sent2 = Arc::new(Sent {
         fingerprint: "fp2".into(),
         delivery: Mutex::new((Delivery::Queued, None)),
+        cancel_write: std::sync::atomic::AtomicBool::new(false),
         changed: Notify::new(),
     });
     assert!(matches!(

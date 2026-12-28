@@ -144,7 +144,10 @@ fn cap_to_deadline(wait: Duration, now: Instant, timeout_at: Option<Instant>) ->
 mod win;
 
 #[cfg(windows)]
-pub(crate) use win::{AbortSignal, IocpStreamArgs, create_overlapped_pipe_pair, run_iocp_stream};
+pub(crate) use win::{
+    AbortSignal, IocpStreamArgs, create_overlapped_pipe_pair, create_overlapped_stdin_pipe_pair,
+    run_iocp_stream,
+};
 
 #[cfg(test)]
 mod tests {

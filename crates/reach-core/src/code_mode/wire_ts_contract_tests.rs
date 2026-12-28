@@ -5,8 +5,8 @@ use crate::changes::{FileReceipt, Outcome, Receipt};
 use crate::context::ErrorSnippet;
 use crate::error::{Code, Failure};
 use crate::files::{
-    DiffFile, Directory, DirectoryEntry, Encoding, LineEndingKind, MetadataFile, OutlineFile,
-    PathFailure, ReadEntry, TextFile, UnchangedFile,
+    DiffFile, DirOutline, DirOutlineFile, Directory, DirectoryEntry, Encoding, LineEndingKind,
+    MetadataFile, OutlineFile, PathFailure, ReadEntry, TextFile, UnchangedFile,
 };
 use crate::image::Image;
 use crate::jobs::{Phase, Report, TaskOutput};
@@ -376,6 +376,31 @@ fn wire_file_entry_matches_ts_declaration() {
         "FileEntry::Outline",
         &serde_json::to_value(&outline).unwrap(),
         &ts_fields,
+    );
+
+    let dir_outline = ReadEntry::DirOutline(DirOutline {
+        path: PathBuf::from("src"),
+        files: vec![DirOutlineFile {
+            path: PathBuf::from("src/main.rs"),
+            language: "rust".into(),
+            symbols: vec![OutlineSymbol {
+                kind: "fn".into(),
+                name: "run_app".into(),
+                start_line: 1,
+                end_line: 8,
+                signature: "pub fn run_app()".into(),
+                depth: 0,
+            }],
+            summary_only: false,
+        }],
+        remaining_files: vec![PathBuf::from("src/extra.rs")],
+        truncated: true,
+    });
+    assert_wire_matches_ts_allowing_cold(
+        "FileEntry::DirOutline",
+        &serde_json::to_value(&dir_outline).unwrap(),
+        &ts_fields,
+        FILE_ENTRY_COLD,
     );
 }
 
@@ -822,5 +847,44 @@ fn v212_default_yield_15s_and_proc_send_close_signature() {
         proc_send.full_ts_signature.contains("close?:boolean"),
         "proc_send full_ts_signature must include close?:boolean: {}",
         proc_send.full_ts_signature
+    );
+}
+
+#[test]
+fn w2c_read_opts_match_and_load_query_contract() {
+    let ts_block = emitted_alias_block();
+    let read_opts_fields = extract_alias_fields(&ts_block, "ReadOpts");
+    assert_eq!(
+        read_opts_fields.get("match"),
+        Some(&true),
+        "ReadOpts must expose optional match?:string"
+    );
+    assert_eq!(read_opts_fields.get("outline"), Some(&true));
+
+    let specs = build_specs(&Operation::definitions());
+    let read_spec = specs
+        .iter()
+        .find(|s| s.op_name == OperationKind::Read.as_str())
+        .expect("Read spec");
+    assert!(
+        read_spec
+            .full_ts_signature
+            .contains("outline?:boolean;match?:string;"),
+        "Read full_ts_signature must include match?:string right after outline?:boolean: {}",
+        read_spec.full_ts_signature
+    );
+
+    let desc = render_tool_description("Exec", &specs, false);
+    assert!(
+        desc.contains("load(k,{query?,section?,grep?})"),
+        "Exec prompt must document load query?: {desc}"
+    );
+    assert!(
+        desc.contains("load(\"_out_N\",{query,section,grep})"),
+        "SHELL_TIP must document load query: {desc}"
+    );
+    assert!(
+        desc.contains("path:L1-L2,L3-L4/-N"),
+        "read tip must document multi-range syntax: {desc}"
     );
 }
