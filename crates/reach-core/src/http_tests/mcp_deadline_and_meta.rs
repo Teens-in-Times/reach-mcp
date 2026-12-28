@@ -164,12 +164,15 @@ async fn wait_proc_none_stays_instant_poll_and_long_wait_clamps_with_notice() {
     let f = fixture_with_host_deadline(240, Some(policy));
     init_client(&f, &f.a, "antigravity", None).await;
 
-    #[cfg(windows)]
-    let open_code = r#"const p = await tools.proc_open({ command: "ping -n 30 127.0.0.1 >nul", shell: "cmd", pty: false }); text(JSON.stringify({ id: p.id }));"#;
-    #[cfg(not(windows))]
-    let open_code = r#"const p = await tools.proc_open({ command: "sleep 30", pty: false }); text(JSON.stringify({ id: p.id }));"#;
+    // Warm the V8 worker before opening the process under a tight 300ms host-deadline budget.
+    let _ = tool(&f, &f.a, "Exec", json!({ "code": "return 'warm';" })).await;
 
-    let open = tool(
+    #[cfg(windows)]
+    let open_code = r#"const p = await tools.proc_open({ command: "echo proc-start & ping -n 30 127.0.0.1 >nul", shell: "cmd", pty: false }); await tools.proc_read({ id: p.id, wait_for: "proc-start", wait_ms: 200 }); text(JSON.stringify({ id: p.id }));"#;
+    #[cfg(not(windows))]
+    let open_code = r#"const p = await tools.proc_open({ command: "echo proc-start; sleep 30", pty: false }); await tools.proc_read({ id: p.id, wait_for: "proc-start", wait_ms: 200 }); text(JSON.stringify({ id: p.id }));"#;
+
+    let mut open = tool(
         &f,
         &f.a,
         "Exec",
@@ -179,7 +182,17 @@ async fn wait_proc_none_stays_instant_poll_and_long_wait_clamps_with_notice() {
         }),
     )
     .await;
-    let open_txt = result_text(&open);
+    let mut open_txt = result_text(&open);
+    if open_txt.contains("NOT FINISHED") {
+        let cid = yielded_cell_id(&open);
+        for _ in 0..5 {
+            open = tool(&f, &f.a, "Wait", json!({ "id": cid, "wait_ms": 5000 })).await;
+            open_txt = result_text(&open);
+            if !open_txt.contains("NOT FINISHED") {
+                break;
+            }
+        }
+    }
     let proc_id = open_txt
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .find(|tok| tok.starts_with("p_") && tok.len() >= 6)
