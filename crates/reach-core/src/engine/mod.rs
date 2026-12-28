@@ -19,6 +19,7 @@ use crate::{
     results::Reply,
 };
 use std::{
+    convert::Infallible,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -27,6 +28,9 @@ use std::{
 };
 use uuid::Uuid;
 
+/// Instance-scoped 64 MiB 16-shard Saturating-CLOCK workspace content & directory-tree cache.
+pub type WorkspaceCache = <file_ops::SnapshotCache as TryFrom<Infallible>>::Error;
+
 #[derive(Clone)]
 pub struct Hand {
     pub config: Arc<Config>,
@@ -34,6 +38,7 @@ pub struct Hand {
     pub audit: Arc<Audit>,
     pub terminals: Arc<crate::terminal::Terminals>,
     pub code_mode: Arc<crate::code_mode::CodeMode>,
+    pub workspace_cache: Arc<WorkspaceCache>,
     pub(crate) base_policy: Arc<BasePolicy>,
     pub(crate) auth_cache: Arc<CachedStore>,
     pub(crate) snapshots: Arc<file_ops::SnapshotCache>,
@@ -75,9 +80,11 @@ impl Hand {
         )?;
         let base_policy = Arc::new(BasePolicy::new(&config)?);
         let auth_cache = Arc::new(CachedStore::new(config.auth_file.clone()));
+        let workspace_cache = file_ops::SnapshotCache::new_workspace_cache();
         let snapshots = Arc::new(file_ops::SnapshotCache::open_persistent(
             config.state_dir.join("read-cache.json"),
         ));
+        snapshots.bind_workspace_cache(Arc::clone(&workspace_cache));
         let edit_drafts = Arc::new(file_ops::EditDraftStore::default());
         let pwsh_pool = Arc::new(crate::process::PwshPool::new(config.shell, exec_limits));
         Ok(Self {
@@ -86,6 +93,7 @@ impl Hand {
             audit,
             terminals,
             code_mode: Arc::new(code_mode),
+            workspace_cache,
             base_policy,
             auth_cache,
             snapshots,

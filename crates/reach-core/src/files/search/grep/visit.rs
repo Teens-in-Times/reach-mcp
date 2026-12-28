@@ -1,12 +1,19 @@
 use super::engine::GrepThread;
 use super::post::read_into_buf;
+use crate::files::cache::workspace::{CachedFileEntry, SearchReadResult};
 use crate::files::search::{
-    BINARY_PROBE_BYTES, MAX_GREP_FILE_BYTES, MAX_SYMBOL_FILE_BYTES, PreparedEntry, SearchMatch,
-    posix_rel_path, prepare_file_entry,
+    BINARY_PROBE_BYTES, MAX_GREP_FILE_BYTES, MAX_SYMBOL_FILE_BYTES, MAX_VISITED, PreparedEntry,
+    SearchMatch, VISIT_BATCH, posix_rel_path, prepare_file_entry,
 };
 use crate::files::wire_path_canonical_pre;
+use crate::policy::Policy;
 use ignore::{DirEntry, WalkState};
-use std::{io::Read, path::Path, sync::atomic::Ordering};
+use std::{
+    io::Read,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
+};
 
 impl GrepThread<'_> {
     /// Two-stage binary-aware reader modeled after ripgrep:
@@ -190,6 +197,94 @@ impl GrepThread<'_> {
         }
     }
 
+    fn scan_raw_bytes(&mut self, path: &Path, raw: &[u8]) -> WalkState {
+        let job = self.job;
+        let body_bytes = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw);
+        if body_bytes.is_empty() {
+            return WalkState::Continue;
+        }
+        let first_start = if job.skip_prefilter {
+            0
+        } else {
+            let Some(pos) = self.find_first(body_bytes) else {
+                return WalkState::Continue;
+            };
+            pos
+        };
+        match std::str::from_utf8(raw) {
+            Ok(text) => {
+                let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+                self.scan_utf8_file(path, body, raw.len(), first_start)
+            }
+            Err(_) => {
+                job.common.skipped.fetch_add(1, Ordering::Relaxed);
+                WalkState::Continue
+            }
+        }
+    }
+
+    fn load_and_scan_with_cache(
+        &mut self,
+        ws: &crate::files::cache::WorkspaceCache,
+        path: &Path,
+        hint_len: Option<u64>,
+    ) -> WalkState {
+        match ws.read_for_search(
+            path,
+            hint_len,
+            MAX_GREP_FILE_BYTES,
+            BINARY_PROBE_BYTES,
+            &self.job.search_trust,
+        ) {
+            SearchReadResult::Text(shared) => self.scan_raw_bytes(path, &shared),
+            SearchReadResult::Uncached(raw) => self.scan_raw_bytes(path, &raw),
+            SearchReadResult::SkipBinary | SearchReadResult::SkipUnreadable => {
+                self.job.common.skipped.fetch_add(1, Ordering::Relaxed);
+                WalkState::Continue
+            }
+        }
+    }
+
+    pub(super) fn visit_cached_entry(
+        &mut self,
+        entry: &CachedFileEntry,
+        policy: &Policy,
+        no_denied: bool,
+        cancel: Option<&AtomicBool>,
+    ) -> WalkState {
+        let job = self.job;
+        if job.stop_walk.load(Ordering::Relaxed)
+            || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            return WalkState::Quit;
+        }
+        self.local_visited += 1;
+        if self.local_visited >= VISIT_BATCH {
+            let batch = self.local_visited;
+            self.local_visited = 0;
+            if job.common.visited.fetch_add(batch, Ordering::Relaxed) + batch >= MAX_VISITED
+                || Instant::now() > job.common.deadline
+            {
+                return job.stop();
+            }
+        }
+        if !no_denied && !policy.allows_walk(&entry.abs_path) {
+            return WalkState::Continue;
+        }
+        if job
+            .common
+            .glob
+            .as_ref()
+            .is_some_and(|g| !g.is_match(&entry.rel_path))
+        {
+            return WalkState::Continue;
+        }
+        if let Some(ref ws) = job.workspace_cache {
+            return self.load_and_scan_with_cache(ws, &entry.abs_path, entry.bytes);
+        }
+        WalkState::Continue
+    }
+
     pub(super) fn visit_entry(
         &mut self,
         entry: std::result::Result<DirEntry, ignore::Error>,
@@ -203,37 +298,16 @@ impl GrepThread<'_> {
             PreparedEntry::Control(state) => return state,
             PreparedEntry::LimitHit => return job.stop(),
         };
+        if let Some(ref ws) = job.workspace_cache {
+            let hint_len = e.metadata().ok().map(|m| m.len());
+            return self.load_and_scan_with_cache(ws, e.path(), hint_len);
+        }
         if !self.read_file_into_scratch(&e) {
             job.common.skipped.fetch_add(1, Ordering::Relaxed);
             return WalkState::Continue;
         }
-        let body_bytes = self
-            .scratch
-            .strip_prefix(b"\xef\xbb\xbf")
-            .unwrap_or(&self.scratch);
-        if body_bytes.is_empty() {
-            return WalkState::Continue;
-        }
-        let first_start = if job.skip_prefilter {
-            0
-        } else {
-            let Some(pos) = self.find_first(body_bytes) else {
-                return WalkState::Continue;
-            };
-            pos
-        };
-        // Validate full UTF-8 only on files that actually matched (or >8 KiB remainder).
         let scratch = std::mem::take(&mut self.scratch);
-        let state = match std::str::from_utf8(&scratch) {
-            Ok(text) => {
-                let body = text.strip_prefix('\u{feff}').unwrap_or(text);
-                self.scan_utf8_file(e.path(), body, scratch.len(), first_start)
-            }
-            Err(_) => {
-                job.common.skipped.fetch_add(1, Ordering::Relaxed);
-                WalkState::Continue
-            }
-        };
+        let state = self.scan_raw_bytes(e.path(), &scratch);
         self.scratch = scratch;
         state
     }

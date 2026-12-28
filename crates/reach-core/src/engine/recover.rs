@@ -1,13 +1,49 @@
-use super::{Context, blocking, schedule::Work};
+use super::{Context, WorkspaceCache, blocking, schedule::Work};
 use crate::{
     error::{Code, Failure, Result},
     jobs::Jobs,
     operation::RecoverArgs,
     policy::Policy,
-    results,
+    results::{self, MutationReply, TaskOutput},
 };
 use std::path::Path;
 use uuid::Uuid;
+
+fn invalidate_after_recovery(ws: &WorkspaceCache, reply: &MutationReply) {
+    let MutationReply::Task(report) = reply else {
+        return;
+    };
+    let receipt = match &report.phase {
+        crate::jobs::Phase::Completed {
+            result: TaskOutput::Files(r),
+        }
+        | crate::jobs::Phase::Failed {
+            result: Some(TaskOutput::Files(r)),
+            ..
+        }
+        | crate::jobs::Phase::Unknown {
+            result: Some(TaskOutput::Files(r)),
+            ..
+        } => Some(r),
+        _ => None,
+    };
+    let Some(rec) = receipt else {
+        return;
+    };
+    if rec.preview {
+        return;
+    }
+    for f in &rec.files {
+        let resolved = if f.path.is_absolute() {
+            std::borrow::Cow::Borrowed(f.path.as_path())
+        } else if let Some(ref base) = rec.cwd {
+            std::borrow::Cow::Owned(base.join(&f.path))
+        } else {
+            std::borrow::Cow::Borrowed(f.path.as_path())
+        };
+        ws.invalidate_tree(&resolved);
+    }
+}
 
 pub(super) fn ended_task(jobs: &Jobs, owner: &str, id: Uuid) -> Result<()> {
     let t = jobs.get_owned(owner, id)?;
@@ -106,7 +142,9 @@ impl Context<'_> {
             .await
             .map(results::RecoveryReply::Inspection)
         } else {
-            self.hand
+            let workspace_cache = self.hand.workspace_cache.clone();
+            let reply = self
+                .hand
                 .submit_with_cancel_ct(super::schedule::SubmitWorkArgs {
                     principal: self.principal,
                     work: Work::Recover {
@@ -120,8 +158,9 @@ impl Context<'_> {
                     default_cwd: self.default_cwd.map(Path::to_path_buf),
                     cell_id: self.cell_id.clone(),
                 })
-                .await
-                .map(results::RecoveryReply::Mutation)
+                .await?;
+            invalidate_after_recovery(&workspace_cache, &reply);
+            Ok(results::RecoveryReply::Mutation(reply))
         }
     }
 }

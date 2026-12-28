@@ -4,7 +4,8 @@ use super::{
     scrub::{scrub_write_only_error, scrub_write_only_receipt},
 };
 use crate::{
-    engine::schedule::Work,
+    changes,
+    engine::{WorkspaceCache, schedule::Work},
     error::{Code, Failure, Result},
     files as file_ops,
     jobs::{Completion, Jobs},
@@ -24,6 +25,26 @@ pub(in crate::engine) struct MutationExecCtx<'a> {
     pub(in crate::engine) snapshots: &'a file_ops::SnapshotCache,
     pub(in crate::engine) edit_drafts: &'a file_ops::EditDraftStore,
     pub(in crate::engine) can_read: bool,
+}
+
+fn invalidate_workspace_after_commit(
+    ws: &WorkspaceCache,
+    work: &Work,
+    changes: &[changes::Change],
+    receipt: &changes::Receipt,
+) {
+    let force_tree = matches!(
+        work,
+        Work::Recover { .. } | Work::Mutation(Mutation::Rename(_))
+    ) || !receipt.success;
+    for change in changes {
+        if force_tree {
+            ws.invalidate_tree(&change.path);
+        } else {
+            let created_or_deleted = change.before.is_none() || change.after.is_none();
+            ws.invalidate_file_mutation(&change.path, created_or_deleted);
+        }
+    }
 }
 
 pub(in crate::engine) fn execute_mutation_blocking(ctx: MutationExecCtx<'_>) -> Result<Completion> {
@@ -83,14 +104,24 @@ pub(in crate::engine) fn execute_mutation_blocking(ctx: MutationExecCtx<'_>) -> 
             result: TaskOutput::Files(receipt),
         });
     }
-    let committed = crate::journal::commit_with_options(
+    let committed = match crate::journal::commit_with_options(
         &jobs.recovery_root(),
         id,
         owner,
         &changes,
         jobs.durability(),
         matches!(work, Work::Recover { .. }),
-    )?;
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            if let Some(ws) = snapshots.workspace_cache() {
+                for change in &changes {
+                    ws.invalidate_tree(&change.path);
+                }
+            }
+            return Err(err);
+        }
+    };
     tracked
         .recovery_bytes
         .store(committed.disk_bytes, Ordering::Release);
@@ -105,6 +136,9 @@ pub(in crate::engine) fn execute_mutation_blocking(ctx: MutationExecCtx<'_>) -> 
     }
     let output = TaskOutput::Files(out_receipt);
     sync_snapshots_after_commit(snapshots, owner, &changes, &committed.receipt);
+    if let Some(ws) = snapshots.workspace_cache() {
+        invalidate_workspace_after_commit(&ws, work, &changes, &committed.receipt);
+    }
     if committed.receipt.success
         && let Work::Recover { group_ids, .. } = work
     {
