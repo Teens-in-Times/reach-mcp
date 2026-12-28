@@ -5,30 +5,8 @@
   const StdlibSetTimeout = globalThis.setTimeout;
   const StdlibEncodeURIComponent = globalThis.encodeURIComponent;
   const StdlibDecodeURIComponent = globalThis.decodeURIComponent;
-  const strIndexOf = NativeString.prototype.indexOf;
-  const strLastIndexOf = NativeString.prototype.lastIndexOf;
-
   function isAsciiAlpha(code) {
     return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
-  }
-
-  function splitLiteral(str, sep) {
-    const out = newArr();
-    const sepLen = sep.length;
-    if (sepLen === 0) {
-      for (let i = 0; i < str.length; i++) pushNull(out, str[i]);
-      return out;
-    }
-    let start = 0;
-    while (true) {
-      const idx = apply(strIndexOf, str, [sep, start]);
-      if (idx < 0) {
-        pushNull(out, apply(strSlice, str, [start]));
-        return out;
-      }
-      pushNull(out, apply(strSlice, str, [start, idx]));
-      start = idx + sepLen;
-    }
   }
 
   function replaceAllLiteral(str, needle, replacement) {

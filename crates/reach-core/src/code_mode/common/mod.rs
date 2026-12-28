@@ -151,6 +151,10 @@ pub(crate) enum RuntimeCommand {
 #[derive(Debug)]
 pub(crate) enum RuntimeEvent {
     Output(OutputItem),
+    /// Continuation chunk of an oversized (>1 MiB) single `OutputItem::Text` emission so
+    /// host `BoundedOutput` / `render_collected` never inserts a synthetic `\n` across the
+    /// 1 MiB IPC split boundary while keeping `inflight_output_bytes` streaming-bounded.
+    OutputTextContinuation(String),
     OutputTruncated,
     YieldRequested,
     ToolCall {

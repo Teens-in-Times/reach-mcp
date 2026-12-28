@@ -222,8 +222,44 @@ pub fn validate_sha256_hex(expected_hex: &str) -> Result<String> {
 }
 
 /// Collapse an error chain into a bounded single-line summary safe for status persistence.
+fn strip_ansi_sequences(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    let _ = chars.next();
+                    for c in chars.by_ref() {
+                        if ('\x40'..='\x7e').contains(&c) {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                Some(']') => {
+                    let _ = chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            let _ = chars.next();
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
 pub fn sanitize_error_summary(err: &anyhow::Error) -> String {
-    let raw = format!("{err:#}");
+    let raw = strip_ansi_sequences(&format!("{err:#}"));
     let mut single_line = String::with_capacity(raw.len().min(MAX_ERROR_SUMMARY_CHARS));
     let mut prev_ws = false;
     for ch in raw.chars() {
@@ -255,20 +291,28 @@ pub fn sanitize_error_summary(err: &anyhow::Error) -> String {
     single_line.trim().to_owned()
 }
 
+fn is_meta_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
 /// Return `true` iff `meta` describes a regular file that is neither a symlink nor a Windows reparse point.
 pub fn is_meta_regular_non_symlink(meta: &fs::Metadata) -> bool {
-    let is_reparse = {
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-        }
-        #[cfg(not(windows))]
-        {
-            false
-        }
-    };
-    !meta.file_type().is_symlink() && meta.is_file() && !is_reparse
+    !meta.file_type().is_symlink() && meta.is_file() && !is_meta_reparse_point(meta)
+}
+
+/// Return `true` iff `meta` describes a real directory that is neither a symlink nor a Windows
+/// reparse point (including NTFS directory junctions / mount points).
+pub fn is_meta_dir_non_symlink(meta: &fs::Metadata) -> bool {
+    !meta.file_type().is_symlink() && meta.is_dir() && !is_meta_reparse_point(meta)
 }
 
 /// Return `true` iff `path` exists as a regular file and is neither a symlink nor a Windows reparse point.
@@ -700,5 +744,16 @@ mod tests {
 
         let err = anyhow::anyhow!("line1\n\tline2   line3");
         assert_eq!(sanitize_error_summary(&err), "line1 line2 line3");
+
+        let ansi_err = anyhow::anyhow!("\x1b[31mred-fail\x1b[0m \x1b]0;title\x07\u{202E}clean");
+        assert_eq!(sanitize_error_summary(&ansi_err), "red-fail clean");
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir_meta = fs::symlink_metadata(tmp.path()).expect("dir meta");
+        assert!(is_meta_dir_non_symlink(&dir_meta));
+        let file_path = tmp.path().join("f.txt");
+        fs::write(&file_path, b"x").expect("write");
+        let file_meta = fs::symlink_metadata(&file_path).expect("file meta");
+        assert!(!is_meta_dir_non_symlink(&file_meta));
     }
 }

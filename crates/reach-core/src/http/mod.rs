@@ -46,9 +46,7 @@ pub fn router(hand: Hand, stop: CancellationToken) -> Router {
         hand.auth_cache.clone(),
         hand.transfer_tickets.clone(),
     );
-    // Legacy `Hand` maps are superseded by unified `BoundedClientProfiles`; keep a silent read
-    // reference so `-D warnings` remains zero-warning without touching `engine/mod.rs`.
-    let _ = (&hand.client_output_defaults, &hand.client_antigravity_flags);
+
     // Host allowlist & DNS-rebinding defense (including canonical IPv6 equality, duplicate Host
     // rejection, and `@` userinfo rejection) is strictly enforced by the outer `authenticate`
     // middleware across every route before requests reach `/mcp`.

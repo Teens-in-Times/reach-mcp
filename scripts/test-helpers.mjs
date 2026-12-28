@@ -2580,6 +2580,11 @@ test("S2 BUG-09/10/11/12: BufferProto + NativeWeakSet, init-captured atob/btoa, 
       posixDriveAbs: path.posix.isAbsolute("C:/foo/bar"),
       posixUncNorm: path.posix.normalize("//server/share/dir/../file.txt"),
       winUncNorm: path.normalize("//server/share/dir/../file.txt"),
+      reqPathIsWin: require("path") === path.win32,
+      reqPosixIsPosix: require("path/posix") === path.posix,
+      reqNodePosixIsPosix: require("node:path/posix") === path.posix,
+      reqWin32IsWin32: require("path/win32") === path.win32,
+      reqNodeWin32IsWin32: require("node:path/win32") === path.win32,
     })`,
     context,
   );
@@ -2594,19 +2599,30 @@ test("S2 BUG-09/10/11/12: BufferProto + NativeWeakSet, init-captured atob/btoa, 
   assert.equal(winPosix.posixDriveAbs, false);
   assert.equal(winPosix.posixUncNorm, "/server/share/file.txt");
   assert.equal(winPosix.winUncNorm, "//server/share/file.txt");
+  assert.equal(winPosix.reqPathIsWin, true);
+  assert.equal(winPosix.reqPosixIsPosix, true);
+  assert.equal(winPosix.reqNodePosixIsPosix, true);
+  assert.equal(winPosix.reqWin32IsWin32, true);
+  assert.equal(winPosix.reqNodeWin32IsWin32, true);
 
-  // On Linux host, path === path.posix and require("path/posix") is pure POSIX
+  // On Linux host, path === path.posix, require("path/posix") is pure POSIX, and require("path/win32") is pure win32
   const linuxCtx = createSandbox({ platform: "linux" }).context;
   linuxCtx.__lnxSample = "a\\b.rs";
   const linuxPosix = vm.runInContext(
     `({
       sameAsPosix: path === path.posix,
       reqPosix: require("path/posix") === path.posix,
+      reqNodePosix: require("node:path/posix") === path.posix,
+      reqWin32: require("path/win32") === path.win32,
+      reqNodeWin32: require("node:path/win32") === path.win32,
       baseBackslash: path.basename(__lnxSample),
     })`,
     linuxCtx,
   );
   assert.equal(linuxPosix.sameAsPosix, true);
   assert.equal(linuxPosix.reqPosix, true);
+  assert.equal(linuxPosix.reqNodePosix, true);
+  assert.equal(linuxPosix.reqWin32, true);
+  assert.equal(linuxPosix.reqNodeWin32, true);
   assert.equal(linuxPosix.baseBackslash, "a\\b.rs");
 });

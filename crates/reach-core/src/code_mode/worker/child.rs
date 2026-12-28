@@ -348,10 +348,20 @@ impl WorkerOutputBatcher {
         for item in items {
             match item {
                 OutputItem::Text { text } => {
-                    for chunk in split_text_utf8_chunks(&text, MAX_IPC_TEXT_CHUNK_BYTES) {
-                        let single = WorkerMsg::OutputBatch {
-                            cell_seq,
-                            items: vec![OutputItem::Text { text: chunk }],
+                    for (idx, chunk) in split_text_utf8_chunks(&text, MAX_IPC_TEXT_CHUNK_BYTES)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let single = if idx == 0 {
+                            WorkerMsg::OutputBatch {
+                                cell_seq,
+                                items: vec![OutputItem::Text { text: chunk }],
+                            }
+                        } else {
+                            WorkerMsg::OutputTextContinuation {
+                                cell_seq,
+                                text: chunk,
+                            }
                         };
                         if !self.emit_msg(w, ctrl, &single) {
                             return false;
@@ -386,10 +396,20 @@ impl WorkerOutputBatcher {
             if !self.flush(w, ctrl, cell_seq) {
                 return;
             }
-            for chunk in split_text_utf8_chunks(&text, MAX_IPC_TEXT_CHUNK_BYTES) {
-                let single = WorkerMsg::OutputBatch {
-                    cell_seq,
-                    items: vec![OutputItem::Text { text: chunk }],
+            for (idx, chunk) in split_text_utf8_chunks(&text, MAX_IPC_TEXT_CHUNK_BYTES)
+                .into_iter()
+                .enumerate()
+            {
+                let single = if idx == 0 {
+                    WorkerMsg::OutputBatch {
+                        cell_seq,
+                        items: vec![OutputItem::Text { text: chunk }],
+                    }
+                } else {
+                    WorkerMsg::OutputTextContinuation {
+                        cell_seq,
+                        text: chunk,
+                    }
                 };
                 if !self.emit_msg(w, ctrl, &single) {
                     return;
@@ -422,6 +442,9 @@ fn runtime_event_to_worker_msg(cell_seq: u64, ev: RuntimeEvent) -> WorkerMsg {
                 cell_seq,
                 items: vec![OutputItem::Text { text }],
             }
+        }
+        RuntimeEvent::OutputTextContinuation(text) => {
+            WorkerMsg::OutputTextContinuation { cell_seq, text }
         }
         RuntimeEvent::Output(OutputItem::Image {
             data,
@@ -806,6 +829,10 @@ mod terminate_control_tests {
             match msg {
                 WorkerMsg::OutputBatch { cell_seq, items } => {
                     assert_eq!(cell_seq, 9);
+                    assert_eq!(
+                        frame_count, 1,
+                        "only first chunk starts a new logical Text item"
+                    );
                     for item in items {
                         let OutputItem::Text { text } = item else {
                             panic!("expected OutputItem::Text");
@@ -814,7 +841,13 @@ mod terminate_control_tests {
                         reconstructed.push_str(&text);
                     }
                 }
-                _ => panic!("expected OutputBatch"),
+                WorkerMsg::OutputTextContinuation { cell_seq, text } => {
+                    assert_eq!(cell_seq, 9);
+                    assert!(frame_count >= 2);
+                    assert!(text.len() <= MAX_IPC_TEXT_CHUNK_BYTES);
+                    reconstructed.push_str(&text);
+                }
+                _ => panic!("expected OutputBatch or OutputTextContinuation"),
             }
         }
         assert!(
@@ -864,5 +897,71 @@ mod terminate_control_tests {
             }
             _ => panic!("expected WorkerMsg::Fatal"),
         }
+
+        // 3. Single-line >1 MiB OutputItem::Text split across 1 MiB IPC frames reassembles
+        //    through OutputBuffer without injecting synthetic `\n` at chunk boundaries,
+        //    while two distinct push_text calls still separate with `\n`.
+        let single_line = format!(
+            "HEAD_NO_NL_{}_TAIL_NO_NL_{}",
+            "X".repeat(2400 * 1024),
+            "Z".repeat(64)
+        );
+        let mut sl_batcher = WorkerOutputBatcher::new();
+        let mut sl_pipe = Vec::new();
+        sl_batcher.push_text(&mut sl_pipe, &ctrl, 12, single_line);
+        assert!(sl_batcher.flush(&mut sl_pipe, &ctrl, 12));
+
+        let mut sl_reader = io::Cursor::new(sl_pipe);
+        let mut out_buf = crate::code_mode::output::OutputBuffer::default();
+        while let Some((msg, _)) =
+            read_frame_with_buf::<_, WorkerMsg>(&mut sl_reader, &mut scratch, MAX_IPC_FRAME_BYTES)
+                .expect("valid single-line IPC frame")
+        {
+            match msg {
+                WorkerMsg::OutputBatch { items, .. } => {
+                    for it in items {
+                        out_buf.push(it);
+                    }
+                }
+                WorkerMsg::OutputTextContinuation { text, .. } => {
+                    out_buf.push_text_continuation(text);
+                }
+                _ => panic!("unexpected WorkerMsg frame"),
+            }
+        }
+        let mut spilled_payload = None;
+        let mut spill_cb = |raw: &str| {
+            spilled_payload = Some(raw.to_owned());
+            Some("_out_1".to_owned())
+        };
+        let (_rendered, truncated) = out_buf.drain(1_000, Some(&mut spill_cb));
+        assert!(truncated);
+        let spilled = spilled_payload.expect("spilled single-line payload");
+        assert!(spilled.starts_with("HEAD_NO_NL_"));
+        assert!(spilled.contains("_TAIL_NO_NL_"));
+        assert!(
+            !spilled.contains('\n'),
+            "chunked single-line text must never inject synthetic newline at 1 MiB boundaries"
+        );
+
+        let mut two_buf = crate::code_mode::output::OutputBuffer::default();
+        two_buf.push(OutputItem::Text {
+            text: "first".into(),
+        });
+        two_buf.push(OutputItem::Text {
+            text: "second".into(),
+        });
+        let (two_items, _) = two_buf.drain(1_000, None);
+        assert_eq!(
+            two_items,
+            vec![
+                OutputItem::Text {
+                    text: "first".into()
+                },
+                OutputItem::Text {
+                    text: "second".into()
+                }
+            ]
+        );
     }
 }

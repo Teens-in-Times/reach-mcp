@@ -179,10 +179,9 @@ impl CodeMode {
                 list.push(s.clone());
             }
         }
-        let raw = RawValue::from_string(
-            serde_json::to_string(&list).expect("serialize enabled_tools specs"),
-        )
-        .expect("valid specs raw json");
+        let raw = serde_json::value::to_raw_value(&list)
+            .or_else(|_| RawValue::from_string("[]".to_owned()))
+            .unwrap_or_else(|_| RawValue::NULL.to_owned());
         let entry = Arc::new(CachedSpecs {
             specs: Arc::new(list),
             raw_json: Arc::new(raw),

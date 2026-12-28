@@ -17,9 +17,9 @@ use reach_core::{
     ops::upgrade_status::{
         MAX_UPGRADE_STATUS_BYTES, STAGED_MANIFEST_SCHEMA_VERSION, StagedUpgradeManifest,
         UpgradeOperation, UpgradePhase, UpgradeStatusRecord, cleanup_home_upgrade_staging_except,
-        is_meta_regular_non_symlink, is_regular_non_symlink, read_regular_file_bounded,
-        read_upgrade_status, sanitize_error_summary, try_acquire_upgrade_lock, validate_sha256_hex,
-        write_upgrade_status,
+        is_regular_non_symlink, read_regular_file_bounded, read_upgrade_status,
+        sanitize_error_summary, try_acquire_upgrade_lock, validate_sha256_hex,
+        write_upgrade_status, {is_meta_dir_non_symlink, is_meta_regular_non_symlink},
     },
 };
 use sha2::{Digest, Sha256};
@@ -55,8 +55,8 @@ fn ensure_no_intermediate_symlinks(base_dir: &Path, rel: impl AsRef<Path>) -> Re
             match fs::symlink_metadata(&cur) {
                 Ok(meta) => {
                     ensure!(
-                        !meta.file_type().is_symlink() && meta.is_dir(),
-                        "Refusing to traverse non-directory or symlinked intermediate path {}",
+                        is_meta_dir_non_symlink(&meta),
+                        "Refusing to traverse non-directory, symlinked, or reparse-point intermediate path {}",
                         cur.display()
                     );
                 }
@@ -146,11 +146,11 @@ where
     // non-symlink file (never follow symlinks, directories, FIFOs, or reparse points).
     let rollback_probe = install_dir.join(ROLLBACK_DIR_NAME);
     if let Ok(rb_meta) = fs::symlink_metadata(&rollback_probe)
-        && rb_meta.file_type().is_symlink()
+        && !is_meta_dir_non_symlink(&rb_meta)
     {
         let _ = fs::remove_dir_all(&staging_dir);
         return Err(UpgradeTxError::PreSwap(anyhow!(
-            "Refusing to use symlinked rollback directory {}",
+            "Refusing to use symlinked, reparse-point, or non-directory rollback path {}",
             rollback_probe.display()
         )));
     }
@@ -419,8 +419,8 @@ where
     // is a regular non-symlink file so rollback never follows symlinks or fails mid-stop on a directory.
     if let Ok(rb_meta) = fs::symlink_metadata(&rollback_dir) {
         ensure!(
-            !rb_meta.file_type().is_symlink() && rb_meta.is_dir(),
-            "Refusing to roll back from symlinked rollback directory {}",
+            is_meta_dir_non_symlink(&rb_meta),
+            "Refusing to roll back from symlinked or reparse-point rollback directory {}",
             rollback_dir.display()
         );
     }

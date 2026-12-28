@@ -209,16 +209,17 @@ impl<S> WsStream<S> {
                 if payload.len() == 1 {
                     return Err(invalid_data("invalid 1-byte WebSocket close payload"));
                 }
-                if self.rd.in_fragmented_binary {
-                    return Err(invalid_data(
-                        "unexpected WebSocket close frame during fragmented binary message",
-                    ));
-                }
                 refresh_keepalive = false;
                 self.rd.eof = true;
                 if !self.close_sent {
                     self.close_sent = true;
                     self.pending_close = Some(1000u16.to_be_bytes());
+                }
+                if self.rd.in_fragmented_binary {
+                    self.rd.raw.advance(hdr.total_len);
+                    return Err(invalid_data(
+                        "unexpected WebSocket close frame during fragmented binary message",
+                    ));
                 }
             }
             _ => return Err(invalid_data("unsupported WebSocket opcode")),

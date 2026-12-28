@@ -647,3 +647,104 @@ fn rollback_refuses_symlinked_live_binary_before_stopping_services() {
     );
     assert_eq!(fs::read(&outside).expect("outside"), b"protected-outside");
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_preswap_refuses_ntfs_directory_junction_before_stopping_services() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let install_dir = tmp.path().join("install");
+    fs::create_dir_all(&install_dir).expect("mkdir install");
+
+    let outside_docs = tmp.path().join("outside-docs");
+    fs::create_dir_all(&outside_docs).expect("mkdir outside-docs");
+    let sentinel = outside_docs.join("architecture.md");
+    fs::write(&sentinel, b"protected-outside-doc").expect("write sentinel");
+
+    let junction_docs = install_dir.join("docs");
+    let mklink_out = std::process::Command::new("cmd.exe")
+        .args(["/c", "mklink", "/J"])
+        .arg(&junction_docs)
+        .arg(&outside_docs)
+        .output()
+        .expect("run mklink /J for docs");
+    assert!(
+        mklink_out.status.success(),
+        "mklink /J failed: {}",
+        String::from_utf8_lossy(&mklink_out.stderr)
+    );
+
+    // Note: std `FileType::is_symlink()` is `false` on NTFS junctions (`IO_REPARSE_TAG_MOUNT_POINT`),
+    // so this directly exercises `FILE_ATTRIBUTE_REPARSE_POINT` enforcement in `is_meta_dir_non_symlink`.
+    let bin = archive::primary_bin_rel();
+    fs::write(install_dir.join(bin), b"v1-reach").expect("write v1 bin");
+    let zip_v2 = tmp.path().join("v2.zip");
+    build_test_zip(
+        &zip_v2,
+        &[
+            (bin, b"v2-reach"),
+            ("docs/architecture.md", b"hijacked-doc"),
+        ],
+    );
+
+    let mut stop_called = false;
+    let tx_err = execute_upgrade_transaction(
+        &install_dir,
+        &zip_v2,
+        "v2.0.0",
+        true,
+        || {
+            stop_called = true;
+            Ok(())
+        },
+        |_| Ok(()),
+        |_| {},
+    )
+    .expect_err("must reject NTFS directory junction intermediate path in PreSwap");
+    assert!(
+        matches!(tx_err, super::transaction::UpgradeTxError::PreSwap(_)),
+        "expected PreSwap error on intermediate junction, got {tx_err:?}"
+    );
+    assert!(
+        !stop_called,
+        "PreSwap check must reject NTFS directory junction before stopping services"
+    );
+    assert_eq!(
+        fs::read(&sentinel).expect("sentinel intact"),
+        b"protected-outside-doc"
+    );
+
+    // Also verify `.rollback` directory junction is rejected before stopping services.
+    fs::remove_dir(&junction_docs).expect("remove docs junction");
+    let outside_rb = tmp.path().join("outside-rollback");
+    fs::create_dir_all(&outside_rb).expect("mkdir outside-rollback");
+    let junction_rb = install_dir.join(ROLLBACK_DIR_NAME);
+    let mklink_rb = std::process::Command::new("cmd.exe")
+        .args(["/c", "mklink", "/J"])
+        .arg(&junction_rb)
+        .arg(&outside_rb)
+        .output()
+        .expect("run mklink /J for rollback");
+    assert!(mklink_rb.status.success());
+
+    let zip_v2_bin_only = tmp.path().join("v2-bin.zip");
+    build_test_zip(&zip_v2_bin_only, &[(bin, b"v2-reach")]);
+    let mut stop_rb_called = false;
+    let rb_err = execute_upgrade_transaction(
+        &install_dir,
+        &zip_v2_bin_only,
+        "v2.0.0",
+        true,
+        || {
+            stop_rb_called = true;
+            Ok(())
+        },
+        |_| Ok(()),
+        |_| {},
+    )
+    .expect_err("must reject NTFS directory junction at .rollback in PreSwap");
+    assert!(matches!(
+        rb_err,
+        super::transaction::UpgradeTxError::PreSwap(_)
+    ));
+    assert!(!stop_rb_called);
+}

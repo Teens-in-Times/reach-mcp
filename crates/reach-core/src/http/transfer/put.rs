@@ -418,6 +418,22 @@ pub(in crate::http) async fn handle_put_file(
             }
             Box::new(failure_to_response(e))
         })?;
+        if target.parent() != tmp_path_for_rename.parent() {
+            return Err(Box::new(json_err(
+                StatusCode::CONFLICT,
+                "Target parent directory changed concurrently during upload",
+            )));
+        }
+        match std::fs::symlink_metadata(&tmp_path_for_rename) {
+            Ok(tmp_meta)
+                if tmp_meta.is_file() && !crate::policy::is_symlink_or_reparse(&tmp_meta) => {}
+            _ => {
+                return Err(Box::new(json_err(
+                    StatusCode::CONFLICT,
+                    "Staged upload temporary file was modified or replaced before commit",
+                )));
+            }
+        }
         let existed_before = match std::fs::symlink_metadata(&target) {
             Ok(meta) => {
                 if meta.is_dir() || crate::policy::is_symlink_or_reparse(&meta) {

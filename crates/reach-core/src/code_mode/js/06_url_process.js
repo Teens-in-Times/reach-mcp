@@ -12,7 +12,7 @@
     while (leadEnd < p.length && p[leadEnd] === "/") leadEnd++;
     const lead = leadEnd > 0 ? apply(strSlice, p, [0, leadEnd]) : "/";
     const rest = apply(strSlice, p, [leadEnd]);
-    const parts = apply(strSplit, rest, ["/"]);
+    const parts = splitLiteral(rest, "/");
     const stack = newArr();
     for (let i = 0; i < parts.length; i++) {
       const seg = own(parts, i);
@@ -279,7 +279,9 @@
       throw new NativeTypeError("require(id) expects a module name string");
     }
     const clean = apply(strStartsWith, id, ["node:"]) ? apply(strSlice, id, [5]) : id;
-    if (clean === "path" || clean === "path/posix") return pathObj;
+    if (clean === "path") return pathObj;
+    if (clean === "path/posix") return pathPosixObj;
+    if (clean === "path/win32") return pathWin32Obj;
     if (clean === "buffer") return BUFFER_MOD;
     if (clean === "url") return URL_MOD;
     const hint = own(REQUIRE_HINTS, clean);

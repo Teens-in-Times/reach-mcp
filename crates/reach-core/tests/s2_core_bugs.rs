@@ -992,6 +992,18 @@ async fn s2_bug09_10_11_12_v8_worker_js_buffer_brand_cp1252_and_path_posix() {
                         throw new Error("path.win32.basename broken");
                     }
 
+                    if (require("path/posix") !== path.posix || require("node:path/posix") !== path.posix) {
+                        throw new Error("require(path/posix) mismatch");
+                    }
+                    if (require("path/win32") !== path.win32 || require("node:path/win32") !== path.win32) {
+                        throw new Error("require(path/win32) mismatch");
+                    }
+                    String.prototype[Symbol.split] = () => ["POISONED_URL_SPLIT"];
+                    const u = new URL("https://example.com:443/x/y/../z/?a=1#h");
+                    if (u.pathname !== "/x/z/" || u.href !== "https://example.com/x/z/?a=1#h") {
+                        throw new Error("URL pathname poisoned by Symbol.split: " + u.href);
+                    }
+
                     text("ALL_JS_STDLIB_INVARIANTS_OK");
                 "#
                 .into(),

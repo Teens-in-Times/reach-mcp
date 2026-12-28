@@ -1580,6 +1580,7 @@ test("chaos: S2 BufferProto + NativeWeakSet, TextDecoder windows-1252, and path.
       const driveWin = path.win32.isAbsolute(__winDriveSample);
       const usp = new URLSearchParams("?k+1=v%201&a=2&a=1");
       usp.sort();
+      const parsedUrl = new URL("https://example.com:443/a/b/../c/?x=1#frag");
       return {
         decText: td.decode(u8),
         utf8Text: Buffer.from("Reach 🚀").toString("utf8"),
@@ -1591,6 +1592,8 @@ test("chaos: S2 BufferProto + NativeWeakSet, TextDecoder windows-1252, and path.
         driveWin,
         uspStr: usp.toString(),
         uspAll: usp.getAll("a").length,
+        urlPathname: parsedUrl.pathname,
+        urlHref: parsedUrl.href,
       };
     })()`,
     context,
@@ -1605,4 +1608,6 @@ test("chaos: S2 BufferProto + NativeWeakSet, TextDecoder windows-1252, and path.
   assert.equal(decAndStdlib.driveWin, true);
   assert.equal(decAndStdlib.uspStr, "a=2&a=1&k+1=v+1");
   assert.equal(decAndStdlib.uspAll, 2);
+  assert.equal(decAndStdlib.urlPathname, "/a/c/", "URL pathname normalization must resist String.prototype[Symbol.split] poisoning");
+  assert.equal(decAndStdlib.urlHref, "https://example.com/a/c/?x=1#frag");
 });

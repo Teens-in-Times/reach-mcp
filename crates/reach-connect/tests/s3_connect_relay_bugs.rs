@@ -430,6 +430,8 @@ async fn bug24_ws_stream_truncation_mid_fragment_and_close_interleaving_fail_clo
             let mut next = [0u8; 16];
             let res = ws.read(&mut next).await;
             let idle_after_close = ka.idle_duration();
+            // Flush/shutdown so RFC 6455 close reply queued on mid-fragment close is echoed.
+            let _ = ws.shutdown().await;
             (res, idle_before_close, idle_after_close)
         });
 
@@ -450,6 +452,17 @@ async fn bug24_ws_stream_truncation_mid_fragment_and_close_interleaving_fail_clo
             .write_all(&close_frame)
             .await
             .expect("write close");
+
+        let mut echoed = [0u8; 16];
+        let echoed_n = raw_client
+            .read(&mut echoed)
+            .await
+            .expect("read echoed close frame");
+        assert!(
+            echoed_n >= 4 && echoed[0] == 0x88 && echoed[1] == 0x02 && echoed[2..4] == [0x03, 0xe8],
+            "server must echo unmasked OP_CLOSE(1000) frame even when failing closed mid-fragment: {:?}",
+            &echoed[..echoed_n]
+        );
 
         let (res, idle_before, idle_after) = server_task.await.expect("join");
         let err = res.expect_err("OP_CLOSE mid-fragment must fail with InvalidData");

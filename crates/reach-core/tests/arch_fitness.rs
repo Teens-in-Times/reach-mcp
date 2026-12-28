@@ -630,38 +630,67 @@ fn strip_cfg_test_items(stripped: &str) -> String {
                 }
             }
 
-            // Skip the item body: either brace-delimited `{ ... }` or terminated by `;`.
+            // Skip the item body: brace-delimited `{ ... }`, `;`-terminated items, or
+            // `,` / enclosing-`}` terminated struct/enum/match fields (so a `#[cfg(test)]`
+            // struct field never swallows subsequent production functions).
             let mut brace_depth = 0usize;
+            let mut paren_depth = 0usize;
+            let mut bracket_depth = 0usize;
             let mut saw_brace = false;
-            let mut body_done = false;
-            if !rem.is_empty() {
-                for b in rem.bytes() {
-                    if b == b'{' {
-                        brace_depth += 1;
-                        saw_brace = true;
-                    } else if b == b'}' {
-                        brace_depth = brace_depth.saturating_sub(1);
+            let mut scan_segment = |seg: &str| -> (bool, Option<usize>) {
+                for (idx, b) in seg.bytes().enumerate() {
+                    match b {
+                        b'{' => {
+                            brace_depth += 1;
+                            saw_brace = true;
+                        }
+                        b'}' => {
+                            if !saw_brace && brace_depth == 0 {
+                                // Unmatched closing `}` belongs to the enclosing struct/enum/block!
+                                return (true, Some(idx));
+                            }
+                            brace_depth = brace_depth.saturating_sub(1);
+                            if saw_brace && brace_depth == 0 {
+                                return (true, None);
+                            }
+                        }
+                        b'(' => paren_depth += 1,
+                        b')' => paren_depth = paren_depth.saturating_sub(1),
+                        b'[' => bracket_depth += 1,
+                        b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                        b';' | b','
+                            if !saw_brace
+                                && brace_depth == 0
+                                && paren_depth == 0
+                                && bracket_depth == 0 =>
+                        {
+                            return (true, None);
+                        }
+                        _ => {}
                     }
                 }
-                if (saw_brace && brace_depth == 0) || (!saw_brace && rem.contains(';')) {
-                    body_done = true;
+                (false, None)
+            };
+            let mut body_done = false;
+            if !rem.is_empty() {
+                let (done, keep_from) = scan_segment(rem);
+                body_done = done;
+                if let Some(idx) = keep_from
+                    && let Some(last) = out.last_mut()
+                {
+                    *last = &rem[idx..];
                 }
             }
             while !body_done && i < lines.len() {
                 let line = lines[i];
-                out.push("");
-                for b in line.bytes() {
-                    if b == b'{' {
-                        brace_depth += 1;
-                        saw_brace = true;
-                    } else if b == b'}' {
-                        brace_depth = brace_depth.saturating_sub(1);
-                    }
+                let (done, keep_from) = scan_segment(line);
+                body_done = done;
+                if let Some(idx) = keep_from {
+                    out.push(&line[idx..]);
+                } else {
+                    out.push("");
                 }
                 i += 1;
-                if (saw_brace && brace_depth == 0) || (!saw_brace && line.contains(';')) {
-                    body_done = true;
-                }
             }
             continue;
         }
@@ -869,6 +898,13 @@ fn arch_no_prod_unwrap() {
         "}\n",
         "#[cfg(test)]\n",
         "fn helper_only_for_tests() { panic!(\"allowed in test item\"); }\n",
+        "struct Holder {\n",
+        "    #[cfg(test)]\n",
+        "    field_a: Option<u64>,\n",
+        "    #[cfg(test)]\n",
+        "    field_b: Option<u64>\n",
+        "}\n",
+        "fn after_cfg_test_struct_fields(v: Option<i32>) { let _ = v.unwrap(); }\n",
         "#[cfg(test)]\n",
         "mod tests {\n",
         "    #[test] fn t() { Some(1).unwrap(); todo!(); }\n",
@@ -885,7 +921,8 @@ fn arch_no_prod_unwrap() {
             "panic!",
             "panic_any(",
             "todo!",
-            "unimplemented!"
+            "unimplemented!",
+            ".unwrap()"
         ],
         "scanner self-check mismatch: {self_scan:?}"
     );
@@ -975,12 +1012,33 @@ fn extract_inline_table_package(rhs: &str) -> Option<String> {
 
 /// Extracts dependency crate names declared in `[dependencies]`, `[dev-dependencies]`,
 /// `[build-dependencies]`, and `[target.*.dependencies]` sections of a Cargo.toml file.
+fn strip_toml_line_comment(raw_line: &str) -> &str {
+    let bytes = raw_line.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_double => {
+                i += 2;
+                continue;
+            }
+            b'"' if !in_single => in_double = !in_double,
+            b'\'' if !in_double => in_single = !in_single,
+            b'#' if !in_double && !in_single => return &raw_line[..i],
+            _ => {}
+        }
+        i += 1;
+    }
+    raw_line
+}
+
 fn parse_cargo_toml_dep_names(content: &str) -> BTreeSet<String> {
     let mut deps = BTreeSet::new();
     let mut in_dep_section = false;
     let mut in_dep_table = false;
     for raw_line in content.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
+        let line = strip_toml_line_comment(raw_line).trim();
         if line.is_empty() {
             continue;
         }
