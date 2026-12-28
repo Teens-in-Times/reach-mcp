@@ -1134,8 +1134,7 @@ async fn s2_bug20_piped_concurrent_partial_stdout_and_stderr_flush_within_line_g
 
     let script = "\
 import sys, time
-sys.stdout.write('boot_ready\n')
-sys.stdout.flush()
+print('boot_ready', flush=True)
 sys.stdin.readline()
 sys.stdout.write('STDOUT_PROMPT> ')
 sys.stdout.flush()
