@@ -23,12 +23,34 @@ const DISK_VERIFY_CHUNK: usize = 16 * 1024;
 /// Recent-modification racy mtime window (50 ms) inside which unwatched hits verify bytes on disk.
 const RACY_UNWATCHED_NS: u128 = 50_000_000;
 
+/// Collision-free `(volume, 128-bit file_id)` identity across NTFS, ReFS (full 128-bit IDs), and POSIX `(dev, ino)`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct FileUniqueId {
+    pub volume: u64,
+    pub id: u128,
+}
+
+impl FileUniqueId {
+    #[allow(dead_code)]
+    pub const NONE: Self = Self { volume: 0, id: 0 };
+
+    #[inline]
+    pub const fn new(volume: u64, id: u128) -> Self {
+        Self { volume, id }
+    }
+
+    #[inline]
+    pub const fn is_none(self) -> bool {
+        self.volume == 0 && self.id == 0
+    }
+}
+
 /// Metadata freshness tuple `(size, mtime_ns, file_id)` extracted from an open handle or `lstat`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileMetaStamp {
     pub size: u64,
     pub mtime_ns: u128,
-    pub file_id: u128,
+    pub file_id: FileUniqueId,
 }
 
 /// Outcome of loading a candidate file for workspace search (`grep`).
@@ -48,7 +70,7 @@ pub enum SearchReadResult {
 pub struct FileContentEntry {
     pub size: u64,
     pub mtime_ns: u128,
-    pub file_id: u128,
+    pub file_id: FileUniqueId,
     pub watcher_id: u64,
     pub content_epoch: u64,
     pub gen_num: u64,
@@ -149,6 +171,14 @@ pub fn disk_matches(path: &Path, expected: &[u8]) -> bool {
             Err(_) => return false,
         }
     }
+}
+
+/// Clamp unwatched binary-sentinel revalidation reads to `MAX_GREP_FILE_BYTES` (`4 MiB`),
+/// eliminating 32-bit `u64 -> usize` wraparound and multi-hundred-MiB rereads while staying
+/// 100% aligned with Stage 2 late-NUL detection (e.g. NUL at `100 KiB`).
+#[inline]
+pub(crate) fn binary_revalidation_probe_cap(file_size: u64) -> usize {
+    file_size.min(crate::files::search::MAX_GREP_FILE_BYTES) as usize
 }
 
 /// Stream-verify that an unwatched binary sentinel on disk is still deterministically binary
@@ -554,8 +584,8 @@ impl ContentLru {
         removed_count
     }
 
-    pub(crate) fn remove_file_id(&mut self, file_id: u128) -> usize {
-        if file_id == 0 || self.map.is_empty() {
+    pub(crate) fn remove_file_id(&mut self, file_id: FileUniqueId) -> usize {
+        if file_id.is_none() || self.map.is_empty() {
             return 0;
         }
         let mut removed_count = 0usize;
@@ -714,7 +744,7 @@ impl ContentShard {
                 gen_num,
             } => {
                 let matches = if is_binary {
-                    disk_still_binary(path, stamp.size as usize)
+                    disk_still_binary(path, binary_revalidation_probe_cap(stamp.size))
                 } else {
                     disk_matches(path, &bytes)
                 };
@@ -767,8 +797,8 @@ impl ContentShard {
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub(crate) fn invalidate_file_id(&self, file_id: u128) {
-        if file_id == 0 {
+    pub(crate) fn invalidate_file_id(&self, file_id: FileUniqueId) {
+        if file_id.is_none() {
             return;
         }
         self.invalidation_seq.fetch_add(1, Ordering::AcqRel);
@@ -817,6 +847,10 @@ impl ContentShard {
 mod tests {
     use super::*;
 
+    const fn fid(id: u128) -> FileUniqueId {
+        FileUniqueId::new(1, id)
+    }
+
     #[test]
     fn content_shard_is_64_byte_aligned() {
         assert_eq!(std::mem::align_of::<ContentShard>(), 64);
@@ -834,7 +868,7 @@ mod tests {
                     stamp: FileMetaStamp {
                         size: 1024,
                         mtime_ns: 100,
-                        file_id: 1,
+                        file_id: fid(1),
                     },
                     watcher_id: 7,
                     content_epoch: 1,
@@ -847,7 +881,6 @@ mod tests {
             }
         };
 
-        // Insert 4 items filling 4096B with distinct ref_count = 0, 1, 2, 3 (touch 5 saturates at 3).
         insert_item("/ws/rc0.rs", 0);
         insert_item("/ws/rc1.rs", 1);
         insert_item("/ws/rc2.rs", 2);
@@ -858,22 +891,18 @@ mod tests {
         assert_eq!(shard.ref_count_of("/ws/rc2.rs"), Some(2));
         assert_eq!(shard.ref_count_of("/ws/rc3.rs"), Some(MAX_CLOCK_REF));
 
-        // 1st cold insert immediately evicts rc0 (at front of queue with ref_count == 0).
         insert_item("/ws/cold_a.rs", 0);
         assert!(!shard.contains_key("/ws/rc0.rs"));
         assert!(shard.contains_key("/ws/rc1.rs"));
         assert!(shard.contains_key("/ws/rc2.rs"));
         assert!(shard.contains_key("/ws/rc3.rs"));
 
-        // 2nd cold insert decays rc1(1->0), rc2(2->1), rc3(3->2), cold_a(0 -> evicted!),
-        // and 3rd cold insert evicts rc1 (now 0) while rc2 & rc3 survive!
         insert_item("/ws/cold_b.rs", 0);
         insert_item("/ws/cold_c.rs", 0);
         assert!(!shard.contains_key("/ws/rc1.rs"));
         assert!(shard.contains_key("/ws/rc2.rs"));
         assert!(shard.contains_key("/ws/rc3.rs"));
 
-        // Continue pouring cold items without touching rc3 -> rc2 evicts before rc3, then rc3 decays & evicts.
         for i in 0..20 {
             let k = format!("/ws/flood_{i}.rs");
             insert_item(&k, 0);
@@ -895,7 +924,6 @@ mod tests {
     fn inplace_text_binary_transitions_and_eviction_keep_zero_accounting_drift() {
         let shard = ContentShard::with_max_bytes(2048);
         let s0 = shard.observe_invalidation_seq();
-        // 1. Insert 600B text file.
         shard.upsert_guarded(
             s0,
             UpsertSpec {
@@ -903,7 +931,7 @@ mod tests {
                 stamp: FileMetaStamp {
                     size: 600,
                     mtime_ns: 10,
-                    file_id: 1,
+                    file_id: fid(1),
                 },
                 watcher_id: 3,
                 content_epoch: 1,
@@ -914,7 +942,6 @@ mod tests {
         let (body, budget, entries, bins, _, _) = shard.shard_metrics();
         assert_eq!((body, budget, entries, bins), (600, 600, 1, 0));
 
-        // 2. Overwrite in-place as Binary Sentinel -> body=0, budget=256, bins=1.
         shard.upsert_guarded(
             s0,
             UpsertSpec {
@@ -922,7 +949,7 @@ mod tests {
                 stamp: FileMetaStamp {
                     size: 9000,
                     mtime_ns: 20,
-                    file_id: 1,
+                    file_id: fid(1),
                 },
                 watcher_id: 3,
                 content_epoch: 1,
@@ -940,7 +967,6 @@ mod tests {
             Some(SearchReadResult::SkipBinary)
         ));
 
-        // 3. Overwrite in-place back to 400B text -> body=400, budget=400, bins=0.
         shard.upsert_guarded(
             s0,
             UpsertSpec {
@@ -948,7 +974,7 @@ mod tests {
                 stamp: FileMetaStamp {
                     size: 400,
                     mtime_ns: 30,
-                    file_id: 1,
+                    file_id: fid(1),
                 },
                 watcher_id: 3,
                 content_epoch: 1,
@@ -959,7 +985,6 @@ mod tests {
         let (body, budget, entries, bins, _, _) = shard.shard_metrics();
         assert_eq!((body, budget, entries, bins), (400, 400, 1, 0));
 
-        // 4. Add a binary file and remove via prefix -> exact zero drift.
         shard.upsert_guarded(
             s0,
             UpsertSpec {
@@ -967,7 +992,7 @@ mod tests {
                 stamp: FileMetaStamp {
                     size: 100,
                     mtime_ns: 40,
-                    file_id: 2,
+                    file_id: fid(2),
                 },
                 watcher_id: 3,
                 content_epoch: 1,
@@ -989,11 +1014,11 @@ mod tests {
         std::fs::write(&f_bin, b"bin\0v1").expect("write bin");
 
         let shard = ContentShard::default();
-        let old_mtime = 1_700_000_000_000_000_000u128; // well outside 50ms racy window
+        let old_mtime = 1_700_000_000_000_000_000u128;
         let base_stamp = FileMetaStamp {
             size: 8,
             mtime_ns: old_mtime,
-            file_id: 101,
+            file_id: fid(101),
         };
         let seq = shard.observe_invalidation_seq();
         shard.upsert_guarded(
@@ -1014,7 +1039,6 @@ mod tests {
                 .is_some()
         );
 
-        // Single-field mismatches: size-only, mtime_ns-only, file_id-only MUST all miss!
         assert!(
             shard
                 .get_revalidated(
@@ -1045,19 +1069,17 @@ mod tests {
                     &f_txt,
                     "racy.txt",
                     FileMetaStamp {
-                        file_id: 102,
+                        file_id: fid(102),
                         ..base_stamp
                     }
                 )
                 .is_none()
         );
 
-        // Racy 50ms window (`mtime_ns == now_unix_ns()`): same-length text modification on disk
-        // must fail `disk_matches`, return `None`, and actively evict the stale key!
         let racy_stamp = FileMetaStamp {
             size: 8,
             mtime_ns: now_unix_ns(),
-            file_id: 202,
+            file_id: fid(202),
         };
         let s2 = shard.observe_invalidation_seq();
         shard.upsert_guarded(
@@ -1084,11 +1106,10 @@ mod tests {
         );
         assert!(!shard.contains_key("racy.txt"));
 
-        // Same racy window check for Binary Sentinel rewritten to plain text of equal length!
         let bin_stamp = FileMetaStamp {
             size: 6,
             mtime_ns: now_unix_ns(),
-            file_id: 303,
+            file_id: fid(303),
         };
         let s3 = shard.observe_invalidation_seq();
         shard.upsert_guarded(
@@ -1127,7 +1148,7 @@ mod tests {
                     stamp: FileMetaStamp {
                         size: 4,
                         mtime_ns: i,
-                        file_id: 1,
+                        file_id: fid(1),
                     },
                     watcher_id: 1,
                     content_epoch: 1,
@@ -1155,7 +1176,7 @@ mod tests {
                 stamp: FileMetaStamp {
                     size: 4,
                     mtime_ns: 1,
-                    file_id: 1,
+                    file_id: fid(1),
                 },
                 watcher_id: 0,
                 content_epoch: 0,
@@ -1193,5 +1214,61 @@ mod tests {
         payload[18 * 1024 + 1] = 0x02;
         std::fs::write(&late_ctrl, &payload).expect("late_ctrl");
         assert!(disk_still_binary(&late_ctrl, payload.len()));
+    }
+
+    #[test]
+    fn bug21_file_unique_id_refs_high64_isolation_and_4mib_binary_revalidation_cap() {
+        let max_grep = crate::files::search::MAX_GREP_FILE_BYTES as usize;
+        assert_eq!(max_grep, 4 * 1024 * 1024);
+        assert_eq!(binary_revalidation_probe_cap(100 * 1024), 100 * 1024);
+        assert_eq!(binary_revalidation_probe_cap(1u64 << 32), max_grep);
+        assert_eq!(binary_revalidation_probe_cap(u64::MAX), max_grep);
+
+        // Pair that collided under legacy `id ^ ((vol as u128) << 64)` XOR encoding:
+        let id_a = FileUniqueId::new(0x1111_2222, (0x3333_4444u128 << 64) | 99);
+        let id_b = FileUniqueId::new(0x2222_1111, (0x0000_7777u128 << 64) | 99);
+        assert_ne!(id_a, id_b);
+        let self_xor = FileUniqueId::new(0xABCD_EF01, 0xABCD_EF01u128 << 64);
+        assert!(!self_xor.is_none());
+
+        // Late-NUL binary sentinel at 100 KiB remains detected under 4 MiB revalidation cap,
+        // while a > 4 MiB file stops reading strictly at 4 MiB.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let late_nul = dir.path().join("late_100k.bin");
+        let mut buf_100k = vec![b'a'; 120 * 1024];
+        buf_100k[100 * 1024] = 0;
+        std::fs::write(&late_nul, &buf_100k).expect("write late_100k");
+
+        let shard = ContentShard::default();
+        let stamp_100k = FileMetaStamp {
+            size: buf_100k.len() as u64,
+            mtime_ns: now_unix_ns(),
+            file_id: id_a,
+        };
+        let seq = shard.observe_invalidation_seq();
+        shard.upsert_guarded(
+            seq,
+            UpsertSpec {
+                key: "late_100k.bin",
+                stamp: stamp_100k,
+                watcher_id: 0,
+                content_epoch: 0,
+                is_binary: true,
+                bytes: None,
+            },
+        );
+        assert!(matches!(
+            shard.get_revalidated(&late_nul, "late_100k.bin", stamp_100k),
+            Some(SearchReadResult::SkipBinary)
+        ));
+
+        let over_4m = dir.path().join("over_4m.dat");
+        let mut buf_5m = vec![b'a'; max_grep + 64 * 1024];
+        buf_5m[max_grep + 1024] = 0;
+        std::fs::write(&over_4m, &buf_5m).expect("write over_4m");
+        assert!(
+            !disk_still_binary(&over_4m, binary_revalidation_probe_cap(buf_5m.len() as u64)),
+            "disk_still_binary must clamp reads at 4 MiB and never scan past MAX_GREP_FILE_BYTES"
+        );
     }
 }

@@ -54,6 +54,7 @@ fn spawn_piped_io_pair(
     use std::os::windows::io::AsRawHandle;
     let (sender, _responses, receiver) = input_channel();
     let open_streams = Arc::new(AtomicUsize::new(2));
+    let grace_armed = Arc::new(AtomicBool::new(false));
     let out_slot: ReaderHandleSlot =
         Arc::new(std::sync::Mutex::new(Some(stdout.as_raw_handle() as usize)));
     let err_slot: ReaderHandleSlot =
@@ -66,6 +67,7 @@ fn spawn_piped_io_pair(
         Arc::clone(&open_streams),
         Arc::clone(&out_slot),
         Arc::clone(stop_reading),
+        Arc::clone(&grace_armed),
     )?;
     let err_handle = spawn_piped_stream_thread(
         "reach-piped-stderr",
@@ -75,6 +77,7 @@ fn spawn_piped_io_pair(
         open_streams,
         Arc::clone(&err_slot),
         Arc::clone(stop_reading),
+        grace_armed,
     )?;
     spawn_piped_input_thread(Arc::clone(s), PipedStdinWriter::new(stdin), receiver)?;
     Ok((sender, out_slot, err_slot, out_handle, err_handle))
@@ -305,6 +308,8 @@ pub(in crate::terminal::session) fn spawn_piped(
     let exit_stop = Arc::clone(&stop_reading);
     let exit_out_slot = Arc::clone(&out_slot);
     let exit_err_slot = Arc::clone(&err_slot);
+    let reader_handles = Arc::new(std::sync::Mutex::new((Some(out_handle), Some(err_handle))));
+    let exit_reader_handles = Arc::clone(&reader_handles);
     if let Err(err) = std::thread::Builder::new()
         .name("reach-piped-exit".into())
         .spawn(move || {
@@ -316,16 +321,12 @@ pub(in crate::terminal::session) fn spawn_piped(
             let drained = exit_session.wait_output_drained(Duration::from_millis(500));
             if !drained {
                 exit_stop.store(true, Ordering::Release);
-                cancel_and_join_reader(
-                    &exit_out_slot,
-                    Some(out_handle),
-                    Duration::from_millis(200),
-                );
-                cancel_and_join_reader(
-                    &exit_err_slot,
-                    Some(err_handle),
-                    Duration::from_millis(200),
-                );
+                let (out_h, err_h) = {
+                    let mut g = lock_or_recover(&exit_reader_handles);
+                    (g.0.take(), g.1.take())
+                };
+                cancel_and_join_reader(&exit_out_slot, out_h, Duration::from_millis(200));
+                cancel_and_join_reader(&exit_err_slot, err_h, Duration::from_millis(200));
             }
             let (code, err) = match result {
                 Ok(code) => (code.map(|c| c as u32), None),
@@ -336,8 +337,12 @@ pub(in crate::terminal::session) fn spawn_piped(
     {
         s.stdin_shutdown.signal();
         stop_reading.store(true, Ordering::Release);
-        cancel_and_join_reader(&out_slot, None, Duration::from_millis(200));
-        cancel_and_join_reader(&err_slot, None, Duration::from_millis(200));
+        let (out_h, err_h) = {
+            let mut g = lock_or_recover(&reader_handles);
+            (g.0.take(), g.1.take())
+        };
+        cancel_and_join_reader(&out_slot, out_h, Duration::from_millis(200));
+        cancel_and_join_reader(&err_slot, err_h, Duration::from_millis(200));
         let _ = job.terminate_and_wait(Some(&process), JOB_TERMINATE_GRACE);
         return Err(finalize_exit_thread_spawn_failure(&s, err, true));
     }

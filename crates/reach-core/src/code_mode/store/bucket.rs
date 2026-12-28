@@ -153,6 +153,8 @@ impl PrincipalBucket {
         if total > 0 {
             sub_atomic_saturating(global_bytes, total);
         }
+        self.entries.clear();
+        self.spills.clear();
         self.total_bytes = 0;
         self.spill_bytes = 0;
     }
@@ -219,16 +221,29 @@ impl PrincipalBucket {
             self.spill_bytes = self.spill_bytes.saturating_sub(removed_bytes);
             self.sub_global(global_bytes, removed_bytes);
         }
-        let was_latest = self.spills.len() < before
-            && commit
-                .key
-                .strip_prefix("_out_")
-                .and_then(|n| n.parse::<u64>().ok())
-                == Some(self.spill_seq);
+        fn parse_spill_seq(k: &str) -> Option<u64> {
+            k.strip_prefix("_out_")?.parse::<u64>().ok()
+        }
+        let removed_committed = self.spills.len() < before;
+        let was_latest = removed_committed && parse_spill_seq(&commit.key) == Some(self.spill_seq);
         if was_latest {
             self.spill_seq = self.spill_seq.saturating_sub(1);
+        }
+        if removed_committed {
             for old in commit.evicted.into_iter().rev() {
-                if self.spills.len() < MAX_SPILL_SLOTS {
+                // Only restore `old` if a slot is free, `old` has not expired, and restoring it
+                // at the front preserves contiguous FIFO sequence order (never resurrecting an
+                // older `_out_1` ahead of `_out_3` after `_out_2` was evicted by a newer spill).
+                let contiguous_with_front = match self.spills.front() {
+                    None => was_latest,
+                    Some(front) => parse_spill_seq(&old.key)
+                        .zip(parse_spill_seq(&front.key))
+                        .is_some_and(|(o, f)| o.saturating_add(1) == f),
+                };
+                if self.spills.len() < MAX_SPILL_SLOTS
+                    && old.created_at.elapsed() <= SPILL_TTL
+                    && contiguous_with_front
+                {
                     self.spill_bytes = self.spill_bytes.saturating_add(old.bytes);
                     self.add_global(global_bytes, old.bytes);
                     self.spills.push_front(old);
@@ -379,5 +394,54 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn bug13_contiguous_out_of_order_spill_rollback_and_drain_on_evict_cleanup() {
+        let global = AtomicUsize::new(0);
+        let mut bucket = PrincipalBucket::default();
+        let mk_raw = |s: &str| {
+            let rv = serde_json::value::RawValue::from_string(serde_json::to_string(s).unwrap())
+                .unwrap();
+            let len = rv.get().len();
+            (Arc::new(rv), len)
+        };
+
+        // Start with 3 spills: [_out_1, _out_2, _out_3]
+        for i in 1..=3 {
+            let (raw, len) = mk_raw(&format!("payload_{i}"));
+            let _ = bucket.spill_reversible(raw, len, &global);
+        }
+        // Speculative commit4 (_out_4, evicts nothing) -> [_out_1, _out_2, _out_3, _out_4]
+        let (raw4, len4) = mk_raw("payload_4");
+        let commit4 = bucket.spill_reversible(raw4, len4, &global);
+        // Speculative commit5 (_out_5, evicts _out_1) -> [_out_2, _out_3, _out_4, _out_5]
+        let (raw5, len5) = mk_raw("payload_5");
+        let commit5 = bucket.spill_reversible(raw5, len5, &global);
+        assert!(bucket.get_spill("_out_1", &global).is_none());
+
+        // commit4 rolls back first -> [_out_2, _out_3, _out_5] (3 entries, _out_2 still at front)
+        bucket.rollback_spill(commit4, &global);
+        // _out_6 enters (3 < 4 slots, evicts nothing) -> [_out_2, _out_3, _out_5, _out_6], spill_seq == 6
+        let (raw6, len6) = mk_raw("payload_6");
+        let _ = bucket.spill_reversible(raw6, len6, &global);
+        assert_eq!(bucket.spill_seq, 6);
+
+        // Now commit5 (_out_5) rolls back while spill_seq == 6 (`was_latest == false`),
+        // and _out_1 is contiguous with front _out_2 (1 + 1 == 2) -> _out_1 is restored cleanly!
+        bucket.rollback_spill(commit5, &global);
+        assert_eq!(bucket.spill_seq, 6);
+        let keys: Vec<String> = bucket.spills.iter().map(|e| e.key.clone()).collect();
+        assert_eq!(keys, vec!["_out_1", "_out_2", "_out_3", "_out_6"]);
+        assert_eq!(bucket.spill_bytes, global.load(Ordering::Relaxed));
+
+        // Verify drain_on_evict clears retained entries & spills immediately.
+        let (val_e, len_e) = mk_raw("stored_v");
+        bucket.apply_writes(Vec::new(), vec![("k1".into(), val_e, len_e)], 1, &global);
+        assert!(!bucket.entries.is_empty() && !bucket.spills.is_empty());
+        bucket.drain_on_evict(&global);
+        assert!(bucket.entries.is_empty());
+        assert!(bucket.spills.is_empty());
+        assert_eq!(global.load(Ordering::Relaxed), 0);
     }
 }

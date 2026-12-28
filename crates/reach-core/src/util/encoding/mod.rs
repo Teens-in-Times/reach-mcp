@@ -18,8 +18,8 @@ mod codepage;
 pub use codepage::{CodePageId, detect_windows_codepage_encoding};
 
 use codepage::{
-    decode_codepage_strict, decode_cp1252, encode_cp1252_strict, encode_ibm866_strict,
-    is_forbidden_binary_control, is_forbidden_decoded_char,
+    contains_nul_or_forbidden_c0, decode_codepage_strict, decode_cp1252, encode_cp1252_strict,
+    encode_ibm866_strict, is_forbidden_decoded_char,
     looks_like_corrupted_multibyte_for_auto_cp1252,
 };
 #[cfg(windows)]
@@ -298,31 +298,12 @@ fn try_decode_bomless_utf16(
     Ok(Some((decoded, enc)))
 }
 
-/// Probe up to `FALLBACK_PROBE_BYTES` (head + window starting at `first_err_offset`) for NUL bytes
-/// and binary C0 controls before running a full-file fallback decode.
-fn probe_non_utf8_candidate(bytes: &[u8], first_err_offset: usize) -> Result<(), EncodingError> {
-    if memchr::memchr(0, bytes).is_some() {
+/// Single-pass 256-byte LUT scan checking the entire non-UTF-8 buffer for NUL bytes and forbidden
+/// binary C0 controls simultaneously before running any fallback decode.
+#[inline]
+fn probe_non_utf8_candidate(bytes: &[u8]) -> Result<(), EncodingError> {
+    if contains_nul_or_forbidden_c0(bytes) {
         return Err(EncodingError::BinaryOrNul);
-    }
-    let head_end = bytes.len().min(FALLBACK_PROBE_BYTES);
-    if bytes[..head_end]
-        .iter()
-        .copied()
-        .any(is_forbidden_binary_control)
-    {
-        return Err(EncodingError::BinaryOrNul);
-    }
-    if first_err_offset < bytes.len() {
-        let win_end = bytes
-            .len()
-            .min(first_err_offset.saturating_add(FALLBACK_PROBE_BYTES));
-        if bytes[first_err_offset..win_end]
-            .iter()
-            .copied()
-            .any(is_forbidden_binary_control)
-        {
-            return Err(EncodingError::BinaryOrNul);
-        }
     }
     Ok(())
 }
@@ -367,20 +348,14 @@ pub fn decode_text_bytes_with_policy<'a>(
 
     // 3. Plain UTF-8 zero-copy fast path (when no NUL bytes exist).
     // If NUL bytes exist, defer to step 4 first so pure-ASCII BOM-less UTF-16LE/BE is detected.
-    let has_nul = memchr::memchr(0, bytes).is_some();
-    let first_utf8_err = if !has_nul {
-        match std::str::from_utf8(bytes) {
-            Ok(s) => {
-                return Ok(DecodedText {
-                    text: Cow::Borrowed(s),
-                    encoding: DetectedEncoding::new(SourceEncoding::Utf8 { bom: false }, false),
-                });
-            }
-            Err(e) => e.valid_up_to(),
-        }
-    } else {
-        0
-    };
+    if memchr::memchr(0, bytes).is_none()
+        && let Ok(s) = std::str::from_utf8(bytes)
+    {
+        return Ok(DecodedText {
+            text: Cow::Borrowed(s),
+            encoding: DetectedEncoding::new(SourceEncoding::Utf8 { bom: false }, false),
+        });
+    }
 
     // 4. Explicit UTF-16 or heuristic BOM-less UTF-16LE / UTF-16BE when NUL bytes are present.
     if let FallbackEncodingPolicy::Explicit(SourceEncoding::Utf16Le { .. }) = policy {
@@ -405,7 +380,7 @@ pub fn decode_text_bytes_with_policy<'a>(
     }
 
     // 5. Non-UTF-8 codepage fallback (requires zero NUL bytes and clean C0 probe).
-    probe_non_utf8_candidate(bytes, first_utf8_err)?;
+    probe_non_utf8_candidate(bytes)?;
 
     match policy {
         FallbackEncodingPolicy::Disabled
@@ -531,10 +506,7 @@ pub fn decode_text_bytes_for_search_with_policy<'a>(
         });
     }
 
-    let first_err = std::str::from_utf8(bytes)
-        .err()
-        .map_or(0, |e| e.valid_up_to());
-    probe_non_utf8_candidate(bytes, first_err)?;
+    probe_non_utf8_candidate(bytes)?;
     if matches!(policy, FallbackEncodingPolicy::Disabled) {
         return Err(EncodingError::UnsupportedOrInvalidBytes);
     }
@@ -744,7 +716,7 @@ pub fn is_non_utf8_search_candidate(probe: &[u8]) -> bool {
         let even = probe.len() & !1;
         return even >= 4 && matches!(try_decode_bomless_utf16(&probe[..even]), Ok(Some(_)));
     }
-    !probe.iter().copied().any(is_forbidden_binary_control)
+    !contains_nul_or_forbidden_c0(probe)
         && !matches!(
             current_fallback_encoding_policy(),
             FallbackEncodingPolicy::Disabled
@@ -755,7 +727,7 @@ pub fn is_non_utf8_search_candidate(probe: &[u8]) -> bool {
 /// excluding TAB `0x09`, LF `0x0A`, FF `0x0C`, CR `0x0D`, ESC `0x1B`).
 #[inline]
 pub fn has_forbidden_binary_control(bytes: &[u8]) -> bool {
-    bytes.iter().copied().any(is_forbidden_binary_control)
+    contains_nul_or_forbidden_c0(bytes)
 }
 
 #[cfg(test)]
@@ -1082,5 +1054,34 @@ mod tests {
             decode_text_bytes(&late_ctrl).unwrap_err(),
             EncodingError::BinaryOrNul
         );
+    }
+
+    #[test]
+    fn bug21_160kib_non_utf8_with_late_c0_control_at_140kib_returns_binary_or_nul() {
+        // 160 KiB non-UTF-8 buffer with zero NUL bytes:
+        // - non-UTF-8 CP1252 byte `0xE9` ('é') at byte 16 (so old head+error windows covered 0..64 KiB + 16..64 KiB+16)
+        // - forbidden C0 control `0x02` at 140 KiB (inside the old >128 KiB blind spot)
+        let mut buf = vec![b'a'; 160 * 1024];
+        buf[16] = 0xE9;
+        buf[140 * 1024] = 0x02;
+
+        for policy in [
+            FallbackEncodingPolicy::Unset,
+            FallbackEncodingPolicy::Disabled,
+            FallbackEncodingPolicy::Explicit(SourceEncoding::Codepage(CodePageId::WINDOWS_1252)),
+            FallbackEncodingPolicy::Explicit(SourceEncoding::Codepage(CodePageId::IBM866)),
+            FallbackEncodingPolicy::Explicit(SourceEncoding::Codepage(CodePageId::GBK)),
+        ] {
+            assert_eq!(
+                decode_text_bytes_with_policy(&buf, policy).unwrap_err(),
+                EncodingError::BinaryOrNul,
+                "strict decode must reject 140 KiB C0 control under {policy:?}"
+            );
+            assert_eq!(
+                decode_text_bytes_for_search_with_policy(&buf, policy).unwrap_err(),
+                EncodingError::BinaryOrNul,
+                "search decode must reject 140 KiB C0 control under {policy:?}"
+            );
+        }
     }
 }

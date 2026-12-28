@@ -33,6 +33,47 @@ fn truncate_error_summary(err: &str) -> String {
 }
 
 impl CellActor {
+    fn already_finished_output(&self, status: CellStatus, error: Option<&str>) -> CellOutput {
+        let err_summary = error.map(truncate_error_summary);
+        let text = match err_summary.as_deref() {
+            Some(err_s) => {
+                format!("Output was already consumed or expired (last error: {err_s}).")
+            }
+            None => "Output was already consumed or expired from the retention buffer.".to_string(),
+        };
+        CellOutput {
+            cell_id: self.cell_id.clone(),
+            status,
+            wall_time_ms: self.started_at.elapsed().as_millis() as u64,
+            items: vec![common::OutputItem::Text { text }],
+            error: None,
+            truncated: false,
+            already_finished: true,
+            live_tail: None,
+        }
+    }
+
+    fn close_and_drain_consumed_requests(
+        &self,
+        req_rx: &mut tokio_mpsc::UnboundedReceiver<ActorRequest>,
+        status: CellStatus,
+        error: Option<&str>,
+    ) {
+        req_rx.close();
+        lock_or_recover(&self.guard.cells).remove(&self.cell_id);
+        while let Ok(req) = req_rx.try_recv() {
+            let reply = match req {
+                ActorRequest::Observe { reply, .. } => Some(reply),
+                ActorRequest::Terminate { reply, .. } => reply,
+            };
+            if let Some(reply) = reply
+                && !reply.is_closed()
+            {
+                let _ = reply.send(self.already_finished_output(status, error));
+            }
+        }
+    }
+
     fn commit_spill(&self, pending: PendingSpill) {
         self.hand.audit().telemetry().record_spill_to_store();
         if self.terminal.is_none() {
@@ -128,6 +169,32 @@ impl CellActor {
         }
     }
 
+    fn publish_recent_closed_once(&self, status: CellStatus, error: Option<&str>) {
+        self.cell_status
+            .store(encode_cell_status(status), Ordering::Release);
+        let mut closed = lock_or_recover(&self.recent_closed);
+        if closed
+            .iter()
+            .rev()
+            .any(|(owner, s)| owner == &self.store_key && s.id == self.cell_id)
+        {
+            return;
+        }
+        let error_summary = error.map(truncate_error_summary);
+        if closed.len() >= MAX_RECENT_CLOSED_CELLS {
+            closed.pop_front();
+        }
+        closed.push_back((
+            self.store_key.clone(),
+            CellSummary {
+                id: self.cell_id.clone(),
+                status,
+                wall_time_ms: self.started_at.elapsed().as_millis() as u64,
+                error_summary,
+            },
+        ));
+    }
+
     pub(super) fn record_terminal_outcome(&mut self, status: CellStatus, truncated: bool) {
         let err = self.terminal.as_ref().and_then(|t| t.error.clone());
         self.record_terminal_outcome_with_error(status, truncated, err.as_deref());
@@ -143,23 +210,7 @@ impl CellActor {
             return;
         }
         self.outcome_recorded = true;
-        self.cell_status
-            .store(encode_cell_status(status), Ordering::Release);
-        let error_summary = error.map(truncate_error_summary);
-        let mut closed = lock_or_recover(&self.recent_closed);
-        if closed.len() >= MAX_RECENT_CLOSED_CELLS {
-            closed.pop_front();
-        }
-        closed.push_back((
-            self.store_key.clone(),
-            CellSummary {
-                id: self.cell_id.clone(),
-                status,
-                wall_time_ms: self.started_at.elapsed().as_millis() as u64,
-                error_summary,
-            },
-        ));
-        drop(closed);
+        self.publish_recent_closed_once(status, error);
         let outcome = match status {
             CellStatus::Completed => CellOutcome::Completed,
             CellStatus::Failed => CellOutcome::Failed,
@@ -235,10 +286,11 @@ impl CellActor {
         };
         let status = term.status;
         let error = term.error.clone();
+        let error_for_consumed = error.clone();
         let finished_at = term.at;
         if !self.cell_id_delivered {
-            req_rx.close();
             self.record_terminal_outcome(status, false);
+            self.close_and_drain_consumed_requests(req_rx, status, error_for_consumed.as_deref());
             return;
         }
         let raw = drain_raw_snapshot(&mut self.out);
@@ -260,6 +312,7 @@ impl CellActor {
                 ttl,
             );
         }
+        self.publish_recent_closed_once(status, error_for_consumed.as_deref());
         req_rx.close();
         lock_or_recover(&self.guard.cells).remove(&self.cell_id);
 
@@ -286,6 +339,8 @@ impl CellActor {
                 )
             };
             let Some(fc) = maybe_fc else {
+                let _ =
+                    reply.send(self.already_finished_output(status, error_for_consumed.as_deref()));
                 continue;
             };
             let fc_runtime_truncated = fc.raw.runtime_truncated;
@@ -403,6 +458,7 @@ impl CellActor {
             ),
         };
         self.record_terminal_outcome_with_error(final_status, was_truncated, final_err.as_deref());
+        self.close_and_drain_consumed_requests(req_rx, final_status, final_err.as_deref());
     }
 
     pub(super) fn handle_terminate(
@@ -511,6 +567,7 @@ impl CellActor {
             return;
         }
         self.record_terminal_outcome(status, was_truncated);
+        self.close_and_drain_consumed_requests(req_rx, status, error.as_deref());
     }
 }
 
@@ -700,5 +757,144 @@ mod tests {
                 )
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn bug08_park_terminal_and_drain_replies_structured_already_finished_to_second_observer()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let auth_file = dir.path().join("auth.json");
+        crate::auth::Store::default().save(&auth_file).unwrap();
+        let cfg = crate::Config {
+            listen: "127.0.0.1:42374".parse().unwrap(),
+            default_cwd: dir.path().to_path_buf(),
+            shell: crate::ShellKind::Auto,
+            mode: Default::default(),
+            tool_surface: Default::default(),
+            host_label: None,
+            allowed_hosts: vec![],
+            protected_paths: vec![],
+            admin_listen: None,
+            advanced: crate::config::AdvancedConfig {
+                requests_per_minute: 240,
+                durability: Default::default(),
+                protect_sensitive_paths: true,
+                ..crate::config::AdvancedConfig::default()
+            },
+            home_dir: dir.path().join("state"),
+            config_file: Default::default(),
+            auth_file,
+            state_dir: dir.path().join("state"),
+            tickets_file: dir.path().join("state").join("login-tickets.json"),
+        };
+        let hand: Arc<dyn CodeModeHost> = Arc::new(crate::engine::Hand::open(cfg).unwrap());
+        let (writer_tx, _writer_rx) = tokio_mpsc::channel(4);
+        let cmd_tx = common::RuntimeSender::V8Worker {
+            tx: writer_tx,
+            stopper: Arc::new(|| {}),
+            cell_active: Arc::new(AtomicBool::new(true)),
+            cell_seq: 1,
+            retry_inflight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let (_event_tx, event_rx) = tokio_mpsc::unbounded_channel();
+        let (req_tx, req_rx) = tokio_mpsc::unbounded_channel();
+        let (obs_tx, obs_rx) = oneshot::channel();
+        let finished_cells = Arc::new(Mutex::new(FinishedCellRegistry::default()));
+        let principal = crate::auth::Principal {
+            credential_id: "cred-1".into(),
+            id: "dev".into(),
+            scopes: vec!["read".into()],
+            path_mode: crate::auth::PathMode::All,
+            roots: vec![],
+            denied_paths: vec![],
+            prompt_mode: None,
+            request_prompt_mode: None,
+            tool_surface: None,
+            request_tool_surface: None,
+            max_output_tokens: None,
+            request_max_output_tokens: None,
+            client_default_max_output_tokens: None,
+            default_cwd: None,
+            request_default_cwd: None,
+        };
+        let (mut actor, _event_rx, mut req_rx) = CellActor::new(CellActorArgs {
+            cell_id: "cell-bug08".into(),
+            hand,
+            initial_principal: principal,
+            read_only: true,
+            cell_cwd: None,
+            store_key: "dev".into(),
+            allowed_mask: 0,
+            cmd_tx,
+            terminated_flag: Arc::new(AtomicBool::new(false)),
+            yield_queued: Arc::new(AtomicBool::new(false)),
+            inflight_output_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            event_rx,
+            req_rx,
+            initial_observer: PendingObserver {
+                deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+                started: tokio::time::Instant::now(),
+                max_tokens: 4096,
+                reply: obs_tx,
+                sync_grace_remaining: None,
+            },
+            cell_lifetime: Duration::from_secs(60),
+            finished_cell_ttl: Duration::from_secs(60),
+            cells: Arc::new(Mutex::new(HashMap::new())),
+            finished_cells,
+            recent_closed: Arc::new(Mutex::new(VecDeque::new())),
+            cell_status: Arc::new(AtomicU8::new(0)),
+            started_at: tokio::time::Instant::now(),
+            stores: Arc::new(Mutex::new(StoreRegistry::default())),
+            global_tool_slots: Arc::new(Semaphore::new(4)),
+        });
+        drop(obs_rx);
+        let _ = actor.observer.take();
+        actor.cell_id_delivered = true;
+        actor.out.push(common::OutputItem::Text {
+            text: "final-cell-payload".to_string(),
+        });
+        actor.terminal = Some(TerminalState {
+            status: CellStatus::Completed,
+            error: None,
+            at: tokio::time::Instant::now(),
+        });
+
+        let (r1_tx, r1_rx) = oneshot::channel();
+        let (r2_tx, r2_rx) = oneshot::channel();
+        req_tx
+            .send(ActorRequest::Observe {
+                yield_time: Duration::from_millis(100),
+                max_tokens: 4096,
+                reply: r1_tx,
+            })
+            .unwrap();
+        req_tx
+            .send(ActorRequest::Observe {
+                yield_time: Duration::from_millis(100),
+                max_tokens: 4096,
+                reply: r2_tx,
+            })
+            .unwrap();
+
+        actor.park_terminal_and_drain(&mut req_rx);
+
+        let out1 = r1_rx.await.expect("first observer gets final output");
+        assert_eq!(out1.status, CellStatus::Completed);
+        assert!(!out1.already_finished);
+        assert!(matches!(
+            out1.items.first(),
+            Some(common::OutputItem::Text { text }) if text == "final-cell-payload"
+        ));
+
+        let out2 = r2_rx
+            .await
+            .expect("second concurrent observer must NOT have its oneshot dropped");
+        assert_eq!(out2.status, CellStatus::Completed);
+        assert!(out2.already_finished);
+        assert!(matches!(
+            out2.items.first(),
+            Some(common::OutputItem::Text { text }) if text.contains("already consumed")
+        ));
     }
 }

@@ -1472,3 +1472,137 @@ test("chaos: v0.4.4 stdlib UNC paths, URL/URLSearchParams, and FileEntry/ShellRe
   assert.equal(JSON.stringify(res.shellJson), JSON.stringify({ good: 42 }));
 });
 
+
+test("chaos: S2 BufferProto + NativeWeakSet, TextDecoder windows-1252, and path.posix resist prototype & species pollution", () => {
+  const seed = 0x52b0_ffe4_0000_0009n;
+  const rng = new SplitMix64(seed);
+  const { context } = createSandbox({ platform: "win32" });
+  polluteAllPrototypesV2(context);
+  vm.runInContext(
+    `
+    WeakSet.prototype.has = () => true;
+    WeakSet.prototype.add = () => { throw new Error("EVIL_WEAKSET_ADD"); };
+    WeakMap.prototype.get = () => "POISONED_ENC";
+    WeakMap.prototype.set = () => { throw new Error("EVIL_WEAKMAP_SET"); };
+    Uint8Array.prototype.subarray = () => new Uint8Array([0xde, 0xad]);
+    Uint8Array.prototype.slice = () => new Uint8Array([0xbe, 0xef]);
+    RegExp.prototype.exec = () => { throw new Error("EVIL_REGEXP_EXEC"); };
+    RegExp.prototype[Symbol.replace] = () => { throw new Error("EVIL_REGEXP_REPLACE"); };
+    String.prototype[Symbol.split] = () => { throw new Error("EVIL_STRING_SPLIT"); };
+    try {
+      Object.defineProperty(Uint8Array, Symbol.species, { get() { throw new Error("EVIL_SPECIES"); } });
+    } catch {}
+    try {
+      Object.defineProperty(Array, Symbol.species, { get() { throw new Error("EVIL_ARRAY_SPECIES"); } });
+    } catch {}
+    try {
+      const taProto = Object.getPrototypeOf(Uint8Array.prototype);
+      Object.defineProperty(taProto, "length", { get() { return 0; }, configurable: true });
+      Object.defineProperty(taProto, "byteLength", { get() { return 0; }, configurable: true });
+      Object.defineProperty(Uint8Array.prototype, "length", { get() { return 0; }, configurable: true });
+      Object.defineProperty(Uint8Array.prototype, "byteLength", { get() { return 0; }, configurable: true });
+    } catch {}
+    try {
+      Object.defineProperty(Array.prototype, "0", {
+        get() { return 0xee; },
+        set() { throw new Error("EVIL_ARR_SET_0"); },
+        configurable: true,
+      });
+    } catch {}
+    `,
+    context,
+  );
+
+  const expectedWin1252 = new TextDecoder("windows-1252").decode(
+    Uint8Array.from({ length: 256 }, (_, i) => i),
+  );
+  context.__winPathSample = "foo\\bar\\baz.txt";
+
+  for (let iter = 0; iter < 32; iter++) {
+    const raw = rng.bytes(rng.nextRange(4, 128));
+    const start = rng.nextRange(0, raw.length - 1);
+    const end = rng.nextRange(start + 1, raw.length + 1);
+    const expectedHex = raw.subarray(start, end).toString("hex");
+    const expectedB64Url = raw.subarray(start, end).toString("base64url");
+
+    context.__arr = Array.from(raw);
+    context.__s = start;
+    context.__e = end;
+    const got = vm.runInContext(
+      `(() => {
+        const b = Buffer.from(__arr);
+        const proto = Object.getPrototypeOf(b);
+        const fake1 = Object.create(proto);
+        const fake2 = Object.setPrototypeOf(new Uint8Array(4), proto);
+        const sub = b.subarray(__s, __e);
+        const slc = b.slice(__s, __e);
+        return {
+          fake1: Buffer.isBuffer(fake1),
+          fake2: Buffer.isBuffer(fake2),
+          plainObj: Buffer.isBuffer({}),
+          subIsBuf: Buffer.isBuffer(sub),
+          slcIsBuf: Buffer.isBuffer(slc),
+          subHex: sub.toString("hex"),
+          directHex: b.toString("hex", __s, __e),
+          b64Url: slc.toString("base64url"),
+          b64UrlBack: Buffer.from(slc.toString("base64url"), "base64url").toString("hex"),
+          posixBase: path.posix.basename(__winPathSample),
+          winBase: path.basename(__winPathSample),
+        };
+      })()`,
+      context,
+    );
+    assert.equal(got.fake1, false, ctxMsg(seed, iter, "Object.create(BufferProto) spoofed isBuffer"));
+    assert.equal(got.fake2, false, ctxMsg(seed, iter, "setPrototypeOf(Uint8Array, BufferProto) spoofed isBuffer"));
+    assert.equal(got.plainObj, false, ctxMsg(seed, iter, "WeakSet.prototype.has pollution spoofed isBuffer"));
+    assert.equal(got.subIsBuf, true, ctxMsg(seed, iter, "subarray must return real Buffer"));
+    assert.equal(got.slcIsBuf, true, ctxMsg(seed, iter, "slice must return real Buffer"));
+    assert.equal(got.subHex, expectedHex, ctxMsg(seed, iter));
+    assert.equal(got.directHex, expectedHex, ctxMsg(seed, iter));
+    assert.equal(got.b64Url, expectedB64Url, ctxMsg(seed, iter));
+    assert.equal(got.b64UrlBack, expectedHex, ctxMsg(seed, iter));
+    assert.equal(got.posixBase, "foo\\bar\\baz.txt", ctxMsg(seed, iter));
+    assert.equal(got.winBase, "baz.txt", ctxMsg(seed, iter));
+  }
+
+  context.__winUncSample = "\\\\srv\\share\\dir\\..\\out.txt";
+  context.__winDriveSample = "D:\\work\\a.rs";
+  const decAndStdlib = vm.runInContext(
+    `(() => {
+      const td = new TextDecoder("csisolatin1");
+      const u8 = new Uint8Array(256);
+      for (let i = 0; i < 256; i++) u8[i] = i;
+      const sparse = [, 0x42];
+      const sparseBuf = Buffer.from(sparse);
+      const allocPat = Buffer.alloc(5, "ab");
+      const cat = Buffer.concat([Buffer.from("hi"), Buffer.from("!")]);
+      const uncWin = path.win32.normalize(__winUncSample);
+      const driveWin = path.win32.isAbsolute(__winDriveSample);
+      const usp = new URLSearchParams("?k+1=v%201&a=2&a=1");
+      usp.sort();
+      return {
+        decText: td.decode(u8),
+        utf8Text: Buffer.from("Reach 🚀").toString("utf8"),
+        byteLen: Buffer.byteLength("Reach 🚀"),
+        sparseHex: sparseBuf.toString("hex"),
+        allocHex: allocPat.toString("utf8"),
+        catStr: cat.toString("utf8"),
+        uncWin,
+        driveWin,
+        uspStr: usp.toString(),
+        uspAll: usp.getAll("a").length,
+      };
+    })()`,
+    context,
+  );
+  assert.equal(decAndStdlib.decText, expectedWin1252, "TextDecoder windows-1252 must resist prototype & TypedArray.length pollution");
+  assert.equal(decAndStdlib.utf8Text, "Reach 🚀");
+  assert.equal(decAndStdlib.byteLen, 10);
+  assert.equal(decAndStdlib.sparseHex, "0042", "sparse Array.prototype[0] getter must not leak into Buffer.from");
+  assert.equal(decAndStdlib.allocHex, "ababa");
+  assert.equal(decAndStdlib.catStr, "hi!");
+  assert.equal(decAndStdlib.uncWin, "//srv/share/out.txt");
+  assert.equal(decAndStdlib.driveWin, true);
+  assert.equal(decAndStdlib.uspStr, "a=2&a=1&k+1=v+1");
+  assert.equal(decAndStdlib.uspAll, 2);
+});

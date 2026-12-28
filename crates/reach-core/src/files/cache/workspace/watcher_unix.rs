@@ -2,7 +2,10 @@
 //! Non-Windows `(size, mtime_ns, dev/ino)` + `disk_matches` metadata revalidation fallback.
 #![cfg(not(windows))]
 
-use super::{WorkspaceInner, clock_lru::FileMetaStamp};
+use super::{
+    WorkspaceInner,
+    clock_lru::{FileMetaStamp, FileUniqueId},
+};
 use std::{
     fs::{self, File, Metadata},
     path::{Path, PathBuf},
@@ -22,7 +25,7 @@ fn extract_meta_stamp_and_links(meta: &Metadata) -> Option<(FileMetaStamp, u32)>
     let secs = u128::try_from(meta.mtime().max(0)).unwrap_or(0);
     let nsecs = u128::try_from(meta.mtime_nsec().max(0)).unwrap_or(0);
     let mtime_ns = secs.saturating_mul(1_000_000_000).saturating_add(nsecs);
-    let file_id = (u128::from(meta.dev()) << 64) | u128::from(meta.ino());
+    let file_id = FileUniqueId::new(meta.dev(), u128::from(meta.ino()));
     let links = u32::try_from(meta.nlink()).unwrap_or(u32::MAX);
     Some((
         FileMetaStamp {
@@ -48,7 +51,7 @@ fn extract_meta_stamp_and_links(meta: &Metadata) -> Option<(FileMetaStamp, u32)>
         FileMetaStamp {
             size: meta.len(),
             mtime_ns,
-            file_id: 0,
+            file_id: FileUniqueId::NONE,
         },
         1,
     ))

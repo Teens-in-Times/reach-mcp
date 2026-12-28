@@ -1,7 +1,31 @@
   const MAX_BUFFER_BYTES = 64 * 1024 * 1024;
   const NativeUint8Array = globalThis.Uint8Array;
   const NativeArrayBufferIsView = NativeArrayBuffer.isView;
+  const NativeWeakSet = globalThis.WeakSet;
+  const weakSetAdd = NativeWeakSet.prototype.add;
+  const weakSetHas = NativeWeakSet.prototype.has;
+  const objectCreate = Object.create;
+  // BUG-09: Capture native base64 codecs at IIFE init time so runtime global overrides cannot hijack Buffer.
+  const nativeAtob = globalThis.atob;
+  const nativeBtoa = globalThis.btoa;
   const HEX_CHARS = "0123456789abcdef";
+
+  function u8Len(u8) {
+    return apply(typedArrayByteLengthGetter, u8, []);
+  }
+
+  // BUG-11: Exact WHATWG Windows-1252 mapping table for 0x80..=0x9F (all 256 bytes match WHATWG TextDecoder).
+  const CP1252_80_9F_CHARS = freeze(
+    setPrototypeOf(
+      [
+        "\u20ac", "\u0081", "\u201a", "\u0192", "\u201e", "\u2026", "\u2020", "\u2021",
+        "\u02c6", "\u2030", "\u0160", "\u2039", "\u0152", "\u008d", "\u017d", "\u008f",
+        "\u0090", "\u2018", "\u2019", "\u201c", "\u201d", "\u2022", "\u2013", "\u2014",
+        "\u02dc", "\u2122", "\u0161", "\u203a", "\u0153", "\u009d", "\u017e", "\u0178",
+      ],
+      null,
+    ),
+  );
 
   function normalizeEncoding(enc) {
     if (enc === undefined || enc === null) return "utf8";
@@ -11,7 +35,7 @@
     if (s === "hex") return "hex";
     if (s === "latin1" || s === "binary") return "latin1";
     if (s === "ascii") return "ascii";
-    throw new NativeTypeError(`Unknown Buffer encoding: ${enc}`);
+    throw new NativeTypeError(`Unknown Buffer encoding: ${s}`);
   }
 
   function utf8EncodeBytes(str) {
@@ -75,7 +99,7 @@
   }
 
   function utf8DecodeBytes(u8) {
-    const len = u8.length;
+    const len = u8Len(u8);
     const chunks = newArr();
     let s = "";
     let i = 0;
@@ -134,6 +158,23 @@
     return apply(arrJoin, chunks, [""]);
   }
 
+  function windows1252DecodeBytes(u8) {
+    const len = u8Len(u8);
+    const chunks = newArr();
+    let s = "";
+    for (let i = 0; i < len; i++) {
+      const b = u8[i];
+      s += b >= 0x80 && b <= 0x9f ? CP1252_80_9F_CHARS[b - 0x80] : LATIN1_CHAR[b];
+      if (s.length >= B64_CHUNK_CHARS) {
+        pushNull(chunks, s);
+        s = "";
+      }
+    }
+    if (chunks.length === 0) return s;
+    if (s.length > 0) pushNull(chunks, s);
+    return apply(arrJoin, chunks, [""]);
+  }
+
   function hexVal(code) {
     if (code >= 48 && code <= 57) return code - 48;
     if (code >= 65 && code <= 70) return code - 55;
@@ -168,7 +209,6 @@
       for (let i = 0; i < n; i++) trimmed[i] = out[i];
       return trimmed;
     }
-    // base64 / base64url
     let norm = str;
     if (enc === "base64url") {
       norm = "";
@@ -178,7 +218,7 @@
       }
       while (norm.length % 4 !== 0) norm += "=";
     }
-    const bin = atob(norm);
+    const bin = apply(nativeAtob, null, [norm]);
     const out = new NativeUint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) {
       out[i] = apply(strCharCodeAt, bin, [i]);
@@ -189,10 +229,11 @@
   function bytesToString(u8, encoding) {
     const enc = normalizeEncoding(encoding);
     if (enc === "utf8") return utf8DecodeBytes(u8);
+    const len = u8Len(u8);
     if (enc === "hex") {
       const chunks = newArr();
       let s = "";
-      for (let i = 0; i < u8.length; i++) {
+      for (let i = 0; i < len; i++) {
         const b = u8[i];
         s += HEX_CHARS[b >> 4] + HEX_CHARS[b & 0x0f];
         if (s.length >= B64_CHUNK_CHARS) {
@@ -207,7 +248,7 @@
     if (enc === "latin1" || enc === "ascii") {
       const chunks = newArr();
       let s = "";
-      for (let i = 0; i < u8.length; i++) {
+      for (let i = 0; i < len; i++) {
         s += LATIN1_CHAR[u8[i] & (enc === "ascii" ? 0x7f : 0xff)];
         if (s.length >= B64_CHUNK_CHARS) {
           pushNull(chunks, s);
@@ -218,10 +259,9 @@
       if (s.length > 0) pushNull(chunks, s);
       return apply(arrJoin, chunks, [""]);
     }
-    // base64 / base64url
     const chunks = newArr();
     let bin = "";
-    for (let i = 0; i < u8.length; i++) {
+    for (let i = 0; i < len; i++) {
       bin += LATIN1_CHAR[u8[i]];
       if (bin.length >= B64_CHUNK_CHARS) {
         pushNull(chunks, bin);
@@ -229,7 +269,7 @@
       }
     }
     const joined = chunks.length === 0 ? bin : (bin.length > 0 && pushNull(chunks, bin), apply(arrJoin, chunks, [""]));
-    const b64 = btoa(joined);
+    const b64 = apply(nativeBtoa, null, [joined]);
     if (enc === "base64") return b64;
     let url = "";
     for (let i = 0; i < b64.length; i++) {
@@ -238,20 +278,6 @@
       url += ch === "+" ? "-" : ch === "/" ? "_" : ch;
     }
     return url;
-  }
-
-  const BUFFER_TAG = Symbol("reach.Buffer");
-  function wrapBuffer(u8) {
-    defineProperty(u8, BUFFER_TAG, { value: true, writable: false, enumerable: false, configurable: false });
-    defineProperty(u8, "toString", {
-      value: function toString(encoding) {
-        return bytesToString(this, encoding);
-      },
-      writable: false,
-      enumerable: false,
-      configurable: false,
-    });
-    return u8;
   }
 
   function readViewInfo(view) {
@@ -269,117 +295,210 @@
     };
   }
 
-  const BufferShim = freeze(
-    setPrototypeOf(
-      {
-        from(input, encodingOrOffset, length) {
-          if (typeof input === "string") {
-            return wrapBuffer(bytesFromString(input, encodingOrOffset));
-          }
-          if (isNativeArrayBuffer(input)) {
-            const abLen = apply(arrayBufferByteLengthGetter, input, []);
-            const off = typeof encodingOrOffset === "number" ? encodingOrOffset : 0;
-            const len = typeof length === "number" ? length : abLen - off;
-            if (len < 0 || len > MAX_BUFFER_BYTES) throw new NativeRangeError("Buffer exceeds 64 MiB limit");
-            return wrapBuffer(new NativeUint8Array(input, off, len));
-          }
-          if (NativeArrayBufferIsView(input)) {
-            const info = readViewInfo(input);
-            if (info.byteLength > MAX_BUFFER_BYTES) throw new NativeRangeError("Buffer exceeds 64 MiB limit");
-            const view = new NativeUint8Array(info.buffer, info.byteOffset, info.byteLength);
-            const copy = new NativeUint8Array(view.length);
-            for (let i = 0; i < view.length; i++) copy[i] = view[i];
-            return wrapBuffer(copy);
-          }
-          if (isArray(input)) {
-            if (input.length > MAX_BUFFER_BYTES) throw new NativeRangeError("Buffer exceeds 64 MiB limit");
-            const out = new NativeUint8Array(input.length);
-            for (let i = 0; i < input.length; i++) out[i] = NativeNumber(input[i]) & 0xff;
-            return wrapBuffer(out);
-          }
-          throw new NativeTypeError("Buffer.from expects a string, Array, ArrayBuffer, or TypedArray");
-        },
-        alloc(size, fill, encoding) {
-          if (typeof size !== "number") {
-            throw new NativeTypeError("Buffer.alloc size must be a number");
-          }
-          if (!numberIsFinite(size) || !numberIsInteger(size) || size < 0 || size > MAX_BUFFER_BYTES) {
-            throw new NativeRangeError("Buffer.alloc size must be an integer between 0 and 64 MiB");
-          }
-          const out = new NativeUint8Array(size);
-          if (fill !== undefined && size > 0) {
-            if (typeof fill === "number") {
-              const b = fill & 0xff;
-              for (let i = 0; i < size; i++) out[i] = b;
-            } else if (typeof fill === "string") {
-              const pat = bytesFromString(fill, encoding);
-              if (pat.length > 0) {
-                for (let i = 0; i < size; i++) out[i] = pat[i % pat.length];
-              }
-            } else if (NativeArrayBufferIsView(fill)) {
-              const info = readViewInfo(fill);
-              const pat = new NativeUint8Array(info.buffer, info.byteOffset, info.byteLength);
-              if (pat.length > 0) {
-                for (let i = 0; i < size; i++) out[i] = pat[i % pat.length];
-              }
-            }
-          }
+  // BUG-10: Frozen BufferProto inheriting from NativeUint8Array.prototype + NativeWeakSet brand check.
+  const BUFFER_INSTANCES = new NativeWeakSet();
+
+  function isRealBuffer(obj) {
+    return obj !== null && typeof obj === "object" && apply(weakSetHas, BUFFER_INSTANCES, [obj]);
+  }
+
+  function assertRealBuffer(self, method) {
+    if (!isRealBuffer(self)) {
+      throw new NativeTypeError(`Buffer.prototype.${method} called on incompatible receiver`);
+    }
+    return {
+      buffer: apply(typedArrayBufferGetter, self, []),
+      byteOffset: apply(typedArrayByteOffsetGetter, self, []),
+      byteLength: apply(typedArrayByteLengthGetter, self, []),
+    };
+  }
+
+  function clampRelativeOffset(idx, len, defaultVal) {
+    if (idx === undefined) return defaultVal;
+    const n = NativeNumber(idx);
+    if (n !== n || n === 0) return 0;
+    if (n === Infinity) return len;
+    if (n === -Infinity) return 0;
+    const trunc = n < 0 ? -mathFloor(-n) : mathFloor(n);
+    const rel = trunc < 0 ? len + trunc : trunc;
+    return rel < 0 ? 0 : rel > len ? len : rel;
+  }
+
+  function clampToStringOffset(idx, len, defaultVal) {
+    if (idx === undefined) return defaultVal;
+    const n = NativeNumber(idx);
+    if (n !== n || n <= 0) return 0;
+    if (n >= len) return len;
+    return mathFloor(n);
+  }
+
+  const BufferProto = objectCreate(NativeUint8Array.prototype);
+
+  function wrapBuffer(u8) {
+    setPrototypeOf(u8, BufferProto);
+    apply(weakSetAdd, BUFFER_INSTANCES, [u8]);
+    return u8;
+  }
+
+  function bufferSubView(self, method, start, end) {
+    const info = assertRealBuffer(self, method);
+    const s = clampRelativeOffset(start, info.byteLength, 0);
+    const e = clampRelativeOffset(end, info.byteLength, info.byteLength);
+    const viewLen = e > s ? e - s : 0;
+    return wrapBuffer(new NativeUint8Array(info.buffer, info.byteOffset + s, viewLen));
+  }
+
+  defineProperty(BufferProto, "toString", {
+    value: function toString(encoding, start, end) {
+      const info = assertRealBuffer(this, "toString");
+      const s = clampToStringOffset(start, info.byteLength, 0);
+      const e = clampToStringOffset(end, info.byteLength, info.byteLength);
+      if (e <= s) return "";
+      const view = new NativeUint8Array(info.buffer, info.byteOffset + s, e - s);
+      return bytesToString(view, encoding);
+    },
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
+  defineProperty(BufferProto, "subarray", {
+    value: function subarray(start, end) {
+      return bufferSubView(this, "subarray", start, end);
+    },
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
+  defineProperty(BufferProto, "slice", {
+    value: function slice(start, end) {
+      return bufferSubView(this, "slice", start, end);
+    },
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
+
+  const BufferShim = setPrototypeOf(
+    {
+      prototype: BufferProto,
+      from(input, encodingOrOffset, length) {
+        if (typeof input === "string") {
+          return wrapBuffer(bytesFromString(input, encodingOrOffset));
+        }
+        if (isNativeArrayBuffer(input)) {
+          const abLen = apply(arrayBufferByteLengthGetter, input, []);
+          const off = typeof encodingOrOffset === "number" ? encodingOrOffset : 0;
+          const len = typeof length === "number" ? length : abLen - off;
+          if (len < 0 || len > MAX_BUFFER_BYTES) throw new NativeRangeError("Buffer exceeds 64 MiB limit");
+          return wrapBuffer(new NativeUint8Array(input, off, len));
+        }
+        if (NativeArrayBufferIsView(input)) {
+          const info = readViewInfo(input);
+          if (info.byteLength > MAX_BUFFER_BYTES) throw new NativeRangeError("Buffer exceeds 64 MiB limit");
+          const view = new NativeUint8Array(info.buffer, info.byteOffset, info.byteLength);
+          const copy = new NativeUint8Array(info.byteLength);
+          for (let i = 0; i < info.byteLength; i++) copy[i] = view[i];
+          return wrapBuffer(copy);
+        }
+        if (isArray(input)) {
+          const arrLen = input.length;
+          if (arrLen > MAX_BUFFER_BYTES) throw new NativeRangeError("Buffer exceeds 64 MiB limit");
+          const out = new NativeUint8Array(arrLen);
+          for (let i = 0; i < arrLen; i++) out[i] = NativeNumber(own(input, i)) & 0xff;
           return wrapBuffer(out);
-        },
-        allocUnsafe(size) {
-          if (typeof size !== "number") {
-            throw new NativeTypeError("Buffer.allocUnsafe size must be a number");
-          }
-          if (!numberIsFinite(size) || !numberIsInteger(size) || size < 0 || size > MAX_BUFFER_BYTES) {
-            throw new NativeRangeError("Buffer.allocUnsafe size must be an integer between 0 and 64 MiB");
-          }
-          // Always zero-initialized in the sandbox to prevent cross-allocation memory disclosure.
-          return wrapBuffer(new NativeUint8Array(size));
-        },
-        isBuffer(obj) {
-          return obj !== null && typeof obj === "object" && own(obj, BUFFER_TAG) === true;
-        },
-        byteLength(input, encoding) {
-          if (typeof input === "string") return bytesFromString(input, encoding).byteLength;
-          if (NativeArrayBufferIsView(input)) return readViewInfo(input).byteLength;
-          if (isNativeArrayBuffer(input)) return apply(arrayBufferByteLengthGetter, input, []);
-          throw new NativeTypeError("Buffer.byteLength expects a string or ArrayBufferView");
-        },
-        concat(list, totalLength) {
-          if (!isArray(list)) throw new NativeTypeError("Buffer.concat expects an array of buffers");
-          const infos = newArr();
-          let total = 0;
-          for (let i = 0; i < list.length; i++) {
-            const item = list[i];
-            if (!NativeArrayBufferIsView(item)) throw new NativeTypeError("Buffer.concat elements must be Uint8Array/Buffer");
-            const info = readViewInfo(item);
-            pushNull(infos, info);
-            total += info.byteLength;
-            if (total > MAX_BUFFER_BYTES) throw new NativeRangeError("Buffer exceeds 64 MiB limit");
-          }
-          let finalLen = total;
-          if (totalLength !== undefined) {
-            if (typeof totalLength !== "number" || !numberIsFinite(totalLength) || !numberIsInteger(totalLength) || totalLength < 0 || totalLength > MAX_BUFFER_BYTES) {
-              throw new NativeRangeError("Invalid totalLength");
-            }
-            finalLen = totalLength;
-          }
-          const out = new NativeUint8Array(finalLen);
-          let pos = 0;
-          for (let i = 0; i < infos.length && pos < finalLen; i++) {
-            const info = infos[i];
-            const src = new NativeUint8Array(info.buffer, info.byteOffset, info.byteLength);
-            const rem = finalLen - pos;
-            const take = src.length < rem ? src.length : rem;
-            for (let j = 0; j < take; j++) out[pos + j] = src[j];
-            pos += take;
-          }
-          return wrapBuffer(out);
-        },
+        }
+        throw new NativeTypeError("Buffer.from expects a string, Array, ArrayBuffer, or TypedArray");
       },
-      null,
-    ),
+      alloc(size, fill, encoding) {
+        if (typeof size !== "number") {
+          throw new NativeTypeError("Buffer.alloc size must be a number");
+        }
+        if (!numberIsFinite(size) || !numberIsInteger(size) || size < 0 || size > MAX_BUFFER_BYTES) {
+          throw new NativeRangeError("Buffer.alloc size must be an integer between 0 and 64 MiB");
+        }
+        const out = new NativeUint8Array(size);
+        if (fill !== undefined && size > 0) {
+          if (typeof fill === "number") {
+            const b = fill & 0xff;
+            for (let i = 0; i < size; i++) out[i] = b;
+          } else if (typeof fill === "string") {
+            const pat = bytesFromString(fill, encoding);
+            const patLen = u8Len(pat);
+            if (patLen > 0) {
+              for (let i = 0; i < size; i++) out[i] = pat[i % patLen];
+            }
+          } else if (NativeArrayBufferIsView(fill)) {
+            const info = readViewInfo(fill);
+            const pat = new NativeUint8Array(info.buffer, info.byteOffset, info.byteLength);
+            if (info.byteLength > 0) {
+              for (let i = 0; i < size; i++) out[i] = pat[i % info.byteLength];
+            }
+          }
+        }
+        return wrapBuffer(out);
+      },
+      allocUnsafe(size) {
+        if (typeof size !== "number") {
+          throw new NativeTypeError("Buffer.allocUnsafe size must be a number");
+        }
+        if (!numberIsFinite(size) || !numberIsInteger(size) || size < 0 || size > MAX_BUFFER_BYTES) {
+          throw new NativeRangeError("Buffer.allocUnsafe size must be an integer between 0 and 64 MiB");
+        }
+        // Always zero-initialized in the sandbox to prevent cross-allocation memory disclosure.
+        return wrapBuffer(new NativeUint8Array(size));
+      },
+      isBuffer(obj) {
+        return isRealBuffer(obj);
+      },
+      byteLength(input, encoding) {
+        if (typeof input === "string") return u8Len(bytesFromString(input, encoding));
+        if (NativeArrayBufferIsView(input)) return readViewInfo(input).byteLength;
+        if (isNativeArrayBuffer(input)) return apply(arrayBufferByteLengthGetter, input, []);
+        throw new NativeTypeError("Buffer.byteLength expects a string or ArrayBufferView");
+      },
+      concat(list, totalLength) {
+        if (!isArray(list)) throw new NativeTypeError("Buffer.concat expects an array of buffers");
+        const infos = newArr();
+        let total = 0;
+        const listLen = list.length;
+        for (let i = 0; i < listLen; i++) {
+          const item = own(list, i);
+          if (!NativeArrayBufferIsView(item)) throw new NativeTypeError("Buffer.concat elements must be Uint8Array/Buffer");
+          const info = readViewInfo(item);
+          pushNull(infos, info);
+          total += info.byteLength;
+          if (total > MAX_BUFFER_BYTES) throw new NativeRangeError("Buffer exceeds 64 MiB limit");
+        }
+        let finalLen = total;
+        if (totalLength !== undefined) {
+          if (typeof totalLength !== "number" || !numberIsFinite(totalLength) || !numberIsInteger(totalLength) || totalLength < 0 || totalLength > MAX_BUFFER_BYTES) {
+            throw new NativeRangeError("Invalid totalLength");
+          }
+          finalLen = totalLength;
+        }
+        const out = new NativeUint8Array(finalLen);
+        let pos = 0;
+        for (let i = 0; i < infos.length && pos < finalLen; i++) {
+          const info = own(infos, i);
+          const src = new NativeUint8Array(info.buffer, info.byteOffset, info.byteLength);
+          const rem = finalLen - pos;
+          const take = info.byteLength < rem ? info.byteLength : rem;
+          for (let j = 0; j < take; j++) out[pos + j] = src[j];
+          pos += take;
+        }
+        return wrapBuffer(out);
+      },
+    },
+    null,
   );
+  defineProperty(BufferProto, "constructor", {
+    value: BufferShim,
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
+  freeze(BufferProto);
+  freeze(BufferShim);
   defineLocked(globalThis, "Buffer", BufferShim);
 
   function TextEncoder() {
@@ -399,8 +518,27 @@
     if (label === undefined) return "utf-8";
     const s = apply(strToLowerCase, apply(strTrim, NativeString(label), []), []);
     if (s === "utf-8" || s === "utf8" || s === "unicode-1-1-utf-8") return "utf-8";
-    if (s === "latin1" || s === "iso-8859-1" || s === "iso8859-1" || s === "windows-1252") return "latin1";
-    if (s === "ascii" || s === "us-ascii") return "ascii";
+    if (
+      s === "ansi_x3.4-1968" ||
+      s === "ascii" ||
+      s === "cp1252" ||
+      s === "cp819" ||
+      s === "csisolatin1" ||
+      s === "ibm819" ||
+      s === "iso-8859-1" ||
+      s === "iso-ir-100" ||
+      s === "iso8859-1" ||
+      s === "iso88591" ||
+      s === "iso_8859-1" ||
+      s === "iso_8859-1:1987" ||
+      s === "l1" ||
+      s === "latin1" ||
+      s === "us-ascii" ||
+      s === "windows-1252" ||
+      s === "x-cp1252"
+    ) {
+      return "windows-1252";
+    }
     throw new NativeRangeError(`Unsupported TextDecoder encoding: ${s}`);
   }
   const TEXT_DECODER_ENC = new NativeWeakMap();
@@ -431,7 +569,7 @@
       throw new NativeTypeError("TextDecoder.decode expects an ArrayBuffer or ArrayBufferView");
     }
     if (enc === "utf-8") return utf8DecodeBytes(u8);
-    return bytesToString(u8, enc);
+    return windows1252DecodeBytes(u8);
   });
   freeze(TextDecoder.prototype);
   freeze(TextDecoder);
