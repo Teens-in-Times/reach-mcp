@@ -301,43 +301,53 @@ fn plan_edit_non_utf8_preserves_utf16_bom_and_cp1252_and_fails_closed_on_unmappa
     }
     assert_eq!(std::fs::read(&utf16_path).unwrap(), expected_utf16_bytes);
 
-    // 2. Windows-1252 (`CP1252`) lossless edit + fail-closed rejection on unmappable emoji
-    let cp1252_path = dir.path().join("price_cp1252.txt");
-    let orig_cp1252 = b"Item: \x93caf\xe9\x94 \x97 \x8012\r\n";
-    std::fs::write(&cp1252_path, orig_cp1252).unwrap();
-    let sha_cp1252 = crate::files::hash(orig_cp1252);
-
-    let bad_unmappable: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
-        "path": "price_cp1252.txt",
-        "old_string": "€12",
-        "new_string": "€15 🚀",
-        "expected_sha256": sha_cp1252
-    }))
-    .unwrap();
-    let err = super::plan_edit(dir.path(), &bad_unmappable, &policy)
-        .err()
-        .expect("unmappable char in CP1252 must fail closed");
-    assert_eq!(err.code, Code::UnsupportedEncoding);
-    assert!(
-        !err.message.contains("café") && !err.recovery.contains("café"),
-        "error must be content-free: {err:?}"
+    // 2. Windows-1252 (`CP1252`) lossless edit + fail-closed rejection on unmappable emoji.
+    // Bind explicit CP1252 policy on this thread so non-Western Windows hosts (e.g. zh-CN CP936)
+    // exercise the exact Windows-1252 path without mutating process-wide env vars.
+    let cp1252_policy = crate::util::encoding::FallbackEncodingPolicy::Explicit(
+        crate::util::encoding::SourceEncoding::Codepage(
+            crate::util::encoding::CodePageId::WINDOWS_1252,
+        ),
     );
-    assert_eq!(std::fs::read(&cp1252_path).unwrap(), orig_cp1252);
+    crate::util::encoding::with_test_fallback_encoding_policy(cp1252_policy, || {
+        let cp1252_path = dir.path().join("price_cp1252.txt");
+        let orig_cp1252 = b"Item: \x93caf\xe9\x94 \x97 \x8012\r\n";
+        std::fs::write(&cp1252_path, orig_cp1252).unwrap();
+        let sha_cp1252 = crate::files::hash(orig_cp1252);
 
-    let ok_cp1252: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
-        "path": "price_cp1252.txt",
-        "old_string": "€12",
-        "new_string": "€25",
-        "expected_sha256": sha_cp1252
-    }))
-    .unwrap();
-    let planned_cp = super::plan_edit(dir.path(), &ok_cp1252, &policy).unwrap();
-    let receipt_cp = crate::changes::execute(&planned_cp, false).unwrap();
-    assert!(receipt_cp.success);
-    assert_eq!(
-        std::fs::read(&cp1252_path).unwrap(),
-        b"Item: \x93caf\xe9\x94 \x97 \x8025\r\n"
-    );
+        let bad_unmappable: crate::operation::EditArgs =
+            serde_json::from_value(serde_json::json!({
+                "path": "price_cp1252.txt",
+                "old_string": "€12",
+                "new_string": "€15 🚀",
+                "expected_sha256": sha_cp1252
+            }))
+            .unwrap();
+        let err = super::plan_edit(dir.path(), &bad_unmappable, &policy)
+            .err()
+            .expect("unmappable char in CP1252 must fail closed");
+        assert_eq!(err.code, Code::UnsupportedEncoding);
+        assert!(
+            !err.message.contains("café") && !err.recovery.contains("café"),
+            "error must be content-free: {err:?}"
+        );
+        assert_eq!(std::fs::read(&cp1252_path).unwrap(), orig_cp1252);
+
+        let ok_cp1252: crate::operation::EditArgs = serde_json::from_value(serde_json::json!({
+            "path": "price_cp1252.txt",
+            "old_string": "€12",
+            "new_string": "€25",
+            "expected_sha256": sha_cp1252
+        }))
+        .unwrap();
+        let planned_cp = super::plan_edit(dir.path(), &ok_cp1252, &policy).unwrap();
+        let receipt_cp = crate::changes::execute(&planned_cp, false).unwrap();
+        assert!(receipt_cp.success);
+        assert_eq!(
+            std::fs::read(&cp1252_path).unwrap(),
+            b"Item: \x93caf\xe9\x94 \x97 \x8025\r\n"
+        );
+    });
 
     // 3. Corrupted mixed UTF-8 + undefined byte must fail closed without leaking file contents
     let corrupt_path = dir.path().join("secret_corrupt.txt");

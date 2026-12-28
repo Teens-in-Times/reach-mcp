@@ -170,7 +170,33 @@ pub fn parse_fallback_encoding_policy(raw: Option<&str>) -> FallbackEncodingPoli
     FallbackEncodingPolicy::Disabled
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_FALLBACK_OVERRIDE: std::cell::Cell<Option<FallbackEncodingPolicy>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_fallback_encoding_policy<R>(
+    policy: FallbackEncodingPolicy,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Reset(Option<FallbackEncodingPolicy>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_FALLBACK_OVERRIDE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_FALLBACK_OVERRIDE.with(|c| c.replace(Some(policy)));
+    let _guard = Reset(prev);
+    f()
+}
+
 pub fn current_fallback_encoding_policy() -> FallbackEncodingPolicy {
+    #[cfg(test)]
+    if let Some(override_policy) = TEST_FALLBACK_OVERRIDE.with(|c| c.get()) {
+        return override_policy;
+    }
     let val = std::env::var("REACH_FALLBACK_ENCODING").ok();
     parse_fallback_encoding_policy(val.as_deref())
 }
