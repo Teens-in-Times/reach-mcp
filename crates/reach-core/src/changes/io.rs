@@ -386,6 +386,77 @@ pub(super) fn is_hard_link_unsupported(e: &std::io::Error) -> bool {
     }
 }
 
+// Adapted in part from QwinkleTee/fastsh (https://github.com/QwinkleTee/fastsh),
+// Copyright (c) 2026 fastsh contributors, licensed under MIT.
+
+/// Exponential backoff schedule (in milliseconds, max 335 ms total) for transient
+/// Win32 sharing/lock violations when opening exclusive handles or renaming files.
+#[cfg(any(windows, test))]
+pub(super) const WIN_LOCK_BACKOFF_MS: [u64; 5] = [10, 25, 50, 100, 150];
+
+/// Return `true` when a Win32 OS error represents a transient sharing or lock violation
+/// that may clear after a short backoff:
+/// - `32` (`ERROR_SHARING_VIOLATION`) and `33` (`ERROR_LOCK_VIOLATION`): always retry.
+/// - `5` (`ERROR_ACCESS_DENIED`): retry only when the target is NOT `FILE_ATTRIBUTE_READONLY`.
+/// - All other codes (and `None`): never retry.
+#[cfg(any(windows, test))]
+pub(super) fn should_retry_win_lock_error(raw_os_error: Option<i32>, is_readonly: bool) -> bool {
+    match raw_os_error {
+        Some(32 | 33) => true,
+        Some(5) => !is_readonly,
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn is_readonly_attr(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_READONLY, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+    };
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    // When attributes cannot be queried (INVALID_FILE_ATTRIBUTES, e.g. due to a transient
+    // lock or sharing race), we cannot confirm FILE_ATTRIBUTE_READONLY, so return `false`
+    // and let the caller's bounded backoff handle ERROR_ACCESS_DENIED safely.
+    attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY) != 0
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn retry_win_lock<T, F, R, S>(
+    mut op: F,
+    mut is_readonly: R,
+    mut sleep_fn: S,
+) -> std::io::Result<T>
+where
+    F: FnMut() -> std::io::Result<T>,
+    R: FnMut() -> bool,
+    S: FnMut(std::time::Duration),
+{
+    let mut backoff = WIN_LOCK_BACKOFF_MS.iter().copied();
+    loop {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                let code = e.raw_os_error();
+                let readonly = if code == Some(5) {
+                    is_readonly()
+                } else {
+                    false
+                };
+                if should_retry_win_lock_error(code, readonly)
+                    && let Some(delay_ms) = backoff.next()
+                {
+                    sleep_fn(std::time::Duration::from_millis(delay_ms));
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+    }
+}
+
 /// Replace an existing target file crash-atomically from a sibling temp file.
 /// On Windows, `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` performs an atomic NTFS rename (~0.36 ms vs
 /// ~4.64 ms for `ReplaceFileW`).
@@ -408,12 +479,18 @@ pub(crate) fn atomic_replace_existing(
     } else {
         MOVEFILE_REPLACE_EXISTING
     };
-    let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), flags) };
-    if ok == 0 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    retry_win_lock(
+        || {
+            let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), flags) };
+            if ok == 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        },
+        || is_readonly_attr(target),
+        std::thread::sleep,
+    )
 }
 
 #[cfg(unix)]
@@ -486,5 +563,151 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         let err_no_follow = open_regular_read(&fifo, true).unwrap_err();
         assert_eq!(err_no_follow.kind(), std::io::ErrorKind::InvalidInput);
+    }
+}
+
+#[cfg(test)]
+mod win_lock_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn backoff_schedule_matches_spec() {
+        assert_eq!(WIN_LOCK_BACKOFF_MS, [10, 25, 50, 100, 150]);
+        assert_eq!(WIN_LOCK_BACKOFF_MS.iter().sum::<u64>(), 335);
+    }
+
+    #[test]
+    fn should_retry_classifies_win32_error_codes() {
+        assert!(should_retry_win_lock_error(Some(32), false));
+        assert!(should_retry_win_lock_error(Some(32), true));
+        assert!(should_retry_win_lock_error(Some(33), false));
+        assert!(should_retry_win_lock_error(Some(33), true));
+        assert!(should_retry_win_lock_error(Some(5), false));
+        assert!(!should_retry_win_lock_error(Some(5), true));
+        assert!(!should_retry_win_lock_error(Some(2), false));
+        assert!(!should_retry_win_lock_error(Some(3), false));
+        assert!(!should_retry_win_lock_error(Some(183), false));
+        assert!(!should_retry_win_lock_error(None, false));
+    }
+
+    #[test]
+    fn retry_succeeds_after_sharing_and_lock_violations() {
+        let mut attempts = 0;
+        let mut sleeps = Vec::new();
+        let mut readonly_checked = false;
+        let res = retry_win_lock(
+            || {
+                attempts += 1;
+                match attempts {
+                    1 => Err(std::io::Error::from_raw_os_error(32)),
+                    2 => Err(std::io::Error::from_raw_os_error(33)),
+                    _ => Ok(42),
+                }
+            },
+            || {
+                readonly_checked = true;
+                false
+            },
+            |d| sleeps.push(d),
+        );
+        assert_eq!(res.unwrap(), 42);
+        assert_eq!(attempts, 3);
+        assert_eq!(
+            sleeps,
+            vec![Duration::from_millis(10), Duration::from_millis(25)]
+        );
+        assert!(!readonly_checked);
+    }
+
+    #[test]
+    fn retry_succeeds_for_non_readonly_access_denied() {
+        let mut attempts = 0;
+        let mut sleeps = Vec::new();
+        let mut readonly_checks = 0;
+        let res = retry_win_lock(
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(std::io::Error::from_raw_os_error(5))
+                } else {
+                    Ok("ok")
+                }
+            },
+            || {
+                readonly_checks += 1;
+                false
+            },
+            |d| sleeps.push(d),
+        );
+        assert_eq!(res.unwrap(), "ok");
+        assert_eq!(attempts, 2);
+        assert_eq!(readonly_checks, 1);
+        assert_eq!(sleeps, vec![Duration::from_millis(10)]);
+    }
+
+    #[test]
+    fn retry_fails_immediately_for_readonly_access_denied() {
+        let mut attempts = 0;
+        let mut sleeps = Vec::new();
+        let err = retry_win_lock(
+            || -> std::io::Result<()> {
+                attempts += 1;
+                Err(std::io::Error::from_raw_os_error(5))
+            },
+            || true,
+            |d| sleeps.push(d),
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(5));
+        assert_eq!(attempts, 1);
+        assert!(sleeps.is_empty());
+    }
+
+    #[test]
+    fn retry_exhausts_backoff_and_returns_conflict_source_error() {
+        let mut attempts = 0;
+        let mut sleeps = Vec::new();
+        let err = retry_win_lock(
+            || -> std::io::Result<()> {
+                attempts += 1;
+                Err(std::io::Error::from_raw_os_error(32))
+            },
+            || false,
+            |d| sleeps.push(d),
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(32));
+        assert_eq!(attempts, WIN_LOCK_BACKOFF_MS.len() + 1);
+        let expected: Vec<Duration> = WIN_LOCK_BACKOFF_MS
+            .iter()
+            .copied()
+            .map(Duration::from_millis)
+            .collect();
+        assert_eq!(sleeps, expected);
+        assert_eq!(exclusively_held().code, Code::Conflict);
+    }
+
+    #[test]
+    fn retry_fails_immediately_for_other_error_codes() {
+        let mut attempts = 0;
+        let mut sleeps = Vec::new();
+        let mut readonly_checked = false;
+        let err = retry_win_lock(
+            || -> std::io::Result<()> {
+                attempts += 1;
+                Err(std::io::Error::from_raw_os_error(2))
+            },
+            || {
+                readonly_checked = true;
+                false
+            },
+            |d| sleeps.push(d),
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(2));
+        assert_eq!(attempts, 1);
+        assert!(sleeps.is_empty());
+        assert!(!readonly_checked);
     }
 }

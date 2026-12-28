@@ -69,7 +69,17 @@ impl Locked {
         }
         // Declare before `file` so on error `file` drops (releasing OS locks) before removal.
         let mut create_guard: Option<TempPathGuard> = None;
-        let mut file = opts.open(&change.path).map_err(|e| {
+        // Adapted in part from QwinkleTee/fastsh (https://github.com/QwinkleTee/fastsh),
+        // Copyright (c) 2026 fastsh contributors, licensed under MIT.
+        #[cfg(windows)]
+        let open_res = retry_win_lock(
+            || opts.open(&change.path),
+            || is_readonly_attr(&change.path),
+            std::thread::sleep,
+        );
+        #[cfg(not(windows))]
+        let open_res = opts.open(&change.path);
+        let mut file = open_res.map_err(|e| {
             #[cfg(unix)]
             if is_eloop(&e)
                 || fs::symlink_metadata(&change.path).is_ok_and(|m| m.file_type().is_symlink())

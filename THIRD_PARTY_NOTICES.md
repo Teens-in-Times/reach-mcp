@@ -59,6 +59,50 @@ Apache-2.0 (see `NOTICE` and file headers):
 - `src/patch/hunk.rs`: safe 3-tier descending patch matching (exact ->
   trailing ASCII whitespace -> Unicode punctuation) pattern.
 
+## `QwinkleTee/fastsh` (MIT License)
+
+Reach also adapts patterns from `QwinkleTee/fastsh`
+(https://github.com/QwinkleTee/fastsh), Copyright (c) 2026 fastsh contributors,
+licensed under the MIT License:
+
+```
+MIT License
+
+Copyright (c) 2026 fastsh contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+Specifically, the following W1-C modules adapt patterns from `QwinkleTee/fastsh`:
+- `src/windows_pty/iocp.rs`: unified Windows IOCP + Job Object 150 ms orphan-pipe
+  drain grace and completion state-machine pattern.
+- `src/windows_pty/node_shim.rs`: safe npm/Node `.cmd` shim template matching for
+  direct `node.exe` execution.
+- `src/process/mod.rs`: cold PowerShell `[ScriptBlock]::Create(...)` bootstrap
+  (eliminating CLIXML stderr wrapping) and `cmd.exe` current-directory hijack guard.
+- `src/changes/{io.rs,locked.rs}`: bounded exponential backoff for transient Win32
+  sharing/lock violations (`os error 32/33`, and non-readonly `os error 5`).
+- `src/process/sh/compact.rs`: exact-read compaction bypass, zero-count/CJK error
+  signal guard, and linter warning preservation.
+- `src/engine/shell_hints.rs`: PowerShell <-> Bash dialect mismatch recovery hints
+  and rate-limited native-tool substitution hints.
+
 # Transport & Cryptography (`reach-connect` / `reach-relay`)
 
 The decoupled connector (`reach-connect`) and single-port blind-forwarding relay

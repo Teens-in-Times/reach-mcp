@@ -2,15 +2,18 @@
 //! resolution, piped execution, and redistributable ConPTY).
 #![cfg(windows)]
 mod conpty;
+mod iocp;
 mod job;
+mod node_shim;
 mod piped;
 
 pub use conpty::{capabilities, open_conpty_pair};
+pub(crate) use iocp::{AbortSignal, IocpStreamArgs, run_iocp_stream};
 pub(crate) use job::Job;
-pub(crate) use piped::spawn_piped_in_job_clean;
 pub(crate) use piped::{
-    CommandLine, PipedProcess, is_process_alive, set_inheritable, spawn_piped_in_job,
-    spawn_piped_in_job_extra, wait_process,
+    CommandLine, IocpPipedProcess, PipedProcess, is_process_alive, set_inheritable,
+    spawn_piped_in_job, spawn_piped_in_job_clean, spawn_piped_in_job_extra,
+    spawn_piped_in_job_iocp, wait_process,
 };
 pub use piped::{DetachedProcess, spawn_detached_with_stdio};
 

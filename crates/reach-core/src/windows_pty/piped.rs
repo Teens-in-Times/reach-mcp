@@ -96,8 +96,9 @@ fn encode_env_block(merged: std::collections::BTreeMap<String, (OsString, OsStri
     block
 }
 
-/// Cached UTF-16 Windows environment block with default `PYTHONUTF8=1` and `PYTHONIOENCODING=utf-8`
-/// injected on top of the current process environment (avoids rebuilding on every default Shell call).
+/// Cached UTF-16 Windows environment block with default `PYTHONUTF8=1`,
+/// `PYTHONIOENCODING=utf-8`, and `PYTHONUNBUFFERED=1` injected on top of the current process
+/// environment (avoids rebuilding on every default Shell call).
 static DEFAULT_UTF8_ENV_BLOCK: LazyLock<Vec<u16>> = LazyLock::new(|| {
     let mut merged: std::collections::BTreeMap<String, (OsString, OsString)> =
         std::collections::BTreeMap::new();
@@ -110,6 +111,9 @@ static DEFAULT_UTF8_ENV_BLOCK: LazyLock<Vec<u16>> = LazyLock::new(|| {
     merged
         .entry("PYTHONIOENCODING".into())
         .or_insert_with(|| (OsString::from("PYTHONIOENCODING"), OsString::from("utf-8")));
+    merged
+        .entry("PYTHONUNBUFFERED".into())
+        .or_insert_with(|| (OsString::from("PYTHONUNBUFFERED"), OsString::from("1")));
     encode_env_block(merged)
 });
 
@@ -145,6 +149,9 @@ impl EnvBlock {
                 merged.entry("PYTHONIOENCODING".into()).or_insert_with(|| {
                     (OsString::from("PYTHONIOENCODING"), OsString::from("utf-8"))
                 });
+                merged
+                    .entry("PYTHONUNBUFFERED".into())
+                    .or_insert_with(|| (OsString::from("PYTHONUNBUFFERED"), OsString::from("1")));
             }
         }
         for (k, v) in extra_env {
@@ -179,27 +186,47 @@ struct SpawnOptions<'a> {
     extra_handles: &'a [HANDLE],
 }
 
-fn build_piped_command_line(resolved: &Path, args: CommandLine<'_>) -> Result<(PathBuf, Vec<u16>)> {
+fn build_piped_command_line(
+    resolved: &Path,
+    args: CommandLine<'_>,
+    custom_path: Option<&OsStr>,
+) -> Result<(PathBuf, Vec<u16>)> {
     let (exe_path, mut command_line) = if is_batch_file(resolved) {
-        match args {
-            CommandLine::Args(items) => build_batch_command_line(resolved, items)?,
-            CommandLine::Raw(raw) => {
-                let w: Vec<u16> = OsStr::new(raw).encode_wide().collect();
-                ensure!(
-                    !w.iter()
-                        .any(|&c| c == 0 || c == b'\r' as u16 || c == b'\n' as u16),
-                    "NUL, CR, or LF in batch arguments"
-                );
-                let cmd_exe = resolve_system_cmd_exe()?;
-                let clean_batch = process_cwd(resolved);
-                let mut cl = Vec::new();
-                quote(cmd_exe.as_os_str(), &mut cl)?;
-                cl.extend(" /d /s /c \"".encode_utf16());
-                quote_bat_arg(clean_batch.as_os_str(), &mut cl, true)?;
-                cl.push(b' ' as u16);
-                cl.extend(w);
-                cl.push(b'"' as u16);
-                (cmd_exe, cl)
+        if let CommandLine::Args(items) = args
+            && let Some(shim) = super::node_shim::try_match_node_cmd_shim(resolved, custom_path)
+        {
+            let mut cl = Vec::new();
+            quote(shim.node_exe.as_os_str(), &mut cl)?;
+            for prefix in &shim.prefix_args {
+                cl.push(32);
+                quote(OsStr::new(prefix), &mut cl)?;
+            }
+            for a in items {
+                cl.push(32);
+                quote(OsStr::new(a), &mut cl)?;
+            }
+            (shim.node_exe, cl)
+        } else {
+            match args {
+                CommandLine::Args(items) => build_batch_command_line(resolved, items)?,
+                CommandLine::Raw(raw) => {
+                    let w: Vec<u16> = OsStr::new(raw).encode_wide().collect();
+                    ensure!(
+                        !w.iter()
+                            .any(|&c| c == 0 || c == b'\r' as u16 || c == b'\n' as u16),
+                        "NUL, CR, or LF in batch arguments"
+                    );
+                    let cmd_exe = resolve_system_cmd_exe()?;
+                    let clean_batch = process_cwd(resolved);
+                    let mut cl = Vec::new();
+                    quote(cmd_exe.as_os_str(), &mut cl)?;
+                    cl.extend(" /d /s /c \"".encode_utf16());
+                    quote_bat_arg(clean_batch.as_os_str(), &mut cl, true)?;
+                    cl.push(b' ' as u16);
+                    cl.extend(w);
+                    cl.push(b'"' as u16);
+                    (cmd_exe, cl)
+                }
             }
         }
     } else {
@@ -301,7 +328,69 @@ pub(crate) fn spawn_piped_in_job_clean(
     })
 }
 
+pub(crate) struct IocpPipedProcess {
+    pub(crate) process: OwnedHandle,
+    pub(crate) job: Arc<Job>,
+    pub(crate) pid: u32,
+    pub(crate) stdin: Option<File>,
+    pub(crate) stdout: OwnedHandle,
+    pub(crate) stderr: OwnedHandle,
+}
+
+/// Spawn a hidden child process attached to a kill-on-close Job Object with single-instance
+/// overlapped named pipes for stdout/stderr (for unified IOCP event-loop draining).
+pub(crate) fn spawn_piped_in_job_iocp(
+    program: &str,
+    args: CommandLine<'_>,
+    cwd: &Path,
+    extra_env: &std::collections::BTreeMap<String, String>,
+    keep_stdin: bool,
+    limits: &crate::types::ExecLimits,
+) -> Result<IocpPipedProcess> {
+    let opts = SpawnOptions {
+        program,
+        args,
+        cwd,
+        extra_env,
+        keep_stdin,
+        limits,
+        inherit_env: true,
+        inject_python_utf8: true,
+        detached: false,
+        extra_handles: &[],
+    };
+    let (stdout_read, stdout_write) = super::iocp::create_overlapped_pipe_pair()?;
+    let (stderr_read, stderr_write) = super::iocp::create_overlapped_pipe_pair()?;
+    let (process, job, pid, stdin) = spawn_with_stdio(opts, stdout_write, stderr_write)?;
+    Ok(IocpPipedProcess {
+        process,
+        job,
+        pid,
+        stdin,
+        stdout: stdout_read,
+        stderr: stderr_read,
+    })
+}
+
 fn spawn_piped_in_job_inner(opts: SpawnOptions<'_>) -> Result<PipedProcess> {
+    let (stdout_read, stdout_write) = pipe()?;
+    let (stderr_read, stderr_write) = pipe()?;
+    let (process, job, pid, stdin) = spawn_with_stdio(opts, stdout_write, stderr_write)?;
+    Ok(PipedProcess {
+        process,
+        job,
+        pid,
+        stdin,
+        stdout: stdout_read,
+        stderr: stderr_read,
+    })
+}
+
+fn spawn_with_stdio(
+    opts: SpawnOptions<'_>,
+    stdout_write: File,
+    stderr_write: File,
+) -> Result<(OwnedHandle, Arc<Job>, u32, Option<File>)> {
     // Match final child PATH semantics (BTreeMap iteration overwrites earlier case-variants).
     let custom_path = opts
         .extra_env
@@ -309,7 +398,7 @@ fn spawn_piped_in_job_inner(opts: SpawnOptions<'_>) -> Result<PipedProcess> {
         .rfind(|(k, _)| k.eq_ignore_ascii_case("PATH"))
         .map(|(_, v)| OsStr::new(v.as_str()));
     let resolved = resolve_executable(Path::new(opts.program), opts.cwd, custom_path)?;
-    let (exe_path, mut command_line) = build_piped_command_line(&resolved, opts.args)?;
+    let (exe_path, mut command_line) = build_piped_command_line(&resolved, opts.args, custom_path)?;
     let exe_wide = wide(exe_path.as_os_str())?;
     let clean_cwd = process_cwd(opts.cwd);
     let cwd_wide = wide(clean_cwd.as_os_str())?;
@@ -321,8 +410,6 @@ fn spawn_piped_in_job_inner(opts: SpawnOptions<'_>) -> Result<PipedProcess> {
     } else {
         (open_nul(GENERIC_READ)?, None)
     };
-    let (stdout_read, stdout_write) = pipe()?;
-    let (stderr_read, stderr_write) = pipe()?;
     set_inheritable(&stdin_child)?;
     set_inheritable(&stdout_write)?;
     set_inheritable(&stderr_write)?;
@@ -373,14 +460,7 @@ fn spawn_piped_in_job_inner(opts: SpawnOptions<'_>) -> Result<PipedProcess> {
     drop(stdout_write);
     drop(stderr_write);
     let process = unsafe { resume_or_terminate(info, &job)? };
-    Ok(PipedProcess {
-        process,
-        job,
-        pid: info.dwProcessId,
-        stdin: stdin_parent,
-        stdout: stdout_read,
-        stderr: stderr_read,
-    })
+    Ok((process, job, info.dwProcessId, stdin_parent))
 }
 
 pub struct DetachedProcess {

@@ -1,6 +1,6 @@
-//! Windows `sh` process execution with Job Object termination, CancelIoEx drain guard,
-//! and lock-decoupled blocking stream draining.
-use super::super::{PwshPool, spawn_windows_shell};
+//! Windows `sh` process execution with unified IOCP draining (150ms orphan-pipe cutoff),
+//! Job Object termination, and lock-decoupled `LiveTail` streaming.
+use super::super::{PwshPool, SpawnedWinShell, spawn_windows_shell_iocp};
 use super::{
     LiveTail, ShRequest, ShRunOutcome, StreamAccumulators, StreamBuf, abort_stdin_task,
     record_chunk, spawn_stdin_task,
@@ -96,54 +96,72 @@ fn drain_blocking(
     }
 }
 
-pub(crate) async fn run_sh(
-    req: ShRequest,
-    default_shell: ShellKind,
-    exec_limits: ExecLimits,
-    pwsh_pool: Arc<PwshPool>,
+async fn run_iocp(
+    spawned: crate::windows_pty::IocpPipedProcess,
+    _script_guard: super::super::TempScriptGuard,
+    initial_stdin: Option<String>,
+    timeout_s: u64,
     cancel: CancellationToken,
     live_tail: Option<Arc<LiveTail>>,
 ) -> Result<ShRunOutcome> {
-    let cwd = req.cwd;
-    let command = req.command;
-    let argv = req.argv;
-    let extra_env = req.env;
-    let initial_stdin = req.stdin;
-    let need_stdin = initial_stdin.is_some();
-    let effective_kind = req.shell.unwrap_or(default_shell);
+    let stdin_task = spawn_stdin_task(
+        initial_stdin,
+        spawned.stdin.map(crate::jobs::Stdin::from_std),
+    );
+    let accs = StreamAccumulators::new();
+    let out_acc = Arc::clone(&accs.stdout);
+    let err_acc = Arc::clone(&accs.stderr);
+    let last_ms = Arc::clone(&accs.last_output_ms);
+    let abort_signal = crate::windows_pty::AbortSignal::new()?;
+    let abort_for_cancel = abort_signal.clone();
+    let cancel_child = cancel.clone();
+    let cancel_watcher = tokio::spawn(async move {
+        cancel_child.cancelled().await;
+        abort_for_cancel.trigger();
+    });
 
-    let spawned = tokio::task::spawn_blocking(move || {
-        if let Some(argv) = argv {
-            anyhow::ensure!(!argv.is_empty(), "argv must not be empty");
-            let rest: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
-            crate::windows_pty::spawn_piped_in_job(
-                &argv[0],
-                crate::windows_pty::CommandLine::Args(&rest),
-                &cwd,
-                &extra_env,
-                need_stdin,
-                &exec_limits,
-            )
-        } else {
-            spawn_windows_shell(
-                command.as_deref().unwrap_or(""),
-                &cwd,
-                &extra_env,
-                need_stdin,
-                effective_kind,
-                &exec_limits,
-                Some(&pwsh_pool),
-            )
-        }
+    let outcome = tokio::task::spawn_blocking(move || {
+        crate::windows_pty::run_iocp_stream(
+            crate::windows_pty::IocpStreamArgs {
+                process: spawned.process,
+                job: spawned.job,
+                root_pid: spawned.pid,
+                stdout: spawned.stdout,
+                stderr: spawned.stderr,
+                abort_signal,
+                timeout: Duration::from_secs(timeout_s),
+            },
+            |bytes, is_stderr| {
+                let acc = if is_stderr { &err_acc } else { &out_acc };
+                record_chunk(live_tail.as_deref(), acc, &last_ms, bytes, is_stderr);
+            },
+        )
     })
     .await??;
 
+    cancel_watcher.abort();
+    let _ = cancel_watcher.await;
+    abort_stdin_task(stdin_task).await;
+
+    let mut result = accs.finish(outcome.exit_code, outcome.timed_out, outcome.cancelled);
+    if result.io_error.is_none() {
+        result.io_error = outcome.io_error;
+    }
+    Ok(result)
+}
+
+async fn run_warm_piped(
+    spawned: crate::windows_pty::PipedProcess,
+    initial_stdin: Option<String>,
+    timeout_s: u64,
+    cancel: CancellationToken,
+    live_tail: Option<Arc<LiveTail>>,
+) -> Result<ShRunOutcome> {
     let job = Arc::clone(&spawned.job);
     let stdin_task = spawn_stdin_task(
         initial_stdin,
         spawned.stdin.map(crate::jobs::Stdin::from_std),
     );
-
     let drain_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (out_slot, err_slot) = {
         use std::os::windows::io::AsRawHandle;
@@ -184,11 +202,9 @@ pub(crate) async fn run_sh(
             true,
         )
     });
-
     let process = spawned.process;
     let mut waiter =
         tokio::task::spawn_blocking(move || crate::windows_pty::wait_process(&process));
-
     const JOB_TERMINATE_GRACE: Duration = Duration::from_millis(400);
     let mut timed_out = false;
     let mut cancelled = false;
@@ -203,7 +219,7 @@ pub(crate) async fn run_sh(
             let _ = waiter.await;
             None
         }
-        _ = tokio::time::sleep(Duration::from_secs(req.timeout_s)) => {
+        _ = tokio::time::sleep(Duration::from_secs(timeout_s)) => {
             timed_out = true;
             let job_w = Arc::clone(&job);
             let _ = tokio::task::spawn_blocking(move || {
@@ -221,38 +237,79 @@ pub(crate) async fn run_sh(
         .await;
     }
     abort_stdin_task(stdin_task).await;
-
-    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(150);
     let (out_res, err_res) = tokio::join!(
         tokio::time::timeout_at(drain_deadline, &mut out_handle),
         tokio::time::timeout_at(drain_deadline, &mut err_handle),
     );
     if out_res.is_err() || err_res.is_err() {
         drain_stop.store(true, std::sync::atomic::Ordering::Release);
-        let mut out_pending = out_res.is_err();
-        let mut err_pending = err_res.is_err();
-        for _ in 0..3 {
-            if out_pending {
-                let slot = lock_or_recover(&out_slot);
-                if let Some(raw) = *slot {
-                    cancel_pipe_io(raw);
-                } else {
-                    out_pending = false;
-                }
+        for (pending, slot_ref) in [(out_res.is_err(), &out_slot), (err_res.is_err(), &err_slot)] {
+            if pending && let Some(raw) = *lock_or_recover(slot_ref) {
+                cancel_pipe_io(raw);
             }
-            if err_pending {
-                let slot = lock_or_recover(&err_slot);
-                if let Some(raw) = *slot {
-                    cancel_pipe_io(raw);
-                } else {
-                    err_pending = false;
-                }
-            }
-            if !out_pending && !err_pending {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
     Ok(accs.finish(exit_code, timed_out, cancelled))
+}
+
+pub(crate) async fn run_sh(
+    req: ShRequest,
+    default_shell: ShellKind,
+    exec_limits: ExecLimits,
+    pwsh_pool: Arc<PwshPool>,
+    cancel: CancellationToken,
+    live_tail: Option<Arc<LiveTail>>,
+) -> Result<ShRunOutcome> {
+    let cwd = req.cwd;
+    let command = req.command;
+    let argv = req.argv;
+    let extra_env = req.env;
+    let initial_stdin = req.stdin;
+    let need_stdin = initial_stdin.is_some();
+    let effective_kind = req.shell.unwrap_or(default_shell);
+
+    let spawned = tokio::task::spawn_blocking(move || {
+        if let Some(argv) = argv {
+            anyhow::ensure!(!argv.is_empty(), "argv must not be empty");
+            let rest: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
+            crate::windows_pty::spawn_piped_in_job_iocp(
+                &argv[0],
+                crate::windows_pty::CommandLine::Args(&rest),
+                &cwd,
+                &extra_env,
+                need_stdin,
+                &exec_limits,
+            )
+            .map(|p| SpawnedWinShell::Iocp(p, super::super::TempScriptGuard(None)))
+        } else {
+            spawn_windows_shell_iocp(
+                command.as_deref().unwrap_or(""),
+                &cwd,
+                &extra_env,
+                need_stdin,
+                effective_kind,
+                &exec_limits,
+                Some(&pwsh_pool),
+            )
+        }
+    })
+    .await??;
+
+    match spawned {
+        SpawnedWinShell::Iocp(proc, script_guard) => {
+            run_iocp(
+                proc,
+                script_guard,
+                initial_stdin,
+                req.timeout_s,
+                cancel,
+                live_tail,
+            )
+            .await
+        }
+        SpawnedWinShell::Warm(proc) => {
+            run_warm_piped(proc, initial_stdin, req.timeout_s, cancel, live_tail).await
+        }
+    }
 }

@@ -15,6 +15,9 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[path = "shell_hints.rs"]
+mod shell_hints;
+
 pub(crate) use super::shell_helpers::clean_piped_output;
 use super::shell_helpers::{
     SH_INLINE_STREAM_LIMIT, SH_JSON_INLINE_LIMIT, SH_QUIET_TAIL_LINES, combine_spill_streams,
@@ -241,10 +244,18 @@ impl Context<'_> {
             quiet_applied = true;
         }
         if !quiet_applied && compact_auto && !outcome.timed_out && !outcome.cancelled {
-            let comp_out =
-                crate::process::compact_shell_output(command_hint, &stdout, outcome.exit_code);
-            let comp_err =
-                crate::process::compact_shell_output(command_hint, &stderr, outcome.exit_code);
+            let comp_out = crate::process::compact_shell_stream(
+                command_hint,
+                &stdout,
+                outcome.exit_code,
+                false,
+            );
+            let comp_err = crate::process::compact_shell_stream(
+                command_hint,
+                &stderr,
+                outcome.exit_code,
+                true,
+            );
             let saved = comp_out.bytes_saved.saturating_add(comp_err.bytes_saved);
             if comp_out.compacted || comp_err.compacted {
                 let raw_spill = combine_spill_streams(&raw_stdout, &raw_stderr);
@@ -345,7 +356,19 @@ impl Context<'_> {
         cwd: &Path,
         streams: &FormattedStreams,
     ) -> (Option<String>, Vec<crate::context::ErrorSnippet>) {
-        if outcome.cancelled || !outcome.exit_code.is_some_and(|c| c != 0) {
+        if outcome.cancelled || outcome.timed_out {
+            return (None, Vec::new());
+        }
+        if outcome.exit_code == Some(0) {
+            if let Some(tip) = shell_hints::maybe_replaceable_hint(cmd_text) {
+                self.hand.audit.telemetry().record_shell_hint();
+                return (Some(tip), Vec::new());
+            }
+            return (None, Vec::new());
+        }
+        if !outcome.exit_code.is_some_and(|c| c != 0)
+            || shell_hints::is_non_error_exit_one(cmd_text, outcome.exit_code, &streams.stderr)
+        {
             return (None, Vec::new());
         }
         let mut hint = crate::context::diagnose_shell_error(
@@ -353,7 +376,15 @@ impl Context<'_> {
             cmd_text,
             outcome.exit_code,
             &streams.stderr,
-        );
+        )
+        .or_else(|| {
+            shell_hints::diagnose_dialect_misuse(
+                effective_shell,
+                cmd_text,
+                outcome.exit_code,
+                &streams.stderr,
+            )
+        });
         if hint.is_none() && is_port_in_use_error(&streams.stdout, &streams.stderr) {
             let active = self.hand.terminals.list_active_owned(&self.principal.id);
             hint = Some(if active.is_empty() {

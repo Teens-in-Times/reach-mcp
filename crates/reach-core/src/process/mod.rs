@@ -1,9 +1,9 @@
+// Adapted in part from QwinkleTee/fastsh (src/runner_win.rs), Copyright (c) 2026 fastsh contributors, licensed under MIT.
 mod pwsh_pool;
 mod sh;
-
 pub(crate) use pwsh_pool::PwshPool;
 pub use sh::{LiveTail, LiveTailSnapshot};
-pub(crate) use sh::{ShRequest, ShRunOutcome, compact::compact_shell_output, run_sh};
+pub(crate) use sh::{ShRequest, ShRunOutcome, compact::compact_shell_stream, run_sh};
 
 #[cfg(windows)]
 use crate::config::ShellKind;
@@ -119,6 +119,77 @@ fn encode_utf16le_base64(script: &str) -> String {
 }
 
 #[cfg(windows)]
+const PS_INLINE_MAX_BYTES: usize = 20_000;
+
+/// Cold PowerShell wrapper script preserving `$LASTEXITCODE` / `$?` exit semantics.
+#[cfg(any(windows, test))]
+pub(crate) fn build_cold_ps_script(command: &str) -> String {
+    format!(
+        "$ProgressPreference='SilentlyContinue'; $OutputEncoding=[System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding=$OutputEncoding; try {{ [Console]::InputEncoding=$OutputEncoding }} catch {{}}; $global:LASTEXITCODE=0\n{command}\nif (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}"
+    )
+}
+
+/// `-Command` bootstrap using UTF-8 Base64 + `[ScriptBlock]::Create` (no CLIXML).
+#[cfg(any(windows, test))]
+pub(crate) fn build_cold_ps_bootstrap_inline(script: &str) -> String {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(script.as_bytes());
+    format!(
+        "& ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}'))))"
+    )
+}
+
+/// `-Command` bootstrap reading and cleaning up a temp UTF-8 `.ps1` file (no CLIXML).
+#[cfg(any(windows, test))]
+pub(crate) fn build_cold_ps_bootstrap_file(path: &std::path::Path) -> String {
+    let p = path.to_string_lossy().replace('\'', "''");
+    format!(
+        "$__r=''; try {{ $__r=[IO.File]::ReadAllText('{p}',[Text.Encoding]::UTF8) }} finally {{ Remove-Item -LiteralPath '{p}' -Force -ErrorAction SilentlyContinue }}; & ([ScriptBlock]::Create($__r))"
+    )
+}
+
+/// Returns `true` when `NoDefaultCurrentDirectoryInExePath=1` should be injected for `cmd.exe`.
+#[cfg(any(windows, test))]
+pub(crate) fn should_inject_cmd_no_cwd(
+    extra_env: &BTreeMap<String, String>,
+    command: &str,
+    cwd: &std::path::Path,
+) -> bool {
+    let key = "NoDefaultCurrentDirectoryInExePath";
+    if extra_env.keys().any(|k| k.eq_ignore_ascii_case(key)) || std::env::var_os(key).is_some() {
+        return false;
+    }
+    let trimmed = command.trim_start();
+    let tok = if let Some(r) = trimmed.strip_prefix('"') {
+        r.split('"').next().unwrap_or("")
+    } else {
+        trimmed.split_whitespace().next().unwrap_or("")
+    }
+    .trim_start_matches('@');
+    if tok.is_empty() || tok.contains(['\\', '/', ':']) {
+        return true;
+    }
+    if cwd.join(tok).is_file() {
+        return false;
+    }
+    !["cmd", "bat", "exe", "com"]
+        .iter()
+        .any(|e| cwd.join(format!("{tok}.{e}")).is_file())
+}
+
+/// RAII fallback cleanup for oversized cold PS scripts (`> PS_INLINE_MAX_BYTES`).
+#[cfg(any(windows, test))]
+pub(crate) struct TempScriptGuard(pub(crate) Option<std::path::PathBuf>);
+#[cfg(any(windows, test))]
+impl Drop for TempScriptGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+#[cfg(windows)]
 fn resolve_program<'a>(
     path: Option<&'a std::path::Path>,
     fallback: &'a str,
@@ -127,8 +198,78 @@ fn resolve_program<'a>(
         .unwrap_or(std::borrow::Cow::Borrowed(fallback))
 }
 
-/// Spawn a Windows shell directly inside a kill-on-close Job Object (via CREATE_SUSPENDED
-/// + PROC_THREAD_ATTRIBUTE_JOB_LIST). Reused by both `sh` and piped `proc_open`.
+#[cfg(windows)]
+fn prepare_cold_ps_command(
+    command: &str,
+    keep_stdin: bool,
+) -> Result<(Vec<String>, Option<tempfile::NamedTempFile>)> {
+    let script = build_cold_ps_script(command);
+    let mut argv = vec!["-NoLogo".into(), "-NoProfile".into()];
+    if !keep_stdin {
+        argv.push("-NonInteractive".into());
+    }
+    argv.push("-Command".into());
+    if script.len() <= PS_INLINE_MAX_BYTES {
+        argv.push(build_cold_ps_bootstrap_inline(&script));
+        return Ok((argv, None));
+    }
+    use std::io::Write;
+    let mut tmp = tempfile::Builder::new()
+        .prefix("reach-ps-")
+        .suffix(".ps1")
+        .tempfile()?;
+    tmp.write_all(script.as_bytes())?;
+    tmp.flush()?;
+    argv.push(build_cold_ps_bootstrap_file(tmp.path()));
+    Ok((argv, Some(tmp)))
+}
+
+#[cfg(windows)]
+fn acquire_warm_pwsh(
+    resolved: ShellKind,
+    keep_stdin: bool,
+    pwsh_pool: Option<&PwshPool>,
+    cwd: &std::path::Path,
+    extra_env: &BTreeMap<String, String>,
+    command: &str,
+) -> Option<crate::windows_pty::PipedProcess> {
+    (resolved == ShellKind::Pwsh && !keep_stdin)
+        .then(|| pwsh_pool.and_then(|p| p.acquire(cwd, extra_env, command)))
+        .flatten()
+}
+
+#[cfg(windows)]
+fn spawn_prepared<T>(
+    prepared: PreparedShell,
+    extra_env: &BTreeMap<String, String>,
+    f: impl FnOnce(&str, crate::windows_pty::CommandLine<'_>, &BTreeMap<String, String>) -> Result<T>,
+) -> Result<(T, TempScriptGuard)> {
+    let env_ref = prepared.env_override.as_ref().unwrap_or(extra_env);
+    let res = match &prepared.args {
+        PreparedArgs::Args(a) => {
+            let refs: Vec<&str> = a.iter().map(String::as_str).collect();
+            f(
+                &prepared.program,
+                crate::windows_pty::CommandLine::Args(&refs),
+                env_ref,
+            )
+        }
+        PreparedArgs::Raw(r) => f(
+            &prepared.program,
+            crate::windows_pty::CommandLine::Raw(r),
+            env_ref,
+        ),
+    }?;
+    // On spawn failure, `prepared.tmp_guard` drops and deletes the temp script immediately.
+    // On success, release the file handle so PowerShell can read/delete it, and return a
+    // `TempScriptGuard` that removes it idempotently after the child exits.
+    let path = prepared
+        .tmp_guard
+        .and_then(|tmp| tmp.keep().ok().map(|(_, p)| p));
+    Ok((res, TempScriptGuard(path)))
+}
+
+/// Spawn a Windows shell directly inside a kill-on-close Job Object. Reused by piped `proc_open`.
 #[cfg(windows)]
 pub(crate) fn spawn_windows_shell(
     command: &str,
@@ -139,61 +280,103 @@ pub(crate) fn spawn_windows_shell(
     exec_limits: &crate::config::ExecLimits,
     pwsh_pool: Option<&PwshPool>,
 ) -> Result<crate::windows_pty::PipedProcess> {
-    use crate::windows_pty::{CommandLine, spawn_piped_in_job};
     let resolved = kind.resolve();
+    if let Some(warm) = acquire_warm_pwsh(resolved, keep_stdin, pwsh_pool, cwd, extra_env, command)
+    {
+        return Ok(warm);
+    }
+    let prepared = prepare_windows_shell(command, cwd, extra_env, keep_stdin, resolved)?;
+    let (proc, mut guard) = spawn_prepared(prepared, extra_env, |prog, cl, env| {
+        crate::windows_pty::spawn_piped_in_job(prog, cl, cwd, env, keep_stdin, exec_limits)
+    })?;
+    guard.0 = None; // `proc_open` outlives this call; PS `finally { Remove-Item }` cleans up.
+    Ok(proc)
+}
+
+/// Spawn a cold Windows shell with overlapped named pipes for unified IOCP `sh` draining.
+#[cfg(windows)]
+pub(crate) enum SpawnedWinShell {
+    Iocp(crate::windows_pty::IocpPipedProcess, TempScriptGuard),
+    Warm(crate::windows_pty::PipedProcess),
+}
+
+#[cfg(windows)]
+pub(crate) fn spawn_windows_shell_iocp(
+    command: &str,
+    cwd: &std::path::Path,
+    extra_env: &BTreeMap<String, String>,
+    keep_stdin: bool,
+    kind: ShellKind,
+    exec_limits: &crate::config::ExecLimits,
+    pwsh_pool: Option<&PwshPool>,
+) -> Result<SpawnedWinShell> {
+    let resolved = kind.resolve();
+    if let Some(warm) = acquire_warm_pwsh(resolved, keep_stdin, pwsh_pool, cwd, extra_env, command)
+    {
+        return Ok(SpawnedWinShell::Warm(warm));
+    }
+    let prepared = prepare_windows_shell(command, cwd, extra_env, keep_stdin, resolved)?;
+    spawn_prepared(prepared, extra_env, |prog, cl, env| {
+        crate::windows_pty::spawn_piped_in_job_iocp(prog, cl, cwd, env, keep_stdin, exec_limits)
+    })
+    .map(|(p, g)| SpawnedWinShell::Iocp(p, g))
+}
+
+#[cfg(windows)]
+enum PreparedArgs {
+    Args(Vec<String>),
+    Raw(String),
+}
+
+#[cfg(windows)]
+struct PreparedShell {
+    program: String,
+    args: PreparedArgs,
+    env_override: Option<BTreeMap<String, String>>,
+    tmp_guard: Option<tempfile::NamedTempFile>,
+}
+
+#[cfg(windows)]
+fn prepare_windows_shell(
+    command: &str,
+    cwd: &std::path::Path,
+    extra_env: &BTreeMap<String, String>,
+    keep_stdin: bool,
+    resolved: ShellKind,
+) -> Result<PreparedShell> {
     let detected = crate::config::detected_shells();
     match resolved {
         ShellKind::Powershell | ShellKind::Pwsh | ShellKind::Auto => {
-            if resolved == ShellKind::Pwsh
-                && !keep_stdin
-                && let Some(pool) = pwsh_pool
-                && let Some(warm) = pool.acquire(cwd, extra_env, command)
-            {
-                return Ok(warm);
-            }
-            let program_cow = if resolved == ShellKind::Pwsh {
-                resolve_program(detected.pwsh_path.as_deref(), "pwsh.exe")
+            let program = if resolved == ShellKind::Pwsh {
+                resolve_program(detected.pwsh_path.as_deref(), "pwsh.exe").into_owned()
             } else {
-                resolve_program(detected.powershell_path.as_deref(), "powershell.exe")
+                resolve_program(detected.powershell_path.as_deref(), "powershell.exe").into_owned()
             };
-            let script = format!(
-                "$ProgressPreference='SilentlyContinue'; $OutputEncoding=[System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding=$OutputEncoding; try {{ [Console]::InputEncoding=$OutputEncoding }} catch {{}}; $global:LASTEXITCODE=0\n{command}\nif (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}"
-            );
-            let encoded = encode_utf16le_base64(&script);
-            let mut argv: Vec<&str> = vec!["-NoLogo", "-NoProfile"];
-            if !keep_stdin {
-                argv.push("-NonInteractive");
-            }
-            argv.extend(["-OutputFormat", "Text"]);
-            if encoded.len() <= 31_000 {
-                argv.extend(["-EncodedCommand", &encoded]);
-            } else {
-                argv.extend(["-Command", &script]);
-            }
-            spawn_piped_in_job(
-                &program_cow,
-                CommandLine::Args(&argv),
-                cwd,
-                extra_env,
-                keep_stdin,
-                exec_limits,
-            )
+            let (argv, tmp_guard) = prepare_cold_ps_command(command, keep_stdin)?;
+            Ok(PreparedShell {
+                program,
+                args: PreparedArgs::Args(argv),
+                env_override: None,
+                tmp_guard,
+            })
         }
         ShellKind::Cmd => {
             anyhow::ensure!(
                 !command.contains(['\r', '\n']),
                 "cmd.exe does not support multiline commands; use pwsh, powershell, or bash instead"
             );
-            let raw = format!("/d /s /c \"{command}\"");
-            let program_cow = resolve_program(detected.cmd_path.as_deref(), "cmd.exe");
-            spawn_piped_in_job(
-                &program_cow,
-                CommandLine::Raw(&raw),
-                cwd,
-                extra_env,
-                keep_stdin,
-                exec_limits,
-            )
+            let program = resolve_program(detected.cmd_path.as_deref(), "cmd.exe").into_owned();
+            let env_override = should_inject_cmd_no_cwd(extra_env, command, cwd).then(|| {
+                let mut m = extra_env.clone();
+                m.insert("NoDefaultCurrentDirectoryInExePath".into(), "1".into());
+                m
+            });
+            Ok(PreparedShell {
+                program,
+                args: PreparedArgs::Raw(format!("/d /s /c \"{command}\"")),
+                env_override,
+                tmp_guard: None,
+            })
         }
         ShellKind::Bash => {
             let bash = detected.bash_path.as_ref().ok_or_else(|| {
@@ -201,16 +384,17 @@ pub(crate) fn spawn_windows_shell(
                     "Git Bash was not found on this Windows host; install Git for Windows or choose pwsh/powershell/cmd"
                 )
             })?;
-            let program = bash.to_string_lossy();
-            let argv = ["--noprofile", "--norc", "-c", command];
-            spawn_piped_in_job(
-                &program,
-                CommandLine::Args(&argv),
-                cwd,
-                extra_env,
-                keep_stdin,
-                exec_limits,
-            )
+            Ok(PreparedShell {
+                program: bash.to_string_lossy().into_owned(),
+                args: PreparedArgs::Args(vec![
+                    "--noprofile".into(),
+                    "--norc".into(),
+                    "-c".into(),
+                    command.into(),
+                ]),
+                env_override: None,
+                tmp_guard: None,
+            })
         }
     }
 }
@@ -225,9 +409,78 @@ pub(crate) fn inject_default_utf8_env(env: &mut BTreeMap<String, String>) {
     }
 }
 
+#[cfg(all(test, not(windows)))]
+#[path = "../windows_pty/iocp.rs"]
+mod iocp_linux_tests;
+
+#[cfg(all(test, not(windows)))]
+#[path = "../windows_pty/node_shim.rs"]
+mod node_shim_linux_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cold_ps_bootstrap_uses_scriptblock_create_without_encoded_command() {
+        let script = build_cold_ps_script("Write-Output 'hi'");
+        assert!(script.contains("$global:LASTEXITCODE=0"));
+        assert!(script.contains("Write-Output 'hi'"));
+        assert!(script.contains(
+            "if (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE } else { exit 1 } }"
+        ));
+
+        let inline = build_cold_ps_bootstrap_inline(&script);
+        assert!(inline.contains("[ScriptBlock]::Create"));
+        assert!(inline.contains("[Convert]::FromBase64String('"));
+        assert!(!inline.contains("-EncodedCommand"));
+
+        let file_boot = build_cold_ps_bootstrap_file(std::path::Path::new("C:\\tmp\\a'b.ps1"));
+        assert!(file_boot.contains("[IO.File]::ReadAllText('C:\\tmp\\a''b.ps1'"));
+        assert!(file_boot.contains("Remove-Item -LiteralPath 'C:\\tmp\\a''b.ps1'"));
+        assert!(file_boot.contains("[ScriptBlock]::Create($__r)"));
+    }
+
+    #[test]
+    fn cmd_no_cwd_guard_respects_explicit_env_and_local_scripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = BTreeMap::new();
+        assert!(should_inject_cmd_no_cwd(&env, "echo hello", dir.path()));
+
+        // Local script present in cwd -> do not break explicit local invocation.
+        std::fs::write(dir.path().join("local_tool.cmd"), b"@echo off\r\n").unwrap();
+        assert!(!should_inject_cmd_no_cwd(
+            &env,
+            "local_tool arg1",
+            dir.path()
+        ));
+        assert!(!should_inject_cmd_no_cwd(
+            &env,
+            "@local_tool arg1",
+            dir.path()
+        ));
+        assert!(!should_inject_cmd_no_cwd(
+            &env,
+            "local_tool.cmd arg1",
+            dir.path()
+        ));
+
+        // Explicit caller setting always wins.
+        env.insert("NoDefaultCurrentDirectoryInExePath".into(), "0".into());
+        assert!(!should_inject_cmd_no_cwd(&env, "echo hello", dir.path()));
+    }
+
+    #[test]
+    fn temp_script_guard_removes_file_idempotently_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("reach-ps-test.ps1");
+        std::fs::write(&script, b"Write-Output 'hi'").unwrap();
+        assert!(script.exists());
+        drop(TempScriptGuard(Some(script.clone())));
+        assert!(!script.exists());
+        // Dropping again when the child already removed the file is a safe no-op.
+        drop(TempScriptGuard(Some(script)));
+    }
 
     #[cfg(not(windows))]
     #[test]
