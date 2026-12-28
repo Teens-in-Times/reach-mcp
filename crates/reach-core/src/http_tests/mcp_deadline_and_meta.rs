@@ -164,12 +164,17 @@ async fn wait_proc_none_stays_instant_poll_and_long_wait_clamps_with_notice() {
     let f = fixture_with_host_deadline(240, Some(policy));
     init_client(&f, &f.a, "antigravity", None).await;
 
+    #[cfg(windows)]
+    let open_code = r#"const p = await tools.proc_open({ command: "ping -n 30 127.0.0.1 >nul", shell: "cmd", pty: false }); text(JSON.stringify({ id: p.id }));"#;
+    #[cfg(not(windows))]
+    let open_code = r#"const p = await tools.proc_open({ command: "sleep 30", pty: false }); text(JSON.stringify({ id: p.id }));"#;
+
     let open = tool(
         &f,
         &f.a,
         "Exec",
         json!({
-            "code": r#"const p = await tools.proc_open({ command: "echo proc-start; sleep 30", pty: false }); text(JSON.stringify({ id: p.id }));"#,
+            "code": open_code,
             "yield_ms": 5000
         }),
     )
