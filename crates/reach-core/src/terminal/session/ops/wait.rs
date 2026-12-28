@@ -186,8 +186,8 @@ impl WaitClock {
         } = tick;
 
         // `@exit` and `port:<N>` continue waiting on a live process even if stdout/stderr closed
-        // early (e.g. daemonizing or `exec >&- 2>&-`), whereas output/pattern waits use a 150ms
-        // grace window after `output_closed` to capture final exit status.
+        // early (e.g. daemonizing or `exec >&- 2>&-`), whereas output/pattern waits use a 500ms
+        // grace window after `output_closed` to capture final exit status under heavy Windows load.
         let keep_waiting_active_despite_eof =
             ignores_output_eof_while_active && state.active() && !wait_for_hit;
         let waiting_for_exit_state = !keep_waiting_active_despite_eof
@@ -206,7 +206,7 @@ impl WaitClock {
         } else if waiting_for_exit_state {
             *self
                 .exit_grace_deadline
-                .get_or_insert_with(|| self.deadline.min(now_inst + Duration::from_millis(150)))
+                .get_or_insert_with(|| self.deadline.min(now_inst + Duration::from_millis(500)))
         } else {
             self.deadline
         };
@@ -885,7 +885,7 @@ mod tests {
             ct_cancelled: false,
         });
         assert!(!should_return);
-        assert_eq!(eff, now_inst + Duration::from_millis(150));
+        assert_eq!(eff, now_inst + Duration::from_millis(500));
     }
 
     #[test]
