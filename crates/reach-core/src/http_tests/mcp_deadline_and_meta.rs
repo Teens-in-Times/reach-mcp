@@ -365,3 +365,66 @@ async fn tools_list_exposes_always_load_meta_and_zero_defs_over_http() {
         }
     }
 }
+
+#[tokio::test]
+async fn early_yield_control_and_fast_wait_for_do_not_emit_false_host_deadline_notice() {
+    let policy = HostDeadlinePolicy {
+        limit_ms: 8_000,
+        reserve_ms: 100,
+    };
+    let f = fixture_with_host_deadline(240, Some(policy));
+    init_client(&f, &f.a, "antigravity", None).await;
+
+    // Explicit `yield_control()` early in Exec must not falsely claim host-deadline pause.
+    let early = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({
+            "code": r#"text("step1"); yield_control(); await sleep(2000); text("step2");"#,
+            "yield_ms": 240000
+        }),
+    )
+    .await;
+    let early_txt = result_text(&early);
+    assert!(early_txt.contains("step1"), "{early_txt}");
+    assert!(
+        !early_txt.contains("NOT FINISHED"),
+        "early yield_control() falsely reported host deadline: {early_txt}"
+    );
+    let cell_id = yielded_cell_id(&early);
+    let _ = tool(&f, &f.a, "Cancel", json!({ "id": cell_id })).await;
+
+    // Fast `Wait({ id: p_*, wait_for, wait_ms })` match on an active proc must not emit NOT FINISHED.
+    #[cfg(windows)]
+    let open_code = r#"const p = await tools.proc_open({ command: "echo READY_NOW & ping -n 30 127.0.0.1 >nul", shell: "cmd", pty: false }); text(JSON.stringify({ id: p.id }));"#;
+    #[cfg(not(windows))]
+    let open_code = r#"const p = await tools.proc_open({ command: "echo READY_NOW; sleep 30", pty: false }); text(JSON.stringify({ id: p.id }));"#;
+    let open = tool(
+        &f,
+        &f.a,
+        "Exec",
+        json!({ "code": open_code, "yield_ms": 5000 }),
+    )
+    .await;
+    let open_txt = result_text(&open);
+    let proc_id = open_txt
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .find(|tok| tok.starts_with("p_") && tok.len() >= 6)
+        .unwrap_or_else(|| panic!("proc id in Exec output: {open_txt}"))
+        .to_owned();
+    let matched = tool(
+        &f,
+        &f.a,
+        "Wait",
+        json!({ "id": proc_id, "wait_ms": 240000, "wait_for": "READY_NOW" }),
+    )
+    .await;
+    let matched_txt = result_text(&matched);
+    assert!(matched_txt.contains("READY_NOW"), "{matched_txt}");
+    assert!(
+        !matched_txt.contains("NOT FINISHED"),
+        "fast wait_for match falsely reported host deadline: {matched_txt}"
+    );
+    let _ = tool(&f, &f.a, "Cancel", json!({ "id": proc_id })).await;
+}

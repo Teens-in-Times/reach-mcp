@@ -208,13 +208,25 @@ impl Hand {
         match outer_op {
             OuterOp::Exec { read_only, args } => {
                 let effective_ro = read_only || p.is_read_only();
+                let sync_grace_possible = keepalive_safe && args.yield_ms.is_none();
                 let requested_yield_ms = args
                     .yield_ms
                     .unwrap_or(crate::code_mode::DEFAULT_YIELD_TIME_MS);
+                let max_effective_wait_ms = if sync_grace_possible {
+                    requested_yield_ms.saturating_add(15_000)
+                } else {
+                    requested_yield_ms
+                };
                 tokio::select! {
                     res = self.code_mode.execute_with_grace_and_deadline(Arc::new(self.clone()), p.clone(), effective_ro, args, keepalive_safe, host_max_wait_ms) => {
                         res.map(|c| {
-                            let hit_host_deadline = matches!((host_deadline, host_max_wait_ms), (Some(_), Some(cap)) if c.status == crate::code_mode::CellStatus::Yielded && (requested_yield_ms >= cap || c.wall_time_ms.saturating_add(50) >= cap));
+                            let hit_host_deadline = matches!(
+                                (host_deadline, host_max_wait_ms),
+                                (Some(_), Some(cap))
+                                    if c.status == crate::code_mode::CellStatus::Yielded
+                                        && max_effective_wait_ms >= cap
+                                        && c.wall_time_ms.saturating_add(25) >= cap
+                            );
                             let cell_id = c.cell_id.clone();
                             let (mut text, is_err, media) = render_cell_outcome(c, self.audit.telemetry());
                             if hit_host_deadline && let Some(policy) = host_deadline {
@@ -253,7 +265,13 @@ impl Hand {
                 tokio::select! {
                     res = self.code_mode.wait_cell_with_deadline(p, &id, wait_ms, max_output_tokens, host_max_wait_ms) => {
                         res.map(|c| {
-                            let hit_host_deadline = matches!((host_deadline, host_max_wait_ms), (Some(_), Some(cap)) if c.status == crate::code_mode::CellStatus::Yielded && (requested_wait_ms >= cap || c.wall_time_ms.saturating_add(50) >= cap));
+                            let hit_host_deadline = matches!(
+                                (host_deadline, host_max_wait_ms),
+                                (Some(_), Some(cap))
+                                    if c.status == crate::code_mode::CellStatus::Yielded
+                                        && requested_wait_ms >= cap
+                                        && c.wall_time_ms.saturating_add(25) >= cap
+                            );
                             let cell_id = c.cell_id.clone();
                             let (mut text, is_err, media) = render_cell_outcome(c, self.audit.telemetry());
                             if hit_host_deadline && let Some(policy) = host_deadline {
@@ -302,6 +320,7 @@ impl Hand {
                         );
                         clamped.saturating_mul(4).saturating_sub(256).max(64)
                     });
+                    let proc_wait_started = Instant::now();
                     self.terminals
                         .wait_proc_cancellable_with_match(
                             &p.id,
@@ -313,6 +332,7 @@ impl Hand {
                         )
                         .await
                         .map(|r| {
+                            let waited_ms = proc_wait_started.elapsed().as_millis() as u64;
                             let is_pty = r.terminal.pty;
                             let still_active = r.terminal.state.active();
                             let proc_id = r.terminal.proc_id();
@@ -345,6 +365,7 @@ impl Hand {
                                 && let Some(cap) = host_max_wait_ms
                                 && wait_ms.is_some_and(|w| w >= cap)
                                 && still_active
+                                && waited_ms.saturating_add(25) >= cap
                             {
                                 text.push('\n');
                                 text.push_str(&policy.format_proc_not_finished_notice(&proc_id));

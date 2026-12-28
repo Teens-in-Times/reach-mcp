@@ -42,6 +42,8 @@ pub struct Hand {
     pub(crate) transfer_tickets: Arc<crate::transfer::TransferTicketStore>,
     pub(crate) client_output_defaults:
         Arc<std::sync::Mutex<std::collections::HashMap<String, Option<usize>>>>,
+    pub(crate) client_antigravity_flags:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, bool>>>,
 }
 
 impl Hand {
@@ -91,6 +93,9 @@ impl Hand {
             pwsh_pool,
             transfer_tickets: Arc::new(crate::transfer::TransferTicketStore::new()),
             client_output_defaults: Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            client_antigravity_flags: Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
         })

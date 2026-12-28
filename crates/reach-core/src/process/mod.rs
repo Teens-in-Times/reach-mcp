@@ -163,7 +163,13 @@ pub(crate) fn should_inject_cmd_no_cwd(
     let tok = if let Some(r) = trimmed.strip_prefix('"') {
         r.split('"').next().unwrap_or("")
     } else {
-        trimmed.split_whitespace().next().unwrap_or("")
+        trimmed
+            .split(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '&' | '|' | '<' | '>' | '(' | ')' | ';' | ',' | '=')
+            })
+            .next()
+            .unwrap_or("")
     }
     .trim_start_matches('@');
     if tok.is_empty() || tok.contains(['\\', '/', ':']) {
@@ -202,7 +208,7 @@ fn resolve_program<'a>(
 fn prepare_cold_ps_command(
     command: &str,
     keep_stdin: bool,
-) -> Result<(Vec<String>, Option<tempfile::NamedTempFile>)> {
+) -> Result<(Vec<String>, Option<tempfile::TempPath>)> {
     let script = build_cold_ps_script(command);
     let mut argv = vec!["-NoLogo".into(), "-NoProfile".into()];
     if !keep_stdin {
@@ -220,8 +226,11 @@ fn prepare_cold_ps_command(
         .tempfile()?;
     tmp.write_all(script.as_bytes())?;
     tmp.flush()?;
-    argv.push(build_cold_ps_bootstrap_file(tmp.path()));
-    Ok((argv, Some(tmp)))
+    // Close the Rust write handle before spawning PowerShell while keeping RAII delete-on-drop
+    // if process creation fails.
+    let tmp_path = tmp.into_temp_path();
+    argv.push(build_cold_ps_bootstrap_file(&tmp_path));
+    Ok((argv, Some(tmp_path)))
 }
 
 #[cfg(windows)]
@@ -260,12 +269,9 @@ fn spawn_prepared<T>(
             env_ref,
         ),
     }?;
-    // On spawn failure, `prepared.tmp_guard` drops and deletes the temp script immediately.
-    // On success, release the file handle so PowerShell can read/delete it, and return a
-    // `TempScriptGuard` that removes it idempotently after the child exits.
-    let path = prepared
-        .tmp_guard
-        .and_then(|tmp| tmp.keep().ok().map(|(_, p)| p));
+    // On spawn failure, `prepared.tmp_guard` (`TempPath`) drops and deletes the script immediately.
+    // On success, disarm `TempPath` and return a `TempScriptGuard` for idempotent post-exit cleanup.
+    let path = prepared.tmp_guard.and_then(|tmp| tmp.keep().ok());
     Ok((res, TempScriptGuard(path)))
 }
 
@@ -333,7 +339,7 @@ struct PreparedShell {
     program: String,
     args: PreparedArgs,
     env_override: Option<BTreeMap<String, String>>,
-    tmp_guard: Option<tempfile::NamedTempFile>,
+    tmp_guard: Option<tempfile::TempPath>,
 }
 
 #[cfg(windows)]
@@ -462,6 +468,11 @@ mod tests {
         assert!(!should_inject_cmd_no_cwd(
             &env,
             "local_tool.cmd arg1",
+            dir.path()
+        ));
+        assert!(!should_inject_cmd_no_cwd(
+            &env,
+            "local_tool&&echo done",
             dir.path()
         ));
 

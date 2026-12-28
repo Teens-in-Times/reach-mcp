@@ -1,6 +1,6 @@
 //! Section-aware budgeting, failure priority, overflow dedup, and Manifest TOC spill
 //! for `=== <key> ===` plain-object outputs.
-use super::{floor_char_boundary, render::truncate_head_tail};
+use super::render::truncate_head_tail;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
@@ -538,8 +538,7 @@ pub(crate) fn budget_sections(
         }
     }
     if out.len() > max_bytes {
-        let end = floor_char_boundary(&out, max_bytes);
-        out.truncate(end);
+        out = super::wire_fence::trim_utf8_fence_safe_to_bytes(&out, max_bytes);
     }
     Some(out)
 }

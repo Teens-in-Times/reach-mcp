@@ -89,11 +89,18 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-Specifically, the following W1-C modules adapt patterns from `QwinkleTee/fastsh`:
-- `src/windows_pty/iocp.rs`: unified Windows IOCP + Job Object 150 ms orphan-pipe
-  drain grace and completion state-machine pattern.
-- `src/windows_pty/node_shim.rs`: safe npm/Node `.cmd` shim template matching for
-  direct `node.exe` execution.
+Specifically, the following Wave 1 modules adapt patterns from `QwinkleTee/fastsh`:
+- `src/code_mode/output/{wire_fence.rs,render.rs,sections.rs}`: JSON-escaped wire-cap
+  accounting, CommonMark fenced code block balancing during truncation, failure-priority
+  section budgeting, and overflow passing-section deduplication.
+- `src/http/{deadline.rs,outer_op.rs,mcp_handler.rs}`, `src/code_mode/twin.rs`, and
+  `src/operation/mod.rs`: outer `_meta["anthropic/alwaysLoad"]` + flat 0-`$defs` schema
+  cleaning, non-destructive host call-deadline yield clamping, and same-principal twin-cell
+  duplication notices.
+- `src/windows_pty/{iocp.rs,iocp_win.rs}`: unified Windows IOCP + Job Object 150 ms
+  orphan-pipe drain grace and completion state-machine pattern.
+- `src/windows_pty/node_shim.rs`: strict line-by-line npm/Node `.cmd` shim template
+  matching for direct `node.exe` execution.
 - `src/process/mod.rs`: cold PowerShell `[ScriptBlock]::Create(...)` bootstrap
   (eliminating CLIXML stderr wrapping) and `cmd.exe` current-directory hijack guard.
 - `src/changes/{io.rs,locked.rs}`: bounded exponential backoff for transient Win32

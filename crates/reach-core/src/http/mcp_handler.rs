@@ -7,15 +7,7 @@ use super::progress::spawn_progress_keepalive;
 use crate::{auth::Principal, catalog, engine::Hand};
 use rmcp::{ErrorData, RoleServer, ServerHandler, model::*, service::RequestContext};
 use serde_json::Value;
-use std::{
-    borrow::Cow,
-    collections::HashMap,
-    sync::{Arc, LazyLock, Mutex},
-    time::Instant,
-};
-
-static CLIENT_ANTIGRAVITY_CACHE: LazyLock<Mutex<HashMap<String, bool>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+use std::{borrow::Cow, sync::Arc, time::Instant};
 
 fn principal(ctx: &RequestContext<RoleServer>) -> Result<Principal, ErrorData> {
     let parts = ctx
@@ -136,7 +128,8 @@ impl ServerHandler for Hand {
             map.insert(p.credential_id.clone(), client_cap);
         }
         {
-            let mut agy_map = CLIENT_ANTIGRAVITY_CACHE
+            let mut agy_map = self
+                .client_antigravity_flags
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if agy_map.len() >= 256 && !agy_map.contains_key(&p.credential_id) {
@@ -223,7 +216,7 @@ impl ServerHandler for Hand {
                 is_antigravity_client(&pi.client_info.name, pi.client_info.title.as_deref())
             })
         } else {
-            CLIENT_ANTIGRAVITY_CACHE
+            self.client_antigravity_flags
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&p.credential_id)
