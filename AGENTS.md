@@ -1,4 +1,4 @@
-# Reach (`v0.4.6`)
+# Reach (`v0.4.7`)
 
 Standalone Rust MCP execution plane (Layout A) split into two strictly decoupled crates (zero mutual deps, zero embedded LLM/agent loop, zero Python/Node dependency):
 
