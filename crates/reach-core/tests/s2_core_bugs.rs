@@ -1134,11 +1134,14 @@ async fn s2_bug20_piped_concurrent_partial_stdout_and_stderr_flush_within_line_g
 
     let script = "\
 import sys, time
+sys.stdout.write('boot_ready\n')
+sys.stdout.flush()
+sys.stdin.readline()
 sys.stdout.write('STDOUT_PROMPT> ')
 sys.stdout.flush()
 sys.stderr.write('STDERR_PROMPT> ')
 sys.stderr.flush()
-time.sleep(2.0)
+time.sleep(5.0)
 ";
     let open_args: ProcOpenArgs = serde_json::from_value(json!({
         "argv": [python_bin(), "-u", "-c", script],
@@ -1150,16 +1153,47 @@ time.sleep(2.0)
         .expect("create piped process");
     let pid = rec.proc_id();
 
-    // Wait briefly so both partial lines arrive and the 100ms LINE_GRACE timer fires while the
-    // child is still alive and holding stdout/stderr open without trailing newlines.
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    // Fence on `boot_ready` first so Windows `python.exe` startup latency (~350ms) never races
+    // the 100ms LINE_GRACE window.
+    let boot = mgr
+        .read(
+            "alice",
+            ProcReadArgs {
+                id: pid.clone(),
+                wait_for: Some("boot_ready".into()),
+                wait_ms: reach_core::types::Number::new(5_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("read boot_ready");
+    assert!(
+        boot.stream
+            .as_ref()
+            .and_then(|s| s.text.as_deref())
+            .unwrap_or("")
+            .contains("boot_ready"),
+        "{boot:?}"
+    );
+
+    mgr.send(
+        "alice",
+        serde_json::from_value(json!({ "id": pid, "text": "go\n" })).expect("send go"),
+    )
+    .await
+    .expect("release boot fence");
+
+    // Pause briefly without polling `mgr.read` so the background `schedule_piped_grace_flush`
+    // timer fires while the child is still alive and holding stdout/stderr open without newlines.
+    tokio::time::sleep(Duration::from_millis(220)).await;
 
     let snap = mgr
         .read(
             "alice",
             ProcReadArgs {
                 id: pid.clone(),
-                wait_ms: reach_core::types::Number::new(250),
+                wait_for: Some("STDERR_PROMPT> ".into()),
+                wait_ms: reach_core::types::Number::new(1_500),
                 ..Default::default()
             },
         )
