@@ -353,7 +353,9 @@ pub(super) fn read_uncached_two_stage(
     let probe_is_utf8 =
         memchr::memchr(0, &buf).is_none() && std::str::from_utf8(probe_check).is_ok();
     if !probe_is_utf8 && !crate::util::encoding::is_non_utf8_search_candidate(&buf) {
-        return if memchr::memchr(0, &buf).is_some() {
+        return if memchr::memchr(0, &buf).is_some()
+            || crate::util::encoding::has_forbidden_binary_control(&buf)
+        {
             SearchReadResult::SkipBinary
         } else {
             SearchReadResult::SkipUnreadable
@@ -391,7 +393,11 @@ pub(super) fn read_uncached_two_stage(
         if std::str::from_utf8(&buf).is_err()
             && !crate::util::encoding::is_non_utf8_search_candidate(&buf)
         {
-            return SearchReadResult::SkipUnreadable;
+            return if crate::util::encoding::has_forbidden_binary_control(&buf) {
+                SearchReadResult::SkipBinary
+            } else {
+                SearchReadResult::SkipUnreadable
+            };
         }
     }
     SearchReadResult::Uncached(buf)

@@ -17,7 +17,7 @@ use watcher_unix as watcher;
 #[cfg(windows)]
 use watcher_win as watcher;
 
-pub use clock_lru::{SearchReadResult, has_binary_nul_excluding_utf16_bom};
+pub use clock_lru::SearchReadResult;
 #[cfg(windows)]
 pub(crate) use paths::is_ignore_control_name;
 pub(crate) use paths::with_lru_key;
@@ -449,6 +449,9 @@ impl WorkspaceCache {
         entries: Arc<Vec<CachedFileEntry>>,
         skipped: usize,
     ) -> bool {
+        if entries.len() > MAX_CACHED_TREE_ENTRIES {
+            return false;
+        }
         let case_sensitive = self.inner.watchers.is_case_sensitive(canon_root);
         let key = TreeKey {
             root: normalize_path_key(canon_root, case_sensitive),
@@ -595,7 +598,9 @@ impl WorkspaceCache {
 
         if !probe_is_utf8 {
             if !crate::util::encoding::is_non_utf8_search_candidate(&buf) {
-                if has_binary_nul_excluding_utf16_bom(&buf) {
+                if memchr::memchr(0, &buf).is_some()
+                    || crate::util::encoding::has_forbidden_binary_control(&buf)
+                {
                     if links == 1
                         && let Some((wid, c_epoch)) = resolve_watch_tag()
                     {
@@ -680,11 +685,28 @@ impl WorkspaceCache {
                 return SearchReadResult::SkipBinary;
             }
             if std::str::from_utf8(&buf).is_err() {
-                return if crate::util::encoding::is_non_utf8_search_candidate(&buf) {
-                    SearchReadResult::Uncached(buf)
-                } else {
-                    SearchReadResult::SkipUnreadable
-                };
+                if crate::util::encoding::is_non_utf8_search_candidate(&buf) {
+                    return SearchReadResult::Uncached(buf);
+                }
+                if crate::util::encoding::has_forbidden_binary_control(&buf) {
+                    if links == 1
+                        && let Some((wid, c_epoch)) = resolve_watch_tag()
+                    {
+                        shard.upsert_guarded(
+                            pre_inv_seq,
+                            UpsertSpec {
+                                key: &key,
+                                stamp,
+                                watcher_id: wid,
+                                content_epoch: c_epoch,
+                                is_binary: true,
+                                bytes: None,
+                            },
+                        );
+                    }
+                    return SearchReadResult::SkipBinary;
+                }
+                return SearchReadResult::SkipUnreadable;
             }
         } else if (buf.len() as u64) > max_file_bytes {
             shard.invalidate_key(&key);
@@ -800,6 +822,7 @@ impl WorkspaceCache {
             shard.clear();
         }
         self.inner.trees.clear();
+        self.inner.watchers.clear_case_cache();
         rwlock_write_or_recover(&self.inner.outside_ignore_sigs).clear();
     }
 

@@ -609,6 +609,7 @@ pub(in crate::terminal::session) async fn probe_loopback_port_once(
     }
     let single_budget = Duration::from_millis(PORT_PROBE_TIMEOUT_MS);
     let now_v4 = tokio::time::Instant::now();
+    let allow_expired_initial_probe = now_v4 >= deadline;
     let v4_timeout = if deadline > now_v4 {
         single_budget.min(deadline - now_v4)
     } else {
@@ -622,13 +623,15 @@ pub(in crate::terminal::session) async fn probe_loopback_port_once(
         && s.is_process_alive_for_port_probe()
     {
         let now_v6 = tokio::time::Instant::now();
-        let v6_timeout = if deadline > now_v6 {
-            single_budget.min(deadline - now_v6)
-        } else {
-            single_budget
-        };
-        let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
-        connected = try_connect_addr(v6, v6_timeout, ct).await;
+        if deadline > now_v6 || allow_expired_initial_probe {
+            let v6_timeout = if deadline > now_v6 {
+                single_budget.min(deadline - now_v6)
+            } else {
+                single_budget
+            };
+            let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+            connected = try_connect_addr(v6, v6_timeout, ct).await;
+        }
     }
 
     if !connected {
@@ -639,7 +642,14 @@ pub(in crate::terminal::session) async fn probe_loopback_port_once(
     }
     // Brief anti-race check: if the child died right as `connect` hit a pre-existing external
     // listener (`EADDRINUSE`), `s.changed` / `exited_signal` fires within milliseconds.
-    let grace = Duration::from_millis(30);
+    let max_grace = Duration::from_millis(30);
+    let grace = if allow_expired_initial_probe {
+        max_grace
+    } else {
+        deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .clamp(Duration::from_millis(5), max_grace)
+    };
     let notified = s.changed.notified();
     tokio::pin!(notified);
     notified.as_mut().enable();

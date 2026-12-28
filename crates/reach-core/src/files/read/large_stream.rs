@@ -26,7 +26,7 @@ use std::{
     time::SystemTime,
 };
 
-fn has_non_utf16_bom_media_magic(bytes: &[u8]) -> bool {
+pub(super) fn has_non_utf16_bom_media_magic(bytes: &[u8]) -> bool {
     !bytes.starts_with(b"\xFF\xFE")
         && !bytes.starts_with(b"\xFE\xFF")
         && crate::media::sniff_magic(bytes).is_some()

@@ -1218,6 +1218,28 @@ async fn w2c_dir_outline_deep_nested_16k_cap_multilang_empty_and_nul_safety() {
     assert!(poly_str.contains("run_c_kernel"), "{poly_str}");
     assert!(poly_str.contains("run_go_loop"), "{poly_str}");
     assert!(poly_str.contains("run_java_entry"), "{poly_str}");
+
+    let mut utf16_rs = vec![0xFFu8, 0xFEu8];
+    for u in "pub fn run_utf16_outline_fn() -> i32 { 7 }\n".encode_utf16() {
+        utf16_rs.extend_from_slice(&u.to_le_bytes());
+    }
+    fs::write(poly.join("utf16_mod.rs"), &utf16_rs).expect("utf16_mod.rs");
+    let poly_u16 = serde_json::to_value(
+        hand.execute_for(
+            &alice,
+            "Read",
+            json!({"path": "poly", "outline": true, "match": "run_utf16_"}),
+        )
+        .await
+        .expect("poly utf16 outline"),
+    )
+    .expect("json");
+    assert!(
+        serde_json::to_string(&poly_u16)
+            .expect("str")
+            .contains("run_utf16_outline_fn"),
+        "dir outline should decode lossless UTF-16 source files: {poly_u16}"
+    );
     assert!(
         !poly_str.contains("skip_c") && !poly_str.contains("helper_go"),
         "{poly_str}"
@@ -1313,5 +1335,135 @@ async fn w2c_dir_outline_deep_nested_16k_cap_multilang_empty_and_nul_safety() {
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
         "evicted .md overflow must not taint code directory truncated flag: {dh_str}"
+    );
+}
+
+#[tokio::test]
+async fn w2c_large_non_utf8_multi_range_occ_single_cjk_bm25_and_build_log_diag_count() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (hand, alice, _) = setup_hand(dir.path());
+
+    // 1. >1 MiB UTF-16LE BOM file read via multi-range (`:1-2,16000-16001`) + lossless OCC edit.
+    let utf16_path = dir.path().join("large_utf16le.log");
+    let mut utf16_bytes = vec![0xFFu8, 0xFEu8];
+    for i in 1..=16_500usize {
+        let line =
+            format!("utf16_entry_{i:05} payload_padding_alpha_beta_gamma_delta_0123456789\n");
+        for u in line.encode_utf16() {
+            utf16_bytes.extend_from_slice(&u.to_le_bytes());
+        }
+    }
+    assert!(
+        utf16_bytes.len() > 1024 * 1024,
+        "expected >1 MiB UTF-16LE file, got {} B",
+        utf16_bytes.len()
+    );
+    fs::write(&utf16_path, &utf16_bytes).expect("write large_utf16le.log");
+
+    let r_utf16 = serde_json::to_value(
+        hand.execute_for(
+            &alice,
+            "Read",
+            json!({"path": "large_utf16le.log:1-2,16000-16001"}),
+        )
+        .await
+        .expect("multi-range read >1 MiB UTF-16LE"),
+    )
+    .expect("json");
+    assert_eq!(r_utf16["encoding"], json!("utf16_le_bom"));
+    assert_eq!(r_utf16["total_lines"], json!(16_500));
+    let u16_text = r_utf16["text"].as_str().expect("text field");
+    assert!(u16_text.contains("1: utf16_entry_00001"), "{u16_text}");
+    assert!(u16_text.contains("--- L16000-L16001 ---"), "{u16_text}");
+    assert!(u16_text.contains("16001: utf16_entry_16001"), "{u16_text}");
+
+    // OCC must be seeded on raw bytes so immediate Edit without explicit sha succeeds & preserves UTF-16LE BOM.
+    hand.execute_for(
+        &alice,
+        "Edit",
+        json!({
+            "path": "large_utf16le.log",
+            "edits": [{
+                "old": "utf16_entry_16000 payload_padding_alpha_beta_gamma_delta_0123456789",
+                "new": "utf16_entry_16000_UPDATED payload_padding_alpha_beta_gamma_delta_0123456789"
+            }]
+        }),
+    )
+    .await
+    .expect("OCC edit after >1 MiB UTF-16LE multi-range read");
+    let updated_raw = fs::read(&utf16_path).expect("read updated utf16");
+    assert!(updated_raw.starts_with(b"\xFF\xFE"));
+
+    // 2. >1 MiB legacy non-UTF-8 file whose first >64 KiB is pure ASCII and line 15000 has `0xA1 0xA4`
+    // (valid lossless pair in both CP1252 `¡¤` and GBK/CP936 `·`, ensuring locale-independent test stability).
+    let mid_non_utf8_path = dir.path().join("large_mid_legacy.log");
+    let mut legacy_bytes = Vec::with_capacity(1_200_000);
+    for i in 1..=20_000usize {
+        if i == 15_000 {
+            legacy_bytes
+                .extend_from_slice(b"legacy_marker_15000_\xA1\xA4_tail_padding_0123456789\n");
+        } else {
+            legacy_bytes.extend_from_slice(
+                format!("ascii_line_{i:05}_padding_abcdefghijklmnopqrstuvwxyz_0123456789\n")
+                    .as_bytes(),
+            );
+        }
+    }
+    assert!(legacy_bytes.len() > 1024 * 1024);
+    fs::write(&mid_non_utf8_path, &legacy_bytes).expect("write large_mid_legacy.log");
+
+    let r_legacy = serde_json::to_value(
+        hand.execute_for(
+            &alice,
+            "Read",
+            json!({"path": "large_mid_legacy.log:1-2,14999-15001"}),
+        )
+        .await
+        .expect("multi-range read >1 MiB mid-file non-UTF-8"),
+    )
+    .expect("json");
+    let leg_text = r_legacy["text"].as_str().expect("legacy text");
+    assert!(leg_text.contains("1: ascii_line_00001"), "{leg_text}");
+    assert!(
+        leg_text.contains("15000: legacy_marker_15000_"),
+        "{leg_text}"
+    );
+
+    // 3. Single-character CJK BM25 `load(key, { query: "锁" })` + `build_log` exact diagnostic block count.
+    let (_, spill_out) = run_cell(
+        &hand,
+        &alice,
+        r####"
+        const lines = ["   Compiling reach-core v0.4.6"];
+        lines.push("error[E0599]: dead_code in shard alpha");
+        lines.push("  --> src/alpha.rs:10:5");
+        for (let i = 0; i < 60; i++) {
+            lines.push(`   Checking FillerModule_${i} v0.1.0 (ok_${i})`);
+        }
+        lines.push("   Note: 仅此一行包含单字中文关键字：锁 状态正常");
+        for (let i = 60; i < 120; i++) {
+            lines.push(`   Checking FillerModule_${i} v0.1.0 (ok_${i})`);
+        }
+        lines.push("Finished dev profile [unoptimized + debuginfo] target(s)");
+        text(lines.join("\n"));
+        "####,
+        Some(260),
+    )
+    .await;
+    assert!(
+        spill_out.contains("1 errors, 0 warnings, 1 diagnostic blocks)"),
+        "trailing summary context must not inflate diagnostic block count:\n{spill_out}"
+    );
+    let key = extract_spill_key(&spill_out);
+    let (_, cjk_hit) = run_cell(
+        &hand,
+        &alice,
+        &format!(r#"text(await load("{key}", {{ query: "锁", limit: 2 }}));"#),
+        Some(800),
+    )
+    .await;
+    assert!(
+        cjk_hit.contains("仅此一行包含单字中文关键字：锁"),
+        "single-char CJK BM25 query must match 1-gram token:\n{cjk_hit}"
     );
 }

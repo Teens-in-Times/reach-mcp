@@ -751,6 +751,13 @@ pub fn is_non_utf8_search_candidate(probe: &[u8]) -> bool {
         )
 }
 
+/// Returns `true` if `bytes` contains any forbidden binary C0 control byte (`0x00` or `< 0x20`
+/// excluding TAB `0x09`, LF `0x0A`, FF `0x0C`, CR `0x0D`, ESC `0x1B`).
+#[inline]
+pub fn has_forbidden_binary_control(bytes: &[u8]) -> bool {
+    bytes.iter().copied().any(is_forbidden_binary_control)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

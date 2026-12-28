@@ -486,9 +486,6 @@ impl GlobThread<'_> {
             PreparedEntry::Control(state) => return state,
             PreparedEntry::LimitHit => return job.stop(),
         };
-        if self.local.len() >= job.common.max {
-            return job.stop();
-        }
         let out_path = posix_rel_path(&wire_path_canonical_pre(&job.common.wire_cwd, e.path()));
         let (bytes, mtime_unix) = match e.metadata() {
             Ok(meta) => {
@@ -644,10 +641,6 @@ fn search_glob_from_tree(
         } else {
             (entry.bytes, entry.mtime_unix)
         };
-        if matches.len() >= max {
-            overflow = true;
-            break;
-        }
         let out_path = posix_rel_path(&wire_path_canonical_pre(&wire_cwd, &entry.abs_path));
         matches.push(SearchMatch {
             path: out_path,

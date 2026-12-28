@@ -707,3 +707,33 @@ diff --git a/src/a.rs b/src/a.rs
     ft.feed_str(&tf_hit);
     assert!(!ft.is_open(), "2-line fence left unclosed:\n{tf_hit}");
 }
+
+#[test]
+fn strip_inline_markdown_links_bounds_adversarial_unclosed_brackets_in_linear_time() {
+    let started = std::time::Instant::now();
+    let adversarial = format!(
+        "# {}\n{}\n{}\n",
+        "[".repeat(120_000),
+        "[label](".repeat(30_000),
+        "[".repeat(200_000)
+    );
+    let rendered = render_spilled_with_digest(&adversarial, 1200, Some("_out_adv"));
+    assert!(rendered.len() <= 1200);
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(500),
+        "adversarial unclosed bracket spill took too long: {:?}",
+        started.elapsed()
+    );
+
+    // UTF-16BE file containing U+0A41 (high byte 0x0A) reports exact logical lines on OCC conflict.
+    let mut utf16be = vec![0xFEu8, 0xFFu8];
+    for ch in "੡_line1\n੡_line2\n".encode_utf16() {
+        utf16be.extend_from_slice(&ch.to_be_bytes());
+    }
+    let err = crate::changes::verify("00000000", &utf16be).expect_err("must conflict");
+    assert!(
+        err.message.contains("(2 lines,"),
+        "expected exact 2 UTF-16 lines in OCC conflict error, got: {}",
+        err.message
+    );
+}

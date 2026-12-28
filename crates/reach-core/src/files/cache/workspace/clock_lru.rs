@@ -86,16 +86,6 @@ pub(crate) fn now_unix_ns() -> u128 {
         .map_or(0, |d| d.as_nanos())
 }
 
-/// Returns `true` if `probe` (first up to 8 KiB) contains a NUL byte and does NOT start with a
-/// UTF-16LE (`\xFF\xFE`) or UTF-16BE (`\xFE\xFF`) BOM.
-#[inline]
-pub fn has_binary_nul_excluding_utf16_bom(probe: &[u8]) -> bool {
-    if probe.starts_with(b"\xFF\xFE") || probe.starts_with(b"\xFE\xFF") {
-        return false;
-    }
-    memchr::memchr(0, probe).is_some()
-}
-
 /// FNV-1a 64-bit hash with SplitMix/Murmur avalanche finalizer across normalized path bytes.
 #[inline]
 pub fn fnv1a_mixed(bytes: &[u8]) -> u64 {
@@ -161,48 +151,151 @@ pub fn disk_matches(path: &Path, expected: &[u8]) -> bool {
     }
 }
 
-/// Stream-verify that an unwatched binary sentinel on disk still contains a NUL byte (and does
-/// not start with a UTF-16 BOM), short-circuiting on the first chunk with a NUL byte.
+/// Stream-verify that an unwatched binary sentinel on disk is still deterministically binary
+/// (NUL-containing non-UTF-16 data, UTF-32/UTF-16-BOM data containing aligned `0x0000`, or
+/// non-UTF-8 data containing forbidden C0 control bytes), short-circuiting as early as possible.
 pub fn disk_still_binary(path: &Path, probe_cap: usize) -> bool {
+    if probe_cap == 0 {
+        return false;
+    }
     let Ok(mut file) = crate::changes::open_regular_read(path, true) else {
         return false;
     };
-    let mut buf = [0u8; DISK_VERIFY_CHUNK];
-    let mut remaining = probe_cap;
-    let mut first_chunk = true;
-    let mut leading_byte: Option<u8> = None;
-
-    while remaining > 0 {
-        let to_read = remaining.min(DISK_VERIFY_CHUNK);
-        match file.read(&mut buf[..to_read]) {
+    let head_cap = probe_cap.min(8 * 1024);
+    let mut head = Vec::with_capacity(head_cap);
+    let mut tmp = [0u8; 8 * 1024];
+    while head.len() < head_cap {
+        let want = head_cap - head.len();
+        match file.read(&mut tmp[..want]) {
             Ok(0) => break,
-            Ok(n) => {
-                let chunk = &buf[..n];
-                if first_chunk {
-                    if chunk.len() >= 2
-                        && (chunk.starts_with(b"\xFF\xFE") || chunk.starts_with(b"\xFE\xFF"))
+            Ok(n) => head.extend_from_slice(&tmp[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    if head.is_empty() {
+        return false;
+    }
+    let mut remaining = probe_cap.saturating_sub(head.len());
+    let hit_eof = head.len() < head_cap || remaining == 0;
+
+    if head.len() >= 2 && (head.starts_with(b"\xFF\xFE") || head.starts_with(b"\xFE\xFF")) {
+        let body = &head[2..];
+        let even = body.len() & !1;
+        if body[..even]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|p| p[0] == 0 && p[1] == 0)
+        {
+            return true;
+        }
+        let mut carry: Option<u8> = (even < body.len()).then(|| body[even]);
+        let mut buf = [0u8; DISK_VERIFY_CHUNK];
+        while remaining > 0 {
+            let to_read = remaining.min(DISK_VERIFY_CHUNK);
+            match file.read(&mut buf[..to_read]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    remaining = remaining.saturating_sub(n);
+                    let mut slice = &buf[..n];
+                    if let Some(prev) = carry.take() {
+                        if prev == 0 && slice[0] == 0 {
+                            return true;
+                        }
+                        slice = &slice[1..];
+                    }
+                    let ev = slice.len() & !1;
+                    if slice[..ev]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .any(|p| p[0] == 0 && p[1] == 0)
                     {
-                        return false;
+                        return true;
                     }
-                    if chunk.len() == 1 && (chunk[0] == 0xFF || chunk[0] == 0xFE) {
-                        leading_byte = Some(chunk[0]);
+                    if ev < slice.len() {
+                        carry = Some(slice[ev]);
                     }
-                    first_chunk = false;
-                } else if let Some(b0) = leading_byte.take()
-                    && ((b0 == 0xFF && chunk[0] == 0xFE) || (b0 == 0xFE && chunk[0] == 0xFF))
-                {
-                    return false;
                 }
-                if memchr::memchr(0, chunk).is_some() {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
+        }
+        return false;
+    }
+
+    if memchr::memchr(0, &head).is_some() {
+        return !crate::util::encoding::is_non_utf8_search_candidate(&head);
+    }
+
+    let mut has_ctrl = crate::util::encoding::has_forbidden_binary_control(&head);
+    let mut utf8_carry = [0u8; 4];
+    let mut utf8_carry_len = 0usize;
+    let head_valid = if hit_eof {
+        head.as_slice()
+    } else {
+        let valid = crate::util::trim_incomplete_utf8_tail(&head);
+        let rem = &head[valid.len()..];
+        utf8_carry_len = rem.len();
+        utf8_carry[..utf8_carry_len].copy_from_slice(rem);
+        valid
+    };
+    let mut seen_invalid_utf8 = std::str::from_utf8(head_valid).is_err();
+    if seen_invalid_utf8 && has_ctrl {
+        return true;
+    }
+    if hit_eof {
+        return false;
+    }
+
+    let mut buf = [0u8; DISK_VERIFY_CHUNK + 4];
+    while remaining > 0 {
+        buf[..utf8_carry_len].copy_from_slice(&utf8_carry[..utf8_carry_len]);
+        let to_read = remaining.min(DISK_VERIFY_CHUNK);
+        match file.read(&mut buf[utf8_carry_len..utf8_carry_len + to_read]) {
+            Ok(0) => {
+                if utf8_carry_len > 0 {
+                    seen_invalid_utf8 = true;
+                }
+                return seen_invalid_utf8 && has_ctrl;
+            }
+            Ok(n) => {
+                remaining = remaining.saturating_sub(n);
+                let fresh = &buf[utf8_carry_len..utf8_carry_len + n];
+                if memchr::memchr(0, fresh).is_some() {
                     return true;
                 }
-                remaining = remaining.saturating_sub(n);
+                if !has_ctrl {
+                    has_ctrl = crate::util::encoding::has_forbidden_binary_control(fresh);
+                }
+                if !seen_invalid_utf8 {
+                    let window = &buf[..utf8_carry_len + n];
+                    let valid = if remaining == 0 {
+                        utf8_carry_len = 0;
+                        window
+                    } else {
+                        let v = crate::util::trim_incomplete_utf8_tail(window);
+                        let rem = &window[v.len()..];
+                        utf8_carry_len = rem.len();
+                        utf8_carry[..utf8_carry_len].copy_from_slice(rem);
+                        v
+                    };
+                    if std::str::from_utf8(valid).is_err() {
+                        seen_invalid_utf8 = true;
+                    }
+                } else {
+                    utf8_carry_len = 0;
+                }
+                if seen_invalid_utf8 && has_ctrl {
+                    return true;
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return false,
         }
     }
-    false
+    seen_invalid_utf8 && has_ctrl
 }
 
 pub(crate) struct ContentLru {
@@ -1072,5 +1165,33 @@ mod tests {
         );
         assert!(shard.get_watched("/ws/unwatched.rs", 0, 0).is_none());
         assert!(shard.get_watched("/ws/unwatched.rs", 1, 0).is_none());
+    }
+
+    #[test]
+    fn disk_still_binary_handles_utf32_bom_control_bytes_and_late_chunks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let utf32 = dir.path().join("utf32.bin");
+        std::fs::write(&utf32, b"\xFF\xFE\x00\x00A\x00\x00\x00").expect("utf32");
+        assert!(disk_still_binary(&utf32, 64));
+
+        let utf16 = dir.path().join("utf16.txt");
+        std::fs::write(&utf16, b"\xFF\xFEA\x00B\x00").expect("utf16");
+        assert!(!disk_still_binary(&utf16, 64));
+
+        let ctrl_bin = dir.path().join("ctrl.bin");
+        std::fs::write(&ctrl_bin, b"\x89BIN\r\n\x1A\n\x01\xFF").expect("ctrl");
+        assert!(disk_still_binary(&ctrl_bin, 64));
+
+        let utf8_bel = dir.path().join("bel.txt");
+        std::fs::write(&utf8_bel, "valid utf8 with \x07 bell\n".as_bytes()).expect("bel");
+        assert!(!disk_still_binary(&utf8_bel, 64));
+
+        let late_ctrl = dir.path().join("late_ctrl.bin");
+        let mut payload = vec![b'x'; 20 * 1024];
+        payload[18 * 1024] = 0xFF;
+        payload[18 * 1024 + 1] = 0x02;
+        std::fs::write(&late_ctrl, &payload).expect("late_ctrl");
+        assert!(disk_still_binary(&late_ctrl, payload.len()));
     }
 }

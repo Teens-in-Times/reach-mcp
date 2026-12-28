@@ -306,13 +306,12 @@ impl OvRead {
         // Low bit is 0 so Windows posts BOTH the IOCP packet AND signals `hEvent`,
         // keeping Drop-time `GetOverlappedResult(..., TRUE)` deadlock-free.
         self.ov.hEvent = ev;
-        let mut n = 0u32;
         if unsafe {
             ReadFile(
                 self.handle,
                 self.buf.as_mut_ptr(),
                 CHUNK_SZ as u32,
-                &mut n,
+                std::ptr::null_mut(),
                 &mut *self.ov,
             )
         } != 0

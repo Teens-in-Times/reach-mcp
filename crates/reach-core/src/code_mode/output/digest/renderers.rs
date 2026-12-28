@@ -527,6 +527,7 @@ fn render_build_log_digest(text: &str, profile: &DocProfile, budget: usize) -> O
             }
         }
     }
+    let diag_block_count = blocks.len();
     if tail_summary_start < n {
         if let Some(last) = blocks.last_mut()
             && tail_summary_start <= last.1 + 2
@@ -539,10 +540,7 @@ fn render_build_log_digest(text: &str, profile: &DocProfile, budget: usize) -> O
 
     let header = format!(
         "[digest: build_log ({}L, {} errors, {} warnings, {} diagnostic blocks)]\n",
-        profile.line_count,
-        err_count,
-        warn_count,
-        blocks.len()
+        profile.line_count, err_count, warn_count, diag_block_count
     );
     if header.len() + 48 >= budget {
         return None;

@@ -91,7 +91,7 @@ args!(ReadArgs {
     /// When true, return original unmodified image bytes (up to 8 MiB) without resizing/transcoding.
     #[serde(default)]
     pub original_image: bool,
-    /// Fast path: stream-hash UTF-8 text files and return sha256/bytes/total_lines/encoding/line_endings without file text (and caches OCC sha256).
+    /// Fast path: hash text files and return sha256/bytes/total_lines/encoding/line_endings without file text (does not seed implicit OCC cache).
     #[serde(default)]
     pub metadata_only: bool,
     /// When true, omit the `1: ` line-number prefix from returned `text`.

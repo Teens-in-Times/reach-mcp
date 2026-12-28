@@ -16,7 +16,7 @@ use super::{
         open_dir_no_follow,
     },
 };
-use crate::util::lock_or_recover;
+use crate::util::{lock_or_recover, rwlock_write_or_recover};
 use std::{
     collections::{HashMap, VecDeque},
     io, mem,
@@ -308,6 +308,7 @@ impl Drop for WatcherExitGuard {
                 }
             }
             inner.trees.invalidate_by_watcher(self.shared.id);
+            inner.watchers.clear_case_cache();
         }
         self.shared.settled_seq.fetch_add(1, Ordering::SeqCst);
         self.shared.ping.wake_waiters();
@@ -327,6 +328,7 @@ fn handle_overflow(shared: &WatcherShared, cache: &Weak<WorkspaceInner>) {
             }
         }
         inner.trees.invalidate_by_watcher(shared.id);
+        inner.watchers.clear_case_cache();
     }
     shared.settled_seq.fetch_add(1, Ordering::SeqCst);
 }
@@ -481,6 +483,7 @@ fn parse_and_apply_notifications(
             inner.purge_file_id(fid);
         }
         if structural_change {
+            inner.watchers.clear_case_cache();
             inner.trees.invalidate_overlapping(&shared.root_key);
             if !shared.case_sensitive {
                 let exact_root = normalize_path_key(&shared.root, true);
@@ -782,7 +785,14 @@ impl WatcherRegistry {
 
     /// Synchronously bump `mutation_seq` (and `tree_epoch` on structural changes) for any active
     /// watcher overlapping `path_key` so callers snapshotting epochs observe T3 mutations immediately.
+    pub(crate) fn clear_case_cache(&self) {
+        rwlock_write_or_recover(&self.cs_ancestors).clear();
+    }
+
     pub(crate) fn bump_covering_epochs(&self, path_key: &str, structural: bool) {
+        if structural {
+            self.clear_case_cache();
+        }
         let guard = lock_or_recover(&self.watchers);
         for dw in guard.iter() {
             if dw.is_active() && super::key_overlaps_invalidation(&dw.shared.root_key, path_key) {

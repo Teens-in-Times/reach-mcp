@@ -8,17 +8,19 @@ use super::dispatch::{
     verified_non_racy_stamp,
 };
 use super::formatter::{LineBufferFormatter, strip_line_ending};
+use super::large_stream::has_non_utf16_bom_media_magic;
 use super::media::{read_non_text_media_from_bytes, read_non_text_media_from_reader};
 use super::path_spec::{CacheCtx, FileSliceOpts, ReadBudgets, ReadOpts, validate_since_sha256};
 use super::snapshot_read::{compute_line_offsets_and_endings, read_file_from_snapshot};
 use crate::{
     changes,
     error::{Code, Failure, Result},
+    util::encoding,
 };
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::Arc,
     time::SystemTime,
@@ -554,7 +556,10 @@ fn stream_large_multi_ranges(
 
     if meta_len > changes::MAX_FILE as u64 {
         let head_512 = &peek_head[..peek_head.len().min(512)];
-        if !is_valid_utf8_no_nul(head_512, false) {
+        if !is_valid_utf8_no_nul(head_512, false)
+            && (has_non_utf16_bom_media_magic(&peek_head)
+                || !encoding::is_non_utf8_search_candidate(head_512))
+        {
             let mut inner = reader.into_inner();
             return read_non_text_media_from_reader(path, &mut inner, meta_len, &peek_head);
         }
@@ -562,6 +567,14 @@ fn stream_large_multi_ranges(
     }
     if !is_valid_utf8_no_nul(&peek_head, false) {
         let mut inner = reader.into_inner();
+        if !has_non_utf16_bom_media_magic(&peek_head)
+            && encoding::is_non_utf8_search_candidate(&peek_head)
+        {
+            return try_read_large_multi_ranges_non_utf8(
+                path, canon_path, &mut inner, meta_len, &peek_head, ranges, raw, line_limit,
+                cache_ctx, budgets,
+            );
+        }
         return read_non_text_media_from_reader(path, &mut inner, meta_len, &peek_head);
     }
 
@@ -599,7 +612,10 @@ fn stream_large_multi_ranges(
             Ok(s) => s,
             Err(e) if e.code == Code::UnsupportedEncoding => {
                 let mut inner = reader.into_inner();
-                return read_non_text_media_from_reader(path, &mut inner, meta_len, &peek_head);
+                return try_read_large_multi_ranges_non_utf8(
+                    path, canon_path, &mut inner, meta_len, &peek_head, ranges, raw, line_limit,
+                    cache_ctx, budgets,
+                );
             }
             Err(e) => return Err(e),
         };
@@ -692,6 +708,51 @@ fn stream_large_multi_ranges(
         eof: false,
         next_symbols: None,
     }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_read_large_multi_ranges_non_utf8(
+    path: &Path,
+    canon_path: &Path,
+    inner: &mut fs::File,
+    meta_len: u64,
+    peek_head: &[u8],
+    ranges: &[(usize, usize)],
+    raw: bool,
+    line_limit: usize,
+    cache_ctx: CacheCtx<'_>,
+    budgets: &mut ReadBudgets,
+) -> Result<ReadEntry> {
+    if has_non_utf16_bom_media_magic(peek_head) {
+        return read_non_text_media_from_reader(path, inner, meta_len, peek_head);
+    }
+    inner.seek(SeekFrom::Start(0))?;
+    let cap = (meta_len as usize).min(changes::MAX_FILE + 1);
+    let mut buf = Vec::with_capacity(cap);
+    Read::by_ref(inner)
+        .take(changes::MAX_FILE as u64 + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() > changes::MAX_FILE {
+        inner.seek(SeekFrom::Start(0))?;
+        return read_non_text_media_from_reader(path, inner, meta_len, peek_head);
+    }
+    match encoding::decode_text_bytes(&buf) {
+        Ok(decoded) => slice_multi_ranges_from_decoded(
+            path,
+            canon_path,
+            &buf,
+            decoded,
+            ranges,
+            raw,
+            line_limit,
+            cache_ctx,
+            &mut budgets.output,
+        ),
+        Err(_) => {
+            inner.seek(SeekFrom::Start(0))?;
+            read_non_text_media_from_reader(path, inner, meta_len, peek_head)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

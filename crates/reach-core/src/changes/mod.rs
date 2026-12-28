@@ -454,8 +454,13 @@ pub fn verify(expected: &str, bytes: &[u8]) -> Result<()> {
         && expected.bytes().all(|b| b.is_ascii_hexdigit())
         && actual.starts_with(&expected.to_ascii_lowercase());
     if !matches {
-        let total_lines = bytes.iter().filter(|&&b| b == b'\n').count()
-            + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"));
+        let total_lines = if let Some(decoded) = decode_receipt_text(bytes) {
+            decoded.as_bytes().iter().filter(|&&b| b == b'\n').count()
+                + usize::from(!decoded.is_empty() && !decoded.ends_with('\n'))
+        } else {
+            bytes.iter().filter(|&&b| b == b'\n').count()
+                + usize::from(!bytes.is_empty() && !bytes.ends_with(b"\n"))
+        };
         return Err(Failure::new(
             Code::Conflict,
             format!(

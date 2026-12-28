@@ -210,9 +210,10 @@ impl TreeStore {
         abort_flag: Option<&AtomicBool>,
         is_fresh: &dyn Fn(&TreeRecord) -> bool,
     ) -> TreeLookup<'a> {
-        if let Some(rec) = self.get_tree(key, is_fresh) {
-            self.hits.fetch_add(1, Ordering::Relaxed);
-            return TreeLookup::Hit(rec);
+        enum InflightSlot {
+            RetryUnlocked,
+            Wait(Arc<InFlightSignal>),
+            Lead(Arc<InFlightSignal>),
         }
 
         let wait_deadline = Instant::now() + Duration::from_secs(SINGLEFLIGHT_WAIT_SECS);
@@ -225,19 +226,30 @@ impl TreeStore {
                 return TreeLookup::Hit(rec);
             }
 
-            let wait_signal = {
+            let slot = {
                 let mut inflight = lock_or_recover(&self.in_flight);
-                // Re-check under `in_flight` lock so we never race a leader that just finished
-                // `put_tree` right before dropping `TreeBuildGuard`.
-                if let Some(rec) = self.get_tree(key, is_fresh) {
-                    self.hits.fetch_add(1, Ordering::Relaxed);
-                    return TreeLookup::Hit(rec);
-                }
-                if let Some(existing) = inflight.get(key) {
-                    Some(Arc::clone(existing))
+                // O(1) memory-only check: if a leader committed `put_tree` right after our
+                // unlocked `get_tree` check, drop `in_flight` before running `is_fresh` syscalls.
+                if rwlock_read_or_recover(&self.map).records.contains_key(key) {
+                    InflightSlot::RetryUnlocked
+                } else if let Some(existing) = inflight.get(key) {
+                    InflightSlot::Wait(Arc::clone(existing))
                 } else {
                     let sig = Arc::new(InFlightSignal::new());
                     inflight.insert(key.clone(), Arc::clone(&sig));
+                    InflightSlot::Lead(sig)
+                }
+            };
+
+            let wait_signal = match slot {
+                InflightSlot::RetryUnlocked => {
+                    if let Some(rec) = self.get_tree(key, is_fresh) {
+                        self.hits.fetch_add(1, Ordering::Relaxed);
+                        return TreeLookup::Hit(rec);
+                    }
+                    continue;
+                }
+                InflightSlot::Lead(sig) => {
                     self.misses.fetch_add(1, Ordering::Relaxed);
                     return TreeLookup::Lead(TreeBuildGuard {
                         store: self,
@@ -245,6 +257,7 @@ impl TreeStore {
                         signal: sig,
                     });
                 }
+                InflightSlot::Wait(sig) => Some(sig),
             };
 
             if let Some(sig) = wait_signal {

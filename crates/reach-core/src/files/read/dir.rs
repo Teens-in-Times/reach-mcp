@@ -107,7 +107,9 @@ fn read_outline_file_no_follow(path: &Path) -> OutlineRead {
     if buf.len() > DIR_OUTLINE_MAX_FILE_BYTES {
         return OutlineRead::TooLarge;
     }
-    if memchr::memchr(0, &buf).is_some() {
+    if memchr::memchr(0, &buf).is_some()
+        && !crate::util::encoding::is_non_utf8_search_candidate(&buf[..buf.len().min(8 * 1024)])
+    {
         return OutlineRead::Skip;
     }
     OutlineRead::Bytes(buf)
@@ -437,9 +439,10 @@ fn extract_outline_entries(
             }
             OutlineRead::Skip => continue,
         };
-        let Ok(text) = changes::text(&buf) else {
+        let Ok(decoded) = crate::util::encoding::decode_text_bytes(&buf) else {
             continue;
         };
+        let text = decoded.text.as_ref();
         scanned += 1;
         let parsed_opt = crate::outline::extract(&file_path, text)
             .ok()

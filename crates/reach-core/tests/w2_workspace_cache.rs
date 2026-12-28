@@ -245,6 +245,23 @@ async fn binary_sentinel_256b_utf16_boms_nul_after_8k_and_512k_growth_eviction()
     late_payload[12 * 1024] = 0x00;
     fs::write(&late_nul, &late_payload).expect("write late_nul");
 
+    // UTF-32LE BOM (`\xFF\xFE\x00\x00`), NUL-free C0 control-byte binary, and late (>8 KiB)
+    // invalid-UTF-8 + control-byte binary -> MUST all be negative-cached as 256 B binary sentinels!
+    fs::write(
+        root.join("utf32_le.bin"),
+        b"\xFF\xFE\x00\x00h\x00\x00\x00i\x00\x00\x00",
+    )
+    .expect("write utf32le");
+    let mut ctrl_bin = vec![
+        0x89, b'B', b'I', b'N', b'\r', b'\n', 0x1A, b'\n', 0x01, 0xFF,
+    ];
+    ctrl_bin.resize(4096, 0x41);
+    fs::write(root.join("ctrl_no_nul.bin"), &ctrl_bin).expect("write ctrl_no_nul");
+    let mut late_ctrl_bin = vec![b'y'; 16 * 1024];
+    late_ctrl_bin[10 * 1024] = 0xFF;
+    late_ctrl_bin[10 * 1024 + 1] = 0x02;
+    fs::write(root.join("late_ctrl.bin"), &late_ctrl_bin).expect("write late_ctrl");
+
     // Both UTF-16LE (`\xFF\xFE`) and UTF-16BE (`\xFE\xFF`) BOM files -> excluded from binary sentinels!
     fs::write(root.join("utf16_le.txt"), b"\xFF\xFEh\x00i\x00").expect("write utf16le");
     fs::write(root.join("utf16_be.txt"), b"\xFE\xFF\x00h\x00i").expect("write utf16be");
@@ -267,24 +284,24 @@ async fn binary_sentinel_256b_utf16_boms_nul_after_8k_and_512k_growth_eviction()
 
     let st1 = hand.workspace_cache.stats();
     assert_eq!(
-        st1.binary_sentinels, 2,
-        "expected 2 binary sentinels (asset.bin + late_nul.dat; UTF-16LE/BE excluded): {st1:?}"
+        st1.binary_sentinels, 5,
+        "expected 5 binary sentinels (asset.bin, late_nul.dat, utf32_le.bin, ctrl_no_nul.bin, late_ctrl.bin; UTF-16LE/BE excluded): {st1:?}"
     );
     assert_eq!(
-        st1.content_entries, 3,
-        "expected small.rs + 2 binary sentinels (large.rs >512 KiB skipped): {st1:?}"
+        st1.content_entries, 6,
+        "expected small.rs + 5 binary sentinels (large.rs >512 KiB skipped): {st1:?}"
     );
     assert_eq!(st1.content_body_bytes, small_body.len());
     assert_eq!(
         st1.content_budget_bytes,
-        small_body.len() + 2 * WorkspaceCache::BINARY_SENTINEL_BYTES
+        small_body.len() + 5 * WorkspaceCache::BINARY_SENTINEL_BYTES
     );
 
-    // Second grep hits `small.rs` text entry and both binary sentinels.
+    // Second grep hits `small.rs` text entry and all 5 binary sentinels.
     let g2 = exec_ok(&hand, &alice, "Grep", json!({ "pattern": "needle_" })).await;
     assert_eq!(sorted_match_paths(&g2), sorted_match_paths(&g1));
     let st2 = hand.workspace_cache.stats();
-    assert!(st2.content_hits >= st1.content_hits + 3);
+    assert!(st2.content_hits >= st1.content_hits + 6);
 
     // Grow cached `small.rs` externally from 24 B -> 560 KiB (> 512 KiB):
     // stale 24 B entry MUST be evicted (`content_body_bytes == 0`), old needle gone, new needle matched!
@@ -654,6 +671,32 @@ async fn reach_no_workspace_cache_equivalence_multi_hand_isolation_and_single_fi
     }
     assert!(hand_on.workspace_cache.stats().cached_trees >= 1);
     assert!(hand_on.workspace_cache.stats().content_entries >= 2);
+
+    // Cached vs uncached `Glob` with `limit: 1` MUST sort newest-first BEFORE truncating to `limit`,
+    // returning `src/z_newest.rs` (not alphabetical `src/helper.rs`) with `truncated == true`!
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    fs::write(root.join("src/z_newest.rs"), "pub fn newest_sym() {}\n").expect("write z_newest");
+    hand_on.workspace_cache.invalidate_tree(&root.join("src"));
+    for _ in 0..2 {
+        let g_lim_on = exec_ok(
+            &hand_on,
+            &alice,
+            "Glob",
+            json!({ "pattern": "**/*.rs", "limit": 1 }),
+        )
+        .await;
+        let g_lim_off = exec_ok(
+            &hand_off,
+            &alice,
+            "Glob",
+            json!({ "pattern": "**/*.rs", "limit": 1 }),
+        )
+        .await;
+        assert_eq!(match_paths(&g_lim_on), vec!["src/z_newest.rs".to_owned()]);
+        assert_eq!(match_paths(&g_lim_off), vec!["src/z_newest.rs".to_owned()]);
+        assert_eq!(g_lim_on["truncated"], json!(true));
+        assert_eq!(g_lim_off["truncated"], json!(true));
+    }
 
     // Single-file root search (`path: "src/main.rs"`) after `Edit` must never return stale lines!
     exec_ok(

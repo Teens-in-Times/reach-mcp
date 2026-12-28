@@ -278,6 +278,9 @@ impl WatcherRegistry {
     }
 
     #[inline]
+    pub(crate) fn clear_case_cache(&self) {}
+
+    #[inline]
     pub(crate) fn bump_covering_epochs(&self, _path_key: &str, _structural: bool) {}
 
     #[inline]

@@ -11,6 +11,8 @@ use super::{Chunk, DocKind};
 
 const BREADCRUMB_SEG_MAX_BYTES: usize = 72;
 const PREVIEW_MAX_BYTES: usize = 110;
+const MAX_INLINE_LINK_SCAN_BYTES: usize = 2048;
+const MAX_BALANCED_LOOKAHEAD_BYTES: usize = 1024;
 const FALLBACK_PARA_MIN_LINES: usize = 12;
 const FALLBACK_PARA_MAX_LINES: usize = 32;
 const BM25_SUBCHUNK_MIN_LINES: usize = 16;
@@ -40,9 +42,10 @@ pub(crate) fn is_boilerplate_heading(raw_heading: &str) -> bool {
 
 fn find_balanced_closing(s: &str, open_ch: u8, close_ch: u8) -> Option<usize> {
     let bytes = s.as_bytes();
+    let limit = bytes.len().min(MAX_BALANCED_LOOKAHEAD_BYTES);
     let mut depth = 1usize;
     let mut i = 0usize;
-    while i < bytes.len() {
+    while i < limit {
         let b = bytes[i];
         if b == b'\\' && i + 1 < bytes.len() {
             i += 2;
@@ -64,6 +67,11 @@ fn find_balanced_closing(s: &str, open_ch: u8, close_ch: u8) -> Option<usize> {
 /// Strip inline Markdown links `[label](url)` -> `label` (supporting nested brackets in labels
 /// and balanced parentheses in URLs such as Wikipedia links) and remove anchor pilcrows.
 pub(crate) fn strip_inline_markdown_links(s: &str) -> String {
+    let s = if s.len() > MAX_INLINE_LINK_SCAN_BYTES {
+        &s[..floor_char_boundary(s, MAX_INLINE_LINK_SCAN_BYTES)]
+    } else {
+        s
+    };
     let mut out = String::with_capacity(s.len());
     let bytes = s.as_bytes();
     let mut i = 0usize;
