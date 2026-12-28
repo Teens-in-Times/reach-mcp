@@ -19,7 +19,7 @@ use watcher_unix as watcher;
 #[cfg(windows)]
 use watcher_win as watcher;
 
-#[cfg_attr(not(windows), allow(unused_imports))]
+#[allow(unused_imports)]
 pub use clock_lru::{FileMetaStamp, FileUniqueId, SearchReadResult};
 #[cfg(windows)]
 pub(crate) use paths::is_ignore_control_name;

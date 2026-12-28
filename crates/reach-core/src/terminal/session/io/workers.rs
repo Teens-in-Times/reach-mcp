@@ -364,6 +364,7 @@ pub(super) fn schedule_piped_grace_flush(
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_piped_stream_thread(
     name: &'static str,
     stream: PipedStream,
