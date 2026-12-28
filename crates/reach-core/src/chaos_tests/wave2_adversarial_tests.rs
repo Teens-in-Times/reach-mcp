@@ -1,14 +1,12 @@
 //! Adversarial and chaos regression tests for Reach v2.2.0 Wave 2 (WP-1 ~ WP-5).
 
 use crate::{
-    Config, ShellKind,
-    auth::{PathMode, Principal, Store},
+    auth::Principal,
     code_mode::{
         ExecArgs,
         common::OutputItem,
         output::{CollectedOutput, render_collected, truncate_head_tail},
     },
-    engine::Hand,
     error::Code,
     files::{Search, search},
     image::{DEFAULT_MAX_DIM, Image, Options as ImageOptions, load_bytes_with_options},
@@ -29,108 +27,30 @@ use std::{
 };
 
 fn test_policy(root: &Path) -> (tempfile::TempDir, Policy) {
-    let state = tempfile::tempdir().unwrap();
-    let auth = state.path().join("credentials.json");
-    fs::write(&auth, "{}").unwrap();
-    let cfg = Config {
-        listen: "127.0.0.1:1".parse().unwrap(),
-        default_cwd: root.to_path_buf(),
-        shell: ShellKind::Auto,
-        mode: Default::default(),
-        tool_surface: Default::default(),
-        host_label: None,
-        allowed_hosts: vec![],
-        protected_paths: vec![],
-        admin_listen: None,
-        advanced: crate::config::AdvancedConfig {
-            requests_per_minute: 240,
-            durability: Default::default(),
-            protect_sensitive_paths: true,
-            ..crate::config::AdvancedConfig::default()
-        },
-        home_dir: (state.path().to_path_buf()).clone(),
-        config_file: Default::default(),
-        auth_file: auth,
-        state_dir: state.path().to_path_buf(),
-        tickets_file: (state.path().to_path_buf()).join("login-tickets.json"),
-    };
-    let mut p = Principal::full("wave2-tester");
-    p.path_mode = PathMode::Allow;
-    p.roots = vec![root.to_path_buf()];
-    let policy = Policy::new(&cfg, &p).unwrap();
-    (state, policy)
+    crate::tests::support::test_policy(root)
 }
 
 struct V8Env {
-    _dir: tempfile::TempDir,
-    hand: Hand,
-    auth_file: PathBuf,
+    inner: crate::tests::support::InternalTestEnv,
+}
+
+impl std::ops::Deref for V8Env {
+    type Target = crate::tests::support::InternalTestEnv;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
 }
 
 impl V8Env {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let auth_file = dir.path().join("auth.json");
-        Store::default().save(&auth_file).unwrap();
-        let cfg = Config {
-            listen: "127.0.0.1:42399".parse().unwrap(),
-            default_cwd: dir.path().to_path_buf(),
-            shell: ShellKind::Auto,
-            mode: Default::default(),
-            tool_surface: Default::default(),
-            host_label: None,
-            allowed_hosts: vec![],
-            protected_paths: vec![],
-            admin_listen: None,
-            advanced: crate::config::AdvancedConfig {
-                requests_per_minute: 240,
-                durability: Default::default(),
-                protect_sensitive_paths: true,
-                ..crate::config::AdvancedConfig::default()
-            },
-            home_dir: (dir.path().join("state")).clone(),
-            config_file: Default::default(),
-            auth_file: auth_file.clone(),
-            state_dir: dir.path().join("state"),
-            tickets_file: (dir.path().join("state")).join("login-tickets.json"),
-        };
-        let hand = Hand::open(cfg).unwrap();
         Self {
-            _dir: dir,
-            hand,
-            auth_file,
+            inner: crate::tests::support::InternalTestEnv::new(),
         }
     }
 
     fn issue(&self, id: &str, scopes: &[&str]) -> Principal {
-        let mut store = Store::load(&self.auth_file).unwrap();
-        let (cred_id, _) = store
-            .issue(
-                id,
-                id,
-                scopes.iter().map(|s| (*s).into()).collect(),
-                Some(3600),
-            )
-            .unwrap();
-        store.credentials.get_mut(&cred_id).unwrap().path_mode = Some(PathMode::All);
-        store.save(&self.auth_file).unwrap();
-        Principal {
-            credential_id: cred_id,
-            id: id.into(),
-            scopes: scopes.iter().map(|s| (*s).into()).collect(),
-            path_mode: PathMode::All,
-            roots: vec![],
-            denied_paths: vec![],
-            prompt_mode: None,
-            request_prompt_mode: None,
-            tool_surface: None,
-            request_tool_surface: None,
-            max_output_tokens: None,
-            request_max_output_tokens: None,
-            client_default_max_output_tokens: None,
-            default_cwd: None,
-            request_default_cwd: None,
-        }
+        self.inner.issue(id, scopes, vec![])
     }
 }
 
@@ -536,9 +456,9 @@ async fn wave2_08_outer_wait_zero_instant_vs_one_ms_floor_250ms() {
         .terminals
         .create(
             owner,
-            env._dir.path(),
+            &env.root,
             ProcOpenArgs {
-                command: Some("sleep 10".to_owned()),
+                argv: Some(vec!["cat".to_owned()]),
                 pty: false,
                 ..Default::default()
             },
@@ -861,23 +781,41 @@ async fn wait_proc_cancellable_paginates_without_losing_output_under_max_stream_
     let terms = crate::terminal::Terminals::open(d.path()).unwrap();
     #[cfg(unix)]
     let open_args: crate::types::ProcOpenArgs = serde_json::from_value(serde_json::json!({
-        "argv": ["sh", "-c", "sleep 0.2; i=0; while [ $i -lt 40 ]; do printf 'LINE%02d_XXXXXXXXXX\\n' $i; i=$((i+1)); done"],
+        "argv": ["sh", "-c", "IFS= read -r _; i=0; while [ $i -lt 40 ]; do printf 'LINE%02d_XXXXXXXXXX\\n' $i; i=$((i+1)); done"],
         "pty": false
     }))
     .unwrap();
     #[cfg(windows)]
     let open_args: crate::types::ProcOpenArgs = serde_json::from_value(serde_json::json!({
         "argv": [
-            "powershell.exe",
-            "-NoProfile",
-            "-Command",
-            "Start-Sleep -Milliseconds 200; [Console]::Out.Write(((0..39 | ForEach-Object { 'LINE{0:D2}_XXXXXXXXXX' -f $_ }) -join \"`r`n\") + \"`r`n\")"
+            "cmd.exe",
+            "/d",
+            "/s",
+            "/q",
+            "/c",
+            "set /p _=& (for /l %i in (0,1,9) do @echo LINE0%i_XXXXXXXXXX)& (for /l %i in (10,1,39) do @echo LINE%i_XXXXXXXXXX)"
         ],
         "pty": false
     }))
     .unwrap();
     let opened = terms.create("owner1", d.path(), open_args).unwrap();
     let pid = opened.proc_id();
+    let terms_unblock = terms.clone();
+    let pid_unblock = pid.clone();
+    tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        let _ = terms_unblock
+            .send(
+                "owner1",
+                serde_json::from_value(serde_json::json!({
+                    "id": pid_unblock,
+                    "text": "GO\n",
+                    "eof": true
+                }))
+                .unwrap(),
+            )
+            .await;
+    });
 
     let mut collected = String::new();
     let mut pages = 0usize;

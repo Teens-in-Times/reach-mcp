@@ -1,8 +1,18 @@
 use super::*;
 #[cfg(not(windows))]
 use crate::types::ProcOpenArgs;
+use std::{future::Future, pin::Pin, task::Poll};
 
 fn make_session(mgr: &Terminals, owner: &str, pty: bool) -> (Uuid, Arc<Session>) {
+    make_session_with_cap(mgr, owner, pty, 4096)
+}
+
+fn make_session_with_cap(
+    mgr: &Terminals,
+    owner: &str,
+    pty: bool,
+    cap: usize,
+) -> (Uuid, Arc<Session>) {
     let id = Uuid::new_v4();
     let ts = now();
     let record = Record {
@@ -28,9 +38,38 @@ fn make_session(mgr: &Terminals, owner: &str, pty: bool) -> (Uuid, Arc<Session>)
         screen: None,
         stream: None,
     };
-    let s = Session::new(mgr.root.clone(), record, Some(Output::new(24, 80, 4096)));
+    let s = Session::new(mgr.root.clone(), record, Some(Output::new(24, 80, cap)));
     rwlock_write_or_recover(&mgr.sessions).insert(id, s.clone());
     (id, s)
+}
+
+#[track_caller]
+fn poll_pending<'a, 'b, F: Future>(fut: &'a mut Pin<&'b mut F>) -> impl Future<Output = ()> + 'a
+where
+    'b: 'a,
+{
+    let caller = std::panic::Location::caller();
+    std::future::poll_fn(move |cx| {
+        assert!(
+            fut.as_mut().poll(cx).is_pending(),
+            "expected future to remain Pending at {caller}"
+        );
+        Poll::Ready(())
+    })
+}
+
+#[track_caller]
+fn poll_ready<'a, 'b, F: Future>(
+    fut: &'a mut Pin<&'b mut F>,
+) -> impl Future<Output = F::Output> + 'a
+where
+    'b: 'a,
+{
+    let caller = std::panic::Location::caller();
+    std::future::poll_fn(move |cx| match fut.as_mut().poll(cx) {
+        Poll::Ready(out) => Poll::Ready(out),
+        Poll::Pending => panic!("expected future to complete immediately in 1 poll at {caller}"),
+    })
 }
 
 #[tokio::test]
@@ -87,35 +126,35 @@ async fn pty_settle_ms_coalesces_split_chunks_and_zero_disables() {
     let (id, s) = make_session(&mgr, "alice", true);
     let pid = crate::types::format_proc_id(id);
 
-    // Explicit settle_ms (150ms) coalesces 2ms echo + 25ms output with generous CI headroom.
-    let s_bg = s.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(2)).await;
-        lock_or_recover(&s_bg.output)
-            .as_mut()
-            .unwrap()
-            .push(b"echo-part ");
-        s_bg.changed.notify_waiters();
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        lock_or_recover(&s_bg.output)
-            .as_mut()
-            .unwrap()
-            .push(b"cmd-output\r\n");
-        s_bg.changed.notify_waiters();
-    });
-    let coalesced = mgr
-        .read(
-            "alice",
-            ProcReadArgs {
-                id: pid.clone(),
-                view: Some(View::Both),
-                wait_ms: crate::types::Number::new(500),
-                settle_ms: crate::types::Number::new(150),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    // Explicit settle_ms (60ms) holds the read Pending across split chunks and coalesces them.
+    let read_fut = mgr.read(
+        "alice",
+        ProcReadArgs {
+            id: pid.clone(),
+            view: Some(View::Both),
+            wait_ms: crate::types::Number::new(1500),
+            settle_ms: crate::types::Number::new(60),
+            ..Default::default()
+        },
+    );
+    tokio::pin!(read_fut);
+    poll_pending(&mut read_fut).await;
+
+    lock_or_recover(&s.output)
+        .as_mut()
+        .unwrap()
+        .push(b"echo-part ");
+    s.changed.notify_waiters();
+    poll_pending(&mut read_fut).await;
+
+    lock_or_recover(&s.output)
+        .as_mut()
+        .unwrap()
+        .push(b"cmd-output\r\n");
+    s.changed.notify_waiters();
+    poll_pending(&mut read_fut).await;
+
+    let coalesced = read_fut.await.unwrap();
     let text = coalesced
         .stream
         .as_ref()
@@ -123,40 +162,38 @@ async fn pty_settle_ms_coalesces_split_chunks_and_zero_disables() {
         .unwrap_or("");
     assert!(
         text.contains("echo-part") && text.contains("cmd-output"),
-        "expected default 50ms settle_ms to coalesce both chunks, got {text:?}"
+        "expected settle_ms to coalesce both chunks, got {text:?}"
     );
 
-    // settle_ms: Some(0) disables coalescing and returns immediately on first chunk.
+    // settle_ms: Some(0) disables coalescing and resolves in a single poll on first chunk.
     let (id2, s2) = make_session(&mgr, "alice", true);
     let pid2 = crate::types::format_proc_id(id2);
-    let s2_bg = s2.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        lock_or_recover(&s2_bg.output)
-            .as_mut()
-            .unwrap()
-            .push(b"first-only ");
-        s2_bg.changed.notify_waiters();
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        lock_or_recover(&s2_bg.output)
-            .as_mut()
-            .unwrap()
-            .push(b"late-chunk\r\n");
-        s2_bg.changed.notify_waiters();
-    });
-    let fast = mgr
-        .read(
-            "alice",
-            ProcReadArgs {
-                id: pid2,
-                view: Some(View::Both),
-                wait_ms: crate::types::Number::new(500),
-                settle_ms: crate::types::Number::new(0),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let fast_fut = mgr.read(
+        "alice",
+        ProcReadArgs {
+            id: pid2,
+            view: Some(View::Both),
+            wait_ms: crate::types::Number::new(1500),
+            settle_ms: crate::types::Number::new(0),
+            ..Default::default()
+        },
+    );
+    tokio::pin!(fast_fut);
+    poll_pending(&mut fast_fut).await;
+
+    lock_or_recover(&s2.output)
+        .as_mut()
+        .unwrap()
+        .push(b"first-only ");
+    s2.changed.notify_waiters();
+
+    let fast = poll_ready(&mut fast_fut).await.unwrap();
+    lock_or_recover(&s2.output)
+        .as_mut()
+        .unwrap()
+        .push(b"late-chunk\r\n");
+    s2.changed.notify_waiters();
+
     let fast_text = fast
         .stream
         .as_ref()
@@ -173,30 +210,29 @@ async fn pty_wait_for_returns_immediately_skipping_settle() {
     let d = tempfile::tempdir().unwrap();
     let mgr = Terminals::open(d.path()).unwrap();
     let (id, s) = make_session(&mgr, "alice", true);
-    let s_bg = s.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        lock_or_recover(&s_bg.output)
-            .as_mut()
-            .unwrap()
-            .push(b"READY> ");
-        s_bg.changed.notify_waiters();
-    });
+
     let start = std::time::Instant::now();
-    let res = mgr
-        .read(
-            "alice",
-            ProcReadArgs {
-                id: crate::types::format_proc_id(id),
-                view: Some(View::Both),
-                wait_ms: crate::types::Number::new(2000),
-                settle_ms: crate::types::Number::new(1500),
-                wait_for: Some("READY>".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let read_fut = mgr.read(
+        "alice",
+        ProcReadArgs {
+            id: crate::types::format_proc_id(id),
+            view: Some(View::Both),
+            wait_ms: crate::types::Number::new(2000),
+            settle_ms: crate::types::Number::new(1500),
+            wait_for: Some("READY>".into()),
+            ..Default::default()
+        },
+    );
+    tokio::pin!(read_fut);
+    poll_pending(&mut read_fut).await;
+
+    lock_or_recover(&s.output)
+        .as_mut()
+        .unwrap()
+        .push(b"READY> ");
+    s.changed.notify_waiters();
+
+    let res = poll_ready(&mut read_fut).await.unwrap();
     let elapsed = start.elapsed();
     assert!(
         elapsed < Duration::from_millis(400),
@@ -295,29 +331,28 @@ async fn pty_wait_for_unmatched_waits_until_deadline_and_validation_rejects_bad_
     assert_eq!(send_no_wait.code, Code::InvalidArguments);
 
     // Unmatched wait_for continues waiting until deadline even after unrelated output arrives.
-    let s_bg = s.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        lock_or_recover(&s_bg.output)
-            .as_mut()
-            .unwrap()
-            .push(b"other-output\r\n");
-        s_bg.changed.notify_waiters();
-    });
     let start = std::time::Instant::now();
-    let res = mgr
-        .read(
-            "alice",
-            ProcReadArgs {
-                id: pid,
-                view: Some(View::Both),
-                wait_ms: crate::types::Number::new(150),
-                wait_for: Some("NEVER_APPEARS".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let read_fut = mgr.read(
+        "alice",
+        ProcReadArgs {
+            id: pid,
+            view: Some(View::Both),
+            wait_ms: crate::types::Number::new(150),
+            wait_for: Some("NEVER_APPEARS".into()),
+            ..Default::default()
+        },
+    );
+    tokio::pin!(read_fut);
+    poll_pending(&mut read_fut).await;
+
+    lock_or_recover(&s.output)
+        .as_mut()
+        .unwrap()
+        .push(b"other-output\r\n");
+    s.changed.notify_waiters();
+    poll_pending(&mut read_fut).await;
+
+    let res = read_fut.await.unwrap();
     let elapsed = start.elapsed();
     assert!(
         elapsed >= Duration::from_millis(130),
@@ -331,34 +366,28 @@ async fn pty_read_with_wait_ms_and_no_since_screen_waits_for_update_and_returns_
     let d = tempfile::tempdir().unwrap();
     let mgr = Terminals::open(d.path()).unwrap();
     let (id, s) = make_session(&mgr, "alice", true);
-    let s_bg = s.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        lock_or_recover(&s_bg.output)
-            .as_mut()
-            .unwrap()
-            .push(b"hello-snapshot\r\n");
-        s_bg.changed.notify_waiters();
-    });
-    let start = std::time::Instant::now();
-    let res = mgr
-        .read(
-            "alice",
-            ProcReadArgs {
-                id: crate::types::format_proc_id(id),
-                view: Some(View::Screen),
-                wait_ms: crate::types::Number::new(500),
-                settle_ms: crate::types::Number::new(0),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let elapsed = start.elapsed();
-    assert!(
-        elapsed >= Duration::from_millis(30),
-        "read with wait_ms and no since_screen should not early-exit on empty screen, elapsed={elapsed:?}"
+
+    let read_fut = mgr.read(
+        "alice",
+        ProcReadArgs {
+            id: crate::types::format_proc_id(id),
+            view: Some(View::Screen),
+            wait_ms: crate::types::Number::new(500),
+            settle_ms: crate::types::Number::new(0),
+            ..Default::default()
+        },
     );
+    tokio::pin!(read_fut);
+    // Proves `read` with `wait_ms` and no `since_screen` does NOT early-exit on an empty screen.
+    poll_pending(&mut read_fut).await;
+
+    lock_or_recover(&s.output)
+        .as_mut()
+        .unwrap()
+        .push(b"hello-snapshot\r\n");
+    s.changed.notify_waiters();
+
+    let res = poll_ready(&mut read_fut).await.unwrap();
     let sc = res.screen.expect("expected full screen snapshot");
     assert!(
         sc.lines.iter().any(|l| l.contains("hello-snapshot")),
@@ -402,7 +431,7 @@ async fn pty_escaped_grandchild_converges_output_closed() {
             .unwrap();
         rec = read.terminal;
         if rec.state.active() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
     }
     assert_eq!(rec.state, State::Exited);
@@ -413,71 +442,44 @@ async fn pty_escaped_grandchild_converges_output_closed() {
 async fn wait_for_matches_stream_past_limit_and_with_base64() {
     let d = tempfile::tempdir().unwrap();
     let mgr = Terminals::open(d.path()).unwrap();
-    let id = Uuid::new_v4();
-    let ts = now();
-    let record = Record {
-        terminal_id: id,
-        pty: false,
-        owner: "alice".into(),
-        cwd: mgr.root.clone(),
-        program: "test".into(),
-        pid: None,
-        state: State::Running,
-        rows: 24,
-        cols: 80,
-        created_ms: ts,
-        last_client_ms: ts,
-        ended_ms: None,
-        exit_code: None,
-        output_closed: false,
-        output_expired: false,
-        error: None,
-        fingerprint: format!("fp-{id}"),
-        close_reason: None,
-        caller_id: false,
-        screen: None,
-        stream: None,
-    };
-    let s = Session::new(mgr.root.clone(), record, Some(Output::new(24, 80, 32_768)));
-    rwlock_write_or_recover(&mgr.sessions).insert(id, s.clone());
+    let (id, s) = make_session_with_cap(&mgr, "alice", false, 32_768);
 
     // Push >12 KiB of logs followed by a marker split across two chunks beyond default limit.
-    let s_bg = s.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        let pad = vec![b'x'; 13_000];
-        lock_or_recover(&s_bg.output).as_mut().unwrap().push(&pad);
-        s_bg.changed.notify_waiters();
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        lock_or_recover(&s_bg.output)
-            .as_mut()
-            .unwrap()
-            .push(b"Listening on ");
-        s_bg.changed.notify_waiters();
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        lock_or_recover(&s_bg.output)
-            .as_mut()
-            .unwrap()
-            .push(b":3000\n");
-        s_bg.changed.notify_waiters();
-    });
-
     let start = std::time::Instant::now();
-    let res = mgr
-        .read(
-            "alice",
-            ProcReadArgs {
-                id: crate::types::format_proc_id(id),
-                view: Some(View::Stream),
-                limit: crate::types::Number::new(1024),
-                wait_ms: crate::types::Number::new(3000),
-                wait_for: Some("Listening on :3000".into()),
-                encoding: crate::types::OutputEncoding::Base64,
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let read_fut = mgr.read(
+        "alice",
+        ProcReadArgs {
+            id: crate::types::format_proc_id(id),
+            view: Some(View::Stream),
+            limit: crate::types::Number::new(1024),
+            wait_ms: crate::types::Number::new(3000),
+            wait_for: Some("Listening on :3000".into()),
+            encoding: crate::types::OutputEncoding::Base64,
+            ..Default::default()
+        },
+    );
+    tokio::pin!(read_fut);
+    poll_pending(&mut read_fut).await;
+
+    let pad = vec![b'x'; 13_000];
+    lock_or_recover(&s.output).as_mut().unwrap().push(&pad);
+    s.changed.notify_waiters();
+    poll_pending(&mut read_fut).await;
+
+    lock_or_recover(&s.output)
+        .as_mut()
+        .unwrap()
+        .push(b"Listening on ");
+    s.changed.notify_waiters();
+    poll_pending(&mut read_fut).await;
+
+    lock_or_recover(&s.output)
+        .as_mut()
+        .unwrap()
+        .push(b":3000\n");
+    s.changed.notify_waiters();
+
+    let res = poll_ready(&mut read_fut).await.unwrap();
     let elapsed = start.elapsed();
     assert!(
         elapsed < Duration::from_secs(1),
@@ -506,19 +508,18 @@ async fn pty_wait_for_already_on_screen_returns_immediately() {
     }
 
     let start = std::time::Instant::now();
-    let res = mgr
-        .read(
-            "alice",
-            ProcReadArgs {
-                id: crate::types::format_proc_id(id),
-                view: Some(View::Screen),
-                wait_ms: crate::types::Number::new(3000),
-                wait_for: Some("READY>".into()),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+    let read_fut = mgr.read(
+        "alice",
+        ProcReadArgs {
+            id: crate::types::format_proc_id(id),
+            view: Some(View::Screen),
+            wait_ms: crate::types::Number::new(3000),
+            wait_for: Some("READY>".into()),
+            ..Default::default()
+        },
+    );
+    tokio::pin!(read_fut);
+    let res = poll_ready(&mut read_fut).await.unwrap();
     let elapsed = start.elapsed();
     assert!(
         elapsed < Duration::from_millis(500),
@@ -713,7 +714,7 @@ async fn proc_send_close_terminates_live_process() {
     let d = tempfile::tempdir().unwrap();
     let mgr = Terminals::open(d.path()).unwrap();
     let open_args: ProcOpenArgs = serde_json::from_value(serde_json::json!({
-        "command": "sleep 60",
+        "argv": ["cat"],
         "pty": false
     }))
     .unwrap();

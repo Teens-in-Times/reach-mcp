@@ -220,80 +220,31 @@ fn fuzz_contains_reserved_serde_key_no_panic() {
 
 mod v8_chaos {
     use super::super::prng_tests::Rng;
+    use crate::auth::Principal;
     use crate::code_mode::{CellStatus, ExecArgs};
-    use crate::{Config, ShellKind, auth::PathMode, auth::Principal, auth::Store, engine::Hand};
     use std::sync::Arc;
 
     struct V8TestEnv {
-        _dir: tempfile::TempDir,
-        hand: Hand,
-        auth_file: std::path::PathBuf,
+        inner: crate::tests::support::InternalTestEnv,
+    }
+
+    impl std::ops::Deref for V8TestEnv {
+        type Target = crate::tests::support::InternalTestEnv;
+
+        fn deref(&self) -> &Self::Target {
+            &self.inner
+        }
     }
 
     impl V8TestEnv {
         fn new() -> Self {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let auth_file = dir.path().join("auth.json");
-            Store::default().save(&auth_file).expect("save store");
-            let cfg = Config {
-                listen: "127.0.0.1:42391".parse().expect("addr"),
-                default_cwd: dir.path().to_path_buf(),
-                shell: ShellKind::Auto,
-                mode: Default::default(),
-                tool_surface: Default::default(),
-                host_label: None,
-                allowed_hosts: vec![],
-                protected_paths: vec![],
-                admin_listen: None,
-                advanced: crate::config::AdvancedConfig {
-                    requests_per_minute: 240,
-                    durability: Default::default(),
-                    protect_sensitive_paths: true,
-                    ..crate::config::AdvancedConfig::default()
-                },
-                home_dir: (dir.path().join("state")).clone(),
-                config_file: Default::default(),
-                auth_file: auth_file.clone(),
-                state_dir: dir.path().join("state"),
-                tickets_file: (dir.path().join("state")).join("login-tickets.json"),
-            };
-            let hand = Hand::open(cfg).expect("open hand");
             Self {
-                _dir: dir,
-                hand,
-                auth_file,
+                inner: crate::tests::support::InternalTestEnv::new(),
             }
         }
 
         fn issue(&self, id: &str, scopes: &[&str]) -> Principal {
-            let mut store = Store::load(&self.auth_file).expect("load store");
-            let (cred_id, _) = store
-                .issue(
-                    id,
-                    id,
-                    scopes.iter().map(|s| (*s).into()).collect(),
-                    Some(3600),
-                )
-                .expect("issue cred");
-            store.credentials.get_mut(&cred_id).expect("cred").path_mode = Some(PathMode::All);
-            store.save(&self.auth_file).expect("save store");
-            Principal {
-                credential_id: cred_id,
-                id: id.into(),
-                scopes: scopes.iter().map(|s| (*s).into()).collect(),
-                path_mode: PathMode::All,
-                roots: vec![],
-                denied_paths: vec![],
-                prompt_mode: None,
-                request_prompt_mode: None,
-                tool_surface: None,
-                request_tool_surface: None,
-                max_output_tokens: None,
-                request_max_output_tokens: None,
-                client_default_max_output_tokens: None,
-                default_cwd: None,
-                request_default_cwd: None,
-            }
+            self.inner.issue(id, scopes, vec![])
         }
 
         async fn run(
@@ -302,10 +253,11 @@ mod v8_chaos {
             read_only: bool,
             code: impl Into<String>,
         ) -> crate::code_mode::CellOutput {
-            self.hand
+            self.inner
+                .hand
                 .code_mode
                 .execute(
-                    Arc::new(self.hand.clone()),
+                    Arc::new(self.inner.hand.clone()),
                     p.clone(),
                     read_only,
                     ExecArgs {

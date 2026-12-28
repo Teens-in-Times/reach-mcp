@@ -5,7 +5,6 @@
 
 use super::prng_tests::Rng;
 use crate::{
-    Config,
     auth::{PathMode, Principal},
     code_mode::{
         ExecArgs, OutputItem,
@@ -13,21 +12,16 @@ use crate::{
         store::{MAX_SPILL_BYTES, MAX_SPILL_SLOTS, StoreRegistry, get_spill, spill_text_entry},
     },
     engine::Hand,
+    tests::support::{PrincipalBuilder, canonical_tempdir, open_hand_in_dir},
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::{
     collections::{HashMap, VecDeque},
     fs,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex},
 };
-
-fn canonical_tempdir() -> (tempfile::TempDir, PathBuf) {
-    let dir = tempfile::tempdir().expect("create tempdir");
-    let canon = fs::canonicalize(dir.path()).expect("canonicalize tempdir");
-    (dir, crate::policy::clean_path(&canon))
-}
 
 fn issue_principals(dir: &Path, users: &[(&str, &str)]) -> Vec<Principal> {
     let auth_path = dir.join(".reach-data/credentials.json");
@@ -53,35 +47,14 @@ fn issue_principals(dir: &Path, users: &[(&str, &str)]) -> Vec<Principal> {
 }
 
 fn make_principal(cred_id: &str, user_id: &str, dir: &Path) -> Principal {
-    Principal {
-        credential_id: cred_id.to_owned(),
-        id: user_id.to_owned(),
-        scopes: vec!["*".into()],
-        path_mode: PathMode::default(),
-        roots: vec![dir.to_path_buf()],
-        denied_paths: Vec::new(),
-        default_cwd: Some(dir.to_path_buf()),
-        request_default_cwd: None,
-        prompt_mode: None,
-        request_prompt_mode: None,
-        tool_surface: None,
-        request_tool_surface: None,
-        max_output_tokens: None,
-        request_max_output_tokens: None,
-        client_default_max_output_tokens: None,
-    }
+    PrincipalBuilder::full(user_id, dir)
+        .cred_id(cred_id)
+        .path_mode(PathMode::default())
+        .build()
 }
 
 fn make_hand(dir: &Path) -> Arc<Hand> {
-    let home = crate::ReachHome::new(dir.join(".reach-data"));
-    let mut cfg: Config = serde_json::from_value(json!({
-        "listen": "127.0.0.1:0",
-        "default_cwd": dir
-    }))
-    .expect("deserialize test Config");
-    cfg.bind_home(&home);
-    cfg.default_cwd = dir.to_path_buf();
-    Arc::new(Hand::open(cfg).expect("open Hand"))
+    Arc::new(open_hand_in_dir(dir))
 }
 
 fn extract_cell_body(rendered: &str) -> &str {

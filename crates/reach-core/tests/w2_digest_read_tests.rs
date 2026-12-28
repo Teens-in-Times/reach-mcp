@@ -2,92 +2,27 @@
 //! - P1-3: 7-class `DocKind` Spill semantic distillation + pure-Rust identifier/CJK BM25 `load(key, { query })`
 //! - P1-5: Multi-range `read` (`path:1-20,80-120`) with single-pass `SnapshotCache` OCC seeding + directory AST `outline` with `match`
 
+mod common;
+
+use common::{
+    HandFixture, PrincipalSpec, TestWorkspaceBuilder, encode_utf16le, extract_spill_key,
+    try_symlink_file,
+};
 use reach_core::{
-    Config, PromptMode, ShellKind, ToolSurface,
-    auth::{PathMode, Principal, Store},
-    catalog,
-    code_mode::{CellStatus, CodeMode, ExecArgs, OutputItem},
-    engine::Hand,
+    PromptMode, ShellKind, ToolSurface, auth::Principal, catalog, code_mode::CellStatus,
 };
 use serde_json::{Value, json};
-use std::{fs, path::Path, sync::Arc};
+use std::{fs, path::Path};
 
-fn setup_hand(dir: &Path) -> (Hand, Principal, Principal) {
-    let auth_path = dir.join(".reach-data/auth.json");
-    fs::create_dir_all(auth_path.parent().expect("parent")).expect("mkdir");
-    let mut store = Store::default();
-    let (_, tok_rw) = store
-        .issue("alice", "Alice", vec!["*".into()], Some(3600))
-        .expect("issue rw");
-    let (_, tok_wo) = store
-        .issue("writer", "WriteOnly", vec!["write".into()], Some(3600))
-        .expect("issue wo");
-    for cred in store.credentials.values_mut() {
-        cred.path_mode = Some(PathMode::Allow);
-        cred.roots = vec![dir.to_path_buf()];
-        cred.default_cwd = Some(dir.to_path_buf());
-    }
-    store.save(&auth_path).expect("save auth");
-    let alice = store.authenticate(&tok_rw).expect("auth rw");
-    let write_only = store.authenticate(&tok_wo).expect("auth wo");
-
-    let mut cfg: Config =
-        serde_json::from_value(json!({"listen": "127.0.0.1:0", "default_cwd": dir}))
-            .expect("config");
-    cfg.auth_file = auth_path;
-    cfg.state_dir = dir.join(".reach-data");
-    cfg.default_cwd = dir.to_path_buf();
-    let mut hand = Hand::open(cfg).expect("open Hand");
-    hand.code_mode = Arc::new(CodeMode::with_worker_exe(std::path::PathBuf::from(env!(
-        "CARGO_BIN_EXE_reach"
-    ))));
-    (hand, alice, write_only)
-}
-
-async fn run_cell(
-    hand: &Hand,
-    principal: &Principal,
-    code: &str,
-    max_output_tokens: Option<usize>,
-) -> (CellStatus, String) {
-    let reply = hand
-        .code_mode
-        .execute(
-            Arc::new(hand.clone()),
-            principal.clone(),
-            false,
-            ExecArgs {
-                code: code.to_owned(),
-                yield_ms: Some(15_000),
-                max_output_tokens,
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("execute cell");
-    let status = reply.status;
-    let rendered = reply
-        .items
-        .iter()
-        .filter_map(|item| match item {
-            OutputItem::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    (status, rendered)
-}
-
-fn extract_spill_key(rendered: &str) -> String {
-    let marker = "saved in load(\"";
-    let start = rendered
-        .find(marker)
-        .unwrap_or_else(|| panic!("expected spill marker in:\n{rendered}"))
-        + marker.len();
-    let end = rendered[start..]
-        .find("\")")
-        .expect("closing quote in spill marker");
-    rendered[start..start + end].to_owned()
+fn setup_w2c() -> (HandFixture, Principal, Principal) {
+    let fx = HandFixture::new();
+    let mut issued = fx.issue_persisted(&[
+        PrincipalSpec::alice(),
+        PrincipalSpec::custom("writer", &["write"]),
+    ]);
+    let (write_only, _) = issued.pop().expect("write_only");
+    let (alice, _) = issued.pop().expect("alice");
+    (fx, alice, write_only)
 }
 
 fn assert_commonmark_fences_closed(s: &str) {
@@ -132,14 +67,13 @@ fn assert_commonmark_fences_closed(s: &str) {
 
 #[tokio::test]
 async fn w2c_seven_dockinds_spill_distillation_and_sectioned_preservation() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (hand, alice, _) = setup_hand(dir.path());
+    let (fx, alice, _) = setup_w2c();
 
     // 1. Json (pretty object + NDJSON + truncated single-line JSON)
-    let (_, json_spill) = run_cell(
-        &hand,
-        &alice,
-        r####"
+    let (_, json_spill) = fx
+        .run_cell(
+            &alice,
+            r####"
         const obj = {
             service: "reach-mcp",
             version: 2,
@@ -151,9 +85,9 @@ async fn w2c_seven_dockinds_spill_distillation_and_sectioned_preservation() {
         };
         text(JSON.stringify(obj, null, 2));
         "####,
-        Some(350),
-    )
-    .await;
+            Some(350),
+        )
+        .await;
     assert!(
         json_spill.contains("[digest: json"),
         "expected json digest:\n{json_spill}"
@@ -161,37 +95,37 @@ async fn w2c_seven_dockinds_spill_distillation_and_sectioned_preservation() {
     assert!(json_spill.contains("\"endpoints\""));
     let _ = extract_spill_key(&json_spill);
 
-    let (_, ndjson_spill) = run_cell(
-        &hand,
-        &alice,
-        r####"
+    let (_, ndjson_spill) = fx
+        .run_cell(
+            &alice,
+            r####"
         const rows = Array.from({ length: 180 }, (_, i) =>
             JSON.stringify({ seq: i + 1, event: "heartbeat", latency_ms: i * 2 })
         ).join("\n");
         text(rows);
         "####,
-        Some(350),
-    )
-    .await;
+            Some(350),
+        )
+        .await;
     assert!(
         ndjson_spill.contains("[digest: json (ndjson"),
         "expected ndjson digest:\n{ndjson_spill}"
     );
 
     // 2. Table (Markdown pipe table)
-    let (_, table_spill) = run_cell(
-        &hand,
-        &alice,
-        r####"
+    let (_, table_spill) = fx
+        .run_cell(
+            &alice,
+            r####"
         const lines = ["| Shard | Region | P99 |", "| --- | --- | --- |"];
         for (let i = 1; i <= 150; i++) {
             lines.push(`| shard_${i} | ap-east-${i % 3} | ${i}.4ms |`);
         }
         text(lines.join("\n"));
         "####,
-        Some(350),
-    )
-    .await;
+            Some(350),
+        )
+        .await;
     assert!(
         table_spill.contains("[digest: table"),
         "expected table digest:\n{table_spill}"
@@ -201,10 +135,10 @@ async fn w2c_seven_dockinds_spill_distillation_and_sectioned_preservation() {
     assert!(table_spill.contains("| shard_150 |"));
 
     // 3. BuildLog vs Source Code with `// error:` comments (comment guard!)
-    let (_, log_spill) = run_cell(
-        &hand,
-        &alice,
-        r####"
+    let (_, log_spill) = fx
+        .run_cell(
+            &alice,
+            r####"
         const log = [];
         for (let i = 0; i < 60; i++) {
             log.push(`   Compiling dep_crate_${i} v0.1.${i}`);
@@ -219,9 +153,9 @@ async fn w2c_seven_dockinds_spill_distillation_and_sectioned_preservation() {
         }
         text(log.join("\n"));
         "####,
-        Some(350),
-    )
-    .await;
+            Some(350),
+        )
+        .await;
     assert!(
         log_spill.contains("[digest: build_log"),
         "expected build_log digest:\n{log_spill}"
@@ -231,10 +165,10 @@ async fn w2c_seven_dockinds_spill_distillation_and_sectioned_preservation() {
         "diagnostic block must survive build_log distillation:\n{log_spill}"
     );
 
-    let (_, commented_code_spill) = run_cell(
-        &hand,
-        &alice,
-        r####"
+    let (_, commented_code_spill) = fx
+        .run_cell(
+            &alice,
+            r####"
         const src = [
             "// error: simulated diagnostic comment in source header",
             "// error[E0382]: do not misclassify source comments as build logs",
@@ -245,19 +179,19 @@ async fn w2c_seven_dockinds_spill_distillation_and_sectioned_preservation() {
         }
         text(src.join("\n"));
         "####,
-        Some(350),
-    )
-    .await;
+            Some(350),
+        )
+        .await;
     assert!(
         commented_code_spill.contains("[digest: code"),
         "source comments must NOT trigger build_log:\n{commented_code_spill}"
     );
 
     // 4. Markdown with boilerplate suppression
-    let (_, md_spill) = run_cell(
-        &hand,
-        &alice,
-        r####"
+    let (_, md_spill) = fx
+        .run_cell(
+            &alice,
+            r####"
         const md = [
             "# Distributed Engine Guide",
             "Core overview of the runtime architecture.",
@@ -273,9 +207,9 @@ async fn w2c_seven_dockinds_spill_distillation_and_sectioned_preservation() {
         ];
         text(md.join("\n\n"));
         "####,
-        Some(350),
-    )
-    .await;
+            Some(350),
+        )
+        .await;
     assert!(
         md_spill.contains("[digest: markdown"),
         "expected markdown digest:\n{md_spill}"
@@ -287,10 +221,10 @@ async fn w2c_seven_dockinds_spill_distillation_and_sectioned_preservation() {
     );
 
     // 5. Diff
-    let (_, diff_spill) = run_cell(
-        &hand,
-        &alice,
-        r####"
+    let (_, diff_spill) = fx
+        .run_cell(
+            &alice,
+            r####"
         const d = [];
         for (let f = 1; f <= 20; f++) {
             d.push(`diff --git a/src/mod_${f}.rs b/src/mod_${f}.rs`);
@@ -303,9 +237,9 @@ async fn w2c_seven_dockinds_spill_distillation_and_sectioned_preservation() {
         }
         text(d.join("\n"));
         "####,
-        Some(350),
-    )
-    .await;
+            Some(350),
+        )
+        .await;
     assert!(
         diff_spill.contains("[digest: diff"),
         "expected diff digest:\n{diff_spill}"
@@ -313,10 +247,10 @@ async fn w2c_seven_dockinds_spill_distillation_and_sectioned_preservation() {
     assert!(diff_spill.contains("src/mod_1.rs"));
 
     // 6. Flat preserves head/tail bookends
-    let (_, flat_spill) = run_cell(
-        &hand,
-        &alice,
-        r####"
+    let (_, flat_spill) = fx
+        .run_cell(
+            &alice,
+            r####"
         const lines = ["HEAD_SENTINEL_FIRST_LINE"];
         for (let i = 0; i < 200; i++) {
             lines.push(`ordinary prose sentence without headings or tables number ${i}`);
@@ -324,22 +258,22 @@ async fn w2c_seven_dockinds_spill_distillation_and_sectioned_preservation() {
         lines.push("TAIL_SENTINEL_LAST_LINE");
         text(lines.join("\n"));
         "####,
-        Some(350),
-    )
-    .await;
+            Some(350),
+        )
+        .await;
     assert!(flat_spill.starts_with("HEAD_SENTINEL_FIRST_LINE"));
     assert!(flat_spill.contains("TAIL_SENTINEL_LAST_LINE"));
 
     // 7. Existing `=== section ===` multi-section spill behavior remains intact
-    let (_, sec_spill) = run_cell(
-        &hand,
-        &alice,
-        r####"
+    let (_, sec_spill) = fx
+        .run_cell(
+            &alice,
+            r####"
         text("=== stdout ===\n" + "alpha line\n".repeat(300) + "\n=== stderr ===\nerror: section boom\n");
         "####,
-        Some(350),
-    )
-    .await;
+            Some(350),
+        )
+        .await;
     assert!(sec_spill.contains("=== stdout ==="));
     assert!(sec_spill.contains("=== stderr ==="));
     assert!(sec_spill.contains("error: section boom"));
@@ -347,15 +281,12 @@ async fn w2c_seven_dockinds_spill_distillation_and_sectioned_preservation() {
 
 #[tokio::test]
 async fn w2c_bm25_load_query_identifiers_cjk_fence_balance_and_section_composition() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (hand, alice, _) = setup_hand(dir.path());
+    let (fx, alice, _) = setup_w2c();
 
-    // Spill a rich multi-section Markdown technical manual with camelCase, HTTPServer, CJK,
-    // a 140-line fenced Rust block, and a Trait Implementations boilerplate trap.
-    let (status, spilled) = run_cell(
-        &hand,
-        &alice,
-        r####"
+    let (status, spilled) = fx
+        .run_cell(
+            &alice,
+            r####"
         const parts = ["# Reach Technical Architecture\nIntroductory overview.\n"];
         for (let i = 1; i <= 18; i++) {
             parts.push(`## Subsystem ${i}\nGeneral background notes for module ${i}.\n` + "filler text ".repeat(25));
@@ -384,20 +315,22 @@ async fn w2c_bm25_load_query_identifiers_cjk_fence_balance_and_section_compositi
         );
         text(parts.join("\n\n"));
         "####,
-        Some(350),
-    )
-    .await;
+            Some(350),
+        )
+        .await;
     assert_eq!(status, CellStatus::Completed);
     let key = extract_spill_key(&spilled);
 
     // 1. Identifier split query (`HTTP server v2 config`) ranks primary Gateway Routing first
-    let (st1, hit_ident) = run_cell(
-        &hand,
-        &alice,
-        &format!(r####"text(load({key:?}, {{ query: "HTTP server v2 config", limit: 2 }}));"####),
-        None,
-    )
-    .await;
+    let (st1, hit_ident) = fx
+        .run_cell(
+            &alice,
+            &format!(
+                r####"text(load({key:?}, {{ query: "HTTP server v2 config", limit: 2 }}));"####
+            ),
+            None,
+        )
+        .await;
     assert_eq!(st1, CellStatus::Completed);
     assert!(
         hit_ident.contains("Gateway Routing"),
@@ -407,13 +340,13 @@ async fn w2c_bm25_load_query_identifiers_cjk_fence_balance_and_section_compositi
     assert_commonmark_fences_closed(&hit_ident);
 
     // 2. CJK query (`语义蒸馏 稀疏索引`) retrieves Chinese section without UTF-8 panic
-    let (st2, hit_cjk) = run_cell(
-        &hand,
-        &alice,
-        &format!(r####"text(load({key:?}, {{ query: "语义蒸馏 稀疏索引", limit: 1 }}));"####),
-        None,
-    )
-    .await;
+    let (st2, hit_cjk) = fx
+        .run_cell(
+            &alice,
+            &format!(r####"text(load({key:?}, {{ query: "语义蒸馏 稀疏索引", limit: 1 }}));"####),
+            None,
+        )
+        .await;
     assert_eq!(st2, CellStatus::Completed);
     assert!(
         hit_cjk.contains("零拷贝高精度段落检索"),
@@ -422,15 +355,15 @@ async fn w2c_bm25_load_query_identifiers_cjk_fence_balance_and_section_compositi
     assert_commonmark_fences_closed(&hit_cjk);
 
     // 3. Hit inside 140-line fenced Rust block maintains balanced ``` fences
-    let (st3, hit_fence) = run_cell(
-        &hand,
-        &alice,
-        &format!(
-            r####"text(load({key:?}, {{ query: "critical_fence_needle_v2", limit: 1 }}));"####
-        ),
-        None,
-    )
-    .await;
+    let (st3, hit_fence) = fx
+        .run_cell(
+            &alice,
+            &format!(
+                r####"text(load({key:?}, {{ query: "critical_fence_needle_v2", limit: 1 }}));"####
+            ),
+            None,
+        )
+        .await;
     assert_eq!(st3, CellStatus::Completed);
     assert!(
         hit_fence.contains("EXACT_FENCE_HIT"),
@@ -439,10 +372,10 @@ async fn w2c_bm25_load_query_identifiers_cjk_fence_balance_and_section_compositi
     assert_commonmark_fences_closed(&hit_fence);
 
     // 4. Giant single-line minified JSON (> 24 KB) supports mid-line BM25 retrieval + section composition + mutual exclusion check
-    let (st4, check_out) = run_cell(
-        &hand,
-        &alice,
-        r####"
+    let (st4, check_out) = fx
+        .run_cell(
+            &alice,
+            r####"
         const bigSingle = "{\"head\":\"" + "x".repeat(12000) + "\",\"deepTargetToken\":\"单行命中载荷_99\",\"tail\":\"" + "y".repeat(12000) + "\"}";
         store("single_json", bigSingle);
         const singleHit = load("single_json", { query: "deepTargetToken 单行命中" });
@@ -458,9 +391,9 @@ async fn w2c_bm25_load_query_identifiers_cjk_fence_balance_and_section_compositi
         }
         text(JSON.stringify({ singleHit, secHit, mutexErr }));
         "####,
-        None,
-    )
-    .await;
+            None,
+        )
+        .await;
     assert_eq!(st4, CellStatus::Completed);
     let parsed: Value = serde_json::from_str(&check_out).expect("valid json result");
     assert!(
@@ -488,8 +421,7 @@ async fn w2c_bm25_load_query_identifiers_cjk_fence_balance_and_section_compositi
 
 #[tokio::test]
 async fn w2c_multi_range_read_merging_occ_edit_large_file_and_write_only_scrub() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (hand, alice, write_only) = setup_hand(dir.path());
+    let (fx, alice, write_only) = setup_w2c();
 
     // 1. Create a 100-line Rust file and read unsorted + overlapping + single-line ranges
     let content = (1..=100)
@@ -497,18 +429,15 @@ async fn w2c_multi_range_read_merging_occ_edit_large_file_and_write_only_scrub()
         .collect::<Vec<_>>()
         .join("\n")
         + "\n";
-    fs::write(dir.path().join("sample.rs"), &content).expect("write sample.rs");
+    fx.workspace.write_utf8("sample.rs", &content);
 
-    let read_reply = hand
-        .execute_for(
+    let rv = fx
+        .exec_ok(
             &alice,
             "Read",
             json!({"path": "sample.rs:15-18,2-4,17-20,40"}),
         )
-        .await
-        .expect("multi-range read");
-    assert!(!read_reply.execution_failed());
-    let rv = serde_json::to_value(&read_reply).expect("to_value");
+        .await;
     let text = rv["text"].as_str().expect("text field");
     assert!(text.contains("2: pub const VAL_2: usize = 2;"), "{text}");
     assert!(text.contains("4: pub const VAL_4: usize = 4;"), "{text}");
@@ -522,16 +451,14 @@ async fn w2c_multi_range_read_merging_occ_edit_large_file_and_write_only_scrub()
     assert!(text.contains("--- L40 ---"), "{text}");
     assert!(text.contains("40: pub const VAL_40: usize = 40;"), "{text}");
     assert!(!rv["eof"].as_bool().unwrap_or(false));
-    let oob_reply = hand
-        .execute_for(&alice, "Read", json!({"path": "sample.rs:105-110"}))
-        .await
-        .expect("oob multi-range");
-    let oob_v = serde_json::to_value(&oob_reply).expect("oob json");
+    let oob_v = fx
+        .exec_ok(&alice, "Read", json!({"path": "sample.rs:105-110"}))
+        .await;
     assert_eq!(oob_v["eof"], json!(true));
 
     // 2. Immediate `Edit` on line 90 (outside the read ranges!) succeeds via OCC cache seeded during single read!
-    let edit_ok = hand
-        .execute_for(
+    let _ = fx
+        .exec_ok(
             &alice,
             "Edit",
             json!({
@@ -540,26 +467,21 @@ async fn w2c_multi_range_read_merging_occ_edit_large_file_and_write_only_scrub()
                 "new_string": "pub const VAL_90: usize = 9000;"
             }),
         )
-        .await
-        .expect("OCC edit after multi-range read");
+        .await;
     assert!(
-        !edit_ok.execution_failed(),
-        "{}",
-        serde_json::to_string(&edit_ok).unwrap_or_default()
-    );
-    assert!(
-        fs::read_to_string(dir.path().join("sample.rs"))
-            .expect("read disk")
+        fx.workspace
+            .read_utf8("sample.rs")
             .contains("VAL_90: usize = 9000;")
     );
 
     // External modification behind Hand's back must trigger OCC conflict!
-    let tampered = fs::read_to_string(dir.path().join("sample.rs"))
-        .expect("read")
+    let tampered = fx
+        .workspace
+        .read_utf8("sample.rs")
         .replace("VAL_91: usize = 91;", "VAL_91: usize = 9999;");
-    fs::write(dir.path().join("sample.rs"), tampered).expect("tamper");
-    let edit_conflict = hand
-        .execute_for(
+    fx.workspace.write_utf8("sample.rs", &tampered);
+    let conflict_err = fx
+        .exec_err(
             &alice,
             "Edit",
             json!({
@@ -569,11 +491,10 @@ async fn w2c_multi_range_read_merging_occ_edit_large_file_and_write_only_scrub()
             }),
         )
         .await;
-    let is_conflict = match edit_conflict {
-        Err(e) => format!("{:?}", e.code).to_lowercase().contains("conflict"),
-        Ok(rep) => rep.execution_failed(),
-    };
-    assert!(is_conflict, "external tamper must fail OCC check");
+    assert_eq!(
+        conflict_err.code, "conflict",
+        "external tamper must fail OCC check"
+    );
 
     // 3. Large file (> 1 MiB) streamed multi-range read also records observed SHA-256 for OCC Edit!
     let large_lines = (1..=22_000)
@@ -582,21 +503,18 @@ async fn w2c_multi_range_read_merging_occ_edit_large_file_and_write_only_scrub()
         .join("\n")
         + "\n";
     assert!(large_lines.len() > 1024 * 1024);
-    fs::write(dir.path().join("large.txt"), &large_lines).expect("write large.txt");
+    fx.workspace.write_utf8("large.txt", &large_lines);
 
-    let large_read = hand
-        .execute_for(&alice, "Read", json!({"path": "large.txt:1-3,1000-1002"}))
-        .await
-        .expect("large multi-range read");
-    assert!(!large_read.execution_failed());
-    let lrv = serde_json::to_value(&large_read).expect("json");
+    let lrv = fx
+        .exec_ok(&alice, "Read", json!({"path": "large.txt:1-3,1000-1002"}))
+        .await;
     let ltext = lrv["text"].as_str().expect("large text");
     assert!(ltext.contains("1: line_00001_"), "{ltext}");
     assert!(ltext.contains("--- L1000-L1002 ---"), "{ltext}");
     assert!(ltext.contains("1000: line_01000_"), "{ltext}");
 
-    let large_edit = hand
-        .execute_for(
+    let _ = fx
+        .exec_ok(
             &alice,
             "Edit",
             json!({
@@ -605,21 +523,14 @@ async fn w2c_multi_range_read_merging_occ_edit_large_file_and_write_only_scrub()
                 "new_string": "line_05000_UPDATED"
             }),
         )
-        .await
-        .expect("OCC edit on >1MiB file after multi-range read");
-    assert!(
-        !large_edit.execution_failed(),
-        "{}",
-        serde_json::to_string(&large_edit).unwrap_or_default()
-    );
+        .await;
 
     // 4. Comma-in-filename (`a,b.txt:2-3`) works, while malformed trailing/empty comma or reversed range errors cleanly
-    fs::write(dir.path().join("a,b.txt"), "one\ntwo\nthree\nfour\n").expect("write a,b.txt");
-    let comma_file = hand
-        .execute_for(&alice, "Read", json!({"path": "a,b.txt:2-3"}))
-        .await
-        .expect("comma filename read");
-    let cf_v = serde_json::to_value(&comma_file).expect("json");
+    fx.workspace
+        .write_utf8("a,b.txt", "one\ntwo\nthree\nfour\n");
+    let cf_v = fx
+        .exec_ok(&alice, "Read", json!({"path": "a,b.txt:2-3"}))
+        .await;
     assert!(cf_v["text"].as_str().unwrap_or("").contains("2: two"));
 
     for bad_spec in [
@@ -628,7 +539,8 @@ async fn w2c_multi_range_read_merging_occ_edit_large_file_and_write_only_scrub()
         "sample.rs:0-5",
         "sample.rs:9-4",
     ] {
-        let bad = hand
+        let bad = fx
+            .hand
             .execute_for(&alice, "Read", json!({"path": bad_spec}))
             .await;
         assert!(
@@ -637,19 +549,19 @@ async fn w2c_multi_range_read_merging_occ_edit_large_file_and_write_only_scrub()
         );
     }
 
-    // 5. Write-only principal (`!can_read`) cannot call Read and Edit response stays scrubbed
-    let wo_read = hand
+    // 5. Write-only principal (`!can_read`) cannot call Read and Write response stays scrubbed
+    let wo_read = fx
+        .hand
         .execute_for(&write_only, "Read", json!({"path": "a,b.txt:1-2"}))
         .await;
     assert!(wo_read.is_err(), "write-only principal must be denied Read");
-    let wo_write = hand
-        .execute_for(
+    let wo_write = fx
+        .exec_ok(
             &write_only,
             "Write",
             json!({"path": "secret_wo.txt", "content": "SENSITIVE_TOKEN_123\n"}),
         )
-        .await
-        .expect("write-only write");
+        .await;
     let wo_json = serde_json::to_string(&wo_write).expect("serialize");
     assert!(
         !wo_json.contains("SENSITIVE_TOKEN_123"),
@@ -659,49 +571,35 @@ async fn w2c_multi_range_read_merging_occ_edit_large_file_and_write_only_scrub()
 
 #[tokio::test]
 async fn w2c_directory_ast_outline_markdown_suppression_match_filter_and_symlink_safety() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (hand, alice, _) = setup_hand(dir.path());
+    let fx = HandFixture::with_workspace(
+        TestWorkspaceBuilder::new()
+            .file_utf8(
+                "src/lib.rs",
+                "pub struct TaskSupervisor {\n    workers: usize,\n}\n\npub fn run_supervisor() {}\npub fn helper_internal() {}\n",
+            )
+            .file_utf8(
+                "src/worker.py",
+                "class PythonWorker:\n    pass\n\ndef run_python_job():\n    return True\n",
+            )
+            .file_utf8(
+                "src/README.md",
+                "# Noisy Readme Title\n\n## Installation Steps\nShould be suppressed in mixed code dir.\n",
+            )
+            .file_utf8(
+                "docs/guide.md",
+                "# Operator Guide\n\n## Deployment Checklist\nPure doc dir keeps headings.\n",
+            )
+            .build(),
+    );
+    let alice = fx.alice();
 
-    let src_dir = dir.path().join("src");
-    let docs_dir = dir.path().join("docs");
-    fs::create_dir_all(&src_dir).expect("mkdir src");
-    fs::create_dir_all(&docs_dir).expect("mkdir docs");
-
-    fs::write(
-        src_dir.join("lib.rs"),
-        "pub struct TaskSupervisor {\n    workers: usize,\n}\n\npub fn run_supervisor() {}\npub fn helper_internal() {}\n",
-    )
-    .expect("write lib.rs");
-    fs::write(
-        src_dir.join("worker.py"),
-        "class PythonWorker:\n    pass\n\ndef run_python_job():\n    return True\n",
-    )
-    .expect("write worker.py");
-    fs::write(
-        src_dir.join("README.md"),
-        "# Noisy Readme Title\n\n## Installation Steps\nShould be suppressed in mixed code dir.\n",
-    )
-    .expect("write src/README.md");
-
-    fs::write(
-        docs_dir.join("guide.md"),
-        "# Operator Guide\n\n## Deployment Checklist\nPure doc dir keeps headings.\n",
-    )
-    .expect("write docs/guide.md");
-
-    #[cfg(unix)]
-    {
-        let outside = tempfile::tempdir().expect("outside tempdir");
-        let secret_rs = outside.path().join("leaked.rs");
-        fs::write(&secret_rs, "pub fn leaked_outside_secret() {}\n").expect("write outside");
-        std::os::unix::fs::symlink(&secret_rs, src_dir.join("escape_link.rs"))
-            .expect("create escaping symlink");
-        // Keep `outside` alive through the assertions below by storing path check inside block:
-        let mixed_reply = hand
-            .execute_for(&alice, "Read", json!({"path": "src", "outline": true}))
-            .await
-            .expect("mixed dir outline");
-        let mv = serde_json::to_value(&mixed_reply).expect("json");
+    let outside = tempfile::tempdir().expect("outside tempdir");
+    let secret_rs = outside.path().join("leaked.rs");
+    fs::write(&secret_rs, "pub fn leaked_outside_secret() {}\n").expect("write outside");
+    if try_symlink_file(&secret_rs, &fx.workspace.join("src/escape_link.rs")) {
+        let mv = fx
+            .exec_ok(&alice, "Read", json!({"path": "src", "outline": true}))
+            .await;
         let m_str = serde_json::to_string(&mv).expect("str");
         assert!(
             !m_str.contains("leaked_outside_secret"),
@@ -710,11 +608,9 @@ async fn w2c_directory_ast_outline_markdown_suppression_match_filter_and_symlink
     }
 
     // 1. Mixed code + README directory suppresses Markdown files
-    let mixed = hand
-        .execute_for(&alice, "Read", json!({"path": "src", "outline": true}))
-        .await
-        .expect("src outline");
-    let mv = serde_json::to_value(&mixed).expect("json");
+    let mv = fx
+        .exec_ok(&alice, "Read", json!({"path": "src", "outline": true}))
+        .await;
     assert_eq!(mv["path"], json!("src"), "{mv}");
     let files = mv["files"].as_array().expect("files array");
     let file_paths: Vec<&str> = files.iter().filter_map(|f| f["path"].as_str()).collect();
@@ -732,15 +628,13 @@ async fn w2c_directory_ast_outline_markdown_suppression_match_filter_and_symlink
     );
 
     // 2. `match` regex filters symbols across directory and single-file outlines
-    let filtered = hand
-        .execute_for(
+    let fv = fx
+        .exec_ok(
             &alice,
             "Read",
             json!({"path": "src", "outline": true, "match": "run_"}),
         )
-        .await
-        .expect("filtered dir outline");
-    let fv = serde_json::to_value(&filtered).expect("json");
+        .await;
     let f_str = serde_json::to_string(&fv).expect("str");
     assert!(f_str.contains("run_supervisor"), "{f_str}");
     assert!(f_str.contains("run_python_job"), "{f_str}");
@@ -748,7 +642,8 @@ async fn w2c_directory_ast_outline_markdown_suppression_match_filter_and_symlink
     assert!(!f_str.contains("TaskSupervisor"), "{f_str}");
 
     // Invalid regex in `match` returns InvalidArguments error cleanly
-    let bad_re = hand
+    let bad_re = fx
+        .hand
         .execute_for(
             &alice,
             "Read",
@@ -758,11 +653,9 @@ async fn w2c_directory_ast_outline_markdown_suppression_match_filter_and_symlink
     assert!(bad_re.is_err(), "invalid match regex must return Err");
 
     // 3. Pure documentation directory (`docs/`) preserves Markdown headings
-    let pure_docs = hand
-        .execute_for(&alice, "Read", json!({"path": "docs", "outline": true}))
-        .await
-        .expect("pure docs outline");
-    let dv = serde_json::to_value(&pure_docs).expect("json");
+    let dv = fx
+        .exec_ok(&alice, "Read", json!({"path": "docs", "outline": true}))
+        .await;
     let d_str = serde_json::to_string(&dv).expect("str");
     assert!(
         d_str.contains("Operator Guide") && d_str.contains("Deployment Checklist"),
@@ -770,15 +663,13 @@ async fn w2c_directory_ast_outline_markdown_suppression_match_filter_and_symlink
     );
 
     // 4. Explicit single `.md` file (`src/README.md`) preserves Markdown headings
-    let explicit_md = hand
-        .execute_for(
+    let ev = fx
+        .exec_ok(
             &alice,
             "Read",
             json!({"path": "src/README.md", "outline": true}),
         )
-        .await
-        .expect("explicit md outline");
-    let ev = serde_json::to_value(&explicit_md).expect("json");
+        .await;
     let e_str = serde_json::to_string(&ev).expect("str");
     assert!(
         e_str.contains("Noisy Readme Title"),
@@ -786,16 +677,16 @@ async fn w2c_directory_ast_outline_markdown_suppression_match_filter_and_symlink
     );
 
     // 5. Verify V8 Code Mode `tools.read("src", { outline: true, match: "run_" })` works end-to-end
-    let (st, v8_out) = run_cell(
-        &hand,
-        &alice,
-        r####"
+    let (st, v8_out) = fx
+        .run_cell(
+            &alice,
+            r####"
         const out = await tools.read("src", { outline: true, match: "run_" });
         text(out);
         "####,
-        None,
-    )
-    .await;
+            None,
+        )
+        .await;
     assert_eq!(st, CellStatus::Completed);
     assert!(v8_out.contains("run_supervisor"), "{v8_out}");
     assert!(!v8_out.contains("helper_internal"), "{v8_out}");
@@ -803,24 +694,10 @@ async fn w2c_directory_ast_outline_markdown_suppression_match_filter_and_symlink
 
 #[test]
 fn w2c_outer_prompt_byte_budgets_and_ts_contract_guard() {
-    let p = Principal {
-        credential_id: "cred-budget".into(),
-        id: "alice".into(),
-        scopes: vec!["*".into()],
-        path_mode: PathMode::default(),
-        roots: vec![Path::new("/workspace").to_path_buf()],
-        denied_paths: Vec::new(),
-        default_cwd: Some(Path::new("/workspace").to_path_buf()),
-        request_default_cwd: None,
-        prompt_mode: None,
-        request_prompt_mode: None,
-        tool_surface: None,
-        request_tool_surface: None,
-        max_output_tokens: None,
-        request_max_output_tokens: None,
-        client_default_max_output_tokens: None,
-    };
     let cwd = Path::new("/workspace");
+    let p = PrincipalSpec::alice()
+        .with_cred_id("cred-budget")
+        .build(cwd);
 
     let unified_tools = catalog::exposed_with_env_mode_and_surface(
         &p,
@@ -885,13 +762,12 @@ fn w2c_outer_prompt_byte_budgets_and_ts_contract_guard() {
 
 #[tokio::test]
 async fn w2c_load_opts_strict_validation_non_string_and_aliases() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (hand, alice, _) = setup_hand(dir.path());
+    let (fx, alice, _) = setup_w2c();
 
-    let (st, out) = run_cell(
-        &hand,
-        &alice,
-        r####"
+    let (st, out) = fx
+        .run_cell(
+            &alice,
+            r####"
         store("non_str", { nested: 123 });
         store("str_doc", "=== sec ===\nOAuthTokenCheck line\n");
 
@@ -918,9 +794,9 @@ async fn w2c_load_opts_strict_validation_non_string_and_aliases() {
         });
         text(JSON.stringify({ errs, camelGrep }));
         "####,
-        None,
-    )
-    .await;
+            None,
+        )
+        .await;
     assert_eq!(st, CellStatus::Completed);
     let v: Value = serde_json::from_str(&out).expect("json");
     assert!(
@@ -962,23 +838,24 @@ async fn w2c_load_opts_strict_validation_non_string_and_aliases() {
 
 #[tokio::test]
 async fn w2c_multi_range_edge_cases_open_end_dangling_sep_raw_bom_crlf_and_read_many() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (hand, alice, _) = setup_hand(dir.path());
-
-    // 50-line file
     let f50 = (1..=50)
         .map(|i| format!("line_{i}"))
         .collect::<Vec<_>>()
         .join("\n")
         + "\n";
-    fs::write(dir.path().join("f50.txt"), &f50).expect("write f50");
+    let fx = HandFixture::with_workspace(
+        TestWorkspaceBuilder::new()
+            .file_utf8("f50.txt", &f50)
+            .file_utf8("blank_head.txt", "\nsecond\nthird\nfourth\nfifth\n")
+            .file_utf8_bom("bom_crlf.txt", "alpha\r\nbeta\r\ngamma\r\ndelta\r\n")
+            .build(),
+    );
+    let alice = fx.alice();
 
     // 1. Partial in-bounds + trailing OOB (`1-3,80-90`) -> no dangling separator, eof=false, next_offset=4
-    let partial_oob = hand
-        .execute_for(&alice, "Read", json!({"path": "f50.txt:1-3,80-90"}))
-        .await
-        .expect("partial oob");
-    let pv = serde_json::to_value(&partial_oob).expect("json");
+    let pv = fx
+        .exec_ok(&alice, "Read", json!({"path": "f50.txt:1-3,80-90"}))
+        .await;
     let ptxt = pv["text"].as_str().expect("text");
     assert!(
         ptxt.contains("1: line_1") && ptxt.contains("3: line_3"),
@@ -993,15 +870,13 @@ async fn w2c_multi_range_edge_cases_open_end_dangling_sep_raw_bom_crlf_and_read_
     assert_eq!(pv["next_offset"], json!(4));
 
     // 2. Exact `limit: 3` at first segment boundary (`1-3,10-12` with `limit: 3`) -> zero dangling separator!
-    let exact_lim = hand
-        .execute_for(
+    let elv = fx
+        .exec_ok(
             &alice,
             "Read",
             json!({"path": "f50.txt:1-3,10-12", "limit": 3}),
         )
-        .await
-        .expect("exact limit");
-    let elv = serde_json::to_value(&exact_lim).expect("json");
+        .await;
     let eltxt = elv["text"].as_str().expect("text");
     assert!(
         !eltxt.contains("--- L10"),
@@ -1009,11 +884,9 @@ async fn w2c_multi_range_edge_cases_open_end_dangling_sep_raw_bom_crlf_and_read_
     );
 
     // 3. Open-ended multi-range on small file (`f50.txt:1-2,49-`) AND >1 MiB file (`big.txt:1-2,21999-` & `big.txt:1-2,21999-99999`)
-    let open_small = hand
-        .execute_for(&alice, "Read", json!({"path": "f50.txt:1-2,49-"}))
-        .await
-        .expect("open small");
-    let osv = serde_json::to_value(&open_small).expect("json");
+    let osv = fx
+        .exec_ok(&alice, "Read", json!({"path": "f50.txt:1-2,49-"}))
+        .await;
     let ostxt = osv["text"].as_str().expect("text");
     assert!(ostxt.contains("--- L49-L50 ---"), "{ostxt}");
     assert!(ostxt.contains("50: line_50"), "{ostxt}");
@@ -1025,14 +898,10 @@ async fn w2c_multi_range_edge_cases_open_end_dangling_sep_raw_bom_crlf_and_read_
         .join("\n")
         + "\n";
     assert!(big_content.len() > 1024 * 1024);
-    fs::write(dir.path().join("big.txt"), &big_content).expect("write big");
+    fx.workspace.write_utf8("big.txt", &big_content);
 
     for spec in ["big.txt:1-2,21999-", "big.txt:1-2,21999-99999"] {
-        let open_big = hand
-            .execute_for(&alice, "Read", json!({"path": spec}))
-            .await
-            .expect("open big");
-        let obv = serde_json::to_value(&open_big).expect("json");
+        let obv = fx.exec_ok(&alice, "Read", json!({"path": spec})).await;
         let obtxt = obv["text"].as_str().expect("text");
         assert!(
             obtxt.contains("--- L21999-L22000 ---"),
@@ -1043,72 +912,57 @@ async fn w2c_multi_range_edge_cases_open_end_dangling_sep_raw_bom_crlf_and_read_
     }
 
     // 4. `raw: true` multi-range on leading-blank-line file preserves leading blank line
-    fs::write(
-        dir.path().join("blank_head.txt"),
-        "\nsecond\nthird\nfourth\nfifth\n",
-    )
-    .expect("write blank_head");
-    let raw_multi = hand
-        .execute_for(
+    let rmv = fx
+        .exec_ok(
             &alice,
             "Read",
             json!({"path": "blank_head.txt:1-2,4-5", "raw": true}),
         )
-        .await
-        .expect("raw multi");
-    let rmv = serde_json::to_value(&raw_multi).expect("json");
+        .await;
     assert_eq!(
         rmv["text"].as_str().expect("raw text"),
         "\nsecond\n--- L4-L5 ---\nfourth\nfifth"
     );
 
     // 5. UTF-8 BOM + CRLF file multi-range Read -> Edit preserves BOM and CRLF
-    fs::write(
-        dir.path().join("bom_crlf.txt"),
-        "\u{feff}alpha\r\nbeta\r\ngamma\r\ndelta\r\n",
-    )
-    .expect("write bom_crlf");
-    let bom_read = hand
-        .execute_for(&alice, "Read", json!({"path": "bom_crlf.txt:1-2,4"}))
-        .await
-        .expect("bom read");
-    let brv = serde_json::to_value(&bom_read).expect("json");
+    let brv = fx
+        .exec_ok(&alice, "Read", json!({"path": "bom_crlf.txt:1-2,4"}))
+        .await;
     assert_eq!(brv["encoding"], json!("utf8_bom"));
     assert_eq!(brv["line_endings"], json!("crlf"));
     assert!(brv["text"].as_str().unwrap_or("").starts_with("1: alpha\n"));
 
-    let bom_edit = hand
-        .execute_for(
+    let _ = fx
+        .exec_ok(
             &alice,
             "Edit",
             json!({"path": "bom_crlf.txt", "old_string": "gamma", "new_string": "GAMMA"}),
         )
-        .await
-        .expect("bom edit");
-    assert!(!bom_edit.execution_failed());
+        .await;
     assert_eq!(
-        fs::read_to_string(dir.path().join("bom_crlf.txt")).expect("read bom"),
+        fx.workspace.read_utf8("bom_crlf.txt"),
         "\u{feff}alpha\r\nbeta\r\nGAMMA\r\ndelta\r\n"
     );
 
     // 6. `ReadMany` batch with multi-range specs + malformed alphanumeric tail `f50.txt:1-5,abc`
-    let (bst, bstr) = run_cell(
-        &hand,
-        &alice,
-        r####"
+    let (bst, bstr) = fx
+        .run_cell(
+            &alice,
+            r####"
         const res = await Promise.all(["f50.txt:1-2,10-11", "blank_head.txt:2,4"].map((p) => tools.read(p)));
         text(JSON.stringify(res));
         "####,
-        None,
-    )
-    .await;
+            None,
+        )
+        .await;
     assert_eq!(bst, CellStatus::Completed);
     assert!(
         bstr.contains("10: line_10") && bstr.contains("4: fourth"),
         "{bstr}"
     );
 
-    let Err(bad_alpha) = hand
+    let Err(bad_alpha) = fx
+        .hand
         .execute_for(&alice, "Read", json!({"path": "f50.txt:1-5,abc"}))
         .await
     else {
@@ -1122,123 +976,82 @@ async fn w2c_multi_range_edge_cases_open_end_dangling_sep_raw_bom_crlf_and_read_
 
 #[tokio::test]
 async fn w2c_dir_outline_deep_nested_16k_cap_multilang_empty_and_nul_safety() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (hand, alice, _) = setup_hand(dir.path());
+    let fx = HandFixture::with_workspace(
+        TestWorkspaceBuilder::new()
+            .dir("empty_dir")
+            .file_utf8("nested_proj/README.md", "# Top Readme\n\n## Overview\nText.\n")
+            .file_utf8("nested_proj/a/b/core.rs", "pub fn run_deep_core() {}\n")
+            .file_bytes("nested_proj/a/corrupt.rs", b"pub fn bad() {}\0\xff".to_vec())
+            .file_utf8(
+                "poly/kernel.c",
+                "// C source\nint run_c_kernel(int x) {\n    return x;\n}\nint skip_c(void) {\n    return 0;\n}\n",
+            )
+            .file_utf8(
+                "poly/srv.go",
+                "package main\ntype Server struct {}\nfunc (s *Server) run_go_loop() {}\nfunc helper_go() {}\n",
+            )
+            .file_utf8(
+                "poly/App.java",
+                "public class App {\n    public static void run_java_entry() {}\n}\n",
+            )
+            .file_utf16le_bom(
+                "poly/utf16_mod.rs",
+                "pub fn run_utf16_outline_fn() -> i32 { 7 }\n",
+            )
+            .build(),
+    );
+    let alice = fx.alice();
 
     // 1. Empty directory
-    let empty_dir = dir.path().join("empty_dir");
-    fs::create_dir_all(&empty_dir).expect("mkdir empty");
-    let empty_res = hand
-        .execute_for(
+    let ev = fx
+        .exec_ok(
             &alice,
             "Read",
             json!({"path": "empty_dir", "outline": true}),
         )
-        .await
-        .expect("empty outline");
-    let ev = serde_json::to_value(&empty_res).expect("json");
+        .await;
     assert_eq!(ev["files"], json!([]));
     assert!(!ev["truncated"].as_bool().unwrap_or(false));
 
     // 2. Top-level README.md + deep nested code file (`nested_proj/a/b/core.rs`) + binary NUL file (`corrupt.rs`)
-    let nested_proj = dir.path().join("nested_proj");
-    fs::create_dir_all(nested_proj.join("a/b")).expect("mkdir nested");
-    fs::write(
-        nested_proj.join("README.md"),
-        "# Top Readme\n\n## Overview\nText.\n",
-    )
-    .expect("write readme");
-    fs::write(
-        nested_proj.join("a/b/core.rs"),
-        "pub fn run_deep_core() {}\n",
-    )
-    .expect("write core.rs");
-    fs::write(nested_proj.join("a/corrupt.rs"), b"pub fn bad() {}\0\xff").expect("write nul");
-
-    // depth=3 sees `a/b/core.rs` -> suppresses top-level README.md and skips corrupt.rs
-    let d3 = serde_json::to_value(
-        hand.execute_for(
+    let d3 = fx
+        .exec_ok(
             &alice,
             "Read",
             json!({"path": "nested_proj", "outline": true, "depth": 3}),
         )
-        .await
-        .expect("depth 3"),
-    )
-    .expect("json");
+        .await;
     let d3_str = serde_json::to_string(&d3).expect("str");
     assert!(d3_str.contains("run_deep_core"), "{d3_str}");
     assert!(!d3_str.contains("README.md"), "{d3_str}");
     assert!(!d3_str.contains("corrupt.rs"), "{d3_str}");
 
     // depth=1 only inspects top-level -> no code file seen at depth 1 -> keeps README.md
-    let d1 = serde_json::to_value(
-        hand.execute_for(
+    let d1 = fx
+        .exec_ok(
             &alice,
             "Read",
             json!({"path": "nested_proj", "outline": true, "depth": 1}),
         )
-        .await
-        .expect("depth 1"),
-    )
-    .expect("json");
+        .await;
     let d1_str = serde_json::to_string(&d1).expect("str");
     assert!(d1_str.contains("Top Readme"), "{d1_str}");
 
-    // 3. Multi-language C / Go / Java / Rust / Python directory + `match: "run_"` (works with and without `ast`)
-    let poly = dir.path().join("poly");
-    fs::create_dir_all(&poly).expect("mkdir poly");
-    fs::write(
-        poly.join("kernel.c"),
-        "// C source\nint run_c_kernel(int x) {\n    return x;\n}\nint skip_c(void) {\n    return 0;\n}\n",
-    )
-    .expect("c");
-    fs::write(
-        poly.join("srv.go"),
-        "package main\ntype Server struct {}\nfunc (s *Server) run_go_loop() {}\nfunc helper_go() {}\n",
-    )
-    .expect("go");
-    fs::write(
-        poly.join("App.java"),
-        "public class App {\n    public static void run_java_entry() {}\n}\n",
-    )
-    .expect("java");
-
-    let poly_res = serde_json::to_value(
-        hand.execute_for(
+    // 3. Multi-language C / Go / Java / UTF-16 Rust directory + `match: "run_"`
+    let poly_res = fx
+        .exec_ok(
             &alice,
             "Read",
             json!({"path": "poly", "outline": true, "match": "run_"}),
         )
-        .await
-        .expect("poly outline"),
-    )
-    .expect("json");
+        .await;
     let poly_str = serde_json::to_string(&poly_res).expect("str");
     assert!(poly_str.contains("run_c_kernel"), "{poly_str}");
     assert!(poly_str.contains("run_go_loop"), "{poly_str}");
     assert!(poly_str.contains("run_java_entry"), "{poly_str}");
-
-    let mut utf16_rs = vec![0xFFu8, 0xFEu8];
-    for u in "pub fn run_utf16_outline_fn() -> i32 { 7 }\n".encode_utf16() {
-        utf16_rs.extend_from_slice(&u.to_le_bytes());
-    }
-    fs::write(poly.join("utf16_mod.rs"), &utf16_rs).expect("utf16_mod.rs");
-    let poly_u16 = serde_json::to_value(
-        hand.execute_for(
-            &alice,
-            "Read",
-            json!({"path": "poly", "outline": true, "match": "run_utf16_"}),
-        )
-        .await
-        .expect("poly utf16 outline"),
-    )
-    .expect("json");
     assert!(
-        serde_json::to_string(&poly_u16)
-            .expect("str")
-            .contains("run_utf16_outline_fn"),
-        "dir outline should decode lossless UTF-16 source files: {poly_u16}"
+        poly_str.contains("run_utf16_outline_fn"),
+        "dir outline should decode lossless UTF-16 source files: {poly_str}"
     );
     assert!(
         !poly_str.contains("skip_c") && !poly_str.contains("helper_go"),
@@ -1246,8 +1059,6 @@ async fn w2c_dir_outline_deep_nested_16k_cap_multilang_empty_and_nul_safety() {
     );
 
     // 4. >16 KiB directory outline budget enforcement + `match` nested method retention
-    let big_dir = dir.path().join("big_crate");
-    fs::create_dir_all(&big_dir).expect("mkdir big_crate");
     for f in 0..45 {
         let mut src = format!(
             "pub struct ServiceNode_{f:02} {{\n    pub id: usize,\n}}\n\nimpl ServiceNode_{f:02} {{\n"
@@ -1261,19 +1072,17 @@ async fn w2c_dir_outline_deep_nested_16k_cap_multilang_empty_and_nul_safety() {
             src.push_str("    pub fn match_target_needle_method(&self) -> usize { 42 }\n");
         }
         src.push_str("}\n");
-        fs::write(big_dir.join(format!("mod_{f:02}.rs")), src).expect("write mod");
+        fx.workspace
+            .write_utf8(format!("big_crate/mod_{f:02}.rs"), &src);
     }
 
-    let unfiltered_big = serde_json::to_value(
-        hand.execute_for(
+    let unfiltered_big = fx
+        .exec_ok(
             &alice,
             "Read",
             json!({"path": "big_crate", "outline": true}),
         )
-        .await
-        .expect("big dir outline"),
-    )
-    .expect("json");
+        .await;
     let uf_bytes = serde_json::to_string(&unfiltered_big).expect("str");
     assert!(
         uf_bytes.len() <= 16 * 1024,
@@ -1282,16 +1091,13 @@ async fn w2c_dir_outline_deep_nested_16k_cap_multilang_empty_and_nul_safety() {
     );
     assert_eq!(unfiltered_big["truncated"], json!(true));
 
-    let matched_big = serde_json::to_value(
-        hand.execute_for(
+    let matched_big = fx
+        .exec_ok(
             &alice,
             "Read",
             json!({"path": "big_crate", "outline": true, "match": "match_target_needle"}),
         )
-        .await
-        .expect("matched big dir outline"),
-    )
-    .expect("json");
+        .await;
     let mb_str = serde_json::to_string(&matched_big).expect("str");
     assert!(
         mb_str.contains("match_target_needle_method"),
@@ -1299,33 +1105,24 @@ async fn w2c_dir_outline_deep_nested_16k_cap_multilang_empty_and_nul_safety() {
     );
 
     // 5. >2,000 alphabetical `.md` files preceding `z_src/lib.rs` must suppress `.md` noise
-    // AND keep `truncated == false` when all code candidates fit cleanly.
-    let doc_heavy = dir.path().join("doc_heavy_repo");
-    fs::create_dir_all(doc_heavy.join("a_docs")).expect("mkdir a_docs");
-    fs::create_dir_all(doc_heavy.join("z_src")).expect("mkdir z_src");
     for i in 0..2100 {
-        fs::write(
-            doc_heavy.join(format!("a_docs/note_{i:04}.md")),
-            format!("# Doc Heading {i}\n"),
-        )
-        .expect("write md");
+        fx.workspace.write_utf8(
+            format!("doc_heavy_repo/a_docs/note_{i:04}.md"),
+            &format!("# Doc Heading {i}\n"),
+        );
     }
-    fs::write(
-        doc_heavy.join("z_src/lib.rs"),
+    fx.workspace.write_utf8(
+        "doc_heavy_repo/z_src/lib.rs",
         "pub fn surviving_code_entrypoint() {}\n",
-    )
-    .expect("write z_src/lib.rs");
+    );
 
-    let dh_outline = serde_json::to_value(
-        hand.execute_for(
+    let dh_outline = fx
+        .exec_ok(
             &alice,
             "Read",
             json!({"path": "doc_heavy_repo", "outline": true}),
         )
-        .await
-        .expect("doc_heavy_repo outline"),
-    )
-    .expect("json");
+        .await;
     let dh_str = serde_json::to_string(&dh_outline).expect("str");
     assert!(dh_str.contains("surviving_code_entrypoint"), "{dh_str}");
     assert!(!dh_str.contains("Doc Heading"), "{dh_str}");
@@ -1340,36 +1137,29 @@ async fn w2c_dir_outline_deep_nested_16k_cap_multilang_empty_and_nul_safety() {
 
 #[tokio::test]
 async fn w2c_large_non_utf8_multi_range_occ_single_cjk_bm25_and_build_log_diag_count() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (hand, alice, _) = setup_hand(dir.path());
+    let (fx, alice, _) = setup_w2c();
 
     // 1. >1 MiB UTF-16LE BOM file read via multi-range (`:1-2,16000-16001`) + lossless OCC edit.
-    let utf16_path = dir.path().join("large_utf16le.log");
     let mut utf16_bytes = vec![0xFFu8, 0xFEu8];
     for i in 1..=16_500usize {
         let line =
             format!("utf16_entry_{i:05} payload_padding_alpha_beta_gamma_delta_0123456789\n");
-        for u in line.encode_utf16() {
-            utf16_bytes.extend_from_slice(&u.to_le_bytes());
-        }
+        utf16_bytes.extend_from_slice(&encode_utf16le(&line));
     }
     assert!(
         utf16_bytes.len() > 1024 * 1024,
         "expected >1 MiB UTF-16LE file, got {} B",
         utf16_bytes.len()
     );
-    fs::write(&utf16_path, &utf16_bytes).expect("write large_utf16le.log");
+    let utf16_path = fx.workspace.write_bytes("large_utf16le.log", &utf16_bytes);
 
-    let r_utf16 = serde_json::to_value(
-        hand.execute_for(
+    let r_utf16 = fx
+        .exec_ok(
             &alice,
             "Read",
             json!({"path": "large_utf16le.log:1-2,16000-16001"}),
         )
-        .await
-        .expect("multi-range read >1 MiB UTF-16LE"),
-    )
-    .expect("json");
+        .await;
     assert_eq!(r_utf16["encoding"], json!("utf16_le_bom"));
     assert_eq!(r_utf16["total_lines"], json!(16_500));
     let u16_text = r_utf16["text"].as_str().expect("text field");
@@ -1377,26 +1167,23 @@ async fn w2c_large_non_utf8_multi_range_occ_single_cjk_bm25_and_build_log_diag_c
     assert!(u16_text.contains("--- L16000-L16001 ---"), "{u16_text}");
     assert!(u16_text.contains("16001: utf16_entry_16001"), "{u16_text}");
 
-    // OCC must be seeded on raw bytes so immediate Edit without explicit sha succeeds & preserves UTF-16LE BOM.
-    hand.execute_for(
-        &alice,
-        "Edit",
-        json!({
-            "path": "large_utf16le.log",
-            "edits": [{
-                "old": "utf16_entry_16000 payload_padding_alpha_beta_gamma_delta_0123456789",
-                "new": "utf16_entry_16000_UPDATED payload_padding_alpha_beta_gamma_delta_0123456789"
-            }]
-        }),
-    )
-    .await
-    .expect("OCC edit after >1 MiB UTF-16LE multi-range read");
+    let _ = fx
+        .exec_ok(
+            &alice,
+            "Edit",
+            json!({
+                "path": "large_utf16le.log",
+                "edits": [{
+                    "old": "utf16_entry_16000 payload_padding_alpha_beta_gamma_delta_0123456789",
+                    "new": "utf16_entry_16000_UPDATED payload_padding_alpha_beta_gamma_delta_0123456789"
+                }]
+            }),
+        )
+        .await;
     let updated_raw = fs::read(&utf16_path).expect("read updated utf16");
     assert!(updated_raw.starts_with(b"\xFF\xFE"));
 
     // 2. >1 MiB legacy non-UTF-8 file whose first >64 KiB is pure ASCII and line 15000 has `0xA1 0xA4`
-    // (valid lossless pair in both CP1252 `¡¤` and GBK/CP936 `·`, ensuring locale-independent test stability).
-    let mid_non_utf8_path = dir.path().join("large_mid_legacy.log");
     let mut legacy_bytes = Vec::with_capacity(1_200_000);
     for i in 1..=20_000usize {
         if i == 15_000 {
@@ -1410,18 +1197,16 @@ async fn w2c_large_non_utf8_multi_range_occ_single_cjk_bm25_and_build_log_diag_c
         }
     }
     assert!(legacy_bytes.len() > 1024 * 1024);
-    fs::write(&mid_non_utf8_path, &legacy_bytes).expect("write large_mid_legacy.log");
+    fx.workspace
+        .write_bytes("large_mid_legacy.log", &legacy_bytes);
 
-    let r_legacy = serde_json::to_value(
-        hand.execute_for(
+    let r_legacy = fx
+        .exec_ok(
             &alice,
             "Read",
             json!({"path": "large_mid_legacy.log:1-2,14999-15001"}),
         )
-        .await
-        .expect("multi-range read >1 MiB mid-file non-UTF-8"),
-    )
-    .expect("json");
+        .await;
     let leg_text = r_legacy["text"].as_str().expect("legacy text");
     assert!(leg_text.contains("1: ascii_line_00001"), "{leg_text}");
     assert!(
@@ -1430,10 +1215,10 @@ async fn w2c_large_non_utf8_multi_range_occ_single_cjk_bm25_and_build_log_diag_c
     );
 
     // 3. Single-character CJK BM25 `load(key, { query: "锁" })` + `build_log` exact diagnostic block count.
-    let (_, spill_out) = run_cell(
-        &hand,
-        &alice,
-        r####"
+    let (_, spill_out) = fx
+        .run_cell(
+            &alice,
+            r####"
         const lines = ["   Compiling reach-core v0.4.6"];
         lines.push("error[E0599]: dead_code in shard alpha");
         lines.push("  --> src/alpha.rs:10:5");
@@ -1447,21 +1232,21 @@ async fn w2c_large_non_utf8_multi_range_occ_single_cjk_bm25_and_build_log_diag_c
         lines.push("Finished dev profile [unoptimized + debuginfo] target(s)");
         text(lines.join("\n"));
         "####,
-        Some(260),
-    )
-    .await;
+            Some(260),
+        )
+        .await;
     assert!(
         spill_out.contains("1 errors, 0 warnings, 1 diagnostic blocks)"),
         "trailing summary context must not inflate diagnostic block count:\n{spill_out}"
     );
     let key = extract_spill_key(&spill_out);
-    let (_, cjk_hit) = run_cell(
-        &hand,
-        &alice,
-        &format!(r#"text(await load("{key}", {{ query: "锁", limit: 2 }}));"#),
-        Some(800),
-    )
-    .await;
+    let (_, cjk_hit) = fx
+        .run_cell(
+            &alice,
+            &format!(r#"text(await load("{key}", {{ query: "锁", limit: 2 }}));"#),
+            Some(800),
+        )
+        .await;
     assert!(
         cjk_hit.contains("仅此一行包含单字中文关键字：锁"),
         "single-char CJK BM25 query must match 1-gram token:\n{cjk_hit}"

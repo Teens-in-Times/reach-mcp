@@ -25,36 +25,16 @@ pub(super) fn make_config(
     protected_paths: Vec<PathBuf>,
     requests_per_minute: u32,
 ) -> Config {
-    let admin_listen = tickets_file.as_ref().map(|_| {
-        format!("127.0.0.1:{}", listen_port.saturating_add(1))
-            .parse()
-            .expect("valid admin listen addr")
-    });
-    let resolved_tickets = tickets_file.unwrap_or_else(|| state_dir.join("login-tickets.json"));
-    Config {
-        listen: format!("127.0.0.1:{listen_port}")
-            .parse()
-            .expect("valid listen addr"),
+    crate::tests::support::make_test_config(
+        listen_port,
         default_cwd,
-        shell: Default::default(),
-        mode: Default::default(),
-        tool_surface: Default::default(),
-        host_label: None,
-        allowed_hosts: vec![],
-        protected_paths,
-        admin_listen,
-        advanced: crate::config::AdvancedConfig {
-            requests_per_minute,
-            durability: Default::default(),
-            protect_sensitive_paths: true,
-            ..crate::config::AdvancedConfig::default()
-        },
-        home_dir: state_dir.clone(),
-        config_file: Default::default(),
-        auth_file,
         state_dir,
-        tickets_file: resolved_tickets,
-    }
+        auth_file,
+        tickets_file,
+        protected_paths,
+        requests_per_minute,
+        Default::default(),
+    )
 }
 
 fn make_principal(
@@ -65,23 +45,13 @@ fn make_principal(
     default_cwd: Option<PathBuf>,
     request_default_cwd: Option<PathBuf>,
 ) -> Principal {
-    Principal {
-        credential_id: format!("cred-{id}"),
-        id: id.into(),
-        scopes: vec!["*".into()],
-        path_mode,
-        roots,
-        denied_paths,
-        default_cwd,
-        request_default_cwd,
-        prompt_mode: None,
-        request_prompt_mode: None,
-        tool_surface: None,
-        request_tool_surface: None,
-        max_output_tokens: None,
-        request_max_output_tokens: None,
-        client_default_max_output_tokens: None,
-    }
+    crate::tests::support::PrincipalBuilder::new(id, &["*"])
+        .path_mode(path_mode)
+        .roots(roots)
+        .denied_paths(denied_paths)
+        .default_cwd(default_cwd)
+        .request_default_cwd(request_default_cwd)
+        .build()
 }
 
 fn assert_protected_paths_denied(

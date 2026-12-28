@@ -784,4 +784,15 @@ impl VaultB {
         wo_overlap.message,
         wo_overlap.recovery
     );
+
+    // Shared SecretCanary gate: verify zero SHA8 / line-count / symbol canary leaks across all 3 failures.
+    let canary_alpha = crate::tests::support::SecretCanary::new("secret_fn_alpha", src.as_bytes());
+    let canary_beta = crate::tests::support::SecretCanary::new("secret_fn_beta", src.as_bytes());
+    let canaries = [&canary_alpha, &canary_beta];
+    for failure in [&wo_missing, &wo_ambig, &wo_overlap] {
+        crate::tests::support::assert_write_only_json_scrubbed(
+            &serde_json::to_value(failure).unwrap(),
+            &canaries,
+        );
+    }
 }

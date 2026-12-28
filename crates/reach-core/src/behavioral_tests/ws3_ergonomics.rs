@@ -1,5 +1,4 @@
 use super::*;
-use std::time::Duration;
 
 #[tokio::test]
 async fn exec_cwd_and_flat_cell_local_cd_rebase_paths_and_isolate_cells() {
@@ -75,8 +74,7 @@ async fn glob_sorts_newest_first_and_renders_size_and_timestamps_with_pure_paths
     let older = h.root.join("z_older.txt");
     let newer = h.root.join("a_newer.txt");
     std::fs::write(&older, "hello").unwrap();
-    // Ensure distinct mtime by sleeping 1.1s or setting file times via write order.
-    std::thread::sleep(Duration::from_millis(1100));
+    crate::tests::support::set_file_age(&older, -10);
     std::fs::write(&newer, "hello world!").unwrap();
 
     let reply = h

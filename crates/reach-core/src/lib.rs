@@ -48,3 +48,5 @@ mod http_tests;
 mod integration_tests;
 #[cfg(test)]
 mod terminal_tests;
+#[cfg(test)]
+pub(crate) mod tests;

@@ -324,6 +324,18 @@ async fn phase2_grep_snippet_context_bounds_and_edit_diagnostics() {
         "Write(Create) conflict should not be overwritten as Edit: {}",
         wo_create_err.message
     );
+
+    // Shared SecretCanary gate across all write-only responses & errors in this suite.
+    let batch_canary = crate::tests::support::SecretCanary::new("value_10();", body.as_bytes());
+    let dup_canary = crate::tests::support::SecretCanary::new("row 7", dup_lines.as_bytes());
+    crate::tests::support::assert_write_only_receipt_scrubbed(&wo_reply, &[&batch_canary]);
+    for val in [&wo_amb, &wo_oob, &wo_del_prev] {
+        crate::tests::support::assert_write_only_json_scrubbed(val, &[&dup_canary]);
+    }
+    crate::tests::support::assert_write_only_json_scrubbed(
+        &serde_json::to_value(&wo_create_err).unwrap(),
+        &[&dup_canary],
+    );
 }
 
 #[tokio::test]

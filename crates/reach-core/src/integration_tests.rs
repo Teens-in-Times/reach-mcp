@@ -1,34 +1,15 @@
 use super::*;
+use crate::tests::support::open_test_hand;
+#[cfg(windows)]
+use crate::tests::support::open_test_hand_with_shell;
 use serde_json::{Value, json};
 
 fn setup() -> (tempfile::TempDir, engine::Hand) {
-    setup_with(crate::ShellKind::default())
+    open_test_hand()
 }
+#[cfg(windows)]
 fn setup_with(shell: crate::ShellKind) -> (tempfile::TempDir, engine::Hand) {
-    let root = tempfile::tempdir().unwrap();
-    let config = Config {
-        listen: "127.0.0.1:0".parse().unwrap(),
-        default_cwd: root.path().to_owned(),
-        shell,
-        mode: Default::default(),
-        tool_surface: Default::default(),
-        host_label: None,
-        allowed_hosts: vec![],
-        protected_paths: vec![],
-        admin_listen: None,
-        advanced: crate::config::AdvancedConfig {
-            requests_per_minute: 240,
-            durability: Default::default(),
-            protect_sensitive_paths: true,
-            ..crate::config::AdvancedConfig::default()
-        },
-        home_dir: (root.path().join("state")).clone(),
-        config_file: Default::default(),
-        auth_file: root.path().join("credentials.json"),
-        state_dir: root.path().join("state"),
-        tickets_file: (root.path().join("state")).join("login-tickets.json"),
-    };
-    (root, engine::Hand::open(config).unwrap())
+    open_test_hand_with_shell(shell)
 }
 
 #[tokio::test]
@@ -361,30 +342,7 @@ async fn running_output_pages_and_stdin_do_not_rerun_the_command() {
 #[cfg(windows)]
 #[tokio::test]
 async fn restricted_token_and_job_limits_execute_shell_cleanly() {
-    let root = tempfile::tempdir().unwrap();
-    let config = Config {
-        listen: "127.0.0.1:0".parse().unwrap(),
-        default_cwd: root.path().to_path_buf(),
-        shell: Default::default(),
-        mode: Default::default(),
-        tool_surface: Default::default(),
-        host_label: None,
-        allowed_hosts: vec![],
-        protected_paths: vec![],
-        admin_listen: None,
-        advanced: crate::config::AdvancedConfig {
-            requests_per_minute: 240,
-            durability: Default::default(),
-            protect_sensitive_paths: true,
-            ..crate::config::AdvancedConfig::default()
-        },
-        home_dir: (root.path().join("state")).clone(),
-        config_file: Default::default(),
-        auth_file: root.path().join("credentials.json"),
-        state_dir: root.path().join("state"),
-        tickets_file: (root.path().join("state")).join("login-tickets.json"),
-    };
-    let hand = engine::Hand::open(config).unwrap();
+    let (_root, hand) = setup();
     let out = hand
         .execute(
             "Sh",

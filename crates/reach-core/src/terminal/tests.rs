@@ -495,7 +495,7 @@ async fn piped_escaped_grandchild_converges_output_closed() {
             .unwrap();
         rec = read.terminal;
         if rec.state.active() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            tokio::task::yield_now().await;
         }
     }
     assert!(
@@ -601,14 +601,18 @@ fn windows_conpty_newline_guardrail_four_conditions_and_ctrl_j() {
 async fn proc_read_omitted_cursor_continues_incrementally_and_waits() {
     let d = tempfile::tempdir().unwrap();
     let mgr = Terminals::open(d.path()).unwrap();
+    // Lightweight native `cmd.exe` line-echo loop avoids `.NET` / PowerShell startup & teardown latency.
+    // Note: keep zero inner double quotes because `windows_pty/piped.rs` uses MSVCRT `\"` quoting.
     #[cfg(windows)]
     let open_args: ProcOpenArgs = serde_json::from_value(serde_json::json!({
         "argv": [
-            "powershell.exe",
-            "-NoLogo",
-            "-NoProfile",
-            "-Command",
-            "while (($l = [Console]::In.ReadLine()) -ne $null) { [Console]::Out.WriteLine('OUT:' + $l); [Console]::Out.Flush() }"
+            "cmd.exe",
+            "/d",
+            "/s",
+            "/q",
+            "/v:on",
+            "/c",
+            "for /l %i in (1,0,2) do @(set l=& set /p l=& if not defined l (exit 0) else (echo OUT:!l!))"
         ],
         "pty": false
     }))
@@ -764,14 +768,20 @@ async fn proc_read_omitted_cursor_continues_incrementally_and_waits() {
 async fn proc_read_waits_briefly_for_exit_state_after_eof_on_fast_exit() {
     let d = tempfile::tempdir().unwrap();
     let mgr = Terminals::open(d.path()).unwrap();
+    // Use native `cmd.exe` rather than `powershell.exe` 5.1 on Windows: `.NET` CLR teardown under
+    // full-CPU parallel test runs can exceed the 150ms post-EOF exit-state grace window, whereas
+    // `cmd.exe` flushes `BYE:QUIT` and calls `ExitProcess(0)` in sub-millisecond time.
+    // Keep zero inner double quotes (`piped.rs` uses MSVCRT `\"` quoting).
     #[cfg(windows)]
     let open_args: ProcOpenArgs = serde_json::from_value(serde_json::json!({
         "argv": [
-            "powershell.exe",
-            "-NoLogo",
-            "-NoProfile",
-            "-Command",
-            "while (($l = [Console]::In.ReadLine()) -ne $null) { [Console]::Out.WriteLine('BYE:' + $l); [Console]::Out.Flush(); if ($l -eq 'QUIT') { exit 0 } }"
+            "cmd.exe",
+            "/d",
+            "/s",
+            "/q",
+            "/v:on",
+            "/c",
+            "for /l %i in (1,0,2) do @(set l=& set /p l=& if not defined l (exit 0) else (echo BYE:!l!& if [!l!]==[QUIT] exit 0))"
         ],
         "pty": false
     }))

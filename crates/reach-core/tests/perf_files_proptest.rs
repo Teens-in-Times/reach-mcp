@@ -9,14 +9,12 @@
 //! Uses a pure-`std` deterministic PRNG (`Xorshift64`) and prints the hex seed (`0x{seed:016x}`) on
 //! any assertion failure.
 
-use reach_core::{
-    Config,
-    auth::{PathMode, Principal},
-    engine::Hand,
-};
+mod common;
+
+use common::{HandFixture, TestWorkspaceBuilder, sha256_hex};
+use reach_core::{auth::Principal, engine::Hand};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use std::{fs, path::Path, sync::Arc};
+use std::{fs, sync::Arc};
 
 const READ_SEED: u64 = 0x51F1_E001_CAFE_BABE;
 const EDIT_SEED: u64 = 0xED17_0002_DEAD_BEEF;
@@ -63,43 +61,7 @@ impl Xorshift64 {
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
-}
-
-fn test_principal(dir: &Path, id: &str, cred_id: &str) -> Principal {
-    Principal {
-        credential_id: cred_id.to_owned(),
-        id: id.to_owned(),
-        scopes: vec!["*".into()],
-        path_mode: PathMode::Allow,
-        roots: vec![dir.to_path_buf()],
-        denied_paths: Vec::new(),
-        default_cwd: Some(dir.to_path_buf()),
-        request_default_cwd: None,
-        prompt_mode: None,
-        request_prompt_mode: None,
-        tool_surface: None,
-        request_tool_surface: None,
-        max_output_tokens: None,
-        request_max_output_tokens: None,
-        client_default_max_output_tokens: None,
-    }
-}
-
-fn test_hand(root: &Path, state_dir: &Path) -> Hand {
-    let mut cfg: Config =
-        serde_json::from_value(json!({"listen": "127.0.0.1:0", "default_cwd": root}))
-            .expect("config via serde");
-    cfg.auth_file = state_dir.join("auth.json");
-    cfg.state_dir = state_dir.to_path_buf();
-    cfg.default_cwd = root.to_path_buf();
-    Hand::open(cfg).expect("open Hand")
-}
-
-async fn exec_ok(hand: &Hand, p: &Principal, tool: &str, args: Value, ctx: &str) -> Value {
+async fn exec_ok_raw(hand: &Hand, p: &Principal, tool: &str, args: Value, ctx: &str) -> Value {
     match hand.execute_for(p, tool, args).await {
         Ok(reply) => {
             let v = serde_json::to_value(&reply).expect("serialize reply");
@@ -113,7 +75,7 @@ async fn exec_ok(hand: &Hand, p: &Principal, tool: &str, args: Value, ctx: &str)
     }
 }
 
-async fn exec_err(
+async fn exec_err_raw(
     hand: &Hand,
     p: &Principal,
     tool: &str,
@@ -372,16 +334,14 @@ fn gen_read_fixture(rng: &mut Xorshift64, idx: usize) -> (String, Vec<u8>) {
 
 #[tokio::test]
 async fn perf_read_1000_randomized_slice_tail_offset_bom_crlf_utf8() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let state = tempfile::tempdir().expect("state tempdir");
-    let hand = test_hand(dir.path(), state.path());
-    let alice = test_principal(dir.path(), "alice", "cred-alice");
+    let fx = HandFixture::new();
+    let alice = fx.alice();
     let mut rng = Xorshift64::new(READ_SEED);
 
     let mut fixtures = Vec::with_capacity(48);
     for i in 0..48 {
         let (name, bytes) = gen_read_fixture(&mut rng, i);
-        fs::write(dir.path().join(&name), &bytes).expect("write fixture");
+        fx.workspace.write_bytes(&name, &bytes);
         let sha = sha256_hex(&bytes);
         fixtures.push((name, bytes, sha));
     }
@@ -422,7 +382,7 @@ async fn perf_read_1000_randomized_slice_tail_offset_bom_crlf_utf8() {
         let send_matching_sha = case_idx >= 48 && rng.next_bool(1, 10);
         if send_matching_sha {
             map.insert("since_sha256".into(), json!(&full_sha[..SHORT_HASH_LEN]));
-            let v = exec_ok(&hand, &alice, "Read", args, &ctx).await;
+            let v = fx.exec_ok_ctx(&alice, "Read", args, &ctx).await;
             assert_eq!(
                 v["unchanged"],
                 json!(true),
@@ -440,7 +400,7 @@ async fn perf_read_1000_randomized_slice_tail_offset_bom_crlf_utf8() {
         }
 
         let expected = ref_format_read(bytes, offset, limit, tail, raw);
-        let v = exec_ok(&hand, &alice, "Read", args, &ctx).await;
+        let v = fx.exec_ok_ctx(&alice, "Read", args, &ctx).await;
 
         assert_eq!(
             v["sha256"].as_str(),
@@ -493,18 +453,12 @@ async fn perf_read_1000_randomized_slice_tail_offset_bom_crlf_utf8() {
     let diff_name = "diff_probe.rs";
     let v1 = "fn a() {\n    let x = 1;\n    println!(\"{x}\");\n}\n".to_owned();
     let v2 = "fn a() {\n    let x = 2;\n    println!(\"{x}\");\n}\n".to_owned();
-    fs::write(dir.path().join(diff_name), &v1).expect("write v1");
-    let r1 = exec_ok(
-        &hand,
-        &alice,
-        "Read",
-        json!({"path": diff_name}),
-        "diff probe v1",
-    )
-    .await;
+    fx.workspace.write_utf8(diff_name, &v1);
+    let r1 = fx
+        .exec_ok_ctx(&alice, "Read", json!({"path": diff_name}), "diff probe v1")
+        .await;
     let sha1 = r1["sha256"].as_str().expect("sha1").to_owned();
-    exec_ok(
-        &hand,
+    fx.exec_ok_ctx(
         &alice,
         "Edit",
         json!({
@@ -516,18 +470,15 @@ async fn perf_read_1000_randomized_slice_tail_offset_bom_crlf_utf8() {
         "diff probe edit",
     )
     .await;
-    assert_eq!(
-        fs::read_to_string(dir.path().join(diff_name)).expect("read v2"),
-        v2
-    );
-    let r2 = exec_ok(
-        &hand,
-        &alice,
-        "Read",
-        json!({"path": diff_name, "since_sha256": sha1}),
-        "diff probe since_sha256",
-    )
-    .await;
+    assert_eq!(fx.workspace.read_utf8(diff_name), v2);
+    let r2 = fx
+        .exec_ok_ctx(
+            &alice,
+            "Read",
+            json!({"path": diff_name, "since_sha256": sha1}),
+            "diff probe since_sha256",
+        )
+        .await;
     assert!(
         r2["diff"]
             .as_str()
@@ -541,10 +492,8 @@ async fn perf_read_1000_randomized_slice_tail_offset_bom_crlf_utf8() {
 
 #[tokio::test]
 async fn perf_edit_1000_randomized_tiers_line_endings_and_recovery() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let state = tempfile::tempdir().expect("state tempdir");
-    let hand = test_hand(dir.path(), state.path());
-    let alice = test_principal(dir.path(), "alice", "cred-alice");
+    let fx = HandFixture::new();
+    let alice = fx.alice();
     let mut rng = Xorshift64::new(EDIT_SEED);
 
     let brace_exts = ["rs", "ts", "js", "go"];
@@ -565,23 +514,23 @@ async fn perf_edit_1000_randomized_tiers_line_endings_and_recovery() {
                     "fn f_{case_idx}() {{{eol}    let x = \"{token}\";{eol}    println!(\"{{x}}\");{eol}}}{eol}"
                 );
                 let sha = sha256_hex(body.as_bytes());
-                fs::write(dir.path().join(&name), body.as_bytes()).expect("write t1");
+                fx.workspace.write_bytes(&name, body.as_bytes());
 
                 let commit = case_idx % 30 == 0;
-                let res = exec_ok(
-                    &hand,
-                    &alice,
-                    "Edit",
-                    json!({
-                        "path": name,
-                        "old_string": format!("let x = \"{token}\";\n    println!(\"{{x}}\");"),
-                        "new_string": format!("let x = \"NEW_{token}\";\n    println!(\"{{x}}\");"),
-                        "expected_sha256": &sha[..SHORT_HASH_LEN],
-                        "preview": !commit,
-                    }),
-                    &ctx,
-                )
-                .await;
+                let res = fx
+                    .exec_ok_ctx(
+                        &alice,
+                        "Edit",
+                        json!({
+                            "path": name,
+                            "old_string": format!("let x = \"{token}\";\n    println!(\"{{x}}\");"),
+                            "new_string": format!("let x = \"NEW_{token}\";\n    println!(\"{{x}}\");"),
+                            "expected_sha256": &sha[..SHORT_HASH_LEN],
+                            "preview": !commit,
+                        }),
+                        &ctx,
+                    )
+                    .await;
                 let file_res = &res["files"][0];
                 let preview_or_diff = if commit {
                     file_res["seam_preview"].as_str()
@@ -593,7 +542,7 @@ async fn perf_edit_1000_randomized_tiers_line_endings_and_recovery() {
                     "{ctx}: expected diff/seam_preview with NEW_: {res}"
                 );
                 if commit {
-                    let after = fs::read_to_string(dir.path().join(&name)).expect("read t1 after");
+                    let after = fx.workspace.read_utf8(&name);
                     assert!(
                         after.contains(&format!("NEW_{token}")),
                         "{ctx}: missing edit"
@@ -612,24 +561,24 @@ async fn perf_edit_1000_randomized_tiers_line_endings_and_recovery() {
                     "const A: &str = \"{a}\";{eol}const MID: usize = 0;{eol}const B: &str = \"{b}\";{eol}"
                 );
                 let sha = sha256_hex(body.as_bytes());
-                fs::write(dir.path().join(&name), body.as_bytes()).expect("write mh");
+                fx.workspace.write_bytes(&name, body.as_bytes());
 
-                let res = exec_ok(
-                    &hand,
-                    &alice,
-                    "Edit",
-                    json!({
-                        "path": name,
-                        "edits": [
-                            { "old_string": a, "new_string": format!("A2_{case_idx}") },
-                            { "old_string": b, "new_string": format!("B2_{case_idx}") },
-                        ],
-                        "expected_sha256": &sha[..SHORT_HASH_LEN],
-                        "preview": true,
-                    }),
-                    &ctx,
-                )
-                .await;
+                let res = fx
+                    .exec_ok_ctx(
+                        &alice,
+                        "Edit",
+                        json!({
+                            "path": name,
+                            "edits": [
+                                { "old_string": a, "new_string": format!("A2_{case_idx}") },
+                                { "old_string": b, "new_string": format!("B2_{case_idx}") },
+                            ],
+                            "expected_sha256": &sha[..SHORT_HASH_LEN],
+                            "preview": true,
+                        }),
+                        &ctx,
+                    )
+                    .await;
                 let diff = res["files"][0]["diff"].as_str().unwrap_or("");
                 assert!(
                     diff.contains(&format!("A2_{case_idx}"))
@@ -643,22 +592,22 @@ async fn perf_edit_1000_randomized_tiers_line_endings_and_recovery() {
                 let trail = if rng.next_bool(1, 2) { "   " } else { "\t " };
                 let body = format!("fn trim_{case_idx}() {{{eol}    let a = 1;{trail}{eol}}}{eol}");
                 let sha = sha256_hex(body.as_bytes());
-                fs::write(dir.path().join(&name), body.as_bytes()).expect("write t2");
+                fx.workspace.write_bytes(&name, body.as_bytes());
 
-                let res = exec_ok(
-                    &hand,
-                    &alice,
-                    "Edit",
-                    json!({
-                        "path": name,
-                        "old_string": "    let a = 1;",
-                        "new_string": "    let a = 42;",
-                        "expected_sha256": &sha[..SHORT_HASH_LEN],
-                        "preview": true,
-                    }),
-                    &ctx,
-                )
-                .await;
+                let res = fx
+                    .exec_ok_ctx(
+                        &alice,
+                        "Edit",
+                        json!({
+                            "path": name,
+                            "old_string": "    let a = 1;",
+                            "new_string": "    let a = 42;",
+                            "expected_sha256": &sha[..SHORT_HASH_LEN],
+                            "preview": true,
+                        }),
+                        &ctx,
+                    )
+                    .await;
                 assert!(
                     res["files"][0]["diff"]
                         .as_str()
@@ -686,7 +635,7 @@ async fn perf_edit_1000_randomized_tiers_line_endings_and_recovery() {
                     format!("def wrapper():{eol}{base_indent}{l1}{eol}{base_indent}    {l2}{eol}")
                 };
                 let sha = sha256_hex(body.as_bytes());
-                fs::write(dir.path().join(&name), body.as_bytes()).expect("write t3");
+                fx.workspace.write_bytes(&name, body.as_bytes());
 
                 let old_dedented = if allow_dedent {
                     format!("{l1};\n    {l2};")
@@ -707,16 +656,16 @@ async fn perf_edit_1000_randomized_tiers_line_endings_and_recovery() {
                     "preview": true,
                 });
                 if allow_dedent {
-                    let res = exec_ok(&hand, &alice, "Edit", args, &ctx).await;
+                    let res = fx.exec_ok_ctx(&alice, "Edit", args, &ctx).await;
                     assert_eq!(
                         res["files"][0]["matched_by"].as_str(),
                         Some("dedent"),
                         "{ctx}: expected matched_by=dedent on .{ext}: {res}"
                     );
                 } else {
-                    let (code, _msg, _rec) = exec_err(&hand, &alice, "Edit", args, &ctx).await;
+                    let err = fx.exec_err_ctx(&alice, "Edit", args, &ctx).await;
                     assert_eq!(
-                        code, "conflict",
+                        err.code, "conflict",
                         "{ctx}: expected conflict rejecting dedent on .{ext}"
                     );
                 }
@@ -734,26 +683,26 @@ async fn perf_edit_1000_randomized_tiers_line_endings_and_recovery() {
                     "let ln_a = {case_idx};{eol}let ln_b = {case_idx} + 1;{eol}"
                 ));
                 let sha = sha256_hex(body.as_bytes());
-                fs::write(dir.path().join(&name), body.as_bytes()).expect("write ln");
+                fx.workspace.write_bytes(&name, body.as_bytes());
 
                 let old_prefixed = format!(
                     "{start_ln}: let ln_a = {case_idx};\n{}: let ln_b = {case_idx} + 1;",
                     start_ln + 1
                 );
-                let res = exec_ok(
-                    &hand,
-                    &alice,
-                    "Edit",
-                    json!({
-                        "path": name,
-                        "old_string": old_prefixed,
-                        "new_string": format!("let ln_a = {};\nlet ln_b = {};", case_idx + 10, case_idx + 11),
-                        "expected_sha256": &sha[..SHORT_HASH_LEN],
-                        "preview": true,
-                    }),
-                    &ctx,
-                )
-                .await;
+                let res = fx
+                    .exec_ok_ctx(
+                        &alice,
+                        "Edit",
+                        json!({
+                            "path": name,
+                            "old_string": old_prefixed,
+                            "new_string": format!("let ln_a = {};\nlet ln_b = {};", case_idx + 10, case_idx + 11),
+                            "expected_sha256": &sha[..SHORT_HASH_LEN],
+                            "preview": true,
+                        }),
+                        &ctx,
+                    )
+                    .await;
                 assert_eq!(
                     res["files"][0]["matched_by"].as_str(),
                     Some("line_number_stripped"),
@@ -773,30 +722,30 @@ async fn perf_edit_1000_randomized_tiers_line_endings_and_recovery() {
                     body.push_str(&format!("// line {ln}: {filler}_{case_idx}{eol}"));
                 }
                 let sha = sha256_hex(body.as_bytes());
-                fs::write(dir.path().join(&name), body.as_bytes()).expect("write miss");
+                fx.workspace.write_bytes(&name, body.as_bytes());
 
-                let (code, _msg, recovery) = exec_err(
-                    &hand,
-                    &alice,
-                    "Edit",
-                    json!({
-                        "path": name,
-                        "old_string": format!("// line 12: COMPLETELY_WRONG_NEEDLE_{case_idx}"),
-                        "new_string": "replacement",
-                        "expected_sha256": &sha[..SHORT_HASH_LEN],
-                        "preview": true,
-                    }),
-                    &ctx,
-                )
-                .await;
-                assert_eq!(code, "conflict", "{ctx}: expected conflict on mismatch");
+                let err = fx
+                    .exec_err_ctx(
+                        &alice,
+                        "Edit",
+                        json!({
+                            "path": name,
+                            "old_string": format!("// line 12: COMPLETELY_WRONG_NEEDLE_{case_idx}"),
+                            "new_string": "replacement",
+                            "expected_sha256": &sha[..SHORT_HASH_LEN],
+                            "preview": true,
+                        }),
+                        &ctx,
+                    )
+                    .await;
+                assert_eq!(err.code, "conflict", "{ctx}: expected conflict on mismatch");
                 assert!(
-                    recovery.len() <= MAX_RECOVERY_SNIPPET_BYTES,
+                    err.recovery.len() <= MAX_RECOVERY_SNIPPET_BYTES,
                     "{ctx}: recovery exceeded {MAX_RECOVERY_SNIPPET_BYTES} bytes (got {})",
-                    recovery.len()
+                    err.recovery.len()
                 );
                 assert!(
-                    std::str::from_utf8(recovery.as_bytes()).is_ok(),
+                    std::str::from_utf8(err.recovery.as_bytes()).is_ok(),
                     "{ctx}: recovery was not valid UTF-8"
                 );
             }
@@ -806,25 +755,19 @@ async fn perf_edit_1000_randomized_tiers_line_endings_and_recovery() {
 
 #[test]
 fn perf_snapshot_cache_16_thread_concurrent_isolation_and_persist() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let state = tempfile::tempdir().expect("state tempdir");
-    let shared_path = dir.path().join("shared.rs");
-    let alice_path = dir.path().join("alice_only.rs");
-    let bob_path = dir.path().join("bob_only.rs");
-    let multi_path = dir.path().join("multi.ts");
-
-    fs::write(&shared_path, "pub fn shared() -> i32 { 1 }\n").expect("write shared");
-    fs::write(&alice_path, "pub fn alice_fn() -> i32 { 10 }\n").expect("write alice");
-    fs::write(&bob_path, "pub fn bob_fn() -> i32 { 20 }\n").expect("write bob");
-    fs::write(
-        &multi_path,
-        "export function multi(x: number): number { return x + 1; }\n",
-    )
-    .expect("write multi");
-
-    let alice = test_principal(dir.path(), "alice", "cred-alice");
-    let bob = test_principal(dir.path(), "bob", "cred-bob");
-    let hand = Arc::new(test_hand(dir.path(), state.path()));
+    let mut fx = HandFixture::with_workspace(
+        TestWorkspaceBuilder::new()
+            .file_utf8("shared.rs", "pub fn shared() -> i32 { 1 }\n")
+            .file_utf8("alice_only.rs", "pub fn alice_fn() -> i32 { 10 }\n")
+            .file_utf8("bob_only.rs", "pub fn bob_fn() -> i32 { 20 }\n")
+            .file_utf8(
+                "multi.ts",
+                "export function multi(x: number): number { return x + 1; }\n",
+            )
+            .build(),
+    );
+    let alice = fx.alice();
+    let bob = fx.bob();
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
@@ -835,63 +778,63 @@ fn perf_snapshot_cache_16_thread_concurrent_isolation_and_persist() {
 
     // Seed Alice's and Bob's isolated reads before thrashing.
     rt.block_on(async {
-        let a_read = exec_ok(
-            &hand,
-            &alice,
-            "Read",
-            json!({"path": "alice_only.rs"}),
-            "seed alice read",
-        )
-        .await;
+        let a_read = fx
+            .exec_ok_ctx(
+                &alice,
+                "Read",
+                json!({"path": "alice_only.rs"}),
+                "seed alice read",
+            )
+            .await;
         assert!(a_read["sha256"].as_str().is_some());
 
-        let b_read = exec_ok(
-            &hand,
-            &bob,
-            "Read",
-            json!({"path": "bob_only.rs"}),
-            "seed bob read",
-        )
-        .await;
+        let b_read = fx
+            .exec_ok_ctx(
+                &bob,
+                "Read",
+                json!({"path": "bob_only.rs"}),
+                "seed bob read",
+            )
+            .await;
         assert!(b_read["sha256"].as_str().is_some());
 
         // Cross-principal isolation: Bob cannot edit `alice_only.rs` by omitting expected_sha256.
-        let (code, _msg, _rec) = exec_err(
-            &hand,
-            &bob,
-            "Edit",
-            json!({
-                "path": "alice_only.rs",
-                "old_string": "10",
-                "new_string": "99",
-                "preview": true,
-            }),
-            "bob cannot inherit alice occ hash",
-        )
-        .await;
-        assert_eq!(code, "invalid_arguments");
+        let bob_err = fx
+            .exec_err_ctx(
+                &bob,
+                "Edit",
+                json!({
+                    "path": "alice_only.rs",
+                    "old_string": "10",
+                    "new_string": "99",
+                    "preview": true,
+                }),
+                "bob cannot inherit alice occ hash",
+            )
+            .await;
+        assert_eq!(bob_err.code, "invalid_arguments");
 
         // Cross-principal isolation: Alice cannot edit `bob_only.rs` by omitting expected_sha256.
-        let (code, _msg, _rec) = exec_err(
-            &hand,
-            &alice,
-            "Edit",
-            json!({
-                "path": "bob_only.rs",
-                "old_string": "20",
-                "new_string": "99",
-                "preview": true,
-            }),
-            "alice cannot inherit bob occ hash",
-        )
-        .await;
-        assert_eq!(code, "invalid_arguments");
+        let alice_err = fx
+            .exec_err_ctx(
+                &alice,
+                "Edit",
+                json!({
+                    "path": "bob_only.rs",
+                    "old_string": "20",
+                    "new_string": "99",
+                    "preview": true,
+                }),
+                "alice cannot inherit bob occ hash",
+            )
+            .await;
+        assert_eq!(alice_err.code, "invalid_arguments");
     });
 
     // Spawn 16 OS threads hammering Read, Outline, since_sha256, and preview Edit in parallel.
     let mut handles = Vec::with_capacity(16);
     for tid in 0..16usize {
-        let hand = Arc::clone(&hand);
+        let hand = Arc::clone(&fx.hand);
         let rt = Arc::clone(&rt);
         let is_alice = tid % 2 == 0;
         let principal = if is_alice { alice.clone() } else { bob.clone() };
@@ -913,7 +856,7 @@ fn perf_snapshot_cache_16_thread_concurrent_isolation_and_persist() {
                     let ctx = format!("seed=0x{CONC_SEED:016x} tid={tid} iter={iter}");
                     match rng.next_usize(5) {
                         0 => {
-                            let r = exec_ok(
+                            let r = exec_ok_raw(
                                 &hand,
                                 &principal,
                                 "Read",
@@ -924,11 +867,16 @@ fn perf_snapshot_cache_16_thread_concurrent_isolation_and_persist() {
                             assert_eq!(r["total_lines"], json!(1), "{ctx}");
                         }
                         1 => {
-                            let r =
-                                exec_ok(&hand, &principal, "Read", json!({"path": own_file}), &ctx)
-                                    .await;
+                            let r = exec_ok_raw(
+                                &hand,
+                                &principal,
+                                "Read",
+                                json!({"path": own_file}),
+                                &ctx,
+                            )
+                            .await;
                             let sha = r["sha256"].as_str().expect("sha256");
-                            let r2 = exec_ok(
+                            let r2 = exec_ok_raw(
                                 &hand,
                                 &principal,
                                 "Read",
@@ -939,7 +887,7 @@ fn perf_snapshot_cache_16_thread_concurrent_isolation_and_persist() {
                             assert_eq!(r2["unchanged"], json!(true), "{ctx}");
                         }
                         2 => {
-                            let r = exec_ok(
+                            let r = exec_ok_raw(
                                 &hand,
                                 &principal,
                                 "Read",
@@ -954,7 +902,7 @@ fn perf_snapshot_cache_16_thread_concurrent_isolation_and_persist() {
                         }
                         3 => {
                             let old_lit = if is_alice { "10" } else { "20" };
-                            let r = exec_ok(
+                            let r = exec_ok_raw(
                                 &hand,
                                 &principal,
                                 "Edit",
@@ -975,7 +923,7 @@ fn perf_snapshot_cache_16_thread_concurrent_isolation_and_persist() {
                             );
                         }
                         _ => {
-                            let (code, _msg, _rec) = exec_err(
+                            let (code, _msg, _rec) = exec_err_raw(
                                 &hand,
                                 &principal,
                                 "Edit",
@@ -1003,24 +951,25 @@ fn perf_snapshot_cache_16_thread_concurrent_isolation_and_persist() {
         h.join().expect("worker thread panicked");
     }
 
-    // Drop `Hand` so `SnapshotCache::drop` flushes `read-cache.json`, then reopen and re-verify.
-    drop(hand);
-    let reopened = test_hand(dir.path(), state.path());
+    // Reopen `HandFixture` so `SnapshotCache::drop` flushes `read-cache.json`, then re-verify.
+    fx.reopen();
+    let _ = fs::metadata(fx.state_dir().join("read-cache.json"))
+        .expect("read-cache.json persisted on Hand drop");
     rt.block_on(async {
         // Alice's persisted OCC baseline on `alice_only.rs` survives reload.
-        let r = exec_ok(
-            &reopened,
-            &alice,
-            "Edit",
-            json!({
-                "path": "alice_only.rs",
-                "old_string": "10",
-                "new_string": "42",
-                "preview": true,
-            }),
-            "alice persisted occ after reload",
-        )
-        .await;
+        let r = fx
+            .exec_ok_ctx(
+                &alice,
+                "Edit",
+                json!({
+                    "path": "alice_only.rs",
+                    "old_string": "10",
+                    "new_string": "42",
+                    "preview": true,
+                }),
+                "alice persisted occ after reload",
+            )
+            .await;
         assert!(
             r["files"][0]["diff"]
                 .as_str()
@@ -1029,19 +978,19 @@ fn perf_snapshot_cache_16_thread_concurrent_isolation_and_persist() {
         );
 
         // Bob STILL does not inherit Alice's persisted OCC baseline after reload.
-        let (code, _msg, _rec) = exec_err(
-            &reopened,
-            &bob,
-            "Edit",
-            json!({
-                "path": "alice_only.rs",
-                "old_string": "10",
-                "new_string": "42",
-                "preview": true,
-            }),
-            "bob isolation after reload",
-        )
-        .await;
-        assert_eq!(code, "invalid_arguments");
+        let bob_err = fx
+            .exec_err_ctx(
+                &bob,
+                "Edit",
+                json!({
+                    "path": "alice_only.rs",
+                    "old_string": "10",
+                    "new_string": "42",
+                    "preview": true,
+                }),
+                "bob isolation after reload",
+            )
+            .await;
+        assert_eq!(bob_err.code, "invalid_arguments");
     });
 }

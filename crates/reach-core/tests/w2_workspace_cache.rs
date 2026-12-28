@@ -1,57 +1,35 @@
 // Adapted in part from QwinkleTee/fastsh (MIT License)
 //! Wave 2 (W2-A / `P1-1`) integration and adversarial regression suite for `WorkspaceCache`.
 
-use reach_core::{
-    Config,
-    auth::{PathMode, Principal},
-    engine::{Hand, WorkspaceCache},
+mod common;
+
+use common::{
+    HandFixture, PrincipalSpec, TestWorkspaceBuilder, poll_until_bool, set_file_age, sha256_hex,
 };
+use reach_core::engine::{Hand, WorkspaceCache};
 use serde_json::{Value, json};
 use std::{
     fs,
     path::Path,
     process::Command,
     sync::{
-        Arc, Barrier,
+        Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::Duration,
 };
 
-fn test_principal(dir: &Path, id: &str) -> Principal {
-    Principal {
-        credential_id: format!("cred-{id}"),
-        id: id.to_owned(),
-        scopes: vec!["*".into()],
-        path_mode: PathMode::Allow,
-        roots: vec![dir.to_path_buf()],
-        denied_paths: Vec::new(),
-        default_cwd: Some(dir.to_path_buf()),
-        request_default_cwd: None,
-        prompt_mode: None,
-        request_prompt_mode: None,
-        tool_surface: None,
-        request_tool_surface: None,
-        max_output_tokens: None,
-        request_max_output_tokens: None,
-        client_default_max_output_tokens: None,
-    }
+fn sha8(bytes: &[u8]) -> String {
+    sha256_hex(bytes)[..8].to_owned()
 }
 
-fn open_hand(workspace_root: &Path, state_dir: &Path) -> Hand {
-    let mut cfg: Config = serde_json::from_value(json!({
-        "listen": "127.0.0.1:0",
-        "default_cwd": workspace_root,
-    }))
-    .expect("deserialize test Config");
-    cfg.auth_file = state_dir.join("auth.json");
-    cfg.state_dir = state_dir.to_path_buf();
-    cfg.default_cwd = workspace_root.to_path_buf();
-    Hand::open(cfg).expect("open Hand")
-}
-
-async fn exec_ok(hand: &Hand, p: &Principal, tool: &str, args: Value) -> Value {
+async fn exec_ok_hand(
+    hand: &Hand,
+    p: &reach_core::auth::Principal,
+    tool: &str,
+    args: Value,
+) -> Value {
     let reply = Box::pin(hand.execute_for(p, tool, args))
         .await
         .unwrap_or_else(|e| panic!("{tool} unexpectedly failed: {e:?}"));
@@ -61,12 +39,6 @@ async fn exec_ok(hand: &Hand, p: &Principal, tool: &str, args: Value) -> Value {
         "{tool} reported execution_failed: {val}"
     );
     val
-}
-
-fn sha8(bytes: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let full = format!("{:x}", Sha256::digest(bytes));
-    full[..8].to_owned()
 }
 
 fn match_paths(val: &Value) -> Vec<String> {
@@ -225,64 +197,57 @@ fn saturating_clock_survives_2x_cold_scan_and_eventually_decays() {
 /// Case 2: Binary 256 B sentinel, UTF-16LE/BE BOM exclusion, NUL after 8 KiB, and >512 KiB growth eviction.
 #[tokio::test]
 async fn binary_sentinel_256b_utf16_boms_nul_after_8k_and_512k_growth_eviction() {
-    let ws = tempfile::tempdir().expect("ws");
-    let state = tempfile::tempdir().expect("state");
-    let root = ws.path();
-
-    let small_rs = root.join("small.rs");
     let small_body = "fn needle_small_v1() {}\n";
-    fs::write(&small_rs, small_body).expect("write small");
 
     // 40 KiB binary file with NUL inside first 8 KiB -> 0 body bytes, 256 B sentinel budget.
-    let bin_file = root.join("asset.bin");
     let mut bin_payload = vec![0x41u8; 40 * 1024];
     bin_payload[128] = 0x00;
-    fs::write(&bin_file, &bin_payload).expect("write bin");
 
     // 20 KiB file whose first 8 KiB is pure ASCII, with a NUL byte at offset 12 KiB -> also 256 B sentinel!
-    let late_nul = root.join("late_nul.dat");
     let mut late_payload = vec![b'x'; 20 * 1024];
     late_payload[12 * 1024] = 0x00;
-    fs::write(&late_nul, &late_payload).expect("write late_nul");
 
-    // UTF-32LE BOM (`\xFF\xFE\x00\x00`), NUL-free C0 control-byte binary, and late (>8 KiB)
-    // invalid-UTF-8 + control-byte binary -> MUST all be negative-cached as 256 B binary sentinels!
-    fs::write(
-        root.join("utf32_le.bin"),
-        b"\xFF\xFE\x00\x00h\x00\x00\x00i\x00\x00\x00",
-    )
-    .expect("write utf32le");
+    // UTF-32LE BOM, NUL-free C0 control-byte binary, and late (>8 KiB) invalid-UTF-8 + control-byte binary.
     let mut ctrl_bin = vec![
         0x89, b'B', b'I', b'N', b'\r', b'\n', 0x1A, b'\n', 0x01, 0xFF,
     ];
     ctrl_bin.resize(4096, 0x41);
-    fs::write(root.join("ctrl_no_nul.bin"), &ctrl_bin).expect("write ctrl_no_nul");
     let mut late_ctrl_bin = vec![b'y'; 16 * 1024];
     late_ctrl_bin[10 * 1024] = 0xFF;
     late_ctrl_bin[10 * 1024 + 1] = 0x02;
-    fs::write(root.join("late_ctrl.bin"), &late_ctrl_bin).expect("write late_ctrl");
-
-    // Both UTF-16LE (`\xFF\xFE`) and UTF-16BE (`\xFE\xFF`) BOM files -> excluded from binary sentinels!
-    fs::write(root.join("utf16_le.txt"), b"\xFF\xFEh\x00i\x00").expect("write utf16le");
-    fs::write(root.join("utf16_be.txt"), b"\xFE\xFF\x00h\x00i").expect("write utf16be");
 
     // 600 KiB (> 512 KiB) valid UTF-8 text file -> must NOT be stored in cache, yet grep MUST match it!
-    let large_rs = root.join("large.rs");
     let mut large_text = "a".repeat(580 * 1024);
     large_text.push_str("\nfn needle_in_large_file() {}\n");
     assert!(large_text.len() > WorkspaceCache::MAX_SINGLE_FILE_BYTES);
-    fs::write(&large_rs, &large_text).expect("write large");
 
-    let hand = open_hand(root, state.path());
-    let alice = test_principal(root, "alice");
+    let fx = HandFixture::with_workspace(
+        TestWorkspaceBuilder::new()
+            .file_utf8("small.rs", small_body)
+            .file_bytes("asset.bin", bin_payload.clone())
+            .file_bytes("late_nul.dat", late_payload)
+            .file_bytes(
+                "utf32_le.bin",
+                b"\xFF\xFE\x00\x00h\x00\x00\x00i\x00\x00\x00".to_vec(),
+            )
+            .file_bytes("ctrl_no_nul.bin", ctrl_bin)
+            .file_bytes("late_ctrl.bin", late_ctrl_bin)
+            .file_utf16le_bom("utf16_le.txt", "hi")
+            .file_utf16be_bom("utf16_be.txt", "hi")
+            .file_utf8("large.rs", &large_text)
+            .build(),
+    );
+    let alice = fx.alice();
 
-    let g1 = exec_ok(&hand, &alice, "Grep", json!({ "pattern": "needle_" })).await;
+    let g1 = fx
+        .exec_ok(&alice, "Grep", json!({ "pattern": "needle_" }))
+        .await;
     assert_eq!(
         sorted_match_paths(&g1),
         vec!["large.rs".to_owned(), "small.rs".to_owned()]
     );
 
-    let st1 = hand.workspace_cache.stats();
+    let st1 = fx.hand.workspace_cache.stats();
     assert_eq!(
         st1.binary_sentinels, 5,
         "expected 5 binary sentinels (asset.bin, late_nul.dat, utf32_le.bin, ctrl_no_nul.bin, late_ctrl.bin; UTF-16LE/BE excluded): {st1:?}"
@@ -298,45 +263,42 @@ async fn binary_sentinel_256b_utf16_boms_nul_after_8k_and_512k_growth_eviction()
     );
 
     // Second grep hits `small.rs` text entry and all 5 binary sentinels.
-    let g2 = exec_ok(&hand, &alice, "Grep", json!({ "pattern": "needle_" })).await;
+    let g2 = fx
+        .exec_ok(&alice, "Grep", json!({ "pattern": "needle_" }))
+        .await;
     assert_eq!(sorted_match_paths(&g2), sorted_match_paths(&g1));
-    let st2 = hand.workspace_cache.stats();
+    let st2 = fx.hand.workspace_cache.stats();
     assert!(st2.content_hits >= st1.content_hits + 6);
 
     // Grow cached `small.rs` externally from 24 B -> 560 KiB (> 512 KiB):
     // stale 24 B entry MUST be evicted (`content_body_bytes == 0`), old needle gone, new needle matched!
     let mut grown = "// ".to_owned() + &"p".repeat(550 * 1024);
     grown.push_str("\nfn needle_grown_over_512k() {}\n");
-    fs::write(&small_rs, &grown).expect("grow small.rs > 512 KiB");
+    fx.workspace.write_utf8("small.rs", &grown);
 
-    let g_old_small = exec_ok(
-        &hand,
-        &alice,
-        "Grep",
-        json!({ "pattern": "needle_small_v1" }),
-    )
-    .await;
+    let g_old_small = fx
+        .exec_ok(&alice, "Grep", json!({ "pattern": "needle_small_v1" }))
+        .await;
     assert!(
         match_paths(&g_old_small).is_empty(),
         "stale cached small.rs body must be evicted once file exceeds 512 KiB"
     );
-    let g_new_grown = exec_ok(
-        &hand,
-        &alice,
-        "Grep",
-        json!({ "pattern": "needle_grown_over_512k" }),
-    )
-    .await;
+    let g_new_grown = fx
+        .exec_ok(
+            &alice,
+            "Grep",
+            json!({ "pattern": "needle_grown_over_512k" }),
+        )
+        .await;
     assert_eq!(match_paths(&g_new_grown), vec!["small.rs".to_owned()]);
     assert_eq!(
-        hand.workspace_cache.stats().content_body_bytes,
+        fx.hand.workspace_cache.stats().content_body_bytes,
         0,
         "evicted >512 KiB file must leave 0 cached text body bytes"
     );
 
     // Overwrite binary file into UTF-8 text via `Delete` + `Write` -> sentinel replaced by text.
-    exec_ok(
-        &hand,
+    fx.exec_ok(
         &alice,
         "Delete",
         json!({
@@ -345,8 +307,7 @@ async fn binary_sentinel_256b_utf16_boms_nul_after_8k_and_512k_growth_eviction()
         }),
     )
     .await;
-    exec_ok(
-        &hand,
+    fx.exec_ok(
         &alice,
         "Write",
         json!({
@@ -355,17 +316,18 @@ async fn binary_sentinel_256b_utf16_boms_nul_after_8k_and_512k_growth_eviction()
         }),
     )
     .await;
-    let g3 = exec_ok(
-        &hand,
-        &alice,
-        "Grep",
-        json!({ "pattern": "needle_from_former_binary" }),
-    )
-    .await;
+    let g3 = fx
+        .exec_ok(
+            &alice,
+            "Grep",
+            json!({ "pattern": "needle_from_former_binary" }),
+        )
+        .await;
     assert_eq!(match_paths(&g3), vec!["asset.bin".to_owned()]);
 }
 
 /// Case 3: Singleflight 24-thread coalescing, leader panic recovery, Clone drop safety, and nested subdir freshness.
+/// Synchronized deterministically via 2-party `Barrier`s + `singleflight_waits` counter checks (zero `sleep`).
 #[test]
 fn singleflight_coalesces_24_threads_recovers_panic_and_preserves_clones() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -374,22 +336,70 @@ fn singleflight_coalesces_24_threads_recovers_panic_and_preserves_clones() {
     fs::write(root.join("a.rs"), "pub fn a() {}\n").expect("write a");
     fs::write(root.join("nested/b.rs"), "pub fn b() {}\n").expect("write b");
 
-    // Part A: 24 concurrent callers -> strictly 1 cold walk executed.
+    // Fail-fast bounded barrier so an unexpected worker panic never hangs the test binary forever.
+    struct TimedBarrier {
+        parties: usize,
+        state: std::sync::Mutex<(usize, usize)>,
+        cv: std::sync::Condvar,
+    }
+    impl TimedBarrier {
+        fn new(parties: usize) -> Self {
+            Self {
+                parties,
+                state: std::sync::Mutex::new((0, 0)),
+                cv: std::sync::Condvar::new(),
+            }
+        }
+        #[track_caller]
+        fn wait(&self) {
+            let caller = std::panic::Location::caller();
+            let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let epoch = g.1;
+            g.0 += 1;
+            if g.0 == self.parties {
+                g.0 = 0;
+                g.1 = epoch.wrapping_add(1);
+                self.cv.notify_all();
+                return;
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while g.1 == epoch {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(
+                    !rem.is_zero(),
+                    "TimedBarrier({} parties) timed out after 10s at {caller}",
+                    self.parties
+                );
+                let (next_g, _) = self
+                    .cv
+                    .wait_timeout(g, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                g = next_g;
+            }
+        }
+    }
+
+    // Part A: 24 concurrent callers -> strictly 1 cold walk executed, all 23 followers wait on singleflight.
     let cache = Arc::new(WorkspaceCache::new());
-    let barrier = Arc::new(Barrier::new(24));
+    let start_barrier = Arc::new(TimedBarrier::new(24));
+    let leader_entered = Arc::new(TimedBarrier::new(2));
+    let leader_release = Arc::new(TimedBarrier::new(2));
     let walk_calls = Arc::new(AtomicUsize::new(0));
 
     let mut handles = Vec::new();
     for _ in 0..24 {
         let c = Arc::clone(&cache);
-        let b = Arc::clone(&barrier);
+        let sb = Arc::clone(&start_barrier);
+        let le = Arc::clone(&leader_entered);
+        let lr = Arc::clone(&leader_release);
         let wc = Arc::clone(&walk_calls);
         let r = root.clone();
         handles.push(thread::spawn(move || {
-            b.wait();
+            sb.wait();
             c.singleflight_tree_entries(&r, false, None, || {
                 wc.fetch_add(1, Ordering::SeqCst);
-                thread::sleep(Duration::from_millis(45));
+                le.wait();
+                lr.wait();
                 vec![
                     WorkspaceCache::make_file_entry(&r, "a.rs"),
                     WorkspaceCache::make_file_entry(&r, "nested/b.rs"),
@@ -397,6 +407,14 @@ fn singleflight_coalesces_24_threads_recovers_panic_and_preserves_clones() {
             })
         }));
     }
+    leader_entered.wait();
+    poll_until_bool(
+        Duration::from_secs(5),
+        || cache.stats().singleflight_waits == 23,
+        "all 23 follower threads must park on singleflight before leader completes",
+    );
+    leader_release.wait();
+
     for h in handles {
         let entries = h.join().expect("thread join");
         assert_eq!(entries.len(), 2);
@@ -406,7 +424,7 @@ fn singleflight_coalesces_24_threads_recovers_panic_and_preserves_clones() {
         1,
         "24 concurrent cold walks must coalesce into strictly 1 traversal"
     );
-    assert!(cache.stats().singleflight_waits >= 1);
+    assert_eq!(cache.stats().singleflight_waits, 23);
 
     // Part B: Regression for `WorkspaceCache::clone()` drop safety:
     // cloning and dropping a handle MUST NOT shut down watchers or clear cached state!
@@ -454,14 +472,18 @@ fn singleflight_coalesces_24_threads_recovers_panic_and_preserves_clones() {
     );
     assert_eq!(updated_entries.len(), 3);
 
-    // Part D: Leader panics mid-walk -> waiting followers wake immediately (no deadlock!) and recover.
+    // Part D: Leader panics mid-walk -> all 7 parked followers wake immediately (no deadlock!) and recover.
     let cache_panic = Arc::new(WorkspaceCache::new());
-    let barrier_p = Arc::new(Barrier::new(8));
+    let barrier_p = Arc::new(TimedBarrier::new(8));
+    let panic_entered = Arc::new(TimedBarrier::new(2));
+    let panic_release = Arc::new(TimedBarrier::new(2));
     let attempts = Arc::new(AtomicUsize::new(0));
     let mut panic_handles = Vec::new();
     for _ in 0..8 {
         let c = Arc::clone(&cache_panic);
         let b = Arc::clone(&barrier_p);
+        let pe = Arc::clone(&panic_entered);
+        let pr = Arc::clone(&panic_release);
         let att = Arc::clone(&attempts);
         let r = root.clone();
         panic_handles.push(thread::spawn(move || {
@@ -469,8 +491,9 @@ fn singleflight_coalesces_24_threads_recovers_panic_and_preserves_clones() {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 c.singleflight_tree_entries(&r, false, None, || {
                     let turn = att.fetch_add(1, Ordering::SeqCst);
-                    thread::sleep(Duration::from_millis(30));
                     if turn == 0 {
+                        pe.wait();
+                        pr.wait();
                         panic!("simulated cold-walk leader panic");
                     }
                     vec![WorkspaceCache::make_file_entry(&r, "a.rs")]
@@ -478,6 +501,14 @@ fn singleflight_coalesces_24_threads_recovers_panic_and_preserves_clones() {
             }))
         }));
     }
+    panic_entered.wait();
+    poll_until_bool(
+        Duration::from_secs(5),
+        || cache_panic.stats().singleflight_waits == 7,
+        "all 7 followers must be waiting on singleflight Condvar before leader panics",
+    );
+    panic_release.wait();
+
     let mut panics = 0usize;
     let mut successes = 0usize;
     for h in panic_handles {
@@ -522,24 +553,24 @@ fn epoch_guard_rejects_stale_in_flight_tree_commit_after_invalidation() {
 /// Case 5: Pre-existing and post-cache hard-link (`nlink > 1`) eviction.
 #[tokio::test]
 async fn hardlink_guard_skips_and_evicts_post_cache_hardlinked_file() {
-    let ws = tempfile::tempdir().expect("ws");
-    let state = tempfile::tempdir().expect("state");
-    let root = ws.path();
-
-    let single = root.join("single.txt");
-    fs::write(&single, "token_initial\n").expect("write single");
-
-    let hand = open_hand(root, state.path());
-    let alice = test_principal(root, "alice");
+    let fx = HandFixture::with_workspace(
+        TestWorkspaceBuilder::new()
+            .file_utf8("single.txt", "token_initial\n")
+            .build(),
+    );
+    let alice = fx.alice();
+    let single = fx.workspace.join("single.txt");
 
     // Step 1: `single.txt` has `nlink == 1` -> enters ContentShard normally.
-    let g0 = exec_ok(&hand, &alice, "Grep", json!({ "pattern": "token_initial" })).await;
+    let g0 = fx
+        .exec_ok(&alice, "Grep", json!({ "pattern": "token_initial" }))
+        .await;
     assert_eq!(match_paths(&g0), vec!["single.txt".to_owned()]);
-    assert_eq!(hand.workspace_cache.stats().content_entries, 1);
+    assert_eq!(fx.hand.workspace_cache.stats().content_entries, 1);
 
     // Step 2: Externally create a hard link `alias.txt` -> `single.txt` now has `nlink == 2`!
     // Overwrite via `alias.txt` with exact same byte length ("token_mutated\n").
-    let alias = root.join("alias.txt");
+    let alias = fx.workspace.join("alias.txt");
     fs::hard_link(&single, &alias).expect("create hard link after cache warm");
     let open_f = fs::File::open(&single).expect("open single");
     assert_eq!(WorkspaceCache::file_link_count(&open_f), 2);
@@ -547,48 +578,46 @@ async fn hardlink_guard_skips_and_evicts_post_cache_hardlinked_file() {
     fs::write(&alias, "token_mutated\n").expect("equal-length overwrite via alias");
 
     // Step 3: Next `Grep` MUST evict the previously cached `single.txt` entry and see 0 stale hits!
-    let g_stale = exec_ok(&hand, &alice, "Grep", json!({ "pattern": "token_initial" })).await;
+    let g_stale = fx
+        .exec_ok(&alice, "Grep", json!({ "pattern": "token_initial" }))
+        .await;
     assert!(
         match_paths(&g_stale).is_empty(),
         "previously cached file that became hard-linked must be evicted, not served stale"
     );
-    let g_fresh = exec_ok(&hand, &alice, "Grep", json!({ "pattern": "token_mutated" })).await;
+    let g_fresh = fx
+        .exec_ok(&alice, "Grep", json!({ "pattern": "token_mutated" }))
+        .await;
     assert_eq!(
         sorted_match_paths(&g_fresh),
         vec!["alias.txt".to_owned(), "single.txt".to_owned()]
     );
     assert_eq!(
-        hand.workspace_cache.stats().content_entries,
+        fx.hand.workspace_cache.stats().content_entries,
         0,
         "hard-linked files must be evicted from ContentShard"
     );
 }
 
 /// Case 6: `REACH_NO_WORKSPACE_CACHE=1` equivalence, multi-Hand isolation, and single-file root search.
+/// Uses `File::set_modified` (`file_with_age` / `set_file_age`) for zero-`sleep` newest-first `Glob` ordering.
 #[tokio::test]
 async fn reach_no_workspace_cache_equivalence_multi_hand_isolation_and_single_file_root() {
     if std::env::var("REACH_W2A_ENV_SUBTEST").as_deref() == Ok("1") {
-        let ws = tempfile::tempdir().expect("ws");
-        let state = tempfile::tempdir().expect("state");
-        fs::write(
-            ws.path().join("hello.rs"),
-            "pub fn env_disabled_probe() {}\n",
-        )
-        .expect("write");
-        let hand = open_hand(ws.path(), state.path());
-        assert!(!hand.workspace_cache.is_enabled());
-        let alice = test_principal(ws.path(), "alice");
-        let g = exec_ok(
-            &hand,
-            &alice,
-            "Grep",
-            json!({ "pattern": "env_disabled_probe" }),
-        )
-        .await;
+        let fx = HandFixture::with_workspace(
+            TestWorkspaceBuilder::new()
+                .file_utf8("hello.rs", "pub fn env_disabled_probe() {}\n")
+                .build(),
+        );
+        assert!(!fx.hand.workspace_cache.is_enabled());
+        let alice = fx.alice();
+        let g = fx
+            .exec_ok(&alice, "Grep", json!({ "pattern": "env_disabled_probe" }))
+            .await;
         assert_eq!(match_paths(&g), vec!["hello.rs".to_owned()]);
-        assert_eq!(hand.workspace_cache.stats().content_entries, 0);
-        assert_eq!(hand.workspace_cache.stats().cached_trees, 0);
-        assert_eq!(hand.workspace_cache.stats().watched_roots, 0);
+        assert_eq!(fx.hand.workspace_cache.stats().content_entries, 0);
+        assert_eq!(fx.hand.workspace_cache.stats().cached_trees, 0);
+        assert_eq!(fx.hand.workspace_cache.stats().watched_roots, 0);
         return;
     }
 
@@ -604,30 +633,25 @@ async fn reach_no_workspace_cache_equivalence_multi_hand_isolation_and_single_fi
     assert!(status.success());
 
     // Multi-Hand isolation & enabled-vs-disabled full equivalence on the exact same workspace!
-    let ws = tempfile::tempdir().expect("ws");
-    let state_on = tempfile::tempdir().expect("state_on");
-    let state_off = tempfile::tempdir().expect("state_off");
-    let root = ws.path();
-    fs::create_dir_all(root.join("src")).expect("mkdir src");
-    fs::write(root.join(".gitignore"), "*.ignored.rs\n").expect("write .gitignore");
-    fs::write(
-        root.join("src/ignored.ignored.rs"),
-        "pub fn eq_probe() {}\n",
-    )
-    .expect("write ig");
-    fs::write(
-        root.join("src/main.rs"),
-        "// line 1\npub fn eq_probe() {\n    println!(\"hi\");\n}\n",
-    )
-    .expect("write main");
-    fs::write(root.join("src/helper.rs"), "pub fn eq_probe() {}\n").expect("write helper");
-
-    let hand_on = open_hand(root, state_on.path());
-    let hand_off = open_hand(root, state_off.path());
+    // Initial `.rs` files are aged `-10s` via `File::set_modified` so `z_newest.rs` (`0s`) sorts
+    // strictly newest-first with zero `thread::sleep`.
+    let fx_on = HandFixture::with_workspace(
+        TestWorkspaceBuilder::new()
+            .gitignore(".", "*.ignored.rs\n")
+            .file_with_age("src/ignored.ignored.rs", "pub fn eq_probe() {}\n", -10)
+            .file_with_age(
+                "src/main.rs",
+                "// line 1\npub fn eq_probe() {\n    println!(\"hi\");\n}\n",
+                -10,
+            )
+            .file_with_age("src/helper.rs", "pub fn eq_probe() {}\n", -10)
+            .build(),
+    );
+    let (_state_off, hand_off) = fx_on.open_sibling_hand();
     hand_off.workspace_cache.set_enabled(false);
-    let alice = test_principal(root, "alice");
+    let alice = fx_on.alice();
 
-    // Warm `hand_on` first, then compare warm `hand_on` results against passthrough `hand_off`!
+    // Warm `fx_on` first, then compare warm `fx_on` results against passthrough `hand_off`!
     for _ in 0..2 {
         for query in [
             ("Glob", json!({ "pattern": "**/*.rs" })),
@@ -643,8 +667,8 @@ async fn reach_no_workspace_cache_equivalence_multi_hand_isolation_and_single_fi
                 json!({ "pattern": "eq_probe", "path": "src/main.rs" }),
             ),
         ] {
-            let r_on = exec_ok(&hand_on, &alice, query.0, query.1.clone()).await;
-            let r_off = exec_ok(&hand_off, &alice, query.0, query.1.clone()).await;
+            let r_on = fx_on.exec_ok(&alice, query.0, query.1.clone()).await;
+            let r_off = exec_ok_hand(&hand_off, &alice, query.0, query.1.clone()).await;
             assert_eq!(
                 sorted_match_paths(&r_on),
                 sorted_match_paths(&r_off),
@@ -656,11 +680,10 @@ async fn reach_no_workspace_cache_equivalence_multi_hand_isolation_and_single_fi
     }
 
     // Disabling/invalidating `hand_off` (or a third `hand_extra` dropped immediately) MUST NOT
-    // disturb `hand_on`'s independent instance state!
-    let state_extra = tempfile::tempdir().expect("state_extra");
+    // disturb `fx_on`'s independent instance state!
     {
-        let hand_extra = open_hand(root, state_extra.path());
-        let _ = exec_ok(
+        let (_state_extra, hand_extra) = fx_on.open_sibling_hand();
+        let _ = exec_ok_hand(
             &hand_extra,
             &alice,
             "Grep",
@@ -669,23 +692,24 @@ async fn reach_no_workspace_cache_equivalence_multi_hand_isolation_and_single_fi
         .await;
         hand_extra.workspace_cache.invalidate_all();
     }
-    assert!(hand_on.workspace_cache.stats().cached_trees >= 1);
-    assert!(hand_on.workspace_cache.stats().content_entries >= 2);
+    assert!(fx_on.hand.workspace_cache.stats().cached_trees >= 1);
+    assert!(fx_on.hand.workspace_cache.stats().content_entries >= 2);
 
     // Cached vs uncached `Glob` with `limit: 1` MUST sort newest-first BEFORE truncating to `limit`,
     // returning `src/z_newest.rs` (not alphabetical `src/helper.rs`) with `truncated == true`!
-    std::thread::sleep(std::time::Duration::from_millis(1100));
-    fs::write(root.join("src/z_newest.rs"), "pub fn newest_sym() {}\n").expect("write z_newest");
-    hand_on.workspace_cache.invalidate_tree(&root.join("src"));
+    let newest = fx_on
+        .workspace
+        .write_with_age("src/z_newest.rs", "pub fn newest_sym() {}\n", 0);
+    set_file_age(&newest, 0);
+    fx_on
+        .hand
+        .workspace_cache
+        .invalidate_tree(&fx_on.workspace.join("src"));
     for _ in 0..2 {
-        let g_lim_on = exec_ok(
-            &hand_on,
-            &alice,
-            "Glob",
-            json!({ "pattern": "**/*.rs", "limit": 1 }),
-        )
-        .await;
-        let g_lim_off = exec_ok(
+        let g_lim_on = fx_on
+            .exec_ok(&alice, "Glob", json!({ "pattern": "**/*.rs", "limit": 1 }))
+            .await;
+        let g_lim_off = exec_ok_hand(
             &hand_off,
             &alice,
             "Glob",
@@ -699,56 +723,52 @@ async fn reach_no_workspace_cache_equivalence_multi_hand_isolation_and_single_fi
     }
 
     // Single-file root search (`path: "src/main.rs"`) after `Edit` must never return stale lines!
-    exec_ok(
-        &hand_on,
-        &alice,
-        "Edit",
-        json!({
-            "path": "src/main.rs",
-            "old_string": "eq_probe",
-            "new_string": "eq_single_edited",
-        }),
-    )
-    .await;
-    let sf_old = exec_ok(
-        &hand_on,
-        &alice,
-        "Grep",
-        json!({ "pattern": "eq_probe", "path": "src/main.rs" }),
-    )
-    .await;
+    fx_on
+        .exec_ok(
+            &alice,
+            "Edit",
+            json!({
+                "path": "src/main.rs",
+                "old_string": "eq_probe",
+                "new_string": "eq_single_edited",
+            }),
+        )
+        .await;
+    let sf_old = fx_on
+        .exec_ok(
+            &alice,
+            "Grep",
+            json!({ "pattern": "eq_probe", "path": "src/main.rs" }),
+        )
+        .await;
     assert!(match_paths(&sf_old).is_empty());
-    let sf_new = exec_ok(
-        &hand_on,
-        &alice,
-        "Grep",
-        json!({ "pattern": "eq_single_edited", "path": "src/main.rs" }),
-    )
-    .await;
+    let sf_new = fx_on
+        .exec_ok(
+            &alice,
+            "Grep",
+            json!({ "pattern": "eq_single_edited", "path": "src/main.rs" }),
+        )
+        .await;
     assert_eq!(match_paths(&sf_new), vec!["src/main.rs".to_owned()]);
 }
 
 /// Case 7: Full T3 Hand mutation, Recover rollback matrix, and external directory rename.
 #[tokio::test]
 async fn t3_hand_mutations_dir_rename_and_all_recover_kinds_invalidate_immediately() {
-    let ws = tempfile::tempdir().expect("ws");
-    let state = tempfile::tempdir().expect("state");
-    let root = ws.path();
-
-    fs::create_dir_all(root.join("src/pkg")).expect("mkdir src/pkg");
-    fs::write(
-        root.join("src/lib.rs"),
-        "pub fn initial_sym() -> i32 {\n    1\n}\n",
-    )
-    .expect("write lib.rs");
-    fs::write(root.join("src/pkg/mod_a.rs"), "pub fn pkg_alpha() {}\n").expect("write mod_a");
-    fs::write(root.join("src/pkg/mod_b.rs"), "pub fn pkg_beta() {}\n").expect("write mod_b");
-
-    let hand = open_hand(root, state.path());
-    let alice = test_principal(root, "alice");
+    let fx = HandFixture::with_workspace(
+        TestWorkspaceBuilder::new()
+            .file_utf8("src/lib.rs", "pub fn initial_sym() -> i32 {\n    1\n}\n")
+            .file_utf8("src/pkg/mod_a.rs", "pub fn pkg_alpha() {}\n")
+            .file_utf8("src/pkg/mod_b.rs", "pub fn pkg_beta() {}\n")
+            .build(),
+    );
+    let alice = fx.alice();
+    let root = fx.root();
 
     // Warm TreeStore + ContentShard across all initial files.
-    let glob0 = exec_ok(&hand, &alice, "Glob", json!({ "pattern": "**/*.rs" })).await;
+    let glob0 = fx
+        .exec_ok(&alice, "Glob", json!({ "pattern": "**/*.rs" }))
+        .await;
     assert_eq!(
         sorted_match_paths(&glob0),
         vec![
@@ -757,146 +777,146 @@ async fn t3_hand_mutations_dir_rename_and_all_recover_kinds_invalidate_immediate
             "src/pkg/mod_b.rs".to_owned(),
         ]
     );
-    let _ = exec_ok(&hand, &alice, "Grep", json!({ "pattern": "pub fn" })).await;
+    let _ = fx
+        .exec_ok(&alice, "Grep", json!({ "pattern": "pub fn" }))
+        .await;
 
     // A1. `Write` creating a brand-new file + `Recover` rollback!
-    let w_new = exec_ok(
-        &hand,
-        &alice,
-        "Write",
-        json!({
-            "path": "src/sub/added.rs",
-            "content": "pub fn newly_written_sym() {}\n",
-        }),
-    )
-    .await;
+    let w_new = fx
+        .exec_ok(
+            &alice,
+            "Write",
+            json!({
+                "path": "src/sub/added.rs",
+                "content": "pub fn newly_written_sym() {}\n",
+            }),
+        )
+        .await;
     let w_new_id = w_new["id"].as_str().expect("write new id").to_owned();
     assert!(
-        sorted_match_paths(&exec_ok(&hand, &alice, "Glob", json!({ "pattern": "**/*.rs" })).await)
-            .contains(&"src/sub/added.rs".to_owned())
+        sorted_match_paths(
+            &fx.exec_ok(&alice, "Glob", json!({ "pattern": "**/*.rs" }))
+                .await
+        )
+        .contains(&"src/sub/added.rs".to_owned())
     );
     assert_eq!(
         match_paths(
-            &exec_ok(
-                &hand,
-                &alice,
-                "Grep",
-                json!({ "pattern": "newly_written_sym" })
-            )
-            .await
+            &fx.exec_ok(&alice, "Grep", json!({ "pattern": "newly_written_sym" }))
+                .await
         ),
         vec!["src/sub/added.rs".to_owned()]
     );
-    // Recover new-file `Write` -> disappears from BOTH Glob and Grep!
-    exec_ok(
-        &hand,
+    fx.exec_ok(
         &alice,
         "Recover",
         json!({ "id": w_new_id, "restore": true }),
     )
     .await;
     assert!(
-        !sorted_match_paths(&exec_ok(&hand, &alice, "Glob", json!({ "pattern": "**/*.rs" })).await)
-            .contains(&"src/sub/added.rs".to_owned())
+        !sorted_match_paths(
+            &fx.exec_ok(&alice, "Glob", json!({ "pattern": "**/*.rs" }))
+                .await
+        )
+        .contains(&"src/sub/added.rs".to_owned())
     );
     assert!(
         match_paths(
-            &exec_ok(
-                &hand,
-                &alice,
-                "Grep",
-                json!({ "pattern": "newly_written_sym" })
-            )
-            .await
+            &fx.exec_ok(&alice, "Grep", json!({ "pattern": "newly_written_sym" }))
+                .await
         )
         .is_empty()
     );
 
     // A2. `Write` overwriting an already-cached file (`src/lib.rs`) + `Recover` rollback!
-    let lib_orig_sha = sha8(&fs::read(root.join("src/lib.rs")).expect("read lib"));
-    let w_over = exec_ok(
-        &hand,
-        &alice,
-        "Write",
-        json!({
-            "path": "src/lib.rs",
-            "content": "pub fn overwritten_sym() -> i32 {\n    42\n}\n",
-            "expected_sha256": lib_orig_sha,
-        }),
-    )
-    .await;
+    let lib_orig_sha = sha8(&fx.workspace.read_bytes("src/lib.rs"));
+    let w_over = fx
+        .exec_ok(
+            &alice,
+            "Write",
+            json!({
+                "path": "src/lib.rs",
+                "content": "pub fn overwritten_sym() -> i32 {\n    42\n}\n",
+                "expected_sha256": lib_orig_sha,
+            }),
+        )
+        .await;
     let w_over_id = w_over["id"]
         .as_str()
         .expect("write overwrite id")
         .to_owned();
     assert!(
-        match_paths(&exec_ok(&hand, &alice, "Grep", json!({ "pattern": "initial_sym" })).await)
-            .is_empty()
+        match_paths(
+            &fx.exec_ok(&alice, "Grep", json!({ "pattern": "initial_sym" }))
+                .await
+        )
+        .is_empty()
     );
     assert_eq!(
         match_paths(
-            &exec_ok(
-                &hand,
-                &alice,
-                "Grep",
-                json!({ "pattern": "overwritten_sym" })
-            )
-            .await
+            &fx.exec_ok(&alice, "Grep", json!({ "pattern": "overwritten_sym" }))
+                .await
         ),
         vec!["src/lib.rs".to_owned()]
     );
-    exec_ok(
-        &hand,
+    fx.exec_ok(
         &alice,
         "Recover",
         json!({ "id": w_over_id, "restore": true }),
     )
     .await;
     assert_eq!(
-        match_paths(&exec_ok(&hand, &alice, "Grep", json!({ "pattern": "initial_sym" })).await),
+        match_paths(
+            &fx.exec_ok(&alice, "Grep", json!({ "pattern": "initial_sym" }))
+                .await
+        ),
         vec!["src/lib.rs".to_owned()]
     );
 
     // B. `Edit` modifying cached file + `Recover` rollback!
-    let ed = exec_ok(
-        &hand,
-        &alice,
-        "Edit",
-        json!({
-            "path": "src/lib.rs",
-            "old_string": "initial_sym",
-            "new_string": "edited_sym",
-        }),
-    )
-    .await;
+    let ed = fx
+        .exec_ok(
+            &alice,
+            "Edit",
+            json!({
+                "path": "src/lib.rs",
+                "old_string": "initial_sym",
+                "new_string": "edited_sym",
+            }),
+        )
+        .await;
     let ed_id = ed["id"].as_str().expect("edit id").to_owned();
     assert_eq!(
-        match_paths(&exec_ok(&hand, &alice, "Grep", json!({ "pattern": "edited_sym" })).await),
+        match_paths(
+            &fx.exec_ok(&alice, "Grep", json!({ "pattern": "edited_sym" }))
+                .await
+        ),
         vec!["src/lib.rs".to_owned()]
     );
-    exec_ok(
-        &hand,
-        &alice,
-        "Recover",
-        json!({ "id": ed_id, "restore": true }),
-    )
-    .await;
+    fx.exec_ok(&alice, "Recover", json!({ "id": ed_id, "restore": true }))
+        .await;
     assert_eq!(
-        match_paths(&exec_ok(&hand, &alice, "Grep", json!({ "pattern": "initial_sym" })).await),
+        match_paths(
+            &fx.exec_ok(&alice, "Grep", json!({ "pattern": "initial_sym" }))
+                .await
+        ),
         vec!["src/lib.rs".to_owned()]
     );
 
     // C1. Cross-directory file `Rename` (`src/pkg/mod_a.rs` -> `src/moved/mod_a.rs`) + `Recover` rollback!
-    let ren_file = exec_ok(
-        &hand,
-        &alice,
-        "Rename",
-        json!({ "from": "src/pkg/mod_a.rs", "to": "src/moved/mod_a.rs" }),
-    )
-    .await;
+    let ren_file = fx
+        .exec_ok(
+            &alice,
+            "Rename",
+            json!({ "from": "src/pkg/mod_a.rs", "to": "src/moved/mod_a.rs" }),
+        )
+        .await;
     let ren_file_id = ren_file["id"].as_str().expect("rename file id").to_owned();
     assert_eq!(
-        sorted_match_paths(&exec_ok(&hand, &alice, "Glob", json!({ "pattern": "**/*.rs" })).await),
+        sorted_match_paths(
+            &fx.exec_ok(&alice, "Glob", json!({ "pattern": "**/*.rs" }))
+                .await
+        ),
         vec![
             "src/lib.rs".to_owned(),
             "src/moved/mod_a.rs".to_owned(),
@@ -904,25 +924,33 @@ async fn t3_hand_mutations_dir_rename_and_all_recover_kinds_invalidate_immediate
         ]
     );
     assert_eq!(
-        match_paths(&exec_ok(&hand, &alice, "Grep", json!({ "pattern": "pkg_alpha" })).await),
+        match_paths(
+            &fx.exec_ok(&alice, "Grep", json!({ "pattern": "pkg_alpha" }))
+                .await
+        ),
         vec!["src/moved/mod_a.rs".to_owned()]
     );
-    exec_ok(
-        &hand,
+    fx.exec_ok(
         &alice,
         "Recover",
         json!({ "id": ren_file_id, "restore": true }),
     )
     .await;
     assert_eq!(
-        match_paths(&exec_ok(&hand, &alice, "Grep", json!({ "pattern": "pkg_alpha" })).await),
+        match_paths(
+            &fx.exec_ok(&alice, "Grep", json!({ "pattern": "pkg_alpha" }))
+                .await
+        ),
         vec!["src/pkg/mod_a.rs".to_owned()]
     );
 
     // C2. Entire populated subdirectory rename on disk (`src/pkg` -> `src/pkg_v2`) + rename back!
     fs::rename(root.join("src/pkg"), root.join("src/pkg_v2")).expect("rename populated subdir");
     assert_eq!(
-        sorted_match_paths(&exec_ok(&hand, &alice, "Glob", json!({ "pattern": "**/*.rs" })).await),
+        sorted_match_paths(
+            &fx.exec_ok(&alice, "Glob", json!({ "pattern": "**/*.rs" }))
+                .await
+        ),
         vec![
             "src/lib.rs".to_owned(),
             "src/pkg_v2/mod_a.rs".to_owned(),
@@ -930,19 +958,25 @@ async fn t3_hand_mutations_dir_rename_and_all_recover_kinds_invalidate_immediate
         ]
     );
     assert_eq!(
-        match_paths(&exec_ok(&hand, &alice, "Grep", json!({ "pattern": "pkg_alpha" })).await),
+        match_paths(
+            &fx.exec_ok(&alice, "Grep", json!({ "pattern": "pkg_alpha" }))
+                .await
+        ),
         vec!["src/pkg_v2/mod_a.rs".to_owned()]
     );
     fs::rename(root.join("src/pkg_v2"), root.join("src/pkg")).expect("restore populated subdir");
     assert_eq!(
-        match_paths(&exec_ok(&hand, &alice, "Grep", json!({ "pattern": "pkg_alpha" })).await),
+        match_paths(
+            &fx.exec_ok(&alice, "Grep", json!({ "pattern": "pkg_alpha" }))
+                .await
+        ),
         vec!["src/pkg/mod_a.rs".to_owned()]
     );
 
     // D. `ApplyPatch` covering `Update File`, `Add File`, `Move to:`, and `Delete File` + `Recover`!
-    let lib_sha = sha8(&fs::read(root.join("src/lib.rs")).expect("read lib"));
-    let mod_a_sha = sha8(&fs::read(root.join("src/pkg/mod_a.rs")).expect("read mod_a"));
-    let mod_b_sha = sha8(&fs::read(root.join("src/pkg/mod_b.rs")).expect("read mod_b"));
+    let lib_sha = sha8(&fx.workspace.read_bytes("src/lib.rs"));
+    let mod_a_sha = sha8(&fx.workspace.read_bytes("src/pkg/mod_a.rs"));
+    let mod_b_sha = sha8(&fx.workspace.read_bytes("src/pkg/mod_b.rs"));
     let patch_text = format!(
         concat!(
             "*** Begin Patch\n",
@@ -966,11 +1000,16 @@ async fn t3_hand_mutations_dir_rename_and_all_recover_kinds_invalidate_immediate
         mod_a_sha = mod_a_sha,
         mod_b_sha = mod_b_sha
     );
-    let patch_reply = exec_ok(&hand, &alice, "ApplyPatch", json!({ "patch": patch_text })).await;
+    let patch_reply = fx
+        .exec_ok(&alice, "ApplyPatch", json!({ "patch": patch_text }))
+        .await;
     let patch_id = patch_reply["id"].as_str().expect("patch id").to_owned();
 
     assert_eq!(
-        sorted_match_paths(&exec_ok(&hand, &alice, "Glob", json!({ "pattern": "**/*.rs" })).await),
+        sorted_match_paths(
+            &fx.exec_ok(&alice, "Glob", json!({ "pattern": "**/*.rs" }))
+                .await
+        ),
         vec![
             "src/lib.rs".to_owned(),
             "src/patched.rs".to_owned(),
@@ -978,32 +1017,31 @@ async fn t3_hand_mutations_dir_rename_and_all_recover_kinds_invalidate_immediate
         ]
     );
     assert!(
-        match_paths(&exec_ok(&hand, &alice, "Grep", json!({ "pattern": "pkg_beta" })).await)
-            .is_empty()
+        match_paths(
+            &fx.exec_ok(&alice, "Grep", json!({ "pattern": "pkg_beta" }))
+                .await
+        )
+        .is_empty()
     );
     assert_eq!(
         match_paths(
-            &exec_ok(
-                &hand,
-                &alice,
-                "Grep",
-                json!({ "pattern": "pkg_alpha_moved" })
-            )
-            .await
+            &fx.exec_ok(&alice, "Grep", json!({ "pattern": "pkg_alpha_moved" }))
+                .await
         ),
         vec!["src/pkg/mod_a_moved.rs".to_owned()]
     );
 
-    // Recover the multi-file `ApplyPatch` -> verifies BOTH Glob and Grep revert completely!
-    exec_ok(
-        &hand,
+    fx.exec_ok(
         &alice,
         "Recover",
         json!({ "id": patch_id, "restore": true }),
     )
     .await;
     assert_eq!(
-        sorted_match_paths(&exec_ok(&hand, &alice, "Glob", json!({ "pattern": "**/*.rs" })).await),
+        sorted_match_paths(
+            &fx.exec_ok(&alice, "Glob", json!({ "pattern": "**/*.rs" }))
+                .await
+        ),
         vec![
             "src/lib.rs".to_owned(),
             "src/pkg/mod_a.rs".to_owned(),
@@ -1011,38 +1049,41 @@ async fn t3_hand_mutations_dir_rename_and_all_recover_kinds_invalidate_immediate
         ]
     );
     assert_eq!(
-        match_paths(&exec_ok(&hand, &alice, "Grep", json!({ "pattern": "pkg_beta" })).await),
+        match_paths(
+            &fx.exec_ok(&alice, "Grep", json!({ "pattern": "pkg_beta" }))
+                .await
+        ),
         vec!["src/pkg/mod_b.rs".to_owned()]
     );
 
     // E. `Delete` file (checking both Glob AND Grep!) + `Recover`, then delete empty dir!
-    let del_b = exec_ok(
-        &hand,
-        &alice,
-        "Delete",
-        json!({ "path": "src/pkg/mod_b.rs" }),
-    )
-    .await;
+    let del_b = fx
+        .exec_ok(&alice, "Delete", json!({ "path": "src/pkg/mod_b.rs" }))
+        .await;
     let del_b_id = del_b["id"].as_str().expect("delete id").to_owned();
     assert!(
-        match_paths(&exec_ok(&hand, &alice, "Grep", json!({ "pattern": "pkg_beta" })).await)
-            .is_empty()
+        match_paths(
+            &fx.exec_ok(&alice, "Grep", json!({ "pattern": "pkg_beta" }))
+                .await
+        )
+        .is_empty()
     );
-    exec_ok(
-        &hand,
+    fx.exec_ok(
         &alice,
         "Recover",
         json!({ "id": del_b_id, "restore": true }),
     )
     .await;
     assert_eq!(
-        match_paths(&exec_ok(&hand, &alice, "Grep", json!({ "pattern": "pkg_beta" })).await),
+        match_paths(
+            &fx.exec_ok(&alice, "Grep", json!({ "pattern": "pkg_beta" }))
+                .await
+        ),
         vec!["src/pkg/mod_b.rs".to_owned()]
     );
 
     fs::create_dir_all(root.join("src/empty_sub")).expect("mkdir empty_sub");
-    exec_ok(
-        &hand,
+    fx.exec_ok(
         &alice,
         "Delete",
         json!({ "path": "src/empty_sub", "empty_dir": true }),
@@ -1050,31 +1091,47 @@ async fn t3_hand_mutations_dir_rename_and_all_recover_kinds_invalidate_immediate
     .await;
     assert!(!root.join("src/empty_sub").exists());
 
-    // F. Direct external `std::fs` create, overwrite, rename, and delete (bypassing `Hand`,
-    // simulating `shell` or an external editor) -> Glob & Grep must NEVER serve stale results!
-    fs::write(root.join("src/ext.rs"), "pub fn ext_v1() {}\n").expect("ext create");
+    // F. Direct external `std::fs` create, overwrite, rename, and delete (bypassing `Hand`).
+    fx.workspace
+        .write_utf8("src/ext.rs", "pub fn ext_v1() {}\n");
     assert!(
-        sorted_match_paths(&exec_ok(&hand, &alice, "Glob", json!({ "pattern": "**/*.rs" })).await)
-            .contains(&"src/ext.rs".to_owned())
+        sorted_match_paths(
+            &fx.exec_ok(&alice, "Glob", json!({ "pattern": "**/*.rs" }))
+                .await
+        )
+        .contains(&"src/ext.rs".to_owned())
     );
     assert_eq!(
-        match_paths(&exec_ok(&hand, &alice, "Grep", json!({ "pattern": "ext_v1" })).await),
+        match_paths(
+            &fx.exec_ok(&alice, "Grep", json!({ "pattern": "ext_v1" }))
+                .await
+        ),
         vec!["src/ext.rs".to_owned()]
     );
     // Same-length external overwrite ("pub fn ext_v1() {}\n" -> "pub fn ext_v2() {}\n")!
-    fs::write(root.join("src/ext.rs"), "pub fn ext_v2() {}\n").expect("ext overwrite");
+    fx.workspace
+        .write_utf8("src/ext.rs", "pub fn ext_v2() {}\n");
     assert!(
-        match_paths(&exec_ok(&hand, &alice, "Grep", json!({ "pattern": "ext_v1" })).await)
-            .is_empty()
+        match_paths(
+            &fx.exec_ok(&alice, "Grep", json!({ "pattern": "ext_v1" }))
+                .await
+        )
+        .is_empty()
     );
     assert_eq!(
-        match_paths(&exec_ok(&hand, &alice, "Grep", json!({ "pattern": "ext_v2" })).await),
+        match_paths(
+            &fx.exec_ok(&alice, "Grep", json!({ "pattern": "ext_v2" }))
+                .await
+        ),
         vec!["src/ext.rs".to_owned()]
     );
     fs::remove_file(root.join("src/ext.rs")).expect("ext remove");
     assert!(
-        match_paths(&exec_ok(&hand, &alice, "Grep", json!({ "pattern": "ext_v2" })).await)
-            .is_empty()
+        match_paths(
+            &fx.exec_ok(&alice, "Grep", json!({ "pattern": "ext_v2" }))
+                .await
+        )
+        .is_empty()
     );
 }
 
@@ -1085,37 +1142,32 @@ async fn policy_denied_paths_internal_and_nested_ignore_rules_and_prefix_boundar
     let state = tempfile::tempdir().expect("state");
     fs::create_dir_all(outer.path().join(".git/info")).expect("mkdir .git");
     let app = outer.path().join("app");
-    fs::create_dir_all(app.join("secret")).expect("mkdir secret");
-    fs::create_dir_all(app.join("foo")).expect("mkdir foo");
-    fs::create_dir_all(app.join("foobar")).expect("mkdir foobar");
-    fs::create_dir_all(app.join("nested_repo/.git/info")).expect("mkdir nested_repo/.git/info");
+    TestWorkspaceBuilder::new()
+        .dir("nested_repo/.git/info")
+        .file_utf8("secret/key.rs", "pub fn shared_marker() {}\n")
+        .file_utf8("foo/a.rs", "pub fn shared_marker() {}\n")
+        .file_utf8("foobar/b.rs", "pub fn shared_marker() {}\n")
+        .file_utf8("gen.log", "shared_marker log line\n")
+        .file_utf8("local.tmp", "shared_marker tmp\n")
+        .file_utf8("nested_repo/sub.gen", "shared_marker nested gen\n")
+        .materialize_into(&app);
 
-    fs::write(app.join("secret/key.rs"), "pub fn shared_marker() {}\n").expect("write secret");
-    fs::write(app.join("foo/a.rs"), "pub fn shared_marker() {}\n").expect("write foo");
-    fs::write(app.join("foobar/b.rs"), "pub fn shared_marker() {}\n").expect("write foobar");
-    fs::write(app.join("gen.log"), "shared_marker log line\n").expect("write log");
-    fs::write(app.join("local.tmp"), "shared_marker tmp\n").expect("write tmp");
-    fs::write(
-        app.join("nested_repo/sub.gen"),
-        "shared_marker nested gen\n",
-    )
-    .expect("write nested gen");
-
-    let hand = open_hand(&app, state.path());
-    let alice = test_principal(&app, "alice");
-    let mut bob = test_principal(&app, "bob");
-    bob.denied_paths = vec![app.join("secret")];
+    let hand = Hand::open(HandFixture::build_config(&app, state.path())).expect("open Hand");
+    let alice = PrincipalSpec::alice().build(&app);
+    let bob = PrincipalSpec::bob()
+        .with_denied_paths(vec![app.join("secret")])
+        .build(&app);
 
     // Restricted Bob cold walk -> does not poison Alice's shared full tree.
-    let bob_cold = exec_ok(&hand, &bob, "Glob", json!({ "pattern": "**/*.rs" })).await;
+    let bob_cold = exec_ok_hand(&hand, &bob, "Glob", json!({ "pattern": "**/*.rs" })).await;
     assert!(!match_paths(&bob_cold).iter().any(|p| p.contains("secret")));
-    let alice_full = exec_ok(&hand, &alice, "Glob", json!({ "pattern": "**/*.rs" })).await;
+    let alice_full = exec_ok_hand(&hand, &alice, "Glob", json!({ "pattern": "**/*.rs" })).await;
     assert!(match_paths(&alice_full).contains(&"secret/key.rs".to_owned()));
-    let bob_warm = exec_ok(&hand, &bob, "Grep", json!({ "pattern": "shared_marker" })).await;
+    let bob_warm = exec_ok_hand(&hand, &bob, "Grep", json!({ "pattern": "shared_marker" })).await;
     assert!(!match_paths(&bob_warm).iter().any(|p| p.contains("secret")));
 
     // Prefix boundary check: invalidating `app/foo` must NOT evict `app/foobar/b.rs`!
-    let _ = exec_ok(&hand, &alice, "Grep", json!({ "pattern": "shared_marker" })).await;
+    let _ = exec_ok_hand(&hand, &alice, "Grep", json!({ "pattern": "shared_marker" })).await;
     let entries_before = hand.workspace_cache.stats().content_entries;
     hand.workspace_cache.invalidate_tree(&app.join("foo"));
     assert_eq!(
@@ -1125,10 +1177,10 @@ async fn policy_denied_paths_internal_and_nested_ignore_rules_and_prefix_boundar
 
     // A. Workspace-INTERNAL `.gitignore` written via `Hand::Write` + `include_ignored` isolation!
     assert!(
-        match_paths(&exec_ok(&hand, &alice, "Glob", json!({ "pattern": "**/*" })).await)
+        match_paths(&exec_ok_hand(&hand, &alice, "Glob", json!({ "pattern": "**/*" })).await)
             .contains(&"local.tmp".to_owned())
     );
-    exec_ok(
+    exec_ok_hand(
         &hand,
         &alice,
         "Write",
@@ -1136,13 +1188,13 @@ async fn policy_denied_paths_internal_and_nested_ignore_rules_and_prefix_boundar
     )
     .await;
     assert!(
-        !match_paths(&exec_ok(&hand, &alice, "Glob", json!({ "pattern": "**/*" })).await)
+        !match_paths(&exec_ok_hand(&hand, &alice, "Glob", json!({ "pattern": "**/*" })).await)
             .contains(&"local.tmp".to_owned()),
         "internal .gitignore write must invalidate cached tree"
     );
     assert!(
         match_paths(
-            &exec_ok(
+            &exec_ok_hand(
                 &hand,
                 &alice,
                 "Glob",
@@ -1156,12 +1208,12 @@ async fn policy_denied_paths_internal_and_nested_ignore_rules_and_prefix_boundar
 
     // B. Nested `nested_repo/.git/info/exclude` created and updated externally!
     assert!(
-        match_paths(&exec_ok(&hand, &alice, "Glob", json!({ "pattern": "**/*" })).await)
+        match_paths(&exec_ok_hand(&hand, &alice, "Glob", json!({ "pattern": "**/*" })).await)
             .contains(&"nested_repo/sub.gen".to_owned())
     );
     fs::write(app.join("nested_repo/.git/info/exclude"), "*.gen\n").expect("write nested exclude");
     assert!(
-        !match_paths(&exec_ok(&hand, &alice, "Glob", json!({ "pattern": "**/*" })).await)
+        !match_paths(&exec_ok_hand(&hand, &alice, "Glob", json!({ "pattern": "**/*" })).await)
             .contains(&"nested_repo/sub.gen".to_owned()),
         "nested .git/info/exclude creation must invalidate cached tree"
     );
@@ -1169,7 +1221,7 @@ async fn policy_denied_paths_internal_and_nested_ignore_rules_and_prefix_boundar
     // C. Outside ancestor `.gitignore` above `app` updated externally!
     fs::write(outer.path().join(".gitignore"), "*.log\n").expect("write parent .gitignore");
     assert!(
-        !match_paths(&exec_ok(&hand, &alice, "Glob", json!({ "pattern": "**/*" })).await)
+        !match_paths(&exec_ok_hand(&hand, &alice, "Glob", json!({ "pattern": "**/*" })).await)
             .contains(&"gen.log".to_owned())
     );
 }
@@ -1189,15 +1241,13 @@ async fn unix_symlink_swap_of_directory_and_external_file_symlink_never_serves_s
     std::os::unix::fs::symlink(outside.join("target.rs"), ws.join("link_file.rs"))
         .expect("file symlink");
 
-    let hand = open_hand(&ws, state.path());
-    let alice = test_principal(&ws, "alice");
+    let hand = Hand::open(HandFixture::build_config(&ws, state.path())).expect("open Hand");
+    let alice = PrincipalSpec::alice().build(&ws);
 
-    // File symlink is skipped by `follow_links(false)` & rejected by `open_regular_read(..., no_follow=true)`,
-    // never entering `ContentShard`.
-    let g1 = exec_ok(&hand, &alice, "Grep", json!({ "pattern": "legit_inside" })).await;
+    let g1 = exec_ok_hand(&hand, &alice, "Grep", json!({ "pattern": "legit_inside" })).await;
     assert_eq!(match_paths(&g1), vec!["sub/legit.rs".to_owned()]);
     fs::write(outside.join("target.rs"), "pub fn ext_target_v2() {}\n").expect("update target");
-    let g_ext = exec_ok(&hand, &alice, "Grep", json!({ "pattern": "ext_target_" })).await;
+    let g_ext = exec_ok_hand(&hand, &alice, "Grep", json!({ "pattern": "ext_target_" })).await;
     assert!(match_paths(&g_ext).is_empty());
 
     // Swap `ws/sub` directory with a symlink pointing to `outside`!
@@ -1206,12 +1256,14 @@ async fn unix_symlink_swap_of_directory_and_external_file_symlink_never_serves_s
 
     assert!(WorkspaceCache::probe_directory_id(&ws.join("sub")).is_none());
     assert!(
-        match_paths(&exec_ok(&hand, &alice, "Grep", json!({ "pattern": "legit_inside" })).await)
-            .is_empty()
+        match_paths(
+            &exec_ok_hand(&hand, &alice, "Grep", json!({ "pattern": "legit_inside" })).await
+        )
+        .is_empty()
     );
     assert!(
         match_paths(
-            &exec_ok(
+            &exec_ok_hand(
                 &hand,
                 &alice,
                 "Grep",
@@ -1233,47 +1285,47 @@ async fn windows_watcher_live_dir_id_swap_max_roots_fifo_and_tokio_drop_loop() {
     fs::write(ws.join("nested/live.rs"), "pub fn win_v1() {}\n").expect("write v1");
 
     let id_before = WorkspaceCache::probe_directory_id(&ws).expect("win DirectoryId");
-    let hand = open_hand(&ws, state.path());
-    let alice = test_principal(&ws, "alice");
+    let hand = Hand::open(HandFixture::build_config(&ws, state.path())).expect("open Hand");
+    let alice = PrincipalSpec::alice().build(&ws);
 
-    let g1 = exec_ok(&hand, &alice, "Grep", json!({ "pattern": "win_v1" })).await;
+    let g1 = exec_ok_hand(&hand, &alice, "Grep", json!({ "pattern": "win_v1" })).await;
     assert_eq!(match_paths(&g1), vec!["nested/live.rs".to_owned()]);
     assert!(hand.workspace_cache.stats().watched_roots >= 1);
 
     // 1. External OS write -> Ping barrier observes ReadDirectoryChangesW immediately; old symbol gone!
     fs::write(ws.join("nested/live.rs"), "pub fn win_v2() {}\n").expect("external write v2");
     assert!(
-        match_paths(&exec_ok(&hand, &alice, "Grep", json!({ "pattern": "win_v1" })).await)
+        match_paths(&exec_ok_hand(&hand, &alice, "Grep", json!({ "pattern": "win_v1" })).await)
             .is_empty()
     );
     assert_eq!(
-        match_paths(&exec_ok(&hand, &alice, "Grep", json!({ "pattern": "win_v2" })).await),
+        match_paths(&exec_ok_hand(&hand, &alice, "Grep", json!({ "pattern": "win_v2" })).await),
         vec!["nested/live.rs".to_owned()]
     );
 
     // 2. External file create & delete verified via BOTH Glob and Grep!
     fs::write(ws.join("nested/extra.rs"), "pub fn win_extra() {}\n").expect("write extra");
     assert_eq!(
-        match_paths(&exec_ok(&hand, &alice, "Glob", json!({ "pattern": "**/*.rs" })).await).len(),
+        match_paths(&exec_ok_hand(&hand, &alice, "Glob", json!({ "pattern": "**/*.rs" })).await)
+            .len(),
         2
     );
     assert_eq!(
-        match_paths(&exec_ok(&hand, &alice, "Grep", json!({ "pattern": "win_extra" })).await),
+        match_paths(&exec_ok_hand(&hand, &alice, "Grep", json!({ "pattern": "win_extra" })).await),
         vec!["nested/extra.rs".to_owned()]
     );
     fs::remove_file(ws.join("nested/extra.rs")).expect("rm extra");
     assert_eq!(
-        match_paths(&exec_ok(&hand, &alice, "Glob", json!({ "pattern": "**/*.rs" })).await).len(),
+        match_paths(&exec_ok_hand(&hand, &alice, "Glob", json!({ "pattern": "**/*.rs" })).await)
+            .len(),
         1
     );
     assert!(
-        match_paths(&exec_ok(&hand, &alice, "Grep", json!({ "pattern": "win_extra" })).await)
+        match_paths(&exec_ok_hand(&hand, &alice, "Grep", json!({ "pattern": "win_extra" })).await)
             .is_empty()
     );
 
-    // 3. LIVE `DirectoryId` swap while `hand` is STILL ALIVE (`FILE_SHARE_DELETE` permits rename):
-    // old watcher follows `ws_moved`, `matches_root` detects `DirectoryId` change on recreated `ws`,
-    // retires old watcher, purges stale cache, and attaches a new watcher!
+    // 3. LIVE `DirectoryId` swap while `hand` is STILL ALIVE (`FILE_SHARE_DELETE` permits rename)
     let moved = outer.path().join("ws_moved");
     fs::rename(&ws, &moved).expect("live rename watched root");
     fs::create_dir_all(ws.join("nested")).expect("recreate ws");
@@ -1285,13 +1337,13 @@ async fn windows_watcher_live_dir_id_swap_max_roots_fifo_and_tokio_drop_loop() {
     let id_after = WorkspaceCache::probe_directory_id(&ws).expect("new DirectoryId");
     assert_ne!(id_before, id_after);
     assert!(
-        match_paths(&exec_ok(&hand, &alice, "Grep", json!({ "pattern": "win_v2" })).await)
+        match_paths(&exec_ok_hand(&hand, &alice, "Grep", json!({ "pattern": "win_v2" })).await)
             .is_empty(),
         "live DirectoryId swap must purge cached content from old directory"
     );
     assert_eq!(
         match_paths(
-            &exec_ok(
+            &exec_ok_hand(
                 &hand,
                 &alice,
                 "Grep",
@@ -1319,7 +1371,6 @@ async fn windows_watcher_live_dir_id_swap_max_roots_fifo_and_tokio_drop_loop() {
         multi_cache.stats().watched_roots,
         WorkspaceCache::MAX_ROOT_WATCHERS
     );
-    // Re-querying the oldest FIFO-evicted root still works seamlessly.
     assert!(
         multi_cache
             .read_file_under_root(&ten_roots[0], &ten_roots[0].join("f.rs"))
@@ -1331,14 +1382,14 @@ async fn windows_watcher_live_dir_id_swap_max_roots_fifo_and_tokio_drop_loop() {
     // 5. Repeated `Hand` create/warm/drop cycle inside `#[tokio::test]` verifying clean thread join.
     for round in 0..6 {
         let st_r = tempfile::tempdir().expect("st_r");
-        let h_r = open_hand(&ws, st_r.path());
-        let p_r = test_principal(&ws, "loop");
+        let h_r = Hand::open(HandFixture::build_config(&ws, st_r.path())).expect("open Hand");
+        let p_r = PrincipalSpec::custom("loop", &["*"]).build(&ws);
         fs::write(
             ws.join("nested/replaced.rs"),
             format!("pub fn round_{round}() {{}}\n"),
         )
         .expect("write round");
-        let res = exec_ok(
+        let res = exec_ok_hand(
             &h_r,
             &p_r,
             "Grep",
