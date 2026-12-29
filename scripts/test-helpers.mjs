@@ -805,18 +805,18 @@ test("inDir preserves explicit cwd when dir is also passed and shell defaults st
   }
 });
 
-test("help(name) includes Example for all 14 tools and mkdir aliases give friendly guidance under prototype pollution", () => {
+test("help(name) includes Example for all 16 tools and mkdir aliases give friendly guidance under prototype pollution", async () => {
   const toolNames = [
     "read", "glob", "grep", "write", "edit", "delete", "rename",
-    "shell", "proc_open", "proc_read", "proc_send", "apply_patch", "recover", "info",
+    "shell", "proc_open", "proc_read", "proc_send", "apply_patch", "git", "transfer", "recover", "info",
   ];
   const allTools = toolNames.map((name) => ({
     name,
     signature: `${name}(a)`,
     description: `Desc ${name}`,
     params: [],
-    cold: name === "apply_patch" || name === "recover" || name === "info",
-    read_only: name === "read" || name === "glob" || name === "grep" || name === "proc_read" || name === "info",
+    cold: name === "apply_patch" || name === "git" || name === "transfer" || name === "recover" || name === "info",
+    read_only: name === "read" || name === "glob" || name === "grep" || name === "proc_read" || name === "git" || name === "info",
   }));
   const { context, exports } = createSandbox({
     tools: {
@@ -835,6 +835,40 @@ test("help(name) includes Example for all 14 tools and mkdir aliases give friend
   assert.match(context.tools.help("proc_send"), /Example: await tools\.proc_send\(.*wait_ms.*wait_for/);
   assert.match(context.tools.help("proc_read"), /Example: await tools\.proc_read\(.*wait_for/);
   assert.match(context.tools.help("write"), /auto-creates parent dirs/);
+  assert.match(context.tools.help("git"), /tools\.git\("status"\)/);
+  assert.match(context.tools.help("transfer"), /tools\.transfer\("download_ticket"/);
+
+  // Verify cold-tool positional shorthands (git, apply_patch, transfer, recover) under prototype pollution.
+  const coldCalls = [];
+  const coldSb = createSandbox({
+    tools: {
+      async git(a) { coldCalls.push(["git", a]); return {}; },
+      async apply_patch(a) { coldCalls.push(["apply_patch", a]); return {}; },
+      async transfer(a) { coldCalls.push(["transfer", a]); return {}; },
+      async recover(a) { coldCalls.push(["recover", a]); return {}; },
+    },
+    allTools,
+  });
+  coldSb.exports.wrapTools(["apply_patch", "transfer", "recover"]);
+  vm.runInContext('Object.prototype.ticket = "POISON"; Object.prototype.path = "POISON";', coldSb.context);
+  try {
+    await vm.runInContext('tools.git("status")', coldSb.context);
+    await vm.runInContext('tools.git("diff", "src/lib.rs", { staged: true })', coldSb.context);
+    await vm.runInContext('tools.apply_patch("*** Begin Patch", { preview: true })', coldSb.context);
+    await vm.runInContext('tools.transfer("download_ticket", "out.zip", { ttl_s: 120 })', coldSb.context);
+    await vm.runInContext('tools.transfer("revoke", "rt_123")', coldSb.context);
+    await vm.runInContext('tools.recover("abc123", { restore: true })', coldSb.context);
+    assert.deepEqual(JSON.parse(JSON.stringify(coldCalls)), [
+      ["git", { op: "status" }],
+      ["git", { op: "diff", path: "src/lib.rs", staged: true }],
+      ["apply_patch", { patch: "*** Begin Patch", preview: true }],
+      ["transfer", { action: "download_ticket", path: "out.zip", ttl_s: 120 }],
+      ["transfer", { action: "revoke", ticket: "rt_123" }],
+      ["recover", { id: "abc123", restore: true }],
+    ]);
+  } finally {
+    vm.runInContext('delete Object.prototype.ticket; delete Object.prototype.path;', coldSb.context);
+  }
 
   for (const alias of ["mkdir", "makedirs", "create_dir", "MKDIR"]) {
     assert.throws(

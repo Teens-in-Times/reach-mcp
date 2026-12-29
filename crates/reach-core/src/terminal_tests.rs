@@ -162,8 +162,7 @@ async fn windows_pty_interactive_keys_input_retry_gaps_idle_and_restart() {
             root.path(),
             args(json!({
                 "pty": true,
-                "program": "powershell.exe",
-                "args": ["-NoLogo", "-NoProfile", "-Command", script]
+                "argv": ["powershell.exe", "-NoLogo", "-NoProfile", "-Command", script]
             })),
         )
         .unwrap();
@@ -240,8 +239,7 @@ async fn windows_fullscreen_vt_and_output_overflow_are_readable_without_replayin
             root.path(),
             args(json!({
                 "pty": true,
-                "program": "powershell.exe",
-                "args": ["-NoLogo", "-NoProfile", "-Command", script]
+                "argv": ["powershell.exe", "-NoLogo", "-NoProfile", "-Command", script]
             })),
         )
         .unwrap();
@@ -299,7 +297,7 @@ async fn windows_pty_quota_bad_start_retention_and_descendants_are_bounded() {
         .create(
             "a",
             root.path(),
-            args(json!({"pty": true, "program": "reach-does-not-exist.exe"})),
+            args(json!({"pty": true, "argv": ["reach-does-not-exist.exe"]})),
         )
         .unwrap();
     assert_eq!(failed.state, State::Interrupted);
@@ -323,8 +321,7 @@ async fn windows_pty_quota_bad_start_retention_and_descendants_are_bounded() {
             root.path(),
             args(json!({
                 "pty": true,
-                "program": "powershell.exe",
-                "args": ["-NoProfile", "-Command", script]
+                "argv": ["powershell.exe", "-NoProfile", "-Command", script]
             })),
         )
         .unwrap();
@@ -381,8 +378,7 @@ async fn windows_pty_blocked_input_queue_reports_backpressure_and_close_releases
             root.path(),
             args(json!({
                 "pty": true,
-                "program": "powershell.exe",
-                "args": ["-NoProfile", "-Command", "[Console]::WriteLine(('NO_'+'READ')); Start-Sleep -Seconds 60"]
+                "argv": ["powershell.exe", "-NoProfile", "-Command", "[Console]::WriteLine(('NO_'+'READ')); Start-Sleep -Seconds 60"]
             })),
         )
         .unwrap();
@@ -487,8 +483,7 @@ async fn windows_pty_screen_pagination_validates_version_even_when_unchanged() {
             root.path(),
             args(json!({
                 "pty": true,
-                "program": "powershell.exe",
-                "args": ["-NoProfile", "-Command", "[Console]::WriteLine(('PAGE_'+'READY')); Start-Sleep -Seconds 30"]
+                "argv": ["powershell.exe", "-NoProfile", "-Command", "[Console]::WriteLine(('PAGE_'+'READY')); Start-Sleep -Seconds 30"]
             })),
         )
         .unwrap();
@@ -541,8 +536,7 @@ async fn windows_pty_ctrl_combo_and_extended_keys_work() {
             root.path(),
             args(json!({
                 "pty": true,
-                "program": "powershell.exe",
-                "args": ["-NoLogo", "-NoProfile", "-Command", script]
+                "argv": ["powershell.exe", "-NoLogo", "-NoProfile", "-Command", script]
             })),
         )
         .unwrap();
@@ -572,7 +566,7 @@ async fn windows_pty_rejects_bracketed_paste_escape_and_runs_batch_safely() {
         .create(
             "a",
             root.path(),
-            args(json!({"pty": true, "program": bat.to_str().unwrap(), "args": [payload]})),
+            args(json!({"pty": true, "argv": [bat.to_str().unwrap(), payload]})),
         )
         .unwrap();
     closed(&m, r.terminal_id).await;
@@ -585,8 +579,7 @@ async fn windows_pty_rejects_bracketed_paste_escape_and_runs_batch_safely() {
             root.path(),
             args(json!({
                 "pty": true,
-                "program": "powershell.exe",
-                "args": ["-NoLogo", "-NoProfile", "-Command", "[Console]::WriteLine('PASTE_READY'); Start-Sleep -Seconds 30"]
+                "argv": ["powershell.exe", "-NoLogo", "-NoProfile", "-Command", "[Console]::WriteLine('PASTE_READY'); Start-Sleep -Seconds 30"]
             })),
         )
         .unwrap();

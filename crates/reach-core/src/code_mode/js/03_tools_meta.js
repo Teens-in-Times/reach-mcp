@@ -92,8 +92,10 @@
       proc_open: 'await tools.proc_open({ command: "python -i", pty: false }) // pty:true only for TUI',
       proc_read: 'await tools.proc_read({ id, wait_ms: 2000, wait_for: ">>>", view: "stream" })',
       proc_send: 'await tools.proc_send({ id, text: "help\\n", wait_ms: 2000, wait_for: ">>>" }) // or { id, close: true }',
-      apply_patch: 'await tools.apply_patch({ patch: INPUTS.p })',
-      recover: 'await tools.recover({ last: true, restore: true })',
+      apply_patch: 'await tools.apply_patch(INPUTS.p) // or { patch: INPUTS.p, preview: true }',
+      git: 'await tools.git("status") // or tools.git("diff", "src", { staged: true }) / { op: "log", limit: 10 }',
+      transfer: 'await tools.transfer("download_ticket", "out.zip") // or tools.transfer("revoke", "rt_...") / { action: "upload_hint", path: "in.bin" }',
+      recover: 'await tools.recover({ last: true, restore: true }) // or tools.recover("id_prefix", { restore: true })',
       info: "await tools.info()",
     },
     null,
@@ -325,6 +327,67 @@
           }
         } else {
           assertObjectOrNullish(payload, "proc_send", "a string id or plain object");
+        }
+      } else if (toolName === "git") {
+        if (typeof payload === "string") {
+          if (args.length >= 2 && typeof args[1] === "string") {
+            payload = mergePositionalOpts(
+              { op: payload, path: args[1] },
+              args.length >= 3 ? args[2] : undefined,
+              "git",
+            );
+          } else {
+            payload = mergePositionalOpts(
+              { op: payload },
+              args.length >= 2 ? args[1] : undefined,
+              "git",
+            );
+          }
+        } else {
+          assertObjectOrNullish(payload, "git", "a string op or plain object");
+        }
+      } else if (toolName === "apply_patch") {
+        if (typeof payload === "string") {
+          payload = mergePositionalOpts(
+            { patch: payload },
+            args.length >= 2 ? args[1] : undefined,
+            "apply_patch",
+          );
+        } else {
+          assertObjectOrNullish(payload, "apply_patch", "a patch string or plain object");
+        }
+      } else if (toolName === "transfer") {
+        if (typeof payload === "string") {
+          if (args.length >= 2 && typeof args[1] === "string") {
+            const act = apply(strToLowerCase, apply(strTrim, payload, []), []);
+            const base =
+              act === "revoke" || act === "revoke_ticket"
+                ? { action: payload, ticket: args[1] }
+                : { action: payload, path: args[1] };
+            payload = mergePositionalOpts(
+              base,
+              args.length >= 3 ? args[2] : undefined,
+              "transfer",
+            );
+          } else {
+            payload = mergePositionalOpts(
+              { action: payload },
+              args.length >= 2 ? args[1] : undefined,
+              "transfer",
+            );
+          }
+        } else {
+          assertObjectOrNullish(payload, "transfer", "a string action or plain object");
+        }
+      } else if (toolName === "recover") {
+        if (typeof payload === "string") {
+          payload = mergePositionalOpts(
+            { id: payload },
+            args.length >= 2 ? args[1] : undefined,
+            "recover",
+          );
+        } else {
+          assertObjectOrNullish(payload, "recover", "a string commit id or plain object");
         }
       }
     return payload;

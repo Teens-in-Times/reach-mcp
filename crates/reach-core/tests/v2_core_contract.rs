@@ -842,3 +842,72 @@ async fn v213_finished_yielded_cell_survives_delayed_wait_and_frees_slot() {
     let rendered = done.render().0;
     assert!(rendered.contains("v213_cached_final_result"), "{rendered}");
 }
+
+#[tokio::test]
+async fn v049_grep_dir_parity_cold_positional_legacy_aliases_and_sig_dedup_e2e() {
+    let (fx, alice) = setup_persisted_alice(TestWorkspaceBuilder::new());
+    fs::create_dir_all(fx.workspace.join("sub")).unwrap();
+    fs::write(
+        fx.workspace.join("sub/mod.rs"),
+        "pub fn hello_ergonomics() -> i32 { 7 }\n",
+    )
+    .unwrap();
+    fs::write(fx.workspace.join("blob.bin"), [0u8, 1, 2, 3]).unwrap();
+
+    let out = fx
+        .run_cell_raw(
+            &alice,
+            false,
+            ExecArgs {
+                code: r#"
+            const g1 = await tools.glob({ pattern: "*.rs", dir: "sub" });
+            const g2 = await tools.grep({ pattern: "hello_ergonomics", dir: "sub", fixed_strings: true });
+            const r1 = await tools.read(g2.matches[0].path);
+            const b64 = await tools.read("blob.bin", { encoding: "base64", max_bytes: 4 });
+            const t1 = await tools.transfer("download_ticket", "blob.bin", { ttl_s: 1200 });
+            const t2 = await tools.transfer("revoke", t1.ticket);
+            let badRec = "";
+            try {
+                await tools.write({ path: "x.txt", content: "a", totally_unknown_flag: 1 });
+            } catch (e) {
+                badRec = e.recovery || "";
+            }
+            const hGlob = help("glob");
+            const hGit = help("git");
+            return JSON.stringify({
+                glob_path: g1.matches[0].path,
+                grep_path: g2.matches[0].path,
+                read_ok: r1.raw_text.includes("hello_ergonomics"),
+                b64_len: b64.bytes,
+                ttl_clamped: t1.expires_in_s,
+                revoked: t2.revoked,
+                bad_rec: badRec,
+                sig_count: badRec.split("Signature:").length - 1,
+                glob_has_params: hGlob.includes("Params:") && hGlob.includes("pattern:"),
+                git_has_example: hGit.includes('Example: await tools.git("status")'),
+            });
+            "#
+                .into(),
+                yield_ms: Some(15_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.status, CellStatus::Completed, "{out:?}");
+    let rendered = out.render().0;
+    let body = rendered
+        .split_once("Output:\n")
+        .map(|(_, b)| b)
+        .unwrap_or(&rendered);
+    let v: Value = serde_json::from_str(body.trim()).expect("valid json");
+    assert_eq!(v["glob_path"], "sub/mod.rs", "{v}");
+    assert_eq!(v["grep_path"], "sub/mod.rs", "{v}");
+    assert_eq!(v["read_ok"], true, "{v}");
+    assert_eq!(v["b64_len"], 4, "{v}");
+    assert_eq!(v["ttl_clamped"], 900, "{v}");
+    assert_eq!(v["revoked"], true, "{v}");
+    assert_eq!(v["sig_count"], 1, "Signature: must not be duplicated: {v}");
+    assert_eq!(v["glob_has_params"], true, "{v}");
+    assert_eq!(v["git_has_example"], true, "{v}");
+}

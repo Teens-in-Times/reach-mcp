@@ -132,6 +132,12 @@ fn append_ts_signature(
     hand: &dyn CodeModeHost,
     op_name: &str,
 ) -> Option<String> {
+    if recovery
+        .as_deref()
+        .is_some_and(|r| r.contains("Signature:"))
+    {
+        return recovery;
+    }
     let Some(sig) = hand.code_mode().ts_signature_for_op(op_name) else {
         return recovery;
     };

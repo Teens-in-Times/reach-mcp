@@ -888,3 +888,50 @@ fn w2c_read_opts_match_and_load_query_contract() {
         "read tip must document multi-range syntax: {desc}"
     );
 }
+
+#[test]
+fn every_inner_tool_property_has_param_doc_and_prunes_legacy_duplicates() {
+    let defs = Operation::definitions();
+    let specs = build_specs(&defs);
+    for spec in &specs {
+        let def = defs.iter().find(|d| d.name == spec.op_name).unwrap();
+        let prop_count = def
+            .input_schema
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+            .map_or(0, |m| m.len());
+        assert_eq!(
+            spec.params.len(),
+            prop_count,
+            "Tool `{}` has undocumented schema properties (documented={}, total={}): {:?}",
+            spec.op_name,
+            spec.params.len(),
+            prop_count,
+            spec.params
+        );
+    }
+
+    let proc_open = specs.iter().find(|s| s.op_name == "ProcOpen").unwrap();
+    assert!(!proc_open.full_ts_signature.contains("program?:"));
+    assert!(!proc_open.full_ts_signature.contains("args?:"));
+
+    let proc_read = specs.iter().find(|s| s.op_name == "ProcRead").unwrap();
+    assert!(!proc_read.full_ts_signature.contains("screen?:boolean"));
+
+    let read_spec = specs.iter().find(|s| s.op_name == "Read").unwrap();
+    assert!(!read_spec.full_ts_signature.contains("encoding?:"));
+
+    let shell_spec = specs.iter().find(|s| s.op_name == "Shell").unwrap();
+    assert!(
+        shell_spec.ts_signature.contains(r#"compact?:"auto""#),
+        "{}",
+        shell_spec.ts_signature
+    );
+
+    let grep_spec = specs.iter().find(|s| s.op_name == "Grep").unwrap();
+    assert!(
+        grep_spec.ts_signature.contains("/*or type:rust|ts|py...*/"),
+        "{}",
+        grep_spec.ts_signature
+    );
+}

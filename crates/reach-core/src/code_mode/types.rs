@@ -170,7 +170,7 @@ pub struct ExecArgs {
     /// Frozen INPUTS (`[{key,value}]` or `{k:v}`).
     #[serde(default)]
     pub inputs: InputsArg,
-    /// Default existing working dir.
+    /// Default existing dir.
     #[serde(default)]
     pub cwd: Option<PathBuf>,
     /// Yield ms (15000, max 300000).
@@ -193,10 +193,10 @@ pub struct WaitArgs {
     /// Max tokens.
     #[serde(default)]
     pub max_output_tokens: Option<usize>,
-    /// Include closed history when listing.
+    /// Include closed history.
     #[serde(default)]
     pub include_closed: bool,
-    /// Literal substring match for `p_*` processes.
+    /// `p_*` match: literal, `@exit`, `port:<N>`, `/re/ims`.
     #[serde(default)]
     pub wait_for: Option<String>,
 }

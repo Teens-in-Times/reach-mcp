@@ -60,8 +60,11 @@ macro_rules! args {
 args!(ReadArgs {
     /// Path to read (file, directory, or image). Files may append `:LINE`, `:START-END`, `:R1,R2,...`, `:-N`, or `#SymbolName`.
     pub path: String,
+    /// Optional working directory for resolving relative `path`.
     pub cwd: Option<PathBuf>,
+    /// 1-based starting line number (text files) or entry index (directories).
     pub offset: Option<Number<1, 4294967295>>,
+    /// Maximum lines, outline symbols, or directory entries to return (1..=2000).
     pub limit: Option<Number<1, 2000>>,
     /// When true and no offset/range is given, read the last `limit` lines of the text file.
     #[serde(default)]
@@ -97,12 +100,9 @@ args!(ReadArgs {
     /// When true, omit the `1: ` line-number prefix from returned `text`.
     #[serde(default)]
     pub raw: bool,
-    /// Explicit chunked base64 read mode for any file (or set `encoding: "base64"`).
+    /// Explicit chunked base64 read mode for any file (`byte_offset`, `max_bytes`; legacy alias `encoding: "base64"`).
     #[serde(default)]
     pub binary: bool,
-    /// Optional encoding mode (`"base64"` enables chunked binary read).
-    #[serde(default)]
-    pub encoding: Option<String>,
     /// Starting byte offset for chunked base64 reads (default 0).
     #[serde(default)]
     pub byte_offset: Option<u64>,
@@ -120,6 +120,7 @@ args!(ReadArgs {
 args!(WriteArgs {
     /// Target file path (missing parent directories are created automatically).
     pub path: String,
+    /// Text content to write (preserves existing BOM/encoding when overwriting).
     pub content: String,
     /// When true, append `content` to an existing file (or create if absent) instead of replacing.
     #[serde(default)]
@@ -127,9 +128,12 @@ args!(WriteArgs {
     /// Optional explicit SHA-256 guard (8+ hex prefix or full 64-char). Overwriting an existing file requires either this or a prior read in this session.
     #[serde(default)]
     pub expected_sha256: Option<String>,
+    /// Dry-run mode: validate and return unified diff without modifying disk.
     #[serde(default)]
     pub preview: bool,
+    /// Optional working directory for resolving relative `path`.
     pub cwd: Option<PathBuf>,
+    /// Optional caller-generated idempotency UUID.
     pub operation_id: Option<Uuid>,
 });
 
@@ -145,9 +149,12 @@ args!(DeleteArgs {
     /// When true, succeed with `not_found: true` (0 changes) instead of returning NotFound if the target does not exist.
     #[serde(default)]
     pub if_exists: bool,
+    /// Dry-run mode: validate deletion without modifying disk.
     #[serde(default)]
     pub preview: bool,
+    /// Optional working directory for resolving relative `path`.
     pub cwd: Option<PathBuf>,
+    /// Optional caller-generated idempotency UUID.
     pub operation_id: Option<Uuid>,
 });
 
@@ -159,9 +166,12 @@ args!(RenameArgs {
     /// Optional SHA-256 guard (8+ hex prefix or full 64-char) for `from`.
     #[serde(default)]
     pub expected_sha256: Option<String>,
+    /// Dry-run mode: validate rename without modifying disk.
     #[serde(default)]
     pub preview: bool,
+    /// Optional working directory for resolving relative `from` and `to`.
     pub cwd: Option<PathBuf>,
+    /// Optional caller-generated idempotency UUID.
     pub operation_id: Option<Uuid>,
 });
 
@@ -180,7 +190,9 @@ pub struct EditOp {
     /// Replace a named symbol's line range (resolved via AST/structural outline).
     #[serde(default)]
     pub symbol: Option<String>,
+    /// Replacement text.
     pub new_string: String,
+    /// When true, replace all non-overlapping occurrences of `old_string`.
     #[serde(default)]
     pub replace_all: bool,
 }
@@ -188,21 +200,30 @@ pub struct EditOp {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct FileEditSpec {
+    /// Target file path within the multi-file edit transaction.
     pub path: String,
+    /// Single replacement source text (omit when using `edits`, `start_line`, or `symbol`).
     #[serde(default)]
     pub old_string: Option<String>,
+    /// 1-based inclusive start line to replace.
     #[serde(default)]
     pub start_line: Option<Number<1, 4294967295>>,
+    /// 1-based inclusive end line to replace (defaults to `start_line`).
     #[serde(default)]
     pub end_line: Option<Number<1, 4294967295>>,
+    /// Replace a named symbol's line range.
     #[serde(default)]
     pub symbol: Option<String>,
+    /// Single replacement text (omit when using `edits`).
     #[serde(default)]
     pub new_string: Option<String>,
+    /// Multiple ordered replacements applied to this file (1..=50).
     #[serde(default)]
     pub edits: Option<Sequence<EditOp, 1, 50>>,
+    /// Optional SHA-256 guard (8+ hex prefix or full 64-char) for this file.
     #[serde(default)]
     pub expected_sha256: Option<String>,
+    /// When true, replace all non-overlapping occurrences of `old_string`.
     #[serde(default)]
     pub replace_all: bool,
 }
@@ -238,48 +259,67 @@ args!(EditArgs {
     /// Patch only failed hunk indices for `draft_id`: object map `{ "<idx>": EditOp }` or array `[{ index, ...EditOp }]`.
     #[serde(default)]
     pub patch: Option<serde_json::Value>,
+    /// Optional explicit SHA-256 guard (8+ hex prefix or full 64-char) when the file was not previously read/grepped in this session.
     #[serde(default)]
     pub expected_sha256: Option<String>,
+    /// When true, replace all non-overlapping occurrences of `old_string`.
     #[serde(default)]
     pub replace_all: bool,
+    /// Dry-run mode: validate edits and return unified diff without modifying disk.
     #[serde(default)]
     pub preview: bool,
+    /// Optional working directory for resolving relative paths.
     pub cwd: Option<PathBuf>,
+    /// Optional caller-generated idempotency UUID.
     pub operation_id: Option<Uuid>,
 });
 
 args!(GlobArgs {
+    /// Glob pattern matched against workspace-relative paths (e.g. `"src/**/*.rs"`, `"*.{ts,tsx}"`).
     pub pattern: String,
+    /// Optional subdirectory or path scope (aliases: `dir`, `directory`, `root`); returned `m.path` stays relative to `cwd`.
     pub path: Option<String>,
+    /// Optional working directory base for resolving `path` and formatting returned `m.path`.
     pub cwd: Option<PathBuf>,
+    /// When true, include `.gitignore`-ignored and hidden files.
     #[serde(default)]
     pub include_ignored: bool,
+    /// Maximum matched files to return (default 200, max 2000).
     pub limit: Option<Number<1, 2000>>,
 });
 
 args!(GrepArgs {
+    /// Regular expression (or literal substring when `fixed_strings: true`) to search for.
     pub pattern: String,
+    /// Optional file or subdirectory scope (aliases: `dir`, `directory`, `root`); returned `m.path` stays relative to `cwd`.
     pub path: Option<String>,
+    /// Optional filename/path glob filter (e.g. `"*.rs"`, `"src/**/*.ts"`; or pass alias `type: "rust"|"ts"|"py"|...`).
     pub glob: Option<String>,
+    /// Optional working directory base for resolving `path` and formatting returned `m.path`.
     pub cwd: Option<PathBuf>,
+    /// Treat `pattern` as a literal substring instead of a regular expression (alias: `literal`).
     #[serde(default)]
     pub fixed_strings: bool,
+    /// Case-insensitive matching (alias: `ignore_case`).
     #[serde(default)]
     pub case_insensitive: bool,
+    /// Return only unique matching file paths without line text or snippets.
     #[serde(default)]
     pub files_only: bool,
+    /// When true, search `.gitignore`-ignored and hidden files as well.
     #[serde(default)]
     pub include_ignored: bool,
     /// Annotate each match with its enclosing symbol when supported by the outline extractor.
     #[serde(default)]
     pub include_symbols: bool,
-    /// Number of context lines before and after each match (like `rg -C`).
+    /// Number of context lines before and after each match (like `rg -C`, 0..=25; seeds implicit OCC cache).
     pub context: Option<Number<0, 25>>,
     /// Optional AST node kind filter (`"def"`, `"call"`, `"import"`, `"comment"`, `"string"`).
     #[serde(default)]
     pub kind: Option<Sequence<String, 1, 6>>,
-    /// Maximum matches returned from any single file.
+    /// Maximum matches returned from any single file (1..=500).
     pub max_per_file: Option<Number<1, 500>>,
+    /// Maximum total matches to return across all files (default 100, max 1000).
     pub limit: Option<Number<1, 1000>>,
 });
 
@@ -290,7 +330,9 @@ args!(ShellArgs {
     /// Direct executable argv (e.g. `["git","status"]`). Skips shell startup and avoids shell quoting.
     #[serde(default)]
     pub argv: Option<Sequence<String, 1, 128>>,
+    /// Optional working directory for the child process.
     pub cwd: Option<PathBuf>,
+    /// Extra environment variables merged into the sanitized child environment.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     /// Optional one-shot stdin text written immediately to the child process and closed.
@@ -319,9 +361,12 @@ args!(PatchArgs {
     /// Required SHA-256 (8+ hex prefix or full 64-char) for every existing source file unless given inline via `@<hash>` or cached.
     #[serde(default)]
     pub expected_sha256: BTreeMap<String, String>,
+    /// Dry-run mode: validate patch and return diffs without modifying disk.
     #[serde(default)]
     pub preview: bool,
+    /// Optional working directory for resolving relative patch file paths.
     pub cwd: Option<PathBuf>,
+    /// Optional caller-generated idempotency UUID.
     pub operation_id: Option<Uuid>,
 });
 
@@ -342,9 +387,12 @@ args!(RecoverArgs {
     /// When false (default), inspect before-images; when true, restore files (guarded against unexpected external drift).
     #[serde(default)]
     pub restore: bool,
+    /// Dry-run mode: validate restore without writing restored files to disk.
     #[serde(default)]
     pub preview: bool,
+    /// Optional working directory scope.
     pub cwd: Option<PathBuf>,
+    /// Optional caller-generated idempotency UUID.
     pub operation_id: Option<Uuid>,
 });
 
@@ -360,6 +408,7 @@ args!(TransferArgs {
     /// Ticket lifetime in seconds for `download_ticket` (default 300, max 900).
     #[serde(default)]
     pub ttl_s: Option<Number<10, 900>>,
+    /// Optional working directory for resolving relative `path`.
     pub cwd: Option<PathBuf>,
 });
 
@@ -384,5 +433,6 @@ args!(GitArgs {
     /// For `blame`: 1-based inclusive end line.
     #[serde(default)]
     pub end_line: Option<Number<1, 4294967295>>,
+    /// Optional working directory inside the target git repository.
     pub cwd: Option<PathBuf>,
 });

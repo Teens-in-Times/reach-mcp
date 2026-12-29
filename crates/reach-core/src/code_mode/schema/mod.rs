@@ -380,8 +380,7 @@ pub fn render_wait_description() -> String {
 }
 
 pub fn render_wait_description_for_surface(_surface: crate::types::ToolSurface) -> String {
-    "Omit id to list active c_*/p_* (include_closed:true for history); pass id to wait/read (wait_for? for p_*)."
-        .to_string()
+    "List active c_*/p_* (omit id) or wait/read by id.".to_string()
 }
 
 #[cfg(test)]

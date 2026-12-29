@@ -195,6 +195,7 @@ pub(super) fn normalize_aliases(
                 map.insert("limit".to_owned(), Value::Number(n.into()));
             }
             normalize_end_line(map, &cc, stats)?;
+            normalize_read_encoding(map, &cc, stats)?;
         }
         OperationKind::Glob => apply_aliases(
             map,
@@ -211,7 +212,7 @@ pub(super) fn normalize_aliases(
                 map,
                 &[
                     ("pattern", &["query", "regex"]),
-                    ("cwd", &["dir"]),
+                    ("path", &["dir", "directory", "root"]),
                     ("glob", &["include", "file_glob", "file_pattern"]),
                     ("fixed_strings", &["literal"]),
                     ("case_insensitive", &["ignore_case"]),
@@ -249,6 +250,7 @@ pub(super) fn normalize_aliases(
         }
         OperationKind::ProcOpen => {
             apply_aliases(map, &[("command", &["cmd"])], None, &cc, stats)?;
+            normalize_proc_open_program(map, &cc, stats)?;
         }
         OperationKind::ProcRead => {
             apply_aliases(
@@ -351,10 +353,23 @@ pub(super) fn normalize_aliases(
                 stats,
             )?;
         }
-        OperationKind::Info
-        | OperationKind::ApplyPatch
-        | OperationKind::Transfer
-        | OperationKind::Git => {}
+        OperationKind::ApplyPatch => {
+            apply_aliases(map, &[("expected_sha256", &["sha256"])], None, &cc, stats)?
+        }
+        OperationKind::Transfer => {
+            apply_aliases(map, &[("path", &["file_path", "file"])], None, &cc, stats)?
+        }
+        OperationKind::Git => apply_aliases(
+            map,
+            &[
+                ("path", &["file_path", "file"]),
+                ("limit", &["max_count", "count", "n"]),
+            ],
+            None,
+            &cc,
+            stats,
+        )?,
+        OperationKind::Info => {}
     }
     Ok(())
 }
@@ -490,6 +505,99 @@ fn normalize_end_line(
     Ok(())
 }
 
+fn normalize_read_encoding(
+    map: &mut Map<String, Value>,
+    camel_rewritten: &std::collections::HashSet<String>,
+    stats: &mut NormalizeStats,
+) -> Result<()> {
+    let Some(raw) = map.get("encoding") else {
+        return Ok(());
+    };
+    if raw.is_null() {
+        map.remove("encoding");
+        return Ok(());
+    }
+    let Some(s) = raw.as_str() else {
+        return Err(Failure::invalid("`encoding` must be 'utf-8' or 'base64'"));
+    };
+    let enc = s.trim();
+    if enc.is_empty() || enc.eq_ignore_ascii_case("utf-8") || enc.eq_ignore_ascii_case("utf8") {
+        map.remove("encoding");
+        if !camel_rewritten.contains("encoding") {
+            stats.alias_rewrites += 1;
+        }
+        return Ok(());
+    }
+    if enc.eq_ignore_ascii_case("base64") {
+        map.remove("encoding");
+        map.insert("binary".to_owned(), Value::Bool(true));
+        if !camel_rewritten.contains("encoding") {
+            stats.alias_rewrites += 1;
+        }
+        return Ok(());
+    }
+    Err(Failure::invalid(format!(
+        "unsupported encoding '{enc}'; expected 'utf-8' or 'base64'"
+    )))
+}
+
+fn normalize_proc_open_program(
+    map: &mut Map<String, Value>,
+    camel_rewritten: &std::collections::HashSet<String>,
+    stats: &mut NormalizeStats,
+) -> Result<()> {
+    if let Some(args_val) = map.get("args")
+        && !args_val.is_null()
+        && !args_val.is_array()
+    {
+        return Err(Failure::invalid(
+            "`args` in proc_open must be an array of strings",
+        ));
+    }
+    let has_non_empty_args = map
+        .get("args")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    let has_program = map.get("program").is_some_and(|v| !v.is_null());
+    if has_non_empty_args && !has_program {
+        return Err(Failure::invalid("`args` requires `program` in proc_open"));
+    }
+    if !has_program {
+        map.remove("program");
+        map.remove("args");
+        return Ok(());
+    }
+    if map.get("command").is_some_and(|v| !v.is_null())
+        || map.get("argv").is_some_and(|v| !v.is_null())
+    {
+        return Err(Failure::invalid(
+            "Provide only one of `command`, `argv`, or `program`",
+        ));
+    }
+    let Some(Value::String(prog)) = map.remove("program") else {
+        return Err(Failure::invalid("`program` in proc_open must be a string"));
+    };
+    let mut argv = Vec::new();
+    argv.push(Value::String(prog));
+    if let Some(args_val) = map.remove("args")
+        && let Value::Array(items) = args_val
+    {
+        for item in items {
+            if !item.is_string() {
+                return Err(Failure::invalid(
+                    "`args` in proc_open must be an array of strings",
+                ));
+            }
+            argv.push(item);
+        }
+    }
+    map.insert("argv".to_owned(), Value::Array(argv));
+    if !camel_rewritten.contains("program") {
+        stats.alias_rewrites += 1;
+    }
+    Ok(())
+}
+
 fn is_number_gt(v: &Value, max: u64) -> bool {
     match v {
         Value::Number(n) => {
@@ -517,19 +625,28 @@ pub(super) fn clamp_upper_bounds(
             clamp_upper_positive_u64(map, "limit", 2000, stats);
             clamp_upper_positive_u64(map, "depth", 4, stats);
         }
+        OperationKind::Glob => {
+            clamp_upper_positive_u64(map, "limit", 2000, stats);
+        }
         OperationKind::Grep => {
             clamp_upper_positive_u64(map, "context", 25, stats);
+            clamp_upper_positive_u64(map, "max_per_file", 500, stats);
+            clamp_upper_positive_u64(map, "limit", 1000, stats);
+        }
+        OperationKind::Transfer => {
+            clamp_upper_positive_u64(map, "ttl_s", 900, stats);
+        }
+        OperationKind::Git => {
+            clamp_upper_positive_u64(map, "limit", 100, stats);
+            clamp_upper_positive_u64(map, "unified", 20, stats);
         }
         OperationKind::ProcRead | OperationKind::ProcSend => {
             clamp_upper_positive_u64(map, "wait_ms", 300_000, stats);
         }
-        OperationKind::Glob
-        | OperationKind::Shell
+        OperationKind::Shell
         | OperationKind::ProcOpen
         | OperationKind::Recover
         | OperationKind::Info
-        | OperationKind::Transfer
-        | OperationKind::Git
         | OperationKind::Write
         | OperationKind::Edit
         | OperationKind::ApplyPatch
@@ -569,5 +686,43 @@ mod r3_fix_e_tests {
             .expect_err("should reject tail + end_line");
         assert!(err.message.contains("tail"), "{}", err.message);
         assert!(err.message.contains("end_line"), "{}", err.message);
+    }
+
+    #[test]
+    fn grep_dir_maps_to_path_and_legacy_read_proc_open_aliases_normalize() {
+        let mut grep_map = json!({ "pattern": "main", "dir": "src" })
+            .as_object()
+            .cloned()
+            .expect("object");
+        let mut stats = NormalizeStats::default();
+        normalize_aliases(OperationKind::Grep, &mut grep_map, &mut stats).expect("grep dir");
+        assert_eq!(grep_map.get("path"), Some(&json!("src")));
+        assert!(!grep_map.contains_key("cwd"));
+
+        let mut read_map = json!({ "path": "a.bin", "encoding": "base64" })
+            .as_object()
+            .cloned()
+            .expect("object");
+        normalize_aliases(OperationKind::Read, &mut read_map, &mut stats).expect("read encoding");
+        assert_eq!(read_map.get("binary"), Some(&json!(true)));
+        assert!(!read_map.contains_key("encoding"));
+
+        let mut open_map = json!({ "program": "python", "args": ["-i"] })
+            .as_object()
+            .cloned()
+            .expect("object");
+        normalize_aliases(OperationKind::ProcOpen, &mut open_map, &mut stats).expect("proc_open");
+        assert_eq!(open_map.get("argv"), Some(&json!(["python", "-i"])));
+        assert!(!open_map.contains_key("program"));
+        assert!(!open_map.contains_key("args"));
+
+        let mut git_map = json!({ "op": "log", "file": "src/lib.rs", "max_count": 500 })
+            .as_object()
+            .cloned()
+            .expect("object");
+        normalize_aliases(OperationKind::Git, &mut git_map, &mut stats).expect("git aliases");
+        clamp_upper_bounds(OperationKind::Git, &mut git_map, &mut stats);
+        assert_eq!(git_map.get("path"), Some(&json!("src/lib.rs")));
+        assert_eq!(git_map.get("limit"), Some(&json!(100)));
     }
 }
