@@ -37,7 +37,7 @@ pub(super) fn format_signature(
             }
             Some(OperationKind::Shell) => {
                 return format!(
-                    "{js_name}(a:string|string[]|{{command?:string;argv?:string[];stdin?:string;shell?:ShellKind;env?:Record<string,string>;timeout_s?:number;quiet?:boolean;raw_ansi?:boolean}}):Promise<{ts_ret}>"
+                    "{js_name}(a:string|string[]|{{command?:string;argv?:string[];stdin?:string;shell?:ShellKind;env?:Record<string,string>;timeout_s?:number;quiet?:boolean;raw_ansi?:boolean;compact?:\"auto\"}}):Promise<{ts_ret}>"
                 );
             }
             Some(OperationKind::Edit) => {

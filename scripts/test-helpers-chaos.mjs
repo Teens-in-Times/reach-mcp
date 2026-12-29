@@ -407,7 +407,7 @@ test("chaos: INPUTS / inputs strict proxy and alias invariants under prototype p
   }
 });
 
-test("chaos: wrapTools mutating guards, split vs unified surface, inDir nesting, and prototype pollution", () => {
+test("chaos: wrapTools mutating guards, split vs unified surface, cd nesting, and prototype pollution", () => {
   const seed = 0x7001_5eed_0000_0003n;
   const rng = new SplitMix64(seed);
   const allReadTools = ["read", "glob", "grep", "info"];
@@ -498,15 +498,16 @@ test("chaos: wrapTools mutating guards, split vs unified surface, inDir nesting,
       ctxMsg(seed, iter, "tools proxy must reject delete"),
     );
 
-    // Nested inDir path propagation
+    // Nested cd() path propagation (and inDir absence)
+    assert.equal(vm.runInContext("typeof inDir", context), "undefined");
     if (enabledRead.includes("read")) {
       const base = rng.choose(["/repo", "C:\\work\\", "~/proj", "./rel"]);
       const hops = rng.nextRange(1, 4);
-      let expr = `inDir(${JSON.stringify(base)})`;
+      let expr = `cd(${JSON.stringify(base)});`;
       for (let h = 0; h < hops; h++) {
-        expr += `.inDir(${JSON.stringify(rng.choose(relSegments))})`;
+        expr += `cd(${JSON.stringify(rng.choose(relSegments))});`;
       }
-      expr += '.read("file.txt")';
+      expr += 'tools.read("file.txt")';
       vm.runInContext(expr, context);
       assert.equal(calls.length, 1, ctxMsg(seed, iter, "expected 1 read call"));
       const [calledName, calledPayload] = calls[0];
@@ -520,16 +521,16 @@ test("chaos: wrapTools mutating guards, split vs unified surface, inDir nesting,
       );
     }
 
-    // Empty / invalid inDir argument throws TypeError
+    // Empty / invalid cd argument throws TypeError
     assert.throws(
-      () => vm.runInContext('inDir("")', context),
+      () => vm.runInContext('cd("")', context),
       (err) => err.name === "TypeError",
-      ctxMsg(seed, iter, "inDir('') must throw TypeError"),
+      ctxMsg(seed, iter, "cd('') must throw TypeError"),
     );
     assert.throws(
-      () => vm.runInContext('inDir(123)', context),
+      () => vm.runInContext('cd(123)', context),
       (err) => err.name === "TypeError",
-      ctxMsg(seed, iter, "inDir(123) must throw TypeError"),
+      ctxMsg(seed, iter, "cd(123) must throw TypeError"),
     );
   }
 });
@@ -1312,12 +1313,12 @@ test("chaos: v2.0 all 11 REMOVED_V1_HINTS and tools.sh transparent alias under f
     ctxMsg(seed, 0, "tools.read(string[]) must throw v2.0 migration TypeError"),
   );
 
-  // 2. `tools.sh` (root + inside `inDir(...)` + nested `inDir(...).inDir(...)`) transparently routes to `tools.shell`.
+  // 2. `tools.sh` (root + under `cd(...)` + per-call `cwd`) transparently routes to `tools.shell`.
   await vm.runInContext('tools.sh("echo root")', context);
   await vm.runInContext('tools.sh(["echo", "argv"])', context);
-  await vm.runInContext('inDir("/repo").sh("echo indir")', context);
-  await vm.runInContext('inDir("/repo").inDir("./sub").sh({ command: "echo nested" })', context);
-  await vm.runInContext('inDir("/repo").sh({ command: "echo rel", cwd: "pkg" })', context);
+  await vm.runInContext('cd("/repo"); tools.sh("echo indir")', context);
+  await vm.runInContext('cd("./sub"); tools.sh({ command: "echo nested" })', context);
+  await vm.runInContext('cd("/repo"); tools.sh({ command: "echo rel", cwd: "pkg" })', context);
 
   assert.deepEqual(
     JSON.parse(JSON.stringify(shellCalls)),
@@ -1328,7 +1329,7 @@ test("chaos: v2.0 all 11 REMOVED_V1_HINTS and tools.sh transparent alias under f
       { command: "echo nested", cwd: "/repo/sub" },
       { command: "echo rel", cwd: "/repo/pkg" },
     ],
-    ctxMsg(seed, 0, "tools.sh / inDir().sh routing mismatch under prototype pollution"),
+    ctxMsg(seed, 0, "tools.sh / cd() routing mismatch under prototype pollution"),
   );
 });
 

@@ -66,19 +66,6 @@ pub(super) fn lookup_fresh_snapshot(
     cache.get_fresh_canonical(cache_ctx.owner, canon_path, st)
 }
 
-fn validate_encoding_arg(encoding: Option<&str>) -> Result<()> {
-    if let Some(enc) = encoding.map(str::trim).filter(|s| !s.is_empty())
-        && !enc.eq_ignore_ascii_case("base64")
-        && !enc.eq_ignore_ascii_case("utf-8")
-        && !enc.eq_ignore_ascii_case("utf8")
-    {
-        return Err(Failure::invalid(format!(
-            "unsupported encoding '{enc}'; expected 'utf-8' or 'base64'"
-        )));
-    }
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 fn dispatch_read(
     path: &Path,
@@ -102,11 +89,7 @@ fn dispatch_read(
         | PathSpec::Tail(_) => None,
     };
     let requested_symbol = inline_symbol.or(opts.symbol);
-    let want_binary = a.binary
-        || a.encoding
-            .as_deref()
-            .is_some_and(|e| e.trim().eq_ignore_ascii_case("base64"));
-    validate_encoding_arg(a.encoding.as_deref())?;
+    let want_binary = a.binary;
 
     if canon_path.is_dir() {
         if want_binary || a.emit_blob {

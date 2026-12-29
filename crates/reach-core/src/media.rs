@@ -409,7 +409,7 @@ pub fn read_inline_base64<R: Read + Seek>(
         return Err(Failure::new(
             Code::CapacityExceeded,
             format!("file size ({total_bytes} bytes) exceeds inline limit ({limit_bytes} bytes)"),
-            "Use transfer({ action: \"download_ticket\", path }) for streaming download, or read(path, { encoding: \"base64\", byte_offset, max_bytes }) for chunked reading.",
+            "Use transfer({ action: \"download_ticket\", path }) for streaming download, or read(path, { binary: true, byte_offset, max_bytes }) for chunked reading.",
         ));
     }
     reader.seek(SeekFrom::Start(0))?;

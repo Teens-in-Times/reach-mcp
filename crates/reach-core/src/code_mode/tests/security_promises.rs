@@ -246,15 +246,16 @@ async fn wave3_fixer1_sandbox_and_wrapper_regressions() {
             true,
             ExecArgs {
                 code: r#"
-                    const info = await inDir("sub").info();
+                    cd("sub");
+                    const info = await tools.info();
                     const globArg = { pattern: "*.txt", dir: "nested" };
-                    const globRes = await inDir("sub").glob(globArg);
-                    const grepRes = await inDir("sub").grep({ pattern: "needle-inside-nested", dir: "nested" });
-                    const blankCwdRead = await inDir("sub").read({ path: "a.txt", cwd: "   " });
+                    const globRes = await tools.glob(globArg);
+                    const grepRes = await tools.grep({ pattern: "needle-inside-nested", dir: "nested" });
+                    const blankCwdRead = await tools.read({ path: "a.txt", cwd: "   " });
 
                     let conflictErr = "";
                     try {
-                        await inDir("sub").glob({ pattern: "*.txt", dir: "nested", cwd: "other" });
+                        await tools.glob({ pattern: "*.txt", dir: "nested", path: "other" });
                     } catch (e) {
                         conflictErr = String(e.code || e.message);
                     }

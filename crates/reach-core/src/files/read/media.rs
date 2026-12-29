@@ -178,13 +178,13 @@ pub(super) fn read_non_text_media_from_reader<R: Read + Seek>(
 fn media_hint(kind: MediaKind, total_bytes: u64) -> String {
     match kind {
         MediaKind::Audio => {
-            "Audio exceeds 8 MiB inline limit; use transfer({ action: \"download_ticket\", path }) for streaming download or read(path, { encoding: \"base64\", byte_offset, max_bytes }) for chunked reading.".to_owned()
+            "Audio exceeds 8 MiB inline limit; use transfer({ action: \"download_ticket\", path }) for streaming download or read(path, { binary: true, byte_offset, max_bytes }) for chunked reading.".to_owned()
         }
         MediaKind::Video | MediaKind::Binary if total_bytes <= MAX_INLINE_BLOB_BYTES => {
-            "Use read(path, { emit_blob: true }) to emit an inline MCP resource blob (<= 8 MiB), read(path, { encoding: \"base64\", byte_offset, max_bytes }) for chunks, or transfer({ action: \"download_ticket\", path }) for streaming download.".to_owned()
+            "Use read(path, { emit_blob: true }) to emit an inline MCP resource blob (<= 8 MiB), read(path, { binary: true, byte_offset, max_bytes }) for chunks, or transfer({ action: \"download_ticket\", path }) for streaming download.".to_owned()
         }
         MediaKind::Video | MediaKind::Binary => {
-            "Use transfer({ action: \"download_ticket\", path }) or GET /files?path=... for streaming download, or read(path, { encoding: \"base64\", byte_offset, max_bytes }) for chunked reading.".to_owned()
+            "Use transfer({ action: \"download_ticket\", path }) or GET /files?path=... for streaming download, or read(path, { binary: true, byte_offset, max_bytes }) for chunked reading.".to_owned()
         }
     }
 }

@@ -340,23 +340,22 @@ pub struct ProcOpenArgs {
     /// Optional shell command string (interpreted by default/selected shell).
     #[serde(default)]
     pub command: Option<String>,
-    /// Optional direct executable argv (`[program, ...args]`); mutually exclusive with `command`/`program`.
+    /// Optional direct executable argv (`[program, ...args]`); mutually exclusive with `command`.
     #[serde(default)]
     pub argv: Option<Vec<String>>,
-    /// Optional executable name (legacy/convenience alternative to `argv[0]`).
-    #[serde(default)]
-    pub program: Option<String>,
-    /// Optional arguments for `program`.
-    #[serde(default)]
-    pub args: Vec<String>,
+    /// Optional working directory for the spawned process.
     #[serde(default)]
     pub cwd: Option<PathBuf>,
+    /// Extra environment variables merged into the sanitized process environment.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Optional shell override (`pwsh`, `powershell`, `cmd`, `bash`) when using `command` or default PTY shell.
     #[serde(default)]
     pub shell: Option<ShellKind>,
+    /// Initial PTY viewport height in rows (2..=120, default 24).
     #[serde(default)]
     pub rows: Option<Number<2, 120>>,
+    /// Initial PTY viewport width in columns (10..=240, default 80).
     #[serde(default)]
     pub cols: Option<Number<10, 240>>,
     /// Optional caller-generated retry ID. Reusing it never spawns a second process.
@@ -377,28 +376,35 @@ pub enum View {
 pub struct ProcReadArgs {
     /// Persistent process ID (`p_<uuid>`).
     pub id: String,
+    /// Maximum wait duration in ms before returning current output/state (0..=300000; 0 polls immediately).
     #[serde(default)]
     pub wait_ms: Option<WaitMs>,
+    /// Output view: `"screen"` (default for `pty: true`), `"stream"` (default for `pty: false`), or `"both"`.
     #[serde(default)]
     pub view: Option<View>,
-    /// Shorthand for clean VT100 screen snapshot (equivalent to `view: "screen"`; conflicts with `view: "stream"`).
+    /// Legacy shorthand for VT100 screen snapshot (use `view: "screen"` instead).
     #[serde(default)]
+    #[schemars(skip)]
     pub screen: bool,
     /// Stream byte offset. Omit to continue incrementally from the last read/send cursor; pass 0 to replay from start.
     #[serde(default)]
     pub cursor: Option<u64>,
+    /// Return `screen: undefined` if the PTY screen version still equals `since_screen`.
     #[serde(default)]
     pub since_screen: Option<String>,
     /// Require a specific screen version while paging; a changed screen returns conflict.
     #[serde(default)]
     pub expected_screen: Option<String>,
+    /// 0-based top viewport row when slicing a PTY screen snapshot (0..=119).
     #[serde(default)]
     pub start_row: Option<Number<0, 119>>,
+    /// Number of viewport rows to return when slicing a PTY screen snapshot (1..=120).
     #[serde(default)]
     pub rows: Option<Number<1, 120>>,
     /// Include up to N lines of scrollback history above the active viewport (PTY main screen only).
     #[serde(default)]
     pub scrollback: Option<Number<1, 500>>,
+    /// Maximum stream bytes to return per call (default 12000).
     #[serde(default)]
     pub limit: Option<Limit>,
     /// Stream output encoding: `text` (default UTF-8 plaintext) or `base64`.
@@ -407,7 +413,7 @@ pub struct ProcReadArgs {
     /// Quiet-window coalescing delay in ms, 0..=2000; defaults to 50ms for pty:true, 0ms for pty:false; pass 0 to disable.
     #[serde(default)]
     pub settle_ms: Option<SettleMs>,
-    /// Optional non-empty substring <=256 bytes matched against stream delta or screen text; returns immediately on match skipping remaining settle_ms.
+    /// Stop waiting early when matched: `"@exit"` (process exit), `"port:<N>"` (local TCP port ready), `"/regex/ims"` (<=4096B), or literal substring (<=256B).
     #[serde(default)]
     pub wait_for: Option<String>,
 }
@@ -482,12 +488,13 @@ pub struct ProcSendArgs {
     /// Stream output encoding when `wait_ms` is set: `text` (default UTF-8 plaintext) or `base64`.
     #[serde(default)]
     pub encoding: OutputEncoding,
+    /// Optional caller-generated idempotency UUID so retried sends never write duplicate input.
     #[serde(default)]
     pub input_id: Option<Uuid>,
     /// Quiet-window coalescing delay in ms, 0..=2000; defaults to 50ms for pty:true, 0ms for pty:false; pass 0 to disable.
     #[serde(default)]
     pub settle_ms: Option<SettleMs>,
-    /// Optional non-empty substring <=256 bytes matched against stream delta or screen text; returns immediately on match skipping remaining settle_ms.
+    /// Stop waiting early when matched: `"@exit"` (process exit), `"port:<N>"` (local TCP port ready), `"/regex/ims"` (<=4096B), or literal substring (<=256B).
     #[serde(default)]
     pub wait_for: Option<String>,
 }

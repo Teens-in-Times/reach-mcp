@@ -22,14 +22,14 @@ pub fn enrich_decode_failure(op_name: &str, mut failure: Failure) -> Failure {
 
     if let Some((nearest, _)) = best {
         if let Some(sig) = lookup_full_ts_signature(op_name) {
-            failure.recovery = format!("Did you mean '{nearest}'? Signature: {sig}");
+            failure.recovery = format!("Did you mean '{nearest}'? Signature: tools.{sig}");
         } else {
             failure.recovery = format!("Did you mean '{nearest}'?");
         }
     } else if !candidates.is_empty() {
         let expected = candidates.join(", ");
         if let Some(sig) = lookup_full_ts_signature(op_name) {
-            failure.recovery = format!("Expected fields: {expected}. Signature: {sig}");
+            failure.recovery = format!("Expected fields: {expected}. Signature: tools.{sig}");
         } else {
             failure.recovery = format!("Expected fields: {expected}.");
         }

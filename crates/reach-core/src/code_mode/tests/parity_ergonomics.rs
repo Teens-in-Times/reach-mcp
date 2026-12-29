@@ -306,22 +306,27 @@ async fn wave2_a4_in_dir_nesting_cwd_concurrency_and_immutability() {
 
     let code = format!(
         r#"
-            const single = await inDir("sub").read("f.txt");
-            const nested = await inDir("a").inDir("b").read("deep.txt");
-
-            const relArg = {{ path: "deep.txt", cwd: "b" }};
-            const joined = await inDir("a").read(relArg);
-
-            const plainArg = {{ path: "f.txt" }};
-            await inDir("sub").read(plainArg);
-
-            const absDir = {abs_dir};
-            const overridden = await inDir("a").read({{ path: "other.txt", cwd: absDir }});
-
+            if (typeof globalThis.inDir !== "undefined") {{
+                throw new Error("inDir should be removed");
+            }}
             const [ca, cb] = await Promise.all([
-                inDir("a").read("who.txt"),
-                inDir("b").read("who.txt"),
+                tools.read({{ path: "who.txt", cwd: "a" }}),
+                tools.read({{ path: "who.txt", cwd: "b" }}),
             ]);
+
+            cd("sub");
+            const single = await tools.read("f.txt");
+            const plainArg = {{ path: "f.txt" }};
+            await tools.read(plainArg);
+
+            cd({root_dir});
+            cd("a");
+            const relArg = {{ path: "deep.txt", cwd: "b" }};
+            const joined = await tools.read(relArg);
+            const absDir = {abs_dir};
+            const overridden = await tools.read({{ path: "other.txt", cwd: absDir }});
+            cd("b");
+            const nested = await tools.read("deep.txt");
 
             return {{
                 single: single.text,
@@ -334,6 +339,7 @@ async fn wave2_a4_in_dir_nesting_cwd_concurrency_and_immutability() {
                 plainArgHasNoCwd: !("cwd" in plainArg),
             }};
         "#,
+        root_dir = serde_json::to_string(env.dir.path()).unwrap(),
         abs_dir = serde_json::to_string(&abs_other).unwrap(),
     );
 

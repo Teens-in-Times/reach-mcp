@@ -244,6 +244,9 @@ pub(super) fn semantic_field_type(
     if use_aliases && kind == Some(OperationKind::Edit) && field_name == "edits" {
         return "EditOp[]".to_string();
     }
+    if let (Some(OperationKind::Grep), "glob") = (kind, field_name) {
+        return format!("{base_ty}/*or type:rust|ts|py...*/");
+    }
     if let (Some(OperationKind::ProcSend), "key") = (kind, field_name) {
         return format!("{base_ty}/*enter|esc|tab|up|f1..f12|ctrl+c*/");
     }
